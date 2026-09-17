@@ -253,6 +253,17 @@ struct PlannedHybridOp {
     needs_index_update: bool,
 }
 
+/// Write data to an already prepared sparse upper without rebuilding its index.
+/// The caller excludes concurrent writes; sealing collects the sparse extents.
+pub async fn write_sparse_upper(
+    file: &crate::backend::local::LocalFile,
+    offset: u64,
+    data: &[u8],
+) -> Result<usize> {
+    use crate::io::virtual_file::VirtualFile;
+    file.write_at(HEADER_SIZE + offset, data).await
+}
+
 pub struct LSMTFile {
     pub(super) index: Arc<RwLock<ComboIndex>>,
     /// the layers order is as following:
@@ -1540,6 +1551,10 @@ impl LSMTFile {
         self.rw_tag
     }
 
+    pub fn lower_layer_files_bottom_to_top(&self) -> Vec<Arc<dyn VirtualFile>> {
+        self.layers[..self.rw_tag].iter().rev().cloned().collect()
+    }
+
     /// Seal the upper and return it on top of this file's lower layers: the
     /// stack a fresh upper is restacked onto. The lowers are not read again,
     /// since their files, UUIDs, metadata and merged index are already in
@@ -1555,7 +1570,28 @@ impl LSMTFile {
     pub async fn close_seal_onto_lowers(
         &self,
     ) -> Result<(LSMTReadOnlyFile, Option<LayerDescriptor>)> {
-        let lower_index = self.index.read().await.lower.clone();
+        self.close_seal_onto(None).await
+    }
+
+    /// Use the compacted lower stack if capture replaced part of the live chain.
+    pub(crate) async fn close_seal_onto(
+        &self,
+        compacted: Option<&LSMTReadOnlyFile>,
+    ) -> Result<(LSMTReadOnlyFile, Option<LayerDescriptor>)> {
+        let (lower_index, lowers, lower_uuids, lower_metadata) = match compacted {
+            Some(stack) => (
+                stack.index_view.clone(),
+                stack.layers.as_slice(),
+                stack.uuids.as_slice(),
+                stack.metadata.as_slice(),
+            ),
+            None => (
+                self.index.read().await.lower.clone(),
+                &self.layers[..self.rw_tag],
+                &self.uuids[..self.rw_tag],
+                self.lower_metadata.as_slice(),
+            ),
+        };
         let (sealed, descriptor) = self.close_seal_and_reopen().await?;
         let sealed_index = sealed
             .index_view
@@ -1565,18 +1601,12 @@ impl LSMTFile {
             Some(lower) => Arc::new(sealed_index.stack_onto(&lower)?),
             None => sealed_index,
         };
-        let lowers = &self.layers[..self.rw_tag];
         let layers = sealed.layers.iter().chain(lowers).cloned().collect();
-        let uuids = sealed
-            .uuids
-            .iter()
-            .chain(&self.uuids[..self.rw_tag])
-            .copied()
-            .collect();
+        let uuids = sealed.uuids.iter().chain(lower_uuids).copied().collect();
         let chained: Vec<_> = sealed
             .metadata
             .iter()
-            .chain(&self.lower_metadata)
+            .chain(lower_metadata)
             .cloned()
             .collect();
         // As in open_files_ro: the topmost layer that records a virtual size.
@@ -1588,7 +1618,7 @@ impl LSMTFile {
         // Keep the metadata whole or not at all. Lowers passed to `open`
         // directly have none, and a partial list would leave this stack and
         // every later restack of it without a consistent cache key.
-        let metadata = if self.lower_metadata.len() == self.rw_tag {
+        let metadata = if lower_metadata.len() == lowers.len() {
             chained
         } else {
             Vec::new()

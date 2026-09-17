@@ -8,8 +8,9 @@ use crate::image::image_service::ImageService;
 use crate::io::virtual_file::VirtualFile;
 use crate::layer::layer_metadata::{read_overlaybd_layer_uuid, COMMIT_FILE_NAME, SEALED_FILE_NAME};
 use crate::lsmt::file::{
-    open_file_rw, open_files_ro_with_premerged_cache, stack_files, warm_premerged_index_cache,
-    CommitArgs, DataStat, LSMTFile, LSMTFileType, LSMTReadOnlyFile, LayerDescriptor,
+    merge_files_ro, open_file_rw, open_files_ro_with_premerged_cache, stack_files,
+    warm_premerged_index_cache, CommitArgs, DataStat, LSMTFile, LSMTFileType, LSMTReadOnlyFile,
+    LayerDescriptor,
     PremergedIndexCachePolicy, MAX_STACK_LAYERS, PARALLEL_LOAD_INDEX,
 };
 use crate::prefetch::{new_prefetcher, PrefetchMode, Prefetcher};
@@ -328,7 +329,8 @@ impl ImageFile {
     pub async fn create_snapshot_and_restack(
         &self,
         output_layer_path: &Path,
-    ) -> Result<Option<LayerDescriptor>> {
+        compact_from: Option<usize>,
+    ) -> Result<(Option<LayerDescriptor>, Vec<LayerConfig>)> {
         let mut state = self.state.write().await;
         let upper_mode = state.config.upper.writable_mode();
         let upper_data_path = PathBuf::from(&state.config.upper.data);
@@ -352,25 +354,58 @@ impl ImageFile {
             .writable()
             .context("create_snapshot_and_restack requires a writable image")?;
 
+        // Validate the final stack before sealing: a full stack must leave the
+        // current image writable when this capture is rejected.
+        let lower_count = current.lower_count();
+        let mut lowers = state.config.lowers.clone();
+        ensure!(
+            lower_count == lowers.len(),
+            "live lower/config count mismatch"
+        );
+        ensure!(
+            lower_count == 0 || current.index().read().await.lower.is_some(),
+            "{lower_count} lower layers have no merged index to restack onto"
+        );
+        let final_lower_count = match compact_from {
+            Some(start) => {
+                ensure!(
+                    start < lower_count && lower_count - start >= 2,
+                    "compaction requires at least two existing lower layers"
+                );
+                start + 2
+            }
+            None => lower_count + 1,
+        };
+        ensure!(
+            final_lower_count <= MAX_STACK_LAYERS,
+            "snapshot would exceed lower layer limit: {final_lower_count} > {MAX_STACK_LAYERS}"
+        );
+        let compacted_stack = if let Some(start) = compact_from {
+            let mut lower_files = current.lower_layer_files_bottom_to_top();
+            let compacted_path = output_dir.join("managed-base.commit");
+            let (file, layer) =
+                Self::compact_lowers(&lower_files[start..], &compacted_path).await?;
+            lower_files.truncate(start);
+            lower_files.push(file);
+            lowers.truncate(start);
+            lowers.push(layer);
+            Some(
+                open_files_ro_with_premerged_cache(
+                    &lower_files,
+                    &premerged_index_cache_dir,
+                    premerged_index_cache_policy,
+                )
+                .await?,
+            )
+        } else {
+            None
+        };
+
         let virtual_size = self.size_bytes();
         let max_io_size = current.get_max_io_size();
         let group_commit_size = current.get_index_group_commit_size();
-        // The sealed upper joins the lowers, which are stacked onto through
-        // their merged index. Refuse a stack past the limit or without that
-        // index now, while the upper is still untouched.
-        ensure!(
-            current.lower_count() < MAX_STACK_LAYERS,
-            "too many layers: {} > {}",
-            current.lower_count() + 1,
-            MAX_STACK_LAYERS
-        );
-        ensure!(
-            current.lower_count() == 0 || current.index().read().await.lower.is_some(),
-            "{} lower layers have no merged index to restack onto",
-            current.lower_count()
-        );
         let (restacked, descriptor) = async {
-            let (lower, descriptor) = current.close_seal_onto_lowers().await?;
+            let (lower, descriptor) = current.close_seal_onto(compacted_stack.as_ref()).await?;
 
             tokio::fs::rename(&upper_data_path, output_layer_path)
                 .await
@@ -417,7 +452,7 @@ impl ImageFile {
             .filter(|uuid| !uuid.is_nil())
             .map(|uuid| uuid.to_string())
             .unwrap_or_default();
-        state.config.lowers.push(LayerConfig {
+        lowers.push(LayerConfig {
             file: output_layer_path.display().to_string(),
             digest: descriptor
                 .as_ref()
@@ -431,12 +466,43 @@ impl ImageFile {
             uuid,
             ..LayerConfig::default()
         });
+        state.config.lowers = lowers.clone();
         state.base = ImageFileBase::Upper {
             file: restacked,
             read_only_upper: false,
         };
         self.update_size_metadata(virtual_size);
-        Ok(descriptor)
+        Ok((descriptor, lowers))
+    }
+
+    async fn compact_lowers(
+        files: &[Arc<dyn VirtualFile>],
+        path: &Path,
+    ) -> Result<(Arc<dyn VirtualFile>, LayerConfig)> {
+        let temporary = path.with_extension(format!("{}.tmp", Uuid::new_v4()));
+        let result = async {
+            let output: Arc<dyn VirtualFile> = Arc::new(LocalFile::new(&temporary)?);
+            let mut args = CommitArgs::new(output.clone());
+            args.concurrency = 32;
+            merge_files_ro(files, args).await?;
+            // Validate the generated layer before changing the live upper.
+            LSMTReadOnlyFile::open(output.clone()).await?;
+            let size = output.size().await?;
+            tokio::fs::rename(&temporary, path).await?;
+            Ok((
+                output,
+                LayerConfig {
+                    file: path.display().to_string(),
+                    size,
+                    ..LayerConfig::default()
+                },
+            ))
+        }
+        .await;
+        if result.is_err() {
+            let _ = tokio::fs::remove_file(&temporary).await;
+        }
+        result
     }
 
     async fn init_image_file(
@@ -1760,6 +1826,160 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn snapshot_compaction_bounds_layers_and_preserves_old_snapshots() -> Result<()> {
+        for mode in [
+            UpperMode::LogStructured,
+            UpperMode::Sparse,
+            UpperMode::HybridLogStructured,
+        ] {
+            let tmp = TempDir::new()?;
+            let base = tmp.path().join("base.commit");
+            create_sealed_lower(&base, &tmp.path().join("base.index"), &[0x11; 8192]).await?;
+            let data = tmp.path().join("upper.data");
+            let index = (mode != UpperMode::Sparse).then(|| tmp.path().join("upper.index"));
+            create_initialized_upper_with_mode(&data, index.as_deref(), 8192, mode).await?;
+            let mut config = ImageConfig {
+                lowers: vec![LayerConfig {
+                    file: base.display().to_string(),
+                    ..Default::default()
+                }],
+                upper: UpperConfig {
+                    data: data.display().to_string(),
+                    index: index
+                        .map(|path| path.display().to_string())
+                        .unwrap_or_default(),
+                    mode: Some(mode),
+                    ..Default::default()
+                },
+                download_override: Some(DownloadConfig::default()),
+                ..Default::default()
+            };
+            let service = build_service(&tmp).await;
+            let mut image = ImageFile::open(config.clone(), service.clone(), None).await?;
+            let mut saved = Vec::new();
+            for capture in 1..=70 {
+                let value = (capture % 251) as u8;
+                image.write_at(4096, &[value; 4096]).await?;
+                let output = tmp.path().join(capture.to_string()).join("snapshot.commit");
+                let compact_from = (config.lowers.len() >= 32).then_some(1);
+                let (_, lowers) = image
+                    .create_snapshot_and_restack(&output, compact_from)
+                    .await?;
+                config.lowers = lowers;
+                assert!(config.lowers.len() <= 32);
+                if capture == 1 || capture == 33 {
+                    let mut snapshot = config.clone();
+                    snapshot.upper = UpperConfig::default();
+                    saved.push((snapshot, value));
+                }
+                image.flush_for_checkpoint().await?;
+                drop(image);
+                image = ImageFile::open(config.clone(), service.clone(), None).await?;
+                assert_eq!(image.read_at(0, 4096).await?.as_ref(), &[0x11; 4096]);
+                assert_eq!(image.read_at(4096, 4096).await?.as_ref(), &[value; 4096]);
+            }
+            drop(image);
+            for (snapshot, value) in saved {
+                let snapshot = ImageFile::open(snapshot, service.clone(), None).await?;
+                assert_eq!(snapshot.read_at(4096, 4096).await?.as_ref(), &[value; 4096]);
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn snapshot_layer_limit_rejection_preserves_the_writable_upper() -> Result<()> {
+        let tmp = TempDir::new()?;
+        let base = tmp.path().join("base.commit");
+        create_sealed_lower(&base, &tmp.path().join("base.index"), &[0x11; 8192]).await?;
+        let data = tmp.path().join("upper.data");
+        let index = tmp.path().join("upper.index");
+        create_initialized_upper(&data, &index, 8192).await?;
+        let config = ImageConfig {
+            lowers: vec![
+                LayerConfig {
+                    file: base.display().to_string(),
+                    ..Default::default()
+                };
+                MAX_STACK_LAYERS
+            ],
+            upper: UpperConfig {
+                data: data.display().to_string(),
+                index: index.display().to_string(),
+                ..Default::default()
+            },
+            download_override: Some(DownloadConfig::default()),
+            ..Default::default()
+        };
+        let service = build_service(&tmp).await;
+        let image = ImageFile::open(config.clone(), service.clone(), None).await?;
+        let path = tmp.path().join("snapshot.commit");
+        let error = image
+            .create_snapshot_and_restack(&path, None)
+            .await
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("layer limit"));
+        assert!(!error.is::<RestackSnapshotTerminalFailure>());
+        assert!(!path.exists());
+        image.write_at(4096, &[0x22; 4096]).await?;
+        image.flush_for_checkpoint().await?;
+        drop(image);
+        let image = ImageFile::open(config, service, None).await?;
+        assert_eq!(image.read_at(4096, 4096).await?.as_ref(), &[0x22; 4096]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn snapshot_compaction_failure_keeps_the_upper_writable_and_retryable() -> Result<()> {
+        let tmp = TempDir::new()?;
+        let base = tmp.path().join("base.commit");
+        create_sealed_lower(&base, &tmp.path().join("base.index"), &[0x11; 8192]).await?;
+        let data = tmp.path().join("upper.data");
+        let index = tmp.path().join("upper.index");
+        create_initialized_upper(&data, &index, 8192).await?;
+        let config = ImageConfig {
+            lowers: vec![
+                LayerConfig {
+                    file: base.display().to_string(),
+                    ..Default::default()
+                };
+                3
+            ],
+            upper: UpperConfig {
+                data: data.display().to_string(),
+                index: index.display().to_string(),
+                ..Default::default()
+            },
+            download_override: Some(DownloadConfig::default()),
+            ..Default::default()
+        };
+        let service = build_service(&tmp).await;
+        let image = ImageFile::open(config, service, None).await?;
+        let path = tmp.path().join("snapshot.commit");
+        let blocked = tmp.path().join("managed-base.commit");
+        std::fs::create_dir(&blocked)?;
+        let error = image
+            .create_snapshot_and_restack(&path, Some(1))
+            .await
+            .unwrap_err();
+        assert!(!error.is::<RestackSnapshotTerminalFailure>());
+        assert!(!path.exists());
+        assert!(!std::fs::read_dir(tmp.path())?.any(|entry| entry
+            .unwrap()
+            .path()
+            .extension()
+            .is_some_and(|ext| ext == "tmp")));
+        image.write_at(4096, &[0x22; 4096]).await?;
+        assert_eq!(image.read_at(4096, 4096).await?.as_ref(), &[0x22; 4096]);
+        std::fs::remove_dir(&blocked)?;
+        let (_, lowers) = image.create_snapshot_and_restack(&path, Some(1)).await?;
+        assert_eq!(lowers.len(), 3);
+        assert_eq!(image.read_at(0, 4096).await?.as_ref(), &[0x11; 4096]);
+        assert_eq!(image.read_at(4096, 4096).await?.as_ref(), &[0x22; 4096]);
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn test_create_snapshot_and_restack_keeps_image_writable() {
         let tmp = TempDir::new().expect("tempdir");
         let lower_path = tmp.path().join("lower.data");
@@ -1806,8 +2026,8 @@ mod tests {
         image.sync().await.expect("sync first overlay");
 
         let snapshot_path = tmp.path().join("snapshot.commit");
-        let descriptor = image
-            .create_snapshot_and_restack(&snapshot_path)
+        let (descriptor, _) = image
+            .create_snapshot_and_restack(&snapshot_path, None)
             .await
             .expect("restack snapshot");
         let snapshot_bytes = tokio::fs::read(&snapshot_path)
@@ -1896,8 +2116,8 @@ mod tests {
         image.sync().await.expect("sync first overlay");
 
         let snapshot_path = tmp.path().join("snapshot.commit");
-        let descriptor = image
-            .create_snapshot_and_restack(&snapshot_path)
+        let (descriptor, _) = image
+            .create_snapshot_and_restack(&snapshot_path, None)
             .await
             .expect("restack sparse snapshot");
         assert_eq!(descriptor, None);
@@ -1986,8 +2206,8 @@ mod tests {
         image.sync().await.expect("sync first overlay");
 
         let snapshot_path = tmp.path().join("snapshot.commit");
-        let descriptor = image
-            .create_snapshot_and_restack(&snapshot_path)
+        let (descriptor, _) = image
+            .create_snapshot_and_restack(&snapshot_path, None)
             .await
             .expect("restack hybrid snapshot");
         assert_eq!(descriptor, None);
@@ -2071,7 +2291,7 @@ mod tests {
         let snapshot_path = tmp.path().join("snapshot.commit");
         std::fs::create_dir(&snapshot_path).expect("create conflicting directory");
         let err = image
-            .create_snapshot_and_restack(&snapshot_path)
+            .create_snapshot_and_restack(&snapshot_path, None)
             .await
             .expect_err("rename conflict should fail");
         assert!(
@@ -2179,11 +2399,12 @@ mod tests {
             let lowers = open_files_ro(&[lower.clone() as Arc<dyn VirtualFile>])
                 .await
                 .expect("open lower stack");
-            state.base = ImageFileBase::ReadWrite(
-                stack_files(&upper, &lowers, false)
+            state.base = ImageFileBase::Upper {
+                file: stack_files(&upper, &lowers, false)
                     .await
                     .expect("stack severable lower"),
-            );
+                read_only_upper: false,
+            };
         }
         image
             .write_at(0, &[0x22; 4096])
@@ -2194,7 +2415,7 @@ mod tests {
         lower.severed.store(true, AtomicOrdering::SeqCst);
         let snapshot_path = tmp.path().join("snapshot.commit");
         image
-            .create_snapshot_and_restack(&snapshot_path)
+            .create_snapshot_and_restack(&snapshot_path, None)
             .await
             .expect("restack without reading the lower");
         image
@@ -2242,10 +2463,13 @@ mod tests {
             .expect("build initialized upper");
         let image_cfg = ImageConfig {
             repo_blob_url: String::new(),
-            lowers: vec![LayerConfig {
-                file: lower_path.to_string_lossy().into_owned(),
-                ..LayerConfig::default()
-            }],
+            lowers: vec![
+                LayerConfig {
+                    file: lower_path.to_string_lossy().into_owned(),
+                    ..LayerConfig::default()
+                };
+                lower_count
+            ],
             upper: UpperConfig {
                 mode: None,
                 index: upper_index.to_string_lossy().into_owned(),
@@ -2273,8 +2497,8 @@ mod tests {
                 Arc::new(LocalFile::open_rw(&upper_data, false).expect("open upper data"));
             let index: Arc<dyn VirtualFile> =
                 Arc::new(LocalFile::open_rw(&upper_index, false).expect("open upper index"));
-            state.base = ImageFileBase::ReadWrite(
-                LSMTFile::open(
+            state.base = ImageFileBase::Upper {
+                file: LSMTFile::open(
                     data,
                     Some(index),
                     merged.filter(|_| with_lower_index),
@@ -2282,12 +2506,14 @@ mod tests {
                 )
                 .await
                 .expect("open writable stack"),
-            );
+                read_only_upper: false,
+            };
         }
 
+        image.write_at(0, &[0x33; 4096]).await.expect("dirty upper");
         let snapshot_path = tmp.path().join("snapshot.commit");
         let err = image
-            .create_snapshot_and_restack(&snapshot_path)
+            .create_snapshot_and_restack(&snapshot_path, None)
             .await
             .expect_err("the restack should be rejected");
         assert!(
@@ -2415,7 +2641,7 @@ mod tests {
         .expect("write must reach the bottom file while holding the state read lock");
 
         let output = tmp.path().join("snapshot.commit");
-        let snapshot = image.create_snapshot_and_restack(&output);
+        let snapshot = image.create_snapshot_and_restack(&output, None);
         tokio::pin!(snapshot);
         // Polling, rather than spawning and sleeping, guarantees that the writer
         // is queued before the blocked I/O is released.
