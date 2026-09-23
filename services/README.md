@@ -171,6 +171,8 @@ If this ever becomes observable in practice, the tracked follow-up is a store-le
 
 The strategy interface receives `RichNode` values that carry the node identity (ID + endpoint) together with a `SchedulingSnapshot`: the sandbox counts, CPU, and memory counters from the node's latest heartbeat `NodeSnapshot`. It leaves out disk metrics and other report fields. Current built-in strategies ignore the snapshot, but custom strategy implementations can use it for load-aware decisions.
 
+Requests with no sandbox affinity bypass this pipeline: when `ScheduleRequest.sandbox_agnostic` is true (the gateway sets it when selecting a node for `/snapshots/...` operations served from the shared snapshot repository), the scheduler returns a uniformly random active (non-lingering) node directly, skipping resource filters and the placement strategy.
+
 ### Sandbox creation label affinity
 
 Set `scheduler.affinity_label_keys` to list the sandbox metadata keys that
