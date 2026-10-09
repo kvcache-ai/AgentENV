@@ -2358,19 +2358,38 @@ where
             };
             // Use the same operation lock as explicit deletion before claiming Killing.
             let deletion = self.deletion_progress(metadata.id).await;
-            let mut progress = deletion.lock().await;
+            let mut progress = deletion.lock_owned().await;
             let result = match self
                 .claim_expired_sandbox(metadata.id, eviction_cutoff, metadata.state, claimed_state)
                 .await
             {
-                Ok(true) => match claimed_state {
-                    SandboxState::Pausing => self.pause_sandbox_impl(metadata.id).await,
-                    _ => {
-                        self.delete_sandbox_impl(metadata.id, metadata.state, &mut progress)
-                            .await
+                Ok(true) => {
+                    let this = Arc::clone(self);
+                    let sandbox_id = metadata.id;
+                    let action = metadata.timeout_action;
+                    let previous_state = metadata.state;
+                    let eviction = self.run_cancellation_safe("auto_evict", sandbox_id, async move {
+                        let result = match claimed_state {
+                            SandboxState::Pausing => this.pause_sandbox_impl(sandbox_id).await,
+                            _ => {
+                                this.delete_sandbox_impl(sandbox_id, previous_state, &mut progress)
+                                    .await
+                            }
+                        };
+                        if let Err(err) = &result {
+                            warn!(%sandbox_id, ?action, ?claimed_state, error = ?err, "failed to auto-evict expired sandbox");
+                        }
+                        Ok(result.is_ok())
+                    });
+                    // Only the scanner stops waiting; the claimed operation retains its resources.
+                    match tokio::time::timeout(WAIT_TRANSITION_TIMEOUT, eviction).await {
+                        Ok(result) => result,
+                        Err(_) => {
+                            warn!(%sandbox_id, ?action, ?claimed_state, "auto-eviction still running; continuing scan");
+                            Ok(false)
+                        }
                     }
                 }
-                .map(|_| true),
                 Ok(false) => Ok(false),
                 Err(err) => Err(err),
             };
