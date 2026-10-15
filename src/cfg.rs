@@ -591,15 +591,7 @@ pub struct UblkOverlaybdTomlConfig {
     pub decompress_workers: usize,
 }
 
-#[derive(Debug, Deserialize, Clone, Copy, Default, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum OverlaybdCompressionAlgorithm {
-    #[default]
-    Lz4,
-    Zstd,
-    /// Intel QPL (IAA); requires a build with the `qpl` feature on x86_64.
-    Qpl,
-}
+pub use overlaybd::snapshot::CompressionAlgorithm as OverlaybdCompressionAlgorithm;
 
 #[derive(Debug, Config, Clone)]
 pub struct MemorySnapshotConfig {
