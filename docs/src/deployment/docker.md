@@ -4,7 +4,8 @@ Run a single AgentENV node in a Docker container. This avoids installing the Rus
 
 ## Prerequisites
 
-- Linux kernel 6.8+
+- Linux kernel 6.8+ with `ublk_drv`, or any kernel with the `nbd` module
+  (older kernels) using the [NBD backend](../configuration/reference.md#ublk)
 - `/dev/kvm` access for Firecracker microVM execution
 - Docker
 
@@ -54,7 +55,7 @@ docker run --rm -it \
   ghcr.io/kvcache-ai/aenv-server:latest   # or aenv:latest if built from source
 ```
 
-The `--privileged` flag is required for Firecracker's network namespace operations (veth pairs, iptables). The runtime image pre-bakes assets into `/opt/aenv/deps`, selected by `AENV_DEPS_PATH`; startup downloads any missing dependencies. The server is accessible at `http://127.0.0.1:8000` once ready.
+The `--privileged` flag is required for Firecracker's network namespace operations (veth pairs, iptables). The runtime image pre-bakes assets into `/opt/aenv/deps`, selected by `AENV_DEPS_PATH`; startup downloads any missing dependencies. If the container cannot see the host's `/sys/module/ublk_drv` and `docker-setup.sh` reports the `nbd` block device backend, add `-e AENV_UBLK_DEVICE_BACKEND=nbd` to the `docker run` command. The server is accessible at `http://127.0.0.1:8000` once ready.
 
 On normal startup, the server generates the API key inside the container at
 `/workspace/env/secrets/api-key`. Read it while the container is running with:

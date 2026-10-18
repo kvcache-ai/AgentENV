@@ -7,6 +7,7 @@ edition = "2021"
 storage-util = { path = "../util", features = ["io-uring"] }
 overlaybd = { path = "../overlaybd", features = ["io-uring"] }
 linux-cap = { path = "../../crates/linux-cap" }
+uvm-nbd = { path = "../nbd" }
 
 anyhow = "1.0"
 ublk-sys = { package = "libublk-rs-sys", git = "https://github.com/ublk-org/libublk-rs.git", rev = "c6a3e06" }
