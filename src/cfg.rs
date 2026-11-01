@@ -591,7 +591,7 @@ pub struct UblkOverlaybdTomlConfig {
     pub decompress_workers: usize,
 }
 
-pub use overlaybd::snapshot::CompressionAlgorithm as OverlaybdCompressionAlgorithm;
+pub use overlaybd::config::CompressionAlgorithm as OverlaybdCompressionAlgorithm;
 
 #[derive(Debug, Config, Clone)]
 pub struct MemorySnapshotConfig {
