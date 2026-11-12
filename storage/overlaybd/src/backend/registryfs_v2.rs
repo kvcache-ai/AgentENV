@@ -594,9 +594,14 @@ impl RegistryFSImplV2 {
                 .ok_or_else(|| anyhow::anyhow!("redirect without Location"))?
                 .to_str()
                 .context("invalid Location header")?;
+            // Registries may return a relative blob download location (e.g. GAR).
+            let actual_url = resp
+                .url()
+                .join(location)
+                .context("invalid redirect Location URL")?;
             return Ok(ActualUrlResponse::Success(UrlInfo {
                 mode: UrlMode::Redirect,
-                info: location.to_string(),
+                info: actual_url.to_string(),
                 expire_at: Instant::now() + MIN_URL_INFO_LIFE,
             }));
         }
@@ -2183,6 +2188,7 @@ mod tests {
         State(state): State<ReadTestState>,
         headers: HttpHeaderMap,
     ) -> Response<Body> {
+        assert!(!headers.contains_key(AUTHORIZATION_RAW));
         let (start, end) = parse_request_range(&headers).expect("range header");
         let len = state.blob.len() as u64;
         let start = start.min(len.saturating_sub(1));
@@ -2908,6 +2914,50 @@ mod tests {
         assert_eq!(got.as_ref(), b"hello");
         assert_eq!(size, read_state.blob.len() as u64);
         assert!(read_state.data_hits.load(Ordering::Relaxed) > 0);
+        assert!(read_state.token_hits.load(Ordering::Relaxed) > 0);
+    }
+
+    #[tokio::test]
+    async fn test_registry_read_with_relative_redirect() {
+        let read_state = ReadTestState {
+            blob: Arc::new(b"hello-registryfs-v2".to_vec()),
+            data_hits: Arc::new(AtomicUsize::new(0)),
+            token_hits: Arc::new(AtomicUsize::new(0)),
+        };
+        let source_app = Router::new()
+            .route(
+                "/v2/blob",
+                get(|state, headers| async {
+                    let mut response = handle_read_blob(state, headers).await;
+                    if response.status().is_redirection() {
+                        response
+                            .headers_mut()
+                            .insert(LOCATION, "/data".parse().expect("relative location"));
+                    }
+                    response
+                }),
+            )
+            .route("/data", get(handle_read_data))
+            .route("/token", get(handle_token))
+            .with_state(read_state.clone());
+        let (source_base, source_handle) = spawn_server(source_app).await;
+        let backend =
+            RegistryFsV2::with_static_credentials(registry_test_options(), "user", "password")
+                .expect("backend");
+        let file = backend
+            .open_file(format!("{source_base}/v2/blob"))
+            .await
+            .expect("open remote file");
+
+        let got = file
+            .read_at(6, 8)
+            .await
+            .expect("read through relative redirect");
+        let size = file.size().await.expect("size");
+        source_handle.abort();
+
+        assert_eq!(got.as_ref(), b"registry");
+        assert_eq!(size, read_state.blob.len() as u64);
         assert!(read_state.token_hits.load(Ordering::Relaxed) > 0);
     }
 
