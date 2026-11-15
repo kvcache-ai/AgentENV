@@ -255,6 +255,8 @@ async fn run_node(config: &AppConfig, meta: agentenv_metadata::MetaClient) -> an
     let orchestrator_on_signal = Arc::clone(&orchestrator);
     let reporter = Arc::new(tokio::sync::Mutex::new(reporter));
     let reporter_on_signal = Arc::clone(&reporter);
+    let reporter_before_settle = Arc::clone(&reporter);
+    let shutdown_settle = std::time::Duration::from_secs(config.shutdown_settle_secs);
 
     // When a termination signal arrives, stop reporting and shut down sandboxes
     // so long-lived sandbox proxy connections close and axum's graceful drain
@@ -262,12 +264,7 @@ async fn run_node(config: &AppConfig, meta: agentenv_metadata::MetaClient) -> an
     // axum::serve exits (and unconditionally even on early serve errors).
     let signal_stop = tokio::spawn(async move {
         if signal_rx.await.is_ok() {
-            if let Some(mut handle) = reporter_on_signal.lock().await.take() {
-                info!(target: "agentenv", "stopping observability reporter before process exit");
-                if let Err(err) = handle.shutdown().await {
-                    warn!(target: "agentenv", error = %err, "error occurred while shutting down observability reporter");
-                }
-            }
+            stop_reporter(&reporter_on_signal).await;
             info!(target: "agentenv", "stopping sandboxes before process exit");
             if let Err(err) = orchestrator_on_signal.shutdown().await {
                 warn!(target: "agentenv", error = %err, "error occurred while shutting down orchestrator");
@@ -278,6 +275,14 @@ async fn run_node(config: &AppConfig, meta: agentenv_metadata::MetaClient) -> an
     let serve_result = axum::serve(listener, app)
         .with_graceful_shutdown(async move {
             shutdown_signal().await;
+            if !shutdown_settle.is_zero() {
+                stop_reporter(&reporter_before_settle).await;
+                // Keeping the listener open gives requests already sent to
+                // this node time to finish before the cleanup pauses their
+                // sandboxes.
+                info!(target: "agentenv", settle_secs = shutdown_settle.as_secs(), "serving requests already on their way before stopping the API server");
+                tokio::time::sleep(shutdown_settle).await;
+            }
             let _ = signal_tx.send(());
         })
         .await;
@@ -285,12 +290,7 @@ async fn run_node(config: &AppConfig, meta: agentenv_metadata::MetaClient) -> an
     let _ = signal_stop.await;
     // Ensure reporter and orchestrator shut down even if axum::serve returned
     // an error before a termination signal fired.
-    if let Some(mut handle) = reporter.lock().await.take() {
-        info!(target: "agentenv", "stopping observability reporter before process exit");
-        if let Err(err) = handle.shutdown().await {
-            warn!(target: "agentenv", error = %err, "error occurred while shutting down observability reporter");
-        }
-    }
+    stop_reporter(&reporter).await;
     if let Err(err) = orchestrator.shutdown().await {
         warn!(target: "agentenv", error = %err, "error occurred while shutting down orchestrator");
     }
@@ -328,6 +328,18 @@ async fn run_node(config: &AppConfig, meta: agentenv_metadata::MetaClient) -> an
 
     serve_result?;
     Ok(())
+}
+
+/// Stops the observability reporter, if it is still running. Stopping it
+/// tries to unregister the node from the scheduler. The first call takes the
+/// reporter, so later calls do nothing.
+async fn stop_reporter(reporter: &tokio::sync::Mutex<Option<ObservabilityReporter>>) {
+    if let Some(mut handle) = reporter.lock().await.take() {
+        info!(target: "agentenv", "stopping observability reporter before process exit");
+        if let Err(err) = handle.shutdown().await {
+            warn!(target: "agentenv", error = %err, "error occurred while shutting down observability reporter");
+        }
+    }
 }
 
 async fn shutdown_signal() {
