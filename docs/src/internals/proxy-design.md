@@ -180,16 +180,22 @@ HTTP bodies are proxied as streams (request and response), including SSE and lar
 
 When the runtime shuts down, it pauses its sandboxes. A proxied HTTP request
 that is still open then waits for an answer from a sandbox that sends none.
-Once that sandbox shutdown has finished or failed, the runtime ends those
-requests. A request still waiting for response headers gets `502 Bad Gateway`.
-A response body first forwards frames that are already available, so a buffered
-command acknowledgment can finish. If the body then needs another frame, it
-ends with an error and the client sees a broken connection.
+Once that sandbox shutdown has returned, with or without an error, the runtime
+ends those requests. A request still waiting for response headers gets
+`502 Bad Gateway`. A response body first forwards any data Hyper, the HTTP
+library, can return immediately. A complete response already available this way
+can finish normally. If Hyper would need to wait, the body ends with an error.
+Bytes still waiting in the socket or being processed by Hyper may be lost.
+
+If stopping a sandbox fails, the runtime exits at once. A request still waiting
+for response headers then gets no response, and a response already in progress
+is cut short.
 
 The server still waits for other HTTP connections to drain. A download whose
 client has stopped reading can remain open because Hyper stops polling its
-body when the socket fills. Proxy cancellation does not end WebSockets or
-their pending handshakes; a pending handshake keeps its existing 30 s limit.
+body when the socket fills. Proxy cancellation does not end WebSockets, their
+pending handshakes or `CONNECT` tunnels. A pending handshake keeps its existing
+30 s limit. An open tunnel stays open until its I/O ends or the process exits.
 
 ## WebSocket Semantics
 
