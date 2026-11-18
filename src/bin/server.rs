@@ -273,9 +273,8 @@ async fn run_node(config: &AppConfig, meta: agentenv_metadata::MetaClient) -> an
             if let Err(err) = orchestrator_on_signal.shutdown().await {
                 warn!(target: "agentenv", error = %err, "error occurred while shutting down orchestrator");
             }
-            // Sandbox shutdown has finished or failed, and the process exits
-            // either way. A request that the proxy forwarded into a sandbox
-            // and that is still open waits for an answer that will not come.
+            // Sandbox shutdown has returned, and the process will exit even if it failed.
+            // End requests still waiting for a sandbox response.
             api_on_signal.end_proxied_requests();
         }
     });
