@@ -262,6 +262,8 @@ async fn run_node(config: &AppConfig, meta: agentenv_metadata::MetaClient) -> an
     // so long-lived sandbox proxy connections close and axum's graceful drain
     // can finish. Host-level daemons (pool, ublk, P2P) tear down only after
     // axum::serve exits (and unconditionally even on early serve errors).
+    // With `shutdown_settle_secs` set, the reporter stops before the settle
+    // wait and the sandboxes shut down after it.
     let signal_stop = tokio::spawn(async move {
         if signal_rx.await.is_ok() {
             stop_reporter(&reporter_on_signal).await;
@@ -277,9 +279,8 @@ async fn run_node(config: &AppConfig, meta: agentenv_metadata::MetaClient) -> an
             shutdown_signal().await;
             if !shutdown_settle.is_zero() {
                 stop_reporter(&reporter_before_settle).await;
-                // Keeping the listener open gives requests already sent to
-                // this node time to finish before the cleanup pauses their
-                // sandboxes.
+                // Keep accepting connections so requests already forwarded to
+                // this runtime can finish before cleanup pauses their sandboxes.
                 info!(target: "agentenv", settle_secs = shutdown_settle.as_secs(), "serving requests already on their way before stopping the API server");
                 tokio::time::sleep(shutdown_settle).await;
             }
