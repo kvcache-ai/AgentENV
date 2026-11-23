@@ -152,11 +152,13 @@ pub(crate) async fn ensure_qemu(config: &AppConfig) -> Result<()> {
         &unpacked.join("bin/qemu-system-x86_64"),
         true,
     )?;
-    validate_explicit_file(
-        "QEMU q35 BIOS",
-        &unpacked.join("share/qemu/bios-256k.bin"),
-        false,
-    )?;
+    for (name, file) in [
+        ("QEMU q35 BIOS", "bios-256k.bin"),
+        ("QEMU UEFI firmware", "edk2-x86_64-code.fd"),
+        ("QEMU UEFI variable template", "edk2-i386-vars.fd"),
+    ] {
+        validate_explicit_file(name, &unpacked.join("share/qemu").join(file), false)?;
+    }
     std::fs::rename(unpacked, parent.join(&manifest.version)).context("install QEMU runtime")?;
     Ok(())
 }

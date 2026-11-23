@@ -14,6 +14,8 @@ mod network;
 mod overlaybd_snapshot;
 mod process;
 mod qemu;
+mod windows_test_image;
+pub(crate) use windows_test_image::resolve_windows_test_image;
 mod runtime_versions;
 mod tools_image;
 mod ublk;
@@ -65,9 +67,20 @@ pub enum SandboxBackendKind {
     Qemu,
 }
 
+/// Guest operating system; selects the QEMU boot path.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum GuestOs {
+    #[default]
+    Linux,
+    /// A `windows-test:` disk booted through UEFI firmware.
+    Windows,
+}
+
 #[derive(Clone, Debug)]
 pub struct FreshSandboxBuildSpec {
     pub backend: SandboxBackendKind,
+    pub guest_os: GuestOs,
     pub layers: Option<crate::layer::LayerChain>,
     pub image_config_path: PathBuf,
     pub context: crate::snapshot::CommandContext,

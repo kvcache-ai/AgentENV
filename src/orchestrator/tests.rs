@@ -1210,6 +1210,7 @@ async fn create_sandbox_from_image_uses_fresh_launch_metadata() -> Result<()> {
                 image_ref: "ubuntu:24.04".to_string(),
                 build_spec: Box::new(crate::sandbox::FreshSandboxBuildSpec {
                     backend: Default::default(),
+                    guest_os: Default::default(),
                     layers: Some(Default::default()),
                     image_config_path: PathBuf::from("/tmp/ubuntu-image.json"),
                     context: Default::default(),
@@ -6913,6 +6914,7 @@ async fn qemu_cold_metadata_rejects_capture_without_disrupting_guest() -> Result
                 image_ref: "ubuntu:22.04".into(),
                 build_spec: Box::new(crate::sandbox::FreshSandboxBuildSpec {
                     backend: crate::sandbox::SandboxBackendKind::Qemu,
+                    guest_os: Default::default(),
                     layers: Some(Default::default()),
                     image_config_path: "/tmp/qemu-test-image.json".into(),
                     context: Default::default(),

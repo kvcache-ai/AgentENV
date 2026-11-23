@@ -1054,10 +1054,44 @@ impl Sandboxes<()> for ApiImpl {
         }
         let image_resolver = self.image_resolver();
         let timer = SandboxStageTimer::new("create_cold");
+        let mut guest_os = crate::sandbox::GuestOs::Linux;
+        if body.image.starts_with("windows-test:")
+            && (backend != crate::sandbox::SandboxBackendKind::Qemu
+                || body.secure == Some(true)
+                || body.disk_size_mb.is_some()
+                || body.attached_drives.as_ref().is_some_and(|v| !v.is_empty())
+                || body.extra_boot_args.is_some()
+                || body.network.is_some()
+                || body.allow_internet_access == Some(false))
+        {
+            return Ok(SandboxesColdPostResponse::Status400_BadRequest(
+                ApiError::bad_request("windows-test requires qemu; secure mode, disk resize, attached drives, boot args and network policies are not implemented").into_model(),
+            ));
+        }
         // TODO: Move cold-start image resolution into an async create operation
         // once the API supports 202 Accepted + status polling.
         let resolved_rootfs = match timer
-            .time("resolve_rootfs", image_resolver.resolve(&body.image))
+            .time("resolve_rootfs", async {
+                if let Some(name) = body.image.strip_prefix("windows-test:") {
+                    let image = crate::sandbox::resolve_windows_test_image(name)
+                        .await
+                        .map_err(crate::image::ImageError::Other)?;
+                    let resolved = ResolvedBlockImage {
+                        image_ref: body.image.clone(),
+                        overlaybd_config_path: image.image_config_path,
+                        layers: image.layers,
+                        base_context: agentenv_domain::CommandContext {
+                            workdir: "C:\\".into(),
+                            ..Default::default()
+                        },
+                        raw_config: None,
+                    };
+                    guest_os = crate::sandbox::GuestOs::Windows;
+                    Ok(resolved)
+                } else {
+                    image_resolver.resolve(&body.image).await
+                }
+            })
             .await
         {
             Ok(resolved) => resolved,
@@ -1200,6 +1234,7 @@ impl Sandboxes<()> for ApiImpl {
                         image_ref: resolved_rootfs.image_ref,
                         build_spec: Box::new(crate::sandbox::FreshSandboxBuildSpec {
                             backend,
+                            guest_os,
                             image_config_path: resolved_rootfs.overlaybd_config_path,
                             layers: Some(resolved_rootfs.layers),
                             context: resolved_rootfs.base_context,
