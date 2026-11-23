@@ -1,5 +1,6 @@
 //! Windows test-disk boot path. The disk arrives as an OverlayBD rootfs
 //! converted at resolve time; QEMU boots it through UEFI firmware.
+use super::pause::UEFI_VARS_FILE_NAME;
 use super::*;
 use std::net::TcpListener;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -8,7 +9,6 @@ use std::sync::atomic::{AtomicU32, Ordering};
 /// runtime's `share/qemu` beside the BIOS blobs.
 const UEFI_CODE_FILE_NAME: &str = "edk2-x86_64-code.fd";
 const UEFI_VARS_TEMPLATE_FILE_NAME: &str = "edk2-i386-vars.fd";
-const UEFI_VARS_FILE_NAME: &str = "uefi-vars.fd";
 
 impl QemuSandbox {
     pub(super) async fn boot_windows(&mut self) -> Result<()> {
@@ -42,34 +42,31 @@ impl QemuSandbox {
         );
         let image = common
             .rootfs_image_config
-            .as_ref()
+            .clone()
             .context("Windows rootfs missing")?;
-        let layers = image.resolve_layers().await?;
-        let (source, source_root) = load_runtime_source(&image.image_config_path)?;
-        let runtime = UblkDeviceManager::global()
-            .create_overlaybd_runtime_device(
-                CreateOverlaybdRuntimeDeviceRequest {
-                    image: source,
-                    source_root: &source_root,
-                    global_config: &global.ublk.overlaybd.global_config_path,
-                    runtime_dir: &self.storage_root.join("overlaybd"),
-                    read_only: false,
-                    runtime_upper_mode: image.runtime_upper_mode,
-                    requested_virtual_size: common.rootfs_virtual_size,
-                    known_source_virtual_size: None,
-                    allow_shrink: common.rootfs_allow_shrink,
-                },
-                layers,
-            )
-            .await?;
-        self.rootfs_size = Some(runtime.actual_virtual_size);
-        self.resources.rootfs_runtime = Some(runtime);
+        self.attach_rootfs(
+            &image,
+            self.config.common.rootfs_virtual_size,
+            None,
+            self.config.common.rootfs_allow_shrink,
+        )
+        .await?;
         // UEFI variables are guest state: each sandbox writes its own copy
-        // under the storage root.
-        let template = firmware.join(UEFI_VARS_TEMPLATE_FILE_NAME);
-        let uefi_vars = self.storage_root.join(UEFI_VARS_FILE_NAME);
-        fs::copy(&template, &uefi_vars)
-            .with_context(|| format!("copy UEFI variable template {}", template.display()))?;
+        // under the storage root, and a resume reopens it in place.
+        let uefi_vars = match &self.resume_from {
+            Some(resume) => resume
+                .uefi_vars
+                .clone()
+                .context("paused Windows UEFI vars missing")?,
+            None => {
+                let template = firmware.join(UEFI_VARS_TEMPLATE_FILE_NAME);
+                let vars = self.storage_root.join(UEFI_VARS_FILE_NAME);
+                fs::copy(&template, &vars).with_context(|| {
+                    format!("copy UEFI variable template {}", template.display())
+                })?;
+                vars
+            }
+        };
         std::os::unix::fs::symlink(&uefi_vars, self.work_dir.path().join(UEFI_VARS_FILE_NAME))?;
         std::os::unix::fs::symlink(&uefi_code, self.work_dir.path().join("uefi-code.fd"))?;
         fs::write(self.work_dir.path().join("backend"), b"qemu-windows-test\n")?;
@@ -86,7 +83,7 @@ impl QemuSandbox {
                     .map(|s| (ip, s))
             })
             .context("no free Windows test envd loopback address")?;
-        let args: Vec<String> = vec![
+        let mut args: Vec<String> = vec![
             "-machine".into(),
             "q35".into(),
             "-accel".into(),
@@ -132,6 +129,9 @@ impl QemuSandbox {
             "-monitor".into(),
             "none".into(),
         ];
+        if self.resume_from.is_some() {
+            args.extend(["-S".into(), "-incoming".into(), "defer".into()]);
+        }
         let mut command = Command::new(binary);
         command
             .args(&args)
@@ -161,6 +161,10 @@ impl QemuSandbox {
                 );
             }
             if qmp::execute(&self.socket(), "query-status").await.is_ok() {
+                if self.resume_from.is_some() {
+                    self.load_vm_state().await?;
+                    qmp::execute(&self.socket(), "cont").await?;
+                }
                 return Ok(());
             }
             ensure!(

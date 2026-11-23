@@ -593,13 +593,6 @@ where
             } => {
                 let mut build_spec = *build_spec;
                 let backend = build_spec.backend;
-                if backend == crate::sandbox::SandboxBackendKind::Qemu
-                    && (matches!(timeout_action, SandboxTimeoutAction::Pause) || auto_resume)
-                {
-                    return Err(OrchestratorError::UnsupportedBackendOperation {
-                        operation: "autoPause/autoResume",
-                    });
-                }
                 build_spec.extra_drives.extend(launch_extra_drives);
                 let resources = build_spec.resources;
                 let context = build_spec.context.clone();
@@ -1686,7 +1679,6 @@ where
         fields(sandbox_id = %sandbox_id)
     )]
     async fn pause_sandbox_inner(self: &Arc<Self>, sandbox_id: SandboxId) -> Result<()> {
-        self.require_snapshot_backend(sandbox_id, "pause").await?;
         info!("pausing sandbox");
         match self
             .store
