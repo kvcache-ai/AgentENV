@@ -1028,15 +1028,6 @@ impl Sandboxes<()> for ApiImpl {
             }
         };
         if backend == crate::sandbox::SandboxBackendKind::Qemu {
-            if body.auto_pause == Some(true) || body.auto_resume.as_ref().is_some_and(|c| c.enabled)
-            {
-                return Ok(SandboxesColdPostResponse::Status400_BadRequest(
-                    ApiError::bad_request(
-                        "QEMU autoPause/autoResume are not supported; omit them or disable them",
-                    )
-                    .into_model(),
-                ));
-            }
             if body.volume_mounts.as_ref().is_some_and(|v| !v.is_empty()) {
                 return Ok(SandboxesColdPostResponse::Status400_BadRequest(
                     ApiError::bad_request("QEMU persistent volumes are not supported yet")
@@ -1172,9 +1163,6 @@ impl Sandboxes<()> for ApiImpl {
         let timeout = duration_from_secs(body.timeout);
         let timeout_action = match body.auto_pause {
             Some(false) => SandboxTimeoutAction::Delete,
-            None if backend == crate::sandbox::SandboxBackendKind::Qemu => {
-                SandboxTimeoutAction::Delete
-            }
             _ => SandboxTimeoutAction::Pause,
         };
         let paused_retention = paused_retention_from_model(body.paused_retention_seconds.as_ref());
