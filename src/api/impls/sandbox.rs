@@ -1018,6 +1018,40 @@ impl Sandboxes<()> for ApiImpl {
         _claims: &Self::Claims,
         body: &models::NewColdSandbox,
     ) -> Result<SandboxesColdPostResponse, ()> {
+        let backend = match body.backend.as_deref().unwrap_or("firecracker") {
+            "firecracker" => crate::sandbox::SandboxBackendKind::Firecracker,
+            "qemu" => crate::sandbox::SandboxBackendKind::Qemu,
+            other => {
+                return Ok(SandboxesColdPostResponse::Status400_BadRequest(
+                    ApiError::bad_request(format!("unknown sandbox backend: {other}")).into_model(),
+                ))
+            }
+        };
+        if backend == crate::sandbox::SandboxBackendKind::Qemu {
+            if body.auto_pause == Some(true) || body.auto_resume.as_ref().is_some_and(|c| c.enabled)
+            {
+                return Ok(SandboxesColdPostResponse::Status400_BadRequest(
+                    ApiError::bad_request(
+                        "QEMU autoPause/autoResume are not supported; omit them or disable them",
+                    )
+                    .into_model(),
+                ));
+            }
+            if body.volume_mounts.as_ref().is_some_and(|v| !v.is_empty()) {
+                return Ok(SandboxesColdPostResponse::Status400_BadRequest(
+                    ApiError::bad_request("QEMU persistent volumes are not supported yet")
+                        .into_model(),
+                ));
+            }
+            let config = crate::cfg::ConfigManager::global_config();
+            if config.virtualization_mode != crate::virtualization::VirtualizationMode::Kvm
+                || !cfg!(target_arch = "x86_64")
+            {
+                return Ok(SandboxesColdPostResponse::Status400_BadRequest(
+                    ApiError::bad_request("QEMU requires Linux x86_64 KVM").into_model(),
+                ));
+            }
+        }
         let image_resolver = self.image_resolver();
         let timer = SandboxStageTimer::new("create_cold");
         // TODO: Move cold-start image resolution into an async create operation
@@ -1104,6 +1138,9 @@ impl Sandboxes<()> for ApiImpl {
         let timeout = duration_from_secs(body.timeout);
         let timeout_action = match body.auto_pause {
             Some(false) => SandboxTimeoutAction::Delete,
+            None if backend == crate::sandbox::SandboxBackendKind::Qemu => {
+                SandboxTimeoutAction::Delete
+            }
             _ => SandboxTimeoutAction::Pause,
         };
         let paused_retention = paused_retention_from_model(body.paused_retention_seconds.as_ref());
@@ -1162,6 +1199,7 @@ impl Sandboxes<()> for ApiImpl {
                     source: SandboxLaunchSource::Image {
                         image_ref: resolved_rootfs.image_ref,
                         build_spec: Box::new(crate::sandbox::FreshSandboxBuildSpec {
+                            backend,
                             image_config_path: resolved_rootfs.overlaybd_config_path,
                             layers: Some(resolved_rootfs.layers),
                             context: resolved_rootfs.base_context,
@@ -1831,6 +1869,11 @@ impl Sandboxes<()> for ApiImpl {
                             ApiError::conflict(err.to_string()).into_model(),
                         )
                     }
+                    Err(err @ OrchestratorError::UnsupportedBackendOperation { .. }) => {
+                        SandboxesSandboxIdForkPostResponse::Status409_Conflict(
+                            ApiError::conflict(err.to_string()).into_model(),
+                        )
+                    }
                     Err(err) => {
                         // The custom extension rejected the fork's start hook with a 4xx.
                         if let Some(message) = hook_client_error_message(&err) {
@@ -2067,6 +2110,7 @@ impl Sandboxes<()> for ApiImpl {
             Ok(_) => Ok(
                 SandboxesSandboxIdPausePostResponse::Status204_TheSandboxWasPausedSuccessfullyAndCanBeResumed,
             ),
+            Err(err @ OrchestratorError::UnsupportedBackendOperation { .. }) => Ok(SandboxesSandboxIdPausePostResponse::Status409_Conflict(ApiError::conflict(err.to_string()).into_model())),
             Err(OrchestratorError::SandboxNotFound(id)) => Ok(
                 SandboxesSandboxIdPausePostResponse::Status404_NotFound(sandbox_not_found(id)),
             ),
@@ -2148,6 +2192,13 @@ impl Sandboxes<()> for ApiImpl {
                             "sandbox cannot be snapshotted from {state} state"
                         ))
                         .into_model(),
+                    ),
+                );
+            }
+            Err(err @ OrchestratorError::UnsupportedBackendOperation { .. }) => {
+                return Ok(
+                    SandboxesSandboxIdSnapshotsPostResponse::Status400_BadRequest(
+                        ApiError::bad_request(err.to_string()).into_model(),
                     ),
                 );
             }
