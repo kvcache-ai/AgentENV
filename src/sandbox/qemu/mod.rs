@@ -1,11 +1,15 @@
 //! Linux cold-start backend. Shared storage helpers intentionally remain in
 //! firecracker until the independent backend-neutral refactor lands.
+mod config;
 mod metadata;
 mod pause;
 mod qmp;
 mod windows;
 
+pub(crate) use config::QemuSnapshotConfig;
 pub(crate) use pause::QemuPausedState;
+
+use config::LaunchMode;
 
 use super::{
     envd::EnvdInstance,
@@ -37,7 +41,7 @@ use uvm_ublk_daemon::CreateOverlaybdRuntimeDeviceRequest;
 pub(crate) struct QemuSandbox {
     pub(crate) guest_os: GuestOs,
     windows_ip: Option<Ipv4Addr>,
-    config: FirecrackerSandboxConfig,
+    launch: LaunchMode,
     work_dir: Arc<TempDir>,
     /// Service-owned stable directory; OverlayBD runtime state lives here.
     storage_root: PathBuf,
@@ -48,7 +52,6 @@ pub(crate) struct QemuSandbox {
     envd: Option<EnvdInstance>,
     rootfs_size: Option<u64>,
     started: bool,
-    resume_from: Option<pause::QemuResume>,
 }
 
 impl QemuSandbox {
@@ -57,6 +60,11 @@ impl QemuSandbox {
         id: SandboxId,
         storage_root: &Path,
     ) -> Result<Self> {
+        Self::build(id, LaunchMode::Fresh(config), storage_root)
+    }
+
+    fn build(id: SandboxId, launch: LaunchMode, storage_root: &Path) -> Result<Self> {
+        let config = launch.common();
         let global = ConfigManager::global_config();
         ensure!(
             cfg!(target_arch = "x86_64")
@@ -64,16 +72,15 @@ impl QemuSandbox {
             "QEMU cold starts currently require an x86_64 KVM host"
         );
         ensure!(
-            !config.common.extra_drives.iter().any(ExtraDrive::is_volume),
+            !config.extra_drives.iter().any(ExtraDrive::is_volume),
             "QEMU persistent volumes are not supported yet"
         );
         ensure!(
-            !config.common.disk_rate_limit.enabled,
+            !config.disk_rate_limit.enabled,
             "QEMU disk rate limits are not supported yet"
         );
         ensure!(
             config
-                .common
                 .custom_extension_params
                 .as_ref()
                 .is_none_or(|p| p.is_empty())
@@ -82,14 +89,12 @@ impl QemuSandbox {
         );
         // Same parent as Firecracker so startup recovery reclaims stale dirs.
         let base = config
-            .common
             .firecracker_work_base_dir
             .clone()
             .unwrap_or_else(std::env::temp_dir);
         fs::create_dir_all(&base)?;
         let work_dir = Arc::new(TempDir::with_prefix_in("agentenv-qemu-", base)?);
         let log_dir = config
-            .common
             .serial_output_base_dir
             .as_ref()
             .map(|dir| dir.join(id.to_string()))
@@ -98,7 +103,7 @@ impl QemuSandbox {
         Ok(Self {
             guest_os: GuestOs::Linux,
             windows_ip: None,
-            config,
+            launch,
             work_dir,
             storage_root: storage_root.to_owned(),
             log_dir,
@@ -108,7 +113,6 @@ impl QemuSandbox {
             envd: None,
             rootfs_size: None,
             started: false,
-            resume_from: None,
         })
     }
 
@@ -124,25 +128,26 @@ impl QemuSandbox {
         }
         let global = ConfigManager::global_config();
         crate::deps::ensure_qemu_kernel(global).await?;
-        validate_kernel(&self.config.kernel_image)?;
+        validate_kernel(self.launch.kernel_image())?;
         crate::deps::ensure_qemu(global).await?;
         let binary = global.resolved_qemu_binary_path();
         let image = self
-            .config
-            .common
+            .launch
+            .common()
             .rootfs_image_config
             .clone()
             .context("QEMU rootfs missing")?;
         let rootfs_device = self
             .attach_rootfs(
                 &image,
-                self.config.common.rootfs_virtual_size,
+                self.launch.common().rootfs_virtual_size,
                 None,
-                self.config.common.rootfs_allow_shrink,
+                self.launch.common().rootfs_allow_shrink,
             )
             .await?;
         std::os::unix::fs::symlink(rootfs_device, self.work_dir.path().join("user-rootfs"))?;
-        let common = &self.config.common;
+        let memory = self.attach_memory().await?;
+        let common = self.launch.common();
         let tools_path = if let Some(image_config) =
             resolve_tools_image(global, &common.tools_drive_version).await?
         {
@@ -191,12 +196,12 @@ impl QemuSandbox {
             )?,
         )?);
         let mut args = launch_args(
-            &self.config,
+            &self.launch,
             &ip_arg,
             self.resources.tools_ublk_device.is_some(),
         );
-        if self.resume_from.is_some() {
-            args.extend(["-incoming".into(), "defer".into()]);
+        if let Some((device, size)) = &memory {
+            pause::add_memory_backend(&mut args, device, *size)?;
         }
         for (index, drive) in drives.iter().enumerate() {
             add_drive(
@@ -272,7 +277,7 @@ impl QemuSandbox {
             .global_config_path;
         let layers = image.resolve_layers().await?;
         let manager = UblkDeviceManager::global();
-        let runtime = if self.resume_from.is_some() {
+        let runtime = if matches!(self.launch, LaunchMode::Paused(_)) {
             manager
                 .open_overlaybd_runtime(
                     &image.image_config_path,
@@ -333,15 +338,10 @@ fn validate_kernel(path: &Path) -> Result<()> {
     Ok(())
 }
 
-fn launch_args(
-    config: &FirecrackerSandboxConfig,
-    ip_arg: &str,
-    tools_block_device: bool,
-) -> Vec<String> {
+fn launch_args(launch: &LaunchMode, ip_arg: &str, tools_block_device: bool) -> Vec<String> {
     // Firecracker's pci=off and DAMON physical ranges are invalid for q35.
-    let mut boot: Vec<&str> = config
-        .boot_args
-        .as_deref()
+    let mut boot: Vec<&str> = launch
+        .boot_args()
         .unwrap_or_default()
         .split_whitespace()
         .filter(|arg| {
@@ -369,11 +369,11 @@ fn launch_args(
         "-cpu".into(),
         "host".into(),
         "-smp".into(),
-        config.vcpu_count.to_string(),
+        launch.vcpu_count().to_string(),
         "-m".into(),
-        config.mem_size_mib.to_string(),
+        launch.mem_size_mib().to_string(),
         "-kernel".into(),
-        config.kernel_image.to_string_lossy().into_owned(),
+        launch.kernel_image().to_string_lossy().into_owned(),
         "-append".into(),
         boot.join(" "),
         "-nodefaults".into(),
@@ -448,14 +448,14 @@ impl SandboxBackend for QemuSandbox {
             } else {
                 "QEMU guest not ready; q35 requires built-in CONFIG_PCI, CONFIG_VIRTIO_PCI, CONFIG_VIRTIO_BLK and CONFIG_VIRTIO_NET; inspect qemu-stdout.log"
             })?;
-        let common = &self.config.common;
+        let common = self.launch.common();
         envd.init(
             common.env_vars.clone(),
             common.default_workdir.clone(),
             common.default_user.clone(),
         )
         .await?;
-        if !common.extra_drives.is_empty() && self.resume_from.is_none() {
+        if !common.extra_drives.is_empty() && matches!(self.launch, LaunchMode::Fresh(_)) {
             super::guest_volumes::mount_initial_guest_drives(
                 envd.clone(),
                 common.extra_drives.iter().cloned().enumerate().collect(),
@@ -468,11 +468,16 @@ impl SandboxBackend for QemuSandbox {
                 .await;
         }
         if let (Some(source), Some(runtime)) = (
-            &self.config.common.rootfs_image_config,
+            &self.launch.common().rootfs_image_config,
             &self.resources.rootfs_runtime,
         ) {
             UblkDeviceManager::global()
                 .notify_sandbox_ready(&[&source.image_config_path, &runtime.image_config_path])
+                .await;
+        }
+        if let Some(device) = &self.resources.mem_ublk_device {
+            UblkDeviceManager::global()
+                .notify_sandbox_ready(&[device.canonical_image_config_path()])
                 .await;
         }
         Ok(())
@@ -504,7 +509,7 @@ impl SandboxBackend for QemuSandbox {
     }
     async fn pause(&mut self) -> SandboxCaptureResult<Arc<dyn PausedSandboxState>> {
         match self.pause_to_storage().await {
-            Ok(state) => Ok(Arc::new(state)),
+            Ok(config) => Ok(Arc::new(QemuPausedState::new(config))),
             Err(error) => {
                 let error = SandboxCaptureError::from(error);
                 if error.is_terminal() {
@@ -578,25 +583,25 @@ impl SandboxBackend for QemuSandbox {
             .as_mut()
             .context("QEMU is not running")?
             .set_egress_policy(policy.as_ref())?;
-        self.config.common.network_policy = policy;
+        self.launch.common_mut().network_policy = policy;
         Ok(())
     }
     fn update_custom_extension_params(&mut self, params: Option<CustomExtensionParams>) {
-        self.config.common.custom_extension_params = params;
+        self.launch.common_mut().custom_extension_params = params;
     }
 }
 impl QemuSandbox {
     fn image_paths(&self) -> Vec<PathBuf> {
         let mut paths: Vec<_> = self
-            .config
-            .common
+            .launch
+            .common()
             .rootfs_image_config
             .iter()
             .map(|i| i.image_config_path.clone())
             .collect();
         paths.extend(
-            self.config
-                .common
+            self.launch
+                .common()
                 .extra_drives
                 .iter()
                 .map(|d| d.image_config_path().to_owned()),
@@ -648,7 +653,7 @@ mod tests {
         config.vcpu_count = 3;
         config.mem_size_mib = 2048;
         let args = launch_args(
-            &config,
+            &LaunchMode::Fresh(config),
             "ip=169.254.0.21::169.254.0.22:255.255.255.252:guest:eth0:off",
             false,
         );

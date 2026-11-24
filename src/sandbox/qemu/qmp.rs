@@ -61,7 +61,11 @@ async fn read_message(io: &mut BufReader<UnixStream>) -> Result<Value> {
         anyhow::ensure!(!available.is_empty(), "QMP disconnected");
         let end = available.iter().position(|b| *b == b'\n');
         let count = end.map_or(available.len(), |i| i + 1);
-        anyhow::ensure!(bytes.len() + count <= 1024 * 1024, "QMP message too large");
+        // dirty-memory-ranges of a fragmented 4 GiB guest is tens of MiB.
+        anyhow::ensure!(
+            bytes.len() + count <= 64 * 1024 * 1024,
+            "QMP message too large"
+        );
         bytes.extend_from_slice(&available[..count]);
         io.consume(count);
         if end.is_some() {

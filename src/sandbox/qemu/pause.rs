@@ -1,83 +1,77 @@
-//! Durable pause/resume. `vm-state.mig` carries CPU, device and RAM state;
-//! the writable rootfs upper is flushed and reopened in place on resume.
+//! Durable pause/resume (issue #520). Requires the AgentENV QEMU patch:
+//! `migrate` writes CPU/device state only, `dirty-memory-ranges` reports guest
+//! RAM written since boot or `restore`, and `restore` loads the state into a
+//! VM whose RAM privately maps the memory image.
+//!
+//! Pause writes the dirty pages into the sandbox's sparse memory upper, as
+//! Firecracker does, and flushes the rootfs upper so both reopen in place.
+//! Resume maps the memory image through a shared read-only ublk device, so
+//! guest RAM is faulted in on demand.
 use super::*;
-use crate::sandbox::FirecrackerCommonConfig;
-use serde::{Deserialize, Serialize};
+use crate::layer::LayerChain;
 
 pub(crate) const QEMU_BACKEND: &str = "qemu";
 const VM_STATE_FILE_NAME: &str = "vm-state.mig";
 pub(super) const UEFI_VARS_FILE_NAME: &str = "uefi-vars.fd";
+/// QEMU object id of the file-backed guest RAM on resume.
+const MEMORY_BACKEND_ID: &str = "mem";
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct QemuPausedState {
-    /// Always [`QEMU_BACKEND`]; lets the factory tell this record apart from
-    /// a Firecracker paused state.
-    backend: String,
-    vm_state: PathBuf,
-    uefi_vars: Option<PathBuf>,
-    #[serde(default)]
-    guest_os: GuestOs,
-    vcpu_count: u32,
-    memory_mib: u32,
-    kernel_image: PathBuf,
-    boot_args: Option<String>,
-    /// Rootfs points at the live runtime image config and its layers.
-    common: FirecrackerCommonConfig,
-}
-
-/// Artifacts a resumed sandbox loads instead of cold booting.
 #[derive(Clone, Debug)]
-pub(super) struct QemuResume {
-    pub(super) vm_state: PathBuf,
-    pub(super) uefi_vars: Option<PathBuf>,
+pub(crate) struct QemuPausedState {
+    snapshot_config: QemuSnapshotConfig,
 }
 
 impl QemuPausedState {
+    pub(crate) fn new(snapshot_config: QemuSnapshotConfig) -> Self {
+        Self { snapshot_config }
+    }
+
+    /// The encoded state carries a `backend` tag so the factory can tell it
+    /// apart from a Firecracker paused state.
     pub(crate) fn is_qemu_state(state: &serde_json::Value) -> bool {
         state.get("backend").and_then(serde_json::Value::as_str) == Some(QEMU_BACKEND)
     }
 
     pub(crate) fn decode(state: serde_json::Value) -> Result<Self> {
-        let state: Self = serde_json::from_value(state).context("deserialize QEMU paused state")?;
-        ensure!(state.backend == QEMU_BACKEND, "not a QEMU paused state");
-        let rootfs = state
-            .common
-            .rootfs_image_config
-            .as_ref()
-            .context("QEMU paused rootfs missing")?;
-        for path in [&state.vm_state, &rootfs.image_config_path]
-            .into_iter()
-            .chain(state.uefi_vars.as_ref())
-        {
-            ensure!(
-                path.is_file(),
-                "QEMU paused artifact missing: {}",
-                path.display()
-            );
-        }
-        Ok(state)
+        ensure!(Self::is_qemu_state(&state), "not a QEMU paused state");
+        let snapshot_config: QemuSnapshotConfig =
+            serde_json::from_value(state).context("deserialize QEMU paused state")?;
+        snapshot_config
+            .validate_persisted()
+            .context("validate QEMU paused state artifacts")?;
+        Ok(Self::new(snapshot_config))
+    }
+
+    pub(crate) fn snapshot_config(&self) -> &QemuSnapshotConfig {
+        &self.snapshot_config
     }
 }
 
 impl PausedSandboxState for QemuPausedState {
+    fn control_plane_port(&self) -> Option<u16> {
+        let port = self.snapshot_config.common.control_plane_port;
+        (port != 0).then_some(port)
+    }
+
     fn encode(&self) -> Result<serde_json::Value> {
-        serde_json::to_value(self).context("serialize QEMU paused state")
+        let mut state =
+            serde_json::to_value(&self.snapshot_config).context("serialize QEMU paused state")?;
+        state
+            .as_object_mut()
+            .context("QEMU paused state is not an object")?
+            .insert("backend".into(), QEMU_BACKEND.into());
+        Ok(state)
     }
 
     fn runtime_artifacts(&self) -> RuntimeArtifactSet {
         RuntimeArtifactSet::from_overlaybd_image_configs(
-            self.common
+            self.snapshot_config
+                .common
                 .rootfs_image_config
                 .iter()
                 .map(|rootfs| rootfs.image_config_path.clone())
                 .collect(),
         )
-    }
-
-    fn control_plane_port(&self) -> Option<u16> {
-        let port = self.common.control_plane_port;
-        (port != 0).then_some(port)
     }
 }
 
@@ -88,35 +82,26 @@ impl QemuSandbox {
         envd_access_token: Option<EnvdAccessToken>,
         storage_root: &Path,
     ) -> Result<Self> {
-        let mut common = state.common.clone();
-        common.envd_access_token = envd_access_token;
-        let metadata = common
+        let mut snapshot = state.snapshot_config().clone();
+        snapshot.common.envd_access_token = envd_access_token;
+        let metadata = snapshot
+            .common
             .mmds_metadata
             .get_or_insert_with(|| crate::sandbox::firecracker::MmdsMetadata::new(id, "unknown"));
         metadata.sandbox_id = id.to_string();
-        metadata.set_access_token(common.envd_access_token.as_ref());
-        let config = FirecrackerSandboxConfig {
-            common,
-            kernel_image: state.kernel_image.clone(),
-            boot_args: state.boot_args.clone(),
-            vcpu_count: state.vcpu_count,
-            mem_size_mib: state.memory_mib,
-        };
-        let mut sandbox = Self::new(config, id, storage_root)?;
-        sandbox.guest_os = state.guest_os;
-        sandbox.resume_from = Some(QemuResume {
-            vm_state: state.vm_state.clone(),
-            uefi_vars: state.uefi_vars.clone(),
-        });
+        metadata.set_access_token(snapshot.common.envd_access_token.as_ref());
+        let guest_os = snapshot.guest_os;
+        let mut sandbox = Self::build(id, LaunchMode::Paused(snapshot), storage_root)?;
+        sandbox.guest_os = guest_os;
         Ok(sandbox)
     }
 
-    /// Stop the guest, write `vm-state.mig`, then flush the rootfs upper so it
-    /// can be reopened in place. The VM is left stopped; the orchestrator
-    /// calls `stop` afterwards.
-    pub(super) async fn pause_to_storage(&mut self) -> Result<QemuPausedState> {
+    /// Stop the guest, write the state-only `vm-state.mig`, save dirty RAM, then
+    /// flush the rootfs upper so it can be reopened in place. The VM is left
+    /// stopped; the orchestrator calls `stop` afterwards.
+    pub(super) async fn pause_to_storage(&mut self) -> Result<QemuSnapshotConfig> {
         ensure!(
-            self.config.common.extra_drives.is_empty(),
+            self.launch.common().extra_drives.is_empty(),
             "QEMU pause does not support attached drives yet"
         );
         ensure!(self.process.is_some(), "QEMU is not running");
@@ -137,9 +122,11 @@ impl QemuSandbox {
         )
         .await?;
         self.wait_migration("migration").await?;
+        let (mem_overlaybd_config, mem_virtual_size) = self.save_memory().await?;
 
         // QEMU wrote UEFI variables straight to this file; `stop` flushed it.
-        let uefi_vars = (self.guest_os == GuestOs::Windows).then(|| root.join(UEFI_VARS_FILE_NAME));
+        let uefi_vars_path =
+            (self.guest_os == GuestOs::Windows).then(|| root.join(UEFI_VARS_FILE_NAME));
 
         let runtime = self
             .resources
@@ -150,7 +137,7 @@ impl QemuSandbox {
             .flush_for_checkpoint(&runtime.device)
             .await
             .context("flush QEMU rootfs")?;
-        let mut common = self.config.common.clone();
+        let mut common = self.launch.common().clone();
         let source = common
             .rootfs_image_config
             .as_mut()
@@ -159,32 +146,95 @@ impl QemuSandbox {
         source.layers = Some(runtime.layers.clone());
         common.rootfs_virtual_size = Some(runtime.actual_virtual_size);
 
-        Ok(QemuPausedState {
-            backend: QEMU_BACKEND.into(),
-            vm_state,
-            uefi_vars,
-            guest_os: self.guest_os,
-            vcpu_count: self.config.vcpu_count,
-            memory_mib: self.config.mem_size_mib,
-            kernel_image: self.config.kernel_image.clone(),
-            boot_args: self.config.boot_args.clone(),
+        Ok(QemuSnapshotConfig {
             common,
+            vm_state_path: vm_state,
+            mem_overlaybd_config,
+            mem_virtual_size,
+            kernel_image: self.launch.kernel_image().to_owned(),
+            boot_args: self.launch.boot_args().map(str::to_owned),
+            vcpu_count: self.launch.vcpu_count(),
+            uefi_vars_path,
+            guest_os: self.guest_os,
         })
     }
 
-    /// Load `vm-state.mig` into a QEMU started with `-S -incoming defer`.
-    /// The guest stays stopped; callers issue `cont`.
+    /// Write the RAM dirtied since boot (or since the restore this VM came
+    /// from) into the sandbox's sparse memory upper.
+    async fn save_memory(&self) -> Result<(OverlaybdConfig, u64)> {
+        let pid = self
+            .process
+            .as_ref()
+            .and_then(Child::id)
+            .context("QEMU pid unavailable")?;
+        let dirty: firecracker_client::models::DirtyMemoryRanges = serde_json::from_value(
+            qmp::execute(&self.socket(), "dirty-memory-ranges")
+                .await
+                .context("query dirty memory ranges; QEMU needs the AgentENV patch")?,
+        )
+        .context("decode dirty memory ranges")?;
+        let memory_size = u64::try_from(dirty.memory_size).context("QEMU memory size")?;
+        ensure!(
+            memory_size == u64::from(self.launch.mem_size_mib()) << 20,
+            "QEMU reported {memory_size} bytes of guest RAM, expected {} MiB",
+            self.launch.mem_size_mib()
+        );
+        // QEMU sandboxes never boot from a snapshot, so there are no lowers.
+        let memory = crate::sandbox::firecracker::save_paused_memory(
+            nix::unistd::Pid::from_raw(pid as i32),
+            &dirty,
+            None,
+            &self.storage_root,
+            &ConfigManager::global_config()
+                .memory_snapshot
+                .overlaybd_global_config_path,
+            &[],
+            &mut LayerChain::default(),
+        )
+        .await?;
+        Ok((memory, memory_size))
+    }
+
+    /// On resume, open the memory image as a shared read-only ublk device.
+    /// Returns the device path and guest RAM size for [`add_memory_backend`].
+    pub(super) async fn attach_memory(&mut self) -> Result<Option<(PathBuf, u64)>> {
+        let Some(snapshot) = self.launch.snapshot() else {
+            return Ok(None);
+        };
+        let device = UblkDeviceManager::global()
+            .get_or_create_shared_mem(
+                &UblkCreateSpec {
+                    image_config: snapshot.mem_overlaybd_config.image_config_path.clone(),
+                    global_config: ConfigManager::global_config()
+                        .memory_snapshot
+                        .overlaybd_global_config_path
+                        .clone(),
+                    read_only_upper: true,
+                },
+                snapshot.mem_virtual_size,
+                None,
+            )
+            .await
+            .context("create shared memory ublk device for QEMU resume")?;
+        let attached = (device.device_path().to_owned(), snapshot.mem_virtual_size);
+        self.resources.mem_ublk_device = Some(device);
+        Ok(Some(attached))
+    }
+
+    /// Load the state-only `vm-state.mig` into a QEMU started with `-S` and
+    /// [`add_memory_backend`]. The guest stays stopped; callers issue `cont`.
     pub(super) async fn load_vm_state(&self) -> Result<()> {
-        let Some(resume) = &self.resume_from else {
+        let Some(snapshot) = self.launch.snapshot() else {
             return Ok(());
         };
         qmp::execute_with_args(
             &self.socket(),
-            "migrate-incoming",
-            Some(serde_json::json!({"uri": format!("file:{}", resume.vm_state.display())})),
+            "restore",
+            Some(serde_json::json!({"vm-state": snapshot.vm_state_path})),
         )
-        .await?;
-        self.wait_migration("incoming migration").await
+        .await
+        .context("restore QEMU state; QEMU needs the AgentENV patch")?;
+        Ok(())
     }
 
     async fn wait_migration(&self, operation: &str) -> Result<()> {
@@ -211,33 +261,75 @@ impl QemuSandbox {
     }
 }
 
+/// Map the memory image as private guest RAM: `share=off` keeps guest
+/// writes copy-on-write and `readonly=on` opens the device read-only.
+pub(super) fn add_memory_backend(args: &mut Vec<String>, device: &Path, size: u64) -> Result<()> {
+    let machine = args
+        .iter()
+        .position(|arg| arg == "-machine")
+        .context("QEMU arguments have no -machine")?
+        + 1;
+    args[machine] = format!("{},memory-backend={MEMORY_BACKEND_ID}", args[machine]);
+    args.extend([
+        "-object".into(),
+        format!(
+            "memory-backend-file,id={MEMORY_BACKEND_ID},size={size},mem-path={},share=off,readonly=on,rom=off",
+            device.display()
+        ),
+    ]);
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resume_maps_memory_image_as_private_ram() -> Result<()> {
+        let mut args = vec!["-machine".into(), "q35".into(), "-m".into(), "1024".into()];
+        add_memory_backend(&mut args, Path::new("/dev/ublkb7"), 1 << 30)?;
+        assert_eq!(args[1], "q35,memory-backend=mem");
+        assert_eq!(args[4], "-object");
+        assert_eq!(
+            args[5],
+            "memory-backend-file,id=mem,size=1073741824,mem-path=/dev/ublkb7,share=off,readonly=on,rom=off"
+        );
+        assert!(add_memory_backend(&mut vec![], Path::new("/dev/x"), 1).is_err());
+        Ok(())
+    }
 
     #[test]
     fn paused_state_round_trips_and_requires_artifacts() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let rootfs = dir.path().join("image.json");
         let vm_state = dir.path().join(VM_STATE_FILE_NAME);
+        let memory = dir.path().join("mem_image.json");
         fs::write(&rootfs, b"{}")?;
-        let config = FirecrackerSandboxConfig::new(
+        fs::write(&memory, b"{}")?;
+        let mut common = FirecrackerSandboxConfig::new(
             "unused".into(),
             "/kernel".into(),
             "test".into(),
             rootfs.clone(),
-        );
-        let state = QemuPausedState {
-            backend: QEMU_BACKEND.into(),
-            vm_state: vm_state.clone(),
-            uefi_vars: None,
-            guest_os: GuestOs::Linux,
-            vcpu_count: 2,
-            memory_mib: 1024,
+        )
+        .common;
+        common.rootfs_virtual_size = Some(1 << 30);
+        let state = QemuPausedState::new(QemuSnapshotConfig {
+            common,
+            vm_state_path: vm_state.clone(),
+            mem_overlaybd_config: OverlaybdConfig {
+                image_config_path: memory,
+                read_only: true,
+                runtime_upper_mode: overlaybd::config::UpperMode::Sparse,
+                layers: None,
+            },
+            mem_virtual_size: 1 << 30,
             kernel_image: "/kernel".into(),
             boot_args: None,
-            common: config.common,
-        };
+            vcpu_count: 2,
+            uefi_vars_path: None,
+            guest_os: GuestOs::Linux,
+        });
         let encoded = state.encode()?;
         assert!(QemuPausedState::is_qemu_state(&encoded));
         assert!(!QemuPausedState::is_qemu_state(
