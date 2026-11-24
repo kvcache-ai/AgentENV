@@ -13,7 +13,7 @@ const UEFI_VARS_TEMPLATE_FILE_NAME: &str = "edk2-i386-vars.fd";
 impl QemuSandbox {
     pub(super) async fn boot_windows(&mut self) -> Result<()> {
         let global = ConfigManager::global_config();
-        let common = &self.config.common;
+        let common = self.launch.common();
         ensure!(
             common.extra_drives.is_empty(),
             "Windows test disks do not support attached drives"
@@ -46,16 +46,17 @@ impl QemuSandbox {
             .context("Windows rootfs missing")?;
         self.attach_rootfs(
             &image,
-            self.config.common.rootfs_virtual_size,
+            self.launch.common().rootfs_virtual_size,
             None,
-            self.config.common.rootfs_allow_shrink,
+            self.launch.common().rootfs_allow_shrink,
         )
         .await?;
+        let memory = self.attach_memory().await?;
         // UEFI variables are guest state: each sandbox writes its own copy
         // under the storage root, and a resume reopens it in place.
-        let uefi_vars = match &self.resume_from {
-            Some(resume) => resume
-                .uefi_vars
+        let uefi_vars = match self.launch.snapshot() {
+            Some(snapshot) => snapshot
+                .uefi_vars_path
                 .clone()
                 .context("paused Windows UEFI vars missing")?,
             None => {
@@ -91,9 +92,9 @@ impl QemuSandbox {
             "-cpu".into(),
             "host".into(),
             "-smp".into(),
-            self.config.vcpu_count.to_string(),
+            self.launch.vcpu_count().to_string(),
             "-m".into(),
-            self.config.mem_size_mib.to_string(),
+            self.launch.mem_size_mib().to_string(),
             "-drive".into(),
             "if=pflash,format=raw,readonly=on,file=uefi-code.fd".into(),
             "-drive".into(),
@@ -129,8 +130,9 @@ impl QemuSandbox {
             "-monitor".into(),
             "none".into(),
         ];
-        if self.resume_from.is_some() {
-            args.extend(["-S".into(), "-incoming".into(), "defer".into()]);
+        if let Some((device, size)) = &memory {
+            args.push("-S".into());
+            pause::add_memory_backend(&mut args, device, *size)?;
         }
         let mut command = Command::new(binary);
         command
@@ -161,7 +163,7 @@ impl QemuSandbox {
                 );
             }
             if qmp::execute(&self.socket(), "query-status").await.is_ok() {
-                if self.resume_from.is_some() {
+                if matches!(self.launch, LaunchMode::Paused(_)) {
                     self.load_vm_state().await?;
                     qmp::execute(&self.socket(), "cont").await?;
                 }
