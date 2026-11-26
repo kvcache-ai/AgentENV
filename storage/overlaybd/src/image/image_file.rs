@@ -9,8 +9,8 @@ use crate::io::virtual_file::VirtualFile;
 use crate::layer::layer_metadata::{read_overlaybd_layer_uuid, COMMIT_FILE_NAME, SEALED_FILE_NAME};
 use crate::lsmt::file::{
     open_file_rw, open_files_ro_with_premerged_cache, stack_files, warm_premerged_index_cache,
-    CommitArgs, DataStat, LSMTFile, LSMTReadOnlyFile, LayerDescriptor, PremergedIndexCachePolicy,
-    MAX_STACK_LAYERS, PARALLEL_LOAD_INDEX,
+    CommitArgs, DataStat, LSMTFile, LSMTFileType, LSMTReadOnlyFile, LayerDescriptor,
+    PremergedIndexCachePolicy, MAX_STACK_LAYERS, PARALLEL_LOAD_INDEX,
 };
 use crate::prefetch::{new_prefetcher, PrefetchMode, Prefetcher};
 use anyhow::{bail, ensure, Context, Result};
@@ -29,6 +29,9 @@ use uuid::Uuid;
 
 const DEFAULT_BLOCK_SIZE: u32 = 512;
 const IO_ENGINE_LIBAIO: u32 = 2;
+/// Preallocation chunk size for `O_DIRECT` hybrid uppers so concurrent appends
+/// stay within `i_size` and remain 4 KiB-aligned.
+const HYBRID_DIRECT_IO_PREALLOC_CHUNK_BYTES: u64 = 64 * 1024 * 1024;
 
 struct OpenedLowerLayer {
     file: Arc<dyn VirtualFile>,
@@ -124,6 +127,7 @@ pub struct ImageFile {
     num_lbas: AtomicU64,
     pub block_size: u32,
     prefetcher: Option<Prefetcher>,
+    upper_direct_io: bool,
 }
 
 impl ImageFile {
@@ -135,6 +139,7 @@ impl ImageFile {
         let download_cfg = config
             .effective_download(image_service.global_config())
             .clone();
+        let upper_direct_io = image_service.global_config().upper_direct_io;
         let mut initialized = Self::init_image_file(&config, &image_service, &download_cfg).await?;
         let size = Self::base_size(&initialized.state.base).await?;
         let block_size = DEFAULT_BLOCK_SIZE;
@@ -154,6 +159,7 @@ impl ImageFile {
             num_lbas: AtomicU64::new(num_lbas),
             block_size,
             prefetcher: initialized.prefetcher,
+            upper_direct_io,
         })
     }
 
@@ -337,9 +343,13 @@ impl ImageFile {
             .context("prepare fresh upper after restack")?;
 
             let new_upper_data: Arc<dyn VirtualFile> = Arc::new(
-                LocalFile::open_rw(&upper_data_path, false).with_context(|| {
-                    format!("open fresh upper data {}", upper_data_path.display())
-                })?,
+                LocalFile::builder()
+                    .create(false)
+                    .direct_io(self.upper_direct_io)
+                    .open(&upper_data_path)
+                    .with_context(|| {
+                        format!("open fresh upper data {}", upper_data_path.display())
+                    })?,
             );
             let new_upper_index = match upper_mode {
                 UpperMode::Sparse => None,
@@ -359,6 +369,9 @@ impl ImageFile {
                 .context("open fresh upper after restack")?;
             new_upper.set_max_io_size(max_io_size)?;
             new_upper.set_index_group_commit(group_commit_size)?;
+            if self.upper_direct_io && new_upper.file_type() == LSMTFileType::HybridReadWrite {
+                new_upper.set_prealloc_chunk_size(HYBRID_DIRECT_IO_PREALLOC_CHUNK_BYTES);
+            }
 
             let restacked = stack_files(&new_upper, &lower, false)
                 .await
@@ -436,7 +449,8 @@ impl ImageFile {
             prefetcher.as_ref(),
         )
         .await?;
-        let upper_file = Self::open_upper(&config.upper).await?;
+        let upper_file =
+            Self::open_upper(&config.upper, image_service.global_config().upper_direct_io).await?;
         let replay_prefetch = prefetcher
             .as_ref()
             .map(|prefetcher| prefetcher.mode() == PrefetchMode::Replay)
@@ -611,7 +625,7 @@ impl ImageFile {
         Ok(opened)
     }
 
-    async fn open_upper(upper: &UpperConfig) -> Result<Option<LSMTFile>> {
+    async fn open_upper(upper: &UpperConfig, upper_direct_io: bool) -> Result<Option<LSMTFile>> {
         if upper.data.is_empty() {
             return Ok(None);
         }
@@ -621,7 +635,12 @@ impl ImageFile {
             ));
         }
 
-        let data_file: Arc<dyn VirtualFile> = Arc::new(LocalFile::open_rw(&upper.data, false)?);
+        let data_file: Arc<dyn VirtualFile> = Arc::new(
+            LocalFile::builder()
+                .create(false)
+                .direct_io(upper_direct_io)
+                .open(&upper.data)?,
+        );
         let idx_file = match upper.writable_mode() {
             UpperMode::Sparse => None,
             UpperMode::LogStructured | UpperMode::HybridLogStructured => {
@@ -631,7 +650,11 @@ impl ImageFile {
                 Some(Arc::new(LocalFile::open_rw(&upper.index, false)?) as Arc<dyn VirtualFile>)
             }
         };
-        Ok(Some(open_file_rw(data_file, idx_file).await?))
+        let lsmt = open_file_rw(data_file, idx_file).await?;
+        if upper_direct_io && lsmt.file_type() == LSMTFileType::HybridReadWrite {
+            lsmt.set_prealloc_chunk_size(HYBRID_DIRECT_IO_PREALLOC_CHUNK_BYTES);
+        }
+        Ok(Some(lsmt))
     }
 
     async fn open_localfile_path(layer: &LayerConfig) -> Result<Option<PathBuf>> {
@@ -811,14 +834,12 @@ impl VirtualFile for ImageFile {
 
     async fn write_at(&self, offset: u64, data: &[u8]) -> Result<usize> {
         let state = self.state.read().await;
-        let written = state
+        state
             .base
             .writable()
             .context("writing read-only image file")?
             .write_at(offset, data)
-            .await?;
-        self.update_size_metadata(Self::base_size(&state.base).await?);
-        Ok(written)
+            .await
     }
 
     #[cfg(feature = "io-uring")]
@@ -864,14 +885,12 @@ impl VirtualFile for ImageFile {
     ) -> crate::io::virtual_file::LocalBoxFuture<'a, Result<usize>> {
         Box::pin(async move {
             let state = self.state.read().await;
-            let written = state
+            state
                 .base
                 .writable()
                 .context("writing read-only image file")?
                 .write_at_with_ctx(ctx, offset, data)
-                .await?;
-            self.update_size_metadata(Self::base_size(&state.base).await?);
-            Ok(written)
+                .await
         })
     }
 
@@ -884,14 +903,12 @@ impl VirtualFile for ImageFile {
     ) -> crate::io::virtual_file::LocalBoxFuture<'a, Result<usize>> {
         Box::pin(async move {
             let state = self.state.read().await;
-            let written = state
+            state
                 .base
                 .writable()
                 .context("writing read-only image file")?
                 .write_bytes_at_with_ctx(ctx, offset, data)
-                .await?;
-            self.update_size_metadata(Self::base_size(&state.base).await?);
-            Ok(written)
+                .await
         })
     }
 
