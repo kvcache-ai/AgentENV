@@ -683,6 +683,9 @@ struct BlockingWriteFile {
     writes_before_block: TokioMutex<usize>,
     write_started: Notify,
     release_write: Notify,
+    block_next_read: AtomicUsize,
+    read_started: Notify,
+    release_read: Notify,
 }
 
 impl BlockingWriteFile {
@@ -693,6 +696,9 @@ impl BlockingWriteFile {
             writes_before_block: TokioMutex::new(writes_before_block),
             write_started: Notify::new(),
             release_write: Notify::new(),
+            block_next_read: AtomicUsize::new(0),
+            read_started: Notify::new(),
+            release_read: Notify::new(),
         })
     }
 
@@ -703,6 +709,18 @@ impl BlockingWriteFile {
     fn release_blocked_write(&self) {
         self.release_write.notify_waiters();
     }
+
+    fn block_next_read(&self) {
+        self.block_next_read.store(1, AtomicOrdering::SeqCst);
+    }
+
+    async fn wait_for_blocked_read(&self) {
+        self.read_started.notified().await;
+    }
+
+    fn release_blocked_read(&self) {
+        self.release_read.notify_waiters();
+    }
 }
 
 #[async_trait]
@@ -712,6 +730,10 @@ impl VirtualFile for BlockingWriteFile {
     }
 
     async fn read_at_into(&self, offset: u64, dst: &mut [u8]) -> Result<usize> {
+        if self.block_next_read.swap(0, AtomicOrdering::SeqCst) != 0 {
+            self.read_started.notify_waiters();
+            self.release_read.notified().await;
+        }
         self.inner.read_at_into(offset, dst).await
     }
 
@@ -1412,6 +1434,51 @@ async fn test_hybrid_read_waits_for_in_place_write() {
 
     let got = read_task.await.unwrap();
     assert_eq!(got.as_ref(), &[0x22; 4096]);
+}
+
+#[tokio::test]
+async fn test_hybrid_write_waits_for_export_physical_read() {
+    let temp_dir = TempDir::new().unwrap();
+    let (data_file, _index_file, lsmt) =
+        create_blocking_hybrid_lsmt_env(&temp_dir, 1024 * 1024, usize::MAX).await;
+    let lsmt = Arc::new(lsmt);
+    lsmt.write_at(0, &[0x11; 4096]).await.unwrap();
+
+    let exported = Arc::new(LocalFile::new(temp_dir.path().join("exported.lsmt")).unwrap());
+    data_file.block_next_read();
+    let exporter = lsmt.clone();
+    let export_file = exported.clone();
+    let export_task = tokio::spawn(async move {
+        exporter
+            .export_upper_as_sealed(CommitArgs::new(export_file))
+            .await
+            .unwrap();
+    });
+    data_file.wait_for_blocked_read().await;
+
+    let writer = lsmt.clone();
+    let mut write_task = Box::pin(tokio::spawn(async move {
+        writer.write_at(0, &[0x22; 4096]).await.unwrap();
+    }));
+    tokio::select! {
+        _ = &mut write_task => {
+            data_file.release_blocked_read();
+            let _ = export_task.await;
+            panic!("hybrid write completed during export physical read");
+        }
+        _ = tokio::time::sleep(std::time::Duration::from_millis(20)) => {}
+    }
+
+    data_file.release_blocked_read();
+    export_task.await.unwrap();
+    write_task.await.unwrap();
+
+    let exported = LSMTReadOnlyFile::open(exported).await.unwrap();
+    assert_eq!(
+        exported.read_at(0, 4096).await.unwrap().as_ref(),
+        &[0x11; 4096]
+    );
+    assert_eq!(lsmt.read_at(0, 4096).await.unwrap().as_ref(), &[0x22; 4096]);
 }
 
 #[tokio::test]
@@ -5087,4 +5154,21 @@ async fn test_hybrid_direct_io_prealloc_reopen_and_close_seal() {
         ro.read_at(8192, 4096).await.unwrap().as_ref(),
         &[0x33; 4096]
     );
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn test_local_file_start_writeback_buffered_vs_direct() {
+    let temp_dir = TempDir::new().unwrap();
+    let path = temp_dir.path().join("wb.data");
+    let buffered = LocalFile::new(&path).unwrap();
+    buffered.write_at(0, &[0xAB; 8192]).await.unwrap();
+    assert!(buffered.start_writeback(0, 8192).await.unwrap());
+
+    let direct = LocalFile::builder()
+        .create(false)
+        .direct_io(true)
+        .open(&path)
+        .unwrap();
+    assert!(!direct.start_writeback(0, 8192).await.unwrap());
 }
