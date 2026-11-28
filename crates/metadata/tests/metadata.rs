@@ -3,9 +3,10 @@ use std::sync::{Arc, Mutex};
 
 use agentenv_domain::{
     BuildErrorReason, BuildJobTransition, BuildStatus, BuildTarget, ExternalLayer, ImageTag,
-    LayerRef, ManagedLayerRef, PublishedImage, SandboxResources, SnapshotAlias, SnapshotConfig,
-    SnapshotId, SnapshotListFilter, SnapshotManifest, SnapshotPlacement, SnapshotRecord,
-    SnapshotSource, SnapshotVolume, VolumeLeaseOp, VolumeMode, VolumeRecord, VolumeStatus,
+    LayerRef, ManagedLayerRef, PublishedImage, ResourceKind, SandboxResources, SnapshotAlias,
+    SnapshotConfig, SnapshotId, SnapshotListFilter, SnapshotManifest, SnapshotPlacement,
+    SnapshotRecord, SnapshotSource, SnapshotVolume, VolumeLeaseOp, VolumeMode, VolumeRecord,
+    VolumeStatus,
 };
 use agentenv_metadata::{
     transport, DatabaseConfig, GcStorage, MetaClient, MetaError, MetaServer, SnapshotEntry,
@@ -501,13 +502,18 @@ async fn exercise_pins_and_gc(
     // Release arriving before registration/pin records a tombstone that blocks a late pin.
     let tombstone_pin = Uuid::now_v7();
     client
-        .release_snapshot_pin(s0.id.clone(), tombstone_pin)
+        .release_pin(ResourceKind::Snapshot, s0.id.to_string(), tombstone_pin)
         .await?;
     register(s0.clone()).await?;
     register(s1.clone()).await?;
     assert!(matches!(
         client
-            .pin_snapshot(s0.id.clone(), tombstone_pin, Some("node-one".into()))
+            .register_pin(
+                ResourceKind::Snapshot,
+                s0.id.to_string(),
+                tombstone_pin,
+                Some("node-one".into()),
+            )
             .await,
         Err(MetaError::Unavailable { .. })
     ));
@@ -515,19 +521,29 @@ async fn exercise_pins_and_gc(
     let active_pin = Uuid::now_v7();
     assert!(
         client
-            .pin_snapshot(s0.id.clone(), active_pin, Some("node-one".into()))
+            .register_pin(
+                ResourceKind::Snapshot,
+                s0.id.to_string(),
+                active_pin,
+                Some("node-one".into()),
+            )
             .await?
     );
     // Repeated pin with the same pin_id is idempotent.
     assert!(
         client
-            .pin_snapshot(s0.id.clone(), active_pin, Some("node-one".into()))
+            .register_pin(
+                ResourceKind::Snapshot,
+                s0.id.to_string(),
+                active_pin,
+                Some("node-one".into()),
+            )
             .await?
     );
     assert_eq!(
         sql_rows(
             database,
-            &format!("SELECT owner_node_id FROM snapshot_pins WHERE pin_id = '{active_pin}'")
+            &format!("SELECT owner_node_id FROM gc_pins WHERE pin_id = '{active_pin}'")
         )
         .await?,
         ["node-one"]
@@ -537,7 +553,12 @@ async fn exercise_pins_and_gc(
     retire(&s0.id).await?;
     assert!(matches!(
         client
-            .pin_snapshot(s0.id.clone(), Uuid::now_v7(), Some("node-one".into()))
+            .register_pin(
+                ResourceKind::Snapshot,
+                s0.id.to_string(),
+                Uuid::now_v7(),
+                Some("node-one".into()),
+            )
             .await,
         Err(MetaError::Unavailable { .. })
     ));
@@ -545,16 +566,18 @@ async fn exercise_pins_and_gc(
     assert_eq!(report.reaped_snapshots, 0);
     assert!(storage.take_snapshots().is_empty());
 
-    // Releasing active_pin with a mismatched snapshot_id must be rejected and leave s0 pinned.
+    // Releasing active_pin with a mismatched resource_id must be rejected and leave s0 pinned.
     assert!(matches!(
-        client.release_snapshot_pin(s1.id.clone(), active_pin).await,
+        client
+            .release_pin(ResourceKind::Snapshot, s1.id.to_string(), active_pin)
+            .await,
         Err(MetaError::InvalidRequest { .. })
     ));
     assert_eq!(gc_server.collect_garbage(64).await?.reaped_snapshots, 0);
 
     // Releasing active_pin makes s0 reapable; s1 still retains z -> y -> x.
     client
-        .release_snapshot_pin(s0.id.clone(), active_pin)
+        .release_pin(ResourceKind::Snapshot, s0.id.to_string(), active_pin)
         .await?;
     let report = gc_server.collect_garbage(64).await?;
     assert_eq!(report.reaped_snapshots, 1);
@@ -853,17 +876,41 @@ async fn exercise_unified_resources(client: &MetaClient, database: &DatabaseConf
     assert_eq!(rec_a.status, BuildStatus::Waiting);
     assert_eq!(rec_b.status, BuildStatus::Waiting);
     assert!(client
-        .update_build_job(job_a.clone(), BuildJobTransition::Start)
+        .update_build_job(
+            job_a.clone(),
+            BuildJobTransition::Start {
+                owner_node_id: Some("node-a".into()),
+            },
+        )
         .await?
         .is_some());
     assert!(client
-        .update_build_job(job_a.clone(), BuildJobTransition::Start)
+        .update_build_job(
+            job_a.clone(),
+            BuildJobTransition::Start {
+                owner_node_id: Some("node-a".into()),
+            },
+        )
         .await?
         .is_none());
     assert!(client
-        .update_build_job(job_b.clone(), BuildJobTransition::Start)
+        .update_build_job(
+            job_b.clone(),
+            BuildJobTransition::Start {
+                owner_node_id: Some("node-b".into()),
+            },
+        )
         .await?
         .is_some());
+    assert_eq!(
+        client
+            .list_building_jobs("node-a".into())
+            .await?
+            .into_iter()
+            .map(|j| j.build_id)
+            .collect::<Vec<_>>(),
+        vec![job_a.clone()]
+    );
 
     let tpl_record_a = SnapshotRecord::new(
         job_a.clone(),
@@ -887,6 +934,8 @@ async fn exercise_unified_resources(client: &MetaClient, database: &DatabaseConf
         .await?
         .unwrap();
     assert_eq!(finished_a.status, BuildStatus::Ready);
+    assert!(finished_a.owner_node_id.is_none());
+    assert!(client.list_building_jobs("node-a".into()).await?.is_empty());
 
     let mut tpl_record_b = tpl_record_a;
     tpl_record_b.id = job_b.clone();
@@ -946,7 +995,12 @@ async fn exercise_unified_resources(client: &MetaClient, database: &DatabaseConf
         )
         .await?;
     assert!(client
-        .update_build_job(img_job.clone(), BuildJobTransition::Start)
+        .update_build_job(
+            img_job.clone(),
+            BuildJobTransition::Start {
+                owner_node_id: None,
+            },
+        )
         .await?
         .is_some());
     assert!(matches!(

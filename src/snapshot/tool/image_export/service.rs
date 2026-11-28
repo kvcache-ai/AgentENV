@@ -119,7 +119,7 @@ impl SnapshotImageService {
             .ok_or_else(|| RepositoryError::Unsupported {
                 feature: "snapshot catalog lookup".to_owned(),
             })?;
-        crate::snapshot::catalog::get_snapshot(meta, self.repository.as_ref(), reference)
+        crate::snapshot::store::get_snapshot(meta, self.repository.as_ref(), reference)
             .await?
             .ok_or_else(|| RepositoryError::SnapshotNotFound {
                 lookup: reference.to_owned(),
@@ -498,7 +498,7 @@ mod tests {
             source_sandbox_metadata: None,
         };
         let lookup = uncommitted.id.to_string();
-        crate::snapshot::catalog::commit_local(&meta, repository.as_ref(), uncommitted)
+        crate::snapshot::store::commit_local(&meta, repository.as_ref(), uncommitted)
             .await
             .unwrap();
         let pins = crate::metadata::NodePins::ephemeral(meta.clone(), "test-export");

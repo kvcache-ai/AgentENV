@@ -123,8 +123,8 @@ async fn run_database(options: &Options, command: DatabaseCommand) -> Result<()>
 
 async fn serve(options: &Options, listen: &str, config: Option<&std::path::Path>) -> Result<()> {
     let shutdown = shutdown_signal().context("register metadata service shutdown signals")?;
-    let storage_config = agentenv::cfg::RepositoryStorageConfig::load_from_path(config)?;
-    let storage = agentenv::snapshot::SnapshotGcStorage::open_from_storage_config(&storage_config)?;
+    let config = agentenv::cfg::ConfigManager::load_unvalidated(config)?;
+    let storage = agentenv::snapshot::SnapshotGcStorage::open(&config)?;
     let server = MetaServer::open(&database_config(options)?)
         .await?
         .with_gc_storage(storage);

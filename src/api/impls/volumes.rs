@@ -76,39 +76,17 @@ async fn resolve_volume_mounts_inner(
             )));
         }
         manager
-            .reserve(&volume.id, owner)
+            .reserve_record(&volume, owner)
             .await
             .map_err(ApiError::from)?;
         reserved.push(volume.id.clone());
 
-        let image_config_path = manager
-            .materialize_backing(&volume.id)
-            .await
-            .map_err(ApiError::from)?
-            .ok_or_else(|| {
-                ApiError::internal(format!("volume {} has no backing image", volume.id))
-            })?;
-
         let normalized_path = mount_path.to_string_lossy().into_owned();
-        let drive = ExtraDrive::try_new_overlaybd_with_mount_path(
-            volume.id.clone(),
-            image_config_path,
-            volume.mode == VolumeMode::ReadOnly,
-            mount_path,
-            None::<PathBuf>,
-        )
-        .and_then(|drive| {
-            drive.try_with_virtual_size(
-                volume
-                    .size_mb
-                    .checked_mul(1024 * 1024)
-                    .ok_or_else(|| anyhow::anyhow!("volume size is too large"))?,
-            )
-        })
-        .map_err(|error| ApiError::bad_request(error.to_string()))?;
-        let snapshot_output_dir =
-            (volume.mode == VolumeMode::Exclusive).then(|| manager.data_dir(&volume.id));
-        drives.push(drive.with_volume_snapshot_output_dir(snapshot_output_dir));
+        let drive = manager
+            .prepare_mount_drive(&volume, mount_path)
+            .await
+            .map_err(ApiError::from)?;
+        drives.push(drive);
         normalized_mounts.insert(normalized_path, volume.id);
     }
 
@@ -308,7 +286,7 @@ impl Volumes<()> for ApiImpl {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::api::impls::image_build::tests::test_api;
+    use crate::api::impls::template::tests::test_api;
     use crate::volume::VolumeLimits;
 
     #[tokio::test]
@@ -382,6 +360,152 @@ mod tests {
             ),
             "expected 201 for fromVolume-only request, got: {response:?}"
         );
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn disconnected_client_does_not_leak_pending_volume_lease() -> anyhow::Result<()> {
+        use crate::layer::{LayerRef, ManagedLayerRef};
+        use crate::repository::{BlobKey, BlobLocation, Repository, RepositoryResult};
+        use crate::snapshot::{
+            mock::write_mock_built_artifacts, SnapshotAlias, SnapshotConfig, SnapshotId,
+        };
+        use axum::body::Body;
+        use http::{Request, StatusCode};
+        use std::sync::{Arc, Mutex as StdMutex};
+        use std::time::Duration;
+        use tokio::io::AsyncWriteExt;
+        use tower::ServiceExt;
+
+        struct BlockingLocateRepo {
+            inner: Arc<dyn Repository>,
+            hit: StdMutex<Option<tokio::sync::oneshot::Sender<()>>>,
+            release: StdMutex<Option<tokio::sync::oneshot::Receiver<()>>>,
+        }
+
+        #[async_trait::async_trait]
+        impl Repository for BlockingLocateRepo {
+            fn locate_blob(&self, key: &BlobKey) -> RepositoryResult<BlobLocation> {
+                if matches!(key, BlobKey::Layer { .. }) {
+                    if let Some(tx) = self.hit.lock().unwrap().take() {
+                        let _ = tx.send(());
+                    }
+                    if let Some(rx) = self.release.lock().unwrap().take() {
+                        let _ = tokio::task::block_in_place(|| rx.blocking_recv());
+                    }
+                }
+                self.inner.locate_blob(key)
+            }
+        }
+
+        let (root, mut api, _) = test_api(VolumeLimits::default()).await?;
+        let (_, _, mut manifest) =
+            write_mock_built_artifacts(&root.path().join("disconnect-artifacts"))?;
+        manifest.volume_drive_slots = 4;
+        let record = api
+            .snapshot_manager
+            .publish(
+                SnapshotId::generate(),
+                Some(SnapshotAlias::parse("disconnect-template")?),
+                SnapshotConfig::mock(),
+                manifest,
+                None,
+            )
+            .await?;
+
+        let (hit_tx, hit_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        let blocking_repo: Arc<dyn Repository> = Arc::new(BlockingLocateRepo {
+            inner: api.snapshot_manager.repository(),
+            hit: StdMutex::new(Some(hit_tx)),
+            release: StdMutex::new(Some(release_rx)),
+        });
+        api.volume_manager = Arc::new(
+            VolumeManager::open_with_metadata_and_limits(
+                root.path().join("volumes-disconnect"),
+                blocking_repo,
+                api.meta().clone(),
+                VolumeLimits::default(),
+            )
+            .await?,
+        );
+
+        let volume = api
+            .volume_manager
+            .create_from_snapshot(
+                "disconnect-exclusive".into(),
+                VolumeMode::Exclusive,
+                1024,
+                vec![LayerRef::Managed(ManagedLayerRef {
+                    digest: crate::digest::sha256_digest(b"exclusive-volume-disconnect-test"),
+                    size: 4096,
+                    uuid: None,
+                })],
+            )
+            .await?;
+
+        let app = crate::api::server::new(Arc::new(api.clone()));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let server_task = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let body = serde_json::json!({
+            "templateID": record.id.to_string(),
+            "volumeMounts": [{ "name": volume.id, "path": "/mnt/data" }]
+        })
+        .to_string();
+        let raw_req = format!(
+            "POST /sandboxes HTTP/1.1\r\nHost: {addr}\r\nX-API-Key: build-cleanup-test-api-key-0123456789\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        let mut stream = tokio::net::TcpStream::connect(addr).await?;
+        stream.write_all(raw_req.as_bytes()).await?;
+        stream.flush().await?;
+
+        tokio::time::timeout(Duration::from_secs(5), hit_rx).await??;
+        assert!(api
+            .volume_manager
+            .get(&volume.id)
+            .await?
+            .reserved_by_sandbox_id
+            .as_deref()
+            .is_some_and(|owner| owner.starts_with("pending-")));
+
+        drop(stream);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let _ = release_tx.send(());
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while api
+            .volume_manager
+            .get(&volume.id)
+            .await?
+            .reserved_by_sandbox_id
+            .is_some()
+        {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "volume lease leaked"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        let app = crate::api::server::new(Arc::new(api));
+        let delete_resp = app
+            .oneshot(
+                Request::builder()
+                    .method(Method::DELETE)
+                    .uri(format!("/volumes/{}", volume.id))
+                    .header("host", "localhost")
+                    .header("x-api-key", "build-cleanup-test-api-key-0123456789")
+                    .body(Body::empty())?,
+            )
+            .await?;
+        assert_eq!(delete_resp.status(), StatusCode::NO_CONTENT);
+        server_task.abort();
         Ok(())
     }
 }

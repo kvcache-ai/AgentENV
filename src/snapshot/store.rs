@@ -1,15 +1,15 @@
-//! Storing a snapshot's files and layers through the repository's storage
-//! primitives and optional source-registry export. The rules here are the same
-//! on every backend; only the repository's [`PublishPolicy`] differs.
+//! Durable snapshot storage over the SQL metadata directory (`MetaClient`),
+//! immutable artifact [`Repository`], and optional source-registry export.
 
-use agentenv_metadata::MetaClient;
+use agentenv_domain::{SnapshotListFilter, SnapshotPlacement, SnapshotVolume};
+use agentenv_metadata::{MetaClient, MetaError, SnapshotEntry};
+use futures::{stream, StreamExt, TryStreamExt};
 use tracing::{debug, info, warn};
 
 use super::acr::{
     rollback_disk_publications, AcrDiskImageExporter, DiskImageSubject, SnapshotOciConfigInput,
 };
-use super::catalog;
-use super::content::delete_snapshot_artifacts;
+use super::now_unix_ms;
 use super::startup_pack::build_startup_manifest;
 use super::{
     CommittedAttachedDrive, MemoryStartupPackInfo, PersistedDiskImagePublication, SnapshotAlias,
@@ -17,11 +17,302 @@ use super::{
     StartupRecording,
 };
 use crate::cfg::SnapshotImageStoragePolicy;
-use crate::layer::{ExternalLayer, LayerChain, LayerRef, LayerSource, PreparedLayerUpload};
+use crate::layer::{
+    ExternalLayer, LayerChain, LayerRef, LayerSource, ManagedLayerRef, PreparedLayerUpload,
+};
+use crate::metadata::{commit_with_layer_restore, map_meta_error};
 use crate::repository::{
     same_repo_blob_url, BlobBody, BlobKey, LayerRole, Repository, RepositoryError,
     RepositoryLayerWriter, RepositoryResult, SnapshotFile,
 };
+
+const LIST_RECORD_CONCURRENCY: usize = 8;
+
+#[derive(serde::Deserialize, serde::Serialize)]
+struct SnapshotContentWire {
+    config: SnapshotConfig,
+    manifest: Option<SnapshotManifest>,
+}
+
+/// Encodes a snapshot's immutable `snapshot.json` content payload.
+pub(crate) fn encode_snapshot_content(record: &SnapshotRecord) -> serde_json::Result<Vec<u8>> {
+    serde_json::to_vec_pretty(&SnapshotContentWire {
+        config: record.config.clone(),
+        manifest: record.manifest.clone(),
+    })
+}
+
+/// Reads a snapshot's immutable `snapshot.json` content blob from `repository`.
+pub(crate) async fn read_snapshot_content(
+    repository: &dyn Repository,
+    id: &SnapshotId,
+) -> RepositoryResult<Option<(SnapshotConfig, Option<SnapshotManifest>)>> {
+    let key = BlobKey::Snapshot(id.clone(), SnapshotFile::Record);
+    let bytes = match repository.read_blob(&key).await {
+        Ok(bytes) => bytes,
+        Err(RepositoryError::ArtifactNotFound { .. }) => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let content: SnapshotContentWire = serde_json::from_slice(&bytes).map_err(|error| {
+        RepositoryError::backend(format!("parse snapshot content '{id}'"), error)
+    })?;
+    Ok(Some((content.config, content.manifest)))
+}
+
+/// Removes one snapshot's repository blobs and, best-effort, its source-registry publications.
+pub(crate) async fn delete_snapshot_artifacts<R>(
+    repository: &R,
+    id: &SnapshotId,
+    publications: &[PersistedDiskImagePublication],
+) -> RepositoryResult<()>
+where
+    R: Repository + ?Sized,
+{
+    rollback_disk_publications(id, publications).await;
+    repository.delete_snapshot_blobs(id).await
+}
+
+async fn write_content(
+    repository: &dyn Repository,
+    record: &SnapshotRecord,
+) -> RepositoryResult<()> {
+    let bytes = encode_snapshot_content(record)
+        .map_err(|error| RepositoryError::backend("encode snapshot content", error))?;
+    repository
+        .put_blob(
+            &BlobKey::Snapshot(record.id.clone(), SnapshotFile::Record),
+            BlobBody::Bytes(bytes),
+        )
+        .await
+}
+
+async fn assemble_record(
+    repository: &dyn Repository,
+    entry: SnapshotEntry,
+) -> RepositoryResult<SnapshotRecord> {
+    let (config, manifest) = read_snapshot_content(repository, &entry.id)
+        .await?
+        .ok_or_else(|| RepositoryError::Unavailable {
+            reason: format!("snapshot content '{}' is missing", entry.id),
+        })?;
+    entry.into_record(config, manifest).map_err(map_meta_error)
+}
+
+async fn entry_for_id(
+    meta: &MetaClient,
+    id: &SnapshotId,
+) -> RepositoryResult<Option<SnapshotEntry>> {
+    Ok(meta
+        .get_snapshot(id.to_string())
+        .await
+        .map_err(map_meta_error)?
+        .filter(|entry| &entry.id == id))
+}
+
+async fn prepare_distributed(
+    meta: &MetaClient,
+    id: &SnapshotId,
+    alias: Option<&SnapshotAlias>,
+) -> RepositoryResult<()> {
+    if let Some(entry) = entry_for_id(meta, id).await? {
+        if !entry.is_visible() {
+            return Err(RepositoryError::Unavailable {
+                reason: format!("snapshot '{id}' is {}", entry.state),
+            });
+        }
+        if entry.placement == Some(SnapshotPlacement::Distributed) {
+            return Err(RepositoryError::InvalidRequest {
+                reason: format!("snapshot '{id}' is already committed"),
+            });
+        }
+    }
+    if let Some(alias) = alias {
+        if let Some(entry) = meta
+            .list_snapshots(SnapshotListFilter {
+                alias: Some(alias.to_string()),
+                limit: Some(1),
+                ..SnapshotListFilter::default()
+            })
+            .await
+            .map_err(map_meta_error)?
+            .into_iter()
+            .find(|entry| &entry.id != id)
+        {
+            return Err(RepositoryError::AliasConflict {
+                alias: alias.to_string(),
+                existing: entry.id,
+                new_id: id.clone(),
+            });
+        }
+    }
+    Ok(())
+}
+
+pub(crate) async fn commit_local(
+    meta: &MetaClient,
+    repository: &dyn Repository,
+    record: SnapshotRecord,
+) -> RepositoryResult<SnapshotRecord> {
+    if record.snapshot_type != SnapshotPlacement::Local {
+        return Err(RepositoryError::Unsupported {
+            feature: "metadata-only commit of Distributed snapshots".to_string(),
+        });
+    }
+    record
+        .validate()
+        .map_err(|reason| RepositoryError::InvalidRequest { reason })?;
+    write_content(repository, &record).await?;
+    let entry = meta
+        .register_snapshot(record.clone(), Vec::new())
+        .await
+        .map_err(map_meta_error)?;
+    entry
+        .into_record(record.config, record.manifest)
+        .map_err(map_meta_error)
+}
+
+async fn commit_distributed(
+    meta: &MetaClient,
+    repository: &dyn Repository,
+    id: SnapshotId,
+    alias: Option<SnapshotAlias>,
+    config: SnapshotConfig,
+    manifest: SnapshotManifest,
+    uploads: &[PreparedLayerUpload],
+) -> RepositoryResult<SnapshotRecord> {
+    let previous = entry_for_id(meta, &id).await?;
+    if let Some(entry) = &previous {
+        if !entry.is_visible() {
+            return Err(RepositoryError::Unavailable {
+                reason: format!("snapshot '{id}' is {}", entry.state),
+            });
+        }
+        if entry.placement == Some(SnapshotPlacement::Distributed) {
+            if entry.alias != alias {
+                return Err(map_meta_error(MetaError::SnapshotConflict { id }));
+            }
+            return assemble_record(repository, entry.clone()).await;
+        }
+    }
+    let promoting = previous.is_some();
+    let now = now_unix_ms();
+    let config = if promoting {
+        read_snapshot_content(repository, &id)
+            .await?
+            .map(|(stored_config, _)| stored_config)
+            .unwrap_or(config)
+    } else {
+        config
+    };
+    let mut record = SnapshotRecord::new(
+        id,
+        SnapshotPlacement::Distributed,
+        alias,
+        config,
+        Some(manifest),
+        now,
+    );
+    if let Some(previous) = previous {
+        record.created_at_unix_ms = previous.created_at_unix_ms;
+    }
+    record
+        .validate()
+        .map_err(|reason| RepositoryError::InvalidRequest { reason })?;
+    write_content(repository, &record).await?;
+    let manifest = record
+        .manifest
+        .as_ref()
+        .expect("published Distributed manifest");
+    let layers: Vec<_> = managed_layers(manifest, &record.config.volume_snapshots).collect();
+    let entry = commit_with_layer_restore(
+        repository,
+        &layers,
+        uploads,
+        map_meta_error,
+        std::convert::identity,
+        |restored| {
+            let record = record.clone();
+            async move {
+                if promoting {
+                    let id = record.id.clone();
+                    meta.promote_snapshot(record, restored)
+                        .await?
+                        .ok_or_else(|| MetaError::Unavailable {
+                            reason: format!("snapshot '{id}' is not found for promotion"),
+                        })
+                } else {
+                    meta.register_snapshot(record, restored).await
+                }
+            }
+        },
+    )
+    .await?;
+    entry
+        .into_record(record.config, record.manifest)
+        .map_err(map_meta_error)
+}
+
+pub(crate) async fn get_snapshot(
+    meta: &MetaClient,
+    repository: &dyn Repository,
+    id_or_alias: &str,
+) -> RepositoryResult<Option<SnapshotRecord>> {
+    match get_snapshot_metadata(meta, id_or_alias).await? {
+        Some(entry) => assemble_record(repository, entry).await.map(Some),
+        None => Ok(None),
+    }
+}
+
+pub(crate) async fn get_snapshot_metadata(
+    meta: &MetaClient,
+    reference: &str,
+) -> RepositoryResult<Option<SnapshotEntry>> {
+    Ok(meta
+        .get_snapshot(reference.to_string())
+        .await
+        .map_err(map_meta_error)?
+        .filter(SnapshotEntry::is_visible))
+}
+
+pub(crate) async fn list_snapshot_metadata(
+    meta: &MetaClient,
+    filter: SnapshotListFilter,
+) -> RepositoryResult<Vec<SnapshotEntry>> {
+    meta.list_snapshots(filter).await.map_err(map_meta_error)
+}
+
+pub(crate) async fn list_snapshots(
+    meta: &MetaClient,
+    repository: &dyn Repository,
+    filter: SnapshotListFilter,
+) -> RepositoryResult<Vec<SnapshotRecord>> {
+    let sql = list_snapshot_metadata(meta, filter).await?;
+    stream::iter(sql)
+        .map(|entry| async move { assemble_record(repository, entry).await })
+        .buffered(LIST_RECORD_CONCURRENCY)
+        .try_collect()
+        .await
+}
+
+fn managed_layers<'a>(
+    manifest: &'a SnapshotManifest,
+    volume_snapshots: &'a [SnapshotVolume],
+) -> impl Iterator<Item = &'a ManagedLayerRef> {
+    manifest.memory_layers.iter().chain(
+        manifest
+            .rootfs_layers
+            .iter()
+            .chain(manifest.attached_drives.iter().flat_map(|drive| {
+                let CommittedAttachedDrive::Overlaybd { layers, .. } = drive;
+                layers
+            }))
+            .chain(volume_snapshots.iter().flat_map(|volume| &volume.layers))
+            .filter_map(|layer| match layer {
+                LayerRef::Managed(layer) => Some(layer),
+                LayerRef::External(_) => None,
+            }),
+    )
+}
 
 /// Publish artifacts before committing their record to the metadata directory.
 pub(crate) async fn publish_snapshot(
@@ -46,7 +337,7 @@ pub(crate) async fn publish_snapshot(
             reason: "snapshot rootfs has no layers".into(),
         });
     }
-    catalog::prepare_distributed(meta, &id, alias.as_ref()).await?;
+    prepare_distributed(meta, &id, alias.as_ref()).await?;
 
     let (mut committed, local_layers) =
         match store_snapshot(repository, &id, &config, &manifest).await {
@@ -65,7 +356,7 @@ pub(crate) async fn publish_snapshot(
         None => None,
     };
     let disk_publications = committed.disk_publications.clone();
-    match catalog::commit_distributed(
+    match commit_distributed(
         meta,
         repository,
         id.clone(),
@@ -145,10 +436,9 @@ async fn can_rollback_distributed(
     if matches!(error, RepositoryError::Backend { .. }) {
         return false;
     }
-    // A Local directory entry still needs its artifact record after a failed promotion.
     matches!(
         meta.get_snapshot(id.to_string()).await,
-        Ok(entry) if !entry.as_ref().is_some_and(agentenv_metadata::SnapshotEntry::is_visible)
+        Ok(entry) if !entry.as_ref().is_some_and(SnapshotEntry::is_visible)
     )
 }
 
@@ -171,7 +461,6 @@ where
     .then(|| AcrDiskImageExporter::new(layers.compression()));
     let mut disk_publications = Vec::new();
     let result = async {
-        // Rootfs is exported with the effective runtime config.
         let rootfs_config =
             SnapshotOciConfigInput::new(&config.context, config.image_configs.rootfs_config());
         let rootfs_layers = store_disk_image(
@@ -203,8 +492,6 @@ where
 
         let mut attached_drives = Vec::with_capacity(manifest.attached_drives.len());
         for drive in &manifest.attached_drives {
-            // Only logical layers are committed; the build-time image config
-            // is regenerated by the runtime resolver.
             let drive_layers = store_disk_image(
                 &mut layers,
                 &mut disk_publications,
@@ -251,9 +538,6 @@ where
     }
 }
 
-/// Publishes a disk image to its source registry when the policy asks
-/// for it, otherwise (or when the registry cannot take it) stores its
-/// local layers here.
 async fn store_disk_image<R: Repository + ?Sized>(
     layers: &mut RepositoryLayerWriter<'_, R>,
     disk_publications: &mut Vec<PersistedDiskImagePublication>,
@@ -297,8 +581,6 @@ async fn store_disk_image<R: Repository + ?Sized>(
     }
 }
 
-/// Storing a source-registry image's local lowers here would leave its other
-/// lowers in a different registry.
 fn fallback_would_mix_sources(layers: &LayerChain, managed_layers_repo_blob_url: &str) -> bool {
     layers.layers.iter().any(|layer| {
         let source = match layer {
@@ -318,8 +600,22 @@ fn fallback_would_mix_sources(layers: &LayerChain, managed_layers_repo_blob_url:
 
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+
+    use agentenv_metadata::{transport, DatabaseConfig, MetaServer};
+    use tempfile::TempDir;
+    use tokio::io::AsyncWriteExt;
+    use tokio::net::{TcpListener, TcpStream};
+
     use super::*;
-    use crate::snapshot::ManagedLayerRef;
+    use crate::repository::backends::PosixFsRepository;
+    use crate::snapshot::mock::{test_metadata, test_posix_storage, write_mock_built_artifacts};
+    use crate::snapshot::{
+        SnapshotHandle, SnapshotManager, SnapshotSource, SNAPSHOT_ARTIFACT_LAYOUT,
+    };
+    use crate::types::ExtraDrive;
 
     #[test]
     fn detects_source_registry_fallback_source_mixing() {
@@ -356,11 +652,333 @@ mod tests {
             &managed,
             "s3://bucket/prefix/managed-layers"
         ));
-        managed.managed_repo_blob_url = None;
-        assert!(!fallback_would_mix_sources(
-            &managed,
-            "s3://bucket/prefix/managed-layers"
+    }
+
+    fn built_capture(root: &Path, id: SnapshotId) -> Arc<SnapshotHandle> {
+        let dir = tempfile::Builder::new()
+            .prefix("capture-")
+            .tempdir_in(root)
+            .unwrap();
+        let mut manifest = write_mock_built_artifacts(dir.path()).unwrap().2;
+        manifest.memory.virtual_size = overlaybd::startup_pack::PACK_PAGE_BYTES;
+        for layer in &mut manifest.rootfs.layers.layers {
+            if let LayerSource::File(file) = layer {
+                file.uuid = uuid::Uuid::now_v7();
+            }
+        }
+        for layer in &mut manifest.memory.layers.layers {
+            if let LayerSource::File(file) = layer {
+                file.uuid = uuid::Uuid::now_v7();
+            }
+        }
+        crate::snapshot::finish_snapshot(&mut manifest, dir.path()).unwrap();
+        Arc::new(SnapshotHandle::new(id, manifest, dir))
+    }
+
+    fn node_manager(root: &Path, node_id: &str, meta: MetaClient) -> SnapshotManager {
+        let (repository, resolver) =
+            test_posix_storage(root, root.join(format!("node-{node_id}"))).unwrap();
+        SnapshotManager::from_parts(meta, repository, resolver, None).with_node_id(node_id)
+    }
+
+    async fn spawn_drop_response_proxy(
+        server_addr: std::net::SocketAddr,
+        drop_next_promote: Arc<AtomicBool>,
+    ) -> std::net::SocketAddr {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((client_stream, _)) = listener.accept().await {
+                let Ok(server_stream) = TcpStream::connect(server_addr).await else {
+                    break;
+                };
+                let drop_flag = Arc::clone(&drop_next_promote);
+                tokio::spawn(async move {
+                    let (mut c_read, mut c_write) = client_stream.into_split();
+                    let (mut s_read, mut s_write) = server_stream.into_split();
+                    let drop_this = Arc::new(AtomicBool::new(false));
+                    let drop_req = Arc::clone(&drop_this);
+                    let to_server = async {
+                        let mut buf = vec![0_u8; 64 * 1024];
+                        loop {
+                            let n = tokio::io::AsyncReadExt::read(&mut c_read, &mut buf).await?;
+                            if n == 0 {
+                                return Ok::<_, std::io::Error>(());
+                            }
+                            if drop_flag.load(Ordering::SeqCst)
+                                && String::from_utf8_lossy(&buf[..n])
+                                    .contains("/rpc/promote_snapshot")
+                            {
+                                drop_flag.store(false, Ordering::SeqCst);
+                                drop_req.store(true, Ordering::SeqCst);
+                            }
+                            s_write.write_all(&buf[..n]).await?;
+                            s_write.flush().await?;
+                        }
+                    };
+                    let to_client = async {
+                        let mut buf = vec![0_u8; 64 * 1024];
+                        loop {
+                            let n = tokio::io::AsyncReadExt::read(&mut s_read, &mut buf).await?;
+                            if n == 0 {
+                                return Ok::<_, std::io::Error>(());
+                            }
+                            if drop_this.swap(false, Ordering::SeqCst) {
+                                let _ = c_write.shutdown().await;
+                                return Ok(());
+                            }
+                            c_write.write_all(&buf[..n]).await?;
+                            c_write.flush().await?;
+                        }
+                    };
+                    let _ = tokio::select! {
+                        res = to_server => res,
+                        res = to_client => res,
+                    };
+                });
+            }
+        });
+        proxy_addr
+    }
+
+    #[tokio::test]
+    async fn metadata_catalog_drives_snapshot_lifecycle_and_retains_committed_artifacts_on_lost_response(
+    ) -> anyhow::Result<()> {
+        let root = TempDir::new()?;
+        let sqlite = DatabaseConfig::Sqlite {
+            path: root.path().join("metadata.sqlite3"),
+        };
+        sqlite.migrate().await?;
+        let server = MetaServer::open(&sqlite).await?;
+
+        let node_a = node_manager(root.path(), "node-a", transport::embedded(server.clone()));
+        let node_b = node_manager(root.path(), "node-b", transport::embedded(server.clone()));
+
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let server_addr = listener.local_addr()?;
+        let (stop, stopped) = tokio::sync::oneshot::channel();
+        let serving = tokio::spawn(transport::serve_tcp(listener, server.clone(), async move {
+            let _ = stopped.await;
+            Ok(())
+        }));
+
+        let drop_promote = Arc::new(AtomicBool::new(false));
+        let proxy_addr = spawn_drop_response_proxy(server_addr, Arc::clone(&drop_promote)).await;
+        let tcp_node_a = node_manager(
+            root.path(),
+            "node-a",
+            transport::connect(&proxy_addr.to_string()).await?,
+        );
+
+        let local_id = SnapshotId::generate();
+        let local_snap = built_capture(root.path(), local_id.clone());
+        let local_config = SnapshotConfig {
+            source: SnapshotSource::Sandbox {
+                source_sandbox_id: "sbx-local".into(),
+                source_sandbox_metadata: None,
+            },
+            ..SnapshotConfig::mock()
+        };
+        let local_record = tcp_node_a
+            .publish_snapshot(local_snap, SnapshotPlacement::Local, None, local_config)
+            .await?;
+        assert_eq!(local_record.snapshot_type, SnapshotPlacement::Local);
+        assert!(tcp_node_a
+            .load_runnable(local_id.to_string())
+            .await?
+            .is_some());
+        assert!(node_b.load_runnable(local_id.to_string()).await.is_err());
+
+        drop_promote.store(true, Ordering::SeqCst);
+        assert!(tcp_node_a.promote(&local_id.to_string()).await.is_err());
+        let snapshot_dir = root
+            .path()
+            .join("repository/snapshots")
+            .join(local_id.to_string());
+        assert!(snapshot_dir
+            .join(SNAPSHOT_ARTIFACT_LAYOUT.vm_state)
+            .is_file());
+
+        let promoted = node_a.promote(&local_id.to_string()).await?.unwrap();
+        assert_eq!(promoted.snapshot_type, SnapshotPlacement::Distributed);
+        assert!(node_b
+            .load_runnable(local_id.to_string())
+            .await?
+            .unwrap()
+            .manifest
+            .runtime_manifest()
+            .vm_state
+            .path
+            .is_file());
+
+        // Direct Distributed publish with startup trace, alias conflict rollback, and duplicate drive guard.
+        let dist_id = SnapshotId::generate();
+        let alias = SnapshotAlias::parse(&format!("snap-{dist_id}"))?;
+        let dist_capture = built_capture(root.path(), dist_id.clone());
+        let trace_path = root.path().join("startup.trace");
+        std::fs::write(
+            &trace_path,
+            overlaybd::startup_pack::encode_trace(
+                dist_capture.runtime_manifest().memory.virtual_size,
+                &[0],
+            )?,
+        )?;
+        dist_capture.set_startup_recording(StartupRecording {
+            trace: tokio::spawn(async move { Some(trace_path) }),
+            keep_alive: Box::new(Arc::clone(&dist_capture)),
+        });
+        let dist_config = SnapshotConfig {
+            source: SnapshotSource::Sandbox {
+                source_sandbox_id: "sbx-dist".into(),
+                source_sandbox_metadata: None,
+            },
+            ..SnapshotConfig::mock()
+        };
+        node_a
+            .publish_snapshot(
+                dist_capture,
+                SnapshotPlacement::Distributed,
+                Some(alias.clone()),
+                dist_config.clone(),
+            )
+            .await?;
+        let resolved_dist = node_b.load_runnable(alias.as_ref()).await?.unwrap();
+        assert!(resolved_dist.config.source == dist_config.source);
+
+        let conflict_id = SnapshotId::generate();
+        assert!(matches!(
+            node_a
+                .publish_snapshot(
+                    built_capture(root.path(), conflict_id.clone()),
+                    SnapshotPlacement::Distributed,
+                    Some(alias.clone()),
+                    dist_config,
+                )
+                .await,
+            Err(RepositoryError::AliasConflict { .. })
         ));
+        assert!(!root
+            .path()
+            .join("repository/snapshots")
+            .join(conflict_id.to_string())
+            .exists());
+
+        let dup_drive = ExtraDrive::Overlaybd {
+            layers: None,
+            drive_id: "data".into(),
+            image_config_path: "drives/data/image.json".into(),
+            read_only: true,
+            mount_path: ExtraDrive::default_mount_path("data"),
+            virtual_size: Some(32768),
+            sub_path: None,
+            snapshot_output_dir: None,
+            kind: crate::types::ExtraDriveKind::Physical,
+        };
+        assert!(matches!(
+            publish_snapshot(
+                node_a.meta(),
+                node_a.repository().as_ref(),
+                SnapshotId::generate(),
+                None,
+                SnapshotConfig::mock(),
+                SnapshotRuntimeManifest::for_test(32768, &[dup_drive.clone(), dup_drive]),
+                None,
+            )
+            .await,
+            Err(RepositoryError::InvalidRequest { .. })
+        ));
+
+        node_b.delete(alias.as_ref()).await?;
+        assert!(node_a.get(alias.as_ref()).await?.is_none());
+
+        let _ = stop.send(());
+        serving.await??;
+        server.close().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn publication_reuploads_a_layer_collected_before_registration() -> anyhow::Result<()> {
+        use crate::layer::prepare_layer_file_upload;
+        use overlaybd::{
+            backend::local::LocalFile,
+            config::OverlaybdCompactOutput,
+            index_file::{create_file_rw, LayerInfo},
+            layer::LayerFile,
+            virtual_file::VirtualFile,
+        };
+
+        let root = TempDir::new()?;
+        let repo: Arc<dyn Repository> = Arc::new(PosixFsRepository::new(root.path().join("repo")));
+        let (server, meta) = test_metadata(root.path(), Arc::clone(&repo)).await;
+        let source = root.path().join("captured.commit");
+        let info = LayerInfo::new(
+            Arc::new(LocalFile::new(&source)?),
+            Some(Arc::new(LocalFile::new(root.path().join("captured.idx"))?)),
+            4 * 1024 * 1024,
+        );
+        let rw = create_file_rw(info).await?;
+        rw.write_at(0, &[0xAB; 4096]).await?;
+        rw.close_seal().await?;
+        let bytes = std::fs::read(&source)?;
+        let (prepared, uuid) = prepare_layer_file_upload(
+            LayerFile::from_path(source.clone(), None).await?,
+            OverlaybdCompactOutput::Raw,
+            || Ok(tempfile::NamedTempFile::new()?),
+        )
+        .await?;
+        let digest = prepared.digest().to_owned();
+        let manifest = SnapshotManifest {
+            memory_layers: vec![ManagedLayerRef {
+                digest: digest.clone(),
+                size: prepared.size(),
+                uuid,
+            }],
+            ..SnapshotManifest::default()
+        };
+        let make_config = || SnapshotConfig {
+            source: SnapshotSource::Sandbox {
+                source_sandbox_id: "source-sandbox".into(),
+                source_sandbox_metadata: None,
+            },
+            ..SnapshotConfig::mock()
+        };
+        let key = BlobKey::Layer {
+            digest: digest.clone(),
+            role: LayerRole::Memory,
+        };
+        repo.put_blob(&key, BlobBody::File(&source)).await?;
+        let first = commit_distributed(
+            &meta,
+            repo.as_ref(),
+            SnapshotId::generate(),
+            None,
+            make_config(),
+            manifest.clone(),
+            &[],
+        )
+        .await?;
+        meta.retire_snapshot(first.id).await.unwrap();
+        assert_eq!(meta.collect_garbage(64).await?.deleted_layers, 1);
+        assert!(!repo.has_blob(&key).await?);
+
+        let next_id = SnapshotId::generate();
+        commit_distributed(
+            &meta,
+            repo.as_ref(),
+            next_id.clone(),
+            None,
+            make_config(),
+            manifest,
+            &[prepared],
+        )
+        .await?;
+        assert_eq!(repo.read_blob(&key).await?, bytes);
+        assert!(get_snapshot(&meta, repo.as_ref(), &next_id.to_string())
+            .await?
+            .is_some());
+        server.close().await;
+        Ok(())
     }
 }
 

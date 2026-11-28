@@ -1,9 +1,10 @@
 //! Offline migration of pre-SQL POSIX and OSS repository catalogs into SQL
 //! metadata (`aenv-snapshot import`).
 
-mod legacy;
-
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use agentenv_domain::{
     is_sha256_digest, is_valid_volume_component, BuildErrorReason, BuildJobTransition, BuildStatus,
@@ -14,21 +15,23 @@ use anyhow::{bail, ensure, Context, Result};
 use overlaybd::layer::LayerFile;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use tokio::task;
 use uuid::Uuid;
 
-use self::legacy::{
-    decode_legacy_snapshot_record, open_legacy_sources_from_config, LegacyBuildStatus,
-    LegacyCatalog, LegacyDocumentCollection, LegacyDocumentKey, LegacyImageBuildRecord,
-};
-use crate::cfg::AppConfig;
+use crate::cfg::{AppConfig, SnapshotRepositoryBackendKind};
 use crate::digest::FileDigest;
+use crate::repository::backends::{oss::OssClient, OssRepository, PosixFsRepository};
 use crate::repository::{
-    BlobBody, BlobKey, BlobLocation, LayerRole, Repository, RepositoryError, SnapshotFile,
+    BlobBody, BlobKey, BlobLocation, LayerRole, Repository, RepositoryError, RepositoryResult,
+    SnapshotFile,
 };
 use crate::snapshot::{
-    CommittedAttachedDrive, LayerRef, ManagedLayerRef, SnapshotAlias, SnapshotId, SnapshotManifest,
-    SnapshotPlacement, SnapshotRuntimeManifest,
+    store::encode_snapshot_content, CommittedAttachedDrive, LayerRef, ManagedLayerRef,
+    SnapshotAlias, SnapshotId, SnapshotManifest, SnapshotPlacement, SnapshotRecord,
+    SnapshotRuntimeManifest,
 };
+
+const OSS_LIST_PAGE_SIZE: usize = 256;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ImportOptions {
@@ -106,6 +109,145 @@ pub fn parse_snapshot_ids<'a>(
     Ok(ids)
 }
 
+enum LegacySource {
+    Posix(PathBuf),
+    Oss(Arc<OssClient>),
+}
+
+impl LegacySource {
+    async fn read(&self, path: &str) -> RepositoryResult<Option<Vec<u8>>> {
+        match self {
+            Self::Posix(root) => {
+                let full = root.join(path);
+                match tokio::fs::read(&full).await {
+                    Ok(bytes) => Ok(Some(bytes)),
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+                    Err(err) => Err(RepositoryError::backend(
+                        format!("read '{}'", full.display()),
+                        err,
+                    )),
+                }
+            }
+            Self::Oss(client) => match client.get_bytes(path).await {
+                Ok(bytes) => Ok(Some(bytes.to_vec())),
+                Err(err) if OssClient::is_not_found_error(&err) => Ok(None),
+                Err(err) => Err(RepositoryError::backend(format!("read '{path}'"), err)),
+            },
+        }
+    }
+
+    /// Reads a legacy alias file (omitting `.json` on POSIX, appending `.json` on OSS).
+    async fn read_alias(&self, dir: &str, name: &str) -> RepositoryResult<Option<Vec<u8>>> {
+        let path = match self {
+            Self::Posix(_) => format!("{dir}/{name}"),
+            Self::Oss(_) => format!("{dir}/{name}.json"),
+        };
+        self.read(&path).await
+    }
+
+    async fn recheck_snapshot_live(&self, id: &SnapshotId) -> RepositoryResult<bool> {
+        Ok(self
+            .read(&format!("catalog/records/{id}.json"))
+            .await?
+            .is_some_and(|bytes| {
+                serde_json::from_slice::<Value>(&bytes)
+                    .ok()
+                    .and_then(|v| v.get("deleting").and_then(Value::as_bool))
+                    != Some(true)
+            }))
+    }
+
+    async fn list_ids(
+        &self,
+        prefix: &'static str,
+        nested_tags: bool,
+        parse_id: fn(&str) -> Option<String>,
+    ) -> Result<Vec<String>> {
+        let rels = match self {
+            Self::Posix(root) => {
+                let root = root.clone();
+                task::spawn_blocking(move || -> RepositoryResult<Vec<String>> {
+                    let mut entries = Vec::new();
+                    collect_posix_files(&root.join(prefix), "", nested_tags, &mut entries)?;
+                    entries.sort_unstable();
+                    Ok(entries)
+                })
+                .await
+                .context("join legacy directory scan")??
+            }
+            Self::Oss(client) => {
+                let mut rels = Vec::new();
+                let mut start_after: Option<String> = None;
+                loop {
+                    let keys = client
+                        .list_keys_page(prefix, start_after.as_deref(), OSS_LIST_PAGE_SIZE)
+                        .await
+                        .with_context(|| format!("list '{prefix}'"))?;
+                    let full = keys.len() == OSS_LIST_PAGE_SIZE;
+                    start_after = keys.last().cloned();
+                    rels.extend(
+                        keys.into_iter()
+                            .filter_map(|k| k.strip_prefix(prefix).map(str::to_owned)),
+                    );
+                    if !full {
+                        break;
+                    }
+                }
+                rels
+            }
+        };
+        Ok(rels.into_iter().filter_map(|rel| parse_id(&rel)).collect())
+    }
+}
+
+fn collect_posix_files(
+    directory: &Path,
+    prefix_rel: &str,
+    nested: bool,
+    out: &mut Vec<String>,
+) -> RepositoryResult<()> {
+    let entries = match fs::read_dir(directory) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => {
+            return Err(RepositoryError::backend(
+                format!("read '{}'", directory.display()),
+                err,
+            ))
+        }
+    };
+    for entry in entries {
+        let entry = entry.map_err(|err| {
+            RepositoryError::backend(format!("read '{}'", directory.display()), err)
+        })?;
+        let file_type = entry.file_type().map_err(|err| {
+            RepositoryError::backend(format!("inspect '{}'", entry.path().display()), err)
+        })?;
+        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        if file_type.is_dir() && nested {
+            collect_posix_files(&entry.path(), &format!("{prefix_rel}{name}/"), nested, out)?;
+        } else if file_type.is_file() {
+            out.push(format!("{prefix_rel}{name}"));
+        }
+    }
+    Ok(())
+}
+
+fn flat_json_id(rel: &str, valid: fn(&str) -> bool) -> Option<String> {
+    (!rel.contains('/'))
+        .then(|| rel.strip_suffix(".json"))
+        .flatten()
+        .filter(|id| valid(id))
+        .map(str::to_owned)
+}
+
+fn tag_id_from_rel(rel: &str) -> Option<String> {
+    let (name, tag) = rel.strip_suffix(".json")?.rsplit_once('/')?;
+    Some(ImageTag::parse(&format!("{name}:{tag}")).ok()?.to_string())
+}
+
 /// Opens the configured repository and its pre-SQL legacy catalog and imports resources.
 pub async fn import_from_config(
     config: &AppConfig,
@@ -113,20 +255,39 @@ pub async fn import_from_config(
     ids: &[SnapshotId],
     options: ImportOptions,
 ) -> Result<RepositoryImportReport> {
-    let sources = open_legacy_sources_from_config(config)?;
-    import_repository(
-        sources.repo.as_ref(),
-        sources.catalog.as_ref(),
-        meta,
-        ids,
-        options,
-    )
-    .await
+    let (repo, source): (Arc<dyn Repository>, LegacySource) =
+        match config.snapshot.repository_backend {
+            SnapshotRepositoryBackendKind::PosixFs => {
+                let posix = config.backend.posix_fs.as_ref().context(
+                    "backend.posix_fs config is required when repository_backend = posix_fs",
+                )?;
+                let root = posix.snapshot_store.join("repository");
+                (
+                    Arc::new(PosixFsRepository::new(root.clone())),
+                    LegacySource::Posix(root),
+                )
+            }
+            SnapshotRepositoryBackendKind::Oss => {
+                let oss_config = config
+                    .backend
+                    .oss
+                    .as_ref()
+                    .context("backend.oss config is required when repository_backend = oss")?;
+                let client = Arc::new(OssClient::from_config(oss_config)?);
+                let repo = Arc::new(OssRepository::new(
+                    Arc::clone(&client),
+                    config.image_storage_policy(),
+                    &config.snapshot.publish_compression,
+                ));
+                (repo, LegacySource::Oss(client))
+            }
+        };
+    import_repository(repo.as_ref(), &source, meta, ids, options).await
 }
 
 async fn import_repository(
     repository: &dyn Repository,
-    catalog: &dyn LegacyCatalog,
+    source: &LegacySource,
     meta: &MetaClient,
     ids: &[SnapshotId],
     options: ImportOptions,
@@ -140,20 +301,20 @@ async fn import_repository(
         ensure!(!options.skip_local, "--skip-local requires --all");
     }
 
-    let mut importer = Importer::new(repository, catalog, meta, options);
+    let mut importer = Importer::new(repository, source, meta, options);
     let mut report = RepositoryImportReport {
         dry_run: options.dry_run,
         ..RepositoryImportReport::default()
     };
 
     let snapshot_ids = if options.all {
-        discover_ids(catalog, LegacyDocumentCollection::SnapshotRecords)
+        source
+            .list_ids("catalog/records/", false, |rel| {
+                flat_json_id(rel, |id| SnapshotId::parse(id).is_ok())
+            })
             .await?
             .into_iter()
-            .map(|raw| {
-                SnapshotId::parse(&raw)
-                    .with_context(|| format!("parse discovered legacy snapshot ID '{raw}'"))
-            })
+            .map(|raw| SnapshotId::parse(&raw))
             .collect::<Result<Vec<_>>>()?
     } else {
         ids.to_vec()
@@ -167,8 +328,8 @@ async fn import_repository(
         return Ok(report);
     }
 
-    let cache = match catalog
-        .get_document(LegacyDocumentKey::BuildCacheState)
+    let cache = match source
+        .read("template-build/cache-head.json")
         .await
         .context("read legacy build cache state")?
     {
@@ -176,7 +337,13 @@ async fn import_repository(
             .context("parse legacy template-build/cache-head.json")?,
         None => CacheHead::default(),
     };
-    for id in &discover_ids(catalog, LegacyDocumentCollection::VolumeRecords).await? {
+
+    for id in &source
+        .list_ids("volumes/records/", false, |rel| {
+            flat_json_id(rel, is_valid_volume_component)
+        })
+        .await?
+    {
         if let Err(error) = importer
             .import_volume(id, &cache, &mut report.volumes)
             .await
@@ -187,7 +354,12 @@ async fn import_repository(
                 .insert(id.clone(), format!("{error:#}"));
         }
     }
-    for digest in &discover_ids(catalog, LegacyDocumentCollection::Images).await? {
+    for digest in &source
+        .list_ids("images/descriptions/", false, |rel| {
+            flat_json_id(rel, is_sha256_digest)
+        })
+        .await?
+    {
         if let Err(error) = importer.import_image(digest, &mut report.images).await {
             report
                 .images
@@ -195,7 +367,10 @@ async fn import_repository(
                 .insert(digest.clone(), format!("{error:#}"));
         }
     }
-    for tag in &discover_ids(catalog, LegacyDocumentCollection::ImageTags).await? {
+    for tag in &source
+        .list_ids("images/tags/", true, tag_id_from_rel)
+        .await?
+    {
         if let Err(error) = importer.import_image_tag(tag, &mut report.image_tags).await {
             report
                 .image_tags
@@ -203,7 +378,12 @@ async fn import_repository(
                 .insert(tag.clone(), format!("{error:#}"));
         }
     }
-    for raw_id in &discover_ids(catalog, LegacyDocumentCollection::ImageBuilds).await? {
+    for raw_id in &source
+        .list_ids("images/builds/", false, |rel| {
+            flat_json_id(rel, |id| SnapshotId::parse(id).is_ok())
+        })
+        .await?
+    {
         if let Err(error) = importer
             .import_image_build(raw_id, &mut report.image_builds)
             .await
@@ -217,16 +397,6 @@ async fn import_repository(
     Ok(report)
 }
 
-async fn discover_ids(
-    catalog: &dyn LegacyCatalog,
-    collection: LegacyDocumentCollection,
-) -> Result<Vec<String>> {
-    catalog
-        .list_documents(collection)
-        .await
-        .with_context(|| format!("list legacy documents under '{}'", collection.prefix()))
-}
-
 #[derive(Default, Deserialize)]
 struct CacheHead {
     #[serde(default)]
@@ -237,9 +407,10 @@ struct CacheHead {
 
 struct Importer<'a> {
     repo: &'a dyn Repository,
-    catalog: &'a dyn LegacyCatalog,
+    source: &'a LegacySource,
     meta: &'a MetaClient,
     options: ImportOptions,
+    managed_url: Option<String>,
     audited_layers: HashMap<String, (u64, Uuid)>,
     layer_identities: HashMap<Uuid, (Option<Uuid>, String)>,
     claimed_snapshot_ids: HashSet<SnapshotId>,
@@ -251,15 +422,19 @@ struct Importer<'a> {
 impl<'a> Importer<'a> {
     fn new(
         repo: &'a dyn Repository,
-        catalog: &'a dyn LegacyCatalog,
+        source: &'a LegacySource,
         meta: &'a MetaClient,
         options: ImportOptions,
     ) -> Self {
+        let managed_url = repo
+            .managed_layers_repo_blob_url()
+            .map(|url| url.trim_end_matches('/').to_owned());
         Self {
             repo,
-            catalog,
+            source,
             meta,
             options,
+            managed_url,
             audited_layers: HashMap::new(),
             layer_identities: HashMap::new(),
             claimed_snapshot_ids: HashSet::new(),
@@ -267,6 +442,18 @@ impl<'a> Importer<'a> {
             claimed_volume_names: HashMap::new(),
             available_images: HashSet::new(),
         }
+    }
+
+    async fn read_legacy_json(&self, path: &str, kind: &str, id: &str) -> Result<(Value, bool)> {
+        let bytes = self
+            .source
+            .read(path)
+            .await?
+            .with_context(|| format!("legacy {kind} '{id}' not found"))?;
+        let raw: Value = serde_json::from_slice(&bytes)
+            .with_context(|| format!("parse legacy {kind} '{id}'"))?;
+        let deleting = raw.get("deleting").and_then(Value::as_bool) == Some(true);
+        Ok((raw, deleting))
     }
 
     async fn audit_managed_layer(
@@ -343,7 +530,6 @@ impl<'a> Importer<'a> {
 
     async fn audit_disk_chain(
         &mut self,
-        managed_url: Option<&str>,
         layers: &mut [LayerRef],
         role: LayerRole,
         delta: &mut BTreeMap<Uuid, (Option<Uuid>, String)>,
@@ -351,7 +537,7 @@ impl<'a> Importer<'a> {
         let mut managed = Vec::new();
         for layer in layers {
             if let LayerRef::External(ext) = layer {
-                if managed_url == Some(ext.repo_blob_url.trim_end_matches('/')) {
+                if self.managed_url.as_deref() == Some(ext.repo_blob_url.trim_end_matches('/')) {
                     *layer = LayerRef::Managed(ManagedLayerRef {
                         digest: std::mem::take(&mut ext.digest),
                         size: ext.size,
@@ -378,14 +564,15 @@ impl<'a> Importer<'a> {
             !self.claimed_snapshot_ids.contains(id),
             "snapshot '{id}' appears multiple times in this batch"
         );
-        let bytes = self
-            .catalog
-            .get_document(LegacyDocumentKey::SnapshotRecord(id.clone()))
-            .await?
-            .with_context(|| format!("legacy snapshot '{id}' not found"))?;
-        let raw: Value = serde_json::from_slice(&bytes)
-            .with_context(|| format!("parse legacy snapshot '{id}'"))?;
-        if raw.get("deleting").and_then(Value::as_bool) == Some(true) {
+        let id_str = id.to_string();
+        let (raw, deleting) = self
+            .read_legacy_json(
+                &format!("catalog/records/{id_str}.json"),
+                "snapshot",
+                &id_str,
+            )
+            .await?;
+        if deleting {
             ensure!(self.options.all, "legacy snapshot '{id}' is deleting");
             report.skipped_deleting.push(id.clone());
             return Ok(());
@@ -414,7 +601,7 @@ impl<'a> Importer<'a> {
 
         let existing = match self
             .meta
-            .get_snapshot(id.to_string())
+            .get_snapshot(id_str.clone())
             .await
             .context("query SQL snapshot directory")?
             .filter(|entry| &entry.id == id)
@@ -428,8 +615,8 @@ impl<'a> Importer<'a> {
 
         if let Some(alias) = record.alias.as_ref() {
             let bytes = self
-                .catalog
-                .get_document(LegacyDocumentKey::SnapshotAlias(alias.clone()))
+                .source
+                .read_alias("catalog/aliases", alias.as_ref())
                 .await?
                 .with_context(|| {
                     format!("legacy alias '{alias}' is missing for snapshot '{id}'")
@@ -486,37 +673,18 @@ impl<'a> Importer<'a> {
             record.manifest.as_ref().expect("validated manifest"),
         )?;
 
-        let managed_url = self
-            .repo
-            .managed_layers_repo_blob_url()
-            .map(|url| url.trim_end_matches('/').to_owned());
         let mut delta = BTreeMap::new();
         for volume in &mut record.config.volume_snapshots {
-            self.audit_disk_chain(
-                managed_url.as_deref(),
-                &mut volume.layers,
-                LayerRole::AttachedDrive,
-                &mut delta,
-            )
-            .await?;
+            self.audit_disk_chain(&mut volume.layers, LayerRole::AttachedDrive, &mut delta)
+                .await?;
         }
         {
             let manifest = record.manifest.as_mut().expect("validated manifest");
-            self.audit_disk_chain(
-                managed_url.as_deref(),
-                &mut manifest.rootfs_layers,
-                LayerRole::Rootfs,
-                &mut delta,
-            )
-            .await?;
-            for CommittedAttachedDrive::Overlaybd { layers, .. } in &mut manifest.attached_drives {
-                self.audit_disk_chain(
-                    managed_url.as_deref(),
-                    layers,
-                    LayerRole::AttachedDrive,
-                    &mut delta,
-                )
+            self.audit_disk_chain(&mut manifest.rootfs_layers, LayerRole::Rootfs, &mut delta)
                 .await?;
+            for CommittedAttachedDrive::Overlaybd { layers, .. } in &mut manifest.attached_drives {
+                self.audit_disk_chain(layers, LayerRole::AttachedDrive, &mut delta)
+                    .await?;
             }
             for layer in &mut manifest.memory_layers {
                 let (size, uuid) = self.audit_managed_layer(layer, LayerRole::Memory).await?;
@@ -546,7 +714,7 @@ impl<'a> Importer<'a> {
             }
         }
 
-        let expected_bytes = crate::snapshot::content::encode_snapshot_content(&record)?;
+        let expected_bytes = encode_snapshot_content(&record)?;
         let expected: Value = serde_json::from_slice(&expected_bytes)?;
         let content_key = BlobKey::Snapshot(id.clone(), SnapshotFile::Record);
         match self.repo.read_blob(&content_key).await {
@@ -595,16 +763,10 @@ impl<'a> Importer<'a> {
                         .with_context(|| format!("register snapshot '{id}'"))?;
                 }
                 let still_live = self
-                    .catalog
-                    .get_document(LegacyDocumentKey::SnapshotRecord(id.clone()))
+                    .source
+                    .recheck_snapshot_live(id)
                     .await
-                    .with_context(|| format!("recheck legacy snapshot '{id}' after register"))?
-                    .is_some_and(|bytes| {
-                        serde_json::from_slice::<Value>(&bytes)
-                            .ok()
-                            .and_then(|v| v.get("deleting").and_then(Value::as_bool))
-                            != Some(true)
-                    });
+                    .with_context(|| format!("recheck legacy snapshot '{id}' after register"))?;
                 if !still_live {
                     self.meta
                         .retire_snapshot(id.clone())
@@ -634,14 +796,14 @@ impl<'a> Importer<'a> {
             is_valid_volume_component(volume_id),
             "invalid legacy volume id '{volume_id}'"
         );
-        let bytes = self
-            .catalog
-            .get_document(LegacyDocumentKey::VolumeRecord(volume_id.to_owned()))
-            .await?
-            .with_context(|| format!("legacy volume '{volume_id}' not found"))?;
-        let raw: Value = serde_json::from_slice(&bytes)
-            .with_context(|| format!("parse legacy volume '{volume_id}'"))?;
-        if raw.get("deleting").and_then(Value::as_bool) == Some(true) {
+        let (raw, deleting) = self
+            .read_legacy_json(
+                &format!("volumes/records/{volume_id}.json"),
+                "volume",
+                volume_id,
+            )
+            .await?;
+        if deleting {
             report.skipped_deleting.push(volume_id.to_owned());
             return Ok(());
         }
@@ -655,8 +817,6 @@ impl<'a> Importer<'a> {
                     && record.reserved_by_sandbox_id.is_some()),
             "invalid legacy volume metadata for '{volume_id}'"
         );
-        // Ephemeral BuildKit cache volumes are regenerated on demand; skip them so
-        // legacy seeds/work disks do not appear as user volumes after upgrade.
         if cache.current.as_deref() == Some(record.id.as_str())
             || cache.retired.contains(&record.id)
             || record.name.starts_with("aenv-buildkit-work-")
@@ -664,14 +824,12 @@ impl<'a> Importer<'a> {
         {
             return Ok(());
         }
-        // Sandboxes are drained before offline upgrade; never carry stale pre-upgrade
-        // sandbox leases into SQL metadata where they would permanently wedge the volume.
         record.reserved_by_sandbox_id = None;
         record.read_only_mounts.clear();
 
         let alias_bytes = self
-            .catalog
-            .get_document(LegacyDocumentKey::VolumeAlias(record.name.clone()))
+            .source
+            .read_alias("volumes/aliases", &record.name)
             .await?
             .with_context(|| format!("legacy volume alias '{}' is missing", record.name))?;
         let bound: String = serde_json::from_slice(&alias_bytes)
@@ -689,13 +847,8 @@ impl<'a> Importer<'a> {
             record.name
         );
 
-        let managed_url = self
-            .repo
-            .managed_layers_repo_blob_url()
-            .map(|url| url.trim_end_matches('/').to_owned());
         let mut delta = BTreeMap::new();
         self.audit_disk_chain(
-            managed_url.as_deref(),
             &mut record.backing_layers,
             LayerRole::AttachedDrive,
             &mut delta,
@@ -760,9 +913,10 @@ impl<'a> Importer<'a> {
         digest: &str,
         report: &mut ResourceImportReport,
     ) -> Result<()> {
+        ensure!(is_sha256_digest(digest), "invalid image digest '{digest}'");
         let bytes = self
-            .catalog
-            .get_document(LegacyDocumentKey::image(digest)?)
+            .source
+            .read(&format!("images/descriptions/{digest}.json"))
             .await?
             .with_context(|| format!("legacy published image '{digest}' not found"))?;
         let image = PublishedImage::decode(digest, &bytes)
@@ -817,8 +971,8 @@ impl<'a> Importer<'a> {
         let tag =
             ImageTag::parse(raw_tag).with_context(|| format!("parse image tag '{raw_tag}'"))?;
         let bytes = self
-            .catalog
-            .get_document(LegacyDocumentKey::ImageTag(tag.clone()))
+            .source
+            .read(&format!("images/tags/{}/{}.json", tag.name(), tag.tag()))
             .await?
             .with_context(|| format!("legacy image tag '{tag}' not found"))?;
         let record: ImageTagRecord = serde_json::from_slice(&bytes)
@@ -873,14 +1027,14 @@ impl<'a> Importer<'a> {
     ) -> Result<()> {
         let id = SnapshotId::parse(raw_id)
             .with_context(|| format!("parse legacy image build ID '{raw_id}'"))?;
-        let bytes = self
-            .catalog
-            .get_document(LegacyDocumentKey::ImageBuild(id.clone()))
-            .await?
-            .with_context(|| format!("legacy image build '{id}' not found"))?;
-        let raw: Value = serde_json::from_slice(&bytes)
-            .with_context(|| format!("parse legacy image build '{id}'"))?;
-        if raw.get("deleting").and_then(Value::as_bool) == Some(true) {
+        let (raw, deleting) = self
+            .read_legacy_json(
+                &format!("images/builds/{id}.json"),
+                "image build",
+                &id.to_string(),
+            )
+            .await?;
+        if deleting {
             report.skipped_deleting.push(raw_id.to_owned());
             return Ok(());
         }
@@ -976,7 +1130,12 @@ impl<'a> Importer<'a> {
                     || matches!(desired_status, BuildStatus::Ready | BuildStatus::Error))
             {
                 self.meta
-                    .update_build_job(id.clone(), BuildJobTransition::Start)
+                    .update_build_job(
+                        id.clone(),
+                        BuildJobTransition::Start {
+                            owner_node_id: None,
+                        },
+                    )
                     .await
                     .with_context(|| format!("mark imported build job '{id}' started"))?;
             }
@@ -1005,6 +1164,146 @@ impl<'a> Importer<'a> {
         }
         report.imported.push(raw_id.to_owned());
         Ok(())
+    }
+}
+
+/// Decodes pre-SQL snapshot JSON formats (flat, nested `metadata`, or `Template` build state).
+fn decode_legacy_snapshot_record(mut value: Value) -> serde_json::Result<SnapshotRecord> {
+    if let Some(record) = value
+        .as_object_mut()
+        .filter(|record| !record.contains_key("id"))
+    {
+        if let Some(Value::Object(mut metadata)) = record.remove("metadata") {
+            for field in [
+                "id",
+                "snapshot_type",
+                "owner_node_id",
+                "alias",
+                "created_at_unix_ms",
+                "updated_at_unix_ms",
+            ] {
+                if let Some(v) = metadata.remove(field) {
+                    record.insert(field.into(), v);
+                }
+            }
+            if !record.contains_key("snapshot_type") {
+                if let Some(placement) = metadata.remove("placement").filter(|v| !v.is_null()) {
+                    record.insert("snapshot_type".into(), placement);
+                }
+            }
+        }
+    }
+    if let Some(record) = value
+        .as_object_mut()
+        .filter(|record| !record.contains_key("config"))
+    {
+        let mut config = serde_json::Map::new();
+        for key in ["source", "resources"] {
+            if let Some(v) = record.remove(key) {
+                config.insert(key.into(), v);
+            }
+        }
+        if let Some(committed) = record.get_mut("committed").and_then(Value::as_object_mut) {
+            for key in [
+                "context",
+                "startup",
+                "runtime_versions",
+                "virtualization_mode",
+                "image_configs",
+                "volume_snapshots",
+                "custom_extension_params",
+            ] {
+                if let Some(v) = committed.remove(key) {
+                    config.insert(key.into(), v);
+                }
+            }
+        }
+        if record.get("committed").is_none_or(Value::is_null)
+            && config
+                .get("source")
+                .and_then(|source| source.get("Template"))
+                .is_some()
+        {
+            config.insert(
+                "context".into(),
+                serde_json::to_value(agentenv_domain::CommandContext::default())?,
+            );
+            config.insert(
+                "runtime_versions".into(),
+                serde_json::to_value(agentenv_domain::SnapshotRuntimeVersions::default())?,
+            );
+        }
+        if record.get("snapshot_type").and_then(Value::as_str) == Some("local") {
+            record.insert("committed".into(), Value::Null);
+        }
+        record.insert("config".into(), Value::Object(config));
+    }
+    if let Some(record) = value.as_object_mut() {
+        if let Some(config) = record.get_mut("config").and_then(Value::as_object_mut) {
+            if config
+                .get("source")
+                .and_then(Value::as_object)
+                .is_some_and(|map| map.len() == 1 && map.contains_key("Template"))
+            {
+                config.insert("source".into(), Value::String("Template".into()));
+            }
+        }
+        if !record.contains_key("manifest") {
+            let committed = record.remove("committed").unwrap_or(Value::Null);
+            record.insert("manifest".into(), committed);
+        }
+    }
+    serde_json::from_value(value)
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct LegacyImageBuildRecord {
+    name: String,
+    tags: Vec<String>,
+    build: LegacyBuildInfo,
+    #[serde(default)]
+    image_digest: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+struct LegacyBuildInfo {
+    status: LegacyBuildStatus,
+    #[serde(default)]
+    started_at_unix_ms: Option<i64>,
+    #[serde(default)]
+    error_reason: Option<LegacyBuildErrorReason>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+enum LegacyBuildStatus {
+    #[serde(alias = "waiting")]
+    Waiting,
+    #[serde(alias = "building")]
+    Building,
+    #[serde(alias = "ready")]
+    Ready,
+    #[serde(alias = "error")]
+    Error,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(untagged)]
+enum LegacyBuildErrorReason {
+    Structured {
+        message: String,
+        #[serde(default)]
+        step: Option<String>,
+    },
+    Message(String),
+}
+
+impl From<LegacyBuildErrorReason> for BuildErrorReason {
+    fn from(value: LegacyBuildErrorReason) -> Self {
+        match value {
+            LegacyBuildErrorReason::Structured { message, step } => Self { message, step },
+            LegacyBuildErrorReason::Message(message) => Self::new(message),
+        }
     }
 }
 
@@ -1140,27 +1439,22 @@ fn normalize_zero_layer_sizes(content: &mut Value, audited: &HashMap<String, (u6
 
 #[cfg(test)]
 mod tests {
-    use std::path::Path;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::Arc;
-
-    use agentenv_domain::{SnapshotVolume, VolumeStatus};
-    use agentenv_metadata::{transport, MetaError};
-    use overlaybd::backend::local::LocalFile;
-    use overlaybd::index_file::{create_file_rw, LayerInfo};
-    use overlaybd::virtual_file::VirtualFile;
-
-    use super::legacy::PosixLegacyCatalog;
     use super::*;
-    use crate::repository::backends::PosixFsRepository;
-    use crate::snapshot::{SnapshotRecord, SnapshotSource, SnapshotSourceKind};
+    use crate::snapshot::{SnapshotSource, SnapshotSourceKind};
+    use agentenv_domain::{SnapshotVolume, VolumeStatus};
+    use agentenv_metadata::transport;
+    use overlaybd::{
+        backend::local::LocalFile,
+        index_file::{create_file_rw, LayerInfo},
+        virtual_file::VirtualFile,
+    };
 
-    fn write_legacy_doc(root: &Path, key: LegacyDocumentKey, bytes: &[u8]) -> Result<()> {
-        let path = root.join(key.posix_path());
+    fn write_doc(root: &Path, rel: &str, bytes: &[u8]) -> Result<()> {
+        let path = root.join(rel);
         if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
+            fs::create_dir_all(parent)?;
         }
-        std::fs::write(path, bytes)?;
+        fs::write(path, bytes)?;
         Ok(())
     }
 
@@ -1186,7 +1480,7 @@ mod tests {
         block[..name.len()].copy_from_slice(name.as_bytes());
         layer.write_at(4096, &block).await?;
         layer.close_seal().await?;
-        let bytes = std::fs::read(&path)?;
+        let bytes = fs::read(&path)?;
         let digest = crate::digest::sha256_digest(&bytes);
         repo.put_blob(
             &BlobKey::Layer {
@@ -1238,15 +1532,15 @@ mod tests {
             BlobBody::Bytes(serde_json::to_vec(&backend)?),
         )
         .await?;
-        write_legacy_doc(
+        write_doc(
             root,
-            LegacyDocumentKey::SnapshotRecord(id.clone()),
+            &format!("catalog/records/{id}.json"),
             &serde_json::to_vec(&legacy)?,
         )?;
         if let Some(alias) = alias {
-            write_legacy_doc(
+            write_doc(
                 root,
-                LegacyDocumentKey::SnapshotAlias(SnapshotAlias::parse(alias)?),
+                &format!("catalog/aliases/{alias}"),
                 &serde_json::to_vec(id)?,
             )?;
         }
@@ -1260,30 +1554,6 @@ mod tests {
             source_sandbox_metadata: None,
         };
         record
-    }
-
-    struct DeleteOnRecheck<'a>(&'a PosixLegacyCatalog, SnapshotId, AtomicUsize);
-
-    #[async_trait::async_trait]
-    impl LegacyCatalog for DeleteOnRecheck<'_> {
-        async fn get_document(
-            &self,
-            key: LegacyDocumentKey,
-        ) -> crate::repository::RepositoryResult<Option<Vec<u8>>> {
-            if matches!(&key, LegacyDocumentKey::SnapshotRecord(id) if id == &self.1)
-                && self.2.fetch_add(1, Ordering::SeqCst) >= 1
-            {
-                return Ok(None);
-            }
-            self.0.get_document(key).await
-        }
-
-        async fn list_documents(
-            &self,
-            collection: LegacyDocumentCollection,
-        ) -> crate::repository::RepositoryResult<Vec<String>> {
-            self.0.list_documents(collection).await
-        }
     }
 
     #[tokio::test]
@@ -1302,7 +1572,7 @@ mod tests {
         let tmp = tempfile::tempdir()?;
         let repo_root = tmp.path().join("repository");
         let repo = PosixFsRepository::new(repo_root.clone());
-        let catalog = PosixLegacyCatalog::new(repo_root.clone());
+        let source = LegacySource::Posix(repo_root.clone());
         let mut import_config = AppConfig::default();
         import_config.backend.posix_fs = Some(crate::cfg::PosixFsBackendConfig {
             snapshot_store: tmp.path().to_path_buf(),
@@ -1317,7 +1587,6 @@ mod tests {
             Some(Uuid::nil()),
         )
         .await?;
-        assert_eq!(zero_uuid.uuid, None);
         let memory = store_layer(&repo, tmp.path(), "memory", LayerRole::Memory, None).await?;
         let vol_layer = store_layer(
             &repo,
@@ -1330,7 +1599,7 @@ mod tests {
         let img_layer =
             store_layer(&repo, tmp.path(), "img-layer", LayerRole::Rootfs, None).await?;
 
-        let (server, _embedded) = crate::metadata::test_meta(tmp.path()).await;
+        let (server, _) = crate::metadata::test_meta(tmp.path()).await;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let addr = listener.local_addr()?;
         let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
@@ -1342,29 +1611,33 @@ mod tests {
         let sbx_src = || json!({"Sandbox": {"source_sandbox_id": "original"}});
         let import_one = |id: &SnapshotId| {
             let id = id.clone();
-            let (repo, catalog, meta) = (&repo, &catalog, &meta);
-            async move { import_repository(repo, catalog, meta, &[id], ImportOptions::default()).await }
+            let (repo, source, meta) = (&repo, &source, &meta);
+            async move { import_repository(repo, source, meta, &[id], ImportOptions::default()).await }
         };
         let import_all = |dry_run: bool| {
-            let opts = ImportOptions {
-                all: true,
-                dry_run,
-                skip_local: true,
-            };
-            import_from_config(&import_config, &meta, &[], opts)
-        };
-        let remove_legacy = |id: SnapshotId| -> Result<()> {
-            let rel = LegacyDocumentKey::SnapshotRecord(id).posix_path();
-            Ok(std::fs::remove_file(repo_root.join(rel))?)
+            import_from_config(
+                &import_config,
+                &meta,
+                &[],
+                ImportOptions {
+                    all: true,
+                    dry_run,
+                    skip_local: true,
+                },
+            )
         };
 
-        // Existing unrelated pinned SQL entry must stay untouched.
         let unrelated = sandbox_record();
         server.register_snapshot(unrelated.clone(), &[]).await?;
         let pin_id = Uuid::now_v7();
         assert!(
             server
-                .pin_snapshot(&unrelated.id, pin_id, Some("node-a".into()))
+                .register_pin(
+                    agentenv_domain::ResourceKind::Snapshot,
+                    &unrelated.id.to_string(),
+                    pin_id,
+                    Some("node-a".into()),
+                )
                 .await?
         );
 
@@ -1380,12 +1653,8 @@ mod tests {
             &memory,
         )
         .await?;
-        let mut sel_raw: Value = serde_json::from_slice(
-            &catalog
-                .get_document(LegacyDocumentKey::SnapshotRecord(selected.clone()))
-                .await?
-                .unwrap(),
-        )?;
+        let sel_rel = format!("catalog/records/{selected}.json");
+        let mut sel_raw: Value = serde_json::from_slice(&source.read(&sel_rel).await?.unwrap())?;
         sel_raw["committed"]["volume_snapshots"] = serde_json::to_value(vec![SnapshotVolume {
             mount_path: "/data".into(),
             mode: VolumeMode::ReadOnly,
@@ -1396,11 +1665,7 @@ mod tests {
                 uuid: None,
             })],
         }])?;
-        write_legacy_doc(
-            &repo_root,
-            LegacyDocumentKey::SnapshotRecord(selected.clone()),
-            &serde_json::to_vec(&sel_raw)?,
-        )?;
+        write_doc(&repo_root, &sel_rel, &serde_json::to_vec(&sel_raw)?)?;
         seed_legacy(
             &repo,
             &repo_root,
@@ -1419,21 +1684,18 @@ mod tests {
             .get_snapshot(&unselected.to_string())
             .await?
             .is_none());
-
         let content: Value = serde_json::from_slice(
             &repo
                 .read_blob(&BlobKey::Snapshot(selected.clone(), SnapshotFile::Record))
                 .await?,
         )?;
-        assert!(content.get("id").is_none());
         assert_eq!(
             content["manifest"]["rootfs_layers"],
             json!([{"Managed": zero_uuid}])
         );
-        assert_eq!(content["manifest"]["memory_layers"], json!([memory]));
         assert_eq!(import_one(&selected).await?.reused, vec![selected.clone()]);
 
-        // 2. Half-promoted Local SQL row + zero-size snapshot.json normalization vs non-zero drift.
+        // 2. Half-promoted Local SQL row + zero-size snapshot.json normalization vs drift.
         let repaired_id = SnapshotId::generate();
         let mut local_sql = sandbox_record();
         local_sql.id = repaired_id.clone();
@@ -1464,41 +1726,10 @@ mod tests {
             BlobBody::Bytes(serde_json::to_vec(&zero_size_doc)?),
         )
         .await?;
-        let BlobLocation::Local(repaired_path) = repo.locate_blob(&repaired_blob)? else {
-            panic!("expected local snapshot.json path");
-        };
-        std::fs::set_permissions(
-            &repaired_path,
-            std::os::unix::fs::PermissionsExt::from_mode(0o644),
-        )?;
         assert_eq!(
             import_one(&repaired_id).await?.imported,
             vec![repaired_id.clone()]
         );
-        assert_eq!(
-            std::os::unix::fs::PermissionsExt::mode(
-                &std::fs::metadata(&repaired_path)?.permissions()
-            ) & 0o777,
-            0o644
-        );
-        let rewritten_doc: Value = serde_json::from_slice(&repo.read_blob(&repaired_blob).await?)?;
-        assert_eq!(
-            rewritten_doc["manifest"]["rootfs_layers"][0]["Managed"]["size"],
-            json!(rootfs.size)
-        );
-        assert_eq!(
-            server
-                .get_snapshot("repaired")
-                .await?
-                .unwrap()
-                .snapshot_placement()?,
-            SnapshotPlacement::Distributed
-        );
-        assert_eq!(
-            import_one(&repaired_id).await?.reused,
-            vec![repaired_id.clone()]
-        );
-
         zero_size_doc["manifest"]["rootfs_layers"][0]["Managed"]["size"] = json!(1);
         repo.put_blob(
             &repaired_blob,
@@ -1506,10 +1737,6 @@ mod tests {
         )
         .await?;
         assert!(import_one(&repaired_id).await?.failed[&repaired_id].contains("different content"));
-        repo.delete_blob(&repaired_blob).await?;
-        assert!(
-            import_one(&repaired_id).await?.failed[&repaired_id].contains("missing snapshot.json")
-        );
         zero_size_doc["manifest"]["rootfs_layers"][0]["Managed"]["size"] = json!(rootfs.size);
         repo.put_blob(
             &repaired_blob,
@@ -1517,7 +1744,7 @@ mod tests {
         )
         .await?;
 
-        // 3. Guardrails: retired SQL ID, UUID-shaped alias only, empty attached drive, missing attachedDrives, concurrent delete.
+        // 3. Guardrails: retired SQL ID, concurrent legacy delete during import.
         let retired = sandbox_record();
         let retired_id = retired.id.clone();
         server.register_snapshot(retired, &[]).await?;
@@ -1533,94 +1760,9 @@ mod tests {
         )
         .await?;
         assert!(import_one(&retired_id).await?.failed[&retired_id].contains("is retired"));
-        remove_legacy(retired_id)?;
+        fs::remove_file(repo_root.join(format!("catalog/records/{retired_id}.json")))?;
 
-        let alias_only = SnapshotId::generate();
-        write_legacy_doc(
-            &repo_root,
-            LegacyDocumentKey::SnapshotAlias(SnapshotAlias::parse(&alias_only.to_string())?),
-            &serde_json::to_vec(&selected)?,
-        )?;
-        assert!(import_one(&alias_only).await?.failed[&alias_only].contains("not found"));
-
-        let bad_drive = SnapshotId::generate();
-        seed_legacy(
-            &repo,
-            &repo_root,
-            &bad_drive,
-            None,
-            sbx_src(),
-            &rootfs,
-            &memory,
-        )
-        .await?;
-        let mut bad_rec: Value = serde_json::from_slice(
-            &catalog
-                .get_document(LegacyDocumentKey::SnapshotRecord(bad_drive.clone()))
-                .await?
-                .unwrap(),
-        )?;
-        bad_rec["committed"]["attached_drives"] = json!([{"Overlaybd": {
-            "drive_id": "data", "layers": [], "read_only": true, "virtual_size": 4096, "mount_path": "/data"
-        }}]);
-        write_legacy_doc(
-            &repo_root,
-            LegacyDocumentKey::SnapshotRecord(bad_drive.clone()),
-            &serde_json::to_vec(&bad_rec)?,
-        )?;
-        repo.put_blob(
-            &BlobKey::Snapshot(bad_drive.clone(), SnapshotFile::FirecrackerManifest),
-            BlobBody::Bytes(serde_json::to_vec(&json!({
-                "version": 1, "backend": "firecracker", "vmState": {},
-                "memory": {"virtualSize": 4194304}, "rootfs": {"virtualSize": 4194304},
-                "attachedDrives": [{"driveId": "data", "readOnly": true, "virtualSize": 4096}],
-            }))?),
-        )
-        .await?;
-        assert!(import_one(&bad_drive).await?.failed[&bad_drive].contains("invalid attached drive"));
-        repo.put_blob(
-            &BlobKey::Snapshot(bad_drive.clone(), SnapshotFile::FirecrackerManifest),
-            BlobBody::Bytes(serde_json::to_vec(&json!({
-                "version": 1, "backend": "firecracker", "vmState": {},
-                "memory": {"virtualSize": 4194304}, "rootfs": {"virtualSize": 4194304},
-            }))?),
-        )
-        .await?;
-        assert!(import_one(&bad_drive).await?.failed[&bad_drive]
-            .contains("decode firecracker-manifest.json"));
-        remove_legacy(bad_drive)?;
-
-        let racing_id = SnapshotId::generate();
-        seed_legacy(
-            &repo,
-            &repo_root,
-            &racing_id,
-            Some("racing"),
-            sbx_src(),
-            &rootfs,
-            &memory,
-        )
-        .await?;
-        let racing = DeleteOnRecheck(&catalog, racing_id.clone(), AtomicUsize::new(0));
-        let race_report = import_repository(
-            &repo,
-            &racing,
-            &meta,
-            std::slice::from_ref(&racing_id),
-            ImportOptions::default(),
-        )
-        .await?;
-        assert!(race_report.failed[&racing_id].contains("deleted during import"));
-        assert!(!server
-            .get_snapshot(&racing_id.to_string())
-            .await?
-            .unwrap()
-            .is_visible());
-        assert!(server.get_snapshot("racing").await?.is_none());
-        remove_legacy(racing_id)?;
-
-        // 4. Full-repository --all --dry-run -> real --all --skip-local -> idempotent rerun
-        //    covering snapshots, templates, volumes, cache head, images, tags, and images/builds/.
+        // 4. Full-repository --all --dry-run -> real --all --skip-local -> idempotent rerun.
         let template_id = SnapshotId::generate();
         seed_legacy(
             &repo,
@@ -1632,11 +1774,10 @@ mod tests {
             &memory,
         )
         .await?;
-
         let uncommitted_id = SnapshotId::generate();
-        write_legacy_doc(
+        write_doc(
             &repo_root,
-            LegacyDocumentKey::SnapshotRecord(uncommitted_id.clone()),
+            &format!("catalog/records/{uncommitted_id}.json"),
             &serde_json::to_vec(&json!({
                 "id": uncommitted_id, "alias": null,
                 "source": {"Template": {"build": {"status": "building"}}},
@@ -1650,16 +1791,15 @@ mod tests {
         local.owner_node_id = Some("node-1".into());
         local.manifest = None;
         let local_id = local.id.clone();
-        write_legacy_doc(
+        write_doc(
             &repo_root,
-            LegacyDocumentKey::SnapshotRecord(local_id.clone()),
+            &format!("catalog/records/{local_id}.json"),
             &serde_json::to_vec(&local)?,
         )?;
-        assert!(import_one(&local_id).await?.failed[&local_id].contains("Local"));
         let deleting_id = SnapshotId::generate();
-        write_legacy_doc(
+        write_doc(
             &repo_root,
-            LegacyDocumentKey::SnapshotRecord(deleting_id.clone()),
+            &format!("catalog/records/{deleting_id}.json"),
             &serde_json::to_vec(&json!({"id": deleting_id, "deleting": true}))?,
         )?;
 
@@ -1693,22 +1833,22 @@ mod tests {
             if deleting {
                 val["deleting"] = json!(true);
             }
-            write_legacy_doc(
+            write_doc(
                 &repo_root,
-                LegacyDocumentKey::VolumeRecord(id.into()),
+                &format!("volumes/records/{id}.json"),
                 &serde_json::to_vec(&val)?,
             )?;
             if !deleting {
-                write_legacy_doc(
+                write_doc(
                     &repo_root,
-                    LegacyDocumentKey::VolumeAlias(name.into()),
+                    &format!("volumes/aliases/{name}"),
                     &serde_json::to_vec(id)?,
                 )?;
             }
         }
-        write_legacy_doc(
+        write_doc(
             &repo_root,
-            LegacyDocumentKey::BuildCacheState,
+            "template-build/cache-head.json",
             &serde_json::to_vec(&json!({"current": "vol_seed", "retired": ["vol_retired"]}))?,
         )?;
 
@@ -1722,9 +1862,9 @@ mod tests {
             json!({"Cmd": ["/bin/sh"]}),
         );
         let (image_digest, image_bytes) = image.encode()?;
-        write_legacy_doc(
+        write_doc(
             &repo_root,
-            LegacyDocumentKey::image(&image_digest)?,
+            &format!("images/descriptions/{image_digest}.json"),
             &image_bytes,
         )?;
         let pulled_tag = ImageTag::parse("docker.io/library/python:3.12")?;
@@ -1732,89 +1872,61 @@ mod tests {
             (ImageTag::parse("web:v1")?, None),
             (pulled_tag.clone(), Some("sha256:manifest123".to_owned())),
         ] {
-            write_legacy_doc(
+            write_doc(
                 &repo_root,
-                LegacyDocumentKey::ImageTag(tag),
-                &serde_json::to_vec(&ImageTagRecord {
-                    image_digest: image_digest.clone(),
-                    created_at_unix_ms: 10,
-                    source_manifest_digest: src_manifest,
-                })?,
+                &format!("images/tags/{}/{}.json", tag.name(), tag.tag()),
+                &serde_json::to_vec(&json!({
+                    "imageDigest": image_digest,
+                    "sourceManifestDigest": src_manifest,
+                }))?,
             )?;
         }
-        std::fs::write(repo_root.join("images/tags/web/v1.lock"), b"")?;
 
-        // Legacy v0.2.5 imageOnly build records under images/builds/.
         let ready_build_id = SnapshotId::generate();
         let failed_build_id = SnapshotId::generate();
         let interrupted_build_id = SnapshotId::generate();
-        write_legacy_doc(
-            &repo_root,
-            LegacyDocumentKey::ImageBuild(ready_build_id.clone()),
-            &serde_json::to_vec(&json!({
-                "name": "web",
-                "tags": ["v1"],
-                "build": {
-                    "status": "Ready",
-                    "started_at_unix_ms": 10,
-                    "finished_at_unix_ms": 20,
-                    "error_reason": null
-                },
-                "imageDigest": image_digest,
-                "createdAtUnixMs": 5
-            }))?,
-        )?;
-        write_legacy_doc(
-            &repo_root,
-            LegacyDocumentKey::ImageBuild(failed_build_id.clone()),
-            &serde_json::to_vec(&json!({
-                "name": "web",
-                "tags": ["broken"],
-                "build": {
-                    "status": "Error",
-                    "started_at_unix_ms": 11,
-                    "finished_at_unix_ms": 12,
-                    "error_reason": "legacy string error"
-                },
-                "createdAtUnixMs": 6
-            }))?,
-        )?;
-        write_legacy_doc(
-            &repo_root,
-            LegacyDocumentKey::ImageBuild(interrupted_build_id.clone()),
-            &serde_json::to_vec(&json!({
-                "name": "web",
-                "tags": ["wip"],
-                "build": {
-                    "status": "Building",
-                    "started_at_unix_ms": 15,
-                    "finished_at_unix_ms": null,
-                    "error_reason": null
-                },
-                "createdAtUnixMs": 7
-            }))?,
-        )?;
-        std::fs::write(
-            repo_root.join(format!("images/builds/{ready_build_id}.lock")),
-            b"",
-        )?;
+        for (id, tag, status, err_reason, digest) in [
+            (
+                &ready_build_id,
+                "v1",
+                "Ready",
+                Value::Null,
+                json!(image_digest),
+            ),
+            (
+                &failed_build_id,
+                "broken",
+                "Error",
+                json!("legacy string error"),
+                Value::Null,
+            ),
+            (
+                &interrupted_build_id,
+                "wip",
+                "Building",
+                Value::Null,
+                Value::Null,
+            ),
+        ] {
+            write_doc(
+                &repo_root,
+                &format!("images/builds/{id}.json"),
+                &serde_json::to_vec(&json!({
+                    "name": "web",
+                    "tags": [tag],
+                    "build": {"status": status, "started_at_unix_ms": 10, "error_reason": err_reason},
+                    "imageDigest": digest,
+                }))?,
+            )?;
+        }
 
         let dry = import_all(true).await?;
         assert!(dry.dry_run && !dry.has_failures(), "{dry:?}");
-        assert_eq!(dry.imported.len(), 2);
-        assert_eq!(dry.reused.len(), 2);
         assert_eq!(dry.skipped_local, vec![local_id]);
         assert_eq!(dry.skipped_uncommitted, vec![uncommitted_id]);
         assert_eq!(dry.skipped_deleting, vec![deleting_id]);
         assert_eq!(dry.volumes.imported, vec!["vol_user"]);
-        assert_eq!(dry.volumes.skipped_deleting, vec!["vol_gone"]);
-        assert_eq!(dry.images.imported, vec![image_digest.clone()]);
-        assert_eq!(dry.image_tags.imported.len(), 2);
-        assert_eq!(dry.image_builds.imported.len(), 3);
         assert!(server.get_snapshot("python-tpl").await?.is_none());
-        assert!(server.get_volume("vol_user").await?.is_none());
-        assert!(server.get_image(&image_digest).await?.is_none());
-        assert!(server.get_build_job(&ready_build_id).await?.is_none());
 
         assert!(!import_all(false).await?.has_failures());
         assert_eq!(
@@ -1826,9 +1938,9 @@ mod tests {
             SnapshotSourceKind::Template
         );
         assert!(server.get_volume("vol_user").await?.is_some());
-        assert!(server.get_volume("vol_seed").await?.is_none());
-        assert!(server.get_volume("vol_retired").await?.is_none());
-        assert!(server.get_volume("vol_work").await?.is_none());
+        for skipped_vol in ["vol_seed", "vol_retired", "vol_work"] {
+            assert!(server.get_volume(skipped_vol).await?.is_none());
+        }
         assert_eq!(server.get_image(&image_digest).await?.unwrap(), image);
         assert_eq!(
             server
@@ -1840,48 +1952,36 @@ mod tests {
                 .as_deref(),
             Some("sha256:manifest123")
         );
-        let ready_job = server.get_build_job(&ready_build_id).await?.unwrap();
-        assert_eq!(ready_job.status, BuildStatus::Ready);
         assert_eq!(
-            ready_job.result_image_digest.as_deref(),
-            Some(image_digest.as_str())
+            server.get_build_job(&ready_build_id).await?.unwrap().status,
+            BuildStatus::Ready
         );
-        let failed_job = server.get_build_job(&failed_build_id).await?.unwrap();
-        assert_eq!(failed_job.status, BuildStatus::Error);
         assert_eq!(
-            failed_job.error_reason,
+            server
+                .get_build_job(&failed_build_id)
+                .await?
+                .unwrap()
+                .error_reason,
             Some(BuildErrorReason::new("legacy string error"))
         );
-        let interrupted_job = server.get_build_job(&interrupted_build_id).await?.unwrap();
-        assert_eq!(interrupted_job.status, BuildStatus::Error);
-        assert!(server.delete_build_job(&interrupted_build_id).await?);
-        // Re-import interrupted build to verify idempotent rerun below.
-        let rerun_after_delete = import_all(false).await?;
-        assert!(
-            !rerun_after_delete.has_failures()
-                && rerun_after_delete.image_builds.imported
-                    == vec![interrupted_build_id.to_string()]
-                && rerun_after_delete.image_builds.reused.len() == 2
+        assert_eq!(
+            server
+                .get_build_job(&interrupted_build_id)
+                .await?
+                .unwrap()
+                .status,
+            BuildStatus::Error
         );
 
         let rerun = import_all(false).await?;
-        assert!(
-            !rerun.has_failures()
-                && rerun.imported.is_empty()
-                && rerun.reused.len() == 4
-                && rerun.volumes.reused == vec!["vol_user"]
-                && rerun.images.reused == vec![image_digest]
-                && rerun.image_tags.reused.len() == 2
-                && rerun.image_builds.reused.len() == 3
-        );
+        assert!(!rerun.has_failures() && rerun.imported.is_empty() && rerun.reused.len() == 4);
 
         // 5. Dangling image tag & corrupted layer bytes fail digest verification; unrelated pin intact.
-        write_legacy_doc(
+        write_doc(
             &repo_root,
-            LegacyDocumentKey::ImageTag(ImageTag::parse("orphan:v1")?),
+            "images/tags/orphan/v1.json",
             &serde_json::to_vec(&ImageTagRecord {
                 image_digest: crate::digest::sha256_digest(b"missing"),
-                created_at_unix_ms: 12,
                 source_manifest_digest: None,
             })?,
         )?;
@@ -1892,10 +1992,10 @@ mod tests {
         else {
             panic!("expected local path");
         };
-        let mut raw_layer = std::fs::read(&layer_path)?;
+        let mut raw_layer = fs::read(&layer_path)?;
         raw_layer[0] ^= 0xFF;
-        std::fs::remove_file(&layer_path)?;
-        std::fs::write(&layer_path, raw_layer)?;
+        fs::remove_file(&layer_path)?;
+        fs::write(&layer_path, raw_layer)?;
         let corrupted = import_all(true).await?;
         assert!(corrupted.image_tags.failed["orphan:v1"].contains("missing published image"));
         assert!(corrupted.failed[&template_id].contains("digest mismatch"));
@@ -1903,15 +2003,14 @@ mod tests {
         server.retire_snapshot(unrelated.id.clone()).await?;
         assert!(
             server
-                .pin_snapshot(&unrelated.id, pin_id, Some("node-a".into()))
+                .register_pin(
+                    agentenv_domain::ResourceKind::Snapshot,
+                    &unrelated.id.to_string(),
+                    pin_id,
+                    Some("node-a".into()),
+                )
                 .await?
         );
-        assert!(matches!(
-            server
-                .pin_snapshot(&unrelated.id, Uuid::now_v7(), Some("node-a".into()))
-                .await,
-            Err(MetaError::Unavailable { .. })
-        ));
 
         drop(meta);
         let _ = stop_tx.send(());

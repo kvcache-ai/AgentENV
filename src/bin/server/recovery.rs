@@ -79,10 +79,8 @@ fn validate_and_scan_stale_snapshots(config: &AppConfig) -> Result<Vec<SnapshotI
         }
     }
     let volume_state = config.home_path.join("volumes");
-    let template_builds = config.home_path.join("template-builds");
     let protected = [
         Some(volume_state.as_path()),
-        Some(template_builds.as_path()),
         Some(config.image.cache.root_dir.as_path()),
         config.firecracker.serial_dir.as_deref(),
         config

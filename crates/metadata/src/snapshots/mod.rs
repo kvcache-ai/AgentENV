@@ -1,6 +1,5 @@
-//! Snapshot directory entry types, queries, and GC pin coordination.
+//! Snapshot directory entry types and queries.
 
-mod pins;
 mod queries;
 
 use std::fmt;

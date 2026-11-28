@@ -5,9 +5,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use agentenv_domain::{
-    posix_layer_path, posix_snapshot_dir, LayerRef, ManagedLayerRef, SnapshotAlias, SnapshotId,
-    SnapshotManifest, SnapshotPlacement, SnapshotRecord, SnapshotSource, SnapshotVolume,
-    VolumeMode, VolumeRecord, VolumeStatus,
+    posix_layer_path, posix_snapshot_dir, LayerRef, ManagedLayerRef, ResourceKind, SnapshotAlias,
+    SnapshotId, SnapshotManifest, SnapshotPlacement, SnapshotRecord, SnapshotSource,
+    SnapshotVolume, VolumeMode, VolumeRecord, VolumeStatus,
 };
 use anyhow::{Context, Result};
 use async_trait::async_trait;
@@ -251,8 +251,13 @@ async fn reclaims_retired_snapshots_with_shared_layers_pins_and_id_tombstones() 
         // Active pin protects snap_a and leaf_a even after retirement.
         let pin = Uuid::now_v7();
         assert!(
-            srv.pin_snapshot(&snap_a.id, pin, Some("node-a".into()))
-                .await?
+            srv.register_pin(
+                ResourceKind::Snapshot,
+                &snap_a.id.to_string(),
+                pin,
+                Some("node-a".into()),
+            )
+            .await?
         );
         srv.retire_snapshot(snap_a.id.clone()).await?;
         srv.collect_garbage(u32::MAX).await?;
@@ -270,7 +275,8 @@ async fn reclaims_retired_snapshots_with_shared_layers_pins_and_id_tombstones() 
         assert_eq!(snap_state(&srv, &snap_a.id).await?, "retired");
 
         // Releasing pin reclaims snap_a + leaf_a, keeps mid/base and post-GC ID tombstone.
-        srv.release_snapshot_pin(&snap_a.id, pin).await?;
+        srv.release_pin(ResourceKind::Snapshot, &snap_a.id.to_string(), pin)
+            .await?;
         srv.collect_garbage(u32::MAX).await?;
         assert!(!dir_a.exists() && !leaf_a_f.exists());
         assert!(dir_b.exists() && leaf_b_f.exists() && mid_f.exists() && base_f.exists());
@@ -369,8 +375,25 @@ async fn reclaims_released_volume_heads_and_protects_shared_digests() -> Result<
         assert!(base_f.exists() && new_top_f.exists());
         assert_eq!(layer_state(&srv, &old_top).await?, "deleted");
 
-        // Deleting the volume releases its remaining head and cascades down to `base`.
+        // Active GC pin protects a deleted volume's released heads until released.
+        let vol_pin = Uuid::now_v7();
+        assert!(
+            srv.register_pin(
+                ResourceKind::Volume,
+                &vol.id,
+                vol_pin,
+                Some("node-a".into())
+            )
+            .await?
+        );
         srv.delete_volume(&vol.id).await?;
+        let pinned_delete = srv.collect_garbage(u32::MAX).await?;
+        assert_eq!(pinned_delete.reaped_heads, 0);
+        assert_eq!(pinned_delete.deleted_layers, 0);
+        assert!(new_top_f.exists() && base_f.exists());
+
+        srv.release_pin(ResourceKind::Volume, &vol.id, vol_pin)
+            .await?;
         let after_delete = srv.collect_garbage(u32::MAX).await?;
         assert_eq!(after_delete.reaped_heads, 1);
         assert_eq!(after_delete.deleted_layers, 2);

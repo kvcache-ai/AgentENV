@@ -89,11 +89,18 @@ impl Snapshots<()> for ApiImpl {
             error => SnapshotsGetResponse::Status500_ServerError(error.into_server_error_model()),
         };
 
+        let snapshot_name_filter = query_params.name.as_deref().map(|value| {
+            let unqualified = value.rsplit_once('/').map_or(value, |(_, name)| name);
+            unqualified
+                .split_once(':')
+                .map_or(unqualified, |(name, _)| name)
+                .to_owned()
+        });
         let summaries = match self
             .snapshot_manager
             .list_metadata(crate::snapshot::SnapshotListFilter::sandbox_snapshots(
                 query_params.sandbox_id.clone(),
-                query_params.name.clone(),
+                snapshot_name_filter,
             ))
             .await
         {

@@ -1,8 +1,8 @@
-//! Shared resource identity kinds for managed-layer ownership (`layer_heads`).
+//! Shared resource identity kinds for managed-layer ownership (`layer_heads`) and GC pins (`gc_pins`).
 
 use serde::{Deserialize, Serialize};
 
-/// Durable layer-bearing resource kinds tracked in `layer_heads`.
+/// Durable layer-bearing resource kinds tracked in `layer_heads` and `gc_pins`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ResourceKind {

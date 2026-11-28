@@ -10,7 +10,6 @@ use http::StatusCode;
 use crate::orchestrator::OrchestratorError;
 use crate::repository::RepositoryError;
 use crate::sandbox::custom_extension::HookStatusError;
-use crate::template::BuildServiceError;
 use crate::volume::VolumeError;
 
 /// Unified HTTP-layer API error carrying a typed status class so every handler
@@ -56,6 +55,16 @@ impl ApiError {
             current = source.source();
         }
         Self::Internal(message)
+    }
+
+    pub(super) fn from_meta_create(err: MetaError) -> Self {
+        match &err {
+            MetaError::InvalidRequest { .. }
+            | MetaError::AliasConflict { .. }
+            | MetaError::BuildConflict { .. }
+            | MetaError::SnapshotConflict { .. } => Self::BadRequest(err.to_string()),
+            _ => Self::from(err),
+        }
     }
 
     pub(super) fn status_code(&self) -> i32 {
@@ -190,30 +199,38 @@ impl From<ApiError> for models::Error {
     }
 }
 
-impl From<BuildServiceError> for ApiError {
-    fn from(error: BuildServiceError) -> Self {
-        match error {
-            BuildServiceError::InvalidInput(msg) => Self::BadRequest(msg),
-            BuildServiceError::NotFound(msg) => Self::NotFound(msg),
-            BuildServiceError::Conflict(msg) => Self::Conflict(msg),
-            BuildServiceError::TooManyRequests(msg) => Self::TooManyRequests(msg),
-            BuildServiceError::UpstreamFailed(msg) => Self::BadGateway(msg),
-            BuildServiceError::Unavailable(msg) => Self::ServiceUnavailable(msg),
-            BuildServiceError::UpstreamTimeout(msg) => Self::GatewayTimeout(msg),
-            BuildServiceError::Internal(msg) => Self::Internal(msg),
-        }
-    }
-}
-
 impl From<MetaError> for ApiError {
     fn from(err: MetaError) -> Self {
-        Self::from(BuildServiceError::from_meta(err))
+        match &err {
+            MetaError::InvalidRequest { .. } => Self::BadRequest(err.to_string()),
+            MetaError::VolumeNotFound { .. } => Self::NotFound(err.to_string()),
+            MetaError::SnapshotConflict { .. }
+            | MetaError::AliasConflict { .. }
+            | MetaError::VolumeNameConflict { .. }
+            | MetaError::VolumeReserved { .. }
+            | MetaError::BuildConflict { .. } => Self::Conflict(err.to_string()),
+            MetaError::MissingLayers { .. } | MetaError::Unavailable { .. } => {
+                Self::ServiceUnavailable(err.to_string())
+            }
+            MetaError::Backend { .. } => Self::internal_from(&err),
+        }
     }
 }
 
 impl From<&RepositoryError> for ApiError {
     fn from(err: &RepositoryError) -> Self {
-        Self::from(BuildServiceError::from_repository(err))
+        match err {
+            RepositoryError::InvalidRequest { .. } => Self::BadRequest(err.to_string()),
+            RepositoryError::SnapshotNotFound { .. }
+            | RepositoryError::ArtifactNotFound { .. }
+            | RepositoryError::ManagedLayerNotFound { .. } => Self::NotFound(err.to_string()),
+            RepositoryError::AliasConflict { .. } | RepositoryError::IntegrityMismatch { .. } => {
+                Self::Conflict(err.to_string())
+            }
+            RepositoryError::Unavailable { .. } => Self::ServiceUnavailable(err.to_string()),
+            RepositoryError::Unsupported { .. } => Self::Internal(err.to_string()),
+            RepositoryError::Backend { .. } => Self::internal_from(err),
+        }
     }
 }
 
@@ -227,6 +244,7 @@ impl From<VolumeError> for ApiError {
             | VolumeError::EmptySnapshotLayers
             | VolumeError::InvalidNextToken
             | VolumeError::InvalidPageLimit
+            | VolumeError::InvalidMount(_)
             | VolumeError::SizeLimitExceeded { .. }
             | VolumeError::SizeMismatch
             | VolumeError::TooManyMountedVolumes { .. } => Self::BadRequest(error.to_string()),

@@ -1,8 +1,5 @@
 pub(crate) mod acr;
 pub(crate) mod artifact_cache;
-pub mod backends;
-mod catalog;
-pub(crate) mod content;
 mod gc;
 mod local;
 mod manager;
@@ -13,19 +10,18 @@ mod p2p;
 mod resolver;
 mod runtime;
 pub(crate) mod startup_pack;
-mod store;
+pub(crate) mod store;
 pub mod tool;
 
 pub(crate) use crate::types::now_unix_ms;
 pub(crate) use agentenv_domain::rootfs_snapshot_image_tag;
 pub use agentenv_domain::{
     CommandContext, CommittedAttachedDrive, ExternalLayer, LayerRef, ManagedLayerRef,
-    PersistedDiskImagePublication, SnapshotAlias, SnapshotConfig, SnapshotId, SnapshotManifest,
-    SnapshotPlacement, SnapshotRecord, SnapshotRuntimeVersions, SnapshotSource, SnapshotSourceKind,
-    SnapshotVolume, StartupCommand,
+    PersistedDiskImagePublication, SnapshotAlias, SnapshotConfig, SnapshotId, SnapshotListFilter,
+    SnapshotManifest, SnapshotPlacement, SnapshotRecord, SnapshotRuntimeVersions, SnapshotSource,
+    SnapshotSourceKind, SnapshotVolume, StartupCommand,
 };
 pub use agentenv_metadata::{SnapshotEntry, SnapshotState};
-pub use catalog::SnapshotListFilter;
 pub use gc::{open_metadata, open_node_metadata, SnapshotGcStorage};
 pub(crate) use local::{create_snapshot_dir, finish_snapshot};
 pub use manager::SnapshotManager;
@@ -33,7 +29,7 @@ pub use manifest::{
     SnapshotAttachedDriveArtifacts, SnapshotMemoryArtifacts, SnapshotRootfsArtifacts,
     SnapshotRuntimeManifest, FIRECRACKER_BACKEND, SNAPSHOT_ARTIFACT_LAYOUT,
 };
-pub use resolver::RepositoryRuntimeResolver;
+pub use resolver::{build_snapshot_storage_from_config, RepositoryRuntimeResolver};
 pub use runtime::SnapshotHandle;
 pub use startup_pack::{
     drain_startup_manifest_tasks, MemoryStartupPackInfo, ResolvedStartupPack,

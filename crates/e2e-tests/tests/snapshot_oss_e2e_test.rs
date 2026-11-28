@@ -11,12 +11,11 @@ use agentenv::metadata::MetaError;
 use agentenv::p2p::{transport_from_config, P2pArtifactProviderHint, P2pTransport};
 use agentenv::repository::{Repository, RepositoryError};
 use agentenv::sandbox::SnapshotRuntimeManifest;
-use agentenv::snapshot::backends::build_snapshot_storage_from_config;
 use agentenv::snapshot::mock::{test_metadata, write_mock_built_artifacts};
 use agentenv::snapshot::{
-    LayerRef, RepositoryRuntimeResolver, SnapshotAlias, SnapshotHandle, SnapshotId,
-    SnapshotListFilter, SnapshotManager, SnapshotRuntimeVersions, SnapshotSource,
-    SNAPSHOT_ARTIFACT_LAYOUT,
+    build_snapshot_storage_from_config, LayerRef, RepositoryRuntimeResolver, SnapshotAlias,
+    SnapshotHandle, SnapshotId, SnapshotListFilter, SnapshotManager, SnapshotRuntimeVersions,
+    SnapshotSource, SNAPSHOT_ARTIFACT_LAYOUT,
 };
 use agentenv::types::SandboxResources;
 use agentenv::volume::{VolumeLeaseOp, VolumeManager, VolumeMode, VolumeRecord, VolumeStatus};

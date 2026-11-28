@@ -54,15 +54,7 @@ impl SnapshotListFilter {
         Self {
             sources: Some(vec![SnapshotSourceKind::Sandbox]),
             source_sandbox_id,
-            snapshot_id_or_alias: snapshot_id_or_alias.map(|value| {
-                let unqualified = value
-                    .rsplit_once('/')
-                    .map_or(value.as_str(), |(_, name)| name);
-                unqualified
-                    .split_once(':')
-                    .map_or(unqualified, |(name, _)| name)
-                    .to_string()
-            }),
+            snapshot_id_or_alias,
             ..Self::default()
         }
     }

@@ -203,8 +203,8 @@ across sandbox capture, publish, resolve, launch, and rebuild flows, including:
 `crates/e2e-tests/tests/snapshot_oss_e2e_test.rs` covers OSS-backed snapshot publication,
 resolution, alias cleanup, missing managed-layer failure modes, and deletion.
 
-Snapshot storage unit tests under `src/snapshot/backends/` and
-`src/snapshot/store/` cover, against a POSIX repository:
+Snapshot storage unit tests in `src/snapshot/store.rs` cover, against a POSIX
+repository:
 
 - artifact import
 - alias handling

@@ -493,7 +493,7 @@ mod tests {
         }
         let inflight_id = format!("vol_{}", uuid::Uuid::now_v7().simple());
         let inflight_dir = node_a.data_dir(&inflight_id);
-        let _inflight_guard = node_a.track_creating_backing(&inflight_id);
+        let _inflight_guard = node_a.backings.track_creating(&inflight_id);
         std::fs::create_dir_all(&inflight_dir).unwrap();
         std::fs::write(inflight_dir.join("base.commit"), b"inflight-bytes").unwrap();
 

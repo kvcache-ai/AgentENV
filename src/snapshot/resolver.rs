@@ -15,7 +15,8 @@ use super::{
     CommittedAttachedDrive, SnapshotAttachedDriveArtifacts, SnapshotHandle, SnapshotId,
     SnapshotManifest, SnapshotPlacement, SnapshotRecord, SnapshotRuntimeManifest,
 };
-use crate::image::cache::OverlaybdLayerStore;
+use crate::cfg::{AppConfig, SnapshotRepositoryBackendKind};
+use crate::image::cache::{local_image_services_from_app_config, OverlaybdLayerStore};
 use crate::layer::{LayerChain, LayerRef, LayerSource, ManagedLayerRef};
 use crate::p2p::P2pTransport;
 use crate::repository::{
@@ -25,6 +26,42 @@ use crate::repository::{
 
 const MANAGED_LAYER_RESOLVE_CONCURRENCY: usize = 16;
 
+type SnapshotStorageParts = (Arc<dyn Repository>, Arc<RepositoryRuntimeResolver>);
+
+/// Builds the configured snapshot repository and its matching runtime resolver from `config`.
+pub fn build_snapshot_storage_from_config(
+    config: &AppConfig,
+    p2p_transport: Option<Arc<dyn P2pTransport>>,
+) -> anyhow::Result<SnapshotStorageParts> {
+    use anyhow::Context as _;
+    let shared_cache_root = config.snapshot.local_root.join("cache");
+    let runtime_root = shared_cache_root.join("runtime");
+    let overlaybd_layers = local_image_services_from_app_config(config).overlaybd_layers;
+    let repository = crate::repository::open_from_config(config)?;
+    let (cache_max_size_gb, resolver_p2p) = match config.snapshot.repository_backend {
+        SnapshotRepositoryBackendKind::PosixFs => (None, None),
+        SnapshotRepositoryBackendKind::Oss => {
+            let oss_config = config
+                .backend
+                .oss
+                .as_ref()
+                .context("backend.oss config is required when repository_backend = oss")?;
+            std::fs::create_dir_all(&runtime_root)
+                .with_context(|| format!("create oss runtime root '{}'", runtime_root.display()))?;
+            (oss_config.cache_max_size_gb, p2p_transport)
+        }
+    };
+    let cache = LocalArtifactCache::new(shared_cache_root, cache_max_size_gb)?;
+    let runtime_resolver = Arc::new(RepositoryRuntimeResolver::new(
+        Arc::clone(&repository),
+        cache,
+        runtime_root,
+        overlaybd_layers,
+        resolver_p2p,
+    ));
+    Ok((repository, runtime_resolver))
+}
+
 /// Resolves committed snapshots stored in one repository into node-local runnable handles.
 pub struct RepositoryRuntimeResolver {
     repository: Arc<dyn Repository>,
@@ -32,8 +69,6 @@ pub struct RepositoryRuntimeResolver {
     pub(super) runtime_root: PathBuf,
     pub(super) store: Arc<dyn OverlaybdLayerStore>,
     p2p_transport: Option<Arc<dyn P2pTransport>>,
-    #[cfg(test)]
-    test_consume_enabled: Option<bool>,
 }
 
 impl RepositoryRuntimeResolver {
@@ -50,15 +85,7 @@ impl RepositoryRuntimeResolver {
             runtime_root,
             store,
             p2p_transport,
-            #[cfg(test)]
-            test_consume_enabled: None,
         }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn with_test_consume_enabled(mut self, enabled: bool) -> Self {
-        self.test_consume_enabled = Some(enabled);
-        self
     }
 
     fn layer_chain(
@@ -323,8 +350,6 @@ impl RepositoryRuntimeResolver {
             .snapshot
             .memory_startup_pack
             .consume_enabled;
-        #[cfg(test)]
-        let consume_enabled = self.test_consume_enabled.unwrap_or(consume_enabled);
         let info = committed.memory_startup.as_ref();
         let key = BlobKey::Snapshot(id.clone(), SnapshotFile::StartupManifest);
         let source = match self.repository.locate_blob(&key).ok()? {

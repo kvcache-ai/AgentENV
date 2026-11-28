@@ -134,21 +134,6 @@ pub(crate) async fn restore_missing_managed_layers(
     Ok(())
 }
 
-/// Stores the node-local layers described by an OverlayBD image config into
-/// `repository`'s shared `managed-layers/` store and returns their references.
-#[cfg(test)]
-pub(crate) async fn store_disk_layers<R>(
-    repository: &R,
-    image_config_path: &Path,
-) -> RepositoryResult<Vec<LayerRef>>
-where
-    R: Repository + ?Sized,
-{
-    store_disk_layers_with_uploads(repository, image_config_path)
-        .await
-        .map(|(layers, _)| layers)
-}
-
 /// Uploads and deduplicates OverlayBD [`LayerChain`] layers into a
 /// [`Repository`], retaining any temporary prepared upload files for
 /// post-commit consumers (such as P2P announcement).
@@ -454,7 +439,7 @@ mod tests {
         )
         .expect("write image config");
 
-        let layers = store_disk_layers(&EmptyRepository, &image)
+        let (layers, _) = store_disk_layers_with_uploads(&EmptyRepository, &image)
             .await
             .expect("derive layers");
         assert_eq!(

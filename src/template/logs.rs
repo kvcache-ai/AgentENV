@@ -130,25 +130,7 @@ impl BuildLogSession {
 
 impl BuildLogs {
     pub(crate) fn start(&self, id: SnapshotId, repository: Arc<dyn Repository>) -> BuildLogSession {
-        self.start_inner(id, repository, Duration::from_secs(1))
-    }
-
-    #[cfg(test)]
-    pub(crate) fn start_with_flush_interval(
-        &self,
-        id: SnapshotId,
-        repository: Arc<dyn Repository>,
-        flush_interval: Duration,
-    ) -> BuildLogSession {
-        self.start_inner(id, repository, flush_interval)
-    }
-
-    fn start_inner(
-        &self,
-        id: SnapshotId,
-        repository: Arc<dyn Repository>,
-        flush_interval: Duration,
-    ) -> BuildLogSession {
+        let flush_interval = Duration::from_secs(1);
         let buffer = Arc::new(Mutex::new(Buffer::default()));
         self.buffers
             .lock()

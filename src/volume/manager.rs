@@ -1,6 +1,4 @@
 use std::path::{Path, PathBuf};
-#[cfg(test)]
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -16,6 +14,7 @@ use super::error::VolumeError;
 use crate::layer::{LayerRef, PreparedLayerUpload};
 use crate::metadata::{commit_with_layer_restore, MetaClient, MetaError};
 use crate::repository::{Repository, RepositoryError};
+use crate::types::ExtraDrive;
 
 pub const DEFAULT_VOLUME_SIZE_MB: u64 = 64 * 1024;
 pub const DEFAULT_VOLUME_PAGE_SIZE: usize = 100;
@@ -56,12 +55,10 @@ impl Default for VolumeLimits {
 
 #[derive(Clone)]
 pub struct VolumeManager {
-    backings: LocalVolumeBackingStore,
+    pub(super) backings: LocalVolumeBackingStore,
     repository: Arc<dyn Repository>,
     meta: MetaClient,
     limits: VolumeLimits,
-    #[cfg(test)]
-    fail_catalog: Arc<AtomicBool>,
 }
 
 impl VolumeManager {
@@ -86,22 +83,7 @@ impl VolumeManager {
             repository,
             meta,
             limits,
-            #[cfg(test)]
-            fail_catalog: Arc::new(AtomicBool::new(false)),
         })
-    }
-
-    #[cfg(test)]
-    pub(crate) fn set_fail_catalog_for_test(&self, fail: bool) {
-        self.fail_catalog.store(fail, Ordering::SeqCst);
-    }
-
-    #[cfg(test)]
-    pub(super) fn track_creating_backing(
-        &self,
-        volume_id: &str,
-    ) -> super::backing::CreatingBackingGuard<'_> {
-        self.backings.track_creating(volume_id)
     }
 
     /// Removes node-local backing directories under `<volumes>/data/<id>` whose
@@ -197,16 +179,6 @@ impl VolumeManager {
         })
     }
 
-    fn check_catalog_fault(&self) -> Result<(), VolumeError> {
-        #[cfg(test)]
-        if self.fail_catalog.load(Ordering::SeqCst) {
-            return Err(VolumeError::Storage(
-                "injected volume catalog failure".to_owned(),
-            ));
-        }
-        Ok(())
-    }
-
     pub fn limits(&self) -> VolumeLimits {
         self.limits
     }
@@ -259,6 +231,37 @@ impl VolumeManager {
         self.backings
             .materialize(self.repository.as_ref(), &record)
             .await
+    }
+
+    /// Materializes `record`'s backing on this node and builds its runtime [`ExtraDrive`].
+    pub async fn prepare_mount_drive(
+        &self,
+        record: &VolumeRecord,
+        mount_path: PathBuf,
+    ) -> Result<ExtraDrive, VolumeError> {
+        let image_config_path = self
+            .backings
+            .materialize(self.repository.as_ref(), record)
+            .await?
+            .ok_or_else(|| {
+                VolumeError::Storage(format!("volume {} has no backing image", record.id))
+            })?;
+        let virtual_size = record
+            .size_mb
+            .checked_mul(1024 * 1024)
+            .ok_or_else(|| VolumeError::InvalidMount("volume size is too large".to_owned()))?;
+        let drive = ExtraDrive::try_new_overlaybd_with_mount_path(
+            record.id.clone(),
+            image_config_path,
+            record.mode == VolumeMode::ReadOnly,
+            mount_path,
+            None::<PathBuf>,
+        )
+        .and_then(|drive| drive.try_with_virtual_size(virtual_size))
+        .map_err(|error| VolumeError::InvalidMount(error.to_string()))?;
+        let snapshot_output_dir =
+            (record.mode == VolumeMode::Exclusive).then(|| self.data_dir(&record.id));
+        Ok(drive.with_volume_snapshot_output_dir(snapshot_output_dir))
     }
 
     pub async fn create(
@@ -325,7 +328,7 @@ impl VolumeManager {
         self.persist_catalog(record, &[]).await
     }
 
-    async fn validate_new_volume(&self, name: &str, size_mb: u64) -> Result<(), VolumeError> {
+    fn validate_volume_params(&self, name: &str, size_mb: u64) -> Result<(), VolumeError> {
         validate_name(name)?;
         if size_mb == 0 {
             return Err(VolumeError::InvalidSize);
@@ -335,6 +338,11 @@ impl VolumeManager {
                 max_size_mb: self.limits.max_size_mb,
             });
         }
+        Ok(())
+    }
+
+    async fn validate_new_volume(&self, name: &str, size_mb: u64) -> Result<(), VolumeError> {
+        self.validate_volume_params(name, size_mb)?;
         match self.get(name).await {
             Ok(_) => Err(VolumeError::NameConflict(name.to_owned())),
             Err(VolumeError::NotFound(_)) => Ok(()),
@@ -503,7 +511,7 @@ impl VolumeManager {
         if backing_layers.is_empty() {
             return Err(VolumeError::EmptySnapshotLayers);
         }
-        self.validate_new_volume(&name, size_mb).await?;
+        self.validate_volume_params(&name, size_mb)?;
 
         let record = VolumeRecord {
             id: format!("vol_{}", Uuid::now_v7().simple()),
@@ -560,6 +568,15 @@ impl VolumeManager {
 
     pub async fn reserve(&self, reference: &str, owner: &str) -> Result<(), VolumeError> {
         let record = self.get(reference).await?;
+        self.reserve_record(&record, owner).await
+    }
+
+    /// Reserves an already-fetched [`VolumeRecord`] without an extra metadata lookup.
+    pub async fn reserve_record(
+        &self,
+        record: &VolumeRecord,
+        owner: &str,
+    ) -> Result<(), VolumeError> {
         match record.status {
             VolumeStatus::Uploading => return Err(VolumeError::Uploading(record.id.clone())),
             VolumeStatus::Failed => return Err(VolumeError::Failed(record.id.clone())),
@@ -588,7 +605,6 @@ impl VolumeManager {
         new_owner: Option<&str>,
         volume_ids: &[String],
     ) -> Result<(), VolumeError> {
-        self.check_catalog_fault()?;
         for volume_id in volume_ids {
             let op = match new_owner {
                 Some(to) => VolumeLeaseOp::Transfer {
@@ -622,7 +638,6 @@ impl VolumeManager {
         owner: &str,
         volume_ids: &[String],
     ) -> Result<(), VolumeError> {
-        self.check_catalog_fault()?;
         for volume_id in volume_ids {
             let mut record = self.get(volume_id).await?;
             if record.reserved_by_sandbox_id.as_deref() == Some(owner) {
@@ -630,6 +645,42 @@ impl VolumeManager {
                 self.persist_catalog(&record, &[]).await?;
             }
         }
+        Ok(())
+    }
+
+    async fn recover_backing_record(
+        &self,
+        owner: &str,
+        record: &mut VolumeRecord,
+    ) -> Result<(), VolumeError> {
+        if self.local_backing(record).await.is_some() {
+            return Ok(());
+        }
+        let path = self.data_dir(&record.id).join("image.json");
+        let exists = tokio::fs::try_exists(&path)
+            .await
+            .map_err(|error| VolumeError::Storage(error.to_string()))?;
+        if !exists {
+            record.status = VolumeStatus::Failed;
+            if let Err(error) = self.persist_catalog(record, &[]).await {
+                warn!(
+                    volume_id = %record.id,
+                    %error,
+                    "failed to persist volume failure status"
+                );
+            }
+            warn!(
+                volume_id = %record.id,
+                path = %path.display(),
+                "reserved volume backing is missing"
+            );
+            return Err(VolumeError::Storage(format!(
+                "local backing for reserved volume '{}' is missing",
+                record.id
+            )));
+        }
+        debug!(volume_id = %record.id, %owner, "volume backing recovered");
+        self.backings.cache(record, path).await;
         Ok(())
     }
 
@@ -641,35 +692,8 @@ impl VolumeManager {
     ) -> Result<(), VolumeError> {
         for volume_id in volume_ids {
             let mut record = self.get(volume_id).await?;
-            if record.reserved_by_sandbox_id.as_deref() != Some(owner) {
-                continue;
-            }
-            if self.local_backing(&record).await.is_none() {
-                let path = self.data_dir(&record.id).join("image.json");
-                let exists = tokio::fs::try_exists(&path)
-                    .await
-                    .map_err(|error| VolumeError::Storage(error.to_string()))?;
-                if !exists {
-                    record.status = VolumeStatus::Failed;
-                    if let Err(error) = self.persist_catalog(&record, &[]).await {
-                        warn!(
-                            volume_id = %record.id,
-                            %error,
-                            "failed to persist volume failure status"
-                        );
-                    }
-                    warn!(
-                        volume_id = %record.id,
-                        path = %path.display(),
-                        "reserved volume backing is missing"
-                    );
-                    return Err(VolumeError::Storage(format!(
-                        "local backing for reserved volume '{}' is missing",
-                        record.id
-                    )));
-                }
-                debug!(volume_id = %record.id, %owner, "volume backing recovered");
-                self.backings.cache(&record, path).await;
+            if record.reserved_by_sandbox_id.as_deref() == Some(owner) {
+                self.recover_backing_record(owner, &mut record).await?;
             }
         }
         Ok(())
@@ -680,12 +704,15 @@ impl VolumeManager {
         owner: &str,
         volume_ids: &[String],
     ) -> Result<(), VolumeError> {
-        self.recover_backings(owner, volume_ids).await?;
+        let mut owned = Vec::with_capacity(volume_ids.len());
         for volume_id in volume_ids {
             let mut record = self.get(volume_id).await?;
-            if record.reserved_by_sandbox_id.as_deref() != Some(owner) {
-                continue;
+            if record.reserved_by_sandbox_id.as_deref() == Some(owner) {
+                self.recover_backing_record(owner, &mut record).await?;
+                owned.push(record);
             }
+        }
+        for mut record in owned {
             // Publish the state transition before uploading any writable
             // upper layer so other nodes cannot mount stale content.
             record.status = VolumeStatus::Uploading;
@@ -800,7 +827,6 @@ impl VolumeManager {
         record: &VolumeRecord,
         uploads: &[PreparedLayerUpload],
     ) -> Result<(), VolumeError> {
-        self.check_catalog_fault()?;
         let managed = managed_layers(&record.backing_layers);
         commit_with_layer_restore(
             self.repository.as_ref(),

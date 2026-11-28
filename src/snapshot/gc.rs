@@ -7,8 +7,8 @@ use agentenv_metadata::{GcStorage, MetaClient, MetaServer};
 use anyhow::Context;
 use async_trait::async_trait;
 
-use super::content::{delete_snapshot_artifacts, read_snapshot_content};
-use crate::cfg::{AppConfig, MetadataStoreConfig, RepositoryStorageConfig};
+use super::store::{delete_snapshot_artifacts, read_snapshot_content};
+use crate::cfg::{AppConfig, MetadataStoreConfig};
 use crate::repository::Repository;
 
 /// Opens the configured metadata service for a Node, applying embedded SQLite
@@ -42,15 +42,7 @@ pub struct SnapshotGcStorage(pub Arc<dyn Repository>);
 
 impl SnapshotGcStorage {
     pub fn open(config: &AppConfig) -> anyhow::Result<Arc<dyn GcStorage>> {
-        Self::open_from_storage_config(&config.repository_storage_config())
-    }
-
-    pub fn open_from_storage_config(
-        config: &RepositoryStorageConfig,
-    ) -> anyhow::Result<Arc<dyn GcStorage>> {
-        Ok(Arc::new(Self(crate::repository::open_from_storage_config(
-            config,
-        )?)))
+        Ok(Arc::new(Self(crate::repository::open_from_config(config)?)))
     }
 }
 

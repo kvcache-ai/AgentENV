@@ -6,9 +6,7 @@ use agentenv_domain::{
 };
 
 use crate::db::{is_unique_violation, DbRow, DbTx, MetaSqlExt, Sql};
-use crate::layers::{
-    attach_layers, collect_disk_relations, now_unix_ms, release_owner_heads, sync_owner_heads,
-};
+use crate::layers::{attach_layers, collect_disk_relations, release_owner_heads, sync_owner_heads};
 use crate::{MetaError, MetaResult, MetaServer};
 
 const COLS: &str =
@@ -173,8 +171,8 @@ impl MetaServer {
             let inserted = tx
                 .execute(
                     Sql::new(
-                        "INSERT INTO volumes (volume_id, name, mode, size_mb, status, backing_layers_json, reserved_by, ro_mounts_json, created_at, updated_at)
-                         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $9)",
+                        "INSERT INTO volumes (volume_id, name, mode, size_mb, status, backing_layers_json, reserved_by, ro_mounts_json)
+                         VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
                     )
                     .bind(&record.id)
                     .bind(&record.name)
@@ -183,8 +181,7 @@ impl MetaServer {
                     .bind(record.status.as_str())
                     .bind(&backing_layers_json)
                     .bind(record.reserved_by_sandbox_id.as_deref())
-                    .bind(&ro_mounts_json)
-                    .bind(now_unix_ms()),
+                    .bind(&ro_mounts_json),
                 )
                 .await;
             if let Err(error) = inserted {
@@ -266,13 +263,12 @@ impl MetaServer {
             tx.execute(
                 Sql::new(
                     "UPDATE volumes
-                     SET status = $2, backing_layers_json = $3, updated_at = $4
+                     SET status = $2, backing_layers_json = $3
                      WHERE volume_id = $1",
                 )
                 .bind(&next.id)
                 .bind(next.status.as_str())
-                .bind(&backing_layers_json)
-                .bind(now_unix_ms()),
+                .bind(&backing_layers_json),
             )
             .await
             .meta_err("update volume")?;
@@ -394,13 +390,12 @@ impl MetaServer {
             tx.execute(
                 Sql::new(
                     "UPDATE volumes
-                     SET reserved_by = $2, ro_mounts_json = $3, updated_at = $4
+                     SET reserved_by = $2, ro_mounts_json = $3
                      WHERE volume_id = $1",
                 )
                 .bind(volume_id)
                 .bind(vol.reserved_by_sandbox_id.as_deref())
-                .bind(&ro_mounts_json)
-                .bind(now_unix_ms()),
+                .bind(&ro_mounts_json),
             )
             .await
             .meta_err("replace volume owner")?;

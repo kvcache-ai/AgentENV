@@ -1,13 +1,13 @@
 mod admin;
 mod attached_drives;
 pub(crate) mod auth;
+pub(crate) mod buildkit;
 mod error;
-pub(crate) mod image_build;
 mod images;
 mod pagination;
 mod sandbox;
 mod snapshots;
-mod template;
+pub(crate) mod template;
 mod template_helpers;
 mod volumes;
 
@@ -23,7 +23,7 @@ use crate::observability::ObservabilityService;
 use crate::orchestrator::Orchestrator;
 use crate::repository::RepositoryError;
 use crate::snapshot::SnapshotManager;
-use crate::template::BuildService;
+use crate::template::TemplateBuilder;
 use crate::volume::VolumeManager;
 use agentenv_http_server::apis;
 use agentenv_http_server::models;
@@ -59,13 +59,14 @@ impl From<crate::logging::LogLevel> for models::LogLevel {
 pub struct ApiImpl {
     orchestrator: Arc<Orchestrator>,
     snapshot_manager: Arc<SnapshotManager>,
+    template_builder: TemplateBuilder,
     image_resolver: Arc<ImageResolver>,
     volume_manager: Arc<VolumeManager>,
-    build_service: Arc<BuildService>,
     observability: Option<Arc<ObservabilityService>>,
     proxy_client: ProxyClient,
     sandbox_proxy_domains: Vec<String>,
     api_key: ApiKey,
+    builds: Arc<buildkit::BuildState>,
 }
 
 impl ApiImpl {
@@ -73,9 +74,9 @@ impl ApiImpl {
     pub fn new(
         orchestrator: Arc<Orchestrator>,
         snapshot_manager: Arc<SnapshotManager>,
+        template_builder: TemplateBuilder,
         image_resolver: Arc<ImageResolver>,
         volume_manager: Arc<VolumeManager>,
-        build_service: Arc<BuildService>,
         observability: Option<Arc<ObservabilityService>>,
         sandbox_proxy_domains: Vec<String>,
         api_key: ApiKey,
@@ -83,13 +84,14 @@ impl ApiImpl {
         Self {
             orchestrator,
             snapshot_manager,
+            template_builder,
             image_resolver,
             volume_manager,
-            build_service,
             observability,
             proxy_client: build_proxy_client(),
             sandbox_proxy_domains,
             api_key,
+            builds: Arc::new(buildkit::BuildState::default()),
         }
     }
 
@@ -113,18 +115,8 @@ impl ApiImpl {
         Arc::clone(&self.snapshot_manager)
     }
 
-    pub(crate) fn build_service(&self) -> &Arc<BuildService> {
-        &self.build_service
-    }
-
-    #[cfg(test)]
     pub(super) fn meta(&self) -> &agentenv_metadata::MetaClient {
-        self.build_service.meta()
-    }
-
-    #[cfg(test)]
-    pub(super) fn set_build_service(&mut self, service: Arc<BuildService>) {
-        self.build_service = service;
+        self.snapshot_manager.meta()
     }
 
     /// Returns the optional observability service backing node/admin
