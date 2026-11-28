@@ -3,10 +3,9 @@ use std::sync::Arc;
 
 use anyhow::Result;
 
-use super::backends::build_snapshot_storage_from_config;
 use super::{
-    RepositoryRuntimeResolver, SnapshotGcStorage, SnapshotManager, SnapshotRuntimeManifest,
-    SNAPSHOT_ARTIFACT_LAYOUT,
+    build_snapshot_storage_from_config, RepositoryRuntimeResolver, SnapshotGcStorage,
+    SnapshotManager, SnapshotRuntimeManifest, SNAPSHOT_ARTIFACT_LAYOUT,
 };
 use crate::repository::Repository;
 

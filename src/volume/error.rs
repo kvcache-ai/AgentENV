@@ -32,6 +32,8 @@ pub enum VolumeError {
     InvalidNextToken,
     #[error("volume page limit must be greater than zero")]
     InvalidPageLimit,
+    #[error("{0}")]
+    InvalidMount(String),
     #[error("volume catalog storage failed: {0}")]
     Storage(String),
 }

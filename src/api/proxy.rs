@@ -1849,7 +1849,7 @@ mod tests {
         let (_meta_server, snapshot_manager) = test_snapshot_manager(root.path()).await;
         let snapshot_manager = Arc::new(snapshot_manager);
         let meta = snapshot_manager.meta().clone();
-        let template_builder = Arc::new(TemplateBuilder::new());
+        let template_builder = TemplateBuilder::new();
         let image_resolver = Arc::new(
             ImageResolver::new(&AppConfig::default())
                 .with_repository(snapshot_manager.repository(), meta.clone()),
@@ -1863,20 +1863,12 @@ mod tests {
             .await
             .unwrap(),
         );
-        let build_service = Arc::new(crate::template::BuildService::new(
-            Arc::clone(&orchestrator),
-            Arc::clone(&snapshot_manager),
-            template_builder,
-            Arc::clone(&image_resolver),
-            Arc::clone(&volume_manager),
-            meta,
-        ));
         Arc::new(ApiImpl::new(
             orchestrator,
             snapshot_manager,
+            template_builder,
             image_resolver,
             volume_manager,
-            build_service,
             None,
             domains,
             ApiKey::new(api_key).unwrap(),

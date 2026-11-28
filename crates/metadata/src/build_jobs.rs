@@ -9,21 +9,21 @@ use crate::db::{DbRow, MetaSqlExt, Sql};
 use crate::layers::now_unix_ms;
 use crate::{MetaError, MetaResult, MetaServer};
 
-const COLS: &str = "build_id, status, target_json, result_image_digest, error_message, error_step, started_at, finished_at, created_at, updated_at";
+const COLS: &str = "build_id, status, owner_node_id, target_json, result_image_digest, error_message, error_step, finished_at, created_at, updated_at";
 
 fn decode_build_job(row: DbRow) -> MetaResult<BuildJobRecord> {
-    let step = row.get(5)?;
+    let step = row.get(6)?;
     Ok(BuildJobRecord {
         build_id: row.snapshot_id(0)?,
         status: BuildStatus::parse(&row.get::<String>(1)?)
             .map_err(|e| MetaError::backend("decode build status", e))?,
-        target: serde_json::from_str(&row.get::<String>(2)?)
+        owner_node_id: row.get(2)?,
+        target: serde_json::from_str(&row.get::<String>(3)?)
             .map_err(|e| MetaError::backend("decode build target", e))?,
-        result_image_digest: row.get(3)?,
+        result_image_digest: row.get(4)?,
         error_reason: row
-            .get::<Option<String>>(4)?
+            .get::<Option<String>>(5)?
             .map(|message| BuildErrorReason { message, step }),
-        started_at_unix_ms: row.get(6)?,
         finished_at_unix_ms: row.get(7)?,
         created_at_unix_ms: row.get(8)?,
         updated_at_unix_ms: row.get(9)?,
@@ -86,6 +86,24 @@ impl MetaServer {
             .transpose()
     }
 
+    pub async fn list_building_jobs(&self, owner_node_id: &str) -> MetaResult<Vec<BuildJobRecord>> {
+        if owner_node_id.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.database
+            .fetch_all(
+                Sql::new(format!(
+                    "SELECT {COLS} FROM build_jobs WHERE status = 'building' AND owner_node_id = $1"
+                ))
+                .bind(owner_node_id),
+            )
+            .await
+            .meta_err("list building jobs")?
+            .into_iter()
+            .map(decode_build_job)
+            .collect()
+    }
+
     pub async fn update_build_job(
         &self,
         build_id: &SnapshotId,
@@ -93,15 +111,22 @@ impl MetaServer {
     ) -> MetaResult<Option<BuildJobRecord>> {
         let now = now_unix_ms();
         let (sql, ctx) = match &transition {
-            BuildJobTransition::Start => (
-                Sql::new(format!(
-                    "UPDATE build_jobs SET status = 'building', started_at = $2, updated_at = $2
-                     WHERE build_id = $1 AND status = 'waiting' RETURNING {COLS}"
-                ))
-                .bind(build_id)
-                .bind(now),
-                "start build job",
-            ),
+            BuildJobTransition::Start { owner_node_id } => {
+                let owner = owner_node_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                (
+                    Sql::new(format!(
+                        "UPDATE build_jobs SET status = 'building', owner_node_id = $2, updated_at = $3
+                         WHERE build_id = $1 AND status = 'waiting' RETURNING {COLS}"
+                    ))
+                    .bind(build_id)
+                    .bind(owner)
+                    .bind(now),
+                    "start build job",
+                )
+            }
             BuildJobTransition::Finish { image_digest } => {
                 if let Some(digest) = image_digest.as_deref() {
                     if !is_sha256_digest(digest) {
@@ -113,7 +138,8 @@ impl MetaServer {
                 (
                     Sql::new(format!(
                         "UPDATE build_jobs
-                         SET status = 'ready', result_image_digest = COALESCE($2, result_image_digest),
+                         SET status = 'ready', owner_node_id = NULL,
+                             result_image_digest = COALESCE($2, result_image_digest),
                              error_message = NULL, error_step = NULL,
                              finished_at = COALESCE(finished_at, $3), updated_at = $3
                          WHERE build_id = $1 AND status IN ('waiting', 'building') RETURNING {COLS}"
@@ -127,7 +153,8 @@ impl MetaServer {
             BuildJobTransition::Fail { reason } => (
                 Sql::new(format!(
                     "UPDATE build_jobs
-                     SET status = 'error', error_message = $2, error_step = $3, finished_at = $4, updated_at = $4
+                     SET status = 'error', owner_node_id = NULL,
+                         error_message = $2, error_step = $3, finished_at = $4, updated_at = $4
                      WHERE build_id = $1 AND status IN ('waiting', 'building') RETURNING {COLS}"
                 ))
                 .bind(build_id)

@@ -1,31 +1,66 @@
 use std::time::SystemTime;
 
+use agentenv_domain::{
+    BuildErrorReason, BuildJobRecord, BuildJobTransition, BuildStatus, BuildTarget,
+    SnapshotSourceKind,
+};
+use agentenv_http_server::{apis::templates::*, models, types::Nullable};
 use async_trait::async_trait;
 use axum_extra::extract::CookieJar;
 use chrono::TimeZone;
 use headers::Host;
 use http::Method;
+use tokio::sync::oneshot;
+use tracing::{info, warn, Instrument};
 
-use agentenv_domain::{BuildJobRecord, BuildStatus, BuildTarget};
-use agentenv_http_server::apis::templates::*;
-use agentenv_http_server::models;
-use agentenv_http_server::types::Nullable;
+use super::{
+    buildkit::BuildKind,
+    error::ApiError,
+    pagination::PaginationCursor,
+    template_helpers::{
+        template_build_spec_from_start_request, template_build_start_base_source,
+        template_registry_auth, TemplateBuildBaseSource,
+    },
+    ApiImpl,
+};
+use crate::{
+    cfg::ConfigManager,
+    image::{oci_image::RegistryAuth, ResolvedBlockImage},
+    logging::LogLevel,
+    repository::RepositoryError,
+    snapshot::{SnapshotAlias, SnapshotId, SnapshotListFilter, SnapshotRecord, SnapshotSource},
+    template::{
+        logs::{delete_build_logs, read_build_logs, BuildLogEntry},
+        TemplateBuildError, TemplateBuildSpec,
+    },
+    types::{ImageName, ImageTag, SandboxId, SandboxResources, DEFAULT_IMAGE_TAG},
+};
 
-use super::error::ApiError;
-use super::pagination::PaginationCursor;
-use super::template_helpers::{
-    template_build_spec_from_start_request, template_build_start_base_source,
-    template_build_target_from_v3_request, template_registry_auth,
-};
-use super::ApiImpl;
-use crate::snapshot::{
-    SnapshotAlias, SnapshotId, SnapshotListFilter, SnapshotRecord, SnapshotSource,
-};
-use crate::template::{
-    image_build::{CreateImageBuildRequest, StartImageBuildRequest},
-    logs::BuildLogEntry,
-    BuildLogQuery, BuildLogSource, BuildLookup,
-};
+pub(super) enum BuildLookup {
+    Job(BuildJobRecord),
+    ReadyTemplate(SnapshotId),
+}
+
+impl BuildLookup {
+    pub(super) fn id(&self) -> &SnapshotId {
+        match self {
+            Self::Job(job) => &job.build_id,
+            Self::ReadyTemplate(id) => id,
+        }
+    }
+}
+
+pub(super) fn parse_matching_build_id(
+    template_id: &str,
+    build_id: &str,
+    mismatch_error: impl FnOnce() -> ApiError,
+    invalid_error: impl FnOnce() -> ApiError,
+) -> Result<SnapshotId, ApiError> {
+    if template_id != build_id {
+        return Err(mismatch_error());
+    }
+    SnapshotId::parse(build_id).map_err(|_| invalid_error())
+}
 
 fn build_status_response(status: BuildStatus) -> models::TemplateBuildStatus {
     match status {
@@ -51,17 +86,12 @@ fn build_record_names(record: &SnapshotRecord) -> Vec<String> {
         .unwrap_or_else(|| vec![record.id.to_string()])
 }
 
-fn build_record_envd_version(record: &SnapshotRecord) -> String {
-    record
+fn template_from_record(record: SnapshotRecord) -> models::Template {
+    let envd_version = record
         .manifest
         .as_ref()
         .map(|_| record.config.runtime_versions.envd_version.clone())
-        .unwrap_or_else(|| "unknown".to_string())
-}
-
-fn template_from_record(record: SnapshotRecord) -> models::Template {
-    let created_at = datetime_from_unix_ms(record.created_at_unix_ms);
-    let updated_at = datetime_from_unix_ms(record.updated_at_unix_ms);
+        .unwrap_or_else(|| "unknown".to_string());
     models::Template::new(
         record.id.to_string(),
         record.id.to_string(),
@@ -70,30 +100,24 @@ fn template_from_record(record: SnapshotRecord) -> models::Template {
         record.config.resources.disk_size_mib,
         true,
         build_record_names(&record),
-        created_at,
-        updated_at,
+        datetime_from_unix_ms(record.created_at_unix_ms),
+        datetime_from_unix_ms(record.updated_at_unix_ms),
         Nullable::Null,
         0,
         1,
-        build_record_envd_version(&record),
+        envd_version,
         models::TemplateBuildStatus::Ready,
     )
 }
 
 fn template_build_from_record(record: &SnapshotRecord) -> models::TemplateBuild {
-    let created_at = datetime_from_unix_ms(record.created_at_unix_ms);
     let updated_at = datetime_from_unix_ms(record.updated_at_unix_ms);
-    let build_id = *record.id.as_uuid();
-    let finished_at = match &record.config.source {
-        SnapshotSource::Template => Some(updated_at),
-        SnapshotSource::Sandbox { .. } => None,
-    };
     models::TemplateBuild {
-        build_id,
+        build_id: *record.id.as_uuid(),
         status: models::TemplateBuildStatus::Ready,
-        created_at,
+        created_at: datetime_from_unix_ms(record.created_at_unix_ms),
         updated_at,
-        finished_at,
+        finished_at: matches!(record.config.source, SnapshotSource::Template).then_some(updated_at),
         cpu_count: record.config.resources.cpu_count,
         memory_mb: record.config.resources.memory_mib,
         disk_size_mb: Some(record.config.resources.disk_size_mib),
@@ -105,17 +129,15 @@ fn template_build_from_record(record: &SnapshotRecord) -> models::TemplateBuild 
 }
 
 fn template_build_from_job(job: &BuildJobRecord) -> models::TemplateBuild {
-    let created_at = datetime_from_unix_ms(job.created_at_unix_ms);
-    let updated_at = datetime_from_unix_ms(job.updated_at_unix_ms);
     let resources = match &job.target {
         BuildTarget::Template { resources, .. } => *resources,
-        BuildTarget::Image { .. } => crate::types::SandboxResources::default(),
+        BuildTarget::Image { .. } => SandboxResources::default(),
     };
     models::TemplateBuild {
         build_id: *job.build_id.as_uuid(),
         status: build_status_response(job.status),
-        created_at,
-        updated_at,
+        created_at: datetime_from_unix_ms(job.created_at_unix_ms),
+        updated_at: datetime_from_unix_ms(job.updated_at_unix_ms),
         finished_at: job.finished_at_unix_ms.map(datetime_from_unix_ms),
         cpu_count: resources.cpu_count,
         memory_mb: resources.memory_mib,
@@ -124,67 +146,15 @@ fn template_build_from_job(job: &BuildJobRecord) -> models::TemplateBuild {
     }
 }
 
-fn template_with_builds_from_job(
-    job: &BuildJobRecord,
-    limit: Option<u32>,
-    next_token: Option<&str>,
-) -> models::TemplateWithBuilds {
-    let mut builds = if next_token.is_some() {
-        Vec::new()
-    } else {
-        vec![template_build_from_job(job)]
-    };
-    if let Some(limit) = limit {
-        builds.truncate(limit as usize);
+impl From<BuildLogEntry> for models::BuildLogEntry {
+    fn from(entry: BuildLogEntry) -> Self {
+        Self {
+            timestamp: entry.timestamp,
+            message: entry.message,
+            step: entry.step,
+            level: entry.level.into(),
+        }
     }
-    let names = match &job.target {
-        BuildTarget::Template {
-            alias: Some(alias), ..
-        } => vec![alias.to_string()],
-        _ => vec![job.build_id.to_string()],
-    };
-    models::TemplateWithBuilds::new(
-        job.build_id.to_string(),
-        true,
-        names,
-        datetime_from_unix_ms(job.created_at_unix_ms),
-        datetime_from_unix_ms(job.updated_at_unix_ms),
-        Nullable::Null,
-        0,
-        builds,
-    )
-}
-
-fn template_build_info_from_record(record: SnapshotRecord) -> models::TemplateBuildInfo {
-    models::TemplateBuildInfo::new(
-        Vec::new(),
-        Vec::new(),
-        record.id.to_string(),
-        record.id.to_string(),
-        models::TemplateBuildStatus::Ready,
-    )
-}
-
-fn template_build_info_from_job(job: BuildJobRecord) -> models::TemplateBuildInfo {
-    let id = job.build_id.to_string();
-    let mut info = models::TemplateBuildInfo::new(
-        Vec::new(),
-        Vec::new(),
-        id.clone(),
-        id,
-        build_status_response(job.status),
-    );
-    if let Some(error_reason) = job.error_reason {
-        info.reason = Some(models::BuildStatusReason {
-            message: error_reason.message,
-            step: error_reason.step,
-            log_entries: None,
-        });
-    }
-    if job.status == BuildStatus::Ready {
-        info.image_digest = job.result_image_digest;
-    }
-    info
 }
 
 fn v2_start_build_error(err: ApiError) -> V2TemplatesTemplateIdBuildsBuildIdPostResponse {
@@ -201,31 +171,492 @@ fn v2_start_build_error(err: ApiError) -> V2TemplatesTemplateIdBuildsBuildIdPost
     }
 }
 
-impl From<BuildLogEntry> for models::BuildLogEntry {
-    fn from(entry: BuildLogEntry) -> Self {
-        Self {
-            timestamp: entry.timestamp,
-            message: entry.message,
-            step: entry.step,
-            level: entry.level.into(),
+impl ApiImpl {
+    pub(super) async fn build_lookup_id(&self, id: &SnapshotId) -> Result<BuildLookup, ApiError> {
+        let id_str = id.to_string();
+        if let Some(job) = self.meta().get_build_job(id.clone()).await? {
+            if job.status == BuildStatus::Building {
+                if let Some(entry) = self
+                    .snapshot_manager
+                    .get_metadata(&id_str)
+                    .await
+                    .map_err(|err| ApiError::from_snapshot_manager(&err))?
+                {
+                    if entry.source_kind == SnapshotSourceKind::Template {
+                        return Ok(BuildLookup::ReadyTemplate(entry.id));
+                    }
+                }
+            }
+            return Ok(BuildLookup::Job(job));
         }
+        if let Some(entry) = self
+            .snapshot_manager
+            .get_metadata(&id_str)
+            .await
+            .map_err(|err| ApiError::from_snapshot_manager(&err))?
+        {
+            if entry.source_kind == SnapshotSourceKind::Template {
+                return Ok(BuildLookup::ReadyTemplate(entry.id));
+            }
+        }
+        Err(ApiError::not_found("template build not found"))
+    }
+
+    async fn build_lookup(&self, template: &str, build: &str) -> Result<BuildLookup, ApiError> {
+        let id = parse_matching_build_id(
+            template,
+            build,
+            || ApiError::not_found("build not found for template"),
+            || ApiError::bad_request("invalid buildID"),
+        )?;
+        self.build_lookup_id(&id).await
+    }
+
+    pub(super) async fn delete_template_ref(&self, template_ref: &str) -> Result<(), ApiError> {
+        let parsed_id = SnapshotId::parse(template_ref).ok();
+        if let Some(id) = parsed_id.as_ref() {
+            if self.builds.blocks_delete(id) {
+                return Err(ApiError::conflict(
+                    "template build is active; cancel the builder or wait for it to finish",
+                ));
+            }
+        }
+
+        let entry = match self.snapshot_manager.get_metadata(template_ref).await {
+            Ok(Some(entry)) if self.builds.blocks_delete(&entry.id) => {
+                return Err(ApiError::conflict(
+                    "template build is active; cancel the builder or wait for it to finish",
+                ));
+            }
+            Err(err) => return Err(ApiError::from_reusable_snapshot_manager(&err)),
+            Ok(entry) => entry,
+        };
+
+        if let Some(entry) = entry {
+            let deleted_id = entry.id;
+            self.snapshot_manager
+                .delete_id(deleted_id.clone())
+                .await
+                .map_err(|err| ApiError::from_reusable_snapshot_manager(&err))?;
+            self.meta().delete_build_job(deleted_id.clone()).await?;
+            self.cleanup_build_logs(&deleted_id).await;
+            return Ok(());
+        }
+
+        if let Some(id) = parsed_id {
+            if let Some(job) = self.meta().get_build_job(id.clone()).await? {
+                self.meta().delete_build_job(id.clone()).await?;
+                if matches!(job.target, BuildTarget::Template { .. }) {
+                    self.snapshot_manager
+                        .delete_id(id.clone())
+                        .await
+                        .map_err(|err| ApiError::from_reusable_snapshot_manager(&err))?;
+                }
+            } else {
+                self.snapshot_manager
+                    .delete_id(id.clone())
+                    .await
+                    .map_err(|err| ApiError::from_reusable_snapshot_manager(&err))?;
+            }
+            self.cleanup_build_logs(&id).await;
+        }
+        Ok(())
+    }
+
+    async fn cleanup_build_logs(&self, id: &SnapshotId) {
+        self.builds.logs.remove(id);
+        let _ = delete_build_logs(self.snapshot_manager.repository().as_ref(), id).await;
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn query_build_logs(
+        &self,
+        id: &SnapshotId,
+        offset: usize,
+        cursor: Option<i64>,
+        limit: usize,
+        backward: bool,
+        level: Option<LogLevel>,
+        source: Option<models::LogsSource>,
+        reason_step: Option<&str>,
+    ) -> Result<(Vec<BuildLogEntry>, Option<Vec<BuildLogEntry>>), ApiError> {
+        if limit > 100 {
+            return Err(ApiError::bad_request("limit must be between 0 and 100"));
+        }
+        if limit == 0 && reason_step.is_none() {
+            return Ok((Vec::new(), None));
+        }
+        let temporary = (source != Some(models::LogsSource::LogsSourcePersistent))
+            .then(|| self.builds.logs.temporary(id))
+            .flatten();
+        let entries = match temporary {
+            Some(entries) => entries,
+            None if source == Some(models::LogsSource::LogsSourceTemporary) => Vec::new(),
+            None => read_build_logs(self.snapshot_manager.repository().as_ref(), id)
+                .await
+                .map_err(|err| ApiError::from(&err))?,
+        };
+        let reason_logs = reason_step.map(|step| {
+            entries
+                .iter()
+                .filter(|entry| {
+                    entry.step.as_deref() == Some(step) && entry.level >= LogLevel::Warn
+                })
+                .take(100)
+                .cloned()
+                .collect()
+        });
+        if limit == 0 {
+            return Ok((Vec::new(), reason_logs));
+        }
+        let mut page = entries;
+        if backward {
+            page.reverse();
+        }
+        let logs = page
+            .into_iter()
+            .filter(|entry| {
+                level.is_none_or(|lvl| entry.level >= lvl)
+                    && cursor.is_none_or(|cur| {
+                        let boundary = chrono::DateTime::from_timestamp_millis(cur)
+                            .unwrap_or(chrono::DateTime::<chrono::Utc>::MAX_UTC);
+                        if backward {
+                            entry.timestamp <= boundary
+                        } else {
+                            entry.timestamp >= boundary
+                        }
+                    })
+            })
+            .skip(offset)
+            .take(limit)
+            .collect();
+        Ok((logs, reason_logs))
+    }
+
+    async fn create_build_job(
+        &self,
+        body: &models::TemplateBuildRequestV3,
+    ) -> Result<BuildJobRecord, ApiError> {
+        let tags = body.tags.as_deref().unwrap_or_default();
+        let target = if body.image_only == Some(true) {
+            let name = body
+                .name
+                .as_deref()
+                .ok_or_else(|| ApiError::bad_request("image name must be provided"))?;
+            if body.cpu_count.is_some() || body.memory_mb.is_some() {
+                return Err(ApiError::bad_request(
+                    "cpuCount and memoryMB do not apply to imageOnly builds",
+                ));
+            }
+            let (name, inline_tag) = match name.split_once(':') {
+                Some((name, tag)) => (name, Some(tag)),
+                None => (name, None),
+            };
+            let name =
+                ImageName::parse(name).map_err(|err| ApiError::bad_request(err.to_string()))?;
+            let mut resolved_tags = Vec::new();
+            for tag in inline_tag
+                .into_iter()
+                .chain(tags.iter().map(String::as_str))
+            {
+                let tag = ImageTag::new(&name, tag)
+                    .map_err(|err| ApiError::bad_request(err.to_string()))?;
+                if !resolved_tags.iter().any(|existing| existing == tag.tag()) {
+                    resolved_tags.push(tag.tag().to_owned());
+                }
+            }
+            if resolved_tags.is_empty() {
+                resolved_tags.push(DEFAULT_IMAGE_TAG.to_owned());
+            }
+            BuildTarget::Image {
+                name: name.to_string(),
+                tags: resolved_tags,
+            }
+        } else {
+            let name = body
+                .name
+                .as_deref()
+                .ok_or_else(|| ApiError::bad_request("template name must be provided"))?;
+            if name.contains(':') {
+                return Err(ApiError::bad_request(
+                    "template name tags are not supported yet",
+                ));
+            }
+            if !tags.is_empty() {
+                return Err(ApiError::bad_request("template tags are not supported yet"));
+            }
+            let alias =
+                SnapshotAlias::parse(name).map_err(|err| ApiError::bad_request(err.to_string()))?;
+            let config = ConfigManager::global_config();
+            let cpu_count = body.cpu_count.unwrap_or(config.machine.vcpu_count);
+            let memory_mib = body.memory_mb.unwrap_or(config.machine.mem_size_mib);
+            if cpu_count == 0 || memory_mib == 0 {
+                return Err(ApiError::bad_request(
+                    "cpuCount and memoryMB must be greater than 0",
+                ));
+            }
+            if let Some(existing) = self
+                .snapshot_manager
+                .get_metadata(alias.as_ref())
+                .await
+                .map_err(|err| ApiError::from_snapshot_manager(&err))?
+            {
+                return Err(ApiError::bad_request(format!(
+                    "alias '{alias}' already points to '{}'",
+                    existing.id
+                )));
+            }
+            BuildTarget::Template {
+                alias: Some(alias),
+                resources: SandboxResources {
+                    cpu_count,
+                    memory_mib,
+                    disk_size_mib: 0,
+                },
+            }
+        };
+
+        let build_id = SnapshotId::generate();
+        let job = self
+            .meta()
+            .create_build_job(build_id.clone(), target)
+            .await
+            .map_err(ApiError::from_meta_create)?;
+        if let BuildTarget::Image { name, tags } = &job.target {
+            info!(%build_id, image = %name, ?tags, "image build created");
+        }
+        Ok(job)
+    }
+
+    async fn start_steps_build(
+        &self,
+        template_id: &str,
+        build_id: &str,
+        base_source: TemplateBuildBaseSource,
+        registry_auth: Option<RegistryAuth>,
+        mut spec: TemplateBuildSpec,
+    ) -> Result<(), ApiError> {
+        let id = parse_matching_build_id(
+            template_id,
+            build_id,
+            || {
+                ApiError::bad_request(
+                    "templateID and buildID must match in AgentENV compatibility mode",
+                )
+            },
+            || ApiError::bad_request(format!("invalid buildID: {build_id}")),
+        )?;
+        let session = self.builds.reserve(id.clone(), BuildKind::Steps)?;
+        let api = self.clone();
+        let template_id = template_id.to_owned();
+        let (sender, receiver) = oneshot::channel();
+        tokio::spawn(async move {
+            let result: Result<(), ApiError> = async {
+                let (alias, resources) = match api.meta().get_build_job(id.clone()).await? {
+                    Some(BuildJobRecord {
+                        target: BuildTarget::Template { alias, resources },
+                        ..
+                    }) => (alias, resources),
+                    _ => {
+                        return Err(ApiError::not_found(format!(
+                            "template {template_id} not found"
+                        )))
+                    }
+                };
+                spec = spec.resources(resources.cpu_count, resources.memory_mib);
+                if let Some(alias) = alias {
+                    spec = spec.alias(alias.to_string());
+                }
+                let started = api
+                    .meta()
+                    .update_build_job(
+                        id.clone(),
+                        BuildJobTransition::Start {
+                            owner_node_id: api.start_owner_node_id(),
+                        },
+                    )
+                    .await?;
+                if started.is_none() {
+                    return Err(ApiError::bad_request("template build has already started"));
+                }
+                let logs = api
+                    .builds
+                    .logs
+                    .start(id.clone(), api.snapshot_manager.repository());
+                let spec = spec.with_logger(logs.logger.clone());
+                let sandbox_id = SandboxId::parse_str(&id.to_string()).expect("build ID is a UUID");
+                api.orchestrator.register_template_build(sandbox_id).await;
+                let worker_api = api.clone();
+                let worker_id = id.clone();
+                let worker_session = session.clone();
+                tokio::spawn(async move {
+                    let span = tracing::info_span!("template_build", build_id = %worker_id);
+                    async move {
+                        let work = worker_api.run_steps_build(
+                            &worker_id,
+                            base_source,
+                            registry_auth,
+                            spec,
+                        );
+                        worker_api
+                            .supervise_build(&worker_id, &worker_session, logs, work)
+                            .await;
+                    }
+                    .instrument(span)
+                    .await;
+                });
+                Ok(())
+            }
+            .await;
+            if result.is_err() {
+                api.builds.remove(&id);
+            }
+            let _ = sender.send(result);
+        });
+        receiver
+            .await
+            .map_err(|error| ApiError::internal(error.to_string()))?
+    }
+
+    async fn run_steps_build(
+        &self,
+        build_id: &SnapshotId,
+        base_source: TemplateBuildBaseSource,
+        registry_auth: Option<RegistryAuth>,
+        spec: TemplateBuildSpec,
+    ) -> Result<(), BuildErrorReason> {
+        info!(%build_id, "template build started");
+        match base_source {
+            source
+            @ (TemplateBuildBaseSource::DefaultImage | TemplateBuildBaseSource::Image(_)) => {
+                let requested_image = match source {
+                    TemplateBuildBaseSource::Image(image) => Some(image),
+                    _ => None,
+                };
+                let resolved_rootfs = self
+                    .resolve_template_rootfs_image(
+                        requested_image.as_deref(),
+                        registry_auth.as_ref(),
+                    )
+                    .await
+                    .map_err(|err| {
+                        warn!(%build_id, reason = %err.message(), "template build failed while resolving the base image");
+                        BuildErrorReason::new(err.into_message())
+                    })?;
+                info!(%build_id, requested_image, "template build base image resolved");
+                let spec = spec
+                    .with_resolved_root_image(
+                        resolved_rootfs.overlaybd_config_path,
+                        resolved_rootfs.raw_config,
+                    )
+                    .with_base_context(resolved_rootfs.base_context.into());
+                self.template_builder
+                    .build_and_publish_with_id(
+                        self.snapshot_manager.as_ref(),
+                        build_id.clone(),
+                        spec,
+                    )
+                    .await
+                    .map_err(|error| handle_steps_build_error(build_id, None, &error))?;
+            }
+            TemplateBuildBaseSource::Template(alias) => {
+                let base_runnable = match self.snapshot_manager.load_runnable(alias.as_ref()).await
+                {
+                    Ok(Some(runnable)) => runnable,
+                    Ok(None) => {
+                        warn!(%build_id, base_template = %alias, "template build failed while resolving the base template");
+                        return Err(BuildErrorReason::new(format!(
+                            "template alias not found: {alias}"
+                        )));
+                    }
+                    Err(err) => {
+                        warn!(%build_id, base_template = %alias, error = %format_args!("{err:#}"), "template build failed while loading the base template");
+                        return Err(BuildErrorReason::new(
+                            ApiError::from_snapshot_manager(&err).into_message(),
+                        ));
+                    }
+                };
+                info!(%build_id, base_template = %alias, base_snapshot_id = %base_runnable.id, "template build base template resolved");
+                self.template_builder
+                    .build_from_snapshot_and_publish(
+                        self.snapshot_manager.as_ref(),
+                        spec,
+                        build_id.clone(),
+                        &base_runnable,
+                    )
+                    .await
+                    .map_err(|error| handle_steps_build_error(build_id, Some(&alias), &error))?;
+            }
+        }
+        if let Err(error) = self
+            .meta()
+            .update_build_job(
+                build_id.clone(),
+                BuildJobTransition::Finish { image_digest: None },
+            )
+            .await
+        {
+            warn!(%build_id, %error, "failed to mark template build job ready");
+        }
+        Ok(())
+    }
+
+    #[tracing::instrument(skip(self, registry_auth))]
+    async fn resolve_template_rootfs_image(
+        &self,
+        requested_image: Option<&str>,
+        registry_auth: Option<&RegistryAuth>,
+    ) -> Result<ResolvedBlockImage, ApiError> {
+        let image_ref = requested_image
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .unwrap_or_else(|| self.image_resolver.default_image());
+        self.image_resolver
+            .resolve_with_registry_auth(image_ref, registry_auth)
+            .await
+            .map_err(|err| {
+                if err.is_user_error() {
+                    ApiError::bad_request(format!("{err:#}"))
+                } else {
+                    ApiError::internal(format!("{err:#}"))
+                }
+            })
     }
 }
 
-impl From<BuildLookup> for models::TemplateBuildInfo {
-    fn from(lookup: BuildLookup) -> Self {
-        match lookup {
-            BuildLookup::Job(job) => template_build_info_from_job(job),
-            BuildLookup::ReadyTemplate(record) => template_build_info_from_record(*record),
+fn handle_steps_build_error(
+    build_id: &SnapshotId,
+    base_template: Option<&SnapshotAlias>,
+    err: &TemplateBuildError,
+) -> BuildErrorReason {
+    match err {
+        TemplateBuildError::InvalidInput(reason) => BuildErrorReason::new(reason.clone()),
+        TemplateBuildError::Failed(reason) => reason.clone(),
+        TemplateBuildError::Repository(repo) => {
+            if !matches!(
+                repo,
+                RepositoryError::InvalidRequest { .. }
+                    | RepositoryError::AliasConflict { .. }
+                    | RepositoryError::IntegrityMismatch { .. }
+            ) {
+                warn!(
+                    %build_id,
+                    base_template = base_template.map(AsRef::as_ref),
+                    error = %repo,
+                    "template build publication failed"
+                );
+            }
+            BuildErrorReason::new(repo.to_string())
         }
-    }
-}
-
-fn build_log_source_from_model(source: Option<models::LogsSource>) -> BuildLogSource {
-    match source {
-        Some(models::LogsSource::LogsSourceTemporary) => BuildLogSource::Temporary,
-        Some(models::LogsSource::LogsSourcePersistent) => BuildLogSource::Persistent,
-        None => BuildLogSource::Any,
+        TemplateBuildError::Internal(source) => {
+            warn!(
+                %build_id,
+                base_template = base_template.map(AsRef::as_ref),
+                error = %format_args!("{source:#}"),
+                "template build failed"
+            );
+            BuildErrorReason::new("template build failed while running the build sandbox")
+        }
     }
 }
 
@@ -243,17 +674,10 @@ impl Templates<()> for ApiImpl {
         body: &models::TemplateBuilderRequest,
     ) -> Result<TemplatesTemplateIdBuildsBuildIdBuilderPutResponse, ()> {
         use TemplatesTemplateIdBuildsBuildIdBuilderPutResponse::*;
-        let request = StartImageBuildRequest {
-            start_cmd: body.start_cmd.clone(),
-            ready_cmd: body.ready_cmd.clone(),
-            timeout_secs: body.timeout,
-        };
         Ok(
             match self
-                .build_service
-                .start_image_build(&path.template_id, &path.build_id, request)
+                .start_buildkit_build(&path.template_id, &path.build_id, body)
                 .await
-                .map_err(ApiError::from)
             {
                 Ok(image) => Status202_BuilderPreparationAccepted {
                     x_agentenv_build_id: Some(path.build_id.clone()),
@@ -283,10 +707,8 @@ impl Templates<()> for ApiImpl {
         use TemplatesTemplateIdBuildsBuildIdBuilderDeleteResponse::*;
         Ok(
             match self
-                .build_service
-                .cancel_image_build(&path.template_id, &path.build_id)
+                .cancel_buildkit_build(&path.template_id, &path.build_id)
                 .await
-                .map_err(ApiError::from)
             {
                 Ok(()) => Status204_BuilderReleased,
                 Err(err) => match err {
@@ -340,22 +762,20 @@ impl Templates<()> for ApiImpl {
         _claims: &Self::Claims,
         _query_params: &models::TemplatesGetQueryParams,
     ) -> Result<TemplatesGetResponse, ()> {
-        let records = match self
+        match self
             .snapshot_manager
             .list(SnapshotListFilter::templates())
             .await
         {
-            Ok(records) => records,
-            Err(err) => {
-                return Ok(TemplatesGetResponse::Status500_ServerError(
-                    ApiError::from_snapshot_manager(&err).into_server_error_model(),
-                ));
-            }
-        };
-
-        let out = records.into_iter().map(template_from_record).collect();
-
-        Ok(TemplatesGetResponse::Status200_SuccessfullyReturnedAllTemplates(out))
+            Ok(records) => Ok(
+                TemplatesGetResponse::Status200_SuccessfullyReturnedAllTemplates(
+                    records.into_iter().map(template_from_record).collect(),
+                ),
+            ),
+            Err(err) => Ok(TemplatesGetResponse::Status500_ServerError(
+                ApiError::from_snapshot_manager(&err).into_server_error_model(),
+            )),
+        }
     }
 
     async fn v2_templates_get(
@@ -416,27 +836,23 @@ impl Templates<()> for ApiImpl {
             },
         );
 
-        let records = match self
+        match self
             .snapshot_manager
             .list(SnapshotListFilter::by_ids(
                 page.items.into_iter().map(|entry| entry.id),
             ))
             .await
         {
-            Ok(records) => records,
-            Err(err) => {
-                return Ok(V2TemplatesGetResponse::Status500_ServerError(
-                    ApiError::from_snapshot_manager(&err).into_server_error_model(),
-                ));
-            }
-        };
-
-        Ok(
-            V2TemplatesGetResponse::Status200_SuccessfullyReturnedAllTemplates {
-                body: records.into_iter().map(template_from_record).collect(),
-                x_next_token: page.next_token,
-            },
-        )
+            Ok(records) => Ok(
+                V2TemplatesGetResponse::Status200_SuccessfullyReturnedAllTemplates {
+                    body: records.into_iter().map(template_from_record).collect(),
+                    x_next_token: page.next_token,
+                },
+            ),
+            Err(err) => Ok(V2TemplatesGetResponse::Status500_ServerError(
+                ApiError::from_snapshot_manager(&err).into_server_error_model(),
+            )),
+        }
     }
 
     async fn templates_template_id_builds_build_id_status_get(
@@ -449,74 +865,78 @@ impl Templates<()> for ApiImpl {
         query_params: &models::TemplatesTemplateIdBuildsBuildIdStatusGetQueryParams,
     ) -> Result<TemplatesTemplateIdBuildsBuildIdStatusGetResponse, ()> {
         use TemplatesTemplateIdBuildsBuildIdStatusGetResponse as Response;
-        match self
-            .build_service
+        let lookup = match self
             .build_lookup(&path_params.template_id, &path_params.build_id)
             .await
-            .map_err(ApiError::from)
         {
-            Ok(record) => {
-                let id = record.id().clone();
-                let mut info = models::TemplateBuildInfo::from(record);
-                info.log_entries = match self
-                    .build_service
-                    .query_build_logs(
-                        &id,
-                        BuildLogQuery {
-                            offset: query_params.logs_offset.unwrap_or(0) as usize,
-                            cursor: None,
-                            limit: query_params.limit.unwrap_or(100) as usize,
-                            backward: false,
-                            level: query_params.level.map(Into::into),
-                            source: BuildLogSource::Any,
-                        },
-                    )
-                    .await
-                    .map_err(ApiError::from)
-                {
-                    Ok(entries) => entries.into_iter().map(Into::into).collect(),
-                    Err(error) => {
-                        return Ok(error.client_or_server_response(
-                            Response::Status400_BadRequest,
-                            Response::Status500_ServerError,
-                        ));
-                    }
-                };
-                if let Some(step) = info.reason.as_ref().and_then(|reason| reason.step.clone()) {
-                    let reason_logs = match self
-                        .build_service
-                        .query_build_reason_logs(&id, &step)
-                        .await
-                        .map_err(ApiError::from)
-                    {
-                        Ok(entries) => entries.into_iter().map(Into::into).collect(),
-                        Err(error) => {
-                            return Ok(Response::Status500_ServerError(
-                                error.into_server_error_model(),
-                            ));
-                        }
-                    };
-                    if let Some(reason) = &mut info.reason {
-                        reason.log_entries = Some(reason_logs);
-                    }
-                }
-                if self.build_service.is_starting(&path_params.build_id) {
-                    info.status = models::TemplateBuildStatus::Waiting;
-                } else if info.status == models::TemplateBuildStatus::Ready
-                    && self.build_service.is_finishing(&path_params.build_id)
-                {
-                    // A sequential CLI build must observe the newly published cache seed.
-                    info.status = models::TemplateBuildStatus::Building;
-                    info.image_digest = None;
-                }
-                Ok(Response::Status200_SuccessfullyReturnedTheTemplate(info))
+            Ok(lookup) => lookup,
+            Err(error) => {
+                return Ok(match error {
+                    ApiError::BadRequest(_) => Response::Status400_BadRequest(error.into_model()),
+                    ApiError::NotFound(_) => Response::Status404_NotFound(error.into_model()),
+                    other => Response::Status500_ServerError(other.into_server_error_model()),
+                });
             }
-            Err(error) => Ok(match error {
-                ApiError::BadRequest(_) => Response::Status400_BadRequest(error.into_model()),
-                ApiError::NotFound(_) => Response::Status404_NotFound(error.into_model()),
-                other => Response::Status500_ServerError(other.into_server_error_model()),
-            }),
+        };
+
+        let (id, mut status, mut image_digest, error_reason) = match lookup {
+            BuildLookup::Job(job) => (
+                job.build_id,
+                job.status,
+                (job.status == BuildStatus::Ready)
+                    .then_some(job.result_image_digest)
+                    .flatten(),
+                job.error_reason,
+            ),
+            BuildLookup::ReadyTemplate(id) => (id, BuildStatus::Ready, None, None),
+        };
+        self.builds
+            .project_status(&id, &mut status, &mut image_digest);
+
+        let id_str = id.to_string();
+        let mut info = models::TemplateBuildInfo::new(
+            Vec::new(),
+            Vec::new(),
+            id_str.clone(),
+            id_str,
+            build_status_response(status),
+        );
+        if let Some(reason) = error_reason {
+            info.reason = Some(models::BuildStatusReason {
+                message: reason.message,
+                step: reason.step,
+                log_entries: None,
+            });
         }
+        info.image_digest = image_digest;
+
+        let reason_step = info.reason.as_ref().and_then(|r| r.step.clone());
+        let (log_entries, reason_logs) = match self
+            .query_build_logs(
+                &id,
+                query_params.logs_offset.unwrap_or(0) as usize,
+                None,
+                query_params.limit.unwrap_or(100) as usize,
+                false,
+                query_params.level.map(Into::into),
+                None,
+                reason_step.as_deref(),
+            )
+            .await
+        {
+            Ok(result) => result,
+            Err(error) => {
+                return Ok(error.client_or_server_response(
+                    Response::Status400_BadRequest,
+                    Response::Status500_ServerError,
+                ));
+            }
+        };
+        info.log_entries = log_entries.into_iter().map(Into::into).collect();
+        if let (Some(reason), Some(reason_logs)) = (&mut info.reason, reason_logs) {
+            reason.log_entries = Some(reason_logs.into_iter().map(Into::into).collect());
+        }
+        Ok(Response::Status200_SuccessfullyReturnedTheTemplate(info))
     }
 
     async fn templates_template_id_builds_build_id_logs_get(
@@ -531,7 +951,6 @@ impl Templates<()> for ApiImpl {
         use TemplatesTemplateIdBuildsBuildIdLogsGetResponse as Response;
         let result: Result<Vec<models::BuildLogEntry>, ApiError> = async {
             let record = self
-                .build_service
                 .build_lookup(&path_params.template_id, &path_params.build_id)
                 .await?;
             let cursor = query_params
@@ -539,19 +958,16 @@ impl Templates<()> for ApiImpl {
                 .map(i64::try_from)
                 .transpose()
                 .map_err(|_| ApiError::bad_request("cursor exceeds int64 range"))?;
-            let entries = self
-                .build_service
+            let (entries, _) = self
                 .query_build_logs(
                     record.id(),
-                    BuildLogQuery {
-                        offset: 0,
-                        cursor,
-                        limit: query_params.limit.unwrap_or(100) as usize,
-                        backward: query_params.direction
-                            == Some(models::LogsDirection::LogsDirectionBackward),
-                        level: query_params.level.map(Into::into),
-                        source: build_log_source_from_model(query_params.source),
-                    },
+                    0,
+                    cursor,
+                    query_params.limit.unwrap_or(100) as usize,
+                    query_params.direction == Some(models::LogsDirection::LogsDirectionBackward),
+                    query_params.level.map(Into::into),
+                    query_params.source,
+                    None,
                 )
                 .await?;
             Ok(entries.into_iter().map(Into::into).collect())
@@ -576,26 +992,21 @@ impl Templates<()> for ApiImpl {
         _cookies: &CookieJar,
         _claims: &Self::Claims,
         path_params: &models::TemplatesTemplateIdDeletePathParams,
-        // The type hint only guides upstream request routing; the API
-        // semantics do not depend on it.
         _query_params: &models::TemplatesTemplateIdDeleteQueryParams,
     ) -> Result<TemplatesTemplateIdDeleteResponse, ()> {
         use TemplatesTemplateIdDeleteResponse as Response;
-        match self
-            .build_service
-            .delete_template(&path_params.template_id)
-            .await
-            .map_err(ApiError::from)
-        {
-            Ok(()) => Ok(Response::Status204_TheTemplateWasDeletedSuccessfully),
-            Err(error) => Ok(match error {
-                ApiError::Conflict(_) => Response::Status409_Conflict(error.into_model()),
-                ApiError::ServiceUnavailable(_) => {
-                    Response::Status503_ServiceUnavailable(error.into_model())
-                }
-                other => Response::Status500_ServerError(other.into_server_error_model()),
-            }),
-        }
+        Ok(
+            match self.delete_template_ref(&path_params.template_id).await {
+                Ok(()) => Response::Status204_TheTemplateWasDeletedSuccessfully,
+                Err(error) => match error {
+                    ApiError::Conflict(_) => Response::Status409_Conflict(error.into_model()),
+                    ApiError::ServiceUnavailable(_) => {
+                        Response::Status503_ServiceUnavailable(error.into_model())
+                    }
+                    other => Response::Status500_ServerError(other.into_server_error_model()),
+                },
+            },
+        )
     }
 
     async fn templates_template_id_get(
@@ -608,40 +1019,7 @@ impl Templates<()> for ApiImpl {
         query_params: &models::TemplatesTemplateIdGetQueryParams,
     ) -> Result<TemplatesTemplateIdGetResponse, ()> {
         let record = match self.snapshot_manager.get(&path_params.template_id).await {
-            Ok(Some(record)) => record,
-            Ok(None) => {
-                if let Ok(id) = SnapshotId::parse(&path_params.template_id) {
-                    match self
-                        .build_service
-                        .get_template_build_job(id)
-                        .await
-                        .map_err(ApiError::from)
-                    {
-                        Ok(Some(job)) if matches!(job.target, BuildTarget::Template { .. }) => {
-                            return Ok(
-                                TemplatesTemplateIdGetResponse::Status200_SuccessfullyReturnedTheTemplateWithItsBuilds {
-                                    body: template_with_builds_from_job(
-                                        &job,
-                                        query_params.limit,
-                                        query_params.next_token.as_deref(),
-                                    ),
-                                    x_next_token: None,
-                                },
-                            );
-                        }
-                        Ok(_) => {}
-                        Err(err) => {
-                            return Ok(TemplatesTemplateIdGetResponse::Status500_ServerError(
-                                err.into_server_error_model(),
-                            ));
-                        }
-                    }
-                }
-                return Ok(TemplatesTemplateIdGetResponse::Status404_NotFound(
-                    ApiError::not_found(format!("template {} not found", path_params.template_id))
-                        .into_model(),
-                ));
-            }
+            Ok(record) => record,
             Err(err) => {
                 return Ok(TemplatesTemplateIdGetResponse::Status500_ServerError(
                     ApiError::from_snapshot_manager(&err).into_server_error_model(),
@@ -649,29 +1027,75 @@ impl Templates<()> for ApiImpl {
             }
         };
 
-        let mut builds = if query_params.next_token.is_some() {
-            Vec::new()
+        let body = if let Some(record) = record {
+            let mut builds = if query_params.next_token.is_some() {
+                Vec::new()
+            } else {
+                vec![template_build_from_record(&record)]
+            };
+            if let Some(limit) = query_params.limit {
+                builds.truncate(limit as usize);
+            }
+            models::TemplateWithBuilds::new(
+                record.id.to_string(),
+                true,
+                build_record_names(&record),
+                datetime_from_unix_ms(record.created_at_unix_ms),
+                datetime_from_unix_ms(record.updated_at_unix_ms),
+                Nullable::Null,
+                0,
+                builds,
+            )
         } else {
-            vec![template_build_from_record(&record)]
+            let mut found_job = None;
+            if let Ok(id) = SnapshotId::parse(&path_params.template_id) {
+                match self.meta().get_build_job(id).await.map_err(ApiError::from) {
+                    Ok(Some(job)) if matches!(job.target, BuildTarget::Template { .. }) => {
+                        found_job = Some(job);
+                    }
+                    Ok(_) => {}
+                    Err(err) => {
+                        return Ok(TemplatesTemplateIdGetResponse::Status500_ServerError(
+                            err.into_server_error_model(),
+                        ));
+                    }
+                }
+            }
+            let Some(job) = found_job else {
+                return Ok(TemplatesTemplateIdGetResponse::Status404_NotFound(
+                    ApiError::not_found(format!("template {} not found", path_params.template_id))
+                        .into_model(),
+                ));
+            };
+            let mut builds = if query_params.next_token.is_some() {
+                Vec::new()
+            } else {
+                vec![template_build_from_job(&job)]
+            };
+            if let Some(limit) = query_params.limit {
+                builds.truncate(limit as usize);
+            }
+            let names = match &job.target {
+                BuildTarget::Template {
+                    alias: Some(alias), ..
+                } => vec![alias.to_string()],
+                _ => vec![job.build_id.to_string()],
+            };
+            models::TemplateWithBuilds::new(
+                job.build_id.to_string(),
+                true,
+                names,
+                datetime_from_unix_ms(job.created_at_unix_ms),
+                datetime_from_unix_ms(job.updated_at_unix_ms),
+                Nullable::Null,
+                0,
+                builds,
+            )
         };
-        if let Some(limit) = query_params.limit {
-            builds.truncate(limit as usize);
-        }
-        let created_at = datetime_from_unix_ms(record.created_at_unix_ms);
-        let updated_at = datetime_from_unix_ms(record.updated_at_unix_ms);
 
         Ok(
             TemplatesTemplateIdGetResponse::Status200_SuccessfullyReturnedTheTemplateWithItsBuilds {
-                body: models::TemplateWithBuilds::new(
-                    record.id.to_string(),
-                    true,
-                    build_record_names(&record),
-                    created_at,
-                    updated_at,
-                    Nullable::Null,
-                    0,
-                    builds,
-                ),
+                body,
                 x_next_token: None,
             },
         )
@@ -685,61 +1109,7 @@ impl Templates<()> for ApiImpl {
         _claims: &Self::Claims,
         body: &models::TemplateBuildRequestV3,
     ) -> Result<V3TemplatesPostResponse, ()> {
-        if body.image_only == Some(true) {
-            let request = CreateImageBuildRequest {
-                name: body.name.clone(),
-                tags: body.tags.clone().unwrap_or_default(),
-                has_resource_overrides: body.cpu_count.is_some() || body.memory_mb.is_some(),
-            };
-            return Ok(
-                match self
-                    .build_service
-                    .create_image_build(request)
-                    .await
-                    .map_err(ApiError::from)
-                {
-                    Ok(created) => {
-                        let id = created.build_id.to_string();
-                        V3TemplatesPostResponse::Status202_TheBuildWasRequestedSuccessfully(
-                            models::TemplateRequestResponseV3::new(
-                                id.clone(),
-                                id,
-                                true,
-                                vec![created.image_name],
-                                created.tags,
-                                Vec::new(),
-                            ),
-                        )
-                    }
-                    Err(err) => err.client_or_server_response(
-                        V3TemplatesPostResponse::Status400_BadRequest,
-                        V3TemplatesPostResponse::Status500_ServerError,
-                    ),
-                },
-            );
-        }
-        let Some(name) = body.name.clone() else {
-            return Ok(V3TemplatesPostResponse::Status400_BadRequest(
-                ApiError::bad_request("template name must be provided").into_model(),
-            ));
-        };
-
-        let target = match template_build_target_from_v3_request(body, &name) {
-            Ok(target) => target,
-            Err(err) => {
-                return Ok(err.client_or_server_response(
-                    V3TemplatesPostResponse::Status400_BadRequest,
-                    V3TemplatesPostResponse::Status500_ServerError,
-                ));
-            }
-        };
-
-        let job = match self
-            .build_service
-            .create_template_build(target)
-            .await
-            .map_err(ApiError::from)
-        {
+        let job = match self.create_build_job(body).await {
             Ok(job) => job,
             Err(err) => {
                 return Ok(err.client_or_server_response(
@@ -749,14 +1119,28 @@ impl Templates<()> for ApiImpl {
             }
         };
 
-        let response = models::TemplateRequestResponseV3::new(
-            job.build_id.to_string(),
-            job.build_id.to_string(),
-            true,
-            vec![name.clone()],
-            Vec::new(),
-            vec![name],
-        );
+        let id = job.build_id.to_string();
+        let response = match job.target {
+            BuildTarget::Image { name, tags } => models::TemplateRequestResponseV3::new(
+                id.clone(),
+                id,
+                true,
+                vec![name],
+                tags,
+                Vec::new(),
+            ),
+            BuildTarget::Template { alias, .. } => {
+                let name = alias.map(|a| a.to_string()).unwrap_or_else(|| id.clone());
+                models::TemplateRequestResponseV3::new(
+                    id.clone(),
+                    id,
+                    true,
+                    vec![name.clone()],
+                    Vec::new(),
+                    vec![name],
+                )
+            }
+        };
 
         Ok(V3TemplatesPostResponse::Status202_TheBuildWasRequestedSuccessfully(response))
     }
@@ -770,15 +1154,6 @@ impl Templates<()> for ApiImpl {
         path_params: &models::V2TemplatesTemplateIdBuildsBuildIdPostPathParams,
         body: &models::TemplateBuildStartV2,
     ) -> Result<V2TemplatesTemplateIdBuildsBuildIdPostResponse, ()> {
-        let (build_id, alias, resources) = match self
-            .build_service
-            .load_template_build_target(&path_params.template_id, &path_params.build_id)
-            .await
-            .map_err(ApiError::from)
-        {
-            Ok(loaded) => loaded,
-            Err(err) => return Ok(v2_start_build_error(err)),
-        };
         let base_source = match template_build_start_base_source(body) {
             Ok(source) => source,
             Err(err) => return Ok(v2_start_build_error(err)),
@@ -787,16 +1162,20 @@ impl Templates<()> for ApiImpl {
             Ok(auth) => auth,
             Err(err) => return Ok(v2_start_build_error(err)),
         };
-        let spec = match template_build_spec_from_start_request(body, alias.as_ref(), resources) {
+        let spec = match template_build_spec_from_start_request(body) {
             Ok(spec) => spec,
             Err(err) => return Ok(v2_start_build_error(err)),
         };
 
         if let Err(err) = self
-            .build_service
-            .start_v2_build(build_id, base_source, registry_auth, spec)
+            .start_steps_build(
+                &path_params.template_id,
+                &path_params.build_id,
+                base_source,
+                registry_auth,
+                spec,
+            )
             .await
-            .map_err(ApiError::from)
         {
             return Ok(v2_start_build_error(err));
         }
@@ -804,3 +1183,7 @@ impl Templates<()> for ApiImpl {
         Ok(V2TemplatesTemplateIdBuildsBuildIdPostResponse::Status202_TheBuildHasStarted)
     }
 }
+
+#[cfg(test)]
+#[path = "template_tests.rs"]
+pub(crate) mod tests;

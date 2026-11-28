@@ -28,8 +28,12 @@ const NO_LIVE_CHILDREN: &str =
                  AND ch.state IN ('available', 'deleting'))";
 
 const UNPINNED_SNAPSHOT: &str =
-    "NOT EXISTS (SELECT 1 FROM snapshot_pins p WHERE p.snapshot_id = snapshots.snapshot_id \
-                 AND NOT p.released)";
+    "NOT EXISTS (SELECT 1 FROM gc_pins p WHERE p.resource_kind = 'snapshot' \
+                 AND p.resource_id = CAST(snapshots.snapshot_id AS TEXT) AND NOT p.released)";
+
+const UNPINNED_HEAD_OWNER: &str =
+    "NOT EXISTS (SELECT 1 FROM gc_pins p WHERE p.resource_kind = layer_heads.owner_kind \
+                 AND p.resource_id = layer_heads.owner_id AND NOT p.released)";
 
 fn collect_uuids(rows: Vec<DbRow>) -> Result<Vec<Uuid>> {
     rows.into_iter().map(|row| Ok(row.uuid(0)?)).collect()
@@ -282,7 +286,11 @@ impl<'a> Sweep<'a> {
             fetch: |after, page_limit| {
                 let mut q = Sql::new(
                     "SELECT h.owner_kind, h.owner_id, h.layer_uuid FROM layer_heads h \
-                     WHERE h.released = TRUE",
+                     WHERE h.released = TRUE \
+                       AND NOT EXISTS (SELECT 1 FROM gc_pins p \
+                                       WHERE p.resource_kind = h.owner_kind \
+                                         AND p.resource_id = h.owner_id \
+                                         AND NOT p.released)",
                 );
                 if let Some((kind, owner_id, layer_uuid)) = &after {
                     q.push(" AND (h.owner_kind, h.owner_id, h.layer_uuid) > (")
@@ -318,7 +326,9 @@ impl<'a> Sweep<'a> {
         let mut tx = self.conn.begin().await?;
         let mut freed_heads = Vec::new();
         for chunk in rows.chunks(RELEASED_HEAD_DELETE_CHUNK) {
-            let mut q = Sql::new("DELETE FROM layer_heads WHERE released = TRUE AND (");
+            let mut q = Sql::new(format!(
+                "DELETE FROM layer_heads WHERE released = TRUE AND {UNPINNED_HEAD_OWNER} AND ("
+            ));
             q.push_sep(" OR ", chunk, |q, (kind, owner_id, layer_uuid)| {
                 q.push("(owner_kind = ")
                     .push_bind(kind.as_str())

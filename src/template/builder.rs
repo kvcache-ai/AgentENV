@@ -1,44 +1,31 @@
 use std::path::Path;
 use std::sync::{Arc, RwLock};
 
-use agentenv_domain::BuildErrorReason;
-use anyhow::Error as AnyhowError;
 use tracing::info;
 
-use super::build_spec::{TemplateBuildRootfsBase, TemplateBuildSpec};
-use super::errors::{
-    TemplateBuildError, TemplateBuildFailure, TemplateBuildResult, TemplatePipelineResult,
-};
-use super::runner::{
-    TemplateBuildBase, TemplateBuildContext, TemplateBuildExecution, TemplateBuildRunner,
-};
+use super::build_spec::TemplateBuildSpec;
+use super::errors::{TemplateBuildError, TemplateBuildResult};
+use super::runner::{self, BuildBase, BuildPlan};
 use crate::cfg::ConfigManager;
 use crate::snapshot::{
-    CommandContext, SnapshotHandle, SnapshotId, SnapshotManager, SnapshotRecord, StartupCommand,
+    SnapshotConfig, SnapshotHandle, SnapshotId, SnapshotManager, SnapshotPlacement, SnapshotRecord,
+    SnapshotSource,
 };
 use crate::types::SandboxResources;
 
-#[derive(Clone)]
-/// Coordinates template-builder flows over committed snapshots.
+/// Bakes template snapshots inside an ephemeral Firecracker VM and publishes them.
+#[derive(Clone, Default)]
 pub struct TemplateBuilder {
     cpu_config_arc: Option<Arc<RwLock<Option<String>>>>,
 }
 
-impl Default for TemplateBuilder {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 impl TemplateBuilder {
-    /// Builds a template builder using system-managed temporary directories.
     pub fn new() -> Self {
         Self {
             cpu_config_arc: None,
         }
     }
 
-    /// Builds a template builder that applies the cluster CPU intersection to new templates.
     pub fn with_cpu_config(arc: Arc<RwLock<Option<String>>>) -> Self {
         Self {
             cpu_config_arc: Some(arc),
@@ -49,78 +36,79 @@ impl TemplateBuilder {
         self.cpu_config_arc.as_ref()?.read().unwrap().clone()
     }
 
-    /// Builds a new snapshot from `config`, publishes it, and returns the committed record.
     pub async fn build_and_publish(
         &self,
         snapshot_manager: &SnapshotManager,
         spec: TemplateBuildSpec,
-    ) -> TemplatePipelineResult<SnapshotRecord> {
-        let snapshot_id = SnapshotId::generate();
-        self.build_and_publish_with_id(snapshot_manager, snapshot_id, spec)
+    ) -> TemplateBuildResult<SnapshotRecord> {
+        self.build_and_publish_with_id(snapshot_manager, SnapshotId::generate(), spec)
             .await
     }
 
-    /// Builds and publishes a new snapshot using a caller-provided id.
     pub async fn build_and_publish_with_id(
         &self,
         snapshot_manager: &SnapshotManager,
         snapshot_id: SnapshotId,
         spec: TemplateBuildSpec,
-    ) -> TemplatePipelineResult<SnapshotRecord> {
-        let context = self.prepare_fresh_context(&spec, snapshot_id)?;
+    ) -> TemplateBuildResult<SnapshotRecord> {
+        let plan = self.plan_fresh(&spec, snapshot_id)?;
         self.execute_and_publish(
             snapshot_manager,
-            context,
+            plan,
             "build snapshot artifacts from requested base",
         )
         .await
     }
 
-    /// Builds a new snapshot from an existing committed snapshot and publishes it.
     pub async fn build_from_snapshot_and_publish(
         &self,
         snapshot_manager: &SnapshotManager,
         spec: TemplateBuildSpec,
         snapshot_id: SnapshotId,
         base_snapshot: &SnapshotRecord<Arc<SnapshotHandle>>,
-    ) -> TemplatePipelineResult<SnapshotRecord> {
-        let context = self.prepare_snapshot_base_context(&spec, snapshot_id, base_snapshot)?;
+    ) -> TemplateBuildResult<SnapshotRecord> {
+        let plan = self.plan_from_snapshot(&spec, snapshot_id, base_snapshot)?;
         self.execute_and_publish(
             snapshot_manager,
-            context,
+            plan,
             "build snapshot artifacts from committed snapshot",
         )
         .await
     }
 
     #[tracing::instrument(
-        skip(self, snapshot_manager, context, operation),
-        fields(build_id = %context.build_snapshot_id)
+        skip(self, snapshot_manager, plan, operation),
+        fields(build_id = %plan.build_snapshot_id)
     )]
     async fn execute_and_publish(
         &self,
         snapshot_manager: &SnapshotManager,
-        context: TemplateBuildContext,
+        plan: BuildPlan,
         operation: &'static str,
-    ) -> TemplatePipelineResult<SnapshotRecord> {
+    ) -> TemplateBuildResult<SnapshotRecord> {
+        let alias = plan.alias.clone();
+        let virtualization_mode = plan.virtualization_mode;
+        let mut resources = plan.resources;
         info!("executing template build");
-        let (context, execution) = Self::execute_in_background(context, |context| {
-            TemplateBuildRunner::new().execute(context)
+        let span = tracing::Span::current();
+        let dispatcher = tracing::dispatcher::get_default(Clone::clone);
+        // Run on Tokio's blocking pool so runtime shutdown waits for in-flight
+        // build workers to finish `sandbox.stop()`, while `runner` drives its
+        // `!Send` sandbox future via `Handle::try_current()`.
+        let output = tokio::task::spawn_blocking(move || {
+            tracing::dispatcher::with_default(&dispatcher, || {
+                let _guard = span.enter();
+                runner::execute(&plan)
+            })
         })
-        .await?;
-        let build_execution = match execution {
-            Ok(execution) => execution,
-            Err(error) => {
-                let reason = Self::build_failure_reason(&error);
-                return Err(TemplateBuildError::with_reason_source(
-                    reason,
-                    error.context(operation),
-                )
-                .into());
-            }
-        };
-        let mut resources = context.resources;
-        resources.disk_size_mib = build_execution
+        .await
+        .map_err(|error| {
+            TemplateBuildError::Internal(
+                anyhow::Error::new(error).context("join template build worker"),
+            )
+        })?
+        .map_err(|error| TemplateBuildError::from_runner(error, operation))?;
+        resources.disk_size_mib = output
             .snapshot
             .runtime_manifest()
             .rootfs
@@ -132,21 +120,19 @@ impl TemplateBuilder {
         info!("publishing template snapshot");
         let record = snapshot_manager
             .publish_snapshot(
-                Arc::clone(&build_execution.snapshot),
-                crate::snapshot::SnapshotPlacement::Distributed,
-                context.alias.clone(),
-                crate::snapshot::SnapshotConfig {
-                    source: crate::snapshot::SnapshotSource::Template,
-                    context: build_execution.build_context,
-                    startup: build_execution.startup,
+                Arc::clone(&output.snapshot),
+                SnapshotPlacement::Distributed,
+                alias,
+                SnapshotConfig {
+                    source: SnapshotSource::Template,
+                    context: output.build_context,
+                    startup: output.startup,
                     resources,
-                    runtime_versions: build_execution.runtime_versions,
-                    virtualization_mode: context.virtualization_mode,
-                    image_configs: build_execution.image_configs,
+                    runtime_versions: output.runtime_versions,
+                    virtualization_mode,
+                    image_configs: output.image_configs,
                     volume_snapshots: Vec::new(),
-                    // Template builds intentionally do not propagate the base
-                    // snapshot's extension custom config: it is a per-sandbox
-                    // user setting, not part of the built image content.
+                    // Per-sandbox extension parameters are not part of baked template content.
                     custom_extension_params: None,
                 },
             )
@@ -155,100 +141,57 @@ impl TemplateBuilder {
         info!("template snapshot published");
         Ok(record)
     }
-}
 
-impl TemplateBuilder {
-    async fn execute_in_background(
-        context: TemplateBuildContext,
-        execute: impl FnOnce(&TemplateBuildContext) -> anyhow::Result<TemplateBuildExecution>
-            + Send
-            + 'static,
-    ) -> TemplateBuildResult<(TemplateBuildContext, anyhow::Result<TemplateBuildExecution>)> {
-        let span = tracing::Span::current();
-        let dispatcher = tracing::dispatcher::get_default(Clone::clone);
-        // Run on Tokio's blocking pool so runtime shutdown waits for in-flight
-        // build workers to finish `sandbox.stop()`, while `TemplateBuildRunner`
-        // drives its `!Send` sandbox future via `Handle::try_current()`.
-        tokio::task::spawn_blocking(move || {
-            tracing::dispatcher::with_default(&dispatcher, || {
-                let _guard = span.enter();
-                let result = execute(&context);
-                (context, result)
-            })
-        })
-        .await
-        .map_err(|error| TemplateBuildError::with_source("join template build worker", error))
-    }
-
-    fn build_failure_reason(error: &AnyhowError) -> BuildErrorReason {
-        error
-            .chain()
-            .find_map(|cause| {
-                cause
-                    .downcast_ref::<TemplateBuildFailure>()
-                    .map(|failure| failure.reason.clone())
-            })
-            .unwrap_or_else(|| {
-                BuildErrorReason::new("template build failed while running the build sandbox")
-            })
-    }
-
-    fn default_sandbox_resources() -> SandboxResources {
-        let config = ConfigManager::global_config();
-        SandboxResources {
-            cpu_count: config.machine.vcpu_count,
-            memory_mib: config.machine.mem_size_mib,
-            disk_size_mib: 0,
-        }
-    }
-
-    fn prepare_fresh_context(
+    fn plan_fresh(
         &self,
         spec: &TemplateBuildSpec,
         snapshot_id: SnapshotId,
-    ) -> TemplateBuildResult<TemplateBuildContext> {
+    ) -> TemplateBuildResult<BuildPlan> {
         let alias = spec.parsed_alias()?;
-        let rootfs_base = spec.rootfs_base_ref().cloned().ok_or_else(|| {
+        let rootfs_base = spec.rootfs_base.as_ref().ok_or_else(|| {
             TemplateBuildError::invalid_input("rootfs base is required for build")
         })?;
-        let resources = spec
-            .resources_ref()
-            .cloned()
-            .unwrap_or_else(Self::default_sandbox_resources);
-        let base = Self::prepare_base_rootfs(&rootfs_base)?;
-
-        Ok(TemplateBuildContext {
+        ensure_file_exists(&rootfs_base.image_config_path)?;
+        let config = ConfigManager::global_config();
+        let resources = spec.resources.unwrap_or(SandboxResources {
+            cpu_count: config.machine.vcpu_count,
+            memory_mib: config.machine.mem_size_mib,
+            disk_size_mib: 0,
+        });
+        Ok(BuildPlan {
+            alias,
+            virtualization_mode: config.virtualization_mode,
             logger: spec.logger.clone(),
             build_snapshot_id: snapshot_id,
-            alias,
-            initial_context: spec.base_context_ref().cloned().unwrap_or_default(),
-            startup: Self::startup_from_spec(spec),
+            initial_context: spec.base_context.clone().unwrap_or_default(),
+            startup: spec.startup_command(),
             override_startup: spec.overrides_startup(),
             resources,
-            steps: spec.steps().to_vec(),
-            base,
+            steps: spec.steps.clone(),
+            base: BuildBase::Rootfs {
+                launch_rootfs_path: rootfs_base.image_config_path.clone(),
+                image_configs: rootfs_base.image_configs.clone(),
+            },
             cpu_config_json: self.current_cpu_config(),
-            virtualization_mode: ConfigManager::global_config().virtualization_mode,
         })
     }
 
-    fn prepare_snapshot_base_context(
+    fn plan_from_snapshot(
         &self,
         spec: &TemplateBuildSpec,
         snapshot_id: SnapshotId,
         base_snapshot: &SnapshotRecord<Arc<SnapshotHandle>>,
-    ) -> TemplateBuildResult<TemplateBuildContext> {
+    ) -> TemplateBuildResult<BuildPlan> {
         if snapshot_id == base_snapshot.id {
             return Err(TemplateBuildError::invalid_input(
                 "snapshot build target id must differ from the base snapshot id",
             ));
         }
-        if spec.rootfs_base_ref().is_some() {
+        if spec.rootfs_base.is_some() {
             return Err(TemplateBuildError::invalid_input(
                 "snapshot-based build must not override the rootfs base",
             ));
         }
-
         let node_mode = ConfigManager::global_config().virtualization_mode;
         let base_mode = base_snapshot.config.virtualization_mode;
         if base_mode != node_mode {
@@ -257,23 +200,20 @@ impl TemplateBuilder {
                 base_snapshot.id
             )));
         }
-
         let resources = base_snapshot.config.resources;
-        if let Some(new_resources) = spec.resources_ref().copied() {
-            if new_resources.cpu_count != resources.cpu_count
-                || new_resources.memory_mib != resources.memory_mib
+        if let Some(requested) = spec.resources {
+            if requested.cpu_count != resources.cpu_count
+                || requested.memory_mib != resources.memory_mib
             {
                 return Err(TemplateBuildError::invalid_input(
                     "snapshot-based build cannot change CPU or memory because it resumes from a committed snapshot",
                 ));
             }
         }
-
         let alias = spec.parsed_alias()?;
-        let initial_context = base_snapshot.config.context.clone();
         let override_startup = spec.overrides_startup();
         let startup = if override_startup {
-            Self::startup_from_spec(spec).map(|mut startup| {
+            spec.startup_command().map(|mut startup| {
                 if startup.shell.is_none() {
                     startup.shell = base_snapshot
                         .config
@@ -286,80 +226,123 @@ impl TemplateBuilder {
         } else {
             base_snapshot.config.startup.clone()
         };
-        Ok(TemplateBuildContext {
+        Ok(BuildPlan {
+            alias,
+            virtualization_mode: base_mode,
             logger: spec.logger.clone(),
             build_snapshot_id: snapshot_id,
-            alias,
-            initial_context,
+            initial_context: base_snapshot.config.context.clone(),
             startup,
             override_startup,
             resources,
-            steps: spec.steps().to_vec(),
-            base: TemplateBuildBase::Snapshot {
+            steps: spec.steps.clone(),
+            base: BuildBase::Snapshot {
                 base_snapshot: Box::new(base_snapshot.clone()),
             },
             cpu_config_json: self.current_cpu_config(),
-            virtualization_mode: base_mode,
         })
     }
+}
 
-    fn startup_from_spec(spec: &TemplateBuildSpec) -> Option<StartupCommand> {
-        spec.overrides_startup().then(|| StartupCommand {
-            start_cmd: spec.start_cmd_ref().unwrap_or_default().to_string(),
-            ready_cmd: spec.ready_cmd_ref().unwrap_or_default().to_string(),
-            context: CommandContext::default(),
-            shell: spec.startup_shell().map(str::to_owned),
-        })
+fn ensure_file_exists(path: &Path) -> TemplateBuildResult<()> {
+    if !path.exists() {
+        return Err(TemplateBuildError::invalid_input(format!(
+            "OverlayBD image config does not exist: {}",
+            path.display()
+        )));
     }
-
-    fn prepare_base_rootfs(
-        rootfs_base: &TemplateBuildRootfsBase,
-    ) -> TemplateBuildResult<TemplateBuildBase> {
-        Self::ensure_path_exists(&rootfs_base.image_config_path, "overlaybd image config")?;
-        Ok(TemplateBuildBase::Rootfs {
-            launch_rootfs_path: rootfs_base.image_config_path.clone(),
-            image_configs: rootfs_base.image_configs.clone(),
-        })
+    if !path.is_file() {
+        return Err(TemplateBuildError::invalid_input(format!(
+            "OverlayBD image config is not a regular file: {}",
+            path.display()
+        )));
     }
-
-    fn ensure_path_exists(path: &Path, kind: &str) -> TemplateBuildResult<()> {
-        if !path.exists() {
-            return Err(TemplateBuildError::invalid_input(format!(
-                "{} not found at {}",
-                kind,
-                path.display()
-            )));
-        }
-        Ok(())
-    }
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::snapshot::mock::test_snapshot_manager;
-    use crate::snapshot::{SnapshotManager, SnapshotManifest, SnapshotRecord};
-    use std::path::{Path, PathBuf};
-    use tempfile::TempDir;
+    use crate::snapshot::{CommandContext, SnapshotAlias, SnapshotManifest, StartupCommand};
+    use crate::types::ImageConfigs;
+    use crate::virtualization::VirtualizationMode;
+    use std::collections::HashMap;
+    use std::path::PathBuf;
 
-    async fn test_parts(
-        root: &Path,
-    ) -> (
-        agentenv_metadata::MetaServer,
-        TemplateBuilder,
-        SnapshotManager,
-    ) {
-        let (server, snapshot_manager) = test_snapshot_manager(root).await;
-        (server, TemplateBuilder::new(), snapshot_manager)
+    #[test]
+    fn spec_trims_empty_startup_and_validates_snapshot_base_rules() {
+        let empty = TemplateBuildSpec::new().start_cmd("  ").ready_cmd("");
+        assert!(!empty.overrides_startup());
+
+        let builder = TemplateBuilder::new();
+        let base = SnapshotHandle::mock_record();
+        assert!(matches!(
+            builder.plan_fresh(&TemplateBuildSpec::new(), SnapshotId::generate()),
+            Err(TemplateBuildError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            builder.plan_from_snapshot(&TemplateBuildSpec::new(), base.id.clone(), &base),
+            Err(TemplateBuildError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            builder.plan_from_snapshot(
+                &TemplateBuildSpec::new().from_overlaybd_config("/tmp/other.json"),
+                SnapshotId::generate(),
+                &base,
+            ),
+            Err(TemplateBuildError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            builder.plan_from_snapshot(
+                &TemplateBuildSpec::new().resources(2, 256),
+                SnapshotId::generate(),
+                &base,
+            ),
+            Err(TemplateBuildError::InvalidInput(_))
+        ));
+
+        let other_mode = match ConfigManager::global_config().virtualization_mode {
+            VirtualizationMode::Kvm => VirtualizationMode::Pvm,
+            VirtualizationMode::Pvm => VirtualizationMode::Kvm,
+        };
+        let mut wrong_mode = SnapshotRecord::mock_ready(SnapshotManifest::mock());
+        wrong_mode.config.virtualization_mode = other_mode;
+        let wrong_runnable = SnapshotHandle::record_from_test_manifest(wrong_mode, &[]);
+        assert!(matches!(
+            builder.plan_from_snapshot(&TemplateBuildSpec::new(), SnapshotId::generate(), &wrong_runnable),
+            Err(TemplateBuildError::InvalidInput(msg)) if msg.contains(&other_mode.to_string())
+        ));
     }
 
-    fn sample_runnable_snapshot_with_attached_drive(
-    ) -> SnapshotRecord<Arc<crate::snapshot::SnapshotHandle>> {
-        crate::snapshot::SnapshotHandle::record_from_test_manifest(
-            SnapshotRecord::mock_ready(SnapshotManifest::mock()),
+    #[test]
+    fn snapshot_base_inherits_metadata_drives_and_shell_overrides() {
+        let mut image_configs = ImageConfigs::new();
+        image_configs.add(
+            None::<String>,
+            "/",
+            serde_json::json!({ "Env": ["BASE=1"] }),
+        );
+        let base_startup = StartupCommand {
+            shell: Some("/bin/sh".into()),
+            start_cmd: "echo base".into(),
+            ready_cmd: "true".into(),
+            context: CommandContext::new(HashMap::from([("BASE".into(), "1".into())]), "/base"),
+        };
+        let record = SnapshotRecord {
+            alias: Some(SnapshotAlias::parse("base-alias").unwrap()),
+            config: SnapshotConfig {
+                context: CommandContext::new(HashMap::from([("K".into(), "V".into())]), "/work"),
+                startup: Some(base_startup.clone()),
+                image_configs: image_configs.clone(),
+                ..SnapshotConfig::mock()
+            },
+            ..SnapshotRecord::mock_ready(SnapshotManifest::mock())
+        };
+        let runnable = SnapshotHandle::record_from_test_manifest(
+            record,
             &[crate::sandbox::ExtraDrive::Overlaybd {
-                drive_id: "data".to_string(),
-                image_config_path: PathBuf::from("/tmp/drive-image.json"),
+                drive_id: "data".into(),
+                image_config_path: PathBuf::from("/tmp/drive.json"),
                 layers: None,
                 read_only: true,
                 virtual_size: Some(4096),
@@ -368,454 +351,55 @@ mod tests {
                 snapshot_output_dir: None,
                 kind: crate::sandbox::ExtraDriveKind::Physical,
             }],
-        )
-    }
+        );
+        let builder = TemplateBuilder::new();
 
-    #[tokio::test(flavor = "current_thread")]
-    async fn template_execution_keeps_runtime_responsive_and_propagates_errors() {
-        let context = TemplateBuilder::new()
-            .prepare_snapshot_base_context(
-                &TemplateBuildSpec::new(),
+        let inherited = builder
+            .plan_from_snapshot(&TemplateBuildSpec::new(), SnapshotId::generate(), &runnable)
+            .unwrap();
+        assert!(inherited.alias.is_none());
+        assert_eq!(inherited.initial_context.workdir, "/work");
+        assert_eq!(inherited.startup, Some(base_startup));
+        assert!(!inherited.override_startup);
+        match inherited.base {
+            BuildBase::Snapshot { base_snapshot } => {
+                assert_eq!(base_snapshot.config.image_configs, image_configs);
+                assert_eq!(
+                    base_snapshot
+                        .manifest
+                        .runtime_manifest()
+                        .extra_drives()
+                        .len(),
+                    1
+                );
+            }
+            BuildBase::Rootfs { .. } => panic!("expected snapshot base"),
+        }
+
+        let overridden = builder
+            .plan_from_snapshot(
+                &TemplateBuildSpec::new().start_cmd("echo derived"),
                 SnapshotId::generate(),
-                &crate::snapshot::SnapshotHandle::mock_record(),
+                &runnable,
             )
             .unwrap();
-        let (started, running) = tokio::sync::oneshot::channel();
-        let (release, released) = std::sync::mpsc::channel();
-        let execution = TemplateBuilder::execute_in_background(context, move |_context| {
-            started.send(()).unwrap();
-            // Only the async task below can release this synchronous worker.
-            released.recv_timeout(std::time::Duration::from_secs(5))?;
-            // Verify the blocking worker drives a `!Send` future on the caller's
-            // Tokio runtime via `TemplateBuildRunner::run_on_worker_runtime`.
-            let local_only = std::rc::Rc::new(42usize);
-            TemplateBuildRunner::run_on_worker_runtime(async move {
-                tokio::task::yield_now().await;
-                assert_eq!(*local_only, 42);
-                Ok(())
-            })?;
-            anyhow::bail!("test build failure")
-        });
-        let (result, ()) = tokio::join!(execution, async {
-            running.await.unwrap();
-            release.send(()).unwrap();
-        });
-        let (_context, result) = result.unwrap();
-        assert_eq!(result.unwrap_err().to_string(), "test build failure");
-    }
+        let startup = overridden.startup.unwrap();
+        assert_eq!(startup.shell.as_deref(), Some("/bin/sh"));
+        assert_eq!(startup.start_cmd, "echo derived");
+        assert_eq!(startup.ready_cmd, "");
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn template_execution_keeps_spawned_background_task_alive_after_worker_returns() {
-        let context = TemplateBuilder::new()
-            .prepare_snapshot_base_context(
-                &TemplateBuildSpec::new(),
+        let explicit_shell = builder
+            .plan_from_snapshot(
+                &TemplateBuildSpec::new()
+                    .ready_cmd("test -f /ok")
+                    .with_startup_shell("/bin/ash"),
                 SnapshotId::generate(),
-                &crate::snapshot::SnapshotHandle::mock_record(),
+                &runnable,
             )
             .unwrap();
-        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
-        let (_context, result) = TemplateBuilder::execute_in_background(context, move |_context| {
-            TemplateBuildRunner::run_on_worker_runtime(async move {
-                tokio::spawn(async move {
-                    tokio::time::sleep(std::time::Duration::from_millis(60)).await;
-                    let _ = done_tx.send("finished");
-                });
-                Ok(())
-            })?;
-            anyhow::bail!("worker returned while background task still running")
-        })
-        .await
-        .unwrap();
         assert_eq!(
-            result.unwrap_err().to_string(),
-            "worker returned while background task still running"
+            explicit_shell.startup.unwrap().shell.as_deref(),
+            Some("/bin/ash")
         );
-        let outcome = tokio::time::timeout(std::time::Duration::from_secs(2), done_rx)
-            .await
-            .expect("background task should finish on caller runtime")
-            .expect("background task should not be cancelled when build worker returns");
-        assert_eq!(outcome, "finished");
-    }
-
-    #[tokio::test]
-    async fn startup_recording_retains_template_workspace_until_continuation_finishes() {
-        let workspace = Arc::new(TempDir::new().expect("tempdir"));
-        let workspace_path = workspace.path().to_path_buf();
-        let trace_path = workspace_path.join(crate::snapshot::MEMORY_STARTUP_TRACE_ARTIFACT);
-        let task_trace_path = trace_path.clone();
-        let (release, wait) = tokio::sync::oneshot::channel();
-        let recording = crate::snapshot::StartupRecording::spawn_with_capture_lease(
-            async move {
-                let _ = wait.await;
-                tokio::fs::write(&task_trace_path, b"trace")
-                    .await
-                    .expect("workspace must remain writable");
-                Some(task_trace_path)
-            },
-            Arc::clone(&workspace),
-        );
-
-        drop(workspace);
-        assert!(workspace_path.exists());
-        let crate::snapshot::StartupRecording { trace, keep_alive } = recording;
-        release.send(()).expect("recording task running");
-        assert_eq!(
-            trace.await.expect("recording task"),
-            Some(trace_path.clone())
-        );
-        assert_eq!(tokio::fs::read(trace_path).await.expect("trace"), b"trace");
-        assert!(workspace_path.exists());
-
-        drop(keep_alive);
-        assert!(!workspace_path.exists());
-    }
-
-    #[tokio::test]
-    async fn build_publish_requires_rootfs_base() {
-        let tempdir = TempDir::new().expect("tempdir");
-        let (server, manager, snapshot_manager) = test_parts(tempdir.path()).await;
-        let err = manager
-            .build_and_publish(&snapshot_manager, TemplateBuildSpec::new())
-            .await
-            .expect_err("missing rootfs base should fail");
-
-        assert!(matches!(
-            err,
-            crate::template::TemplatePipelineError::Build(TemplateBuildError::InvalidInput { .. })
-        ));
-        server.close().await;
-    }
-
-    #[tokio::test]
-    async fn build_snapshot_base_rejects_overriding_rootfs_base() {
-        let manager = TemplateBuilder::new();
-        let runnable = crate::snapshot::SnapshotHandle::mock_record();
-        let config =
-            crate::template::TemplateBuildSpec::new().from_overlaybd_config("/tmp/other.json");
-        let err = manager
-            .prepare_snapshot_base_context(
-                &config,
-                crate::snapshot::SnapshotId::generate(),
-                &runnable,
-            )
-            .expect_err("snapshot-based build should reject overriding rootfs base");
-
-        assert!(matches!(err, TemplateBuildError::InvalidInput { .. }));
-    }
-
-    #[tokio::test]
-    async fn build_snapshot_base_rejects_resource_change() {
-        let manager = TemplateBuilder::new();
-        let runnable = crate::snapshot::SnapshotHandle::mock_record();
-        let config = crate::template::TemplateBuildSpec::new().resources(2, 256);
-        let err = manager
-            .prepare_snapshot_base_context(
-                &config,
-                crate::snapshot::SnapshotId::generate(),
-                &runnable,
-            )
-            .expect_err("snapshot-based build should reject resource changes");
-
-        assert!(matches!(err, TemplateBuildError::InvalidInput { .. }));
-    }
-
-    #[test]
-    fn snapshot_base_context_rejects_reusing_base_snapshot_id() {
-        let manager = TemplateBuilder::new();
-        let runnable = crate::snapshot::SnapshotHandle::mock_record();
-        let err = manager
-            .prepare_snapshot_base_context(
-                &crate::template::TemplateBuildSpec::new(),
-                runnable.id.clone(),
-                &runnable,
-            )
-            .expect_err("snapshot-based build should reject target id reuse");
-
-        assert!(matches!(err, TemplateBuildError::InvalidInput { .. }));
-    }
-
-    #[test]
-    fn snapshot_base_context_rejects_other_virtualization_mode() {
-        let manager = TemplateBuilder::new();
-        let node_mode = ConfigManager::global_config().virtualization_mode;
-        let base_mode = match node_mode {
-            crate::virtualization::VirtualizationMode::Kvm => {
-                crate::virtualization::VirtualizationMode::Pvm
-            }
-            crate::virtualization::VirtualizationMode::Pvm => {
-                crate::virtualization::VirtualizationMode::Kvm
-            }
-        };
-        let mut record = SnapshotRecord::mock_ready(SnapshotManifest::mock());
-        record.config.virtualization_mode = base_mode;
-        let runnable = crate::snapshot::SnapshotHandle::record_from_test_manifest(record, &[]);
-
-        let error = manager
-            .prepare_snapshot_base_context(
-                &TemplateBuildSpec::new(),
-                SnapshotId::generate(),
-                &runnable,
-            )
-            .expect_err("snapshot-based build must reject the other mode");
-
-        assert!(
-            matches!(error, TemplateBuildError::InvalidInput { ref reason }
-                if reason.contains(&format!("uses virtualization mode '{base_mode}'"))
-                    && reason.contains(&format!("node runs in mode '{node_mode}'")))
-        );
-    }
-
-    #[test]
-    fn snapshot_base_context_keeps_base_snapshot_attached_drives() {
-        let manager = TemplateBuilder::new();
-        let runnable = sample_runnable_snapshot_with_attached_drive();
-        let context = manager
-            .prepare_snapshot_base_context(
-                &crate::template::TemplateBuildSpec::new(),
-                crate::snapshot::SnapshotId::generate(),
-                &runnable,
-            )
-            .expect("snapshot-base context should preserve base attached drives");
-
-        match context.base {
-            TemplateBuildBase::Snapshot { base_snapshot } => {
-                let drives = base_snapshot.manifest.runtime_manifest().extra_drives();
-                assert_eq!(drives.len(), 1);
-                assert_eq!(drives[0].drive_id(), "data");
-            }
-            TemplateBuildBase::Rootfs { .. } => {
-                panic!("snapshot-base context should use snapshot base")
-            }
-        }
-    }
-
-    #[test]
-    fn snapshot_base_context_inherits_base_context_but_not_alias() {
-        let manager = TemplateBuilder::new();
-        let config = crate::snapshot::SnapshotConfig {
-            context: CommandContext::new(
-                std::collections::HashMap::from([
-                    ("BASE_ONLY".to_string(), "1".to_string()),
-                    ("SHARED".to_string(), "base".to_string()),
-                ]),
-                "/base",
-            ),
-            ..crate::snapshot::SnapshotConfig::mock()
-        };
-        let record = SnapshotRecord {
-            alias: Some(
-                crate::snapshot::SnapshotAlias::parse("base-alias").expect("alias should parse"),
-            ),
-            config,
-            ..SnapshotRecord::mock_ready(SnapshotManifest::mock())
-        };
-        let runnable = crate::snapshot::SnapshotHandle::record_from_test_manifest(record, &[]);
-
-        let context = manager
-            .prepare_snapshot_base_context(
-                &crate::template::TemplateBuildSpec::new(),
-                crate::snapshot::SnapshotId::generate(),
-                &runnable,
-            )
-            .expect("snapshot-base preparation should succeed");
-
-        assert_eq!(context.alias.as_ref().map(ToString::to_string), None);
-        assert_eq!(
-            context
-                .initial_context
-                .env_vars
-                .get("BASE_ONLY")
-                .map(String::as_str),
-            Some("1")
-        );
-        assert_eq!(
-            context
-                .initial_context
-                .env_vars
-                .get("SHARED")
-                .map(String::as_str),
-            Some("base")
-        );
-        assert_eq!(context.initial_context.workdir.as_str(), "/base");
-    }
-
-    #[test]
-    fn build_spec_stores_image_configs_on_resolved_overlaybd_base() {
-        use crate::types::ImageConfigs;
-        let mut image_configs = ImageConfigs::new();
-        image_configs.add(
-            None::<String>,
-            "/",
-            serde_json::json!({ "WorkingDir": "/workspace" }),
-        );
-
-        let spec = crate::template::TemplateBuildSpec::new()
-            .with_resolved_overlaybd_image("/tmp/image.json", image_configs.clone());
-
-        let stored = &spec
-            .rootfs_base_ref()
-            .expect("rootfs base should be set")
-            .image_configs;
-        assert_eq!(stored, &image_configs);
-    }
-
-    #[test]
-    fn snapshot_base_context_inherits_base_image_configs() {
-        use crate::types::ImageConfigs;
-        let manager = TemplateBuilder::new();
-        let mut image_configs = ImageConfigs::new();
-        image_configs.add(
-            None::<String>,
-            "/",
-            serde_json::json!({ "Env": ["BASE=1"] }),
-        );
-
-        let record = SnapshotRecord {
-            config: crate::snapshot::SnapshotConfig {
-                image_configs: image_configs.clone(),
-                ..crate::snapshot::SnapshotConfig::mock()
-            },
-            ..SnapshotRecord::mock_ready(SnapshotManifest::mock())
-        };
-        let runnable = crate::snapshot::SnapshotHandle::record_from_test_manifest(record, &[]);
-
-        let context = manager
-            .prepare_snapshot_base_context(
-                &crate::template::TemplateBuildSpec::new(),
-                crate::snapshot::SnapshotId::generate(),
-                &runnable,
-            )
-            .expect("rebuild preparation should preserve image configs");
-
-        match &context.base {
-            TemplateBuildBase::Snapshot { base_snapshot } => {
-                assert_eq!(&base_snapshot.config.image_configs, &image_configs)
-            }
-            TemplateBuildBase::Rootfs { .. } => panic!("rebuild context should use snapshot base"),
-        }
-    }
-
-    #[test]
-    fn snapshot_base_context_inherits_base_startup_when_not_overridden() {
-        let manager = TemplateBuilder::new();
-        let startup = StartupCommand {
-            shell: Some("/bin/sh".into()),
-            start_cmd: "echo base".to_string(),
-            ready_cmd: "echo ready".to_string(),
-            context: CommandContext::new(
-                std::collections::HashMap::from([("BASE".to_string(), "1".to_string())]),
-                "/base",
-            ),
-        };
-        let record = SnapshotRecord {
-            config: crate::snapshot::SnapshotConfig {
-                startup: Some(startup.clone()),
-                ..crate::snapshot::SnapshotConfig::mock()
-            },
-            ..SnapshotRecord::mock_ready(SnapshotManifest::mock())
-        };
-        let runnable = crate::snapshot::SnapshotHandle::record_from_test_manifest(record, &[]);
-
-        let context = manager
-            .prepare_snapshot_base_context(
-                &crate::template::TemplateBuildSpec::new().env("DERIVED", "1"),
-                crate::snapshot::SnapshotId::generate(),
-                &runnable,
-            )
-            .expect("snapshot-base preparation should succeed");
-
-        assert_eq!(context.startup, Some(startup));
-        assert!(!context.override_startup);
-    }
-
-    #[test]
-    fn snapshot_base_context_overrides_base_startup_when_command_is_set() {
-        let manager = TemplateBuilder::new();
-        let record = SnapshotRecord {
-            config: crate::snapshot::SnapshotConfig {
-                startup: Some(StartupCommand {
-                    shell: None,
-                    start_cmd: "echo base".to_string(),
-                    ready_cmd: "echo base-ready".to_string(),
-                    context: CommandContext::new(std::collections::HashMap::new(), "/base"),
-                }),
-                ..crate::snapshot::SnapshotConfig::mock()
-            },
-            ..SnapshotRecord::mock_ready(SnapshotManifest::mock())
-        };
-        let runnable = crate::snapshot::SnapshotHandle::record_from_test_manifest(record, &[]);
-
-        let context = manager
-            .prepare_snapshot_base_context(
-                &crate::template::TemplateBuildSpec::new().start_cmd("echo derived"),
-                crate::snapshot::SnapshotId::generate(),
-                &runnable,
-            )
-            .expect("snapshot-base preparation should succeed");
-
-        assert_eq!(
-            context
-                .startup
-                .as_ref()
-                .map(|startup| startup.start_cmd.as_str()),
-            Some("echo derived")
-        );
-        assert_eq!(
-            context
-                .startup
-                .as_ref()
-                .map(|startup| startup.ready_cmd.as_str()),
-            Some("")
-        );
-        assert!(context.override_startup);
-    }
-
-    #[test]
-    fn startup_command_overrides_inherit_shell_unless_explicitly_set() {
-        for base_shell in [None, Some(None), Some(Some("/bin/sh"))] {
-            for explicit_shell in [None, Some("/bin/ash")] {
-                for start_override in [true, false] {
-                    let runnable = crate::snapshot::SnapshotHandle::record_from_test_manifest(
-                        SnapshotRecord {
-                            config: crate::snapshot::SnapshotConfig {
-                                startup: base_shell.map(|shell| StartupCommand {
-                                    shell: shell.map(str::to_owned),
-                                    start_cmd: "echo base".into(),
-                                    ready_cmd: "true".into(),
-                                    context: CommandContext::default(),
-                                }),
-                                ..crate::snapshot::SnapshotConfig::mock()
-                            },
-                            ..SnapshotRecord::mock_ready(SnapshotManifest::mock())
-                        },
-                        &[],
-                    );
-                    let mut spec = if start_override {
-                        TemplateBuildSpec::new().start_cmd("echo derived")
-                    } else {
-                        TemplateBuildSpec::new().ready_cmd("test -f /ready")
-                    };
-                    if let Some(shell) = explicit_shell {
-                        spec = spec.with_startup_shell(shell);
-                    }
-                    let context = TemplateBuilder::new()
-                        .prepare_snapshot_base_context(&spec, SnapshotId::generate(), &runnable)
-                        .unwrap();
-                    let startup = context.startup.unwrap();
-                    assert_eq!(
-                        startup.shell.as_deref(),
-                        explicit_shell.or(base_shell.flatten())
-                    );
-                    assert_eq!(
-                        startup.start_cmd,
-                        if start_override { "echo derived" } else { "" }
-                    );
-                    assert_eq!(
-                        startup.ready_cmd,
-                        if start_override { "" } else { "test -f /ready" }
-                    );
-                }
-            }
-        }
     }
 }

@@ -10,7 +10,7 @@ use agentenv::orchestrator::Orchestrator;
 use agentenv::overlaybd::OverlaybdP2pRuntime;
 use agentenv::sandbox::{FirecrackerPool, FirecrackerSandboxFactory, UblkDeviceManager};
 use agentenv::snapshot::SnapshotManager;
-use agentenv::template::{BuildService, TemplateBuilder};
+use agentenv::template::TemplateBuilder;
 use agentenv::volume::{VolumeLimits, VolumeManager};
 use axum::serve::ListenerExt;
 use clap::Parser;
@@ -130,14 +130,17 @@ async fn run_node(config: &AppConfig, meta: agentenv_metadata::MetaClient) -> an
         .p2p_enabled
         .then(|| Arc::clone(&p2p_transport));
     let snapshot_manager = Arc::new(
-        SnapshotManager::with_metadata(identity.id.clone(), meta.clone(), snapshot_p2p_transport)
-            .await?,
+        SnapshotManager::with_metadata(
+            config,
+            identity.id.clone(),
+            meta.clone(),
+            snapshot_p2p_transport,
+        )
+        .await?,
     );
     snapshot_manager.retire_local_snapshots().await?;
     let cluster_cpu_arc: Arc<RwLock<Option<String>>> = Arc::new(RwLock::new(None));
-    let template_builder = Arc::new(TemplateBuilder::with_cpu_config(Arc::clone(
-        &cluster_cpu_arc,
-    )));
+    let template_builder = TemplateBuilder::with_cpu_config(Arc::clone(&cluster_cpu_arc));
     let image_resolver = ImageResolver::new(config)
         .with_repository(snapshot_manager.repository(), meta.clone())
         .with_pulled_image_publication();
@@ -204,26 +207,17 @@ async fn run_node(config: &AppConfig, meta: agentenv_metadata::MetaClient) -> an
         None
     };
 
-    let image_resolver = Arc::new(image_resolver);
-    let build_service = Arc::new(BuildService::new(
-        Arc::clone(&orchestrator),
-        Arc::clone(&snapshot_manager),
-        template_builder,
-        Arc::clone(&image_resolver),
-        Arc::clone(&volume_manager),
-        meta,
-    ));
     let api_impl = Arc::new(ApiImpl::new(
         Arc::clone(&orchestrator),
         Arc::clone(&snapshot_manager),
-        image_resolver,
+        template_builder,
+        Arc::new(image_resolver),
         Arc::clone(&volume_manager),
-        Arc::clone(&build_service),
         observability,
         config.sandbox_proxy.domains.clone(),
         api_key,
     ));
-    if let Err(error) = build_service.recover_builds().await {
+    if let Err(error) = api_impl.recover_builds().await {
         warn!(error = %format_args!("{error:#}"), "build recovery unavailable; will retry after startup");
     }
     let app = server::new(Arc::clone(&api_impl));
@@ -238,7 +232,7 @@ async fn run_node(config: &AppConfig, meta: agentenv_metadata::MetaClient) -> an
         }
     });
     info!(target: "agentenv", addr = %addr, "API server listening");
-    let build_cleanup = build_service.start_cleanup(build_stop_rx);
+    let build_cleanup = api_impl.start_build_cleanup(build_stop_rx);
     let volume_reclaimer =
         volume_manager.start_local_backing_reclaimer(std::time::Duration::from_secs(60));
 

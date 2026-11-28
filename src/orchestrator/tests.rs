@@ -2681,15 +2681,38 @@ async fn volume_deletion_capture_failure_preserves_runtime() -> Result<()> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn volume_deletion_publication_and_terminal_cleanup_failures_are_retryable(
 ) -> anyhow::Result<()> {
-    use crate::metadata::test_meta;
     use crate::repository::backends::PosixFsRepository;
     use crate::repository::Repository;
     use crate::volume::{VolumeMode, VolumeRecord, VolumeStatus};
+    use agentenv_metadata::{transport, DatabaseConfig, MetaServer};
+
+    fn bind_reusable(addr: std::net::SocketAddr) -> std::io::Result<tokio::net::TcpListener> {
+        let socket = tokio::net::TcpSocket::new_v4()?;
+        socket.set_reuseaddr(true)?;
+        socket.bind(addr)?;
+        socket.listen(128)
+    }
 
     let temp = TempDir::new()?;
     let repository: Arc<dyn Repository> =
         Arc::new(PosixFsRepository::new(temp.path().join("repository")));
-    let (_server, meta) = test_meta(temp.path()).await;
+    let db = DatabaseConfig::Sqlite {
+        path: temp.path().join("metadata.sqlite3"),
+    };
+    db.migrate().await?;
+    let server1 = MetaServer::open(&db).await?;
+    let listener1 = bind_reusable("127.0.0.1:0".parse().unwrap())?;
+    let addr = listener1.local_addr()?;
+    let (stop_tx1, stop_rx1) = tokio::sync::oneshot::channel::<()>();
+    let rpc1 = tokio::spawn(transport::serve_tcp(
+        listener1,
+        server1.clone(),
+        async move {
+            let _ = stop_rx1.await;
+            Ok(())
+        },
+    ));
+    let meta = transport::connect(&addr.to_string()).await?;
     let volumes = Arc::new(
         VolumeManager::open_with_metadata(
             temp.path().join("volumes"),
@@ -2766,6 +2789,8 @@ async fn volume_deletion_publication_and_terminal_cleanup_failures_are_retryable
         },
     );
     let volumes_hook = Arc::clone(&volumes);
+    let server1_hook = server1.clone();
+    let stop_tx1 = std::sync::Mutex::new(Some(stop_tx1));
     let volume_id = volume.id.clone();
     behavior.set_on_operation(
         MockOperation::Stop,
@@ -2780,7 +2805,12 @@ async fn volume_deletion_publication_and_terminal_cleanup_failures_are_retryable
                 Some(owner.as_str()),
                 "ownership must remain held until stop completes"
             );
-            volumes_hook.set_fail_catalog_for_test(true);
+            tokio::task::block_in_place(|| {
+                tokio::runtime::Handle::current().block_on(server1_hook.close());
+            });
+            if let Some(tx) = stop_tx1.lock().unwrap().take() {
+                let _ = tx.send(());
+            }
         }),
     );
     assert!(orchestrator.delete_sandbox(sandbox.id).await.is_err());
@@ -2795,7 +2825,18 @@ async fn volume_deletion_publication_and_terminal_cleanup_failures_are_retryable
         .get(&sandbox.id)
         .is_none());
     assert_eq!(behavior.stop_calls(), 1);
-    volumes.set_fail_catalog_for_test(false);
+    let _ = rpc1.await;
+    let server2 = MetaServer::open(&db).await?;
+    let listener2 = bind_reusable(addr)?;
+    let (stop_tx2, stop_rx2) = tokio::sync::oneshot::channel::<()>();
+    let rpc2 = tokio::spawn(transport::serve_tcp(
+        listener2,
+        server2.clone(),
+        async move {
+            let _ = stop_rx2.await;
+            Ok(())
+        },
+    ));
     assert_eq!(
         volumes.get(&volume.id).await?.reserved_by_sandbox_id,
         Some(sandbox.id.to_string())
@@ -2806,6 +2847,9 @@ async fn volume_deletion_publication_and_terminal_cleanup_failures_are_retryable
     assert_eq!(record.status, VolumeStatus::Failed);
     assert!(record.reserved_by_sandbox_id.is_none());
     assert!(orchestrator.get_sandbox(&sandbox.id).await?.is_none());
+    let _ = stop_tx2.send(());
+    let _ = rpc2.await;
+    server2.close().await;
     Ok(())
 }
 

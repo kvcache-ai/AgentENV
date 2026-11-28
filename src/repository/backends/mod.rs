@@ -6,23 +6,17 @@ use std::sync::Arc;
 use anyhow::{Context, Result};
 
 use super::{BlobKey, Repository};
-use crate::cfg::{AppConfig, RepositoryStorageConfig, SnapshotRepositoryBackendKind};
+use crate::cfg::{AppConfig, SnapshotRepositoryBackendKind};
 
 pub(crate) use oss::OssRepository;
 pub(crate) use posixfs::PosixFsRepository;
 
-/// Open the configured durable artifact/document repository without starting
+/// Open the configured durable artifact repository without starting
 /// node-local runtime caches, resolvers, or P2P transports.
 pub fn open_from_config(config: &AppConfig) -> Result<Arc<dyn Repository>> {
-    open_from_storage_config(&config.repository_storage_config())
-}
-
-/// Open the durable repository from a narrow [`RepositoryStorageConfig`]
-/// without requiring full node [`AppConfig`] validation.
-pub fn open_from_storage_config(config: &RepositoryStorageConfig) -> Result<Arc<dyn Repository>> {
-    match config.repository_backend {
+    match config.snapshot.repository_backend {
         SnapshotRepositoryBackendKind::PosixFs => {
-            let posix = config.posix_fs.as_ref().context(
+            let posix = config.backend.posix_fs.as_ref().context(
                 "backend.posix_fs config is required when repository_backend = posix_fs",
             )?;
             Ok(Arc::new(PosixFsRepository::new(
@@ -31,13 +25,14 @@ pub fn open_from_storage_config(config: &RepositoryStorageConfig) -> Result<Arc<
         }
         SnapshotRepositoryBackendKind::Oss => {
             let oss_config = config
+                .backend
                 .oss
                 .as_ref()
                 .context("backend.oss config is required when repository_backend = oss")?;
             Ok(Arc::new(OssRepository::from_config(
                 oss_config,
-                config.image_storage,
-                &config.publish_compression,
+                config.image_storage_policy(),
+                &config.snapshot.publish_compression,
             )?))
         }
     }
@@ -62,21 +57,22 @@ pub(crate) fn managed_layers_repo_blob_url_from_config(config: &AppConfig) -> Op
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cfg::ConfigManager;
     use std::path::Path;
     use tempfile::tempdir;
 
     #[test]
-    fn open_from_storage_config_accepts_stock_and_minimal_posix_configs() -> Result<()> {
+    fn open_from_config_accepts_stock_and_minimal_posix_configs() -> Result<()> {
         let workspace = Path::new(env!("CARGO_MANIFEST_DIR"));
         let bundled =
-            RepositoryStorageConfig::load_from_path(Some(&workspace.join("config/default.toml")))?;
-        open_from_storage_config(&bundled)?;
+            ConfigManager::load_unvalidated(Some(&workspace.join("config/default.toml")))?;
+        open_from_config(&bundled)?;
 
         let temp = tempdir()?;
         let minimal_cfg = temp.path().join("minimal-posix.toml");
         std::fs::write(&minimal_cfg, "home_path = \"./state\"\n")?;
-        let minimal = RepositoryStorageConfig::load_from_path(Some(&minimal_cfg))?;
-        open_from_storage_config(&minimal)?;
+        let minimal = ConfigManager::load_unvalidated(Some(&minimal_cfg))?;
+        open_from_config(&minimal)?;
         Ok(())
     }
 }

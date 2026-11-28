@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use agentenv_domain::{
     BuildJobRecord, BuildJobTransition, BuildTarget, ImageTag, ImageTagRecord, PublishedImage,
-    SnapshotId, SnapshotListFilter, SnapshotRecord, VolumeLeaseOp, VolumeRecord,
+    ResourceKind, SnapshotId, SnapshotListFilter, SnapshotRecord, VolumeLeaseOp, VolumeRecord,
 };
 use axum::extract::{DefaultBodyLimit, State};
 use axum::routing::post;
@@ -209,13 +209,18 @@ define_meta_rpc! {
     write fn promote_snapshot(record: SnapshotRecord => record, restored_layers: Vec<String> => &restored_layers) -> Option<SnapshotEntry>;
     write fn retire_snapshot(id: SnapshotId => id) -> ();
 
-    // Snapshot pins (collect_garbage above)
-    write fn pin_snapshot(
-        id: SnapshotId => &id,
+    // GC pins (collect_garbage above)
+    write fn register_pin(
+        resource_kind: ResourceKind => resource_kind,
+        resource_id: String => &resource_id,
         pin_id: Uuid => pin_id,
         owner_node_id: Option<String> => owner_node_id,
     ) -> bool;
-    write fn release_snapshot_pin(id: SnapshotId => &id, pin_id: Uuid => pin_id) -> ();
+    write fn release_pin(
+        resource_kind: ResourceKind => resource_kind,
+        resource_id: String => &resource_id,
+        pin_id: Uuid => pin_id,
+    ) -> ();
 
     // Volumes
     read fn get_volume(reference: String => &reference) -> Option<VolumeRecord>;
@@ -244,6 +249,7 @@ define_meta_rpc! {
 
     // Build Jobs
     read fn get_build_job(build_id: SnapshotId => &build_id) -> Option<BuildJobRecord>;
+    read fn list_building_jobs(owner_node_id: String => &owner_node_id) -> Vec<BuildJobRecord>;
     write fn create_build_job(build_id: SnapshotId => &build_id, target: BuildTarget => &target) -> BuildJobRecord;
     write fn update_build_job(build_id: SnapshotId => &build_id, transition: BuildJobTransition => transition) -> Option<BuildJobRecord>;
     write fn delete_build_job(build_id: SnapshotId => &build_id) -> bool;

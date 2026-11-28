@@ -259,12 +259,11 @@ impl PublishedImage {
     }
 }
 
-/// Where an image tag points, and since when.
+/// Where an image tag points.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ImageTagRecord {
     pub image_digest: String,
-    pub created_at_unix_ms: i64,
     /// For a pulled image's copy, the registry manifest the image was
     /// converted from.
     #[serde(default, skip_serializing_if = "Option::is_none")]

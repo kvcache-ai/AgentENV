@@ -7,9 +7,8 @@ use dashmap::DashMap;
 use futures::{stream, StreamExt};
 use tracing::warn;
 
-use super::backends::build_snapshot_storage;
-use super::catalog;
 use super::p2p::SnapshotP2pArtifact;
+use super::store;
 use super::{now_unix_ms, RepositoryRuntimeResolver, SnapshotListFilter, SNAPSHOT_ARTIFACT_LAYOUT};
 use crate::layer::PreparedLayerUpload;
 use crate::metadata::{NodePins, SnapshotPinner};
@@ -84,12 +83,13 @@ impl SnapshotManager {
     /// Builds a Node manager with the configured artifact backend, SQL directory,
     /// and local `pins.db` ledger under `snapshot.local_root`.
     pub async fn with_metadata(
+        config: &crate::cfg::AppConfig,
         node_id: String,
         meta: MetaClient,
         p2p_transport: Option<Arc<dyn P2pTransport>>,
     ) -> anyhow::Result<Self> {
-        let (repository, runtime_resolver) = build_snapshot_storage(p2p_transport.clone())?;
-        let config = crate::cfg::ConfigManager::global_config();
+        let (repository, runtime_resolver) =
+            super::build_snapshot_storage_from_config(config, p2p_transport.clone())?;
         let pins = Arc::new(
             NodePins::open(meta.clone(), &config.snapshot.local_root, node_id.clone()).await?,
         );
@@ -124,6 +124,11 @@ impl SnapshotManager {
         self
     }
 
+    /// Returns the node identity associated with this manager.
+    pub fn node_id(&self) -> &str {
+        &self.node_id
+    }
+
     /// Returns the underlying SQL metadata client.
     pub fn meta(&self) -> &MetaClient {
         &self.meta
@@ -155,7 +160,7 @@ impl SnapshotManager {
             return Ok(());
         }
         loop {
-            let entries = catalog::list_snapshot_metadata(
+            let entries = store::list_snapshot_metadata(
                 &self.meta,
                 SnapshotListFilter {
                     placement: Some(SnapshotPlacement::Local),
@@ -200,7 +205,7 @@ impl SnapshotManager {
         &self,
         reference: &str,
     ) -> crate::repository::RepositoryResult<Option<SnapshotId>> {
-        Ok(catalog::get_snapshot_metadata(&self.meta, reference)
+        Ok(store::get_snapshot_metadata(&self.meta, reference)
             .await?
             .map(|entry| entry.id)
             .or_else(|| SnapshotId::parse(reference).ok()))
@@ -309,12 +314,12 @@ impl SnapshotManager {
                 })
             }
         }
-        match catalog::commit_local(&self.meta, self.repository.as_ref(), record).await {
+        match store::commit_local(&self.meta, self.repository.as_ref(), record).await {
             Ok(record) => Ok(record),
             Err(error) => {
                 // A failed response may follow a successful catalog write.
                 if matches!(
-                    catalog::get_snapshot(&self.meta, self.repository.as_ref(), &id.to_string())
+                    store::get_snapshot(&self.meta, self.repository.as_ref(), &id.to_string())
                         .await,
                     Ok(None)
                 ) {
@@ -347,7 +352,7 @@ impl SnapshotManager {
         snapshot_id: SnapshotId,
     ) -> crate::repository::RepositoryResult<Option<SnapshotRecord>> {
         let _mutation_guard = self.lock_snapshot_mutation(snapshot_id.clone()).await;
-        let Some(record) = catalog::get_snapshot(
+        let Some(record) = store::get_snapshot(
             &self.meta,
             self.repository.as_ref(),
             &snapshot_id.to_string(),
@@ -531,7 +536,7 @@ impl SnapshotManager {
         &self,
         id_or_alias: impl AsRef<str>,
     ) -> anyhow::Result<Option<SnapshotRecord>> {
-        catalog::get_snapshot(&self.meta, self.repository.as_ref(), id_or_alias.as_ref())
+        store::get_snapshot(&self.meta, self.repository.as_ref(), id_or_alias.as_ref())
             .await
             .with_context(|| {
                 format!(
@@ -543,7 +548,7 @@ impl SnapshotManager {
 
     /// Lists snapshot records that match the given filter.
     pub async fn list(&self, filter: SnapshotListFilter) -> anyhow::Result<Vec<SnapshotRecord>> {
-        catalog::list_snapshots(&self.meta, self.repository.as_ref(), filter)
+        store::list_snapshots(&self.meta, self.repository.as_ref(), filter)
             .await
             .context("list committed snapshots through repository")
     }
@@ -552,7 +557,7 @@ impl SnapshotManager {
         &self,
         filter: SnapshotListFilter,
     ) -> anyhow::Result<Vec<SnapshotEntry>> {
-        catalog::list_snapshot_metadata(&self.meta, filter)
+        store::list_snapshot_metadata(&self.meta, filter)
             .await
             .context("list snapshot directory")
     }
@@ -561,7 +566,7 @@ impl SnapshotManager {
         &self,
         reference: &str,
     ) -> anyhow::Result<Option<SnapshotEntry>> {
-        catalog::get_snapshot_metadata(&self.meta, reference)
+        store::get_snapshot_metadata(&self.meta, reference)
             .await
             .context("look up snapshot placement")
     }
@@ -571,19 +576,22 @@ impl SnapshotManager {
     /// Returns `Ok(())` on success. The operation is idempotent:
     /// if the snapshot does not exist, it is still considered success.
     pub async fn delete(&self, id_or_alias: impl AsRef<str>) -> anyhow::Result<()> {
-        let reference = id_or_alias.as_ref().to_owned();
-        let id = self.resolve_snapshot_id(&reference).await?;
+        let Some(id) = self.resolve_snapshot_id(id_or_alias.as_ref()).await? else {
+            return Ok(());
+        };
+        self.delete_id(id).await
+    }
+
+    pub(crate) async fn delete_id(&self, id: SnapshotId) -> anyhow::Result<()> {
         let manager = self.clone();
         tokio::spawn(async move {
-            let _mutation_guard = match id.as_ref() {
-                Some(id) => Some(manager.lock_snapshot_mutation(id.clone()).await),
-                None => None,
-            };
-            let reference = id.as_ref().map(ToString::to_string).unwrap_or(reference);
-            catalog::delete_snapshot(&manager.meta, &reference).await?;
-            if let Some(id) = id {
-                manager.local_snapshots.remove(&id);
-            }
+            let _mutation_guard = manager.lock_snapshot_mutation(id.clone()).await;
+            manager
+                .meta
+                .retire_snapshot(id.clone())
+                .await
+                .map_err(crate::metadata::map_meta_error)?;
+            manager.local_snapshots.remove(&id);
             Ok(())
         })
         .await
@@ -595,7 +603,7 @@ impl SnapshotManager {
         SnapshotAlias::parse(alias).map_err(|error| RepositoryError::InvalidRequest {
             reason: error.to_string(),
         })?;
-        catalog::list_snapshot_metadata(
+        store::list_snapshot_metadata(
             &self.meta,
             SnapshotListFilter {
                 alias: Some(alias.to_owned()),

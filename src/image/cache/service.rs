@@ -2113,7 +2113,7 @@ mod tests {
     #[tokio::test]
     async fn published_posix_image_does_not_own_or_charge_local_commits() -> Result<()> {
         use crate::cfg::ImageConfig;
-        use crate::image::test_support::{store_layers, write_built_image};
+        use crate::image::test_support::write_built_image;
         use crate::image::{ImageResolver, ResolvedBlockImage};
         use crate::repository::backends::PosixFsRepository;
 
@@ -2126,16 +2126,16 @@ mod tests {
         let (_server, meta) = crate::metadata::test_meta(temp.path()).await;
         let resolver = ImageResolver::new(&config).with_repository(repository, meta);
         let digest = resolver
-            .publish_image_with(
+            .publish_image_with_tags(
                 &ResolvedBlockImage {
                     layers: Default::default(),
 
                     image_ref: crate::digest::sha256_digest(b"source manifest"),
-                    overlaybd_config_path: write_built_image(&temp.path().join("build"))?,
+                    overlaybd_config_path: write_built_image(&temp.path().join("build")).await?,
                     base_context: ImageBaseContext::default(),
                     raw_config: Some(json!({"Cmd": ["/bin/true"]})),
                 },
-                store_layers,
+                &[],
             )
             .await?;
 

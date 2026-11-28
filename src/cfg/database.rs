@@ -186,13 +186,4 @@ impl DatabaseConfig {
         };
         Ok(MetadataStoreConfig::Embedded(embedded))
     }
-
-    pub fn to_metadata_config(&self) -> Result<agentenv_metadata::DatabaseConfig> {
-        match self.store_config()? {
-            MetadataStoreConfig::Embedded(config) => Ok(config),
-            MetadataStoreConfig::Remote { address } => anyhow::bail!(
-                "database.meta_address ('{address}') selects a remote metadata service; no embedded database config is available"
-            ),
-        }
-    }
 }

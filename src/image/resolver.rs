@@ -1,5 +1,3 @@
-#[cfg(test)]
-use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -14,8 +12,6 @@ use super::cache::{
     local_image_services_from_app_config, CachedImageConfig, OverlaybdLayerStore, SourceImageStore,
 };
 use super::oci_image::{self, RegistryAuth, ResolvedImage};
-#[cfg(test)]
-use super::published::TestStoreImageLayers;
 use super::published::{PublishedImageStore, PulledPublication};
 use super::reference::{image_ref_candidates, pulled_image_tag, registry_host_of};
 use super::{ImageBaseContext, ImageError, ImageResolutionMetadata, ImageResult, IMAGE_TAG_PREFIX};
@@ -24,8 +20,6 @@ use crate::image::oci_image::ImageFormat;
 use crate::metadata::MetaClient;
 use crate::prometheus::MetricGuard;
 use crate::repository::Repository;
-#[cfg(test)]
-use crate::repository::RepositoryResult;
 use crate::types::ImageTag;
 
 const IMAGE_RESOLVE_STAGE_DURATION: &str = "agentenv_image_resolve_stage_duration_seconds";
@@ -82,8 +76,6 @@ pub struct ImageResolver {
     publish_pulled_images: bool,
     publish_pulled_registries: Vec<String>,
     pulled_image_publication_enabled: bool,
-    #[cfg(test)]
-    test_store_image_layers: Option<TestStoreImageLayers>,
 }
 
 impl std::fmt::Debug for ImageResolver {
@@ -115,8 +107,6 @@ impl ImageResolver {
             publish_pulled_images: config.image.resolver.publish_pulled_images,
             publish_pulled_registries: config.image.resolver.publish_pulled_registries.clone(),
             pulled_image_publication_enabled: false,
-            #[cfg(test)]
-            test_store_image_layers: None,
         }
     }
 
@@ -230,16 +220,12 @@ impl ImageResolver {
     }
 
     pub fn with_repository(mut self, repository: Arc<dyn Repository>, meta: MetaClient) -> Self {
-        #[allow(unused_mut)]
-        let mut published = PublishedImageStore::new(
+        self.published = Some(PublishedImageStore::new(
             repository,
             meta,
             Arc::clone(&self.store),
             Arc::clone(&self.overlaybd_layers),
-        );
-        #[cfg(test)]
-        published.set_test_store_layers(self.test_store_image_layers);
-        self.published = Some(published);
+        ));
         self
     }
 
@@ -251,41 +237,15 @@ impl ImageResolver {
         self
     }
 
-    #[cfg(test)]
-    fn with_test_pulled_image_publication(
-        mut self,
-        store_image_layers: TestStoreImageLayers,
-    ) -> Self {
-        self.pulled_image_publication_enabled = true;
-        self.test_store_image_layers = Some(store_image_layers);
-        if let Some(published) = &mut self.published {
-            published.set_test_store_layers(Some(store_image_layers));
-        }
-        self
-    }
-
-    pub(crate) async fn publish_image(&self, image: &ResolvedBlockImage) -> Result<String> {
+    pub(crate) async fn publish_image_with_tags(
+        &self,
+        image: &ResolvedBlockImage,
+        tags: &[ImageTag],
+    ) -> Result<String> {
         self.published
             .as_ref()
             .context("image repository is not configured")?
-            .publish_image(image)
-            .await
-    }
-
-    #[cfg(test)]
-    pub(super) async fn publish_image_with<'a, F, Fut>(
-        &'a self,
-        image: &'a ResolvedBlockImage,
-        store_layers: F,
-    ) -> Result<String>
-    where
-        F: FnOnce(&'a dyn Repository, &'a Path) -> Fut,
-        Fut: std::future::Future<Output = RepositoryResult<Vec<LayerRef>>>,
-    {
-        self.published
-            .as_ref()
-            .context("image repository is not configured")?
-            .publish_image_with(image, store_layers)
+            .publish_image_with_tags(image, tags)
             .await
     }
 
@@ -849,7 +809,6 @@ mod tests {
     use super::*;
     use crate::cfg::{ImageConfig, ImageResolverConfig};
     use crate::image::cache::ImageCacheService;
-    use futures::future::BoxFuture;
     use serde_json::json;
     use tempfile::TempDir;
 
@@ -1537,7 +1496,7 @@ mod tests {
 
     #[tokio::test]
     async fn published_image_survives_source_removal_and_resolves_on_another_node() -> Result<()> {
-        use crate::image::test_support::{store_layers, write_built_image};
+        use crate::image::test_support::write_built_image;
         use crate::metadata::test_meta;
         use crate::repository::backends::PosixFsRepository;
         let shared = TempDir::new()?;
@@ -1554,20 +1513,20 @@ mod tests {
             layers: Default::default(),
 
             image_ref: crate::digest::sha256_digest(b"original OCI manifest"),
-            overlaybd_config_path: write_built_image(source.path())?,
+            overlaybd_config_path: write_built_image(source.path()).await?,
             base_context: ImageBaseContext::default(),
             raw_config: Some(raw.clone()),
         };
-        let digest = publisher.publish_image_with(&built, store_layers).await?;
+        let digest = publisher.publish_image_with_tags(&built, &[]).await?;
         assert_ne!(digest, built.image_ref);
         assert_eq!(
-            publisher.publish_image_with(&built, store_layers).await?,
+            publisher.publish_image_with_tags(&built, &[]).await?,
             digest
         );
         let mut changed = built.clone();
         changed.raw_config = Some(json!({"Cmd": ["different"]}));
         assert_ne!(
-            publisher.publish_image_with(&changed, store_layers).await?,
+            publisher.publish_image_with_tags(&changed, &[]).await?,
             digest
         );
         drop(source);
@@ -1608,7 +1567,7 @@ mod tests {
 
     #[tokio::test]
     async fn image_tags_resolve_to_the_digest_they_point_to_now() -> Result<()> {
-        use crate::image::test_support::{store_layers, write_built_image};
+        use crate::image::test_support::write_built_image;
         use crate::metadata::test_meta;
         use crate::repository::backends::PosixFsRepository;
         let shared = TempDir::new()?;
@@ -1622,13 +1581,13 @@ mod tests {
             layers: Default::default(),
 
             image_ref: crate::digest::sha256_digest(b"source manifest"),
-            overlaybd_config_path: write_built_image(&shared.path().join("build"))?,
+            overlaybd_config_path: write_built_image(&shared.path().join("build")).await?,
             base_context: ImageBaseContext::default(),
             raw_config: Some(json!({"Cmd": ["v1"]})),
         };
-        let first = resolver.publish_image_with(&built, store_layers).await?;
+        let first = resolver.publish_image_with_tags(&built, &[]).await?;
         built.raw_config = Some(json!({"Cmd": ["v2"]}));
-        let second = resolver.publish_image_with(&built, store_layers).await?;
+        let second = resolver.publish_image_with_tags(&built, &[]).await?;
 
         let tag = ImageTag::parse("web:v1")?;
         meta.put_image_tag(tag.clone(), first.clone(), None).await?;
@@ -1677,64 +1636,75 @@ mod tests {
         Ok(())
     }
 
-    fn store_test_layers(
-        repository: Arc<dyn Repository>,
-        image_config_path: PathBuf,
-    ) -> BoxFuture<'static, RepositoryResult<Vec<LayerRef>>> {
-        Box::pin(async move {
-            crate::image::test_support::store_layers(repository.as_ref(), &image_config_path).await
-        })
-    }
-
-    /// Like `store_test_layers`, but slow for images written under `slow/`.
-    fn store_test_layers_slowly(
-        repository: Arc<dyn Repository>,
-        image_config_path: PathBuf,
-    ) -> BoxFuture<'static, RepositoryResult<Vec<LayerRef>>> {
-        Box::pin(async move {
-            if image_config_path.parent().and_then(Path::file_name)
-                == Some(std::ffi::OsStr::new("slow"))
-            {
-                tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-            }
-            crate::image::test_support::store_layers(repository.as_ref(), &image_config_path).await
-        })
-    }
-
     #[tokio::test]
     async fn an_older_source_does_not_overwrite_a_newer_one() -> Result<()> {
         use crate::image::test_support::write_built_image;
         use crate::metadata::test_meta;
         use crate::repository::backends::PosixFsRepository;
+        use crate::repository::{BlobBody, BlobKey, BlobLocation, RepositoryResult};
+
+        struct SlowFirstPutRepo {
+            inner: PosixFsRepository,
+            first_put: std::sync::atomic::AtomicBool,
+        }
+
+        #[async_trait::async_trait]
+        impl Repository for SlowFirstPutRepo {
+            fn locate_blob(&self, key: &BlobKey) -> RepositoryResult<BlobLocation> {
+                self.inner.locate_blob(key)
+            }
+            async fn has_blob(&self, key: &BlobKey) -> RepositoryResult<bool> {
+                self.inner.has_blob(key).await
+            }
+            async fn put_blob(&self, key: &BlobKey, body: BlobBody<'_>) -> RepositoryResult<()> {
+                if self
+                    .first_put
+                    .swap(false, std::sync::atomic::Ordering::SeqCst)
+                {
+                    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                }
+                self.inner.put_blob(key, body).await
+            }
+            fn staging_dir(&self) -> Option<PathBuf> {
+                self.inner.staging_dir()
+            }
+        }
+
         let shared = TempDir::new()?;
         let node = TempDir::new()?;
-        let repository: Arc<dyn Repository> =
-            Arc::new(PosixFsRepository::new(shared.path().join("repository")));
+        let repository: Arc<dyn Repository> = Arc::new(SlowFirstPutRepo {
+            inner: PosixFsRepository::new(shared.path().join("repository")),
+            first_put: std::sync::atomic::AtomicBool::new(true),
+        });
         let (_server, meta) = test_meta(shared.path()).await;
         let resolver = local_resolver(&node)
             .0
             .with_repository(repository.clone(), meta.clone())
-            .with_test_pulled_image_publication(store_test_layers_slowly);
+            .with_pulled_image_publication();
         let tag = ImageTag::parse("docker.io/library/python:3.12")?;
-        let pulled = |dir: &str, cmd: &str| -> Result<ResolvedBlockImage> {
-            Ok(ResolvedBlockImage {
-                image_ref: "docker.io/library/python@sha256:source".into(),
-                overlaybd_config_path: write_built_image(&shared.path().join(dir))?,
-                layers: Default::default(),
-                base_context: ImageBaseContext::default(),
-                raw_config: Some(json!({"Cmd": [cmd]})),
-            })
+        let slow = ResolvedBlockImage {
+            image_ref: "docker.io/library/python@sha256:source".into(),
+            overlaybd_config_path: write_built_image(&shared.path().join("slow")).await?,
+            layers: Default::default(),
+            base_context: ImageBaseContext::default(),
+            raw_config: Some(json!({"Cmd": ["python3"]})),
+        };
+        let fast = ResolvedBlockImage {
+            image_ref: "docker.io/library/python@sha256:source".into(),
+            overlaybd_config_path: write_built_image(&shared.path().join("fast")).await?,
+            layers: Default::default(),
+            base_context: ImageBaseContext::default(),
+            raw_config: Some(json!({"Cmd": ["python3.12"]})),
         };
         let first = crate::digest::sha256_digest(b"first manifest");
         let second = crate::digest::sha256_digest(b"second manifest");
 
-        // The second source resolves while the first is still storing layers.
         let older = resolver
-            .spawn_pulled_publication(tag.clone(), first, &pulled("slow", "python3")?)
+            .spawn_pulled_publication(tag.clone(), first, &slow)
             .unwrap();
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         let newer = resolver
-            .spawn_pulled_publication(tag.clone(), second.clone(), &pulled("fast", "python3.12")?)
+            .spawn_pulled_publication(tag.clone(), second.clone(), &fast)
             .unwrap();
         newer.await?;
         older.await?;
@@ -1758,13 +1728,13 @@ mod tests {
             local_resolver(node)
                 .0
                 .with_repository(repository.clone(), meta.clone())
-                .with_test_pulled_image_publication(store_test_layers)
+                .with_pulled_image_publication()
         };
         let (resolver, other) = (publisher(&node_a), publisher(&node_b));
         let tag = ImageTag::parse("docker.io/library/python:3.12")?;
         let mut pulled = ResolvedBlockImage {
             image_ref: "docker.io/library/python@sha256:source".into(),
-            overlaybd_config_path: write_built_image(&shared.path().join("pull"))?,
+            overlaybd_config_path: write_built_image(&shared.path().join("pull")).await?,
             layers: Default::default(),
             base_context: ImageBaseContext::default(),
             raw_config: Some(json!({"Cmd": ["python3"]})),
@@ -1863,13 +1833,13 @@ mod tests {
         let (resolver, _) = local_resolver(&node);
         let mut resolver = resolver
             .with_repository(repository.clone(), meta.clone())
-            .with_test_pulled_image_publication(store_test_layers);
+            .with_pulled_image_publication();
         // Background publication settings do not apply.
         resolver.publish_pulled_images = false;
         let tag = ImageTag::parse("ghcr.io/team/app:v1")?;
         let pulled = ResolvedBlockImage {
             image_ref: "ghcr.io/team/app@sha256:source".into(),
-            overlaybd_config_path: write_built_image(&shared.path().join("pull"))?,
+            overlaybd_config_path: write_built_image(&shared.path().join("pull")).await?,
             layers: Default::default(),
             base_context: ImageBaseContext::default(),
             raw_config: Some(json!({"Cmd": ["app"]})),

@@ -3,7 +3,7 @@
 use agentenv_domain::{is_sha256_digest, ImageTag, ImageTagRecord, PublishedImage, ResourceKind};
 
 use crate::db::{is_foreign_key_violation, MetaSqlExt, Sql};
-use crate::layers::{attach_layers, collect_disk_relations, now_unix_ms};
+use crate::layers::{attach_layers, collect_disk_relations};
 use crate::{MetaError, MetaResult, MetaServer};
 
 fn require_digest(digest: &str) -> MetaResult<()> {
@@ -27,17 +27,15 @@ impl MetaServer {
         let payload = String::from_utf8(bytes)
             .map_err(|e| MetaError::backend("encode published image utf8", e))?;
         let relations = collect_disk_relations(&image.layers)?;
-        let now = now_unix_ms();
         loop {
             let mut tx = self.database.begin("begin image publication").await?;
             tx.execute(
                 Sql::new(
-                    "INSERT INTO images (digest, payload_json, created_at) VALUES ($1, $2, $3)
+                    "INSERT INTO images (digest, payload_json) VALUES ($1, $2)
                      ON CONFLICT (digest) DO NOTHING",
                 )
                 .bind(&digest)
-                .bind(&payload)
-                .bind(now),
+                .bind(&payload),
             )
             .await
             .meta_err("register published image")?;
@@ -83,7 +81,7 @@ impl MetaServer {
             .database
             .fetch_optional(
                 Sql::new(
-                    "SELECT t.image_digest, t.created_at, t.source_manifest_digest, i.payload_json
+                    "SELECT t.image_digest, t.source_manifest_digest, i.payload_json
                      FROM image_tags t
                      INNER JOIN images i ON i.digest = t.image_digest
                      WHERE t.name = $1 AND t.tag = $2",
@@ -97,13 +95,12 @@ impl MetaServer {
             return Ok(None);
         };
         let digest: String = row.get(0)?;
-        let image = PublishedImage::decode(&digest, row.get::<String>(3)?.as_bytes())
+        let image = PublishedImage::decode(&digest, row.get::<String>(2)?.as_bytes())
             .map_err(|e| MetaError::backend("verify published image", e))?;
         Ok(Some((
             ImageTagRecord {
                 image_digest: digest,
-                created_at_unix_ms: row.get(1)?,
-                source_manifest_digest: row.get(2)?,
+                source_manifest_digest: row.get(1)?,
             },
             image,
         )))
@@ -122,19 +119,16 @@ impl MetaServer {
         self.database
             .execute(
                 Sql::new(
-                    "INSERT INTO image_tags (name, tag, image_digest, source_manifest_digest, created_at, updated_at)
-                     VALUES ($1, $2, $3, $4, $5, $5)
+                    "INSERT INTO image_tags (name, tag, image_digest, source_manifest_digest)
+                     VALUES ($1, $2, $3, $4)
                      ON CONFLICT (name, tag) DO UPDATE
                      SET image_digest = EXCLUDED.image_digest,
-                         source_manifest_digest = EXCLUDED.source_manifest_digest,
-                         created_at = EXCLUDED.created_at,
-                         updated_at = EXCLUDED.updated_at",
+                         source_manifest_digest = EXCLUDED.source_manifest_digest",
                 )
                 .bind(tag.name().as_ref())
                 .bind(tag.tag())
                 .bind(digest)
-                .bind(source_manifest_digest)
-                .bind(now_unix_ms()),
+                .bind(source_manifest_digest),
             )
             .await
             .map_err(|e| {

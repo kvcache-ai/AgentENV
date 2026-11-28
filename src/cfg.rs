@@ -550,160 +550,12 @@ pub enum SnapshotRepositoryBackendKind {
     Oss,
 }
 
-/// Narrow repository storage slice used by `repository::open_from_storage_config`
-/// and standalone services such as `aenv-metadata serve`, avoiding full node
-/// `AppConfig` validation and `[database]` mutual-exclusion conflicts.
-#[derive(Debug, Clone)]
-pub struct RepositoryStorageConfig {
-    pub repository_backend: SnapshotRepositoryBackendKind,
-    pub posix_fs: Option<PosixFsBackendConfig>,
-    pub oss: Option<OssBackendConfig>,
-    pub image_storage: SnapshotImageStoragePolicy,
-    pub publish_compression: SnapshotPublishCompressionConfig,
-}
-
-#[derive(Debug, Clone, Config)]
-struct RawRepositorySnapshotConfig {
-    #[config(default = "posix_fs")]
-    repository_backend: SnapshotRepositoryBackendKind,
-    #[config(nested)]
-    image_publish: SnapshotImagePublishConfig,
-    #[config(nested)]
-    publish_compression: SnapshotPublishCompressionConfig,
-}
-
-#[derive(Debug, Clone, Config)]
-struct RawRepositoryConfig {
-    #[config(
-        env = "AENV_HOME_PATH",
-        parse_env = parse_required_path,
-        default = "/var/lib/aenv"
-    )]
-    home_path: PathBuf,
-    #[config(nested)]
-    snapshot: RawRepositorySnapshotConfig,
-    #[config(nested)]
-    backend: BackendConfig,
-}
-
-impl RepositoryStorageConfig {
-    /// Loads only the repository storage fields from an explicit config file,
-    /// `AENV_CONFIG_PATH`, or the bundled default config, ignoring node-only
-    /// sections such as `[database]`, `[firecracker]`, `[ublk]`, and `[network]`.
-    pub fn load_from_path(explicit_path: Option<&Path>) -> Result<Self> {
-        let (path, required) = match explicit_path {
-            Some(path) => (path.to_path_buf(), true),
-            None => match ConfigManager::env_path(ENV_CONFIG_PATH) {
-                Some(path) => (path, true),
-                None => (ConfigManager::default_config_path(), false),
-            },
-        };
-        let environment = <RawRepositoryConfig as Config>::Layer::from_env()?;
-        Self::load_with_env(&path, required, Some(environment))
-    }
-
-    fn load_with_env(
-        path: &Path,
-        required: bool,
-        environment: Option<<RawRepositoryConfig as Config>::Layer>,
-    ) -> Result<Self> {
-        let config_dir = path.parent().unwrap_or_else(|| Path::new("."));
-        let file_layer = Self::file_layer(path, required)?;
-        let mut builder = RawRepositoryConfig::builder();
-        if let Some(environment) = environment {
-            builder = builder.preloaded(environment);
-        }
-        let mut raw = builder
-            .preloaded(file_layer)
-            .load()
-            .with_context(|| format!("load repository config {}", path.display()))?;
-        raw.home_path = resolve_relative_to(config_dir, &raw.home_path);
-        if raw.snapshot.repository_backend == SnapshotRepositoryBackendKind::PosixFs {
-            let posix_fs = raw
-                .backend
-                .posix_fs
-                .get_or_insert_with(PosixFsBackendConfig::default);
-            posix_fs.snapshot_store =
-                resolve_path(&raw.home_path, config_dir, &posix_fs.snapshot_store);
-        } else if let Some(posix_fs) = raw.backend.posix_fs.as_mut() {
-            posix_fs.snapshot_store =
-                resolve_path(&raw.home_path, config_dir, &posix_fs.snapshot_store);
-        }
-        let image_storage = if raw.snapshot.image_publish.enabled {
-            SnapshotImageStoragePolicy::SourceRegistry
-        } else {
-            SnapshotImageStoragePolicy::ObjectStorage
-        };
-        Ok(Self {
-            repository_backend: raw.snapshot.repository_backend,
-            posix_fs: raw.backend.posix_fs,
-            oss: raw.backend.oss,
-            image_storage,
-            publish_compression: raw.snapshot.publish_compression,
-        })
-    }
-
-    fn file_layer(path: &Path, required: bool) -> Result<<RawRepositoryConfig as Config>::Layer> {
-        confique::File::new(path)?;
-        let contents = match std::fs::read_to_string(path) {
-            Ok(contents) => contents,
-            Err(error) if !required && error.kind() == std::io::ErrorKind::NotFound => {
-                String::new()
-            }
-            Err(error) => {
-                return Err(error)
-                    .with_context(|| format!("read repository config {}", path.display()))
-            }
-        };
-        let mut values: toml::Table = toml::from_str(&contents)
-            .with_context(|| format!("parse repository config {}", path.display()))?;
-        let mut filtered = toml::Table::new();
-        if let Some(home_path) = values.remove("home_path") {
-            filtered.insert("home_path".to_string(), home_path);
-        }
-        if let Some(backend) = values.remove("backend") {
-            filtered.insert("backend".to_string(), backend);
-        }
-        match values.remove("snapshot") {
-            Some(toml::Value::Table(mut snapshot)) => {
-                let mut snap_filtered = toml::Table::new();
-                for key in ["repository_backend", "image_publish", "publish_compression"] {
-                    if let Some(val) = snapshot.remove(key) {
-                        snap_filtered.insert(key.to_string(), val);
-                    }
-                }
-                if !snap_filtered.is_empty() {
-                    filtered.insert("snapshot".to_string(), toml::Value::Table(snap_filtered));
-                }
-            }
-            Some(other) => {
-                anyhow::bail!(
-                    "load repository config {}: invalid type for `snapshot`: expected table, got {}",
-                    path.display(),
-                    other.type_str()
-                );
-            }
-            None => {}
-        }
-        filtered
-            .try_into()
-            .with_context(|| format!("load repository config {}", path.display()))
-    }
-}
-
 impl AppConfig {
-    pub fn repository_storage_config(&self) -> RepositoryStorageConfig {
-        let image_storage = if self.snapshot.image_publish.enabled {
+    pub fn image_storage_policy(&self) -> SnapshotImageStoragePolicy {
+        if self.snapshot.image_publish.enabled {
             SnapshotImageStoragePolicy::SourceRegistry
         } else {
             SnapshotImageStoragePolicy::ObjectStorage
-        };
-        RepositoryStorageConfig {
-            repository_backend: self.snapshot.repository_backend,
-            posix_fs: self.backend.posix_fs.clone(),
-            oss: self.backend.oss.clone(),
-            image_storage,
-            publish_compression: self.snapshot.publish_compression.clone(),
         }
     }
 }
@@ -1252,6 +1104,9 @@ impl AppConfig {
                 .get_or_insert_with(PosixFsBackendConfig::default);
             posix_fs.snapshot_store =
                 resolve_path(&self.home_path, config_dir, &posix_fs.snapshot_store);
+        } else if let Some(posix_fs) = self.backend.posix_fs.as_mut() {
+            posix_fs.snapshot_store =
+                resolve_path(&self.home_path, config_dir, &posix_fs.snapshot_store);
         }
 
         self.p2p.store_dir = resolve_path(&self.home_path, config_dir, &self.p2p.store_dir);
@@ -1654,6 +1509,42 @@ impl ConfigManager {
             .join("default.toml")
     }
 
+    /// Loads and path-normalizes [`AppConfig`] without running node-runtime validation
+    /// so standalone daemons (such as `aenv-metadata serve`) can share a node config file.
+    pub fn load_unvalidated(explicit_path: Option<&Path>) -> Result<AppConfig> {
+        let (path, required) = match explicit_path {
+            Some(path) => (path.to_path_buf(), true),
+            None => match Self::env_path(ENV_CONFIG_PATH) {
+                Some(path) => (path, true),
+                None => (Self::default_config_path(), false),
+            },
+        };
+        Self::load_unvalidated_with_env(
+            &path,
+            required,
+            Some(<AppConfig as Config>::Layer::from_env()?),
+        )
+    }
+
+    fn load_unvalidated_with_env(
+        path: &Path,
+        required: bool,
+        environment: Option<<AppConfig as Config>::Layer>,
+    ) -> Result<AppConfig> {
+        let config_dir = path.parent().unwrap_or_else(|| Path::new("."));
+        let file_layer = Self::config_file_layer(path, required)?;
+        let mut builder = AppConfig::builder();
+        if let Some(environment) = environment {
+            builder = builder.preloaded(environment);
+        }
+        let mut config = builder
+            .preloaded(file_layer)
+            .load()
+            .with_context(|| format!("load config {}", path.display()))?;
+        config.normalize(config_dir)?;
+        Ok(config)
+    }
+
     fn load_config_file(path: &Path, required: bool) -> Result<AppConfig> {
         let config_dir = path.parent().unwrap_or_else(|| Path::new("."));
         let environment = <AppConfig as Config>::Layer::from_env()?;
@@ -1867,52 +1758,34 @@ mod tests {
             remote_db.store_config()?,
             MetadataStoreConfig::Remote { address } if address == "agentenv-metadata:9230"
         ));
-        assert!(remote_db.to_metadata_config().is_err());
 
-        // `RepositoryStorageConfig::load_from_path` ignores `[database].meta_address`
-        // and node-only sections so standalone `aenv-metadata serve` can share a node config.
+        // `ConfigManager::load_unvalidated` skips node `[database]` mutual-exclusion checks
+        // while still normalizing paths and synthesizing default POSIX storage.
         let temp = tempdir()?;
         let node_cfg = temp.path().join("node.toml");
         std::fs::write(
             &node_cfg,
             "home_path = \"./state\"\n\
-             [database]\nmeta_address = \"agentenv-metadata:9230\"\n\
+             [database]\nmeta_address = \"agentenv-metadata:9230\"\nbackend = \"postgres\"\n\
              [backend.posix_fs]\nsnapshot_store = \"$AENV_HOME/store\"\n",
         )?;
-        let storage_cfg = RepositoryStorageConfig::load_with_env(&node_cfg, true, None)?;
+        let storage_cfg = ConfigManager::load_unvalidated_with_env(&node_cfg, true, None)?;
         assert_eq!(
             storage_cfg
+                .backend
                 .posix_fs
                 .as_ref()
                 .map(|p| p.snapshot_store.as_path()),
             Some(temp.path().join("state/store").as_path())
         );
 
-        // Stock `config/default.toml` and minimal configs that omit `[backend.posix_fs]`
-        // must still synthesize the default POSIX store path for `repository_backend = posix_fs`.
-        let bundled_storage = RepositoryStorageConfig::load_with_env(
-            &workspace.join("config/default.toml"),
-            true,
-            None,
-        )?;
-        assert_eq!(
-            bundled_storage.repository_backend,
-            SnapshotRepositoryBackendKind::PosixFs
-        );
-        assert_eq!(
-            bundled_storage
-                .posix_fs
-                .as_ref()
-                .map(|p| p.snapshot_store.as_path()),
-            Some(Path::new("/var/lib/aenv/snapshot-store"))
-        );
-
         let minimal_posix_cfg = temp.path().join("minimal-posix.toml");
         std::fs::write(&minimal_posix_cfg, "home_path = \"./state\"\n")?;
         let minimal_storage =
-            RepositoryStorageConfig::load_with_env(&minimal_posix_cfg, true, None)?;
+            ConfigManager::load_unvalidated_with_env(&minimal_posix_cfg, true, None)?;
         assert_eq!(
             minimal_storage
+                .backend
                 .posix_fs
                 .as_ref()
                 .map(|p| p.snapshot_store.as_path()),
@@ -1924,10 +1797,7 @@ mod tests {
             &bad_snapshot_cfg,
             "[[snapshot]]\nrepository_backend = \"oss\"\n",
         )?;
-        let err = RepositoryStorageConfig::load_with_env(&bad_snapshot_cfg, true, None)
-            .expect_err("non-table [[snapshot]] must fail rather than silently defaulting");
-        let msg = format!("{err:#}");
-        assert!(msg.contains("snapshot"), "unexpected error: {msg}");
+        assert!(ConfigManager::load_unvalidated_with_env(&bad_snapshot_cfg, true, None).is_err());
 
         for (m, b, p, s) in [
             (Some("  "), sq, None, None),

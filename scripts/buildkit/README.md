@@ -25,8 +25,9 @@ directory when a check fails.
 - Concurrent workers producing independent runnable templates from the same seed.
 - Automatic publication after the client is killed immediately following a successful solve.
 - Failed solves, cancellation, deadlines, terminal API status, and subsequent
-  cache reuse. Node counts must return to their initial values, and internal
-  build-cache volumes must stay hidden from `aenv volume list`.
+  cache reuse. Node counts must return to their initial values, and temporary
+  build work volumes must be removed (leaving at most the shared read-only
+  `aenv-buildkit-cache` volume).
 - Worker isolation, authentication, startup overrides, numeric users, external
   Dockerfiles, secret mounts, and terminal/nonterminal progress.
 

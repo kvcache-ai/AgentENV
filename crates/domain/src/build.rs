@@ -69,7 +69,7 @@ pub enum BuildTarget {
 /// State transition applied to an existing build job.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum BuildJobTransition {
-    Start,
+    Start { owner_node_id: Option<String> },
     Finish { image_digest: Option<String> },
     Fail { reason: BuildErrorReason },
 }
@@ -79,10 +79,10 @@ pub enum BuildJobTransition {
 pub struct BuildJobRecord {
     pub build_id: SnapshotId,
     pub status: BuildStatus,
+    pub owner_node_id: Option<String>,
     pub target: BuildTarget,
     pub result_image_digest: Option<String>,
     pub error_reason: Option<BuildErrorReason>,
-    pub started_at_unix_ms: Option<i64>,
     pub finished_at_unix_ms: Option<i64>,
     pub created_at_unix_ms: i64,
     pub updated_at_unix_ms: i64,
@@ -93,10 +93,10 @@ impl BuildJobRecord {
         Self {
             build_id,
             status: BuildStatus::Waiting,
+            owner_node_id: None,
             target,
             result_image_digest: None,
             error_reason: None,
-            started_at_unix_ms: None,
             finished_at_unix_ms: None,
             created_at_unix_ms: now_unix_ms,
             updated_at_unix_ms: now_unix_ms,

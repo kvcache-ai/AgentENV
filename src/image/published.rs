@@ -3,12 +3,10 @@
 
 use std::collections::HashMap;
 use std::future::Future;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result};
-#[cfg(test)]
-use futures::future::BoxFuture;
 use serde_json::{json, Value};
 use tracing::{debug, info, warn};
 
@@ -18,14 +16,35 @@ use super::resolver::{detect_arch, resolved_from_cached_config, ResolvedBlockIma
 use super::{ImageError, ImageResult, PublishedImage};
 use crate::layer::{LayerRef, PreparedLayerUpload};
 use crate::metadata::{commit_with_layer_restore, map_meta_error, MetaClient, MetaError};
-#[cfg(test)]
-use crate::repository::RepositoryResult;
-use crate::repository::{LayerRole, Repository};
+use crate::repository::{BlobKey, BlobLocation, LayerRole, Repository};
 use crate::types::ImageTag;
 
-#[cfg(test)]
-pub(super) type TestStoreImageLayers =
-    fn(Arc<dyn Repository>, PathBuf) -> BoxFuture<'static, RepositoryResult<Vec<LayerRef>>>;
+const MAX_PULLED_PUBLICATION_CACHE: usize = 1024;
+
+struct PulledPublicationLockGuard {
+    locks: Arc<Mutex<HashMap<ImageTag, Arc<tokio::sync::Mutex<()>>>>>,
+    tag: ImageTag,
+    lock: Option<Arc<tokio::sync::Mutex<()>>>,
+    _guard: Option<tokio::sync::OwnedMutexGuard<()>>,
+}
+
+impl Drop for PulledPublicationLockGuard {
+    fn drop(&mut self) {
+        self._guard.take();
+        let Some(lock) = self.lock.take() else {
+            return;
+        };
+        let mut locks = self
+            .locks
+            .lock()
+            .expect("pulled image publication locks poisoned");
+        if locks.get(&self.tag).is_some_and(|existing| {
+            Arc::ptr_eq(existing, &lock) && Arc::strong_count(existing) <= 2
+        }) {
+            locks.remove(&self.tag);
+        }
+    }
+}
 
 /// The outcome of publishing a pulled image.
 #[derive(Debug, PartialEq, Eq)]
@@ -52,8 +71,6 @@ pub(super) struct PublishedImageStore {
     /// Orders this node's publications of each pulled-image tag, so an older
     /// source cannot overwrite a newer one.
     pulled_publication_locks: Arc<Mutex<HashMap<ImageTag, Arc<tokio::sync::Mutex<()>>>>>,
-    #[cfg(test)]
-    test_store_layers: Option<TestStoreImageLayers>,
 }
 
 impl PublishedImageStore {
@@ -70,51 +87,14 @@ impl PublishedImageStore {
             overlaybd_layers,
             pulled_publications: Arc::new(Mutex::new(HashMap::new())),
             pulled_publication_locks: Arc::new(Mutex::new(HashMap::new())),
-            #[cfg(test)]
-            test_store_layers: None,
         }
     }
 
-    #[cfg(test)]
-    pub(super) fn set_test_store_layers(&mut self, store_layers: Option<TestStoreImageLayers>) {
-        self.test_store_layers = store_layers;
-    }
-
-    pub(super) async fn publish_image(&self, image: &ResolvedBlockImage) -> Result<String> {
-        self.publish_image_with_uploads(image, |repository, path| {
-            crate::repository::store_disk_layers_with_uploads(repository, path)
-        })
-        .await
-    }
-
-    #[cfg(test)]
-    pub(super) async fn publish_image_with<'a, F, Fut>(
-        &'a self,
-        image: &'a ResolvedBlockImage,
-        store_layers: F,
-    ) -> Result<String>
-    where
-        F: FnOnce(&'a dyn Repository, &'a Path) -> Fut,
-        Fut: Future<Output = RepositoryResult<Vec<LayerRef>>>,
-    {
-        self.publish_image_with_uploads(image, |repository, path| async move {
-            let layers = store_layers(repository, path).await?;
-            Ok((layers, Vec::new()))
-        })
-        .await
-    }
-
-    async fn publish_image_with_uploads<'a, F, Fut>(
-        &'a self,
-        image: &'a ResolvedBlockImage,
-        store_layers: F,
-    ) -> Result<String>
-    where
-        F: FnOnce(&'a dyn Repository, &'a Path) -> Fut,
-        Fut: Future<
-            Output = crate::repository::RepositoryResult<(Vec<LayerRef>, Vec<PreparedLayerUpload>)>,
-        >,
-    {
+    pub(super) async fn publish_image_with_tags(
+        &self,
+        image: &ResolvedBlockImage,
+        tags: &[ImageTag],
+    ) -> Result<String> {
         // Capacity eviction takes this same source-image lock. Keep the local
         // converted layers rooted until the repository has committed them.
         // OCI refs carry `"host/repo@sha256:..."`, while `SourceImageStore`
@@ -130,7 +110,7 @@ impl PublishedImageStore {
             .raw_config
             .clone()
             .context("built image configuration is missing")?;
-        let (layers, uploads) = store_layers(
+        let (layers, uploads) = crate::repository::store_disk_layers_with_uploads(
             self.repository.as_ref(),
             image.overlaybd_config_path.as_path(),
         )
@@ -140,13 +120,25 @@ impl PublishedImageStore {
             layers,
             config,
         );
-        put_image_with_restore(&self.meta, self.repository.as_ref(), &description, &uploads).await
+        let digest =
+            put_image_with_restore(&self.meta, self.repository.as_ref(), &description, &uploads)
+                .await?;
+        for tag in tags {
+            self.meta
+                .put_image_tag(tag.clone(), digest.clone(), None)
+                .await
+                .map_err(|error| anyhow::Error::from(map_meta_error(error)))
+                .context("put image tag in metadata service")?;
+        }
+        Ok(digest)
     }
 
     pub(super) async fn resolve_digest(&self, digest: &str) -> ImageResult<ResolvedBlockImage> {
-        super::buildkit::validate_digest(digest).map_err(|error| ImageError::InvalidReference {
-            reason: error.to_string(),
-        })?;
+        if !crate::digest::is_sha256_digest(digest) {
+            return Err(ImageError::InvalidReference {
+                reason: "expected a lowercase sha256 image digest".to_owned(),
+            });
+        }
         let image = self
             .meta
             .get_image(digest.to_owned())
@@ -207,10 +199,8 @@ impl PublishedImageStore {
             .attach_to_image_config(&mut runtime_config);
         let config = serde_json::to_value(runtime_config).map_err(anyhow::Error::from)?;
         metadata.layers = Some(layers);
-        let source = self
-            .store
-            .open(digest, Some("published-overlaybd-v1"))
-            .await?;
+        let scope = self.published_cache_scope(&image);
+        let source = self.store.open(digest, Some(&scope)).await?;
         if let CachedImageConfig::Found {
             image_config_path, ..
         } = source.cached_config().await?
@@ -226,6 +216,45 @@ impl PublishedImageStore {
             .publish_config(&config, metadata.clone(), conversion)
             .await?;
         Ok(resolved_from_cached_config(digest, path, metadata))
+    }
+
+    fn published_cache_scope(&self, image: &PublishedImage) -> String {
+        if let Some(url) = self.repository.managed_layers_repo_blob_url() {
+            return format!("published-overlaybd-v1:{}", url.trim_end_matches('/'));
+        }
+        let local_root = image
+            .layers
+            .first()
+            .and_then(|layer| match layer {
+                LayerRef::Managed(m) => self
+                    .repository
+                    .locate_blob(&BlobKey::Layer {
+                        digest: m.digest.clone(),
+                        role: LayerRole::Rootfs,
+                    })
+                    .ok(),
+                LayerRef::External(_) => None,
+            })
+            .and_then(|location| match location {
+                BlobLocation::Local(path) => path.parent().map(|p| p.display().to_string()),
+                BlobLocation::Remote(url) => Some(url),
+            })
+            .unwrap_or_default();
+        format!("published-overlaybd-v1:{local_root}")
+    }
+
+    fn record_pulled_publication(
+        publications: &Mutex<HashMap<ImageTag, String>>,
+        tag: ImageTag,
+        digest: String,
+    ) {
+        let mut map = publications
+            .lock()
+            .expect("pulled image publications lock poisoned");
+        if map.len() >= MAX_PULLED_PUBLICATION_CACHE && !map.contains_key(&tag) {
+            map.clear();
+        }
+        map.insert(tag, digest);
     }
 
     /// Publishes the copy of a pulled image in the background unless this
@@ -248,12 +277,17 @@ impl PublishedImageStore {
             if publications.get(&tag) == Some(&source_manifest_digest) {
                 return None;
             }
+            if publications.len() >= MAX_PULLED_PUBLICATION_CACHE
+                && !publications.contains_key(&tag)
+            {
+                publications.clear();
+            }
             publications.insert(tag.clone(), source_manifest_digest.clone());
         }
-        let lock = self.pulled_publication_lock(&tag);
+        let locks = Arc::clone(&self.pulled_publication_locks);
         let publications = Arc::clone(&self.pulled_publications);
         Some(tokio::spawn(async move {
-            let _lock = lock.lock_owned().await;
+            let _lock = Self::acquire_pulled_publication_lock(locks, tag.clone()).await;
             let superseded = publications
                 .lock()
                 .expect("pulled image publications lock poisoned")
@@ -285,21 +319,18 @@ impl PublishedImageStore {
         let publication = self
             .pulled_publication(tag, source_manifest_digest, image)
             .context("pulled image publication is not configured")?;
-        let lock = self.pulled_publication_lock(tag);
+        let locks = Arc::clone(&self.pulled_publication_locks);
         let publications = Arc::clone(&self.pulled_publications);
         let tag_owned = tag.clone();
         let digest_owned = source_manifest_digest.to_owned();
         let outcome = tokio::spawn(async move {
-            let _lock = lock.lock_owned().await;
+            let _lock = Self::acquire_pulled_publication_lock(locks, tag_owned.clone()).await;
             let result = publication.await;
             if matches!(
                 result,
                 Ok(PulledPublication::Published(_) | PulledPublication::Unchanged(_))
             ) {
-                publications
-                    .lock()
-                    .expect("pulled image publications lock poisoned")
-                    .insert(tag_owned, digest_owned);
+                Self::record_pulled_publication(&publications, tag_owned, digest_owned);
             }
             result
         })
@@ -308,13 +339,26 @@ impl PublishedImageStore {
         Ok(outcome)
     }
 
-    /// The lock that orders this node's publications of `tag`.
-    fn pulled_publication_lock(&self, tag: &ImageTag) -> Arc<tokio::sync::Mutex<()>> {
-        let mut locks = self
-            .pulled_publication_locks
-            .lock()
-            .expect("pulled image publication locks poisoned");
-        Arc::clone(locks.entry(tag.clone()).or_default())
+    /// Acquires the per-tag lock that orders this node's publications of `tag`
+    /// and removes the entry from the map when the last waiter finishes.
+    async fn acquire_pulled_publication_lock(
+        locks: Arc<Mutex<HashMap<ImageTag, Arc<tokio::sync::Mutex<()>>>>>,
+        tag: ImageTag,
+    ) -> PulledPublicationLockGuard {
+        let lock = {
+            let mut map = locks
+                .lock()
+                .expect("pulled image publication locks poisoned");
+            Arc::clone(map.entry(tag.clone()).or_default())
+        };
+        let mut lease = PulledPublicationLockGuard {
+            locks,
+            tag,
+            lock: Some(Arc::clone(&lock)),
+            _guard: None,
+        };
+        lease._guard = Some(lock.lock_owned().await);
+        lease
     }
 
     /// The publication of `image` as `tag`, independent of `self` so it can
@@ -394,21 +438,6 @@ impl PublishedImageStore {
         // converted layers rooted until the repository has committed them.
         let source = self.store.open(source_manifest_digest, None).await?;
         let _source_lock = source.begin_conversion().await?;
-        #[cfg(test)]
-        let (layers, uploads) = match self.test_store_layers {
-            Some(store_layers) => (
-                store_layers(Arc::clone(&self.repository), image_config_path).await?,
-                Vec::new(),
-            ),
-            None => {
-                crate::repository::store_disk_layers_with_uploads(
-                    self.repository.as_ref(),
-                    &image_config_path,
-                )
-                .await?
-            }
-        };
-        #[cfg(not(test))]
         let (layers, uploads) = crate::repository::store_disk_layers_with_uploads(
             self.repository.as_ref(),
             &image_config_path,

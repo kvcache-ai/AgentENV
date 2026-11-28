@@ -1,17 +1,79 @@
-//! Node-local snapshot GC pin ledger (`pins.db`: `pin_id -> snapshot_id`) and coalesced refcount.
+//! Metadata error translation and node-local snapshot GC pin ledger (`pins.db`).
 
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Mutex;
 
-use agentenv_domain::SnapshotId;
-use agentenv_metadata::{MetaClient, MetaError};
+use agentenv_domain::{ResourceKind, SnapshotId};
+pub use agentenv_metadata::{
+    DatabaseConfig, GcReport, GcStorage, MetaClient, MetaError, MetaResult, MetaServer,
+    SnapshotEntry, SnapshotState,
+};
 use async_trait::async_trait;
 use uuid::Uuid;
 
-use super::map_meta_error;
 use crate::local_store::{LocalKvStore, LocalStoreDurability};
 use crate::repository::{RepositoryError, RepositoryResult};
+
+pub fn map_meta_error(error: MetaError) -> RepositoryError {
+    match error {
+        MetaError::InvalidRequest { reason } => RepositoryError::InvalidRequest { reason },
+        conflict @ (MetaError::SnapshotConflict { .. } | MetaError::BuildConflict { .. }) => {
+            RepositoryError::InvalidRequest {
+                reason: conflict.to_string(),
+            }
+        }
+        MetaError::AliasConflict {
+            alias,
+            existing,
+            new_id,
+        } => RepositoryError::AliasConflict {
+            alias,
+            existing,
+            new_id,
+        },
+        error @ (MetaError::VolumeNotFound { .. }
+        | MetaError::VolumeNameConflict { .. }
+        | MetaError::VolumeReserved { .. }) => RepositoryError::InvalidRequest {
+            reason: error.to_string(),
+        },
+        error @ MetaError::MissingLayers { .. } => RepositoryError::Unavailable {
+            reason: error.to_string(),
+        },
+        MetaError::Unavailable { reason } => RepositoryError::Unavailable { reason },
+        MetaError::Backend { message } => RepositoryError::Backend {
+            message,
+            source: None,
+        },
+    }
+}
+
+/// Runs a metadata commit that attaches managed layers. If GC reclaimed any
+/// referenced layers before the commit transaction ran, restores them from the
+/// local uploads and retries the commit once with the restored layer UUIDs.
+pub(crate) async fn commit_with_layer_restore<T, E, F, Fut>(
+    repository: &dyn crate::repository::Repository,
+    layers: &[&agentenv_domain::ManagedLayerRef],
+    uploads: &[crate::layer::PreparedLayerUpload],
+    map_meta: impl Fn(MetaError) -> E,
+    map_repo: impl Fn(RepositoryError) -> E,
+    mut commit: F,
+) -> Result<T, E>
+where
+    F: FnMut(Vec<String>) -> Fut,
+    Fut: std::future::Future<Output = MetaResult<T>>,
+{
+    match commit(Vec::new()).await {
+        Ok(value) => Ok(value),
+        Err(MetaError::MissingLayers { uuids }) => {
+            crate::repository::restore_missing_managed_layers(repository, layers, &uuids, uploads)
+                .await
+                .map_err(map_repo)?;
+            commit(uuids).await.map_err(map_meta)
+        }
+        Err(error) => Err(map_meta(error)),
+    }
+}
 
 /// Narrow snapshot GC pin interface used by the Orchestrator and `SnapshotHandle`.
 #[async_trait]
@@ -89,7 +151,12 @@ impl NodePins {
         let pin_id = Uuid::now_v7();
         let pinned = self
             .meta
-            .pin_snapshot(id.clone(), pin_id, Some(self.node_id.clone()))
+            .register_pin(
+                ResourceKind::Snapshot,
+                id.to_string(),
+                pin_id,
+                Some(self.node_id.clone()),
+            )
             .await
             .map_err(map_meta_error)?;
         if !pinned {
@@ -187,7 +254,8 @@ impl NodePins {
         pin_id: Uuid,
     ) {
         if !matches!(
-            meta.release_snapshot_pin(id, pin_id).await,
+            meta.release_pin(ResourceKind::Snapshot, id.to_string(), pin_id)
+                .await,
             Err(MetaError::Backend { .. })
         ) {
             if let Some(db) = db {
@@ -222,11 +290,23 @@ impl SnapshotPinner for NodePins {
 }
 
 #[cfg(test)]
+pub(crate) async fn test_meta(root: &Path) -> (MetaServer, MetaClient) {
+    let db = DatabaseConfig::Sqlite {
+        path: root.join("metadata.sqlite3"),
+    };
+    db.migrate().await.expect("migrate test metadata db");
+    let server = MetaServer::open(&db)
+        .await
+        .expect("open test metadata server");
+    let client = agentenv_metadata::transport::embedded(server.clone());
+    (server, client)
+}
+
+#[cfg(test)]
 mod tests {
     use std::time::Duration;
 
     use agentenv_domain::{SnapshotManifest, SnapshotRecord, SnapshotSource};
-    use agentenv_metadata::MetaServer;
 
     use super::*;
 
@@ -243,7 +323,12 @@ mod tests {
         for _ in 0..200 {
             if matches!(
                 server
-                    .pin_snapshot(snap_id, pin_id, Some("node-a".into()))
+                    .register_pin(
+                        ResourceKind::Snapshot,
+                        &snap_id.to_string(),
+                        pin_id,
+                        Some("node-a".into()),
+                    )
                     .await,
                 Err(MetaError::Unavailable { .. })
             ) {
@@ -257,7 +342,7 @@ mod tests {
     #[tokio::test]
     async fn restart_claims_paused_pin_and_releases_orphan_pins() -> anyhow::Result<()> {
         let root = tempfile::tempdir()?;
-        let (server, meta) = crate::metadata::test_meta(root.path()).await;
+        let (server, meta) = test_meta(root.path()).await;
 
         let s_paused = sandbox_record();
         let s_orphan = sandbox_record();
@@ -274,7 +359,7 @@ mod tests {
         let kv =
             LocalKvStore::open(root.path().join(PINS_DB_DIR), LocalStoreDurability::Sync).await?;
         let entries = kv.entries().await?;
-        assert_eq!(entries.len(), 2, "two pins for s_paused should coalesce");
+        assert_eq!(entries.len(), 2);
         let (mut paused_pin, mut orphan_pin) = (None, None);
         for (k, v) in entries {
             let pin_id = Uuid::parse_str(std::str::from_utf8(&k)?)?;
@@ -297,7 +382,12 @@ mod tests {
         assert!(wait_pin_released(&server, &s_orphan.id, orphan_pin).await);
         assert!(
             server
-                .pin_snapshot(&s_paused.id, paused_pin, Some("node-a".into()))
+                .register_pin(
+                    ResourceKind::Snapshot,
+                    &s_paused.id.to_string(),
+                    paused_pin,
+                    Some("node-a".into()),
+                )
                 .await?
         );
 
@@ -310,9 +400,8 @@ mod tests {
     #[tokio::test]
     async fn unregistered_and_ephemeral_snapshot_pins() -> anyhow::Result<()> {
         let root = tempfile::tempdir()?;
-        let (server, meta) = crate::metadata::test_meta(root.path()).await;
+        let (server, meta) = test_meta(root.path()).await;
 
-        // 1. Unregistered pin keeps refcount when SQL row appears later.
         let record = sandbox_record();
         let node = NodePins::open(meta.clone(), root.path(), "node-a".into()).await?;
         node.pin_snapshot(&record.id).await?;
@@ -331,7 +420,12 @@ mod tests {
 
         assert!(
             server
-                .pin_snapshot(&record.id, pin_id, Some("node-a".into()))
+                .register_pin(
+                    ResourceKind::Snapshot,
+                    &record.id.to_string(),
+                    pin_id,
+                    Some("node-a".into()),
+                )
                 .await?
         );
         let node2 = NodePins::open(meta.clone(), root.path(), "node-a".into()).await?;
@@ -339,7 +433,6 @@ mod tests {
         node2.unpin_snapshot(&record.id);
         assert!(wait_pin_released(&server, &record.id, pin_id).await);
 
-        // 2. Ephemeral CLI pins do not touch pins.db and release synchronously.
         let exported = sandbox_record();
         server.register_snapshot(exported.clone(), &[]).await?;
         let ephemeral = NodePins::ephemeral(meta, "cli-export");
