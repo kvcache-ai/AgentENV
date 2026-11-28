@@ -262,6 +262,8 @@ pub enum DaemonResponse {
     },
     Error {
         message: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        registry: Option<overlaybd::backend::registryfs_v2::RegistryReadFailure>,
     },
 }
 
@@ -319,6 +321,13 @@ pub async fn recv_message<T: DeserializeOwned>(stream: &mut UnixStream) -> Resul
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn error_response_round_trip() {
+        let wire = serde_json::json!({"status": "error", "message": "something went wrong"});
+        let response: DaemonResponse = serde_json::from_value(wire.clone()).unwrap();
+        assert_eq!(serde_json::to_value(response).unwrap(), wire);
+    }
 
     #[test]
     fn runtime_resize_fields_default_for_old_requests() {

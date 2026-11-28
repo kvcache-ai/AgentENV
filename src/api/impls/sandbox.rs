@@ -2695,6 +2695,65 @@ mod tests {
     }
 
     #[test]
+    fn registry_error_preserves_each_response_message_and_only_adds_known_fields() {
+        use uvm_ublk_daemon::{RegistryReadError, RegistryReadFailure};
+
+        for (operation, status) in [
+            (SandboxOperation::Start, Some(503)),
+            (SandboxOperation::Resume, Some(429)),
+            (SandboxOperation::Fork, None),
+        ] {
+            let sandbox_id = SandboxId::new();
+            let error = || OrchestratorError::SandboxOperationFailed {
+                sandbox_id,
+                operation,
+                source: anyhow::Error::new(RegistryReadError {
+                    failure: RegistryReadFailure {
+                        reason: "registry_blob_read_failed".into(),
+                        upstream_status: status,
+                    },
+                    message: "daemon: create overlaybd runtime device failed".into(),
+                })
+                .context("prepare extra drives"),
+            };
+            let mut expected = serde_json::json!({
+                "code": 500,
+                "message": format!(
+                    "sandbox {sandbox_id} operation {operation:?} failed: prepare extra drives: prepare extra drives: daemon: create overlaybd runtime device failed"
+                ),
+                "reason": "registry_blob_read_failed",
+            });
+            if let Some(status) = status {
+                expected["upstreamStatus"] = status.into();
+            }
+            // Both create paths format the entire orchestrator error chain.
+            assert_eq!(
+                serde_json::to_value(ApiError::internal_from(&error()).into_model()).unwrap(),
+                expected
+            );
+
+            // Connect, resume, fork, and individual fork results format the source chain.
+            expected["message"] = format!(
+                "sandbox {sandbox_id} operation {operation:?} failed: prepare extra drives: daemon: create overlaybd runtime device failed"
+            ).into();
+            assert_eq!(
+                serde_json::to_value(ApiError::from(error()).into_server_error_model()).unwrap(),
+                expected
+            );
+            assert_eq!(
+                serde_json::to_value(models::Error::from(error())).unwrap(),
+                expected
+            );
+        }
+
+        let error = OrchestratorError::InternalError("unrelated HTTP status 503".into());
+        assert_eq!(
+            serde_json::to_value(ApiError::internal_from(&error).into_model()).unwrap(),
+            serde_json::json!({"code": 500, "message": "internal error: unrelated HTTP status 503"})
+        );
+    }
+
+    #[test]
     fn hook_status_error_found_in_direct_anyhow_chain() {
         let err = OrchestratorError::SandboxOperationFailed {
             sandbox_id: SandboxId::new(),
