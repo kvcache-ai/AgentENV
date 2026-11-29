@@ -41,6 +41,30 @@ pub enum ImageError {
 pub type ImageResult<T> = std::result::Result<T, ImageError>;
 
 impl ImageError {
+    /// `true` when the failure can succeed later: the cache is busy or full,
+    /// or the underlying IO was interrupted. Callers retry these with bounded
+    /// backoff; every other failure is corrupt state.
+    pub fn is_transient(&self) -> bool {
+        match self {
+            Self::Other(error) => error.chain().any(|cause| {
+                cause.downcast_ref::<std::io::Error>().is_some_and(|io| {
+                    matches!(
+                        io.kind(),
+                        std::io::ErrorKind::Interrupted
+                            | std::io::ErrorKind::TimedOut
+                            | std::io::ErrorKind::WouldBlock
+                            | std::io::ErrorKind::ConnectionRefused
+                            | std::io::ErrorKind::ConnectionReset
+                            | std::io::ErrorKind::ConnectionAborted
+                            | std::io::ErrorKind::BrokenPipe
+                            | std::io::ErrorKind::NotConnected
+                    )
+                })
+            }),
+            _ => false,
+        }
+    }
+
     /// `true` when the failure is the caller's fault (bad or missing image) and
     /// should be surfaced as a 4xx rather than a 5xx.
     pub fn is_user_error(&self) -> bool {
@@ -67,5 +91,35 @@ impl ImageError {
             },
             Self::Other(err) => Self::Other(err.context(context.to_string())),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ImageError;
+
+    #[test]
+    fn transient_classification_uses_typed_causes() {
+        assert!(!ImageError::InvalidReference {
+            reason: "bad".into()
+        }
+        .is_transient());
+        assert!(!ImageError::NotFound {
+            reason: "gone".into()
+        }
+        .is_transient());
+        assert!(!ImageError::UnsupportedImage {
+            reason: "shape".into()
+        }
+        .is_transient());
+        assert!(!ImageError::Other(anyhow::anyhow!("bad metadata")).is_transient());
+        assert!(ImageError::Other(anyhow::Error::new(std::io::Error::from(
+            std::io::ErrorKind::TimedOut
+        )))
+        .is_transient());
+        assert!(!ImageError::Other(anyhow::Error::new(std::io::Error::from(
+            std::io::ErrorKind::NotFound
+        )))
+        .is_transient());
     }
 }
