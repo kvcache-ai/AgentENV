@@ -820,8 +820,14 @@ impl<'a> Importer<'a> {
         );
         if cache.current.as_deref() == Some(record.id.as_str())
             || cache.retired.contains(&record.id)
-            || record.name.starts_with("aenv-buildkit-work-")
-            || record.name.starts_with("aenv-buildkit-seed-")
+            || ["aenv-buildkit-work-", "aenv-buildkit-seed-"]
+                .iter()
+                .any(|p| {
+                    record
+                        .name
+                        .strip_prefix(p)
+                        .is_some_and(|s| Uuid::parse_str(s).is_ok())
+                })
         {
             return Ok(());
         }

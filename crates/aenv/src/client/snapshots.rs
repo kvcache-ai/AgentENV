@@ -16,6 +16,12 @@ pub struct SnapshotInfo {
     pub snapshot_id: String,
     #[serde(default)]
     pub names: Vec<String>,
+    #[serde(
+        default,
+        rename = "snapshotType",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub snapshot_type: Option<String>,
 }
 
 impl Client {

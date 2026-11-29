@@ -184,10 +184,6 @@ async fn commit_distributed(
     uploads: &[PreparedLayerUpload],
     promoting: bool,
 ) -> RepositoryResult<SnapshotRecord> {
-    record
-        .validate()
-        .map_err(|reason| RepositoryError::InvalidRequest { reason })?;
-    write_content(repository, &record).await?;
     let manifest = record
         .manifest
         .as_ref()
@@ -317,41 +313,45 @@ pub(crate) async fn publish_snapshot(
     }
     prepare_distributed(meta, &id, alias.as_ref(), promoting).await?;
 
-    let (mut committed, local_layers) =
-        match store_snapshot(repository, &id, &config, &manifest).await {
-            Ok(stored) => stored,
-            Err(error) => {
-                if can_rollback_distributed(meta, &id, &error).await {
-                    if let Err(cleanup) = repository.delete_snapshot_blobs(&id).await {
-                        warn!(snapshot_id = %id, %cleanup, "failed to roll back snapshot files");
-                    }
-                }
-                return Err(error);
-            }
+    let mut disk_publications = Vec::new();
+    let mut sql_attempted = false;
+    let published = async {
+        let (mut committed, local_layers) =
+            store_snapshot(repository, &id, &config, &manifest).await?;
+        committed.memory_startup = match recording {
+            Some(recording) => store_startup_manifest(repository, &id, recording).await,
+            None => None,
         };
-    committed.memory_startup = match recording {
-        Some(recording) => store_startup_manifest(repository, &id, recording).await,
-        None => None,
-    };
-    let disk_publications = committed.disk_publications.clone();
-    let mut record = SnapshotRecord::new(
-        id.clone(),
-        SnapshotPlacement::Distributed,
-        alias,
-        config,
-        Some(committed),
-        now_unix_ms(),
-    );
-    if let Some(previous) = promoting {
-        record.created_at_unix_ms = previous.created_at_unix_ms;
+        disk_publications = committed.disk_publications.clone();
+        let mut record = SnapshotRecord::new(
+            id.clone(),
+            SnapshotPlacement::Distributed,
+            alias,
+            config,
+            Some(committed),
+            now_unix_ms(),
+        );
+        if let Some(previous) = promoting {
+            record.created_at_unix_ms = previous.created_at_unix_ms;
+        }
+        record
+            .validate()
+            .map_err(|reason| RepositoryError::InvalidRequest { reason })?;
+        write_content(repository, &record).await?;
+        sql_attempted = true;
+        let record =
+            commit_distributed(meta, repository, record, &local_layers, promoting.is_some())
+                .await?;
+        Ok::<_, RepositoryError>((record, local_layers))
     }
-    match commit_distributed(meta, repository, record, &local_layers, promoting.is_some()).await {
-        Ok(record) => {
+    .await;
+    match published {
+        Ok((record, local_layers)) => {
             debug!(snapshot_id = %record.id, "published snapshot");
             Ok((record, local_layers))
         }
         Err(error) => {
-            if can_rollback_distributed(meta, &id, &error).await {
+            if !sql_attempted || can_rollback_distributed(meta, &id, &error).await {
                 if let Err(cleanup) =
                     delete_snapshot_artifacts(repository, &id, &disk_publications).await
                 {
@@ -685,7 +685,7 @@ mod tests {
                             }
                             if drop_flag.load(Ordering::SeqCst)
                                 && String::from_utf8_lossy(&buf[..n])
-                                    .contains("/rpc/promote_snapshot")
+                                    .contains("/rpc/v1/promote_snapshot")
                             {
                                 drop_flag.store(false, Ordering::SeqCst);
                                 drop_req.store(true, Ordering::SeqCst);
@@ -926,41 +926,31 @@ mod tests {
         };
         let key = BlobKey::Layer(digest.clone());
         repo.put_blob(&key, BlobBody::File(&source)).await?;
-        let first = commit_distributed(
-            &meta,
-            repo.as_ref(),
-            SnapshotRecord::new(
-                SnapshotId::generate(),
-                SnapshotPlacement::Distributed,
-                None,
-                make_config(),
-                Some(manifest.clone()),
-                now_unix_ms(),
-            ),
-            &[],
-            false,
-        )
-        .await?;
+        let first_record = SnapshotRecord::new(
+            SnapshotId::generate(),
+            SnapshotPlacement::Distributed,
+            None,
+            make_config(),
+            Some(manifest.clone()),
+            now_unix_ms(),
+        );
+        write_content(repo.as_ref(), &first_record).await?;
+        let first = commit_distributed(&meta, repo.as_ref(), first_record, &[], false).await?;
         meta.retire_snapshot(first.id).await.unwrap();
         assert_eq!(meta.collect_garbage(64).await?.deleted_layers, 1);
         assert!(!repo.has_blob(&key).await?);
 
         let next_id = SnapshotId::generate();
-        commit_distributed(
-            &meta,
-            repo.as_ref(),
-            SnapshotRecord::new(
-                next_id.clone(),
-                SnapshotPlacement::Distributed,
-                None,
-                make_config(),
-                Some(manifest),
-                now_unix_ms(),
-            ),
-            &[prepared],
-            false,
-        )
-        .await?;
+        let next_record = SnapshotRecord::new(
+            next_id.clone(),
+            SnapshotPlacement::Distributed,
+            None,
+            make_config(),
+            Some(manifest),
+            now_unix_ms(),
+        );
+        write_content(repo.as_ref(), &next_record).await?;
+        commit_distributed(&meta, repo.as_ref(), next_record, &[prepared], false).await?;
         assert_eq!(repo.read_blob(&key).await?, bytes);
         assert!(get_snapshot(&meta, repo.as_ref(), &next_id.to_string())
             .await?

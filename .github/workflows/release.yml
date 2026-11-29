@@ -266,6 +266,7 @@ jobs:
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v3
         with:
+          prerelease: ${{ contains(github.ref_name, '-') }}
           body_path: CHANGES.md
           files: |
             scripts/install-cli.sh
@@ -358,9 +359,12 @@ jobs:
           image="ghcr.io/${OWNER}/aenv-server"
           version="${GITHUB_REF_NAME}"
 
+          tags=(--tag "${image}:${version}")
+          if [[ "${version}" != *-* ]]; then
+            tags+=(--tag "${image}:latest")
+          fi
           docker buildx imagetools create \
-            --tag "${image}:${version}" \
-            --tag "${image}:latest" \
+            "${tags[@]}" \
             "${image}:${version}-amd64" \
             "${image}:${version}-arm64"
 
@@ -404,6 +408,4 @@ jobs:
           build-args: |
             AENV_VIRTUALIZATION_MODE=pvm
             CARGO_PROFILE=dist
-          tags: |
-            ghcr.io/${{ env.OWNER }}/aenv-server:${{ github.ref_name }}-pvm
-            ghcr.io/${{ env.OWNER }}/aenv-server:latest-pvm
+          tags: ${{ contains(github.ref_name, '-') && format('ghcr.io/{0}/aenv-server:{1}-pvm', env.OWNER, github.ref_name) || format('ghcr.io/{0}/aenv-server:{1}-pvm,ghcr.io/{0}/aenv-server:latest-pvm', env.OWNER, github.ref_name) }}

@@ -1,8 +1,8 @@
-use agentenv::cfg::validate_postgres_url;
+use agentenv::cfg::{AppConfig, ConfigManager, DatabaseBackend, MetadataStoreConfig};
 use agentenv_metadata::{transport, DatabaseConfig, MetaServer};
-use anyhow::{ensure, Context, Result};
+use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 #[derive(Parser)]
 #[command(
@@ -10,22 +10,16 @@ use std::path::PathBuf;
     about = "AgentENV metadata service and database administration"
 )]
 struct Options {
-    #[arg(
-        long,
-        env = "AENV_DATABASE_BACKEND",
-        value_enum,
-        default_value = "sqlite",
-        global = true
-    )]
-    backend: Backend,
-    #[arg(long, env = "AENV_DATABASE_SQLITE_PATH", global = true)]
+    #[arg(long, env = "AENV_CONFIG_PATH", global = true)]
+    config: Option<PathBuf>,
+    /// Database backend override (defaults to AENV_DATABASE_BACKEND / config `[database].backend`).
+    #[arg(long, value_enum, global = true)]
+    backend: Option<Backend>,
+    /// SQLite path override (defaults to AENV_DATABASE_SQLITE_PATH / config `[database].sqlite_path`).
+    #[arg(long, global = true)]
     sqlite_path: Option<PathBuf>,
-    #[arg(
-        long,
-        env = "AENV_DATABASE_POSTGRES_URL",
-        hide_env_values = true,
-        global = true
-    )]
+    /// PostgreSQL URL override (defaults to AENV_DATABASE_POSTGRES_URL / config `[database].postgres_url`).
+    #[arg(long, global = true)]
     postgres_url: Option<String>,
     #[command(subcommand)]
     command: Command,
@@ -43,8 +37,6 @@ enum Command {
     Serve {
         #[arg(long, default_value = "127.0.0.1:9230")]
         listen: String,
-        #[arg(long, env = "AENV_CONFIG_PATH")]
-        config: Option<PathBuf>,
     },
     /// Inspect or migrate the metadata database without starting other services.
     Db {
@@ -69,45 +61,60 @@ async fn main() -> Result<()> {
     tracing_subscriber::fmt()
         .with_writer(std::io::stderr)
         .init();
+    let mut config = ConfigManager::load_unvalidated(options.config.as_deref())?;
+    let database = database_config(&options, &mut config)?;
     match &options.command {
-        Command::Db { command } => run_database(&options, *command).await,
-        Command::Serve { listen, config } => serve(&options, listen, config.as_deref()).await,
+        Command::Db { command } => run_database(&database, *command).await,
+        Command::Serve { listen } => serve(&config, &database, listen).await,
     }
 }
 
-fn database_config(options: &Options) -> Result<DatabaseConfig> {
-    match options.backend {
-        Backend::Sqlite => {
-            ensure!(
-                options.postgres_url.is_none(),
-                "--postgres-url / AENV_DATABASE_POSTGRES_URL cannot be set when --backend=sqlite"
-            );
-            let path = options
-                .sqlite_path
-                .clone()
-                .unwrap_or_else(|| PathBuf::from("metadata.sqlite3"));
-            ensure!(
-                !path.as_os_str().is_empty(),
-                "--sqlite-path / AENV_DATABASE_SQLITE_PATH must not be empty"
-            );
-            Ok(DatabaseConfig::Sqlite { path })
+fn database_config(options: &Options, config: &mut AppConfig) -> Result<DatabaseConfig> {
+    const DEFAULT_SQLITE_PATH: &str = "$AENV_HOME/metadata.sqlite3";
+    let db = &mut config.database;
+    let cli_pg = options
+        .postgres_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if options.backend.is_some() || options.sqlite_path.is_some() || cli_pg.is_some() {
+        // Explicit CLI flags override a shared node config's remote `meta_address`.
+        db.meta_address = None;
+    }
+    if let Some(backend) = options.backend {
+        db.backend = match backend {
+            Backend::Sqlite => DatabaseBackend::Sqlite,
+            Backend::Postgres => DatabaseBackend::Postgres,
+        };
+        if db.backend == DatabaseBackend::Sqlite && cli_pg.is_none() {
+            db.postgres_url = None;
         }
-        Backend::Postgres => {
-            ensure!(
-                options.sqlite_path.is_none(),
-                "--sqlite-path / AENV_DATABASE_SQLITE_PATH cannot be set when --backend=postgres"
-            );
-            let url = validate_postgres_url(
-                options.postgres_url.as_deref(),
-                "PostgreSQL requires --postgres-url or AENV_DATABASE_POSTGRES_URL",
-            )?;
-            Ok(DatabaseConfig::Postgres { url })
+        if db.backend == DatabaseBackend::Postgres && options.sqlite_path.is_none() {
+            db.sqlite_path = PathBuf::from(DEFAULT_SQLITE_PATH);
         }
+    }
+    if let Some(path) = options.sqlite_path.clone() {
+        db.sqlite_path = path;
+    }
+    if let Some(url) = cli_pg {
+        db.postgres_url = Some(url.to_owned());
+    }
+    if db.meta_address.is_none()
+        && db.backend == DatabaseBackend::Sqlite
+        && db.sqlite_path == Path::new(DEFAULT_SQLITE_PATH)
+    {
+        db.sqlite_path = config.home_path.join("metadata.sqlite3");
+    }
+    db.validate()?;
+    match db.store_config()? {
+        MetadataStoreConfig::Embedded(database) => Ok(database),
+        MetadataStoreConfig::Remote { address } => bail!(
+            "configuration sets database.meta_address ({address}); pass --backend/--postgres-url or --sqlite-path to target the backing database directly"
+        ),
     }
 }
 
-async fn run_database(options: &Options, command: DatabaseCommand) -> Result<()> {
-    let database = database_config(options)?;
+async fn run_database(database: &DatabaseConfig, command: DatabaseCommand) -> Result<()> {
     if matches!(command, DatabaseCommand::Migrate) {
         database.migrate().await?;
         println!("database migrations complete");
@@ -121,13 +128,10 @@ async fn run_database(options: &Options, command: DatabaseCommand) -> Result<()>
     Ok(())
 }
 
-async fn serve(options: &Options, listen: &str, config: Option<&std::path::Path>) -> Result<()> {
+async fn serve(config: &AppConfig, database: &DatabaseConfig, listen: &str) -> Result<()> {
     let shutdown = shutdown_signal().context("register metadata service shutdown signals")?;
-    let config = agentenv::cfg::ConfigManager::load_unvalidated(config)?;
-    let storage = agentenv::snapshot::SnapshotGcStorage::open(&config)?;
-    let server = MetaServer::open(&database_config(options)?)
-        .await?
-        .with_gc_storage(storage);
+    let storage = agentenv::snapshot::SnapshotGcStorage::open(config)?;
+    let server = MetaServer::open(database).await?.with_gc_storage(storage);
     let result = async {
         let listener = tokio::net::TcpListener::bind(listen)
             .await

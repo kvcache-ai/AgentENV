@@ -219,12 +219,13 @@ async fn prepare_volume_mounts(
 async fn cleanup_fork_volume_children(
     manager: &VolumeManager,
     children: &HashMap<SandboxId, Vec<String>>,
+    shared_ro_ids: &[String],
 ) {
-    for (owner, volume_ids) in children {
-        let _ = manager.release_for(&owner.to_string(), volume_ids).await;
-        for volume_id in volume_ids {
-            let _ = manager.delete(volume_id).await;
-        }
+    for (owner, created_ids) in children {
+        let owner = owner.to_string();
+        let _ = manager.release_for(&owner, created_ids).await;
+        let _ = manager.release_for(&owner, shared_ro_ids).await;
+        cleanup_volume_ids(manager, created_ids).await;
     }
 }
 
@@ -238,15 +239,27 @@ async fn prepare_volume_fork_specs(
     manager: &VolumeManager,
     source: &SandboxMetadata,
     count: u32,
-) -> Result<(Vec<SandboxForkChildSpec>, HashMap<SandboxId, Vec<String>>), ApiError> {
+) -> Result<
+    (
+        Vec<SandboxForkChildSpec>,
+        HashMap<SandboxId, Vec<String>>,
+        Vec<String>,
+    ),
+    ApiError,
+> {
     let source_owner = source.id.to_string();
     let mut source_volumes = HashMap::with_capacity(source.volume_mounts.len());
     for reference in source.volume_mounts.values() {
         let volume = manager.get(reference).await.map_err(ApiError::from)?;
         source_volumes.insert(reference, volume);
     }
+    let shared_ro_ids: Vec<String> = source_volumes
+        .values()
+        .filter(|v| v.mode == VolumeMode::ReadOnly)
+        .map(|v| v.id.clone())
+        .collect();
 
-    let mut children = HashMap::new();
+    let mut children: HashMap<SandboxId, Vec<String>> = HashMap::new();
     let mut specs = Vec::with_capacity(count as usize);
     for _ in 0..count {
         let child_id = SandboxId::new();
@@ -275,7 +288,7 @@ async fn prepare_volume_fork_specs(
                 {
                     Ok(child) => child,
                     Err(error) => {
-                        cleanup_fork_volume_children(manager, &children).await;
+                        cleanup_fork_volume_children(manager, &children, &shared_ro_ids).await;
                         return Err(ApiError::from(error));
                     }
                 };
@@ -292,7 +305,7 @@ async fn prepare_volume_fork_specs(
         let (extra_drives, _) = match resolve_volume_mounts(manager, &child_mounts, &owner).await {
             Ok(result) => result,
             Err(error) => {
-                cleanup_fork_volume_children(manager, &children).await;
+                cleanup_fork_volume_children(manager, &children, &shared_ro_ids).await;
                 return Err(error);
             }
         };
@@ -305,7 +318,7 @@ async fn prepare_volume_fork_specs(
         });
     }
 
-    Ok((specs, children))
+    Ok((specs, children, shared_ro_ids))
 }
 
 async fn snapshot_sandbox_volumes(
@@ -1721,7 +1734,7 @@ impl Sandboxes<()> for ApiImpl {
                 let (specs, prepared) =
                     match prepare_volume_fork_specs(&volume_manager, &source_metadata, count).await
                     {
-                        Ok((specs, children)) => (Ok(specs), Ok(children)),
+                        Ok((specs, children, shared_ro)) => (Ok(specs), Ok((children, shared_ro))),
                         Err(error) => {
                             (Err(anyhow::anyhow!(error.message().to_owned())), Err(error))
                         }
@@ -1746,8 +1759,9 @@ impl Sandboxes<()> for ApiImpl {
                     .orchestrator
                     .fork_sandbox_with_specs(sandbox_id, count, child_specs, new_timeout)
                     .await;
-                let child_volume_ids = match child_volumes.lock().unwrap().take() {
-                    Some(Ok(children)) => children,
+                let prepared = child_volumes.lock().unwrap().take();
+                let (mut child_volume_ids, shared_ro_ids) = match prepared {
+                    Some(Ok(prepared)) => prepared,
                     Some(Err(error)) => {
                         let _ = response_tx.send(match error {
                             ApiError::NotFound(_) => {
@@ -1771,24 +1785,23 @@ impl Sandboxes<()> for ApiImpl {
                         });
                         return;
                     }
-                    None => HashMap::new(),
+                    None => (HashMap::new(), Vec::new()),
                 };
+                if !child_volume_ids.is_empty() {
+                    if let Ok(outcomes) = &fork_result {
+                        for metadata in outcomes.iter().flatten() {
+                            child_volume_ids.remove(&metadata.id);
+                        }
+                    }
+                    cleanup_fork_volume_children(
+                        &api.volume_manager,
+                        &child_volume_ids,
+                        &shared_ro_ids,
+                    )
+                    .await;
+                }
                 let response = match fork_result {
                     Ok(outcomes) => {
-                        if !child_volume_ids.is_empty() {
-                            let successful_ids: HashSet<_> = outcomes
-                                .iter()
-                                .filter_map(|outcome| {
-                                    outcome.as_ref().ok().map(|metadata| metadata.id)
-                                })
-                                .collect();
-                            let failed_children = child_volume_ids
-                                .into_iter()
-                                .filter(|(child_id, _)| !successful_ids.contains(child_id))
-                                .collect();
-                            cleanup_fork_volume_children(&api.volume_manager, &failed_children)
-                                .await;
-                        }
                         let results = outcomes
                             .into_iter()
                             .map(|outcome| match outcome {
@@ -1805,13 +1818,11 @@ impl Sandboxes<()> for ApiImpl {
                         SandboxesSandboxIdForkPostResponse::Status201_TheSandboxWasSnapshottedAndTheForksWereAttempted(results)
                     }
                     Err(OrchestratorError::SandboxNotFound(id)) => {
-                        cleanup_fork_volume_children(&api.volume_manager, &child_volume_ids).await;
                         SandboxesSandboxIdForkPostResponse::Status404_NotFound(sandbox_not_found(
                             id,
                         ))
                     }
                     Err(OrchestratorError::InvalidSandboxState { state, .. }) => {
-                        cleanup_fork_volume_children(&api.volume_manager, &child_volume_ids).await;
                         SandboxesSandboxIdForkPostResponse::Status409_Conflict(
                             ApiError::conflict(format!(
                                 "sandbox cannot be forked from {state} state"
@@ -1820,13 +1831,11 @@ impl Sandboxes<()> for ApiImpl {
                         )
                     }
                     Err(err @ OrchestratorError::SandboxOperationConflict { .. }) => {
-                        cleanup_fork_volume_children(&api.volume_manager, &child_volume_ids).await;
                         SandboxesSandboxIdForkPostResponse::Status409_Conflict(
                             ApiError::conflict(err.to_string()).into_model(),
                         )
                     }
                     Err(err) => {
-                        cleanup_fork_volume_children(&api.volume_manager, &child_volume_ids).await;
                         // The custom extension rejected the fork's start hook with a 4xx.
                         if let Some(message) = hook_client_error_message(&err) {
                             SandboxesSandboxIdForkPostResponse::Status400_BadRequest(

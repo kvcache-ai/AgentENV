@@ -46,15 +46,11 @@ async fn main() -> anyhow::Result<()> {
         .try_init();
 
     let cli = Cli::parse();
-    let config_manager = match cli.config.as_deref() {
-        Some(path) => ConfigManager::init_global_from_path(path)
-            .with_context(|| format!("load AgentENV config from '{}'", path.display()))?,
-        None => ConfigManager::init_global()
-            .context("load AgentENV config (AENV_CONFIG_PATH or the default config path)")?,
-    };
-    let config = config_manager.config();
-    let meta = open_metadata(config).await?;
-    let service = SnapshotImageService::from_config(config, meta.clone())
+    let config =
+        ConfigManager::load_unvalidated(cli.config.as_deref()).context("load AgentENV config")?;
+    config.database.validate()?;
+    let meta = open_metadata(&config).await?;
+    let service = SnapshotImageService::from_config(&config, meta.clone())
         .context("initialize the snapshot repository export backend")?;
     let result = service
         .export_image(

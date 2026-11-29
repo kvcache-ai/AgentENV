@@ -57,6 +57,9 @@ use crate::{
 
 pub(super) const MAX_TUNNEL_CONNECTIONS: u32 = 8;
 const BUILD_CACHE_VOLUME: &str = "aenv-buildkit-cache";
+/// Deterministic volume ID distinguishing the system BuildKit cache volume from
+/// any user-created volume (whose IDs are always `vol_<uuidv7>`).
+const BUILD_CACHE_VOLUME_ID: &str = "vol_aenv_buildkit_cache";
 const BUILDER_READY: &str =
     "command -v buildkitd && command -v buildctl && mkdir -p /var/lib/buildkit /run/aenv-buildkit";
 
@@ -559,6 +562,14 @@ impl ApiImpl {
             let _connections =
                 tokio::time::timeout(Duration::from_secs(10), session.connections.write()).await;
             let cache_ready = Box::pin(self.release_builder(&id, &work_cache)).await?;
+            if cache_ready {
+                if let Err(error) = Box::pin(self.publish_build_cache(&id, &work_cache)).await {
+                    warn!(build_id = %id, error = %format_args!("{error:#}"), "cache publication failed; shared build cache not updated");
+                }
+            }
+            if let Err(error) = self.cleanup_build_cache(&work_cache).await {
+                warn!(build_id = %id, %error, "work cache cleanup failed; will retry");
+            }
             match job.target {
                 BuildTarget::Image { name, tags } => {
                     Box::pin(self.publish_built_image(&build_id, &name, &tags, &resolved)).await?;
@@ -599,11 +610,6 @@ impl ApiImpl {
                     {
                         warn!(build_id = %id, %error, "failed to mark template build job ready");
                     }
-                }
-            }
-            if cache_ready {
-                if let Err(error) = Box::pin(self.publish_build_cache(&id, &work_cache)).await {
-                    warn!(build_id = %id, error = %format_args!("{error:#}"), "cache publication failed; shared build cache not updated");
                 }
             }
             Ok::<_, anyhow::Error>(())
@@ -660,20 +666,16 @@ impl ApiImpl {
         }
         let id_str = id.to_string();
         let work_cache = work_cache_name(id);
-        let persisted: Result<()> = match reason {
-            Some(reason) => self
-                .meta()
-                .update_build_job(id.clone(), BuildJobTransition::Fail { reason })
-                .await
-                .map(|_| ())
-                .context("fail build job in metadata service"),
-            None => Ok(()),
-        };
         if session.kind == BuildKind::Buildkit {
             self.release_builder(&id_str, &work_cache).await?;
             self.cleanup_build_cache(&work_cache).await?;
         }
-        persisted?;
+        if let Some(reason) = reason {
+            self.meta()
+                .update_build_job(id.clone(), BuildJobTransition::Fail { reason })
+                .await
+                .context("fail build job in metadata service")?;
+        }
         self.orchestrator
             .unregister_template_build(SandboxId::parse_str(&id_str)?)
             .await;
@@ -686,15 +688,22 @@ impl ApiImpl {
         let work_cache = work_cache_name(id);
         self.release_builder(&id_str, &work_cache).await?;
         self.cleanup_build_cache(&work_cache).await?;
+        let transition = if self
+            .snapshot_manager
+            .get_metadata(&id_str)
+            .await?
+            .is_some_and(|e| e.source_kind == crate::snapshot::SnapshotSourceKind::Template)
+        {
+            BuildJobTransition::Finish { image_digest: None }
+        } else {
+            BuildJobTransition::Fail {
+                reason: BuildErrorReason::new("build interrupted by server restart"),
+            }
+        };
         self.meta()
-            .update_build_job(
-                id.clone(),
-                BuildJobTransition::Fail {
-                    reason: BuildErrorReason::new("build interrupted by server restart"),
-                },
-            )
+            .update_build_job(id.clone(), transition)
             .await
-            .context("mark interrupted build job failed")?;
+            .context("finalize interrupted build job")?;
         Ok(())
     }
 
@@ -1003,15 +1012,25 @@ impl ApiImpl {
         Ok(cache_ready)
     }
 
+    async fn get_system_build_cache(&self) -> Result<Option<VolumeRecord>, VolumeError> {
+        match self.volume_manager.get(BUILD_CACHE_VOLUME_ID).await {
+            Ok(v) if v.id == BUILD_CACHE_VOLUME_ID => Ok(Some(v)),
+            Ok(_) | Err(VolumeError::NotFound(_)) => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
     async fn fork_build_cache(&self, id: &str, work_name: &str) -> Result<VolumeRecord> {
         let size = ConfigManager::global_config().template_build.cache_size_mb;
-        let source = match self.volume_manager.get(BUILD_CACHE_VOLUME).await {
-            Ok(seed) if seed.mode == VolumeMode::ReadOnly && seed.size_mb == size => Some(seed),
-            Ok(_) => {
+        let source = match self.get_system_build_cache().await {
+            Ok(Some(seed)) if seed.mode == VolumeMode::ReadOnly && seed.size_mb == size => {
+                Some(seed)
+            }
+            Ok(Some(_)) => {
                 warn!(build_id = id, "cache seed is incompatible with the configured builder; starting with an empty cache");
                 None
             }
-            Err(VolumeError::NotFound(_)) => None,
+            Ok(None) => None,
             Err(error) => {
                 warn!(build_id = id, %error, "cache lookup failed; starting with an empty cache");
                 None
@@ -1045,41 +1064,40 @@ impl ApiImpl {
             work.status == VolumeStatus::Ready && work.reserved_by_sandbox_id.is_none(),
             "builder cache did not finish publication"
         );
-        for _ in 0..2 {
-            match self.volume_manager.get(BUILD_CACHE_VOLUME).await {
-                Ok(mut existing)
-                    if existing.mode == VolumeMode::ReadOnly
-                        && existing.size_mb == work.size_mb =>
-                {
+        let mut cache_name = BUILD_CACHE_VOLUME;
+        for _ in 0..3 {
+            if let Some(mut existing) = self.get_system_build_cache().await? {
+                if existing.mode == VolumeMode::ReadOnly && existing.size_mb == work.size_mb {
                     self.volume_manager
                         .replace_backing_layers(&mut existing, work.backing_layers)
                         .await?;
                     info!(build_id = id, cache = %existing.id, "published shared build cache");
                     return Ok(());
                 }
-                Ok(existing) => match self.volume_manager.delete(&existing.id).await {
+                match self.volume_manager.delete(&existing.id).await {
                     Ok(()) | Err(VolumeError::NotFound(_)) => {}
                     Err(error) => return Err(error.into()),
-                },
-                Err(VolumeError::NotFound(_)) => {}
-                Err(error) => return Err(error.into()),
+                }
             }
             match self
                 .volume_manager
-                .create(
-                    BUILD_CACHE_VOLUME.to_owned(),
-                    VolumeMode::ReadOnly,
-                    Some(work.id.clone()),
-                    None,
-                    work.size_mb,
-                )
+                .create_system_readonly_clone(BUILD_CACHE_VOLUME_ID, cache_name.to_owned(), &work)
                 .await
             {
                 Ok(seed) => {
                     info!(build_id = id, cache = %seed.id, "published shared build cache");
                     return Ok(());
                 }
-                Err(VolumeError::NameConflict(_)) => continue,
+                Err(VolumeError::NameConflict(_))
+                    if self.get_system_build_cache().await?.is_some() =>
+                {
+                    continue;
+                }
+                Err(VolumeError::NameConflict(_)) if cache_name != BUILD_CACHE_VOLUME_ID => {
+                    // Public name is owned by a non-system volume; keep it untouched.
+                    cache_name = BUILD_CACHE_VOLUME_ID;
+                    continue;
+                }
                 Err(error) => return Err(error.into()),
             }
         }
@@ -1088,7 +1106,7 @@ impl ApiImpl {
 
     async fn cleanup_build_cache(&self, cache: &str) -> Result<()> {
         match self.volume_manager.delete(cache).await {
-            Ok(()) | Err(VolumeError::NotFound(_)) | Err(VolumeError::Reserved(_)) => Ok(()),
+            Ok(()) | Err(VolumeError::NotFound(_)) => Ok(()),
             Err(error) => Err(error.into()),
         }
     }

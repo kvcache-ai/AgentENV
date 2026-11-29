@@ -6,7 +6,7 @@ pub(crate) mod image;
 pub(crate) mod network;
 use anyhow::{anyhow, bail, Context, Result};
 use confique::{Config, Layer};
-pub use database::{validate_postgres_url, DatabaseBackend, DatabaseConfig, MetadataStoreConfig};
+pub use database::{DatabaseBackend, DatabaseConfig, MetadataStoreConfig};
 pub use image::{
     ImageCacheConfig, ImageConfig, ImageRemoteBlocksCacheConfig, ImageResolverConfig,
     ResolvedImageCacheConfig, ResolvedImageCacheGcConfig,
@@ -380,6 +380,9 @@ pub struct SnapshotConfig {
         default = "$AENV_HOME/snapshots"
     )]
     pub local_root: PathBuf,
+    /// Legacy v0.2.6 alias for `local_root`, honored when `local_root` is left at its default.
+    #[config(env = "AENV_SNAPSHOT_LOCAL_CACHE_PATH", parse_env = parse_required_path)]
+    pub local_cache_path: Option<PathBuf>,
     /// Soft admission limit on retained snapshot artifacts, excluding cache.
     /// Capture requests check allocated bytes, deduplicated by inode, at most
     /// once per minute. Concurrent captures can exceed it; unset is unlimited.
@@ -1098,6 +1101,16 @@ impl AppConfig {
             &self.orchestrator.persisted_sandbox_store_path,
         );
 
+        if self.snapshot.local_root == Path::new("$AENV_HOME/snapshots") {
+            if let Some(legacy) = self
+                .snapshot
+                .local_cache_path
+                .as_ref()
+                .filter(|p| !p.as_os_str().is_empty())
+            {
+                self.snapshot.local_root = legacy.clone();
+            }
+        }
         self.snapshot.local_root =
             resolve_path(&self.home_path, config_dir, &self.snapshot.local_root);
 
@@ -1480,15 +1493,15 @@ impl ConfigManager {
             Some(path) => (path, true),
             None => (Self::default_config_path(), false),
         };
-        let config = Self::load_config_file(&config_path, required)?;
+        let (config, loaded) = Self::load_config_file(&config_path, required)?;
         Ok(Self {
             config,
-            config_path: Some(config_path),
+            config_path: loaded.then_some(config_path),
         })
     }
 
     pub fn new_from_path(path: &Path) -> Result<Self> {
-        let config = Self::load_config_file(path, true)?;
+        let (config, _) = Self::load_config_file(path, true)?;
         Ok(Self {
             config,
             config_path: Some(path.to_path_buf()),
@@ -1530,69 +1543,94 @@ impl ConfigManager {
         )
     }
 
+    fn build_config(
+        environment: Option<<AppConfig as Config>::Layer>,
+        file_layer: Option<<AppConfig as Config>::Layer>,
+        config_dir: &Path,
+        path: &Path,
+    ) -> Result<AppConfig> {
+        let mut builder = AppConfig::builder();
+        if let Some(environment) = environment {
+            builder = builder.preloaded(environment);
+        }
+        if let Some(file_layer) = file_layer {
+            builder = builder.preloaded(file_layer);
+        }
+        let mut config = builder
+            .load()
+            .with_context(|| format!("load config {}", path.display()))?;
+        config.normalize(config_dir)?;
+        Ok(config)
+    }
+
     fn load_unvalidated_with_env(
         path: &Path,
         required: bool,
         environment: Option<<AppConfig as Config>::Layer>,
     ) -> Result<AppConfig> {
-        let config_dir = path.parent().unwrap_or_else(|| Path::new("."));
         let file_layer = Self::config_file_layer(path, required)?;
-        let mut builder = AppConfig::builder();
-        if let Some(environment) = environment {
-            builder = builder.preloaded(environment);
-        }
-        let mut config = builder
-            .preloaded(file_layer)
-            .load()
-            .with_context(|| format!("load config {}", path.display()))?;
-        config.normalize(config_dir)?;
-        Ok(config)
+        let config_dir = file_layer
+            .as_ref()
+            .and_then(|_| path.parent())
+            .unwrap_or_else(|| Path::new("."));
+        Self::build_config(environment, file_layer, config_dir, path)
     }
 
-    fn load_config_file(path: &Path, required: bool) -> Result<AppConfig> {
-        let config_dir = path.parent().unwrap_or_else(|| Path::new("."));
+    fn load_config_file(path: &Path, required: bool) -> Result<(AppConfig, bool)> {
         let environment = <AppConfig as Config>::Layer::from_env()?;
         let file_layer = Self::config_file_layer(path, required)?;
-        Self::load_config_from_layers(environment, file_layer, required, config_dir, path)
+        let loaded = file_layer.is_some();
+        let config_dir = loaded
+            .then(|| path.parent())
+            .flatten()
+            .unwrap_or_else(|| Path::new("."));
+        let config = Self::load_config_from_layers(environment, file_layer, config_dir, path)?;
+        Ok((config, loaded))
     }
 
     fn load_config_from_layers(
         environment: <AppConfig as Config>::Layer,
-        file_layer: <AppConfig as Config>::Layer,
-        required: bool,
+        file_layer: Option<<AppConfig as Config>::Layer>,
         config_dir: &Path,
         path: &Path,
     ) -> Result<AppConfig> {
-        // Dirty-page tracking defaults to true for KVM and is auto-disabled for
-        // PVM unless explicitly configured via env or an explicit config file.
-        let track_dirty_pages_explicit = environment.memory_snapshot.track_dirty_pages.is_some()
-            || (required && file_layer.memory_snapshot.track_dirty_pages.is_some());
-        let mut config = AppConfig::builder()
-            .preloaded(environment)
-            .preloaded(file_layer)
-            .load()
-            .with_context(|| format!("load config {}", path.display()))?;
-        config.normalize(config_dir)?;
-        if config.virtualization_mode == VirtualizationMode::Pvm && !track_dirty_pages_explicit {
+        // Auto-disable dirty-page tracking under PVM unless explicitly enabled via env,
+        // warning on legacy v0.2.6 config files that still set `track_dirty_pages = true`.
+        let env_dirty_pages_true = environment.memory_snapshot.track_dirty_pages == Some(true);
+        let file_dirty_pages_true = file_layer
+            .as_ref()
+            .is_some_and(|l| l.memory_snapshot.track_dirty_pages == Some(true));
+        let mut config = Self::build_config(Some(environment), file_layer, config_dir, path)?;
+        if config.virtualization_mode == VirtualizationMode::Pvm && !env_dirty_pages_true {
+            if file_dirty_pages_true {
+                tracing::warn!(
+                    path = %path.display(),
+                    "disabling memory_snapshot.track_dirty_pages=true in PVM mode"
+                );
+            }
             config.memory_snapshot.track_dirty_pages = false;
         }
         config.validate()?;
-
         Ok(config)
     }
 
-    fn config_file_layer(path: &Path, required: bool) -> Result<<AppConfig as Config>::Layer> {
+    fn config_file_layer(
+        path: &Path,
+        required: bool,
+    ) -> Result<Option<<AppConfig as Config>::Layer>> {
         confique::File::new(path)?;
         let contents = match std::fs::read_to_string(path) {
             Ok(contents) => contents,
             Err(error) if !required && error.kind() == std::io::ErrorKind::NotFound => {
-                String::new()
+                return Ok(None);
             }
             Err(error) => {
                 return Err(error).with_context(|| format!("read config {}", path.display()))
             }
         };
-        toml::from_str(&contents).with_context(|| format!("load config {}", path.display()))
+        let layer =
+            toml::from_str(&contents).with_context(|| format!("load config {}", path.display()))?;
+        Ok(Some(layer))
     }
 
     fn env_path(name: &str) -> Option<PathBuf> {
@@ -1803,8 +1841,8 @@ mod tests {
         )?;
         assert!(ConfigManager::load_unvalidated_with_env(&bad_snapshot_cfg, true, None).is_err());
 
+        assert_eq!(check(Some("  "), sq, None, None)?.meta_address, None);
         for (m, b, p, s) in [
-            (Some("  "), sq, None, None),
             (Some("127.0.0.1:9230"), sq, url, None),
             (Some("127.0.0.1:9230"), pg, None, None),
             (
@@ -2025,9 +2063,12 @@ mod tests {
             &explicit_pvm,
             "virtualization_mode = \"pvm\"\n[memory_snapshot]\ntrack_dirty_pages = true\n",
         )?;
-        let err = ConfigManager::new_from_path(&explicit_pvm)
-            .expect_err("explicit track_dirty_pages=true in PVM must be rejected");
-        assert!(err.to_string().contains("is disabled in PVM mode"));
+        let downgraded = ConfigManager::new_from_path(&explicit_pvm)?;
+        assert_eq!(
+            downgraded.config().virtualization_mode,
+            VirtualizationMode::Pvm
+        );
+        assert!(!downgraded.config().memory_snapshot.track_dirty_pages);
 
         let missing = temp.path().join("does-not-exist.toml");
         assert!(ConfigManager::new_from_path(&missing).is_err());
@@ -2046,7 +2087,6 @@ mod tests {
         let stock_pvm = ConfigManager::load_config_from_layers(
             pvm_env(None),
             ConfigManager::config_file_layer(&stock_path, true)?,
-            true,
             stock_path.parent().unwrap(),
             &stock_path,
         )?;
@@ -2056,7 +2096,6 @@ mod tests {
         let stock_kvm = ConfigManager::load_config_from_layers(
             <<AppConfig as Config>::Layer as confique::Layer>::empty(),
             ConfigManager::config_file_layer(&stock_path, true)?,
-            true,
             stock_path.parent().unwrap(),
             &stock_path,
         )?;
@@ -2066,7 +2105,6 @@ mod tests {
         let env_true_err = ConfigManager::load_config_from_layers(
             pvm_env(Some(true)),
             ConfigManager::config_file_layer(&stock_path, true)?,
-            true,
             stock_path.parent().unwrap(),
             &stock_path,
         )

@@ -99,12 +99,11 @@ pub struct NodePins {
 }
 
 impl NodePins {
-    /// Opens `<root>/pins.db` and preloads persisted pins at refcount 0.
-    /// Any duplicate persisted pin for the same snapshot is released immediately.
+    /// Opens `<root>/pins.db`, verifies persisted pins against SQL (newest first),
+    /// keeps at most one live pin per snapshot at refcount 0, and releases any duplicates.
     pub async fn open(meta: MetaClient, root: &Path, node_id: String) -> anyhow::Result<Self> {
         let db = LocalKvStore::open(root.join(PINS_DB_DIR), LocalStoreDurability::Sync).await?;
-        let mut entries = HashMap::<SnapshotId, PinEntry>::new();
-        let mut duplicate_pins = Vec::new();
+        let mut by_snapshot = HashMap::<SnapshotId, Vec<Uuid>>::new();
         for (key, value) in db.entries().await? {
             let Some((pin_id, snapshot_id)) = std::str::from_utf8(&key)
                 .ok()
@@ -118,17 +117,37 @@ impl NodePins {
                 let _ = db.delete(key).await;
                 continue;
             };
-            match entries.entry(snapshot_id) {
-                std::collections::hash_map::Entry::Occupied(entry) => {
-                    duplicate_pins.push((entry.key().clone(), pin_id));
-                }
-                std::collections::hash_map::Entry::Vacant(entry) => {
-                    entry.insert(PinEntry { pin_id, refs: 0 });
+            by_snapshot.entry(snapshot_id).or_default().push(pin_id);
+        }
+        let mut entries = HashMap::<SnapshotId, PinEntry>::new();
+        for (snapshot_id, mut pin_ids) in by_snapshot {
+            // Check newest UUIDv7 first so an already-released older pin never
+            // preempts a live pin protecting paused sandboxes on restart.
+            pin_ids.sort_unstable_by(|a, b| b.cmp(a));
+            let mut iter = pin_ids.into_iter();
+            while let Some(pin_id) = iter.next() {
+                match meta
+                    .register_pin(
+                        ResourceKind::Snapshot,
+                        snapshot_id.to_string(),
+                        pin_id,
+                        Some(node_id.clone()),
+                    )
+                    .await
+                {
+                    Ok(()) => {
+                        entries.insert(snapshot_id.clone(), PinEntry { pin_id, refs: 0 });
+                        for stale in iter {
+                            Self::release_now(&meta, Some(&db), snapshot_id.clone(), stale).await;
+                        }
+                        break;
+                    }
+                    Err(MetaError::Unavailable { .. }) => {
+                        let _ = db.delete(pin_id.to_string().into_bytes()).await;
+                    }
+                    Err(error) => return Err(error.into()),
                 }
             }
-        }
-        for (snapshot_id, pin_id) in duplicate_pins {
-            Self::release_now(&meta, Some(&db), snapshot_id, pin_id).await;
         }
         Ok(Self {
             meta,
@@ -168,9 +187,15 @@ impl NodePins {
             .map_err(map_meta_error)?;
 
         if let Some(db) = &self.db {
-            db.put(pin_id.to_string().into_bytes(), id.to_string().into_bytes())
+            if let Err(error) = db
+                .put(pin_id.to_string().into_bytes(), id.to_string().into_bytes())
                 .await
-                .map_err(|error| RepositoryError::backend("persist snapshot pin", error))?;
+            {
+                // Compensate the SQL pin immediately so a local ledger write failure
+                // cannot leave an unrecoverable orphan pin blocking GC.
+                Self::release_now(&self.meta, None, id.clone(), pin_id).await;
+                return Err(RepositoryError::backend("persist snapshot pin", error));
+            }
         }
 
         let duplicate = {

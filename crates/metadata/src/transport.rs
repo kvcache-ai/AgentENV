@@ -77,7 +77,7 @@ impl MetaClient {
         Req: Serialize + ?Sized,
         Resp: DeserializeOwned,
     {
-        let url = format!("{base_url}/rpc/{op_name}");
+        let url = format!("{base_url}/rpc/v1/{op_name}");
         for attempt in 0..=usize::from(retry_on_transport_error) {
             let result = async {
                 let response = client.post(&url).timeout(timeout).json(body).send().await?;
@@ -145,8 +145,8 @@ macro_rules! define_meta_rpc {
 
         fn build_router(server: MetaServer) -> Router {
             Router::new()
-                .route("/rpc/collect_garbage", post(handlers::collect_garbage))
-                $(.route(concat!("/rpc/", stringify!($name)), post(handlers::$name)))*
+                .route("/rpc/v1/collect_garbage", post(handlers::collect_garbage))
+                $(.route(concat!("/rpc/v1/", stringify!($name)), post(handlers::$name)))*
                 .layer(DefaultBodyLimit::disable())
                 .with_state(server)
         }

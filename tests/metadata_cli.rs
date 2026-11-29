@@ -59,7 +59,7 @@ fn database_cli_is_read_only_until_migrate() -> Result<()> {
                 "db",
                 "status",
             ][..],
-            "cannot be set when --backend=sqlite",
+            "database.backend = sqlite",
         ),
         (
             &[
@@ -72,7 +72,7 @@ fn database_cli_is_read_only_until_migrate() -> Result<()> {
                 "db",
                 "status",
             ][..],
-            "cannot be set when --backend=postgres",
+            "database.backend = postgres",
         ),
     ] {
         let out = Command::new(env!("CARGO_BIN_EXE_aenv-metadata"))

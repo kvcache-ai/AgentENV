@@ -233,17 +233,14 @@ impl ApiImpl {
         };
 
         if let Some(entry) = entry {
-            if entry.source_kind != SnapshotSourceKind::Template {
-                return Err(ApiError::not_found(format!(
-                    "template {template_ref} not found"
-                )));
-            }
             let deleted_id = entry.id;
+            // Delete/validate the build job before retiring the snapshot so an
+            // active remote building job returns 409 Conflict without side effects.
+            self.meta().delete_build_job(deleted_id.clone()).await?;
             self.snapshot_manager
                 .delete_id(deleted_id.clone())
                 .await
                 .map_err(|err| ApiError::from_reusable_snapshot_manager(&err))?;
-            self.meta().delete_build_job(deleted_id.clone()).await?;
             self.cleanup_build_logs(&deleted_id).await;
             return Ok(());
         }
@@ -1008,7 +1005,24 @@ impl Templates<()> for ApiImpl {
         path_params: &models::TemplatesTemplateIdGetPathParams,
         query_params: &models::TemplatesTemplateIdGetQueryParams,
     ) -> Result<TemplatesTemplateIdGetResponse, ()> {
-        let record = match self.snapshot_manager.get(&path_params.template_id).await {
+        let record = match self
+            .snapshot_manager
+            .get_metadata(&path_params.template_id)
+            .await
+        {
+            Ok(Some(entry))
+                if entry.source_kind == SnapshotSourceKind::Template
+                    && entry.placement == Some(crate::snapshot::SnapshotPlacement::Distributed) =>
+            {
+                self.snapshot_manager
+                    .assemble_entries(vec![entry])
+                    .await
+                    .map(|mut records| records.pop())
+            }
+            Ok(Some(_)) | Ok(None) => Ok(None),
+            Err(err) => Err(err),
+        };
+        let record = match record {
             Ok(record) => record,
             Err(err) => {
                 return Ok(TemplatesTemplateIdGetResponse::Status500_ServerError(

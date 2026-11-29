@@ -19,6 +19,11 @@ pub struct MetaServer {
 
 impl MetaServer {
     pub async fn open(config: &DatabaseConfig) -> anyhow::Result<Self> {
+        // Inspect SQLite read-only first so missing/uninitialized files are never
+        // created on disk when callers (such as `import --dry-run`) open metadata.
+        if matches!(config, DatabaseConfig::Sqlite { .. }) {
+            config.status().await?.ensure_ready()?;
+        }
         let database = config.open().await?;
         let ready = database
             .migration_status()

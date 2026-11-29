@@ -88,12 +88,9 @@ async fn main() -> ExitCode {
 }
 
 async fn run(cli: Cli) -> anyhow::Result<(Value, ExitCode)> {
-    let config = match cli.config {
-        Some(path) => ConfigManager::init_global_from_path(&path)?,
-        None => ConfigManager::init_global()?,
-    }
-    .config();
-    let meta = open_metadata(config).await?;
+    let config = ConfigManager::load_unvalidated(cli.config.as_deref())?;
+    config.database.validate()?;
+    let meta = open_metadata(&config).await?;
     let result = async {
         match cli.command {
             Command::Gc { limit } => Ok((
@@ -117,7 +114,7 @@ async fn run(cli: Cli) -> anyhow::Result<(Value, ExitCode)> {
                     read_snapshot_ids(&snapshots)?
                 };
                 let report = import_from_config(
-                    config,
+                    &config,
                     &meta,
                     &ids,
                     ImportOptions {
@@ -135,7 +132,7 @@ async fn run(cli: Cli) -> anyhow::Result<(Value, ExitCode)> {
                 Ok((serde_json::to_value(report)?, code))
             }
             Command::Image(command) => {
-                let service = SnapshotImageService::from_config(config, meta.clone())?;
+                let service = SnapshotImageService::from_config(&config, meta.clone())?;
                 Ok((
                     run_image_command(command, &service).await?,
                     ExitCode::SUCCESS,

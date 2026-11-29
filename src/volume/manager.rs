@@ -291,6 +291,28 @@ impl VolumeManager {
         .await
     }
 
+    /// Creates a system-owned read-only clone with a deterministic `id`.
+    pub(crate) async fn create_system_readonly_clone(
+        &self,
+        id: &str,
+        name: String,
+        source: &VolumeRecord,
+    ) -> Result<VolumeRecord, VolumeError> {
+        let record = VolumeRecord {
+            id: id.to_owned(),
+            name,
+            mode: VolumeMode::ReadOnly,
+            size_mb: source.size_mb,
+            status: VolumeStatus::Ready,
+            reserved_by_sandbox_id: None,
+            backing_layers: source.backing_layers.clone(),
+            read_only_mounts: Vec::new(),
+        };
+        self.create_volume_in_meta(record.clone(), Some(source.id.clone()), &[])
+            .await?;
+        Ok(record)
+    }
+
     /// Creates a writable volume pre-reserved to `owner` without uploading an unchanged backing.
     pub(crate) async fn create_reserved(
         &self,
