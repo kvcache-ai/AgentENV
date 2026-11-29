@@ -3417,7 +3417,9 @@ async fn background_tasks_stop_when_the_orchestrator_is_dropped() {
     }
 
     setup();
-    let before = tokio::runtime::Handle::current().metrics().num_alive_tasks();
+    let before = tokio::runtime::Handle::current()
+        .metrics()
+        .num_alive_tasks();
     let orchestrator = make_orchestrator().await;
     // Each task takes the first tick of its interval while the orchestrator lives.
     alive_tasks_reach(before, std::time::Duration::from_millis(100)).await;
