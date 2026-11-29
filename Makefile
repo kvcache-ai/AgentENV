@@ -1,12 +1,20 @@
 SHELL := /usr/bin/env bash
 .SHELLFLAGS := -eu -o pipefail -c
 .DELETE_ON_ERROR:
+# Keep command-line overrides such as PROFILE=debug out of the MAKEFLAGS that
+# recipes inherit. Build scripts like tikv-jemalloc-sys append cargo's
+# jobserver flags after them, and GNU Make 4.4 then treats `-j` as a target.
+# Overrides still reach recipes through the environment.
+MAKEOVERRIDES :=
 
 # Tools
 CARGO ?= cargo
 DOCKER ?= docker
 DOCKER_COMPOSE ?= docker compose
 DEPLOY_COMPOSE_FILE ?= deploy/docker-compose.yml
+# Guests need upstream DNS, not the host's loopback resolver stub.
+HOST_RESOLV_CONF ?= $(firstword $(wildcard /run/systemd/resolve/resolv.conf /etc/resolv.conf))
+export HOST_RESOLV_CONF
 APT_MIRROR_BASE ?=
 KUBECTL ?= kubectl
 K8S_NAMESPACE ?= agentenv-system
@@ -32,7 +40,8 @@ AENV_INSTALL_SUDO ?= sudo
 TEST_SCRIPTS_DIR := ./scripts/tests
 
 # Runner for tests that require AENV's network and namespace capabilities.
-CAPABILITY_RUNNER := CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="$(CURDIR)/scripts/run-with-capabilities.sh"
+CARGO_HOST_TARGET_ENV = $(shell $(CARGO) -vV | sed -n 's/^host: //p' | tr '[:lower:]-' '[:upper:]_')
+CAPABILITY_RUNNER = CARGO_TARGET_$(CARGO_HOST_TARGET_ENV)_RUNNER="$(CURDIR)/scripts/run-with-capabilities.sh"
 AENV_TEST_STATE_ID ?= $(if $(GITHUB_RUN_ID),$(GITHUB_RUN_ID)-$(GITHUB_RUN_ATTEMPT),local-$$(id -u))
 AENV_TEST_STATE_DIR ?= /tmp/aenv-test-$(AENV_TEST_STATE_ID)
 AENV_TEST_DEPS_PATH ?= $(if $(AENV_DEPS_PATH),$(AENV_DEPS_PATH),/var/lib/aenv/deps)
@@ -54,7 +63,7 @@ TARGET_PROFILE_DIR = $${CARGO_TARGET_DIR:-$$(pwd)/target}/$(PROFILE)
 	fmt clippy \
 	mutants coverage \
 	test test-unit test-integration prepare-agent-test-state test-agent test-agent-integration test-envd test-ublk \
-	test-e2e test-e2e-compose test-e2e-k8s test-e2e-all \
+	test-e2e test-e2e-compose test-e2e-k8s test-e2e-all test-buildkit test-buildkit-users \
 	bench bench-snapshot bench-ublk bench-orchestrator-store \
 	ci-deps ci-deps-protoc \
 	firecracker-client envd-http-client agentenv-server custom-extension-client start-server start-server-release \
@@ -115,10 +124,12 @@ test: test-agent test-envd test-ublk
 
 test-unit:
 	$(CARGO) test -p agentenv -p envd -p linux-cap --lib
+	$(CARGO) test -p aenv --bin aenv
 	$(CAPABILITY_TEST_ENV) $(CAPABILITY_RUNNER) $(CARGO) test -p agentenv --lib -- --ignored
 	$(CAPABILITY_TEST_ENV) $(CAPABILITY_RUNNER) $(CARGO) test -p uvm-ublk -p uvm-ublk-daemon --lib
 	bash scripts/tests/verify-capability-runner.sh
 	bash scripts/tests/verify-install-service.sh
+	bash scripts/tests/verify-install-buildctl.sh
 
 test-integration: test-agent-integration test-envd test-ublk
 
@@ -138,10 +149,11 @@ test-agent-integration: prepare-agent-test-state
 	AENV_UBLK_DAEMON_BINARY_PATH="$(DEBUG_PROFILE_DIR)/uvm-ublk-daemon" \
 	$(CAPABILITY_TEST_ENV) $(CAPABILITY_RUNNER) $(CARGO) test -p agentenv \
 		--test integration \
-		--test orchestrator_integration
+		--test orchestrator_integration \
+		--test ublk_recovery_integration
 	PATH="$(DEBUG_PROFILE_DIR):$$PATH" \
 	AENV_UBLK_DAEMON_BINARY_PATH="$(DEBUG_PROFILE_DIR)/uvm-ublk-daemon" \
-	$(CAPABILITY_TEST_ENV) $(CAPABILITY_RUNNER) $(CARGO) test -p agentenv --test snapshot_oss_e2e_test -- --ignored
+	$(CAPABILITY_TEST_ENV) $(CAPABILITY_RUNNER) $(CARGO) test -p agentenv-e2e-tests --test snapshot_oss_e2e_test -- --ignored
 
 build-ublk:
 	$(CARGO) build $(CARGO_PROFILE_FLAG) -p uvm-ublk -p uvm-ublk-daemon
@@ -160,22 +172,22 @@ test-ublk:
 
 bench:
 	$(MAKE) install-ublk PROFILE=release
-	$(CAPABILITY_RUNNER) $(CARGO) bench
+	$(CAPABILITY_RUNNER) $(CARGO) bench -p agentenv-benchmarks
 
 bench-snapshot:
 	$(MAKE) install-ublk PROFILE=release
-	$(CAPABILITY_RUNNER) $(CARGO) bench --bench snapshot
+	$(CAPABILITY_RUNNER) $(CARGO) bench -p agentenv-benchmarks --bench snapshot
 
 bench-ublk:
 	$(MAKE) install-ublk PROFILE=release
-	$(CAPABILITY_RUNNER) $(CARGO) bench --bench ublk_overlaybd
+	$(CAPABILITY_RUNNER) $(CARGO) bench -p agentenv-benchmarks --bench ublk_overlaybd
 
 bench-orchestrator-store:
-	$(CARGO) bench --bench orchestrator_store
+	$(CARGO) bench -p agentenv-benchmarks --bench orchestrator_store
 
 OCI_IMAGE ?=
 bench-oci-conversion:
-	$(if $(OCI_IMAGE),AGENTENV_BENCH_OCI_IMAGE="$(OCI_IMAGE)") $(CARGO) bench --bench oci_conversion_pipeline
+	$(if $(OCI_IMAGE),AGENTENV_BENCH_OCI_IMAGE="$(OCI_IMAGE)") $(CARGO) bench -p agentenv-benchmarks --bench oci_conversion_pipeline
 
 ci-deps:
 	$(MAKE) ci-deps-protoc
@@ -198,6 +210,12 @@ custom-extension-client:
 test-e2e:
 	$(MAKE) install-ublk PROFILE=debug
 	bash $(TEST_SCRIPTS_DIR)/e2e/run_e2e.sh
+
+test-buildkit: build-aenv
+	AENV_BIN="$${CARGO_TARGET_DIR:-$$(pwd)/target}/debug/aenv" python3 scripts/buildkit/test.py
+
+test-buildkit-users: build-aenv
+	AENV_BIN="$${CARGO_TARGET_DIR:-$$(pwd)/target}/debug/aenv" python3 scripts/buildkit/test.py BuildKitTests.test_numeric_users
 
 test-e2e-compose:
 	APT_MIRROR_BASE="$(APT_MIRROR_BASE)" E2E_MODE=compose bash $(TEST_SCRIPTS_DIR)/e2e/run_e2e.sh

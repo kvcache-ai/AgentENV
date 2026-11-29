@@ -1,7 +1,7 @@
 //! Committed-snapshot rootfs image export: load the record, resolve the
-//! target, and publish the rootfs layer stack plus a minimal OCI config as a
-//! plain OCI image through `regctl`. Attached drives and memory snapshots
-//! never participate.
+//! target, and publish the rootfs layer stack plus the snapshot runtime OCI
+//! config as a plain OCI image through `regctl`. Attached drives and memory
+//! snapshots never participate.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -14,13 +14,15 @@ use super::target::{
 };
 use crate::cfg::{ConfigManager, SnapshotImageStoragePolicy, SnapshotRepositoryBackendKind};
 use crate::digest;
-use crate::snapshot::repository::backends::common::acr::{
-    build_oci_image_manifest, host_architecture_for_oci, minimal_oci_config_blob, OciDescriptor,
-    SourceRegistryRepository,
+use crate::repository::backends::{oss, posixfs};
+use crate::repository::{BlobKey, LayerRole, Repository, RepositoryError, RepositoryResult};
+use crate::snapshot::image_export::acr::{
+    build_oci_image_manifest, host_architecture_for_oci, snapshot_oci_config_blob, OciDescriptor,
+    SnapshotOciConfigInput, SourceRegistryRepository,
 };
-use crate::snapshot::repository::backends::{oss, posixfs};
-use crate::snapshot::repository::{RepositoryError, RepositoryResult, SnapshotRepository};
-use crate::snapshot::{CommittedSnapshot, ManagedLayer, OverlaybdLayerRef, SnapshotId};
+use crate::snapshot::{
+    CommittedSnapshot, ManagedLayer, OverlaybdLayerRef, SnapshotCatalog, SnapshotId,
+};
 
 /// Outcome of one snapshot image export.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -47,7 +49,7 @@ fn layer_digest_size(layer: &OverlaybdLayerRef) -> (&str, u64) {
 
 /// Orchestrates committed-snapshot rootfs image export.
 pub struct SnapshotImageService {
-    repository: Arc<dyn SnapshotRepository>,
+    repository: Arc<dyn Repository>,
     layers: ManagedLayerLocator,
     regctl: Regctl,
 }
@@ -57,17 +59,14 @@ impl SnapshotImageService {
     /// node-runtime resolver, artifact cache, layer store, and P2P machinery.
     pub fn from_global_config(regctl_binary: impl Into<PathBuf>) -> anyhow::Result<Self> {
         let config = ConfigManager::global_config();
-        let (repository, layers): (Arc<dyn SnapshotRepository>, ManagedLayerLocator) =
+        let (repository, layers): (Arc<dyn Repository>, ManagedLayerLocator) =
             match config.snapshot.repository_backend {
                 SnapshotRepositoryBackendKind::PosixFs => {
                     let posix = config.backend.posix_fs.as_ref().context(
                         "backend.posix_fs config is required when repository_backend = posix_fs",
                     )?;
                     let root = posix.snapshot_store.join("repository");
-                    let repository = Arc::new(posixfs::PosixFsSnapshotRepository::new(
-                        Arc::new(posixfs::PosixFsCatalogStore::new(root.clone())),
-                        Arc::new(posixfs::PosixFsArtifactStore::new(root.clone())),
-                    ));
+                    let repository = Arc::new(posixfs::PosixFsRepository::new(root.clone()));
                     (repository, ManagedLayerLocator::PosixFs { root })
                 }
                 SnapshotRepositoryBackendKind::Oss => {
@@ -75,6 +74,7 @@ impl SnapshotImageService {
                         config.backend.oss.as_ref().context(
                             "backend.oss config is required when repository_backend = oss",
                         )?;
+                    let publish_compression = &config.snapshot.publish_compression;
                     let policy = if config.snapshot.image_publish.enabled {
                         SnapshotImageStoragePolicy::SourceRegistry
                     } else {
@@ -87,10 +87,12 @@ impl SnapshotImageService {
                         config.region().to_string(),
                         config.prefix().to_string(),
                         config.credential_source(),
+                        config.addressing_style(),
                     )?);
-                    let repository = Arc::new(oss::OssSnapshotRepository::new(
+                    let repository = Arc::new(oss::OssRepository::new(
                         Arc::clone(&client),
                         config.snapshot_image_storage(),
+                        publish_compression,
                     ));
                     (repository, ManagedLayerLocator::Oss { client })
                 }
@@ -149,10 +151,14 @@ impl SnapshotImageService {
             });
         }
 
-        // The minimal config and the manifest are deterministic per snapshot
+        // The snapshot config and the manifest are deterministic per snapshot
         // and tag, so the manifest digest identifies the exact image.
+        let config_input = SnapshotOciConfigInput::new(
+            &committed.context,
+            committed.image_configs.rootfs_config(),
+        );
         let (config_bytes, config_digest, config_size) =
-            minimal_oci_config_blob(host_architecture_for_oci())?;
+            snapshot_oci_config_blob(host_architecture_for_oci(), config_input)?;
         let descriptors = committed
             .rootfs_layers
             .iter()
@@ -250,6 +256,22 @@ impl SnapshotImageService {
                     .await
             }
             OverlaybdLayerRef::External(external) => {
+                // Committed snapshots record OSS-managed layers without a
+                // local file as external refs carrying the synthetic
+                // managed-layers s3 URL; their bytes live in the
+                // managed-layer store, addressed by digest.
+                if external.repo_blob_url.starts_with("s3://") {
+                    let managed = ManagedLayer {
+                        digest: external.digest.clone(),
+                        size: external.size,
+                        uuid: None,
+                    };
+                    let path = self.materialize_managed_layer(&managed, tempdir).await?;
+                    return self
+                        .regctl
+                        .blob_put(target_repository, layer_digest, &path)
+                        .await;
+                }
                 let source = SourceRegistryRepository::parse(&external.repo_blob_url)?;
                 let source_repository = format!("{}/{}", source.registry, source.repository);
                 if source.registry != target.registry {
@@ -283,8 +305,7 @@ impl SnapshotImageService {
     ) -> RepositoryResult<PathBuf> {
         match &self.layers {
             ManagedLayerLocator::PosixFs { root } => {
-                let path =
-                    posixfs::PosixFsSnapshotArtifactLayout::managed_layer_path(root, &layer.digest);
+                let path = root.join(rootfs_layer_key(&layer.digest).posix_path());
                 let metadata = tokio::fs::metadata(&path).await.map_err(|error| {
                     if error.kind() == std::io::ErrorKind::NotFound {
                         RepositoryError::ManagedLayerNotFound {
@@ -311,13 +332,20 @@ impl SnapshotImageService {
                 Ok(path)
             }
             ManagedLayerLocator::Oss { client } => {
-                let key = oss::OssSnapshotArtifactLayout::managed_layer_key(&layer.digest);
+                let key = rootfs_layer_key(&layer.digest).path();
                 let name = layer.digest.replace([':', '/'], "_");
                 let destination = tempdir.join(format!("{name}.overlaybd.commit"));
                 let download = client.get_to_file(&key, &destination);
                 materialize_downloaded_layer(layer, &destination, download).await
             }
         }
+    }
+}
+
+fn rootfs_layer_key(digest: &str) -> BlobKey {
+    BlobKey::Layer {
+        digest: digest.to_owned(),
+        role: LayerRole::Rootfs,
     }
 }
 
@@ -358,8 +386,10 @@ async fn materialize_downloaded_layer(
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
     use std::fs;
 
+    use serde_json::json;
     use tempfile::TempDir;
 
     use super::super::regctl::fixture::{
@@ -368,10 +398,9 @@ mod tests {
     };
     use super::super::target::SnapshotImageTargetError;
     use super::*;
-    use crate::snapshot::mock::MockSnapshotRepository;
-    use crate::snapshot::repository::backends::posixfs::PosixFsSnapshotArtifactLayout;
+    use crate::snapshot::mock::MockRepository;
     use crate::snapshot::{
-        rootfs_snapshot_image_tag, PersistedDiskImagePublication, SnapshotRecord,
+        rootfs_snapshot_image_tag, CommandContext, PersistedDiskImagePublication, SnapshotRecord,
     };
 
     const TARGET_REPOSITORY: &str = "reg.example/team/newapp";
@@ -382,14 +411,14 @@ mod tests {
 
     fn posix_service(root: PathBuf, regctl: impl Into<PathBuf>) -> SnapshotImageService {
         SnapshotImageService {
-            repository: Arc::new(MockSnapshotRepository),
+            repository: Arc::new(MockRepository),
             layers: ManagedLayerLocator::PosixFs { root },
             regctl: Regctl::new(regctl),
         }
     }
 
     fn seed_posix_layer(root: &Path, digest: &str, bytes: &[u8]) -> PathBuf {
-        let path = PosixFsSnapshotArtifactLayout::managed_layer_path(root, digest);
+        let path = root.join(rootfs_layer_key(digest).posix_path());
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(&path, bytes).unwrap();
         path
@@ -428,10 +457,7 @@ mod tests {
     async fn unknown_or_uncommitted_snapshot_is_rejected() {
         let dir = TempDir::new().unwrap();
         let root = dir.path().join("repository");
-        let repository = posixfs::PosixFsSnapshotRepository::new(
-            Arc::new(posixfs::PosixFsCatalogStore::new(root.clone())),
-            Arc::new(posixfs::PosixFsArtifactStore::new(root.clone())),
-        );
+        let repository = posixfs::PosixFsRepository::new(root.clone());
         let uncommitted =
             SnapshotRecord::template_waiting(SnapshotId::generate(), None, Default::default());
         let lookup = uncommitted.id.to_string();
@@ -514,7 +540,20 @@ mod tests {
             &digests[1],
             b"managed local layer",
         );
-        let committed = committed_with_layers(layers);
+        let mut committed = committed_with_layers(layers);
+        committed.context = CommandContext::new(
+            HashMap::from([("APP_ENV".to_string(), "snapshot".to_string())]),
+            "/workspace",
+        );
+        committed.image_configs.add(
+            None::<String>,
+            "/",
+            json!({
+                "Env": ["APP_ENV=source"],
+                "WorkingDir": "/source",
+                "StopSignal": "SIGTERM"
+            }),
+        );
 
         let result = publish(&service, &committed).await.unwrap();
 
@@ -527,6 +566,12 @@ mod tests {
         for digest in digests.iter().map(String::as_str).chain([config_digest]) {
             assert!(blob_path(dir.path(), TARGET_REPOSITORY, digest).exists());
         }
+        let config_bytes =
+            fs::read(blob_path(dir.path(), TARGET_REPOSITORY, config_digest)).expect("config blob");
+        let config: serde_json::Value = serde_json::from_slice(&config_bytes).unwrap();
+        assert_eq!(config["config"]["Env"], json!(["APP_ENV=snapshot"]));
+        assert_eq!(config["config"]["WorkingDir"], "/workspace");
+        assert_eq!(config["config"]["StopSignal"], "SIGTERM");
         let piped = fs::read(blob_path(dir.path(), TARGET_REPOSITORY, &digests[2])).unwrap();
         assert_eq!(piped, b"cross-registry layer");
 
@@ -539,6 +584,35 @@ mod tests {
         ] {
             assert!(argv.contains(&expected), "missing invocation: {expected}");
         }
+    }
+
+    #[tokio::test]
+    async fn s3_external_layer_exports_from_managed_layer_store() {
+        let dir = TempDir::new().unwrap();
+        let service = posix_service(
+            dir.path().join("repository"),
+            install_fake_regctl(dir.path()),
+        );
+        let layer = external_ref(b"oss managed bytes", "s3://bucket/prefix/managed-layers");
+        let digest = layer_digest_size(&layer).0.to_string();
+        seed_posix_layer(
+            &dir.path().join("repository"),
+            &digest,
+            b"oss managed bytes",
+        );
+        let committed = committed_with_layers(vec![layer]);
+
+        let result = publish(&service, &committed).await.unwrap();
+
+        assert!(!result.reused);
+        assert_eq!(
+            fs::read(blob_path(dir.path(), TARGET_REPOSITORY, &digest)).unwrap(),
+            b"oss managed bytes"
+        );
+        let argv = argv_lines(dir.path());
+        assert!(argv.contains(&format!(
+            "argv:blob put {TARGET_REPOSITORY} --digest {digest}"
+        )));
     }
 
     #[tokio::test]
@@ -634,6 +708,22 @@ mod tests {
             source.image_ref(),
             format!("reg.example/team/app:snapshot-{snapshot_id}")
         );
+
+        // s3-marked OSS-managed layers are not registry sources.
+        committed.rootfs_layers = vec![
+            external_ref(b"a", SRC_URL),
+            external_ref(b"oss", "s3://bucket/prefix/managed-layers"),
+        ];
+        let mixed = resolve_snapshot_image_target(&snapshot_id, &committed, None, None).unwrap();
+        assert_eq!(
+            mixed.image_ref(),
+            format!("reg.example/team/app:snapshot-{snapshot_id}")
+        );
+        committed.rootfs_layers = vec![external_ref(b"oss", "s3://bucket/prefix/managed-layers")];
+        assert!(matches!(
+            resolve_snapshot_image_target(&snapshot_id, &committed, None, None),
+            Err(SnapshotImageTargetError::CannotInfer { .. })
+        ));
 
         for layers in [
             vec![managed_ref(b"managed")],

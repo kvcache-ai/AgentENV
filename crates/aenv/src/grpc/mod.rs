@@ -12,7 +12,11 @@
 
 use anyhow::{anyhow, bail, Context, Result};
 use bytes::{Buf, Bytes, BytesMut};
-use envd::process::{process_event, ListRequest, ProcessConfig, Pty, StartRequest, StartResponse};
+use envd::process::{
+    process_event, process_input, process_selector, CloseStdinRequest, CloseStdinResponse,
+    ListRequest, ProcessConfig, ProcessInput, ProcessSelector, Pty, SendInputRequest,
+    SendInputResponse, StartRequest, StartResponse,
+};
 use futures::{stream::unfold, Stream, StreamExt};
 use prost::Message;
 use reqwest::Client as HttpClient;
@@ -26,6 +30,8 @@ pub const ENVD_PORT_STR: &str = "49983";
 const PROCESS_SERVICE: &str = "process.Process";
 const FLAG_DATA: u8 = 0x00;
 const FLAG_END: u8 = 0x02;
+/// Bounds each SendInput request body.
+const STDIN_CHUNK_BYTES: usize = 256 * 1024;
 
 #[derive(Debug)]
 pub struct RpcError {
@@ -54,18 +60,18 @@ impl std::error::Error for RpcError {}
 pub struct Transport {
     http: HttpClient,
     base_url: String,
-    api_key: String,
     sandbox_id: String,
+    envd_access_token: Option<String>,
 }
 
 impl Transport {
-    pub fn new(base_url: &str, api_key: &str, sandbox_id: &str) -> Result<Self> {
+    pub fn new(base_url: &str, sandbox_id: &str, envd_access_token: Option<&str>) -> Result<Self> {
         let http = Self::http_client(base_url).context("building Connect-RPC HTTP client")?;
         Ok(Self {
             http,
             base_url: base_url.trim_end_matches('/').to_string(),
-            api_key: api_key.to_string(),
             sandbox_id: sandbox_id.to_string(),
+            envd_access_token: envd_access_token.map(str::to_owned),
         })
     }
 
@@ -94,11 +100,14 @@ impl Transport {
     }
 
     fn auth(&self, builder: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
-        builder
-            .header("X-API-Key", &self.api_key)
+        let builder = builder
             .header("x-agentenv-sandbox-id", &self.sandbox_id)
             .header("x-agentenv-target-port", ENVD_PORT_STR)
-            .header("Connect-Protocol-Version", "1")
+            .header("Connect-Protocol-Version", "1");
+        match &self.envd_access_token {
+            Some(token) => builder.header("X-Access-Token", token),
+            None => builder,
+        }
     }
 
     fn unary_request(
@@ -448,6 +457,89 @@ where
     bail!("stream ended without exit event")
 }
 
+pub struct ProcessOutput {
+    pub exit_code: i32,
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+}
+
+/// Runs a non-PTY command, writes `stdin` to it, closes stdin and collects
+/// its output.
+pub async fn run_with_stdin(
+    transport: &Transport,
+    cmd: &str,
+    args: &[&str],
+    stdin: &[u8],
+) -> Result<ProcessOutput> {
+    let request = build_start_request(StartOpts {
+        cmd,
+        args: args.iter().map(|arg| (*arg).to_owned()).collect(),
+        envs: Default::default(),
+        pty: None,
+        stdin: true,
+    });
+    let mut stream = transport
+        .server_stream::<_, StartResponse>("Start", request)
+        .await?;
+    let pid = loop {
+        let Some(response) = stream.next().await else {
+            bail!("process stream ended before start event");
+        };
+        if let Some(process_event::Event::Start(start)) = response?.event.and_then(|e| e.event) {
+            break start.pid;
+        }
+    };
+    let process = || {
+        Some(ProcessSelector {
+            selector: Some(process_selector::Selector::Pid(pid)),
+        })
+    };
+    let send = async {
+        for chunk in stdin.chunks(STDIN_CHUNK_BYTES) {
+            let request = SendInputRequest {
+                process: process(),
+                input: Some(ProcessInput {
+                    input: Some(process_input::Input::Stdin(chunk.to_vec())),
+                }),
+            };
+            transport
+                .unary::<_, SendInputResponse>("SendInput", request)
+                .await?;
+        }
+        let request = CloseStdinRequest { process: process() };
+        transport
+            .unary::<_, CloseStdinResponse>("CloseStdin", request)
+            .await
+    };
+    let (_, output) = tokio::try_join!(send, collect_output(&mut stream))?;
+    Ok(output)
+}
+
+async fn collect_output<S>(stream: &mut S) -> Result<ProcessOutput>
+where
+    S: Stream<Item = Result<StartResponse>> + Unpin,
+{
+    let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
+    while let Some(response) = stream.next().await {
+        match response?.event.and_then(|e| e.event) {
+            Some(process_event::Event::Data(data)) => match data.output {
+                Some(process_event::data_event::Output::Stdout(b)) => stdout.extend(b),
+                Some(process_event::data_event::Output::Stderr(b)) => stderr.extend(b),
+                _ => {}
+            },
+            Some(process_event::Event::End(end)) => {
+                return Ok(ProcessOutput {
+                    exit_code: end.exit_code,
+                    stdout,
+                    stderr,
+                })
+            }
+            _ => {}
+        }
+    }
+    bail!("stream ended without exit event")
+}
+
 fn remap_term(local: Option<&str>) -> String {
     const SAFE: &[&str] = &[
         "xterm",
@@ -497,7 +589,7 @@ mod tests {
 
     #[test]
     fn unary_user_is_sent_as_basic_auth() {
-        let transport = Transport::new("http://127.0.0.1", "api-key", "sandbox-id").unwrap();
+        let transport = Transport::new("http://127.0.0.1", "sandbox-id", None).unwrap();
         let request = transport
             .unary_request("filesystem.Filesystem", "Stat", Some("app"))
             .build()
@@ -507,11 +599,28 @@ mod tests {
             request.headers().get(AUTHORIZATION).unwrap(),
             "Basic YXBwOg=="
         );
+        assert!(!request.headers().contains_key("x-api-key"));
 
         let request = transport
             .unary_request("filesystem.Filesystem", "Stat", None)
             .build()
             .unwrap();
         assert!(!request.headers().contains_key(AUTHORIZATION));
+    }
+
+    #[test]
+    fn envd_access_token_is_sent_on_connect_requests() {
+        let transport =
+            Transport::new("http://127.0.0.1", "sandbox-id", Some("envd-token")).unwrap();
+
+        let request = transport
+            .unary_request("process.Process", "List", None)
+            .build()
+            .unwrap();
+
+        assert_eq!(
+            request.headers().get("x-access-token").unwrap(),
+            "envd-token"
+        );
     }
 }

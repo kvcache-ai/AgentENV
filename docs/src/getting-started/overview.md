@@ -18,7 +18,7 @@ The repository is available at <https://github.com/kvcache-ai/AgentENV>.
 - **Snapshot-backed template builder** for publishing reusable, pre-configured sandbox runtimes
 - **E2B-compatible API** so existing E2B SDKs and CLIs work out of the box
 - **Reverse proxy** to reach services running inside sandboxes via HTTP and WebSocket
-- **Multi-node scaling** with a gateway + scheduler control plane (prototype)
+- **Multi-node scaling** with a gateway + scheduler control plane
 
 ## Who Is This For
 
@@ -30,7 +30,7 @@ AgentENV exposes an HTTP API. There are four ways to use it:
 
 | Method | Best for |
 |--------|----------|
-| **[aenv CLI](./aenv-cli.md)** | Interactive use, scripting, local development |
+| **[aenv CLI](./aenv-cli/index.md)** | Interactive use, scripting, local development |
 | **[E2B](../integration/e2b.md)** | Application code — existing E2B-based applications work with AgentENV without modification |
 | **[HTTP API](../api/index.md)** | Direct control, other languages, automation |
 
@@ -38,3 +38,4 @@ AgentENV exposes an HTTP API. There are four ways to use it:
 
 - **[Quick Start](./quickstart.md)** — Install the server, run your first sandbox. Takes ~5 minutes on a supported Linux host.
 - **[Deployment](../deployment/manual-compile.md)** — Build from source, Docker Compose multi-node, or Kubernetes.
+- **[PVM Deployment](../deployment/pvm.md)** — Use AgentENV on a server where standard KVM is unavailable.

@@ -1,7 +1,9 @@
 mod address_plan;
+mod egress_proxy;
 mod iptables_util;
 mod manager;
 mod policy;
+mod resolver;
 mod slot;
 
 use std::path::Path;
@@ -9,8 +11,11 @@ use std::path::Path;
 use anyhow::Context;
 
 pub(crate) use address_plan::NetworkAddressPlan;
-pub(crate) use manager::NetworkManager;
-pub use policy::{BaseSandboxNetworkPolicy, SandboxNetworkEgressPolicy, SandboxNetworkPolicy};
+pub(crate) use manager::{NetworkManager, SlotLease};
+pub use policy::{
+    BaseSandboxNetworkPolicy, SandboxNetworkEgressPolicy, SandboxNetworkPolicy,
+    ALL_INTERNET_TRAFFIC_CIDR,
+};
 pub(crate) use slot::Slot;
 
 pub(crate) const MAX_SLOTS: usize = crate::cfg::network::NETWORK_MAX_SLOTS;

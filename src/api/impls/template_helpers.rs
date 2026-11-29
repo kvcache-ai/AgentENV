@@ -31,22 +31,6 @@ fn resolve_resources(
     })
 }
 
-fn ensure_template_build_ublk_enabled() -> Result<(), models::Error> {
-    let config = &ConfigManager::global_config().ublk;
-    let uses_overlaybd =
-        config.enabled && config.device_type.trim().eq_ignore_ascii_case("overlaybd");
-
-    if !uses_overlaybd {
-        return Err(models::Error::new(
-            500,
-            "template builds require `ublk.enabled=true` with `ublk.device_type=\"overlaybd\"`"
-                .to_string(),
-        ));
-    }
-
-    Ok(())
-}
-
 pub(super) fn template_build_record_from_v3_request(
     body: &models::TemplateBuildRequestV3,
     id: SnapshotId,
@@ -77,8 +61,6 @@ pub(super) fn template_build_spec_from_start_request(
     alias: Option<&SnapshotAlias>,
     resources: SandboxResources,
 ) -> Result<TemplateBuildSpec, models::Error> {
-    ensure_template_build_ublk_enabled()?;
-
     let mut spec = TemplateBuildSpec::new().resources(resources.cpu_count, resources.memory_mib);
     if let Some(alias) = alias {
         spec = spec.alias(alias.to_string());
@@ -90,11 +72,53 @@ pub(super) fn template_build_spec_from_start_request(
         spec = spec.ready_cmd(ready_cmd.clone());
     }
 
-    for step in body.steps.as_deref().unwrap_or_default() {
+    for (index, step) in body.steps.as_deref().unwrap_or_default().iter().enumerate() {
+        let appended_from = spec.step_count();
         spec = apply_e2b_template_step(spec, step)?;
+        spec = spec.stamp_source_steps(appended_from, index + 1);
     }
 
     Ok(spec)
+}
+
+pub(super) fn template_registry_auth(
+    body: &models::TemplateBuildStartV2,
+) -> Result<Option<crate::image::oci_image::RegistryAuth>, models::Error> {
+    use crate::image::oci_image::RegistryAuth;
+    let Some(registry) = body.from_image_registry.as_ref() else {
+        return Ok(None);
+    };
+    if body
+        .from_image
+        .as_deref()
+        .is_none_or(|image| image.trim().is_empty())
+        || body
+            .from_template
+            .as_deref()
+            .is_some_and(|template| !template.trim().is_empty())
+    {
+        return Err(models::Error::new(
+            400,
+            "fromImageRegistry requires fromImage and cannot be used with fromTemplate".into(),
+        ));
+    }
+    let auth = match registry {
+        models::FromImageRegistry::GeneralRegistry(value) => RegistryAuth::General {
+            username: value.username.clone(),
+            password: value.password.clone(),
+        },
+        models::FromImageRegistry::GcpRegistry(value) => RegistryAuth::Gcp {
+            service_account_json: value.service_account_json.clone(),
+        },
+        models::FromImageRegistry::AwsRegistry(value) => RegistryAuth::Aws {
+            access_key_id: value.aws_access_key_id.clone(),
+            secret_access_key: value.aws_secret_access_key.clone(),
+            region: value.aws_region.clone(),
+        },
+    };
+    auth.validate()
+        .map_err(|error| models::Error::new(400, error.to_string()))?;
+    Ok(Some(auth))
 }
 
 pub(super) fn template_build_start_base_source(
@@ -241,8 +265,43 @@ fn apply_e2b_template_step(
 
 #[cfg(test)]
 mod tests {
-    use super::{template_build_start_base_source, TemplateBuildStartBaseSource};
+    use super::{
+        template_build_spec_from_start_request, template_build_start_base_source,
+        template_registry_auth, TemplateBuildStartBaseSource,
+    };
+    use crate::types::SandboxResources;
     use agentenv_http_server::models;
+
+    #[test]
+    fn expanded_env_pairs_share_their_client_step_number() {
+        let mut body = models::TemplateBuildStartV2::new();
+        body.steps = Some(vec![
+            models::TemplateStep {
+                r_type: "ENV".to_string(),
+                args: Some(vec![
+                    "A".to_string(),
+                    "1".to_string(),
+                    "B".to_string(),
+                    "2".to_string(),
+                ]),
+                files_hash: None,
+                force: None,
+            },
+            models::TemplateStep {
+                r_type: "RUN".to_string(),
+                args: Some(vec!["false".to_string()]),
+                files_hash: None,
+                force: None,
+            },
+        ]);
+        let spec = template_build_spec_from_start_request(&body, None, SandboxResources::default())
+            .expect("spec should parse");
+        let sources: Vec<Option<usize>> =
+            spec.steps().iter().map(|step| step.source_step).collect();
+        // One ENV request with two pairs expands to two internal steps; both
+        // must report as client step 1, and the RUN as client step 2.
+        assert_eq!(sources, vec![Some(1), Some(1), Some(2)]);
+    }
 
     #[test]
     fn start_base_source_defaults_when_not_specified() {
@@ -277,5 +336,54 @@ mod tests {
                 crate::snapshot::SnapshotAlias::parse("base-template").expect("alias should parse")
             )
         );
+    }
+    #[test]
+    fn registry_auth_wire_types_round_trip_and_validate() {
+        for registry in [
+            serde_json::json!({"type":"registry", "username":"reader", "password":"secret"}),
+            serde_json::json!({"type":"aws", "awsAccessKeyId":"key", "awsSecretAccessKey":"secret", "awsRegion":"us-east-1"}),
+            serde_json::json!({"type":"gcp", "serviceAccountJson":"{\"type\":\"service_account\"}"}),
+        ] {
+            let request = serde_json::json!({"fromImage":"registry.example/team/base:v1", "fromImageRegistry":registry});
+            let body: models::TemplateBuildStartV2 =
+                serde_json::from_value(request.clone()).unwrap();
+            assert!(template_registry_auth(&body).unwrap().is_some());
+            assert_eq!(serde_json::to_value(body).unwrap(), request);
+        }
+    }
+
+    #[test]
+    fn registry_auth_rejects_invalid_sources_and_credentials() {
+        for source in [
+            serde_json::json!({}),
+            serde_json::json!({"fromImage":" "}),
+            serde_json::json!({"fromTemplate":"base"}),
+        ] {
+            let mut request = source;
+            request["fromImageRegistry"] =
+                serde_json::json!({"type":"registry", "username":"reader", "password":"secret"});
+            let body = serde_json::from_value(request).unwrap();
+            assert_eq!(template_registry_auth(&body).err().unwrap().code, 400);
+        }
+        for registry in [
+            serde_json::json!({"type":"registry", "username":"reader", "password":""}),
+            serde_json::json!({"type":"aws", "awsAccessKeyId":"key", "awsSecretAccessKey":"secret", "awsRegion":"bad/region"}),
+            serde_json::json!({"type":"gcp", "serviceAccountJson":"not-json-secret"}),
+        ] {
+            let body = serde_json::from_value(serde_json::json!({"fromImage":"registry.example/base", "fromImageRegistry":registry})).unwrap();
+            let error = template_registry_auth(&body).err().unwrap();
+            assert_eq!(error.code, 400);
+            assert!(!error.message.contains("secret"));
+        }
+        for registry in [
+            serde_json::json!({"type":"unknown", "username":"reader", "password":"secret"}),
+            serde_json::json!({"username":"reader", "password":"secret"}),
+            serde_json::json!({"type":"registry", "username":"reader"}),
+        ] {
+            assert!(serde_json::from_value::<models::TemplateBuildStartV2>(serde_json::json!({"fromImage":"registry.example/base", "fromImageRegistry":registry})).is_err());
+        }
+        assert!(template_registry_auth(&models::TemplateBuildStartV2::new())
+            .unwrap()
+            .is_none());
     }
 }

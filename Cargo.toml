@@ -1,6 +1,6 @@
 [package]
 name = "agentenv"
-version = "0.1.0"
+version.workspace = true
 edition = "2021"
 license = "MIT"
 
@@ -9,6 +9,8 @@ members = [
     ".",
     "adev",
     "crates/aenv",
+    "crates/benchmarks",
+    "crates/e2e-tests",
     "crates/linux-cap",
     "crates/observability",
     "crates/object-store-operator",
@@ -25,57 +27,43 @@ members = [
     "storage/ublk-daemon",
 ]
 
+[workspace.package]
+version = "0.2.6"
+
 [lib]
 path = "src/lib.rs"
 
 [dev-dependencies]
-criterion = { version = "0.8", features = ["async_tokio"] }
+tokio = { version = "1", features = ["test-util"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
-agentenv-test-support = { path = "crates/test-support" }
-
-[[bench]]
-name = "snapshot"
-path = "benches/snapshot_benchmark.rs"
-harness = false
-
-[[bench]]
-name = "ublk_overlaybd"
-path = "benches/ublk_overlaybd_benchmark.rs"
-harness = false
-
-[[bench]]
-name = "orchestrator_store"
-path = "benches/orchestrator_store_benchmark.rs"
-harness = false
-
-[[bench]]
-name = "oci_conversion_pipeline"
-path = "benches/oci_conversion_pipeline_benchmark.rs"
-harness = false
 
 [dependencies]
-firecracker_client = { version = "1.15.1", path = "thirdparty/firecracker-client" }
+firecracker_client = { version = "1.15.1", path = "thirdparty/firecracker-client", default-features = false }
 envd = { version = "0.1.0", path = "thirdparty/envd" }
-custom_extension_client = { version = "0.1.0", path = "src/custom_extension_api/generated" }
+custom_extension_client = { version = "0.1.0", path = "src/custom_extension_api/generated", default-features = false }
 tokio = { version = "1", features = ["full"] }
+reqsign = { version = "0.16.5", default-features = false, features = ["services-aws"] }
 reqwest = { version = "0.13", features = ["json", "stream"] }
-opendal = { version = "0.55.0", features = ["services-s3"] }
+opendal = { version = "0.59.5", features = ["services-oss", "services-s3"] }
 object-store-operator = { path = "crates/object-store-operator" }
 hyper = { version = "1", features = ["full"] }
 hyper-util = { version = "0.1", features = ["client-legacy", "http1", "tokio"] }
+httparse = "1.10"
+tls-parser = "0.12.2"
 http-body-util = "0.1"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["raw_value"] }
-rocksdb = "0.24.0"
+rocksdb = { version = "0.24.0", default-features = false, features = ["snappy", "bindgen-runtime"] }
 tower = "0.5.2"
 anyhow = "1.0.100"
 tempfile = "3.22.0"
-nix = { version = "0.31", features = ["sched", "mount", "fs", "signal", "user", "resource", "uio"] }
+nix = { version = "0.30", features = ["sched", "mount", "fs", "signal", "user", "resource", "uio"] }
 libc = "0.2"
 rtnetlink = "0.20"
 netlink-packet-route = "0.28"
-ipnetwork = "0.21"
+ipnetwork = { version = "0.21", features = ["serde"] }
+hickory-resolver = "0.26.3"
 futures = "0.3"
 tonic = "0.14.2"
 tonic-prost = "0.14.2"
@@ -90,6 +78,7 @@ which = "8.0.0"
 tracing = "0.1.41"
 tracing-subscriber = { version = "0.3.20", features = ["env-filter", "fmt", "json"] }
 metrics = "0.24"
+metrics-exporter-prometheus = { version = "0.18.3", default-features = false }
 agentenv-observability = { path = "crates/observability" }
 time = { version = "0.3", features = ["serde-well-known", "macros"] }
 agentenv_http_server = { path = "src/api/generated" }
@@ -119,16 +108,27 @@ storage-util = { path = "storage/util" }
 dashmap = "6.1.0"
 io-uring = "0.7.9"
 tokio-tungstenite = "0.28"
-sha2 = "0.10"
+sha2 = { version = "0.10", features = ["asm"] }
+openssl = "0.10"
+hmac = "0.12"
+subtle = "2.6"
+hex = "0.4"
 semver = "1"
-iroh = { version = "=1.0.0-rc.0" }
-iroh-blobs = { version = "=0.101.0" }
+iroh = "1.0.3"
+iroh-blobs = "0.103.0"
 rand = "0.10"
 flate2 = "1"
 tar = "0.4"
 
 [build-dependencies]
 tonic-prost-build = "0.14.2"
+
+# Release artifacts only; `--release` stays fast for development builds.
+[profile.dist]
+inherits = "release"
+lto = "fat"
+codegen-units = 1
+strip = true
 
 [profile.dev.package.sha2]
 opt-level = 3

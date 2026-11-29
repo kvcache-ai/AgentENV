@@ -13,11 +13,13 @@ use uuid::Uuid;
 use zerocopy::little_endian::U64;
 use zerocopy::{FromBytes, IntoBytes};
 
-use crate::io::vfile_io::{
-    read_exact, CtxRead, CtxWrite, DirectRead, DirectWrite, FileReader, FileWriter,
-};
-use crate::io::virtual_file::{IoCtx, LocalBoxFuture, VirtualFile};
-use crate::lsmt::format::{DiskSegmentMapping, HeaderTrailer};
+use crate::io::vfile_io::{read_exact, DirectRead, DirectWrite, FileReader, FileWriter};
+#[cfg(feature = "io-uring")]
+use crate::io::vfile_io::{CtxRead, CtxWrite};
+use crate::io::virtual_file::VirtualFile;
+#[cfg(feature = "io-uring")]
+use crate::io::virtual_file::{IoCtx, LocalBoxFuture};
+use crate::lsmt::format::{DiskSegmentMapping, HeaderTrailer, NO_PHYSICAL_OFFSET};
 use crate::lsmt::index::{
     ComboIndex, LogIndex, MutableIndex, ReadOnlyIndex, Segment, SegmentMapping,
 };
@@ -58,6 +60,10 @@ pub struct LSMTFile {
 }
 
 impl LSMTFile {
+    pub fn index(&self) -> Arc<RwLock<ComboIndex>> {
+        self.index.clone()
+    }
+
     fn rw_layout_from_header(header: &HeaderTrailer) -> Result<RwLayout> {
         let is_sparse_rw = header.is_sparse_rw();
         let is_hybrid_rw = header.is_hybrid_rw();
@@ -81,7 +87,7 @@ impl LSMTFile {
         let data_file_size = rw_data_file.size().await?;
 
         let header = verify_ht(&rw_data_file, false, data_file_size).await?;
-        let rw_layout = Self::rw_layout_from_header(&header)?;
+        let rw_layout = Self::rw_layout_from_header(&header)?.ensure_supported()?;
 
         if data_file_size >= HEADER_SIZE + 4096
             && verify_ht(&rw_data_file, true, data_file_size).await.is_ok()
@@ -99,6 +105,21 @@ impl LSMTFile {
         let mut rw_index_append_offset = HEADER_SIZE;
 
         if rw_layout == RwLayout::Sparse {
+            // Redundant with the `ensure_supported` above, and kept anyway: the
+            // hazard is not "this layout is Sparse", it is "we are about to let
+            // an extent map tell us which blocks this layer owns". Guarding the
+            // point where that trust is actually placed keeps the check attached
+            // to the reason it exists, so a future refactor of the layout
+            // plumbing cannot quietly drop it. See
+            // `create_mappings_from_sparse` for why its other caller
+            // (raw-image packaging) is deliberately not gated.
+            ensure!(
+                crate::sys::sparse_extents_are_reliable(),
+                "cannot recover a sparse upper's index on this platform: it does \
+                 not guarantee that unwritten regions are reported as holes, so \
+                 the extent map cannot tell us which blocks the upper owns, and \
+                 over-reported blocks would mask the lower layers with zeros"
+            );
             let mappings = create_mappings_from_sparse(&rw_data_file, HEADER_SIZE).await?;
             for m in mappings {
                 mutable_index.insert(m);
@@ -190,6 +211,7 @@ impl LSMTFile {
         parent_uuid: Option<Uuid>,
         user_tag: Option<&[u8]>,
     ) -> Result<Self> {
+        let rw_layout = rw_layout.ensure_supported()?;
         let header = rw_header(virtual_size, rw_layout, uuid, parent_uuid, user_tag);
         write_header_block(&rw_data_file, &header).await?;
 
@@ -478,6 +500,12 @@ impl LSMTFile {
     }
 
     pub async fn flatten(&self, dest_file: Arc<dyn VirtualFile>) -> Result<()> {
+        self.flatten_with_args(CommitArgs::new(dest_file))
+            .await
+            .map(|_| ())
+    }
+
+    pub async fn flatten_with_args(&self, args: CommitArgs) -> Result<Option<LayerDescriptor>> {
         let virtual_size = self.virtual_size.load(Ordering::Acquire);
         let query = Segment::new(0, virtual_size.div_ceil(ALIGNMENT) as u32);
         let mut mappings = Vec::new();
@@ -485,11 +513,10 @@ impl LSMTFile {
             let idx = self.index.read().await;
             idx.lookup(query, &mut mappings);
         }
-        let commit_args = CommitArgs::new(dest_file);
-        compact_to(&self.layers, &mappings, virtual_size, commit_args).await
+        compact_to(&self.layers, &mappings, virtual_size, args).await
     }
 
-    pub async fn commit_with_args(&self, args: CommitArgs) -> Result<()> {
+    pub async fn commit_with_args(&self, args: CommitArgs) -> Result<Option<LayerDescriptor>> {
         ensure!(
             self.layers.len() <= 1,
             "not supported: commit stacked files"
@@ -587,7 +614,9 @@ impl LSMTFile {
             let fragment_blocks = fragment_end - current_blk;
             let data_offset = ((current_blk - start_blk) * ALIGNMENT) as usize;
             let len = (fragment_blocks * ALIGNMENT) as usize;
-            if m.zeroed {
+            if m.zeroed && !m.has_physical_range() {
+                // meet a zeroed segment without physical allocation, overwrite data
+                // can only be appended
                 fragments.push(WriteFragment::Append {
                     logical_offset: current_blk * ALIGNMENT,
                     data_offset,
@@ -599,11 +628,21 @@ impl LSMTFile {
                     .checked_add(current_blk - m.offset())
                     .context("hybrid write physical offset overflow")?
                     * ALIGNMENT;
-                fragments.push(WriteFragment::InPlace {
-                    data_offset,
-                    len,
-                    phys_offset,
-                });
+                if m.zeroed {
+                    // meet a zeroed segment with physical allocation, reuse its physical range
+                    fragments.push(WriteFragment::ReuseZero {
+                        logical_offset: current_blk * ALIGNMENT,
+                        data_offset,
+                        len,
+                        phys_offset,
+                    });
+                } else {
+                    fragments.push(WriteFragment::InPlace {
+                        data_offset,
+                        len,
+                        phys_offset,
+                    });
+                }
             }
             current_blk = fragment_end;
         }
@@ -618,6 +657,55 @@ impl LSMTFile {
         }
 
         Ok(fragments)
+    }
+
+    /// Discard one Hybrid chunk, retaining physical ranges and marking gaps.
+    /// Offset and length are in bytes, aligned and chunked by discard_range.
+    async fn discard_hybrid_range(&self, offset: u64, len: u64) -> Result<()> {
+        let segment = Segment::new(offset / ALIGNMENT, (len / ALIGNMENT) as u32);
+        let mut idx = self.index.write().await;
+        let mut mappings = Vec::new();
+        idx.upper.lookup(segment, &mut mappings);
+
+        // Keep each existing mapping's clipped physical range. Only
+        // upper gaps need marker zeros, regardless of the lower data.
+        let mut zeros = Vec::new();
+        let mut current = segment.offset;
+        for mut mapping in mappings {
+            if current < mapping.offset() {
+                zeros.push(SegmentMapping::new(
+                    current,
+                    (mapping.offset() - current) as u32,
+                    NO_PHYSICAL_OFFSET,
+                    true,
+                    self.rw_tag as u8,
+                ));
+            }
+            current = mapping.end();
+            mapping.zeroed = true;
+            zeros.push(mapping);
+        }
+        if current < segment.end() {
+            zeros.push(SegmentMapping::new(
+                current,
+                (segment.end() - current) as u32,
+                NO_PHYSICAL_OFFSET,
+                true,
+                self.rw_tag as u8,
+            ));
+        }
+        for mapping in zeros {
+            let mut disk_mapping = mapping;
+            disk_mapping.tag = 0;
+            self.append_index_mapping_generic(
+                &idx,
+                &DirectWrite,
+                DiskSegmentMapping::from_memory(&disk_mapping),
+            )
+            .await?;
+            idx.insert(mapping);
+        }
+        Ok(())
     }
 
     pub async fn discard_range(&self, offset: u64, len: u64) -> Result<()> {
@@ -641,29 +729,27 @@ impl LSMTFile {
             let step_bytes = remaining.min(max_discard_bytes);
             let step_blocks = (step_bytes / ALIGNMENT) as u32;
 
-            let m_mem = if self.file_type == LSMTFileType::SparseReadWrite {
+            if self.file_type == LSMTFileType::HybridReadWrite {
+                self.discard_hybrid_range(current_offset, step_bytes)
+                    .await?;
+                current_offset += step_bytes;
+                remaining -= step_bytes;
+                continue;
+            }
+
+            if self.file_type == LSMTFileType::SparseReadWrite {
                 let phys_offset = HEADER_SIZE + current_offset;
                 self.rw_data_file.discard(phys_offset, step_bytes).await?;
-                SegmentMapping::new(
-                    current_offset / ALIGNMENT,
-                    step_blocks,
-                    phys_offset / ALIGNMENT,
-                    true,
-                    self.rw_tag as u8,
-                )
-            } else {
-                // Match upstream append-only OverlayBD: discard appends only a
-                // zeroed index entry at current EOF. Zeroed mappings never read
-                // from `moffset`, so no data block is materialized here.
-                let phys_offset = self.data_append_offset()?;
-                SegmentMapping::new(
-                    current_offset / ALIGNMENT,
-                    step_blocks,
-                    phys_offset / ALIGNMENT,
-                    true,
-                    self.rw_tag as u8,
-                )
-            };
+            }
+            // No physical range is retained by this discard path. Log-backed
+            // layouts append only an index entry; Sparse has punched a hole.
+            let m_mem = SegmentMapping::new(
+                current_offset / ALIGNMENT,
+                step_blocks,
+                NO_PHYSICAL_OFFSET,
+                true,
+                self.rw_tag as u8,
+            );
 
             let mut idx = self.index.write().await;
             idx.insert(m_mem);
@@ -730,6 +816,39 @@ impl LSMTFile {
                                     &chunk[data_offset..data_offset + len],
                                 )
                                 .await?;
+                        }
+                        WriteFragment::ReuseZero {
+                            logical_offset,
+                            data_offset,
+                            len,
+                            phys_offset,
+                        } => {
+                            writer
+                                .write(
+                                    self.rw_data_file.as_ref(),
+                                    phys_offset,
+                                    &chunk[data_offset..data_offset + len],
+                                )
+                                .await?;
+
+                            // The data is written in place, but the zero -> data
+                            // transition must also survive index replay.
+                            let m_mem = SegmentMapping::new(
+                                logical_offset / ALIGNMENT,
+                                (len / ALIGNMENT_USIZE) as u32,
+                                phys_offset / ALIGNMENT,
+                                false,
+                                self.rw_tag as u8,
+                            );
+                            let mut m_disk = m_mem;
+                            m_disk.tag = 0;
+                            self.append_index_mapping_generic(
+                                &idx,
+                                writer,
+                                DiskSegmentMapping::from_memory(&m_disk),
+                            )
+                            .await?;
+                            inserted_mappings.push(m_mem);
                         }
                         WriteFragment::Append {
                             logical_offset,
@@ -838,6 +957,7 @@ impl LSMTFile {
             .await
     }
 
+    #[cfg(feature = "io-uring")]
     async fn write_internal_with_ctx<'a>(
         &'a self,
         ctx: IoCtx<'a>,
@@ -850,7 +970,7 @@ impl LSMTFile {
 
     pub async fn commit(&self, dest_file: Arc<dyn VirtualFile>) -> Result<()> {
         let args = CommitArgs::new(dest_file);
-        self.commit_with_args(args).await
+        self.commit_with_args(args).await.map(|_| ())
     }
 
     fn absorb_seal_bytes(tracker: &mut Option<AppendDigestTracker>, offset: u64, data: &[u8]) {
@@ -870,18 +990,15 @@ impl LSMTFile {
 
         let virtual_size = self.virtual_size.load(Ordering::Acquire);
         let query = Segment::new(0, (virtual_size.div_ceil(ALIGNMENT)) as u32);
-        let mut mappings = Vec::new();
+        let mut compact_index = Vec::new();
         {
             let idx = self.index.read().await;
-            idx.lookup(query, &mut mappings);
+            idx.upper.lookup(query, &mut compact_index);
         }
-
-        let mut compact_index: Vec<SegmentMapping> = Vec::new();
-        for m in mappings {
-            if m.tag as usize == self.rw_tag {
-                let mut cm = m;
-                cm.tag = 0;
-                compact_index.push(cm);
+        for m in &mut compact_index {
+            m.tag = 0;
+            if m.zeroed {
+                m.moffset = NO_PHYSICAL_OFFSET;
             }
         }
 
@@ -974,7 +1091,10 @@ impl LSMTFile {
     /// `LSMTReadOnlyFile::open`.
     ///
     /// The source LSMTFile is NOT modified — it remains writable after this call.
-    pub async fn export_upper_as_sealed(&self, mut args: CommitArgs) -> Result<()> {
+    pub async fn export_upper_as_sealed(
+        &self,
+        mut args: CommitArgs,
+    ) -> Result<Option<LayerDescriptor>> {
         self.flush_group_commit().await?;
 
         let virtual_size = self.virtual_size.load(Ordering::Acquire);
@@ -1142,6 +1262,7 @@ impl LSMTFile {
             .await
     }
 
+    #[cfg(feature = "io-uring")]
     async fn read_internal_into_with_ctx<'a>(
         &'a self,
         ctx: IoCtx<'a>,
@@ -1205,6 +1326,7 @@ impl VirtualFile for LSMTFile {
         Ok(())
     }
 
+    #[cfg(feature = "io-uring")]
     fn read_at_with_ctx<'a>(
         &'a self,
         ctx: IoCtx<'a>,
@@ -1226,6 +1348,7 @@ impl VirtualFile for LSMTFile {
         })
     }
 
+    #[cfg(feature = "io-uring")]
     fn read_at_into_with_ctx<'a>(
         &'a self,
         ctx: IoCtx<'a>,
@@ -1240,6 +1363,7 @@ impl VirtualFile for LSMTFile {
         })
     }
 
+    #[cfg(feature = "io-uring")]
     fn write_at_with_ctx<'a>(
         &'a self,
         ctx: IoCtx<'a>,

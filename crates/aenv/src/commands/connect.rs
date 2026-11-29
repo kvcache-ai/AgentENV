@@ -37,9 +37,17 @@ const RECONNECT_PAUSE_JOIN_TIMEOUT: Duration = Duration::from_millis(450);
 const SEND_INPUT_TIMEOUT: Duration = Duration::from_millis(500);
 const RESIZE_POLL_INTERVAL: Duration = Duration::from_millis(250);
 const SANDBOX_LOST_TIMEOUT: Duration = Duration::from_secs(10);
+const INTERACTIVE_SHELL_DISPATCHER: &str = concat!(
+    "if [ -x /bin/bash ] && /bin/bash -c 'exit 0' >/dev/null 2>&1; then ",
+    "exec /bin/bash; fi; ",
+    "if [ -x /bin/sh ] && /bin/sh -c 'exit 0' >/dev/null 2>&1; then ",
+    "exec /bin/sh; fi; ",
+    "exec /agentenv/bin/busybox sh"
+);
 
 #[derive(ClapArgs)]
 pub struct Args {
+    #[arg(add = crate::commands::completion::add_active_sandbox_candidates())]
     sandbox_id: String,
 }
 
@@ -51,43 +59,25 @@ pub fn run(args: Args) -> Result<()> {
 }
 
 pub(crate) async fn attach(client: &Client, sandbox_id: &str) -> Result<i32> {
-    client.connect_sandbox(sandbox_id, DEFAULT_TIMEOUT_SECS)?;
+    let sandbox = client.connect_sandbox(sandbox_id, DEFAULT_TIMEOUT_SECS)?;
 
     let (cols, rows) = terminal_size();
-    let transport = Arc::new(client.transport(sandbox_id)?);
-    let mut last_error = None;
-    let mut started = None;
-    for shell in ["/bin/bash", "/bin/sh"] {
-        let req = build_start_request(StartOpts {
-            cmd: shell,
-            args: Vec::new(),
-            envs: pty_envs(),
-            pty: Some((cols, rows)),
-            stdin: true,
-        });
-        let mut stream = match transport
-            .server_stream::<_, StartResponse>("Start", req)
-            .await
-        {
-            Ok(stream) => stream,
-            Err(err) => {
-                last_error = Some(err);
-                continue;
-            }
-        };
-        match wait_for_pid(&mut stream).await {
-            Ok(pid) => {
-                started = Some((stream, pid));
-                break;
-            }
-            Err(err) => {
-                last_error = Some(err);
-            }
-        }
-    }
-    let (stream, pid) = started.ok_or_else(|| {
-        last_error.unwrap_or_else(|| anyhow::anyhow!("no shell candidates configured"))
-    })?;
+    let transport = Arc::new(client.transport(sandbox_id, sandbox.envd_access_token.as_deref())?);
+    let req = build_start_request(StartOpts {
+        cmd: "/agentenv/bin/busybox",
+        args: vec![
+            "sh".to_owned(),
+            "-c".to_owned(),
+            INTERACTIVE_SHELL_DISPATCHER.to_owned(),
+        ],
+        envs: pty_envs(),
+        pty: Some((cols, rows)),
+        stdin: true,
+    });
+    let mut stream = transport
+        .server_stream::<_, StartResponse>("Start", req)
+        .await?;
+    let pid = wait_for_pid(&mut stream).await?;
 
     let raw = RawModeGuard::enter()?;
     let selector = ProcessSelector {
@@ -116,10 +106,11 @@ pub(crate) async fn attach(client: &Client, sandbox_id: &str) -> Result<i32> {
         reconnect_rx,
         reconnect_ack_tx,
     );
-    let resize_task = resize_loop(transport, selector, state.clone());
+    let resize_task = resize_loop(transport.clone(), selector, state.clone());
     let watchdog_task = watchdog_loop(
         client.clone(),
         sandbox_id.to_string(),
+        transport,
         state.clone(),
         reconnect_tx,
         reconnect_ack_rx,
@@ -329,7 +320,6 @@ async fn maintain_stream_input(
                             &transport,
                             selector.clone(),
                             payload,
-                            &mut stdin_rx,
                         ).await;
                     }
                     _ = tokio::time::sleep(INPUT_STATE_POLL_INTERVAL) => {}
@@ -372,7 +362,6 @@ async fn maintain_stream_input(
                             &transport,
                             selector.clone(),
                             payload,
-                            &mut stdin_rx,
                         ).await;
                         break;
                     }
@@ -404,20 +393,13 @@ fn should_expect_output(payload: &[u8]) -> bool {
         .any(|byte| matches!(*byte, 0x20..=0x7e) || *byte >= 0x80)
 }
 
-async fn send_recovery_input(
-    transport: &Transport,
-    selector: ProcessSelector,
-    payload: Vec<u8>,
-    stdin_rx: &mut mpsc::UnboundedReceiver<Vec<u8>>,
-) {
+async fn send_recovery_input(transport: &Transport, selector: ProcessSelector, payload: Vec<u8>) {
     let req = send_input_request(selector, payload);
     let _ = tokio::time::timeout(
         SEND_INPUT_TIMEOUT,
         transport.unary::<_, envd::process::SendInputResponse>("SendInput", req),
     )
     .await;
-
-    while stdin_rx.try_recv().is_ok() {}
 }
 
 async fn route_input(
@@ -681,6 +663,7 @@ async fn resize_loop(
 async fn watchdog_loop(
     client: Client,
     sandbox_id: String,
+    transport: Arc<Transport>,
     state: SessionState,
     reconnect_tx: mpsc::UnboundedSender<()>,
     mut reconnect_ack_rx: mpsc::UnboundedReceiver<()>,
@@ -722,7 +705,7 @@ async fn watchdog_loop(
             });
         }
 
-        match envd_ready_probe(client.clone(), sandbox_id.clone()).await {
+        match envd_ready_probe(Arc::clone(&transport)).await {
             Ok(true) => {
                 unhealthy_since = None;
                 if matches!(previous_health, ProbeStatus::Unhealthy) {
@@ -809,10 +792,11 @@ fn request_reconnect_once(
     *recovered_health = false;
 }
 
-async fn envd_ready_probe(client: Client, sandbox_id: String) -> Result<bool> {
-    client
-        .envd_ready_with_timeout(&sandbox_id, RECONNECT_PROBE_TIMEOUT)
-        .await
+async fn envd_ready_probe(transport: Arc<Transport>) -> Result<bool> {
+    match tokio::time::timeout(RECONNECT_PROBE_TIMEOUT, transport.ready()).await {
+        Ok(Ok(())) => Ok(true),
+        Ok(Err(_)) | Err(_) => Ok(false),
+    }
 }
 
 fn should_refresh_session_keepalive(state: &SessionState, last_activity: &mut u64) -> bool {
@@ -842,6 +826,9 @@ enum ProbeStatus {
     Healthy,
     Unhealthy,
 }
+
+#[cfg(test)]
+mod input_tests;
 
 #[cfg(test)]
 mod tests {

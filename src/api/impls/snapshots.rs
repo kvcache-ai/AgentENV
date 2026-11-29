@@ -61,7 +61,13 @@ impl Snapshots<()> for ApiImpl {
     ) -> Result<SnapshotsGetResponse, ()> {
         let cursor = match query_params.next_token.as_deref() {
             Some(token) => match PaginationCursor::<SnapshotId>::parse(token) {
-                Ok(cursor) => cursor,
+                Ok(cursor) if cursor.is_descending() => cursor,
+                Ok(_) => {
+                    return Ok(SnapshotsGetResponse::Status400_BadRequest(Self::error(
+                        400,
+                        "next token was issued for a different sort order".to_string(),
+                    )));
+                }
                 Err(err) => {
                     return Ok(SnapshotsGetResponse::Status400_BadRequest(Self::error(
                         400,
@@ -69,7 +75,7 @@ impl Snapshots<()> for ApiImpl {
                     )));
                 }
             },
-            None => PaginationCursor::new(SystemTime::now(), SnapshotId::max()),
+            None => PaginationCursor::new_descending(SystemTime::now(), SnapshotId::max()),
         };
 
         let summaries = match self
@@ -100,7 +106,7 @@ impl Snapshots<()> for ApiImpl {
                 )
             },
             |record| {
-                PaginationCursor::new(
+                PaginationCursor::new_descending(
                     system_time_from_unix_ms(record.created_at_unix_ms),
                     record.id.clone(),
                 )
@@ -117,6 +123,44 @@ impl Snapshots<()> for ApiImpl {
                 x_next_token: page.next_token,
             },
         )
+    }
+
+    async fn snapshots_snapshot_id_delete(
+        &self,
+        _method: &Method,
+        _host: &Host,
+        _cookies: &CookieJar,
+        _claims: &Self::Claims,
+        path_params: &models::SnapshotsSnapshotIdDeletePathParams,
+    ) -> Result<SnapshotsSnapshotIdDeleteResponse, ()> {
+        // Mirror the scoping of the get/list endpoints: only sandbox-sourced
+        // snapshots are exposed here. Template records must be deleted through
+        // the template APIs instead.
+        let record = match self.snapshot_manager.get(&path_params.snapshot_id).await {
+            Ok(Some(record)) if matches!(record.source, SnapshotSource::Sandbox { .. }) => record,
+            Ok(_) => {
+                return Ok(SnapshotsSnapshotIdDeleteResponse::Status404_NotFound(
+                    Self::error(
+                        404,
+                        format!("snapshot '{}' not found", path_params.snapshot_id),
+                    ),
+                ))
+            }
+            Err(err) => {
+                return Ok(SnapshotsSnapshotIdDeleteResponse::Status500_ServerError(
+                    Self::snapshot_manager_error(&err),
+                ))
+            }
+        };
+
+        match self.snapshot_manager.delete(record.id.to_string()).await {
+            Ok(()) => {
+                Ok(SnapshotsSnapshotIdDeleteResponse::Status204_TheSnapshotWasDeletedSuccessfully)
+            }
+            Err(err) => Ok(SnapshotsSnapshotIdDeleteResponse::Status500_ServerError(
+                Self::snapshot_manager_error(&err),
+            )),
+        }
     }
 
     async fn snapshots_snapshot_id_get(

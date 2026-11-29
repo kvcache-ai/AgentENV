@@ -9,7 +9,7 @@ use std::io::{self, ErrorKind};
 use std::mem::size_of;
 use std::os::unix::fs::{FileExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock, Weak};
+use std::sync::{Arc, Mutex as StdMutex, OnceLock, Weak};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::sync::{Mutex, OwnedMutexGuard};
 use uuid::Uuid;
@@ -17,7 +17,7 @@ use zerocopy::little_endian::{U32, U64};
 use zerocopy::{FromBytes, IntoBytes};
 
 use crate::io::virtual_file::VirtualFile;
-use crate::lsmt::format::{DiskSegmentMapping, HeaderTrailer};
+use crate::lsmt::format::{DiskSegmentMapping, HeaderTrailer, NO_PHYSICAL_OFFSET};
 use crate::lsmt::index::{compress_raw_index, ReadOnlyIndex, Segment, SegmentMapping};
 use storage_util::{AlignedBuffer, CompactWriter};
 
@@ -405,6 +405,10 @@ pub(super) fn deserialize_premerged_mappings(
             "premerged artifact contains empty mapping"
         );
         ensure!(
+            mapping.zeroed || mapping.has_physical_range(),
+            "data mapping has no physical offset"
+        );
+        ensure!(
             usize::from(mapping.tag) < layer_count,
             "premerged artifact layer tag out of range"
         );
@@ -472,50 +476,165 @@ pub(super) fn decode_premerged_index_artifact(
     )))
 }
 
+/// Growth in artifact bytes that amortizes one full-dir prune scan.
+const PREMERGED_INDEX_PRUNE_SCAN_FRACTION: u64 = 8;
+
+/// Per-cache-dir growth accounting and scan serialization.
+pub(super) struct PremergedIndexPruneState {
+    account: StdMutex<PremergedIndexScanAccount>,
+}
+
+struct PremergedIndexScanAccount {
+    bytes_since_scan: u64,
+    scan_in_progress: bool,
+    initial_scan_done: bool,
+}
+
+pub(super) async fn premerged_index_prune_state(cache_dir: &Path) -> Arc<PremergedIndexPruneState> {
+    static STATES: OnceLock<Mutex<HashMap<PathBuf, Arc<PremergedIndexPruneState>>>> =
+        OnceLock::new();
+    STATES
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .await
+        .entry(cache_dir.to_path_buf())
+        .or_insert_with(|| {
+            Arc::new(PremergedIndexPruneState {
+                account: StdMutex::new(PremergedIndexScanAccount {
+                    bytes_since_scan: 0,
+                    scan_in_progress: false,
+                    initial_scan_done: false,
+                }),
+            })
+        })
+        .clone()
+}
+
+impl PremergedIndexPruneState {
+    /// Charge `written_bytes` and elect the single caller that runs the next scan.
+    /// The first charge on a fresh state always elects one seed scan, so a
+    /// cache dir already over budget at process start gets validated.
+    pub(super) fn elect_scan(&self, written_bytes: u64, max_dir_bytes: u64) -> bool {
+        let threshold = (max_dir_bytes / PREMERGED_INDEX_PRUNE_SCAN_FRACTION).max(1);
+        let mut account = self.account.lock().unwrap_or_else(|err| err.into_inner());
+        account.bytes_since_scan = account.bytes_since_scan.saturating_add(written_bytes);
+        if account.scan_in_progress {
+            return false;
+        }
+        let elected = !account.initial_scan_done || account.bytes_since_scan >= threshold;
+        if elected {
+            account.initial_scan_done = true;
+            account.bytes_since_scan = 0;
+            account.scan_in_progress = true;
+        }
+        elected
+    }
+
+    /// End the scan; returns true when growth charged while it ran crosses
+    /// the trigger and a follow-up scan should run.
+    pub(super) fn scan_finished(&self, max_dir_bytes: u64) -> bool {
+        let threshold = (max_dir_bytes / PREMERGED_INDEX_PRUNE_SCAN_FRACTION).max(1);
+        let mut account = self.account.lock().unwrap_or_else(|err| err.into_inner());
+        account.scan_in_progress = false;
+        if account.bytes_since_scan >= threshold {
+            account.bytes_since_scan = 0;
+            account.scan_in_progress = true;
+            return true;
+        }
+        false
+    }
+
+    /// Release a failed scan; concurrent charges are kept so the next write
+    /// re-elects.
+    pub(super) fn scan_aborted(&self) {
+        let mut account = self.account.lock().unwrap_or_else(|err| err.into_inner());
+        account.scan_in_progress = false;
+    }
+}
+
+/// One blocking task for the whole scan: async `tokio::fs` would cost a
+/// blocking-pool round-trip per directory entry.
 async fn prune_premerged_index_dir(dir: &Path, max_dir_bytes: u64) -> Result<()> {
+    let dir = dir.to_path_buf();
+    tokio::task::spawn_blocking(move || prune_premerged_index_dir_blocking(&dir, max_dir_bytes))
+        .await
+        .context("join premerged index cache prune task")?
+}
+
+struct PremergedArtifactEntry {
+    path: PathBuf,
+    len: u64,
+    modified: SystemTime,
+}
+
+/// Delete oldest premerged index artifacts until `dir` fits `max_dir_bytes`.
+fn prune_premerged_index_dir_blocking(dir: &Path, max_dir_bytes: u64) -> Result<()> {
     let mut entries = Vec::new();
     let mut total = 0u64;
-    let mut reader = tokio::fs::read_dir(dir).await?;
-
-    while let Some(entry) = reader.next_entry().await? {
+    for entry in std::fs::read_dir(dir)
+        .with_context(|| format!("read premerged index cache dir {}", dir.display()))?
+    {
+        let entry = entry?;
         let path = entry.path();
         if path.extension().and_then(|v| v.to_str()) != Some(PREMERGED_INDEX_EXT) {
             continue;
         }
-        let metadata = entry.metadata().await?;
+        let metadata = match entry.metadata() {
+            Ok(metadata) => metadata,
+            // Entries deleted concurrently with the scan only shrink it.
+            Err(err) if err.kind() == ErrorKind::NotFound => continue,
+            Err(err) => {
+                return Err(err).with_context(|| format!("stat {}", path.display()));
+            }
+        };
         if !metadata.is_file() {
             continue;
         }
         let len = metadata.len();
         let modified = metadata.modified().unwrap_or(UNIX_EPOCH);
         total = total.saturating_add(len);
-        entries.push((path, len, modified));
+        entries.push(PremergedArtifactEntry {
+            path,
+            len,
+            modified,
+        });
     }
 
     if total <= max_dir_bytes {
         return Ok(());
     }
 
-    entries.sort_by_key(|(_, _, modified): &(PathBuf, u64, SystemTime)| *modified);
-    for (path, len, _) in entries {
+    entries.sort_by_key(|entry| entry.modified);
+    for entry in entries {
         if total <= max_dir_bytes {
             break;
         }
-        match tokio::fs::remove_file(&path).await {
-            Ok(()) => total = total.saturating_sub(len),
+        match std::fs::remove_file(&entry.path) {
+            Ok(()) => total = total.saturating_sub(entry.len),
+            // Already removed by someone else since the scan: those bytes
+            // left the dir too, so count them as freed.
+            Err(err) if err.kind() == ErrorKind::NotFound => {
+                total = total.saturating_sub(entry.len);
+            }
             Err(err) => {
-                tracing::warn!(?err, path = %path.display(), "remove premerged index artifact failed")
+                tracing::warn!(
+                    ?err,
+                    path = %entry.path.display(),
+                    "remove premerged index artifact failed"
+                )
             }
         }
     }
     Ok(())
 }
 
+/// Write the artifact atomically (tmp file + rename) and return its size in
+/// bytes so callers can account cache growth.
 async fn write_premerged_index_artifact(
     cache_dir: &Path,
     key: &PremergedIndexCacheKey,
     index: &ReadOnlyIndex,
-) -> Result<()> {
+) -> Result<u64> {
     let dir = cache_dir.join(PREMERGED_INDEX_DIR);
     tokio::fs::create_dir_all(&dir)
         .await
@@ -550,7 +669,7 @@ async fn write_premerged_index_artifact(
         });
     }
 
-    Ok(())
+    Ok(artifact.len() as u64)
 }
 
 pub(super) async fn try_read_premerged_index_artifact(
@@ -582,6 +701,34 @@ pub(super) async fn try_read_premerged_index_artifact(
     }
 }
 
+/// Charge `written` artifact bytes for `cache_dir` and run prune scans
+/// while the growth trigger keeps electing.
+async fn prune_premerged_index_cache(cache_dir: &Path, written: u64, max_dir_bytes: u64) {
+    let state = premerged_index_prune_state(cache_dir).await;
+    if !state.elect_scan(written, max_dir_bytes) {
+        return;
+    }
+    let dir = cache_dir.join(PREMERGED_INDEX_DIR);
+    loop {
+        match prune_premerged_index_dir(&dir, max_dir_bytes).await {
+            Ok(()) => {
+                if !state.scan_finished(max_dir_bytes) {
+                    return;
+                }
+            }
+            Err(err) => {
+                tracing::warn!(
+                    ?err,
+                    path = %dir.display(),
+                    "prune premerged index cache dir failed"
+                );
+                state.scan_aborted();
+                return;
+            }
+        }
+    }
+}
+
 pub(super) fn spawn_premerged_index_artifact_write(
     cache_dir: PathBuf,
     key: PremergedIndexCacheKey,
@@ -599,18 +746,15 @@ pub(super) fn spawn_premerged_index_artifact_write(
                 "write premerged index artifact failed"
             );
         }
-        let key_digest = key.digest_hex.clone();
+        // Release the merged index and the digest lock before the prune tail:
+        // the index can be hundreds of MB and the prune scan may pin it for
+        // the whole scan, while the held lock would block the next writer for
+        // the same digest.
+        drop(merged);
         drop(guard);
-        release_premerged_index_lock(&key_digest, &lock).await;
-        if write_result.is_ok() {
-            let dir = cache_dir.join(PREMERGED_INDEX_DIR);
-            if let Err(err) = prune_premerged_index_dir(&dir, max_dir_bytes).await {
-                tracing::warn!(
-                    ?err,
-                    path = %dir.display(),
-                    "prune premerged index cache dir failed"
-                );
-            }
+        release_premerged_index_lock(&key.digest_hex, &lock).await;
+        if let Ok(written) = write_result {
+            prune_premerged_index_cache(&cache_dir, written, max_dir_bytes).await;
         }
     });
 }
@@ -679,6 +823,7 @@ pub(crate) fn initialize_file_rw_paths(
     virtual_size: u64,
     rw_layout: RwLayout,
 ) -> Result<()> {
+    let rw_layout = rw_layout.ensure_supported()?;
     let uuid = Uuid::new_v4();
     let header = rw_header(virtual_size, rw_layout, uuid, None, None);
     let data_file = open_truncated_rw_file(data_path)?;
@@ -718,6 +863,35 @@ pub(crate) fn initialize_file_rw_paths(
 ///   the logic offset in the SegmentMapping. For example, if start_offset is 4K, then the
 ///   logic offset in the returned SegmentMapping will minus 4K from physical offset from the
 ///   file.
+///
+/// # The caller decides what "this range is data" is allowed to mean
+///
+/// The extent map is accurate about what it actually claims: which ranges are
+/// *allocated*. The trap is that allocated is not the same as written. APFS
+/// speculatively allocates around scattered writes — a gap smaller than roughly
+/// 16-20 MiB between two written blocks gets allocated whole, see
+/// [`crate::sys::sparse_extents_are_reliable`] — so a range can be reported as
+/// data without anyone ever having written it.
+///
+/// This function therefore reports allocation and leaves the interpretation to
+/// the caller, because the two callers need different things from it:
+///
+/// - Recovering a Sparse upper's index (`LSMTFile::open`) needs **written**, and
+///   reading allocation as written is **catastrophic**: a speculatively
+///   allocated block gets claimed as owned by the upper, the upper holds a hole
+///   there, so the read returns zeros and masks every lower layer. That caller
+///   gates on [`crate::sys::sparse_extents_are_reliable`].
+/// - Packaging a raw image into a sealed layer
+///   ([`crate::tools::package_raw_as_overlaybd`]) only needs **allocated**, and
+///   is happy to copy more than necessary: every reported range is read out of
+///   the source, where an unwritten block reads as zeros, then written to the
+///   output and indexed as ordinary data. The result is byte-for-byte correct
+///   and merely larger. That caller deliberately does not gate — refusing would
+///   leave a fully dense copy as the only option.
+///
+/// The reverse error — written data reported as a hole — would be silent data
+/// loss for both callers, but that would be a filesystem bug rather than a
+/// documented allocation heuristic.
 pub async fn create_mappings_from_sparse(
     file: &Arc<dyn VirtualFile>,
     start_offset: u64,
@@ -753,6 +927,20 @@ pub async fn create_mappings_from_sparse(
             cursor = end.max(start_offset);
             continue;
         }
+
+        // The block arithmetic below truncates, and `end` is clamped to the file
+        // size, so an extent boundary that is not a multiple of ALIGNMENT would
+        // silently drop the trailing partial block: it would read back as zeros
+        // with no error raised anywhere. Both platforms report extent boundaries
+        // at filesystem-block granularity, so in practice this only fires on a
+        // source whose *size* is not a multiple of ALIGNMENT — which is worth
+        // rejecting loudly rather than truncating.
+        ensure!(
+            begin.is_multiple_of(ALIGNMENT) && end.is_multiple_of(ALIGNMENT),
+            "unaligned data extent [{begin}, {end}) reported for a file scanned by \
+             create_mappings_from_sparse: extent boundaries must be multiples of \
+             {ALIGNMENT} bytes"
+        );
 
         let mut logical = (begin - start_offset) / ALIGNMENT;
         let mut physical = begin / ALIGNMENT;
@@ -841,7 +1029,7 @@ async fn load_readonly_layer_metadata(file: Arc<dyn VirtualFile>) -> Result<Read
     })
 }
 
-pub(super) async fn load_readonly_layers_metadata(
+pub(crate) async fn load_readonly_layers_metadata(
     files: &[Arc<dyn VirtualFile>],
 ) -> Result<Vec<ReadOnlyLayerMetadata>> {
     let s = stream::iter(files.iter().cloned().enumerate())
@@ -881,7 +1069,16 @@ async fn load_index(
         return Ok(Vec::new());
     }
 
-    let size_bytes = count * size_of::<DiskSegmentMapping>();
+    let size_bytes = count
+        .checked_mul(size_of::<DiskSegmentMapping>())
+        .context("index size overflow")?;
+    let file_size = file.size().await?;
+    ensure!(
+        offset
+            .checked_add(size_bytes as u64)
+            .is_some_and(|end| end <= file_size),
+        "index range exceeds file size"
+    );
     let mut raw_bytes = vec![0u8; size_bytes];
     let read = file.read_at_into(offset, &mut raw_bytes).await?;
     ensure!(read >= size_bytes, "Index file too short");
@@ -899,6 +1096,10 @@ async fn load_index(
         if m.length() == 0 || m.offset() == u64::MAX {
             continue;
         }
+        ensure!(
+            m.zeroed || m.has_physical_range(),
+            "data mapping has no physical offset"
+        );
         if reset_tag {
             m.tag = 0;
         }
@@ -937,6 +1138,9 @@ fn compact_is_zero_block(_buf: &[u8]) -> bool {
     COMPACT_ZERO_DETECTION_ENABLED
 }
 
+/// Emit a contiguous run of blocks with the same zero/non-zero properties
+/// as one index segment, into `index`. Append non-zero blocks to the output
+/// data buffer, then prepare `segment` to accumulate the next run.
 fn push_compact_segment(
     chunk: &[u8],
     data: &mut Vec<u8>,
@@ -945,8 +1149,18 @@ fn push_compact_segment(
     segment: &mut SegmentMapping,
     index: &mut Vec<SegmentMapping>,
 ) {
+    // A zero record occupies no physical range in the destination, so it must
+    // not advance the data cursor. Save `next_moffset` before replacing the
+    // record's offset with the marker: it is the physical destination offset
+    // used for the next segment's data write.
+    let next_moffset = if zero_detected {
+        segment.moffset
+    } else {
+        segment.mend()
+    };
     if zero_detected {
         segment.zeroed = true;
+        segment.moffset = NO_PHYSICAL_OFFSET;
     } else {
         let begin = *prev_end_blocks * ALIGNMENT_USIZE;
         let len = segment.length() as usize * ALIGNMENT_USIZE;
@@ -956,7 +1170,6 @@ fn push_compact_segment(
     *prev_end_blocks += segment.length() as usize;
     index.push(*segment);
 
-    let next_moffset = segment.mend();
     let next_offset = segment.end();
     segment.zeroed = false;
     segment.segment.offset = next_offset;
@@ -968,7 +1181,7 @@ fn push_compact_segment(
 // Chunk-based compact: pack multiple SegmentMappings into buffer-sized chunks
 // ---------------------------------------------------------------------------
 
-/// One read operation within a [`CompactChunk`].
+/// One source range within a [`CompactChunk`].
 #[derive(Clone)]
 struct CompactChunkEntry {
     /// Source layer index (from `SegmentMapping::tag`).
@@ -983,10 +1196,10 @@ struct CompactChunkEntry {
 
 /// A group of source reads whose data collectively fills one
 /// [`CompactWriter`] buffer. Produced by the chunking phase in
-/// [`compact_to`] and consumed by [`compact_copy_chunk`].
+/// [`compact_to`] and consumed by [`compact_read_chunk`].
 #[derive(Clone)]
 struct CompactChunk {
-    /// Ordered read operations. Each fills a portion of the buffer.
+    /// Ordered source ranges. Each fills a portion of the buffer.
     entries: Vec<CompactChunkEntry>,
     /// Destination physical offset **in blocks** where this chunk starts.
     dest_moffset: u64,
@@ -997,57 +1210,102 @@ struct CompactChunk {
     order: usize,
 }
 
-/// Read all entries in `chunk` into a single writer-provided buffer and
-/// write it to the destination in one call.
-///
-/// Returns the output index entries for this chunk.
-async fn compact_copy_chunk(
+struct PreparedCompactChunk {
+    order: usize,
+    destination_offset: u64,
+    len: usize,
+    buffer: Box<dyn storage_util::CompactBuffer>,
+    index: Vec<SegmentMapping>,
+}
+
+/// Read all entries in `chunk` into a single writer-provided buffer.
+async fn compact_read_chunk(
     src_layers: &[Arc<dyn VirtualFile>],
     writer: &dyn CompactWriter,
-    chunk: &CompactChunk,
-) -> Result<Vec<SegmentMapping>> {
-    let mut buf = writer.alloc_buffer().await?;
-    let buf_slice = buf.as_mut().as_mut();
-    let mut buf_offset = 0usize;
+    chunk: CompactChunk,
+) -> Result<PreparedCompactChunk> {
+    let mut buffer = writer.alloc_buffer().await?;
+    let buffer_slice = buffer.as_mut().as_mut();
+    let mut buffer_offset = 0usize;
     let mut index = Vec::with_capacity(chunk.entries.len());
 
-    for entry in &chunk.entries {
-        let layer_idx = entry.tag as usize;
+    let mut run_start = 0usize;
+    while run_start < chunk.entries.len() {
+        let first = &chunk.entries[run_start];
+        let layer_idx = first.tag as usize;
         ensure!(layer_idx < src_layers.len(), "Invalid layer tag");
+
+        let mut run_end = run_start + 1;
+        let mut run_len = first.len;
+        while run_end < chunk.entries.len() {
+            let previous = &chunk.entries[run_end - 1];
+            let next = &chunk.entries[run_end];
+            if next.tag as usize != layer_idx
+                || previous.src_offset.checked_add(previous.len as u64) != Some(next.src_offset)
+            {
+                break;
+            }
+            run_len += next.len;
+            run_end += 1;
+        }
 
         let got = src_layers[layer_idx]
             .read_at_into(
-                entry.src_offset,
-                &mut buf_slice[buf_offset..buf_offset + entry.len],
+                first.src_offset,
+                &mut buffer_slice[buffer_offset..buffer_offset + run_len],
             )
             .await?;
         ensure!(
-            got == entry.len,
+            got == run_len,
             "failed to read {} bytes from source layer {} at offset {}, got {}",
-            entry.len,
+            run_len,
             layer_idx,
-            entry.src_offset,
+            first.src_offset,
             got
         );
 
-        let block_len = (entry.len / ALIGNMENT_USIZE) as u32;
-        let dest_phys = chunk.dest_moffset + (buf_offset / ALIGNMENT_USIZE) as u64;
-        index.push(SegmentMapping::new(
-            entry.logical_offset,
-            block_len,
-            dest_phys,
-            false,
-            entry.tag,
-        ));
+        for entry in &chunk.entries[run_start..run_end] {
+            let block_len = (entry.len / ALIGNMENT_USIZE) as u32;
+            let dest_phys = chunk.dest_moffset + (buffer_offset / ALIGNMENT_USIZE) as u64;
+            index.push(SegmentMapping::new(
+                entry.logical_offset,
+                block_len,
+                dest_phys,
+                false,
+                entry.tag,
+            ));
 
-        buf_offset += entry.len;
+            buffer_offset += entry.len;
+        }
+        run_start = run_end;
     }
 
-    writer
-        .write(buf, chunk.dest_moffset * ALIGNMENT, chunk.total_len)
-        .await?;
+    Ok(PreparedCompactChunk {
+        order: chunk.order,
+        destination_offset: chunk.dest_moffset * ALIGNMENT,
+        len: chunk.total_len,
+        buffer,
+        index,
+    })
+}
 
-    Ok(index)
+async fn compact_write_chunk(
+    writer: &dyn CompactWriter,
+    prepared: PreparedCompactChunk,
+) -> Result<(usize, Vec<SegmentMapping>)> {
+    writer
+        .write(prepared.buffer, prepared.destination_offset, prepared.len)
+        .await?;
+    Ok((prepared.order, prepared.index))
+}
+
+async fn compact_copy_chunk(
+    src_layers: &[Arc<dyn VirtualFile>],
+    writer: &dyn CompactWriter,
+    chunk: CompactChunk,
+) -> Result<(usize, Vec<SegmentMapping>)> {
+    let prepared = compact_read_chunk(src_layers, writer, chunk).await?;
+    compact_write_chunk(writer, prepared).await
 }
 
 // ---------------------------------------------------------------------------
@@ -1184,14 +1442,16 @@ async fn compact_copy_mapping_with_zero_detection(
 ///
 /// # Returns
 ///
-/// `Ok(())` once the header and all compacted data blocks have been flushed to
-/// the destination. Returns an error on any read or write failure.
+/// Returns the final physical byte descriptor when the writer tracks a digest,
+/// or `None` otherwise, after writing the trailer and finalizing the output.
+/// Finalization does not imply syncing to stable storage. Returns an error on
+/// any read, write, or finalization failure.
 pub async fn compact_to(
     src_layers: &[Arc<dyn VirtualFile>],
     mappings: &[SegmentMapping],
     virtual_size: u64,
     commit_args: CommitArgs,
-) -> Result<()> {
+) -> Result<Option<LayerDescriptor>> {
     let mut header = HeaderTrailer::new();
     header.size = U32::new(size_of::<HeaderTrailer>() as u32);
     header.virtual_size = U64::new(virtual_size);
@@ -1222,7 +1482,7 @@ pub async fn compact_to(
         for m in mappings {
             if m.zeroed {
                 let mut zero = *m;
-                zero.moffset = dest_moffset;
+                zero.moffset = NO_PHYSICAL_OFFSET;
                 compact_index.push(zero);
                 continue;
             }
@@ -1247,7 +1507,7 @@ pub async fn compact_to(
         // directly in `compact_index` and skipped during chunking.
         let buf_size = writer.buffer_size();
         ensure!(
-            buf_size.is_multiple_of(ALIGNMENT_USIZE),
+            buf_size >= ALIGNMENT_USIZE && buf_size.is_multiple_of(ALIGNMENT_USIZE),
             "CompactWriter buffer size {buf_size} not aligned"
         );
         let mut chunks: Vec<CompactChunk> = Vec::new();
@@ -1257,7 +1517,7 @@ pub async fn compact_to(
         for m in mappings {
             if m.zeroed {
                 let mut zero = *m;
-                zero.moffset = dest_moffset;
+                zero.moffset = NO_PHYSICAL_OFFSET;
                 compact_index.push(zero);
                 // NOTE: no need to advance dest_moffset, as this is a zero segement,
                 // does not occupy space in dset file.
@@ -1281,7 +1541,9 @@ pub async fn compact_to(
                 });
 
                 let space = buf_size - chunk.total_len;
-                let take = remaining.min(space);
+                let take = remaining
+                    .min(space)
+                    .min(Segment::MAX_LENGTH as usize * ALIGNMENT_USIZE);
 
                 chunk.entries.push(CompactChunkEntry {
                     tag: m.tag,
@@ -1309,23 +1571,33 @@ pub async fn compact_to(
 
         // Phase 2: Copy data blocks, potentially in parallel.
         if concurrency == 1 {
-            for chunk in &chunks {
-                let entries = compact_copy_chunk(src_layers, writer.as_ref(), chunk).await?;
+            for chunk in chunks {
+                let (_, entries) = compact_copy_chunk(src_layers, writer.as_ref(), chunk).await?;
+                compact_index.extend(entries);
+            }
+        } else if writer.requires_ordered_writes() {
+            let src_layers: Arc<[Arc<dyn VirtualFile>]> = Arc::from(src_layers.to_vec());
+            let mut prepared = stream::iter(chunks)
+                .map(|chunk| {
+                    let layers = src_layers.clone();
+                    let writer = writer.clone();
+                    async move { compact_read_chunk(&layers, writer.as_ref(), chunk).await }
+                })
+                .buffered(concurrency);
+
+            while let Some(chunk) = prepared.next().await {
+                let (_, entries) = compact_write_chunk(writer.as_ref(), chunk?).await?;
                 compact_index.extend(entries);
             }
         } else {
-            let semaphore = Arc::new(tokio::sync::Semaphore::new(concurrency));
+            // `buffer_unordered` already caps in-flight chunk copies at
+            // `concurrency`, so no extra semaphore is needed here.
             let src_layers: Arc<[Arc<dyn VirtualFile>]> = Arc::from(src_layers.to_vec());
             let mut results: Vec<(usize, Vec<SegmentMapping>)> = stream::iter(chunks)
                 .map(|chunk| {
-                    let sem = semaphore.clone();
                     let writer = writer.clone();
                     let layers = src_layers.clone();
-                    async move {
-                        let _permit = sem.acquire().await.context("semaphore closed")?;
-                        let entries = compact_copy_chunk(&layers, writer.as_ref(), &chunk).await?;
-                        Ok::<_, anyhow::Error>((chunk.order, entries))
-                    }
+                    async move { compact_copy_chunk(&layers, writer.as_ref(), chunk).await }
                 })
                 .buffer_unordered(concurrency)
                 .collect::<Vec<_>>()
@@ -1340,6 +1612,10 @@ pub async fn compact_to(
     }
 
     // Phase 3: Write the index and trailer.
+    // Zeroed mappings were pushed in phase 1 while data entries arrive in
+    // phase 2; restore logical-offset order before compressing so that
+    // partition_point lookups in ReadOnlyIndex see a sorted index.
+    compact_index.sort_unstable();
     compress_raw_index(&mut compact_index);
 
     let index_offset = dest_moffset * ALIGNMENT;
@@ -1380,6 +1656,46 @@ pub async fn compact_to(
     let trailer_bytes_enc = trailer.as_bytes();
     trailer_buf[..trailer_bytes_enc.len()].copy_from_slice(trailer_bytes_enc);
     writer.write_all_at(&trailer_buf, trailer_offset).await?;
+    writer.finalize().await
+}
 
-    Ok(())
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detected_zero_does_not_advance_compact_data_cursor() {
+        let chunk = [0xAB; 2 * ALIGNMENT_USIZE];
+        let mut data = Vec::new();
+        let mut prev_end_blocks = 0;
+        let mut segment = SegmentMapping::new(0, 1, 8, false, 0);
+        let mut index = Vec::new();
+        push_compact_segment(
+            &chunk,
+            &mut data,
+            &mut prev_end_blocks,
+            true,
+            &mut segment,
+            &mut index,
+        );
+        assert!(data.is_empty());
+        assert_eq!(
+            index[0],
+            SegmentMapping::new(0, 1, NO_PHYSICAL_OFFSET, true, 0)
+        );
+        assert_eq!(segment, SegmentMapping::new(1, 0, 8, false, 0));
+
+        segment.segment.length = 1;
+        push_compact_segment(
+            &chunk,
+            &mut data,
+            &mut prev_end_blocks,
+            false,
+            &mut segment,
+            &mut index,
+        );
+        assert_eq!(data.as_slice(), &[0xAB; ALIGNMENT_USIZE]);
+        assert_eq!(index[1], SegmentMapping::new(1, 1, 8, false, 0));
+        assert_eq!(segment, SegmentMapping::new(2, 0, 9, false, 0));
+    }
 }

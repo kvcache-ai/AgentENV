@@ -1,14 +1,20 @@
-use crate::io::vfile_io::{read_exact, CtxRead, DirectRead, FileReader};
-use crate::io::virtual_file::{IoCtx, LocalBoxFuture, VirtualFile};
+use crate::backend::local::LocalFile;
+#[cfg(feature = "io-uring")]
+use crate::io::vfile_io::CtxRead;
+use crate::io::vfile_io::{read_exact, DirectRead, FileReader};
+#[cfg(feature = "io-uring")]
+use crate::io::virtual_file::{IoCtx, LocalBoxFuture};
+use crate::io::virtual_file::{OutputDigest, VirtualFile};
 use crate::metrics::{ZFileCodec, ZFileReadMetrics, ZFileReadStats, ZFileReadStatus};
 use anyhow::{bail, ensure, Context, Result};
 use async_trait::async_trait;
 use bytes::Bytes;
-use futures_util::stream::{self, StreamExt};
+use futures_util::stream::{self, StreamExt, TryStreamExt};
 use std::cell::{Cell, RefCell};
 use std::cmp::min;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+use storage_util::LayerDescriptor;
 
 pub const MAX_READ_SIZE: usize = 65_536;
 
@@ -107,7 +113,7 @@ impl Drop for PooledBatchBuffer {
     }
 }
 
-const HEADER_TRAILER_SPACE: usize = 512;
+pub(crate) const HEADER_TRAILER_SPACE: usize = 512;
 const HEADER_TRAILER_BODY_SIZE: usize = 96;
 const BUF_SIZE: usize = 512;
 const NOI_WELL_KNOWN_PRIME: u32 = 100_007;
@@ -179,12 +185,11 @@ async fn read_exact_chunks_at(
             }
         })
         .buffer_unordered(chunk_count.min(JUMP_TABLE_READ_PARALLELISM))
-        .collect::<Vec<_>>()
-        .await;
+        .try_collect::<Vec<_>>()
+        .await?;
 
     let mut out = vec![0u8; len];
-    for chunk in chunks {
-        let (chunk_index, buf) = chunk?;
+    for (chunk_index, buf) in chunks {
         let chunk_offset = chunk_index * JUMP_TABLE_READ_CHUNK_SIZE;
         out[chunk_offset..chunk_offset + buf.len()].copy_from_slice(&buf);
     }
@@ -236,7 +241,6 @@ pub struct CompressOptions {
 }
 
 impl CompressOptions {
-    pub const MINI_LZO: u8 = 0;
     pub const LZ4: u8 = 1;
     pub const ZSTD: u8 = 2;
     pub const DEFAULT_BLOCK_SIZE: u32 = 4096;
@@ -378,7 +382,10 @@ pub trait Compressor: Send + Sync {
 }
 
 fn lz4_compress_bound(src_size: usize) -> usize {
-    src_size + (src_size / 255) + 16
+    let size = i32::try_from(src_size).expect("lz4 block size exceeds c_int");
+    let bound = unsafe { lz4_sys::LZ4_compressBound(size) };
+    assert!(bound > 0, "lz4_compressBound failed for size {size}");
+    bound as usize
 }
 
 fn zstd_compress_bound(src_size: usize) -> usize {
@@ -404,6 +411,10 @@ impl Lz4Compressor {
         );
         let src_blk_size = usize::try_from(args.opt.block_size).context("invalid block_size")?;
         ensure!(src_blk_size != 0, "block_size must be > 0");
+        ensure!(
+            src_blk_size <= i32::MAX as usize,
+            "block_size {src_blk_size} exceeds LZ4 i32 limit"
+        );
 
         Ok(Self {
             max_dst_size: lz4_compress_bound(src_blk_size),
@@ -428,21 +439,32 @@ impl Compressor for Lz4Compressor {
             dst.len(),
             self.max_dst_size
         );
-        let compressed = lz4_flex::block::compress(src);
-        ensure!(!compressed.is_empty(), "lz4 returned empty output");
-        ensure!(
-            compressed.len() <= dst.len(),
-            "compressed data larger than destination buffer"
-        );
-        dst[..compressed.len()].copy_from_slice(&compressed);
-        Ok(compressed.len())
+        // C liblz4 block format (identical to lz4_flex and upstream OverlayBD).
+        // Block sizes are 4KiB-scale, so the c_int casts cannot overflow.
+        let n = unsafe {
+            lz4_sys::LZ4_compress_default(
+                src.as_ptr().cast(),
+                dst.as_mut_ptr().cast(),
+                src.len() as i32,
+                dst.len() as i32,
+            )
+        };
+        ensure!(n > 0, "lz4 compression failed");
+        Ok(n as usize)
     }
 
     fn decompress(&self, src: &[u8], dst: &mut [u8]) -> Result<usize> {
-        let out_len =
-            lz4_flex::block::decompress_into(src, dst).context("lz4 decompress failed")?;
-        ensure!(out_len != 0, "lz4 decompress returned zero bytes");
-        Ok(out_len)
+        // Returns the decompressed size, or a negative value on failure.
+        let n = unsafe {
+            lz4_sys::LZ4_decompress_safe(
+                src.as_ptr().cast(),
+                dst.as_mut_ptr().cast(),
+                src.len() as i32,
+                dst.len() as i32,
+            )
+        };
+        ensure!(n > 0, "lz4 decompress failed");
+        Ok(n as usize)
     }
 }
 
@@ -572,7 +594,6 @@ impl HeaderTrailer {
     const FLAG_SHIFT_SEALED: u32 = 2;
     const FLAG_SHIFT_HEADER_OVERWRITE: u32 = 3;
     const FLAG_SHIFT_CALC_DIGEST: u32 = 4;
-    const FLAG_SHIFT_IDX_COMP: u32 = 5;
 
     fn new() -> Self {
         Self {
@@ -707,11 +728,6 @@ impl HeaderTrailer {
         self.set_flag_bit(Self::FLAG_SHIFT_CALC_DIGEST);
     }
 
-    #[allow(dead_code)]
-    fn set_compress_index(&mut self) {
-        self.set_flag_bit(Self::FLAG_SHIFT_IDX_COMP);
-    }
-
     fn set_compress_option(&mut self, opt: CompressOptions) {
         self.opt = opt;
     }
@@ -725,10 +741,6 @@ struct JumpTable {
 }
 
 impl JumpTable {
-    fn size(&self) -> usize {
-        self.deltas.len()
-    }
-
     fn offset_at(&self, idx: usize) -> Result<u64> {
         ensure!(self.group_size != 0, "jump table not initialized");
         ensure!(
@@ -847,6 +859,19 @@ impl ZFileRO {
         self.ht.opt
     }
 
+    /// Compressed extent `(offset, len)` of the zfile block covering
+    /// `logical_offset`. Read-only metadata query for publish-side planning;
+    /// does not read or decompress any payload.
+    pub fn compressed_block_extent(&self, logical_offset: u64) -> Result<(u64, u64)> {
+        let block_size = u64::from(self.options().block_size);
+        ensure!(block_size != 0, "zfile block size is zero");
+        let idx =
+            usize::try_from(logical_offset / block_size).context("zfile block index overflow")?;
+        let begin = self.jump_table.offset_at(idx)?;
+        let end = self.jump_table.offset_at(idx + 1)?;
+        Ok((begin, end.saturating_sub(begin)))
+    }
+
     pub fn set_crc_check_only(&mut self) {
         self.valid_mode = ValidMode::CrcOnly;
     }
@@ -859,6 +884,7 @@ impl ZFileRO {
     /// file go through `read_at_into_with_ctx`, allowing a ublk queue to drive
     /// the disk IO submission on its own io_uring thread. The decompression
     /// path is unchanged.
+    #[cfg(feature = "io-uring")]
     pub async fn pread_with_ctx<'a>(
         &'a self,
         ctx: IoCtx<'a>,
@@ -1220,6 +1246,7 @@ impl VirtualFile for ZFileRO {
         Ok(self.original_size())
     }
 
+    #[cfg(feature = "io-uring")]
     fn read_at_with_ctx<'a>(
         &'a self,
         ctx: IoCtx<'a>,
@@ -1234,6 +1261,7 @@ impl VirtualFile for ZFileRO {
         })
     }
 
+    #[cfg(feature = "io-uring")]
     fn read_at_into_with_ctx<'a>(
         &'a self,
         ctx: IoCtx<'a>,
@@ -1287,6 +1315,12 @@ async fn load_jump_table(file: Arc<dyn VirtualFile>) -> Result<(HeaderTrailer, J
         selected = trailer;
     } else {
         index_bytes = mul_u64_to_usize(header.index_size, 4, "index_size")?;
+        ensure!(
+            header.index_offset <= st_size,
+            "invalid index_offset beyond file end"
+        );
+        let max_index_bytes = st_size - header.index_offset;
+        ensure!(index_bytes as u64 <= max_index_bytes, "invalid index bytes");
     }
 
     let index_raw = read_exact_chunks_at(file.clone(), selected.index_offset, index_bytes).await?;
@@ -1309,8 +1343,8 @@ async fn load_jump_table(file: Arc<dyn VirtualFile>) -> Result<(HeaderTrailer, J
     );
 
     let mut ibuf = Vec::with_capacity(nindex);
-    for chunk in index_raw.chunks_exact(4) {
-        ibuf.push(u32::from_le_bytes(chunk.try_into().expect("u32 chunk")));
+    for chunk in index_raw.as_chunks::<4>().0 {
+        ibuf.push(u32::from_le_bytes(*chunk));
     }
 
     let mut jump_table = JumpTable::default();
@@ -1320,11 +1354,6 @@ async fn load_jump_table(file: Arc<dyn VirtualFile>) -> Result<(HeaderTrailer, J
         selected.opt.block_size,
         selected.opt.verify != 0,
     )?;
-
-    ensure!(
-        jump_table.size() == nindex + 1,
-        "jump table entry count mismatch"
-    );
 
     Ok((selected, jump_table))
 }
@@ -1437,23 +1466,560 @@ fn compress_data(
     Ok(compressed_len)
 }
 
+#[derive(Default)]
+struct CompressedSegment {
+    bytes: Vec<u8>,
+    len: usize,
+    block_lengths: Vec<u32>,
+}
+
+impl CompressedSegment {
+    fn as_bytes(&self) -> &[u8] {
+        &self.bytes[..self.len]
+    }
+}
+
+/// Worst-case encoded size of one logical block: the compressor's maximum
+/// output plus the optional CRC32 trailer.
+fn max_compressed_block_size(compressor: &dyn Compressor, gen_crc: bool) -> Result<usize> {
+    compressor
+        .max_dst_size()
+        .checked_add(if gen_crc {
+            std::mem::size_of::<u32>()
+        } else {
+            0
+        })
+        .context("buffer size overflow")
+}
+
+fn compress_segment(
+    compressor: &mut dyn Compressor,
+    source: &[u8],
+    block_size: usize,
+    max_compressed_block_size: usize,
+    gen_crc: bool,
+    mut buffer: CompressedSegment,
+) -> Result<CompressedSegment> {
+    ensure!(block_size != 0, "block_size must be > 0");
+    ensure!(
+        source.len().is_multiple_of(block_size),
+        "source must contain a whole number of blocks"
+    );
+
+    let block_count = source.len() / block_size;
+    let output_capacity = block_count
+        .checked_mul(max_compressed_block_size)
+        .context("compressed segment size overflow")?;
+    if buffer.bytes.len() < output_capacity {
+        buffer.bytes.resize(output_capacity, 0);
+    }
+    buffer.block_lengths.clear();
+    buffer.block_lengths.reserve(block_count);
+    let mut output_offset = 0usize;
+
+    for block in source.chunks_exact(block_size) {
+        let output_end = output_offset
+            .checked_add(max_compressed_block_size)
+            .context("compressed segment offset overflow")?;
+        let compressed_len = compress_data(
+            compressor,
+            block,
+            &mut buffer.bytes[output_offset..output_end],
+            gen_crc,
+        )?;
+        buffer.block_lengths.push(
+            u32::try_from(compressed_len)
+                .context("compressed_len cannot fit in u32 jump table entry")?,
+        );
+        output_offset = output_offset
+            .checked_add(compressed_len)
+            .context("compressed segment offset overflow")?;
+    }
+    buffer.len = output_offset;
+    Ok(buffer)
+}
+
+/// Compression work handed to a persistent worker. `seq` is the submission
+/// order so out-of-order completions can be reassembled into source order.
+struct WorkItem {
+    seq: usize,
+    source: Bytes,
+    output: CompressedSegment,
+}
+
+/// Completion returned by a persistent compression worker; `seq` matches the
+/// originating [`WorkItem`].
+struct CompressedBatch {
+    seq: usize,
+    result: Result<CompressedSegment>,
+}
+
+fn record_error(stop_tx: &tokio::sync::watch::Sender<Option<String>>, message: String) {
+    stop_tx.send_modify(|reason| {
+        if reason.is_none() {
+            *reason = Some(message);
+        }
+    });
+}
+
+fn stop_reason(stop_rx: &tokio::sync::watch::Receiver<Option<String>>) -> Option<String> {
+    stop_rx.borrow().clone()
+}
+
+fn panic_payload_message(payload: &(dyn std::any::Any + Send)) -> String {
+    if let Some(message) = payload.downcast_ref::<String>() {
+        return message.clone();
+    }
+    if let Some(message) = payload.downcast_ref::<&'static str>() {
+        return (*message).to_string();
+    }
+    "unknown panic payload".to_string()
+}
+
+struct CommitState {
+    dest: Arc<dyn VirtualFile>,
+    buffered_local: bool,
+    moffset: u64,
+    block_len: Vec<u32>,
+    next_seq: usize,
+    pending: std::collections::BTreeMap<usize, CompressedBatch>,
+}
+
+struct WriteTicket {
+    offset: u64,
+    segment: CompressedSegment,
+}
+
+fn assign_compressed_segment(
+    state: &mut CommitState,
+    mut segment: CompressedSegment,
+) -> Result<WriteTicket> {
+    let mut encoded_size = 0usize;
+    for &block_length in &segment.block_lengths {
+        ensure!(block_length != 0, "compressed block length cannot be zero");
+        encoded_size = encoded_size
+            .checked_add(block_length as usize)
+            .context("compressed batch length overflow")?;
+    }
+    ensure!(
+        segment.len <= segment.bytes.len(),
+        "compressed batch length exceeds backing buffer"
+    );
+    ensure!(
+        encoded_size == segment.len,
+        "compressed block lengths do not match batch size"
+    );
+
+    let offset = state.moffset;
+    state.block_len.append(&mut segment.block_lengths);
+    state.moffset = state
+        .moffset
+        .checked_add(segment.len as u64)
+        .context("moffset overflow")?;
+    Ok(WriteTicket { offset, segment })
+}
+
+fn write_compressed_segment(
+    state: &CommitState,
+    ticket: WriteTicket,
+    runtime: &tokio::runtime::Handle,
+    stop_rx: &mut tokio::sync::watch::Receiver<Option<String>>,
+) -> Result<WriteTicket> {
+    if state.buffered_local {
+        let local = state
+            .dest
+            .as_any()
+            .and_then(|any| any.downcast_ref::<LocalFile>())
+            .expect("buffered_local requires LocalFile");
+        let written = local.write_at_sync_pwrite(ticket.offset, ticket.segment.as_bytes())?;
+        ensure!(written == ticket.segment.len, "short positional write");
+        return Ok(ticket);
+    }
+    runtime.block_on(async {
+        tokio::select! {
+            biased;
+            _ = stop_rx.changed() => Err(anyhow::anyhow!("zfile committer stopped")),
+            result = write_all_at(state.dest.as_ref(), ticket.segment.as_bytes(), ticket.offset) => {
+                result.map(|_| ticket)
+            }
+        }
+    })
+}
+
+struct WorkerPool {
+    work_tx: Option<crossbeam_channel::Sender<WorkItem>>,
+    free_rx: tokio::sync::mpsc::Receiver<CompressedSegment>,
+    stop_tx: tokio::sync::watch::Sender<Option<String>>,
+    stop_rx: tokio::sync::watch::Receiver<Option<String>>,
+    handles: Vec<std::thread::JoinHandle<()>>,
+    committer: Option<tokio::task::JoinHandle<CommitState>>,
+    digester: Option<std::thread::JoinHandle<OutputDigest>>,
+    #[cfg(test)]
+    panic_on_work: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl WorkerPool {
+    const MAX_WORKERS: usize = 256;
+
+    fn new(
+        workers: usize,
+        opt: CompressOptions,
+        block_size: usize,
+        max_compressed_block_size: usize,
+        dest: Arc<dyn VirtualFile>,
+        moffset: u64,
+        output_digest: Option<OutputDigest>,
+    ) -> Result<Self> {
+        let runtime = tokio::runtime::Handle::try_current().map_err(|error| {
+            anyhow::anyhow!("zfile committer requires a Tokio runtime: {error}")
+        })?;
+        let gen_crc = opt.verify != 0;
+        let workers = workers.clamp(1, Self::MAX_WORKERS);
+        let output_slots = workers * 2 + if output_digest.is_some() { 2 } else { 0 };
+        let (work_tx, work_rx) = crossbeam_channel::bounded::<WorkItem>(output_slots);
+        let (result_tx, result_rx) = crossbeam_channel::bounded::<CompressedBatch>(output_slots);
+        let (free_tx, free_rx) = tokio::sync::mpsc::channel(output_slots);
+        for _ in 0..output_slots {
+            free_tx
+                .try_send(CompressedSegment::default())
+                .expect("initial output slot channel must be open");
+        }
+        let (stop_tx, stop_rx) = tokio::sync::watch::channel(None);
+        #[cfg(test)]
+        let panic_on_work = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+
+        let mut handles = Vec::with_capacity(workers);
+        for _ in 0..workers {
+            let work_rx = work_rx.clone();
+            let result_tx = result_tx.clone();
+            let stop_rx = stop_rx.clone();
+            #[cfg(test)]
+            let panic_on_work = panic_on_work.clone();
+            let handle = std::thread::Builder::new().spawn(move || {
+                let mut compressor = match create_compressor(&CompressArgs::new(opt)) {
+                    Ok(compressor) => compressor,
+                    Err(error) => {
+                        let message = error.to_string();
+                        while let Ok(item) = work_rx.recv() {
+                            if result_tx
+                                .send(CompressedBatch {
+                                    seq: item.seq,
+                                    result: Err(anyhow::anyhow!(
+                                        "zfile worker compressor init failed: {message}"
+                                    )),
+                                })
+                                .is_err()
+                            {
+                                break;
+                            }
+                        }
+                        return;
+                    }
+                };
+                while let Ok(item) = work_rx.recv() {
+                    if stop_rx.borrow().is_some() {
+                        break;
+                    }
+                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        #[cfg(test)]
+                        {
+                            if panic_on_work.load(std::sync::atomic::Ordering::Relaxed) {
+                                panic!("injected zfile worker panic");
+                            }
+                        }
+                        compress_segment(
+                            compressor.as_mut(),
+                            &item.source,
+                            block_size,
+                            max_compressed_block_size,
+                            gen_crc,
+                            item.output,
+                        )
+                    }))
+                    .unwrap_or_else(|_payload| {
+                        Err(anyhow::anyhow!("zfile worker panicked during compression"))
+                    });
+                    if stop_rx.borrow().is_some() {
+                        break;
+                    }
+                    if result_tx
+                        .send(CompressedBatch {
+                            seq: item.seq,
+                            result,
+                        })
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            });
+            match handle {
+                Ok(handle) => handles.push(handle),
+                Err(error) => {
+                    record_error(&stop_tx, format!("failed to spawn zfile worker: {error}"));
+                    drop(work_tx);
+                    return Err(error.into());
+                }
+            }
+        }
+
+        let (digest_tx, digester, free_tx) = match output_digest {
+            Some(mut output_digest) => {
+                let (digest_tx, digest_rx) =
+                    crossbeam_channel::bounded::<WriteTicket>(output_slots);
+                let digest_stop_tx = stop_tx.clone();
+                let digest_stop_rx = stop_rx.clone();
+                let digest_free_tx = free_tx;
+                let digester = match std::thread::Builder::new().spawn(move || {
+                    while let Ok(ticket) = digest_rx.recv() {
+                        if stop_reason(&digest_stop_rx).is_some() {
+                            return output_digest;
+                        }
+                        if let Err(error) =
+                            output_digest.absorb(ticket.offset, ticket.segment.as_bytes())
+                        {
+                            record_error(&digest_stop_tx, format!("{error:#}"));
+                            return output_digest;
+                        }
+                        if digest_free_tx.blocking_send(ticket.segment).is_err() {
+                            record_error(
+                                &digest_stop_tx,
+                                "zfile output slot queue is closed".to_string(),
+                            );
+                            return output_digest;
+                        }
+                    }
+                    output_digest
+                }) {
+                    Ok(digester) => digester,
+                    Err(error) => {
+                        record_error(&stop_tx, format!("failed to spawn zfile digester: {error}"));
+                        drop(work_tx);
+                        return Err(error.into());
+                    }
+                };
+                (Some(digest_tx), Some(digester), None)
+            }
+            None => (None, None, Some(free_tx)),
+        };
+
+        let commit_stop_tx = stop_tx.clone();
+        let mut commit_stop_rx = stop_rx.clone();
+        let buffered_local = dest
+            .as_any()
+            .and_then(|any| any.downcast_ref::<LocalFile>())
+            .is_some_and(|local| local.is_buffered());
+        let committer = tokio::task::spawn_blocking(move || {
+            let mut state = CommitState {
+                dest,
+                buffered_local,
+                moffset,
+                block_len: Vec::new(),
+                next_seq: 0,
+                pending: Default::default(),
+            };
+            while let Ok(batch) = result_rx.recv() {
+                if stop_reason(&commit_stop_rx).is_some() {
+                    return state;
+                }
+                state.pending.insert(batch.seq, batch);
+                while let Some(batch) = state.pending.remove(&state.next_seq) {
+                    if stop_reason(&commit_stop_rx).is_some() {
+                        return state;
+                    }
+                    state.next_seq += 1;
+                    let segment = match batch.result {
+                        Ok(segment) => segment,
+                        Err(error) => {
+                            record_error(&commit_stop_tx, format!("{error:#}"));
+                            return state;
+                        }
+                    };
+                    let ticket = match assign_compressed_segment(&mut state, segment) {
+                        Ok(ticket) => ticket,
+                        Err(error) => {
+                            record_error(&commit_stop_tx, format!("{error:#}"));
+                            return state;
+                        }
+                    };
+                    let ticket = match write_compressed_segment(
+                        &state,
+                        ticket,
+                        &runtime,
+                        &mut commit_stop_rx,
+                    ) {
+                        Ok(ticket) => ticket,
+                        Err(error) => {
+                            record_error(&commit_stop_tx, format!("{error:#}"));
+                            return state;
+                        }
+                    };
+                    let sent = if let Some(digest_tx) = &digest_tx {
+                        digest_tx
+                            .send(ticket)
+                            .map_err(|_| "zfile digest queue is closed")
+                    } else {
+                        free_tx
+                            .as_ref()
+                            .expect("non-digest committer must own output slots")
+                            .blocking_send(ticket.segment)
+                            .map_err(|_| "zfile output slot queue is closed")
+                    };
+                    if let Err(message) = sent {
+                        record_error(&commit_stop_tx, message.to_string());
+                        return state;
+                    }
+                }
+            }
+            state
+        });
+
+        Ok(Self {
+            work_tx: Some(work_tx),
+            free_rx,
+            stop_tx,
+            stop_rx,
+            handles,
+            committer: Some(committer),
+            digester,
+            #[cfg(test)]
+            panic_on_work,
+        })
+    }
+
+    fn worker_count(&self) -> usize {
+        self.handles.len()
+    }
+
+    fn check_error(&self) -> Result<()> {
+        if let Some(error) = stop_reason(&self.stop_rx) {
+            return Err(anyhow::anyhow!(error));
+        }
+        Ok(())
+    }
+
+    async fn submit(&mut self, seq: usize, source: Bytes) -> Result<()> {
+        self.check_error()?;
+        let received = tokio::select! {
+            _ = self.stop_rx.changed() => {
+                return Err(anyhow::anyhow!(stop_reason(&self.stop_rx)
+                    .unwrap_or_else(|| "zfile worker pool is shut down".to_string())));
+            }
+            received = self.free_rx.recv() => received,
+        };
+        let output = match received {
+            Some(output) => output,
+            None => {
+                self.check_error()?;
+                bail!("zfile output slot queue is closed");
+            }
+        };
+        self.check_error()?;
+        if let Err(error) = self
+            .work_tx
+            .as_ref()
+            .context("zfile worker pool is shut down")?
+            .try_send(WorkItem {
+                seq,
+                source,
+                output,
+            })
+        {
+            self.check_error()?;
+            return Err(anyhow::anyhow!("failed to submit zfile work: {error}"));
+        }
+        Ok(())
+    }
+
+    async fn finish(mut self, accepted: usize) -> Result<(u64, Vec<u32>, Option<OutputDigest>)> {
+        self.work_tx.take();
+        let state = self
+            .committer
+            .take()
+            .expect("committer must exist")
+            .await
+            .map_err(|error| anyhow::anyhow!("zfile committer failed: {error}"))?;
+        let output_digest = match self.digester.take() {
+            Some(digester) => Some(
+                tokio::task::spawn_blocking(move || {
+                    digester.join().map_err(|payload| {
+                        anyhow::anyhow!(
+                            "zfile digester panicked: {}",
+                            panic_payload_message(payload.as_ref())
+                        )
+                    })
+                })
+                .await
+                .map_err(|error| anyhow::anyhow!("zfile digester join failed: {error}"))??,
+            ),
+            None => None,
+        };
+        self.check_error()?;
+        ensure!(
+            state.next_seq == accepted,
+            "zfile sequence assignment is incomplete: got {}, expected {accepted}",
+            state.next_seq
+        );
+        if let Some(digest) = &output_digest {
+            let digest_size = digest.descriptor().size;
+            ensure!(
+                digest_size == state.moffset,
+                "zfile output digest is incomplete: got {digest_size} bytes, expected {}",
+                state.moffset
+            );
+        }
+        Ok((state.moffset, state.block_len, output_digest))
+    }
+}
+
+impl Drop for WorkerPool {
+    fn drop(&mut self) {
+        if self.committer.is_some() {
+            let _ = self
+                .stop_tx
+                .send(Some("zfile worker pool dropped".to_string()));
+        }
+        self.work_tx.take();
+        self.committer.take();
+        self.digester.take();
+        self.handles.clear();
+    }
+}
+
+const ZFILE_PHYSICAL_WRITE_CHUNK_SIZE: usize = 4096;
+
 pub struct ZFileBuilder {
     dest: Arc<dyn VirtualFile>,
     args: CompressArgs,
     opt: CompressOptions,
     compressor: Box<dyn Compressor>,
+    /// Persistent compression workers, created when `args.workers > 1`.
+    /// Single-worker builders use the in-line compressor instead.
+    pool: Option<WorkerPool>,
     block_len: Vec<u32>,
+    buffer: CompressedSegment,
     compressed_data: Vec<u8>,
     reserved_buf: Vec<u8>,
     reserved_size: usize,
     raw_data_size: u64,
     moffset: u64,
+    next_seq: usize,
     ht: HeaderTrailer,
     finished: bool,
+    output_digest: Option<OutputDigest>,
+    poisoned: bool,
 }
 
 impl ZFileBuilder {
     pub async fn new(file: Arc<dyn VirtualFile>, args: &CompressArgs) -> Result<Self> {
+        Self::new_internal(file, args, false).await
+    }
+
+    async fn new_internal(
+        file: Arc<dyn VirtualFile>,
+        args: &CompressArgs,
+        with_digest: bool,
+    ) -> Result<Self> {
         let mut ht = HeaderTrailer::new();
         ht.set_compress_option(args.opt);
         write_header_trailer(file.as_ref(), true, false, true, false, &mut ht, 0).await?;
@@ -1465,19 +2031,56 @@ impl ZFileBuilder {
             .checked_add(BUF_SIZE)
             .context("buffer size overflow")?;
 
+        let compressor = create_compressor(args)?;
+        let output_digest = if with_digest {
+            ensure!(
+                !args.overwrite_header,
+                "output digest requires append-only zfile output"
+            );
+            let mut digest = OutputDigest::default();
+            digest.absorb(0, &ht.encode_512()?)?;
+            Some(digest)
+        } else {
+            None
+        };
+        let (pool_output_digest, builder_output_digest) = if args.workers > 1 {
+            (output_digest, None)
+        } else {
+            (None, output_digest)
+        };
+        let pool = if args.workers > 1 {
+            let gen_crc = args.opt.verify != 0;
+            Some(WorkerPool::new(
+                args.workers,
+                args.opt,
+                block_size,
+                max_compressed_block_size(compressor.as_ref(), gen_crc)?,
+                file.clone(),
+                HEADER_TRAILER_SPACE as u64 + args.opt.dict_size as u64,
+                pool_output_digest,
+            )?)
+        } else {
+            None
+        };
+
         Ok(Self {
             dest: file,
             args: *args,
             opt: args.opt,
-            compressor: create_compressor(args)?,
+            compressor,
+            pool,
             block_len: Vec::new(),
+            buffer: CompressedSegment::default(),
             compressed_data: vec![0u8; buf_size],
             reserved_buf: vec![0u8; buf_size],
             reserved_size: 0,
             raw_data_size: 0,
             moffset: HEADER_TRAILER_SPACE as u64 + args.opt.dict_size as u64,
+            next_seq: 0,
             ht,
             finished: false,
+            output_digest: builder_output_digest,
+            poisoned: false,
         })
     }
 
@@ -1495,6 +2098,9 @@ impl ZFileBuilder {
             self.moffset,
         )
         .await?;
+        if let Some(digest) = &mut self.output_digest {
+            digest.absorb(self.moffset, &self.compressed_data[..compressed_len])?;
+        }
         self.block_len.push(
             u32::try_from(compressed_len)
                 .context("compressed_len cannot fit in u32 jump table entry")?,
@@ -1506,63 +2112,168 @@ impl ZFileBuilder {
         Ok(())
     }
 
-    async fn write_blocks_parallel(&mut self, blocks: Vec<Vec<u8>>) -> Result<()> {
-        if blocks.is_empty() {
+    async fn commit_compressed_batch(
+        &mut self,
+        mut batch: CompressedSegment,
+    ) -> Result<CompressedSegment> {
+        let mut encoded_size = 0usize;
+        for &block_length in &batch.block_lengths {
+            ensure!(block_length != 0, "compressed block length cannot be zero");
+            encoded_size = encoded_size
+                .checked_add(block_length as usize)
+                .context("compressed batch length overflow")?;
+        }
+        ensure!(
+            batch.len <= batch.bytes.len(),
+            "compressed batch length exceeds backing buffer"
+        );
+        ensure!(
+            encoded_size == batch.len,
+            "compressed block lengths do not match batch size"
+        );
+
+        let next_offset = self
+            .moffset
+            .checked_add(batch.len as u64)
+            .context("moffset overflow")?;
+        // Large batches destined for a buffered local file bypass io_uring
+        // with one synchronous pwrite: the builder owns the destination
+        // exclusively and the bytes land in local page cache, so a single
+        // blocked syscall is cheaper than per-4 KiB submit/completion round
+        // trips. Non-local and direct-I/O destinations take the async path.
+        let local_dest = if batch.len > ZFILE_PHYSICAL_WRITE_CHUNK_SIZE {
+            self.dest
+                .as_any()
+                .and_then(|any| any.downcast_ref::<LocalFile>())
+                .filter(|local| local.is_buffered())
+        } else {
+            None
+        };
+        if let Some(local) = local_dest {
+            let written = local.write_at_sync_pwrite(self.moffset, batch.as_bytes())?;
+            ensure!(written == batch.len, "short sync pwrite");
+        } else {
+            write_all_at(self.dest.as_ref(), batch.as_bytes(), self.moffset).await?;
+        }
+        if let Some(digest) = &mut self.output_digest {
+            digest.absorb(self.moffset, batch.as_bytes())?;
+        }
+        self.block_len.append(&mut batch.block_lengths);
+        self.moffset = next_offset;
+        Ok(batch)
+    }
+
+    /// In-line (non-pooled) compression shared by the borrowed and owned
+    /// full-block write paths: compress `source` with the builder's own
+    /// compressor and commit the resulting batch.
+    async fn compress_and_commit(&mut self, source: &[u8], block_size: usize) -> Result<()> {
+        let max_block_size =
+            max_compressed_block_size(self.compressor.as_ref(), self.opt.verify != 0)?;
+        let batch = compress_segment(
+            self.compressor.as_mut(),
+            source,
+            block_size,
+            max_block_size,
+            self.opt.verify != 0,
+            std::mem::take(&mut self.buffer),
+        )?;
+        self.buffer = self.commit_compressed_batch(batch).await?;
+        Ok(())
+    }
+
+    async fn write_full_blocks_borrowed(&mut self, source: &[u8]) -> Result<()> {
+        let block_size = usize::try_from(self.opt.block_size).context("invalid block_size")?;
+        ensure!(
+            source.len().is_multiple_of(block_size),
+            "source must contain a whole number of blocks"
+        );
+        if source.is_empty() {
             return Ok(());
         }
 
-        if self.args.workers <= 1 || blocks.len() == 1 {
-            for blk in blocks {
-                self.write_buffer(&blk).await?;
-            }
+        if self.args.workers <= 1 {
+            return self.compress_and_commit(source, block_size).await;
+        }
+
+        self.write_full_blocks_owned(source.to_vec()).await
+    }
+
+    async fn write_full_blocks_owned(&mut self, source: Vec<u8>) -> Result<()> {
+        let block_size = usize::try_from(self.opt.block_size).context("invalid block_size")?;
+        ensure!(
+            source.len().is_multiple_of(block_size),
+            "source must contain a whole number of blocks"
+        );
+        if source.is_empty() {
             return Ok(());
         }
 
-        let mut tasks = Vec::with_capacity(blocks.len());
-        let opt = self.opt;
-        let gen_crc = self.opt.verify != 0;
-        let buf_size = usize::try_from(opt.block_size)
-            .context("invalid block_size")?
-            .checked_add(BUF_SIZE)
-            .context("buffer size overflow")?;
-
-        for blk in blocks {
-            tasks.push(tokio::task::spawn_blocking(move || -> Result<Vec<u8>> {
-                let args = CompressArgs::new(opt);
-                let mut compressor = create_compressor(&args)?;
-                let mut out = vec![0u8; buf_size];
-                let n = compress_data(compressor.as_mut(), &blk, &mut out, gen_crc)?;
-                out.truncate(n);
-                Ok(out)
-            }));
+        if self.args.workers <= 1 {
+            return self.compress_and_commit(&source, block_size).await;
         }
 
-        for task in tasks {
-            let compressed = task.await.context("compress worker join failed")??;
-            write_all_at(self.dest.as_ref(), &compressed, self.moffset).await?;
-            self.block_len.push(
-                u32::try_from(compressed.len())
-                    .context("compressed_len cannot fit in u32 jump table entry")?,
-            );
-            self.moffset = self
-                .moffset
-                .checked_add(compressed.len() as u64)
-                .context("moffset overflow")?;
+        self.poisoned = true;
+        let result = self.submit_parallel(source).await;
+        if result.is_ok() {
+            self.poisoned = false;
+        }
+        result
+    }
+
+    async fn submit_parallel(&mut self, source: Vec<u8>) -> Result<()> {
+        let block_size = usize::try_from(self.opt.block_size).context("invalid block_size")?;
+        let source = Bytes::from(source);
+        let block_count = source.len() / block_size;
+        let workers = self
+            .pool
+            .as_ref()
+            .expect("parallel pool must exist")
+            .worker_count()
+            .min(block_count);
+        let segment_blocks = block_count.div_ceil(workers);
+
+        for segment_begin_block in (0..block_count).step_by(segment_blocks) {
+            let segment_end_block = min(segment_begin_block + segment_blocks, block_count);
+            let segment_begin = segment_begin_block
+                .checked_mul(block_size)
+                .context("source offset overflow")?;
+            let segment_end = segment_end_block
+                .checked_mul(block_size)
+                .context("source offset overflow")?;
+            let seq = self.next_seq;
+            self.next_seq += 1;
+            let segment = source.slice(segment_begin..segment_end);
+            self.pool
+                .as_mut()
+                .expect("parallel pool must exist")
+                .submit(seq, segment)
+                .await?;
+        }
+        Ok(())
+    }
+
+    fn check_background_error(&mut self) -> Result<()> {
+        let error = self.pool.as_ref().and_then(|pool| pool.check_error().err());
+        if let Some(error) = error {
+            self.poisoned = true;
+            return Err(error);
         }
         Ok(())
     }
 
     pub async fn write(&mut self, mut buf: &[u8]) -> Result<usize> {
         ensure!(!self.finished, "builder already closed");
+        ensure!(!self.poisoned, "parallel write was interrupted");
+        self.check_background_error()?;
 
-        self.raw_data_size = self
+        let next_raw_data_size = self
             .raw_data_size
             .checked_add(buf.len() as u64)
             .context("raw_data_size overflow")?;
 
         let expected = buf.len();
         let block_size = self.opt.block_size as usize;
-        let worker_batch = self.args.workers.max(1);
+        let batch_size = write_batch_size(block_size)?;
 
         if self.reserved_size != 0 {
             let needed = block_size - self.reserved_size;
@@ -1570,29 +2281,27 @@ impl ZFileBuilder {
                 self.reserved_buf[self.reserved_size..self.reserved_size + buf.len()]
                     .copy_from_slice(buf);
                 self.reserved_size += buf.len();
+                self.raw_data_size = next_raw_data_size;
                 return Ok(expected);
             }
 
             self.reserved_buf[self.reserved_size..self.reserved_size + needed]
                 .copy_from_slice(&buf[..needed]);
-            let chunk = self.reserved_buf[..block_size].to_vec();
-            self.write_buffer(&chunk).await?;
+            // Borrow the completed block so the builder state stays
+            // consistent even if the await below is cancelled.
+            let completed_block = self.reserved_buf[..block_size].to_vec();
+            self.write_full_blocks_borrowed(&completed_block).await?;
             self.reserved_size = 0;
             buf = &buf[needed..];
         }
 
         while buf.len() >= block_size {
-            let full_blocks = buf.len() / block_size;
-            let batch_blocks = min(full_blocks, worker_batch);
-            let batch_bytes = batch_blocks
+            let full_bytes = (buf.len() / block_size)
                 .checked_mul(block_size)
                 .context("batch_bytes overflow")?;
+            let batch_bytes = min(full_bytes, batch_size);
             let (head, tail) = buf.split_at(batch_bytes);
-            let mut blocks = Vec::with_capacity(batch_blocks);
-            for chunk in head.chunks_exact(block_size) {
-                blocks.push(chunk.to_vec());
-            }
-            self.write_blocks_parallel(blocks).await?;
+            self.write_full_blocks_borrowed(head).await?;
             buf = tail;
         }
 
@@ -1601,14 +2310,64 @@ impl ZFileBuilder {
             self.reserved_size = buf.len();
         }
 
+        self.raw_data_size = next_raw_data_size;
         Ok(expected)
     }
 
+    async fn write_owned(&mut self, mut buffer: Vec<u8>, len: usize) -> Result<usize> {
+        ensure!(len <= buffer.len(), "write length exceeds buffer");
+        ensure!(!self.finished, "builder already closed");
+        ensure!(!self.poisoned, "parallel write was interrupted");
+        self.check_background_error()?;
+
+        let block_size = self.opt.block_size as usize;
+        if self.reserved_size != 0 || !len.is_multiple_of(block_size) {
+            return self.write(&buffer[..len]).await;
+        }
+
+        let next_raw_data_size = self
+            .raw_data_size
+            .checked_add(len as u64)
+            .context("raw_data_size overflow")?;
+        buffer.truncate(len);
+
+        // The compact writer only hands over buffers of at most
+        // ZFILE_COMPACT_WRITER_BUFFER_SIZE and `len` covers a whole number
+        // of blocks, so a single batch always spans the whole buffer.
+        self.write_full_blocks_owned(buffer).await?;
+
+        self.raw_data_size = next_raw_data_size;
+        Ok(len)
+    }
+
     pub async fn finish(&mut self) -> Result<()> {
+        ensure!(!self.poisoned, "parallel write was interrupted");
         if self.finished {
             return Ok(());
         }
+        self.check_background_error()?;
+        if self.pool.is_some() {
+            self.poisoned = true;
+            let result = self.finish_parallel().await;
+            if result.is_ok() {
+                self.poisoned = false;
+            }
+            return result;
+        }
+        self.finish_inline().await
+    }
 
+    async fn finish_parallel(&mut self) -> Result<()> {
+        let accepted = self.next_seq;
+        let pool = self.pool.take().expect("parallel pool must exist");
+        let (moffset, block_len, output_digest) = pool.finish(accepted).await?;
+        self.moffset = moffset;
+        self.block_len = block_len;
+        self.output_digest = output_digest;
+        self.finish_inline().await
+    }
+
+    async fn finish_inline(&mut self) -> Result<()> {
         if self.reserved_size != 0 {
             let chunk = self.reserved_buf[..self.reserved_size].to_vec();
             self.write_buffer(&chunk).await?;
@@ -1623,6 +2382,9 @@ impl ZFileBuilder {
         }
 
         write_all_at(self.dest.as_ref(), &index_raw, index_offset).await?;
+        if let Some(digest) = &mut self.output_digest {
+            digest.absorb(index_offset, &index_raw)?;
+        }
 
         self.ht.index_crc = crc32c(&index_raw);
         self.ht.index_offset = index_offset;
@@ -1642,6 +2404,9 @@ impl ZFileBuilder {
             trailer_offset,
         )
         .await?;
+        if let Some(digest) = &mut self.output_digest {
+            digest.absorb(trailer_offset, &self.ht.encode_512()?)?;
+        }
         if self.args.overwrite_header {
             write_header_trailer(self.dest.as_ref(), true, false, true, true, &mut self.ht, 0)
                 .await?;
@@ -1654,6 +2419,163 @@ impl ZFileBuilder {
     pub async fn close(mut self) -> Result<Arc<dyn VirtualFile>> {
         self.finish().await?;
         Ok(self.dest.clone())
+    }
+}
+
+const ZFILE_COMPACT_WRITER_BUFFER_SIZE: usize = 512 * 1024;
+
+fn write_batch_size(block_size: usize) -> Result<usize> {
+    let blocks = (ZFILE_COMPACT_WRITER_BUFFER_SIZE / block_size).max(1);
+    blocks
+        .checked_mul(block_size)
+        .context("write batch size overflow")
+}
+
+pub struct ZFileCompactWriter {
+    state: tokio::sync::Mutex<ZFileCompactWriterState>,
+}
+
+struct ZFileCompactWriterState {
+    builder: ZFileBuilder,
+    failed: bool,
+}
+
+impl ZFileCompactWriter {
+    pub async fn new(destination: Arc<dyn VirtualFile>, args: &CompressArgs) -> Result<Self> {
+        Ok(Self {
+            state: tokio::sync::Mutex::new(ZFileCompactWriterState {
+                builder: ZFileBuilder::new(destination, args).await?,
+                failed: false,
+            }),
+        })
+    }
+
+    #[cfg(any(feature = "full", test))]
+    pub async fn new_with_digest(
+        destination: Arc<dyn VirtualFile>,
+        args: &CompressArgs,
+    ) -> Result<Self> {
+        ensure!(
+            !args.overwrite_header,
+            "output digest requires append-only zfile output"
+        );
+        Ok(Self {
+            state: tokio::sync::Mutex::new(ZFileCompactWriterState {
+                builder: ZFileBuilder::new_internal(destination, args, true).await?,
+                failed: false,
+            }),
+        })
+    }
+
+    async fn write_slice_at(&self, data: &[u8], offset: u64) -> Result<()> {
+        let mut state = self.state.lock().await;
+        ensure!(
+            !state.builder.finished,
+            "zfile compact writer already finalized"
+        );
+        ensure!(
+            !state.failed,
+            "zfile compact writer failed after previous write error"
+        );
+        ensure!(
+            offset == state.builder.raw_data_size,
+            "zfile compact writer received offset {offset}, expected {}",
+            state.builder.raw_data_size
+        );
+        offset
+            .checked_add(data.len() as u64)
+            .context("zfile compact writer logical offset overflow")?;
+        state.failed = true;
+        let written = state.builder.write(data).await?;
+        if written != data.len() {
+            bail!("zfile builder performed a short write");
+        }
+        state.failed = false;
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl storage_util::CompactWriter for ZFileCompactWriter {
+    async fn alloc_buffer(&self) -> Result<Box<dyn storage_util::CompactBuffer>> {
+        Ok(Box::new(vec![0u8; ZFILE_COMPACT_WRITER_BUFFER_SIZE]))
+    }
+
+    fn buffer_size(&self) -> usize {
+        ZFILE_COMPACT_WRITER_BUFFER_SIZE
+    }
+
+    fn requires_ordered_writes(&self) -> bool {
+        true
+    }
+
+    async fn write(
+        &self,
+        buf: Box<dyn storage_util::CompactBuffer>,
+        offset: u64,
+        len: usize,
+    ) -> Result<()> {
+        let buffer = buf
+            .into_any()
+            .downcast::<Vec<u8>>()
+            .map_err(|_| anyhow::anyhow!("zfile compact writer requires Vec<u8> buffers"))?;
+        let mut state = self.state.lock().await;
+        ensure!(
+            !state.builder.finished,
+            "zfile compact writer already finalized"
+        );
+        ensure!(
+            !state.failed,
+            "zfile compact writer failed after previous write error"
+        );
+        ensure!(
+            offset == state.builder.raw_data_size,
+            "zfile compact writer received offset {offset}, expected {}",
+            state.builder.raw_data_size
+        );
+        offset
+            .checked_add(len as u64)
+            .context("zfile compact writer logical offset overflow")?;
+        state.failed = true;
+        let written = state.builder.write_owned(*buffer, len).await?;
+        if written != len {
+            bail!("zfile builder performed a short write");
+        }
+        state.failed = false;
+        Ok(())
+    }
+
+    async fn write_all_at(&self, data: &[u8], offset: u64) -> Result<()> {
+        if data.is_empty() {
+            return self.write_slice_at(data, offset).await;
+        }
+
+        let mut offset = offset;
+        for chunk in data.chunks(ZFILE_COMPACT_WRITER_BUFFER_SIZE) {
+            self.write_slice_at(chunk, offset).await?;
+            offset = offset
+                .checked_add(chunk.len() as u64)
+                .context("zfile compact writer logical offset overflow")?;
+        }
+        Ok(())
+    }
+
+    async fn finalize(&self) -> Result<Option<LayerDescriptor>> {
+        let mut state = self.state.lock().await;
+        if !state.builder.finished {
+            ensure!(
+                !state.failed,
+                "zfile compact writer failed after previous write error"
+            );
+            state.failed = true;
+            state.builder.finish().await?;
+            state.failed = false;
+        }
+        Ok(state
+            .builder
+            .output_digest
+            .as_ref()
+            .map(OutputDigest::descriptor))
     }
 }
 
@@ -1850,23 +2772,27 @@ pub async fn is_zfile(file: Arc<dyn VirtualFile>) -> Result<i32> {
     let mut buf = [0u8; HEADER_TRAILER_SPACE];
     read_exact_at(file.as_ref(), &mut buf, 0).await?;
 
-    let ht = HeaderTrailer::decode_from_512(&buf)?;
+    Ok(i32::from(is_zfile_header(&buf)?))
+}
+
+pub(crate) fn is_zfile_header(buf: &[u8; HEADER_TRAILER_SPACE]) -> Result<bool> {
+    let ht = HeaderTrailer::decode_from_512(buf)?;
     if !ht.verify_magic() || !ht.is_header() {
-        return Ok(0);
+        return Ok(false);
     }
     ensure!(
-        ht.is_valid(&buf),
+        ht.is_valid(buf),
         "file is zfile but header digest is invalid"
     );
-    Ok(1)
+    Ok(true)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::backend::local::LocalFile;
-    use crate::test_utils::test_io_ring;
     use rand::{rngs::StdRng, Rng, RngExt, SeedableRng};
+    use sha2::{Digest, Sha256};
     use std::sync::Arc;
     use tempfile::NamedTempFile;
 
@@ -1893,11 +2819,7 @@ mod tests {
         let tmp = NamedTempFile::new().expect("create temp file");
         let path = tmp.path().to_path_buf();
         drop(tmp);
-        Arc::new(
-            LocalFile::new(path, test_io_ring())
-                .await
-                .expect("create local vfile"),
-        )
+        Arc::new(LocalFile::new(path).expect("create local vfile"))
     }
 
     fn sample_data(size: usize) -> Vec<u8> {
@@ -2120,10 +3042,6 @@ mod tests {
         let zfile_mp = build_zfile(&data, 4, 0x4567_9001).await;
         let zfile_sp = build_zfile(&data, 1, 0x9753_1110).await;
 
-        let size_mp = zfile_mp.size().await.expect("metadata mp");
-        let size_sp = zfile_sp.size().await.expect("metadata sp");
-        assert_eq!(size_mp, size_sp, "builder output file size mismatch");
-
         let bytes_mp = read_all(&zfile_mp).await;
         let bytes_sp = read_all(&zfile_sp).await;
         assert_eq!(bytes_mp, bytes_sp, "builder output byte mismatch");
@@ -2133,6 +3051,394 @@ mod tests {
             .expect("open mp zfile");
         seqread_compare(&data, &ro).await;
         randread_compare(&data, &ro, 0x9abc_dd01).await;
+    }
+
+    #[tokio::test]
+    async fn compact_writer_fallback_writes_full_batch() {
+        let data = sample_data(2 * ZFILE_COMPACT_WRITER_BUFFER_SIZE);
+        let backing = Arc::new(CountingMemoryFile::new(Vec::new()));
+        let args = CompressArgs {
+            opt: CompressOptions::new(CompressOptions::LZ4, 4096, 1),
+            overwrite_header: false,
+            workers: 4,
+        };
+        let writer = ZFileCompactWriter::new(backing.clone(), &args)
+            .await
+            .expect("create compact writer");
+        backing.reset_max_write_len();
+        storage_util::CompactWriter::write_all_at(&writer, &data, 0)
+            .await
+            .expect("write bounded batches");
+        storage_util::CompactWriter::finalize(&writer)
+            .await
+            .expect("finalize bounded batches");
+        let max_write_len = backing.max_write_len();
+        assert!(max_write_len > 0, "expected at least one physical write");
+        // Non-LocalFile fallback writes the full batch in one async call.
+        assert!(
+            max_write_len > ZFILE_PHYSICAL_WRITE_CHUNK_SIZE as u64,
+            "fallback should write full batch, got max_write_len={max_write_len}"
+        );
+    }
+
+    #[tokio::test]
+    async fn commit_compressed_batch_uses_sync_pwrite_for_large_batches() {
+        // Three incompressible 4 KiB blocks compress to slightly more than
+        // 4 KiB each, so the single committed batch is well above the 4 KiB
+        // physical-write chunk size.
+        let data = sample_data(3 * 4096);
+        let args = CompressArgs {
+            opt: CompressOptions::new(CompressOptions::LZ4, 4096, 1),
+            overwrite_header: false,
+            workers: 1,
+        };
+
+        // A non-LocalFile destination cannot take the sync-pwrite path: the
+        // batch falls back to a single async write_all_at call.
+        let backing = Arc::new(CountingMemoryFile::new(Vec::new()));
+        let mut builder = ZFileBuilder::new(backing.clone(), &args)
+            .await
+            .expect("create builder over memory file");
+        backing.reset_max_write_len();
+        let n = builder.write(&data).await.expect("builder write");
+        assert_eq!(n, data.len());
+        builder.finish().await.expect("builder finish");
+        let max_write_len = backing.max_write_len();
+        assert!(max_write_len > 0, "expected at least one physical write");
+        assert!(
+            max_write_len > ZFILE_PHYSICAL_WRITE_CHUNK_SIZE as u64,
+            "fallback should write full batch, got max_write_len={max_write_len}"
+        );
+        let ro = zfile_open_ro(backing.clone(), true)
+            .await
+            .expect("open memory zfile");
+        seqread_compare(&data, &ro).await;
+
+        // A LocalFile destination commits the >4 KiB batch with one
+        // synchronous pwrite instead of 4 KiB slices.
+        let tmp = NamedTempFile::new().expect("create temp file");
+        let path = tmp.path().to_path_buf();
+        drop(tmp);
+        let local = Arc::new(
+            LocalFile::builder()
+                .read(false)
+                .open(&path)
+                .expect("create write-only local file"),
+        );
+        let writer = ZFileCompactWriter::new_with_digest(local.clone(), &args)
+            .await
+            .expect("create publication writer over local file");
+        let before = local.write_calls();
+        storage_util::CompactWriter::write(&writer, Box::new(data.clone()), 0, data.len())
+            .await
+            .expect("publication write");
+        assert_eq!(
+            local.write_calls() - before,
+            1,
+            "large batch must land in one synchronous pwrite"
+        );
+        let descriptor = storage_util::CompactWriter::finalize(&writer)
+            .await
+            .expect("finish publication")
+            .expect("digest-tracked output must return its descriptor");
+        let bytes = std::fs::read(&path).expect("read written bytes");
+        assert_eq!(descriptor.size, bytes.len() as u64);
+        assert_eq!(
+            descriptor.digest,
+            format!("sha256:{:x}", Sha256::digest(&bytes))
+        );
+        let local_vfile: Arc<dyn VirtualFile> =
+            Arc::new(LocalFile::open_ro(&path).expect("reopen local file"));
+        let ro = zfile_open_ro(local_vfile, true)
+            .await
+            .expect("open local zfile");
+        seqread_compare(&data, &ro).await;
+    }
+
+    #[tokio::test]
+    async fn compression_reuses_backing_without_stale_logical_bytes() {
+        let opt = CompressOptions::new(CompressOptions::LZ4, 4096, 0);
+        let mut compressor = create_compressor(&CompressArgs::new(opt)).unwrap();
+        let max_block_size = max_compressed_block_size(compressor.as_ref(), false).unwrap();
+        let mut first = compress_segment(
+            compressor.as_mut(),
+            &sample_data(2 * 4096),
+            4096,
+            max_block_size,
+            false,
+            CompressedSegment::default(),
+        )
+        .unwrap();
+        let capacity = first.bytes.len();
+        first.bytes.fill(0xA5);
+        let second = compress_segment(
+            compressor.as_mut(),
+            &vec![0; 2 * 4096],
+            4096,
+            max_block_size,
+            false,
+            first,
+        )
+        .unwrap();
+        let encoded_size = second.block_lengths.iter().sum::<u32>() as usize;
+        assert_eq!(second.len, encoded_size);
+        assert_eq!(second.bytes.len(), capacity);
+        assert!(second.bytes.len() > second.len);
+        assert!(second.bytes[second.len..].iter().all(|&byte| byte == 0xA5));
+
+        let backing = Arc::new(CountingMemoryFile::new(Vec::new()));
+        let mut builder = ZFileBuilder::new(backing.clone(), &CompressArgs::new(opt))
+            .await
+            .unwrap();
+        let expected = second.as_bytes().to_vec();
+        let returned = builder.commit_compressed_batch(second).await.unwrap();
+        assert_eq!(returned.len, encoded_size);
+        assert_eq!(
+            backing.size().await.unwrap(),
+            HEADER_TRAILER_SPACE as u64 + encoded_size as u64
+        );
+        assert_eq!(
+            backing
+                .read_at(HEADER_TRAILER_SPACE as u64, encoded_size + 1)
+                .await
+                .unwrap()
+                .as_ref(),
+            expected.as_slice()
+        );
+    }
+
+    #[tokio::test]
+    async fn digest_pipeline_wiring() {
+        let opt = CompressOptions::new(CompressOptions::LZ4, 4096, 0);
+        let compressor = create_compressor(&CompressArgs::new(opt)).unwrap();
+        for (with_digest, expected_slots) in [(false, 4), (true, 6)] {
+            let pool = WorkerPool::new(
+                2,
+                opt,
+                4096,
+                max_compressed_block_size(compressor.as_ref(), false).unwrap(),
+                new_local_vfile().await,
+                HEADER_TRAILER_SPACE as u64,
+                with_digest.then(|| {
+                    let mut digest = OutputDigest::default();
+                    digest.absorb(0, &[0u8; HEADER_TRAILER_SPACE]).unwrap();
+                    digest
+                }),
+            )
+            .unwrap();
+            assert_eq!(pool.digester.is_some(), with_digest);
+            assert_eq!(
+                pool.work_tx.as_ref().unwrap().capacity(),
+                Some(expected_slots)
+            );
+            pool.finish(0).await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn direct_io_local_file_skips_sync_pwrite_fast_path() {
+        let tmp = NamedTempFile::new().expect("create direct-I/O test file");
+        let local = Arc::new(
+            LocalFile::builder()
+                .direct_io(true)
+                .open(tmp.path())
+                .expect("open direct-I/O local file"),
+        );
+        let args = CompressArgs::default();
+        let mut builder = ZFileBuilder::new(new_local_vfile().await, &args)
+            .await
+            .expect("create builder over buffered file");
+        builder.dest = local.clone();
+        let bytes = sample_data(3 * 4096);
+        let batch = CompressedSegment {
+            len: bytes.len(),
+            bytes: bytes.clone(),
+            block_lengths: vec![bytes.len() as u32],
+        };
+        builder.moffset = 513;
+        let error = builder
+            .commit_compressed_batch(batch)
+            .await
+            .err()
+            .expect("direct-I/O write must enforce offset alignment");
+        assert!(error
+            .to_string()
+            .contains("write_at_sync: offset 513 is not aligned to 512"));
+    }
+
+    #[tokio::test]
+    async fn parallel_digest_tracks_all_compressed_segments() {
+        let data = sample_data(2 * ZFILE_COMPACT_WRITER_BUFFER_SIZE + 123);
+        let backing = new_local_vfile().await;
+        let args = CompressArgs {
+            opt: CompressOptions::new(CompressOptions::LZ4, 4096, 1),
+            overwrite_header: false,
+            workers: 2,
+        };
+        let writer = ZFileCompactWriter::new_with_digest(backing.clone(), &args)
+            .await
+            .expect("create parallel digest writer");
+        storage_util::CompactWriter::write_all_at(&writer, &data, 0)
+            .await
+            .expect("write multiple batches and a tail");
+        let descriptor = storage_util::CompactWriter::finalize(&writer)
+            .await
+            .expect("finalize parallel digest writer")
+            .expect("digest-tracked output must return its descriptor");
+        let bytes = read_all(&backing).await;
+        assert_eq!(descriptor.size, bytes.len() as u64);
+        assert_eq!(
+            descriptor.digest,
+            format!("sha256:{:x}", Sha256::digest(&bytes))
+        );
+        let ro = zfile_open_ro(backing, true)
+            .await
+            .expect("open parallel zfile");
+        seqread_compare(&data, &ro).await;
+    }
+
+    #[tokio::test]
+    async fn compact_writer_validates_empty_write_all_at() {
+        let backing = Arc::new(CountingMemoryFile::new(Vec::new()));
+        let writer = ZFileCompactWriter::new(backing, &CompressArgs::default())
+            .await
+            .expect("create compact writer");
+
+        let offset_error = storage_util::CompactWriter::write_all_at(&writer, &[], 1)
+            .await
+            .expect_err("empty write at wrong offset must fail");
+        assert!(offset_error.to_string().contains("expected 0"));
+
+        storage_util::CompactWriter::finalize(&writer)
+            .await
+            .expect("finalize compact writer");
+        let finalized_error = storage_util::CompactWriter::write_all_at(&writer, &[], 0)
+            .await
+            .expect_err("empty write after finalize must fail");
+        assert!(finalized_error.to_string().contains("already finalized"));
+    }
+
+    /// A poisoned compact writer rejects every later write and finalize
+    /// with the poison error instead of running it.
+    async fn assert_writer_poisoned(writer: &ZFileCompactWriter) {
+        let retry_error = storage_util::CompactWriter::write(
+            writer,
+            Box::new(sample_data(ZFILE_COMPACT_WRITER_BUFFER_SIZE)),
+            0,
+            ZFILE_COMPACT_WRITER_BUFFER_SIZE,
+        )
+        .await
+        .expect_err("write after poisoning must be rejected");
+        assert!(retry_error
+            .to_string()
+            .contains("failed after previous write error"));
+
+        let finalize_error = storage_util::CompactWriter::finalize(writer)
+            .await
+            .expect_err("finalize after poisoning must be rejected");
+        assert!(finalize_error
+            .to_string()
+            .contains("failed after previous write error"));
+    }
+
+    #[tokio::test]
+    async fn compact_writer_poisoned_after_data_write_failure() {
+        let backing = Arc::new(FailNextWriteFile::new());
+        let writer = ZFileCompactWriter::new(backing.clone(), &CompressArgs::default())
+            .await
+            .expect("create compact writer");
+        let data = sample_data(ZFILE_COMPACT_WRITER_BUFFER_SIZE);
+
+        backing.arm_write_failure();
+        let write_error =
+            storage_util::CompactWriter::write(&writer, Box::new(data.clone()), 0, data.len())
+                .await
+                .expect_err("armed destination write must fail");
+        assert!(write_error
+            .to_string()
+            .contains("injected data write failure"));
+
+        assert_writer_poisoned(&writer).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn compact_writer_poisoned_after_cancelled_data_write() {
+        let backing = Arc::new(GateFile::new(2));
+        let args = CompressArgs {
+            opt: CompressOptions::new(CompressOptions::LZ4, 4096, 1),
+            overwrite_header: false,
+            workers: 4,
+        };
+        let writer = Arc::new(
+            ZFileCompactWriter::new(backing.clone(), &args)
+                .await
+                .expect("create compact writer"),
+        );
+        let _release_on_drop = ReleaseOnDrop(backing.clone());
+        let data = sample_data(3 * ZFILE_COMPACT_WRITER_BUFFER_SIZE);
+
+        let task_writer = writer.clone();
+        let write_task = tokio::spawn(async move {
+            storage_util::CompactWriter::write_all_at(task_writer.as_ref(), &data, 0).await
+        });
+        tokio::time::timeout(Duration::from_secs(10), backing.wait_until_blocked())
+            .await
+            .expect("committer did not reach the gated write");
+        write_task.abort();
+        assert!(
+            write_task
+                .await
+                .expect_err("write task must be cancelled while waiting for a slot")
+                .is_cancelled(),
+            "write task ended without cancellation"
+        );
+
+        assert_writer_poisoned(writer.as_ref()).await;
+        backing.release();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn compact_writer_worker_panic_returns_error_instead_of_hanging() {
+        let backing = Arc::new(CountingMemoryFile::new(Vec::new()));
+        let args = CompressArgs {
+            opt: CompressOptions::new(CompressOptions::ZSTD, 4096, 1),
+            overwrite_header: false,
+            workers: 4,
+        };
+        let mut builder = ZFileBuilder::new(backing, &args)
+            .await
+            .expect("create builder");
+        let batch = sample_data(ZFILE_COMPACT_WRITER_BUFFER_SIZE);
+
+        builder
+            .pool
+            .as_ref()
+            .expect("workers > 1 must create a pool")
+            .panic_on_work
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        let result = tokio::time::timeout(Duration::from_secs(30), builder.write(&batch))
+            .await
+            .expect("write must not hang on worker panic");
+        let error = match result {
+            Err(error) => error,
+            Ok(_) => tokio::time::timeout(Duration::from_secs(30), builder.finish())
+                .await
+                .expect("finalization must not hang on worker panic")
+                .expect_err("background worker panic must fail finalization"),
+        };
+        assert!(
+            error
+                .to_string()
+                .contains("zfile worker panicked during compression"),
+            "unexpected error: {error}"
+        );
+
+        // Accepted work must not be retried after a background failure.
+        let error = builder
+            .write(&batch)
+            .await
+            .expect_err("accepted work must be poisoned after panic");
+        assert!(error.to_string().contains("parallel write was interrupted"));
     }
 
     #[tokio::test]
@@ -2166,6 +3472,82 @@ mod tests {
         randread_compare(&data, &ro, 0x5566_aabb).await;
     }
 
+    async fn overwrite_header_zfile_with(edit: fn(&mut HeaderTrailer)) -> Arc<dyn VirtualFile> {
+        let src = new_local_vfile().await;
+        let dst = new_local_vfile().await;
+        write_all(&src, &sample_data(64 * 1024)).await;
+
+        let args = CompressArgs {
+            opt: CompressOptions::new(CompressOptions::LZ4, 4096, 1),
+            overwrite_header: true,
+            workers: 1,
+        };
+        zfile_compress(src.clone(), dst.clone(), &args)
+            .await
+            .expect("compress with overwrite_header");
+
+        let mut buf = [0u8; HEADER_TRAILER_SPACE];
+        read_exact_at(dst.as_ref(), &mut buf, 0)
+            .await
+            .expect("read header");
+        let mut header = HeaderTrailer::decode_from_512(&buf).expect("decode header");
+        header.clr_flag_bit(HeaderTrailer::FLAG_SHIFT_CALC_DIGEST);
+        edit(&mut header);
+        write_all_at(
+            dst.as_ref(),
+            &header.encode_512().expect("encode header"),
+            0,
+        )
+        .await
+        .expect("rewrite header");
+        dst
+    }
+
+    #[tokio::test]
+    async fn test_overwrite_header_rejects_index_outside_file() {
+        let file = overwrite_header_zfile_with(|_| {}).await;
+        assert!(zfile_open_ro(file, false).await.is_ok());
+
+        let cases: [fn(&mut HeaderTrailer); 3] = [
+            |h| h.index_size = u64::MAX / 4,
+            |h| h.index_size = 1 << 38,
+            |h| h.index_offset = u64::MAX,
+        ];
+        for edit in cases {
+            let file = overwrite_header_zfile_with(edit).await;
+            match zfile_open_ro(file, false).await {
+                Ok(_) => panic!("index outside the file must be rejected"),
+                Err(err) => assert!(err.to_string().contains("invalid index"), "{err:#}"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn test_read_exact_chunks_at_stops_after_first_error() {
+        struct FailingReads(AtomicU64);
+
+        #[async_trait::async_trait]
+        impl VirtualFile for FailingReads {
+            async fn read_at(&self, _offset: u64, _len: usize) -> Result<Bytes> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                bail!("read failed");
+            }
+
+            async fn write_at(&self, _offset: u64, _data: &[u8]) -> Result<usize> {
+                bail!("write unsupported");
+            }
+
+            async fn size(&self) -> Result<u64> {
+                Ok(0)
+            }
+        }
+
+        let file = Arc::new(FailingReads(AtomicU64::new(0)));
+        let len = 4 * JUMP_TABLE_READ_PARALLELISM * JUMP_TABLE_READ_CHUNK_SIZE;
+        assert!(read_exact_chunks_at(file.clone(), 0, len).await.is_err());
+        assert!(file.0.load(Ordering::SeqCst) <= JUMP_TABLE_READ_PARALLELISM as u64);
+    }
+
     #[tokio::test]
     async fn test_crc32c_consistency() {
         assert_eq!(crc32c(b""), 0x0000_0000);
@@ -2191,144 +3573,78 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
-    // CountingMemoryFile — deterministic read-path probe for zfile unit
-    // tests: backing call count, requested bytes, and in-flight reads, with
-    // a gate that can park reads. Test-module local on purpose.
+    // CountingMemoryFile — deterministic write probe for zfile unit tests:
+    // an in-memory VirtualFile recording the largest single physical write.
+    // Test-module local on purpose.
     // -----------------------------------------------------------------------
 
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::sync::Mutex;
     use std::time::Duration;
-    use tokio::sync::watch;
+    use tokio::sync::Notify;
 
-    /// Read-path counters shared by the probe files below. Atomics keep
-    /// `reset` usable through a shared reference while reads are in flight.
+    /// Write-size counters shared by the probe files below. Atomics keep
+    /// resets usable through a shared reference.
     #[derive(Debug, Default)]
     struct ProbeCounters {
-        read_calls: AtomicU64,
-        requested_bytes: AtomicU64,
-        in_flight: AtomicU64,
+        max_write_len: AtomicU64,
     }
 
     impl ProbeCounters {
-        fn reset(&self) {
-            self.read_calls.store(0, Ordering::SeqCst);
-            self.requested_bytes.store(0, Ordering::SeqCst);
-            self.in_flight.store(0, Ordering::SeqCst);
+        fn reset_max_write_len(&self) {
+            self.max_write_len.store(0, Ordering::SeqCst);
         }
 
-        fn read_calls(&self) -> u64 {
-            self.read_calls.load(Ordering::SeqCst)
-        }
-
-        fn requested_bytes(&self) -> u64 {
-            self.requested_bytes.load(Ordering::SeqCst)
-        }
-
-        fn in_flight(&self) -> u64 {
-            self.in_flight.load(Ordering::SeqCst)
-        }
-    }
-
-    /// RAII guard that counts one backing read and keeps `in_flight`
-    /// balanced across awaits and early returns.
-    struct InFlightGuard<'a> {
-        counters: &'a ProbeCounters,
-    }
-
-    impl<'a> InFlightGuard<'a> {
-        fn enter(counters: &'a ProbeCounters, requested: u64) -> Self {
-            counters.read_calls.fetch_add(1, Ordering::SeqCst);
-            counters
-                .requested_bytes
-                .fetch_add(requested, Ordering::SeqCst);
-            counters.in_flight.fetch_add(1, Ordering::SeqCst);
-            Self { counters }
-        }
-    }
-
-    impl Drop for InFlightGuard<'_> {
-        fn drop(&mut self) {
-            self.counters.in_flight.fetch_sub(1, Ordering::SeqCst);
+        fn max_write_len(&self) -> u64 {
+            self.max_write_len.load(Ordering::SeqCst)
         }
     }
 
     /// In-memory [`VirtualFile`][crate::io::virtual_file::VirtualFile] that
-    /// counts reads and parks them while its gate is closed. Writes grow
-    /// the buffer and never consult the gate.
+    /// records the largest single write. Writes grow the buffer.
     struct CountingMemoryFile {
         data: Mutex<Vec<u8>>,
         counters: ProbeCounters,
-        gate: watch::Sender<bool>,
     }
 
     impl CountingMemoryFile {
-        /// New file with the gate open: reads complete until `set_open`.
         fn new(data: Vec<u8>) -> Self {
-            let (gate, _rx) = watch::channel(true);
             Self {
                 data: Mutex::new(data),
                 counters: ProbeCounters::default(),
-                gate,
             }
         }
 
-        fn set_open(&self, open: bool) {
-            self.gate.send_replace(open);
+        fn reset_max_write_len(&self) {
+            self.counters.reset_max_write_len();
         }
 
-        async fn wait_open(&self) {
-            let mut rx = self.gate.subscribe();
-            // Returns immediately once the gate holds `true`; no missed
-            // wakeups because `wait_for` re-checks the current value.
-            let _ = rx
-                .wait_for(|open| *open)
-                .await
-                .expect("gate sender alive while file alive");
-        }
-
-        /// Wait until `expected` reads are parked inside the gate.
-        async fn wait_for_in_flight(&self, expected: u64) {
-            for _ in 0..1000 {
-                if self.counters.in_flight() >= expected {
-                    return;
-                }
-                tokio::time::sleep(Duration::from_millis(1)).await;
-            }
-            panic!("timed out waiting for in_flight >= {expected}");
-        }
-
-        fn read_vec(&self, offset: u64, len: usize) -> Vec<u8> {
-            let data = self.data.lock().expect("data mutex poisoned");
-            if len == 0 || offset >= data.len() as u64 {
-                return Vec::new();
-            }
-            let end = offset.saturating_add(len as u64).min(data.len() as u64) as usize;
-            data[offset as usize..end].to_vec()
-        }
-
-        fn read_into(&self, offset: u64, dst: &mut [u8]) -> usize {
-            let bytes = self.read_vec(offset, dst.len());
-            dst[..bytes.len()].copy_from_slice(&bytes);
-            bytes.len()
+        fn max_write_len(&self) -> u64 {
+            self.counters.max_write_len()
         }
     }
 
     #[async_trait::async_trait]
     impl VirtualFile for CountingMemoryFile {
         async fn read_at(&self, offset: u64, len: usize) -> Result<Bytes> {
-            let _guard = InFlightGuard::enter(&self.counters, len as u64);
-            self.wait_open().await;
-            Ok(Bytes::from(self.read_vec(offset, len)))
+            let data = self.data.lock().expect("data mutex poisoned");
+            if len == 0 || offset >= data.len() as u64 {
+                return Ok(Bytes::new());
+            }
+            let end = offset.saturating_add(len as u64).min(data.len() as u64) as usize;
+            Ok(Bytes::copy_from_slice(&data[offset as usize..end]))
         }
 
         async fn read_at_into(&self, offset: u64, dst: &mut [u8]) -> Result<usize> {
-            let _guard = InFlightGuard::enter(&self.counters, dst.len() as u64);
-            self.wait_open().await;
-            Ok(self.read_into(offset, dst))
+            let bytes = self.read_at(offset, dst.len()).await?;
+            dst[..bytes.len()].copy_from_slice(&bytes);
+            Ok(bytes.len())
         }
 
         async fn write_at(&self, offset: u64, data: &[u8]) -> Result<usize> {
+            self.counters
+                .max_write_len
+                .fetch_max(data.len() as u64, Ordering::SeqCst);
             let mut inner = self.data.lock().expect("data mutex poisoned");
             let end = usize::try_from(offset)
                 .context("write offset overflow")?
@@ -2346,498 +3662,345 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn concurrent_reads_reach_backing() {
-        // Two reads on different blocks through ONE shared zfile handle must
-        // be able to overlap in the backing file: while the first read is
-        // parked inside the gated backing read, the second read must still
-        // reach the backing (`in_flight == 2`). A whole-request lock around
-        // the reader serializes the two, so `wait_for_in_flight(2)` times
-        // out and the test fails.
-        let data = sample_data(16 * 1024);
-        let block = 4096usize;
+    /// Implement `VirtualFile` for a write-interposing probe file: reads and
+    /// size delegate to its inner [`CountingMemoryFile`], and the invocation
+    /// supplies only the instrumented `write_at` method.
+    macro_rules! impl_read_delegating_vfile {
+        ($ty:ty; $($write_at:tt)*) => {
+            #[async_trait::async_trait]
+            impl VirtualFile for $ty {
+                async fn read_at(&self, offset: u64, len: usize) -> Result<Bytes> {
+                    self.inner.read_at(offset, len).await
+                }
 
-        let src: Arc<dyn VirtualFile> = Arc::new(CountingMemoryFile::new(data.clone()));
-        // The gate starts open, so the fixture compress/open reads complete;
-        // reads only park once the gate is closed.
-        let backing = Arc::new(CountingMemoryFile::new(Vec::new()));
-        let args = CompressArgs {
-            opt: CompressOptions::new(CompressOptions::LZ4, block as u32, 1),
-            overwrite_header: false,
-            workers: 1,
-        };
-        zfile_compress(src, backing.clone(), &args)
-            .await
-            .expect("compress fixture");
-        let vf = zfile_open_ro_vfile(backing.clone(), false)
-            .await
-            .expect("open shared zfile reader");
+                async fn read_at_into(&self, offset: u64, dst: &mut [u8]) -> Result<usize> {
+                    self.inner.read_at_into(offset, dst).await
+                }
 
-        // Close the gate and reset the probe so only the reads below count.
-        backing.set_open(false);
-        backing.counters.reset();
+                $($write_at)*
 
-        let spawn_read = |offset: u64, expected: &[u8]| {
-            let vf = vf.clone();
-            let expected = expected.to_vec();
-            tokio::spawn(async move {
-                let mut buf = vec![0u8; expected.len()];
-                let n = vf
-                    .read_at_into(offset, &mut buf)
-                    .await
-                    .expect("blocked read through shared handle");
-                assert_eq!(n, expected.len());
-                assert_eq!(buf, expected);
-            })
-        };
-
-        let first = spawn_read(0, &data[..block]);
-        // In both implementations the first read reaches the backing and
-        // parks inside the closed gate.
-        backing.wait_for_in_flight(1).await;
-
-        let second = spawn_read(block as u64, &data[block..2 * block]);
-        // The second read must reach the backing while the first is parked.
-        backing.wait_for_in_flight(2).await;
-
-        backing.set_open(true);
-        first.await.expect("join first read");
-        second.await.expect("join second read");
-    }
-
-    // -----------------------------------------------------------------------
-    // Coalesced-read fixtures and contract tests. Batch behavior is pinned
-    // through the fixture's own jump table: requested bytes must equal the
-    // exact encoded span of the touched blocks (no partial-next-block
-    // overread).
-    // -----------------------------------------------------------------------
-
-    /// Compress `data` into a fresh [`CountingMemoryFile`], returning the
-    /// backing file with its probe counters still running.
-    async fn build_counting_zfile(
-        data: &[u8],
-        algo: u8,
-        block_size: u32,
-        verify: u8,
-    ) -> Arc<CountingMemoryFile> {
-        let src: Arc<dyn VirtualFile> = Arc::new(CountingMemoryFile::new(data.to_vec()));
-        let backing = Arc::new(CountingMemoryFile::new(Vec::new()));
-        let args = CompressArgs {
-            opt: CompressOptions::new(algo, block_size, verify),
-            overwrite_header: false,
-            workers: 1,
-        };
-        zfile_compress(src, backing.clone(), &args)
-            .await
-            .expect("compress counting fixture");
-        backing
-    }
-
-    /// Compress `data` into a [`CountingMemoryFile`], open it read-only, and
-    /// reset the probe so only reads after this call are counted.
-    async fn open_counting_zfile(
-        data: &[u8],
-        algo: u8,
-        block_size: u32,
-        verify: u8,
-    ) -> (Arc<CountingMemoryFile>, ZFileRO) {
-        let backing = build_counting_zfile(data, algo, block_size, verify).await;
-        let ro = zfile_open_ro(backing.clone(), verify != 0)
-            .await
-            .expect("open counting zfile");
-        backing.counters.reset();
-        (backing, ro)
-    }
-
-    /// Read `len` bytes at `offset` and assert content (with EOF clamping)
-    /// plus exact encoded-span accounting straight from the jump table:
-    /// requested bytes must cover exactly the touched blocks.
-    async fn check_coalesced_read(
-        backing: &CountingMemoryFile,
-        ro: &ZFileRO,
-        data: &[u8],
-        block_size: usize,
-        offset: u64,
-        len: usize,
-    ) {
-        backing.counters.reset();
-        let mut buf = vec![0u8; len];
-        let expect_len = min(len as u64, data.len() as u64 - offset) as usize;
-        let n = ro.pread(&mut buf, offset).await.expect("check pread");
-        assert_eq!(n, expect_len, "offset={offset} len={len}");
-        assert_eq!(
-            &buf[..n],
-            &data[offset as usize..offset as usize + n],
-            "offset={offset} len={len}"
-        );
-        if n == 0 {
-            assert_eq!(
-                backing.counters.read_calls(),
-                0,
-                "offset={offset} len={len}: empty read must not touch the backing"
-            );
-            return;
-        }
-        let begin_idx = (offset / block_size as u64) as usize;
-        let end_idx = ((offset + n as u64 - 1) / block_size as u64) as usize + 1;
-        let span = ro.jump_table.offset_at(end_idx).expect("end offset")
-            - ro.jump_table.offset_at(begin_idx).expect("begin offset");
-        assert_eq!(
-            backing.counters.requested_bytes(),
-            span,
-            "offset={offset} len={len}: exact encoded span, no overread"
-        );
-    }
-
-    // -----------------------------------------------------------------------
-    // Coalesced-read error and boundary regression tests.
-    // -----------------------------------------------------------------------
-
-    /// Read wrapper that corrupts the `len` bytes starting at absolute
-    /// offset `offset` (XOR 0xFF) on the first read intersecting that
-    /// window after being armed, then serves clean bytes. Drives the
-    /// evict-and-retry path: the merged batch read sees bad data, the
-    /// single-block retry sees good data. Reads land on the inner
-    /// [`CountingMemoryFile`] probe.
-    struct CorruptOnceFile {
-        inner: Arc<CountingMemoryFile>,
-        offset: u64,
-        len: usize,
-        armed: AtomicBool,
-        fired: AtomicBool,
-    }
-
-    impl CorruptOnceFile {
-        fn maybe_corrupt(&self, offset: u64, dst: &mut [u8]) {
-            if !self.armed.load(Ordering::SeqCst) || self.fired.load(Ordering::SeqCst) {
-                return;
+                async fn size(&self) -> Result<u64> {
+                    self.inner.size().await
+                }
             }
-            let req_end = offset + dst.len() as u64;
-            let win_end = self.offset + self.len as u64;
-            let begin = self.offset.max(offset);
-            let end = win_end.min(req_end);
-            if begin >= end {
-                return;
-            }
-            self.fired.store(true, Ordering::SeqCst);
-            let lo = (begin - offset) as usize;
-            let hi = (end - offset) as usize;
-            for b in &mut dst[lo..hi] {
-                *b ^= 0xFF;
+        };
+    }
+
+    struct GateFile {
+        inner: CountingMemoryFile,
+        data_writes: AtomicU64,
+        blocked_write: u64,
+        write_started: Notify,
+        gate: Notify,
+        fail_next_write: AtomicBool,
+        panic_next_write: AtomicBool,
+    }
+
+    impl GateFile {
+        fn new(blocked_write: u64) -> Self {
+            Self {
+                inner: CountingMemoryFile::new(Vec::new()),
+                data_writes: AtomicU64::new(0),
+                blocked_write,
+                write_started: Notify::new(),
+                gate: Notify::new(),
+                fail_next_write: AtomicBool::new(false),
+                panic_next_write: AtomicBool::new(false),
             }
         }
+
+        async fn wait_until_blocked(&self) {
+            self.write_started.notified().await;
+        }
+
+        fn release(&self) {
+            self.gate.notify_one();
+        }
+
+        fn fail_and_release(&self) {
+            self.fail_next_write.store(true, Ordering::SeqCst);
+            self.release();
+        }
+
+        fn panic_and_release(&self) {
+            self.panic_next_write.store(true, Ordering::SeqCst);
+            self.release();
+        }
     }
 
-    #[async_trait::async_trait]
-    impl VirtualFile for CorruptOnceFile {
-        async fn read_at(&self, offset: u64, len: usize) -> Result<Bytes> {
-            let mut bytes = self.inner.read_at(offset, len).await?.to_vec();
-            self.maybe_corrupt(offset, &mut bytes);
-            Ok(Bytes::from(bytes))
+    impl Drop for GateFile {
+        fn drop(&mut self) {
+            self.release();
         }
+    }
 
-        async fn read_at_into(&self, offset: u64, dst: &mut [u8]) -> Result<usize> {
-            let n = self.inner.read_at_into(offset, dst).await?;
-            self.maybe_corrupt(offset, &mut dst[..n]);
-            Ok(n)
-        }
-
+    impl_read_delegating_vfile!(GateFile;
         async fn write_at(&self, offset: u64, data: &[u8]) -> Result<usize> {
+            if offset >= HEADER_TRAILER_SPACE as u64
+                && self.data_writes.fetch_add(1, Ordering::SeqCst) + 1 == self.blocked_write
+            {
+                self.write_started.notify_one();
+                self.gate.notified().await;
+                // A release that is already stored lets the line above finish
+                // in the poll that reported this write as blocked. Finish on a
+                // later poll, as pending I/O does, so that a caller selecting
+                // on this write polls its other branches first.
+                tokio::task::yield_now().await;
+            }
+            if self.panic_next_write.swap(false, Ordering::SeqCst) {
+                panic!("injected committer panic");
+            }
+            if self.fail_next_write.swap(false, Ordering::SeqCst) {
+                bail!("injected gated data write failure");
+            }
             self.inner.write_at(offset, data).await
         }
+    );
 
-        async fn size(&self) -> Result<u64> {
-            self.inner.size().await
+    struct ReleaseOnDrop(Arc<GateFile>);
+
+    impl Drop for ReleaseOnDrop {
+        fn drop(&mut self) {
+            self.0.release();
         }
     }
 
-    /// Compressor wrapper injecting one soft decode failure: the first
-    /// decode of the victim block's compressed bytes reports a short
-    /// output length (`Ok(n - 1)`) instead of the real result, driving
-    /// zfile's size-mismatch retry path. All other calls delegate.
-    struct FailOnceCompressor {
-        inner: Box<dyn Compressor>,
-        fail_src: Vec<u8>,
-        fired: AtomicBool,
-    }
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn ready_cancellation_prevents_ready_destination_writes() {
+        let backing = Arc::new(CountingMemoryFile::new(Vec::new()));
+        let state = CommitState {
+            dest: backing.clone(),
+            buffered_local: false,
+            moffset: 0,
+            block_len: Vec::new(),
+            next_seq: 0,
+            pending: Default::default(),
+        };
+        let (stop_tx, stop_rx) = tokio::sync::watch::channel(None);
+        stop_tx.send(Some("cancelled".to_string())).unwrap();
+        let runtime = tokio::runtime::Handle::current();
 
-    impl Compressor for FailOnceCompressor {
-        fn max_dst_size(&self) -> usize {
-            self.inner.max_dst_size()
-        }
-
-        fn src_block_size(&self) -> usize {
-            self.inner.src_block_size()
-        }
-
-        fn compress(&mut self, src: &[u8], dst: &mut [u8]) -> Result<usize> {
-            self.inner.compress(src, dst)
-        }
-
-        fn decompress(&self, src: &[u8], dst: &mut [u8]) -> Result<usize> {
-            let n = self.inner.decompress(src, dst)?;
-            if !self.fired.load(Ordering::SeqCst) && src == self.fail_src.as_slice() {
-                self.fired.store(true, Ordering::SeqCst);
-                return Ok(n - 1);
+        tokio::task::spawn_blocking(move || {
+            // Both branches are ready before polling. Every selection must
+            // honor the stop notification without polling the destination.
+            for _ in 0..32 {
+                let ticket = WriteTicket {
+                    offset: 0,
+                    segment: CompressedSegment {
+                        bytes: vec![0x5a; 4096],
+                        len: 4096,
+                        block_lengths: vec![4096],
+                    },
+                };
+                let error =
+                    write_compressed_segment(&state, ticket, &runtime, &mut stop_rx.clone())
+                        .err()
+                        .expect("ready cancellation must prevent destination writes");
+                assert!(error.to_string().contains("zfile committer stopped"));
+                assert_eq!(backing.max_write_len(), 0);
             }
-            Ok(n)
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn drop_cancels_without_draining_or_blocking() {
+        let backing = Arc::new(GateFile::new(1));
+        let _release_on_drop = ReleaseOnDrop(backing.clone());
+        let args = CompressArgs {
+            opt: CompressOptions::new(CompressOptions::LZ4, 4096, 0),
+            overwrite_header: false,
+            workers: 2,
+        };
+        let mut builder = ZFileBuilder::new(backing.clone(), &args).await.unwrap();
+        let data = sample_data(2 * ZFILE_COMPACT_WRITER_BUFFER_SIZE);
+        builder.write(&data).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(2), backing.wait_until_blocked())
+            .await
+            .expect("committer did not reach the gated write");
+        let drop_task = tokio::task::spawn_blocking(move || drop(builder));
+        tokio::time::timeout(Duration::from_millis(100), drop_task)
+            .await
+            .expect("drop waited for queued work")
+            .expect("drop task panicked");
+        let writes_at_drop = backing.inner.max_write_len();
+        backing.release();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(backing.inner.max_write_len(), writes_at_drop);
+    }
+
+    #[tokio::test]
+    async fn parallel_workers_preserve_the_exact_zfile_artifact() {
+        let data = sample_data(1024 * 1024 + 123);
+        for algo in [CompressOptions::LZ4, CompressOptions::ZSTD] {
+            let single = build_zfile_with_algo(&data, 1, algo).await;
+            for workers in [2, 4, 8] {
+                let parallel = build_zfile_with_algo(&data, workers, algo).await;
+                assert_eq!(
+                    read_all(&single).await,
+                    read_all(&parallel).await,
+                    "artifact differs for algo={algo} workers={workers}"
+                );
+            }
         }
     }
 
-    /// EOF boundary cases: a read running past the end clamps to the
-    /// partial last block, and a read exactly at EOF returns zero bytes
-    /// without touching the backing. Content, geometry, and coalescing
-    /// coverage live in the compression matrix and observation tests.
-    #[tokio::test]
-    async fn coalesced_read_eof_boundaries() {
-        // Non-block-multiple size so the last block is partial.
-        let data = sample_data(96 * 1024 + 1234);
-        let (backing, ro) = open_counting_zfile(&data, CompressOptions::LZ4, 4096, 1).await;
-
-        // EOF clamp: the read runs past the end of the file.
-        check_coalesced_read(&backing, &ro, &data, 4096, (data.len() - 100) as u64, 4096).await;
-        // At EOF: zero bytes, no backing reads.
-        check_coalesced_read(&backing, &ro, &data, 4096, data.len() as u64, 4096).await;
+    async fn build_zfile_with_algo(data: &[u8], workers: usize, algo: u8) -> Arc<dyn VirtualFile> {
+        let destination = new_local_vfile().await;
+        let args = CompressArgs {
+            opt: CompressOptions::new(algo, 4096, 1),
+            overwrite_header: false,
+            workers,
+        };
+        let mut builder = ZFileBuilder::new(destination, &args).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(30), async {
+            assert_eq!(builder.write(data).await.unwrap(), data.len());
+            builder.close().await.unwrap()
+        })
+        .await
+        .expect("ZFile write or finalization deadlocked")
     }
 
-    // -----------------------------------------------------------------------
-    // Observation-layer tests: drive real pread flows through
-    // `pread_observed` and assert the aggregated counters/durations. No
-    // metrics recorder is installed anywhere here, so these stay pure.
-    // -----------------------------------------------------------------------
-
-    /// A single-block retry must replay exactly one block's encoded span on
-    /// top of the clean baseline, attributed to exactly one retry reason.
-    fn assert_retry_stats(
-        baseline: &ZFileReadStats,
-        retry: &ZFileReadStats,
-        victim_size: u64,
-        checksum_retries: u64,
-        decompress_retries: u64,
-    ) {
-        assert_eq!(retry.output_bytes, baseline.output_bytes);
-        assert_eq!(retry.blocks, baseline.blocks);
-        assert_eq!(retry.read_batches, baseline.read_batches + 1);
-        assert_eq!(
-            retry.encoded_bytes,
-            baseline.encoded_bytes + victim_size,
-            "retry re-reads exactly the failed block"
-        );
-        assert_eq!(retry.checksum_retries, checksum_retries);
-        assert_eq!(retry.decompress_retries, decompress_retries);
-    }
-
-    /// Clean read: counters match the request geometry, retries stay zero,
-    /// and only a sampled pread carries durations.
-    #[tokio::test]
-    async fn zfile_observation_success_flow_counts_exact_work() {
-        let data = sample_data(128 * 1024);
-        let block_size = 4096usize;
-        let read_len = 64 * 1024;
-
-        let (_backing, ro) =
-            open_counting_zfile(&data, CompressOptions::LZ4, block_size as u32, 1).await;
-        let span = ro
-            .jump_table
-            .offset_at(read_len / block_size)
-            .expect("end offset")
-            - ro.jump_table.offset_at(0).expect("begin offset");
-
-        // Sampled: durations are collected alongside the exact counters.
-        let mut buf = vec![0u8; read_len];
-        let (result, sampled) = ro.pread_observed(&DirectRead, &mut buf, 0, true).await;
-        assert_eq!(result.expect("sampled pread"), read_len);
-        assert_eq!(buf, &data[..read_len]);
-        assert_eq!(sampled.stats.output_bytes, read_len as u64);
-        assert_eq!(sampled.stats.encoded_bytes, span);
-        assert_eq!(sampled.stats.blocks, (read_len / block_size) as u64);
-        assert!(
-            sampled.stats.read_batches < sampled.stats.blocks,
-            "batched reads must coalesce: {} batches for {} blocks",
-            sampled.stats.read_batches,
-            sampled.stats.blocks
-        );
-        assert_eq!(sampled.stats.checksum_retries, 0);
-        assert_eq!(sampled.stats.decompress_retries, 0);
-        let pread_elapsed = sampled.pread_elapsed.expect("sampled pread is timed");
-        assert!(
-            sampled.decompress_elapsed <= pread_elapsed,
-            "decode time is a component of the pread wall time"
-        );
-
-        // Unsampled: identical counters, but no durations at all.
-        let (result, unsampled) = ro.pread_observed(&DirectRead, &mut buf, 0, false).await;
-        result.expect("unsampled pread");
-        assert_eq!(unsampled.stats, sampled.stats);
-        assert!(unsampled.pread_elapsed.is_none());
-        assert_eq!(unsampled.decompress_elapsed, Duration::ZERO);
-    }
-
-    /// One transient CRC failure mid-batch: exactly one checksum retry, one
-    /// extra single-block exact read, output still fully returned.
-    #[tokio::test]
-    async fn zfile_observation_crc_retry_flow_counts_one_retry() {
-        let data = sample_data(128 * 1024);
-        let block_size = 4096usize;
-        let read_len = 64 * 1024;
-        // Block 5 always sits mid-batch for a 64 KiB budget over 4 KiB
-        // blocks.
-        let victim = 5usize;
-
-        let inner = build_counting_zfile(&data, CompressOptions::LZ4, block_size as u32, 1).await;
-        let probe = zfile_open_ro(inner.clone(), true)
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn queued_writes_do_not_block_the_producer() {
+        let backing = Arc::new(GateFile::new(1));
+        let args = CompressArgs {
+            opt: CompressOptions::new(CompressOptions::LZ4, 4096, 0),
+            overwrite_header: false,
+            workers: 4,
+        };
+        let writer = ZFileCompactWriter::new(backing.clone(), &args)
             .await
-            .expect("probe open");
-        let victim_begin = probe
-            .jump_table
-            .offset_at(victim)
-            .expect("victim block offset");
-        let victim_end = probe
-            .jump_table
-            .offset_at(victim + 1)
-            .expect("victim block offset");
-        drop(probe);
-
-        let trap = Arc::new(CorruptOnceFile {
-            inner: inner.clone(),
-            offset: victim_begin + 8,
-            len: 16,
-            armed: AtomicBool::new(false),
-            fired: AtomicBool::new(false),
-        });
-        let ro = zfile_open_ro(trap.clone(), true)
+            .unwrap();
+        let _release_on_drop = ReleaseOnDrop(backing.clone());
+        let single_block = sample_data(4096);
+        let single_block_len = single_block.len();
+        let batch = sample_data(ZFILE_COMPACT_WRITER_BUFFER_SIZE);
+        let batch_len = batch.len();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            // A single full block must also queue through the parallel pool
+            // rather than bypassing it and blocking on the gated destination.
+            storage_util::CompactWriter::write(
+                &writer,
+                Box::new(single_block),
+                0,
+                single_block_len,
+            )
             .await
-            .expect("open trapped zfile");
-
-        // Clean baseline over the same range, trap still disarmed.
-        let mut buf = vec![0u8; read_len];
-        let (result, baseline) = ro.pread_observed(&DirectRead, &mut buf, 0, true).await;
-        result.expect("clean baseline pread");
-
-        trap.armed.store(true, Ordering::SeqCst);
-        let (result, retry) = ro.pread_observed(&DirectRead, &mut buf, 0, true).await;
-        assert_eq!(result.expect("pread with corrupt block retries"), read_len);
-        assert_eq!(buf, &data[..read_len]);
-        assert!(trap.fired.load(Ordering::SeqCst), "trap must have fired");
-
-        assert_retry_stats(
-            &baseline.stats,
-            &retry.stats,
-            victim_end - victim_begin,
-            1,
-            0,
-        );
+            .unwrap();
+            storage_util::CompactWriter::write(
+                &writer,
+                Box::new(batch),
+                single_block_len as u64,
+                batch_len,
+            )
+            .await
+            .unwrap();
+        })
+        .await
+        .expect("producer was blocked by the committer");
+        backing.release();
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            storage_util::CompactWriter::finalize(&writer),
+        )
+        .await
+        .expect("finalization deadlocked")
+        .unwrap();
     }
 
-    /// One transient decode failure mid-batch: exactly one decompress
-    /// retry, checksum retries stay zero.
-    #[tokio::test]
-    async fn zfile_observation_decompress_retry_flow_counts_one_retry() {
-        let data = sample_data(128 * 1024);
-        let block_size = 4096usize;
-        let read_len = 64 * 1024;
-        let victim = 5usize;
-
-        let inner = build_counting_zfile(&data, CompressOptions::LZ4, block_size as u32, 1).await;
-        let mut ro = zfile_open_ro(inner.clone(), true).await.expect("open");
-        let victim_begin = ro
-            .jump_table
-            .offset_at(victim)
-            .expect("victim block offset");
-        let victim_end = ro
-            .jump_table
-            .offset_at(victim + 1)
-            .expect("victim block offset");
-        // verify=1: the codec only sees the payload, not the CRC trailer.
-        let compressed_size = (victim_end - victim_begin) as usize - std::mem::size_of::<u32>();
-        let fail_src = inner.read_vec(victim_begin, compressed_size);
-
-        // Clean baseline over the same range, with the real compressor.
-        let mut buf = vec![0u8; read_len];
-        let (result, baseline) = ro.pread_observed(&DirectRead, &mut buf, 0, true).await;
-        result.expect("clean baseline pread");
-
-        // Swap in the fault-injecting compressor around the real one.
-        let placeholder = create_compressor(&CompressArgs::new(CompressOptions::new(
-            CompressOptions::LZ4,
-            block_size as u32,
-            1,
-        )))
-        .expect("placeholder compressor");
-        let real = std::mem::replace(&mut ro.compressor, placeholder);
-        ro.compressor = Box::new(FailOnceCompressor {
-            inner: real,
-            fail_src,
-            fired: AtomicBool::new(false),
-        });
-
-        let (result, retry) = ro.pread_observed(&DirectRead, &mut buf, 0, true).await;
-        assert_eq!(
-            result.expect("pread with soft decode failure retries"),
-            read_len
-        );
-        assert_eq!(buf, &data[..read_len]);
-
-        assert_retry_stats(
-            &baseline.stats,
-            &retry.stats,
-            victim_end - victim_begin,
-            0,
-            1,
-        );
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn compact_writer_committer_panic_unblocks_finalize() {
+        let backing = Arc::new(GateFile::new(1));
+        let args = CompressArgs {
+            opt: CompressOptions::new(CompressOptions::LZ4, 4096, 0),
+            overwrite_header: false,
+            workers: 4,
+        };
+        let mut builder = ZFileBuilder::new(backing.clone(), &args).await.unwrap();
+        let _release_on_drop = ReleaseOnDrop(backing.clone());
+        let data = sample_data(ZFILE_COMPACT_WRITER_BUFFER_SIZE);
+        tokio::time::timeout(Duration::from_secs(2), builder.write(&data))
+            .await
+            .expect("initial parallel write was not accepted")
+            .unwrap();
+        backing.panic_and_release();
+        let error = tokio::time::timeout(Duration::from_secs(5), builder.finish())
+            .await
+            .expect("committer panic left finalization blocked")
+            .expect_err("committer panic must fail finalization");
+        assert!(error.to_string().contains("injected committer panic"));
     }
 
-    /// Persistent corruption: the pread fails after 3 retries. The error
-    /// exit records zero output bytes but all submitted work — the initial
-    /// merged read plus the three single-block re-reads.
-    #[tokio::test]
-    async fn zfile_observation_error_exit_flow_records_partial_work() {
-        let data = sample_data(64 * 1024);
-        let block_size = 4096usize;
-        let victim = 1usize;
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn capacity_wait_returns_the_background_error() {
+        let backing = Arc::new(GateFile::new(1));
+        let _release_on_drop = ReleaseOnDrop(backing.clone());
+        let opt = CompressOptions::new(CompressOptions::LZ4, 4096, 0);
+        let compressor = create_compressor(&CompressArgs::new(opt)).unwrap();
+        let mut pool = WorkerPool::new(
+            4,
+            opt,
+            4096,
+            max_compressed_block_size(compressor.as_ref(), false).unwrap(),
+            backing.clone(),
+            HEADER_TRAILER_SPACE as u64,
+            None,
+        )
+        .expect("create worker pool");
+        tokio::time::timeout(Duration::from_secs(2), async {
+            for seq in 0..8 {
+                pool.submit(seq, Bytes::from(sample_data(4096)))
+                    .await
+                    .unwrap();
+            }
+        })
+        .await
+        .expect("failed to fill output slots");
 
-        let (backing, ro) =
-            open_counting_zfile(&data, CompressOptions::LZ4, block_size as u32, 1).await;
-        let victim_begin = ro
-            .jump_table
-            .offset_at(victim)
-            .expect("victim block offset");
-        let victim_end = ro
-            .jump_table
-            .offset_at(victim + 1)
-            .expect("victim block offset");
-        let victim_size = victim_end - victim_begin;
+        let mut waiting = Box::pin(pool.submit(8, Bytes::from(sample_data(4096))));
+        let waker = futures_util::task::noop_waker();
+        let mut context = std::task::Context::from_waker(&waker);
+        assert!(
+            std::future::Future::poll(waiting.as_mut(), &mut context).is_pending(),
+            "submission must be waiting for an output slot"
+        );
+        backing.fail_and_release();
+        let error = tokio::time::timeout(Duration::from_secs(2), waiting)
+            .await
+            .expect("capacity waiter was not released")
+            .expect_err("background failure must reject the write");
+        assert!(error
+            .to_string()
+            .contains("injected gated data write failure"));
+        assert!(pool.finish(8).await.is_err());
+    }
 
-        // Persistently corrupt payload bytes inside the victim block.
-        {
-            let mut guard = backing.data.lock().expect("data mutex poisoned");
-            for b in &mut guard[(victim_begin + 16) as usize..(victim_begin + 32) as usize] {
-                *b ^= 0xFF;
+    struct FailNextWriteFile {
+        inner: CountingMemoryFile,
+        fail_next_write: AtomicBool,
+    }
+
+    impl FailNextWriteFile {
+        fn new() -> Self {
+            Self {
+                inner: CountingMemoryFile::new(Vec::new()),
+                fail_next_write: AtomicBool::new(false),
             }
         }
 
-        let mut buf = vec![0u8; block_size];
-        let (result, obs) = ro
-            .pread_observed(&DirectRead, &mut buf, (victim * block_size) as u64, true)
-            .await;
-        let err = result.expect_err("persistently corrupt block must fail");
-        assert!(
-            err.to_string().contains("checksum verification failed"),
-            "unexpected error: {err}"
-        );
-
-        assert_eq!(obs.stats.output_bytes, 0, "error exit returns no bytes");
-        assert_eq!(obs.stats.blocks, 1);
-        assert_eq!(obs.stats.checksum_retries, 3);
-        assert_eq!(obs.stats.decompress_retries, 0);
-        assert_eq!(
-            obs.stats.read_batches, 4,
-            "initial merged read plus three single-block re-reads"
-        );
-        assert_eq!(obs.stats.encoded_bytes, 4 * victim_size);
-        assert!(
-            obs.pread_elapsed.is_some(),
-            "sampled error pread is still timed"
-        );
+        fn arm_write_failure(&self) {
+            self.fail_next_write.store(true, Ordering::SeqCst);
+        }
     }
+
+    impl_read_delegating_vfile!(FailNextWriteFile;
+        async fn write_at(&self, offset: u64, data: &[u8]) -> Result<usize> {
+            if self.fail_next_write.swap(false, Ordering::SeqCst) {
+                bail!("injected data write failure");
+            }
+            self.inner.write_at(offset, data).await
+        }
+    );
 }

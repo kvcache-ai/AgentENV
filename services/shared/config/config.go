@@ -5,6 +5,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
+	"net/netip"
+	"net/url"
 	"os"
 	"strconv"
 	"strings"
@@ -12,6 +15,19 @@ import (
 )
 
 const defaultSchedulerArtifactStoreCapacity = 1_000_000
+
+// Connection limits for the Go HTTP listeners. There is deliberately no read
+// or write timeout: proxied SSE, WebSocket and streaming responses may last
+// indefinitely, so only the TLS handshake, HTTP/1.x request headers and idle
+// keep-alive time are limited.
+const (
+	DefaultHTTPReadHeaderTimeout = 10 * time.Second
+	DefaultHTTPIdleTimeout       = 120 * time.Second
+	// DefaultGatewayClusterListNodeTimeout bounds each node call of a cluster
+	// sandbox list (GET /sandboxes, GET /v2/sandboxes). A node answers its
+	// list from memory, so the default leaves a wide margin.
+	DefaultGatewayClusterListNodeTimeout = 5 * time.Second
+)
 
 type Node struct {
 	ID       string `json:"id"`
@@ -57,18 +73,59 @@ type NodeResourceLimit struct {
 	MaxAllocatedMemoryBytesIncludingPaused *uint64 `json:"max_allocated_memory_bytes_including_paused"`
 }
 
+// SchedulerLeaderElectionConfig configures Kubernetes Lease-based leader
+// election for the scheduler (#259). Disabled by default; when disabled the
+// scheduler behaves exactly as a single-writer process (today's behaviour).
+// A Redis binding store is recommended but not required: without it, failover
+// loses routing for pre-failover sandboxes (degraded mode).
+type SchedulerLeaderElectionConfig struct {
+	Enabled        bool          `json:"enabled"`
+	LeaseName      string        `json:"lease_name"`
+	LeaseNamespace string        `json:"lease_namespace"`
+	LeaseDuration  time.Duration `json:"lease_duration"`
+	RenewDeadline  time.Duration `json:"renew_deadline"`
+	RetryPeriod    time.Duration `json:"retry_period"`
+	// SnapshotPullConcurrency bounds how many nodes the post-acquisition
+	// sync-node-snapshots pull fans out to at once. Zero means the default.
+	SnapshotPullConcurrency int `json:"snapshot_pull_concurrency"`
+}
+
 type SchedulerConfig struct {
-	GRPCListenAddr          string                   `json:"grpc_listen_addr"`
-	MetricsListenAddr       string                   `json:"metrics_listen_addr"`
-	Strategy                string                   `json:"strategy"`
-	ReportTTL               time.Duration            `json:"report_ttl"`
-	BindingTTL              time.Duration            `json:"binding_ttl"`
-	RedisAddr               string                   `json:"redis_addr"`
-	ArtifactStoreCapacity   int                      `json:"artifact_store_capacity"`
-	ArtifactLookupNodeLimit int                      `json:"artifact_lookup_node_limit"`
-	Nodes                   []Node                   `json:"nodes"`
-	Discovery               SchedulerDiscoveryConfig `json:"discovery"`
-	NodeResourceLimit       *NodeResourceLimit       `json:"node_resource_limit"`
+	GRPCListenAddr    string        `json:"grpc_listen_addr"`
+	MetricsListenAddr string        `json:"metrics_listen_addr"`
+	Strategy          string        `json:"strategy"`
+	ReportTTL         time.Duration `json:"report_ttl"`
+	BindingTTL        time.Duration `json:"binding_ttl"`
+	RedisAddr         string        `json:"redis_addr"`
+	// NodeAdminAPIKey authenticates the scheduler against each node's admin
+	// API (X-Admin-Token header, OpenAPI AdminApiKeyAuth) for
+	// sync-node-snapshots pulls (#259). It is a credential: prefer the
+	// SCHEDULER_NODE_ADMIN_API_KEY env (mounted from the agentenv-auth
+	// Secret) over this JSON field. Optional; without it, pulls fail auth
+	// and nodes stay unobserved until heartbeats.
+	NodeAdminAPIKey         string                        `json:"node_admin_api_key"`
+	ArtifactStoreCapacity   int                           `json:"artifact_store_capacity"`
+	ArtifactLookupNodeLimit int                           `json:"artifact_lookup_node_limit"`
+	Nodes                   []Node                        `json:"nodes"`
+	Discovery               SchedulerDiscoveryConfig      `json:"discovery"`
+	NodeResourceLimit       *NodeResourceLimit            `json:"node_resource_limit"`
+	LeaderElection          SchedulerLeaderElectionConfig `json:"leader_election"`
+}
+
+// EffectiveBindingTTL floors the binding TTL under leader election (#259,
+// failover safeguard): bindings must outlive the worst-case failover budget
+// (lease detection + endpoints propagation + one reporter reconnect
+// backoff), or live sandboxes would be misreported as NotFound mid-failover.
+// The authoritative cleanup is ReconcileNode; the TTL only guards against a
+// node that crashed for good, so raising it is harmless.
+func (s SchedulerConfig) EffectiveBindingTTL() time.Duration {
+	ttl := s.BindingTTL
+	if s.LeaderElection.Enabled {
+		if floor := s.LeaderElection.LeaseDuration + 90*time.Second; floor > ttl {
+			ttl = floor
+		}
+	}
+	return ttl
 }
 
 func (s *SchedulerConfig) UnmarshalJSON(data []byte) error {
@@ -79,11 +136,13 @@ func (s *SchedulerConfig) UnmarshalJSON(data []byte) error {
 		ReportTTL               json.RawMessage           `json:"report_ttl"`
 		BindingTTL              json.RawMessage           `json:"binding_ttl"`
 		RedisAddr               *string                   `json:"redis_addr"`
+		NodeAdminAPIKey         *string                   `json:"node_admin_api_key"`
 		ArtifactStoreCapacity   *int                      `json:"artifact_store_capacity"`
 		ArtifactLookupNodeLimit *int                      `json:"artifact_lookup_node_limit"`
 		Nodes                   *[]Node                   `json:"nodes"`
 		Discovery               *SchedulerDiscoveryConfig `json:"discovery"`
 		NodeResourceLimit       *NodeResourceLimit        `json:"node_resource_limit"`
+		LeaderElection          *leaderElectionWire       `json:"leader_election"`
 	}
 
 	parsed := wire{}
@@ -112,6 +171,9 @@ func (s *SchedulerConfig) UnmarshalJSON(data []byte) error {
 	if parsed.RedisAddr != nil {
 		s.RedisAddr = *parsed.RedisAddr
 	}
+	if parsed.NodeAdminAPIKey != nil {
+		s.NodeAdminAPIKey = *parsed.NodeAdminAPIKey
+	}
 	if parsed.ArtifactStoreCapacity != nil {
 		s.ArtifactStoreCapacity = *parsed.ArtifactStoreCapacity
 	}
@@ -134,7 +196,62 @@ func (s *SchedulerConfig) UnmarshalJSON(data []byte) error {
 		s.BindingTTL = d
 	}
 
+	if parsed.LeaderElection != nil {
+		le := parsed.LeaderElection
+		if le.Enabled != nil {
+			s.LeaderElection.Enabled = *le.Enabled
+		}
+		if le.LeaseName != nil {
+			s.LeaderElection.LeaseName = *le.LeaseName
+		}
+		if le.LeaseNamespace != nil {
+			s.LeaderElection.LeaseNamespace = *le.LeaseNamespace
+		}
+		if le.SnapshotPullConcurrency != nil {
+			if *le.SnapshotPullConcurrency <= 0 {
+				return fmt.Errorf("scheduler.leader_election.snapshot_pull_concurrency must be greater than zero, got %d", *le.SnapshotPullConcurrency)
+			}
+			s.LeaderElection.SnapshotPullConcurrency = *le.SnapshotPullConcurrency
+		}
+		durationFields := []struct {
+			raw   json.RawMessage
+			field string
+			dst   *time.Duration
+		}{
+			{le.LeaseDuration, "scheduler.leader_election.lease_duration", &s.LeaderElection.LeaseDuration},
+			{le.RenewDeadline, "scheduler.leader_election.renew_deadline", &s.LeaderElection.RenewDeadline},
+			{le.RetryPeriod, "scheduler.leader_election.retry_period", &s.LeaderElection.RetryPeriod},
+		}
+		for _, f := range durationFields {
+			if len(bytes.TrimSpace(f.raw)) == 0 {
+				continue
+			}
+			d, err := parseSchedulerDuration(f.raw, f.field)
+			if err != nil {
+				return err
+			}
+			// Defaults apply to omitted fields only; an explicitly provided
+			// non-positive duration is invalid, not a request for the default.
+			if d <= 0 {
+				return fmt.Errorf("%s must be greater than zero, got %q", f.field, d.String())
+			}
+			*f.dst = d
+		}
+	}
+
 	return nil
+}
+
+// leaderElectionWire is the JSON wire form of SchedulerLeaderElectionConfig;
+// durations arrive as strings and are parsed via parseSchedulerDuration.
+type leaderElectionWire struct {
+	Enabled                 *bool           `json:"enabled"`
+	LeaseName               *string         `json:"lease_name"`
+	LeaseNamespace          *string         `json:"lease_namespace"`
+	LeaseDuration           json.RawMessage `json:"lease_duration"`
+	RenewDeadline           json.RawMessage `json:"renew_deadline"`
+	RetryPeriod             json.RawMessage `json:"retry_period"`
+	SnapshotPullConcurrency *int            `json:"snapshot_pull_concurrency"`
 }
 
 func parseSchedulerDuration(raw json.RawMessage, field string) (time.Duration, error) {
@@ -155,14 +272,41 @@ func parseSchedulerDuration(raw json.RawMessage, field string) (time.Duration, e
 	return 0, fmt.Errorf("%s must be a duration string like \"30s\"", field)
 }
 
+type GatewayTLSConfig struct {
+	Mode        string   `json:"mode"`
+	CertFile    string   `json:"cert_file"`
+	KeyFile     string   `json:"key_file"`
+	Domains     []string `json:"domains"`
+	StorageDir  string   `json:"storage_dir"`
+	Email       string   `json:"email"`
+	CA          string   `json:"ca"`
+	Challenge   string   `json:"challenge"`
+	DNSProvider string   `json:"dns_provider"`
+	// Sensitive: never include this field in logs.
+	DNSConfig json.RawMessage `json:"dns_config,omitempty"`
+}
+
+func (t GatewayTLSConfig) MarshalJSON() ([]byte, error) {
+	type plain GatewayTLSConfig
+	return json.Marshal(struct {
+		plain
+		DNSConfig *json.RawMessage `json:"dns_config,omitempty"`
+	}{plain: plain(t)})
+}
+
 type GatewayConfig struct {
-	HTTPListenAddr         string        `json:"http_listen_addr"`
-	MetricsListenAddr      string        `json:"metrics_listen_addr"`
-	SchedulerAddr          string        `json:"scheduler_addr"`
-	QueryOnlySchedulerAddr string        `json:"query_only_scheduler_addr"`
-	RequestTimeout         time.Duration `json:"request_timeout"`
-	ForwardResponseSize    int64         `json:"forward_response_size"`
-	SandboxProxyDomains    []string      `json:"sandbox_proxy_domains"`
+	HTTPSListenAddr        string           `json:"https_listen_addr"`
+	TLS                    GatewayTLSConfig `json:"tls"`
+	HTTPListenAddr         string           `json:"http_listen_addr"`
+	MetricsListenAddr      string           `json:"metrics_listen_addr"`
+	SchedulerAddr          string           `json:"scheduler_addr"`
+	QueryOnlySchedulerAddr string           `json:"query_only_scheduler_addr"`
+	RequestTimeout         time.Duration    `json:"request_timeout"`
+	ReadHeaderTimeout      time.Duration    `json:"read_header_timeout"`
+	IdleTimeout            time.Duration    `json:"idle_timeout"`
+	ClusterListNodeTimeout time.Duration    `json:"cluster_list_node_timeout"`
+	ForwardResponseSize    int64            `json:"forward_response_size"`
+	SandboxProxyDomains    []string         `json:"sandbox_proxy_domains"`
 	// DebugMode enables debug-only behaviors in the gateway such as exposing
 	// the backend node id on proxied responses. It is off by default.
 	DebugMode bool `json:"debug_mode"`
@@ -170,14 +314,19 @@ type GatewayConfig struct {
 
 func (g *GatewayConfig) UnmarshalJSON(data []byte) error {
 	type wire struct {
-		HTTPListenAddr         *string         `json:"http_listen_addr"`
-		MetricsListenAddr      *string         `json:"metrics_listen_addr"`
-		SchedulerAddr          *string         `json:"scheduler_addr"`
-		QueryOnlySchedulerAddr *string         `json:"query_only_scheduler_addr"`
-		RequestTimeout         json.RawMessage `json:"request_timeout"`
-		ForwardResponseSize    *int64          `json:"forward_response_size"`
-		SandboxProxyDomains    *[]string       `json:"sandbox_proxy_domains"`
-		DebugMode              *bool           `json:"debug_mode"`
+		HTTPSListenAddr        *string           `json:"https_listen_addr"`
+		TLS                    *GatewayTLSConfig `json:"tls"`
+		HTTPListenAddr         *string           `json:"http_listen_addr"`
+		MetricsListenAddr      *string           `json:"metrics_listen_addr"`
+		SchedulerAddr          *string           `json:"scheduler_addr"`
+		QueryOnlySchedulerAddr *string           `json:"query_only_scheduler_addr"`
+		RequestTimeout         json.RawMessage   `json:"request_timeout"`
+		ReadHeaderTimeout      json.RawMessage   `json:"read_header_timeout"`
+		IdleTimeout            json.RawMessage   `json:"idle_timeout"`
+		ClusterListNodeTimeout json.RawMessage   `json:"cluster_list_node_timeout"`
+		ForwardResponseSize    *int64            `json:"forward_response_size"`
+		SandboxProxyDomains    *[]string         `json:"sandbox_proxy_domains"`
+		DebugMode              *bool             `json:"debug_mode"`
 	}
 
 	parsed := wire{}
@@ -185,6 +334,12 @@ func (g *GatewayConfig) UnmarshalJSON(data []byte) error {
 		return err
 	}
 
+	if parsed.HTTPSListenAddr != nil {
+		g.HTTPSListenAddr = *parsed.HTTPSListenAddr
+	}
+	if parsed.TLS != nil {
+		g.TLS = *parsed.TLS
+	}
 	if parsed.HTTPListenAddr != nil {
 		g.HTTPListenAddr = *parsed.HTTPListenAddr
 	}
@@ -213,6 +368,27 @@ func (g *GatewayConfig) UnmarshalJSON(data []byte) error {
 			return err
 		}
 		g.RequestTimeout = d
+	}
+	if len(bytes.TrimSpace(parsed.ReadHeaderTimeout)) > 0 {
+		d, err := parseSchedulerDuration(parsed.ReadHeaderTimeout, "gateway.read_header_timeout")
+		if err != nil {
+			return err
+		}
+		g.ReadHeaderTimeout = d
+	}
+	if len(bytes.TrimSpace(parsed.IdleTimeout)) > 0 {
+		d, err := parseSchedulerDuration(parsed.IdleTimeout, "gateway.idle_timeout")
+		if err != nil {
+			return err
+		}
+		g.IdleTimeout = d
+	}
+	if len(bytes.TrimSpace(parsed.ClusterListNodeTimeout)) > 0 {
+		d, err := parseSchedulerDuration(parsed.ClusterListNodeTimeout, "gateway.cluster_list_node_timeout")
+		if err != nil {
+			return err
+		}
+		g.ClusterListNodeTimeout = d
 	}
 
 	return nil
@@ -298,12 +474,17 @@ func defaultConfig(service string) Config {
 			},
 		},
 		Gateway: GatewayConfig{
-			HTTPListenAddr:      ":8080",
-			MetricsListenAddr:   ":9102",
-			SchedulerAddr:       "127.0.0.1:9090",
-			RequestTimeout:      30 * time.Second,
-			ForwardResponseSize: 4 << 20,
-			SandboxProxyDomains: []string{},
+			HTTPSListenAddr:        ":8080",
+			TLS:                    GatewayTLSConfig{Mode: "off"},
+			HTTPListenAddr:         ":8080",
+			MetricsListenAddr:      ":9102",
+			SchedulerAddr:          "127.0.0.1:9090",
+			RequestTimeout:         30 * time.Second,
+			ReadHeaderTimeout:      DefaultHTTPReadHeaderTimeout,
+			IdleTimeout:            DefaultHTTPIdleTimeout,
+			ClusterListNodeTimeout: DefaultGatewayClusterListNodeTimeout,
+			ForwardResponseSize:    4 << 20,
+			SandboxProxyDomains:    []string{},
 		},
 	}
 }
@@ -320,6 +501,10 @@ func overrideWithEnv(cfg *Config) error {
 	set("SCHEDULER_METRICS_LISTEN_ADDR", &cfg.Scheduler.MetricsListenAddr)
 	set("SCHEDULER_STRATEGY", &cfg.Scheduler.Strategy)
 	set("SCHEDULER_REDIS_ADDR", &cfg.Scheduler.RedisAddr)
+	set("GATEWAY_HTTPS_LISTEN_ADDR", &cfg.Gateway.HTTPSListenAddr)
+	// The node admin API key is a credential: pass it via env/Secret (same
+	// agentenv-auth secret the nodes use), never via config files.
+	set("SCHEDULER_NODE_ADMIN_API_KEY", &cfg.Scheduler.NodeAdminAPIKey)
 	set("GATEWAY_HTTP_LISTEN_ADDR", &cfg.Gateway.HTTPListenAddr)
 	set("GATEWAY_METRICS_LISTEN_ADDR", &cfg.Gateway.MetricsListenAddr)
 	set("GATEWAY_SCHEDULER_ADDR", &cfg.Gateway.SchedulerAddr)
@@ -361,6 +546,30 @@ func overrideWithEnv(cfg *Config) error {
 		cfg.Gateway.RequestTimeout = d
 	}
 
+	if v := strings.TrimSpace(os.Getenv("GATEWAY_READ_HEADER_TIMEOUT")); v != "" {
+		d, err := time.ParseDuration(v)
+		if err != nil {
+			return fmt.Errorf("invalid GATEWAY_READ_HEADER_TIMEOUT %q: %w", v, err)
+		}
+		cfg.Gateway.ReadHeaderTimeout = d
+	}
+
+	if v := strings.TrimSpace(os.Getenv("GATEWAY_IDLE_TIMEOUT")); v != "" {
+		d, err := time.ParseDuration(v)
+		if err != nil {
+			return fmt.Errorf("invalid GATEWAY_IDLE_TIMEOUT %q: %w", v, err)
+		}
+		cfg.Gateway.IdleTimeout = d
+	}
+
+	if v := strings.TrimSpace(os.Getenv("GATEWAY_CLUSTER_LIST_NODE_TIMEOUT")); v != "" {
+		d, err := time.ParseDuration(v)
+		if err != nil {
+			return fmt.Errorf("invalid GATEWAY_CLUSTER_LIST_NODE_TIMEOUT %q: %w", v, err)
+		}
+		cfg.Gateway.ClusterListNodeTimeout = d
+	}
+
 	if v := strings.TrimSpace(os.Getenv("GATEWAY_DEBUG_MODE")); v != "" {
 		b, err := strconv.ParseBool(v)
 		if err != nil {
@@ -385,6 +594,13 @@ func splitCommaSeparated(raw string) []string {
 }
 
 func (c *Config) applyDefaults() {
+	if c.Gateway.TLS.Mode == "" {
+		c.Gateway.TLS.Mode = "off"
+	}
+	if c.Gateway.TLS.Challenge == "" {
+		c.Gateway.TLS.Challenge = "tls-alpn-01"
+	}
+
 	if strings.TrimSpace(c.Scheduler.MetricsListenAddr) == "" {
 		c.Scheduler.MetricsListenAddr = ":9101"
 	}
@@ -402,6 +618,27 @@ func (c *Config) applyDefaults() {
 	}
 	if strings.TrimSpace(c.Gateway.MetricsListenAddr) == "" {
 		c.Gateway.MetricsListenAddr = ":9102"
+	}
+	if c.Scheduler.LeaderElection.Enabled {
+		le := &c.Scheduler.LeaderElection
+		if strings.TrimSpace(le.LeaseName) == "" {
+			le.LeaseName = "agentenv-scheduler"
+		}
+		if strings.TrimSpace(le.LeaseNamespace) == "" {
+			le.LeaseNamespace = "agentenv-system"
+		}
+		if le.LeaseDuration <= 0 {
+			le.LeaseDuration = 15 * time.Second
+		}
+		if le.RenewDeadline <= 0 {
+			le.RenewDeadline = 10 * time.Second
+		}
+		if le.RetryPeriod <= 0 {
+			le.RetryPeriod = 2 * time.Second
+		}
+		if le.SnapshotPullConcurrency <= 0 {
+			le.SnapshotPullConcurrency = 4
+		}
 	}
 }
 
@@ -436,6 +673,9 @@ func (c Config) validate(schedulerQueryOnly bool) error {
 		}
 		if c.Scheduler.BindingTTL <= 0 {
 			return errors.New("scheduler.binding_ttl must be greater than zero")
+		}
+		if c.Scheduler.LeaderElection.Enabled && schedulerQueryOnly {
+			return errors.New("scheduler.leader_election is mutually exclusive with --query-only")
 		}
 		if schedulerQueryOnly {
 			if strings.TrimSpace(c.Scheduler.RedisAddr) == "" {
@@ -473,9 +713,35 @@ func (c Config) validate(schedulerQueryOnly bool) error {
 		default:
 			return errors.New("scheduler.discovery.mode must be one of static, kubernetes")
 		}
+		if c.Scheduler.LeaderElection.Enabled {
+			le := c.Scheduler.LeaderElection
+			if strings.TrimSpace(le.LeaseName) == "" {
+				return errors.New("scheduler.leader_election.lease_name is required")
+			}
+			if strings.TrimSpace(le.LeaseNamespace) == "" {
+				return errors.New("scheduler.leader_election.lease_namespace is required")
+			}
+			// No-dual-leader timing invariant. client-go keeps an old
+			// leader serving for up to retry_period + renew_deadline after
+			// its last successful renew (wait.Until waits RetryPeriod, then
+			// polls for up to RenewDeadline); a standby may acquire
+			// lease_duration after observing that renew, and the Lease
+			// record stores the duration in whole seconds. Expiry is
+			// checked against each replica's own clock, so no synchronized
+			// clocks are required (#341 maintainer review, yingdi-shan).
+			if le.LeaseDuration.Truncate(time.Second) <= le.RenewDeadline+le.RetryPeriod {
+				return errors.New("scheduler.leader_election requires lease_duration (whole seconds) > renew_deadline + retry_period")
+			}
+			if le.RenewDeadline <= 2*le.RetryPeriod {
+				return errors.New("scheduler.leader_election requires renew_deadline > 2 * retry_period")
+			}
+		}
 	}
 	if c.Service == "gateway" {
-		if c.Gateway.HTTPListenAddr == "" {
+		if err := c.Gateway.validateTLS(); err != nil {
+			return err
+		}
+		if (c.Gateway.TLS.Mode == "" || c.Gateway.TLS.Mode == "off") && c.Gateway.HTTPListenAddr == "" {
 			return errors.New("gateway.http_listen_addr is required")
 		}
 		if c.Gateway.MetricsListenAddr == "" {
@@ -484,6 +750,132 @@ func (c Config) validate(schedulerQueryOnly bool) error {
 		if c.Gateway.SchedulerAddr == "" {
 			return errors.New("gateway.scheduler_addr is required")
 		}
+		// Zero disables the limit in net/http, so it is rejected rather than
+		// silently reopening slow-client connection exhaustion.
+		if c.Gateway.ReadHeaderTimeout <= 0 {
+			return errors.New("gateway.read_header_timeout must be greater than zero")
+		}
+		if c.Gateway.IdleTimeout <= 0 {
+			return errors.New("gateway.idle_timeout must be greater than zero")
+		}
+		// Zero would remove the limit, and one node that does not answer
+		// would again hold a cluster list until the request timeout.
+		if c.Gateway.ClusterListNodeTimeout <= 0 {
+			return errors.New("gateway.cluster_list_node_timeout must be greater than zero")
+		}
 	}
 	return nil
+}
+
+func (g GatewayConfig) validateTLS() error {
+	t := g.TLS
+	switch t.Mode {
+	case "", "off":
+		return nil
+	case "manual", "acme":
+	default:
+		return errors.New("gateway.tls.mode must be off, manual, or acme")
+	}
+	_, port, err := net.SplitHostPort(g.HTTPSListenAddr)
+	n, portErr := strconv.Atoi(port)
+	if err != nil || portErr != nil || n < 1 || n > 65535 {
+		return errors.New("gateway.https_listen_addr must contain a valid TCP port")
+	}
+	if t.Mode == "manual" {
+		if t.CertFile == "" || t.KeyFile == "" {
+			return errors.New("gateway.tls manual mode requires cert_file and key_file")
+		}
+		return nil
+	}
+	if len(t.Domains) == 0 || strings.TrimSpace(t.StorageDir) == "" {
+		return errors.New("gateway.tls acme mode requires domains and persistent storage_dir")
+	}
+	if t.CA != "" {
+		u, err := url.Parse(t.CA)
+		if err != nil || u.Scheme != "https" || u.Host == "" || u.User != nil {
+			return errors.New("gateway.tls.ca must be an HTTPS ACME directory URL")
+		}
+	}
+	switch t.Challenge {
+	case "", "tls-alpn-01":
+		if t.DNSProvider != "" || len(t.DNSConfig) != 0 {
+			return errors.New("gateway.tls.dns_provider and dns_config require challenge=dns-01")
+		}
+	case "dns-01":
+		switch t.DNSProvider {
+		case "cloudflare", "alidns", "tencentcloud", "route53":
+		default:
+			return errors.New("gateway.tls.dns_provider must be cloudflare, alidns, tencentcloud, or route53")
+		}
+		var object map[string]json.RawMessage
+		if err := json.Unmarshal(t.DNSConfig, &object); err != nil || object == nil {
+			return errors.New("gateway.tls.dns_config must be a JSON object for dns-01")
+		}
+	default:
+		return errors.New("gateway.tls.challenge must be tls-alpn-01 or dns-01")
+	}
+	ipCount := 0
+	for _, name := range t.Domains {
+		if ip, err := netip.ParseAddr(name); err == nil {
+			ipCount++
+			if ipCount > 1 {
+				return errors.New("gateway.tls.domains supports one IP per listener (IP clients do not send SNI); DNS names may be combined with that IP")
+			}
+			if !publicCertificateIP(ip) {
+				return fmt.Errorf("gateway.tls.domains contains non-public or special-purpose IP %q; use manual mode for local certificates", name)
+			}
+			if t.Challenge == "dns-01" {
+				return errors.New("gateway.tls IP certificates require tls-alpn-01; DNS-01 cannot validate IP addresses")
+			}
+			continue
+		}
+		domain := strings.TrimPrefix(name, "*.")
+		if !validCertificateDomain(domain) {
+			return fmt.Errorf("gateway.tls.domains contains invalid DNS name %q (use manual mode for local IP certificates)", name)
+		}
+		if strings.HasPrefix(name, "*.") && t.Challenge != "dns-01" {
+			return errors.New("gateway.tls wildcard domains require challenge=dns-01")
+		}
+	}
+	return nil
+}
+
+func validCertificateDomain(name string) bool {
+	if len(name) > 253 || !strings.Contains(name, ".") || net.ParseIP(name) != nil {
+		return false
+	}
+	for _, label := range strings.Split(name, ".") {
+		if len(label) == 0 || len(label) > 63 || label[0] == '-' || label[len(label)-1] == '-' {
+			return false
+		}
+		for _, c := range label {
+			if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '-') {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// Conservative public-IP policy: exclude special-purpose ranges, including
+// documentation, benchmarking and transition addresses.
+// Reference: IANA IPv4/IPv6 Special-Purpose Address Registries (2025-10-09).
+func publicCertificateIP(ip netip.Addr) bool {
+	if ip.Zone() != "" || ip.Is4In6() || !ip.IsGlobalUnicast() || ip.IsPrivate() {
+		return false
+	}
+	blocked := []string{
+		"0.0.0.0/8", "100.64.0.0/10", "192.0.0.0/24", "192.0.2.0/24",
+		"192.88.99.0/24", "198.18.0.0/15", "198.51.100.0/24", "203.0.113.0/24", "240.0.0.0/4",
+		"2001::/23", "2001:db8::/32", "2002::/16", "3fff::/20",
+	}
+	if ip.Is6() && !netip.MustParsePrefix("2000::/3").Contains(ip) {
+		return false
+	}
+	for _, prefix := range blocked {
+		if netip.MustParsePrefix(prefix).Contains(ip) {
+			return false
+		}
+	}
+	return true
 }

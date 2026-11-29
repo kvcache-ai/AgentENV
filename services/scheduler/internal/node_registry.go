@@ -16,16 +16,25 @@ type NodeRegistry interface {
 	Snapshot(allowLingering bool) []Node
 	Contains(node Node) bool
 	Resolve(nodeID string) (Node, bool)
-	Heartbeat(req *schedulerv1.HeartbeatRequest, now time.Time) (Node, string, error)
+	// Ingest applies a heartbeat or pulled report only when it was captured
+	// no earlier than the node's latest report: check and update are one
+	// locked step, so a heartbeat landing mid-ingest always wins. applied is
+	// false when the report was stale and nothing was ingested (#341 review,
+	// guozy18). The wire timestamp stays millisecond-truncated; freshness is
+	// arbitrated on a full-precision ingest time kept alongside the record.
+	// deliverIntersection must be false for pulls: their response is
+	// discarded, so marking the one-shot CPU intersection as delivered
+	// would starve the node's next real heartbeat (#341 review,
+	// yingdi-shan).
+	Ingest(req *schedulerv1.HeartbeatRequest, fetchedAt time.Time, now time.Time, deliverIntersection bool) (node Node, cpuConfigJSON string, applied bool, err error)
 	ListObserved(clusterID string, now time.Time) []*schedulerv1.ObservedNode
 	ListP2pPeers(clusterID string, backend string, excludeNodeID string, now time.Time) []*schedulerv1.P2PPeer
 	FilterP2pPeers(clusterID string, backend string, nodeIDs []string, excludeNodeID string, now time.Time) []*schedulerv1.P2PPeer
 	GetObserved(nodeID string, clusterID string, now time.Time) (*schedulerv1.ObservedNode, bool)
-	// PeekObserved returns the latest heartbeat-reported NodeSnapshot for a node.
-	// Unlike GetObserved, it does not derive status from discovery state or TTL,
-	// and returns only the raw snapshot suitable for scheduling decisions.
+	// SchedulingSnapshot returns a copy of the resource counters from the latest
+	// heartbeat-reported NodeSnapshot for a node.
 	// Returns nil if the node has never sent a heartbeat.
-	PeekObserved(nodeID string) *schedulerv1.NodeSnapshot
+	SchedulingSnapshot(nodeID string) *SchedulingSnapshot
 	UnregisterObserved(nodeID string, serviceInstanceID string) error
 }
 
@@ -39,6 +48,11 @@ type observedNodeRecord struct {
 	node        *schedulerv1.ObservedNode
 	p2pEndpoint *schedulerv1.P2PEndpoint
 	reportTTL   time.Duration
+	// lastReportAt is the full-precision time this record was ingested.
+	// LastSeenUnixMs on the proto stays millisecond-truncated for wire
+	// compatibility, so pull-vs-heartbeat freshness is arbitrated here
+	// instead (#341 review, guozy18).
+	lastReportAt time.Time
 }
 
 type AtomicNodeRegistry struct {
@@ -49,6 +63,14 @@ type AtomicNodeRegistry struct {
 	observed         map[string]observedNodeRecord
 	cpuIntersection  map[string]string
 	intersectionSent map[string]bool
+	// sortedNodes holds the nodes of nodesByID ordered by ID. Set sorts them
+	// once per discovery update, so Snapshot does not sort on every Schedule.
+	sortedNodes []Node
+	// cpuConfigNodes counts, for each cluster, the observed nodes that report
+	// each distinct CPU configuration. Nodes on the same hardware report the
+	// same text, so the intersection reads the keys of this map and its cost
+	// follows the number of distinct configurations, not the node count.
+	cpuConfigNodes map[string]map[string]int
 }
 
 func NewAtomicNodeRegistry(nodes []Node, observedTTL time.Duration) *AtomicNodeRegistry {
@@ -64,26 +86,25 @@ func NewAtomicNodeRegistry(nodes []Node, observedTTL time.Duration) *AtomicNodeR
 		observed:         make(map[string]observedNodeRecord),
 		cpuIntersection:  make(map[string]string),
 		intersectionSent: make(map[string]bool),
+		cpuConfigNodes:   make(map[string]map[string]int),
 	}
 	registry.Set(nodes, nil)
 	return registry
 }
 
-// Snapshot returns discovered nodes filtered by their derived status.
-// See NodeStatus in scheduler.proto for the full status derivation table.
+// Snapshot returns the discovered nodes in a new slice sorted by ID, without
+// lingering nodes unless allowLingering is true. Round robin depends on this
+// stable order.
 func (r *AtomicNodeRegistry) Snapshot(allowLingering bool) []Node {
 	r.mu.RLock()
-	result := make([]Node, 0, len(r.nodesByID))
-	for _, node := range r.nodesByID {
+	result := make([]Node, 0, len(r.sortedNodes))
+	for _, node := range r.sortedNodes {
 		if r.lingeringIDs[node.ID] && !allowLingering {
 			continue
 		}
 		result = append(result, node)
 	}
 	r.mu.RUnlock()
-	sort.Slice(result, func(i, j int) bool {
-		return result[i].ID < result[j].ID
-	})
 	return result
 }
 
@@ -112,6 +133,14 @@ func (r *AtomicNodeRegistry) Set(active []Node, lingering []Node) {
 		byID[node.ID] = node
 	}
 
+	sorted := make([]Node, 0, len(byID))
+	for _, node := range byID {
+		sorted = append(sorted, node)
+	}
+	sort.Slice(sorted, func(i, j int) bool {
+		return sorted[i].ID < sorted[j].ID
+	})
+
 	lIDs := make(map[string]bool, len(lingering))
 	for _, node := range lingering {
 		lIDs[node.ID] = true
@@ -120,6 +149,7 @@ func (r *AtomicNodeRegistry) Set(active []Node, lingering []Node) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.nodesByID = byID
+	r.sortedNodes = sorted
 	r.lingeringIDs = lIDs
 	affectedClusters := make(map[string]struct{})
 	for nodeID, record := range r.observed {
@@ -129,6 +159,7 @@ func (r *AtomicNodeRegistry) Set(active []Node, lingering []Node) {
 		if clusterID := record.node.GetClusterId(); clusterID != "" {
 			affectedClusters[clusterID] = struct{}{}
 		}
+		r.removeCpuConfigNodeLocked(record)
 		delete(r.observed, nodeID)
 		delete(r.intersectionSent, nodeID)
 	}
@@ -138,19 +169,40 @@ func (r *AtomicNodeRegistry) Set(active []Node, lingering []Node) {
 }
 
 func (r *AtomicNodeRegistry) Heartbeat(req *schedulerv1.HeartbeatRequest, now time.Time) (Node, string, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.heartbeatLocked(req, now, true)
+}
+
+func (r *AtomicNodeRegistry) Ingest(req *schedulerv1.HeartbeatRequest, fetchedAt time.Time, now time.Time, deliverIntersection bool) (Node, string, bool, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if rec, ok := r.observed[req.GetNodeId()]; ok && rec.lastReportAt.After(fetchedAt) {
+		// Stale pull: the node already reported something captured after
+		// this data. Leave the newer observation untouched; the caller must
+		// skip the roster reconcile too.
+		return Node{}, "", false, nil
+	}
+	node, cpuConfigJSON, err := r.heartbeatLocked(req, now, deliverIntersection)
+	if err != nil {
+		return Node{}, "", false, err
+	}
+	return node, cpuConfigJSON, true, nil
+}
+
+func (r *AtomicNodeRegistry) heartbeatLocked(req *schedulerv1.HeartbeatRequest, now time.Time, deliverIntersection bool) (Node, string, error) {
 	nowMs := now.UTC().UnixMilli()
 
 	machineInfo := cloneMachineInfo(req.GetMachineInfo())
 
-	r.mu.Lock()
-	defer r.mu.Unlock()
 	node, ok := r.nodesByID[req.GetNodeId()]
 	if !ok {
 		return Node{}, "", ErrNodeNotInRegistry
 	}
 
 	prevCPU, existed := "", false
-	if prev, ok := r.observed[req.GetNodeId()]; ok {
+	prev, ok := r.observed[req.GetNodeId()]
+	if ok {
 		existed = true
 		prevCPU = prev.node.GetMachineInfo().GetCpuConfigJson()
 		if machineInfo != nil && machineInfo.CpuConfigJson == "" {
@@ -170,8 +222,9 @@ func (r *AtomicNodeRegistry) Heartbeat(req *schedulerv1.HeartbeatRequest, now ti
 			LastSeenUnixMs:    nowMs,
 			Snapshot:          cloneSnapshot(req.GetSnapshot()),
 		},
-		p2pEndpoint: cloneP2PEndpoint(req.GetP2PEndpoint()),
-		reportTTL:   r.observedTTL,
+		p2pEndpoint:  cloneP2PEndpoint(req.GetP2PEndpoint()),
+		reportTTL:    r.observedTTL,
+		lastReportAt: now,
 	}
 	if record.node.Snapshot.GetReportedAtUnixMs() == 0 {
 		record.node.Snapshot.ReportedAtUnixMs = nowMs
@@ -180,10 +233,17 @@ func (r *AtomicNodeRegistry) Heartbeat(req *schedulerv1.HeartbeatRequest, now ti
 		record.node.Snapshot.Status = schedulerv1.NodeStatus_NODE_STATUS_CONNECTING
 	}
 
+	clusterID := req.GetClusterId()
+	cpuConfigChanged := machineInfo.GetCpuConfigJson() != prevCPU
+	if !existed || cpuConfigChanged || prev.node.GetClusterId() != clusterID {
+		if existed {
+			r.removeCpuConfigNodeLocked(prev)
+		}
+		r.addCpuConfigNodeLocked(record)
+	}
 	r.observed[req.GetNodeId()] = record
 
-	clusterID := req.GetClusterId()
-	if !existed || (machineInfo != nil && machineInfo.GetCpuConfigJson() != prevCPU) {
+	if !existed || (machineInfo != nil && cpuConfigChanged) {
 		r.invalidateIntersectionLocked(clusterID)
 	}
 	if _, computed := r.cpuIntersection[clusterID]; !computed {
@@ -195,8 +255,13 @@ func (r *AtomicNodeRegistry) Heartbeat(req *schedulerv1.HeartbeatRequest, now ti
 	}
 
 	if intersection, ok := r.cpuIntersection[clusterID]; ok && !r.intersectionSent[req.GetNodeId()] {
-		r.intersectionSent[req.GetNodeId()] = true
-		return node, intersection, nil
+		// A discarded response must not count as delivered: pulls leave the
+		// one-shot intersection pending for the node's next real heartbeat
+		// (#341 review, yingdi-shan).
+		if deliverIntersection {
+			r.intersectionSent[req.GetNodeId()] = true
+			return node, intersection, nil
+		}
 	}
 	return node, "", nil
 }
@@ -224,15 +289,45 @@ func (r *AtomicNodeRegistry) allConfigsReadyLocked(clusterID string) bool {
 	return total > 0 && withConfig == total
 }
 
+// addCpuConfigNodeLocked counts the node of record under its CPU
+// configuration. A node without a configuration is not counted.
+func (r *AtomicNodeRegistry) addCpuConfigNodeLocked(record observedNodeRecord) {
+	cpuConfigJSON := record.node.GetMachineInfo().GetCpuConfigJson()
+	if cpuConfigJSON == "" {
+		return
+	}
+	clusterID := record.node.GetClusterId()
+	if r.cpuConfigNodes[clusterID] == nil {
+		r.cpuConfigNodes[clusterID] = make(map[string]int)
+	}
+	r.cpuConfigNodes[clusterID][cpuConfigJSON]++
+}
+
+// removeCpuConfigNodeLocked reverses addCpuConfigNodeLocked for a record that
+// is about to be replaced or removed.
+func (r *AtomicNodeRegistry) removeCpuConfigNodeLocked(record observedNodeRecord) {
+	cpuConfigJSON := record.node.GetMachineInfo().GetCpuConfigJson()
+	if cpuConfigJSON == "" {
+		return
+	}
+	clusterID := record.node.GetClusterId()
+	nodes := r.cpuConfigNodes[clusterID]
+	if nodes[cpuConfigJSON] > 1 {
+		nodes[cpuConfigJSON]--
+		return
+	}
+	delete(nodes, cpuConfigJSON)
+	if len(nodes) == 0 {
+		delete(r.cpuConfigNodes, clusterID)
+	}
+}
+
 func (r *AtomicNodeRegistry) computeIntersectionLocked(clusterID string) string {
-	var jsons []string
-	for _, rec := range r.observed {
-		if rec.node.GetClusterId() != clusterID {
-			continue
-		}
-		if j := rec.node.GetMachineInfo().GetCpuConfigJson(); j != "" {
-			jsons = append(jsons, j)
-		}
+	// Identical configurations intersect to the same result as one of them,
+	// so each distinct configuration is parsed once.
+	jsons := make([]string, 0, len(r.cpuConfigNodes[clusterID]))
+	for cpuConfigJSON := range r.cpuConfigNodes[clusterID] {
+		jsons = append(jsons, cpuConfigJSON)
 	}
 	result, err := IntersectCpuConfigs(jsons)
 	if err != nil {
@@ -331,7 +426,7 @@ func (r *AtomicNodeRegistry) GetObserved(nodeID string, clusterID string, now ti
 	return r.deriveObservedNodeViewLocked(record, nowMs), true
 }
 
-func (r *AtomicNodeRegistry) PeekObserved(nodeID string) *schedulerv1.NodeSnapshot {
+func (r *AtomicNodeRegistry) SchedulingSnapshot(nodeID string) *SchedulingSnapshot {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	record, ok := r.observed[nodeID]
@@ -342,7 +437,19 @@ func (r *AtomicNodeRegistry) PeekObserved(nodeID string) *schedulerv1.NodeSnapsh
 	if snapshot == nil {
 		return nil
 	}
-	return cloneSnapshot(snapshot)
+	return &SchedulingSnapshot{
+		AllocatedCpu:               snapshot.GetAllocatedCpu(),
+		AllocatedMemoryBytes:       snapshot.GetAllocatedMemoryBytes(),
+		CpuPercent:                 snapshot.GetCpuPercent(),
+		CpuCount:                   snapshot.GetCpuCount(),
+		MemoryUsedBytes:            snapshot.GetMemoryUsedBytes(),
+		MemoryTotalBytes:           snapshot.GetMemoryTotalBytes(),
+		SandboxCount:               snapshot.GetSandboxCount(),
+		SandboxStartingCount:       snapshot.GetSandboxStartingCount(),
+		PausedSandboxCount:         snapshot.GetPausedSandboxCount(),
+		PausedAllocatedCpu:         snapshot.GetPausedAllocatedCpu(),
+		PausedAllocatedMemoryBytes: snapshot.GetPausedAllocatedMemoryBytes(),
+	}
 }
 
 func (r *AtomicNodeRegistry) UnregisterObserved(nodeID string, serviceInstanceID string) error {
@@ -358,6 +465,7 @@ func (r *AtomicNodeRegistry) UnregisterObserved(nodeID string, serviceInstanceID
 	}
 
 	clusterID := record.node.GetClusterId()
+	r.removeCpuConfigNodeLocked(record)
 	delete(r.observed, nodeID)
 	r.invalidateIntersectionLocked(clusterID)
 	return nil

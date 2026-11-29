@@ -8,7 +8,7 @@ use anyhow::{bail, Context, Result};
 use firecracker_client::models::drive::IoEngine;
 use firecracker_client::models::instance_action_info::ActionType;
 use firecracker_client::models::vm::State as VmState;
-use firecracker_client::models::{mmds_config::Version as MmdsVersion, MmdsConfig};
+use firecracker_client::models::{mmds_config::Version as MmdsVersion, MmdsConfig, PartialDrive};
 use firecracker_client::models::{
     Balloon, BootSource, DirtyMemoryRanges, Drive, InstanceActionInfo, Logger,
     MachineConfiguration, MemoryBackend, NetworkInterface, NetworkOverride, RateLimiter,
@@ -85,31 +85,18 @@ impl FirecrackerInstance {
             "spawning firecracker process"
         );
 
+        let netns = netns
+            .map(|netns_path| {
+                fs::File::open(netns_path).with_context(|| {
+                    format!(
+                        "open Firecracker network namespace {}",
+                        netns_path.display()
+                    )
+                })
+            })
+            .transpose()?;
+
         let mut cmd = Command::new(&firecracker_binary);
-        if let Some(netns_path) = netns {
-            let netns = fs::File::open(netns_path).with_context(|| {
-                format!(
-                    "open Firecracker network namespace {}",
-                    netns_path.display()
-                )
-            })?;
-            // SAFETY: the closure only calls setns, which is safe between fork
-            // and exec, and owns the namespace fd until the child is spawned.
-            unsafe {
-                cmd.pre_exec(move || {
-                    let rc = libc::setns(netns.as_raw_fd(), libc::CLONE_NEWNET);
-                    if rc == 0 {
-                        Ok(())
-                    } else {
-                        Err(std::io::Error::last_os_error())
-                    }
-                });
-            }
-        }
-        // Register this after setns: entering the namespace requires
-        // CAP_SYS_ADMIN. The empty slice intentionally drops all capabilities
-        // from Firecracker itself.
-        crate::privileges::configure_tokio_command_capabilities(&mut cmd, &[]);
         cmd.process_group(0);
 
         cmd.arg("--api-sock")
@@ -130,7 +117,19 @@ impl FirecrackerInstance {
 
         cmd.stdout(stdout).stderr(stderr);
 
-        let child = cmd.spawn().context("failed to spawn firecracker")?;
+        let child = crate::privileges::spawn_tokio_command_scoped(cmd, &[], move || {
+            if let Some(netns) = netns {
+                // SAFETY: `netns` is an open network namespace descriptor and
+                // this short-lived launcher thread has not spawned a child yet.
+                let rc = unsafe { libc::setns(netns.as_raw_fd(), libc::CLONE_NEWNET) };
+                if rc != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+            }
+            Ok(())
+        })
+        .await
+        .context("failed to spawn firecracker")?;
         trace!("firecracker process spawned");
 
         // Set oom_score_adj to maximum (1000) so the firecracker process is
@@ -146,7 +145,10 @@ impl FirecrackerInstance {
         Ok(())
     }
 
-    /// Waits for the Firecracker API socket to become available.
+    /// Waits for the Firecracker API socket to accept connections.
+    ///
+    /// The socket path appears at `bind()`, before Firecracker calls
+    /// `listen()`; connecting in that window fails with `ECONNREFUSED`.
     pub async fn wait_for_ready(
         &mut self,
         timeout: Duration,
@@ -159,14 +161,17 @@ impl FirecrackerInstance {
             "waiting for firecracker api socket"
         );
         let start = Instant::now();
-        while !self.socket_path.exists() {
+        while tokio::net::UnixStream::connect(&self.socket_path)
+            .await
+            .is_err()
+        {
             if let Some(process) = self.process.as_mut() {
                 if let Some(status) = process
                     .try_wait()
                     .context("check firecracker process status")?
                 {
                     bail!(
-                        "firecracker exited before its API socket appeared at {} (status: {status}); stderr: {}",
+                        "firecracker exited before its API socket accepted connections at {} (status: {status}); stderr: {}",
                         self.socket_path.display(),
                         self.stderr_summary()
                     );
@@ -174,7 +179,7 @@ impl FirecrackerInstance {
             }
             if start.elapsed() > timeout {
                 bail!(
-                    "firecracker api socket did not appear at {} within {} ms; stderr: {}",
+                    "firecracker api socket did not accept connections at {} within {} ms; stderr: {}",
                     self.socket_path.display(),
                     timeout.as_millis(),
                     self.stderr_summary()
@@ -311,7 +316,10 @@ impl FirecrackerInstance {
     ///
     /// `is_root_device` must be `true` for the boot rootfs drive and `false`
     /// for any non-root extra drive. This API is only used during the
-    /// pre-boot configuration phase.
+    /// pre-boot configuration phase. `rate_limiter` attaches a pre-boot limiter
+    /// so throttling is in force from the guest's first I/O (a post-start PATCH
+    /// would leave a brief unthrottled window).
+    #[allow(clippy::too_many_arguments)]
     pub async fn add_drive(
         &self,
         drive_id: &str,
@@ -320,17 +328,45 @@ impl FirecrackerInstance {
         read_only: bool,
         direct: bool,
         io_engine: IoEngine,
+        rate_limiter: Option<Box<RateLimiter>>,
     ) -> Result<()> {
         let mut drive = Drive::new(drive_id.to_string(), is_root_device);
         drive.path_on_host = Some(path_on_host.to_string_lossy().into_owned());
         drive.is_read_only = Some(read_only);
         drive.direct = Some(direct);
         drive.io_engine = Some(io_engine);
+        drive.rate_limiter = rate_limiter;
         let path = format!("/drives/{}", drive_id);
         self.client
             .request_no_content(Method::PUT, &path, Some(&drive))
             .await
             .with_context(|| format!("Failed to add/update drive {}", drive_id))
+    }
+
+    /// Updates the rate limiter on a running VM's drive via PATCH.
+    pub async fn patch_drive_rate_limiter(
+        &self,
+        drive_id: &str,
+        rate_limiter: Box<RateLimiter>,
+    ) -> Result<()> {
+        let mut partial = PartialDrive::new(drive_id.to_string());
+        partial.rate_limiter = Some(rate_limiter);
+        let path = format!("/drives/{}", drive_id);
+        self.client
+            .request_no_content(Method::PATCH, &path, Some(&partial))
+            .await
+            .with_context(|| format!("Failed to patch rate limiter on drive {}", drive_id))
+    }
+
+    /// Updates the host backing path for a drive on a loaded snapshot.
+    pub async fn patch_drive_path(&self, drive_id: &str, path_on_host: &Path) -> Result<()> {
+        let mut partial = PartialDrive::new(drive_id.to_string());
+        partial.path_on_host = Some(path_on_host.to_string_lossy().into_owned());
+        let path = format!("/drives/{}", drive_id);
+        self.client
+            .request_no_content(Method::PATCH, &path, Some(&partial))
+            .await
+            .with_context(|| format!("Failed to patch host path on drive {}", drive_id))
     }
 
     /// Adds a network interface.
@@ -431,21 +467,6 @@ impl FirecrackerInstance {
             .context("Failed to resume microVM")
     }
 
-    /// Creates a snapshot of the microVM.
-    #[tracing::instrument(skip(self), fields(snapshot_path = %snapshot_path.display(), mem_file_path = %mem_file_path.display()))]
-    pub async fn create_snapshot(&self, snapshot_path: &Path, mem_file_path: &Path) -> Result<()> {
-        let mut params = SnapshotCreateParams::new(snapshot_path.to_string_lossy().into_owned());
-        params.mem_file_path = Some(mem_file_path.to_string_lossy().into_owned());
-        // create diff snapshot, when not enable kvm dirty tracking, it will use mincore
-        // internally, to get the present pages and dump as a sparse file.
-        params.snapshot_type =
-            Some(firecracker_client::models::snapshot_create_params::SnapshotType::Diff);
-        self.client
-            .request_no_content(Method::PUT, "/snapshot/create", Some(&params))
-            .await
-            .context("Failed to create snapshot")
-    }
-
     /// Creates a diff snapshot containing VM state only.
     ///
     /// The memory data path is handled by AgentENV through dirty memory ranges.
@@ -511,6 +532,7 @@ impl FirecrackerInstance {
         mem_backend_path: &Path,
         network_overrides: &[(&str, &str)],
         resume_vm: bool,
+        track_dirty_pages: bool,
     ) -> Result<()> {
         let snapshot_path = self.resolve_host_path(snapshot_path);
         let mut params = SnapshotLoadParams::new(snapshot_path.to_string_lossy().into_owned());
@@ -519,6 +541,7 @@ impl FirecrackerInstance {
             mem_backend_path.to_string_lossy().into_owned(),
         )));
         params.resume_vm = Some(resume_vm);
+        params.track_dirty_pages = Some(track_dirty_pages);
         if !network_overrides.is_empty() {
             params.network_overrides = Some(
                 network_overrides
@@ -618,23 +641,39 @@ mod tests {
             .await
             .expect_err("missing socket should time out");
 
-        assert!(err.to_string().contains("did not appear"));
+        assert!(err.to_string().contains("did not accept connections"));
     }
 
     #[tokio::test]
-    async fn wait_for_ready_succeeds_when_socket_file_appears() -> Result<()> {
+    async fn wait_for_ready_waits_for_listening_socket() -> Result<()> {
+        let temp = tempdir()?;
+        let mut instance = FirecrackerInstance::new(temp.path().to_path_buf());
+        // A path that exists but refuses connections is not ready.
+        fs::write(&instance.socket_path, b"not a socket")?;
+
+        let err = instance
+            .wait_for_ready(Duration::from_millis(30), Duration::from_millis(10))
+            .await
+            .expect_err("non-listening socket path should time out");
+        assert!(err.to_string().contains("did not accept connections"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn wait_for_ready_succeeds_when_socket_listens() -> Result<()> {
         let temp = tempdir()?;
         let mut instance = FirecrackerInstance::new(temp.path().to_path_buf());
         let socket_path = instance.socket_path.clone();
 
-        tokio::spawn(async move {
+        let listener = tokio::spawn(async move {
             tokio::time::sleep(Duration::from_millis(20)).await;
-            fs::write(&socket_path, b"socket").expect("create socket marker");
+            tokio::net::UnixListener::bind(&socket_path).expect("bind socket")
         });
 
         instance
-            .wait_for_ready(Duration::from_millis(100), Duration::from_millis(10))
+            .wait_for_ready(Duration::from_millis(1000), Duration::from_millis(10))
             .await?;
+        drop(listener.await?);
         Ok(())
     }
 
@@ -728,12 +767,12 @@ mod tests {
         let instance = FirecrackerInstance::new(temp.path().to_path_buf());
 
         assert_eq!(
-            instance.resolve_host_path(Path::new("mem.bin")),
-            temp.path().join("mem.bin")
+            instance.resolve_host_path(Path::new("vm_state.bin")),
+            temp.path().join("vm_state.bin")
         );
         assert_eq!(
-            instance.resolve_host_path(Path::new("/tmp/mem.bin")),
-            PathBuf::from("/tmp/mem.bin")
+            instance.resolve_host_path(Path::new("/tmp/vm_state.bin")),
+            PathBuf::from("/tmp/vm_state.bin")
         );
 
         Ok(())

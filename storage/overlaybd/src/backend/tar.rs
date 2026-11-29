@@ -1,4 +1,6 @@
-use crate::io::virtual_file::{IoCtx, LocalBoxFuture, VirtualFile};
+use crate::io::virtual_file::VirtualFile;
+#[cfg(feature = "io-uring")]
+use crate::io::virtual_file::{IoCtx, LocalBoxFuture};
 use anyhow::{ensure, Context, Result};
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -158,6 +160,7 @@ impl VirtualFile for TarFile {
         Ok(written)
     }
 
+    #[cfg(feature = "io-uring")]
     fn read_at_with_ctx<'a>(
         &'a self,
         ctx: IoCtx<'a>,
@@ -176,6 +179,7 @@ impl VirtualFile for TarFile {
         })
     }
 
+    #[cfg(feature = "io-uring")]
     fn read_at_into_with_ctx<'a>(
         &'a self,
         ctx: IoCtx<'a>,
@@ -194,6 +198,7 @@ impl VirtualFile for TarFile {
         })
     }
 
+    #[cfg(feature = "io-uring")]
     fn write_at_with_ctx<'a>(
         &'a self,
         ctx: IoCtx<'a>,
@@ -213,6 +218,7 @@ impl VirtualFile for TarFile {
         })
     }
 
+    #[cfg(feature = "io-uring")]
     fn write_bytes_at_with_ctx<'a>(
         &'a self,
         ctx: IoCtx<'a>,
@@ -476,13 +482,13 @@ impl TarHeader {
 
     fn crc_calc(&self) -> u64 {
         let mut sum = 0u64;
-        for idx in 0..T_BLOCKSIZE_USIZE {
-            sum = sum.saturating_add(u64::from(self.raw[idx]));
+        for byte in self.raw {
+            sum = sum.saturating_add(u64::from(byte));
         }
-        for idx in 148..156 {
+        for &byte in &self.raw[148..156] {
             sum = sum
                 .saturating_add(u64::from(b' '))
-                .saturating_sub(u64::from(self.raw[idx]));
+                .saturating_sub(u64::from(byte));
         }
         sum
     }
@@ -492,10 +498,10 @@ impl TarHeader {
         for byte in self.raw {
             sum = sum.saturating_add(i64::from(byte as i8));
         }
-        for idx in 148..156 {
+        for &byte in &self.raw[148..156] {
             sum = sum
                 .saturating_add(i64::from(b' ' as i8))
-                .saturating_sub(i64::from(self.raw[idx] as i8));
+                .saturating_sub(i64::from(byte as i8));
         }
         sum
     }

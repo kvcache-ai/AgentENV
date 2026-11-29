@@ -1,10 +1,11 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{
     atomic::{AtomicU64, Ordering},
     Arc,
 };
 use std::time::{Duration, SystemTime};
 
+use anyhow::Context;
 use tokio::sync::{broadcast, oneshot, watch, Mutex, OnceCell, RwLock};
 use tokio::time::MissedTickBehavior;
 use tracing::{debug, info, trace, warn};
@@ -14,12 +15,15 @@ use crate::image::cache::{
     local_image_services_from_global_config, RuntimeImageOwner, RuntimeImageRefs,
 };
 use crate::sandbox::{
-    CustomExtensionClient, CustomExtensionParams, FirecrackerSandboxFactory, FreshSandboxBuildSpec,
-    PausedSandboxState, RuntimeArtifactSet, SandboxBackend, SandboxBackendFactory,
-    SandboxLaunchConfig, SandboxNetworkPolicy, SandboxRuntimeInfo,
+    CustomExtensionClient, CustomExtensionParams, EnvdAccessToken, EnvdApi,
+    FirecrackerSandboxFactory, FreshSandboxBuildSpec, PausedSandboxState, RuntimeArtifactSet,
+    SandboxAccessTokenGenerator, SandboxBackend, SandboxBackendFactory, SandboxCaptureError,
+    SandboxForkSpec, SandboxLaunchConfig, SandboxLogEntry, SandboxNetworkPolicy,
+    SandboxRuntimeInfo,
 };
 use crate::snapshot::SnapshotRuntimeVersions;
 use crate::types::{bytes_to_mib_ceil, SandboxId, SandboxResources};
+use crate::volume::VolumeManager;
 
 use super::launch_plan::{CreateLaunchSource, LaunchPlan};
 use super::metrics::{
@@ -29,18 +33,38 @@ use super::persistence::{DisabledSandboxPersister, FileBackedSandboxPersister, S
 use super::proxy::{ProxyLookupResult, ProxyRoute, ProxyRouteTable, ProxyTarget};
 use super::store::*;
 use super::types::{
-    CreateSandboxRequest, SandboxLaunchSource, SandboxLifecycleEvent, SandboxLifecycleEventType,
-    SandboxState, SnapshotCaptureResult,
+    CreateSandboxRequest, SandboxForkChildSpec, SandboxLaunchSource, SandboxLifecycleEvent,
+    SandboxLifecycleEventType, SandboxState, SnapshotCaptureResult,
 };
 use super::{OrchestratorError, Result, SandboxForkOutcome, SandboxOperation};
 
+#[path = "sandbox_metrics.rs"]
+mod sandbox_metrics;
+use crate::logging::LogLevel;
+use crate::sandbox::logs::log_query_window;
+use sandbox_metrics::SandboxMetrics;
+
 type SandboxHandle = Arc<Mutex<Box<dyn SandboxBackend>>>;
+#[derive(Default)]
+enum DeleteProgress {
+    #[default]
+    Capture,
+    Stop {
+        capture_failed: bool,
+    },
+    Release {
+        capture_failed: bool,
+    },
+    Done,
+}
 
 /// Maximum time to wait for a sandbox to leave a transitional state.
 /// Guards against indefinite blocking when a sandbox's in-progress operation
 /// never completes (e.g. the task holding the state panics without rolling back).
 const WAIT_TRANSITION_TIMEOUT: Duration = Duration::from_secs(60);
 const SANDBOX_EVENT_CHANNEL_CAPACITY: usize = 1024;
+const MAX_SANDBOX_LOG_LIMIT: usize = 1000;
+const SANDBOX_LOG_QUERY_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Debug)]
 enum ShutdownOutcome {
@@ -95,15 +119,20 @@ pub struct Orchestrator<
     factory: F,
     persister: P,
     sandboxes: RwLock<HashMap<SandboxId, SandboxHandle>>,
+    template_build_ids: RwLock<HashSet<SandboxId>>,
+    deletions: Mutex<HashMap<SandboxId, Arc<Mutex<DeleteProgress>>>>,
     proxy_routes: RwLock<ProxyRouteTable>,
     next_proxy_route_version: AtomicU64,
     counters: OrchestratorCounters,
+    sandbox_metrics: Mutex<SandboxMetrics>,
     sandbox_event_tx: broadcast::Sender<SandboxLifecycleEvent>,
     default_sandbox_timeout: Duration,
     is_shutting_down: std::sync::atomic::AtomicBool,
     shutdown_tx: watch::Sender<bool>,
     shutdown_outcome: OnceCell<ShutdownOutcome>,
     image_refs: Arc<dyn RuntimeImageRefs>,
+    access_tokens: SandboxAccessTokenGenerator,
+    volume_manager: Option<Arc<VolumeManager>>,
 }
 
 impl Orchestrator<InMemoryMetadataStore, FirecrackerSandboxFactory, DisabledSandboxPersister> {
@@ -127,8 +156,24 @@ where
         let store = InMemoryMetadataStore::new();
         let persister = FileBackedSandboxPersister::new(
             config.orchestrator.persisted_sandbox_store_path.clone(),
+            config.virtualization_mode,
         );
         Self::new(store, factory, persister).await
+    }
+
+    pub async fn with_file_backed_store_factory_and_volumes(
+        factory: F,
+        volume_manager: Arc<VolumeManager>,
+    ) -> Result<Arc<Self>> {
+        let config = ConfigManager::global_config();
+        let store = InMemoryMetadataStore::new();
+        let persister = FileBackedSandboxPersister::new(
+            config.orchestrator.persisted_sandbox_store_path.clone(),
+            config.virtualization_mode,
+        );
+        let image_refs = local_image_services_from_global_config().runtime_refs;
+        Self::new_inner_with_volumes(store, factory, persister, image_refs, Some(volume_manager))
+            .await
     }
 }
 
@@ -149,6 +194,16 @@ where
         persister: P,
         image_refs: Arc<dyn RuntimeImageRefs>,
     ) -> Result<Arc<Self>> {
+        Self::new_inner_with_volumes(store, factory, persister, image_refs, None).await
+    }
+
+    async fn new_inner_with_volumes(
+        store: S,
+        factory: F,
+        persister: P,
+        image_refs: Arc<dyn RuntimeImageRefs>,
+        volume_manager: Option<Arc<VolumeManager>>,
+    ) -> Result<Arc<Self>> {
         let app_config = ConfigManager::global_config();
         let config = &app_config.orchestrator;
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -158,6 +213,12 @@ where
         // Restore persisted sandboxes from the previous run, keeping the paused
         // ones (with their state) for the paused-protection reconcile below.
         let persisted = persister.load_all(&factory).await?;
+        let managed_seed_must_exist = persisted_sandboxes_require_managed_seed(&persisted);
+        let access_tokens = tokio::task::spawn_blocking(move || {
+            SandboxAccessTokenGenerator::load_or_create(app_config, managed_seed_must_exist)
+        })
+        .await
+        .context("join sandbox access-token seed loader")??;
         let restored_paused: Vec<(SandboxId, Arc<dyn PausedSandboxState>)> = persisted
             .iter()
             .filter(|metadata| metadata.state == SandboxState::Paused)
@@ -177,20 +238,23 @@ where
             factory,
             persister,
             sandboxes: RwLock::new(HashMap::new()),
+            template_build_ids: RwLock::new(HashSet::new()),
+            deletions: Mutex::new(HashMap::new()),
             proxy_routes: RwLock::new(ProxyRouteTable::default()),
             next_proxy_route_version: AtomicU64::new(1),
             counters: OrchestratorCounters::default(),
+            sandbox_metrics: Mutex::new(SandboxMetrics::default()),
             sandbox_event_tx,
             default_sandbox_timeout: Duration::from_secs(config.default_sandbox_timeout_secs),
             is_shutting_down: std::sync::atomic::AtomicBool::new(false),
             shutdown_tx,
             shutdown_outcome: OnceCell::new(),
             image_refs,
+            access_tokens,
+            volume_manager,
         });
 
-        // Start the auto-evict task.
-        let evict_interval = Duration::from_millis(config.auto_evict_interval_ms);
-        Self::start_auto_evict_task(Arc::clone(&orchestrator), evict_interval, shutdown_rx);
+        Self::start_metrics_task(&orchestrator);
 
         // Reconcile durable paused protection, then start maintenance (fail-closed).
         let gc = app_config.image.cache.gc_schedule();
@@ -209,16 +273,21 @@ where
                 Err(error) => {
                     warn!(
                         error = %error,
-                        "local image protection reconcile failed at startup; not starting maintenance (fail-closed)"
+                        "local image protection reconcile failed at startup, not starting maintenance"
                     );
                 }
             }
         }
 
+        // Finish startup reconciliation before expiry can release a paused sandbox's
+        // image references. A failed reconciliation keeps image maintenance disabled.
+        let evict_interval = Duration::from_millis(config.auto_evict_interval_ms);
+        Self::start_auto_evict_task(Arc::clone(&orchestrator), evict_interval, shutdown_rx);
+
         Ok(orchestrator)
     }
 
-    async fn run_lifecycle_operation<T>(
+    async fn run_cancellation_safe<T>(
         self: &Arc<Self>,
         operation: &'static str,
         sandbox_id: SandboxId,
@@ -234,14 +303,14 @@ where
                 debug!(
                     sandbox_id = %sandbox_id,
                     operation,
-                    "lifecycle operation completed after caller stopped waiting"
+                    "operation completed after caller stopped waiting"
                 );
             }
         });
 
         rx.await.map_err(|err| {
             OrchestratorError::InternalError(format!(
-                "lifecycle operation task ended before reporting result: {err}"
+                "operation task ended before reporting result: {err}"
             ))
         })?
     }
@@ -262,6 +331,44 @@ where
 
     async fn release_image_refs(&self, owner: RuntimeImageOwner) {
         self.image_refs.unpin_best_effort(owner).await;
+    }
+
+    async fn publish_sandbox_volume_backings(
+        &self,
+        sandbox_id: SandboxId,
+        volume_ids: &[String],
+    ) -> Result<()> {
+        let Some(manager) = self.volume_manager.as_ref() else {
+            return Ok(());
+        };
+        manager
+            .recover_and_publish_backings(&sandbox_id.to_string(), volume_ids)
+            .await
+            .map_err(|error| OrchestratorError::SandboxOperationFailed {
+                sandbox_id,
+                operation: SandboxOperation::SnapshotVolumes,
+                source: error.into(),
+            })
+    }
+
+    async fn finalize_terminal_volumes(&self, metadata: &SandboxMetadata) {
+        let Some(manager) = self.volume_manager.as_ref() else {
+            return;
+        };
+        let volume_ids = metadata.volume_mounts.values().cloned().collect::<Vec<_>>();
+        if volume_ids.is_empty() {
+            return;
+        }
+        let owner = metadata.id.to_string();
+        if let Err(error) = manager
+            .recover_and_publish_backings(&owner, &volume_ids)
+            .await
+        {
+            warn!(sandbox_id = %metadata.id, %error, "failed to publish volumes during terminal sandbox cleanup");
+        }
+        if let Err(error) = manager.replace_owner_for(&owner, None, &volume_ids).await {
+            warn!(sandbox_id = %metadata.id, %error, "failed to release volumes during terminal sandbox cleanup");
+        }
     }
 
     /// Snapshot the running set's local runtime artifacts for maintenance.
@@ -322,8 +429,20 @@ where
     ) -> Result<SandboxMetadata> {
         let sandbox_id = SandboxId::new();
         let this = Arc::clone(self);
-        self.run_lifecycle_operation("create", sandbox_id, async move {
-            this.create_sandbox_inner(sandbox_id, request).await
+        self.run_cancellation_safe("create", sandbox_id, async move {
+            this.create_sandbox_inner(sandbox_id, request, false).await
+        })
+        .await
+    }
+
+    pub(crate) async fn create_template_builder(
+        self: &Arc<Self>,
+        build_id: SandboxId,
+        request: CreateSandboxRequest,
+    ) -> Result<SandboxMetadata> {
+        let this = Arc::clone(self);
+        self.run_cancellation_safe("create_builder", build_id, async move {
+            this.create_sandbox_inner(build_id, request, true).await
         })
         .await
     }
@@ -337,6 +456,7 @@ where
         self: Arc<Self>,
         sandbox_id: SandboxId,
         request: CreateSandboxRequest,
+        template_builder: bool,
     ) -> Result<SandboxMetadata> {
         if let Err(err) = self.ensure_accepting_lifecycle_operations() {
             self.counters.record_create_fail(1);
@@ -352,14 +472,32 @@ where
             auto_resume,
             network_policy,
             custom_extension_params,
+            secure,
+            volume_mounts,
+            extra_drives: launch_extra_drives,
+            extra_drives_in_snapshot,
         } = request;
+        let envd_access_token = secure.then(|| self.access_tokens.generate(sandbox_id));
         info!(timeout = ?timeout, "creating sandbox");
 
         let result = match source {
             SandboxLaunchSource::Snapshot(snapshot) => {
                 let record = snapshot.record();
                 let committed = snapshot.committed();
+                let configured_mode = ConfigManager::global_config().virtualization_mode;
+                if committed.virtualization_mode != configured_mode {
+                    self.counters.record_create_fail(1);
+                    return Err(OrchestratorError::VirtualizationModeMismatch {
+                        resource: format!("snapshot {}", record.id),
+                        resource_mode: committed.virtualization_mode,
+                        node_mode: configured_mode,
+                    });
+                }
                 let launch_image_configs = committed.image_configs.clone();
+                let mut extra_mmds = serde_json::Map::new();
+                if !launch_image_configs.is_empty() {
+                    extra_mmds.insert("imageConfigs".to_string(), launch_image_configs.to_value());
+                };
                 // Effective custom config: a launch-provided value overrides the
                 // one persisted in the source snapshot; otherwise inherit it.
                 // Store the effective value so publishing a snapshot from this
@@ -367,16 +505,24 @@ where
                 let effective_custom_extension_params = custom_extension_params
                     .clone()
                     .or_else(|| committed.custom_extension_params.clone());
-                let mut launch_config = SandboxLaunchConfig::new(sandbox_id, record.id.to_string());
-                launch_config.env_vars = env_vars;
-                launch_config.network = network_policy.runtime_policy();
-                launch_config.custom_extension_params = effective_custom_extension_params.clone();
-                let launch_config = launch_config.with_image_configs(&launch_image_configs);
+                let launch_config = SandboxLaunchConfig {
+                    sandbox_id,
+                    snapshot_id: record.id.to_string(),
+                    env_vars,
+                    network: network_policy.runtime_policy(),
+                    extra_mmds,
+                    custom_extension_params: effective_custom_extension_params.clone(),
+                    envd_access_token: envd_access_token.clone(),
+                    extra_drives: launch_extra_drives.clone(),
+                    extra_drives_in_snapshot,
+                };
 
                 let transitional_metadata = SandboxMetadata {
                     id: sandbox_id,
+                    template_builder,
                     snapshot_id: record.id.to_string(),
                     snapshot_alias: record.alias.as_ref().map(ToString::to_string),
+                    virtualization_mode: committed.virtualization_mode,
                     runtime_versions: committed.runtime_versions.clone(),
                     resources: *snapshot.resources(),
                     context: committed.context.clone(),
@@ -387,6 +533,8 @@ where
                     user_metadata,
                     network_policy,
                     custom_extension_params: effective_custom_extension_params,
+                    volume_mounts: volume_mounts.clone(),
+                    secure,
                     ..Default::default()
                 };
 
@@ -404,18 +552,30 @@ where
                 overlaybd_config_path,
                 context,
                 resources,
-                extra_drives,
+                mut extra_drives,
                 extra_boot_args,
                 image_configs,
             } => {
                 let context = *context;
+                extra_drives.extend(launch_extra_drives);
                 let resources = resources.unwrap_or_else(default_fresh_sandbox_resources);
                 let launch_image_configs = *image_configs;
-                let mut launch_config = SandboxLaunchConfig::new(sandbox_id, image_ref.clone());
-                launch_config.env_vars = env_vars;
-                launch_config.network = network_policy.runtime_policy();
-                launch_config.custom_extension_params = custom_extension_params.clone();
-                let launch_config = launch_config.with_image_configs(&launch_image_configs);
+                let mut extra_mmds = serde_json::Map::new();
+                if !launch_image_configs.is_empty() {
+                    extra_mmds.insert("imageConfigs".to_string(), launch_image_configs.to_value());
+                };
+                // Keep the source image reference out of guest-visible MMDS metadata.
+                let launch_config = SandboxLaunchConfig {
+                    sandbox_id,
+                    snapshot_id: "unknown".to_owned(),
+                    env_vars,
+                    network: network_policy.runtime_policy(),
+                    extra_mmds,
+                    custom_extension_params: custom_extension_params.clone(),
+                    envd_access_token,
+                    extra_drives: Vec::new(),
+                    extra_drives_in_snapshot: false,
+                };
                 let build_spec = FreshSandboxBuildSpec {
                     image_config_path: overlaybd_config_path,
                     context: context.clone(),
@@ -426,8 +586,10 @@ where
 
                 let transitional_metadata = SandboxMetadata {
                     id: sandbox_id,
+                    template_builder,
                     snapshot_id: image_ref,
                     snapshot_alias: None,
+                    virtualization_mode: ConfigManager::global_config().virtualization_mode,
                     runtime_versions: configured_runtime_versions(),
                     resources,
                     context,
@@ -437,6 +599,8 @@ where
                     user_metadata,
                     network_policy,
                     custom_extension_params,
+                    volume_mounts,
+                    secure,
                     ..Default::default()
                 };
 
@@ -475,9 +639,46 @@ where
         count: u32,
         new_timeout: NewTimeout,
     ) -> Result<Vec<SandboxForkOutcome>> {
+        if self
+            .store
+            .get(&source_sandbox_id)
+            .await?
+            .is_some_and(|metadata| !metadata.volume_mounts.is_empty())
+        {
+            return Err(OrchestratorError::InternalError(
+                "fork with volume mounts requires volume-aware child specs".to_string(),
+            ));
+        }
+        let child_specs = (0..count)
+            .map(|_| SandboxForkChildSpec {
+                sandbox_id: SandboxId::new(),
+                ..Default::default()
+            })
+            .collect();
+        self.fork_sandbox_with_specs(
+            source_sandbox_id,
+            count,
+            async move { Ok(child_specs) },
+            new_timeout,
+        )
+        .await
+    }
+
+    /// Forks `count` children described by `child_specs`, which is awaited
+    /// only after the source is captured. Volumes cloned for the children
+    /// while it runs therefore match the captured memory.
+    pub async fn fork_sandbox_with_specs(
+        self: &Arc<Self>,
+        source_sandbox_id: SandboxId,
+        count: u32,
+        child_specs: impl std::future::Future<Output = anyhow::Result<Vec<SandboxForkChildSpec>>>
+            + Send
+            + 'static,
+        new_timeout: NewTimeout,
+    ) -> Result<Vec<SandboxForkOutcome>> {
         let this = Arc::clone(self);
-        self.run_lifecycle_operation("fork", source_sandbox_id, async move {
-            this.fork_sandbox_inner(source_sandbox_id, count, new_timeout)
+        self.run_cancellation_safe("fork", source_sandbox_id, async move {
+            this.fork_sandbox_inner(source_sandbox_id, count, child_specs, new_timeout)
                 .await
         })
         .await
@@ -485,17 +686,17 @@ where
 
     #[tracing::instrument(
         name = "fork_sandbox",
-        skip(self),
+        skip(self, child_specs),
         fields(source_sandbox_id = %source_sandbox_id, count)
     )]
     async fn fork_sandbox_inner(
         self: Arc<Self>,
         source_sandbox_id: SandboxId,
         count: u32,
+        child_specs: impl std::future::Future<Output = anyhow::Result<Vec<SandboxForkChildSpec>>> + Send,
         new_timeout: NewTimeout,
     ) -> Result<Vec<SandboxForkOutcome>> {
         self.ensure_accepting_lifecycle_operations()?;
-
         info!("forking sandboxes");
 
         let source_handle = {
@@ -522,13 +723,47 @@ where
             })?
             .previous;
 
-        let child_ids = (0..count).map(|_| SandboxId::new()).collect::<Vec<_>>();
+        // The backend describes the children only after capturing the source.
+        let mut prepared_child_specs = None;
+        let backend_specs = async {
+            let child_specs = child_specs.await?;
+            anyhow::ensure!(
+                child_specs.len() == count as usize,
+                "fork described {} children instead of {count}",
+                child_specs.len()
+            );
+            let mut child_ids = HashSet::with_capacity(child_specs.len());
+            for child in &child_specs {
+                anyhow::ensure!(
+                    child.sandbox_id != source_sandbox_id && child_ids.insert(child.sandbox_id),
+                    "fork child sandbox IDs must be unique and differ from the source"
+                );
+                anyhow::ensure!(
+                    self.store.get(&child.sandbox_id).await?.is_none(),
+                    "fork child sandbox {} already exists",
+                    child.sandbox_id
+                );
+            }
+            let backend_specs = child_specs
+                .iter()
+                .map(|child| SandboxForkSpec {
+                    sandbox_id: child.sandbox_id,
+                    envd_access_token: source_metadata
+                        .secure
+                        .then(|| self.access_tokens.generate(child.sandbox_id)),
+                    extra_drives: child.extra_drives.clone(),
+                    replace_drive_ids: child.replace_drive_ids.clone(),
+                })
+                .collect();
+            prepared_child_specs = Some(child_specs);
+            Ok(backend_specs)
+        };
 
         // Start to fork the sandbox.
         // This is a single operation that will return a list of results for each child sandbox.
         let fork_result = {
             let mut sandbox = source_handle.lock().await;
-            sandbox.fork(&child_ids).await
+            sandbox.fork(Box::pin(backend_specs)).await
         };
         let forked_backends = match fork_result {
             Ok(forked_backends) => forked_backends,
@@ -542,6 +777,7 @@ where
                         let mut sandbox = source_handle.lock().await;
                         sandbox.stop().await
                     };
+                    self.finalize_terminal_volumes(&source_metadata).await;
                     self.store.remove(&source_sandbox_id).await?;
                 } else {
                     let _ = self
@@ -561,6 +797,8 @@ where
             }
         };
 
+        let child_specs = prepared_child_specs.expect("a successful fork describes its children");
+
         // Restore the source sandbox's state to Running.
         if let Err(err) = self
             .store
@@ -575,10 +813,11 @@ where
         }
 
         // Register each forked sandbox in the store and runtime, and publish events.
-        let mut outcomes = Vec::with_capacity(child_ids.len());
+        let mut outcomes = Vec::with_capacity(child_specs.len());
         let mut successes = 0u64;
         let now = SystemTime::now();
-        for (sandbox_id, backend) in child_ids.into_iter().zip(forked_backends) {
+        for (child, backend) in child_specs.into_iter().zip(forked_backends) {
+            let sandbox_id = child.sandbox_id;
             let backend = match backend {
                 Ok(backend) => backend,
                 Err(err) => {
@@ -593,6 +832,7 @@ where
             metadata.state = SandboxState::Running;
             metadata.created_at = now;
             metadata.paused_state = None;
+            metadata.volume_mounts = child.volume_mounts;
             metadata.update_timeout(new_timeout);
 
             let proxy_target = match Self::proxy_target_from_sandbox(backend.as_ref()) {
@@ -658,24 +898,65 @@ where
     /// Lists all sandboxes with their metadata.
     #[tracing::instrument(skip(self))]
     pub async fn list_sandboxes(&self) -> Result<Vec<SandboxMetadata>> {
-        Ok(self.store.list().await?)
+        self.list_sandboxes_filtered(SandboxListFilter::matches_all())
+            .await
     }
 
     /// Lists all sandbox IDs currently tracked by the store.
     pub async fn list_sandbox_ids(&self) -> Result<Vec<SandboxId>> {
-        Ok(self.store.list_ids().await?)
+        // Reserve builder routing while its image is resolving and while the
+        // final template is publishing, even when no VM is currently running.
+        let mut ids: HashSet<_> = self.store.list_ids().await?.into_iter().collect();
+        ids.extend(self.template_build_ids.read().await.iter().copied());
+        Ok(ids.into_iter().collect())
+    }
+
+    pub(crate) async fn register_template_build(&self, id: SandboxId) {
+        self.template_build_ids.write().await.insert(id);
+    }
+
+    pub(crate) async fn unregister_template_build(&self, id: SandboxId) {
+        self.template_build_ids.write().await.remove(&id);
     }
 
     /// Lists sandboxes that match the provided filter criteria:
     /// - If `states` is provided, only sandboxes in those states will be included.
     /// - If `user_metadata` is provided, only sandboxes whose user metadata contains
     ///   all the specified key-value pairs will be included.
+    /// - If `started_after` is provided, only sandboxes created at or after that instant
+    ///   will be included.
+    /// - If `template` is provided, only sandboxes using the matching snapshot ID or alias
+    ///   will be included.
     #[tracing::instrument(skip(self, filter))]
     pub async fn list_sandboxes_filtered(
         &self,
         filter: SandboxListFilter,
     ) -> Result<Vec<SandboxMetadata>> {
-        Ok(self.store.list_filtered(filter).await?)
+        Ok(self
+            .store
+            .list_filtered(filter)
+            .await?
+            .into_iter()
+            .filter(|metadata| !metadata.template_builder)
+            .collect())
+    }
+
+    pub fn get_envd_access_token(&self, metadata: &SandboxMetadata) -> Option<EnvdAccessToken> {
+        metadata
+            .secure
+            .then(|| self.access_tokens.generate(metadata.id))
+    }
+
+    pub fn validate_envd_access_token(&self, sandbox_id: SandboxId, candidate: &str) -> bool {
+        self.access_tokens.matches(sandbox_id, candidate)
+    }
+
+    pub fn traffic_access_token(&self, sandbox_id: SandboxId) -> String {
+        self.access_tokens.generate_traffic(sandbox_id)
+    }
+
+    pub fn validate_traffic_access_token(&self, sandbox_id: SandboxId, candidate: &str) -> bool {
+        self.access_tokens.matches_traffic(sandbox_id, candidate)
     }
 
     /// Resolves the current proxyability of a sandbox without touching the sandbox mutex.
@@ -809,10 +1090,19 @@ where
     /// races where an ongoing operation might overwrite the `Killing` state.
     pub async fn delete_sandbox(self: &Arc<Self>, sandbox_id: SandboxId) -> Result<()> {
         let this = Arc::clone(self);
-        self.run_lifecycle_operation("delete", sandbox_id, async move {
+        self.run_cancellation_safe("delete", sandbox_id, async move {
             this.delete_sandbox_inner(sandbox_id).await
         })
         .await
+    }
+
+    async fn deletion_progress(&self, sandbox_id: SandboxId) -> Arc<Mutex<DeleteProgress>> {
+        self.deletions
+            .lock()
+            .await
+            .entry(sandbox_id)
+            .or_default()
+            .clone()
     }
 
     #[tracing::instrument(
@@ -822,6 +1112,17 @@ where
     )]
     async fn delete_sandbox_inner(self: &Arc<Self>, sandbox_id: SandboxId) -> Result<()> {
         info!("deleting sandbox");
+        let deletion = self.deletion_progress(sandbox_id).await;
+        let mut progress = deletion.lock().await;
+        match *progress {
+            DeleteProgress::Done => return Ok(()),
+            DeleteProgress::Capture => {}
+            _ => {
+                return self
+                    .delete_sandbox_impl(sandbox_id, SandboxState::Killing, &mut progress)
+                    .await
+            }
+        }
 
         // Attempt to transition to Killing, retrying after waiting whenever we
         // find the sandbox in a transitional state.
@@ -890,36 +1191,176 @@ where
                         }));
                     }
                 },
-                Err(err) => return Err(OrchestratorError::from(err)),
+                Err(err) => {
+                    if matches!(err, StoreError::SandboxNotFound { .. }) {
+                        self.deletions.lock().await.remove(&sandbox_id);
+                    }
+                    return Err(OrchestratorError::from(err));
+                }
             }
         };
 
-        let (handle, removed_route) = self.detach_sandbox_handle_and_route(&sandbox_id).await;
+        self.delete_sandbox_impl(sandbox_id, previous_state, &mut progress)
+            .await
+    }
 
-        // If the sandbox is still in memory, attempt to stop it.
-        if let Some(handle) = handle {
-            let stop_result = {
-                let mut sandbox = handle.lock().await;
-                sandbox.stop().await
-            };
-
-            if let Err(err) = stop_result {
-                warn!(error = ?err, "failed to stop sandbox during delete");
-                self.sandboxes.write().await.insert(sandbox_id, handle);
-                self.restore_proxy_route(sandbox_id, removed_route).await;
-                self.store
-                    .update_state_if_state(&sandbox_id, previous_state, &[SandboxState::Killing])
-                    .await?;
-
-                return Err(OrchestratorError::SandboxOperationFailed {
-                    sandbox_id,
-                    operation: SandboxOperation::Stop,
-                    source: err,
-                });
+    async fn claim_expired_sandbox(
+        &self,
+        sandbox_id: SandboxId,
+        cutoff: SystemTime,
+        expected_state: SandboxState,
+        claimed_state: SandboxState,
+    ) -> Result<bool> {
+        match self
+            .store
+            .update_if_state(&sandbox_id, &[expected_state], |metadata| {
+                if metadata.is_expired(cutoff) {
+                    metadata.state = claimed_state;
+                }
+            })
+            .await
+        {
+            Ok(update) if update.current.state == claimed_state => Ok(true),
+            Ok(update) => {
+                debug!(
+                    expires_at = ?update.current.expires_at,
+                    ?cutoff,
+                    "skipping auto-eviction because sandbox expiry was updated"
+                );
+                Ok(false)
             }
+            Err(StoreError::StateConflict { actual_state, .. }) => {
+                debug!(
+                    state = ?actual_state,
+                    "skipping auto-eviction because sandbox state changed"
+                );
+                Ok(false)
+            }
+            Err(StoreError::SandboxNotFound { .. }) => {
+                debug!("skipping auto-eviction because sandbox no longer exists");
+                Ok(false)
+            }
+            Err(err) => Err(OrchestratorError::from(err)),
+        }
+    }
+
+    async fn delete_sandbox_impl(
+        self: &Arc<Self>,
+        sandbox_id: SandboxId,
+        previous_state: SandboxState,
+        progress: &mut DeleteProgress,
+    ) -> Result<()> {
+        let metadata = self.store.get(&sandbox_id).await?;
+        let optional_cache = metadata
+            .as_ref()
+            .is_some_and(|record| record.template_builder);
+        let volume_ids = metadata
+            .map(|metadata| metadata.volume_mounts.into_values().collect::<Vec<_>>())
+            .unwrap_or_default();
+        let (handle, removed_route) = self.detach_sandbox_handle_and_route(&sandbox_id).await;
+        let mut capture_error = None;
+
+        if matches!(progress, DeleteProgress::Capture) {
+            let mut volumes_frozen = false;
+            let capture_result: std::result::Result<(), SandboxCaptureError> = async {
+                if let Some(handle) = handle.as_ref() {
+                    if previous_state == SandboxState::Running && !volume_ids.is_empty() {
+                        handle.lock().await.freeze_and_snapshot_volumes().await?;
+                        volumes_frozen = true;
+                    }
+                }
+                self.publish_sandbox_volume_backings(sandbox_id, &volume_ids)
+                    .await
+                    .map_err(|error| SandboxCaptureError::recoverable(error.into()))
+            }
+            .await;
+            if let Err(mut error) = capture_result {
+                if volumes_frozen && !error.is_terminal() && !optional_cache {
+                    if let Some(handle) = handle.as_ref() {
+                        if let Err(thaw_error) = handle.lock().await.thaw_volumes().await {
+                            error = SandboxCaptureError::terminal(anyhow::anyhow!(
+                                "delete failed: {error}; thaw failed: {thaw_error:#}"
+                            ));
+                        }
+                    }
+                }
+                // Builder caches are optional; still stop and release the worker on capture failure.
+                if !error.is_terminal() && !optional_cache {
+                    if let Some(handle) = handle {
+                        self.sandboxes.write().await.insert(sandbox_id, handle);
+                    }
+                    self.restore_proxy_route(sandbox_id, removed_route).await;
+                    self.store
+                        .update_state_if_state(
+                            &sandbox_id,
+                            previous_state,
+                            &[SandboxState::Killing],
+                        )
+                        .await?;
+                    return Err(OrchestratorError::SandboxOperationFailed {
+                        sandbox_id,
+                        operation: SandboxOperation::Stop,
+                        source: error.into(),
+                    });
+                }
+                warn!(
+                    ?error,
+                    "volume capture failed; stopping sandbox and failing its volumes"
+                );
+                capture_error = Some(error);
+            }
+            *progress = DeleteProgress::Stop {
+                capture_failed: capture_error.is_some(),
+            };
         }
 
-        // Now the sandbox is successfully stopped, remove its metadata.
+        let cleanup: anyhow::Result<()> = async {
+            if let DeleteProgress::Stop { capture_failed } = *progress {
+                if let Some(handle) = handle.as_ref() {
+                    handle.lock().await.stop().await?;
+                }
+                *progress = DeleteProgress::Release { capture_failed };
+            }
+            if let DeleteProgress::Release { capture_failed } = *progress {
+                if let Some(manager) = self.volume_manager.as_ref() {
+                    let owner = sandbox_id.to_string();
+                    // An incomplete restack may leave image.json pointing at old
+                    // layers. Never publish that backing as a successful capture.
+                    if capture_failed {
+                        manager.fail_backings(&owner, &volume_ids).await?;
+                    }
+                    manager.replace_owner_for(&owner, None, &volume_ids).await?;
+                }
+                self.remove_deleted_sandbox(sandbox_id).await?;
+                *progress = DeleteProgress::Done;
+            }
+            Ok(())
+        }
+        .await;
+        if let Err(error) = cleanup {
+            if matches!(progress, DeleteProgress::Stop { .. }) {
+                if let Some(handle) = handle {
+                    self.sandboxes.write().await.insert(sandbox_id, handle);
+                }
+            }
+            warn!(?error, "sandbox deletion needs a cleanup retry");
+            return Err(OrchestratorError::SandboxOperationFailed {
+                sandbox_id,
+                operation: SandboxOperation::Stop,
+                source: error,
+            });
+        }
+        if let Some(error) = capture_error.filter(|_| !optional_cache) {
+            return Err(OrchestratorError::SandboxOperationFailed {
+                sandbox_id,
+                operation: SandboxOperation::Stop,
+                source: error.into(),
+            });
+        }
+        Ok(())
+    }
+
+    async fn remove_deleted_sandbox(&self, sandbox_id: SandboxId) -> Result<()> {
         let metadata = self.store.remove(&sandbox_id).await?;
         if let Some(metadata) = metadata {
             self.publish_sandbox_event(
@@ -937,6 +1378,7 @@ where
         }
         self.release_image_refs(RuntimeImageOwner::PausedSandbox(sandbox_id))
             .await;
+        self.deletions.lock().await.remove(&sandbox_id);
         info!("sandbox deleted");
 
         Ok(())
@@ -977,7 +1419,7 @@ where
     /// returns the outcome rather than duplicating the work.
     pub async fn pause_sandbox(self: &Arc<Self>, sandbox_id: SandboxId) -> Result<()> {
         let this = Arc::clone(self);
-        self.run_lifecycle_operation("pause", sandbox_id, async move {
+        self.run_cancellation_safe("pause", sandbox_id, async move {
             this.pause_sandbox_inner(sandbox_id).await
         })
         .await
@@ -1018,6 +1460,10 @@ where
             Err(err) => return Err(OrchestratorError::from(err)),
         }
 
+        self.pause_sandbox_impl(sandbox_id).await
+    }
+
+    async fn pause_sandbox_impl(self: &Arc<Self>, sandbox_id: SandboxId) -> Result<()> {
         // Pin paused runtime artifacts before detaching from the running set.
         let runtime_artifacts = {
             let handle = self.sandboxes.read().await.get(&sandbox_id).cloned();
@@ -1045,19 +1491,41 @@ where
             return Err(error);
         }
 
+        // Allocate persistence space while the running handle and route are
+        // still attached. Allocation does not mutate the backend, so failure
+        // only needs to restore metadata and release the temporary image refs.
+        let artifact_root = match self.persister.allocate_artifact_root(&sandbox_id).await {
+            Ok(artifact_root) => artifact_root,
+            Err(err) => {
+                warn!(error = ?err, "failed to allocate paused sandbox artifact root");
+                self.release_image_refs(RuntimeImageOwner::PausedSandbox(sandbox_id))
+                    .await;
+                let _ = self
+                    .store
+                    .update_state_if_state(
+                        &sandbox_id,
+                        SandboxState::Running,
+                        &[SandboxState::Pausing],
+                    )
+                    .await;
+                return Err(OrchestratorError::from(err));
+            }
+        };
+
         let (handle, removed_proxy_route) = self.detach_sandbox_handle_and_route(&sandbox_id).await;
 
         let Some(handle) = handle else {
             warn!("sandbox handle not found while pausing, removing from store");
             self.release_image_refs(RuntimeImageOwner::PausedSandbox(sandbox_id))
                 .await;
+            if let Some(metadata) = self.store.get(&sandbox_id).await? {
+                self.finalize_terminal_volumes(&metadata).await;
+            }
             self.store.remove(&sandbox_id).await?;
             return Err(OrchestratorError::SandboxNotFound(sandbox_id));
         };
 
         // Pause the sandbox and capture the paused state for resuming later.
-        let artifact_root = self.persister.allocate_artifact_root(&sandbox_id).await?;
-
         let paused_state_result = {
             let mut sandbox = handle.lock().await;
             sandbox.pause(artifact_root.as_deref()).await
@@ -1079,6 +1547,9 @@ where
                     };
                     if let Err(stop_err) = stop_result {
                         warn!(error = ?stop_err, "failed to stop sandbox after terminal pause failure");
+                    }
+                    if let Some(metadata) = self.store.get(&sandbox_id).await? {
+                        self.finalize_terminal_volumes(&metadata).await;
                     }
                     self.store.remove(&sandbox_id).await?;
                 } else {
@@ -1137,6 +1608,9 @@ where
                 if let Err(stop_err) = stop_result {
                     warn!(error = ?stop_err, "failed to stop sandbox after pause failure");
                 }
+                if let Ok(Some(metadata)) = self.store.get(&sandbox_id).await {
+                    self.finalize_terminal_volumes(&metadata).await;
+                }
                 if let Err(error) = self.store.remove(&sandbox_id).await {
                     warn!(error = ?error, "failed to remove sandbox after pause failure");
                 }
@@ -1160,7 +1634,7 @@ where
             )));
         }
         let resources = persisted_metadata.resources;
-        self.store.update(persisted_metadata).await?;
+        self.store.update(persisted_metadata.clone()).await?;
 
         // Stop the sandbox to free up resources.
         let stop_result = {
@@ -1189,7 +1663,7 @@ where
         timeout: NewTimeout,
     ) -> Result<SandboxMetadata> {
         let this = Arc::clone(self);
-        self.run_lifecycle_operation("resume", sandbox_id, async move {
+        self.run_cancellation_safe("resume", sandbox_id, async move {
             this.resume_sandbox_inner(sandbox_id, timeout).await
         })
         .await
@@ -1234,6 +1708,15 @@ where
             state => {
                 return Err(OrchestratorError::InvalidSandboxState { sandbox_id, state });
             }
+        }
+
+        let node_mode = ConfigManager::global_config().virtualization_mode;
+        if metadata.virtualization_mode != node_mode {
+            return Err(OrchestratorError::VirtualizationModeMismatch {
+                resource: format!("paused sandbox {sandbox_id}"),
+                resource_mode: metadata.virtualization_mode,
+                node_mode,
+            });
         }
 
         match self
@@ -1291,6 +1774,9 @@ where
                 Arc::clone(paused_state),
                 timeout,
                 metadata.resources,
+                metadata
+                    .secure
+                    .then(|| self.access_tokens.generate(metadata.id)),
             ))
             .await;
         if let Ok(metadata) = resumed.as_ref() {
@@ -1311,10 +1797,94 @@ where
         sandbox_id: SandboxId,
     ) -> Result<SnapshotCaptureResult> {
         let this = Arc::clone(self);
-        self.run_lifecycle_operation("snapshot", sandbox_id, async move {
+        self.run_cancellation_safe("snapshot", sandbox_id, async move {
             this.capture_snapshot_inner(sandbox_id).await
         })
         .await
+    }
+
+    async fn begin_snapshot_operation(&self, sandbox_id: SandboxId) -> Result<SandboxHandle> {
+        self.ensure_accepting_lifecycle_operations()?;
+        self.store
+            .update_state_if_state(
+                &sandbox_id,
+                SandboxState::Snapshotting,
+                &[SandboxState::Running],
+            )
+            .await
+            .map_err(|error| match error {
+                StoreError::StateConflict {
+                    actual_state: SandboxState::Killing,
+                    ..
+                } => OrchestratorError::SandboxNotFound(sandbox_id),
+                StoreError::StateConflict { actual_state, .. } => {
+                    OrchestratorError::InvalidSandboxState {
+                        sandbox_id,
+                        state: actual_state,
+                    }
+                }
+                error => OrchestratorError::from(error),
+            })?;
+
+        if let Some(handle) = self.sandboxes.read().await.get(&sandbox_id).cloned() {
+            return Ok(handle);
+        }
+        warn!("sandbox handle not found while snapshotting, removing from store");
+        self.detach_sandbox_handle_and_route(&sandbox_id).await;
+        if let Some(metadata) = self.store.get(&sandbox_id).await? {
+            self.finalize_terminal_volumes(&metadata).await;
+        }
+        self.store.remove(&sandbox_id).await?;
+        Err(OrchestratorError::SandboxNotFound(sandbox_id))
+    }
+
+    async fn fail_snapshot_operation<T>(
+        &self,
+        sandbox_id: SandboxId,
+        handle: &SandboxHandle,
+        error: SandboxCaptureError,
+        operation: SandboxOperation,
+    ) -> Result<T> {
+        warn!(?error, ?operation, "sandbox snapshot operation failed");
+        if error.is_terminal() {
+            self.detach_sandbox_handle_and_route(&sandbox_id).await;
+            if let Err(stop_error) = handle.lock().await.stop().await {
+                warn!(
+                    ?stop_error,
+                    ?operation,
+                    "failed to stop sandbox after terminal snapshot failure"
+                );
+            }
+            if let Some(metadata) = self.store.get(&sandbox_id).await? {
+                self.finalize_terminal_volumes(&metadata).await;
+            }
+            self.store.remove(&sandbox_id).await?;
+        } else {
+            let _ = self
+                .store
+                .update_state_if_state(
+                    &sandbox_id,
+                    SandboxState::Running,
+                    &[SandboxState::Snapshotting],
+                )
+                .await;
+        }
+        Err(OrchestratorError::SandboxOperationFailed {
+            sandbox_id,
+            operation,
+            source: error.into(),
+        })
+    }
+
+    async fn finish_snapshot_operation(&self, sandbox_id: SandboxId) -> Result<()> {
+        self.store
+            .update_state_if_state(
+                &sandbox_id,
+                SandboxState::Running,
+                &[SandboxState::Snapshotting],
+            )
+            .await?;
+        Ok(())
     }
 
     #[tracing::instrument(
@@ -1326,90 +1896,22 @@ where
         self: Arc<Self>,
         sandbox_id: SandboxId,
     ) -> Result<SnapshotCaptureResult> {
-        self.ensure_accepting_lifecycle_operations()?;
-
         info!("capturing sandbox snapshot");
-        match self
-            .store
-            .update_state_if_state(
-                &sandbox_id,
-                SandboxState::Snapshotting,
-                &[SandboxState::Running],
-            )
-            .await
-        {
-            Ok(_) => {}
-            Err(StoreError::StateConflict { actual_state, .. }) => {
-                return match actual_state {
-                    SandboxState::Killing => Err(OrchestratorError::SandboxNotFound(sandbox_id)),
-                    _ => Err(OrchestratorError::InvalidSandboxState {
-                        sandbox_id,
-                        state: actual_state,
-                    }),
-                };
-            }
-            Err(err) => return Err(OrchestratorError::from(err)),
-        }
-
-        // Get the sandbox handle.
-        let handle = {
-            let sandboxes = self.sandboxes.read().await;
-            sandboxes.get(&sandbox_id).cloned()
-        };
-        let Some(handle) = handle else {
-            warn!("sandbox handle not found while snapshotting, removing from store");
-            self.detach_sandbox_handle_and_route(&sandbox_id).await;
-            self.store.remove(&sandbox_id).await?;
-            return Err(OrchestratorError::SandboxNotFound(sandbox_id));
-        };
-
-        // Call sandbox backend to capture the snapshot.
-        let captured_snapshot_result = {
+        let handle = self.begin_snapshot_operation(sandbox_id).await?;
+        let result = {
             let mut sandbox = handle.lock().await;
             sandbox.snapshot().await
         };
-
-        // If snapshot capture failed, attempt to roll back to Running state and return an error.
-        let captured_snapshot = match captured_snapshot_result {
+        let captured_snapshot = match result {
             Ok(captured_snapshot) => captured_snapshot,
-            Err(err) => {
-                warn!(error = ?err, "failed to capture sandbox snapshot");
-                if err.is_terminal() {
-                    self.detach_sandbox_handle_and_route(&sandbox_id).await;
-                    let stop_result = {
-                        let mut sandbox = handle.lock().await;
-                        sandbox.stop().await
-                    };
-                    if let Err(stop_err) = stop_result {
-                        warn!(error = ?stop_err, "failed to stop sandbox after terminal snapshot failure");
-                    }
-                    self.store.remove(&sandbox_id).await?;
-                } else {
-                    let _ = self
-                        .store
-                        .update_state_if_state(
-                            &sandbox_id,
-                            SandboxState::Running,
-                            &[SandboxState::Snapshotting],
-                        )
-                        .await;
-                }
-                return Err(OrchestratorError::SandboxOperationFailed {
-                    sandbox_id,
-                    operation: SandboxOperation::Snapshot,
-                    source: err.into(),
-                });
+            Err(error) => {
+                return self
+                    .fail_snapshot_operation(sandbox_id, &handle, error, SandboxOperation::Snapshot)
+                    .await;
             }
         };
 
-        // Update the sandbox state back to Running and return the captured snapshot along with the latest metadata.
-        self.store
-            .update_state_if_state(
-                &sandbox_id,
-                SandboxState::Running,
-                &[SandboxState::Snapshotting],
-            )
-            .await?;
+        self.finish_snapshot_operation(sandbox_id).await?;
         let metadata = match self.store.get(&sandbox_id).await? {
             Some(metadata) => metadata,
             None => {
@@ -1425,11 +1927,28 @@ where
         })
     }
 
-    #[tracing::instrument(skip(self, network_policy), fields(sandbox_id = %sandbox_id))]
     pub async fn replace_sandbox_network_policy(
-        &self,
+        self: &Arc<Self>,
         sandbox_id: SandboxId,
         network_policy: SandboxNetworkPolicy,
+    ) -> Result<()> {
+        let this = Arc::clone(self);
+        self.run_cancellation_safe("update_network", sandbox_id, async move {
+            this.replace_sandbox_network_policy_inner(sandbox_id, network_policy)
+                .await
+        })
+        .await
+    }
+
+    #[tracing::instrument(
+        name = "replace_sandbox_network_policy",
+        skip(self, network_policy),
+        fields(sandbox_id = %sandbox_id))
+    ]
+    async fn replace_sandbox_network_policy_inner(
+        &self,
+        sandbox_id: SandboxId,
+        mut network_policy: SandboxNetworkPolicy,
     ) -> Result<()> {
         let metadata = self
             .store
@@ -1442,6 +1961,7 @@ where
                 state: metadata.state,
             });
         }
+        network_policy.allow_public_traffic = metadata.network_policy.allow_public_traffic;
 
         let sandbox = {
             let sandboxes = self.sandboxes.read().await;
@@ -1480,8 +2000,25 @@ where
     /// On hook failure the sandbox keeps its previous params and the
     /// metadata store is left untouched. Returns the new full params (`None`
     /// means empty params).
-    #[tracing::instrument(skip(self, patch), fields(sandbox_id = %sandbox_id))]
     pub async fn patch_sandbox_custom_extension_params(
+        self: &Arc<Self>,
+        sandbox_id: SandboxId,
+        patch: serde_json::Map<String, serde_json::Value>,
+    ) -> Result<Option<CustomExtensionParams>> {
+        let this = Arc::clone(self);
+        self.run_cancellation_safe("patch_custom_extension_params", sandbox_id, async move {
+            this.patch_sandbox_custom_extension_params_inner(sandbox_id, patch)
+                .await
+        })
+        .await
+    }
+
+    #[tracing::instrument(
+        name = "patch_sandbox_custom_extension_params",
+        skip(self, patch),
+        fields(sandbox_id = %sandbox_id))
+    ]
+    async fn patch_sandbox_custom_extension_params_inner(
         &self,
         sandbox_id: SandboxId,
         patch: serde_json::Map<String, serde_json::Value>,
@@ -1724,26 +2261,46 @@ where
             return Ok(Vec::new());
         }
 
-        let expired = self.store.list_expired(SystemTime::now()).await?;
+        let eviction_cutoff = SystemTime::now();
+        let expired = self.store.list_expired(eviction_cutoff).await?;
         let mut evicted_ids = Vec::new();
 
         for metadata in expired {
-            if metadata.state != SandboxState::Running {
-                continue;
-            }
-            if let Err(err) = match metadata.timeout_action {
-                SandboxTimeoutAction::Pause => self.pause_sandbox_inner(metadata.id).await,
-                SandboxTimeoutAction::Delete => self.delete_sandbox_inner(metadata.id).await,
-            } {
-                warn!(
+            let claimed_state = match (metadata.state, metadata.timeout_action) {
+                (SandboxState::Running, SandboxTimeoutAction::Pause) => SandboxState::Pausing,
+                (SandboxState::Running | SandboxState::Paused, SandboxTimeoutAction::Delete) => {
+                    SandboxState::Killing
+                }
+                _ => continue,
+            };
+            // Use the same operation lock as explicit deletion before claiming Killing.
+            let deletion = self.deletion_progress(metadata.id).await;
+            let mut progress = deletion.lock().await;
+            let result = match self
+                .claim_expired_sandbox(metadata.id, eviction_cutoff, metadata.state, claimed_state)
+                .await
+            {
+                Ok(true) => match metadata.timeout_action {
+                    SandboxTimeoutAction::Pause => self.pause_sandbox_impl(metadata.id).await,
+                    SandboxTimeoutAction::Delete => {
+                        self.delete_sandbox_impl(metadata.id, metadata.state, &mut progress)
+                            .await
+                    }
+                }
+                .map(|_| true),
+                Ok(false) => Ok(false),
+                Err(err) => Err(err),
+            };
+            match result {
+                Ok(true) => evicted_ids.push(metadata.id),
+                Ok(false) => continue,
+                Err(err) => warn!(
                     sandbox_id = %metadata.id,
                     action = ?metadata.timeout_action,
                     error = ?err,
                     "failed to auto-evict expired sandbox"
-                );
-                continue;
+                ),
             }
-            evicted_ids.push(metadata.id);
         }
 
         Ok(evicted_ids)
@@ -2014,9 +2571,11 @@ where
                     .factory
                     .build((**build_spec).clone(), plan.launch_config.clone()),
             },
-            LaunchPlan::Resume(plan) => self
-                .factory
-                .build_from_paused_state(plan.sandbox_id, plan.paused_state.as_ref()),
+            LaunchPlan::Resume(plan) => self.factory.build_from_paused_state(
+                plan.sandbox_id,
+                plan.paused_state.as_ref(),
+                plan.envd_access_token.clone(),
+            ),
         };
         build_result.map_err(|source| {
             warn!(error = %format_args!("{source:#}"), "failed to build sandbox");
@@ -2227,9 +2786,8 @@ where
             let sandboxes = self
                 .store
                 .list_filtered(SandboxListFilter {
-                    states: None,
                     excluded_states: Some(vec![SandboxState::Paused]),
-                    user_metadata: None,
+                    ..SandboxListFilter::matches_all()
                 })
                 .await?;
             if sandboxes.is_empty() {
@@ -2250,7 +2808,12 @@ where
                         unreachable!("paused sandboxes should have been filtered out")
                     }
                     SandboxState::Running => {
-                        if let Err(err) = self.pause_sandbox_inner(sandbox_id).await {
+                        let result = if metadata.template_builder {
+                            self.delete_sandbox_inner(sandbox_id).await
+                        } else {
+                            self.pause_sandbox_inner(sandbox_id).await
+                        };
+                        if let Err(err) = result {
                             last_failures.push(format!("{sandbox_id}: {err}"));
                         }
                     }
@@ -2318,6 +2881,85 @@ where
 
         Ok(())
     }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn sandbox_logs(
+        &self,
+        id: SandboxId,
+        cursor: Option<i64>,
+        limit: usize,
+        backward: bool,
+        level: Option<LogLevel>,
+        search: Option<String>,
+    ) -> Result<Vec<SandboxLogEntry>> {
+        let operation = async {
+            let metadata = self
+                .store
+                .get(&id)
+                .await?
+                .ok_or(OrchestratorError::SandboxNotFound(id))?;
+            if metadata.state != SandboxState::Running {
+                return Err(OrchestratorError::InvalidSandboxState {
+                    sandbox_id: id,
+                    state: metadata.state,
+                });
+            }
+            if limit > MAX_SANDBOX_LOG_LIMIT {
+                return Err(OrchestratorError::InternalError(format!(
+                    "sandbox log limit cannot exceed {MAX_SANDBOX_LOG_LIMIT}"
+                )));
+            }
+            if limit == 0 {
+                return Ok(Vec::new());
+            }
+            let (start, end) = log_query_window(cursor, backward);
+            let start = start.max(metadata.created_at.into());
+            let envd = self.running_envd(id).await?;
+            envd.logs(start, end, limit, backward, level, search)
+                .await
+                .map_err(Into::into)
+        };
+
+        tokio::time::timeout(SANDBOX_LOG_QUERY_TIMEOUT, operation)
+            .await
+            .map_err(|_| OrchestratorError::InternalError("sandbox log query timed out".into()))?
+    }
+
+    /// Returns the envd API of a running sandbox for a request-time guest
+    /// call. The runtime lock is held only while the API is taken, and the
+    /// sandbox is confirmed to still be running under that lock.
+    async fn running_envd(&self, id: SandboxId) -> Result<Arc<dyn EnvdApi>> {
+        let handle = self
+            .sandboxes
+            .read()
+            .await
+            .get(&id)
+            .cloned()
+            .ok_or_else(|| {
+                OrchestratorError::InternalError("sandbox runtime is transitioning; retry".into())
+            })?;
+        let sandbox = handle.lock().await;
+        let current = self
+            .store
+            .get(&id)
+            .await?
+            .ok_or(OrchestratorError::SandboxNotFound(id))?;
+        if current.state != SandboxState::Running {
+            return Err(OrchestratorError::InvalidSandboxState {
+                sandbox_id: id,
+                state: current.state,
+            });
+        }
+        sandbox.envd().ok_or_else(|| {
+            OrchestratorError::InternalError("sandbox guest agent is not connected".into())
+        })
+    }
+}
+
+fn persisted_sandboxes_require_managed_seed(persisted: &[SandboxMetadata]) -> bool {
+    persisted
+        .iter()
+        .any(|metadata| metadata.secure || !metadata.network_policy.allow_public_traffic)
 }
 
 #[cfg(test)]
@@ -2380,6 +3022,41 @@ where
         metadata.auto_resume = auto_resume_enabled;
         self.store.update(metadata).await?;
 
+        Ok(())
+    }
+
+    pub(crate) async fn set_secure_for_test(
+        &self,
+        sandbox_id: &SandboxId,
+        secure: bool,
+    ) -> Result<()> {
+        let Some(mut metadata) = self.store.get(sandbox_id).await? else {
+            return Err(OrchestratorError::SandboxNotFound(*sandbox_id));
+        };
+        metadata.secure = secure;
+        self.store.update(metadata).await?;
+        Ok(())
+    }
+
+    pub(crate) async fn set_template_builder_for_test(&self, sandbox_id: &SandboxId) -> Result<()> {
+        let Some(mut metadata) = self.store.get(sandbox_id).await? else {
+            return Err(OrchestratorError::SandboxNotFound(*sandbox_id));
+        };
+        metadata.template_builder = true;
+        self.store.update(metadata).await?;
+        Ok(())
+    }
+
+    pub(crate) async fn set_allow_public_traffic_for_test(
+        &self,
+        sandbox_id: &SandboxId,
+        allow_public_traffic: bool,
+    ) -> Result<()> {
+        let Some(mut metadata) = self.store.get(sandbox_id).await? else {
+            return Err(OrchestratorError::SandboxNotFound(*sandbox_id));
+        };
+        metadata.network_policy.allow_public_traffic = allow_public_traffic;
+        self.store.update(metadata).await?;
         Ok(())
     }
 

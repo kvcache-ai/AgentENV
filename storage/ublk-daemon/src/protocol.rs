@@ -2,6 +2,7 @@ use std::path::PathBuf;
 
 use anyhow::{Context, Result};
 use overlaybd::config::UpperMode;
+use overlaybd::index_file::DataStat;
 use overlaybd::LayerDescriptor;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -39,12 +40,6 @@ pub enum DaemonRequest {
         #[serde(default)]
         allow_shrink: bool,
     },
-    /// Create a raw COW ublk device. This is separate from OverlayBD runtime
-    /// materialization and does not support restack snapshot.
-    CreateCow {
-        origin: PathBuf,
-        cow: PathBuf,
-    },
     Delete {
         dev_id: u32,
     },
@@ -60,11 +55,49 @@ pub enum DaemonRequest {
     NotifySandboxReady {
         device_key: String,
     },
+    /// Arm a startup-pack first-touch recorder on an existing device and
+    /// start the recording window state machine. When the window ends the
+    /// daemon writes the recorded first-touch trace into `output`
+    /// (atomically, via a `.tmp` sibling) and reports the result through
+    /// `PackRecordingStatus`.
+    StartPackRecording {
+        dev_id: u32,
+        /// Trace output path (the `memory-startup.trace` intermediate).
+        output: PathBuf,
+        max_pages: u32,
+        min_window_ms: u64,
+        quiet_ms: u64,
+        max_window_ms: u64,
+    },
+    /// Poll the state of the pack recording running on `dev_id`.
+    PackRecordingStatus {
+        dev_id: u32,
+    },
+    /// Abort a pack recording (idempotent): detach the recorder, stop the
+    /// window task, and remove any partial pack output.
+    AbortPackRecording {
+        dev_id: u32,
+    },
+    /// Best-effort: prefetch a v3 startup manifest for the memory image
+    /// at `image_config`, binding the manifest's layers to the image's OSS
+    /// lowers inside the cache of the `ImageService` for `global_config`.
+    /// Registration is deduplicated by pack identity; the daemon reports
+    /// failures in its log and always answers `Ok`.
+    PrefetchStartupPack {
+        image_config: PathBuf,
+        global_config: PathBuf,
+        url: String,
+        pack_size: u64,
+        index_sha256: String,
+        mem_virtual_size: u64,
+        timeout_secs: u64,
+    },
     /// Acquire a warm overlaybd device from the pool.
     AcquireOverlaybd {
         image_config: PathBuf,
         global_config: PathBuf,
-        virtual_size: u64,
+        /// Expected capacity; omit to use the published image capacity.
+        virtual_size: Option<u64>,
         access_mode: AccessMode,
     },
     /// Release an overlaybd device back to the pool.
@@ -77,6 +110,48 @@ pub enum DaemonRequest {
         new_sectors: u64,
     },
     Shutdown,
+    /// Exit without stopping devices so the next daemon can recover them:
+    /// abort pack recordings and flush device images, then exit. Devices
+    /// created with user recovery queue I/O until `Recover` reattaches them.
+    Detach,
+    /// Reattach devices left by a daemon that detached or died. Afterwards,
+    /// every other device an earlier daemon on the same socket path created
+    /// and nobody serves is deleted.
+    Recover {
+        devices: Vec<DeviceSpec>,
+    },
+}
+
+/// What a daemon needs to serve an existing ublk device again after the
+/// daemon that created it is gone.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeviceSpec {
+    pub dev_id: u32,
+    /// The image config the device serves, as passed to the daemon (or
+    /// returned as `runtime_image_config_path` for runtime devices).
+    pub image_config: PathBuf,
+    pub global_config: PathBuf,
+    pub role: DeviceRole,
+}
+
+/// How the daemon tracks a device, which decides how it is released.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "role", rename_all = "snake_case")]
+pub enum DeviceRole {
+    /// Created by `CreateOverlaybd`; released with `Delete`.
+    Raw,
+    /// A runtime device or an exclusive acquire; released with
+    /// `ReleaseOverlaybd` when the pool is enabled, else `Delete`.
+    Exclusive,
+    /// A shared acquire, held `refcount` times.
+    Shared { refcount: usize },
+}
+
+/// A device `Recover` could not reattach. The daemon deleted it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FailedRecovery {
+    pub dev_id: u32,
+    pub message: String,
 }
 
 fn default_runtime_upper_mode() -> UpperMode {
@@ -105,6 +180,22 @@ pub enum AccessMode {
     Shared,
 }
 
+/// State of a daemon-side startup pack recording.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum PackRecordingState {
+    Recording,
+    Done {
+        pages: u32,
+        bytes: u64,
+        remote_bytes: u64,
+        path: PathBuf,
+    },
+    Failed {
+        reason: String,
+    },
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum DaemonResponse {
@@ -130,6 +221,19 @@ pub enum DaemonResponse {
     Deleted,
     RestackSnapshotCreated {
         descriptor: Option<LayerDescriptor>,
+        /// Best-effort device usage stats captured after the restack. Absent
+        /// when produced by an older daemon or when computation failed.
+        #[serde(default)]
+        data_stat: Option<DataStat>,
+        /// Guest ext4 used bytes probed from the device, when it looks like ext4.
+        #[serde(default)]
+        ext4_used_bytes: Option<u64>,
+    },
+    PackRecording {
+        state: PackRecordingState,
+    },
+    Recovered {
+        failed: Vec<FailedRecovery>,
     },
     Ok,
     TerminalError {
@@ -144,6 +248,14 @@ pub enum DaemonResponse {
 }
 
 // ── Wire helpers ────────────────────────────────────────────────────────────
+
+/// Client-side outcome of a restack snapshot RPC.
+#[derive(Debug, Clone, Default)]
+pub struct RestackSnapshotStats {
+    pub descriptor: Option<LayerDescriptor>,
+    pub data_stat: Option<DataStat>,
+    pub ext4_used_bytes: Option<u64>,
+}
 
 /// Send a length-prefixed JSON message over a Unix stream.
 ///
@@ -359,7 +471,7 @@ mod tests {
         let req = DaemonRequest::AcquireOverlaybd {
             image_config: PathBuf::from("/img.json"),
             global_config: PathBuf::from("/global.json"),
-            virtual_size: 1024 * 1024 * 1024,
+            virtual_size: Some(1024 * 1024 * 1024),
             access_mode: AccessMode::Exclusive,
         };
         let json = serde_json::to_string(&req).unwrap();
@@ -370,7 +482,7 @@ mod tests {
                 access_mode,
                 ..
             } => {
-                assert_eq!(virtual_size, 1024 * 1024 * 1024);
+                assert_eq!(virtual_size, Some(1024 * 1024 * 1024));
                 assert_eq!(access_mode, AccessMode::Exclusive);
             }
             _ => panic!("unexpected variant"),
@@ -502,23 +614,6 @@ mod tests {
     // ── New serde round-trip tests for remaining variants ───────────────
 
     #[test]
-    fn request_create_cow_round_trip() {
-        let req = DaemonRequest::CreateCow {
-            origin: PathBuf::from("/data/origin.img"),
-            cow: PathBuf::from("/data/cow.img"),
-        };
-        let json = serde_json::to_string(&req).unwrap();
-        let decoded: DaemonRequest = serde_json::from_str(&json).unwrap();
-        match decoded {
-            DaemonRequest::CreateCow { origin, cow } => {
-                assert_eq!(origin, PathBuf::from("/data/origin.img"));
-                assert_eq!(cow, PathBuf::from("/data/cow.img"));
-            }
-            _ => panic!("unexpected variant"),
-        }
-    }
-
-    #[test]
     fn request_restack_snapshot_round_trip() {
         let req = DaemonRequest::RestackSnapshot {
             dev_id: 5,
@@ -547,6 +642,55 @@ mod tests {
     }
 
     #[test]
+    fn request_recover_round_trip() {
+        let req = DaemonRequest::Recover {
+            devices: vec![
+                DeviceSpec {
+                    dev_id: 3,
+                    image_config: PathBuf::from("/run/rootfs/image.json"),
+                    global_config: PathBuf::from("/etc/overlaybd/global.json"),
+                    role: DeviceRole::Exclusive,
+                },
+                DeviceSpec {
+                    dev_id: 4,
+                    image_config: PathBuf::from("/snap/mem/image.json"),
+                    global_config: PathBuf::from("/etc/overlaybd/global.json"),
+                    role: DeviceRole::Shared { refcount: 2 },
+                },
+            ],
+        };
+        let json = serde_json::to_string(&req).unwrap();
+        let decoded: DaemonRequest = serde_json::from_str(&json).unwrap();
+        match decoded {
+            DaemonRequest::Recover { devices } => {
+                assert_eq!(devices.len(), 2);
+                assert_eq!(devices[0].role, DeviceRole::Exclusive);
+                assert_eq!(devices[1].role, DeviceRole::Shared { refcount: 2 });
+            }
+            _ => panic!("unexpected variant"),
+        }
+    }
+
+    #[test]
+    fn response_recovered_round_trip() {
+        let resp = DaemonResponse::Recovered {
+            failed: vec![FailedRecovery {
+                dev_id: 7,
+                message: "geometry mismatch".to_string(),
+            }],
+        };
+        let json = serde_json::to_string(&resp).unwrap();
+        let decoded: DaemonResponse = serde_json::from_str(&json).unwrap();
+        match decoded {
+            DaemonResponse::Recovered { failed } => {
+                assert_eq!(failed.len(), 1);
+                assert_eq!(failed[0].dev_id, 7);
+            }
+            _ => panic!("unexpected variant"),
+        }
+    }
+
+    #[test]
     fn response_deleted_round_trip() {
         let resp = DaemonResponse::Deleted;
         let json = serde_json::to_string(&resp).unwrap();
@@ -569,11 +713,20 @@ mod tests {
                 digest: "sha256:abc".to_string(),
                 size: 4096,
             }),
+            data_stat: Some(DataStat {
+                total_data_size: 8192,
+                valid_data_size: 4096,
+            }),
+            ext4_used_bytes: Some(2048),
         };
         let json = serde_json::to_string(&resp).unwrap();
         let decoded: DaemonResponse = serde_json::from_str(&json).unwrap();
         match decoded {
-            DaemonResponse::RestackSnapshotCreated { descriptor } => {
+            DaemonResponse::RestackSnapshotCreated {
+                descriptor,
+                data_stat,
+                ext4_used_bytes,
+            } => {
                 assert_eq!(
                     descriptor,
                     Some(LayerDescriptor {
@@ -581,20 +734,54 @@ mod tests {
                         size: 4096,
                     })
                 );
+                assert_eq!(
+                    data_stat,
+                    Some(DataStat {
+                        total_data_size: 8192,
+                        valid_data_size: 4096,
+                    })
+                );
+                assert_eq!(ext4_used_bytes, Some(2048));
             }
             other => panic!("unexpected response: {other:?}"),
         }
     }
 
     #[test]
-    fn response_restack_snapshot_created_without_descriptor_round_trip() {
-        let resp = DaemonResponse::RestackSnapshotCreated { descriptor: None };
+    fn response_restack_snapshot_created_without_stats_round_trip() {
+        let resp = DaemonResponse::RestackSnapshotCreated {
+            descriptor: None,
+            data_stat: None,
+            ext4_used_bytes: None,
+        };
         let json = serde_json::to_string(&resp).unwrap();
         let decoded: DaemonResponse = serde_json::from_str(&json).unwrap();
         assert!(matches!(
             decoded,
-            DaemonResponse::RestackSnapshotCreated { descriptor: None }
+            DaemonResponse::RestackSnapshotCreated {
+                descriptor: None,
+                ..
+            }
         ));
+    }
+
+    #[test]
+    fn response_restack_snapshot_created_from_older_daemon() {
+        // Rolling upgrades: an old daemon's response carries no stats fields.
+        let json = r#"{"status":"restack_snapshot_created","descriptor":null}"#;
+        let decoded: DaemonResponse = serde_json::from_str(json).unwrap();
+        match decoded {
+            DaemonResponse::RestackSnapshotCreated {
+                descriptor,
+                data_stat,
+                ext4_used_bytes,
+            } => {
+                assert!(descriptor.is_none());
+                assert!(data_stat.is_none());
+                assert!(ext4_used_bytes.is_none());
+            }
+            other => panic!("unexpected response: {other:?}"),
+        }
     }
 
     // ── Wire protocol edge case tests ──────────────────────────────────

@@ -8,8 +8,12 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use uuid::Uuid;
 
-use crate::io::vfile_io::{read_exact, CtxRead, DirectRead, FileReader};
-use crate::io::virtual_file::{IoCtx, LocalBoxFuture, VirtualFile, VirtualFileWriter};
+#[cfg(feature = "io-uring")]
+use crate::io::vfile_io::CtxRead;
+use crate::io::vfile_io::{read_exact, DirectRead, FileReader};
+#[cfg(feature = "io-uring")]
+use crate::io::virtual_file::{IoCtx, LocalBoxFuture};
+use crate::io::virtual_file::{VirtualFile, VirtualFileWriter};
 use crate::lsmt::index::{LogIndex, ReadOnlyIndex, Segment, SegmentMapping};
 use storage_util::CompactWriter;
 
@@ -73,10 +77,15 @@ impl LSMTReadOnlyFile {
 
         let writer: Arc<dyn CompactWriter> = Arc::new(VirtualFileWriter::new(dest_file));
         let commit_args = CommitArgs::from_writer(writer);
-        compact_to(&self.layers, &mappings, self.virtual_size, commit_args).await
+        compact_to(&self.layers, &mappings, self.virtual_size, commit_args)
+            .await
+            .map(|_| ())
     }
 
-    pub async fn commit_preserving_metadata(&self, mut args: CommitArgs) -> Result<()> {
+    pub async fn commit_preserving_metadata(
+        &self,
+        mut args: CommitArgs,
+    ) -> Result<Option<LayerDescriptor>> {
         ensure!(
             self.layers.len() == 1,
             "commit_preserving_metadata requires a sealed single-file overlaybd layer; stacked read-only layers are not supported"
@@ -169,13 +178,11 @@ impl LSMTReadOnlyFile {
         Ok(segs.len())
     }
 
-    pub async fn flatten(&self, dest_file: Arc<dyn VirtualFile>) -> Result<()> {
+    pub async fn flatten(&self, args: CommitArgs) -> Result<Option<LayerDescriptor>> {
         let query = Segment::new(0, (self.virtual_size.div_ceil(ALIGNMENT)) as u32);
         let mut mappings = Vec::new();
         self.index.lookup(query, &mut mappings);
-        let writer: Arc<dyn CompactWriter> = Arc::new(VirtualFileWriter::new(dest_file));
-        let commit_args = CommitArgs::from_writer(writer);
-        compact_to(&self.layers, &mappings, self.virtual_size, commit_args).await
+        compact_to(&self.layers, &mappings, self.virtual_size, args).await
     }
 
     pub(super) fn from_merged_layers(
@@ -306,6 +313,7 @@ impl LSMTReadOnlyFile {
             .await
     }
 
+    #[cfg(feature = "io-uring")]
     async fn read_internal_into_with_ctx<'a>(
         &'a self,
         ctx: IoCtx<'a>,
@@ -349,6 +357,7 @@ impl VirtualFile for LSMTReadOnlyFile {
         Ok(self.virtual_size)
     }
 
+    #[cfg(feature = "io-uring")]
     fn read_at_with_ctx<'a>(
         &'a self,
         ctx: IoCtx<'a>,
@@ -369,6 +378,7 @@ impl VirtualFile for LSMTReadOnlyFile {
         })
     }
 
+    #[cfg(feature = "io-uring")]
     fn read_at_into_with_ctx<'a>(
         &'a self,
         ctx: IoCtx<'a>,

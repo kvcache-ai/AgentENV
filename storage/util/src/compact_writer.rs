@@ -1,6 +1,13 @@
 use anyhow::Result;
 use async_trait::async_trait;
+use serde::{Deserialize, Serialize};
 use std::any::Any;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LayerDescriptor {
+    pub digest: String,
+    pub size: u64,
+}
 
 /// A buffer obtained from a [`CompactWriter`].
 ///
@@ -58,6 +65,14 @@ pub trait CompactWriter: Send + Sync {
     /// The buffer size should align at ALIGNMENT (currently this is 512 B)
     fn buffer_size(&self) -> usize;
 
+    /// Whether writes must use strictly increasing, contiguous logical offsets.
+    ///
+    /// When this returns `true`, each write must start at the logical end of the
+    /// preceding write. The default permits random writes.
+    fn requires_ordered_writes(&self) -> bool {
+        false
+    }
+
     /// Write the first `len` bytes of `buf` at `offset` in the destination
     /// file. Consumes the buffer (pooled implementations return it on drop).
     /// The `len` param helps if only want to write partial content in `buf`.
@@ -80,5 +95,14 @@ pub trait CompactWriter: Send + Sync {
             off += chunk.len() as u64;
         }
         Ok(())
+    }
+
+    /// Complete format-level output after all writes have finished.
+    ///
+    /// This does not imply flushing or syncing data to durable storage.
+    /// Returns the final physical byte descriptor when digest tracking is enabled.
+    /// The default implementation is a no-op without a descriptor.
+    async fn finalize(&self) -> Result<Option<LayerDescriptor>> {
+        Ok(None)
     }
 }

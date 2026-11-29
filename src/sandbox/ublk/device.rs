@@ -1,3 +1,4 @@
+use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
@@ -9,28 +10,59 @@ use overlaybd::config::UpperMode;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Notify, OnceCell};
 use tracing::{debug, info, warn};
+use uvm_ublk_daemon::protocol::PackRecordingState;
 use uvm_ublk_daemon::{
-    CreateOverlaybdRuntimeDeviceRequest, RestackSnapshotTerminalFailure, UblkDaemonClient,
-    UblkDaemonSpawnConfig,
+    CreateOverlaybdRuntimeDeviceRequest, RestackSnapshotStats, RestackSnapshotTerminalFailure,
+    UblkDaemonClient, UblkDaemonSpawnConfig,
 };
 
 use super::overlaybd::OverlaybdConfig;
-use crate::observability::prometheus::MetricGuard;
+use crate::prometheus::MetricGuard;
 use crate::sandbox::SandboxCaptureError;
 
 const UBLK_OPERATION_DURATION: &str = "agentenv_ublk_operation_duration_seconds";
 const RUNTIME_DEVICE_TIMEOUT: Duration = Duration::from_secs(360);
 const RESIZE_RPC_TIMEOUT_MARGIN: Duration = Duration::from_secs(120);
 
+/// Window and guard parameters for one startup pack recording, derived from
+/// `[snapshot.memory_startup_pack]` by the recording orchestration.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct PackRecordingWindow {
+    pub max_pages: u32,
+    pub min_window_ms: u64,
+    pub quiet_ms: u64,
+    pub max_window_ms: u64,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct UblkConfig {
     pub backend: UblkBackend,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize)]
 pub enum UblkBackend {
-    Cow,
     Overlaybd(OverlaybdConfig),
+}
+
+impl<'de> Deserialize<'de> for UblkBackend {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        enum PersistedUblkBackend {
+            #[serde(rename = "Cow")]
+            LegacyCow,
+            Overlaybd(OverlaybdConfig),
+        }
+
+        match PersistedUblkBackend::deserialize(deserializer)? {
+            PersistedUblkBackend::Overlaybd(config) => Ok(Self::Overlaybd(config)),
+            PersistedUblkBackend::LegacyCow => Err(serde::de::Error::custom(
+                "the legacy CoW ublk backend is no longer supported; this persisted sandbox cannot be resumed and must be rebuilt with OverlayBD",
+            )),
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -49,12 +81,6 @@ pub(crate) struct OverlaybdRuntimeDevice {
 }
 
 impl UblkConfig {
-    pub fn cow() -> Self {
-        Self {
-            backend: UblkBackend::Cow,
-        }
-    }
-
     pub fn overlaybd(image_config_path: PathBuf, read_only: bool) -> Self {
         Self::overlaybd_with_runtime_upper_mode(
             image_config_path,
@@ -83,6 +109,8 @@ pub struct UblkDaemonConfig {
     pub daemon_binary: PathBuf,
     pub socket_path: PathBuf,
     pub global_config: PathBuf,
+    /// OverlayBD global config used by the daemon only for overlaybd-resize.
+    pub resize_global_config: PathBuf,
     pub app_config: Option<PathBuf>,
     /// Log file path for the daemon. If `None`, the daemon logs to stderr.
     pub log_file: Option<PathBuf>,
@@ -94,25 +122,23 @@ pub struct UblkDaemonConfig {
     pub p2p_publish_url: Option<String>,
     /// Client-side timeout for runtime-device RPCs.
     pub runtime_device_timeout: Duration,
+    /// Replace the daemon and recover its devices when it exits unexpectedly.
+    pub recovery_enabled: bool,
 }
 
 impl UblkDaemonConfig {
     /// Resolve daemon configuration from the application config.
     ///
-    /// Returns `Ok(None)` if ublk is not enabled. Returns `Err` if ublk is
-    /// enabled but the daemon binary cannot be found (fail-fast).
-    pub fn from_app_config(config: &crate::cfg::AppConfig) -> Result<Option<Self>> {
+    /// Returns `Err` if the daemon binary cannot be found (fail-fast).
+    pub fn from_app_config(config: &crate::cfg::AppConfig) -> Result<Self> {
         let ublk = &config.ublk;
-        if !ublk.enabled {
-            return Ok(None);
-        }
         let daemon_binary = ublk
             .daemon_binary_path
             .clone()
             .or_else(|| which::which("uvm-ublk-daemon").ok())
             .ok_or_else(|| {
                 anyhow!(
-                    "ublk is enabled but daemon binary not found; \
+                    "ublk daemon binary not found; \
                      set ublk.daemon_binary_path in config or ensure uvm-ublk-daemon is in PATH"
                 )
             })?;
@@ -121,10 +147,11 @@ impl UblkDaemonConfig {
         let runtime_device_timeout =
             runtime_device_timeout(config.ublk.overlaybd.resize_timeout_secs);
 
-        Ok(Some(Self {
+        Ok(Self {
             daemon_binary,
             socket_path: ublk.daemon_socket_path.clone(),
             global_config: ublk.overlaybd.global_config_path.clone(),
+            resize_global_config: config.resolved_overlaybd_resize_global_config_path(),
             app_config: crate::cfg::ConfigManager::global()
                 .config_path()
                 .map(PathBuf::from),
@@ -133,7 +160,8 @@ impl UblkDaemonConfig {
             pool_config,
             p2p_publish_url: None,
             runtime_device_timeout,
-        }))
+            recovery_enabled: ublk.recovery_enabled,
+        })
     }
 }
 
@@ -149,7 +177,7 @@ fn runtime_device_timeout(resize_timeout_secs: u64) -> Duration {
 /// Wraps the daemon client for device lifecycle management. Device IDs are
 /// assigned by the kernel and returned by the daemon.
 ///
-/// Also maintains a pool of shared memory ublk devices keyed by canonical
+/// Also maintains a pool of shared read-only ublk devices keyed by canonical
 /// `image_config` path. Multiple sandboxes using the same memory snapshot
 /// image share a single read-only ublk device (and thus the same page cache).
 ///
@@ -158,14 +186,15 @@ fn runtime_device_timeout(resize_timeout_secs: u64) -> Duration {
 pub struct UblkDeviceManager {
     client: Option<Arc<UblkDaemonClient>>,
     pool_enabled: bool,
-    /// Pool of shared memory ublk devices, keyed by canonical image config path.
-    /// Values are `Weak` references: when the last `SharedMemDevice` handle is
+    /// Pool of shared read-only ublk devices, keyed by canonical image config path.
+    /// Values are `Weak` references: when the last `SharedReadOnlyDevice` handle is
     /// dropped, the device is deleted asynchronously and the entry becomes stale.
-    shared_mem_devices: DashMap<PathBuf, Weak<SharedMemDeviceInner>>,
+    shared_readonly_devices: DashMap<PathBuf, Weak<SharedReadOnlyDeviceInner>>,
     /// Per-image notifications for asynchronous shared-memory releases. A new
     /// acquire for the same image waits until the previous last-handle release
     /// has completed so the daemon does not reuse stale opened image state.
-    shared_mem_releases: DashMap<PathBuf, Arc<Notify>>,
+    shared_readonly_releases: DashMap<PathBuf, Arc<Notify>>,
+    recent_tools_device: std::sync::Mutex<Option<SharedReadOnlyDevice>>,
 }
 
 static GLOBAL_MANAGER: OnceCell<UblkDeviceManager> = OnceCell::const_new();
@@ -175,8 +204,9 @@ impl UblkDeviceManager {
         Self {
             client,
             pool_enabled,
-            shared_mem_devices: DashMap::new(),
-            shared_mem_releases: DashMap::new(),
+            shared_readonly_devices: DashMap::new(),
+            shared_readonly_releases: DashMap::new(),
+            recent_tools_device: std::sync::Mutex::new(None),
         }
     }
 
@@ -197,12 +227,14 @@ impl UblkDeviceManager {
                             binary_path: &cfg.daemon_binary,
                             socket_path: cfg.socket_path,
                             global_config: &cfg.global_config,
+                            resize_global_config: &cfg.resize_global_config,
                             app_config: cfg.app_config.as_deref(),
                             log_file: cfg.log_file.as_deref(),
                             metrics_listen_addr: &cfg.metrics_listen_addr,
                             pool_config: cfg.pool_config.as_ref(),
                             p2p_publish_url: cfg.p2p_publish_url.as_deref(),
                             runtime_device_timeout: cfg.runtime_device_timeout,
+                            recovery_enabled: cfg.recovery_enabled,
                         })
                         .await
                         {
@@ -223,10 +255,9 @@ impl UblkDeviceManager {
 
     /// Convenience: resolve daemon config from [`AppConfig`] and initialize.
     ///
-    /// Returns an error if ublk is enabled but the daemon binary cannot be
-    /// found. Returns `Ok(())` if ublk is disabled or initialization succeeds.
+    /// Returns an error if the daemon binary cannot be found.
     pub async fn init_global_from_config(config: &crate::cfg::AppConfig) -> Result<()> {
-        Self::init_global(UblkDaemonConfig::from_app_config(config)?).await;
+        Self::init_global(Some(UblkDaemonConfig::from_app_config(config)?)).await;
         Ok(())
     }
 
@@ -236,10 +267,8 @@ impl UblkDeviceManager {
         p2p_publish_url: Option<&str>,
     ) -> Result<()> {
         let mut daemon_config = UblkDaemonConfig::from_app_config(config)?;
-        if let Some(cfg) = daemon_config.as_mut() {
-            cfg.p2p_publish_url = p2p_publish_url.map(|s| s.to_string());
-        }
-        Self::init_global(daemon_config).await;
+        daemon_config.p2p_publish_url = p2p_publish_url.map(|s| s.to_string());
+        Self::init_global(Some(daemon_config)).await;
         Ok(())
     }
 
@@ -252,16 +281,15 @@ impl UblkDeviceManager {
             .expect("UblkDeviceManager::init_global() must be called before global()")
     }
 
-    /// Returns `true` if the ublk daemon client is available (i.e. ublk is
-    /// enabled in the config and the daemon was successfully spawned).
-    pub fn is_enabled(&self) -> bool {
+    /// Returns `true` if the ublk daemon client was successfully spawned.
+    pub fn is_available(&self) -> bool {
         self.client.is_some()
     }
 
     fn require_client(&self) -> Result<&Arc<UblkDaemonClient>> {
         self.client
             .as_ref()
-            .context("ublk daemon client not initialized; is ublk enabled in config?")
+            .context("ublk daemon client is unavailable")
     }
 
     /// Tell the daemon the sandbox owning `device_key` finished booting,
@@ -311,7 +339,7 @@ impl UblkDeviceManager {
 
     /// Create a raw overlaybd device via the daemon.
     ///
-    /// This fallback is only used for shared memory devices when the warm pool
+    /// This fallback is only used for shared read-only devices when the warm pool
     /// is disabled. Rootfs and extra drives must use
     /// [`create_overlaybd_runtime_device`] so the daemon owns runtime
     /// materialization and rollback.
@@ -342,6 +370,93 @@ impl UblkDeviceManager {
         })
     }
 
+    /// Create a dedicated (non-shared, non-pooled) overlaybd memory device for
+    /// a startup-pack recording VM. The device is created directly via the
+    /// daemon and is NOT registered in the shared-memory maps, so no other
+    /// sandbox can share it (sharing the block-device page cache would hide
+    /// first-touch reads from the recorder). It must always be released with
+    /// [`Self::delete_device`], never `release_device` — `release_device`
+    /// would return a non-pool device to the warm pool when pooling is
+    /// globally enabled.
+    pub(crate) async fn create_dedicated_mem_device(
+        &self,
+        spec: &UblkCreateSpec,
+    ) -> Result<UblkDevice> {
+        self.create_raw_overlaybd_device(spec).await
+    }
+
+    /// Arm a startup-pack first-touch recorder on a memory device.
+    pub(crate) async fn start_pack_recording(
+        &self,
+        dev_id: u32,
+        output: &Path,
+        window: PackRecordingWindow,
+    ) -> Result<()> {
+        let client = self.require_client()?;
+        client
+            .start_pack_recording(
+                dev_id,
+                output,
+                window.max_pages,
+                window.min_window_ms,
+                window.quiet_ms,
+                window.max_window_ms,
+            )
+            .await
+    }
+
+    /// Poll the state of the pack recording running on `dev_id`.
+    pub(crate) async fn pack_recording_status(&self, dev_id: u32) -> Result<PackRecordingState> {
+        let client = self.require_client()?;
+        client.pack_recording_status(dev_id).await
+    }
+
+    /// Abort the pack recording on `dev_id` (idempotent).
+    pub(crate) async fn abort_pack_recording(&self, dev_id: u32) -> Result<()> {
+        let client = self.require_client()?;
+        client.abort_pack_recording(dev_id).await
+    }
+
+    /// Best-effort: ask the daemon to prefetch a v3 startup manifest for
+    /// the memory image. Never fails the resume: registration problems are
+    /// logged and swallowed here (the daemon logs execution failures).
+    pub(crate) async fn prefetch_startup_pack(
+        &self,
+        image_config: &Path,
+        global_config: &Path,
+        pack: &crate::snapshot::ResolvedStartupPack,
+    ) {
+        let timeout_secs = crate::cfg::ConfigManager::global_config()
+            .snapshot
+            .memory_startup_pack
+            .consume_timeout_secs;
+        let crate::snapshot::ResolvedStartupPackSource::OssUrl(url) = &pack.source else {
+            return;
+        };
+        let result = async {
+            let client = self.require_client()?;
+            client
+                .prefetch_startup_pack(
+                    image_config,
+                    global_config,
+                    url,
+                    pack.pack_size,
+                    &pack.index_sha256,
+                    pack.mem_virtual_size,
+                    timeout_secs,
+                )
+                .await
+        }
+        .await;
+        if let Err(error) = result {
+            tracing::warn!(
+                %error,
+                image_config = %image_config.display(),
+                "startup pack prefetch registration failed (best-effort)"
+            );
+        }
+    }
+
     pub(crate) async fn create_overlaybd_runtime_device(
         &self,
         request: CreateOverlaybdRuntimeDeviceRequest<'_>,
@@ -367,7 +482,12 @@ impl UblkDeviceManager {
     }
 
     /// Delete a ublk device via the daemon.
-    async fn delete_device(&self, device: &UblkDevice) -> Result<()> {
+    ///
+    /// This is also the release path for dedicated (non-pooled) memory
+    /// devices created with [`Self::create_dedicated_mem_device`]: those must
+    /// never go through `release_device`, which returns devices to the warm
+    /// pool when pooling is globally enabled.
+    pub(crate) async fn delete_device(&self, device: &UblkDevice) -> Result<()> {
         let client = self.require_client()?;
         let dev_id = device.dev_id;
         debug!(dev_id, "deleting ublk device via daemon");
@@ -389,6 +509,7 @@ impl UblkDeviceManager {
         &self,
         device: &UblkDevice,
         output_layer_path: &Path,
+        kind: &'static str,
     ) -> Result<Option<overlaybd::LayerDescriptor>> {
         let client = self.require_client()?;
         debug!(
@@ -402,15 +523,16 @@ impl UblkDeviceManager {
             .await;
         metric.finish(&result);
         match result {
-            Ok(descriptor) => {
+            Ok(stats) => {
+                record_restack_usage_stats(device.dev_id, kind, &stats);
                 debug!(
                     dev_id = device.dev_id,
                     output = %output_layer_path.display(),
-                    digest = descriptor.as_ref().map(|d| d.digest.as_str()),
-                    size = descriptor.as_ref().map(|d| d.size),
+                    digest = stats.descriptor.as_ref().map(|d| d.digest.as_str()),
+                    size = stats.descriptor.as_ref().map(|d| d.size),
                     "overlaybd restack snapshot completed"
                 );
-                Ok(descriptor)
+                Ok(stats.descriptor)
             }
             Err(err) => {
                 if err
@@ -418,7 +540,7 @@ impl UblkDeviceManager {
                     .is_some()
                 {
                     return Err(SandboxCaptureError::terminal(anyhow!(format!(
-                        "restack snapshot overlaybd device {} to {} failed after mutating live runtime: {err:#}",
+                        "restack snapshot overlaybd device {} to {} failed; live runtime may have been mutated: {err:#}",
                         device.dev_id,
                         output_layer_path.display()
                     )))
@@ -437,6 +559,12 @@ impl UblkDeviceManager {
 
     /// Gracefully shut down the daemon process.
     pub async fn shutdown_daemon(&self) -> Result<()> {
+        let recent = self.recent_tools_device.lock().unwrap().take();
+        if let Some(device) = recent {
+            if let Err(error) = device.release().await {
+                warn!(error = %error, "failed to release cached tools device during shutdown");
+            }
+        }
         if let Some(client) = &self.client {
             client.shutdown().await
         } else {
@@ -448,18 +576,42 @@ impl UblkDeviceManager {
 
     /// Get or create a shared, reference-counted memory ublk device.
     ///
-    /// Shared memory devices are read-only overlaybd devices that can be
+    /// Shared devices are read-only overlaybd devices that can be
     /// used by multiple sandboxes simultaneously. When multiple sandboxes
     /// boot from the same snapshot template, they share a single ublk
     /// device (and thus the same Linux page cache).
     ///
-    /// The device is deleted automatically when the last [`SharedMemDevice`]
+    /// The device is deleted automatically when the last [`SharedReadOnlyDevice`]
     /// handle is dropped.
     pub(crate) async fn get_or_create_shared_mem(
         &self,
         spec: &UblkCreateSpec,
         virtual_size: u64,
-    ) -> Result<SharedMemDevice> {
+    ) -> Result<SharedReadOnlyDevice> {
+        self.get_or_create_shared_readonly(spec, Some(virtual_size))
+            .await
+    }
+
+    pub(crate) async fn get_or_create_shared_tools(
+        &self,
+        spec: &UblkCreateSpec,
+    ) -> Result<SharedReadOnlyDevice> {
+        // Tools capacity comes from the published block image. The retained
+        // device is created once per release and reused across launches.
+        let device = self.get_or_create_shared_readonly(spec, None).await?;
+        // Retain one idle tools image; active sandboxes retain any other versions.
+        self.recent_tools_device
+            .lock()
+            .unwrap()
+            .replace(device.clone());
+        Ok(device)
+    }
+
+    async fn get_or_create_shared_readonly(
+        &self,
+        spec: &UblkCreateSpec,
+        virtual_size: Option<u64>,
+    ) -> Result<SharedReadOnlyDevice> {
         let UblkCreateSpec::Overlaybd {
             image_config,
             global_config,
@@ -471,23 +623,35 @@ impl UblkDeviceManager {
             // If the previous last handle is still releasing the daemon-side
             // shared device, wait before acquiring the same key again.
             if let Some(notify) = self
-                .shared_mem_releases
+                .shared_readonly_releases
                 .get(&key)
                 .map(|entry| Arc::clone(entry.value()))
             {
-                notify.notified().await;
+                let notified = notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if self
+                    .shared_readonly_releases
+                    .get(&key)
+                    .is_some_and(|current| Arc::ptr_eq(current.value(), &notify))
+                {
+                    notified.await;
+                }
                 continue;
             }
 
             // Fast path: try to upgrade an existing Weak reference.
-            if let Some(weak) = self.shared_mem_devices.get(&key) {
-                if let Some(strong) = weak.upgrade() {
+            if let Some(weak) = self.shared_readonly_devices.get(&key) {
+                if let Some(strong) = weak
+                    .upgrade()
+                    .filter(|inner| !inner.released.load(Ordering::Acquire))
+                {
                     debug!(
                         key = %key.display(),
                         dev_id = strong.device.dev_id,
-                        "reusing shared memory ublk device"
+                        "reusing shared read-only ublk device"
                     );
-                    return Ok(SharedMemDevice { inner: strong });
+                    return Ok(SharedReadOnlyDevice { inner: strong });
                 }
             }
             break;
@@ -505,7 +669,7 @@ impl UblkDeviceManager {
                     uvm_ublk_daemon::AccessMode::Shared,
                 )
                 .await
-                .context("acquire shared memory ublk device");
+                .context("acquire shared read-only ublk device");
             metric.finish(&acquired);
             let (dev_id, device_path) = acquired?;
 
@@ -516,29 +680,40 @@ impl UblkDeviceManager {
         } else {
             self.create_raw_overlaybd_device(spec)
                 .await
-                .context("create shared memory ublk device")?
+                .context("create shared read-only ublk device")?
         };
 
-        info!(
+        let cache_fd = match File::open(&device.device_path) {
+            Ok(file) => file,
+            Err(error) => {
+                let _ = self.release_device(&device).await;
+                return Err(error).context("keep shared read-only device open");
+            }
+        };
+        debug!(
             key = %key.display(),
             dev_id = device.dev_id,
             path = %device.device_path.display(),
-            "created or acquired shared memory ublk device"
+            "created or acquired shared read-only ublk device"
         );
 
-        let inner = Arc::new(SharedMemDeviceInner {
+        let inner = Arc::new(SharedReadOnlyDeviceInner {
             device,
             image_config_key: key.clone(),
             released: AtomicBool::new(false),
+            cache_fd: std::sync::Mutex::new(Some(cache_fd)),
         });
 
         // Use the entry API to avoid overwriting a live Weak inserted by a
         // concurrent caller that won the race.
         let mut entry = self
-            .shared_mem_devices
+            .shared_readonly_devices
             .entry(key)
             .or_insert_with(|| Arc::downgrade(&inner));
-        if let Some(winner) = entry.upgrade() {
+        if let Some(winner) = entry
+            .upgrade()
+            .filter(|inner| !inner.released.load(Ordering::Acquire))
+        {
             if !Arc::ptr_eq(&winner, &inner) {
                 // Another caller inserted a live device while we were acquiring
                 // ours. Reuse theirs; `inner` will be dropped, triggering
@@ -548,7 +723,7 @@ impl UblkDeviceManager {
                     winner_dev_id = winner.device.dev_id,
                     "concurrent caller won the race, reusing their shared memory device"
                 );
-                return Ok(SharedMemDevice { inner: winner });
+                return Ok(SharedReadOnlyDevice { inner: winner });
             }
         } else {
             // The existing entry was stale (Weak::upgrade failed). Replace it
@@ -556,29 +731,35 @@ impl UblkDeviceManager {
             *entry = Arc::downgrade(&inner);
         }
 
-        Ok(SharedMemDevice { inner })
+        Ok(SharedReadOnlyDevice { inner })
     }
 }
 
 // ── Shared memory device ────────────────────────────────────────────────────
 
-/// Inner state of a shared memory ublk device.
+/// Inner state of a shared read-only ublk device.
 ///
-/// When the last `Arc<SharedMemDeviceInner>` is dropped, the device is
+/// When the last `Arc<SharedReadOnlyDeviceInner>` is dropped, the device is
 /// deleted asynchronously and the stale entry is removed from the pool.
-struct SharedMemDeviceInner {
+struct SharedReadOnlyDeviceInner {
     device: UblkDevice,
     /// Canonical key used for the shared device pool lookup.
     image_config_key: PathBuf,
     released: AtomicBool,
+    // Linux clears a block device's page cache when its last opener closes
+    // (blkdev_put_whole -> kill_bdev). Keep an opener between sandbox launches;
+    // the daemon's /dev/ublkcN handle does not keep /dev/ublkbN open. This does
+    // not prevent normal cache reclaim under memory pressure.
+    cache_fd: std::sync::Mutex<Option<File>>,
 }
 
-impl Drop for SharedMemDeviceInner {
+impl Drop for SharedReadOnlyDeviceInner {
     fn drop(&mut self) {
         if self.released.swap(true, Ordering::AcqRel) {
             return;
         }
 
+        drop(self.cache_fd.get_mut().unwrap().take());
         let dev_id = self.device.dev_id;
         let key = self.image_config_key.clone();
         let device_path = self.device.device_path.clone();
@@ -588,12 +769,12 @@ impl Drop for SharedMemDeviceInner {
         };
         let notify = Arc::new(Notify::new());
         UblkDeviceManager::global()
-            .shared_mem_releases
+            .shared_readonly_releases
             .insert(key.clone(), Arc::clone(&notify));
         info!(
             dev_id,
             key = %key.display(),
-            "last reference to shared memory ublk device dropped, scheduling release"
+            "last reference to shared read-only ublk device dropped, scheduling release"
         );
         // Remove the stale Weak entry from the pool and release the device.
         // Both operations happen on a detached task to avoid blocking the
@@ -610,18 +791,18 @@ impl Drop for SharedMemDeviceInner {
                 "tokio runtime unavailable during drop, skipping async device cleanup"
             );
             UblkDeviceManager::global()
-                .shared_mem_releases
+                .shared_readonly_releases
                 .remove_if(&key, |_, existing| Arc::ptr_eq(existing, &notify));
             notify.notify_waiters();
             return;
         };
         handle.spawn(async move {
-            let _ = release_shared_mem_device(key, device, notify).await;
+            let _ = release_shared_readonly_device(key, device, notify).await;
         });
     }
 }
 
-async fn release_shared_mem_device(
+async fn release_shared_readonly_device(
     key: PathBuf,
     device: UblkDevice,
     notify: Arc<Notify>,
@@ -631,15 +812,20 @@ async fn release_shared_mem_device(
     // Remove stale entry — only if it's still our Weak (not replaced by a
     // fresh entry for the same key).
     UblkDeviceManager::global()
-        .shared_mem_devices
-        .remove_if(&key, |_, weak| weak.strong_count() == 0);
+        .shared_readonly_devices
+        .remove_if(&key, |_, weak| {
+            weak.strong_count() == 0
+                || weak
+                    .upgrade()
+                    .is_some_and(|inner| inner.released.load(Ordering::Acquire))
+        });
 
     let release_result = UblkDeviceManager::global().release_device(&device).await;
     if let Err(e) = &release_result {
-        warn!(dev_id, error = %e, "failed to release shared memory ublk device");
+        warn!(dev_id, error = %e, "failed to release shared read-only ublk device");
     }
     UblkDeviceManager::global()
-        .shared_mem_releases
+        .shared_readonly_releases
         .remove_if(&key, |_, existing| Arc::ptr_eq(existing, &notify));
     notify.notify_waiters();
     release_result
@@ -650,17 +836,31 @@ async fn release_shared_mem_device(
 /// Cloning this handle increments the reference count. The underlying ublk
 /// device is deleted only when the last handle is dropped.
 #[derive(Clone)]
-pub(crate) struct SharedMemDevice {
-    inner: Arc<SharedMemDeviceInner>,
+pub(crate) struct SharedReadOnlyDevice {
+    inner: Arc<SharedReadOnlyDeviceInner>,
 }
 
-impl SharedMemDevice {
+impl SharedReadOnlyDevice {
+    /// Identity of this live device generation, not a recyclable kernel ID.
+    /// The caller must retain a clone while using this identity.
+    pub(crate) fn prefetch_identity(&self) -> usize {
+        Arc::as_ptr(&self.inner) as usize
+    }
+
+    pub fn image_config_path(&self) -> &Path {
+        &self.inner.image_config_key
+    }
+
     /// The `/dev/ublkb<N>` path of this device.
     pub fn device_path(&self) -> &Path {
         self.inner.device.device_path()
     }
 
     pub async fn release(self) -> Result<()> {
+        let key = self.inner.image_config_key.clone();
+        let entry = UblkDeviceManager::global()
+            .shared_readonly_devices
+            .get_mut(&key);
         if Arc::strong_count(&self.inner) != 1 {
             return Ok(());
         }
@@ -672,12 +872,13 @@ impl SharedMemDevice {
         let device = self.inner.device.clone();
         let notify = Arc::new(Notify::new());
         UblkDeviceManager::global()
-            .shared_mem_releases
+            .shared_readonly_releases
             .insert(key.clone(), Arc::clone(&notify));
-        release_shared_mem_device(key, device, notify).await
+        drop(entry);
+        drop(self.inner.cache_fd.lock().unwrap().take());
+        release_shared_readonly_device(key, device, notify).await
     }
 }
-
 /// A handle to a single `/dev/ublkb<N>` device.
 ///
 /// This is a pure data struct. All lifecycle operations (create, delete,
@@ -691,5 +892,54 @@ pub(crate) struct UblkDevice {
 impl UblkDevice {
     pub fn device_path(&self) -> &Path {
         &self.device_path
+    }
+
+    pub fn dev_id(&self) -> u32 {
+        self.dev_id
+    }
+}
+
+/// Record per-device overlaybd/ext4 usage gauges piggybacked on a restack RPC.
+fn record_restack_usage_stats(dev_id: u32, kind: &'static str, stats: &RestackSnapshotStats) {
+    let dev_id = dev_id.to_string();
+    if let Some(stat) = &stats.data_stat {
+        metrics::gauge!(
+            "agentenv_overlaybd_data_bytes",
+            "dev_id" => dev_id.clone(),
+            "kind" => kind,
+            "stat" => "valid",
+        )
+        .set(stat.valid_data_size as f64);
+    }
+    if let Some(used) = stats.ext4_used_bytes {
+        metrics::gauge!(
+            "agentenv_ext4_used_bytes",
+            "dev_id" => dev_id.clone(),
+            "kind" => kind,
+        )
+        .set(used as f64);
+        if let Some(stat) = &stats.data_stat {
+            metrics::gauge!(
+                "agentenv_trim_reclaimable_bytes",
+                "dev_id" => dev_id,
+                "kind" => kind,
+            )
+            .set(stat.valid_data_size.saturating_sub(used) as f64);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_persisted_cow_backend_with_migration_guidance() {
+        let error = serde_json::from_str::<UblkBackend>(r#""Cow""#)
+            .expect_err("persisted CoW backend must be rejected");
+        let message = error.to_string();
+
+        assert!(message.contains("cannot be resumed"), "error: {message}");
+        assert!(message.contains("OverlayBD"), "error: {message}");
     }
 }

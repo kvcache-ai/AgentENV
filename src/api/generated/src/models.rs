@@ -103,6 +103,15 @@ pub struct SandboxesGetQueryParams {
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, validator::Validate)]
 #[cfg_attr(feature = "conversion", derive(frunk::LabelledGeneric))]
+pub struct SandboxesMetricsGetQueryParams {
+    /// Comma-separated sandbox IDs.
+    #[serde(rename = "sandbox_ids")]
+    #[validate(length(max = 100))]
+    pub sandbox_ids: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, validator::Validate)]
+#[cfg_attr(feature = "conversion", derive(frunk::LabelledGeneric))]
 pub struct SandboxesSandboxIdConnectPostPathParams {
     pub sandbox_id: String,
 }
@@ -135,6 +144,27 @@ pub struct SandboxesSandboxIdForkPostPathParams {
 #[cfg_attr(feature = "conversion", derive(frunk::LabelledGeneric))]
 pub struct SandboxesSandboxIdGetPathParams {
     pub sandbox_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, validator::Validate)]
+#[cfg_attr(feature = "conversion", derive(frunk::LabelledGeneric))]
+pub struct SandboxesSandboxIdMetricsGetPathParams {
+    pub sandbox_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, validator::Validate)]
+#[cfg_attr(feature = "conversion", derive(frunk::LabelledGeneric))]
+pub struct SandboxesSandboxIdMetricsGetQueryParams {
+    /// Unix timestamp in seconds, inclusive.
+    #[serde(rename = "start")]
+    #[validate(range(min = 0u64))]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub start: Option<u64>,
+    /// Unix timestamp in seconds, inclusive.
+    #[serde(rename = "end")]
+    #[validate(range(min = 0u64))]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub end: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, validator::Validate)]
@@ -184,6 +214,18 @@ pub struct V2SandboxesGetQueryParams {
     #[serde(rename = "state")]
     #[serde(default)]
     pub state: Vec<models::SandboxState>,
+    /// Sort direction by sandbox start time. Defaults to desc (newest first).
+    #[serde(rename = "order")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub order: Option<models::OrderDirection>,
+    /// Return sandboxes started at or after this timestamp.
+    #[serde(rename = "startedAfter")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub started_after: Option<chrono::DateTime<chrono::Utc>>,
+    /// Filter sandboxes by a template ID or alias.
+    #[serde(rename = "template")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub template: Option<String>,
     /// Cursor to start the list from
     #[serde(rename = "nextToken")]
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -193,6 +235,46 @@ pub struct V2SandboxesGetQueryParams {
     #[validate(range(min = 1u32, max = 100u32))]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub limit: Option<u32>,
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, validator::Validate)]
+#[cfg_attr(feature = "conversion", derive(frunk::LabelledGeneric))]
+pub struct V2SandboxesSandboxIdConnectPostPathParams {
+    pub sandbox_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, validator::Validate)]
+#[cfg_attr(feature = "conversion", derive(frunk::LabelledGeneric))]
+pub struct V2SandboxesSandboxIdLogsGetPathParams {
+    pub sandbox_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, validator::Validate)]
+#[cfg_attr(feature = "conversion", derive(frunk::LabelledGeneric))]
+pub struct V2SandboxesSandboxIdLogsGetQueryParams {
+    /// Starting timestamp of the logs that should be returned in milliseconds
+    #[serde(rename = "cursor")]
+    #[validate(range(min = 0u64))]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cursor: Option<u64>,
+    /// Maximum number of logs that should be returned
+    #[serde(rename = "limit")]
+    #[validate(range(min = 0u32, max = 1000u32))]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub limit: Option<u32>,
+    /// Direction of the logs that should be returned
+    #[serde(rename = "direction")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub direction: Option<models::LogsDirection>,
+    /// Minimum log level to return. Logs below this level are excluded
+    #[serde(rename = "level")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub level: Option<models::LogLevel>,
+    /// Case-sensitive substring match on log message content
+    #[serde(rename = "search")]
+    #[validate(length(max = 256))]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub search: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, validator::Validate)]
@@ -218,6 +300,12 @@ pub struct SnapshotsGetQueryParams {
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, validator::Validate)]
 #[cfg_attr(feature = "conversion", derive(frunk::LabelledGeneric))]
+pub struct SnapshotsSnapshotIdDeletePathParams {
+    pub snapshot_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, validator::Validate)]
+#[cfg_attr(feature = "conversion", derive(frunk::LabelledGeneric))]
 pub struct SnapshotsSnapshotIdGetPathParams {
     pub snapshot_id: String,
 }
@@ -238,9 +326,71 @@ pub struct TemplatesGetQueryParams {
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, validator::Validate)]
 #[cfg_attr(feature = "conversion", derive(frunk::LabelledGeneric))]
+pub struct TemplatesTemplateIdBuildsBuildIdBuilderDeletePathParams {
+    pub template_id: String,
+    pub build_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, validator::Validate)]
+#[cfg_attr(feature = "conversion", derive(frunk::LabelledGeneric))]
+pub struct TemplatesTemplateIdBuildsBuildIdBuilderPutPathParams {
+    pub template_id: String,
+    pub build_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, validator::Validate)]
+#[cfg_attr(feature = "conversion", derive(frunk::LabelledGeneric))]
+pub struct TemplatesTemplateIdBuildsBuildIdLogsGetPathParams {
+    pub template_id: String,
+    pub build_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, validator::Validate)]
+#[cfg_attr(feature = "conversion", derive(frunk::LabelledGeneric))]
+pub struct TemplatesTemplateIdBuildsBuildIdLogsGetQueryParams {
+    /// Inclusive starting timestamp in milliseconds
+    #[serde(rename = "cursor")]
+    #[validate(range(min = 0u64, max = 9223372036854775807u64))]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cursor: Option<u64>,
+    #[serde(rename = "limit")]
+    #[validate(range(min = 0u32, max = 100u32))]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub limit: Option<u32>,
+    #[serde(rename = "level")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub level: Option<models::LogLevel>,
+    #[serde(rename = "direction")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub direction: Option<models::LogsDirection>,
+    /// Source of the logs that should be returned from
+    #[serde(rename = "source")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source: Option<models::LogsSource>,
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, validator::Validate)]
+#[cfg_attr(feature = "conversion", derive(frunk::LabelledGeneric))]
 pub struct TemplatesTemplateIdBuildsBuildIdStatusGetPathParams {
     pub template_id: String,
     pub build_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, validator::Validate)]
+#[cfg_attr(feature = "conversion", derive(frunk::LabelledGeneric))]
+pub struct TemplatesTemplateIdBuildsBuildIdStatusGetQueryParams {
+    /// Index of the starting log after level filtering
+    #[serde(rename = "logsOffset")]
+    #[validate(range(min = 0u32, max = 2147483647u32))]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub logs_offset: Option<u32>,
+    #[serde(rename = "limit")]
+    #[validate(range(min = 0u32, max = 100u32))]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub limit: Option<u32>,
+    #[serde(rename = "level")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub level: Option<models::LogLevel>,
 }
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, validator::Validate)]
@@ -291,6 +441,32 @@ pub struct V2TemplatesGetQueryParams {
 pub struct V2TemplatesTemplateIdBuildsBuildIdPostPathParams {
     pub template_id: String,
     pub build_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, validator::Validate)]
+#[cfg_attr(feature = "conversion", derive(frunk::LabelledGeneric))]
+pub struct VolumesGetQueryParams {
+    /// Cursor to start the list from
+    #[serde(rename = "nextToken")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_token: Option<String>,
+    /// Maximum number of items to return per page
+    #[serde(rename = "limit")]
+    #[validate(range(min = 1u32, max = 100u32))]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub limit: Option<u32>,
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, validator::Validate)]
+#[cfg_attr(feature = "conversion", derive(frunk::LabelledGeneric))]
+pub struct VolumesVolumeIdDeletePathParams {
+    pub volume_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, validator::Validate)]
+#[cfg_attr(feature = "conversion", derive(frunk::LabelledGeneric))]
+pub struct VolumesVolumeIdGetPathParams {
+    pub volume_id: String,
 }
 
 /// Block drive to attach when starting a sandbox. Attached drives are sandbox launch inputs; if the sandbox is later snapshotted, the current drive state is captured into the resulting snapshot.
@@ -637,6 +813,218 @@ impl std::convert::TryFrom<HeaderValue> for header::IntoHeaderValue<AttachedDriv
                     }
                     std::result::Result::Err(err) => std::result::Result::Err(format!(
                         r#"Unable to convert header value '{value}' into AttachedDriveSource - {err}"#
+                    )),
+                }
+            }
+            std::result::Result::Err(e) => std::result::Result::Err(format!(
+                r#"Unable to convert header: {hdr_value:?} to string: {e}"#
+            )),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, validator::Validate)]
+#[cfg_attr(feature = "conversion", derive(frunk::LabelledGeneric))]
+pub struct AwsRegistry {
+    /// Type of registry authentication
+    /// Note: inline enums are not fully supported by openapi-generator
+    #[serde(default = "AwsRegistry::_name_for_r_type")]
+    #[serde(serialize_with = "AwsRegistry::_serialize_r_type")]
+    #[serde(rename = "type")]
+    #[validate(custom(function = "check_xss_string"))]
+    pub r_type: String,
+
+    /// AWS Access Key ID for ECR authentication
+    #[serde(rename = "awsAccessKeyId")]
+    #[validate(custom(function = "check_xss_string"))]
+    pub aws_access_key_id: String,
+
+    /// AWS Secret Access Key for ECR authentication
+    #[serde(rename = "awsSecretAccessKey")]
+    #[validate(custom(function = "check_xss_string"))]
+    pub aws_secret_access_key: String,
+
+    /// AWS Region where the ECR registry is located
+    #[serde(rename = "awsRegion")]
+    #[validate(custom(function = "check_xss_string"))]
+    pub aws_region: String,
+}
+
+impl AwsRegistry {
+    fn _name_for_r_type() -> String {
+        String::from("aws")
+    }
+
+    fn _serialize_r_type<S>(_: &String, s: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        s.serialize_str(&Self::_name_for_r_type())
+    }
+}
+
+impl AwsRegistry {
+    #[allow(clippy::new_without_default, clippy::too_many_arguments)]
+    pub fn new(
+        aws_access_key_id: String,
+        aws_secret_access_key: String,
+        aws_region: String,
+    ) -> AwsRegistry {
+        AwsRegistry {
+            r_type: Self::_name_for_r_type(),
+            aws_access_key_id,
+            aws_secret_access_key,
+            aws_region,
+        }
+    }
+}
+
+/// Converts the AwsRegistry value to the Query Parameters representation (style=form, explode=false)
+/// specified in https://swagger.io/docs/specification/serialization/
+/// Should be implemented in a serde serializer
+impl std::fmt::Display for AwsRegistry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let params: Vec<Option<String>> = vec![
+            Some("type".to_string()),
+            Some(self.r_type.to_string()),
+            Some("awsAccessKeyId".to_string()),
+            Some(self.aws_access_key_id.to_string()),
+            Some("awsSecretAccessKey".to_string()),
+            Some(self.aws_secret_access_key.to_string()),
+            Some("awsRegion".to_string()),
+            Some(self.aws_region.to_string()),
+        ];
+
+        write!(
+            f,
+            "{}",
+            params.into_iter().flatten().collect::<Vec<_>>().join(",")
+        )
+    }
+}
+
+/// Converts Query Parameters representation (style=form, explode=false) to a AwsRegistry value
+/// as specified in https://swagger.io/docs/specification/serialization/
+/// Should be implemented in a serde deserializer
+impl std::str::FromStr for AwsRegistry {
+    type Err = String;
+
+    fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
+        /// An intermediate representation of the struct to use for parsing.
+        #[derive(Default)]
+        #[allow(dead_code)]
+        struct IntermediateRep {
+            pub r_type: Vec<String>,
+            pub aws_access_key_id: Vec<String>,
+            pub aws_secret_access_key: Vec<String>,
+            pub aws_region: Vec<String>,
+        }
+
+        let mut intermediate_rep = IntermediateRep::default();
+
+        // Parse into intermediate representation
+        let mut string_iter = s.split(',');
+        let mut key_result = string_iter.next();
+
+        while key_result.is_some() {
+            let val = match string_iter.next() {
+                Some(x) => x,
+                None => {
+                    return std::result::Result::Err(
+                        "Missing value while parsing AwsRegistry".to_string(),
+                    );
+                }
+            };
+
+            if let Some(key) = key_result {
+                #[allow(clippy::match_single_binding)]
+                match key {
+                    #[allow(clippy::redundant_clone)]
+                    "type" => intermediate_rep.r_type.push(
+                        <String as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
+                    ),
+                    #[allow(clippy::redundant_clone)]
+                    "awsAccessKeyId" => intermediate_rep.aws_access_key_id.push(
+                        <String as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
+                    ),
+                    #[allow(clippy::redundant_clone)]
+                    "awsSecretAccessKey" => intermediate_rep.aws_secret_access_key.push(
+                        <String as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
+                    ),
+                    #[allow(clippy::redundant_clone)]
+                    "awsRegion" => intermediate_rep.aws_region.push(
+                        <String as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
+                    ),
+                    _ => {
+                        return std::result::Result::Err(
+                            "Unexpected key while parsing AwsRegistry".to_string(),
+                        );
+                    }
+                }
+            }
+
+            // Get the next key
+            key_result = string_iter.next();
+        }
+
+        // Use the intermediate representation to return the struct
+        std::result::Result::Ok(AwsRegistry {
+            r_type: intermediate_rep
+                .r_type
+                .into_iter()
+                .next()
+                .ok_or_else(|| "type missing in AwsRegistry".to_string())?,
+            aws_access_key_id: intermediate_rep
+                .aws_access_key_id
+                .into_iter()
+                .next()
+                .ok_or_else(|| "awsAccessKeyId missing in AwsRegistry".to_string())?,
+            aws_secret_access_key: intermediate_rep
+                .aws_secret_access_key
+                .into_iter()
+                .next()
+                .ok_or_else(|| "awsSecretAccessKey missing in AwsRegistry".to_string())?,
+            aws_region: intermediate_rep
+                .aws_region
+                .into_iter()
+                .next()
+                .ok_or_else(|| "awsRegion missing in AwsRegistry".to_string())?,
+        })
+    }
+}
+
+// Methods for converting between header::IntoHeaderValue<AwsRegistry> and HeaderValue
+
+#[cfg(feature = "server")]
+impl std::convert::TryFrom<header::IntoHeaderValue<AwsRegistry>> for HeaderValue {
+    type Error = String;
+
+    fn try_from(
+        hdr_value: header::IntoHeaderValue<AwsRegistry>,
+    ) -> std::result::Result<Self, Self::Error> {
+        let hdr_value = hdr_value.to_string();
+        match HeaderValue::from_str(&hdr_value) {
+            std::result::Result::Ok(value) => std::result::Result::Ok(value),
+            std::result::Result::Err(e) => std::result::Result::Err(format!(
+                r#"Invalid header value for AwsRegistry - value: {hdr_value} is invalid {e}"#
+            )),
+        }
+    }
+}
+
+#[cfg(feature = "server")]
+impl std::convert::TryFrom<HeaderValue> for header::IntoHeaderValue<AwsRegistry> {
+    type Error = String;
+
+    fn try_from(hdr_value: HeaderValue) -> std::result::Result<Self, Self::Error> {
+        match hdr_value.to_str() {
+            std::result::Result::Ok(value) => {
+                match <AwsRegistry as std::str::FromStr>::from_str(value) {
+                    std::result::Result::Ok(value) => {
+                        std::result::Result::Ok(header::IntoHeaderValue(value))
+                    }
+                    std::result::Result::Err(err) => std::result::Result::Err(format!(
+                        r#"Unable to convert header value '{value}' into AwsRegistry - {err}"#
                     )),
                 }
             }
@@ -1131,6 +1519,140 @@ impl std::convert::TryFrom<HeaderValue> for header::IntoHeaderValue<ConnectSandb
                     }
                     std::result::Result::Err(err) => std::result::Result::Err(format!(
                         r#"Unable to convert header value '{value}' into ConnectSandbox - {err}"#
+                    )),
+                }
+            }
+            std::result::Result::Err(e) => std::result::Result::Err(format!(
+                r#"Unable to convert header: {hdr_value:?} to string: {e}"#
+            )),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, validator::Validate)]
+#[cfg_attr(feature = "conversion", derive(frunk::LabelledGeneric))]
+pub struct ConnectSandboxV2 {
+    /// Timeout in seconds from the current time after which the sandbox should expire
+    #[serde(rename = "timeout")]
+    #[validate(range(min = 1u32))]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub timeout: Option<u32>,
+}
+
+impl ConnectSandboxV2 {
+    #[allow(clippy::new_without_default, clippy::too_many_arguments)]
+    pub fn new() -> ConnectSandboxV2 {
+        ConnectSandboxV2 { timeout: Some(300) }
+    }
+}
+
+/// Converts the ConnectSandboxV2 value to the Query Parameters representation (style=form, explode=false)
+/// specified in https://swagger.io/docs/specification/serialization/
+/// Should be implemented in a serde serializer
+impl std::fmt::Display for ConnectSandboxV2 {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let params: Vec<Option<String>> = vec![
+            self.timeout
+                .as_ref()
+                .map(|timeout| ["timeout".to_string(), timeout.to_string()].join(",")),
+        ];
+
+        write!(
+            f,
+            "{}",
+            params.into_iter().flatten().collect::<Vec<_>>().join(",")
+        )
+    }
+}
+
+/// Converts Query Parameters representation (style=form, explode=false) to a ConnectSandboxV2 value
+/// as specified in https://swagger.io/docs/specification/serialization/
+/// Should be implemented in a serde deserializer
+impl std::str::FromStr for ConnectSandboxV2 {
+    type Err = String;
+
+    fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
+        /// An intermediate representation of the struct to use for parsing.
+        #[derive(Default)]
+        #[allow(dead_code)]
+        struct IntermediateRep {
+            pub timeout: Vec<u32>,
+        }
+
+        let mut intermediate_rep = IntermediateRep::default();
+
+        // Parse into intermediate representation
+        let mut string_iter = s.split(',');
+        let mut key_result = string_iter.next();
+
+        while key_result.is_some() {
+            let val = match string_iter.next() {
+                Some(x) => x,
+                None => {
+                    return std::result::Result::Err(
+                        "Missing value while parsing ConnectSandboxV2".to_string(),
+                    );
+                }
+            };
+
+            if let Some(key) = key_result {
+                #[allow(clippy::match_single_binding)]
+                match key {
+                    #[allow(clippy::redundant_clone)]
+                    "timeout" => intermediate_rep.timeout.push(
+                        <u32 as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
+                    ),
+                    _ => {
+                        return std::result::Result::Err(
+                            "Unexpected key while parsing ConnectSandboxV2".to_string(),
+                        );
+                    }
+                }
+            }
+
+            // Get the next key
+            key_result = string_iter.next();
+        }
+
+        // Use the intermediate representation to return the struct
+        std::result::Result::Ok(ConnectSandboxV2 {
+            timeout: intermediate_rep.timeout.into_iter().next(),
+        })
+    }
+}
+
+// Methods for converting between header::IntoHeaderValue<ConnectSandboxV2> and HeaderValue
+
+#[cfg(feature = "server")]
+impl std::convert::TryFrom<header::IntoHeaderValue<ConnectSandboxV2>> for HeaderValue {
+    type Error = String;
+
+    fn try_from(
+        hdr_value: header::IntoHeaderValue<ConnectSandboxV2>,
+    ) -> std::result::Result<Self, Self::Error> {
+        let hdr_value = hdr_value.to_string();
+        match HeaderValue::from_str(&hdr_value) {
+            std::result::Result::Ok(value) => std::result::Result::Ok(value),
+            std::result::Result::Err(e) => std::result::Result::Err(format!(
+                r#"Invalid header value for ConnectSandboxV2 - value: {hdr_value} is invalid {e}"#
+            )),
+        }
+    }
+}
+
+#[cfg(feature = "server")]
+impl std::convert::TryFrom<HeaderValue> for header::IntoHeaderValue<ConnectSandboxV2> {
+    type Error = String;
+
+    fn try_from(hdr_value: HeaderValue) -> std::result::Result<Self, Self::Error> {
+        match hdr_value.to_str() {
+            std::result::Result::Ok(value) => {
+                match <ConnectSandboxV2 as std::str::FromStr>::from_str(value) {
+                    std::result::Result::Ok(value) => {
+                        std::result::Result::Ok(header::IntoHeaderValue(value))
+                    }
+                    std::result::Result::Err(err) => std::result::Result::Err(format!(
+                        r#"Unable to convert header value '{value}' into ConnectSandboxV2 - {err}"#
                     )),
                 }
             }
@@ -1788,6 +2310,565 @@ impl std::convert::TryFrom<HeaderValue> for header::IntoHeaderValue<Error> {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, serde::Deserialize)]
+#[serde(tag = "type")]
+#[allow(non_camel_case_types, clippy::large_enum_variant)]
+pub enum FromImageRegistry {
+    #[serde(alias = "aws")]
+    AwsRegistry(models::AwsRegistry),
+    #[serde(alias = "gcp")]
+    GcpRegistry(models::GcpRegistry),
+    #[serde(alias = "registry")]
+    GeneralRegistry(models::GeneralRegistry),
+}
+
+impl validator::Validate for FromImageRegistry {
+    fn validate(&self) -> std::result::Result<(), validator::ValidationErrors> {
+        match self {
+            Self::AwsRegistry(v) => v.validate(),
+            Self::GcpRegistry(v) => v.validate(),
+            Self::GeneralRegistry(v) => v.validate(),
+        }
+    }
+}
+
+/// Converts Query Parameters representation (style=form, explode=false) to a FromImageRegistry value
+/// as specified in https://swagger.io/docs/specification/serialization/
+/// Should be implemented in a serde deserializer
+impl std::str::FromStr for FromImageRegistry {
+    type Err = serde_json::Error;
+
+    fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
+        serde_json::from_str(s)
+    }
+}
+
+impl serde::Serialize for FromImageRegistry {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        match self {
+            Self::AwsRegistry(x) => x.serialize(serializer),
+            Self::GcpRegistry(x) => x.serialize(serializer),
+            Self::GeneralRegistry(x) => x.serialize(serializer),
+        }
+    }
+}
+
+impl From<models::AwsRegistry> for FromImageRegistry {
+    fn from(value: models::AwsRegistry) -> Self {
+        Self::AwsRegistry(value)
+    }
+}
+impl From<models::GcpRegistry> for FromImageRegistry {
+    fn from(value: models::GcpRegistry) -> Self {
+        Self::GcpRegistry(value)
+    }
+}
+impl From<models::GeneralRegistry> for FromImageRegistry {
+    fn from(value: models::GeneralRegistry) -> Self {
+        Self::GeneralRegistry(value)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, validator::Validate)]
+#[cfg_attr(feature = "conversion", derive(frunk::LabelledGeneric))]
+pub struct GcpRegistry {
+    /// Type of registry authentication
+    /// Note: inline enums are not fully supported by openapi-generator
+    #[serde(default = "GcpRegistry::_name_for_r_type")]
+    #[serde(serialize_with = "GcpRegistry::_serialize_r_type")]
+    #[serde(rename = "type")]
+    #[validate(custom(function = "check_xss_string"))]
+    pub r_type: String,
+
+    /// Service Account JSON for GCP authentication
+    #[serde(rename = "serviceAccountJson")]
+    #[validate(custom(function = "check_xss_string"))]
+    pub service_account_json: String,
+}
+
+impl GcpRegistry {
+    fn _name_for_r_type() -> String {
+        String::from("gcp")
+    }
+
+    fn _serialize_r_type<S>(_: &String, s: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        s.serialize_str(&Self::_name_for_r_type())
+    }
+}
+
+impl GcpRegistry {
+    #[allow(clippy::new_without_default, clippy::too_many_arguments)]
+    pub fn new(service_account_json: String) -> GcpRegistry {
+        GcpRegistry {
+            r_type: Self::_name_for_r_type(),
+            service_account_json,
+        }
+    }
+}
+
+/// Converts the GcpRegistry value to the Query Parameters representation (style=form, explode=false)
+/// specified in https://swagger.io/docs/specification/serialization/
+/// Should be implemented in a serde serializer
+impl std::fmt::Display for GcpRegistry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let params: Vec<Option<String>> = vec![
+            Some("type".to_string()),
+            Some(self.r_type.to_string()),
+            Some("serviceAccountJson".to_string()),
+            Some(self.service_account_json.to_string()),
+        ];
+
+        write!(
+            f,
+            "{}",
+            params.into_iter().flatten().collect::<Vec<_>>().join(",")
+        )
+    }
+}
+
+/// Converts Query Parameters representation (style=form, explode=false) to a GcpRegistry value
+/// as specified in https://swagger.io/docs/specification/serialization/
+/// Should be implemented in a serde deserializer
+impl std::str::FromStr for GcpRegistry {
+    type Err = String;
+
+    fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
+        /// An intermediate representation of the struct to use for parsing.
+        #[derive(Default)]
+        #[allow(dead_code)]
+        struct IntermediateRep {
+            pub r_type: Vec<String>,
+            pub service_account_json: Vec<String>,
+        }
+
+        let mut intermediate_rep = IntermediateRep::default();
+
+        // Parse into intermediate representation
+        let mut string_iter = s.split(',');
+        let mut key_result = string_iter.next();
+
+        while key_result.is_some() {
+            let val = match string_iter.next() {
+                Some(x) => x,
+                None => {
+                    return std::result::Result::Err(
+                        "Missing value while parsing GcpRegistry".to_string(),
+                    );
+                }
+            };
+
+            if let Some(key) = key_result {
+                #[allow(clippy::match_single_binding)]
+                match key {
+                    #[allow(clippy::redundant_clone)]
+                    "type" => intermediate_rep.r_type.push(
+                        <String as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
+                    ),
+                    #[allow(clippy::redundant_clone)]
+                    "serviceAccountJson" => intermediate_rep.service_account_json.push(
+                        <String as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
+                    ),
+                    _ => {
+                        return std::result::Result::Err(
+                            "Unexpected key while parsing GcpRegistry".to_string(),
+                        );
+                    }
+                }
+            }
+
+            // Get the next key
+            key_result = string_iter.next();
+        }
+
+        // Use the intermediate representation to return the struct
+        std::result::Result::Ok(GcpRegistry {
+            r_type: intermediate_rep
+                .r_type
+                .into_iter()
+                .next()
+                .ok_or_else(|| "type missing in GcpRegistry".to_string())?,
+            service_account_json: intermediate_rep
+                .service_account_json
+                .into_iter()
+                .next()
+                .ok_or_else(|| "serviceAccountJson missing in GcpRegistry".to_string())?,
+        })
+    }
+}
+
+// Methods for converting between header::IntoHeaderValue<GcpRegistry> and HeaderValue
+
+#[cfg(feature = "server")]
+impl std::convert::TryFrom<header::IntoHeaderValue<GcpRegistry>> for HeaderValue {
+    type Error = String;
+
+    fn try_from(
+        hdr_value: header::IntoHeaderValue<GcpRegistry>,
+    ) -> std::result::Result<Self, Self::Error> {
+        let hdr_value = hdr_value.to_string();
+        match HeaderValue::from_str(&hdr_value) {
+            std::result::Result::Ok(value) => std::result::Result::Ok(value),
+            std::result::Result::Err(e) => std::result::Result::Err(format!(
+                r#"Invalid header value for GcpRegistry - value: {hdr_value} is invalid {e}"#
+            )),
+        }
+    }
+}
+
+#[cfg(feature = "server")]
+impl std::convert::TryFrom<HeaderValue> for header::IntoHeaderValue<GcpRegistry> {
+    type Error = String;
+
+    fn try_from(hdr_value: HeaderValue) -> std::result::Result<Self, Self::Error> {
+        match hdr_value.to_str() {
+            std::result::Result::Ok(value) => {
+                match <GcpRegistry as std::str::FromStr>::from_str(value) {
+                    std::result::Result::Ok(value) => {
+                        std::result::Result::Ok(header::IntoHeaderValue(value))
+                    }
+                    std::result::Result::Err(err) => std::result::Result::Err(format!(
+                        r#"Unable to convert header value '{value}' into GcpRegistry - {err}"#
+                    )),
+                }
+            }
+            std::result::Result::Err(e) => std::result::Result::Err(format!(
+                r#"Unable to convert header: {hdr_value:?} to string: {e}"#
+            )),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, validator::Validate)]
+#[cfg_attr(feature = "conversion", derive(frunk::LabelledGeneric))]
+pub struct GeneralRegistry {
+    /// Type of registry authentication
+    /// Note: inline enums are not fully supported by openapi-generator
+    #[serde(default = "GeneralRegistry::_name_for_r_type")]
+    #[serde(serialize_with = "GeneralRegistry::_serialize_r_type")]
+    #[serde(rename = "type")]
+    #[validate(custom(function = "check_xss_string"))]
+    pub r_type: String,
+
+    /// Username to use for the registry
+    #[serde(rename = "username")]
+    #[validate(custom(function = "check_xss_string"))]
+    pub username: String,
+
+    /// Password to use for the registry
+    #[serde(rename = "password")]
+    #[validate(custom(function = "check_xss_string"))]
+    pub password: String,
+}
+
+impl GeneralRegistry {
+    fn _name_for_r_type() -> String {
+        String::from("registry")
+    }
+
+    fn _serialize_r_type<S>(_: &String, s: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        s.serialize_str(&Self::_name_for_r_type())
+    }
+}
+
+impl GeneralRegistry {
+    #[allow(clippy::new_without_default, clippy::too_many_arguments)]
+    pub fn new(username: String, password: String) -> GeneralRegistry {
+        GeneralRegistry {
+            r_type: Self::_name_for_r_type(),
+            username,
+            password,
+        }
+    }
+}
+
+/// Converts the GeneralRegistry value to the Query Parameters representation (style=form, explode=false)
+/// specified in https://swagger.io/docs/specification/serialization/
+/// Should be implemented in a serde serializer
+impl std::fmt::Display for GeneralRegistry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let params: Vec<Option<String>> = vec![
+            Some("type".to_string()),
+            Some(self.r_type.to_string()),
+            Some("username".to_string()),
+            Some(self.username.to_string()),
+            Some("password".to_string()),
+            Some(self.password.to_string()),
+        ];
+
+        write!(
+            f,
+            "{}",
+            params.into_iter().flatten().collect::<Vec<_>>().join(",")
+        )
+    }
+}
+
+/// Converts Query Parameters representation (style=form, explode=false) to a GeneralRegistry value
+/// as specified in https://swagger.io/docs/specification/serialization/
+/// Should be implemented in a serde deserializer
+impl std::str::FromStr for GeneralRegistry {
+    type Err = String;
+
+    fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
+        /// An intermediate representation of the struct to use for parsing.
+        #[derive(Default)]
+        #[allow(dead_code)]
+        struct IntermediateRep {
+            pub r_type: Vec<String>,
+            pub username: Vec<String>,
+            pub password: Vec<String>,
+        }
+
+        let mut intermediate_rep = IntermediateRep::default();
+
+        // Parse into intermediate representation
+        let mut string_iter = s.split(',');
+        let mut key_result = string_iter.next();
+
+        while key_result.is_some() {
+            let val = match string_iter.next() {
+                Some(x) => x,
+                None => {
+                    return std::result::Result::Err(
+                        "Missing value while parsing GeneralRegistry".to_string(),
+                    );
+                }
+            };
+
+            if let Some(key) = key_result {
+                #[allow(clippy::match_single_binding)]
+                match key {
+                    #[allow(clippy::redundant_clone)]
+                    "type" => intermediate_rep.r_type.push(
+                        <String as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
+                    ),
+                    #[allow(clippy::redundant_clone)]
+                    "username" => intermediate_rep.username.push(
+                        <String as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
+                    ),
+                    #[allow(clippy::redundant_clone)]
+                    "password" => intermediate_rep.password.push(
+                        <String as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
+                    ),
+                    _ => {
+                        return std::result::Result::Err(
+                            "Unexpected key while parsing GeneralRegistry".to_string(),
+                        );
+                    }
+                }
+            }
+
+            // Get the next key
+            key_result = string_iter.next();
+        }
+
+        // Use the intermediate representation to return the struct
+        std::result::Result::Ok(GeneralRegistry {
+            r_type: intermediate_rep
+                .r_type
+                .into_iter()
+                .next()
+                .ok_or_else(|| "type missing in GeneralRegistry".to_string())?,
+            username: intermediate_rep
+                .username
+                .into_iter()
+                .next()
+                .ok_or_else(|| "username missing in GeneralRegistry".to_string())?,
+            password: intermediate_rep
+                .password
+                .into_iter()
+                .next()
+                .ok_or_else(|| "password missing in GeneralRegistry".to_string())?,
+        })
+    }
+}
+
+// Methods for converting between header::IntoHeaderValue<GeneralRegistry> and HeaderValue
+
+#[cfg(feature = "server")]
+impl std::convert::TryFrom<header::IntoHeaderValue<GeneralRegistry>> for HeaderValue {
+    type Error = String;
+
+    fn try_from(
+        hdr_value: header::IntoHeaderValue<GeneralRegistry>,
+    ) -> std::result::Result<Self, Self::Error> {
+        let hdr_value = hdr_value.to_string();
+        match HeaderValue::from_str(&hdr_value) {
+            std::result::Result::Ok(value) => std::result::Result::Ok(value),
+            std::result::Result::Err(e) => std::result::Result::Err(format!(
+                r#"Invalid header value for GeneralRegistry - value: {hdr_value} is invalid {e}"#
+            )),
+        }
+    }
+}
+
+#[cfg(feature = "server")]
+impl std::convert::TryFrom<HeaderValue> for header::IntoHeaderValue<GeneralRegistry> {
+    type Error = String;
+
+    fn try_from(hdr_value: HeaderValue) -> std::result::Result<Self, Self::Error> {
+        match hdr_value.to_str() {
+            std::result::Result::Ok(value) => {
+                match <GeneralRegistry as std::str::FromStr>::from_str(value) {
+                    std::result::Result::Ok(value) => {
+                        std::result::Result::Ok(header::IntoHeaderValue(value))
+                    }
+                    std::result::Result::Err(err) => std::result::Result::Err(format!(
+                        r#"Unable to convert header value '{value}' into GeneralRegistry - {err}"#
+                    )),
+                }
+            }
+            std::result::Result::Err(e) => std::result::Result::Err(format!(
+                r#"Unable to convert header: {hdr_value:?} to string: {e}"#
+            )),
+        }
+    }
+}
+
+/// AgentENV extension.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, validator::Validate)]
+#[cfg_attr(feature = "conversion", derive(frunk::LabelledGeneric))]
+pub struct ImagePullRequest {
+    /// Registry image reference, such as `python:3.12` or `docker.io/library/python:3.12`. Short references resolve as for cold starts.
+    #[serde(rename = "image")]
+    #[validate(custom(function = "check_xss_string"))]
+    pub image: String,
+}
+
+impl ImagePullRequest {
+    #[allow(clippy::new_without_default, clippy::too_many_arguments)]
+    pub fn new(image: String) -> ImagePullRequest {
+        ImagePullRequest { image }
+    }
+}
+
+/// Converts the ImagePullRequest value to the Query Parameters representation (style=form, explode=false)
+/// specified in https://swagger.io/docs/specification/serialization/
+/// Should be implemented in a serde serializer
+impl std::fmt::Display for ImagePullRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let params: Vec<Option<String>> =
+            vec![Some("image".to_string()), Some(self.image.to_string())];
+
+        write!(
+            f,
+            "{}",
+            params.into_iter().flatten().collect::<Vec<_>>().join(",")
+        )
+    }
+}
+
+/// Converts Query Parameters representation (style=form, explode=false) to a ImagePullRequest value
+/// as specified in https://swagger.io/docs/specification/serialization/
+/// Should be implemented in a serde deserializer
+impl std::str::FromStr for ImagePullRequest {
+    type Err = String;
+
+    fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
+        /// An intermediate representation of the struct to use for parsing.
+        #[derive(Default)]
+        #[allow(dead_code)]
+        struct IntermediateRep {
+            pub image: Vec<String>,
+        }
+
+        let mut intermediate_rep = IntermediateRep::default();
+
+        // Parse into intermediate representation
+        let mut string_iter = s.split(',');
+        let mut key_result = string_iter.next();
+
+        while key_result.is_some() {
+            let val = match string_iter.next() {
+                Some(x) => x,
+                None => {
+                    return std::result::Result::Err(
+                        "Missing value while parsing ImagePullRequest".to_string(),
+                    );
+                }
+            };
+
+            if let Some(key) = key_result {
+                #[allow(clippy::match_single_binding)]
+                match key {
+                    #[allow(clippy::redundant_clone)]
+                    "image" => intermediate_rep.image.push(
+                        <String as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
+                    ),
+                    _ => {
+                        return std::result::Result::Err(
+                            "Unexpected key while parsing ImagePullRequest".to_string(),
+                        );
+                    }
+                }
+            }
+
+            // Get the next key
+            key_result = string_iter.next();
+        }
+
+        // Use the intermediate representation to return the struct
+        std::result::Result::Ok(ImagePullRequest {
+            image: intermediate_rep
+                .image
+                .into_iter()
+                .next()
+                .ok_or_else(|| "image missing in ImagePullRequest".to_string())?,
+        })
+    }
+}
+
+// Methods for converting between header::IntoHeaderValue<ImagePullRequest> and HeaderValue
+
+#[cfg(feature = "server")]
+impl std::convert::TryFrom<header::IntoHeaderValue<ImagePullRequest>> for HeaderValue {
+    type Error = String;
+
+    fn try_from(
+        hdr_value: header::IntoHeaderValue<ImagePullRequest>,
+    ) -> std::result::Result<Self, Self::Error> {
+        let hdr_value = hdr_value.to_string();
+        match HeaderValue::from_str(&hdr_value) {
+            std::result::Result::Ok(value) => std::result::Result::Ok(value),
+            std::result::Result::Err(e) => std::result::Result::Err(format!(
+                r#"Invalid header value for ImagePullRequest - value: {hdr_value} is invalid {e}"#
+            )),
+        }
+    }
+}
+
+#[cfg(feature = "server")]
+impl std::convert::TryFrom<HeaderValue> for header::IntoHeaderValue<ImagePullRequest> {
+    type Error = String;
+
+    fn try_from(hdr_value: HeaderValue) -> std::result::Result<Self, Self::Error> {
+        match hdr_value.to_str() {
+            std::result::Result::Ok(value) => {
+                match <ImagePullRequest as std::str::FromStr>::from_str(value) {
+                    std::result::Result::Ok(value) => {
+                        std::result::Result::Ok(header::IntoHeaderValue(value))
+                    }
+                    std::result::Result::Err(err) => std::result::Result::Err(format!(
+                        r#"Unable to convert header value '{value}' into ImagePullRequest - {err}"#
+                    )),
+                }
+            }
+            std::result::Result::Err(e) => std::result::Result::Err(format!(
+                r#"Unable to convert header: {hdr_value:?} to string: {e}"#
+            )),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, validator::Validate)]
 #[cfg_attr(feature = "conversion", derive(frunk::LabelledGeneric))]
 pub struct ListedSandbox {
@@ -1848,6 +2929,11 @@ pub struct ListedSandbox {
     #[serde(rename = "envdVersion")]
     #[validate(custom(function = "check_xss_string"))]
     pub envd_version: String,
+
+    #[serde(rename = "volumeMounts")]
+    #[validate(nested)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub volume_mounts: Option<Vec<models::SandboxVolumeMount>>,
 }
 
 impl ListedSandbox {
@@ -1877,6 +2963,7 @@ impl ListedSandbox {
             metadata: None,
             state,
             envd_version,
+            volume_mounts: None,
         }
     }
 }
@@ -1910,6 +2997,7 @@ impl std::fmt::Display for ListedSandbox {
             // Skipping state in query parameter serialization
             Some("envdVersion".to_string()),
             Some(self.envd_version.to_string()),
+            // Skipping volumeMounts in query parameter serialization
         ];
 
         write!(
@@ -1943,6 +3031,7 @@ impl std::str::FromStr for ListedSandbox {
             pub metadata: Vec<std::collections::HashMap<String, String>>,
             pub state: Vec<models::SandboxState>,
             pub envd_version: Vec<String>,
+            pub volume_mounts: Vec<Vec<models::SandboxVolumeMount>>,
         }
 
         let mut intermediate_rep = IntermediateRep::default();
@@ -2017,6 +3106,12 @@ impl std::str::FromStr for ListedSandbox {
                     "envdVersion" => intermediate_rep.envd_version.push(
                         <String as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
                     ),
+                    "volumeMounts" => {
+                        return std::result::Result::Err(
+                            "Parsing a container in this style is not supported in ListedSandbox"
+                                .to_string(),
+                        );
+                    }
                     _ => {
                         return std::result::Result::Err(
                             "Unexpected key while parsing ListedSandbox".to_string(),
@@ -2083,6 +3178,7 @@ impl std::str::FromStr for ListedSandbox {
                 .into_iter()
                 .next()
                 .ok_or_else(|| "envdVersion missing in ListedSandbox".to_string())?,
+            volume_mounts: intermediate_rep.volume_mounts.into_iter().next(),
         })
     }
 }
@@ -2181,6 +3277,94 @@ impl std::str::FromStr for LogLevel {
     }
 }
 
+/// Direction of the logs that should be returned
+/// Enumeration of values.
+/// Since this enum's variants do not hold data, we can easily define them as `#[repr(C)]`
+/// which helps with FFI.
+#[allow(non_camel_case_types, clippy::large_enum_variant)]
+#[repr(C)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
+#[cfg_attr(feature = "conversion", derive(frunk_enum_derive::LabelledGenericEnum))]
+pub enum LogsDirection {
+    #[serde(rename = "forward")]
+    LogsDirectionForward,
+    #[serde(rename = "backward")]
+    LogsDirectionBackward,
+}
+
+impl validator::Validate for LogsDirection {
+    fn validate(&self) -> std::result::Result<(), validator::ValidationErrors> {
+        std::result::Result::Ok(())
+    }
+}
+
+impl std::fmt::Display for LogsDirection {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match *self {
+            LogsDirection::LogsDirectionForward => write!(f, "forward"),
+            LogsDirection::LogsDirectionBackward => write!(f, "backward"),
+        }
+    }
+}
+
+impl std::str::FromStr for LogsDirection {
+    type Err = String;
+
+    fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
+        match s {
+            "forward" => std::result::Result::Ok(LogsDirection::LogsDirectionForward),
+            "backward" => std::result::Result::Ok(LogsDirection::LogsDirectionBackward),
+            _ => std::result::Result::Err(format!(r#"Value not valid: {s}"#)),
+        }
+    }
+}
+
+/// Source of the logs that should be returned
+/// Enumeration of values.
+/// Since this enum's variants do not hold data, we can easily define them as `#[repr(C)]`
+/// which helps with FFI.
+#[allow(non_camel_case_types, clippy::large_enum_variant)]
+#[repr(C)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
+#[cfg_attr(feature = "conversion", derive(frunk_enum_derive::LabelledGenericEnum))]
+pub enum LogsSource {
+    #[serde(rename = "temporary")]
+    LogsSourceTemporary,
+    #[serde(rename = "persistent")]
+    LogsSourcePersistent,
+}
+
+impl validator::Validate for LogsSource {
+    fn validate(&self) -> std::result::Result<(), validator::ValidationErrors> {
+        std::result::Result::Ok(())
+    }
+}
+
+impl std::fmt::Display for LogsSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match *self {
+            LogsSource::LogsSourceTemporary => write!(f, "temporary"),
+            LogsSource::LogsSourcePersistent => write!(f, "persistent"),
+        }
+    }
+}
+
+impl std::str::FromStr for LogsSource {
+    type Err = String;
+
+    fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
+        match s {
+            "temporary" => std::result::Result::Ok(LogsSource::LogsSourceTemporary),
+            "persistent" => std::result::Result::Ok(LogsSource::LogsSourcePersistent),
+            _ => std::result::Result::Err(format!(r#"Value not valid: {s}"#)),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, validator::Validate)]
 #[cfg_attr(feature = "conversion", derive(frunk::LabelledGeneric))]
 pub struct MachineInfo {
@@ -2203,6 +3387,12 @@ pub struct MachineInfo {
     #[serde(rename = "cpuArchitecture")]
     #[validate(custom(function = "check_xss_string"))]
     pub cpu_architecture: String,
+
+    /// Cluster-level CPU configuration assigned by the scheduler; empty until the node reports one
+    #[serde(rename = "cpuConfigJSON")]
+    #[validate(custom(function = "check_xss_string"))]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cpu_config_json: Option<String>,
 }
 
 impl MachineInfo {
@@ -2218,6 +3408,7 @@ impl MachineInfo {
             cpu_model,
             cpu_model_name,
             cpu_architecture,
+            cpu_config_json: None,
         }
     }
 }
@@ -2236,6 +3427,9 @@ impl std::fmt::Display for MachineInfo {
             Some(self.cpu_model_name.to_string()),
             Some("cpuArchitecture".to_string()),
             Some(self.cpu_architecture.to_string()),
+            self.cpu_config_json.as_ref().map(|cpu_config_json| {
+                ["cpuConfigJSON".to_string(), cpu_config_json.to_string()].join(",")
+            }),
         ];
 
         write!(
@@ -2261,6 +3455,7 @@ impl std::str::FromStr for MachineInfo {
             pub cpu_model: Vec<String>,
             pub cpu_model_name: Vec<String>,
             pub cpu_architecture: Vec<String>,
+            pub cpu_config_json: Vec<String>,
         }
 
         let mut intermediate_rep = IntermediateRep::default();
@@ -2298,6 +3493,10 @@ impl std::str::FromStr for MachineInfo {
                     "cpuArchitecture" => intermediate_rep.cpu_architecture.push(
                         <String as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
                     ),
+                    #[allow(clippy::redundant_clone)]
+                    "cpuConfigJSON" => intermediate_rep.cpu_config_json.push(
+                        <String as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
+                    ),
                     _ => {
                         return std::result::Result::Err(
                             "Unexpected key while parsing MachineInfo".to_string(),
@@ -2332,6 +3531,7 @@ impl std::str::FromStr for MachineInfo {
                 .into_iter()
                 .next()
                 .ok_or_else(|| "cpuArchitecture missing in MachineInfo".to_string())?,
+            cpu_config_json: intermediate_rep.cpu_config_json.into_iter().next(),
         })
     }
 }
@@ -2498,7 +3698,7 @@ impl std::convert::TryFrom<HeaderValue> for header::IntoHeaderValue<MemoryMb> {
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, validator::Validate)]
 #[cfg_attr(feature = "conversion", derive(frunk::LabelledGeneric))]
 pub struct NewColdSandbox {
-    /// Explicit external OCI image reference to use as the sandbox rootfs. Cold starts may pull and convert OCI layers on a cache miss and can take tens of seconds.
+    /// External OCI image reference, published OverlayBD description digest (sha256:...), or image tag (aenv/name[:tag]) to use as the sandbox rootfs. Published images and tags are resolved from the configured shared repository. Cold starts may pull and convert OCI layers on a cache miss and can take tens of seconds.
     #[serde(rename = "image")]
     #[validate(custom(function = "check_xss_string"))]
     pub image: String,
@@ -2518,6 +3718,11 @@ pub struct NewColdSandbox {
     #[validate(nested)]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub auto_resume: Option<models::SandboxAutoResumeConfig>,
+
+    /// Secure all system communication with sandbox
+    #[serde(rename = "secure")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub secure: Option<bool>,
 
     /// Allow sandbox to access the internet. When set to false, it behaves the same as specifying denyOut to 0.0.0.0/0 in the network config.
     #[serde(rename = "allowInternetAccess")]
@@ -2544,6 +3749,11 @@ pub struct NewColdSandbox {
     #[validate(custom(function = "check_xss_map"))]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub custom_extension_params: Option<std::collections::HashMap<String, crate::types::Object>>,
+
+    #[serde(rename = "volumeMounts")]
+    #[validate(nested)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub volume_mounts: Option<Vec<models::SandboxVolumeMount>>,
 
     /// CPU cores for the cold-start sandbox.
     #[serde(rename = "cpuCount")]
@@ -2584,11 +3794,13 @@ impl NewColdSandbox {
             timeout: Some(15),
             auto_pause: Some(true),
             auto_resume: None,
+            secure: None,
             allow_internet_access: None,
             network: None,
             metadata: None,
             env_vars: None,
             custom_extension_params: None,
+            volume_mounts: None,
             cpu_count: None,
             memory_mb: None,
             disk_size_mb: None,
@@ -2613,6 +3825,9 @@ impl std::fmt::Display for NewColdSandbox {
                 .as_ref()
                 .map(|auto_pause| ["autoPause".to_string(), auto_pause.to_string()].join(",")),
             // Skipping autoResume in query parameter serialization
+            self.secure
+                .as_ref()
+                .map(|secure| ["secure".to_string(), secure.to_string()].join(",")),
             self.allow_internet_access
                 .as_ref()
                 .map(|allow_internet_access| {
@@ -2630,6 +3845,8 @@ impl std::fmt::Display for NewColdSandbox {
 
             // Skipping customExtensionParams in query parameter serialization
             // Skipping customExtensionParams in query parameter serialization
+
+            // Skipping volumeMounts in query parameter serialization
             self.cpu_count
                 .as_ref()
                 .map(|cpu_count| ["cpuCount".to_string(), cpu_count.to_string()].join(",")),
@@ -2668,12 +3885,14 @@ impl std::str::FromStr for NewColdSandbox {
             pub timeout: Vec<u32>,
             pub auto_pause: Vec<bool>,
             pub auto_resume: Vec<models::SandboxAutoResumeConfig>,
+            pub secure: Vec<bool>,
             pub allow_internet_access: Vec<bool>,
             pub network: Vec<models::SandboxNetworkConfig>,
             pub metadata: Vec<std::collections::HashMap<String, String>>,
             pub env_vars: Vec<std::collections::HashMap<String, String>>,
             pub custom_extension_params:
                 Vec<std::collections::HashMap<String, crate::types::Object>>,
+            pub volume_mounts: Vec<Vec<models::SandboxVolumeMount>>,
             pub cpu_count: Vec<u32>,
             pub memory_mb: Vec<u32>,
             pub disk_size_mb: Vec<u32>,
@@ -2718,6 +3937,10 @@ impl std::str::FromStr for NewColdSandbox {
                             .map_err(|x| x.to_string())?,
                     ),
                     #[allow(clippy::redundant_clone)]
+                    "secure" => intermediate_rep.secure.push(
+                        <bool as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
+                    ),
+                    #[allow(clippy::redundant_clone)]
                     "allowInternetAccess" => intermediate_rep.allow_internet_access.push(
                         <bool as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
                     ),
@@ -2739,6 +3962,12 @@ impl std::str::FromStr for NewColdSandbox {
                         );
                     }
                     "customExtensionParams" => {
+                        return std::result::Result::Err(
+                            "Parsing a container in this style is not supported in NewColdSandbox"
+                                .to_string(),
+                        );
+                    }
+                    "volumeMounts" => {
                         return std::result::Result::Err(
                             "Parsing a container in this style is not supported in NewColdSandbox"
                                 .to_string(),
@@ -2788,11 +4017,13 @@ impl std::str::FromStr for NewColdSandbox {
             timeout: intermediate_rep.timeout.into_iter().next(),
             auto_pause: intermediate_rep.auto_pause.into_iter().next(),
             auto_resume: intermediate_rep.auto_resume.into_iter().next(),
+            secure: intermediate_rep.secure.into_iter().next(),
             allow_internet_access: intermediate_rep.allow_internet_access.into_iter().next(),
             network: intermediate_rep.network.into_iter().next(),
             metadata: intermediate_rep.metadata.into_iter().next(),
             env_vars: intermediate_rep.env_vars.into_iter().next(),
             custom_extension_params: intermediate_rep.custom_extension_params.into_iter().next(),
+            volume_mounts: intermediate_rep.volume_mounts.into_iter().next(),
             cpu_count: intermediate_rep.cpu_count.into_iter().next(),
             memory_mb: intermediate_rep.memory_mb.into_iter().next(),
             disk_size_mb: intermediate_rep.disk_size_mb.into_iter().next(),
@@ -2905,6 +4136,12 @@ pub struct NewSandbox {
     #[serde(default = "default_optional_nullable")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mcp: Option<Nullable<std::collections::HashMap<String, crate::types::Object>>>,
+
+    /// Volumes to mount. If the snapshot already has volume mounts, providing this field, including an empty array, returns HTTP 400. Omit this field to restore the snapshot's volumes.
+    #[serde(rename = "volumeMounts")]
+    #[validate(nested)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub volume_mounts: Option<Vec<models::SandboxVolumeMount>>,
 }
 
 impl NewSandbox {
@@ -2922,6 +4159,7 @@ impl NewSandbox {
             env_vars: None,
             custom_extension_params: None,
             mcp: None,
+            volume_mounts: None,
         }
     }
 }
@@ -2964,6 +4202,8 @@ impl std::fmt::Display for NewSandbox {
 
             // Skipping mcp in query parameter serialization
             // Skipping mcp in query parameter serialization
+
+            // Skipping volumeMounts in query parameter serialization
         ];
 
         write!(
@@ -2997,6 +4237,7 @@ impl std::str::FromStr for NewSandbox {
             pub custom_extension_params:
                 Vec<std::collections::HashMap<String, crate::types::Object>>,
             pub mcp: Vec<std::collections::HashMap<String, crate::types::Object>>,
+            pub volume_mounts: Vec<Vec<models::SandboxVolumeMount>>,
         }
 
         let mut intermediate_rep = IntermediateRep::default();
@@ -3072,6 +4313,12 @@ impl std::str::FromStr for NewSandbox {
                                 .to_string(),
                         );
                     }
+                    "volumeMounts" => {
+                        return std::result::Result::Err(
+                            "Parsing a container in this style is not supported in NewSandbox"
+                                .to_string(),
+                        );
+                    }
                     _ => {
                         return std::result::Result::Err(
                             "Unexpected key while parsing NewSandbox".to_string(),
@@ -3103,6 +4350,7 @@ impl std::str::FromStr for NewSandbox {
             mcp: std::result::Result::Err(
                 "Nullable types not supported in NewSandbox".to_string(),
             )?,
+            volume_mounts: intermediate_rep.volume_mounts.into_iter().next(),
         })
     }
 }
@@ -3149,6 +4397,540 @@ impl std::convert::TryFrom<HeaderValue> for header::IntoHeaderValue<NewSandbox> 
     }
 }
 
+/// Sandbox creation request. All system communication with the sandbox is always secured; the template's envd version must support secured access.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, validator::Validate)]
+#[cfg_attr(feature = "conversion", derive(frunk::LabelledGeneric))]
+pub struct NewSandboxV2 {
+    /// Identifier of the required template
+    #[serde(rename = "templateID")]
+    #[validate(custom(function = "check_xss_string"))]
+    pub template_id: String,
+
+    /// Time to live for the sandbox in seconds.
+    #[serde(rename = "timeout")]
+    #[validate(range(min = 1u32))]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub timeout: Option<u32>,
+
+    /// Automatically pauses the sandbox after the timeout
+    #[serde(rename = "autoPause")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub auto_pause: Option<bool>,
+
+    #[serde(rename = "autoResume")]
+    #[validate(nested)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub auto_resume: Option<models::SandboxAutoResumeConfig>,
+
+    /// Allow sandbox to access the internet. When set to false, it behaves the same as specifying denyOut to 0.0.0.0/0 in the network config.
+    #[serde(rename = "allow_internet_access")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub allow_internet_access: Option<bool>,
+
+    #[serde(rename = "network")]
+    #[validate(nested)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub network: Option<models::SandboxNetworkConfig>,
+
+    #[serde(rename = "metadata")]
+    #[validate(custom(function = "check_xss_map_string"))]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub metadata: Option<std::collections::HashMap<String, String>>,
+
+    #[serde(rename = "envVars")]
+    #[validate(custom(function = "check_xss_map_string"))]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub env_vars: Option<std::collections::HashMap<String, String>>,
+
+    /// Opaque JSON object interpreted only by the custom extension. An absent value and an empty object are equivalent: both mean empty params.
+    #[serde(rename = "customExtensionParams")]
+    #[validate(custom(function = "check_xss_map"))]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub custom_extension_params: Option<std::collections::HashMap<String, crate::types::Object>>,
+
+    /// MCP configuration for the sandbox
+    #[serde(rename = "mcp")]
+    #[serde(deserialize_with = "deserialize_optional_nullable")]
+    #[serde(default = "default_optional_nullable")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mcp: Option<Nullable<std::collections::HashMap<String, crate::types::Object>>>,
+
+    /// Volumes to mount. If the snapshot already has volume mounts, providing this field, including an empty array, returns HTTP 400. Omit this field to restore the snapshot's volumes.
+    #[serde(rename = "volumeMounts")]
+    #[validate(nested)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub volume_mounts: Option<Vec<models::SandboxVolumeMount>>,
+
+    /// Drives to attach at launch. If the snapshot already has volume mounts or attached drives, providing this field, including an empty array, returns HTTP 400. Omit this field to restore the snapshot's drives. If the sandbox is later snapshotted, current drive state is captured into the snapshot.
+    #[serde(rename = "attachedDrives")]
+    #[validate(nested)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub attached_drives: Option<Vec<models::AttachedDrive>>,
+}
+
+impl NewSandboxV2 {
+    #[allow(clippy::new_without_default, clippy::too_many_arguments)]
+    pub fn new(template_id: String) -> NewSandboxV2 {
+        NewSandboxV2 {
+            template_id,
+            timeout: Some(300),
+            auto_pause: Some(true),
+            auto_resume: None,
+            allow_internet_access: None,
+            network: None,
+            metadata: None,
+            env_vars: None,
+            custom_extension_params: None,
+            mcp: None,
+            volume_mounts: None,
+            attached_drives: None,
+        }
+    }
+}
+
+/// Converts the NewSandboxV2 value to the Query Parameters representation (style=form, explode=false)
+/// specified in https://swagger.io/docs/specification/serialization/
+/// Should be implemented in a serde serializer
+impl std::fmt::Display for NewSandboxV2 {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let params: Vec<Option<String>> = vec![
+            Some("templateID".to_string()),
+            Some(self.template_id.to_string()),
+            self.timeout
+                .as_ref()
+                .map(|timeout| ["timeout".to_string(), timeout.to_string()].join(",")),
+            self.auto_pause
+                .as_ref()
+                .map(|auto_pause| ["autoPause".to_string(), auto_pause.to_string()].join(",")),
+            // Skipping autoResume in query parameter serialization
+            self.allow_internet_access
+                .as_ref()
+                .map(|allow_internet_access| {
+                    [
+                        "allow_internet_access".to_string(),
+                        allow_internet_access.to_string(),
+                    ]
+                    .join(",")
+                }),
+            // Skipping network in query parameter serialization
+
+            // Skipping metadata in query parameter serialization
+
+            // Skipping envVars in query parameter serialization
+
+            // Skipping customExtensionParams in query parameter serialization
+            // Skipping customExtensionParams in query parameter serialization
+
+            // Skipping mcp in query parameter serialization
+            // Skipping mcp in query parameter serialization
+
+            // Skipping volumeMounts in query parameter serialization
+
+            // Skipping attachedDrives in query parameter serialization
+        ];
+
+        write!(
+            f,
+            "{}",
+            params.into_iter().flatten().collect::<Vec<_>>().join(",")
+        )
+    }
+}
+
+/// Converts Query Parameters representation (style=form, explode=false) to a NewSandboxV2 value
+/// as specified in https://swagger.io/docs/specification/serialization/
+/// Should be implemented in a serde deserializer
+impl std::str::FromStr for NewSandboxV2 {
+    type Err = String;
+
+    fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
+        /// An intermediate representation of the struct to use for parsing.
+        #[derive(Default)]
+        #[allow(dead_code)]
+        struct IntermediateRep {
+            pub template_id: Vec<String>,
+            pub timeout: Vec<u32>,
+            pub auto_pause: Vec<bool>,
+            pub auto_resume: Vec<models::SandboxAutoResumeConfig>,
+            pub allow_internet_access: Vec<bool>,
+            pub network: Vec<models::SandboxNetworkConfig>,
+            pub metadata: Vec<std::collections::HashMap<String, String>>,
+            pub env_vars: Vec<std::collections::HashMap<String, String>>,
+            pub custom_extension_params:
+                Vec<std::collections::HashMap<String, crate::types::Object>>,
+            pub mcp: Vec<std::collections::HashMap<String, crate::types::Object>>,
+            pub volume_mounts: Vec<Vec<models::SandboxVolumeMount>>,
+            pub attached_drives: Vec<Vec<models::AttachedDrive>>,
+        }
+
+        let mut intermediate_rep = IntermediateRep::default();
+
+        // Parse into intermediate representation
+        let mut string_iter = s.split(',');
+        let mut key_result = string_iter.next();
+
+        while key_result.is_some() {
+            let val = match string_iter.next() {
+                Some(x) => x,
+                None => {
+                    return std::result::Result::Err(
+                        "Missing value while parsing NewSandboxV2".to_string(),
+                    );
+                }
+            };
+
+            if let Some(key) = key_result {
+                #[allow(clippy::match_single_binding)]
+                match key {
+                    #[allow(clippy::redundant_clone)]
+                    "templateID" => intermediate_rep.template_id.push(
+                        <String as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
+                    ),
+                    #[allow(clippy::redundant_clone)]
+                    "timeout" => intermediate_rep.timeout.push(
+                        <u32 as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
+                    ),
+                    #[allow(clippy::redundant_clone)]
+                    "autoPause" => intermediate_rep.auto_pause.push(
+                        <bool as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
+                    ),
+                    #[allow(clippy::redundant_clone)]
+                    "autoResume" => intermediate_rep.auto_resume.push(
+                        <models::SandboxAutoResumeConfig as std::str::FromStr>::from_str(val)
+                            .map_err(|x| x.to_string())?,
+                    ),
+                    #[allow(clippy::redundant_clone)]
+                    "allow_internet_access" => intermediate_rep.allow_internet_access.push(
+                        <bool as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
+                    ),
+                    #[allow(clippy::redundant_clone)]
+                    "network" => intermediate_rep.network.push(
+                        <models::SandboxNetworkConfig as std::str::FromStr>::from_str(val)
+                            .map_err(|x| x.to_string())?,
+                    ),
+                    "metadata" => {
+                        return std::result::Result::Err(
+                            "Parsing a container in this style is not supported in NewSandboxV2"
+                                .to_string(),
+                        );
+                    }
+                    "envVars" => {
+                        return std::result::Result::Err(
+                            "Parsing a container in this style is not supported in NewSandboxV2"
+                                .to_string(),
+                        );
+                    }
+                    "customExtensionParams" => {
+                        return std::result::Result::Err(
+                            "Parsing a container in this style is not supported in NewSandboxV2"
+                                .to_string(),
+                        );
+                    }
+                    "mcp" => {
+                        return std::result::Result::Err(
+                            "Parsing a container in this style is not supported in NewSandboxV2"
+                                .to_string(),
+                        );
+                    }
+                    "volumeMounts" => {
+                        return std::result::Result::Err(
+                            "Parsing a container in this style is not supported in NewSandboxV2"
+                                .to_string(),
+                        );
+                    }
+                    "attachedDrives" => {
+                        return std::result::Result::Err(
+                            "Parsing a container in this style is not supported in NewSandboxV2"
+                                .to_string(),
+                        );
+                    }
+                    _ => {
+                        return std::result::Result::Err(
+                            "Unexpected key while parsing NewSandboxV2".to_string(),
+                        );
+                    }
+                }
+            }
+
+            // Get the next key
+            key_result = string_iter.next();
+        }
+
+        // Use the intermediate representation to return the struct
+        std::result::Result::Ok(NewSandboxV2 {
+            template_id: intermediate_rep
+                .template_id
+                .into_iter()
+                .next()
+                .ok_or_else(|| "templateID missing in NewSandboxV2".to_string())?,
+            timeout: intermediate_rep.timeout.into_iter().next(),
+            auto_pause: intermediate_rep.auto_pause.into_iter().next(),
+            auto_resume: intermediate_rep.auto_resume.into_iter().next(),
+            allow_internet_access: intermediate_rep.allow_internet_access.into_iter().next(),
+            network: intermediate_rep.network.into_iter().next(),
+            metadata: intermediate_rep.metadata.into_iter().next(),
+            env_vars: intermediate_rep.env_vars.into_iter().next(),
+            custom_extension_params: intermediate_rep.custom_extension_params.into_iter().next(),
+            mcp: std::result::Result::Err(
+                "Nullable types not supported in NewSandboxV2".to_string(),
+            )?,
+            volume_mounts: intermediate_rep.volume_mounts.into_iter().next(),
+            attached_drives: intermediate_rep.attached_drives.into_iter().next(),
+        })
+    }
+}
+
+// Methods for converting between header::IntoHeaderValue<NewSandboxV2> and HeaderValue
+
+#[cfg(feature = "server")]
+impl std::convert::TryFrom<header::IntoHeaderValue<NewSandboxV2>> for HeaderValue {
+    type Error = String;
+
+    fn try_from(
+        hdr_value: header::IntoHeaderValue<NewSandboxV2>,
+    ) -> std::result::Result<Self, Self::Error> {
+        let hdr_value = hdr_value.to_string();
+        match HeaderValue::from_str(&hdr_value) {
+            std::result::Result::Ok(value) => std::result::Result::Ok(value),
+            std::result::Result::Err(e) => std::result::Result::Err(format!(
+                r#"Invalid header value for NewSandboxV2 - value: {hdr_value} is invalid {e}"#
+            )),
+        }
+    }
+}
+
+#[cfg(feature = "server")]
+impl std::convert::TryFrom<HeaderValue> for header::IntoHeaderValue<NewSandboxV2> {
+    type Error = String;
+
+    fn try_from(hdr_value: HeaderValue) -> std::result::Result<Self, Self::Error> {
+        match hdr_value.to_str() {
+            std::result::Result::Ok(value) => {
+                match <NewSandboxV2 as std::str::FromStr>::from_str(value) {
+                    std::result::Result::Ok(value) => {
+                        std::result::Result::Ok(header::IntoHeaderValue(value))
+                    }
+                    std::result::Result::Err(err) => std::result::Result::Err(format!(
+                        r#"Unable to convert header value '{value}' into NewSandboxV2 - {err}"#
+                    )),
+                }
+            }
+            std::result::Result::Err(e) => std::result::Result::Err(format!(
+                r#"Unable to convert header: {hdr_value:?} to string: {e}"#
+            )),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, validator::Validate)]
+#[cfg_attr(feature = "conversion", derive(frunk::LabelledGeneric))]
+pub struct NewVolume {
+    /// Name of the volume
+    #[serde(rename = "name")]
+    #[validate(
+            regex(path = *RE_NEWVOLUME_NAME),
+          custom(function = "check_xss_string"),
+    )]
+    pub name: String,
+
+    /// Volume size in MiB. Defaults to 65536 MiB (64 GiB).
+    #[serde(rename = "sizeMB")]
+    #[validate(range(min = 1u64))]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub size_mb: Option<u64>,
+
+    /// Access mode (`ro` or `exclusive`).
+    #[serde(rename = "mode")]
+    #[validate(custom(function = "check_xss_string"))]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
+
+    /// Existing volume ID or name to use as a COW source. An exclusive source must not be mounted by a sandbox; sandbox fork snapshots and publishes its owned volumes internally before creating child volumes.
+    #[serde(rename = "fromVolume")]
+    #[validate(custom(function = "check_xss_string"))]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub from_volume: Option<String>,
+
+    /// OCI or OverlayBD image reference for the initial content.
+    #[serde(rename = "image")]
+    #[validate(custom(function = "check_xss_string"))]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub image: Option<String>,
+}
+
+lazy_static::lazy_static! {
+    static ref RE_NEWVOLUME_NAME: regex::Regex = regex::Regex::new("^[a-zA-Z0-9_-]+$").unwrap();
+}
+
+impl NewVolume {
+    #[allow(clippy::new_without_default, clippy::too_many_arguments)]
+    pub fn new(name: String) -> NewVolume {
+        NewVolume {
+            name,
+            size_mb: Some(65536),
+            mode: None,
+            from_volume: None,
+            image: None,
+        }
+    }
+}
+
+/// Converts the NewVolume value to the Query Parameters representation (style=form, explode=false)
+/// specified in https://swagger.io/docs/specification/serialization/
+/// Should be implemented in a serde serializer
+impl std::fmt::Display for NewVolume {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let params: Vec<Option<String>> = vec![
+            Some("name".to_string()),
+            Some(self.name.to_string()),
+            self.size_mb
+                .as_ref()
+                .map(|size_mb| ["sizeMB".to_string(), size_mb.to_string()].join(",")),
+            self.mode
+                .as_ref()
+                .map(|mode| ["mode".to_string(), mode.to_string()].join(",")),
+            self.from_volume
+                .as_ref()
+                .map(|from_volume| ["fromVolume".to_string(), from_volume.to_string()].join(",")),
+            self.image
+                .as_ref()
+                .map(|image| ["image".to_string(), image.to_string()].join(",")),
+        ];
+
+        write!(
+            f,
+            "{}",
+            params.into_iter().flatten().collect::<Vec<_>>().join(",")
+        )
+    }
+}
+
+/// Converts Query Parameters representation (style=form, explode=false) to a NewVolume value
+/// as specified in https://swagger.io/docs/specification/serialization/
+/// Should be implemented in a serde deserializer
+impl std::str::FromStr for NewVolume {
+    type Err = String;
+
+    fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
+        /// An intermediate representation of the struct to use for parsing.
+        #[derive(Default)]
+        #[allow(dead_code)]
+        struct IntermediateRep {
+            pub name: Vec<String>,
+            pub size_mb: Vec<u64>,
+            pub mode: Vec<String>,
+            pub from_volume: Vec<String>,
+            pub image: Vec<String>,
+        }
+
+        let mut intermediate_rep = IntermediateRep::default();
+
+        // Parse into intermediate representation
+        let mut string_iter = s.split(',');
+        let mut key_result = string_iter.next();
+
+        while key_result.is_some() {
+            let val = match string_iter.next() {
+                Some(x) => x,
+                None => {
+                    return std::result::Result::Err(
+                        "Missing value while parsing NewVolume".to_string(),
+                    );
+                }
+            };
+
+            if let Some(key) = key_result {
+                #[allow(clippy::match_single_binding)]
+                match key {
+                    #[allow(clippy::redundant_clone)]
+                    "name" => intermediate_rep.name.push(
+                        <String as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
+                    ),
+                    #[allow(clippy::redundant_clone)]
+                    "sizeMB" => intermediate_rep.size_mb.push(
+                        <u64 as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
+                    ),
+                    #[allow(clippy::redundant_clone)]
+                    "mode" => intermediate_rep.mode.push(
+                        <String as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
+                    ),
+                    #[allow(clippy::redundant_clone)]
+                    "fromVolume" => intermediate_rep.from_volume.push(
+                        <String as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
+                    ),
+                    #[allow(clippy::redundant_clone)]
+                    "image" => intermediate_rep.image.push(
+                        <String as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
+                    ),
+                    _ => {
+                        return std::result::Result::Err(
+                            "Unexpected key while parsing NewVolume".to_string(),
+                        );
+                    }
+                }
+            }
+
+            // Get the next key
+            key_result = string_iter.next();
+        }
+
+        // Use the intermediate representation to return the struct
+        std::result::Result::Ok(NewVolume {
+            name: intermediate_rep
+                .name
+                .into_iter()
+                .next()
+                .ok_or_else(|| "name missing in NewVolume".to_string())?,
+            size_mb: intermediate_rep.size_mb.into_iter().next(),
+            mode: intermediate_rep.mode.into_iter().next(),
+            from_volume: intermediate_rep.from_volume.into_iter().next(),
+            image: intermediate_rep.image.into_iter().next(),
+        })
+    }
+}
+
+// Methods for converting between header::IntoHeaderValue<NewVolume> and HeaderValue
+
+#[cfg(feature = "server")]
+impl std::convert::TryFrom<header::IntoHeaderValue<NewVolume>> for HeaderValue {
+    type Error = String;
+
+    fn try_from(
+        hdr_value: header::IntoHeaderValue<NewVolume>,
+    ) -> std::result::Result<Self, Self::Error> {
+        let hdr_value = hdr_value.to_string();
+        match HeaderValue::from_str(&hdr_value) {
+            std::result::Result::Ok(value) => std::result::Result::Ok(value),
+            std::result::Result::Err(e) => std::result::Result::Err(format!(
+                r#"Invalid header value for NewVolume - value: {hdr_value} is invalid {e}"#
+            )),
+        }
+    }
+}
+
+#[cfg(feature = "server")]
+impl std::convert::TryFrom<HeaderValue> for header::IntoHeaderValue<NewVolume> {
+    type Error = String;
+
+    fn try_from(hdr_value: HeaderValue) -> std::result::Result<Self, Self::Error> {
+        match hdr_value.to_str() {
+            std::result::Result::Ok(value) => {
+                match <NewVolume as std::str::FromStr>::from_str(value) {
+                    std::result::Result::Ok(value) => {
+                        std::result::Result::Ok(header::IntoHeaderValue(value))
+                    }
+                    std::result::Result::Err(err) => std::result::Result::Err(format!(
+                        r#"Unable to convert header value '{value}' into NewVolume - {err}"#
+                    )),
+                }
+            }
+            std::result::Result::Err(e) => std::result::Result::Err(format!(
+                r#"Unable to convert header: {hdr_value:?} to string: {e}"#
+            )),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, validator::Validate)]
 #[cfg_attr(feature = "conversion", derive(frunk::LabelledGeneric))]
 pub struct Node {
@@ -3180,6 +4962,11 @@ pub struct Node {
     #[serde(rename = "machineInfo")]
     #[validate(nested)]
     pub machine_info: models::MachineInfo,
+
+    #[serde(rename = "p2pEndpoint")]
+    #[validate(nested)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub p2p_endpoint: Option<models::P2pEndpoint>,
 
     #[serde(rename = "status")]
     #[validate(nested)]
@@ -3234,6 +5021,7 @@ impl Node {
             service_instance_id,
             cluster_id,
             machine_info,
+            p2p_endpoint: None,
             status,
             sandbox_count,
             metrics,
@@ -3262,6 +5050,8 @@ impl std::fmt::Display for Node {
             Some("clusterID".to_string()),
             Some(self.cluster_id.to_string()),
             // Skipping machineInfo in query parameter serialization
+
+            // Skipping p2pEndpoint in query parameter serialization
 
             // Skipping status in query parameter serialization
             Some("sandboxCount".to_string()),
@@ -3302,6 +5092,7 @@ impl std::str::FromStr for Node {
             pub service_instance_id: Vec<String>,
             pub cluster_id: Vec<String>,
             pub machine_info: Vec<models::MachineInfo>,
+            pub p2p_endpoint: Vec<models::P2pEndpoint>,
             pub status: Vec<models::NodeStatus>,
             pub sandbox_count: Vec<u32>,
             pub metrics: Vec<models::NodeMetrics>,
@@ -3353,6 +5144,11 @@ impl std::str::FromStr for Node {
                     #[allow(clippy::redundant_clone)]
                     "machineInfo" => intermediate_rep.machine_info.push(
                         <models::MachineInfo as std::str::FromStr>::from_str(val)
+                            .map_err(|x| x.to_string())?,
+                    ),
+                    #[allow(clippy::redundant_clone)]
+                    "p2pEndpoint" => intermediate_rep.p2p_endpoint.push(
+                        <models::P2pEndpoint as std::str::FromStr>::from_str(val)
                             .map_err(|x| x.to_string())?,
                     ),
                     #[allow(clippy::redundant_clone)]
@@ -3429,6 +5225,7 @@ impl std::str::FromStr for Node {
                 .into_iter()
                 .next()
                 .ok_or_else(|| "machineInfo missing in Node".to_string())?,
+            p2p_endpoint: intermediate_rep.p2p_endpoint.into_iter().next(),
             status: intermediate_rep
                 .status
                 .into_iter()
@@ -3552,11 +5349,6 @@ pub struct NodeDetail {
     #[validate(nested)]
     pub metrics: models::NodeMetrics,
 
-    /// List of cached builds id on the node
-    #[serde(rename = "cachedBuilds")]
-    #[validate(custom(function = "check_xss_vec_string"))]
-    pub cached_builds: Vec<String>,
-
     /// Number of sandbox create successes
     #[serde(rename = "createSuccesses")]
     pub create_successes: u64,
@@ -3582,7 +5374,6 @@ impl NodeDetail {
         status: models::NodeStatus,
         sandbox_count: u32,
         metrics: models::NodeMetrics,
-        cached_builds: Vec<String>,
         create_successes: u64,
         create_fails: u64,
         sandbox_paused_count: u32,
@@ -3597,7 +5388,6 @@ impl NodeDetail {
             status,
             sandbox_count,
             metrics,
-            cached_builds,
             create_successes,
             create_fails,
             sandbox_paused_count,
@@ -3627,14 +5417,6 @@ impl std::fmt::Display for NodeDetail {
             Some("sandboxCount".to_string()),
             Some(self.sandbox_count.to_string()),
             // Skipping metrics in query parameter serialization
-            Some("cachedBuilds".to_string()),
-            Some(
-                self.cached_builds
-                    .iter()
-                    .map(|x| x.to_string())
-                    .collect::<Vec<_>>()
-                    .join(","),
-            ),
             Some("createSuccesses".to_string()),
             Some(self.create_successes.to_string()),
             Some("createFails".to_string()),
@@ -3671,7 +5453,6 @@ impl std::str::FromStr for NodeDetail {
             pub status: Vec<models::NodeStatus>,
             pub sandbox_count: Vec<u32>,
             pub metrics: Vec<models::NodeMetrics>,
-            pub cached_builds: Vec<Vec<String>>,
             pub create_successes: Vec<u64>,
             pub create_fails: Vec<u64>,
             pub sandbox_paused_count: Vec<u32>,
@@ -3735,12 +5516,6 @@ impl std::str::FromStr for NodeDetail {
                         <models::NodeMetrics as std::str::FromStr>::from_str(val)
                             .map_err(|x| x.to_string())?,
                     ),
-                    "cachedBuilds" => {
-                        return std::result::Result::Err(
-                            "Parsing a container in this style is not supported in NodeDetail"
-                                .to_string(),
-                        );
-                    }
                     #[allow(clippy::redundant_clone)]
                     "createSuccesses" => intermediate_rep.create_successes.push(
                         <u64 as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
@@ -3812,11 +5587,6 @@ impl std::str::FromStr for NodeDetail {
                 .into_iter()
                 .next()
                 .ok_or_else(|| "metrics missing in NodeDetail".to_string())?,
-            cached_builds: intermediate_rep
-                .cached_builds
-                .into_iter()
-                .next()
-                .ok_or_else(|| "cachedBuilds missing in NodeDetail".to_string())?,
             create_successes: intermediate_rep
                 .create_successes
                 .into_iter()
@@ -4214,6 +5984,360 @@ impl std::str::FromStr for NodeStatus {
             "connecting" => std::result::Result::Ok(NodeStatus::NodeStatusConnecting),
             "unhealthy" => std::result::Result::Ok(NodeStatus::NodeStatusUnhealthy),
             _ => std::result::Result::Err(format!(r#"Value not valid: {s}"#)),
+        }
+    }
+}
+
+/// Sort direction
+/// Enumeration of values.
+/// Since this enum's variants do not hold data, we can easily define them as `#[repr(C)]`
+/// which helps with FFI.
+#[allow(non_camel_case_types, clippy::large_enum_variant)]
+#[repr(C)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
+#[cfg_attr(feature = "conversion", derive(frunk_enum_derive::LabelledGenericEnum))]
+pub enum OrderDirection {
+    #[serde(rename = "asc")]
+    Asc,
+    #[serde(rename = "desc")]
+    Desc,
+}
+
+impl validator::Validate for OrderDirection {
+    fn validate(&self) -> std::result::Result<(), validator::ValidationErrors> {
+        std::result::Result::Ok(())
+    }
+}
+
+impl std::fmt::Display for OrderDirection {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match *self {
+            OrderDirection::Asc => write!(f, "asc"),
+            OrderDirection::Desc => write!(f, "desc"),
+        }
+    }
+}
+
+impl std::str::FromStr for OrderDirection {
+    type Err = String;
+
+    fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
+        match s {
+            "asc" => std::result::Result::Ok(OrderDirection::Asc),
+            "desc" => std::result::Result::Ok(OrderDirection::Desc),
+            _ => std::result::Result::Err(format!(r#"Value not valid: {s}"#)),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, validator::Validate)]
+#[cfg_attr(feature = "conversion", derive(frunk::LabelledGeneric))]
+pub struct P2pEndpoint {
+    /// Transport backend that understands the address (e.g. iroh)
+    #[serde(rename = "backend")]
+    #[validate(custom(function = "check_xss_string"))]
+    pub backend: String,
+
+    /// Backend-specific serialized endpoint address
+    #[serde(rename = "address")]
+    #[validate(custom(function = "check_xss_string"))]
+    pub address: String,
+}
+
+impl P2pEndpoint {
+    #[allow(clippy::new_without_default, clippy::too_many_arguments)]
+    pub fn new(backend: String, address: String) -> P2pEndpoint {
+        P2pEndpoint { backend, address }
+    }
+}
+
+/// Converts the P2pEndpoint value to the Query Parameters representation (style=form, explode=false)
+/// specified in https://swagger.io/docs/specification/serialization/
+/// Should be implemented in a serde serializer
+impl std::fmt::Display for P2pEndpoint {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let params: Vec<Option<String>> = vec![
+            Some("backend".to_string()),
+            Some(self.backend.to_string()),
+            Some("address".to_string()),
+            Some(self.address.to_string()),
+        ];
+
+        write!(
+            f,
+            "{}",
+            params.into_iter().flatten().collect::<Vec<_>>().join(",")
+        )
+    }
+}
+
+/// Converts Query Parameters representation (style=form, explode=false) to a P2pEndpoint value
+/// as specified in https://swagger.io/docs/specification/serialization/
+/// Should be implemented in a serde deserializer
+impl std::str::FromStr for P2pEndpoint {
+    type Err = String;
+
+    fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
+        /// An intermediate representation of the struct to use for parsing.
+        #[derive(Default)]
+        #[allow(dead_code)]
+        struct IntermediateRep {
+            pub backend: Vec<String>,
+            pub address: Vec<String>,
+        }
+
+        let mut intermediate_rep = IntermediateRep::default();
+
+        // Parse into intermediate representation
+        let mut string_iter = s.split(',');
+        let mut key_result = string_iter.next();
+
+        while key_result.is_some() {
+            let val = match string_iter.next() {
+                Some(x) => x,
+                None => {
+                    return std::result::Result::Err(
+                        "Missing value while parsing P2pEndpoint".to_string(),
+                    );
+                }
+            };
+
+            if let Some(key) = key_result {
+                #[allow(clippy::match_single_binding)]
+                match key {
+                    #[allow(clippy::redundant_clone)]
+                    "backend" => intermediate_rep.backend.push(
+                        <String as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
+                    ),
+                    #[allow(clippy::redundant_clone)]
+                    "address" => intermediate_rep.address.push(
+                        <String as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
+                    ),
+                    _ => {
+                        return std::result::Result::Err(
+                            "Unexpected key while parsing P2pEndpoint".to_string(),
+                        );
+                    }
+                }
+            }
+
+            // Get the next key
+            key_result = string_iter.next();
+        }
+
+        // Use the intermediate representation to return the struct
+        std::result::Result::Ok(P2pEndpoint {
+            backend: intermediate_rep
+                .backend
+                .into_iter()
+                .next()
+                .ok_or_else(|| "backend missing in P2pEndpoint".to_string())?,
+            address: intermediate_rep
+                .address
+                .into_iter()
+                .next()
+                .ok_or_else(|| "address missing in P2pEndpoint".to_string())?,
+        })
+    }
+}
+
+// Methods for converting between header::IntoHeaderValue<P2pEndpoint> and HeaderValue
+
+#[cfg(feature = "server")]
+impl std::convert::TryFrom<header::IntoHeaderValue<P2pEndpoint>> for HeaderValue {
+    type Error = String;
+
+    fn try_from(
+        hdr_value: header::IntoHeaderValue<P2pEndpoint>,
+    ) -> std::result::Result<Self, Self::Error> {
+        let hdr_value = hdr_value.to_string();
+        match HeaderValue::from_str(&hdr_value) {
+            std::result::Result::Ok(value) => std::result::Result::Ok(value),
+            std::result::Result::Err(e) => std::result::Result::Err(format!(
+                r#"Invalid header value for P2pEndpoint - value: {hdr_value} is invalid {e}"#
+            )),
+        }
+    }
+}
+
+#[cfg(feature = "server")]
+impl std::convert::TryFrom<HeaderValue> for header::IntoHeaderValue<P2pEndpoint> {
+    type Error = String;
+
+    fn try_from(hdr_value: HeaderValue) -> std::result::Result<Self, Self::Error> {
+        match hdr_value.to_str() {
+            std::result::Result::Ok(value) => {
+                match <P2pEndpoint as std::str::FromStr>::from_str(value) {
+                    std::result::Result::Ok(value) => {
+                        std::result::Result::Ok(header::IntoHeaderValue(value))
+                    }
+                    std::result::Result::Err(err) => std::result::Result::Err(format!(
+                        r#"Unable to convert header value '{value}' into P2pEndpoint - {err}"#
+                    )),
+                }
+            }
+            std::result::Result::Err(e) => std::result::Result::Err(format!(
+                r#"Unable to convert header: {hdr_value:?} to string: {e}"#
+            )),
+        }
+    }
+}
+
+/// AgentENV extension. A pulled image published to the shared repository.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, validator::Validate)]
+#[cfg_attr(feature = "conversion", derive(frunk::LabelledGeneric))]
+pub struct PulledImage {
+    /// Reference to the published copy, usable as a sandbox image reference, such as `aenv/docker.io/library/python:3.12`.
+    #[serde(rename = "image")]
+    #[validate(custom(function = "check_xss_string"))]
+    pub image: String,
+
+    /// Digest of the published image.
+    #[serde(rename = "imageDigest")]
+    #[validate(custom(function = "check_xss_string"))]
+    pub image_digest: String,
+}
+
+impl PulledImage {
+    #[allow(clippy::new_without_default, clippy::too_many_arguments)]
+    pub fn new(image: String, image_digest: String) -> PulledImage {
+        PulledImage {
+            image,
+            image_digest,
+        }
+    }
+}
+
+/// Converts the PulledImage value to the Query Parameters representation (style=form, explode=false)
+/// specified in https://swagger.io/docs/specification/serialization/
+/// Should be implemented in a serde serializer
+impl std::fmt::Display for PulledImage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let params: Vec<Option<String>> = vec![
+            Some("image".to_string()),
+            Some(self.image.to_string()),
+            Some("imageDigest".to_string()),
+            Some(self.image_digest.to_string()),
+        ];
+
+        write!(
+            f,
+            "{}",
+            params.into_iter().flatten().collect::<Vec<_>>().join(",")
+        )
+    }
+}
+
+/// Converts Query Parameters representation (style=form, explode=false) to a PulledImage value
+/// as specified in https://swagger.io/docs/specification/serialization/
+/// Should be implemented in a serde deserializer
+impl std::str::FromStr for PulledImage {
+    type Err = String;
+
+    fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
+        /// An intermediate representation of the struct to use for parsing.
+        #[derive(Default)]
+        #[allow(dead_code)]
+        struct IntermediateRep {
+            pub image: Vec<String>,
+            pub image_digest: Vec<String>,
+        }
+
+        let mut intermediate_rep = IntermediateRep::default();
+
+        // Parse into intermediate representation
+        let mut string_iter = s.split(',');
+        let mut key_result = string_iter.next();
+
+        while key_result.is_some() {
+            let val = match string_iter.next() {
+                Some(x) => x,
+                None => {
+                    return std::result::Result::Err(
+                        "Missing value while parsing PulledImage".to_string(),
+                    );
+                }
+            };
+
+            if let Some(key) = key_result {
+                #[allow(clippy::match_single_binding)]
+                match key {
+                    #[allow(clippy::redundant_clone)]
+                    "image" => intermediate_rep.image.push(
+                        <String as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
+                    ),
+                    #[allow(clippy::redundant_clone)]
+                    "imageDigest" => intermediate_rep.image_digest.push(
+                        <String as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
+                    ),
+                    _ => {
+                        return std::result::Result::Err(
+                            "Unexpected key while parsing PulledImage".to_string(),
+                        );
+                    }
+                }
+            }
+
+            // Get the next key
+            key_result = string_iter.next();
+        }
+
+        // Use the intermediate representation to return the struct
+        std::result::Result::Ok(PulledImage {
+            image: intermediate_rep
+                .image
+                .into_iter()
+                .next()
+                .ok_or_else(|| "image missing in PulledImage".to_string())?,
+            image_digest: intermediate_rep
+                .image_digest
+                .into_iter()
+                .next()
+                .ok_or_else(|| "imageDigest missing in PulledImage".to_string())?,
+        })
+    }
+}
+
+// Methods for converting between header::IntoHeaderValue<PulledImage> and HeaderValue
+
+#[cfg(feature = "server")]
+impl std::convert::TryFrom<header::IntoHeaderValue<PulledImage>> for HeaderValue {
+    type Error = String;
+
+    fn try_from(
+        hdr_value: header::IntoHeaderValue<PulledImage>,
+    ) -> std::result::Result<Self, Self::Error> {
+        let hdr_value = hdr_value.to_string();
+        match HeaderValue::from_str(&hdr_value) {
+            std::result::Result::Ok(value) => std::result::Result::Ok(value),
+            std::result::Result::Err(e) => std::result::Result::Err(format!(
+                r#"Invalid header value for PulledImage - value: {hdr_value} is invalid {e}"#
+            )),
+        }
+    }
+}
+
+#[cfg(feature = "server")]
+impl std::convert::TryFrom<HeaderValue> for header::IntoHeaderValue<PulledImage> {
+    type Error = String;
+
+    fn try_from(hdr_value: HeaderValue) -> std::result::Result<Self, Self::Error> {
+        match hdr_value.to_str() {
+            std::result::Result::Ok(value) => {
+                match <PulledImage as std::str::FromStr>::from_str(value) {
+                    std::result::Result::Ok(value) => {
+                        std::result::Result::Ok(header::IntoHeaderValue(value))
+                    }
+                    std::result::Result::Err(err) => std::result::Result::Err(format!(
+                        r#"Unable to convert header value '{value}' into PulledImage - {err}"#
+                    )),
+                }
+            }
+            std::result::Result::Err(e) => std::result::Result::Err(format!(
+                r#"Unable to convert header: {hdr_value:?} to string: {e}"#
+            )),
         }
     }
 }
@@ -4897,6 +7021,11 @@ pub struct SandboxDetail {
     #[validate(nested)]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub lifecycle: Option<models::SandboxLifecycle>,
+
+    #[serde(rename = "volumeMounts")]
+    #[validate(nested)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub volume_mounts: Option<Vec<models::SandboxVolumeMount>>,
 }
 
 impl SandboxDetail {
@@ -4931,6 +7060,7 @@ impl SandboxDetail {
             state,
             network: None,
             lifecycle: None,
+            volume_mounts: None,
         }
     }
 }
@@ -4991,6 +7121,8 @@ impl std::fmt::Display for SandboxDetail {
             // Skipping network in query parameter serialization
 
             // Skipping lifecycle in query parameter serialization
+
+            // Skipping volumeMounts in query parameter serialization
         ];
 
         write!(
@@ -5029,6 +7161,7 @@ impl std::str::FromStr for SandboxDetail {
             pub state: Vec<models::SandboxState>,
             pub network: Vec<models::SandboxNetworkConfig>,
             pub lifecycle: Vec<models::SandboxLifecycle>,
+            pub volume_mounts: Vec<Vec<models::SandboxVolumeMount>>,
         }
 
         let mut intermediate_rep = IntermediateRep::default();
@@ -5125,6 +7258,12 @@ impl std::str::FromStr for SandboxDetail {
                         <models::SandboxLifecycle as std::str::FromStr>::from_str(val)
                             .map_err(|x| x.to_string())?,
                     ),
+                    "volumeMounts" => {
+                        return std::result::Result::Err(
+                            "Parsing a container in this style is not supported in SandboxDetail"
+                                .to_string(),
+                        );
+                    }
                     _ => {
                         return std::result::Result::Err(
                             "Unexpected key while parsing SandboxDetail".to_string(),
@@ -5200,6 +7339,7 @@ impl std::str::FromStr for SandboxDetail {
                 .ok_or_else(|| "state missing in SandboxDetail".to_string())?,
             network: intermediate_rep.network.into_iter().next(),
             lifecycle: intermediate_rep.lifecycle.into_iter().next(),
+            volume_mounts: intermediate_rep.volume_mounts.into_iter().next(),
         })
     }
 }
@@ -5694,6 +7834,615 @@ impl std::convert::TryFrom<HeaderValue> for header::IntoHeaderValue<SandboxLifec
                     }
                     std::result::Result::Err(err) => std::result::Result::Err(format!(
                         r#"Unable to convert header value '{value}' into SandboxLifecycle - {err}"#
+                    )),
+                }
+            }
+            std::result::Result::Err(e) => std::result::Result::Err(format!(
+                r#"Unable to convert header: {hdr_value:?} to string: {e}"#
+            )),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, validator::Validate)]
+#[cfg_attr(feature = "conversion", derive(frunk::LabelledGeneric))]
+pub struct SandboxLogEntry {
+    /// Timestamp of the log entry
+    #[serde(rename = "timestamp")]
+    pub timestamp: chrono::DateTime<chrono::Utc>,
+
+    /// Log message content
+    #[serde(rename = "message")]
+    #[validate(custom(function = "check_xss_string"))]
+    pub message: String,
+
+    #[serde(rename = "level")]
+    #[validate(nested)]
+    pub level: models::LogLevel,
+
+    #[serde(rename = "fields")]
+    #[validate(custom(function = "check_xss_map_string"))]
+    pub fields: std::collections::HashMap<String, String>,
+}
+
+impl SandboxLogEntry {
+    #[allow(clippy::new_without_default, clippy::too_many_arguments)]
+    pub fn new(
+        timestamp: chrono::DateTime<chrono::Utc>,
+        message: String,
+        level: models::LogLevel,
+        fields: std::collections::HashMap<String, String>,
+    ) -> SandboxLogEntry {
+        SandboxLogEntry {
+            timestamp,
+            message,
+            level,
+            fields,
+        }
+    }
+}
+
+/// Converts the SandboxLogEntry value to the Query Parameters representation (style=form, explode=false)
+/// specified in https://swagger.io/docs/specification/serialization/
+/// Should be implemented in a serde serializer
+impl std::fmt::Display for SandboxLogEntry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let params: Vec<Option<String>> = vec![
+            // Skipping timestamp in query parameter serialization
+            Some("message".to_string()),
+            Some(self.message.to_string()),
+            // Skipping level in query parameter serialization
+
+            // Skipping fields in query parameter serialization
+        ];
+
+        write!(
+            f,
+            "{}",
+            params.into_iter().flatten().collect::<Vec<_>>().join(",")
+        )
+    }
+}
+
+/// Converts Query Parameters representation (style=form, explode=false) to a SandboxLogEntry value
+/// as specified in https://swagger.io/docs/specification/serialization/
+/// Should be implemented in a serde deserializer
+impl std::str::FromStr for SandboxLogEntry {
+    type Err = String;
+
+    fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
+        /// An intermediate representation of the struct to use for parsing.
+        #[derive(Default)]
+        #[allow(dead_code)]
+        struct IntermediateRep {
+            pub timestamp: Vec<chrono::DateTime<chrono::Utc>>,
+            pub message: Vec<String>,
+            pub level: Vec<models::LogLevel>,
+            pub fields: Vec<std::collections::HashMap<String, String>>,
+        }
+
+        let mut intermediate_rep = IntermediateRep::default();
+
+        // Parse into intermediate representation
+        let mut string_iter = s.split(',');
+        let mut key_result = string_iter.next();
+
+        while key_result.is_some() {
+            let val = match string_iter.next() {
+                Some(x) => x,
+                None => {
+                    return std::result::Result::Err(
+                        "Missing value while parsing SandboxLogEntry".to_string(),
+                    );
+                }
+            };
+
+            if let Some(key) = key_result {
+                #[allow(clippy::match_single_binding)]
+                match key {
+                    #[allow(clippy::redundant_clone)]
+                    "timestamp" => intermediate_rep.timestamp.push(
+                        <chrono::DateTime<chrono::Utc> as std::str::FromStr>::from_str(val)
+                            .map_err(|x| x.to_string())?,
+                    ),
+                    #[allow(clippy::redundant_clone)]
+                    "message" => intermediate_rep.message.push(
+                        <String as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
+                    ),
+                    #[allow(clippy::redundant_clone)]
+                    "level" => intermediate_rep.level.push(
+                        <models::LogLevel as std::str::FromStr>::from_str(val)
+                            .map_err(|x| x.to_string())?,
+                    ),
+                    "fields" => {
+                        return std::result::Result::Err(
+                            "Parsing a container in this style is not supported in SandboxLogEntry"
+                                .to_string(),
+                        );
+                    }
+                    _ => {
+                        return std::result::Result::Err(
+                            "Unexpected key while parsing SandboxLogEntry".to_string(),
+                        );
+                    }
+                }
+            }
+
+            // Get the next key
+            key_result = string_iter.next();
+        }
+
+        // Use the intermediate representation to return the struct
+        std::result::Result::Ok(SandboxLogEntry {
+            timestamp: intermediate_rep
+                .timestamp
+                .into_iter()
+                .next()
+                .ok_or_else(|| "timestamp missing in SandboxLogEntry".to_string())?,
+            message: intermediate_rep
+                .message
+                .into_iter()
+                .next()
+                .ok_or_else(|| "message missing in SandboxLogEntry".to_string())?,
+            level: intermediate_rep
+                .level
+                .into_iter()
+                .next()
+                .ok_or_else(|| "level missing in SandboxLogEntry".to_string())?,
+            fields: intermediate_rep
+                .fields
+                .into_iter()
+                .next()
+                .ok_or_else(|| "fields missing in SandboxLogEntry".to_string())?,
+        })
+    }
+}
+
+// Methods for converting between header::IntoHeaderValue<SandboxLogEntry> and HeaderValue
+
+#[cfg(feature = "server")]
+impl std::convert::TryFrom<header::IntoHeaderValue<SandboxLogEntry>> for HeaderValue {
+    type Error = String;
+
+    fn try_from(
+        hdr_value: header::IntoHeaderValue<SandboxLogEntry>,
+    ) -> std::result::Result<Self, Self::Error> {
+        let hdr_value = hdr_value.to_string();
+        match HeaderValue::from_str(&hdr_value) {
+            std::result::Result::Ok(value) => std::result::Result::Ok(value),
+            std::result::Result::Err(e) => std::result::Result::Err(format!(
+                r#"Invalid header value for SandboxLogEntry - value: {hdr_value} is invalid {e}"#
+            )),
+        }
+    }
+}
+
+#[cfg(feature = "server")]
+impl std::convert::TryFrom<HeaderValue> for header::IntoHeaderValue<SandboxLogEntry> {
+    type Error = String;
+
+    fn try_from(hdr_value: HeaderValue) -> std::result::Result<Self, Self::Error> {
+        match hdr_value.to_str() {
+            std::result::Result::Ok(value) => {
+                match <SandboxLogEntry as std::str::FromStr>::from_str(value) {
+                    std::result::Result::Ok(value) => {
+                        std::result::Result::Ok(header::IntoHeaderValue(value))
+                    }
+                    std::result::Result::Err(err) => std::result::Result::Err(format!(
+                        r#"Unable to convert header value '{value}' into SandboxLogEntry - {err}"#
+                    )),
+                }
+            }
+            std::result::Result::Err(e) => std::result::Result::Err(format!(
+                r#"Unable to convert header: {hdr_value:?} to string: {e}"#
+            )),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, validator::Validate)]
+#[cfg_attr(feature = "conversion", derive(frunk::LabelledGeneric))]
+pub struct SandboxLogsV2Response {
+    /// Sandbox logs structured
+    #[serde(rename = "logs")]
+    #[validate(nested)]
+    pub logs: Vec<models::SandboxLogEntry>,
+}
+
+impl SandboxLogsV2Response {
+    #[allow(clippy::new_without_default, clippy::too_many_arguments)]
+    pub fn new(logs: Vec<models::SandboxLogEntry>) -> SandboxLogsV2Response {
+        SandboxLogsV2Response { logs }
+    }
+}
+
+/// Converts the SandboxLogsV2Response value to the Query Parameters representation (style=form, explode=false)
+/// specified in https://swagger.io/docs/specification/serialization/
+/// Should be implemented in a serde serializer
+impl std::fmt::Display for SandboxLogsV2Response {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let params: Vec<Option<String>> = vec![
+            // Skipping logs in query parameter serialization
+
+        ];
+
+        write!(
+            f,
+            "{}",
+            params.into_iter().flatten().collect::<Vec<_>>().join(",")
+        )
+    }
+}
+
+/// Converts Query Parameters representation (style=form, explode=false) to a SandboxLogsV2Response value
+/// as specified in https://swagger.io/docs/specification/serialization/
+/// Should be implemented in a serde deserializer
+impl std::str::FromStr for SandboxLogsV2Response {
+    type Err = String;
+
+    fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
+        /// An intermediate representation of the struct to use for parsing.
+        #[derive(Default)]
+        #[allow(dead_code)]
+        struct IntermediateRep {
+            pub logs: Vec<Vec<models::SandboxLogEntry>>,
+        }
+
+        let mut intermediate_rep = IntermediateRep::default();
+
+        // Parse into intermediate representation
+        let mut string_iter = s.split(',');
+        let mut key_result = string_iter.next();
+
+        while key_result.is_some() {
+            let val = match string_iter.next() {
+                Some(x) => x,
+                None => {
+                    return std::result::Result::Err(
+                        "Missing value while parsing SandboxLogsV2Response".to_string(),
+                    );
+                }
+            };
+
+            if let Some(key) = key_result {
+                #[allow(clippy::match_single_binding)]
+                match key {
+                    "logs" => return std::result::Result::Err("Parsing a container in this style is not supported in SandboxLogsV2Response".to_string()),
+                    _ => return std::result::Result::Err("Unexpected key while parsing SandboxLogsV2Response".to_string())
+                }
+            }
+
+            // Get the next key
+            key_result = string_iter.next();
+        }
+
+        // Use the intermediate representation to return the struct
+        std::result::Result::Ok(SandboxLogsV2Response {
+            logs: intermediate_rep
+                .logs
+                .into_iter()
+                .next()
+                .ok_or_else(|| "logs missing in SandboxLogsV2Response".to_string())?,
+        })
+    }
+}
+
+// Methods for converting between header::IntoHeaderValue<SandboxLogsV2Response> and HeaderValue
+
+#[cfg(feature = "server")]
+impl std::convert::TryFrom<header::IntoHeaderValue<SandboxLogsV2Response>> for HeaderValue {
+    type Error = String;
+
+    fn try_from(
+        hdr_value: header::IntoHeaderValue<SandboxLogsV2Response>,
+    ) -> std::result::Result<Self, Self::Error> {
+        let hdr_value = hdr_value.to_string();
+        match HeaderValue::from_str(&hdr_value) {
+            std::result::Result::Ok(value) => std::result::Result::Ok(value),
+            std::result::Result::Err(e) => std::result::Result::Err(format!(
+                r#"Invalid header value for SandboxLogsV2Response - value: {hdr_value} is invalid {e}"#
+            )),
+        }
+    }
+}
+
+#[cfg(feature = "server")]
+impl std::convert::TryFrom<HeaderValue> for header::IntoHeaderValue<SandboxLogsV2Response> {
+    type Error = String;
+
+    fn try_from(hdr_value: HeaderValue) -> std::result::Result<Self, Self::Error> {
+        match hdr_value.to_str() {
+            std::result::Result::Ok(value) => {
+                match <SandboxLogsV2Response as std::str::FromStr>::from_str(value) {
+                    std::result::Result::Ok(value) => {
+                        std::result::Result::Ok(header::IntoHeaderValue(value))
+                    }
+                    std::result::Result::Err(err) => std::result::Result::Err(format!(
+                        r#"Unable to convert header value '{value}' into SandboxLogsV2Response - {err}"#
+                    )),
+                }
+            }
+            std::result::Result::Err(e) => std::result::Result::Err(format!(
+                r#"Unable to convert header: {hdr_value:?} to string: {e}"#
+            )),
+        }
+    }
+}
+
+/// Metric entry with timestamp and line
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, validator::Validate)]
+#[cfg_attr(feature = "conversion", derive(frunk::LabelledGeneric))]
+pub struct SandboxMetric {
+    /// Timestamp of the metric entry
+    #[serde(rename = "timestamp")]
+    pub timestamp: chrono::DateTime<chrono::Utc>,
+
+    /// Timestamp of the metric entry in Unix time (seconds since epoch)
+    #[serde(rename = "timestampUnix")]
+    pub timestamp_unix: i64,
+
+    /// Number of CPU cores
+    #[serde(rename = "cpuCount")]
+    pub cpu_count: i32,
+
+    /// CPU usage percentage
+    #[serde(rename = "cpuUsedPct")]
+    pub cpu_used_pct: f32,
+
+    /// Memory used in bytes
+    #[serde(rename = "memUsed")]
+    pub mem_used: i64,
+
+    /// Total memory in bytes
+    #[serde(rename = "memTotal")]
+    pub mem_total: i64,
+
+    /// Cached memory (page cache) in bytes
+    #[serde(rename = "memCache")]
+    pub mem_cache: i64,
+
+    /// Disk used in bytes
+    #[serde(rename = "diskUsed")]
+    pub disk_used: i64,
+
+    /// Total disk space in bytes
+    #[serde(rename = "diskTotal")]
+    pub disk_total: i64,
+}
+
+impl SandboxMetric {
+    #[allow(clippy::new_without_default, clippy::too_many_arguments)]
+    pub fn new(
+        timestamp: chrono::DateTime<chrono::Utc>,
+        timestamp_unix: i64,
+        cpu_count: i32,
+        cpu_used_pct: f32,
+        mem_used: i64,
+        mem_total: i64,
+        mem_cache: i64,
+        disk_used: i64,
+        disk_total: i64,
+    ) -> SandboxMetric {
+        SandboxMetric {
+            timestamp,
+            timestamp_unix,
+            cpu_count,
+            cpu_used_pct,
+            mem_used,
+            mem_total,
+            mem_cache,
+            disk_used,
+            disk_total,
+        }
+    }
+}
+
+/// Converts the SandboxMetric value to the Query Parameters representation (style=form, explode=false)
+/// specified in https://swagger.io/docs/specification/serialization/
+/// Should be implemented in a serde serializer
+impl std::fmt::Display for SandboxMetric {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let params: Vec<Option<String>> = vec![
+            // Skipping timestamp in query parameter serialization
+            Some("timestampUnix".to_string()),
+            Some(self.timestamp_unix.to_string()),
+            Some("cpuCount".to_string()),
+            Some(self.cpu_count.to_string()),
+            Some("cpuUsedPct".to_string()),
+            Some(self.cpu_used_pct.to_string()),
+            Some("memUsed".to_string()),
+            Some(self.mem_used.to_string()),
+            Some("memTotal".to_string()),
+            Some(self.mem_total.to_string()),
+            Some("memCache".to_string()),
+            Some(self.mem_cache.to_string()),
+            Some("diskUsed".to_string()),
+            Some(self.disk_used.to_string()),
+            Some("diskTotal".to_string()),
+            Some(self.disk_total.to_string()),
+        ];
+
+        write!(
+            f,
+            "{}",
+            params.into_iter().flatten().collect::<Vec<_>>().join(",")
+        )
+    }
+}
+
+/// Converts Query Parameters representation (style=form, explode=false) to a SandboxMetric value
+/// as specified in https://swagger.io/docs/specification/serialization/
+/// Should be implemented in a serde deserializer
+impl std::str::FromStr for SandboxMetric {
+    type Err = String;
+
+    fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
+        /// An intermediate representation of the struct to use for parsing.
+        #[derive(Default)]
+        #[allow(dead_code)]
+        struct IntermediateRep {
+            pub timestamp: Vec<chrono::DateTime<chrono::Utc>>,
+            pub timestamp_unix: Vec<i64>,
+            pub cpu_count: Vec<i32>,
+            pub cpu_used_pct: Vec<f32>,
+            pub mem_used: Vec<i64>,
+            pub mem_total: Vec<i64>,
+            pub mem_cache: Vec<i64>,
+            pub disk_used: Vec<i64>,
+            pub disk_total: Vec<i64>,
+        }
+
+        let mut intermediate_rep = IntermediateRep::default();
+
+        // Parse into intermediate representation
+        let mut string_iter = s.split(',');
+        let mut key_result = string_iter.next();
+
+        while key_result.is_some() {
+            let val = match string_iter.next() {
+                Some(x) => x,
+                None => {
+                    return std::result::Result::Err(
+                        "Missing value while parsing SandboxMetric".to_string(),
+                    );
+                }
+            };
+
+            if let Some(key) = key_result {
+                #[allow(clippy::match_single_binding)]
+                match key {
+                    #[allow(clippy::redundant_clone)]
+                    "timestamp" => intermediate_rep.timestamp.push(
+                        <chrono::DateTime<chrono::Utc> as std::str::FromStr>::from_str(val)
+                            .map_err(|x| x.to_string())?,
+                    ),
+                    #[allow(clippy::redundant_clone)]
+                    "timestampUnix" => intermediate_rep.timestamp_unix.push(
+                        <i64 as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
+                    ),
+                    #[allow(clippy::redundant_clone)]
+                    "cpuCount" => intermediate_rep.cpu_count.push(
+                        <i32 as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
+                    ),
+                    #[allow(clippy::redundant_clone)]
+                    "cpuUsedPct" => intermediate_rep.cpu_used_pct.push(
+                        <f32 as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
+                    ),
+                    #[allow(clippy::redundant_clone)]
+                    "memUsed" => intermediate_rep.mem_used.push(
+                        <i64 as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
+                    ),
+                    #[allow(clippy::redundant_clone)]
+                    "memTotal" => intermediate_rep.mem_total.push(
+                        <i64 as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
+                    ),
+                    #[allow(clippy::redundant_clone)]
+                    "memCache" => intermediate_rep.mem_cache.push(
+                        <i64 as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
+                    ),
+                    #[allow(clippy::redundant_clone)]
+                    "diskUsed" => intermediate_rep.disk_used.push(
+                        <i64 as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
+                    ),
+                    #[allow(clippy::redundant_clone)]
+                    "diskTotal" => intermediate_rep.disk_total.push(
+                        <i64 as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
+                    ),
+                    _ => {
+                        return std::result::Result::Err(
+                            "Unexpected key while parsing SandboxMetric".to_string(),
+                        );
+                    }
+                }
+            }
+
+            // Get the next key
+            key_result = string_iter.next();
+        }
+
+        // Use the intermediate representation to return the struct
+        std::result::Result::Ok(SandboxMetric {
+            timestamp: intermediate_rep
+                .timestamp
+                .into_iter()
+                .next()
+                .ok_or_else(|| "timestamp missing in SandboxMetric".to_string())?,
+            timestamp_unix: intermediate_rep
+                .timestamp_unix
+                .into_iter()
+                .next()
+                .ok_or_else(|| "timestampUnix missing in SandboxMetric".to_string())?,
+            cpu_count: intermediate_rep
+                .cpu_count
+                .into_iter()
+                .next()
+                .ok_or_else(|| "cpuCount missing in SandboxMetric".to_string())?,
+            cpu_used_pct: intermediate_rep
+                .cpu_used_pct
+                .into_iter()
+                .next()
+                .ok_or_else(|| "cpuUsedPct missing in SandboxMetric".to_string())?,
+            mem_used: intermediate_rep
+                .mem_used
+                .into_iter()
+                .next()
+                .ok_or_else(|| "memUsed missing in SandboxMetric".to_string())?,
+            mem_total: intermediate_rep
+                .mem_total
+                .into_iter()
+                .next()
+                .ok_or_else(|| "memTotal missing in SandboxMetric".to_string())?,
+            mem_cache: intermediate_rep
+                .mem_cache
+                .into_iter()
+                .next()
+                .ok_or_else(|| "memCache missing in SandboxMetric".to_string())?,
+            disk_used: intermediate_rep
+                .disk_used
+                .into_iter()
+                .next()
+                .ok_or_else(|| "diskUsed missing in SandboxMetric".to_string())?,
+            disk_total: intermediate_rep
+                .disk_total
+                .into_iter()
+                .next()
+                .ok_or_else(|| "diskTotal missing in SandboxMetric".to_string())?,
+        })
+    }
+}
+
+// Methods for converting between header::IntoHeaderValue<SandboxMetric> and HeaderValue
+
+#[cfg(feature = "server")]
+impl std::convert::TryFrom<header::IntoHeaderValue<SandboxMetric>> for HeaderValue {
+    type Error = String;
+
+    fn try_from(
+        hdr_value: header::IntoHeaderValue<SandboxMetric>,
+    ) -> std::result::Result<Self, Self::Error> {
+        let hdr_value = hdr_value.to_string();
+        match HeaderValue::from_str(&hdr_value) {
+            std::result::Result::Ok(value) => std::result::Result::Ok(value),
+            std::result::Result::Err(e) => std::result::Result::Err(format!(
+                r#"Invalid header value for SandboxMetric - value: {hdr_value} is invalid {e}"#
+            )),
+        }
+    }
+}
+
+#[cfg(feature = "server")]
+impl std::convert::TryFrom<HeaderValue> for header::IntoHeaderValue<SandboxMetric> {
+    type Error = String;
+
+    fn try_from(hdr_value: HeaderValue) -> std::result::Result<Self, Self::Error> {
+        match hdr_value.to_str() {
+            std::result::Result::Ok(value) => {
+                match <SandboxMetric as std::str::FromStr>::from_str(value) {
+                    std::result::Result::Ok(value) => {
+                        std::result::Result::Ok(header::IntoHeaderValue(value))
+                    }
+                    std::result::Result::Err(err) => std::result::Result::Err(format!(
+                        r#"Unable to convert header value '{value}' into SandboxMetric - {err}"#
                     )),
                 }
             }
@@ -6553,6 +9302,290 @@ impl std::convert::TryFrom<HeaderValue> for header::IntoHeaderValue<SandboxTimeo
                     }
                     std::result::Result::Err(err) => std::result::Result::Err(format!(
                         r#"Unable to convert header value '{value}' into SandboxTimeoutRequest - {err}"#
+                    )),
+                }
+            }
+            std::result::Result::Err(e) => std::result::Result::Err(format!(
+                r#"Unable to convert header: {hdr_value:?} to string: {e}"#
+            )),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, validator::Validate)]
+#[cfg_attr(feature = "conversion", derive(frunk::LabelledGeneric))]
+pub struct SandboxVolumeMount {
+    /// Name of the volume
+    #[serde(rename = "name")]
+    #[validate(custom(function = "check_xss_string"))]
+    pub name: String,
+
+    /// Path of the volume
+    #[serde(rename = "path")]
+    #[validate(custom(function = "check_xss_string"))]
+    pub path: String,
+}
+
+impl SandboxVolumeMount {
+    #[allow(clippy::new_without_default, clippy::too_many_arguments)]
+    pub fn new(name: String, path: String) -> SandboxVolumeMount {
+        SandboxVolumeMount { name, path }
+    }
+}
+
+/// Converts the SandboxVolumeMount value to the Query Parameters representation (style=form, explode=false)
+/// specified in https://swagger.io/docs/specification/serialization/
+/// Should be implemented in a serde serializer
+impl std::fmt::Display for SandboxVolumeMount {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let params: Vec<Option<String>> = vec![
+            Some("name".to_string()),
+            Some(self.name.to_string()),
+            Some("path".to_string()),
+            Some(self.path.to_string()),
+        ];
+
+        write!(
+            f,
+            "{}",
+            params.into_iter().flatten().collect::<Vec<_>>().join(",")
+        )
+    }
+}
+
+/// Converts Query Parameters representation (style=form, explode=false) to a SandboxVolumeMount value
+/// as specified in https://swagger.io/docs/specification/serialization/
+/// Should be implemented in a serde deserializer
+impl std::str::FromStr for SandboxVolumeMount {
+    type Err = String;
+
+    fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
+        /// An intermediate representation of the struct to use for parsing.
+        #[derive(Default)]
+        #[allow(dead_code)]
+        struct IntermediateRep {
+            pub name: Vec<String>,
+            pub path: Vec<String>,
+        }
+
+        let mut intermediate_rep = IntermediateRep::default();
+
+        // Parse into intermediate representation
+        let mut string_iter = s.split(',');
+        let mut key_result = string_iter.next();
+
+        while key_result.is_some() {
+            let val = match string_iter.next() {
+                Some(x) => x,
+                None => {
+                    return std::result::Result::Err(
+                        "Missing value while parsing SandboxVolumeMount".to_string(),
+                    );
+                }
+            };
+
+            if let Some(key) = key_result {
+                #[allow(clippy::match_single_binding)]
+                match key {
+                    #[allow(clippy::redundant_clone)]
+                    "name" => intermediate_rep.name.push(
+                        <String as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
+                    ),
+                    #[allow(clippy::redundant_clone)]
+                    "path" => intermediate_rep.path.push(
+                        <String as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
+                    ),
+                    _ => {
+                        return std::result::Result::Err(
+                            "Unexpected key while parsing SandboxVolumeMount".to_string(),
+                        );
+                    }
+                }
+            }
+
+            // Get the next key
+            key_result = string_iter.next();
+        }
+
+        // Use the intermediate representation to return the struct
+        std::result::Result::Ok(SandboxVolumeMount {
+            name: intermediate_rep
+                .name
+                .into_iter()
+                .next()
+                .ok_or_else(|| "name missing in SandboxVolumeMount".to_string())?,
+            path: intermediate_rep
+                .path
+                .into_iter()
+                .next()
+                .ok_or_else(|| "path missing in SandboxVolumeMount".to_string())?,
+        })
+    }
+}
+
+// Methods for converting between header::IntoHeaderValue<SandboxVolumeMount> and HeaderValue
+
+#[cfg(feature = "server")]
+impl std::convert::TryFrom<header::IntoHeaderValue<SandboxVolumeMount>> for HeaderValue {
+    type Error = String;
+
+    fn try_from(
+        hdr_value: header::IntoHeaderValue<SandboxVolumeMount>,
+    ) -> std::result::Result<Self, Self::Error> {
+        let hdr_value = hdr_value.to_string();
+        match HeaderValue::from_str(&hdr_value) {
+            std::result::Result::Ok(value) => std::result::Result::Ok(value),
+            std::result::Result::Err(e) => std::result::Result::Err(format!(
+                r#"Invalid header value for SandboxVolumeMount - value: {hdr_value} is invalid {e}"#
+            )),
+        }
+    }
+}
+
+#[cfg(feature = "server")]
+impl std::convert::TryFrom<HeaderValue> for header::IntoHeaderValue<SandboxVolumeMount> {
+    type Error = String;
+
+    fn try_from(hdr_value: HeaderValue) -> std::result::Result<Self, Self::Error> {
+        match hdr_value.to_str() {
+            std::result::Result::Ok(value) => {
+                match <SandboxVolumeMount as std::str::FromStr>::from_str(value) {
+                    std::result::Result::Ok(value) => {
+                        std::result::Result::Ok(header::IntoHeaderValue(value))
+                    }
+                    std::result::Result::Err(err) => std::result::Result::Err(format!(
+                        r#"Unable to convert header value '{value}' into SandboxVolumeMount - {err}"#
+                    )),
+                }
+            }
+            std::result::Result::Err(e) => std::result::Result::Err(format!(
+                r#"Unable to convert header: {hdr_value:?} to string: {e}"#
+            )),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, validator::Validate)]
+#[cfg_attr(feature = "conversion", derive(frunk::LabelledGeneric))]
+pub struct SandboxesWithMetrics {
+    #[serde(rename = "sandboxes")]
+    #[validate(custom(function = "check_xss_map_nested"))]
+    pub sandboxes: std::collections::HashMap<String, models::SandboxMetric>,
+}
+
+impl SandboxesWithMetrics {
+    #[allow(clippy::new_without_default, clippy::too_many_arguments)]
+    pub fn new(
+        sandboxes: std::collections::HashMap<String, models::SandboxMetric>,
+    ) -> SandboxesWithMetrics {
+        SandboxesWithMetrics { sandboxes }
+    }
+}
+
+/// Converts the SandboxesWithMetrics value to the Query Parameters representation (style=form, explode=false)
+/// specified in https://swagger.io/docs/specification/serialization/
+/// Should be implemented in a serde serializer
+impl std::fmt::Display for SandboxesWithMetrics {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let params: Vec<Option<String>> = vec![
+            // Skipping sandboxes in query parameter serialization
+            // Skipping sandboxes in query parameter serialization
+
+        ];
+
+        write!(
+            f,
+            "{}",
+            params.into_iter().flatten().collect::<Vec<_>>().join(",")
+        )
+    }
+}
+
+/// Converts Query Parameters representation (style=form, explode=false) to a SandboxesWithMetrics value
+/// as specified in https://swagger.io/docs/specification/serialization/
+/// Should be implemented in a serde deserializer
+impl std::str::FromStr for SandboxesWithMetrics {
+    type Err = String;
+
+    fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
+        /// An intermediate representation of the struct to use for parsing.
+        #[derive(Default)]
+        #[allow(dead_code)]
+        struct IntermediateRep {
+            pub sandboxes: Vec<std::collections::HashMap<String, models::SandboxMetric>>,
+        }
+
+        let mut intermediate_rep = IntermediateRep::default();
+
+        // Parse into intermediate representation
+        let mut string_iter = s.split(',');
+        let mut key_result = string_iter.next();
+
+        while key_result.is_some() {
+            let val = match string_iter.next() {
+                Some(x) => x,
+                None => {
+                    return std::result::Result::Err(
+                        "Missing value while parsing SandboxesWithMetrics".to_string(),
+                    );
+                }
+            };
+
+            if let Some(key) = key_result {
+                #[allow(clippy::match_single_binding)]
+                match key {
+                    "sandboxes" => return std::result::Result::Err("Parsing a container in this style is not supported in SandboxesWithMetrics".to_string()),
+                    _ => return std::result::Result::Err("Unexpected key while parsing SandboxesWithMetrics".to_string())
+                }
+            }
+
+            // Get the next key
+            key_result = string_iter.next();
+        }
+
+        // Use the intermediate representation to return the struct
+        std::result::Result::Ok(SandboxesWithMetrics {
+            sandboxes: intermediate_rep
+                .sandboxes
+                .into_iter()
+                .next()
+                .ok_or_else(|| "sandboxes missing in SandboxesWithMetrics".to_string())?,
+        })
+    }
+}
+
+// Methods for converting between header::IntoHeaderValue<SandboxesWithMetrics> and HeaderValue
+
+#[cfg(feature = "server")]
+impl std::convert::TryFrom<header::IntoHeaderValue<SandboxesWithMetrics>> for HeaderValue {
+    type Error = String;
+
+    fn try_from(
+        hdr_value: header::IntoHeaderValue<SandboxesWithMetrics>,
+    ) -> std::result::Result<Self, Self::Error> {
+        let hdr_value = hdr_value.to_string();
+        match HeaderValue::from_str(&hdr_value) {
+            std::result::Result::Ok(value) => std::result::Result::Ok(value),
+            std::result::Result::Err(e) => std::result::Result::Err(format!(
+                r#"Invalid header value for SandboxesWithMetrics - value: {hdr_value} is invalid {e}"#
+            )),
+        }
+    }
+}
+
+#[cfg(feature = "server")]
+impl std::convert::TryFrom<HeaderValue> for header::IntoHeaderValue<SandboxesWithMetrics> {
+    type Error = String;
+
+    fn try_from(hdr_value: HeaderValue) -> std::result::Result<Self, Self::Error> {
+        match hdr_value.to_str() {
+            std::result::Result::Ok(value) => {
+                match <SandboxesWithMetrics as std::str::FromStr>::from_str(value) {
+                    std::result::Result::Ok(value) => {
+                        std::result::Result::Ok(header::IntoHeaderValue(value))
+                    }
+                    std::result::Result::Err(err) => std::result::Result::Err(format!(
+                        r#"Unable to convert header value '{value}' into SandboxesWithMetrics - {err}"#
                     )),
                 }
             }
@@ -7668,7 +10701,7 @@ impl std::convert::TryFrom<HeaderValue> for header::IntoHeaderValue<TemplateBuil
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, validator::Validate)]
 #[cfg_attr(feature = "conversion", derive(frunk::LabelledGeneric))]
 pub struct TemplateBuildInfo {
-    /// Build logs
+    /// Deprecated; always empty, use logEntries
     #[serde(rename = "logs")]
     #[validate(custom(function = "check_xss_vec_string"))]
     pub logs: Vec<String>,
@@ -7696,6 +10729,19 @@ pub struct TemplateBuildInfo {
     #[validate(nested)]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<models::BuildStatusReason>,
+
+    /// AgentENV extension. Published image of a ready imageOnly build, usable as a sandbox image reference.
+    #[serde(rename = "imageDigest")]
+    #[validate(
+            regex(path = *RE_TEMPLATEBUILDINFO_IMAGE_DIGEST),
+          custom(function = "check_xss_string"),
+    )]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub image_digest: Option<String>,
+}
+
+lazy_static::lazy_static! {
+    static ref RE_TEMPLATEBUILDINFO_IMAGE_DIGEST: regex::Regex = regex::Regex::new("^sha256:[0-9a-f]{64}$").unwrap();
 }
 
 impl TemplateBuildInfo {
@@ -7714,6 +10760,7 @@ impl TemplateBuildInfo {
             build_id,
             status,
             reason: None,
+            image_digest: None,
         }
     }
 }
@@ -7740,6 +10787,9 @@ impl std::fmt::Display for TemplateBuildInfo {
             // Skipping status in query parameter serialization
 
             // Skipping reason in query parameter serialization
+            self.image_digest.as_ref().map(|image_digest| {
+                ["imageDigest".to_string(), image_digest.to_string()].join(",")
+            }),
         ];
 
         write!(
@@ -7767,6 +10817,7 @@ impl std::str::FromStr for TemplateBuildInfo {
             pub build_id: Vec<String>,
             pub status: Vec<models::TemplateBuildStatus>,
             pub reason: Vec<models::BuildStatusReason>,
+            pub image_digest: Vec<String>,
         }
 
         let mut intermediate_rep = IntermediateRep::default();
@@ -7814,6 +10865,10 @@ impl std::str::FromStr for TemplateBuildInfo {
                         <models::BuildStatusReason as std::str::FromStr>::from_str(val)
                             .map_err(|x| x.to_string())?,
                     ),
+                    #[allow(clippy::redundant_clone)]
+                    "imageDigest" => intermediate_rep.image_digest.push(
+                        <String as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
+                    ),
                     _ => {
                         return std::result::Result::Err(
                             "Unexpected key while parsing TemplateBuildInfo".to_string(),
@@ -7854,6 +10909,7 @@ impl std::str::FromStr for TemplateBuildInfo {
                 .next()
                 .ok_or_else(|| "status missing in TemplateBuildInfo".to_string())?,
             reason: intermediate_rep.reason.into_iter().next(),
+            image_digest: intermediate_rep.image_digest.into_iter().next(),
         })
     }
 }
@@ -7902,6 +10958,135 @@ impl std::convert::TryFrom<HeaderValue> for header::IntoHeaderValue<TemplateBuil
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, validator::Validate)]
 #[cfg_attr(feature = "conversion", derive(frunk::LabelledGeneric))]
+pub struct TemplateBuildLogsResponse {
+    /// Build logs structured
+    #[serde(rename = "logs")]
+    #[validate(nested)]
+    pub logs: Vec<models::BuildLogEntry>,
+}
+
+impl TemplateBuildLogsResponse {
+    #[allow(clippy::new_without_default, clippy::too_many_arguments)]
+    pub fn new(logs: Vec<models::BuildLogEntry>) -> TemplateBuildLogsResponse {
+        TemplateBuildLogsResponse { logs }
+    }
+}
+
+/// Converts the TemplateBuildLogsResponse value to the Query Parameters representation (style=form, explode=false)
+/// specified in https://swagger.io/docs/specification/serialization/
+/// Should be implemented in a serde serializer
+impl std::fmt::Display for TemplateBuildLogsResponse {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let params: Vec<Option<String>> = vec![
+            // Skipping logs in query parameter serialization
+
+        ];
+
+        write!(
+            f,
+            "{}",
+            params.into_iter().flatten().collect::<Vec<_>>().join(",")
+        )
+    }
+}
+
+/// Converts Query Parameters representation (style=form, explode=false) to a TemplateBuildLogsResponse value
+/// as specified in https://swagger.io/docs/specification/serialization/
+/// Should be implemented in a serde deserializer
+impl std::str::FromStr for TemplateBuildLogsResponse {
+    type Err = String;
+
+    fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
+        /// An intermediate representation of the struct to use for parsing.
+        #[derive(Default)]
+        #[allow(dead_code)]
+        struct IntermediateRep {
+            pub logs: Vec<Vec<models::BuildLogEntry>>,
+        }
+
+        let mut intermediate_rep = IntermediateRep::default();
+
+        // Parse into intermediate representation
+        let mut string_iter = s.split(',');
+        let mut key_result = string_iter.next();
+
+        while key_result.is_some() {
+            let val = match string_iter.next() {
+                Some(x) => x,
+                None => {
+                    return std::result::Result::Err(
+                        "Missing value while parsing TemplateBuildLogsResponse".to_string(),
+                    );
+                }
+            };
+
+            if let Some(key) = key_result {
+                #[allow(clippy::match_single_binding)]
+                match key {
+                    "logs" => return std::result::Result::Err("Parsing a container in this style is not supported in TemplateBuildLogsResponse".to_string()),
+                    _ => return std::result::Result::Err("Unexpected key while parsing TemplateBuildLogsResponse".to_string())
+                }
+            }
+
+            // Get the next key
+            key_result = string_iter.next();
+        }
+
+        // Use the intermediate representation to return the struct
+        std::result::Result::Ok(TemplateBuildLogsResponse {
+            logs: intermediate_rep
+                .logs
+                .into_iter()
+                .next()
+                .ok_or_else(|| "logs missing in TemplateBuildLogsResponse".to_string())?,
+        })
+    }
+}
+
+// Methods for converting between header::IntoHeaderValue<TemplateBuildLogsResponse> and HeaderValue
+
+#[cfg(feature = "server")]
+impl std::convert::TryFrom<header::IntoHeaderValue<TemplateBuildLogsResponse>> for HeaderValue {
+    type Error = String;
+
+    fn try_from(
+        hdr_value: header::IntoHeaderValue<TemplateBuildLogsResponse>,
+    ) -> std::result::Result<Self, Self::Error> {
+        let hdr_value = hdr_value.to_string();
+        match HeaderValue::from_str(&hdr_value) {
+            std::result::Result::Ok(value) => std::result::Result::Ok(value),
+            std::result::Result::Err(e) => std::result::Result::Err(format!(
+                r#"Invalid header value for TemplateBuildLogsResponse - value: {hdr_value} is invalid {e}"#
+            )),
+        }
+    }
+}
+
+#[cfg(feature = "server")]
+impl std::convert::TryFrom<HeaderValue> for header::IntoHeaderValue<TemplateBuildLogsResponse> {
+    type Error = String;
+
+    fn try_from(hdr_value: HeaderValue) -> std::result::Result<Self, Self::Error> {
+        match hdr_value.to_str() {
+            std::result::Result::Ok(value) => {
+                match <TemplateBuildLogsResponse as std::str::FromStr>::from_str(value) {
+                    std::result::Result::Ok(value) => {
+                        std::result::Result::Ok(header::IntoHeaderValue(value))
+                    }
+                    std::result::Result::Err(err) => std::result::Result::Err(format!(
+                        r#"Unable to convert header value '{value}' into TemplateBuildLogsResponse - {err}"#
+                    )),
+                }
+            }
+            std::result::Result::Err(e) => std::result::Result::Err(format!(
+                r#"Unable to convert header: {hdr_value:?} to string: {e}"#
+            )),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, validator::Validate)]
+#[cfg_attr(feature = "conversion", derive(frunk::LabelledGeneric))]
 pub struct TemplateBuildRequestV3 {
     /// Name of the template. Can include a tag with colon separator (e.g. \"my-template\" or \"my-template:v1\"). If tag is included, it will be treated as if the tag was provided in the tags array.
     #[serde(rename = "name")]
@@ -7926,6 +11111,11 @@ pub struct TemplateBuildRequestV3 {
     #[validate(range(min = 128u32))]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub memory_mb: Option<u32>,
+
+    /// AgentENV extension. Build a reusable image instead of a template. The required name and the tags name the image, referenced as aenv/name:tag; an omitted tag means latest. cpuCount and memoryMB do not apply. Start the build with the Dockerfile builder; completion publishes the image and points its tags at it, and no template is created.
+    #[serde(rename = "imageOnly")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub image_only: Option<bool>,
 }
 
 impl TemplateBuildRequestV3 {
@@ -7936,6 +11126,7 @@ impl TemplateBuildRequestV3 {
             tags: None,
             cpu_count: None,
             memory_mb: None,
+            image_only: Some(false),
         }
     }
 }
@@ -7965,6 +11156,9 @@ impl std::fmt::Display for TemplateBuildRequestV3 {
             self.memory_mb
                 .as_ref()
                 .map(|memory_mb| ["memoryMB".to_string(), memory_mb.to_string()].join(",")),
+            self.image_only
+                .as_ref()
+                .map(|image_only| ["imageOnly".to_string(), image_only.to_string()].join(",")),
         ];
 
         write!(
@@ -7990,6 +11184,7 @@ impl std::str::FromStr for TemplateBuildRequestV3 {
             pub tags: Vec<Vec<String>>,
             pub cpu_count: Vec<u32>,
             pub memory_mb: Vec<u32>,
+            pub image_only: Vec<bool>,
         }
 
         let mut intermediate_rep = IntermediateRep::default();
@@ -8018,6 +11213,8 @@ impl std::str::FromStr for TemplateBuildRequestV3 {
                     "cpuCount" => intermediate_rep.cpu_count.push(<u32 as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?),
                     #[allow(clippy::redundant_clone)]
                     "memoryMB" => intermediate_rep.memory_mb.push(<u32 as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?),
+                    #[allow(clippy::redundant_clone)]
+                    "imageOnly" => intermediate_rep.image_only.push(<bool as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?),
                     _ => return std::result::Result::Err("Unexpected key while parsing TemplateBuildRequestV3".to_string())
                 }
             }
@@ -8032,6 +11229,7 @@ impl std::str::FromStr for TemplateBuildRequestV3 {
             tags: intermediate_rep.tags.into_iter().next(),
             cpu_count: intermediate_rep.cpu_count.into_iter().next(),
             memory_mb: intermediate_rep.memory_mb.into_iter().next(),
+            image_only: intermediate_rep.image_only.into_iter().next(),
         })
     }
 }
@@ -8093,6 +11291,11 @@ pub struct TemplateBuildStartV2 {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub from_template: Option<String>,
 
+    #[serde(rename = "fromImageRegistry")]
+    #[validate(nested)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub from_image_registry: Option<models::FromImageRegistry>,
+
     /// Whether the whole build should be forced to run regardless of the cache
     #[serde(rename = "force")]
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -8123,6 +11326,7 @@ impl TemplateBuildStartV2 {
         TemplateBuildStartV2 {
             from_image: None,
             from_template: None,
+            from_image_registry: None,
             force: Some(false),
             steps: None,
             start_cmd: None,
@@ -8143,6 +11347,7 @@ impl std::fmt::Display for TemplateBuildStartV2 {
             self.from_template.as_ref().map(|from_template| {
                 ["fromTemplate".to_string(), from_template.to_string()].join(",")
             }),
+            // Skipping fromImageRegistry in query parameter serialization
             self.force
                 .as_ref()
                 .map(|force| ["force".to_string(), force.to_string()].join(",")),
@@ -8176,6 +11381,7 @@ impl std::str::FromStr for TemplateBuildStartV2 {
         struct IntermediateRep {
             pub from_image: Vec<String>,
             pub from_template: Vec<String>,
+            pub from_image_registry: Vec<models::FromImageRegistry>,
             pub force: Vec<bool>,
             pub steps: Vec<Vec<models::TemplateStep>>,
             pub start_cmd: Vec<String>,
@@ -8206,6 +11412,8 @@ impl std::str::FromStr for TemplateBuildStartV2 {
                     #[allow(clippy::redundant_clone)]
                     "fromTemplate" => intermediate_rep.from_template.push(<String as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?),
                     #[allow(clippy::redundant_clone)]
+                    "fromImageRegistry" => intermediate_rep.from_image_registry.push(<models::FromImageRegistry as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?),
+                    #[allow(clippy::redundant_clone)]
                     "force" => intermediate_rep.force.push(<bool as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?),
                     "steps" => return std::result::Result::Err("Parsing a container in this style is not supported in TemplateBuildStartV2".to_string()),
                     #[allow(clippy::redundant_clone)]
@@ -8224,6 +11432,7 @@ impl std::str::FromStr for TemplateBuildStartV2 {
         std::result::Result::Ok(TemplateBuildStartV2 {
             from_image: intermediate_rep.from_image.into_iter().next(),
             from_template: intermediate_rep.from_template.into_iter().next(),
+            from_image_registry: intermediate_rep.from_image_registry.into_iter().next(),
             force: intermediate_rep.force.into_iter().next(),
             steps: intermediate_rep.steps.into_iter().next(),
             start_cmd: intermediate_rep.start_cmd.into_iter().next(),
@@ -8322,6 +11531,310 @@ impl std::str::FromStr for TemplateBuildStatus {
             "ready" => std::result::Result::Ok(TemplateBuildStatus::Ready),
             "error" => std::result::Result::Ok(TemplateBuildStatus::Error),
             _ => std::result::Result::Err(format!(r#"Value not valid: {s}"#)),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, validator::Validate)]
+#[cfg_attr(feature = "conversion", derive(frunk::LabelledGeneric))]
+pub struct TemplateBuilder {
+    /// Required BuildKit image exporter name for this build. The server observes its successful completion and automatically imports and publishes the template.
+    #[serde(rename = "imageName")]
+    #[validate(custom(function = "check_xss_string"))]
+    pub image_name: String,
+}
+
+impl TemplateBuilder {
+    #[allow(clippy::new_without_default, clippy::too_many_arguments)]
+    pub fn new(image_name: String) -> TemplateBuilder {
+        TemplateBuilder { image_name }
+    }
+}
+
+/// Converts the TemplateBuilder value to the Query Parameters representation (style=form, explode=false)
+/// specified in https://swagger.io/docs/specification/serialization/
+/// Should be implemented in a serde serializer
+impl std::fmt::Display for TemplateBuilder {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let params: Vec<Option<String>> = vec![
+            Some("imageName".to_string()),
+            Some(self.image_name.to_string()),
+        ];
+
+        write!(
+            f,
+            "{}",
+            params.into_iter().flatten().collect::<Vec<_>>().join(",")
+        )
+    }
+}
+
+/// Converts Query Parameters representation (style=form, explode=false) to a TemplateBuilder value
+/// as specified in https://swagger.io/docs/specification/serialization/
+/// Should be implemented in a serde deserializer
+impl std::str::FromStr for TemplateBuilder {
+    type Err = String;
+
+    fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
+        /// An intermediate representation of the struct to use for parsing.
+        #[derive(Default)]
+        #[allow(dead_code)]
+        struct IntermediateRep {
+            pub image_name: Vec<String>,
+        }
+
+        let mut intermediate_rep = IntermediateRep::default();
+
+        // Parse into intermediate representation
+        let mut string_iter = s.split(',');
+        let mut key_result = string_iter.next();
+
+        while key_result.is_some() {
+            let val = match string_iter.next() {
+                Some(x) => x,
+                None => {
+                    return std::result::Result::Err(
+                        "Missing value while parsing TemplateBuilder".to_string(),
+                    );
+                }
+            };
+
+            if let Some(key) = key_result {
+                #[allow(clippy::match_single_binding)]
+                match key {
+                    #[allow(clippy::redundant_clone)]
+                    "imageName" => intermediate_rep.image_name.push(
+                        <String as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
+                    ),
+                    _ => {
+                        return std::result::Result::Err(
+                            "Unexpected key while parsing TemplateBuilder".to_string(),
+                        );
+                    }
+                }
+            }
+
+            // Get the next key
+            key_result = string_iter.next();
+        }
+
+        // Use the intermediate representation to return the struct
+        std::result::Result::Ok(TemplateBuilder {
+            image_name: intermediate_rep
+                .image_name
+                .into_iter()
+                .next()
+                .ok_or_else(|| "imageName missing in TemplateBuilder".to_string())?,
+        })
+    }
+}
+
+// Methods for converting between header::IntoHeaderValue<TemplateBuilder> and HeaderValue
+
+#[cfg(feature = "server")]
+impl std::convert::TryFrom<header::IntoHeaderValue<TemplateBuilder>> for HeaderValue {
+    type Error = String;
+
+    fn try_from(
+        hdr_value: header::IntoHeaderValue<TemplateBuilder>,
+    ) -> std::result::Result<Self, Self::Error> {
+        let hdr_value = hdr_value.to_string();
+        match HeaderValue::from_str(&hdr_value) {
+            std::result::Result::Ok(value) => std::result::Result::Ok(value),
+            std::result::Result::Err(e) => std::result::Result::Err(format!(
+                r#"Invalid header value for TemplateBuilder - value: {hdr_value} is invalid {e}"#
+            )),
+        }
+    }
+}
+
+#[cfg(feature = "server")]
+impl std::convert::TryFrom<HeaderValue> for header::IntoHeaderValue<TemplateBuilder> {
+    type Error = String;
+
+    fn try_from(hdr_value: HeaderValue) -> std::result::Result<Self, Self::Error> {
+        match hdr_value.to_str() {
+            std::result::Result::Ok(value) => {
+                match <TemplateBuilder as std::str::FromStr>::from_str(value) {
+                    std::result::Result::Ok(value) => {
+                        std::result::Result::Ok(header::IntoHeaderValue(value))
+                    }
+                    std::result::Result::Err(err) => std::result::Result::Err(format!(
+                        r#"Unable to convert header value '{value}' into TemplateBuilder - {err}"#
+                    )),
+                }
+            }
+            std::result::Result::Err(e) => std::result::Result::Err(format!(
+                r#"Unable to convert header: {hdr_value:?} to string: {e}"#
+            )),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, validator::Validate)]
+#[cfg_attr(feature = "conversion", derive(frunk::LabelledGeneric))]
+pub struct TemplateBuilderRequest {
+    /// Override the final image ENTRYPOINT/CMD for template startup. Omit to use the image command; an empty string disables startup.
+    #[serde(rename = "startCmd")]
+    #[validate(custom(function = "check_xss_string"))]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub start_cmd: Option<String>,
+
+    /// Override the final image HEALTHCHECK before snapshot capture.
+    #[serde(rename = "readyCmd")]
+    #[validate(custom(function = "check_xss_string"))]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ready_cmd: Option<String>,
+
+    /// Builder preparation and Dockerfile build deadline in seconds; defaults to 3600.
+    #[serde(rename = "timeout")]
+    #[validate(range(min = 1u32, max = 86400u32))]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub timeout: Option<u32>,
+}
+
+impl TemplateBuilderRequest {
+    #[allow(clippy::new_without_default, clippy::too_many_arguments)]
+    pub fn new() -> TemplateBuilderRequest {
+        TemplateBuilderRequest {
+            start_cmd: None,
+            ready_cmd: None,
+            timeout: None,
+        }
+    }
+}
+
+/// Converts the TemplateBuilderRequest value to the Query Parameters representation (style=form, explode=false)
+/// specified in https://swagger.io/docs/specification/serialization/
+/// Should be implemented in a serde serializer
+impl std::fmt::Display for TemplateBuilderRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let params: Vec<Option<String>> = vec![
+            self.start_cmd
+                .as_ref()
+                .map(|start_cmd| ["startCmd".to_string(), start_cmd.to_string()].join(",")),
+            self.ready_cmd
+                .as_ref()
+                .map(|ready_cmd| ["readyCmd".to_string(), ready_cmd.to_string()].join(",")),
+            self.timeout
+                .as_ref()
+                .map(|timeout| ["timeout".to_string(), timeout.to_string()].join(",")),
+        ];
+
+        write!(
+            f,
+            "{}",
+            params.into_iter().flatten().collect::<Vec<_>>().join(",")
+        )
+    }
+}
+
+/// Converts Query Parameters representation (style=form, explode=false) to a TemplateBuilderRequest value
+/// as specified in https://swagger.io/docs/specification/serialization/
+/// Should be implemented in a serde deserializer
+impl std::str::FromStr for TemplateBuilderRequest {
+    type Err = String;
+
+    fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
+        /// An intermediate representation of the struct to use for parsing.
+        #[derive(Default)]
+        #[allow(dead_code)]
+        struct IntermediateRep {
+            pub start_cmd: Vec<String>,
+            pub ready_cmd: Vec<String>,
+            pub timeout: Vec<u32>,
+        }
+
+        let mut intermediate_rep = IntermediateRep::default();
+
+        // Parse into intermediate representation
+        let mut string_iter = s.split(',');
+        let mut key_result = string_iter.next();
+
+        while key_result.is_some() {
+            let val = match string_iter.next() {
+                Some(x) => x,
+                None => {
+                    return std::result::Result::Err(
+                        "Missing value while parsing TemplateBuilderRequest".to_string(),
+                    );
+                }
+            };
+
+            if let Some(key) = key_result {
+                #[allow(clippy::match_single_binding)]
+                match key {
+                    #[allow(clippy::redundant_clone)]
+                    "startCmd" => intermediate_rep.start_cmd.push(
+                        <String as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
+                    ),
+                    #[allow(clippy::redundant_clone)]
+                    "readyCmd" => intermediate_rep.ready_cmd.push(
+                        <String as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
+                    ),
+                    #[allow(clippy::redundant_clone)]
+                    "timeout" => intermediate_rep.timeout.push(
+                        <u32 as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
+                    ),
+                    _ => {
+                        return std::result::Result::Err(
+                            "Unexpected key while parsing TemplateBuilderRequest".to_string(),
+                        );
+                    }
+                }
+            }
+
+            // Get the next key
+            key_result = string_iter.next();
+        }
+
+        // Use the intermediate representation to return the struct
+        std::result::Result::Ok(TemplateBuilderRequest {
+            start_cmd: intermediate_rep.start_cmd.into_iter().next(),
+            ready_cmd: intermediate_rep.ready_cmd.into_iter().next(),
+            timeout: intermediate_rep.timeout.into_iter().next(),
+        })
+    }
+}
+
+// Methods for converting between header::IntoHeaderValue<TemplateBuilderRequest> and HeaderValue
+
+#[cfg(feature = "server")]
+impl std::convert::TryFrom<header::IntoHeaderValue<TemplateBuilderRequest>> for HeaderValue {
+    type Error = String;
+
+    fn try_from(
+        hdr_value: header::IntoHeaderValue<TemplateBuilderRequest>,
+    ) -> std::result::Result<Self, Self::Error> {
+        let hdr_value = hdr_value.to_string();
+        match HeaderValue::from_str(&hdr_value) {
+            std::result::Result::Ok(value) => std::result::Result::Ok(value),
+            std::result::Result::Err(e) => std::result::Result::Err(format!(
+                r#"Invalid header value for TemplateBuilderRequest - value: {hdr_value} is invalid {e}"#
+            )),
+        }
+    }
+}
+
+#[cfg(feature = "server")]
+impl std::convert::TryFrom<HeaderValue> for header::IntoHeaderValue<TemplateBuilderRequest> {
+    type Error = String;
+
+    fn try_from(hdr_value: HeaderValue) -> std::result::Result<Self, Self::Error> {
+        match hdr_value.to_str() {
+            std::result::Result::Ok(value) => {
+                match <TemplateBuilderRequest as std::str::FromStr>::from_str(value) {
+                    std::result::Result::Ok(value) => {
+                        std::result::Result::Ok(header::IntoHeaderValue(value))
+                    }
+                    std::result::Result::Err(err) => std::result::Result::Err(format!(
+                        r#"Unable to convert header value '{value}' into TemplateBuilderRequest - {err}"#
+                    )),
+                }
+            }
+            std::result::Result::Err(e) => std::result::Result::Err(format!(
+                r#"Unable to convert header: {hdr_value:?} to string: {e}"#
+            )),
         }
     }
 }
@@ -8991,6 +12504,222 @@ impl std::convert::TryFrom<HeaderValue> for header::IntoHeaderValue<TemplateWith
                     }
                     std::result::Result::Err(err) => std::result::Result::Err(format!(
                         r#"Unable to convert header value '{value}' into TemplateWithBuilds - {err}"#
+                    )),
+                }
+            }
+            std::result::Result::Err(e) => std::result::Result::Err(format!(
+                r#"Unable to convert header: {hdr_value:?} to string: {e}"#
+            )),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, validator::Validate)]
+#[cfg_attr(feature = "conversion", derive(frunk::LabelledGeneric))]
+pub struct Volume {
+    /// ID of the volume
+    #[serde(rename = "volumeID")]
+    #[validate(custom(function = "check_xss_string"))]
+    pub volume_id: String,
+
+    /// Name of the volume
+    #[serde(rename = "name")]
+    #[validate(custom(function = "check_xss_string"))]
+    pub name: String,
+
+    /// Access mode (`ro` or `exclusive`).
+    #[serde(rename = "mode")]
+    #[validate(custom(function = "check_xss_string"))]
+    pub mode: String,
+
+    /// Effective volume size in MiB.
+    #[serde(rename = "sizeMB")]
+    #[validate(range(min = 1u64))]
+    pub size_mb: u64,
+
+    /// Availability state (`ready`, `uploading`, or `failed`).
+    #[serde(rename = "status")]
+    #[validate(custom(function = "check_xss_string"))]
+    pub status: String,
+}
+
+impl Volume {
+    #[allow(clippy::new_without_default, clippy::too_many_arguments)]
+    pub fn new(
+        volume_id: String,
+        name: String,
+        mode: String,
+        size_mb: u64,
+        status: String,
+    ) -> Volume {
+        Volume {
+            volume_id,
+            name,
+            mode,
+            size_mb,
+            status,
+        }
+    }
+}
+
+/// Converts the Volume value to the Query Parameters representation (style=form, explode=false)
+/// specified in https://swagger.io/docs/specification/serialization/
+/// Should be implemented in a serde serializer
+impl std::fmt::Display for Volume {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let params: Vec<Option<String>> = vec![
+            Some("volumeID".to_string()),
+            Some(self.volume_id.to_string()),
+            Some("name".to_string()),
+            Some(self.name.to_string()),
+            Some("mode".to_string()),
+            Some(self.mode.to_string()),
+            Some("sizeMB".to_string()),
+            Some(self.size_mb.to_string()),
+            Some("status".to_string()),
+            Some(self.status.to_string()),
+        ];
+
+        write!(
+            f,
+            "{}",
+            params.into_iter().flatten().collect::<Vec<_>>().join(",")
+        )
+    }
+}
+
+/// Converts Query Parameters representation (style=form, explode=false) to a Volume value
+/// as specified in https://swagger.io/docs/specification/serialization/
+/// Should be implemented in a serde deserializer
+impl std::str::FromStr for Volume {
+    type Err = String;
+
+    fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
+        /// An intermediate representation of the struct to use for parsing.
+        #[derive(Default)]
+        #[allow(dead_code)]
+        struct IntermediateRep {
+            pub volume_id: Vec<String>,
+            pub name: Vec<String>,
+            pub mode: Vec<String>,
+            pub size_mb: Vec<u64>,
+            pub status: Vec<String>,
+        }
+
+        let mut intermediate_rep = IntermediateRep::default();
+
+        // Parse into intermediate representation
+        let mut string_iter = s.split(',');
+        let mut key_result = string_iter.next();
+
+        while key_result.is_some() {
+            let val = match string_iter.next() {
+                Some(x) => x,
+                None => {
+                    return std::result::Result::Err(
+                        "Missing value while parsing Volume".to_string(),
+                    );
+                }
+            };
+
+            if let Some(key) = key_result {
+                #[allow(clippy::match_single_binding)]
+                match key {
+                    #[allow(clippy::redundant_clone)]
+                    "volumeID" => intermediate_rep.volume_id.push(
+                        <String as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
+                    ),
+                    #[allow(clippy::redundant_clone)]
+                    "name" => intermediate_rep.name.push(
+                        <String as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
+                    ),
+                    #[allow(clippy::redundant_clone)]
+                    "mode" => intermediate_rep.mode.push(
+                        <String as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
+                    ),
+                    #[allow(clippy::redundant_clone)]
+                    "sizeMB" => intermediate_rep.size_mb.push(
+                        <u64 as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
+                    ),
+                    #[allow(clippy::redundant_clone)]
+                    "status" => intermediate_rep.status.push(
+                        <String as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
+                    ),
+                    _ => {
+                        return std::result::Result::Err(
+                            "Unexpected key while parsing Volume".to_string(),
+                        );
+                    }
+                }
+            }
+
+            // Get the next key
+            key_result = string_iter.next();
+        }
+
+        // Use the intermediate representation to return the struct
+        std::result::Result::Ok(Volume {
+            volume_id: intermediate_rep
+                .volume_id
+                .into_iter()
+                .next()
+                .ok_or_else(|| "volumeID missing in Volume".to_string())?,
+            name: intermediate_rep
+                .name
+                .into_iter()
+                .next()
+                .ok_or_else(|| "name missing in Volume".to_string())?,
+            mode: intermediate_rep
+                .mode
+                .into_iter()
+                .next()
+                .ok_or_else(|| "mode missing in Volume".to_string())?,
+            size_mb: intermediate_rep
+                .size_mb
+                .into_iter()
+                .next()
+                .ok_or_else(|| "sizeMB missing in Volume".to_string())?,
+            status: intermediate_rep
+                .status
+                .into_iter()
+                .next()
+                .ok_or_else(|| "status missing in Volume".to_string())?,
+        })
+    }
+}
+
+// Methods for converting between header::IntoHeaderValue<Volume> and HeaderValue
+
+#[cfg(feature = "server")]
+impl std::convert::TryFrom<header::IntoHeaderValue<Volume>> for HeaderValue {
+    type Error = String;
+
+    fn try_from(
+        hdr_value: header::IntoHeaderValue<Volume>,
+    ) -> std::result::Result<Self, Self::Error> {
+        let hdr_value = hdr_value.to_string();
+        match HeaderValue::from_str(&hdr_value) {
+            std::result::Result::Ok(value) => std::result::Result::Ok(value),
+            std::result::Result::Err(e) => std::result::Result::Err(format!(
+                r#"Invalid header value for Volume - value: {hdr_value} is invalid {e}"#
+            )),
+        }
+    }
+}
+
+#[cfg(feature = "server")]
+impl std::convert::TryFrom<HeaderValue> for header::IntoHeaderValue<Volume> {
+    type Error = String;
+
+    fn try_from(hdr_value: HeaderValue) -> std::result::Result<Self, Self::Error> {
+        match hdr_value.to_str() {
+            std::result::Result::Ok(value) => {
+                match <Volume as std::str::FromStr>::from_str(value) {
+                    std::result::Result::Ok(value) => {
+                        std::result::Result::Ok(header::IntoHeaderValue(value))
+                    }
+                    std::result::Result::Err(err) => std::result::Result::Err(format!(
+                        r#"Unable to convert header value '{value}' into Volume - {err}"#
                     )),
                 }
             }

@@ -46,9 +46,9 @@ repository/runtime boundary, and what the relevant tests validate.
   - `RunnableSnapshot` is a node-local resolved view with concrete artifact
     paths and runtime-ready overlaybd image configs.
 
-- `SnapshotRepository` / `SnapshotRuntimeResolver`
-  (`src/snapshot/repository/interfaces.rs`)
-  - `SnapshotRepository` owns committed durable state.
+- `Repository` (`src/repository/interfaces.rs`) /
+  `SnapshotRuntimeResolver` (`src/snapshot/resolver.rs`)
+  - `Repository` owns committed durable state.
   - `SnapshotRuntimeResolver` turns committed state into node-local runnable
     paths.
 
@@ -204,10 +204,11 @@ across sandbox capture, publish, resolve, launch, and rebuild flows, including:
 - runtime mount mode for readonly and writable drives
 - rebuild keeping attached-drive metadata stable
 
-`tests/snapshot_oss_e2e_test.rs` covers OSS-backed snapshot publication,
+`crates/e2e-tests/tests/snapshot_oss_e2e_test.rs` covers OSS-backed snapshot publication,
 resolution, alias cleanup, missing managed-layer failure modes, and deletion.
 
-Repository/backend unit tests under `src/snapshot/repository/backends/` cover:
+Snapshot storage unit tests under `src/snapshot/backends/` and
+`src/snapshot/store/` cover, against a POSIX repository:
 
 - artifact import
 - alias handling
@@ -218,6 +219,7 @@ Repository/backend unit tests under `src/snapshot/repository/backends/` cover:
 
 - overlaybd base config paths are missing or invalid
 - `ublk` is disabled while using overlaybd build bases
-- Linux host prerequisites for Firecracker / KVM / namespaces are missing
+- Linux host prerequisites for Firecracker, the selected KVM/PVM mode, or
+  network namespaces are missing
 - repository alias conflicts during publish
 - runtime resolver cannot materialize local paths from committed artifacts

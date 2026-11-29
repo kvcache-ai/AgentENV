@@ -16,6 +16,8 @@ Go implementation of a distributed Gateway and pluggable Scheduler for AgentENV.
 - Scheduler can run as a primary read/write service or as query-only replicas that serve only `LookupNode` from Redis.
 - Scheduler observes node health and sandbox roster from heartbeats, and drops expired sandbox-to-node bindings on heartbeat, node unregistration, or lookup.
 - HTTP and WebSocket forwarding.
+- Optional gateway HTTPS with manual certificates or CertMagic automatic issuance
+  and renewal. Local HTTP remains the default. See [Gateway HTTPS](#gateway-https).
 
 ## Header compatibility
 
@@ -43,16 +45,24 @@ sandbox routing header.
 
 Prerequisites:
 
-- Go 1.21+
+- Go 1.25+ (see `go.mod`)
 
 Commands (from `services/`):
 
 ```bash
 make tidy
 make proto
-make build      # builds both gateway and scheduler
-make test       # tests both services
+make build      # builds gateway, scheduler and the Compose planner
+make test       # tests gateway, scheduler and the Compose planner
 ```
+
+The Compose planner (`bin/aenv-compose-plan`) is not a control-plane service:
+`aenv compose` runs it on the CLI machine. It takes Docker Compose's project
+flags (`-f`, `--project-directory`, `--env-file`, `-p`, `--profile`), loads the
+project from them, the process environment and the working directory as Docker
+Compose does, writes the plan JSON to stdout and warnings to stderr, and exits
+with status 65 for a Compose project the sandbox cannot run, or 1 for any other
+failure.
 
 Per-service (from `services/gateway/` or `services/scheduler/`):
 
@@ -60,6 +70,20 @@ Per-service (from `services/gateway/` or `services/scheduler/`):
 make build
 make test
 ```
+
+### Scheduler throughput benchmark
+
+From `services/`, run:
+
+```bash
+go test ./scheduler/internal -run '^$' -bench '^BenchmarkSchedule(Service|GRPC)$' -benchtime=1s -count=3
+```
+
+The benchmarks cover direct `Service.Schedule` calls and in-memory gRPC, using
+round-robin with 1 or 32 nodes and 1, 2, 4, or 8 workers. Results are reported
+as `schedule/s`. Node and connection setup and a warmup call are not timed;
+any call error fails the run. The gRPC case includes serialization and handler
+work, but neither case includes TCP traffic or sandbox startup.
 
 ## Run locally
 
@@ -69,13 +93,22 @@ Start scheduler:
 make run-scheduler
 ```
 
-Start gateway:
+Start gateway with the same API key configured on every AgentENV runtime node:
 
 ```bash
+export AENV_API_KEY="e2b_$(openssl rand -hex 32)"
 make run-gateway
 ```
 
 The default local config uses `127.0.0.1:9090` for the scheduler.
+
+The gateway and runtime nodes require the same API key for control-plane APIs.
+The gateway reads `AENV_API_KEY` or `/run/secrets/api-key`; it does not generate
+a key. The gateway routes data-plane requests without authenticating them
+because only the owning runtime has the sandbox policy needed to distinguish
+public ingress, private ingress, and secure envd. Private application proxy
+requests use the sandbox response's `trafficAccessToken` in the
+`e2b-traffic-access-token` header; secure envd requests use `X-Access-Token`.
 
 ## Scheduler configuration
 
@@ -99,7 +132,35 @@ General config notes:
 - `SCHEDULER_ARTIFACT_STORE_CAPACITY=<count>` overrides `scheduler.artifact_store_capacity` from the environment.
 - `SCHEDULER_ARTIFACT_LOOKUP_NODE_LIMIT=<count>` overrides `scheduler.artifact_lookup_node_limit` from the environment.
 
-### Scheduling strategy
+### Leader election (HA)
+
+`scheduler.leader_election` enables Kubernetes Lease-based leader election (#259). Off by default; with it off, the scheduler behaves exactly as a single-writer process.
+
+- With it on, N replicas compete for a `coordination.k8s.io/Lease`. Exactly one leader schedules and processes heartbeats; standbys stay liveness-healthy and reject everything but health checks with `Unavailable` — the gate is leader-only, matching the leader-only endpoints (see the read gap below).
+- Readiness probes should target the leader-specific health service `scheduler.v1.Scheduler/leader` (`grpc_health_probe -service=scheduler.v1.Scheduler/leader`) so Service endpoints contain only the leader. Liveness keeps probing the overall health status.
+- Traffic rules: node heartbeats → scheduler Service (leader only); gateway writes (`Schedule`, `RecordAssignment`) → same Service; gateway reads (`LookupNode`) → same Service, answered by the leader.
+- On failover, the new leader pulls each node's admin `/nodes` snapshot (sync-node-snapshots) instead of waiting for the next heartbeat; pulls authenticate with the `X-Admin-Token` header set from `SCHEDULER_NODE_ADMIN_API_KEY` — pass it via env/Secret (the HA overlay mounts the shared `agentenv-auth` Secret), not via config files.
+- `redis_addr` is optional but recommended: without it, failover loses routing for pre-failover sandboxes (documented degraded mode). Under election the binding TTL is floored to `lease_duration + 90s` so bindings outlive the failover budget.
+- Mutually exclusive with `--query-only`. Ready-made manifests: `deploy/k8s/overlays/ha` (see its README for upgrade ordering).
+
+#### Failover read gap (lookup continuity)
+
+Because Service endpoints contain only the leader, `LookupNode` is served only by the leader. During failover there is a read gap: from the leader's death until the new leader's readiness flips, the Service has zero ready endpoints and lookups fail fast (connection refused). With default timings (`lease_duration=15s`) the window is roughly 15–25s (detection + election + readiness probe).
+
+- With `redis_addr`: bindings survive — under election the binding TTL is floored to `lease_duration + 90s`, deliberately covering the worst-case failover budget (detection + endpoint propagation + one reporter reconnect backoff). Lookups resume automatically and correctly once the new leader is ready; live sandboxes are never misreported as NotFound.
+- Without `redis_addr` (degraded mode): bindings die with the old leader's process, so lookups for pre-failover sandboxes keep failing after the gap until those sandboxes are recreated. New scheduling is unaffected.
+- Closing the gap entirely (standbys serving reads) is deferred to a dedicated follow-up issue; this section describes the shipped behavior.
+
+#### In-flight writes during failover (accepted residual)
+
+The leader gate fences request *entry*, not writes already in flight. When the old leader loses the lease it force-stops, but a handler that already passed the gate (`RecordAssignment`, `Heartbeat` reconcile) can still commit its Redis write after the new leader takes over — there is no store-level fencing token (#341 review).
+
+This is accepted, not fixed, because the damage is bounded and self-healing:
+
+- The window is the few hundred milliseconds between the old leader's force-stop and its process exit; the no-dual-leader timing invariant (`lease_duration` whole seconds `> renew_deadline + retry_period`, enforced by config validation) already guarantees no *new* request is served concurrently by two replicas.
+- Every binding write is idempotent and TTL-bound, and heartbeats carry an authoritative roster: a binding wrongly deleted by a stale in-flight reconcile is restored by the node's next heartbeat (within one report interval); a stale `RecordAssignment` is overwritten by the gateway's retry onto the new leader.
+
+If this ever becomes observable in practice, the tracked follow-up is a store-level fencing token: every write carries the leader's epoch (from the Lease) and Redis applies it only if the epoch is not stale (conditional write).
 
 `scheduler.strategy` selects the algorithm used to pick a node from the eligible candidate list. Built-in strategies:
 
@@ -108,7 +169,7 @@ General config notes:
 | `round_robin` (default) | Cycles through eligible nodes in stable order |
 | `random` | Picks a uniformly random eligible node |
 
-The strategy interface receives `RichNode` values that carry the node identity (ID + endpoint) together with the latest heartbeat `NodeSnapshot` (sandbox counts, CPU, memory, disk metrics). Current built-in strategies ignore the snapshot, but custom strategy implementations can use it for load-aware decisions.
+The strategy interface receives `RichNode` values that carry the node identity (ID + endpoint) together with a `SchedulingSnapshot`: the sandbox counts, CPU, and memory counters from the node's latest heartbeat `NodeSnapshot`. It leaves out disk metrics and other report fields. Current built-in strategies ignore the snapshot, but custom strategy implementations can use it for load-aware decisions.
 
 ### Node resource limit
 
@@ -147,10 +208,13 @@ When all nodes are filtered out, the scheduler returns `Unavailable` to the call
 - `gateway.scheduler_addr` points to the primary scheduler. The gateway uses it for scheduling, assignment writes, node listing, node detail resolution, and P2P scheduler APIs.
 - `gateway.query_only_scheduler_addr` optionally points to a query-only scheduler. When set, sandbox `LookupNode` routing uses this client; when unset, gateway falls back to `gateway.scheduler_addr`.
 - `gateway.request_timeout` must be a duration string such as `"30s"` in JSON config files.
-- `gateway.request_timeout` applies to regular proxied HTTP requests. Streaming requests and WebSocket connections reuse the client context and are not cut off by this timeout.
+- `gateway.request_timeout` bounds scheduler route resolution and regular control-plane requests. Data-plane requests routed by sandbox headers or host-based sandbox domains, streaming requests, and WebSocket connections reuse the client context after routing and are not cut off by this timeout.
+- `gateway.read_header_timeout` (default `10s`) closes connections that do not finish the TLS handshake, or separately the HTTP/1.x request headers, in time, and `gateway.idle_timeout` (default `120s`) closes idle keep-alive connections. Both apply to the main and metrics listeners and must be duration strings greater than zero; `GATEWAY_READ_HEADER_TIMEOUT` and `GATEWAY_IDLE_TIMEOUT` override them. There is no overall read or write timeout, so long uploads, SSE, streaming responses, and WebSocket connections are not cut off. Keep `gateway.idle_timeout` above the idle timeout of any load balancer in front of the gateway (for example `620s` behind a Google Cloud load balancer). Request header size stays bounded by the Go default `MaxHeaderBytes` (1 MiB). The scheduler metrics listener uses the same default limits.
 - `gateway.forward_response_size` only limits how much of a successful `POST /sandboxes` response the gateway buffers while extracting a sandbox ID for `RecordAssignment`; it is not a global response-size cap for all proxied traffic.
 - Cluster list requests (`GET /sandboxes`, `GET /v2/sandboxes`) fan out to every scheduler node and merge results in the gateway. Direct requests to a backend node remain node-scoped.
-- Cluster list requests are strict all-or-nothing: if any node times out, returns a non-2xx response, or cannot be reached, the gateway fails the whole list request rather than returning partial data.
+- Cluster list requests are strict all-or-nothing by default: if any node times out, returns a non-2xx response, or cannot be reached, the gateway fails the whole list request rather than returning partial data.
+- `gateway.cluster_list_node_timeout` (default `5s`) bounds each node call of a cluster list, so one node that accepts the call and never answers cannot hold the list until `gateway.request_timeout`. It must be a duration string greater than zero; `GATEWAY_CLUSTER_LIST_NODE_TIMEOUT` overrides it.
+- A caller that sends the request header `x-agentenv-allow-partial: true` accepts a partial cluster list. The gateway then leaves out a node that cannot be reached, passes `gateway.cluster_list_node_timeout`, returns a 5xx response, or returns a body that does not decode. It answers `200` with the sandboxes of the other nodes and marks the response with `x-agentenv-unreachable-node-count` (the exact number of nodes left out) and `x-agentenv-unreachable-nodes` (their IDs, percent-encoded and comma-separated, at most 32). A complete list carries neither header. A node's 4xx response still fails the whole list with that status, and the list still fails with `502` when no node answers. `GET /v2/sandboxes` fans out again for every page, so every page carries its own headers, and `x-total-running` counts only the nodes that answered.
 - `GET /nodes` returns scheduler-observed node snapshots (including runtime/resource counters), with optional `clusterID` filtering.
 - `GET /nodes/{id}` resolves node endpoint via scheduler and then proxies to the runtime node's admin endpoint.
 - `GATEWAY_REQUEST_TIMEOUT=<duration>` overrides `gateway.request_timeout` from the environment (for example, `1m30s`).
@@ -171,11 +235,140 @@ LOG_FORMAT=console make run-scheduler
 LOG_FORMAT=json make run-gateway
 ```
 
+## Gateway HTTPS
+
+Gateway exposes either HTTP or HTTPS through a single listener. Omitting
+`gateway.tls` keeps HTTP enabled. Enabling TLS starts only the HTTPS listener;
+it does not retain an HTTP listener or redirect HTTP requests. TLS configuration
+does not change gateway communication with the internal scheduler or runtime nodes.
+
+### Enable HTTPS
+
+Add a `tls` object under `gateway` in the existing JSON configuration. Merge one
+of the following examples into your configuration, keeping other gateway settings.
+
+**Manual certificates**
+
+Use existing PEM certificate and private key files:
+
+```json
+{
+  "gateway": {
+    "https_listen_addr": ":8080",
+    "tls": {
+      "mode": "manual",
+      "cert_file": "/run/gateway-tls/tls.crt",
+      "key_file": "/run/gateway-tls/tls.key"
+    }
+  }
+}
+```
+
+In Docker, mount certificate and private key files at the configured paths.
+The certificate must cover the hostname or IP clients use. Clients
+must trust the issuing CA.
+
+**ACME with TLS-ALPN-01**
+
+Automatically obtain and renew a certificate without DNS provider credentials:
+
+```json
+{
+  "gateway": {
+    "https_listen_addr": ":8080",
+    "tls": {
+      "mode": "acme",
+      "domains": ["api.example.com"],
+      "storage_dir": "/var/lib/agentenv/tls",
+      "challenge": "tls-alpn-01"
+    }
+  }
+}
+```
+
+Replace `api.example.com` with a hostname resolving to your gateway, or a public
+IP you control. Wildcards are not supported with this challenge. Public TCP port
+443 must reach this HTTPS listener; for Docker, publish `443:8080` in addition to
+or instead of `8000:8080`. Persist `storage_dir` and make it writable by gateway.
+
+**ACME with DNS-01**
+
+Use Cloudflare DNS validation to obtain certificates for the gateway hostname and
+a wildcard sandbox hostname:
+
+```json
+{
+  "gateway": {
+    "http_listen_addr": ":8080",
+    "https_listen_addr": ":8080",
+    "tls": {
+      "mode": "acme",
+      "domains": ["api.example.com", "*.sandbox.example.com"],
+      "storage_dir": "/var/lib/agentenv/tls",
+      "challenge": "dns-01",
+      "dns_provider": "cloudflare",
+      "dns_config": {"api_token": "<Cloudflare API token>"}
+    }
+  }
+}
+```
+
+Replace `api.example.com` with your gateway hostname. Remove
+`*.sandbox.example.com` if you do not need wildcard sandbox access.
+
+### Configuration fields
+
+Listener addresses belong to `gateway`; all other fields below belong to
+`gateway.tls`.
+
+| Field | Purpose | Requirements, accepted values, and defaults |
+| --- | --- | --- |
+| `gateway.http_listen_addr` | HTTP listener address in `host:port` format. For example, `:8080` listens on all interfaces on port 8080. | Optional; defaults to `:8080`. Used only when TLS is `off`. Overridden by `GATEWAY_HTTP_LISTEN_ADDR`. |
+| `gateway.https_listen_addr` | HTTPS listener address. In a container, this is the container address, not the published host port. | Optional; defaults to `:8080`. Used in `manual` and `acme` modes. Overridden by `GATEWAY_HTTPS_LISTEN_ADDR`. |
+| `mode` | Enables TLS and selects the certificate source. | Accepts `off` (default; HTTP only), `manual` (HTTPS with existing certificate and key files), or `acme` (HTTPS with CertMagic generating private keys, requesting certificates from a CA, and renewing them automatically). |
+| `cert_file` | Path to a PEM server certificate chain file. | Required in `manual` mode; no default. Must be readable by the gateway process. In containers, use the mounted path. Unused in `acme` mode. |
+| `key_file` | Path to the PEM private key matching the server certificate. | Required in `manual` mode; no default. Must be readable by the gateway process. Unused in `acme` mode. |
+| `domains` | Names for which to obtain and maintain certificates, such as `["api.example.com"]`. Each entry is a DNS name, a wildcard such as `*.sandbox.example.com`, or a public IP address, without a scheme, port, or path. | Required and nonempty in `acme` mode. Supports multiple DNS names and currently at most one public IP. Wildcards require `dns-01`; IPs require `tls-alpn-01`, so they cannot be combined in one configuration. Private, loopback, and special-purpose IPs are rejected for ACME. Not needed in `manual` mode: the supplied certificate determines the covered names and IPs. |
+| `storage_dir` | Directory for CertMagic certificates, private keys, and ACME account data. | Required in `acme` mode; no default. Must be writable and persisted across container recreation. Compose mounts a persistent volume at `/var/lib/agentenv/tls`, but you must still set this field to that path. Unused in `manual` mode. |
+| `email` | Contact email supplied to the ACME CA. | Optional in `acme` mode; no email is supplied by default. Not required to enable HTTPS. |
+| `ca` | ACME directory URL of the certificate issuer, not a local CA certificate file path. | Optional in `acme` mode; defaults to Let's Encrypt production. A custom value must be an HTTPS URL, and the service must support the requested identifiers and challenge. A test CA directory URL may be used, but its certificates are generally not trusted by clients by default. |
+| `challenge` | Method used by the CA to verify control of a domain or IP. | Optional in `acme` mode; defaults to `tls-alpn-01`. Accepts only `tls-alpn-01` or `dns-01`. The former requires public TCP port 443 to reach the gateway HTTPS listener. The latter validates DNS TXT records, supports wildcards and domain deployments without public port 443, and cannot validate IPs. `http-01` is not enabled. |
+| `dns_provider` | DNS service provider used for validation. | Required when `challenge=dns-01`. Supports `cloudflare`, `alidns`, `tencentcloud`, and `route53`. Must be omitted or empty for `tls-alpn-01`. |
+| `dns_config` | Provider-native JSON object containing credentials and optional settings. | Required when `challenge=dns-01`; see examples below. Use `{}` for Route 53 with AWS SDK credentials supplied outside JSON. Must be omitted for `tls-alpn-01`. Unknown fields and incorrect types are rejected at startup. The whole object is omitted from JSON configuration dumps. |
+
+In `manual` mode, certificate and key files are loaded at startup. There is no
+automatic renewal or file reload; restart gateway after replacing them. The
+certificate itself determines its validity period and covered names or IPs.
+
+At minimum, `acme` mode requires `mode`, `domains`, and `storage_dir`. Using
+`dns-01` additionally requires `challenge`, `dns_provider`, and `dns_config`.
+
+DNS now supports four providers:
+
+| `dns_provider` | `dns_config` | Credentials and optional settings |
+| --- | --- | --- |
+| `cloudflare` | `{"api_token":"<token>"}` | Requires `api_token`; optionally accepts a separate `zone_token`. |
+| `alidns` | `{"access_key_id":"<id>","access_key_secret":"<secret>"}` | Requires both keys; optionally accepts `security_token` for temporary credentials and `region_id`. |
+| `tencentcloud` | `{"SecretId":"<id>","SecretKey":"<secret>"}` | Requires both keys; optionally accepts `SessionToken` and `Region`. These names follow the provider's Go fields; `secret_id` and `secret_key` are not accepted. |
+| `route53` | `{"access_key_id":"<id>","secret_access_key":"<secret>","region":"us-east-1"}` | Supply both static keys or omit both to use the AWS SDK credential chain (environment, shared profiles, or instance roles). Optional fields include `session_token`, `profile`, and `region`. |
+
+`domains` controls certificate issuance; `gateway.sandbox_proxy_domains` controls
+sandbox request routing. Neither setting populates or replaces the other. For
+example, wildcard sandbox access requires `*.sandbox.example.com` in `domains`
+and `sandbox.example.com` in `sandbox_proxy_domains`.
+
+Clients may use a nonstandard HTTPS port, such as `https://api.example.com:8000`.
+However, the CA still connects to public port 443 for `tls-alpn-01` issuance and
+renewal; exposing only port 8000 does not satisfy this challenge. Domain deployments
+can use `dns-01` instead, while public IP deployments still require forwarding
+public port 443 to the HTTPS listener.
+
 ## Deploy with Docker Compose
 
 From **repository root**, start gateway + scheduler + two backend nodes:
 
 ```bash
+# Run scripts/docker-setup.sh first for host prerequisites.
 make deploy-up
 ```
 

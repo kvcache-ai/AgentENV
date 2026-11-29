@@ -34,8 +34,7 @@ permissions:
 
 jobs:
   agentenv-tests:
-    # Ubuntu 24.04's Linux 6.17 kernel can crash in ublk ADD_DEV.
-    runs-on: ubuntu-22.04
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
       - uses: ./.github/actions/rust-ci-setup
@@ -52,20 +51,28 @@ jobs:
 
   e2e-tests:
     name: e2e-tests (${{ matrix.e2e_name }})
-    # Ubuntu 24.04's Linux 6.17 kernel can crash in ublk ADD_DEV.
-    runs-on: ubuntu-22.04
+    runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - e2e_name: single-node
-            make_target: test-e2e
-          - e2e_name: docker-compose
-            make_target: test-e2e-compose
+        e2e_name: [single-node, docker-compose]
     steps:
       - uses: actions/checkout@v6
+      - name: Detect Azure runner for nestedvirt
+        shell: bash
+        run: |
+          # Microsoft documents this SMBIOS marker for Azure public-cloud VMs:
+          # https://learn.microsoft.com/en-us/azure/virtual-machines/identify-azure-vm-from-guest
+          asset_tag="$(cat /sys/class/dmi/id/chassis_asset_tag 2>/dev/null || true)"
+          if [[ "$asset_tag" == "7783-7084-3265-9085-8269-3286-77" ]]; then
+            echo "E2E_SKIP_NESTEDVIRT=1" >> "$GITHUB_ENV"
+            echo "::notice::Skipping suite 18 (nestedvirt) on Azure; all other E2E suites remain enabled."
+            echo "Suite 18 (nestedvirt): **skipped** on Azure because this nested virtualization configuration is unsupported. Other E2E suites remain enabled." >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "E2E_SKIP_NESTEDVIRT=0" >> "$GITHUB_ENV"
+            echo "Azure SMBIOS marker not found; nestedvirt remains enabled."
+          fi
       - uses: ./.github/actions/rust-ci-setup
-        if: ${{ matrix.e2e_name == 'single-node' }}
         with:
           ci_deps_target: ci-deps
       - uses: ./.github/actions/sandbox-ci-setup
@@ -121,12 +128,36 @@ jobs:
           python-version: "3.12"
       - name: Install e2b Python SDK
         run: python3 -m pip install --upgrade e2b e2b-code-interpreter
-      - name: E2E tests (${{ matrix.e2e_name }})
-        run: |
-          if [[ "${{ matrix.e2e_name }}" == "single-node" ]]; then
-            sg kvm -c "make ${{ matrix.make_target }} PROFILE=debug"
-          else
-            SKIP_BUILD=1 make ${{ matrix.make_target }} PROFILE=debug
-          fi
+      - name: Install Go
+        if: ${{ matrix.e2e_name == 'docker-compose' }}
+        uses: actions/setup-go@v6
+        with:
+          go-version-file: services/go.mod
+          cache-dependency-path: services/go.sum
+      - name: Prepare BuildKit test client
+        run: make build-aenv
+      - name: Install BuildKit test client
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: bash scripts/buildkit/install-buildctl.sh "$RUNNER_TEMP/buildkit"
+      - name: Install BuildKit client next to aenv
+        if: ${{ matrix.e2e_name == 'docker-compose' }}
+        run: install -m 0755 "$RUNNER_TEMP/buildkit/buildctl" "${CARGO_TARGET_DIR:-$GITHUB_WORKSPACE/target}/debug/aenv-buildctl"
+      - name: Single-node E2E tests
+        if: ${{ matrix.e2e_name == 'single-node' }}
+        env:
+          BUILDCTL_BIN: ${{ runner.temp }}/buildkit/buildctl
+          CONFIG_PATH: ${{ github.workspace }}/scripts/buildkit/test-config.toml
+          AENV_HOME_PATH: ${{ runner.temp }}/aenv-e2e/home
+          AENV_RUNTIME_PATH: ${{ runner.temp }}/aenv-e2e/run
+        run: sg kvm -c "make test-e2e PROFILE=debug"
+      - name: Docker Compose E2E tests
+        if: ${{ matrix.e2e_name == 'docker-compose' }}
+        env:
+          BUILDCTL_BIN: ${{ runner.temp }}/buildkit/buildctl
+          CONFIG_PATH: ${{ github.workspace }}/scripts/buildkit/test-config.toml
+          SKIP_BUILD: "1"
+          AENV_COMPOSE_TERMINAL_BENCH_TEST: "1"
+        run: make test-e2e-compose PROFILE=debug
       - uses: ./.github/actions/sandbox-artifacts-cleanup
         if: always()

@@ -1,8 +1,10 @@
 pub mod admin;
 pub mod default;
+pub mod images;
 pub mod sandboxes;
 pub mod snapshots;
 pub mod templates;
+pub mod volumes;
 
 /// API Key Authentication - Header.
 #[async_trait::async_trait]

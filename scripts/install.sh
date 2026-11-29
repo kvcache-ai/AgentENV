@@ -3,6 +3,8 @@
 # The server is configured as a systemd service (or prints a manual start
 # command if systemd is unavailable).
 # Downloads: aenv (cli)   -> /usr/local/bin/aenv
+#            buildctl -> /usr/local/bin/aenv-buildctl
+#            Compose planner -> /usr/local/bin/aenv-compose-plan
 #            server -> /usr/local/bin/server
 #            dependencies -> /var/lib/aenv/deps
 #            ublk daemon -> /var/lib/aenv/ublk/uvm-ublk-daemon
@@ -11,7 +13,7 @@
 #            service -> /etc/systemd/system/aenv.service
 #            env     -> /etc/default/aenv
 # Runs:      sudo server --setup-only  (provisions runtime dependencies)
-#            sudo server --setup-host  (provisions KVM, ublk, and networking)
+#            sudo server --setup-host  (provisions virtualization access, ublk, and networking)
 #
 # Usage:
 #   curl -fsSL https://github.com/kvcache-ai/AgentENV/releases/latest/download/install.sh | sudo bash
@@ -40,15 +42,30 @@ SERVICE_GROUP="${AENV_SERVICE_GROUP:-aenv}"
 SERVICE_FILE="/etc/systemd/system/${SERVICE_NAME}.service"
 ENV_FILE="/etc/default/${SERVICE_NAME}"
 RUNTIME_DIR="/run/aenv"
+VIRTUALIZATION_MODE="${AENV_VIRTUALIZATION_MODE:-kvm}"
 
-ARCH="$(uname -m)"
-case "$ARCH" in
-    x86_64) ARCH_TAG="x86_64" ;;
+case "$VIRTUALIZATION_MODE" in
+    kvm|pvm) ;;
     *)
-        echo "error: unsupported architecture: $ARCH (server requires x86_64)" >&2
+        echo "error: unsupported AENV_VIRTUALIZATION_MODE=${VIRTUALIZATION_MODE@Q}; expected kvm or pvm" >&2
         exit 1
         ;;
 esac
+
+ARCH="$(uname -m)"
+case "$ARCH" in
+    x86_64|amd64) ARCH_TAG="x86_64" ;;
+    aarch64|arm64) ARCH_TAG="aarch64" ;;
+    *)
+        echo "error: unsupported architecture: $ARCH (supported: x86_64/amd64, aarch64/arm64)" >&2
+        exit 1
+        ;;
+esac
+
+if [[ "$VIRTUALIZATION_MODE" == "pvm" && "$ARCH_TAG" != "x86_64" ]]; then
+    echo "error: PVM virtualization mode is only supported on x86_64 hosts" >&2
+    exit 1
+fi
 
 OS="$(uname -s | tr '[:upper:]' '[:lower:]')"
 if [[ "$OS" != "linux" ]]; then
@@ -57,7 +74,11 @@ if [[ "$OS" != "linux" ]]; then
 fi
 
 RELEASE_API="https://api.github.com/repos/${REPO}/releases/latest"
-TARBALL="aenv-server-${OS}-${ARCH_TAG}.tar.gz"
+if [[ "$VIRTUALIZATION_MODE" == "pvm" ]]; then
+    TARBALL="aenv-server-${OS}-${ARCH_TAG}-pvm.tar.gz"
+else
+    TARBALL="aenv-server-${OS}-${ARCH_TAG}.tar.gz"
+fi
 
 curl_get() {
     curl -fsSL --retry 5 --retry-delay 10 --retry-max-time 60 "$@"
@@ -68,19 +89,29 @@ command -v curl >/dev/null 2>&1 || missing_packages+=(curl)
 command -v jq >/dev/null 2>&1 || missing_packages+=(jq)
 command -v sha256sum >/dev/null 2>&1 || missing_packages+=(coreutils)
 command -v realpath >/dev/null 2>&1 || missing_packages+=(coreutils)
+command -v tar >/dev/null 2>&1 || missing_packages+=(tar)
+command -v gzip >/dev/null 2>&1 || missing_packages+=(gzip)
 
 if ((${#missing_packages[@]} > 0)); then
     if command -v apt-get >/dev/null 2>&1; then
         echo "Installing required commands: ${missing_packages[*]} ..."
         sudo apt-get update
         sudo apt-get install -y "${missing_packages[@]}"
+    elif command -v dnf >/dev/null 2>&1; then
+        echo "Installing required commands: ${missing_packages[*]} ..."
+        sudo dnf install -y "${missing_packages[@]}"
+    elif command -v yum >/dev/null 2>&1; then
+        echo "Installing required commands: ${missing_packages[*]} ..."
+        sudo yum install -y "${missing_packages[@]}"
     else
-        echo "error: missing required commands and apt-get is unavailable: ${missing_packages[*]}" >&2
+        echo \
+            "error: missing required commands and no supported package manager is available: ${missing_packages[*]}" \
+            >&2
         exit 1
     fi
 fi
 
-for command in curl jq sha256sum realpath; do
+for command in curl jq sha256sum realpath tar gzip; do
     if ! command -v "$command" >/dev/null 2>&1; then
         echo "error: required command is still unavailable after installation: ${command}" >&2
         exit 1
@@ -116,7 +147,8 @@ tmp_tarball="$(mktemp)"
 tmp_dir="$(mktemp -d)"
 current_env=""
 tmp_env=""
-trap 'rm -f "$release_metadata" "$tmp_cli" "$tmp_tarball" "$current_env" "$tmp_env"; rm -rf "$tmp_dir"' EXIT
+stage_dir=""
+trap 'rm -f "$release_metadata" "$tmp_cli" "$tmp_tarball" "$current_env" "$tmp_env"; rm -rf "$tmp_dir"; if [[ -n "$stage_dir" ]]; then sudo rm -rf "$stage_dir"; fi' EXIT
 
 api_headers=(
     -H "Accept: application/vnd.github+json"
@@ -166,9 +198,20 @@ sudo mkdir -p "$INSTALL_DIR"
 # ---------------------------------------------------------------------------
 # 1. Install the aenv CLI
 # ---------------------------------------------------------------------------
-echo "Downloading aenv CLI ..."
-download_release_asset "aenv-linux-${ARCH_TAG}" "$tmp_cli"
-sudo install -m 0755 "$tmp_cli" "${INSTALL_DIR}/aenv"
+echo "Downloading aenv CLI and buildctl ..."
+download_release_asset "aenv-linux-${ARCH_TAG}.tar.gz" "$tmp_cli"
+mkdir -p "$tmp_dir/cli"
+tar -xzf "$tmp_cli" -C "$tmp_dir/cli" aenv aenv-buildctl aenv-compose-plan manifest.json
+test -s "$tmp_dir/cli/aenv"
+test -s "$tmp_dir/cli/aenv-buildctl"
+test -s "$tmp_dir/cli/aenv-compose-plan"
+stage_dir="$(sudo mktemp -d "${INSTALL_DIR}/.aenv-install.XXXXXX")"
+sudo install -m 0755 "$tmp_dir/cli/aenv-buildctl" "$stage_dir/buildctl"
+sudo install -m 0755 "$tmp_dir/cli/aenv-compose-plan" "$stage_dir/compose-plan"
+sudo install -m 0755 "$tmp_dir/cli/aenv" "$stage_dir/aenv"
+sudo mv "$stage_dir/buildctl" "${INSTALL_DIR}/aenv-buildctl"
+sudo mv "$stage_dir/compose-plan" "${INSTALL_DIR}/aenv-compose-plan"
+sudo mv "$stage_dir/aenv" "${INSTALL_DIR}/aenv"
 
 # ---------------------------------------------------------------------------
 # 2. Install the server
@@ -208,15 +251,22 @@ if [[ ! -f "$CONFIG_PATH" ]]; then
     sudo install -o root -g "$SERVICE_GROUP" -m 0640 "$tmp_dir/default.toml" "$CONFIG_PATH"
 fi
 
+# Raise the legacy ublk device limit before server setup loads the module.
+UBLK_MODPROBE_CONF="/etc/modprobe.d/aenv-ublk.conf"
+sudo install -d -m 0755 "$(dirname "$UBLK_MODPROBE_CONF")"
+printf '%s\n' 'options ublk_drv ublks_max=4096' | sudo tee "$UBLK_MODPROBE_CONF" > /dev/null
+
 if [[ "$SKIP_SETUP" == "1" ]]; then
     echo "Skipping setup (SKIP_SETUP=1)."
 else
     echo "Running dependency setup ..."
     sudo AENV_CONFIG_PATH="${CONFIG_PATH}" AENV_HOME_PATH="${DATA_DIR}" \
+        AENV_VIRTUALIZATION_MODE="${VIRTUALIZATION_MODE}" \
         "${INSTALL_DIR}/server" --setup-only
 
-    echo "Provisioning KVM, ublk, and host networking for ${SERVICE_USER} ..."
+    echo "Provisioning virtualization device access, ublk, and host networking for ${SERVICE_USER} ..."
     sudo AENV_CONFIG_PATH="${CONFIG_PATH}" AENV_HOME_PATH="${DATA_DIR}" \
+        AENV_VIRTUALIZATION_MODE="${VIRTUALIZATION_MODE}" \
         "${INSTALL_DIR}/server" --setup-host \
         --runtime-user "$SERVICE_USER" --runtime-group "$SERVICE_GROUP"
 fi
@@ -235,11 +285,13 @@ sudo chmod 0640 "$CONFIG_PATH"
 if [[ -d /run/systemd/system ]]; then
     ENV_FILE_STATUS="exists"
     if [[ ! -f "$ENV_FILE" ]]; then
+        sudo install -o root -g "$SERVICE_GROUP" -m 0640 /dev/null "$ENV_FILE"
         sudo tee "$ENV_FILE" > /dev/null <<EOF
 API_ADDR="127.0.0.1:8000"
 AENV_CONFIG_PATH="${CONFIG_PATH}"
 AENV_HOME_PATH="${DATA_DIR}"
 AENV_RUNTIME_PATH="${RUNTIME_DIR}"
+AENV_VIRTUALIZATION_MODE="${VIRTUALIZATION_MODE}"
 EOF
         ENV_FILE_STATUS="written"
     else
@@ -262,6 +314,7 @@ EOF
         found_config=0
         found_home=0
         found_runtime=0
+        found_virtualization=0
         while IFS= read -r line || [[ -n "$line" ]]; do
             case "$line" in
                 AENV_CONFIG_PATH=*)
@@ -275,6 +328,10 @@ EOF
                 AENV_RUNTIME_PATH=*)
                     printf 'AENV_RUNTIME_PATH="%s"\n' "$RUNTIME_DIR" >> "$tmp_env"
                     found_runtime=1
+                    ;;
+                AENV_VIRTUALIZATION_MODE=*)
+                    printf 'AENV_VIRTUALIZATION_MODE="%s"\n' "$VIRTUALIZATION_MODE" >> "$tmp_env"
+                    found_virtualization=1
                     ;;
                 *)
                     printf '%s\n' "$line" >> "$tmp_env"
@@ -290,7 +347,10 @@ EOF
         if [[ "$found_runtime" == "0" ]]; then
             printf 'AENV_RUNTIME_PATH="%s"\n' "$RUNTIME_DIR" >> "$tmp_env"
         fi
-        sudo install -m 0644 "$tmp_env" "$ENV_FILE"
+        if [[ "$found_virtualization" == "0" ]]; then
+            printf 'AENV_VIRTUALIZATION_MODE="%s"\n' "$VIRTUALIZATION_MODE" >> "$tmp_env"
+        fi
+        sudo install -o root -g "$SERVICE_GROUP" -m 0640 "$tmp_env" "$ENV_FILE"
         rm -f "$current_env" "$tmp_env"
         ENV_FILE_STATUS="updated"
     fi
@@ -340,6 +400,8 @@ echo "  CLI    : ${INSTALL_DIR}/aenv"
 echo "  Server : ${INSTALL_DIR}/server"
 echo "  Data   : ${DATA_DIR}"
 echo "  Config : ${CONFIG_PATH}"
+echo "  API key: ${DATA_DIR}/secrets/api-key (auto-generated when no API key is configured)"
+echo "  Mode   : ${VIRTUALIZATION_MODE}"
 if [[ -d /run/systemd/system ]]; then
     if [[ "$ENV_FILE_STATUS" == "written" ]]; then
         echo "  Env    : ${ENV_FILE}"
@@ -365,6 +427,7 @@ else
     echo "    --inh-caps=+net_admin,+sys_admin --ambient-caps=+net_admin,+sys_admin \\"
     echo "    --bounding-set=-all,+net_admin,+sys_admin --nnp \\"
     echo "    env AENV_CONFIG_PATH=${CONFIG_PATH} AENV_HOME_PATH=${DATA_DIR} AENV_RUNTIME_PATH=${RUNTIME_DIR} \\"
+    echo "    AENV_VIRTUALIZATION_MODE=${VIRTUALIZATION_MODE} \\"
     echo "    API_ADDR=127.0.0.1:8000 ${INSTALL_DIR}/server"
 fi
 echo ""

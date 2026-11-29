@@ -2,9 +2,12 @@ use std::collections::{HashMap, VecDeque};
 use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 use std::result::Result as StdResult;
+use std::sync::atomic::{AtomicBool, AtomicUsize};
 use std::sync::{Arc, Mutex as StdMutex, OnceLock};
+use std::time::Instant;
 
 use async_trait::async_trait;
+use futures::future::BoxFuture;
 use serde_json::json;
 use tempfile::TempDir;
 use tokio::sync::Mutex;
@@ -16,18 +19,22 @@ use super::super::persistence::{
     DisabledSandboxPersister, RecordingCall, RecordingPersister, SandboxPersister,
 };
 use super::super::types::SandboxLaunchSource;
+use super::sandbox_metrics::metrics_concurrency;
 use super::*;
 use crate::cfg::ResolvedImageCacheConfig;
 use crate::image::cache::test_support::{
-    test_local_image_services_from_service, ImageCacheService,
+    test_local_image_services_from_service, ImageCacheService, RecordingRuntimeImageRefs,
 };
-use crate::image::cache::{local_image_services_from_global_config, RuntimeImageRefs};
+use crate::image::cache::{
+    local_image_services_from_global_config, RuntimeImageOwner, RuntimeImageRefs,
+};
 use crate::sandbox::mock::{
     MockAction, MockBackendFactory, MockBehavior, MockOperation, MockSandboxBackend, MockSnapshot,
 };
 use crate::sandbox::{
     BaseSandboxNetworkPolicy, PausedSandboxState, RuntimeArtifactSet, SandboxLaunchConfig,
-    SandboxNetworkEgressPolicy, SandboxNetworkPolicy, SandboxRuntimeInfo,
+    SandboxLogEntry, SandboxMetric, SandboxNetworkEgressPolicy, SandboxNetworkPolicy,
+    SandboxRuntimeInfo,
 };
 use crate::snapshot::RunnableSnapshot;
 use crate::types::{ImageConfigs, SandboxId, SandboxResources};
@@ -106,15 +113,20 @@ fn make_orchestrator_without_background_with_factory_and_persister<
         factory,
         persister,
         sandboxes: RwLock::new(HashMap::new()),
+        template_build_ids: RwLock::new(HashSet::new()),
+        deletions: tokio::sync::Mutex::new(HashMap::new()),
         proxy_routes: RwLock::new(ProxyRouteTable::default()),
         next_proxy_route_version: AtomicU64::new(1),
         counters: Default::default(),
+        sandbox_metrics: Mutex::new(SandboxMetrics::default()),
         sandbox_event_tx,
         default_sandbox_timeout: Duration::from_secs(15),
         is_shutting_down: std::sync::atomic::AtomicBool::new(false),
         shutdown_tx: tokio::sync::watch::channel(false).0,
         shutdown_outcome: tokio::sync::OnceCell::new(),
         image_refs: test_runtime_image_refs(),
+        access_tokens: SandboxAccessTokenGenerator::new("orchestrator-test-seed").unwrap(),
+        volume_manager: None,
     })
 }
 
@@ -126,11 +138,43 @@ enum StoreAction {
 type StoreHook = Arc<dyn Fn(&SandboxMetadata) + Send + Sync>;
 type StoreHookSlot = StdMutex<Option<StoreHook>>;
 
+#[derive(Clone)]
+struct StoreClaimGate {
+    claimed: Arc<tokio::sync::Barrier>,
+    release: Arc<tokio::sync::Barrier>,
+}
+
+impl StoreClaimGate {
+    fn new() -> Self {
+        Self {
+            claimed: Arc::new(tokio::sync::Barrier::new(2)),
+            release: Arc::new(tokio::sync::Barrier::new(2)),
+        }
+    }
+}
+
+#[derive(Clone)]
+struct StoreListGate {
+    listed: Arc<tokio::sync::Barrier>,
+    release: Arc<tokio::sync::Barrier>,
+}
+
+impl StoreListGate {
+    fn new() -> Self {
+        Self {
+            listed: Arc::new(tokio::sync::Barrier::new(2)),
+            release: Arc::new(tokio::sync::Barrier::new(2)),
+        }
+    }
+}
+
 #[derive(Default)]
 struct ScriptedStoreControl {
     add_actions: StdMutex<VecDeque<StoreAction>>,
     update_if_state_actions: StdMutex<VecDeque<StoreAction>>,
     on_add: StoreHookSlot,
+    claim_gate: StdMutex<Option<StoreClaimGate>>,
+    list_gate: StdMutex<Option<StoreListGate>>,
 }
 
 impl ScriptedStoreControl {
@@ -150,6 +194,28 @@ impl ScriptedStoreControl {
 
     fn set_on_add(&self, hook: StoreHook) {
         *self.on_add.lock().expect("on_add mutex poisoned") = Some(hook);
+    }
+
+    fn set_claim_gate(&self, gate: StoreClaimGate) {
+        *self.claim_gate.lock().expect("claim gate mutex poisoned") = Some(gate);
+    }
+
+    fn take_claim_gate(&self) -> Option<StoreClaimGate> {
+        self.claim_gate
+            .lock()
+            .expect("claim gate mutex poisoned")
+            .take()
+    }
+
+    fn set_list_gate(&self, gate: StoreListGate) {
+        *self.list_gate.lock().expect("list gate mutex poisoned") = Some(gate);
+    }
+
+    fn list_gate(&self) -> Option<StoreListGate> {
+        self.list_gate
+            .lock()
+            .expect("list gate mutex poisoned")
+            .clone()
     }
 
     fn take_action(queue: &StdMutex<VecDeque<StoreAction>>) -> StoreAction {
@@ -220,14 +286,29 @@ impl MetadataStore for ScriptedStore {
     where
         F: FnOnce(&mut SandboxMetadata) + Send,
     {
-        match ScriptedStoreControl::take_action(&self.control.update_if_state_actions) {
+        let result = match ScriptedStoreControl::take_action(&self.control.update_if_state_actions)
+        {
             StoreAction::Delegate => {
                 self.inner
                     .update_if_state(sandbox_id, expected_states, update)
                     .await
             }
             StoreAction::Fail(err) => Err(err),
+        };
+
+        if result.as_ref().is_ok_and(|update| {
+            matches!(
+                update.current.state,
+                SandboxState::Pausing | SandboxState::Killing
+            )
+        }) {
+            if let Some(gate) = self.control.take_claim_gate() {
+                gate.claimed.wait().await;
+                gate.release.wait().await;
+            }
         }
+
+        result
     }
 
     async fn get(&self, sandbox_id: &SandboxId) -> StdResult<Option<SandboxMetadata>, StoreError> {
@@ -263,7 +344,14 @@ impl MetadataStore for ScriptedStore {
         &self,
         now: std::time::SystemTime,
     ) -> StdResult<Vec<SandboxMetadata>, StoreError> {
-        self.inner.list_expired(now).await
+        let expired = self.inner.list_expired(now).await?;
+        if !expired.is_empty() {
+            if let Some(gate) = self.control.list_gate() {
+                gate.listed.wait().await;
+                gate.release.wait().await;
+            }
+        }
+        Ok(expired)
     }
 
     async fn list_ids(&self) -> StdResult<Vec<SandboxId>, StoreError> {
@@ -674,6 +762,22 @@ async fn new_loads_persisted_sandboxes_into_store() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn managed_seed_continuity_only_applies_to_token_protected_sandboxes() {
+    let public_insecure = SandboxMetadata::default();
+    assert!(!persisted_sandboxes_require_managed_seed(
+        std::slice::from_ref(&public_insecure)
+    ));
+
+    let mut secure = public_insecure.clone();
+    secure.secure = true;
+    assert!(persisted_sandboxes_require_managed_seed(&[secure]));
+
+    let mut private = public_insecure;
+    private.network_policy.allow_public_traffic = false;
+    assert!(persisted_sandboxes_require_managed_seed(&[private]));
+}
+
 #[tokio::test]
 async fn new_returns_error_when_loading_persisted_sandboxes_fails() {
     setup();
@@ -729,6 +833,7 @@ fn resume_launch_plan(sandbox_id: SandboxId) -> LaunchPlan {
         Arc::clone(test_paused_state()),
         NewTimeout::None,
         SandboxResources::default(),
+        None,
     )
 }
 
@@ -1066,13 +1171,17 @@ fn create_request(
 
     CreateSandboxRequest {
         source: SandboxLaunchSource::Snapshot(Box::new(RunnableSnapshot::mock())),
+        extra_drives: Vec::new(),
+        extra_drives_in_snapshot: false,
         timeout: timeout_secs.map(Duration::from_secs),
         timeout_action: SandboxTimeoutAction::Pause,
         user_metadata,
         env_vars: None,
         network_policy: SandboxNetworkPolicy::default(),
         custom_extension_params: None,
+        volume_mounts: HashMap::new(),
         auto_resume: false,
+        secure: false,
     }
 }
 
@@ -1105,8 +1214,7 @@ async fn create_sandbox_from_image_uses_fresh_launch_metadata() -> Result<()> {
         ..Default::default()
     });
     let orchestrator =
-        make_orchestrator_with_factory(MockBackendFactory::with_behavior(Arc::clone(&behavior)))
-            .await;
+        make_orchestrator_with_factory(MockBackendFactory::with_behavior(behavior)).await;
     let resources = SandboxResources {
         cpu_count: 2,
         memory_mib: 512,
@@ -1127,13 +1235,17 @@ async fn create_sandbox_from_image_uses_fresh_launch_metadata() -> Result<()> {
                 extra_boot_args: None,
                 image_configs: Box::new(ImageConfigs::new()),
             },
+            extra_drives: Vec::new(),
+            extra_drives_in_snapshot: false,
             timeout: Some(Duration::from_secs(60)),
             timeout_action: SandboxTimeoutAction::Pause,
             user_metadata: None,
             env_vars: None,
             network_policy: SandboxNetworkPolicy::default(),
             custom_extension_params: None,
+            volume_mounts: HashMap::new(),
             auto_resume: false,
+            secure: false,
         })
         .await?;
 
@@ -1157,6 +1269,7 @@ async fn pause_uses_runtime_config_when_source_config_was_evicted() -> Result<()
             root_dir: root_dir.clone(),
             remote_blocks_size_gb: 10,
             capacity_bytes: None,
+            open_evict_idle_secs: 600,
         },
     ));
 
@@ -1230,6 +1343,7 @@ async fn sandbox_network_policy_is_applied_and_persisted() -> Result<()> {
         make_orchestrator_with_factory(MockBackendFactory::with_behavior(Arc::clone(&behavior)))
             .await;
     let initial_policy = SandboxNetworkPolicy::new(
+        false,
         BaseSandboxNetworkPolicy::Deny,
         SandboxNetworkEgressPolicy::new(
             Some(vec!["8.8.8.8".to_string()]),
@@ -1243,11 +1357,17 @@ async fn sandbox_network_policy_is_applied_and_persisted() -> Result<()> {
     assert_eq!(created.network_policy, initial_policy);
 
     let updated_policy = SandboxNetworkPolicy::new(
+        true,
+        BaseSandboxNetworkPolicy::Allow,
+        SandboxNetworkEgressPolicy::new(None, Some(vec!["198.51.100.0/24".to_string()]))?,
+    );
+    let expected_policy = SandboxNetworkPolicy::new(
+        false,
         BaseSandboxNetworkPolicy::Allow,
         SandboxNetworkEgressPolicy::new(None, Some(vec!["198.51.100.0/24".to_string()]))?,
     );
     orchestrator
-        .replace_sandbox_network_policy(created.id, updated_policy.clone())
+        .replace_sandbox_network_policy(created.id, updated_policy)
         .await?;
     assert_eq!(behavior.update_network_calls(), 1);
 
@@ -1255,7 +1375,7 @@ async fn sandbox_network_policy_is_applied_and_persisted() -> Result<()> {
         .get_sandbox(&created.id)
         .await?
         .expect("sandbox metadata should exist");
-    assert_eq!(updated.network_policy, updated_policy);
+    assert_eq!(updated.network_policy, expected_policy);
 
     Ok(())
 }
@@ -1696,6 +1816,110 @@ async fn pause_persistence_failure_rolls_back_to_running() -> Result<()> {
 }
 
 #[tokio::test]
+async fn pause_artifact_root_allocation_failure_restores_running_for_retry() -> Result<()> {
+    setup();
+    let persister = RecordingPersister::default();
+    persister.fail_next(RecordingCall::AllocateArtifactRoot);
+    let runtime_artifacts =
+        RuntimeArtifactSet::from_overlaybd_image_configs(vec![PathBuf::from("runtime/image.json")]);
+    let behavior = Arc::new(MockBehavior::new());
+    behavior.set_runtime_info(SandboxRuntimeInfo {
+        runtime_artifacts: runtime_artifacts.clone(),
+        ..Default::default()
+    });
+    let mut orchestrator = make_orchestrator_without_background_with_factory_and_persister(
+        InMemoryMetadataStore::new(),
+        MockBackendFactory::with_behavior(behavior),
+        persister.clone(),
+    );
+    let image_refs = Arc::new(RecordingRuntimeImageRefs::default());
+    Arc::get_mut(&mut orchestrator)
+        .expect("orchestrator should be uniquely owned")
+        .image_refs = image_refs.clone();
+
+    let created = orchestrator
+        .create_sandbox(create_request(Some(60), &[("team", "pause-allocate-fail")]))
+        .await?;
+    let sandbox_id = created.id;
+
+    let err = orchestrator
+        .pause_sandbox(sandbox_id)
+        .await
+        .expect_err("pause should fail when artifact-root allocation fails");
+    assert!(matches!(
+        err,
+        OrchestratorError::SandboxPersistenceFailed(_)
+    ));
+
+    let running = orchestrator
+        .get_sandbox(&sandbox_id)
+        .await?
+        .expect("metadata should remain after allocation failure");
+    assert_eq!(running.state, SandboxState::Running);
+    assert!(running.paused_state.is_none());
+    assert!(
+        orchestrator
+            .sandboxes
+            .read()
+            .await
+            .contains_key(&sandbox_id),
+        "allocation failure must not detach the runtime handle"
+    );
+    assert_proxy_ready(&orchestrator, &sandbox_id).await?;
+    assert_metrics_values(
+        &orchestrator,
+        1,
+        0,
+        1,
+        0,
+        created.resources.cpu_count,
+        created.resources.memory_mib,
+    )
+    .await;
+    assert_eq!(
+        image_refs.pinned(),
+        vec![
+            (
+                RuntimeImageOwner::StartingSandbox(sandbox_id),
+                RuntimeArtifactSet::empty(),
+            ),
+            (
+                RuntimeImageOwner::PausedSandbox(sandbox_id),
+                runtime_artifacts.clone(),
+            ),
+        ]
+    );
+    assert_eq!(
+        image_refs.unpinned(),
+        vec![
+            RuntimeImageOwner::StartingSandbox(sandbox_id),
+            RuntimeImageOwner::PausedSandbox(sandbox_id),
+        ]
+    );
+    assert_eq!(persister.calls(), vec![RecordingCall::AllocateArtifactRoot]);
+
+    orchestrator.pause_sandbox(sandbox_id).await?;
+    let paused = orchestrator
+        .get_sandbox(&sandbox_id)
+        .await?
+        .expect("metadata should remain after retry");
+    assert_eq!(paused.state, SandboxState::Paused);
+    assert!(paused.paused_state.is_some());
+    assert_proxy_paused(&orchestrator, &sandbox_id).await?;
+    assert_eq!(
+        persister.calls(),
+        vec![
+            RecordingCall::AllocateArtifactRoot,
+            RecordingCall::AllocateArtifactRoot,
+            RecordingCall::PersistPaused,
+        ]
+    );
+
+    orchestrator.delete_sandbox(sandbox_id).await?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn capture_snapshot_returns_snapshot_and_preserves_running_sandbox() -> Result<()> {
     setup();
     let orchestrator = make_orchestrator().await;
@@ -1710,7 +1934,7 @@ async fn capture_snapshot_returns_snapshot_and_preserves_running_sandbox() -> Re
     assert!(
         result
             .captured_snapshot
-            .downcast_ref::<crate::sandbox::mock::MockCapturedSnapshot>()
+            .downcast_artifacts_ref::<crate::sandbox::mock::MockCapturedSnapshot>()
             .is_some(),
         "capture_snapshot should return the backend-provided snapshot payload"
     );
@@ -1780,7 +2004,7 @@ async fn capture_snapshot_recoverable_failure_rolls_back_to_running_and_allows_r
     assert!(
         retry
             .captured_snapshot
-            .downcast_ref::<crate::sandbox::mock::MockCapturedSnapshot>()
+            .downcast_artifacts_ref::<crate::sandbox::mock::MockCapturedSnapshot>()
             .is_some(),
         "retry should produce a captured snapshot"
     );
@@ -2204,12 +2428,17 @@ async fn orchestrator_concurrent_delete_calls_are_idempotent() -> Result<()> {
         MockOperation::Stop,
         MockAction::SucceedAfter(Duration::from_millis(200)),
     );
+    let stopping = Arc::new(tokio::sync::Notify::new());
+    let notify = stopping.clone();
+    behavior.set_on_operation(MockOperation::Stop, Arc::new(move || notify.notify_one()));
     let orchestrator =
-        make_orchestrator_with_factory(MockBackendFactory::with_behavior(behavior)).await;
+        make_orchestrator_with_factory(MockBackendFactory::with_behavior(behavior.clone())).await;
     let case_id = Uuid::now_v7().to_string();
-    let created = orchestrator
-        .create_sandbox(create_request(Some(60), &[("case_id", case_id.as_str())]))
-        .await?;
+    let mut request = create_request(Some(60), &[("case_id", case_id.as_str())]);
+    request
+        .volume_mounts
+        .insert("/data".to_owned(), "volume".to_owned());
+    let created = orchestrator.create_sandbox(request).await?;
     let sandbox_id = created.id;
     assert_metrics_values(
         &orchestrator,
@@ -2222,6 +2451,17 @@ async fn orchestrator_concurrent_delete_calls_are_idempotent() -> Result<()> {
     )
     .await;
 
+    // Cancel the first request while stop is pending. Its owned cleanup must
+    // finish, and other deleters must not remove metadata in the meantime.
+    let first = {
+        let orchestrator = orchestrator.clone();
+        tokio::spawn(async move { orchestrator.delete_sandbox(sandbox_id).await })
+    };
+    tokio::time::timeout(Duration::from_secs(2), stopping.notified())
+        .await
+        .unwrap();
+    first.abort();
+
     // Spawn 3 concurrent delete calls.
     const N: usize = 3;
     let handles: Vec<_> = (0..N)
@@ -2232,6 +2472,11 @@ async fn orchestrator_concurrent_delete_calls_are_idempotent() -> Result<()> {
         })
         .collect();
 
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert_eq!(
+        orchestrator.get_sandbox(&sandbox_id).await?.unwrap().state,
+        SandboxState::Killing
+    );
     for (i, handle) in handles.into_iter().enumerate() {
         let outcome = handle
             .await
@@ -2252,6 +2497,7 @@ async fn orchestrator_concurrent_delete_calls_are_idempotent() -> Result<()> {
     );
     assert_metrics_values(&orchestrator, 1, 0, 0, 0, 0, 0).await;
     assert_proxy_not_found(&orchestrator, &sandbox_id).await?;
+    assert_eq!(behavior.stop_calls(), 1);
 
     Ok(())
 }
@@ -2489,8 +2735,7 @@ async fn orchestrator_list_empty_returns_empty() -> Result<()> {
     let filtered = orchestrator
         .list_sandboxes_filtered(SandboxListFilter {
             states: Some(vec![SandboxState::Running]),
-            excluded_states: None,
-            user_metadata: None,
+            ..SandboxListFilter::matches_all()
         })
         .await?;
     assert!(
@@ -2498,6 +2743,443 @@ async fn orchestrator_list_empty_returns_empty() -> Result<()> {
         "empty store should return empty filtered sandbox list"
     );
 
+    Ok(())
+}
+
+#[tokio::test]
+async fn volume_deletion_stop_failure_preserves_runtime_for_retry() -> Result<()> {
+    for builder in [false, true] {
+        let behavior = Arc::new(MockBehavior::new());
+        for _ in 0..2 {
+            behavior.push_action(
+                MockOperation::Stop,
+                MockAction::Fail {
+                    message: "stop failed".to_owned(),
+                },
+            );
+        }
+        let thawed = Arc::new(AtomicBool::new(false));
+        let thawed_hook = thawed.clone();
+        behavior.set_on_operation(
+            MockOperation::ThawVolumes,
+            Arc::new(move || {
+                thawed_hook.store(true, Ordering::SeqCst);
+            }),
+        );
+        let orchestrator =
+            make_orchestrator_with_factory(MockBackendFactory::with_behavior(behavior)).await;
+        let mut request = create_request(Some(60), &[]);
+        request
+            .volume_mounts
+            .insert("/data".to_owned(), "volume".to_owned());
+        let id = if builder {
+            orchestrator
+                .create_template_builder(SandboxId::new(), request)
+                .await?
+                .id
+        } else {
+            orchestrator.create_sandbox(request).await?.id
+        };
+        assert!(orchestrator.delete_sandbox(id).await.is_err());
+        assert!(!thawed.load(Ordering::SeqCst));
+        assert_eq!(
+            orchestrator
+                .get_sandbox(&id)
+                .await?
+                .expect("Killing record")
+                .state,
+            SandboxState::Killing
+        );
+        assert!(orchestrator.sandboxes.read().await.get(&id).is_some());
+        assert!(orchestrator.delete_sandbox(id).await.is_err());
+        assert_eq!(
+            orchestrator
+                .get_sandbox(&id)
+                .await?
+                .expect("Killing record")
+                .state,
+            SandboxState::Killing
+        );
+        orchestrator.delete_sandbox(id).await?;
+        assert!(orchestrator.get_sandbox(&id).await?.is_none());
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn volume_deletion_capture_failure_preserves_runtime() -> Result<()> {
+    let behavior = Arc::new(MockBehavior::new());
+    behavior.push_action(
+        MockOperation::SnapshotVolumes,
+        MockAction::Fail {
+            message: "freeze or seal failed".to_owned(),
+        },
+    );
+    let orchestrator =
+        make_orchestrator_with_factory(MockBackendFactory::with_behavior(behavior.clone())).await;
+    let mut request = create_request(Some(60), &[]);
+    request
+        .volume_mounts
+        .insert("/data".to_owned(), "volume".to_owned());
+    let sandbox = orchestrator.create_sandbox(request).await?;
+    let result = orchestrator.delete_sandbox(sandbox.id).await;
+    assert!(result.is_err());
+    assert_eq!(behavior.stop_calls(), 0);
+    assert_eq!(
+        orchestrator.get_sandbox(&sandbox.id).await?.unwrap().state,
+        SandboxState::Running
+    );
+    assert!(matches!(
+        orchestrator.proxy_lookup_for(&sandbox.id).await?,
+        ProxyLookupResult::Ready(_)
+    ));
+    orchestrator.delete_sandbox(sandbox.id).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn volume_deletion_publication_and_terminal_cleanup_failures_are_retryable(
+) -> anyhow::Result<()> {
+    use crate::snapshot::backends::{PosixFsBackend, PosixFsBackendConfig};
+    use crate::volume::{VolumeCatalog, VolumeMode, VolumeRecord, VolumeStatus};
+
+    let temp = TempDir::new()?;
+    let backend = PosixFsBackend::new(PosixFsBackendConfig {
+        root: temp.path().join("repository"),
+        cache_root: Some(temp.path().join("cache")),
+        runtime_cache_root: Some(temp.path().join("runtime")),
+    })?;
+    let repository = backend.repository();
+    let volumes = Arc::new(
+        VolumeManager::open_with_repository(temp.path().join("volumes"), repository.clone())
+            .await?,
+    );
+    let behavior = Arc::new(MockBehavior::new());
+    let thawed = Arc::new(AtomicBool::new(false));
+    let thawed_hook = thawed.clone();
+    behavior.set_on_operation(
+        MockOperation::ThawVolumes,
+        Arc::new(move || {
+            thawed_hook.store(true, Ordering::SeqCst);
+        }),
+    );
+    let orchestrator = TestOrchestrator::new_inner_with_volumes(
+        InMemoryMetadataStore::new(),
+        MockBackendFactory::with_behavior(behavior.clone()),
+        DisabledSandboxPersister,
+        test_runtime_image_refs(),
+        Some(volumes.clone()),
+    )
+    .await?;
+    let sandbox = orchestrator
+        .create_sandbox(create_request(Some(60), &[]))
+        .await?;
+    let volume = VolumeRecord {
+        id: "vol_missing_backing".to_owned(),
+        name: "missing-backing".to_owned(),
+        mode: VolumeMode::Exclusive,
+        size_mb: 1024,
+        status: VolumeStatus::Ready,
+        reserved_by_sandbox_id: Some(sandbox.id.to_string()),
+        backing_image_config: None,
+        backing_layers: Vec::new(),
+        read_only_mounts: Vec::new(),
+        deleting: false,
+    };
+    repository.create_volume(volume.clone()).await?;
+    let record_path = temp
+        .path()
+        .join("repository/volumes/records")
+        .join(format!("{}.json", volume.id));
+    let owner = sandbox.id.to_string();
+    orchestrator
+        .store
+        .update_if_state(&sandbox.id, &[SandboxState::Running], |metadata| {
+            metadata
+                .volume_mounts
+                .insert("/cache".to_owned(), volume.id.clone());
+        })
+        .await?;
+    let deleted = orchestrator.delete_sandbox(sandbox.id).await;
+    let record = volumes.get(&volume.id).await?;
+    assert_eq!(record.status, VolumeStatus::Failed);
+    assert!(deleted.is_err());
+    assert!(thawed.load(Ordering::SeqCst));
+    assert_eq!(behavior.stop_calls(), 0);
+    assert_eq!(
+        orchestrator.get_sandbox(&sandbox.id).await?.unwrap().state,
+        SandboxState::Running
+    );
+    assert!(matches!(
+        orchestrator.proxy_lookup_for(&sandbox.id).await?,
+        ProxyLookupResult::Ready(_)
+    ));
+    assert!(orchestrator.store.get(&sandbox.id).await?.is_some());
+    assert_eq!(
+        record.reserved_by_sandbox_id.as_deref(),
+        Some(sandbox.id.to_string().as_str())
+    );
+    // A subsequent terminal capture must not publish the incomplete backing.
+    // Fail catalog access after stop to exercise cleanup retry without a runtime.
+    behavior.push_action(
+        MockOperation::SnapshotVolumes,
+        MockAction::FailTerminal {
+            message: "incomplete restack".to_owned(),
+        },
+    );
+    let saved_path = record_path.with_extension("saved");
+    let record_to_hide = record_path.clone();
+    let saved_record = saved_path.clone();
+    behavior.set_on_operation(
+        MockOperation::Stop,
+        Arc::new(move || {
+            let record: VolumeRecord =
+                serde_json::from_slice(&std::fs::read(&record_to_hide).unwrap()).unwrap();
+            assert_eq!(
+                record.reserved_by_sandbox_id.as_deref(),
+                Some(owner.as_str()),
+                "ownership must remain held until stop completes"
+            );
+            std::fs::rename(&record_to_hide, &saved_record).unwrap();
+        }),
+    );
+    assert!(orchestrator.delete_sandbox(sandbox.id).await.is_err());
+    assert_eq!(
+        orchestrator.get_sandbox(&sandbox.id).await?.unwrap().state,
+        SandboxState::Killing
+    );
+    assert!(orchestrator
+        .sandboxes
+        .read()
+        .await
+        .get(&sandbox.id)
+        .is_none());
+    assert_eq!(behavior.stop_calls(), 1);
+    std::fs::rename(saved_path, record_path)?;
+    assert_eq!(
+        volumes.get(&volume.id).await?.reserved_by_sandbox_id,
+        Some(sandbox.id.to_string())
+    );
+    orchestrator.delete_sandbox(sandbox.id).await?;
+    assert_eq!(behavior.stop_calls(), 1, "cleanup must not stop twice");
+    let record = volumes.get(&volume.id).await?;
+    assert_eq!(record.status, VolumeStatus::Failed);
+    assert!(record.reserved_by_sandbox_id.is_none());
+    assert!(orchestrator.get_sandbox(&sandbox.id).await?.is_none());
+    Ok(())
+}
+
+#[tokio::test]
+async fn buildkit_workers_are_hidden_but_keep_scheduler_bindings() -> Result<()> {
+    let orchestrator = make_orchestrator().await;
+    let id = SandboxId::new();
+    orchestrator.register_template_build(id).await;
+    assert_eq!(orchestrator.list_sandbox_ids().await?, vec![id]);
+    let metadata = orchestrator
+        .create_template_builder(id, create_request(Some(60), &[]))
+        .await?;
+    assert!(metadata.template_builder);
+    assert_eq!(orchestrator.list_sandbox_ids().await?, vec![id]);
+    assert!(orchestrator.list_sandboxes().await?.is_empty());
+    assert!(orchestrator
+        .list_sandboxes_filtered(SandboxListFilter::matches_all())
+        .await?
+        .is_empty());
+    orchestrator.delete_sandbox(id).await?;
+    assert_eq!(orchestrator.list_sandbox_ids().await?, vec![id]);
+    orchestrator.unregister_template_build(id).await;
+    assert!(orchestrator.list_sandbox_ids().await?.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn buildkit_worker_shutdown_discards_vm_state() -> Result<()> {
+    let behavior = Arc::new(MockBehavior::new());
+    behavior.set_on_operation(
+        MockOperation::Pause,
+        Arc::new(|| panic!("disposable workers must not pause")),
+    );
+    let orchestrator = make_orchestrator_without_background_with_factory(
+        InMemoryMetadataStore::new(),
+        MockBackendFactory::with_behavior(behavior.clone()),
+    );
+    let mut request = create_request(Some(60), &[]);
+    request
+        .volume_mounts
+        .insert("/var/lib/buildkit".to_owned(), "cache".to_owned());
+    let id = SandboxId::new();
+    orchestrator.create_template_builder(id, request).await?;
+    orchestrator.shutdown().await?;
+    assert!(orchestrator.get_sandbox(&id).await?.is_none());
+    assert_eq!(behavior.stop_calls(), 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn buildkit_worker_seals_before_stop_without_pause() -> Result<()> {
+    let behavior = Arc::new(MockBehavior::new());
+    let calls = Arc::new(StdMutex::new(Vec::new()));
+    for operation in [
+        MockOperation::Stop,
+        MockOperation::SnapshotVolumes,
+        MockOperation::Pause,
+    ] {
+        let calls = calls.clone();
+        behavior.set_on_operation(
+            operation,
+            Arc::new(move || {
+                calls.lock().unwrap().push(operation);
+            }),
+        );
+    }
+    let orchestrator =
+        make_orchestrator_with_factory(MockBackendFactory::with_behavior(behavior)).await;
+    let mut request = create_request(Some(60), &[]);
+    request
+        .volume_mounts
+        .insert("/var/lib/buildkit".to_owned(), "cache".to_owned());
+    let metadata = orchestrator
+        .create_template_builder(SandboxId::new(), request)
+        .await?;
+    let id = metadata.id;
+    orchestrator.delete_sandbox(id).await?;
+    assert_eq!(
+        *calls.lock().unwrap(),
+        vec![MockOperation::SnapshotVolumes, MockOperation::Stop]
+    );
+    assert!(orchestrator.get_sandbox(&id).await?.is_none());
+    assert!(orchestrator.sandboxes.read().await.get(&id).is_none());
+    Ok(())
+}
+
+#[tokio::test]
+async fn buildkit_worker_eviction_skips_vm_snapshot() -> Result<()> {
+    let behavior = Arc::new(MockBehavior::new());
+    behavior.set_on_operation(
+        MockOperation::Pause,
+        Arc::new(|| panic!("deletion must not capture VM state")),
+    );
+    let orchestrator = make_orchestrator_without_background_with_factory(
+        InMemoryMetadataStore::new(),
+        MockBackendFactory::with_behavior(behavior.clone()),
+    );
+    let mut request = create_request(Some(60), &[]);
+    request.timeout_action = SandboxTimeoutAction::Delete;
+    request
+        .volume_mounts
+        .insert("/var/lib/buildkit".to_owned(), "cache".to_owned());
+    let metadata = orchestrator
+        .create_template_builder(SandboxId::new(), request)
+        .await?;
+    let id = metadata.id;
+    orchestrator
+        .store
+        .update_if_state(&id, &[SandboxState::Running], |metadata| {
+            metadata.expires_at = Some(SystemTime::now() - Duration::from_secs(1));
+        })
+        .await?;
+    assert_eq!(orchestrator.evict_expired_sandboxes().await?, vec![id]);
+    assert_eq!(behavior.stop_calls(), 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn buildkit_worker_capture_failure_discards_optional_cache() -> Result<()> {
+    let behavior = Arc::new(MockBehavior::new());
+    behavior.push_action(
+        MockOperation::SnapshotVolumes,
+        MockAction::Fail {
+            message: "freeze or seal failed".to_owned(),
+        },
+    );
+    let orchestrator =
+        make_orchestrator_with_factory(MockBackendFactory::with_behavior(behavior.clone())).await;
+    let mut request = create_request(Some(60), &[]);
+    request
+        .volume_mounts
+        .insert("/data".to_owned(), "volume".to_owned());
+    let sandbox = orchestrator
+        .create_template_builder(SandboxId::new(), request)
+        .await?;
+    let result = orchestrator.delete_sandbox(sandbox.id).await;
+    result?;
+    assert_eq!(behavior.stop_calls(), 1);
+    assert!(orchestrator.get_sandbox(&sandbox.id).await?.is_none());
+    Ok(())
+}
+
+#[tokio::test]
+async fn buildkit_cache_publication_failure_releases_worker_after_stop() -> anyhow::Result<()> {
+    use crate::snapshot::backends::{PosixFsBackend, PosixFsBackendConfig};
+    use crate::volume::{VolumeCatalog, VolumeMode, VolumeRecord, VolumeStatus};
+
+    let temp = TempDir::new()?;
+    let backend = PosixFsBackend::new(PosixFsBackendConfig {
+        root: temp.path().join("repository"),
+        cache_root: Some(temp.path().join("cache")),
+        runtime_cache_root: Some(temp.path().join("runtime")),
+    })?;
+    let repository = backend.repository();
+    let volumes = Arc::new(
+        VolumeManager::open_with_repository(temp.path().join("volumes"), repository.clone())
+            .await?,
+    );
+    let behavior = Arc::new(MockBehavior::new());
+    let orchestrator = TestOrchestrator::new_inner_with_volumes(
+        InMemoryMetadataStore::new(),
+        MockBackendFactory::with_behavior(behavior.clone()),
+        DisabledSandboxPersister,
+        test_runtime_image_refs(),
+        Some(volumes.clone()),
+    )
+    .await?;
+    let sandbox = orchestrator
+        .create_template_builder(SandboxId::new(), create_request(Some(60), &[]))
+        .await?;
+    let volume = VolumeRecord {
+        id: "vol_missing_backing".to_owned(),
+        name: "missing-backing".to_owned(),
+        mode: VolumeMode::Exclusive,
+        size_mb: 1024,
+        status: VolumeStatus::Ready,
+        reserved_by_sandbox_id: Some(sandbox.id.to_string()),
+        backing_image_config: None,
+        backing_layers: Vec::new(),
+        read_only_mounts: Vec::new(),
+        deleting: false,
+    };
+    repository.create_volume(volume.clone()).await?;
+    let record_path = temp
+        .path()
+        .join("repository/volumes/records")
+        .join(format!("{}.json", volume.id));
+    let owner = sandbox.id.to_string();
+    behavior.set_on_operation(
+        MockOperation::Stop,
+        Arc::new(move || {
+            let record: VolumeRecord =
+                serde_json::from_slice(&std::fs::read(&record_path).unwrap()).unwrap();
+            assert_eq!(
+                record.reserved_by_sandbox_id.as_deref(),
+                Some(owner.as_str()),
+                "ownership must remain held until stop completes"
+            );
+        }),
+    );
+    orchestrator
+        .store
+        .update_if_state(&sandbox.id, &[SandboxState::Running], |metadata| {
+            metadata
+                .volume_mounts
+                .insert("/cache".to_owned(), volume.id.clone());
+        })
+        .await?;
+    let deleted = orchestrator.delete_sandbox(sandbox.id).await;
+    let record = volumes.get(&volume.id).await?;
+    assert_eq!(record.status, VolumeStatus::Failed);
+    deleted?;
+    assert!(orchestrator.store.get(&sandbox.id).await?.is_none());
+    assert!(record.reserved_by_sandbox_id.is_none());
     Ok(())
 }
 
@@ -2720,6 +3402,536 @@ async fn auto_evict_sandboxes_skips_non_running_and_non_expired_and_continues_on
     Ok(())
 }
 
+#[tokio::test(start_paused = true)]
+async fn auto_evict_waits_for_startup_image_reconciliation() -> anyhow::Result<()> {
+    #[derive(Debug)]
+    struct StartupImageRefs {
+        fail_pin: bool,
+        fail_reconcile: bool,
+        released: tokio::sync::Notify,
+        startup_finished: AtomicBool,
+        maintenance_runs: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl RuntimeImageRefs for StartupImageRefs {
+        async fn pin(
+            &self,
+            _owner: RuntimeImageOwner,
+            _artifacts: RuntimeArtifactSet,
+        ) -> crate::image::ImageResult<()> {
+            let interval = ConfigManager::global_config()
+                .orchestrator
+                .auto_evict_interval_ms;
+            tokio::time::sleep(Duration::from_millis(interval) * 2).await;
+            if self.fail_pin {
+                self.startup_finished.store(true, Ordering::SeqCst);
+                return Err(anyhow::anyhow!("paused image protection unavailable").into());
+            }
+            Ok(())
+        }
+
+        async fn unpin_best_effort(&self, _owner: RuntimeImageOwner) {
+            assert!(self.startup_finished.load(Ordering::SeqCst));
+            self.released.notify_one();
+        }
+
+        async fn reconcile_paused(
+            &self,
+            _live_paused: &[SandboxId],
+        ) -> crate::image::ImageResult<()> {
+            self.startup_finished.store(true, Ordering::SeqCst);
+            if self.fail_reconcile {
+                return Err(anyhow::anyhow!("paused image reconciliation unavailable").into());
+            }
+            Ok(())
+        }
+
+        async fn maintain_running(
+            &self,
+            _running: Vec<(SandboxId, RuntimeArtifactSet)>,
+        ) -> anyhow::Result<()> {
+            assert!(self.startup_finished.load(Ordering::SeqCst));
+            self.maintenance_runs.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    setup();
+    let config = ConfigManager::global_config();
+    assert!(config.image.cache.gc_schedule().enabled);
+    for (fail_pin, fail_reconcile) in [(true, false), (false, true), (false, false)] {
+        let temp = TempDir::new()?;
+        let persister = FileBackedSandboxPersister::new_for_test(temp.path().to_path_buf());
+        let metadata = SandboxMetadata {
+            state: SandboxState::Paused,
+            timeout_action: SandboxTimeoutAction::Delete,
+            expires_at: Some(std::time::UNIX_EPOCH),
+            paused_state: Some(test_paused_state().clone()),
+            ..Default::default()
+        };
+        let artifact_root = persister
+            .allocate_artifact_root(&metadata.id)
+            .await?
+            .unwrap();
+        persister
+            .persist_paused(
+                &metadata,
+                Some(&artifact_root),
+                test_paused_state().as_ref(),
+            )
+            .await?;
+        let image_refs = Arc::new(StartupImageRefs {
+            fail_pin,
+            fail_reconcile,
+            released: tokio::sync::Notify::new(),
+            startup_finished: AtomicBool::new(false),
+            maintenance_runs: AtomicUsize::new(0),
+        });
+        let orchestrator = Orchestrator::new_inner(
+            InMemoryMetadataStore::new(),
+            MockBackendFactory::new(),
+            persister,
+            image_refs.clone(),
+        )
+        .await?;
+
+        tokio::time::sleep(Duration::from_millis(config.orchestrator.auto_evict_interval_ms) * 2)
+            .await;
+
+        tokio::time::timeout(Duration::from_secs(10), image_refs.released.notified())
+            .await
+            .expect("expiry must finish cleanup after either reconciliation outcome");
+        assert!(orchestrator.get_sandbox(&metadata.id).await?.is_none());
+        assert!(!artifact_root.exists());
+        assert!(orchestrator
+            .persister
+            .load_all(&MockBackendFactory::new())
+            .await?
+            .is_empty());
+        assert_eq!(
+            image_refs.maintenance_runs.load(Ordering::SeqCst) > 0,
+            !fail_pin && !fail_reconcile,
+            "image maintenance must stay disabled after a reconciliation failure"
+        );
+        orchestrator.shutdown().await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn auto_evict_deletes_paused_sandbox_and_its_persisted_state() -> Result<()> {
+    setup();
+    let persister = RecordingPersister::default();
+    let orchestrator = make_orchestrator_without_background_with_factory_and_persister(
+        InMemoryMetadataStore::new(),
+        MockBackendFactory::new(),
+        persister.clone(),
+    );
+    let mut request = create_request(Some(60), &[]);
+    request.timeout_action = SandboxTimeoutAction::Delete;
+    let created = orchestrator.create_sandbox(request).await?;
+    orchestrator.pause_sandbox(created.id).await?;
+    persister.clear_calls();
+
+    assert!(orchestrator.evict_expired_sandboxes().await?.is_empty());
+    assert!(persister.calls().is_empty());
+    orchestrator
+        .store
+        .update_if_state(&created.id, &[SandboxState::Paused], |metadata| {
+            metadata.expires_at = Some(std::time::UNIX_EPOCH);
+        })
+        .await?;
+
+    assert_eq!(
+        orchestrator.evict_expired_sandboxes().await?,
+        vec![created.id]
+    );
+    assert!(orchestrator.get_sandbox(&created.id).await?.is_none());
+    assert_eq!(
+        persister.calls(),
+        vec![RecordingCall::DeleteRecordAndArtifacts]
+    );
+    assert!(orchestrator.evict_expired_sandboxes().await?.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn auto_evict_retains_paused_sandboxes_without_delete_deadline() -> Result<()> {
+    setup();
+    let store = InMemoryMetadataStore::new();
+    let paused_id = SandboxId::new();
+    let unlimited_id = SandboxId::new();
+    let capturing_id = SandboxId::new();
+    for (id, state, timeout_action, expires_at) in [
+        (
+            paused_id,
+            SandboxState::Paused,
+            SandboxTimeoutAction::Pause,
+            Some(std::time::UNIX_EPOCH),
+        ),
+        (
+            unlimited_id,
+            SandboxState::Paused,
+            SandboxTimeoutAction::Delete,
+            None,
+        ),
+        (
+            capturing_id,
+            SandboxState::Snapshotting,
+            SandboxTimeoutAction::Delete,
+            Some(std::time::UNIX_EPOCH),
+        ),
+    ] {
+        store
+            .add(SandboxMetadata {
+                id,
+                state,
+                timeout_action,
+                expires_at,
+                ..Default::default()
+            })
+            .await?;
+    }
+    let orchestrator = make_orchestrator_without_background(store);
+
+    assert!(orchestrator.evict_expired_sandboxes().await?.is_empty());
+    assert_eq!(
+        orchestrator.get_sandbox(&paused_id).await?.unwrap().state,
+        SandboxState::Paused
+    );
+    assert_eq!(
+        orchestrator
+            .get_sandbox(&unlimited_id)
+            .await?
+            .unwrap()
+            .state,
+        SandboxState::Paused
+    );
+    assert_eq!(
+        orchestrator
+            .get_sandbox(&capturing_id)
+            .await?
+            .unwrap()
+            .state,
+        SandboxState::Snapshotting
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn resume_wins_against_inflight_auto_evict_of_paused_sandbox() -> Result<()> {
+    setup();
+    let control = Arc::new(ScriptedStoreControl::default());
+    let orchestrator = make_orchestrator_without_background(ScriptedStore::new(control.clone()));
+    let mut request = create_request(Some(60), &[]);
+    request.timeout_action = SandboxTimeoutAction::Delete;
+    let created = orchestrator.create_sandbox(request).await?;
+    orchestrator.pause_sandbox(created.id).await?;
+    orchestrator
+        .store
+        .update_if_state(&created.id, &[SandboxState::Paused], |metadata| {
+            metadata.expires_at = Some(std::time::UNIX_EPOCH);
+        })
+        .await?;
+
+    let gate = StoreListGate::new();
+    control.set_list_gate(gate.clone());
+    let eviction = tokio::spawn({
+        let orchestrator = orchestrator.clone();
+        async move { orchestrator.evict_expired_sandboxes().await }
+    });
+    gate.listed.wait().await;
+    orchestrator
+        .resume_sandbox(created.id, NewTimeout::Set(Duration::from_secs(60)))
+        .await?;
+    gate.release.wait().await;
+
+    assert!(eviction.await.unwrap()?.is_empty());
+    assert_eq!(
+        orchestrator.get_sandbox(&created.id).await?.unwrap().state,
+        SandboxState::Running
+    );
+    assert_proxy_ready(&orchestrator, &created.id).await?;
+    orchestrator.delete_sandbox(created.id).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn auto_evict_revalidates_expiry_after_listing() -> Result<()> {
+    setup();
+
+    for (state, timeout_action) in [
+        (SandboxState::Running, SandboxTimeoutAction::Pause),
+        (SandboxState::Running, SandboxTimeoutAction::Delete),
+        (SandboxState::Paused, SandboxTimeoutAction::Delete),
+    ] {
+        let cutoff = std::time::SystemTime::now();
+        let sandbox_id = SandboxId::new();
+        // Inject a renewal immediately before auto-eviction's first metadata
+        // CAS, after list_expired has returned its stale candidate.
+        let store = RaceBeforeUpdateStore::new(Duration::from_secs(60));
+        store
+            .add(SandboxMetadata {
+                id: sandbox_id,
+                state,
+                created_at: cutoff,
+                timeout: Some(Duration::from_secs(1)),
+                expires_at: cutoff.checked_sub(Duration::from_secs(1)),
+                timeout_action,
+                ..Default::default()
+            })
+            .await?;
+
+        let orchestrator = make_orchestrator_without_background(store);
+        let evicted = orchestrator.evict_expired_sandboxes().await?;
+        assert!(
+            evicted.is_empty(),
+            "renewed sandbox must not be reported as evicted for {timeout_action:?}"
+        );
+
+        let metadata = orchestrator
+            .get_sandbox(&sandbox_id)
+            .await?
+            .expect("renewed sandbox metadata should remain");
+        assert_eq!(metadata.state, state);
+        assert_eq!(metadata.timeout, Some(Duration::from_secs(60)));
+        assert!(!metadata.is_expired(std::time::SystemTime::now()));
+    }
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn keep_alive_success_wins_against_inflight_auto_evict() -> Result<()> {
+    setup();
+
+    let control = Arc::new(ScriptedStoreControl::default());
+    let orchestrator = make_orchestrator_without_background(ScriptedStore::new(control.clone()));
+    let mut sandbox_ids = Vec::new();
+
+    for timeout_action in [SandboxTimeoutAction::Pause, SandboxTimeoutAction::Delete] {
+        let mut request = create_request(Some(60), &[]);
+        request.timeout_action = timeout_action;
+        let created = orchestrator.create_sandbox(request).await?;
+        orchestrator
+            .store
+            .update_if_state(&created.id, &[SandboxState::Running], |metadata| {
+                metadata.timeout = Some(Duration::from_secs(1));
+                metadata.expires_at =
+                    std::time::SystemTime::now().checked_sub(Duration::from_secs(1));
+            })
+            .await?;
+        sandbox_ids.push(created.id);
+    }
+
+    let gate = StoreListGate::new();
+    control.set_list_gate(gate.clone());
+    let eviction = tokio::spawn({
+        let orchestrator = orchestrator.clone();
+        async move { orchestrator.evict_expired_sandboxes().await }
+    });
+
+    tokio::time::timeout(Duration::from_secs(5), gate.listed.wait())
+        .await
+        .expect("auto-eviction should capture the expired metadata snapshot");
+
+    for sandbox_id in &sandbox_ids {
+        let renewed = orchestrator
+            .keep_alive_for(*sandbox_id, Some(Duration::from_secs(60)), true)
+            .await?
+            .expect("keep-alive should acknowledge the running sandbox renewal");
+        assert_eq!(renewed.state, SandboxState::Running);
+        assert!(!renewed.is_expired(std::time::SystemTime::now()));
+    }
+
+    tokio::time::timeout(Duration::from_secs(5), gate.release.wait())
+        .await
+        .expect("auto-eviction release barrier should complete");
+    let evicted = tokio::time::timeout(Duration::from_secs(5), eviction)
+        .await
+        .expect("auto-eviction should finish after release")
+        .expect("auto-eviction task should not panic")?;
+    assert!(
+        evicted.is_empty(),
+        "sandboxes renewed after listing must not be evicted"
+    );
+
+    for sandbox_id in sandbox_ids {
+        let metadata = orchestrator
+            .get_sandbox(&sandbox_id)
+            .await?
+            .expect("renewed sandbox metadata should remain");
+        assert_eq!(metadata.state, SandboxState::Running);
+        assert_eq!(metadata.timeout, Some(Duration::from_secs(60)));
+        assert!(!metadata.is_expired(std::time::SystemTime::now()));
+        assert_proxy_ready(&orchestrator, &sandbox_id).await?;
+        orchestrator.delete_sandbox(sandbox_id).await?;
+    }
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn auto_evict_revalidates_later_candidate_after_prior_claim() -> Result<()> {
+    setup();
+
+    for renewed_action in [SandboxTimeoutAction::Pause, SandboxTimeoutAction::Delete] {
+        let control = Arc::new(ScriptedStoreControl::default());
+        let orchestrator =
+            make_orchestrator_without_background(ScriptedStore::new(control.clone()));
+
+        let mut first_request = create_request(Some(60), &[]);
+        first_request.timeout_action = SandboxTimeoutAction::Delete;
+        let first = orchestrator.create_sandbox(first_request).await?;
+
+        let mut renewed_request = create_request(Some(60), &[]);
+        renewed_request.timeout_action = renewed_action;
+        let renewed = orchestrator.create_sandbox(renewed_request).await?;
+
+        let cutoff = std::time::SystemTime::now();
+        for (sandbox_id, age) in [(first.id, 2), (renewed.id, 1)] {
+            orchestrator
+                .store
+                .update_if_state(&sandbox_id, &[SandboxState::Running], |metadata| {
+                    metadata.timeout = Some(Duration::from_secs(1));
+                    metadata.expires_at = cutoff.checked_sub(Duration::from_secs(age));
+                })
+                .await?;
+        }
+
+        let gate = StoreClaimGate::new();
+        control.set_claim_gate(gate.clone());
+        let eviction = tokio::spawn({
+            let orchestrator = orchestrator.clone();
+            async move { orchestrator.evict_expired_sandboxes().await }
+        });
+
+        tokio::time::timeout(Duration::from_secs(5), gate.claimed.wait())
+            .await
+            .expect("auto-eviction should claim the first expired sandbox");
+        let first_metadata = orchestrator
+            .get_sandbox(&first.id)
+            .await?
+            .expect("first sandbox should still exist while delete is blocked");
+        assert_eq!(first_metadata.state, SandboxState::Killing);
+
+        orchestrator
+            .keep_alive_for(renewed.id, Some(Duration::from_secs(60)), true)
+            .await?
+            .expect("later stale candidate should be renewed while the first delete is blocked");
+
+        tokio::time::timeout(Duration::from_secs(5), gate.release.wait())
+            .await
+            .expect("first auto-eviction release barrier should complete");
+        let evicted = tokio::time::timeout(Duration::from_secs(5), eviction)
+            .await
+            .expect("auto-eviction batch should finish after release")
+            .expect("auto-eviction task should not panic")?;
+        assert_eq!(evicted, vec![first.id]);
+
+        let renewed_metadata = orchestrator
+            .get_sandbox(&renewed.id)
+            .await?
+            .expect("renewed later candidate should remain");
+        assert_eq!(renewed_metadata.state, SandboxState::Running);
+        assert_eq!(renewed_metadata.timeout, Some(Duration::from_secs(60)));
+        assert!(!renewed_metadata.is_expired(std::time::SystemTime::now()));
+        assert_proxy_ready(&orchestrator, &renewed.id).await?;
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            orchestrator.delete_sandbox(renewed.id),
+        )
+        .await
+        .expect("renewed sandbox cleanup should not block on the consumed claim gate")?;
+    }
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn auto_evict_claim_prevents_late_keep_alive_success() -> Result<()> {
+    setup();
+
+    for (timeout_action, claimed_state, with_volume) in [
+        (SandboxTimeoutAction::Pause, SandboxState::Pausing, false),
+        (SandboxTimeoutAction::Delete, SandboxState::Killing, false),
+        (SandboxTimeoutAction::Delete, SandboxState::Killing, true),
+    ] {
+        let control = Arc::new(ScriptedStoreControl::default());
+        let orchestrator =
+            make_orchestrator_without_background(ScriptedStore::new(control.clone()));
+        let mut request = create_request(Some(60), &[]);
+        request.timeout_action = timeout_action;
+        if with_volume {
+            request
+                .volume_mounts
+                .insert("/mnt/data".to_owned(), "vol_test".to_owned());
+        }
+        let created = orchestrator.create_sandbox(request).await?;
+        let sandbox_id = created.id;
+
+        orchestrator
+            .store
+            .update_if_state(&sandbox_id, &[SandboxState::Running], |metadata| {
+                metadata.timeout = Some(Duration::from_secs(1));
+                metadata.expires_at =
+                    std::time::SystemTime::now().checked_sub(Duration::from_secs(1));
+            })
+            .await?;
+
+        let gate = StoreClaimGate::new();
+        control.set_claim_gate(gate.clone());
+        let eviction = tokio::spawn({
+            let orchestrator = orchestrator.clone();
+            async move { orchestrator.evict_expired_sandboxes().await }
+        });
+
+        tokio::time::timeout(Duration::from_secs(5), gate.claimed.wait())
+            .await
+            .expect("auto-eviction should atomically claim the expired sandbox");
+
+        let error = orchestrator
+            .keep_alive_for(sandbox_id, Some(Duration::from_secs(60)), true)
+            .await
+            .expect_err("keep-alive must not succeed after auto-eviction has claimed the sandbox");
+        assert!(matches!(
+            error,
+            OrchestratorError::InvalidSandboxState { state, .. } if state == claimed_state
+        ));
+
+        tokio::time::timeout(Duration::from_secs(5), gate.release.wait())
+            .await
+            .expect("auto-eviction release barrier should complete");
+        let evicted = tokio::time::timeout(Duration::from_secs(5), eviction)
+            .await
+            .expect("auto-eviction should finish after release")
+            .expect("auto-eviction task should not panic")?;
+        assert_eq!(evicted, vec![sandbox_id]);
+
+        match timeout_action {
+            SandboxTimeoutAction::Pause => {
+                let metadata = orchestrator
+                    .get_sandbox(&sandbox_id)
+                    .await?
+                    .expect("auto-paused sandbox metadata should remain");
+                assert_eq!(metadata.state, SandboxState::Paused);
+                tokio::time::timeout(
+                    Duration::from_secs(5),
+                    orchestrator.delete_sandbox(sandbox_id),
+                )
+                .await
+                .expect("paused sandbox cleanup should not block on the consumed claim gate")?;
+            }
+            SandboxTimeoutAction::Delete => {
+                assert!(orchestrator.get_sandbox(&sandbox_id).await?.is_none());
+            }
+        }
+    }
+
+    Ok(())
+}
+
 #[tokio::test]
 async fn orchestrator_list_filtered_returns_empty_on_non_matching_metadata() -> Result<()> {
     setup();
@@ -2742,8 +3954,8 @@ async fn orchestrator_list_filtered_returns_empty_on_non_matching_metadata() -> 
     let filtered = orchestrator
         .list_sandboxes_filtered(SandboxListFilter {
             states: Some(vec![SandboxState::Running]),
-            excluded_states: None,
             user_metadata: Some(required_metadata),
+            ..SandboxListFilter::matches_all()
         })
         .await?;
     assert!(
@@ -3362,7 +4574,6 @@ async fn delete_when_stop_fails_returns_error_and_allows_retry() -> Result<()> {
         .create_sandbox(create_request(Some(60), &[("team", "delete-stop-failure")]))
         .await?;
     let sandbox_id = created.id;
-    let running_metrics = current_metrics(&orchestrator).await;
     assert_metrics_values(
         &orchestrator,
         1,
@@ -3386,12 +4597,25 @@ async fn delete_when_stop_fails_returns_error_and_allows_retry() -> Result<()> {
         }
     ));
 
-    assert!(
-        orchestrator.get_sandbox(&sandbox_id).await?.is_some(),
-        "metadata should still exist after failed delete"
+    assert_eq!(
+        orchestrator
+            .get_sandbox(&sandbox_id)
+            .await?
+            .expect("Killing record")
+            .state,
+        SandboxState::Killing
     );
-    assert_metrics_snapshot(&orchestrator, &running_metrics).await;
-
+    orchestrator
+        .store
+        .update_if_state(&sandbox_id, &[SandboxState::Killing], |metadata| {
+            metadata.expires_at = Some(std::time::UNIX_EPOCH);
+        })
+        .await?;
+    assert!(orchestrator.evict_expired_sandboxes().await?.is_empty());
+    assert_eq!(
+        orchestrator.get_sandbox(&sandbox_id).await?.unwrap().state,
+        SandboxState::Killing
+    );
     orchestrator.delete_sandbox(sandbox_id).await?;
     assert!(orchestrator.get_sandbox(&sandbox_id).await?.is_none());
     assert_metrics_values(&orchestrator, 1, 0, 0, 0, 0, 0).await;
@@ -3438,6 +4662,64 @@ async fn resume_running_with_none_timeout_clears_timeout() -> Result<()> {
 
     orchestrator.delete_sandbox(sandbox_id).await?;
     Ok(())
+}
+
+#[tokio::test]
+async fn resume_rejects_paused_sandbox_from_other_virtualization_mode_without_mutation() {
+    use crate::virtualization::VirtualizationMode;
+
+    setup();
+    let sandbox_id = SandboxId::new();
+    let node_mode = ConfigManager::global_config().virtualization_mode;
+    let sandbox_mode = match node_mode {
+        VirtualizationMode::Kvm => VirtualizationMode::Pvm,
+        VirtualizationMode::Pvm => VirtualizationMode::Kvm,
+    };
+    let persister = RecordingPersister::with_loaded(vec![SandboxMetadata {
+        id: sandbox_id,
+        state: SandboxState::Paused,
+        virtualization_mode: sandbox_mode,
+        paused_state: None,
+        ..Default::default()
+    }]);
+    let orchestrator = Orchestrator::new_inner(
+        InMemoryMetadataStore::new(),
+        MockBackendFactory::new(),
+        persister.clone(),
+        test_runtime_image_refs(),
+    )
+    .await
+    .expect("orchestrator should retain incompatible paused metadata");
+
+    let listed = orchestrator.list_sandboxes().await.expect("list metadata");
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].id, sandbox_id);
+    assert_eq!(listed[0].virtualization_mode, sandbox_mode);
+
+    let error = orchestrator
+        .resume_sandbox(sandbox_id, NewTimeout::UseExisting)
+        .await
+        .expect_err("cross-mode paused sandbox must not resume");
+
+    assert!(matches!(
+        error,
+        OrchestratorError::VirtualizationModeMismatch {
+            resource,
+            resource_mode,
+            node_mode: actual_node_mode,
+        } if resource == format!("paused sandbox {sandbox_id}")
+            && resource_mode == sandbox_mode
+            && actual_node_mode == node_mode
+    ));
+    let metadata = orchestrator
+        .get_sandbox(&sandbox_id)
+        .await
+        .expect("get metadata")
+        .expect("metadata remains visible");
+    assert_eq!(metadata.state, SandboxState::Paused);
+    assert_eq!(metadata.virtualization_mode, sandbox_mode);
+    assert!(metadata.paused_state.is_none());
+    assert_eq!(persister.calls(), vec![RecordingCall::LoadAll]);
 }
 
 #[tokio::test]
@@ -4271,9 +5553,13 @@ async fn fork_sandbox_creates_running_children_from_one_source() -> Result<()> {
     let orchestrator =
         make_orchestrator_with_factory(MockBackendFactory::with_behavior(Arc::clone(&behavior)))
             .await;
-    let source = orchestrator
-        .create_sandbox(create_request(Some(60), &[("team", "batch-fork-source")]))
-        .await?;
+    let mut request = create_request(Some(60), &[("team", "batch-fork-source")]);
+    request.secure = true;
+    let source = orchestrator.create_sandbox(request).await?;
+    assert!(source.secure);
+    let source_token = orchestrator
+        .get_envd_access_token(&source)
+        .expect("secure source has a token");
     behavior.push_action(
         MockOperation::Build,
         MockAction::Fail {
@@ -4287,12 +5573,20 @@ async fn fork_sandbox_creates_running_children_from_one_source() -> Result<()> {
     let children = outcomes.into_iter().collect::<StdResult<Vec<_>, _>>()?;
 
     assert_eq!(children.len(), 3);
+    let mut child_tokens = Vec::with_capacity(children.len());
     for child in &children {
         assert_ne!(child.id, source.id);
         assert_eq!(child.state, SandboxState::Running);
         assert_eq!(child.snapshot_id, source.snapshot_id);
         assert_eq!(child.user_metadata, source.user_metadata);
         assert_eq!(child.timeout, source.timeout);
+        assert!(child.secure);
+        let child_token = orchestrator
+            .get_envd_access_token(child)
+            .expect("secure child has a token");
+        assert_ne!(child_token, source_token);
+        assert!(!child_tokens.contains(&child_token));
+        child_tokens.push(child_token);
         assert_proxy_ready(&orchestrator, &child.id).await?;
     }
     let source_after = orchestrator
@@ -4461,6 +5755,93 @@ async fn fork_sandbox_recoverable_failure_cleans_up_metrics() -> Result<()> {
     Ok(())
 }
 
+/// Fork children are described only after the backend captures the source,
+/// so volumes cloned for them come from the seal taken with its memory.
+#[tokio::test]
+async fn fork_sandbox_describes_children_after_capturing_the_source() -> Result<()> {
+    setup();
+    let behavior = Arc::new(MockBehavior::new());
+    let events = Arc::new(StdMutex::new(Vec::new()));
+    let captured = Arc::clone(&events);
+    behavior.set_on_operation(
+        MockOperation::Fork,
+        Arc::new(move || captured.lock().unwrap().push("capture")),
+    );
+    let orchestrator =
+        make_orchestrator_with_factory(MockBackendFactory::with_behavior(Arc::clone(&behavior)))
+            .await;
+    let source = orchestrator
+        .create_sandbox(create_request(Some(60), &[("team", "fork-describe")]))
+        .await?;
+
+    let described = Arc::clone(&events);
+    let outcomes = orchestrator
+        .fork_sandbox_with_specs(
+            source.id,
+            2,
+            async move {
+                described.lock().unwrap().push("describe");
+                Ok((0..2)
+                    .map(|_| SandboxForkChildSpec {
+                        sandbox_id: SandboxId::new(),
+                        ..Default::default()
+                    })
+                    .collect())
+            },
+            NewTimeout::UseExisting,
+        )
+        .await?;
+
+    assert_eq!(*events.lock().unwrap(), vec!["capture", "describe"]);
+    for outcome in outcomes {
+        assert_eq!(outcome?.state, SandboxState::Running);
+    }
+    Ok(())
+}
+
+/// Failing to describe the children after the capture is recoverable: the
+/// source keeps running and every requested child is counted as failed.
+#[tokio::test]
+async fn fork_sandbox_child_description_failure_leaves_source_running() -> Result<()> {
+    setup();
+    let orchestrator = make_orchestrator().await;
+    let source = orchestrator
+        .create_sandbox(create_request(Some(60), &[("team", "fork-describe-fail")]))
+        .await?;
+
+    let err = orchestrator
+        .fork_sandbox_with_specs(
+            source.id,
+            3,
+            async { anyhow::bail!("volume clone failed") },
+            NewTimeout::UseExisting,
+        )
+        .await
+        .expect_err("fork should fail when its children cannot be described");
+    assert!(
+        format!("{err:#}").contains("volume clone failed"),
+        "{err:#}"
+    );
+
+    let source_after = orchestrator
+        .get_sandbox(&source.id)
+        .await?
+        .expect("source sandbox should survive");
+    assert_eq!(source_after.state, SandboxState::Running);
+    assert_proxy_ready(&orchestrator, &source.id).await?;
+    assert_metrics_values(
+        &orchestrator,
+        1,
+        3,
+        1,
+        0,
+        source_after.resources.cpu_count,
+        source_after.resources.memory_mib,
+    )
+    .await;
+    Ok(())
+}
+
 /// A terminal pre-start failure records each requested child as failed and
 /// releases the source sandbox's resource contribution.
 #[tokio::test]
@@ -4564,5 +5945,547 @@ async fn fork_sandbox_register_failure_cleans_up_metrics() -> Result<()> {
 
     orchestrator.delete_sandbox(child.id).await?;
     orchestrator.delete_sandbox(source.id).await?;
+    Ok(())
+}
+fn sandbox_metric_sample(timestamp: i64) -> SandboxMetric {
+    SandboxMetric {
+        timestamp: chrono::DateTime::from_timestamp(timestamp, 0).unwrap(),
+        cpu_count: 2,
+        cpu_used_pct: 25.0,
+        mem_used: 4_000_000_000,
+        mem_total: 8_000_000_000,
+        mem_cache: 3_000_000_000,
+        disk_used: 9_000_000_000,
+        disk_total: 20_000_000_000,
+    }
+}
+
+type FakeEnvdMetrics =
+    Box<dyn Fn() -> BoxFuture<'static, anyhow::Result<SandboxMetric>> + Send + Sync>;
+type FakeEnvdLogs = Box<
+    dyn Fn(
+            chrono::DateTime<chrono::Utc>,
+        ) -> BoxFuture<'static, anyhow::Result<Vec<SandboxLogEntry>>>
+        + Send
+        + Sync,
+>;
+
+/// Envd stand-in whose calls run test closures. Calls without one fail.
+#[derive(Default)]
+struct FakeEnvd {
+    metrics: Option<FakeEnvdMetrics>,
+    logs: Option<FakeEnvdLogs>,
+}
+
+#[async_trait]
+impl crate::sandbox::EnvdApi for FakeEnvd {
+    async fn metrics(&self) -> anyhow::Result<SandboxMetric> {
+        match &self.metrics {
+            Some(metrics) => metrics().await,
+            None => anyhow::bail!("fake envd has no metrics"),
+        }
+    }
+
+    async fn logs(
+        &self,
+        start: chrono::DateTime<chrono::Utc>,
+        _end: chrono::DateTime<chrono::Utc>,
+        _limit: usize,
+        _backward: bool,
+        _level: Option<crate::logging::LogLevel>,
+        _search: Option<String>,
+    ) -> anyhow::Result<Vec<SandboxLogEntry>> {
+        match &self.logs {
+            Some(logs) => logs(start).await,
+            None => anyhow::bail!("fake envd has no logs"),
+        }
+    }
+}
+
+fn fake_envd_metrics(
+    metrics: impl Fn() -> BoxFuture<'static, anyhow::Result<SandboxMetric>> + Send + Sync + 'static,
+) -> Arc<dyn crate::sandbox::EnvdApi> {
+    Arc::new(FakeEnvd {
+        metrics: Some(Box::new(metrics)),
+        ..Default::default()
+    })
+}
+
+fn fake_envd_logs(
+    logs: impl Fn(
+            chrono::DateTime<chrono::Utc>,
+        ) -> BoxFuture<'static, anyhow::Result<Vec<SandboxLogEntry>>>
+        + Send
+        + Sync
+        + 'static,
+) -> Arc<dyn crate::sandbox::EnvdApi> {
+    Arc::new(FakeEnvd {
+        logs: Some(Box::new(logs)),
+        ..Default::default()
+    })
+}
+
+async fn add_metrics_runtime(
+    orchestrator: &TestOrchestrator,
+    id: SandboxId,
+    behavior: Arc<MockBehavior>,
+) {
+    orchestrator
+        .store
+        .add(SandboxMetadata {
+            id,
+            state: SandboxState::Running,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    orchestrator.sandboxes.write().await.insert(
+        id,
+        Arc::new(Mutex::new(Box::new(MockSandboxBackend::new(behavior)))),
+    );
+    orchestrator.proxy_routes.write().await.upsert(
+        id,
+        ProxyTarget::new(std::net::Ipv4Addr::LOCALHOST),
+        1,
+    );
+}
+
+#[tokio::test]
+async fn sandbox_metrics_history_latest_pause_generation_and_retention() {
+    let orchestrator = make_orchestrator_without_background(InMemoryMetadataStore::new());
+    let id = SandboxId::new();
+    add_metrics_runtime(&orchestrator, id, Arc::new(MockBehavior::new())).await;
+    let now = Instant::now();
+    for timestamp in [10, 30, 20] {
+        orchestrator.sandbox_metrics.lock().await.insert(
+            id,
+            1,
+            now,
+            sandbox_metric_sample(timestamp),
+        );
+    }
+    let history = orchestrator
+        .sandbox_metrics_history(id, Some(20), Some(30))
+        .await
+        .unwrap();
+    assert_eq!(
+        history
+            .iter()
+            .map(|sample| sample.timestamp.timestamp())
+            .collect::<Vec<_>>(),
+        vec![20, 30]
+    );
+    assert_eq!(
+        orchestrator
+            .latest_sandbox_metrics(&[id, SandboxId::new()])
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+
+    let mut metadata = orchestrator.store.get(&id).await.unwrap().unwrap();
+    metadata.state = SandboxState::Paused;
+    orchestrator.store.update(metadata.clone()).await.unwrap();
+    assert!(orchestrator
+        .latest_sandbox_metrics(&[id])
+        .await
+        .unwrap()
+        .is_empty());
+    assert_eq!(
+        orchestrator
+            .sandbox_metrics_history(id, None, None)
+            .await
+            .unwrap()
+            .len(),
+        3
+    );
+
+    metadata.state = SandboxState::Running;
+    orchestrator.store.update(metadata).await.unwrap();
+    orchestrator.proxy_routes.write().await.upsert(
+        id,
+        ProxyTarget::new(std::net::Ipv4Addr::LOCALHOST),
+        2,
+    );
+    assert!(orchestrator
+        .latest_sandbox_metrics(&[id])
+        .await
+        .unwrap()
+        .is_empty());
+
+    orchestrator
+        .sandbox_metrics
+        .lock()
+        .await
+        .prune(now + Duration::from_secs(61), Duration::from_secs(60));
+    assert!(orchestrator
+        .sandbox_metrics_history(id, None, None)
+        .await
+        .unwrap()
+        .is_empty());
+    assert!(matches!(
+        orchestrator
+            .sandbox_metrics_history(SandboxId::new(), None, None)
+            .await,
+        Err(OrchestratorError::SandboxNotFound(_))
+    ));
+}
+
+#[test]
+fn metrics_parallelism_matches_running_sandbox_count() {
+    for (running, expected) in [(0, 0), (1, 1), (5, 1), (6, 2), (10, 2), (11, 3)] {
+        assert_eq!(metrics_concurrency(running), expected);
+    }
+}
+
+#[tokio::test]
+async fn sandbox_metrics_export_filters_lifecycle_and_runtime_generation_without_polling() {
+    let orchestrator = make_orchestrator_without_background(InMemoryMetadataStore::new());
+    let id = SandboxId::new();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let behavior = Arc::new(MockBehavior::new());
+    behavior.set_envd(fake_envd_metrics({
+        let calls = calls.clone();
+        move || {
+            calls.fetch_add(1, Ordering::Relaxed);
+            Box::pin(async { Ok(sandbox_metric_sample(100)) })
+        }
+    }));
+    add_metrics_runtime(&orchestrator, id, behavior).await;
+    let max_age = Duration::from_secs(60);
+    assert!(orchestrator
+        .sandbox_metrics_snapshot(max_age)
+        .await
+        .unwrap()[0]
+        .1
+        .is_none());
+    orchestrator.collect_sandbox_metrics(None).await;
+    let snapshot = orchestrator
+        .sandbox_metrics_snapshot(max_age)
+        .await
+        .unwrap();
+    assert_eq!(snapshot[0].0, id);
+    assert_eq!(snapshot[0].1.as_ref().unwrap().cpu_used_pct, 25.0);
+    let metadata = orchestrator.store.get(&id).await.unwrap().unwrap();
+    let expires_at = metadata.expires_at;
+    assert_eq!(calls.load(Ordering::Relaxed), 1, "scrapes only read cache");
+
+    let mut paused = metadata;
+    paused.state = SandboxState::Paused;
+    orchestrator.store.update(paused.clone()).await.unwrap();
+    assert!(orchestrator
+        .sandbox_metrics_snapshot(max_age)
+        .await
+        .unwrap()
+        .is_empty());
+    assert_eq!(
+        orchestrator
+            .store
+            .get(&id)
+            .await
+            .unwrap()
+            .unwrap()
+            .expires_at,
+        expires_at
+    );
+
+    paused.state = SandboxState::Running;
+    orchestrator.store.update(paused).await.unwrap();
+    orchestrator
+        .proxy_routes
+        .write()
+        .await
+        .upsert(id, ProxyTarget::new(Ipv4Addr::LOCALHOST), 2);
+    assert!(orchestrator
+        .sandbox_metrics_snapshot(max_age)
+        .await
+        .unwrap()[0]
+        .1
+        .is_none());
+    orchestrator.collect_sandbox_metrics(None).await;
+    assert!(orchestrator
+        .sandbox_metrics_snapshot(max_age)
+        .await
+        .unwrap()[0]
+        .1
+        .is_some());
+
+    // A fork starts with its own identity and cannot inherit its parent's sample.
+    let child = SandboxId::new();
+    add_metrics_runtime(&orchestrator, child, Arc::new(MockBehavior::new())).await;
+    let snapshot = orchestrator
+        .sandbox_metrics_snapshot(max_age)
+        .await
+        .unwrap();
+    assert!(snapshot
+        .iter()
+        .any(|(id, sample)| *id == child && sample.is_none()));
+    orchestrator.store.remove(&id).await.unwrap();
+    assert!(!orchestrator
+        .sandbox_metrics_snapshot(max_age)
+        .await
+        .unwrap()
+        .iter()
+        .any(|(row, _)| *row == id));
+    assert_eq!(calls.load(Ordering::Relaxed), 2);
+}
+
+#[tokio::test]
+async fn sandbox_metrics_export_expires_samples_without_discarding_api_history() {
+    let orchestrator = make_orchestrator_without_background(InMemoryMetadataStore::new());
+    let id = SandboxId::new();
+    add_metrics_runtime(&orchestrator, id, Arc::new(MockBehavior::new())).await;
+    orchestrator.sandbox_metrics.lock().await.insert(
+        id,
+        1,
+        Instant::now() - Duration::from_secs(61),
+        sandbox_metric_sample(100),
+    );
+    assert!(orchestrator
+        .sandbox_metrics_snapshot(Duration::from_secs(60))
+        .await
+        .unwrap()[0]
+        .1
+        .is_none());
+    assert_eq!(
+        orchestrator
+            .sandbox_metrics_history(id, None, None)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    assert!(orchestrator
+        .latest_sandbox_metrics(&[id])
+        .await
+        .unwrap()
+        .contains_key(&id));
+
+    // A missing route is unavailable even when the cache has a fresh sample.
+    orchestrator.sandbox_metrics.lock().await.insert(
+        id,
+        1,
+        Instant::now(),
+        sandbox_metric_sample(101),
+    );
+    assert!(orchestrator
+        .sandbox_metrics_snapshot(Duration::ZERO)
+        .await
+        .unwrap()[0]
+        .1
+        .is_none());
+    orchestrator.proxy_routes.write().await.remove(&id);
+    assert!(orchestrator
+        .sandbox_metrics_snapshot(Duration::from_secs(60))
+        .await
+        .unwrap()[0]
+        .1
+        .is_none());
+}
+
+#[tokio::test]
+async fn sandbox_metrics_collects_without_holding_runtime_lock_and_discards_old_response() {
+    let orchestrator = make_orchestrator_without_background(InMemoryMetadataStore::new());
+    let id = SandboxId::new();
+    let behavior = Arc::new(MockBehavior::new());
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    behavior.set_envd(fake_envd_metrics({
+        let entered = entered.clone();
+        let release = release.clone();
+        move || {
+            let entered = entered.clone();
+            let release = release.clone();
+            Box::pin(async move {
+                entered.notify_one();
+                release.notified().await;
+                Ok(sandbox_metric_sample(100))
+            })
+        }
+    }));
+    add_metrics_runtime(&orchestrator, id, behavior.clone()).await;
+    let task = tokio::spawn({
+        let orchestrator = orchestrator.clone();
+        async move {
+            orchestrator.collect_sandbox_metrics(None).await;
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(1), entered.notified())
+        .await
+        .unwrap();
+    let handle = orchestrator.sandboxes.read().await[&id].clone();
+    assert!(
+        handle.try_lock().is_ok(),
+        "HTTP sampling must not hold the runtime lock"
+    );
+    orchestrator.proxy_routes.write().await.upsert(
+        id,
+        ProxyTarget::new(std::net::Ipv4Addr::LOCALHOST),
+        2,
+    );
+    release.notify_one();
+    task.await.unwrap();
+    assert!(orchestrator
+        .sandbox_metrics_history(id, None, None)
+        .await
+        .unwrap()
+        .is_empty());
+
+    behavior.set_envd(fake_envd_metrics(|| {
+        Box::pin(async { Ok(sandbox_metric_sample(101)) })
+    }));
+    orchestrator.collect_sandbox_metrics(None).await;
+    assert_eq!(
+        orchestrator.latest_sandbox_metrics(&[id]).await.unwrap()[&id]
+            .timestamp
+            .timestamp(),
+        101
+    );
+}
+
+#[tokio::test]
+async fn sandbox_metrics_failure_is_not_zero_and_paused_guests_are_not_polled() {
+    let orchestrator = make_orchestrator_without_background(InMemoryMetadataStore::new());
+    let id = SandboxId::new();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let behavior = Arc::new(MockBehavior::new());
+    behavior.set_envd(fake_envd_metrics({
+        let calls = calls.clone();
+        move || {
+            calls.fetch_add(1, Ordering::Relaxed);
+            Box::pin(async { anyhow::bail!("unreachable guest") })
+        }
+    }));
+    add_metrics_runtime(&orchestrator, id, behavior).await;
+    orchestrator.collect_sandbox_metrics(None).await;
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
+    assert!(orchestrator
+        .sandbox_metrics_history(id, None, None)
+        .await
+        .unwrap()
+        .is_empty());
+
+    let mut metadata = orchestrator.store.get(&id).await.unwrap().unwrap();
+    metadata.state = SandboxState::Paused;
+    let expiration = metadata.expires_at;
+    orchestrator.store.update(metadata).await.unwrap();
+    orchestrator.collect_sandbox_metrics(None).await;
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
+    let metadata = orchestrator.store.get(&id).await.unwrap().unwrap();
+    assert_eq!(metadata.state, SandboxState::Paused);
+    assert_eq!(metadata.expires_at, expiration);
+}
+
+#[tokio::test]
+async fn sandbox_logs_query_live_guest_and_reject_paused_sandbox() -> Result<()> {
+    use crate::logging::LogLevel;
+    use crate::sandbox::SandboxLogEntry;
+    let behavior = Arc::new(MockBehavior::new());
+    let orchestrator =
+        make_orchestrator_with_factory(MockBackendFactory::with_behavior(behavior.clone())).await;
+    let metadata = orchestrator
+        .create_sandbox(create_request(Some(60), &[]))
+        .await?;
+    let entry = SandboxLogEntry {
+        timestamp: chrono::Utc::now(),
+        level: LogLevel::Warn,
+        message: "guest message".into(),
+        fields: Default::default(),
+    };
+    behavior.set_envd(fake_envd_logs({
+        let entry = entry.clone();
+        move |_| {
+            let entry = entry.clone();
+            Box::pin(async move { Ok(vec![entry]) })
+        }
+    }));
+    assert_eq!(
+        orchestrator
+            .sandbox_logs(metadata.id, None, 1000, false, None, None)
+            .await?,
+        vec![entry]
+    );
+    let error = orchestrator
+        .sandbox_logs(metadata.id, None, 1001, false, None, None)
+        .await
+        .unwrap_err();
+    assert!(error
+        .to_string()
+        .contains("sandbox log limit cannot exceed 1000"));
+
+    orchestrator.pause_sandbox(metadata.id).await?;
+    behavior.set_envd(fake_envd_logs(|_| {
+        panic!("paused query must not contact guest")
+    }));
+    let error = orchestrator
+        .sandbox_logs(metadata.id, None, 1000, false, None, None)
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        error,
+        OrchestratorError::InvalidSandboxState {
+            state: SandboxState::Paused,
+            ..
+        }
+    ));
+    orchestrator.delete_sandbox(metadata.id).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn sandbox_logs_filters_inherited_history_and_does_not_hold_runtime_lock() -> Result<()> {
+    use crate::logging::LogLevel;
+    use crate::sandbox::SandboxLogEntry;
+    let orchestrator = make_orchestrator_without_background(InMemoryMetadataStore::new());
+    let id = SandboxId::new();
+    let behavior = Arc::new(MockBehavior::new());
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    behavior.set_envd(fake_envd_logs({
+        let entered = entered.clone();
+        let release = release.clone();
+        move |start| {
+            let entered = entered.clone();
+            let release = release.clone();
+            Box::pin(async move {
+                entered.notify_one();
+                release.notified().await;
+                let inherited = SandboxLogEntry {
+                    timestamp: chrono::Utc::now() - chrono::Duration::hours(1),
+                    level: LogLevel::Info,
+                    message: "parent sandbox".into(),
+                    fields: Default::default(),
+                };
+                Ok((inherited.timestamp >= start)
+                    .then_some(inherited)
+                    .into_iter()
+                    .collect())
+            })
+        }
+    }));
+    add_metrics_runtime(&orchestrator, id, behavior).await;
+    let task = tokio::spawn({
+        let orchestrator = orchestrator.clone();
+        async move {
+            orchestrator
+                .sandbox_logs(id, None, 1000, true, None, None)
+                .await
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(1), entered.notified())
+        .await
+        .unwrap();
+    assert!(
+        orchestrator.sandboxes.try_write().is_ok(),
+        "network I/O must release the runtime map lock"
+    );
+    let handle = orchestrator.sandboxes.read().await[&id].clone();
+    assert!(
+        handle.try_lock().is_ok(),
+        "network I/O must release the backend lock"
+    );
+    release.notify_one();
+    assert!(task.await.unwrap()?.is_empty());
     Ok(())
 }

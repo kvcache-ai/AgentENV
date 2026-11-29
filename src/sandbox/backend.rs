@@ -11,21 +11,26 @@ use std::sync::Arc;
 
 use anyhow::Result;
 use async_trait::async_trait;
+use futures::future::BoxFuture;
 use serde_json::Value;
 
 use super::{
-    Executor, FreshSandboxBuildSpec, ProcessHandle, ProcessOpts, ProcessOutput,
-    SandboxLaunchConfig, SandboxNetworkPolicy,
+    record_startup_pack, EnvdAccessToken, EnvdApi, Executor, FirecrackerCaptureArtifacts,
+    FreshSandboxBuildSpec, ProcessHandle, ProcessOpts, ProcessOutput, SandboxLaunchConfig,
+    SandboxNetworkPolicy,
 };
+use crate::repository::RepositoryResult;
 use crate::sandbox::CustomExtensionParams;
-use crate::snapshot::RunnableSnapshot;
-use crate::types::SandboxId;
+use crate::snapshot::{
+    RunnableSnapshot, SandboxSnapshotManifest, SnapshotManager, SnapshotPublishMetadata,
+    SnapshotRecord, StartupRecording,
+};
+use crate::types::{RuntimeArtifactSet, SandboxId};
 
 /// A concrete sandbox backend's paused state.
 ///
 /// The Orchestrator treats this value as completely opaque: it stores it in
-/// [`SandboxMetadata`][crate::orchestrator::SandboxMetadata] after a
-/// `pause` call and passes it back to
+/// its `SandboxMetadata` after a `pause` call and passes it back to
 /// [`SandboxBackendFactory::build_from_paused_state`] when a resume is requested.
 /// Concrete implementations own their serialized form.
 pub trait PausedSandboxState: Any + fmt::Debug + Send + Sync + 'static {
@@ -35,6 +40,10 @@ pub trait PausedSandboxState: Any + fmt::Debug + Send + Sync + 'static {
     /// The orchestrator only carries this value to the image-liveness layer; it
     /// does not interpret the backend-specific artifact identities inside it.
     fn runtime_artifacts(&self) -> RuntimeArtifactSet;
+    /// Effective envd control-plane port persisted with the paused runtime, when available.
+    fn control_plane_port(&self) -> Option<u16> {
+        None
+    }
 }
 
 impl dyn PausedSandboxState {
@@ -79,38 +88,16 @@ impl From<anyhow::Error> for SandboxCaptureError {
 
 pub type SandboxCaptureResult<T> = std::result::Result<T, SandboxCaptureError>;
 pub type SandboxForkResult = anyhow::Result<Box<dyn SandboxBackend>>;
+/// The children of a fork, described once the source has been captured.
+pub type SandboxForkSpecs<'a> = BoxFuture<'a, anyhow::Result<Vec<SandboxForkSpec>>>;
 
-/// Opaque set of local runtime artifacts a sandbox needs while it is alive.
-///
-/// Sandbox backends construct this from their runtime config, the orchestrator
-/// carries it across lifecycle boundaries, and the image-liveness layer decides
-/// how to protect the concrete local artifacts.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct RuntimeArtifactSet {
-    overlaybd_image_config_paths: Vec<PathBuf>,
-}
-
-impl RuntimeArtifactSet {
-    /// No local runtime artifacts.
-    pub fn empty() -> Self {
-        Self::default()
-    }
-
-    /// Build from overlaybd image configs whose local-only layers must stay
-    /// available while the sandbox may reopen them.
-    pub(crate) fn from_overlaybd_image_configs(overlaybd_image_config_paths: Vec<PathBuf>) -> Self {
-        Self {
-            overlaybd_image_config_paths,
-        }
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.overlaybd_image_config_paths.is_empty()
-    }
-
-    pub(crate) fn into_overlaybd_image_config_paths(self) -> Vec<PathBuf> {
-        self.overlaybd_image_config_paths
-    }
+#[derive(Clone, Debug)]
+pub struct SandboxForkSpec {
+    pub sandbox_id: SandboxId,
+    pub envd_access_token: Option<EnvdAccessToken>,
+    pub extra_drives: Vec<super::ExtraDrive>,
+    /// Pairs of `(source_drive_id, replacement_drive_id)`.
+    pub replace_drive_ids: Vec<(String, String)>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -125,43 +112,79 @@ pub struct SandboxRuntimeInfo {
 /// consumption by snapshot publication code. Concrete backends may use it to
 /// keep temporary artifact directories alive until publication finishes.
 pub struct CapturedSandboxSnapshot {
-    inner: Box<dyn Any + Send>,
+    manifest: SandboxSnapshotManifest,
+    artifacts: Box<dyn Any + Send>,
 }
 
 impl CapturedSandboxSnapshot {
-    pub fn new<T>(snapshot: T) -> Self
+    /// Take a capture, with whatever the backend has to hold on to until
+    /// publication is over. A backend which writes its artifacts under a
+    /// temporary root passes the guard of that root as `artifacts`, and one
+    /// which writes them somewhere durable passes `()`.
+    pub fn new<T>(manifest: SandboxSnapshotManifest, artifacts: T) -> Self
     where
         T: Send + 'static,
     {
         Self {
-            inner: Box::new(snapshot),
+            manifest,
+            artifacts: Box::new(artifacts),
         }
     }
 
-    pub fn downcast_ref<T>(&self) -> Option<&T>
-    where
-        T: Send + 'static,
-    {
-        self.inner.downcast_ref::<T>()
+    /// What was captured, in the form the snapshot layer publishes.
+    pub fn manifest(&self) -> &SandboxSnapshotManifest {
+        &self.manifest
     }
 
-    pub fn downcast<T>(self) -> std::result::Result<T, Self>
+    /// The backend which took the capture.
+    pub fn backend(&self) -> &str {
+        &self.manifest.backend
+    }
+
+    pub fn downcast_artifacts_ref<T>(&self) -> Option<&T>
     where
         T: Send + 'static,
     {
-        match self.inner.downcast::<T>() {
-            Ok(inner) => Ok(*inner),
-            Err(inner) => Err(Self { inner }),
-        }
+        self.artifacts.downcast_ref::<T>()
     }
 }
 
 impl fmt::Debug for CapturedSandboxSnapshot {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("CapturedSandboxSnapshot")
-            .field("opaque", &true)
-            .finish()
+            .field("backend", &self.manifest.backend)
+            .finish_non_exhaustive()
     }
+}
+
+/// Publishes `captured_snapshot` through `snapshots`. Its artifacts stay
+/// alive until publication is over.
+#[tracing::instrument(skip(snapshots, metadata), fields(snapshot_id = %metadata.id))]
+pub async fn publish_captured(
+    snapshots: &SnapshotManager,
+    metadata: SnapshotPublishMetadata,
+    captured_snapshot: CapturedSandboxSnapshot,
+) -> RepositoryResult<SnapshotRecord> {
+    let manifest = captured_snapshot.manifest().clone();
+
+    // Spawn the startup-manifest recording up front (a no-op task when
+    // the feature is disabled): the throwaway recording VM overlaps the
+    // backend's layer uploads, and a detached continuation uploads the
+    // manifest once the trace lands — publish never waits on it. The
+    // capture root guard travels with the task so the artifacts outlive
+    // the whole continuation.
+    let recording = captured_snapshot
+        .downcast_artifacts_ref::<FirecrackerCaptureArtifacts>()
+        .map(|artifacts| {
+            let snapshot_config = artifacts.snapshot_config().clone();
+            let snapshot_dir = artifacts.snapshot_dir().to_path_buf();
+            StartupRecording::spawn_with_capture_lease(
+                record_startup_pack(snapshot_config, snapshot_dir),
+                artifacts.snapshot_root_guard(),
+            )
+        });
+
+    snapshots.publish(metadata, manifest, recording).await
 }
 
 /// Lifecycle interface for a single sandbox instance.
@@ -170,6 +193,11 @@ impl fmt::Debug for CapturedSandboxSnapshot {
 /// `Arc<Mutex<Box<dyn SandboxBackend>>>` handles managed by the Orchestrator.
 #[async_trait]
 pub trait SandboxBackend: Send + 'static {
+    /// The guest's envd API, or None while no guest agent is connected. Take
+    /// it under the runtime lock and call it after releasing the lock, so
+    /// guest I/O never blocks lifecycle operations.
+    fn envd(&self) -> Option<Arc<dyn EnvdApi>>;
+
     /// Start the sandbox and block until readiness.
     async fn start(&mut self) -> Result<()>;
 
@@ -216,9 +244,14 @@ pub trait SandboxBackend: Send + 'static {
 
     /// Fork this running sandbox into ready child backends.
     ///
+    /// One pause captures memory and seals writable persistent volumes into
+    /// their backings. `specs` is awaited only after that capture, so children
+    /// may clone their volumes from those backings and match the memory.
+    /// An error from `specs` is recoverable.
+    ///
     /// The outer error is reserved for failures before child startup begins.
     /// After the source has been restored, implementations must attempt every
-    /// child concurrently and return one result per `child_ids` entry in the
+    /// child concurrently and return one result per `spec` entry in the
     /// same order. Successful children stay running when a sibling fails.
     ///
     /// [`SandboxCaptureError::Terminal`] indicates the fork attempt mutated the
@@ -227,13 +260,39 @@ pub trait SandboxBackend: Send + 'static {
     /// recovery belong in the corresponding [`SandboxForkResult`].
     async fn fork(
         &mut self,
-        child_ids: &[SandboxId],
+        specs: SandboxForkSpecs<'_>,
     ) -> SandboxCaptureResult<Vec<SandboxForkResult>>;
+
+    /// Capture the guest into `at` and describe what was written.
+    ///
+    /// The guest is left held. A template build takes its snapshot this way
+    /// and stops the sandbox afterwards, so unlike [`snapshot`][Self::snapshot]
+    /// nothing is resumed and the directory is the caller's to keep. The
+    /// optional second tuple element carries the backend's opaque capture
+    /// payload for consumers that need backend-specific capture state (e.g.
+    /// startup-manifest recording re-booting from the capture); `None` for
+    /// backends without one.
+    async fn capture_to_dir(
+        &mut self,
+        at: &Path,
+    ) -> SandboxCaptureResult<(SandboxSnapshotManifest, Option<Box<dyn Any + Send>>)>;
 
     /// Stop the sandbox and release all associated system resources.
     ///
     /// Idempotent: calling `stop` more than once must not return an error.
     async fn stop(&mut self) -> Result<()>;
+
+    /// Freeze writable persistent filesystems and seal their volume layers,
+    /// without capturing memory, rootfs, or VM state. On success, writes remain
+    /// frozen until `stop` or `thaw_volumes`. Recoverable errors guarantee that
+    /// writes have resumed; terminal errors require runtime teardown.
+    /// Callers must keep ownership through completion and thaw/stop; dropping
+    /// this future does not cancel guest I/O. The orchestrator shields deletion
+    /// from request cancellation with an owned task.
+    async fn freeze_and_snapshot_volumes(&mut self) -> SandboxCaptureResult<()>;
+
+    /// Resume writes after abandoning a deletion that froze the volumes.
+    async fn thaw_volumes(&mut self) -> Result<()>;
 
     /// Obtain the IP address that the sandbox can use to interact with the host.
     fn host_interaction_ip(&self) -> Option<std::net::Ipv4Addr>;
@@ -257,9 +316,8 @@ pub trait SandboxBackend: Send + 'static {
 
 /// Factory interface for creating and restoring sandbox backend instances.
 ///
-/// A single factory instance is stored inside the
-/// [`Orchestrator`][crate::orchestrator::Orchestrator] and is used for every
-/// `create_sandbox` and `resume_sandbox` request.
+/// A single factory instance is stored inside the `Orchestrator` and is
+/// used for every `create_sandbox` and `resume_sandbox` request.
 pub trait SandboxBackendFactory: Send + Sync + 'static {
     /// Build a brand-new sandbox backend from a high-level launch request.
     fn build(
@@ -287,6 +345,7 @@ pub trait SandboxBackendFactory: Send + Sync + 'static {
         &self,
         sandbox_id: crate::types::SandboxId,
         state: &dyn PausedSandboxState,
+        envd_access_token: Option<EnvdAccessToken>,
     ) -> Result<Box<dyn SandboxBackend>>;
 }
 
@@ -306,7 +365,7 @@ pub trait SandboxExecutor: Send {
     /// Obtain a process executor backed by this sandbox's envd connection.
     ///
     /// Returns an error if the sandbox is not running.
-    fn executor(&self) -> Result<Executor<'_>>;
+    fn executor(&self) -> Result<Executor>;
 
     /// Run a command inside the sandbox and wait for it to complete.
     ///
@@ -347,6 +406,24 @@ pub trait SandboxExecutor: Send {
         self.executor()?
             .run_command_with_opts(cmd, args, opts)
             .await
+    }
+
+    /// Create a directory (and any missing parents) inside the sandbox.
+    ///
+    /// Goes through envd's filesystem service rather than exec'ing a binary,
+    /// so it works in images that ship no userland (scratch, distroless).
+    /// An already-existing directory is not an error.
+    ///
+    /// # Example
+    /// ```no_run
+    /// use agentenv::sandbox::SandboxExecutor;
+    /// # async fn example(sandbox: &impl SandboxExecutor) -> anyhow::Result<()> {
+    /// sandbox.create_dir_all("/home/user/work").await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    async fn create_dir_all(&self, path: &str) -> Result<()> {
+        self.executor()?.create_dir_all(path).await
     }
 
     /// Start a long-running process and return a handle.

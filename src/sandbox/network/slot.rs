@@ -3,8 +3,7 @@ use std::net::{IpAddr, Ipv4Addr};
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
 use std::path::PathBuf;
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 use std::thread;
 use std::time::Duration;
 
@@ -23,6 +22,7 @@ use rtnetlink::packet_core::{
 use rtnetlink::{new_connection, Handle};
 use tracing::{debug, info, warn};
 
+use super::egress_proxy::EgressProxy;
 use super::iptables_util::{apply_iptables_commands, IptablesRestoreCommand, OpenFailurePolicy};
 use super::policy::{
     initialize_namespace_egress_chain, set_namespace_egress_policy, SandboxNetworkPolicy,
@@ -32,7 +32,7 @@ use super::{NetworkAddressPlan, NetworkError, HOST_VETH_PREFIX, MAX_SLOTS, NETNS
 /// Process-wide baseline network namespace fd.
 ///
 /// Captured once from the current calling thread before any `unshare(CLONE_NEWNET)`.
-/// All subsequent slot creations move host-side interfaces back to this namespace.
+/// All subsequent slots create their host-side interfaces in this namespace.
 static HOST_NS_FD: OnceLock<OwnedFd> = OnceLock::new();
 
 const ARP_RETRANS_TIME_MS: &str = "100";
@@ -59,7 +59,12 @@ pub(crate) struct Slot {
     pub veth_vm_ip: Ipv4Addr,   // The IP on the VM/NS side interface (vpeer)
     address_plan: NetworkAddressPlan,
     netns_dir: PathBuf,
-    cleanup_armed: AtomicBool,
+    egress_proxy: Arc<EgressProxy>,
+    cleanup_armed: bool,
+    /// Whether this namespace's user egress chain currently contains rules.
+    /// Warm-pool reuse preserves the namespace, so the next tenant may need to
+    /// clear rules left by the previous tenant.
+    user_egress_rules_present: bool,
 }
 
 struct NamespaceSetup {
@@ -81,6 +86,7 @@ impl Slot {
         idx: u32,
         address_plan: NetworkAddressPlan,
         netns_dir: PathBuf,
+        egress_proxy: Arc<EgressProxy>,
     ) -> Result<Self, NetworkError> {
         // Validation for zero and overflow.
         if idx == 0 || idx >= (MAX_SLOTS as u32) {
@@ -103,7 +109,9 @@ impl Slot {
             veth_vm_ip,
             address_plan,
             netns_dir,
-            cleanup_armed: AtomicBool::new(false),
+            egress_proxy,
+            cleanup_armed: false,
+            user_egress_rules_present: false,
         })
     }
 
@@ -118,10 +126,10 @@ impl Slot {
             host_interaction_ip = %self.host_interaction_ip
         )
     )]
-    pub(super) fn create_network(&self) -> Result<(), NetworkError> {
+    pub(super) fn create_network(&mut self) -> Result<(), NetworkError> {
         // Arm drop cleanup as soon as we begin touching kernel networking state.
         // If setup fails midway, Drop can still perform best-effort cleanup.
-        self.cleanup_armed.store(true, Ordering::Release);
+        self.cleanup_armed = true;
 
         // Capture individual fields rather than cloning `self`. Slot is not Clone
         // intentionally — a clone would carry Drop semantics and tear down the live
@@ -140,9 +148,7 @@ impl Slot {
         let veth_vm_ip = setup.veth_vm_ip;
         let host_interaction_ip = setup.host_interaction_ip;
 
-        // Get the global host NS FD to move the interface back later.
-        // This uses /proc/1/ns/net to ensure we always get the true host namespace,
-        // even when called from threads that may have modified their namespaces.
+        // Use the runtime's baseline network namespace for the host peer.
         let host_ns_fd = host_ns_fd();
 
         // Spawn a thread to perform namespace operations safely.
@@ -229,6 +235,15 @@ impl Slot {
         )
         .context("Failed to bind mount new namespace")?;
 
+        // New namespaces inherit the host's IPv4 settings, commonly loose
+        // reverse-path filtering, which accepts guest packets with any routable
+        // source. Use strict mode for every interface created below; the kernel
+        // applies max(all, dev), so both values must be strict.
+        for conf in ["all", "default"] {
+            fs::write(format!("/proc/sys/net/ipv4/conf/{conf}/rp_filter"), "1")
+                .with_context(|| format!("Failed to enable strict rp_filter for {conf}"))?;
+        }
+
         // Configure interfaces inside the namespace via netlink
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -258,14 +273,14 @@ impl Slot {
         // IPTables Setup
         Self::configure_namespace_iptables_rules(
             host_interaction_ip,
-            veth_host_ip,
+            veth_vm_ip,
             address_plan.vm_ip(),
             &address_plan.internal_egress_denied_cidrs(),
         )
     }
 
     /// Configures all network interfaces inside the namespace:
-    /// creates veth pair, moves host end back, sets up loopback/vpeer/tap0, and adds default route.
+    /// creates the veth pair across namespaces, sets up loopback/vpeer/tap0, and adds default route.
     #[tracing::instrument(
         skip(host_ns_fd),
         fields(
@@ -289,16 +304,18 @@ impl Slot {
         let veth_name = Self::host_veth_name(idx);
         let vpeer_name = "vpeer";
 
-        // Create veth pair using netlink
+        // Create the host peer in its final namespace. Moving it after creation
+        // waits for an RCU barrier while holding the host-wide RTNL lock.
         let mut veth_msg = netlink_packet_route::link::LinkMessage::default();
         veth_msg
             .attributes
-            .push(LinkAttribute::IfName(veth_name.clone()));
+            .push(LinkAttribute::IfName(vpeer_name.into()));
 
         let mut peer_msg = netlink_packet_route::link::LinkMessage::default();
+        peer_msg.attributes.push(LinkAttribute::IfName(veth_name));
         peer_msg
             .attributes
-            .push(LinkAttribute::IfName(vpeer_name.into()));
+            .push(LinkAttribute::NetNsFd(host_ns_fd.as_raw_fd()));
 
         let info = LinkAttribute::LinkInfo(vec![
             LinkInfo::Kind(InfoKind::Veth),
@@ -312,24 +329,6 @@ impl Slot {
             .execute()
             .await
             .context("Failed to create veth pair")?;
-
-        // Move veth (host end) back to Host NS
-        let mut links = handle.link().get().match_name(veth_name.clone()).execute();
-        if let Some(link) = links.try_next().await? {
-            let mut msg = netlink_packet_route::link::LinkMessage::default();
-            msg.header.index = link.header.index;
-            msg.attributes
-                .push(LinkAttribute::NetNsFd(host_ns_fd.as_raw_fd()));
-
-            handle
-                .link()
-                .set(msg)
-                .execute()
-                .await
-                .context("Failed to move veth to host ns")?;
-        } else {
-            return Err(anyhow!("Created veth interface not found"));
-        }
 
         // Configure IPs inside NS
         // Loopback UP
@@ -376,15 +375,15 @@ impl Slot {
         }
 
         // Create tap0 interface (Tun/Tap)
-        let mut command = Command::new("ip");
-        crate::privileges::configure_std_command_capabilities(
-            &mut command,
+        let status = crate::privileges::run_with_scoped_capabilities(
             &[crate::privileges::CAP_NET_ADMIN],
-        );
-        let status = command
-            .args(["tuntap", "add", "tap0", "mode", "tap"])
-            .status()
-            .context("Failed to execute ip tuntap")?;
+            || {
+                Command::new("ip")
+                    .args(["tuntap", "add", "tap0", "mode", "tap"])
+                    .status()
+                    .context("Failed to execute ip tuntap")
+            },
+        )?;
         if !status.success() {
             return Err(anyhow!("ip tuntap add failed"));
         }
@@ -448,8 +447,37 @@ impl Slot {
         self.netns_dir.join(&self.namespace_id)
     }
 
-    pub(crate) fn set_egress_policy(&self, policy: Option<&SandboxNetworkPolicy>) -> Result<()> {
+    pub(crate) fn set_egress_policy(
+        &mut self,
+        policy: Option<&SandboxNetworkPolicy>,
+    ) -> Result<()> {
+        // Policy updates run through the owning FirecrackerSandbox's mutable
+        // operation lock; cleanup owns this Slot exclusively. Avoid holding a
+        // second lock across namespace I/O, iptables, or proxy joins.
+        let wants_rules = policy.is_some_and(SandboxNetworkPolicy::has_runtime_egress_rules);
+        if !wants_rules && !self.user_egress_rules_present {
+            return Ok(());
+        }
+
+        let requires_egress_proxy = policy.is_some_and(SandboxNetworkPolicy::requires_egress_proxy);
+        let had_active_proxy_policy = self.egress_proxy.has_active(self.host_interaction_ip);
+        if requires_egress_proxy {
+            self.egress_proxy
+                .ensure_listener(self.host_interaction_ip, &self.namespace_path())?;
+            self.egress_proxy.prepare(
+                self.host_interaction_ip,
+                policy.expect("proxy policy must be present when interception is requested"),
+            );
+            // There was no old proxy policy to preserve. Activating before the
+            // redirect is installed keeps the old default-allow behavior while
+            // the namespace rules are being committed.
+            if !had_active_proxy_policy {
+                self.egress_proxy.activate(self.host_interaction_ip);
+            }
+        }
+
         let netns_path = self.namespace_path();
+        let egress_proxy_port = self.egress_proxy.port();
         let policy = policy.cloned();
         let handle = thread::spawn(move || -> Result<()> {
             let netns = File::open(&netns_path).with_context(|| {
@@ -457,13 +485,28 @@ impl Slot {
             })?;
             nix::sched::setns(netns.as_fd(), CloneFlags::CLONE_NEWNET)
                 .context("failed to enter sandbox network namespace")?;
-            set_namespace_egress_policy(policy.as_ref())
+            set_namespace_egress_policy(policy.as_ref(), egress_proxy_port)
         });
 
-        match handle.join() {
+        let result = match handle.join() {
             Ok(result) => result,
             Err(e) => Err(anyhow!("egress policy setup thread panicked: {:?}", e)),
+        };
+        if result.is_ok() {
+            self.user_egress_rules_present = wants_rules;
+            if requires_egress_proxy && had_active_proxy_policy {
+                self.egress_proxy.activate(self.host_interaction_ip);
+            } else if !requires_egress_proxy {
+                self.egress_proxy.deactivate(self.host_interaction_ip);
+            }
+        } else if requires_egress_proxy {
+            if had_active_proxy_policy {
+                self.egress_proxy.discard_pending(self.host_interaction_ip);
+            } else {
+                self.egress_proxy.teardown(self.host_interaction_ip);
+            }
         }
+        result
     }
 
     /// Configures iptables rules inside the namespace for VM traffic routing.
@@ -471,10 +514,11 @@ impl Slot {
     /// - Enabling IP forwarding so the namespace can route between tap0 and vpeer.
     /// - FORWARD rules to permit traffic between the VM (tap0) and the host veth (vpeer).
     /// - SNAT/DNAT for host<->VM communication via host_interaction_ip.
-    #[tracing::instrument(fields(vm_ip = %vm_ip, host_interaction_ip = %host_interaction_ip, veth_host_ip = %veth_host_ip))]
+    /// - Dropping guest packets whose source is not the VM's assigned address.
+    #[tracing::instrument(fields(vm_ip = %vm_ip, host_interaction_ip = %host_interaction_ip))]
     fn configure_namespace_iptables_rules(
         host_interaction_ip: Ipv4Addr,
-        veth_host_ip: Ipv4Addr,
+        veth_vm_ip: Ipv4Addr,
         vm_ip: Ipv4Addr,
         internal_egress_denied_cidrs: &[String],
     ) -> Result<()> {
@@ -499,6 +543,14 @@ impl Slot {
                 chain: "POSTROUTING",
                 rule: format!("-o vpeer -s {} -j SNAT --to {}", vm_ip, host_interaction_ip),
             },
+            // Namespace-local egress proxy connections originate from vpeer's
+            // address rather than the guest address above. Give them the same
+            // routable slot identity so host FORWARD/MASQUERADE rules apply.
+            IptablesRestoreCommand::Append {
+                table: "nat",
+                chain: "POSTROUTING",
+                rule: format!("-o vpeer -s {veth_vm_ip} -j SNAT --to {host_interaction_ip}"),
+            },
             // DNAT: Rewrite destination IP from the host interaction IP to the VM.
             // This allows the host to reach the VM using the unique HostIP.
             IptablesRestoreCommand::Append {
@@ -506,14 +558,17 @@ impl Slot {
                 chain: "PREROUTING",
                 rule: format!("-i vpeer -d {} -j DNAT --to {}", host_interaction_ip, vm_ip),
             },
+            // Anti-spoofing: the guest may only send from its assigned address.
+            // Other sources would bypass the SNAT above and leave the node as-is.
+            IptablesRestoreCommand::Append {
+                table: "raw",
+                chain: "PREROUTING",
+                rule: format!("-i tap0 ! -s {vm_ip} -j DROP"),
+            },
         ];
 
         apply_iptables_commands(&commands, OpenFailurePolicy::ReturnErr)?;
-        initialize_namespace_egress_chain(
-            veth_host_ip,
-            resolve_guest_dns_server(),
-            internal_egress_denied_cidrs,
-        )
+        initialize_namespace_egress_chain(resolve_guest_dns_server(), internal_egress_denied_cidrs)
     }
 
     fn tune_neigh_retrans_time_ms(interface: &str) {
@@ -621,23 +676,23 @@ impl Slot {
             //
             // Using `ip route add` command as netlink route add with gateway on /31
             // subnet has compatibility issues with some kernel configurations.
-            let mut command = std::process::Command::new("ip");
-            crate::privileges::configure_std_command_capabilities(
-                &mut command,
+            let output = crate::privileges::run_with_scoped_capabilities(
                 &[crate::privileges::CAP_NET_ADMIN],
-            );
-            let output = command
-                .args([
-                    "route",
-                    "add",
-                    &format!("{}/32", host_interaction_ip),
-                    "via",
-                    &veth_vm_ip.to_string(),
-                    "dev",
-                    &veth_name,
-                ])
-                .output()
-                .context("Failed to execute ip route add")?;
+                || {
+                    std::process::Command::new("ip")
+                        .args([
+                            "route",
+                            "add",
+                            &format!("{}/32", host_interaction_ip),
+                            "via",
+                            &veth_vm_ip.to_string(),
+                            "dev",
+                            &veth_name,
+                        ])
+                        .output()
+                        .context("Failed to execute ip route add")
+                },
+            )?;
 
             if !output.status.success() {
                 return Err(anyhow!(
@@ -650,7 +705,7 @@ impl Slot {
             }
         } else {
             return Err(anyhow!(
-                "Host veth interface {} not found after move",
+                "Host veth interface {} not found after creation",
                 veth_name
             ));
         }
@@ -708,15 +763,15 @@ impl Slot {
     /// Tokio context may already be unavailable.
     fn delete_host_veth_interface_sync(idx: u32) -> Result<()> {
         let veth_name = Self::host_veth_name(idx);
-        let mut command = Command::new("ip");
-        crate::privileges::configure_std_command_capabilities(
-            &mut command,
+        let output = crate::privileges::run_with_scoped_capabilities(
             &[crate::privileges::CAP_NET_ADMIN],
-        );
-        let output = command
-            .args(["link", "del", &veth_name])
-            .output()
-            .context("Failed to execute ip link del")?;
+            || {
+                Command::new("ip")
+                    .args(["link", "del", &veth_name])
+                    .output()
+                    .context("Failed to execute ip link del")
+            },
+        )?;
 
         if output.status.success() {
             return Ok(());
@@ -776,12 +831,18 @@ impl Slot {
             force_sync
         )
     )]
-    pub(super) fn cleanup(&self, force_sync: bool) -> Result<(), NetworkError> {
+    pub(super) fn cleanup(&mut self, force_sync: bool) -> Result<(), NetworkError> {
         // Skip cleanup for slots that never attempted network setup.
         // This avoids touching host networking state for logical-only Slot values.
-        if !self.cleanup_armed.swap(false, Ordering::AcqRel) {
+        if !self.cleanup_armed {
             return Ok(());
         }
+        self.cleanup_armed = false;
+
+        // A namespace-local listener pins the namespace. Stop proxy acceptance
+        // before removing the veth and unmounting the namespace, including
+        // panic/drop cleanup paths that bypass the normal release path.
+        self.egress_proxy.teardown(self.host_interaction_ip);
 
         // 1. Delete Host Veth Interface (this destroys the pair)
         let delete_result = if force_sync {
@@ -790,7 +851,7 @@ impl Slot {
             Self::delete_host_veth_interface(self.idx)
         };
         if let Err(e) = delete_result {
-            self.cleanup_armed.store(true, Ordering::Release);
+            self.cleanup_armed = true;
             return Err(NetworkError::NamespaceError(e));
         }
 
@@ -804,7 +865,7 @@ impl Slot {
                     Err(nix::errno::Errno::EINVAL) => break, // Not mounted anymore
                     Err(nix::errno::Errno::ENOENT) => break, // File removed by another process
                     Err(e) => {
-                        self.cleanup_armed.store(true, Ordering::Release);
+                        self.cleanup_armed = true;
                         return Err(NetworkError::NamespaceError(anyhow!(
                             "Failed to unmount netns: {}",
                             e
@@ -818,7 +879,7 @@ impl Slot {
                 Ok(_) => {}
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                 Err(e) => {
-                    self.cleanup_armed.store(true, Ordering::Release);
+                    self.cleanup_armed = true;
                     return Err(NetworkError::IoError(e));
                 }
             }
@@ -926,6 +987,7 @@ mod tests {
             idx,
             address_plan,
             std::env::temp_dir().join("aenv-network-tests/netns"),
+            EgressProxy::new(),
         )
     }
 
@@ -945,8 +1007,12 @@ mod tests {
     }
 
     fn unused_test_slot() -> Slot {
+        // Claim each index once so concurrent tests cannot pick the same free
+        // slot before either of them creates it.
+        static NEXT_IDX: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(30_000);
         let address_plan = NetworkAddressPlan::default();
-        (30_000..MAX_SLOTS as u32)
+        std::iter::repeat_with(|| NEXT_IDX.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+            .take_while(|idx| *idx < MAX_SLOTS as u32)
             .find(|idx| !host_veth_exists(*idx))
             .and_then(|idx| test_slot(idx, address_plan).ok())
             .expect("failed to find an unused high-numbered network test slot")
@@ -1061,13 +1127,48 @@ mod tests {
     }
 
     #[test]
+    fn empty_egress_policy_skips_known_clean_slot() {
+        let mut slot = test_slot(1, NetworkAddressPlan::default()).unwrap();
+        let empty_policy = SandboxNetworkPolicy::default();
+
+        slot.set_egress_policy(None).unwrap();
+        slot.set_egress_policy(Some(&empty_policy)).unwrap();
+
+        assert!(!slot.user_egress_rules_present);
+    }
+
+    #[test]
+    fn failed_egress_cleanup_keeps_slot_marked_dirty() {
+        let mut slot = test_slot(1, NetworkAddressPlan::default()).unwrap();
+        slot.user_egress_rules_present = true;
+
+        assert!(slot.set_egress_policy(None).is_err());
+
+        assert!(slot.user_egress_rules_present);
+    }
+
+    #[test]
+    fn failed_egress_apply_keeps_clean_slot_marked_clean() {
+        let mut slot = test_slot(1, NetworkAddressPlan::default()).unwrap();
+        let policy = SandboxNetworkPolicy::new(
+            true,
+            crate::sandbox::network::BaseSandboxNetworkPolicy::Deny,
+            crate::sandbox::network::SandboxNetworkEgressPolicy::default(),
+        );
+
+        assert!(slot.set_egress_policy(Some(&policy)).is_err());
+
+        assert!(!slot.user_egress_rules_present);
+    }
+
+    #[test]
     #[ignore = "requires CAP_NET_ADMIN/CAP_SYS_ADMIN and affects system configuration"]
     fn test_network_lifecycle() {
         crate::logging::init_for_tests();
 
         // Use a free high slot ID to avoid collisions with dev/prod and stale
         // devices from interrupted test runs.
-        let slot = unused_test_slot();
+        let mut slot = unused_test_slot();
 
         // 1. Create Network
         // This requires CAP_NET_ADMIN and CAP_SYS_ADMIN.
@@ -1111,11 +1212,53 @@ mod tests {
                 "{} should exist on host",
                 Slot::host_veth_name(slot_idx)
             );
+            let flags = link.unwrap().header.flags;
+            assert!(flags.contains(LinkFlags::Up | LinkFlags::LowerUp));
         });
 
-        // 4. Cleanup
+        let namespace = netns_path.clone();
+        let peer = thread::spawn(move || {
+            let netns = File::open(namespace).unwrap();
+            nix::sched::setns(netns.as_fd(), CloneFlags::CLONE_NEWNET).unwrap();
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            rt.block_on(async {
+                let (connection, handle, _) = new_connection().unwrap();
+                tokio::spawn(connection);
+                let mut links = handle.link().get().match_name("vpeer".into()).execute();
+                let link = links.try_next().await.unwrap().expect("vpeer should exist");
+                assert!(link
+                    .header
+                    .flags
+                    .contains(LinkFlags::Up | LinkFlags::LowerUp));
+                let mut host = handle
+                    .link()
+                    .get()
+                    .match_name(Slot::host_veth_name(slot_idx))
+                    .execute();
+                // ENODEV is expected: the host peer belongs only to the host namespace.
+                match host.try_next().await {
+                    Ok(None) => {}
+                    Err(rtnetlink::Error::NetlinkError(err)) if err.raw_code() == -libc::ENODEV => {
+                    }
+                    result => panic!("Expected host peer to be absent, got {result:?}"),
+                }
+                assert_eq!(
+                    fs::read_to_string("/proc/sys/net/ipv4/conf/vpeer/rp_filter")
+                        .unwrap()
+                        .trim(),
+                    "1"
+                );
+            });
+        })
+        .join();
+
+        // 4. Cleanup, including when the namespace-side assertions fail.
         let clean_res = slot.cleanup(false);
         assert!(clean_res.is_ok(), "cleanup should succeed");
+        peer.expect("namespace-side checks failed");
 
         // 5. Verify Removal
         assert!(!netns_path.exists(), "Namespace file should be removed");
@@ -1135,5 +1278,147 @@ mod tests {
                 Slot::host_veth_name(slot_idx)
             );
         });
+    }
+
+    /// Attaches to the slot's persistent `tap0`, as Firecracker would, so the
+    /// test can inject frames that the namespace sees as guest traffic.
+    fn open_tap0() -> File {
+        let tap = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open("/dev/net/tun")
+            .expect("open /dev/net/tun");
+        // SAFETY: ifreq is plain old data; the name and flags are set before use.
+        let mut req: libc::ifreq = unsafe { std::mem::zeroed() };
+        for (dst, src) in req.ifr_name.iter_mut().zip(b"tap0") {
+            *dst = *src as libc::c_char;
+        }
+        req.ifr_ifru.ifru_flags = (libc::IFF_TAP | libc::IFF_NO_PI) as libc::c_short;
+        // SAFETY: TUNSETIFF reads a valid ifreq for the duration of the call.
+        let rc = unsafe { libc::ioctl(tap.as_raw_fd(), libc::TUNSETIFF, &mut req) };
+        assert_eq!(rc, 0, "TUNSETIFF tap0: {}", std::io::Error::last_os_error());
+        tap
+    }
+
+    fn tap0_mac() -> Vec<u8> {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let (connection, handle, _) = new_connection().unwrap();
+            tokio::spawn(connection);
+            let link = handle
+                .link()
+                .get()
+                .match_name("tap0".to_string())
+                .execute()
+                .try_next()
+                .await
+                .unwrap()
+                .expect("tap0 should exist in the slot namespace");
+            link.attributes
+                .into_iter()
+                .find_map(|attr| match attr {
+                    LinkAttribute::Address(mac) => Some(mac),
+                    _ => None,
+                })
+                .expect("tap0 should have a MAC address")
+        })
+    }
+
+    /// Builds an Ethernet/IPv4/UDP frame (UDP checksum 0 is valid for IPv4).
+    fn udp_frame(dst_mac: &[u8], src: Ipv4Addr, dst: Ipv4Addr, port: u16) -> Vec<u8> {
+        let payload = b"spoof-test";
+        let udp_len = (8 + payload.len()) as u16;
+        let mut ip = vec![0x45, 0, 0, 0, 0, 0, 0x40, 0, 64, 17, 0, 0];
+        ip[2..4].copy_from_slice(&(20 + udp_len).to_be_bytes());
+        ip.extend_from_slice(&src.octets());
+        ip.extend_from_slice(&dst.octets());
+        let sum = ip
+            .chunks(2)
+            .map(|word| u32::from(u16::from_be_bytes([word[0], word[1]])))
+            .sum::<u32>();
+        let sum = (sum & 0xffff) + (sum >> 16);
+        let checksum = !((sum & 0xffff) + (sum >> 16)) as u16;
+        ip[10..12].copy_from_slice(&checksum.to_be_bytes());
+
+        let mut frame = dst_mac.to_vec();
+        frame.extend_from_slice(&[0x02, 0, 0, 0, 0, 0x01, 0x08, 0x00]);
+        frame.extend_from_slice(&ip);
+        frame.extend_from_slice(&40000u16.to_be_bytes());
+        frame.extend_from_slice(&port.to_be_bytes());
+        frame.extend_from_slice(&udp_len.to_be_bytes());
+        frame.extend_from_slice(&[0, 0]);
+        frame.extend_from_slice(payload);
+        frame
+    }
+
+    #[test]
+    #[ignore = "requires CAP_NET_ADMIN/CAP_SYS_ADMIN and affects system configuration"]
+    fn guest_packets_with_foreign_source_are_dropped() {
+        use std::io::Write as _;
+
+        crate::logging::init_for_tests();
+        let mut slot = unused_test_slot();
+        if let Err(e) = slot.create_network() {
+            let err_str = e.to_string();
+            if err_str.contains("Operation not permitted") || err_str.contains("EPERM") {
+                println!("Skipping test due to lack of permissions");
+                return;
+            }
+            panic!("Failed to create network: {:?}", e);
+        }
+
+        let netns_path = slot.namespace_path();
+        let vm_ip = slot.address_plan.vm_ip();
+        let local_ip = slot.veth_vm_ip;
+        // Another slot's routable identity and an arbitrary public address.
+        let foreign_sources = [Ipv4Addr::new(10, 11, 0, 9), Ipv4Addr::new(203, 0, 113, 7)];
+        let result = thread::spawn(move || {
+            let netns = File::open(&netns_path).unwrap();
+            nix::sched::setns(netns.as_fd(), CloneFlags::CLONE_NEWNET).unwrap();
+            let mut tap = open_tap0();
+            let mac = tap0_mac();
+            let socket = std::net::UdpSocket::bind((local_ip, 0)).unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_millis(500)))
+                .unwrap();
+            let port = socket.local_addr().unwrap().port();
+            let mut delivered = |src: Ipv4Addr| {
+                tap.write_all(&udp_frame(&mac, src, local_ip, port))
+                    .unwrap();
+                socket.recv(&mut [0; 64]).is_ok()
+            };
+
+            let assigned = delivered(vm_ip);
+            let foreign = foreign_sources.map(&mut delivered);
+            // Strict rp_filter must still reject spoofed sources on its own.
+            apply_iptables_commands(
+                &[IptablesRestoreCommand::Delete {
+                    table: "raw",
+                    chain: "PREROUTING",
+                    rule: format!("-i tap0 ! -s {vm_ip} -j DROP"),
+                }],
+                OpenFailurePolicy::ReturnErr,
+            )
+            .unwrap();
+            let foreign_without_raw_rule = foreign_sources.map(&mut delivered);
+            (assigned, foreign, foreign_without_raw_rule)
+        })
+        .join();
+        assert!(slot.cleanup(false).is_ok(), "cleanup should succeed");
+
+        let (assigned, foreign, foreign_without_raw_rule) = result.expect("probe thread panicked");
+        assert!(
+            assigned,
+            "packet from the assigned VM IP should be delivered"
+        );
+        assert_eq!(foreign, [false, false], "spoofed sources should be dropped");
+        assert_eq!(
+            foreign_without_raw_rule,
+            [false, false],
+            "strict rp_filter should drop spoofed sources without the raw rule"
+        );
     }
 }

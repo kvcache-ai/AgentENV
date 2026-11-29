@@ -2,15 +2,18 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::fmt;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use anyhow::{bail, Context, Result};
 use overlaybd::config::{
     lexically_normalize_path, load_image_config as load_overlaybd_image_config,
 };
 use serde::{Deserialize, Serialize};
+use tokio::sync::Mutex;
 use tracing::warn;
 
 use crate::local_store::{LocalKvBatchOp, LocalKvStore, LocalStoreDurability};
+use crate::p2p::P2pArtifactKey;
 
 const SCHEMA_VERSION: u32 = 1;
 const SCHEMA_VERSION_KEY: &[u8] = b"schema/version";
@@ -74,6 +77,7 @@ pub(super) struct CacheOwnedImageConfigFacts {
 #[derive(Clone, Debug)]
 pub(crate) struct ImageCacheMetadataStore {
     store: LocalKvStore,
+    object_update_lock: Arc<Mutex<()>>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize)]
@@ -147,6 +151,8 @@ pub(crate) struct HardCommitObjectRecord {
     pub(crate) file: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) size: Option<u64>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub(crate) p2p_keys: BTreeSet<P2pArtifactKey>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -199,7 +205,10 @@ impl ImageCacheMetadataStore {
         durability: LocalStoreDurability,
     ) -> Result<Self> {
         let store = LocalKvStore::open(path, durability).await?;
-        let metadata = Self { store };
+        let metadata = Self {
+            store,
+            object_update_lock: Arc::new(Mutex::new(())),
+        };
         metadata.ensure_schema_version().await?;
         Ok(metadata)
     }
@@ -209,7 +218,13 @@ impl ImageCacheMetadataStore {
         digest: HardCommitId,
         file: Option<PathBuf>,
         size: Option<u64>,
+        p2p_keys: BTreeSet<P2pArtifactKey>,
     ) -> Result<()> {
+        let _guard = self.object_update_lock.lock().await;
+        let mut p2p_keys = p2p_keys;
+        if let Some(existing) = self.get_hard_commit_object(&digest).await? {
+            p2p_keys.extend(existing.p2p_keys);
+        }
         self.store
             .put(
                 hard_commit_object_key(&digest),
@@ -217,6 +232,7 @@ impl ImageCacheMetadataStore {
                     digest: digest.clone(),
                     file,
                     size,
+                    p2p_keys,
                 })
                 .context("serialize hard commit object record")?,
             )
@@ -227,20 +243,28 @@ impl ImageCacheMetadataStore {
     pub(crate) async fn record_config_refs_from_config_path(
         &self,
         config_path: &Path,
+        commit_store: &Path,
     ) -> Result<()> {
         let config_id = ImageCacheConfigId::from_config_path(config_path)?;
-        let hard_refs = load_cache_owned_hard_commit_refs(config_path)?;
+        let hard_refs = load_commit_store_owned_hard_commit_refs(config_path, commit_store)?;
         let new_refs = hard_refs
             .iter()
             .map(|reference| reference.digest.clone())
             .collect::<BTreeSet<_>>();
+        let _guard = self.object_update_lock.lock().await;
         let existing = self.config_refs_set(&config_id).await?;
         let mut ops = config_ref_replacement_ops(&config_id, &existing, &new_refs)?;
         for reference in &hard_refs {
+            let p2p_keys = self
+                .get_hard_commit_object(&reference.digest)
+                .await?
+                .map(|record| record.p2p_keys)
+                .unwrap_or_default();
             ops.push(hard_commit_object_put_op(
                 &reference.digest,
                 Some(reference.file.clone()),
                 Some(reference.size),
+                p2p_keys,
             )?);
         }
         // This path runs on every resolve (cache hit via record_source_image
@@ -259,7 +283,7 @@ impl ImageCacheMetadataStore {
     }
 
     /// Cache-owned `file=` lowers inside the commit store; remote-recoverable
-    /// `dir=` layers and runtime-owned local files are intentionally excluded.
+    /// `dir=` layers and repository/runtime-owned local files are excluded.
     pub(crate) fn commit_store_hard_commit_digests_from_config_path(
         config_path: &Path,
         commit_store: &Path,
@@ -277,6 +301,28 @@ impl ImageCacheMetadataStore {
             .delete(hard_commit_object_key(digest))
             .await
             .with_context(|| format!("remove hard commit object {digest}"))
+    }
+
+    pub(crate) async fn add_hard_commit_p2p_key(
+        &self,
+        digest: &HardCommitId,
+        key: &P2pArtifactKey,
+    ) -> Result<()> {
+        let _guard = self.object_update_lock.lock().await;
+        let Some(mut record) = self.get_hard_commit_object(digest).await? else {
+            bail!("hard commit object {digest} does not exist while recording P2P key '{key}'");
+        };
+        if !record.p2p_keys.insert(key.clone()) {
+            return Ok(());
+        }
+        self.store
+            .put(
+                hard_commit_object_key(digest),
+                serde_json::to_vec(&record).context("serialize hard commit object record")?,
+            )
+            .await
+            .with_context(|| format!("record P2P key for hard commit {digest}"))?;
+        Ok(())
     }
 
     pub(crate) async fn get_hard_commit_object(
@@ -430,13 +476,20 @@ impl ImageCacheMetadataStore {
             .with_context(|| format!("remove image cache refs for config {config_id}"))
     }
 
-    pub(crate) async fn rebuild_from_configs(&self, configs_dir: &Path) -> Result<()> {
-        let parsed = parse_configs_dir(configs_dir).await.with_context(|| {
-            format!(
-                "rebuild image cache metadata from {}",
-                configs_dir.display()
-            )
-        })?;
+    pub(crate) async fn rebuild_from_configs(
+        &self,
+        configs_dir: &Path,
+        commit_store: &Path,
+    ) -> Result<()> {
+        let parsed = parse_configs_dir(configs_dir, commit_store)
+            .await
+            .with_context(|| {
+                format!(
+                    "rebuild image cache metadata from {}",
+                    configs_dir.display()
+                )
+            })?;
+        let _guard = self.object_update_lock.lock().await;
         let existing = self.config_ref_map().await?;
         let existing_last_used = self.config_last_used_map().await?;
         let now = unix_now_secs();
@@ -457,10 +510,16 @@ impl ImageCacheMetadataStore {
             let old_refs = existing.get(config_id).cloned().unwrap_or_default();
             ops.extend(config_ref_replacement_ops(config_id, &old_refs, &new_refs)?);
             for reference in hard_refs {
+                let p2p_keys = self
+                    .get_hard_commit_object(&reference.digest)
+                    .await?
+                    .map(|record| record.p2p_keys)
+                    .unwrap_or_default();
                 ops.push(hard_commit_object_put_op(
                     &reference.digest,
                     Some(reference.file.clone()),
                     Some(reference.size),
+                    p2p_keys,
                 )?);
             }
             // Rebuilds preserve recency; new configs get a baseline touch.
@@ -862,6 +921,7 @@ fn hard_commit_object_put_op(
     digest: &HardCommitId,
     file: Option<PathBuf>,
     size: Option<u64>,
+    p2p_keys: BTreeSet<P2pArtifactKey>,
 ) -> Result<LocalKvBatchOp> {
     put_json_op(
         hard_commit_object_key(digest),
@@ -869,6 +929,7 @@ fn hard_commit_object_put_op(
             digest: digest.clone(),
             file,
             size,
+            p2p_keys,
         },
         "serialize hard commit object record",
     )
@@ -939,6 +1000,7 @@ fn hold_hard_reference_record(
 
 async fn parse_configs_dir(
     configs_dir: &Path,
+    commit_store: &Path,
 ) -> Result<BTreeMap<ImageCacheConfigId, Vec<ParsedHardCommitRef>>> {
     let mut paths = Vec::new();
     let mut entries = match tokio::fs::read_dir(configs_dir).await {
@@ -974,31 +1036,10 @@ async fn parse_configs_dir(
     let mut parsed = BTreeMap::new();
     for path in paths {
         let config_id = ImageCacheConfigId::from_config_path(&path)?;
-        let refs = load_cache_owned_hard_commit_refs(&path)?;
+        let refs = load_commit_store_owned_hard_commit_refs(&path, commit_store)?;
         parsed.insert(config_id, refs);
     }
     Ok(parsed)
-}
-
-fn load_cache_owned_hard_commit_refs(image_config_path: &Path) -> Result<Vec<ParsedHardCommitRef>> {
-    let facts = load_cache_owned_image_config_facts(image_config_path)?;
-    let mut refs = Vec::new();
-    let mut seen = BTreeSet::new();
-
-    // In cache-owned image configs, `file=` lowers are hard commits.
-    // `dir=`+repoBlobUrl lowers are remote-recoverable and are never strongly
-    // pinned, so they are not tracked as hard commits here.
-    for lower in facts.local_file_lowers {
-        let digest = HardCommitId::new(lower.digest)?;
-        if seen.insert(digest.clone()) {
-            refs.push(ParsedHardCommitRef {
-                digest,
-                file: lower.file,
-                size: lower.size,
-            });
-        }
-    }
-    Ok(refs)
 }
 
 fn load_commit_store_owned_hard_commit_refs(
@@ -1188,14 +1229,84 @@ mod tests {
         .expect("write config");
     }
 
+    #[tokio::test]
+    async fn hard_commit_p2p_keys_are_persisted_and_preserved_by_config_reconcile() {
+        let temp = TempDir::new().expect("tempdir");
+        let store = test_store(&temp).await;
+        let digest = hard("sha256:layer");
+        let first_key = "overlaybd-layer/v1/sha256:layer".to_string();
+        let second_key = "overlaybd-layer/v1/uuid/test".to_string();
+
+        store
+            .record_hard_commit_object(
+                digest.clone(),
+                Some(temp.path().join("commits/layer")),
+                Some(10),
+                BTreeSet::from([first_key.clone()]),
+            )
+            .await
+            .expect("record hard commit object");
+        assert_eq!(
+            store
+                .get_hard_commit_object(&digest)
+                .await
+                .expect("load hard commit object")
+                .expect("hard commit object")
+                .p2p_keys,
+            BTreeSet::from([first_key.clone()])
+        );
+
+        store
+            .add_hard_commit_p2p_key(&digest, &second_key)
+            .await
+            .expect("add p2p key");
+
+        let config = temp.path().join("configs/image-image.json");
+        record_config(
+            &store,
+            &config,
+            json!([{
+                "file": "../commits/layer",
+                "digest": "sha256:layer",
+                "size": 10
+            }]),
+        )
+        .await;
+
+        assert_eq!(
+            store
+                .get_hard_commit_object(&digest)
+                .await
+                .expect("load reconciled hard commit object")
+                .expect("reconciled hard commit object")
+                .p2p_keys,
+            BTreeSet::from([first_key, second_key])
+        );
+    }
+
+    #[tokio::test]
+    async fn adding_hard_commit_p2p_key_rejects_missing_object() {
+        let temp = TempDir::new().expect("tempdir");
+        let store = test_store(&temp).await;
+        let digest = hard("sha256:missing");
+        let key = "oci-layer/v1/missing".to_string();
+
+        let error = store
+            .add_hard_commit_p2p_key(&digest, &key)
+            .await
+            .expect_err("missing hard commit object must fail");
+        assert!(error.to_string().contains("does not exist"));
+    }
+
     async fn record_config(
         store: &ImageCacheMetadataStore,
         path: &Path,
         lowers: serde_json::Value,
     ) {
         write_config(path, lowers, "");
+        let commit_store = path.parent().expect("config parent").join("../commits");
         store
-            .record_config_refs_from_config_path(path)
+            .record_config_refs_from_config_path(path, &commit_store)
             .await
             .expect("record config refs");
     }
@@ -1292,7 +1403,7 @@ mod tests {
         );
 
         store
-            .rebuild_from_configs(&configs)
+            .rebuild_from_configs(&configs, &temp.path().join("commits"))
             .await
             .expect("rebuild metadata");
 
@@ -1315,6 +1426,50 @@ mod tests {
             referrers.remove(&hard("sha256:hard")).unwrap_or_default(),
             vec![config]
         );
+    }
+
+    #[tokio::test]
+    async fn config_refs_filter_ownership_before_deduplicating_digests() -> Result<()> {
+        let temp = TempDir::new()?;
+        let store = test_store(&temp).await;
+        let commits = temp.path().join("custom-commits");
+        let configs = temp.path().join("configs");
+        let config = configs.join("mixed-image.json");
+        let local = commits.join("shared.commit");
+        std::fs::create_dir_all(&commits)?;
+        let lowers = json!([
+            {"file": "../repository/shared", "digest": "sha256:shared", "size": 7},
+            {"file": "../custom-commits/../repository/other", "digest": "sha256:other", "size": 9},
+            {"file": local, "digest": "sha256:shared", "size": 7}
+        ]);
+        #[cfg(unix)]
+        let lowers = {
+            let mut lowers = lowers;
+            let repository = temp.path().join("repository");
+            std::fs::create_dir_all(&repository)?;
+            std::os::unix::fs::symlink(&repository, commits.join("outside"))?;
+            lowers.as_array_mut().unwrap().push(json!({
+                "file": "../custom-commits/outside/other",
+                "digest": "sha256:symlink", "size": 9
+            }));
+            lowers
+        };
+        write_config(&config, lowers, "");
+        store
+            .record_config_refs_from_config_path(&config, &commits)
+            .await?;
+        store.rebuild_from_configs(&configs, &commits).await?;
+        let records = store.list_hard_commit_objects().await?;
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].file.as_ref(), Some(&local));
+        assert_eq!(
+            store
+                .plan_capacity_eviction(0, 0, u64::MAX)
+                .await?
+                .total_bytes,
+            7
+        );
+        Ok(())
     }
 
     #[tokio::test]
@@ -1345,7 +1500,7 @@ mod tests {
         );
 
         let err = store
-            .rebuild_from_configs(&configs)
+            .rebuild_from_configs(&configs, &temp.path().join("commits"))
             .await
             .expect_err("malformed config should fail rebuild");
 
@@ -1353,7 +1508,7 @@ mod tests {
             // The "no digest" cause is a source in the error chain; the outer
             // `to_string()` only carries the "rebuild ..." context, so match the
             // full alternate-formatted chain.
-            format!("{err:#}").contains("local file but no digest"),
+            format!("{err:#}").contains("commit-store file but no digest"),
             "unexpected error: {err:#}"
         );
         let mut referrers = store
@@ -1375,7 +1530,7 @@ mod tests {
         // Both reference the shared base; a also has an exclusive layer.
         record_config(
             &store,
-            &temp.path().join(a.as_str()),
+            &temp.path().join("configs").join(a.as_str()),
             json!([
                 {
                     "file": "../commits/sha256-shared/overlaybd.commit",
@@ -1392,7 +1547,7 @@ mod tests {
         .await;
         record_config(
             &store,
-            &temp.path().join(b.as_str()),
+            &temp.path().join("configs").join(b.as_str()),
             json!([{
                 "file": "../commits/sha256-shared/overlaybd.commit",
                 "digest": "sha256:shared",

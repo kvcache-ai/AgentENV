@@ -2,12 +2,15 @@
 
 ## Prerequisites
 
-- **Linux kernel 6.8+**; the install script additionally requires **Ubuntu 24.04**
+- **Linux kernel 6.8+**
 - `/dev/kvm` access for Firecracker microVM execution
 
+> If your server does not support standard KVM, use the dedicated
+> [PVM Deployment](../deployment/pvm.md) guide instead.
+
 The install script attempts to install missing download and checksum commands,
-provisions KVM permissions, loads the `ublk_drv` kernel module, and downloads
-all runtime assets on first run.
+provisions `/dev/kvm` permissions, loads the `ublk_drv` kernel module, and
+downloads the required AgentENV runtime assets.
 
 Installation requires root, but the installed service does not run as root. It
 uses a dedicated `aenv` system account with `CAP_NET_ADMIN` and
@@ -17,7 +20,7 @@ uses a dedicated `aenv` system account with `CAP_NET_ADMIN` and
 
 ### 1. Install and start the server
 
-**Option A — Install Script (Linux x86_64)**
+**Option A — Install Script**
 
 The script installs both the server and the `aenv` CLI. Set `AENV_HOME_PATH` to
 choose the data directory; if it is not set, AENV stores runtime dependencies
@@ -47,6 +50,7 @@ default. Transient namespace and daemon-socket state lives under `/run/aenv`.
 curl -fsSL https://raw.githubusercontent.com/kvcache-ai/AgentENV/main/scripts/docker-setup.sh | sudo bash
 docker pull ghcr.io/kvcache-ai/aenv-server:latest
 docker run --rm -it \
+  --name aenv-server \
   --device /dev/kvm --privileged -v /dev:/dev \
   -p 8000:8000 \
   ghcr.io/kvcache-ai/aenv-server:latest
@@ -58,6 +62,7 @@ To customize the server configuration, download and edit the configuration file,
 curl -fsSL https://raw.githubusercontent.com/kvcache-ai/AgentENV/main/config/default.toml -o config.toml
 vim config.toml
 docker run --rm -it \
+  --name aenv-server \
   --device /dev/kvm --privileged -v /dev:/dev \
   -v "$PWD/config.toml:/workspace/config/default.toml:ro" \
   -p 8000:8000 \
@@ -82,15 +87,29 @@ Supports Linux and macOS on x86_64 and arm64:
 curl -fsSL https://raw.githubusercontent.com/kvcache-ai/AgentENV/main/scripts/install-cli.sh | bash
 ```
 
+The installation script downloads and verifies the platform release archive
+containing `aenv` and `aenv-buildctl`. Set `INSTALL_DIR` for a user-local
+installation. For manual installation, extract the archive and keep `aenv` and
+`aenv-buildctl` in the same directory.
+
 ### 3. Authenticate
+
+The server generates the key on its first normal startup. Native installations
+reuse the managed key; a normal Docker container keeps it in its writable
+container layer:
+
+```bash
+# Native
+sudo cat /var/lib/aenv/secrets/api-key
+# Docker
+docker exec aenv-server cat /workspace/env/secrets/api-key
+```
 
 ```bash
 aenv auth
 # AENV server URL [http://localhost:8000]: http://127.0.0.1:8000
-# API key: dummy
+# API key: <paste the generated key>
 ```
-
-For local development, any non-empty string works as the API key.
 
 ### 4. Pull a template and run a sandbox
 
@@ -99,9 +118,46 @@ aenv pull ubuntu:22.04 --name ubuntu
 aenv start ubuntu            # starts a sandbox and attaches an interactive shell
 ```
 
+## Run a Docker Compose project
+
+AgentENV can run several services in one sandbox on a Linux x86-64 server. This
+example starts the [Terminal-Bench 4.0](https://github.com/harbor-framework/terminal-bench)
+task `freight-dispatch-shift` as [Harbor](https://github.com/harbor-framework/harbor)
+runs it. The first run builds the Compose guest image and the service images
+with the server's builder, which takes a few minutes; see
+[Prepare the guest image](../concepts/sandboxes/starting.md#prepare-the-guest-image-and-planner)
+and [Build service images](../concepts/sandboxes/starting.md#build-service-images).
+
+Fetch the task, and Harbor's base Compose file into the task directory:
+
+```bash
+git clone --depth 1 https://github.com/harbor-framework/terminal-bench.git
+cd terminal-bench/tasks/freight-dispatch-shift/environment
+curl -fsSLO https://raw.githubusercontent.com/harbor-framework/harbor/v0.25.0/src/harbor/environments/docker/docker-compose-build.yaml
+```
+
+Start both files as one project, check that `main` reaches the `event-feed`
+service, and delete the sandbox:
+
+```bash
+sandbox_id=$(aenv compose up -f docker-compose-build.yaml -f docker-compose.yaml \
+  --env CONTEXT_DIR=. -p tb4 --memory 2048)
+aenv exec "$sandbox_id" docker exec tb4-main-1 python3 -c \
+  "import urllib.request; print(urllib.request.urlopen('http://event-feed:8080/health').read().decode())"
+aenv delete "$sandbox_id"
+```
+
+As in Docker Compose, later `-f` files extend and override earlier ones, and
+relative paths resolve against the first file's directory. Each `aenv compose up`
+builds the services that declare `build`, creates a new sandbox, waits for the
+services to be running or healthy, and prints its ID. See the
+[supported Compose options](../concepts/sandboxes/starting.md#supported-scope)
+before adapting an existing project.
+
 ## Next Steps
 
 - [Deployment](../deployment/manual-compile.md) — build from source, multi-node options
+- [PVM Deployment](../deployment/pvm.md) — deploy when standard KVM is unavailable
 - [Core Concepts](../concepts/overview.md) — how sandboxes, templates, and snapshots work
 - [E2B](../integration/e2b.md) — SDK and CLI compatibility
 - [API Reference](../api/index.md) — full HTTP API

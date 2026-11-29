@@ -1,58 +1,44 @@
 # AgentENV Architecture
 
-AgentENV runs AI agents inside isolated, snapshot-capable Firecracker microVMs. Its core is a **storage subsystem** that provides layered block devices mountable into VMs and ublk-backed memory snapshot restore. The system also includes a per-node **orchestrator** managing sandbox lifecycle, and a prototype **distributed control plane** (gateway + scheduler) for multi-node routing.
+AgentENV runs AI agents inside isolated, snapshot-capable Firecracker microVMs. Its core is a **storage subsystem** that provides layered block devices mountable into VMs and ublk-backed memory snapshot restore. The system also includes a per-node **orchestrator** managing sandbox lifecycle, and a **distributed control plane** (gateway + scheduler) for multi-node routing.
 
 ## System Overview
 
+```mermaid
+flowchart TD
+    subgraph node[AgentENV Node]
+        direction TB
+        api["API<br/>(Axum)"] --> orchestrator["Orchestrator<br/>(lifecycle)"]
+        orchestrator --> vm["Firecracker VM"]
+        vm --> rootfs["/dev/vda (rootfs)"]
+        rootfs --> ublkN["ublk (/dev/ublkbN)<br/>userspace block device"]
+        ublkN --> overlay["overlaybd"]
+        overlay --> upper["upper<br/>(r/w)"]
+        overlay --> layer0["layer 0, 1, 2, ...<br/>(r/o)"]
+        vm --> extra["/dev/vdb (extra)"]
+        extra --> ublkExtra["ublk device"]
+        ublkExtra --> overlayExtra["overlaybd<br/>(extra drive)"]
+        vm --> memory["VM memory"]
+        memory --> ublkM["ublk (/dev/ublkbM)<br/>read-only memory block device (shared across same-snapshot sandboxes via refcounting)"]
+        ublkM --> memLayers["overlaybd<br/>(mem layers)"]
+        memLayers --> snapN["snap N<br/>(r/o)"]
+        memLayers --> snap0["snap 0, 1, 2, ...<br/>(r/o)"]
+    end
+    style node fill:transparent,stroke:gray
 ```
-                    ┌───────────────────────────────────────────────────────────┐
-                    │                       AgentENV Node                       │
-                    │                                                           │
-                    │  ┌──────────┐   ┌──────────────┐                          │
-                    │  │ API      │──>│ Orchestrator │                          │
-                    │  │ (Axum)   │   │ (lifecycle)  │                          │
-                    │  └──────────┘   └──────┬───────┘                          │
-                    │                        │                                  │
-                    │              ┌─────────▼───────────┐                      │
-                    │              │  Firecracker VM     │                      │
-                    │              │                     │                      │
-                    │              │  /dev/vda (rootfs)  │                      │
-                    │              │  /dev/vdb (extra)───┼───┐                  │
-                    │              │  VM memory ─────────┼───┼──┐               │
-                    │              │                     │   │  │               │
-                    │              └─────────────────────┘   │  │               │
-                    │                                        │  │               │
-                    │    Block device path:                  │  │               │
-                    │              ┌────────────────────────▼──┐│               │
-                    │              │  ublk (/dev/ublkbN)       ││               │
-                    │              │  userspace block device   ││               │
-                    │              └────────────┬──────────────┘│               │
-                    │                           │               │               │
-                    │              ┌─────────────▼─────────────┐│               │
-                    │              │  overlaybd                ││               │
-                    │              │  ┌───────┐ ┌───────┐      ││               │
-                    │              │  │ upper │ │layer 0│ ...  ││               │
-                    │              │  │ (r/w) │ │(r/o)  │      ││               │
-                    │              │  └───────┘ └───────┘      ││               │
-                    │              └───────────────────────────┘│               │
-                    │                                           │               │
-                    │    Memory restore path:                   │               │
-                    │              ┌────────────────────────────▼───┐           │
-                    │              │  ublk (/dev/ublkbM)            │           │
-                    │              │  read-only memory block device │           │
-                    │              │  (shared across same-snapshot  │           │
-                    │              │   sandboxes via refcounting)   │           │
-                    │              └────────────┬───────────────────┘           │
-                    │                           │                               │
-                    │              ┌─────────────▼──────────────┐               │
-                    │              │  overlaybd (mem layers)    │               │
-                    │              │  ┌───────┐ ┌───────┐       │               │
-                    │              │  │snap N │ │snap 0 │ ...   │               │
-                    │              │  │(r/o)  │ │(r/o)  │       │               │
-                    │              │  └───────┘ └───────┘       │               │
-                    │              └────────────────────────────┘               │
-                    └───────────────────────────────────────────────────────────┘
-```
+
+## Key Components
+
+| Component | Location | Responsibility |
+|---|---|---|
+| **API Server** | `src/api/` | Exposes the E2B-compatible HTTP API and reverse proxy endpoints. |
+| **Orchestrator** | `src/orchestrator/` | Coordinates sandbox lifecycle transitions, persistence, and cleanup. |
+| **Firecracker Runtime** | `src/sandbox/firecracker/` | Creates and controls the microVM used by each sandbox. |
+| **Block Device Layer** | `storage/overlaybd/`, `storage/ublk/` | Provides layered root filesystems, attached drives, and snapshot-backed block devices. |
+| **envd Integration** | `thirdparty/envd/`, `src/sandbox/` | Handles in-guest command execution, file operations, process interaction, and health reporting. |
+| **Reverse Proxy** | `src/api/proxy.rs` | Routes HTTP, SSE, and WebSocket traffic to services inside sandboxes. |
+| **Snapshot Manager** | `src/snapshot/` | Commits, resolves, and deletes durable sandbox snapshots. |
+| **Template Builder** | `src/template/` | Builds user-facing templates and publishes their committed snapshots. |
 
 ## Storage 
 
@@ -82,7 +68,7 @@ LSMT (Log Structured Merge Tree) based layered image format.
 
 ### ublk (`storage/ublk/`)
 
-Async userspace block device server using Linux's ublk kernel driver. Exposes overlaybd images (or raw CoW files) as `/dev/ublkbN` block devices.
+Async userspace block device server using Linux's ublk kernel driver. Exposes OverlayBD images as `/dev/ublkbN` block devices.
 
 **Device lifecycle**:
 1. `UVMUblkCtrlBuilder` sends `ADD` to `/dev/ublk-control` via io_uring `UringCmd`
@@ -91,23 +77,37 @@ Async userspace block device server using Linux's ublk kernel driver. Exposes ov
 4. Kernel dispatches block I/O to mmap'd `ublksrv_io_desc` arrays; userspace processes them asynchronously
 5. `delete_dev()` tears down the device
 
-**Target implementations** (`UVMUblkTarget` trait):
+**Target implementation** (`UVMUblkTarget` trait):
 - `OverlaybdTarget`: wraps `ImageFile` for full layered image I/O
-- `BasicCowTarget`: chunk-based copy-on-write over a read-only origin file. Per-chunk `AtomicU8` state tracking (Origin -> Copying -> Cow) prevents duplicate copies. Coalesces adjacent reads.
 
 **I/O buffers**: `AutoRegBuffer` (zero-copy via sparse buffer table, kernel 6.8+) or `UserBuffer` (traditional allocation).
 
-**Key files**: `lib.rs` (public API), `ctrl.rs` (device controller), `dev.rs` (device + queue management), `queue.rs` (I/O descriptor handling), `io_buffer.rs`, `impls/cow.rs`, `impls/overlaybd_target.rs`.
+**Key files**: `lib.rs` (public API), `ctrl.rs` (device controller), `dev.rs` (device + queue management), `queue.rs` (I/O descriptor handling), `io_buffer.rs`, `impls/overlaybd_target.rs`.
 
 ### ublk-daemon (`storage/ublk-daemon/`)
 
 Long-running daemon process (`uvm-ublk-daemon`) that manages all ublk devices in one process and communicates with the AgentENV node over a Unix domain socket.
 
-- Supports RPCs for OverlayBD runtime creation for sandbox rootfs/extra drives, raw OverlayBD/COW device creation for non-runtime callers, warm-pool acquire/release, resize capability queries, restack snapshot, delete, and shutdown.
+- Supports RPCs for OverlayBD runtime creation for sandbox rootfs/extra drives, raw OverlayBD device creation for non-runtime callers, warm-pool acquire/release, resize capability queries, restack snapshot, delete, and shutdown.
+- All remote image I/O (OSS/registry reads) is dispatched from the per-queue runtimes onto a dedicated per-`ImageService` remote-io runtime via `RuntimeDispatchFile` (`storage/overlaybd/src/io/dispatch_file.rs`), because opendal/reqwest pin pooled HTTP connection tasks to whatever runtime polls them and per-device runtimes are dropped on device teardown; the lazily-built remote runtime (file-cache workers, background-download scheduler) is likewise constructed and driven on that dedicated runtime so its internal `tokio::spawn` calls bind there. The runtime is created when the overlaybd global config sets `remoteIoWorkers` > 0 (agentenv-generated configs emit it from `ublk.overlaybd.remote_io_workers`, default 4); with it unset/zero, remote I/O runs on the runtime that constructed the `ImageService`.
 - `UblkDaemonClient` spawns and monitors the daemon process from the node runtime.
 - `UblkDeviceManager` (`src/sandbox/ublk/device.rs`) is the node-facing singleton that delegates lifecycle operations to the daemon client; device IDs are allocated in the daemon.
 
 This separation keeps ublk device ownership and io_uring control in a dedicated process while the node server orchestrates lifecycle state.
+
+#### Daemon restart and crash recovery
+
+When `[ublk] recovery_enabled` is set (the default) and the kernel supports `UBLK_F_USER_RECOVERY_REISSUE` (Linux 6.0+), the daemon creates devices with user recovery enabled and tags them with a hash of its socket path. A replacement daemon can then take over devices that are still in use. Guests see an I/O stall, not errors, and keep the same `dev_id` and `/dev/ublkbN`.
+
+- `UblkDaemonClient` keeps an in-memory registry of `DeviceSpec`s for the devices it has received. This registry is the only record of what to recover; the daemon keeps no persistent state.
+- `UblkDaemonClient::restart()` blocks new RPCs and waits for in-flight ones to finish. It then sends `Detach`, which syncs every image and exits without deleting devices. Finally it spawns a new daemon and sends `Recover` with the registry. If the daemon exits unexpectedly, the watchdog runs the same respawn-and-recover step, retrying a few times.
+- `Recover` reattaches each listed device. It stops any listed device that cannot be recovered, so its guest gets EIO, reports it as failed, and deletes it in the background, because `DEL_DEV` waits until the guest closes the device. In the background, it then deletes every unlisted device that existed when the daemon started, carries this daemon's tag, and is not live, such as idle pool devices or handoffs the client never received. Devices the new daemon creates meanwhile are never candidates, and a graceful shutdown waits for the sweep to finish.
+- If no replacement daemon starts, the client force-deletes every registered device so guests get EIO instead of hanging.
+- Queue threads fetch requests without `CAP_SYS_ADMIN`, which makes the kernel skip the partition scan in `START_DEV`. A daemon killed during that scan could otherwise never exit: the scan's read waits for a server, and the exit waits for the scan.
+- Before Linux 6.15, the kernel notices a dead daemon through the device's pending fetch commands. If every request of a queue was in flight, it notices only when a request times out (30 s by default), so guest I/O can stall that long. `Recover` waits up to 60 s for each device.
+- Before Linux 6.15, a daemon killed while recovering a device, between `START_USER_RECOVERY` and the device's queues becoming ready, loses that device: the next `START_USER_RECOVERY` fails with `EINVAL` (on unpatched kernels, it dereferences NULL). One crash, or a crash after recovery finishes, is recovered on any supported kernel.
+- Acknowledged writes survive a daemon crash only because the LSMT `group_commit_size` stays 0, so the upper and index files are updated before an I/O completes. Keep that invariant when changing the write path.
+- Devices created without user recovery cannot be recovered. A node upgrading from a release without this feature must drain its sandboxes before the first restart. The registry is lost if the node server itself crashes; persisting it in the per-sandbox runtime record is future work.
 
 ### storage-util (`storage/util/`)
 
@@ -129,13 +129,15 @@ Memory snapshot restore uses ublk-backed overlaybd devices rather than userfault
 
 **Sharing**: Multiple sandboxes booting from the same snapshot template share a single memory ublk device via reference counting. This allows the Linux page cache to be reused across all sandboxes using the same memory image, significantly reducing I/O for concurrent launches from the same template.
 
-**Memory snapshot creation**: On pause, Firecracker's native diff snapshot (`SnapshotType::Diff`) produces a sparse `mem.bin` (using mincore internally to find present pages). This sparse file is then packaged into an overlaybd layer via `convert_sparse_mem_to_overlaybd`. Parent layers from previous snapshots are stacked, forming the full layered memory image.
+**Memory snapshot creation**: On pause, Firecracker creates a state-only diff snapshot. AgentENV queries Firecracker's dirty/present memory ranges, reads the selected memory with `process_vm_readv`, and directly creates the OverlayBD memory layer. Parent layers from previous snapshots are stacked, forming the full layered memory image.
 
 > **Note**: `storage/uffd-core/` contains an alternative userfaultfd-based memory restore implementation that is retained for reference but excluded from the workspace build.
 
 ## Per-Node Subsystems
 
-Each node is an AgentENV server binary (`src/bin/server.rs`) on a Linux host with `/dev/kvm`.
+Each node is an AgentENV server binary (`src/bin/server.rs`) on a Linux host
+with `/dev/kvm` and one configured virtualization mode. KVM is the default;
+PVM currently requires x86_64 and the `kvm_pvm` host module.
 
 | Subsystem | Location | Responsibility |
 |-----------|----------|---------------|
@@ -149,16 +151,7 @@ Each node is an AgentENV server binary (`src/bin/server.rs`) on a Linux host wit
 
 ### Sandbox Networking
 
-Sandbox networking is managed by a process-wide `NetworkManager` (`src/sandbox/network/manager.rs`) plus per-slot `Slot` objects (`src/sandbox/network/slot.rs`).
-
-- Each slot owns a stable index-derived address bundle from `[network.internal]` (defaulting to `10.11.0.0/16` and `10.12.0.0/16`) plus the fixed VM tap link `169.254.0.20/30`, together with the host veth name, namespace path, and iptables rules for one sandbox network namespace.
-- Network policy supports base allow/deny plus explicit egress rules. The `/sandboxes/{sandboxID}/network` endpoint replaces per-sandbox `allowOut` (CIDR/IP/domain patterns) and `denyOut` (CIDR/IP only) rules at runtime; allow rules always take precedence.
-- `allocate_any()` first tries a warm-slot pool and falls back to creating a new namespace/veth/tap/iptables setup on demand.
-- Warm-pool maintenance uses a single Condvar-driven background worker with low/high watermarks.
-- `release()` enqueues slots back to the warm pool; when maintenance is enabled, even releases above high watermark are first enqueued and then drained asynchronously by the worker.
-- `[pool]` provides shared watermarks and `[pool.network].maintenance_enabled` controls network worker behavior.
-- Because the manager is a process-wide singleton, orchestrator shutdown explicitly calls `NetworkManager::shutdown()` after deleting remaining sandboxes so cached slots are drained and no new allocations race with teardown.
-- Although calling `NetworkManager::shutdown()` on exit is recommended for clean teardown, the manager also has a `Drop` and `libc::atexit` handler to best-effort cleanup of any remaining namespaces and veth interfaces on unexpected shutdown and during testing.
+The network subsystem is managed by a process-wide `NetworkManager` and per-slot `Slot` objects. See [Sandbox Network Architecture](./networking.md) for the namespace topology, address plan, packet paths, firewall ordering, egress proxy, policy replacement, warm-pool behavior, and verification steps.
 
 Snapshot resume can also use `[pool.firecracker]` to pre-spawn `(network slot, Firecracker process)` pairs. A warm entry transfers its network slot, process, and Firecracker CWD to the resumed sandbox, which avoids the spawn and API-socket wait in the resume critical path. `[pool.block]` controls the ublk daemon's overlaybd warm-device pool; it shares the same top-level watermarks but performs async refill from request paths because reusable block devices are image/size-specific.
 
@@ -212,17 +205,17 @@ See [P2P Artifact Transport](./p2p-design.md) for the detailed design.
 - `ANY /proxy`, `ANY /proxy/{path}`, routing-header fallback, and configured
   sandbox proxy hosts reverse proxy to sandbox services
 
-## Distributed Control Plane (prototype)
+## Distributed Control Plane
 
-The multi-node control plane in `services/` is a prototype. It routes client traffic across multiple AgentENV backend nodes.
+The multi-node control plane in `services/` routes client traffic across multiple AgentENV backend nodes.
 
-```
-    Client ──HTTP──> Gateway (:8080) ──gRPC──> Scheduler (:9090)
-                        │                          │
-                        │    ┌─────────────────────┘
-                        │    │ node selection / lookup
-                        ▼    ▼
-                   Node A (:8000)    Node B (:8000)
+```mermaid
+flowchart LR
+    client["Client"] -->|HTTP| gateway["Gateway<br/>(:8080)"]
+    gateway -->|gRPC| scheduler["Scheduler<br/>(:9090)"]
+    gateway -->|proxy HTTP| nodeA["Node A<br/>(:8000)"]
+    gateway -->|proxy HTTP| nodeB["Node B<br/>(:8000)"]
+    scheduler -.->|node selection /<br/> lookup result| gateway
 ```
 
 **Gateway** (`services/gateway/`): HTTP reverse proxy. Extracts sandbox data-plane routes from headers (`x-agentenv-sandbox-id` / `e2b-sandbox-id`) or configured host-based proxy domains (`{port}-{sandboxID}.{domain}`). Host-based routes are only enabled for explicit `gateway.sandbox_proxy_domains` entries, require RFC 952/1123 DNS-label-compatible sandbox IDs, and require the full `{port}-{sandboxID}` label to fit the 63-character DNS label limit. Runtime nodes have their own `[sandbox_proxy].domains` setting for the same host-based URL shape and return the first configured domain in sandbox metadata. In multi-node deployments, repository helpers can apply one `SANDBOX_PROXY_DOMAINS` value to both gateway and runtime node configuration. Sandbox control-plane routes such as `/sandboxes/{id}/pause` are routed by sandbox ID from the URL path; sandbox data-plane traffic is not inferred from URL path alone. For new sandboxes, calls `Schedule()` to pick a node. For existing sandboxes, calls `LookupNode()`. After sandbox creation, calls `RecordAssignment()` to seed a sandbox-to-node binding. Without explicit routing headers, it also handles cluster aggregation of `GET /sandboxes`, `GET /v2/sandboxes`, `GET /nodes`, and resolves `GET /nodes/{id}` via scheduler before proxying to the resolved node.
@@ -246,10 +239,11 @@ Discovery modes:
 **Deployment**:
 
 ```bash
+export AENV_API_KEY="e2b_$(openssl rand -hex 32)" # shared by local runtime and gateway processes
 # local dev (single node)
 make start-server && make -C services run-scheduler && make -C services run-gateway
 
-# docker compose (multi-node)
+# docker compose (multi-node; shared auth volume is provisioned automatically)
 make deploy-up     # gateway + scheduler + 2 backend nodes
 make deploy-down   # teardown
 
@@ -261,6 +255,7 @@ make k8s-apply
 In Kubernetes deployments, AgentENV runtime nodes run as a privileged DaemonSet
 so each host gets exactly one runtime Pod with access to `/dev/kvm`,
 iptables/network-namespace operations, and a hostPath-backed workspace cache.
+Runtime Pods on a host must all use the host's selected KVM/PVM mode.
 The deployment helpers materialize the DaemonSet ConfigMap from `config/default.toml`
 at render/apply time so AgentENV runtime config remains single-sourced.
 
@@ -290,7 +285,6 @@ storage/
 │   ├── queue.rs                # I/O descriptor handling
 │   ├── io_buffer.rs            # zero-copy + traditional buffers
 │   └── impls/                  # target implementations
-│       ├── cow.rs              # BasicCowTarget
 │       └── overlaybd_target.rs # OverlaybdTarget
 ├── ublk-daemon/src/            # ublk daemon (unix socket RPC)
 │   ├── client.rs               # daemon client used by node runtime
@@ -320,7 +314,7 @@ src/
 ├── template/                   # user-facing template builder over snapshots
 └── cfg.rs                      # TOML config
 
-services/                       # prototype distributed control plane (Go)
+services/                       # distributed control plane (Go)
 ├── gateway/                    # HTTP reverse proxy
 ├── scheduler/                  # gRPC node selection + binding
 ├── api/proto/                  # protobuf contracts

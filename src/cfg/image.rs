@@ -44,6 +44,14 @@ pub struct ImageResolverConfig {
     /// `registry.example.com/team/`.
     #[config(default = [])]
     pub try_referrers_overlaybd_prefixes: Vec<String>,
+    /// Publish pulled standard OCI images to the repository in the background
+    /// as `aenv/<host>/<path>:<tag>`.
+    #[config(default = true)]
+    pub publish_pulled_images: bool,
+    /// Registry hosts whose pulled images `publish_pulled_images` publishes.
+    /// An empty list allows every registry.
+    #[config(default = [])]
+    pub publish_pulled_registries: Vec<String>,
 }
 
 #[derive(Debug, Config, Clone)]
@@ -62,8 +70,15 @@ pub struct ImageCacheConfig {
 
 #[derive(Debug, Config, Clone)]
 pub struct ImageRemoteBlocksCacheConfig {
-    #[config(default = 10u32)]
+    #[config(default = 100u32)]
     pub max_size_gb: u32,
+    /// Idle age in seconds after which a cache entry held open by a running
+    /// sandbox may have its cached blocks reclaimed under capacity pressure.
+    /// The entry is kept and refills on demand; 0 disables open-entry
+    /// eviction. Written to generated overlaybd `cacheConfig.openEvictIdleSecs`
+    /// for both the remote-blocks and memory-blocks caches.
+    #[config(default = 600u64)]
+    pub open_evict_idle_secs: u64,
 }
 
 /// Background hard-commit GC scheduling. When enabled it runs the
@@ -94,6 +109,7 @@ pub struct ResolvedImageCacheConfig {
     pub remote_blocks_dir: PathBuf,
     pub remote_blocks_size_gb: u32,
     pub capacity_bytes: Option<u64>,
+    pub open_evict_idle_secs: u64,
 }
 
 /// Resolved background hard-commit GC schedule.
@@ -138,6 +154,7 @@ impl ImageCacheConfig {
             root_dir,
             remote_blocks_size_gb,
             capacity_bytes,
+            open_evict_idle_secs: self.remote_blocks.open_evict_idle_secs,
         }
     }
 
@@ -205,6 +222,11 @@ impl ImageResolverConfig {
             .iter()
             .map(|registry| registry.trim().trim_end_matches('/').to_string())
             .collect();
+        self.publish_pulled_registries = self
+            .publish_pulled_registries
+            .iter()
+            .map(|registry| registry.trim().trim_end_matches('/').to_string())
+            .collect();
         // Keep `None` (unset = no restriction) distinct from `Some([])`
         // (explicit empty list = deny all). Only trim/drop empty entries.
         self.allowed_registries = self.allowed_registries.as_ref().map(|registries| {
@@ -224,5 +246,50 @@ impl ImageResolverConfig {
                 (!prefix.is_empty()).then(|| prefix.to_string())
             })
             .collect();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn layout_carries_open_evict_idle_secs() {
+        let mut config = ImageCacheConfig::default();
+        config.remote_blocks.open_evict_idle_secs = 120;
+        assert_eq!(config.layout().open_evict_idle_secs, 120);
+        assert_eq!(
+            ImageCacheConfig::default().layout().open_evict_idle_secs,
+            600
+        );
+    }
+
+    #[test]
+    fn validate_rejects_invalid_gc_watermarks() {
+        let cases = [
+            (
+                ImageCacheGcConfig {
+                    high_watermark_ratio: 1.2,
+                    ..Default::default()
+                },
+                "high_watermark_ratio",
+            ),
+            (
+                ImageCacheGcConfig {
+                    high_watermark_ratio: 0.5,
+                    low_watermark_ratio: 0.7,
+                    ..Default::default()
+                },
+                "low_watermark_ratio",
+            ),
+        ];
+
+        for (config, expected_error) in cases {
+            let err = config.validate().unwrap_err();
+            assert!(
+                err.to_string().contains(expected_error),
+                "expected error containing {expected_error:?}, got: {err}"
+            );
+        }
     }
 }

@@ -1,8 +1,12 @@
+mod bk_download;
 mod cached_fs;
 mod full_file_cache;
 mod meta;
+mod startup_pack_task;
 #[cfg(test)]
 mod tests;
+
+pub(crate) use bk_download::BkDownloadSubmitError;
 
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
@@ -13,7 +17,14 @@ pub use full_file_cache::cache_pool::{
     CacheListType, CachePoolStat, CacheStats, CachedFileStats, FileCacheBackend,
     FileCacheBackendOptions,
 };
-pub use full_file_cache::cache_store::CachedFile;
+// `CacheAdvice` is re-exported alongside `CachedFile` because it is the argument
+// type of the public `CachedFile::fadvise`: without it here, that method cannot
+// be called from outside the crate at all, since `full_file_cache` is private.
+pub use bk_download::StartupPackHandle;
+pub use full_file_cache::cache_store::{CacheAdvice, CachedFile};
+pub use startup_pack_task::{
+    StartupPackLayer, StartupPackPhase, StartupPackStatsSnapshot, StartupPackSubmission,
+};
 
 const GIB: u64 = 1024 * 1024 * 1024;
 const META_MAGIC: u32 = 0x4f42_4348; // "OBCH"
@@ -22,6 +33,7 @@ const DEFAULT_CACHE_DIR: &str = "/opt/overlaybd/registry_cache";
 const PAGE_SIZE: u64 = 4096;
 const DEFAULT_BLOCK_SIZE: u64 = 256 * 1024;
 const DEFAULT_CAPACITY_BYTES: u64 = 4 * GIB;
+const DEFAULT_MMAP_CAPACITY_BYTES: u64 = 32 * 1024 * GIB;
 const DEFAULT_DISK_AVAIL_BYTES: u64 = 128 * 1024 * 1024;
 const DATA_FILE_NAME: &str = "data";
 const META_FILE_NAME: &str = "meta.bin";

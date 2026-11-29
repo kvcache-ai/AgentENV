@@ -52,13 +52,39 @@ func TestIntersectCpuConfigs_Empty(t *testing.T) {
 }
 
 func TestIntersectCpuConfigs_Single(t *testing.T) {
-	input := buildConfig(nil, nil, nil)
+	safe := cpuidModifier{Leaf: "0x1", Subleaf: "0x0", Modifiers: []registerMod{{Register: "eax", Bitmap: bm32(1)}}}
+	readOnly := []cpuidModifier{{Leaf: "0xb", Subleaf: "0x1", Modifiers: []registerMod{{Register: "eax", Bitmap: bm32(2)}}}, {Leaf: "0x1f", Subleaf: "0x1", Modifiers: []registerMod{{Register: "eax", Bitmap: bm32(2)}}}}
+	input := buildConfig(nil, append([]cpuidModifier{safe}, readOnly...), nil)
+	want := buildConfig(nil, []cpuidModifier{safe}, nil)
 	out, err := IntersectCpuConfigs([]string{input})
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
-	if out != input {
-		t.Errorf("single config: want %q, got %q", input, out)
+	if out != want {
+		t.Errorf("single config: want %q, got %q", want, out)
+	}
+}
+
+// Firecracker accepts a different custom CPU template schema on each
+// architecture (CustomCpuTemplate in src/vmm/src/cpu_config/x86_64/ and
+// aarch64/custom_cpu_template.rs, both deny_unknown_fields). cpuConfig models
+// only the x86_64 one, so an aarch64 template must be rejected rather than
+// rewritten into x86 keys that Firecracker on aarch64 refuses.
+func TestIntersectCpuConfigs_RejectsAarch64Template(t *testing.T) {
+	aarch64 := `{"kvm_capabilities":[],"vcpu_features":[{"index":0,"bitmap":"0b1"}],` +
+		`"reg_modifiers":[{"addr":"0x603000000013c020","bitmap":"0b1"}]}`
+	x86 := buildConfig(nil, nil, nil)
+	for name, jsons := range map[string][]string{
+		"single aarch64":     {aarch64},
+		"two aarch64":        {aarch64, aarch64},
+		"x86 and aarch64":    {x86, aarch64},
+		"vcpu_features only": {`{"vcpu_features":[]}`},
+		"reg_modifiers only": {`{"reg_modifiers":[]}`},
+	} {
+		out, err := IntersectCpuConfigs(jsons)
+		if err == nil || out != "" {
+			t.Errorf("%s: want error and empty result, got err=%v out=%q", name, err, out)
+		}
 	}
 }
 

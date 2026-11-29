@@ -1,5 +1,10 @@
 # syntax=docker/dockerfile:1.7
 
+ARG AENV_VIRTUALIZATION_MODE=kvm
+# Cargo profile for the Rust binaries. Release publishing uses `dist`
+# (fat LTO, stripped); `release` keeps local and CI builds fast.
+ARG CARGO_PROFILE=release
+
 FROM rust:1-bookworm AS chef
 
 WORKDIR /build
@@ -29,6 +34,7 @@ COPY . .
 RUN cargo chef prepare --recipe-path recipe.json
 
 FROM chef AS build-deps
+ARG CARGO_PROFILE
 
 COPY --from=planner /build/recipe.json recipe.json
 # Keep Cargo target artifacts in this image layer rather than a BuildKit cache
@@ -37,20 +43,22 @@ COPY --from=planner /build/recipe.json recipe.json
 # cargo-chef dependency layer.
 RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
     --mount=type=cache,target=/usr/local/cargo/git,sharing=locked \
-    cargo chef cook --release --recipe-path recipe.json
+    cargo chef cook --profile "${CARGO_PROFILE}" --recipe-path recipe.json
 
 FROM build-deps AS builder
+ARG CARGO_PROFILE
 
 COPY . .
 RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
     --mount=type=cache,target=/usr/local/cargo/git,sharing=locked \
-    cargo build --release -p agentenv --bin server -p uvm-ublk-daemon --bin uvm-ublk-daemon \
-    && cp /build/target/release/server /out-server \
-    && cp /build/target/release/uvm-ublk-daemon /out-uvm-ublk-daemon
+    cargo build --profile "${CARGO_PROFILE}" \
+        -p agentenv --bin server -p uvm-ublk-daemon --bin uvm-ublk-daemon \
+    && cp "/build/target/${CARGO_PROFILE}/server" /out-server \
+    && cp "/build/target/${CARGO_PROFILE}/uvm-ublk-daemon" /out-uvm-ublk-daemon
 
 FROM ubuntu:24.04 AS runtime-base
 ARG APT_MIRROR_BASE
-ARG TARGETARCH=amd64
+ARG TARGETARCH
 # Optional extra runtime packages, specified as a whitespace- or comma-separated build arg.
 ARG EXTRA_RUNTIME_PACKAGES=""
 COPY deploy/docker/apply_apt_mirror.sh /usr/local/bin/apply_apt_mirror.sh
@@ -62,12 +70,10 @@ RUN export DEBIAN_FRONTEND=noninteractive \
     && apt-get install -y --no-install-recommends \
         ca-certificates \
         curl \
-        dpkg \
         e2fsprogs \
         iproute2 \
         iptables \
         jq \
-        libaio1t64 \
         sudo \
         umoci \
         zstd \
@@ -83,30 +89,30 @@ RUN export DEBIAN_FRONTEND=noninteractive \
 WORKDIR /workspace
 RUN mkdir -p /workspace/config
 
+# overlaybd-apply validates its built-in default service config path even when
+# AgentENV passes an explicit generated config. Both build stages need it.
+RUN mkdir -p /etc/overlaybd \
+    && printf '{}\n' > /etc/overlaybd/overlaybd.json
 
-# deps-stage: best-effort deps pre-bake. Runs `--setup-only` against a freshly
-# built server purely to materialize the runtime deps tree (firecracker,
-# kernel, tools.ext4, overlaybd CLI) and regctl into `/workspace/env` and
-# `/usr/local/bin/regctl`. The final stage copies that tree as its own clean
-# layer, keeping the deps payload independent of the server binary.
+# deps-stage: prepare runtime dependencies and the default tools release.
+# `--setup-only` converts OCI tools here, before the final image is assembled.
+# The final stage copies the dependency tree independently of the server binary.
 FROM runtime-base AS deps-stage
+ARG AENV_VIRTUALIZATION_MODE
 COPY --from=builder --chmod=0755 /out-server /server
 COPY config/default.toml /workspace/config/default.toml
 ENV AENV_CONFIG_PATH=/workspace/config/default.toml
 ENV AENV_HOME_PATH=/workspace/env
+ENV AENV_VIRTUALIZATION_MODE=${AENV_VIRTUALIZATION_MODE}
 RUN DEBIAN_FRONTEND=noninteractive /server --setup-only
 
 
 # final image.
 FROM runtime-base
-
-# overlaybd-apply validates its built-in default service config path even when
-# AgentENV passes an explicit generated config at runtime.
-RUN mkdir -p /etc/overlaybd \
-    && printf '{}\n' > /etc/overlaybd/overlaybd.json
+ARG AENV_VIRTUALIZATION_MODE
 
 # Pre-baked runtime deps from `deps-stage`. Paths must match what `--setup-only`
-# produces; see src/setup/deps.rs and src/setup/overlaybd.rs.
+# produces; see src/deps/mod.rs and src/deps/overlaybd_tools.rs.
 COPY --from=deps-stage /workspace/env /workspace/env
 
 # Binaries: ublk-daemon first (less likely to change) so a server-only code
@@ -118,6 +124,7 @@ COPY --from=builder --chmod=0755 /out-server /server
 COPY config/default.toml /workspace/config/default.toml
 ENV AENV_CONFIG_PATH=/workspace/config/default.toml
 ENV AENV_HOME_PATH=/workspace/env
+ENV AENV_VIRTUALIZATION_MODE=${AENV_VIRTUALIZATION_MODE}
 ENV AENV_UBLK_DAEMON_BINARY_PATH=/usr/local/bin/uvm-ublk-daemon
 
 # Authoritative final `--setup-only`. If the pre-bake above produced exactly
