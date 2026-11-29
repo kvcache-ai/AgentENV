@@ -63,6 +63,8 @@ impl ImageError {
                         std::io::ErrorKind::Interrupted
                             | std::io::ErrorKind::TimedOut
                             | std::io::ErrorKind::WouldBlock
+                            | std::io::ErrorKind::StorageFull
+                            | std::io::ErrorKind::QuotaExceeded
                             | std::io::ErrorKind::ConnectionRefused
                             | std::io::ErrorKind::ConnectionReset
                             | std::io::ErrorKind::ConnectionAborted
@@ -271,6 +273,14 @@ mod tests {
         assert!(!ImageError::Other(anyhow::anyhow!("bad metadata")).is_transient());
         assert!(ImageError::Other(anyhow::Error::new(std::io::Error::from(
             std::io::ErrorKind::TimedOut
+        )))
+        .is_transient());
+        assert!(ImageError::Other(anyhow::Error::new(std::io::Error::from(
+            std::io::ErrorKind::StorageFull
+        )))
+        .is_transient());
+        assert!(ImageError::Other(anyhow::Error::new(std::io::Error::from(
+            std::io::ErrorKind::QuotaExceeded
         )))
         .is_transient());
         assert!(!ImageError::Other(anyhow::Error::new(std::io::Error::from(
