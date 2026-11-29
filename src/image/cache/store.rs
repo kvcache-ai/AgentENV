@@ -6,23 +6,13 @@ use std::time::Duration;
 
 use anyhow::Result;
 use async_trait::async_trait;
-use serde_json::Value;
 use tracing::info;
 
 use super::service::{HoldNamespace, ImageCacheService};
 use crate::cfg::{AppConfig, ConfigManager};
-use crate::image::oci_image::ImageConversion;
-use crate::image::{ImageResolutionMetadata, ImageResult};
+use crate::image::ImageResult;
 use crate::types::RuntimeArtifactSet;
 use crate::types::SandboxId;
-
-pub(crate) enum CachedImageConfig {
-    Missing,
-    Found {
-        image_config_path: PathBuf,
-        metadata: Option<Box<ImageResolutionMetadata>>,
-    },
-}
 
 #[derive(Debug)]
 pub(crate) enum OverlaybdLayerLocation {
@@ -34,29 +24,6 @@ pub(crate) enum OverlaybdLayerLocation {
 pub(crate) enum RuntimeImageOwner {
     StartingSandbox(SandboxId),
     PausedSandbox(SandboxId),
-}
-
-#[async_trait]
-pub(crate) trait SourceImageStore: Send + Sync + std::fmt::Debug {
-    async fn open(
-        &self,
-        manifest_digest: &str,
-        repository_scope: Option<&str>,
-    ) -> Result<Box<dyn SourceImageEntry>>;
-}
-
-#[async_trait]
-pub(crate) trait SourceImageEntry: Send {
-    async fn cached_config(&self) -> Result<CachedImageConfig>;
-
-    async fn begin_conversion(&self) -> Result<Box<dyn ImageConversion>>;
-
-    async fn publish_config(
-        &self,
-        overlaybd_config: &Value,
-        metadata: ImageResolutionMetadata,
-        conversion: Box<dyn ImageConversion>,
-    ) -> Result<PathBuf>;
 }
 
 pub(crate) trait OverlaybdLayerStore: Send + Sync + std::fmt::Debug {
@@ -106,7 +73,7 @@ pub(crate) trait RuntimeImageRefs: Send + Sync + std::fmt::Debug {
 
 #[derive(Clone)]
 pub(crate) struct LocalImageServices {
-    pub(crate) source_images: Arc<dyn SourceImageStore>,
+    pub(crate) source_images: Arc<ImageCacheService>,
     pub(crate) overlaybd_layers: Arc<dyn OverlaybdLayerStore>,
     pub(crate) runtime_refs: Arc<dyn RuntimeImageRefs>,
 }
@@ -116,59 +83,6 @@ struct ImageCacheStore {
     cache: Arc<ImageCacheService>,
     gc_watermark: Option<(u64, u64)>,
     gc_min_age: Duration,
-}
-
-struct ImageCacheSourceImageEntry {
-    cache: Arc<ImageCacheService>,
-    manifest_digest: String,
-    repository_scope: Option<String>,
-}
-
-#[async_trait]
-impl SourceImageStore for ImageCacheStore {
-    async fn open(
-        &self,
-        manifest_digest: &str,
-        repository_scope: Option<&str>,
-    ) -> Result<Box<dyn SourceImageEntry>> {
-        Ok(Box::new(ImageCacheSourceImageEntry {
-            cache: Arc::clone(&self.cache),
-            manifest_digest: manifest_digest.to_string(),
-            repository_scope: repository_scope.map(|s| s.to_string()),
-        }))
-    }
-}
-
-#[async_trait]
-impl SourceImageEntry for ImageCacheSourceImageEntry {
-    async fn cached_config(&self) -> Result<CachedImageConfig> {
-        self.cache
-            .lookup_image_config(&self.manifest_digest, self.repository_scope.as_deref())
-            .await
-    }
-
-    async fn begin_conversion(&self) -> Result<Box<dyn ImageConversion>> {
-        self.cache
-            .begin_image_conversion(&self.manifest_digest, self.repository_scope.as_deref())
-            .await
-    }
-
-    async fn publish_config(
-        &self,
-        overlaybd_config: &Value,
-        metadata: ImageResolutionMetadata,
-        conversion: Box<dyn ImageConversion>,
-    ) -> Result<PathBuf> {
-        self.cache
-            .publish_image_config(
-                &self.manifest_digest,
-                self.repository_scope.as_deref(),
-                overlaybd_config,
-                metadata,
-                conversion,
-            )
-            .await
-    }
 }
 
 impl OverlaybdLayerStore for ImageCacheStore {
@@ -224,14 +138,14 @@ impl RuntimeImageRefs for ImageCacheStore {
                 )
             })
             .collect();
-        let summary = self
+        let report = self
             .cache
             .run_maintenance(running, self.gc_watermark, self.gc_min_age)
             .await?;
         info!(
-            reclaimed = summary.collected,
-            freed_bytes = summary.freed_bytes,
-            retained = summary.retained,
+            reclaimed = report.collected,
+            freed_bytes = report.freed_bytes,
+            retained = report.blocked.len(),
             "image cache maintenance pass complete"
         );
         Ok(())
@@ -262,7 +176,7 @@ pub(crate) fn local_image_services_from_global_config() -> LocalImageServices {
 
 fn services_from_store(store: Arc<ImageCacheStore>) -> LocalImageServices {
     LocalImageServices {
-        source_images: store.clone(),
+        source_images: Arc::clone(&store.cache),
         overlaybd_layers: store.clone(),
         runtime_refs: store,
     }

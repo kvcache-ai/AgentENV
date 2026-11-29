@@ -20,7 +20,6 @@ pub enum SnapshotState {
     Active,
     Retired,
     Reaped,
-    Reserved,
 }
 
 impl SnapshotState {
@@ -29,7 +28,6 @@ impl SnapshotState {
             Self::Active => "active",
             Self::Retired => "retired",
             Self::Reaped => "reaped",
-            Self::Reserved => "reserved",
         }
     }
 
@@ -38,7 +36,6 @@ impl SnapshotState {
             "active" => Ok(Self::Active),
             "retired" => Ok(Self::Retired),
             "reaped" => Ok(Self::Reaped),
-            "reserved" => Ok(Self::Reserved),
             other => bail!("unknown snapshot state '{other}'"),
         }
     }
@@ -107,7 +104,6 @@ impl SnapshotEntry {
             )));
         }
         let snapshot_type = self.snapshot_placement()?;
-        // A promotion can prepare its published inventory before the SQL commit.
         let manifest = match snapshot_type {
             SnapshotPlacement::Local => None,
             SnapshotPlacement::Distributed => Some(manifest.ok_or_else(|| {

@@ -211,7 +211,7 @@ async fn reclaims_retired_snapshots_with_shared_layers_pins_and_id_tombstones() 
             .await?
             .with_gc_storage(Arc::new(PosixTestGcStorage(root.path().to_owned())));
 
-        // Retired Local snapshot reaps both its shared snapshot.json directory and its
+        // Retired Local snapshot reaps any partial promotion directory and its
         // managed volume layers, and transitions cleanly to `reaped` (NULL placement/owner).
         let local_vol_layer = layer(Uuid::now_v7());
         let local_vol_f = touch_layer(root.path(), &local_vol_layer)?;
@@ -250,20 +250,18 @@ async fn reclaims_retired_snapshots_with_shared_layers_pins_and_id_tombstones() 
 
         // Active pin protects snap_a and leaf_a even after retirement.
         let pin = Uuid::now_v7();
-        assert!(
-            srv.register_pin(
-                ResourceKind::Snapshot,
-                &snap_a.id.to_string(),
-                pin,
-                Some("node-a".into()),
-            )
-            .await?
-        );
+        srv.register_pin(
+            ResourceKind::Snapshot,
+            &snap_a.id.to_string(),
+            pin,
+            Some("node-a".into()),
+        )
+        .await?;
         srv.retire_snapshot(snap_a.id.clone()).await?;
         srv.collect_garbage(u32::MAX).await?;
         assert!(
             !local_dir.exists(),
-            "GC must clean up shared snapshot.json directory for retired Local snapshots"
+            "GC must clean up any repository artifact directory for retired Local snapshots"
         );
         assert!(
             !local_vol_f.exists(),
@@ -274,10 +272,19 @@ async fn reclaims_retired_snapshots_with_shared_layers_pins_and_id_tombstones() 
         assert!(dir_a.exists() && leaf_a_f.exists());
         assert_eq!(snap_state(&srv, &snap_a.id).await?, "retired");
 
-        // Releasing pin reclaims snap_a + leaf_a, keeps mid/base and post-GC ID tombstone.
+        // Releasing pin reclaims snap_a + leaf_a, purges the released pin row, and keeps mid/base.
         srv.release_pin(ResourceKind::Snapshot, &snap_a.id.to_string(), pin)
             .await?;
         srv.collect_garbage(u32::MAX).await?;
+        assert_eq!(
+            scalar(
+                &srv.database,
+                "SELECT CAST(COUNT(*) AS TEXT) FROM gc_pins WHERE pin_id = $1",
+                &pin.to_string(),
+            )
+            .await?,
+            "0"
+        );
         assert!(!dir_a.exists() && !leaf_a_f.exists());
         assert!(dir_b.exists() && leaf_b_f.exists() && mid_f.exists() && base_f.exists());
         assert_eq!(snap_state(&srv, &snap_a.id).await?, "reaped");
@@ -377,15 +384,13 @@ async fn reclaims_released_volume_heads_and_protects_shared_digests() -> Result<
 
         // Active GC pin protects a deleted volume's released heads until released.
         let vol_pin = Uuid::now_v7();
-        assert!(
-            srv.register_pin(
-                ResourceKind::Volume,
-                &vol.id,
-                vol_pin,
-                Some("node-a".into())
-            )
-            .await?
-        );
+        srv.register_pin(
+            ResourceKind::Volume,
+            &vol.id,
+            vol_pin,
+            Some("node-a".into()),
+        )
+        .await?;
         srv.delete_volume(&vol.id).await?;
         let pinned_delete = srv.collect_garbage(u32::MAX).await?;
         assert_eq!(pinned_delete.reaped_heads, 0);

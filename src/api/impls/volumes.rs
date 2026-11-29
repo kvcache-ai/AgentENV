@@ -26,7 +26,7 @@ pub(super) async fn resolve_volume_mounts(
     let mut reserved = Vec::with_capacity(mounts.len());
     let result = resolve_volume_mounts_inner(manager, mounts, owner, &mut reserved).await;
     if result.is_err() {
-        if let Err(error) = manager.replace_owner_for(owner, None, &reserved).await {
+        if let Err(error) = manager.release_for(owner, &reserved).await {
             tracing::warn!(%owner, %error, "failed to clean up volume reservations after mount resolution failed");
         }
     }
@@ -63,23 +63,22 @@ async fn resolve_volume_mounts_inner(
                 mount_path.display()
             )));
         }
-        let volume = manager.get(reference).await.map_err(ApiError::from)?;
-        if volume.size_mb > limits.max_size_mb {
-            return Err(ApiError::from(VolumeError::SizeLimitExceeded {
-                max_size_mb: limits.max_size_mb,
-            }));
-        }
+        let volume = manager
+            .reserve(reference, owner)
+            .await
+            .map_err(ApiError::from)?;
         if !volume_ids.insert(volume.id.clone()) {
             return Err(ApiError::bad_request(format!(
                 "volume {} is mounted more than once",
                 volume.id
             )));
         }
-        manager
-            .reserve_record(&volume, owner)
-            .await
-            .map_err(ApiError::from)?;
         reserved.push(volume.id.clone());
+        if volume.size_mb > limits.max_size_mb {
+            return Err(ApiError::from(VolumeError::SizeLimitExceeded {
+                max_size_mb: limits.max_size_mb,
+            }));
+        }
 
         let normalized_path = mount_path.to_string_lossy().into_owned();
         let drive = manager
@@ -364,7 +363,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn disconnected_client_does_not_leak_pending_volume_lease() -> anyhow::Result<()> {
+    async fn disconnected_client_does_not_leak_volume_lease() -> anyhow::Result<()> {
         use crate::layer::{LayerRef, ManagedLayerRef};
         use crate::repository::{BlobKey, BlobLocation, Repository, RepositoryResult};
         use crate::snapshot::{
@@ -386,7 +385,7 @@ mod tests {
         #[async_trait::async_trait]
         impl Repository for BlockingLocateRepo {
             fn locate_blob(&self, key: &BlobKey) -> RepositoryResult<BlobLocation> {
-                if matches!(key, BlobKey::Layer { .. }) {
+                if matches!(key, BlobKey::Layer(_)) {
                     if let Some(tx) = self.hit.lock().unwrap().take() {
                         let _ = tx.send(());
                     }
@@ -420,15 +419,12 @@ mod tests {
             hit: StdMutex::new(Some(hit_tx)),
             release: StdMutex::new(Some(release_rx)),
         });
-        api.volume_manager = Arc::new(
-            VolumeManager::open_with_metadata_and_limits(
-                root.path().join("volumes-disconnect"),
-                blocking_repo,
-                api.meta().clone(),
-                VolumeLimits::default(),
-            )
-            .await?,
-        );
+        api.volume_manager = Arc::new(VolumeManager::open_with_metadata_and_limits(
+            root.path().join("volumes-disconnect"),
+            blocking_repo,
+            api.meta().clone(),
+            VolumeLimits::default(),
+        ));
 
         let volume = api
             .volume_manager
@@ -441,6 +437,7 @@ mod tests {
                     size: 4096,
                     uuid: None,
                 })],
+                None,
             )
             .await?;
 
@@ -466,13 +463,13 @@ mod tests {
         stream.flush().await?;
 
         tokio::time::timeout(Duration::from_secs(5), hit_rx).await??;
-        assert!(api
+        let owner = api
             .volume_manager
             .get(&volume.id)
             .await?
             .reserved_by_sandbox_id
-            .as_deref()
-            .is_some_and(|owner| owner.starts_with("pending-")));
+            .expect("volume should be reserved by the launching sandbox");
+        assert!(crate::types::SandboxId::parse_str(&owner).is_ok());
 
         drop(stream);
         tokio::time::sleep(Duration::from_millis(50)).await;

@@ -22,13 +22,11 @@ use crate::cfg::{AppConfig, SnapshotRepositoryBackendKind};
 use crate::digest::FileDigest;
 use crate::repository::backends::{oss::OssClient, OssRepository, PosixFsRepository};
 use crate::repository::{
-    BlobBody, BlobKey, BlobLocation, LayerRole, Repository, RepositoryError, RepositoryResult,
-    SnapshotFile,
+    BlobBody, BlobKey, BlobLocation, Repository, RepositoryError, RepositoryResult, SnapshotFile,
 };
 use crate::snapshot::{
     store::encode_snapshot_content, CommittedAttachedDrive, LayerRef, ManagedLayerRef,
     SnapshotAlias, SnapshotId, SnapshotManifest, SnapshotPlacement, SnapshotRecord,
-    SnapshotRuntimeManifest,
 };
 
 const OSS_LIST_PAGE_SIZE: usize = 256;
@@ -141,6 +139,24 @@ impl LegacySource {
         let path = match self {
             Self::Posix(_) => format!("{dir}/{name}"),
             Self::Oss(_) => format!("{dir}/{name}.json"),
+        };
+        self.read(&path).await
+    }
+
+    /// Reads a legacy pre-0.3.0 `firecracker-manifest.json` blob from POSIX or OSS.
+    async fn read_legacy_firecracker_manifest(
+        &self,
+        id: &SnapshotId,
+    ) -> RepositoryResult<Option<Vec<u8>>> {
+        let path = match self {
+            Self::Posix(_) => format!(
+                "{}/firecracker-manifest.json",
+                agentenv_domain::posix_snapshot_dir(id)
+            ),
+            Self::Oss(_) => format!(
+                "{}/firecracker-manifest.json",
+                agentenv_domain::snapshot_dir(id)
+            ),
         };
         self.read(&path).await
     }
@@ -456,11 +472,7 @@ impl<'a> Importer<'a> {
         Ok((raw, deleting))
     }
 
-    async fn audit_managed_layer(
-        &mut self,
-        layer: &ManagedLayerRef,
-        role: LayerRole,
-    ) -> Result<(u64, Uuid)> {
+    async fn audit_managed_layer(&mut self, layer: &ManagedLayerRef) -> Result<(u64, Uuid)> {
         ensure!(
             is_sha256_digest(&layer.digest),
             "invalid managed layer digest '{}'",
@@ -469,10 +481,7 @@ impl<'a> Importer<'a> {
         let (size, uuid) = match self.audited_layers.get(&layer.digest).copied() {
             Some(cached) => cached,
             None => {
-                let key = BlobKey::Layer {
-                    digest: layer.digest.clone(),
-                    role,
-                };
+                let key = BlobKey::Layer(layer.digest.clone());
                 let stat_size = self
                     .repo
                     .stat_blob(&key)
@@ -531,7 +540,6 @@ impl<'a> Importer<'a> {
     async fn audit_disk_chain(
         &mut self,
         layers: &mut [LayerRef],
-        role: LayerRole,
         delta: &mut BTreeMap<Uuid, (Option<Uuid>, String)>,
     ) -> Result<()> {
         let mut managed = Vec::new();
@@ -546,7 +554,7 @@ impl<'a> Importer<'a> {
                 }
             }
             if let LayerRef::Managed(m) = layer {
-                let (size, uuid) = self.audit_managed_layer(m, role).await?;
+                let (size, uuid) = self.audit_managed_layer(m).await?;
                 m.size = size;
                 m.uuid = (!uuid.is_nil()).then(|| uuid.to_string());
                 managed.push(&*m);
@@ -657,37 +665,30 @@ impl<'a> Importer<'a> {
             .await?
             .with_context(|| format!("snapshot '{id}' is missing vm_state.bin"))?;
         ensure!(vm_state_size > 0, "snapshot '{id}' has empty vm_state.bin");
-        let manifest_key = BlobKey::Snapshot(id.clone(), SnapshotFile::FirecrackerManifest);
-        let backend_bytes =
-            self.repo
-                .read_blob(&manifest_key)
-                .await
-                .map_err(|error| match error {
-                    RepositoryError::ArtifactNotFound { .. } => {
-                        anyhow::anyhow!("snapshot '{id}' is missing firecracker-manifest.json")
-                    }
-                    other => other.into(),
-                })?;
-        validate_backend_manifest(
+        let backend_bytes = self
+            .source
+            .read_legacy_firecracker_manifest(id)
+            .await?
+            .with_context(|| format!("snapshot '{id}' is missing firecracker-manifest.json"))?;
+        apply_legacy_backend_manifest(
             &backend_bytes,
-            record.manifest.as_ref().expect("validated manifest"),
+            record.manifest.as_mut().expect("validated manifest"),
         )?;
 
         let mut delta = BTreeMap::new();
         for volume in &mut record.config.volume_snapshots {
-            self.audit_disk_chain(&mut volume.layers, LayerRole::AttachedDrive, &mut delta)
+            self.audit_disk_chain(&mut volume.layers, &mut delta)
                 .await?;
         }
         {
             let manifest = record.manifest.as_mut().expect("validated manifest");
-            self.audit_disk_chain(&mut manifest.rootfs_layers, LayerRole::Rootfs, &mut delta)
+            self.audit_disk_chain(&mut manifest.rootfs_layers, &mut delta)
                 .await?;
             for CommittedAttachedDrive::Overlaybd { layers, .. } in &mut manifest.attached_drives {
-                self.audit_disk_chain(layers, LayerRole::AttachedDrive, &mut delta)
-                    .await?;
+                self.audit_disk_chain(layers, &mut delta).await?;
             }
             for layer in &mut manifest.memory_layers {
-                let (size, uuid) = self.audit_managed_layer(layer, LayerRole::Memory).await?;
+                let (size, uuid) = self.audit_managed_layer(layer).await?;
                 layer.size = size;
                 layer.uuid = (!uuid.is_nil()).then(|| uuid.to_string());
             }
@@ -848,12 +849,8 @@ impl<'a> Importer<'a> {
         );
 
         let mut delta = BTreeMap::new();
-        self.audit_disk_chain(
-            &mut record.backing_layers,
-            LayerRole::AttachedDrive,
-            &mut delta,
-        )
-        .await?;
+        self.audit_disk_chain(&mut record.backing_layers, &mut delta)
+            .await?;
 
         let existing = match self
             .meta
@@ -927,7 +924,7 @@ impl<'a> Importer<'a> {
             let LayerRef::Managed(m) = layer else {
                 bail!("published image '{digest}' must only reference managed layers");
             };
-            self.audit_managed_layer(m, LayerRole::Rootfs).await?;
+            self.audit_managed_layer(m).await?;
             managed.push(m);
         }
         let mut delta = BTreeMap::new();
@@ -1087,8 +1084,6 @@ impl<'a> Importer<'a> {
             ),
         };
 
-        let needs_start = legacy.build.started_at_unix_ms.is_some()
-            || legacy.build.status == LegacyBuildStatus::Building;
         let existing_status = if let Some(existing) = self
             .meta
             .get_build_job(id.clone())
@@ -1124,20 +1119,6 @@ impl<'a> Importer<'a> {
                     .create_build_job(id.clone(), target)
                     .await
                     .with_context(|| format!("create SQL build job '{id}'"))?;
-            }
-            if existing_status.unwrap_or(BuildStatus::Waiting) == BuildStatus::Waiting
-                && (needs_start
-                    || matches!(desired_status, BuildStatus::Ready | BuildStatus::Error))
-            {
-                self.meta
-                    .update_build_job(
-                        id.clone(),
-                        BuildJobTransition::Start {
-                            owner_node_id: None,
-                        },
-                    )
-                    .await
-                    .with_context(|| format!("mark imported build job '{id}' started"))?;
             }
             match desired_status {
                 BuildStatus::Waiting | BuildStatus::Building => {}
@@ -1270,8 +1251,6 @@ struct LegacyImageBuildRecord {
 struct LegacyBuildInfo {
     status: LegacyBuildStatus,
     #[serde(default)]
-    started_at_unix_ms: Option<i64>,
-    #[serde(default)]
     error_reason: Option<LegacyBuildErrorReason>,
 }
 
@@ -1307,21 +1286,55 @@ impl From<LegacyBuildErrorReason> for BuildErrorReason {
     }
 }
 
-fn validate_backend_manifest(bytes: &[u8], committed: &SnapshotManifest) -> Result<()> {
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct LegacyBackendManifest {
+    version: u32,
+    #[serde(default = "default_legacy_backend")]
+    backend: String,
+    memory: LegacyImageSize,
+    rootfs: LegacyImageSize,
+    #[serde(default)]
+    attached_drives: Vec<LegacyAttachedDrive>,
+    #[serde(default)]
+    volume_drive_slots: usize,
+    #[serde(default)]
+    physical_extra_drive_count: usize,
+}
+
+fn default_legacy_backend() -> String {
+    agentenv_domain::FIRECRACKER_BACKEND.to_string()
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct LegacyImageSize {
+    virtual_size: u64,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct LegacyAttachedDrive {
+    drive_id: String,
+    read_only: bool,
+    virtual_size: u64,
+}
+
+fn apply_legacy_backend_manifest(bytes: &[u8], committed: &mut SnapshotManifest) -> Result<()> {
     let raw: Value = serde_json::from_slice(bytes).context("decode firecracker-manifest.json")?;
     ensure!(
         raw.get("guest")
             .is_none_or(|g| g.get("os").and_then(Value::as_str) == Some("linux")),
         "only Linux Firecracker snapshots can be imported"
     );
-    let manifest: SnapshotRuntimeManifest =
+    let manifest: LegacyBackendManifest =
         serde_json::from_value(raw).context("decode firecracker-manifest.json")?;
     ensure!(
         manifest.version == 1,
         "unsupported backend manifest version"
     );
     ensure!(
-        manifest.backend == "firecracker",
+        manifest.backend == agentenv_domain::FIRECRACKER_BACKEND,
         "unsupported snapshot backend"
     );
     ensure!(
@@ -1331,7 +1344,6 @@ fn validate_backend_manifest(bytes: &[u8], committed: &SnapshotManifest) -> Resu
             && !committed.rootfs_layers.is_empty(),
         "missing memory or rootfs image"
     );
-    manifest.validate_attached_drives()?;
     ensure!(
         manifest.attached_drives.len() == committed.attached_drives.len(),
         "attached drive count differs from the legacy record"
@@ -1359,6 +1371,11 @@ fn validate_backend_manifest(bytes: &[u8], committed: &SnapshotManifest) -> Resu
             "invalid attached drive '{drive_id}'"
         );
     }
+    committed.backend = manifest.backend;
+    committed.memory_virtual_size = manifest.memory.virtual_size;
+    committed.rootfs_virtual_size = manifest.rootfs.virtual_size;
+    committed.volume_drive_slots = manifest.volume_drive_slots;
+    committed.physical_extra_drive_count = manifest.physical_extra_drive_count;
     Ok(())
 }
 
@@ -1440,6 +1457,7 @@ fn normalize_zero_layer_sizes(content: &mut Value, audited: &HashMap<String, (u6
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::repository::LayerRole;
     use crate::snapshot::{SnapshotSource, SnapshotSourceKind};
     use agentenv_domain::{SnapshotVolume, VolumeStatus};
     use agentenv_metadata::transport;
@@ -1482,14 +1500,7 @@ mod tests {
         layer.close_seal().await?;
         let bytes = fs::read(&path)?;
         let digest = crate::digest::sha256_digest(&bytes);
-        repo.put_blob(
-            &BlobKey::Layer {
-                digest: digest.clone(),
-                role,
-            },
-            BlobBody::File(&path),
-        )
-        .await?;
+        repo.put_layer(&digest, BlobBody::File(&path), role).await?;
         Ok(ManagedLayerRef {
             digest,
             size: bytes.len() as u64,
@@ -1527,11 +1538,14 @@ mod tests {
             BlobBody::Bytes(b"state".to_vec()),
         )
         .await?;
-        repo.put_blob(
-            &BlobKey::Snapshot(id.clone(), SnapshotFile::FirecrackerManifest),
-            BlobBody::Bytes(serde_json::to_vec(&backend)?),
-        )
-        .await?;
+        write_doc(
+            root,
+            &format!(
+                "{}/firecracker-manifest.json",
+                agentenv_domain::posix_snapshot_dir(id)
+            ),
+            &serde_json::to_vec(&backend)?,
+        )?;
         write_doc(
             root,
             &format!("catalog/records/{id}.json"),
@@ -1630,16 +1644,14 @@ mod tests {
         let unrelated = sandbox_record();
         server.register_snapshot(unrelated.clone(), &[]).await?;
         let pin_id = Uuid::now_v7();
-        assert!(
-            server
-                .register_pin(
-                    agentenv_domain::ResourceKind::Snapshot,
-                    &unrelated.id.to_string(),
-                    pin_id,
-                    Some("node-a".into()),
-                )
-                .await?
-        );
+        server
+            .register_pin(
+                agentenv_domain::ResourceKind::Snapshot,
+                &unrelated.id.to_string(),
+                pin_id,
+                Some("node-a".into()),
+            )
+            .await?;
 
         // 1. Targeted import (zero-UUID rootfs + volume_snapshots size=0) + idempotent rerun.
         let (selected, unselected) = (SnapshotId::generate(), SnapshotId::generate());
@@ -1985,10 +1997,8 @@ mod tests {
                 source_manifest_digest: None,
             })?,
         )?;
-        let BlobLocation::Local(layer_path) = repo.locate_blob(&BlobKey::Layer {
-            digest: rootfs.digest.clone(),
-            role: LayerRole::Rootfs,
-        })?
+        let BlobLocation::Local(layer_path) =
+            repo.locate_blob(&BlobKey::Layer(rootfs.digest.clone()))?
         else {
             panic!("expected local path");
         };
@@ -2001,16 +2011,14 @@ mod tests {
         assert!(corrupted.failed[&template_id].contains("digest mismatch"));
 
         server.retire_snapshot(unrelated.id.clone()).await?;
-        assert!(
-            server
-                .register_pin(
-                    agentenv_domain::ResourceKind::Snapshot,
-                    &unrelated.id.to_string(),
-                    pin_id,
-                    Some("node-a".into()),
-                )
-                .await?
-        );
+        server
+            .register_pin(
+                agentenv_domain::ResourceKind::Snapshot,
+                &unrelated.id.to_string(),
+                pin_id,
+                Some("node-a".into()),
+            )
+            .await?;
 
         drop(meta);
         let _ = stop_tx.send(());

@@ -1854,15 +1854,11 @@ mod tests {
             ImageResolver::new(&AppConfig::default())
                 .with_repository(snapshot_manager.repository(), meta.clone()),
         );
-        let volume_manager = Arc::new(
-            crate::volume::VolumeManager::open_with_metadata(
-                root.path().join("volumes"),
-                snapshot_manager.repository(),
-                meta.clone(),
-            )
-            .await
-            .unwrap(),
-        );
+        let volume_manager = Arc::new(crate::volume::VolumeManager::open_with_metadata(
+            root.path().join("volumes"),
+            snapshot_manager.repository(),
+            meta.clone(),
+        ));
         Arc::new(ApiImpl::new(
             orchestrator,
             snapshot_manager,

@@ -194,7 +194,6 @@ fn check_attached_drive_overlap(
 
 #[derive(Default)]
 struct PreparedVolumeMounts {
-    owner: Option<String>,
     drives: Vec<ExtraDrive>,
     mounts: HashMap<String, String>,
     volume_ids: Vec<String>,
@@ -202,32 +201,19 @@ struct PreparedVolumeMounts {
 
 async fn prepare_volume_mounts(
     api: &ApiImpl,
+    sandbox_id: SandboxId,
     mounts: Option<&HashMap<String, String>>,
 ) -> Result<PreparedVolumeMounts, ApiError> {
     let Some(mounts) = mounts.filter(|mounts| !mounts.is_empty()) else {
         return Ok(PreparedVolumeMounts::default());
     };
-    let owner = format!("pending-{}", Uuid::now_v7().simple());
+    let owner = sandbox_id.to_string();
     let (drives, mounts) = resolve_volume_mounts(&api.volume_manager, mounts, &owner).await?;
     Ok(PreparedVolumeMounts {
-        owner: Some(owner),
         drives,
         volume_ids: mounts.values().cloned().collect(),
         mounts,
     })
-}
-
-async fn finish_volume_reservation(
-    manager: &VolumeManager,
-    owner: Option<&str>,
-    sandbox_id: Option<SandboxId>,
-    volume_ids: &[String],
-) -> Result<(), crate::volume::VolumeError> {
-    let Some(owner) = owner else { return Ok(()) };
-    let sandbox_id = sandbox_id.map(|id| id.to_string());
-    manager
-        .replace_owner_for(owner, sandbox_id.as_deref(), volume_ids)
-        .await
 }
 
 async fn cleanup_fork_volume_children(
@@ -235,9 +221,7 @@ async fn cleanup_fork_volume_children(
     children: &HashMap<SandboxId, Vec<String>>,
 ) {
     for (owner, volume_ids) in children {
-        let _ = manager
-            .replace_owner_for(&owner.to_string(), None, volume_ids)
-            .await;
+        let _ = manager.release_for(&owner.to_string(), volume_ids).await;
         for volume_id in volume_ids {
             let _ = manager.delete(volume_id).await;
         }
@@ -347,14 +331,18 @@ async fn snapshot_sandbox_volumes(
 
 async fn restore_snapshot_volume_mounts(
     api: &ApiImpl,
+    sandbox_id: SandboxId,
     snapshot: &crate::snapshot::SnapshotRecord<std::sync::Arc<crate::snapshot::SnapshotHandle>>,
-) -> Result<(HashMap<String, String>, Vec<String>), ApiError> {
-    let mut mounts = HashMap::new();
+) -> Result<(PreparedVolumeMounts, Vec<String>), ApiError> {
+    let owner = sandbox_id.to_string();
+    let mut drives = Vec::with_capacity(snapshot.config.volume_snapshots.len());
+    let mut mounts = HashMap::with_capacity(snapshot.config.volume_snapshots.len());
     let mut volume_ids = Vec::with_capacity(snapshot.config.volume_snapshots.len());
     for volume_snapshot in &snapshot.config.volume_snapshots {
         let mount_path = match normalize_mount_path(volume_snapshot.mount_path.clone().into()) {
             Ok(path) => path,
             Err(error) => {
+                let _ = api.volume_manager.release_for(&owner, &volume_ids).await;
                 cleanup_volume_ids(&api.volume_manager, &volume_ids).await;
                 return Err(ApiError::bad_request(error.to_string()));
             }
@@ -367,19 +355,42 @@ async fn restore_snapshot_volume_mounts(
                 volume_snapshot.mode,
                 volume_snapshot.size_mb,
                 volume_snapshot.layers.clone(),
+                Some(&owner),
             )
             .await
         {
             Ok(child) => child,
             Err(error) => {
+                let _ = api.volume_manager.release_for(&owner, &volume_ids).await;
                 cleanup_volume_ids(&api.volume_manager, &volume_ids).await;
                 return Err(ApiError::from(error));
             }
         };
         volume_ids.push(child.id.clone());
-        mounts.insert(mount_path.to_string_lossy().into_owned(), child.id);
+        let normalized_path = mount_path.to_string_lossy().into_owned();
+        let drive = match api
+            .volume_manager
+            .prepare_mount_drive(&child, mount_path)
+            .await
+        {
+            Ok(drive) => drive,
+            Err(error) => {
+                let _ = api.volume_manager.release_for(&owner, &volume_ids).await;
+                cleanup_volume_ids(&api.volume_manager, &volume_ids).await;
+                return Err(ApiError::from(error));
+            }
+        };
+        drives.push(drive);
+        mounts.insert(normalized_path, child.id);
     }
-    Ok((mounts, volume_ids))
+    Ok((
+        PreparedVolumeMounts {
+            drives,
+            volume_ids: volume_ids.clone(),
+            mounts,
+        },
+        volume_ids,
+    ))
 }
 
 impl From<SandboxTimeoutAction> for models::SandboxOnTimeout {
@@ -728,18 +739,8 @@ impl ApiImpl {
         let snapshot = match timer
             .time(
                 "load_snapshot",
-                async {
-                    let Some(record) = self.snapshot_manager.get(&body.template_id).await? else {
-                        return Ok(None);
-                    };
-                    if record.snapshot_type == crate::snapshot::SnapshotPlacement::Local {
-                        return Err(anyhow::Error::new(RepositoryError::InvalidRequest {
-                            reason: "Local snapshots must be promoted to Distributed before starting a sandbox"
-                                .to_string(),
-                        }));
-                    }
-                    self.snapshot_manager.resolve_runnable(record).await.map(Some)
-                },
+                self.snapshot_manager
+                    .load_runnable_distributed(&body.template_id),
             )
             .await
         {
@@ -760,9 +761,9 @@ impl ApiImpl {
                     ApiError::ServiceUnavailable(_) => {
                         SandboxesPostResponse::Status503_ServiceUnavailable(error.into_model())
                     }
-                    other => {
-                        SandboxesPostResponse::Status500_ServerError(other.into_server_error_model())
-                    }
+                    other => SandboxesPostResponse::Status500_ServerError(
+                        other.into_server_error_model(),
+                    ),
                 });
             }
         };
@@ -872,20 +873,42 @@ impl ApiImpl {
         let secure = body.secure == Some(true);
         let api = self.clone();
         let (response_tx, response_rx) = tokio::sync::oneshot::channel();
-        // Run volume restoration, pending reservation, sandbox launch, and
-        // reservation transfer/rollback in a detached task so an HTTP client
-        // disconnect cannot strand a `pending-*` lease or leaked volume.
+        // Run volume restoration, lease acquisition, sandbox launch, and failure
+        // cleanup in a detached task so an HTTP client disconnect cannot strand
+        // a volume lease or leaked restored volume.
         tokio::spawn(
             async move {
-                let (requested_volume_mounts, restored_volume_ids) = if let Some(mounts) =
-                    explicit_volume_mounts
-                {
-                    (mounts, Vec::new())
-                } else {
-                    match restore_snapshot_volume_mounts(&api, &snapshot).await {
-                        Ok((mounts, volume_ids)) => {
-                            ((!mounts.is_empty()).then_some(mounts), volume_ids)
+                let sandbox_id = SandboxId::new();
+                let (
+                    PreparedVolumeMounts {
+                        drives: volume_drives,
+                        mounts: volume_mounts,
+                        volume_ids: reserved_volume_ids,
+                    },
+                    restored_volume_ids,
+                ) = if let Some(mounts) = explicit_volume_mounts {
+                    match prepare_volume_mounts(&api, sandbox_id, mounts.as_ref()).await {
+                        Ok(prepared) => (prepared, Vec::new()),
+                        Err(error) => {
+                            let _ = response_tx.send(match error {
+                                ApiError::Conflict(_) => {
+                                    SandboxesPostResponse::Status409_Conflict(error.into_model())
+                                }
+                                ApiError::BadRequest(_) | ApiError::NotFound(_) => {
+                                    SandboxesPostResponse::Status400_BadRequest(
+                                        error.into_bad_request_model(),
+                                    )
+                                }
+                                other => SandboxesPostResponse::Status500_ServerError(
+                                    other.into_server_error_model(),
+                                ),
+                            });
+                            return;
                         }
+                    }
+                } else {
+                    match restore_snapshot_volume_mounts(&api, sandbox_id, &snapshot).await {
+                        Ok(restored) => restored,
                         Err(error) => {
                             let _ = response_tx.send(match error {
                                 ApiError::Internal(_) => {
@@ -900,42 +923,10 @@ impl ApiImpl {
                     }
                 };
                 if response_tx.is_closed() {
-                    cleanup_volume_ids(&api.volume_manager, &restored_volume_ids).await;
-                    return;
-                }
-                let PreparedVolumeMounts {
-                    owner: pending_volume_owner,
-                    drives: volume_drives,
-                    mounts: volume_mounts,
-                    volume_ids: reserved_volume_ids,
-                } = match prepare_volume_mounts(&api, requested_volume_mounts.as_ref()).await {
-                    Ok(prepared) => prepared,
-                    Err(error) => {
-                        cleanup_volume_ids(&api.volume_manager, &restored_volume_ids).await;
-                        let _ = response_tx.send(match error {
-                            ApiError::Conflict(_) => {
-                                SandboxesPostResponse::Status409_Conflict(error.into_model())
-                            }
-                            ApiError::BadRequest(_) | ApiError::NotFound(_) => {
-                                SandboxesPostResponse::Status400_BadRequest(
-                                    error.into_bad_request_model(),
-                                )
-                            }
-                            other => SandboxesPostResponse::Status500_ServerError(
-                                other.into_server_error_model(),
-                            ),
-                        });
-                        return;
-                    }
-                };
-                if response_tx.is_closed() {
-                    let _ = finish_volume_reservation(
-                        &api.volume_manager,
-                        pending_volume_owner.as_deref(),
-                        None,
-                        &reserved_volume_ids,
-                    )
-                    .await;
+                    let _ = api
+                        .volume_manager
+                        .release_for(&sandbox_id.to_string(), &reserved_volume_ids)
+                        .await;
                     cleanup_volume_ids(&api.volume_manager, &restored_volume_ids).await;
                     return;
                 }
@@ -959,46 +950,23 @@ impl ApiImpl {
                     volume_mounts,
                 };
 
-                let response = match api.orchestrator.create_sandbox(request).await {
+                let response = match api
+                    .orchestrator
+                    .create_sandbox_with_id(sandbox_id, request)
+                    .await
+                {
                     Ok(metadata) => {
-                        if let Err(error) = finish_volume_reservation(
-                            &api.volume_manager,
-                            pending_volume_owner.as_deref(),
-                            Some(metadata.id),
-                            &reserved_volume_ids,
-                        )
-                        .await
-                        {
-                            let _ = api.orchestrator.delete_sandbox(metadata.id).await;
-                            if let Some(owner) = pending_volume_owner.as_deref() {
-                                let _ = api
-                                    .volume_manager
-                                    .replace_owner_for(owner, None, &reserved_volume_ids)
-                                    .await;
-                            }
-                            cleanup_volume_ids(&api.volume_manager, &restored_volume_ids).await;
-                            SandboxesPostResponse::Status500_ServerError(
-                                ApiError::internal(format!(
-                                    "failed to finalize volume reservation: {error}"
-                                ))
-                                .into_model(),
-                            )
-                        } else {
-                            let sandbox_id = metadata.id.to_string();
-                            SandboxesPostResponse::Status201_TheSandboxWasCreatedSuccessfully {
-                                body: api.sandbox_model(metadata),
-                                x_agentenv_sandbox_id: Some(sandbox_id),
-                            }
+                        let sandbox_id = metadata.id.to_string();
+                        SandboxesPostResponse::Status201_TheSandboxWasCreatedSuccessfully {
+                            body: api.sandbox_model(metadata),
+                            x_agentenv_sandbox_id: Some(sandbox_id),
                         }
                     }
                     Err(err) => {
-                        let _ = finish_volume_reservation(
-                            &api.volume_manager,
-                            pending_volume_owner.as_deref(),
-                            None,
-                            &reserved_volume_ids,
-                        )
-                        .await;
+                        let _ = api
+                            .volume_manager
+                            .release_for(&sandbox_id.to_string(), &reserved_volume_ids)
+                            .await;
                         cleanup_volume_ids(&api.volume_manager, &restored_volume_ids).await;
                         // The custom extension rejected the start hook with a 4xx
                         // (start-resume for template-based creates).
@@ -1137,17 +1105,18 @@ impl Sandboxes<()> for ApiImpl {
         let secure = body.secure == Some(true);
         let api = self.clone();
         let (response_tx, response_rx) = tokio::sync::oneshot::channel();
-        // Run pending volume reservation, cold launch, and reservation
-        // transfer/rollback in a detached task so an HTTP client disconnect
-        // cannot strand a `pending-*` lease.
+        // Run volume lease acquisition, cold launch, and failure cleanup in a
+        // detached task so an HTTP client disconnect cannot strand a lease.
         tokio::spawn(
             async move {
+                let sandbox_id = SandboxId::new();
                 let PreparedVolumeMounts {
-                    owner: pending_volume_owner,
                     drives: volume_drives,
                     mounts: volume_mounts,
                     volume_ids: reserved_volume_ids,
-                } = match prepare_volume_mounts(&api, requested_volume_mounts.as_ref()).await {
+                } = match prepare_volume_mounts(&api, sandbox_id, requested_volume_mounts.as_ref())
+                    .await
+                {
                     Ok(prepared) => prepared,
                     Err(error) => {
                         let _ = response_tx.send(match error {
@@ -1167,13 +1136,10 @@ impl Sandboxes<()> for ApiImpl {
                     }
                 };
                 if response_tx.is_closed() {
-                    let _ = finish_volume_reservation(
-                        &api.volume_manager,
-                        pending_volume_owner.as_deref(),
-                        None,
-                        &reserved_volume_ids,
-                    )
-                    .await;
+                    let _ = api
+                        .volume_manager
+                        .release_for(&sandbox_id.to_string(), &reserved_volume_ids)
+                        .await;
                     return;
                 }
 
@@ -1185,12 +1151,14 @@ impl Sandboxes<()> for ApiImpl {
                 let request = CreateSandboxRequest {
                     source: SandboxLaunchSource::Image {
                         image_ref: resolved_rootfs.image_ref,
-                        overlaybd_config_path: resolved_rootfs.overlaybd_config_path,
-                        layers: resolved_rootfs.layers,
-                        context: Box::new(resolved_rootfs.base_context.into()),
-                        resources: Some(resources),
-                        extra_drives,
-                        extra_boot_args,
+                        build_spec: Box::new(crate::sandbox::FreshSandboxBuildSpec {
+                            image_config_path: resolved_rootfs.overlaybd_config_path,
+                            layers: Some(resolved_rootfs.layers),
+                            context: resolved_rootfs.base_context,
+                            resources,
+                            extra_drives,
+                            extra_boot_args,
+                        }),
                         image_configs: Box::new(image_configs),
                     },
                     extra_drives: Vec::new(),
@@ -1207,45 +1175,23 @@ impl Sandboxes<()> for ApiImpl {
                     volume_mounts,
                 };
 
-                let response = match api.orchestrator.create_sandbox(request).await {
+                let response = match api
+                    .orchestrator
+                    .create_sandbox_with_id(sandbox_id, request)
+                    .await
+                {
                     Ok(metadata) => {
-                        if let Err(error) = finish_volume_reservation(
-                            &api.volume_manager,
-                            pending_volume_owner.as_deref(),
-                            Some(metadata.id),
-                            &reserved_volume_ids,
-                        )
-                        .await
-                        {
-                            let _ = api.orchestrator.delete_sandbox(metadata.id).await;
-                            if let Some(owner) = pending_volume_owner.as_deref() {
-                                let _ = api
-                                    .volume_manager
-                                    .replace_owner_for(owner, None, &reserved_volume_ids)
-                                    .await;
-                            }
-                            SandboxesColdPostResponse::Status500_ServerError(
-                                ApiError::internal(format!(
-                                    "failed to finalize volume reservation: {error}"
-                                ))
-                                .into_model(),
-                            )
-                        } else {
-                            let sandbox_id = metadata.id.to_string();
-                            SandboxesColdPostResponse::Status201_TheSandboxWasCreatedSuccessfully {
-                                body: api.sandbox_model(metadata),
-                                x_agentenv_sandbox_id: Some(sandbox_id),
-                            }
+                        let sandbox_id = metadata.id.to_string();
+                        SandboxesColdPostResponse::Status201_TheSandboxWasCreatedSuccessfully {
+                            body: api.sandbox_model(metadata),
+                            x_agentenv_sandbox_id: Some(sandbox_id),
                         }
                     }
                     Err(err) => {
-                        let _ = finish_volume_reservation(
-                            &api.volume_manager,
-                            pending_volume_owner.as_deref(),
-                            None,
-                            &reserved_volume_ids,
-                        )
-                        .await;
+                        let _ = api
+                            .volume_manager
+                            .release_for(&sandbox_id.to_string(), &reserved_volume_ids)
+                            .await;
                         let invalid_request = match &err {
                             OrchestratorError::SandboxOperationFailed { source, .. } => {
                                 source.chain().find_map(|cause| {
@@ -1597,12 +1543,6 @@ impl Sandboxes<()> for ApiImpl {
                     Err(OrchestratorError::SandboxNotFound(id)) => {
                         return Ok(SandboxesSandboxIdConnectPostResponse::Status404_NotFound(
                             sandbox_not_found(id),
-                        ));
-                    }
-                    Err(OrchestratorError::InvalidTimeout { timeout, .. }) => {
-                        return Ok(SandboxesSandboxIdConnectPostResponse::Status400_BadRequest(
-                            ApiError::bad_request(format!("invalid timeout: {timeout:?}"))
-                                .into_model(),
                         ));
                     }
                     Err(err @ OrchestratorError::SandboxOperationConflict { .. }) => {
@@ -2234,8 +2174,7 @@ impl Sandboxes<()> for ApiImpl {
         let published = match timer
             .time(
                 "publish",
-                crate::sandbox::publish_captured(
-                    &self.snapshot_manager,
+                self.snapshot_manager.publish_snapshot(
                     capture.captured_snapshot,
                     placement,
                     alias.clone(),
@@ -2288,7 +2227,9 @@ impl Sandboxes<()> for ApiImpl {
             }
         };
 
-        let info = super::snapshots::snapshot_info_from_record(published);
+        let info = super::snapshots::snapshot_info_from_entry(
+            crate::snapshot::SnapshotEntry::from_record(&published),
+        );
 
         Ok(SandboxesSandboxIdSnapshotsPostResponse::Status201_SnapshotCreatedSuccessfully(info))
     }
@@ -2364,11 +2305,6 @@ impl Sandboxes<()> for ApiImpl {
             Err(OrchestratorError::SandboxNotFound(id)) => {
                 return Ok(SandboxesSandboxIdResumePostResponse::Status404_NotFound(
                     sandbox_not_found(id),
-                ));
-            }
-            Err(OrchestratorError::InvalidTimeout { timeout, .. }) => {
-                return Ok(SandboxesSandboxIdResumePostResponse::Status400_BadRequest(
-                    ApiError::bad_request(format!("invalid timeout: {timeout}")).into_model(),
                 ));
             }
             Err(OrchestratorError::InvalidSandboxState { state, .. }) => {
@@ -3000,7 +2936,7 @@ mod tests {
             image_ref: "ubuntu:24.04".to_string(),
             overlaybd_config_path: "/tmp/rootfs-image.json".into(),
             layers: Default::default(),
-            base_context: crate::image::ImageBaseContext::default(),
+            base_context: crate::snapshot::CommandContext::default(),
             raw_config: Some(rootfs_config.clone()),
         };
         let drive_config = serde_json::json!({

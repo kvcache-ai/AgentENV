@@ -8,12 +8,8 @@ use overlaybd::layer_metadata::read_overlaybd_layer_uuid;
 use tracing::{debug, info, warn};
 use uuid::Uuid;
 
-use bytes::Bytes;
-
 use crate::overlaybd::{layer_key_from_digest, layer_key_from_uuid, LayerMetadata};
-use crate::p2p::{
-    P2pArtifactKey, P2pPublishMode, P2pPublishRequest, P2pPublishSource, P2pTransport,
-};
+use crate::p2p::{P2pArtifactKey, P2pPublishMode, P2pPublishRequest, P2pTransport};
 use crate::snapshot::SnapshotId;
 
 const SNAPSHOT_P2P_KEY_PREFIX: &str = "snapshot/v1";
@@ -21,7 +17,7 @@ const SNAPSHOT_P2P_KEY_PREFIX: &str = "snapshot/v1";
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct SnapshotP2pArtifact {
     pub(crate) key: P2pArtifactKey,
-    pub(crate) source: P2pPublishSource,
+    pub(crate) source: PathBuf,
     publish_mode: P2pPublishMode,
     metadata: serde_json::Value,
 }
@@ -32,23 +28,9 @@ impl SnapshotP2pArtifact {
         name: impl AsRef<str>,
         source: impl Into<PathBuf>,
     ) -> Self {
-        let source = source.into();
         Self {
             key: fixed_artifact_key(snapshot_id, name),
-            source: P2pPublishSource::Path(source),
-            publish_mode: P2pPublishMode::Copy,
-            metadata: serde_json::Value::Null,
-        }
-    }
-
-    pub(crate) fn bytes(
-        snapshot_id: &SnapshotId,
-        name: impl AsRef<str>,
-        source: impl Into<Bytes>,
-    ) -> Self {
-        Self {
-            key: fixed_artifact_key(snapshot_id, name),
-            source: P2pPublishSource::Bytes(source.into()),
+            source: source.into(),
             publish_mode: P2pPublishMode::Copy,
             metadata: serde_json::Value::Null,
         }
@@ -64,7 +46,7 @@ impl SnapshotP2pArtifact {
         let metadata = LayerMetadata::from_digest(sha256, Some(size), None).to_value();
         Self {
             key,
-            source: P2pPublishSource::Path(source.into()),
+            source: source.into(),
             publish_mode: P2pPublishMode::Copy,
             metadata,
         }
@@ -75,7 +57,7 @@ impl SnapshotP2pArtifact {
         let metadata = LayerMetadata::from_uuid(uuid, Some(size)).to_value();
         Self {
             key,
-            source: P2pPublishSource::Path(source.into()),
+            source: source.into(),
             publish_mode: P2pPublishMode::Copy,
             metadata,
         }
@@ -170,16 +152,9 @@ impl SnapshotP2pArtifact {
     }
 
     pub(crate) async fn publish(&self, transport: &Arc<dyn P2pTransport>) -> Result<()> {
-        let request = match &self.source {
-            P2pPublishSource::Path(source) => {
-                P2pPublishRequest::file(self.key.clone(), source.clone())
-                    .with_publish_mode(self.publish_mode)
-            }
-            P2pPublishSource::Bytes(bytes) => {
-                P2pPublishRequest::bytes(self.key.clone(), bytes.clone())
-            }
-        }
-        .with_metadata(self.metadata.clone());
+        let request = P2pPublishRequest::file(self.key.clone(), self.source.clone())
+            .with_publish_mode(self.publish_mode)
+            .with_metadata(self.metadata.clone());
 
         transport
             .publish(&request)
@@ -212,25 +187,6 @@ pub(crate) async fn fetch_artifact(
         .with_context(|| format!("fetch snapshot P2P artifact '{key}'"))?;
     debug!(key, destination = %destination.display(), size, "fetched snapshot artifact from P2P");
     Ok(size)
-}
-
-pub(crate) async fn fetch_artifact_bytes(
-    transport: &Arc<dyn P2pTransport>,
-    key: &P2pArtifactKey,
-) -> Result<Bytes> {
-    let Some(descriptor) = transport.lookup(key).await? else {
-        anyhow::bail!("snapshot P2P artifact '{key}' was not found");
-    };
-    let bytes = transport
-        .fetch_bytes(&descriptor)
-        .await
-        .with_context(|| format!("fetch snapshot P2P artifact '{key}'"))?;
-    debug!(
-        key,
-        size = bytes.len(),
-        "fetched snapshot artifact from P2P"
-    );
-    Ok(bytes)
 }
 
 #[cfg(test)]

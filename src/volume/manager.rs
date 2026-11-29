@@ -26,6 +26,7 @@ enum VolumeSource<'a> {
         reference: String,
         expected_owner: Option<&'a str>,
     },
+    CloneRecord(Box<VolumeRecord>),
     ImageConfig(PathBuf),
 }
 
@@ -62,28 +63,27 @@ pub struct VolumeManager {
 }
 
 impl VolumeManager {
-    pub async fn open_with_metadata(
+    pub fn open_with_metadata(
         volumes_root: impl Into<PathBuf>,
         repository: Arc<dyn Repository>,
         meta: MetaClient,
-    ) -> anyhow::Result<Self> {
+    ) -> Self {
         Self::open_with_metadata_and_limits(volumes_root, repository, meta, VolumeLimits::default())
-            .await
     }
 
-    pub async fn open_with_metadata_and_limits(
+    pub fn open_with_metadata_and_limits(
         volumes_root: impl Into<PathBuf>,
         repository: Arc<dyn Repository>,
         meta: MetaClient,
         mut limits: VolumeLimits,
-    ) -> anyhow::Result<Self> {
+    ) -> Self {
         limits.max_mounts = limits.max_mounts.min(crate::cfg::MAX_VOLUME_MOUNTS);
-        Ok(Self {
+        Self {
             backings: LocalVolumeBackingStore::new(volumes_root.into()),
             repository,
             meta,
             limits,
-        })
+        }
     }
 
     /// Removes node-local backing directories under `<volumes>/data/<id>` whose
@@ -295,15 +295,12 @@ impl VolumeManager {
     pub(crate) async fn create_reserved(
         &self,
         name: String,
-        from_volume: Option<String>,
+        from_volume: Option<VolumeRecord>,
         size_mb: u64,
         owner: &str,
     ) -> Result<VolumeRecord, VolumeError> {
         let source = match from_volume {
-            Some(reference) => VolumeSource::Clone {
-                reference,
-                expected_owner: None,
-            },
+            Some(parent) => VolumeSource::CloneRecord(Box::new(parent)),
             None => VolumeSource::Empty,
         };
         self.create_volume(CreateVolumeSpec {
@@ -377,45 +374,26 @@ impl VolumeManager {
                     }
                     Err(error) => return Err(error),
                 };
-                match parent.status {
-                    VolumeStatus::Uploading => {
-                        return Err(VolumeError::Uploading(parent.id.clone()))
-                    }
-                    VolumeStatus::Failed => return Err(VolumeError::Failed(parent.id.clone())),
-                    VolumeStatus::Ready => {}
-                }
-                if let Some(owner) = parent.reserved_by_sandbox_id.as_deref() {
-                    if expected_owner != Some(owner) {
-                        return Err(VolumeError::Reserved(owner.to_owned()));
-                    }
-                }
-                if parent.size_mb != size_mb {
-                    return Err(VolumeError::SizeMismatch);
-                }
-                if parent.reserved_by_sandbox_id.is_none() && !parent.backing_layers.is_empty() {
-                    // Let SQL atomically copy the parent's current committed layers under FOR SHARE
-                    // and attach the child's layer heads in the same transaction.
-                    cloned_from_id = Some(parent.id.clone());
-                    None
-                } else {
-                    if !parent.backing_layers.is_empty() {
-                        cloned_from_id = Some(parent.id.clone());
-                        backing_layers = parent.backing_layers.clone();
-                    }
-                    let parent_config = match self.backings.local_backing(&parent).await {
-                        Some(path) => Some(path),
-                        None if !parent.backing_layers.is_empty() => {
-                            self.backings
-                                .materialize(self.repository.as_ref(), &parent)
-                                .await?
-                        }
-                        None => None,
-                    };
-                    match parent_config.as_ref() {
-                        Some(path) => Some(self.backings.create_child(&id, path).await?),
-                        None => None,
-                    }
-                }
+                self.prepare_clone_source(
+                    &id,
+                    parent,
+                    expected_owner,
+                    size_mb,
+                    &mut backing_layers,
+                    &mut cloned_from_id,
+                )
+                .await?
+            }
+            VolumeSource::CloneRecord(parent) => {
+                self.prepare_clone_source(
+                    &id,
+                    *parent,
+                    None,
+                    size_mb,
+                    &mut backing_layers,
+                    &mut cloned_from_id,
+                )
+                .await?
             }
             VolumeSource::ImageConfig(source_config) => {
                 Some(self.backings.create_child(&id, &source_config).await?)
@@ -467,15 +445,60 @@ impl VolumeManager {
         Ok(record)
     }
 
+    async fn prepare_clone_source(
+        &self,
+        child_id: &str,
+        parent: VolumeRecord,
+        expected_owner: Option<&str>,
+        size_mb: u64,
+        backing_layers: &mut Vec<LayerRef>,
+        cloned_from_id: &mut Option<String>,
+    ) -> Result<Option<PathBuf>, VolumeError> {
+        match parent.status {
+            VolumeStatus::Uploading => return Err(VolumeError::Uploading(parent.id.clone())),
+            VolumeStatus::Failed => return Err(VolumeError::Failed(parent.id.clone())),
+            VolumeStatus::Ready => {}
+        }
+        if let Some(owner) = parent.reserved_by_sandbox_id.as_deref() {
+            if expected_owner != Some(owner) {
+                return Err(VolumeError::Reserved(owner.to_owned()));
+            }
+        }
+        if parent.size_mb != size_mb {
+            return Err(VolumeError::SizeMismatch);
+        }
+        if parent.reserved_by_sandbox_id.is_none() && !parent.backing_layers.is_empty() {
+            // Let SQL atomically copy the parent's current committed layers under FOR SHARE
+            // and attach the child's layer heads in the same transaction.
+            *cloned_from_id = Some(parent.id);
+            return Ok(None);
+        }
+        if !parent.backing_layers.is_empty() {
+            *cloned_from_id = Some(parent.id.clone());
+            *backing_layers = parent.backing_layers.clone();
+        }
+        let parent_config = self
+            .backings
+            .materialize(self.repository.as_ref(), &parent)
+            .await?;
+        match parent_config.as_ref() {
+            Some(path) => Ok(Some(self.backings.create_child(child_id, path).await?)),
+            None => Ok(None),
+        }
+    }
+
     pub async fn delete(&self, reference: &str) -> Result<(), VolumeError> {
-        let record = self.get(reference).await?;
-        debug!(volume_id = %record.id, "deleting volume");
-        self.meta
-            .delete_volume(record.id.clone())
+        debug!(%reference, "deleting volume");
+        let Some(volume_id) = self
+            .meta
+            .delete_volume(reference.to_owned())
             .await
-            .map_err(meta_error)?;
-        self.backings.remove_and_clean(&record.id).await;
-        info!(volume_id = %record.id, "volume deleted");
+            .map_err(meta_error)?
+        else {
+            return Err(VolumeError::NotFound(reference.to_owned()));
+        };
+        self.backings.remove_and_clean(&volume_id).await;
+        info!(%volume_id, "volume deleted");
         Ok(())
     }
 
@@ -507,21 +530,27 @@ impl VolumeManager {
         mode: VolumeMode,
         size_mb: u64,
         backing_layers: Vec<LayerRef>,
+        owner: Option<&str>,
     ) -> Result<VolumeRecord, VolumeError> {
         if backing_layers.is_empty() {
             return Err(VolumeError::EmptySnapshotLayers);
         }
         self.validate_volume_params(&name, size_mb)?;
 
+        let (reserved_by_sandbox_id, read_only_mounts) = match (mode, owner) {
+            (VolumeMode::Exclusive, Some(owner)) => (Some(owner.to_owned()), Vec::new()),
+            (VolumeMode::ReadOnly, Some(owner)) => (None, vec![owner.to_owned()]),
+            (_, None) => (None, Vec::new()),
+        };
         let record = VolumeRecord {
             id: format!("vol_{}", Uuid::now_v7().simple()),
             name,
             mode,
             size_mb,
             status: VolumeStatus::Ready,
-            reserved_by_sandbox_id: None,
+            reserved_by_sandbox_id,
             backing_layers,
-            read_only_mounts: Vec::new(),
+            read_only_mounts,
         };
         debug!(
             volume_id = %record.id,
@@ -545,14 +574,20 @@ impl VolumeManager {
         reference: &str,
     ) -> Result<VolumeRecord, VolumeError> {
         let mut parent = self.get(reference).await?;
+        // Read-only volumes are immutable; their committed layers are already in SQL.
+        if parent.reserved_by_sandbox_id.is_none()
+            && parent.mode == VolumeMode::ReadOnly
+            && !parent.backing_layers.is_empty()
+        {
+            return Ok(parent);
+        }
         // A running sandbox restacks its volume upper into this same local
         // image config before capture. Publish that latest state before making
         // the logical volume snapshot.
         let owner = parent.reserved_by_sandbox_id.clone();
         if let Some(owner) = owner.as_deref() {
-            self.recover_and_publish_backings(owner, std::slice::from_ref(&parent.id))
-                .await?;
-            parent = self.get(reference).await?;
+            self.recover_backing_record(owner, &mut parent).await?;
+            self.publish_owned_backing(&mut parent).await?;
         } else {
             let local_backing = self.local_backing(&parent).await;
             let uploads = self
@@ -566,68 +601,37 @@ impl VolumeManager {
         Ok(parent)
     }
 
-    pub async fn reserve(&self, reference: &str, owner: &str) -> Result<(), VolumeError> {
-        let record = self.get(reference).await?;
-        self.reserve_record(&record, owner).await
-    }
-
-    /// Reserves an already-fetched [`VolumeRecord`] without an extra metadata lookup.
-    pub async fn reserve_record(
-        &self,
-        record: &VolumeRecord,
-        owner: &str,
-    ) -> Result<(), VolumeError> {
-        match record.status {
-            VolumeStatus::Uploading => return Err(VolumeError::Uploading(record.id.clone())),
-            VolumeStatus::Failed => return Err(VolumeError::Failed(record.id.clone())),
-            VolumeStatus::Ready => {}
-        }
-        if let Some(existing) = self
+    /// Atomically validates readiness, acquires a lease for `owner`, and returns
+    /// the latest locked [`VolumeRecord`] so callers always materialize the
+    /// committed backing layers from the previous owner.
+    pub async fn reserve(&self, reference: &str, owner: &str) -> Result<VolumeRecord, VolumeError> {
+        let record = self
             .meta
             .update_volume_lease(
-                record.id.clone(),
+                reference.to_owned(),
                 VolumeLeaseOp::Acquire {
                     owner: owner.to_owned(),
                 },
             )
             .await
             .map_err(meta_error)?
-        {
-            return Err(VolumeError::Reserved(existing));
-        }
+            .ok_or_else(|| VolumeError::NotFound(reference.to_owned()))?;
         debug!(volume_id = %record.id, mode = ?record.mode, "volume reserved");
-        Ok(())
+        Ok(record)
     }
 
-    pub async fn replace_owner_for(
-        &self,
-        owner: &str,
-        new_owner: Option<&str>,
-        volume_ids: &[String],
-    ) -> Result<(), VolumeError> {
+    pub async fn release_for(&self, owner: &str, volume_ids: &[String]) -> Result<(), VolumeError> {
         for volume_id in volume_ids {
-            let op = match new_owner {
-                Some(to) => VolumeLeaseOp::Transfer {
-                    from: owner.to_owned(),
-                    to: to.to_owned(),
-                },
-                None => VolumeLeaseOp::Release {
-                    owner: owner.to_owned(),
-                },
-            };
             self.meta
-                .update_volume_lease(volume_id.clone(), op)
+                .update_volume_lease(
+                    volume_id.clone(),
+                    VolumeLeaseOp::Release {
+                        owner: owner.to_owned(),
+                    },
+                )
                 .await
                 .map_err(meta_error)?;
-            match new_owner {
-                Some(new_owner) => debug!(
-                    volume_id = %volume_id,
-                    previous_owner = %owner,
-                    new_owner = %new_owner,
-                    "volume reservation owner replaced"
-                ),
-                None => debug!(volume_id = %volume_id, %owner, "volume reservation released"),
-            }
+            debug!(volume_id = %volume_id, %owner, "volume reservation released");
         }
         Ok(())
     }
@@ -713,41 +717,43 @@ impl VolumeManager {
             }
         }
         for mut record in owned {
-            // Publish the state transition before uploading any writable
-            // upper layer so other nodes cannot mount stale content.
-            record.status = VolumeStatus::Uploading;
-            if let Err(error) = self.persist_catalog(&record, &[]).await {
-                self.mark_publication_failed(record, "mark_uploading", &error)
+            self.publish_owned_backing(&mut record).await?;
+        }
+        Ok(())
+    }
+
+    async fn publish_owned_backing(&self, record: &mut VolumeRecord) -> Result<(), VolumeError> {
+        // Publish the state transition before uploading any writable
+        // upper layer so other nodes cannot mount stale content.
+        record.status = VolumeStatus::Uploading;
+        if let Err(error) = self.persist_catalog(record, &[]).await {
+            self.mark_publication_failed(record.clone(), "mark_uploading", &error)
+                .await;
+            return Err(error);
+        }
+        let local_backing = self.local_backing(record).await;
+        debug!(volume_id = %record.id, "publishing volume backing");
+        let uploads = match self.publish_backing(record, local_backing.as_deref()).await {
+            Ok(uploads) => uploads,
+            Err(error) => {
+                self.mark_publication_failed(record.clone(), "publish_backing", &error)
                     .await;
                 return Err(error);
             }
-            let local_backing = self.local_backing(&record).await;
-            debug!(volume_id = %record.id, "publishing volume backing");
-            let uploads = match self
-                .publish_backing(&mut record, local_backing.as_deref())
-                .await
-            {
-                Ok(uploads) => uploads,
-                Err(error) => {
-                    self.mark_publication_failed(record, "publish_backing", &error)
-                        .await;
-                    return Err(error);
-                }
-            };
-            record.status = VolumeStatus::Ready;
-            if let Err(error) = self.persist_catalog(&record, &uploads).await {
-                self.mark_publication_failed(record, "mark_ready", &error)
-                    .await;
-                return Err(error);
-            }
-            info!(
-                volume_id = %record.id,
-                layer_count = record.backing_layers.len(),
-                "volume backing published"
-            );
-            if let Some(path) = local_backing {
-                self.backings.cache(&record, path).await;
-            }
+        };
+        record.status = VolumeStatus::Ready;
+        if let Err(error) = self.persist_catalog(record, &uploads).await {
+            self.mark_publication_failed(record.clone(), "mark_ready", &error)
+                .await;
+            return Err(error);
+        }
+        info!(
+            volume_id = %record.id,
+            layer_count = record.backing_layers.len(),
+            "volume backing published"
+        );
+        if let Some(path) = local_backing {
+            self.backings.cache(record, path).await;
         }
         Ok(())
     }
@@ -863,6 +869,11 @@ fn meta_error(error: MetaError) -> VolumeError {
         MetaError::VolumeNotFound { lookup } => VolumeError::NotFound(lookup),
         MetaError::VolumeNameConflict { name } => VolumeError::NameConflict(name),
         MetaError::VolumeReserved { owner, .. } => VolumeError::Reserved(owner),
+        MetaError::VolumeNotReady {
+            id,
+            status: VolumeStatus::Uploading,
+        } => VolumeError::Uploading(id),
+        MetaError::VolumeNotReady { id, .. } => VolumeError::Failed(id),
         other => VolumeError::Storage(other.to_string()),
     }
 }

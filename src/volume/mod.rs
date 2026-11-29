@@ -22,7 +22,7 @@ mod tests {
     use crate::layer::{LayerRef, ManagedLayerRef};
     use crate::metadata::{test_meta, GcStorage, MetaClient, MetaServer};
     use crate::repository::backends::PosixFsRepository;
-    use crate::repository::{BlobKey, LayerRole, Repository};
+    use crate::repository::{BlobKey, Repository};
 
     struct TestLayerGcStorage(Arc<dyn Repository>);
 
@@ -48,8 +48,6 @@ mod tests {
         meta: MetaClient,
     ) -> VolumeManager {
         VolumeManager::open_with_metadata(root.join("volumes"), repository, meta)
-            .await
-            .expect("volume manager")
     }
 
     async fn manager_at(
@@ -180,10 +178,7 @@ mod tests {
             LayerRef::External(_) => panic!("expected managed base layer"),
         };
         assert!(repository
-            .has_blob(&BlobKey::Layer {
-                digest: base_digest.clone(),
-                role: LayerRole::Rootfs,
-            })
+            .has_blob(&BlobKey::Layer(base_digest.clone()))
             .await
             .unwrap());
 
@@ -242,10 +237,7 @@ mod tests {
         let report = server.collect_garbage(64).await.unwrap();
         assert_eq!(report.deleted_layers, 1);
         assert!(!repository
-            .has_blob(&BlobKey::Layer {
-                digest: base_digest,
-                role: LayerRole::Rootfs,
-            })
+            .has_blob(&BlobKey::Layer(base_digest))
             .await
             .unwrap());
     }
@@ -300,7 +292,7 @@ mod tests {
             .await
             .unwrap();
         manager
-            .replace_owner_for("builder", None, &[seed.id, child.id.clone()])
+            .release_for("builder", &[seed.id, child.id.clone()])
             .await
             .unwrap();
         let published = manager.get(&child.id).await.unwrap();
@@ -343,7 +335,7 @@ mod tests {
             .unwrap();
         assert_eq!(child.backing_layers, parent.backing_layers);
         manager
-            .replace_owner_for("source", None, std::slice::from_ref(&parent.id))
+            .release_for("source", std::slice::from_ref(&parent.id))
             .await
             .unwrap();
         manager.delete(&parent.id).await.unwrap();
@@ -425,6 +417,7 @@ mod tests {
                     VolumeMode::ReadOnly,
                     1024,
                     Vec::new(),
+                    None,
                 )
                 .await
                 .unwrap_err(),
@@ -440,6 +433,7 @@ mod tests {
                     size: 4096,
                     uuid: None,
                 })],
+                None,
             )
             .await
             .expect("restore volume snapshot");
@@ -463,9 +457,7 @@ mod tests {
             temp.path().join("node-b-volumes"),
             Arc::clone(&repo),
             meta.clone(),
-        )
-        .await
-        .expect("open node-b manager");
+        );
 
         let layer = vec![LayerRef::Managed(ManagedLayerRef {
             digest: sha256_digest(b"cross-node-delete"),
@@ -478,11 +470,18 @@ mod tests {
                 VolumeMode::Exclusive,
                 1024,
                 layer.clone(),
+                None,
             )
             .await
             .unwrap();
         let live = node_a
-            .create_from_snapshot("cross-node-live".into(), VolumeMode::Exclusive, 1024, layer)
+            .create_from_snapshot(
+                "cross-node-live".into(),
+                VolumeMode::Exclusive,
+                1024,
+                layer,
+                None,
+            )
             .await
             .unwrap();
 

@@ -9,7 +9,6 @@ use firecracker_client::models::DirtyMemoryRanges;
 use futures::stream::{self, StreamExt};
 use nix::libc;
 use nix::unistd::Pid;
-use overlaybd::config::OverlaybdCompactOutput;
 use tempfile::TempDir;
 use tracing::{debug, trace, warn};
 use uvm_ublk_daemon::CreateOverlaybdRuntimeDeviceRequest;
@@ -680,7 +679,7 @@ impl FirecrackerSandbox {
         common.volume_drive_slots = manifest.volume_drive_slots;
         FirecrackerSnapshotConfig {
             common,
-            vm_state_path: manifest.vm_state.path.clone(),
+            vm_state_path: manifest.vm_state_path.clone(),
             mem_overlaybd_config: OverlaybdConfig {
                 layers: Some(manifest.memory.layers.clone()),
                 image_config_path: manifest.memory.image_config_path.clone(),
@@ -911,7 +910,7 @@ impl FirecrackerSandbox {
         {
             self.resources.tools_ublk_device = Some(
                 UblkDeviceManager::global()
-                    .get_or_create_shared_tools(&UblkCreateSpec::Overlaybd {
+                    .get_or_create_shared_tools(&UblkCreateSpec {
                         image_config,
                         global_config: config.ublk.overlaybd.global_config_path.clone(),
                         read_only_upper: false,
@@ -938,7 +937,7 @@ impl FirecrackerSandbox {
             .await?;
         if let Some(tools) = &self.resources.tools_ublk_device {
             let _ = UblkDeviceManager::global()
-                .notify_sandbox_ready(&[tools.image_config_path()])
+                .notify_sandbox_ready(&[tools.canonical_image_config_path()])
                 .await;
         }
         if let Some(device) = &self.resources.mem_ublk_device {
@@ -1181,42 +1180,6 @@ impl FirecrackerSandbox {
         })
     }
 
-    /// Capture into a caller-owned directory. The caller handles the paused VM
-    /// after capture, including failures; template builds stop it immediately.
-    /// Local snapshots retain sparse layers; Distributed snapshots prepare layers for publication.
-    pub async fn capture_snapshot_to_dir(
-        &mut self,
-        snapshot_dir: &Path,
-        placement: SnapshotPlacement,
-    ) -> Result<FirecrackerSnapshotConfig> {
-        tokio::fs::create_dir_all(snapshot_dir)
-            .await
-            .with_context(|| format!("create snapshot dir {}", snapshot_dir.display()))?;
-        if self.has_writable_persistent_volumes() {
-            let envd = self
-                .envd_instance
-                .clone()
-                .context("cannot flush writable volumes because envd is not running")?;
-            guest_volumes::sync_writable_volume_filesystems(envd).await?;
-        }
-        self.fc_instance.pause().await?;
-        let mut manifest = self.write_snapshot(snapshot_dir, placement).await?;
-        let source = self.resources.source_snapshot.clone();
-        let work_dir = Arc::clone(&self.work_dir);
-        let directory = snapshot_dir.to_path_buf();
-        let manifest = tokio::task::spawn_blocking(move || {
-            let _source = (source, work_dir);
-            finish_snapshot(&mut manifest, &directory)?;
-            Ok::<_, anyhow::Error>(manifest)
-        })
-        .await
-        .context("finish snapshot task failed")??;
-        let mut common = self.launch.common().clone();
-        common.network_policy = self.current_network_policy.clone();
-        common.custom_extension_params = self.current_custom_extension_params.clone();
-        Ok(Self::snapshot_config_from_manifest(&manifest, common))
-    }
-
     async fn write_snapshot(
         &mut self,
         snapshot_dir: &Path,
@@ -1238,7 +1201,6 @@ impl FirecrackerSandbox {
                 &ConfigManager::global_config()
                     .memory_snapshot
                     .overlaybd_global_config_path,
-                OverlaybdCompactOutput::Raw,
                 &mut self.memory_upper_needs_sealing,
                 placement,
                 canonicalized_runtime_owned_roots(),
@@ -1258,27 +1220,23 @@ impl FirecrackerSandbox {
             .await
             .context("snapshot overlaybd runtime state to persistent dir")?;
             let attached_drives = self.snapshot_extra_drives(snapshot_dir, placement).await?;
-            let mut manifest = SnapshotRuntimeManifest::new(
-                FIRECRACKER_BACKEND,
-                vm_state_path,
-                memory.image_config_path.clone(),
-                memory.virtual_size,
-                rootfs.image_config_path.clone(),
-                rootfs.virtual_size,
-                &[],
-            )?;
-            manifest.memory = memory;
-            manifest.rootfs = rootfs;
-            manifest.attached_drives = attached_drives;
-            manifest.volume_drive_slots = self.launch.common().volume_drive_slots;
-            manifest.physical_extra_drive_count = self
+            let physical_extra_drive_count = self
                 .launch
                 .common()
                 .extra_drives
                 .iter()
                 .filter(|drive| !drive.is_volume() && !drive.uses_reserved_slot())
                 .count();
-            Ok(manifest)
+            Ok(SnapshotRuntimeManifest {
+                backend: FIRECRACKER_BACKEND.to_string(),
+                vm_state_path,
+                memory,
+                rootfs,
+                attached_drives,
+                volume_drive_slots: self.launch.common().volume_drive_slots,
+                physical_extra_drive_count,
+                memory_startup_pack: None,
+            })
         }
         .await;
         if captured.is_err() {
@@ -2088,7 +2046,7 @@ impl FirecrackerSandbox {
     ) -> Result<PathBuf> {
         let global_config = ConfigManager::global_config();
         let device = UblkDeviceManager::global()
-            .create_dedicated_mem_device(&UblkCreateSpec::Overlaybd {
+            .create_dedicated_mem_device(&UblkCreateSpec {
                 image_config: config.mem_overlaybd_config.image_config_path.clone(),
                 global_config: global_config
                     .memory_snapshot
@@ -2162,7 +2120,7 @@ impl FirecrackerSandbox {
         }
         let mem_device = UblkDeviceManager::global()
             .get_or_create_shared_mem(
-                &UblkCreateSpec::Overlaybd {
+                &UblkCreateSpec {
                     image_config: config.mem_overlaybd_config.image_config_path.clone(),
                     global_config: mem_global_config.clone(),
                     read_only_upper,
@@ -2673,7 +2631,7 @@ impl FirecrackerSandbox {
     fn runtime_image_config_paths(&self) -> Vec<PathBuf> {
         let mut paths = Vec::new();
         if let Some(tools) = &self.resources.tools_ublk_device {
-            paths.push(tools.image_config_path().to_path_buf());
+            paths.push(tools.canonical_image_config_path().to_path_buf());
         }
         if let Some(rootfs_runtime) = &self.resources.rootfs_runtime {
             paths.push(rootfs_runtime.image_config_path.clone());

@@ -5,7 +5,6 @@ use std::sync::{
 };
 use std::time::{Duration, SystemTime};
 
-use anyhow::Context;
 use tokio::sync::{broadcast, oneshot, watch, Mutex, OnceCell, RwLock};
 use tokio::time::MissedTickBehavior;
 use tracing::{debug, info, trace, warn};
@@ -19,10 +18,9 @@ use crate::prometheus::SandboxStageTimer;
 use crate::repository::RepositoryError;
 use crate::sandbox::{
     CustomExtensionClient, CustomExtensionParams, EnvdAccessToken, EnvdApi,
-    FirecrackerSandboxFactory, FreshSandboxBuildSpec, PausedSandboxState, RuntimeArtifactSet,
-    SandboxAccessTokenGenerator, SandboxBackend, SandboxBackendFactory, SandboxCaptureError,
-    SandboxForkSpec, SandboxLaunchConfig, SandboxLogEntry, SandboxNetworkPolicy,
-    SandboxRuntimeInfo,
+    FirecrackerSandboxFactory, PausedSandboxState, RuntimeArtifactSet, SandboxAccessTokenGenerator,
+    SandboxBackend, SandboxBackendFactory, SandboxCaptureError, SandboxForkSpec,
+    SandboxLaunchConfig, SandboxLogEntry, SandboxNetworkPolicy, SandboxRuntimeInfo,
 };
 use crate::snapshot::{SnapshotId, SnapshotRuntimeVersions};
 use crate::types::{bytes_to_mib_ceil, SandboxId, SandboxResources};
@@ -218,7 +216,14 @@ where
             SandboxAccessTokenGenerator::load_or_create(app_config, managed_seed_must_exist)
         })
         .await
-        .context("join sandbox access-token seed loader")??;
+        .map_err(|err| {
+            OrchestratorError::InternalError(format!(
+                "join sandbox access-token seed loader: {err}"
+            ))
+        })?
+        .map_err(|err| {
+            OrchestratorError::InternalError(format!("load sandbox access-token seed: {err:#}"))
+        })?;
         let restored_paused: Vec<(SandboxId, Arc<dyn PausedSandboxState>)> = persisted
             .iter()
             .filter(|metadata| metadata.state == SandboxState::Paused)
@@ -379,7 +384,7 @@ where
         {
             warn!(sandbox_id = %metadata.id, %error, "failed to publish volumes during terminal sandbox cleanup");
         }
-        if let Err(error) = manager.replace_owner_for(&owner, None, &volume_ids).await {
+        if let Err(error) = manager.release_for(&owner, &volume_ids).await {
             warn!(sandbox_id = %metadata.id, %error, "failed to release volumes during terminal sandbox cleanup");
         }
     }
@@ -440,7 +445,14 @@ where
         self: &Arc<Self>,
         request: CreateSandboxRequest,
     ) -> Result<SandboxMetadata> {
-        let sandbox_id = SandboxId::new();
+        self.create_sandbox_with_id(SandboxId::new(), request).await
+    }
+
+    pub async fn create_sandbox_with_id(
+        self: &Arc<Self>,
+        sandbox_id: SandboxId,
+        request: CreateSandboxRequest,
+    ) -> Result<SandboxMetadata> {
         let operation = match &request.source {
             SandboxLaunchSource::Image { .. } => "create_cold",
             SandboxLaunchSource::Snapshot(_) => "create_warm",
@@ -576,17 +588,13 @@ where
             }
             SandboxLaunchSource::Image {
                 image_ref,
-                overlaybd_config_path,
-                layers,
-                context,
-                resources,
-                mut extra_drives,
-                extra_boot_args,
+                build_spec,
                 image_configs,
             } => {
-                let context = *context;
-                extra_drives.extend(launch_extra_drives);
-                let resources = resources.unwrap_or_else(default_fresh_sandbox_resources);
+                let mut build_spec = *build_spec;
+                build_spec.extra_drives.extend(launch_extra_drives);
+                let resources = build_spec.resources;
+                let context = build_spec.context.clone();
                 let launch_image_configs = *image_configs;
                 let mut extra_mmds = serde_json::Map::new();
                 if !launch_image_configs.is_empty() {
@@ -604,14 +612,6 @@ where
                     envd_access_token,
                     extra_drives: Vec::new(),
                     extra_drives_in_snapshot: false,
-                };
-                let build_spec = FreshSandboxBuildSpec {
-                    image_config_path: overlaybd_config_path,
-                    layers: Some(layers),
-                    context: context.clone(),
-                    resources,
-                    extra_drives,
-                    extra_boot_args,
                 };
 
                 let transitional_metadata = SandboxMetadata {
@@ -1509,7 +1509,7 @@ where
                     if capture_failed {
                         manager.fail_backings(&owner, &volume_ids).await?;
                     }
-                    manager.replace_owner_for(&owner, None, &volume_ids).await?;
+                    manager.release_for(&owner, &volume_ids).await?;
                 }
                 self.remove_deleted_sandbox(sandbox_id, previous_state)
                     .await?;
@@ -3208,7 +3208,9 @@ where
             let envd = self.running_envd(id).await?;
             envd.logs(start, end, limit, backward, level, search)
                 .await
-                .map_err(Into::into)
+                .map_err(|err| {
+                    OrchestratorError::InternalError(format!("query sandbox logs: {err:#}"))
+                })
         };
 
         tokio::time::timeout(SANDBOX_LOG_QUERY_TIMEOUT, operation)
@@ -3356,16 +3358,6 @@ where
     }
 }
 
-fn default_fresh_sandbox_resources() -> SandboxResources {
-    let config = ConfigManager::global_config();
-    SandboxResources {
-        cpu_count: config.machine.vcpu_count,
-        memory_mib: config.machine.mem_size_mib,
-        // Filled from backend runtime info after the rootfs device is created.
-        disk_size_mib: 0,
-    }
-}
-
 fn resources_with_runtime_info(
     mut resources: SandboxResources,
     runtime_info: SandboxRuntimeInfo,
@@ -3381,16 +3373,8 @@ fn resources_with_runtime_info(
 fn configured_runtime_versions() -> SnapshotRuntimeVersions {
     let config = ConfigManager::global_config();
     SnapshotRuntimeVersions::new(
-        config
-            .kernel
-            .version
-            .clone()
-            .unwrap_or_else(|| "unknown".to_string()),
-        config
-            .firecracker
-            .version
-            .clone()
-            .unwrap_or_else(|| "unknown".to_string()),
+        config.resolved_kernel_version().to_string(),
+        config.resolved_firecracker_version().to_string(),
         config.envd.version.clone(),
         config.resolved_tools_version().to_string(),
     )

@@ -8,13 +8,11 @@ use tracing::{info, trace, warn};
 
 use crate::layer::{LayerChain, LayerRef, LayerSource};
 
-use super::cache::{
-    local_image_services_from_app_config, CachedImageConfig, OverlaybdLayerStore, SourceImageStore,
-};
+use super::cache::{local_image_services_from_app_config, ImageCacheService, OverlaybdLayerStore};
 use super::oci_image::{self, RegistryAuth, ResolvedImage};
 use super::published::{PublishedImageStore, PulledPublication};
 use super::reference::{image_ref_candidates, pulled_image_tag, registry_host_of};
-use super::{ImageBaseContext, ImageError, ImageResolutionMetadata, ImageResult, IMAGE_TAG_PREFIX};
+use super::{ImageError, ImageResolutionMetadata, ImageResult, IMAGE_TAG_PREFIX};
 use crate::cfg::AppConfig;
 use crate::image::oci_image::ImageFormat;
 use crate::metadata::MetaClient;
@@ -54,7 +52,7 @@ pub struct ResolvedBlockImage {
     pub image_ref: String,
     pub overlaybd_config_path: PathBuf,
     pub layers: LayerChain,
-    pub base_context: ImageBaseContext,
+    pub base_context: agentenv_domain::CommandContext,
     /// Raw source image config JSON, `None` when the image source has no config
     /// (e.g. bare overlaybd config path) or when loaded from a legacy cache entry.
     pub raw_config: Option<serde_json::Value>,
@@ -62,7 +60,7 @@ pub struct ResolvedBlockImage {
 
 pub struct ImageResolver {
     published: Option<PublishedImageStore>,
-    store: Arc<dyn SourceImageStore>,
+    cache: Arc<ImageCacheService>,
     overlaybd_layers: Arc<dyn OverlaybdLayerStore>,
     overlaybd_install_root: PathBuf,
     overlaybd_convert_global_config: PathBuf,
@@ -89,7 +87,7 @@ impl ImageResolver {
         let services = local_image_services_from_app_config(config);
         Self {
             published: None,
-            store: services.source_images,
+            cache: services.source_images,
             overlaybd_layers: services.overlaybd_layers,
             overlaybd_install_root: config.deps_path.join("overlaybd"),
             overlaybd_convert_global_config: config.resolved_overlaybd_convert_global_config_path(),
@@ -125,21 +123,23 @@ impl ImageResolver {
         );
         let (fetched, mut metadata) =
             oci_image::fetch_content_manifest(content, digest, &detect_arch()?).await?;
-        let source = self.store.open(&fetched.manifest_digest, None).await?;
-        if let CachedImageConfig::Found {
-            image_config_path,
-            metadata: Some(cached),
-        } = source.cached_config().await?
+        if let Some((image_config_path, cached)) = self
+            .cache
+            .lookup_image_config(&fetched.manifest_digest, None)
+            .await?
         {
             if cached.layers.is_some() {
                 return Ok(resolved_from_cached_config(
                     &fetched.manifest_digest,
                     image_config_path,
-                    *cached,
+                    cached,
                 ));
             }
         }
-        let mut conversion = source.begin_conversion().await?;
+        let mut conversion = self
+            .cache
+            .begin_image_conversion(&fetched.manifest_digest, None)
+            .await?;
         let image = oci_image::convert_content_image(
             content,
             &fetched,
@@ -150,15 +150,18 @@ impl ImageResolver {
                 regctl_binary: &self.regctl_binary,
                 registry_config: None,
             },
-            &mut *conversion,
+            &mut conversion,
         )
         .await?;
         let layers = resolved_layer_chain(&image);
         metadata.layers = Some(layers.clone());
-        let path = source
-            .publish_config(
+        let path = self
+            .cache
+            .publish_image_config(
+                &fetched.manifest_digest,
+                None,
                 &overlaybd_image_config_json(&image, &layers),
-                metadata.clone(),
+                Some(&metadata),
                 conversion,
             )
             .await?;
@@ -223,7 +226,7 @@ impl ImageResolver {
         self.published = Some(PublishedImageStore::new(
             repository,
             meta,
-            Arc::clone(&self.store),
+            Arc::clone(&self.cache),
             Arc::clone(&self.overlaybd_layers),
         ));
         self
@@ -544,13 +547,13 @@ impl ImageResolver {
         let manifest_digest = fetched.manifest_digest.clone();
         let repository_scope = fetched.repository_scope.clone();
         let scope = repository_scope.as_deref();
-        let source = self.store.open(&manifest_digest, scope).await?;
 
-        match source.cached_config().await? {
-            CachedImageConfig::Found {
-                image_config_path,
-                metadata: Some(metadata),
-            } if metadata.layers.is_some() => {
+        if let Some((image_config_path, metadata)) = self
+            .cache
+            .lookup_image_config(&manifest_digest, scope)
+            .await?
+        {
+            if metadata.layers.is_some() {
                 metrics::counter!(
                     "agentenv_image_resolve_cache_total",
                     "result" => "hit",
@@ -561,10 +564,9 @@ impl ImageResolver {
                 return Ok(resolved_from_cached_config(
                     &source_image_ref,
                     image_config_path,
-                    *metadata,
+                    metadata,
                 ));
             }
-            _ => {}
         }
         metrics::counter!(
             "agentenv_image_resolve_cache_total",
@@ -574,7 +576,10 @@ impl ImageResolver {
         )
         .increment(1);
 
-        let mut conversion = source.begin_conversion().await?;
+        let mut conversion = self
+            .cache
+            .begin_image_conversion(&manifest_digest, scope)
+            .await?;
 
         let mut metric = MetricGuard::stage(IMAGE_RESOLVE_STAGE_DURATION, "config_fetch");
         let image_config_metadata = oci_image::fetch_oci_image_config_metadata(
@@ -599,7 +604,7 @@ impl ImageResolver {
                 regctl_binary: &self.regctl_binary,
                 registry_config,
             },
-            &mut *conversion,
+            &mut conversion,
             arch,
         )
         .await
@@ -609,8 +614,15 @@ impl ImageResolver {
         let layers = resolved_layer_chain(&resolved);
         let overlaybd_config = overlaybd_image_config_json(&resolved, &layers);
         image_config_metadata.layers = Some(layers);
-        let image_config_path = source
-            .publish_config(&overlaybd_config, image_config_metadata.clone(), conversion)
+        let image_config_path = self
+            .cache
+            .publish_image_config(
+                &manifest_digest,
+                scope,
+                &overlaybd_config,
+                Some(&image_config_metadata),
+                conversion,
+            )
             .await?;
 
         info!(
@@ -1514,7 +1526,7 @@ mod tests {
 
             image_ref: crate::digest::sha256_digest(b"original OCI manifest"),
             overlaybd_config_path: write_built_image(source.path()).await?,
-            base_context: ImageBaseContext::default(),
+            base_context: agentenv_domain::CommandContext::default(),
             raw_config: Some(raw.clone()),
         };
         let digest = publisher.publish_image_with_tags(&built, &[]).await?;
@@ -1582,7 +1594,7 @@ mod tests {
 
             image_ref: crate::digest::sha256_digest(b"source manifest"),
             overlaybd_config_path: write_built_image(&shared.path().join("build")).await?,
-            base_context: ImageBaseContext::default(),
+            base_context: agentenv_domain::CommandContext::default(),
             raw_config: Some(json!({"Cmd": ["v1"]})),
         };
         let first = resolver.publish_image_with_tags(&built, &[]).await?;
@@ -1686,14 +1698,14 @@ mod tests {
             image_ref: "docker.io/library/python@sha256:source".into(),
             overlaybd_config_path: write_built_image(&shared.path().join("slow")).await?,
             layers: Default::default(),
-            base_context: ImageBaseContext::default(),
+            base_context: agentenv_domain::CommandContext::default(),
             raw_config: Some(json!({"Cmd": ["python3"]})),
         };
         let fast = ResolvedBlockImage {
             image_ref: "docker.io/library/python@sha256:source".into(),
             overlaybd_config_path: write_built_image(&shared.path().join("fast")).await?,
             layers: Default::default(),
-            base_context: ImageBaseContext::default(),
+            base_context: agentenv_domain::CommandContext::default(),
             raw_config: Some(json!({"Cmd": ["python3.12"]})),
         };
         let first = crate::digest::sha256_digest(b"first manifest");
@@ -1736,7 +1748,7 @@ mod tests {
             image_ref: "docker.io/library/python@sha256:source".into(),
             overlaybd_config_path: write_built_image(&shared.path().join("pull")).await?,
             layers: Default::default(),
-            base_context: ImageBaseContext::default(),
+            base_context: agentenv_domain::CommandContext::default(),
             raw_config: Some(json!({"Cmd": ["python3"]})),
         };
         let first = crate::digest::sha256_digest(b"first manifest");
@@ -1841,7 +1853,7 @@ mod tests {
             image_ref: "ghcr.io/team/app@sha256:source".into(),
             overlaybd_config_path: write_built_image(&shared.path().join("pull")).await?,
             layers: Default::default(),
-            base_context: ImageBaseContext::default(),
+            base_context: agentenv_domain::CommandContext::default(),
             raw_config: Some(json!({"Cmd": ["app"]})),
         };
         let first = crate::digest::sha256_digest(b"first manifest");

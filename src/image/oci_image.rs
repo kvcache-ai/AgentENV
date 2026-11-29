@@ -48,9 +48,7 @@ use uuid::{Builder, Uuid};
 
 use super::buildkit::{BuildkitContent, MAX_IMAGE_BYTES};
 use super::commit_index::sanitize_filename_component;
-use super::{
-    env_vars_from_entries, ImageBaseContext, ImageError, ImageResolutionMetadata, ImageResult,
-};
+use super::{ImageError, ImageResult};
 use crate::digest;
 use crate::p2p::P2pArtifactKey;
 use overlaybd::layer::LayerFile;
@@ -399,7 +397,7 @@ pub(crate) async fn fetch_oci_image_config_metadata(
         image = image_ref,
         config_digest,
         user = ctx.user.as_deref().unwrap_or("(none)"),
-        workdir = ctx.workdir.as_deref().unwrap_or("(none)"),
+        workdir = %ctx.workdir,
         entrypoint = ?ctx.entrypoint,
         cmd = ?ctx.cmd,
         exposed_ports = ctx.exposed_ports.len(),
@@ -1233,44 +1231,78 @@ fn verify_blob_digest(expected_digest: &str, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn parse_oci_image_config(raw: &str) -> Result<ImageResolutionMetadata> {
-    let document: OciImageConfigDocument =
-        serde_json::from_str(raw).context("parse OCI image config JSON")?;
-    let config = document.config.unwrap_or_default();
+fn env_vars_from_entries(entries: &[String]) -> HashMap<String, String> {
+    // Docker-compatible last-wins behavior for duplicate ENV keys.
+    entries
+        .iter()
+        .filter_map(|entry| {
+            let (key, value) = entry.split_once('=')?;
+            (!key.is_empty()).then(|| (key.to_string(), value.to_string()))
+        })
+        .collect()
+}
 
+fn normalize_optional_string(value: Option<String>) -> Option<String> {
+    value
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct ImageResolutionMetadata {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layers: Option<crate::layer::LayerChain>,
+    #[serde(default)]
+    pub base_context: agentenv_domain::CommandContext,
+    /// Raw source image config JSON, preserved as-is for transparent pass-through
+    /// to consumers (e.g. MMDS metadata) without field-level interpretation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub raw_config: Option<serde_json::Value>,
+}
+
+pub(super) fn parse_oci_image_config(raw: &str) -> Result<ImageResolutionMetadata> {
     // Extract just the "config" key from the top-level document as raw JSON,
     // excluding top-level fields like "created", "architecture", etc.
-    let raw_config = serde_json::from_str::<serde_json::Value>(raw)
-        .ok()
-        .and_then(|mut doc| doc.get_mut("config").map(serde_json::Value::take));
+    let mut doc: serde_json::Value =
+        serde_json::from_str(raw).context("parse OCI image config JSON")?;
+    let raw_config = doc
+        .get_mut("config")
+        .map(serde_json::Value::take)
+        .filter(|value| !value.is_null());
+    parse_oci_container_config(raw_config)
+}
+
+pub(super) fn parse_oci_container_config(
+    raw_config: Option<serde_json::Value>,
+) -> Result<ImageResolutionMetadata> {
+    let config: OciContainerConfig = match raw_config.as_ref() {
+        Some(value) => serde_json::from_value(value.clone()).context("parse OCI image config")?,
+        None => OciContainerConfig::default(),
+    };
 
     Ok(ImageResolutionMetadata {
         layers: None,
-        base_context: ImageBaseContext::new(
+        base_context: agentenv_domain::CommandContext::from_env_and_workdir(
             env_vars_from_entries(&config.env.unwrap_or_default()),
             config.working_dir,
-            config.user,
+        )
+        .with_user(normalize_optional_string(config.user))
+        .with_exposed_ports(
             config
                 .exposed_ports
                 .unwrap_or_default()
                 .into_keys()
                 .collect(),
-            config.entrypoint,
-            config.cmd,
-            config.volumes.unwrap_or_default().into_keys().collect(),
-            config.labels.unwrap_or_default(),
-        ),
+        )
+        .with_entrypoint(config.entrypoint)
+        .with_cmd(config.cmd)
+        .with_volumes(config.volumes.unwrap_or_default().into_keys().collect())
+        .with_labels(config.labels.unwrap_or_default()),
         raw_config,
     })
 }
 
 // ---- OCI layout parsing ----
-
-#[derive(Debug, Default, Deserialize)]
-struct OciImageConfigDocument {
-    #[serde(default)]
-    config: Option<OciContainerConfig>,
-}
 
 #[derive(Debug, Default, Deserialize)]
 struct OciContainerConfig {
@@ -1908,9 +1940,9 @@ mod tests {
         .base_context;
         assert_eq!(
             context,
-            ImageBaseContext {
+            agentenv_domain::CommandContext {
                 user: Some("alice".into()),
-                workdir: Some("/work".into()),
+                workdir: "/work".into(),
                 entrypoint: Some(vec!["/app".into()]),
                 cmd: Some(vec!["--serve".into()]),
                 exposed_ports: vec!["8080/tcp".into()],
@@ -1924,7 +1956,10 @@ mod tests {
     #[test]
     fn parse_oci_image_config_tolerates_missing_config() {
         let metadata = parse_oci_image_config(r#"{"architecture":"amd64"}"#).unwrap();
-        assert_eq!(metadata.base_context, ImageBaseContext::default());
+        assert_eq!(
+            metadata.base_context,
+            agentenv_domain::CommandContext::default()
+        );
         assert!(metadata.raw_config.is_none());
     }
 

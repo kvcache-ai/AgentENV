@@ -5073,7 +5073,6 @@ dependencies = [
  "opendal-layer-logging",
  "opendal-layer-retry",
  "opendal-layer-timeout",
- "opendal-service-oss",
  "opendal-service-s3",
 ]
 
@@ -5158,23 +5157,6 @@ checksum = "afffa0cf8a6690b3b44cc510816ba675638eb236699a7d449e44ac3344bafd36"
 dependencies = [
  "opendal-core",
  "tokio",
-]
-
-[[package]]
-name = "opendal-service-oss"
-version = "0.59.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "30e973fcebfa413432c024c41d65fad8034b22c065250c587e0c3a70f1a27eb6"
-dependencies = [
- "bytes",
- "http",
- "log",
- "opendal-core",
- "quick-xml 0.42.0",
- "reqsign-aliyun-oss",
- "reqsign-core",
- "reqsign-file-read-tokio",
- "serde",
 ]
 
 [[package]]
@@ -6368,23 +6350,6 @@ dependencies = [
  "sha1 0.10.6",
  "sha2 0.10.9",
  "tokio",
-]
-
-[[package]]
-name = "reqsign-aliyun-oss"
-version = "3.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "28cf3d65d37ac910073d921c1cc58c3e4e6c963795c6062eee196e6d19054dde"
-dependencies = [
- "anyhow",
- "form_urlencoded",
- "http",
- "log",
- "percent-encoding",
- "reqsign-core",
- "rust-ini",
- "serde",
- "serde_json",
 ]
 
 [[package]]
@@ -8431,7 +8396,6 @@ dependencies = [
  "arc-swap",
  "async-trait",
  "bytes",
- "clap",
  "dashmap",
  "io-uring",
  "libc",

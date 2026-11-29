@@ -15,7 +15,7 @@ use agentenv::snapshot::mock::{test_metadata, write_mock_built_artifacts};
 use agentenv::snapshot::{
     build_snapshot_storage_from_config, LayerRef, RepositoryRuntimeResolver, SnapshotAlias,
     SnapshotHandle, SnapshotId, SnapshotListFilter, SnapshotManager, SnapshotRuntimeVersions,
-    SnapshotSource, SNAPSHOT_ARTIFACT_LAYOUT,
+    SnapshotSource,
 };
 use agentenv::types::SandboxResources;
 use agentenv::volume::{VolumeLeaseOp, VolumeManager, VolumeMode, VolumeRecord, VolumeStatus};
@@ -143,7 +143,7 @@ async fn write_raw_built_artifacts(
     write_raw_lsmt_lower(&memory_lower, 0xA5).await?;
     let rootfs_size = std::fs::metadata(&rootfs_lower)?.len();
     std::fs::write(
-        root.join(SNAPSHOT_ARTIFACT_LAYOUT.rootfs_image_config),
+        &manifest.rootfs.image_config_path,
         format!(
             r#"{{"lowers":[{{"file":"{}","digest":"{}","size":{}}}]}}"#,
             rootfs_lower.display(),
@@ -322,14 +322,14 @@ async fn snapshot_oss_publish_retains_dense_delta_for_p2p() -> Result<()> {
             custom_extension_params: None,
         };
         let captured = Arc::new(SnapshotHandle::new(snapshot_id, manifest, capture_root));
-        let stored = agentenv::sandbox::publish_captured(
-            &manager,
-            captured,
-            agentenv::snapshot::SnapshotPlacement::Distributed,
-            None,
-            config,
-        )
-        .await?;
+        let stored = manager
+            .publish_snapshot(
+                captured,
+                agentenv::snapshot::SnapshotPlacement::Distributed,
+                None,
+                config,
+            )
+            .await?;
         tokio::time::timeout(std::time::Duration::from_secs(5), async {
             while delta_path.exists() {
                 tokio::task::yield_now().await;
@@ -458,15 +458,19 @@ async fn snapshot_oss_publish_and_resolve_remote_managed_layers() -> Result<()> 
     );
     assert!(
         fixture
+            .object_exists(&format!("{prefix}/artifacts/{snapshot_id}/snapshot.json"))
+            .await?
+    );
+    assert!(
+        !fixture
             .object_exists(&format!(
-                "{prefix}/artifacts/{snapshot_id}/{}",
-                SNAPSHOT_ARTIFACT_LAYOUT.firecracker_manifest
+                "{prefix}/artifacts/{snapshot_id}/firecracker-manifest.json"
             ))
             .await?
     );
 
-    let handle = resolver.resolve(Arc::new(stored)).await?;
-    assert!(handle.runtime_manifest().vm_state.path.exists());
+    let handle = resolver.resolve(&stored).await?;
+    assert!(handle.runtime_manifest().vm_state_path.exists());
     assert!(handle.runtime_manifest().memory.image_config_path.exists());
     assert!(handle.runtime_manifest().rootfs.image_config_path.exists());
 
@@ -626,7 +630,7 @@ async fn snapshot_oss_publish_compresses_raw_layers_when_enabled() -> Result<()>
     }
 
     // Resolution succeeds and references the compressed bytes remotely.
-    let handle = resolver.resolve(Arc::new(stored)).await?;
+    let handle = resolver.resolve(&stored).await?;
     let mem_config: serde_json::Value = serde_json::from_slice(&std::fs::read(
         handle.runtime_manifest().memory.image_config_path.as_path(),
     )?)?;
@@ -699,7 +703,7 @@ async fn snapshot_oss_resolve_reports_missing_managed_layer() -> Result<()> {
         .await?;
 
     let error = resolver
-        .resolve(Arc::new(stored))
+        .resolve(&stored)
         .await
         .expect_err("resolve should fail when a managed layer is missing");
     match error {
@@ -771,10 +775,7 @@ async fn snapshot_oss_delete_by_alias_removes_manifest_and_listing() -> Result<(
         !fixture
             .object_exists(&prefixed_key(
                 prefix,
-                &format!(
-                    "artifacts/{}/{}",
-                    stored.id, SNAPSHOT_ARTIFACT_LAYOUT.vm_state
-                )
+                &format!("artifacts/{}/vm_state.bin", stored.id),
             ))
             .await?
     );
@@ -842,26 +843,26 @@ async fn volume_metadata_and_oss_layer_gc_follow_shared_rules() -> Result<()> {
     assert_eq!(winner.id, created[0]);
 
     // Reservations need a ready volume and report conflicting owners.
-    assert_eq!(
-        meta.update_volume_lease(
+    let leased = meta
+        .update_volume_lease(
             winner.id.clone(),
             VolumeLeaseOp::Acquire {
                 owner: "sandbox-a".to_owned(),
             },
         )
-        .await?,
-        None
-    );
-    assert_eq!(
+        .await?
+        .context("acquired volume")?;
+    assert_eq!(leased.reserved_by_sandbox_id.as_deref(), Some("sandbox-a"));
+    assert!(matches!(
         meta.update_volume_lease(
             winner.id.clone(),
             VolumeLeaseOp::Acquire {
                 owner: "sandbox-b".to_owned(),
             },
         )
-        .await?,
-        Some("sandbox-a".to_owned())
-    );
+        .await,
+        Err(agentenv::metadata::MetaError::VolumeReserved { owner, .. }) if owner == "sandbox-a"
+    ));
     assert!(meta.delete_volume(winner.id.clone()).await.is_err());
     meta.update_volume_lease(
         winner.id.clone(),
@@ -912,8 +913,7 @@ async fn volume_metadata_and_oss_layer_gc_follow_shared_rules() -> Result<()> {
         workspace.path().join("volumes"),
         Arc::clone(&repository),
         meta.clone(),
-    )
-    .await?;
+    );
     let layer_path = workspace.path().join("vol.commit");
     write_zfile_memory_lower(&layer_path).await?;
     let source_cfg = workspace.path().join("vol-source.json");

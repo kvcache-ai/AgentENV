@@ -39,6 +39,16 @@ pub enum LayerRole {
     Memory,
 }
 
+impl LayerRole {
+    pub(crate) const fn metric_label(self) -> &'static str {
+        match self {
+            Self::Rootfs => "rootfs_layer",
+            Self::AttachedDrive => "attached_drive_layer",
+            Self::Memory => "memory_layer",
+        }
+    }
+}
+
 /// The contents [`Repository::put_blob`] stores.
 #[derive(Debug)]
 pub enum BlobBody<'a> {
@@ -106,6 +116,17 @@ pub trait Repository: Send + Sync {
         (0..digests.len())
             .map(|_| unsupported("managed layer collection"))
             .collect()
+    }
+
+    /// Stores one content-addressed layer labeled with `role` for upload metrics and logs.
+    async fn put_layer(
+        &self,
+        digest: &str,
+        body: BlobBody<'_>,
+        _role: LayerRole,
+    ) -> RepositoryResult<()> {
+        self.put_blob(&BlobKey::Layer(digest.to_owned()), body)
+            .await
     }
 
     /// Stores one blob. A layer that is already stored is kept, since its

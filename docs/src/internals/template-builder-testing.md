@@ -35,11 +35,10 @@ repository/runtime boundary, and what the relevant tests validate.
 ### Snapshot-first internals
 
 - `SnapshotRecord` (`crates/domain/src/snapshot/record.rs`) / `SnapshotHandle` (`src/snapshot/runtime.rs`)
-  - `SnapshotRecord` holds durable committed snapshot metadata and logical
-    rootfs / attached-drive / memory layer inventories (`SnapshotManifest`).
-  - Snapshot publication also persists `firecracker-manifest.json` for
-    launch-time metadata such as rootfs/memory virtual size and attached-drive
-    `read_only` flags.
+  - `SnapshotRecord` holds durable committed snapshot metadata, launch-time VMM
+    metadata (backend, rootfs/memory virtual sizes, drive slot counts), and
+    logical rootfs / attached-drive / memory layer inventories
+    (`SnapshotManifest`).
   - It does not store fixed local artifact locations such as `mem_image.json`
     or runtime-derived `rootfs/image.json`.
   - `SnapshotRecord<Arc<SnapshotHandle>>` is a node-local resolved view with
@@ -61,7 +60,7 @@ repository/runtime boundary, and what the relevant tests validate.
 2. Start a temporary Firecracker sandbox with the requested CPU/memory.
 3. Execute template steps in order.
 4. Probe `envd`, kernel, and firecracker versions from the running guest and executable.
-5. Pause the sandbox and export a `FirecrackerSnapshotManifest` carrying metadata for repository publication
+5. Pause the sandbox and capture a `SnapshotRuntimeManifest` carrying metadata for repository publication
 6. Publish those local artifacts into the configured snapshot repository.
 
 The important boundary is:
@@ -77,11 +76,10 @@ The important boundary is:
 The default backend is the POSIX filesystem backend. Given a backend root like
 `/path/to/store/repository`:
 
-- committed snapshot manifest:
+- committed snapshot content (config + manifest + VMM metadata):
   - `/path/to/store/repository/snapshots/<id>/snapshot.json`
 - committed fixed-layout files:
   - `/path/to/store/repository/snapshots/<id>/vm_state.bin`
-  - `/path/to/store/repository/snapshots/<id>/firecracker-manifest.json`
 - shared managed layers:
   - `/path/to/store/repository/managed-layers/<digest>.overlaybd.commit`
 - directory metadata and alias bindings:
@@ -95,10 +93,6 @@ image configs from:
 - snapshot id
 - attached drive id
 - managed layer digest
-
-`firecracker-manifest.json` complements this by persisting launch-time virtual
-size and attached-drive mode metadata without embedding node-local runtime
-paths.
 
 ## 4) Load and Launch Flow
 
@@ -119,8 +113,8 @@ node-local launch inputs:
 - `rootfs.layers` -> runtime `rootfs/image.json`
 - `attached_drives[].layers` -> runtime `drives/<id>/image.json`
 - `attached_drives[].read_only` -> runtime mount mode for `drives/<id>`
-- `firecracker-manifest.json` -> runtime manifest hydrated with node-local
-  artifact paths
+- `snapshot.json` VMM metadata -> in-memory `SnapshotRuntimeManifest` with
+  node-local artifact paths
 - committed `vm_state.bin` -> runnable vm-state path
 
 ## 5) Minimal Example
@@ -178,7 +172,7 @@ sandbox.stop().await?;
 The template-facing state transition is:
 
 1. local build artifacts
-2. committed `snapshot.json` + `firecracker-manifest.json` + fixed files + managed layers
+2. committed `snapshot.json` + `vm_state.bin` + managed layers
 3. node-local runtime-derived image configs
 4. Firecracker resume inputs
 

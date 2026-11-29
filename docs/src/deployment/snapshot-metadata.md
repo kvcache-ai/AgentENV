@@ -3,9 +3,8 @@
 Starting in v0.3.0, all durable catalog metadata lives in a unified SQL metadata
 database (`snapshots`, `volumes`, `images`, `image_tags`, `build_jobs`, `layers`,
 `layer_heads`, and `gc_pins`), while the artifact repository stores immutable
-blobs (`snapshot.json`, `vm_state.bin`, `firecracker-manifest.json`, optional
-`memory-startup.pack`, build logs, and content-addressed layers under
-`managed-layers/`).
+blobs (`snapshot.json`, `vm_state.bin`, optional `memory-startup.pack`, build
+logs, and content-addressed layers under `managed-layers/`).
 
 Every runtime node in a multi-node cluster must share **both**:
 

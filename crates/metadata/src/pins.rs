@@ -40,14 +40,14 @@ fn validate_resource(kind: ResourceKind, resource_id: &str) -> MetaResult<()> {
 }
 
 impl MetaServer {
-    /// Pin a live resource against GC. Returns `Ok(false)` if the resource does not exist yet.
+    /// Pin a live resource against GC. Returns `Unavailable` if the resource does not exist or is retired.
     pub async fn register_pin(
         &self,
         resource_kind: ResourceKind,
         resource_id: &str,
         pin_id: Uuid,
         owner_node_id: Option<String>,
-    ) -> MetaResult<bool> {
+    ) -> MetaResult<()> {
         require_pin(pin_id)?;
         validate_resource(resource_kind, resource_id)?;
         let kind = resource_kind.as_str();
@@ -65,10 +65,12 @@ impl MetaServer {
                     .await
                     .meta_err("lock snapshot for pin")?
                 else {
-                    return Ok(false);
+                    return Err(MetaError::unavailable(format!(
+                        "snapshot '{resource_id}' does not exist"
+                    )));
                 };
                 let state: String = row.get(0)?;
-                if state == "reserved" || state == "reaped" {
+                if state == "reaped" {
                     return Err(MetaError::unavailable(format!(
                         "snapshot '{resource_id}' is {state}"
                     )));
@@ -86,7 +88,9 @@ impl MetaServer {
                     .meta_err("lock volume for pin")?
                     .is_none()
                 {
-                    return Ok(false);
+                    return Err(MetaError::unavailable(format!(
+                        "volume '{resource_id}' does not exist"
+                    )));
                 }
                 true
             }
@@ -101,7 +105,9 @@ impl MetaServer {
                     .meta_err("lock image for pin")?
                     .is_none()
                 {
-                    return Ok(false);
+                    return Err(MetaError::unavailable(format!(
+                        "image '{resource_id}' does not exist"
+                    )));
                 }
                 true
             }
@@ -148,7 +154,7 @@ impl MetaServer {
             )));
         }
         tx.commit("commit resource pin").await?;
-        Ok(true)
+        Ok(())
     }
 
     /// Release a pin or record a tombstone so a late pin cannot reopen it.

@@ -45,10 +45,6 @@ pub enum DaemonRequest {
         known_source_virtual_size: Option<u64>,
         #[serde(default)]
         allow_shrink: bool,
-        /// Whether source-owned state is consumed into the new runtime
-        /// directory before opening the device.
-        #[serde(default)]
-        source_state_strategy: SourceStateStrategy,
     },
     Delete {
         dev_id: u32,
@@ -133,11 +129,6 @@ pub enum DaemonRequest {
     ReleaseOverlaybd {
         dev_id: u32,
     },
-    /// Update the virtual size of a ublk device (requires UBLK_F_UPDATE_SIZE).
-    UpdateSize {
-        dev_id: u32,
-        new_sectors: u64,
-    },
     Shutdown,
     /// Exit without stopping devices so the next daemon can recover them:
     /// abort pack recordings and flush device images, then exit. Devices
@@ -189,17 +180,6 @@ fn default_runtime_upper_mode() -> UpperMode {
     UpperMode::LogStructured
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum SourceStateStrategy {
-    /// Reuse local state referenced by the source image config.
-    #[default]
-    Reuse,
-    /// Transfer source-owned state into the new runtime. Upper files are
-    /// renamed on the same filesystem, or copied then removed across mounts.
-    Consume,
-}
-
 const fn default_resize_timeout_secs() -> u64 {
     120
 }
@@ -207,8 +187,6 @@ const fn default_resize_timeout_secs() -> u64 {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ResizeToolSpec {
     pub binary: PathBuf,
-    #[serde(default)]
-    pub lib_dir: Option<PathBuf>,
     #[serde(default = "default_resize_timeout_secs")]
     pub timeout_secs: u64,
 }
@@ -260,7 +238,6 @@ pub enum DaemonResponse {
         image_config_path: PathBuf,
     },
     Released,
-    SizeUpdated,
     Features {
         flags: u64,
     },
@@ -360,7 +337,6 @@ mod tests {
             request,
             DaemonRequest::CreateOverlaybdRuntimeDevice {
                 allow_shrink: false,
-                source_state_strategy: SourceStateStrategy::Reuse,
                 ..
             }
         ));
@@ -369,7 +345,7 @@ mod tests {
     #[test]
     fn resize_tool_timeout_defaults_for_old_requests() {
         let tool: ResizeToolSpec =
-            serde_json::from_str(r#"{"binary":"/opt/overlaybd-resize","lib_dir":null}"#).unwrap();
+            serde_json::from_str(r#"{"binary":"/opt/overlaybd-resize"}"#).unwrap();
         assert_eq!(tool.timeout_secs, 120);
     }
 
@@ -404,26 +380,6 @@ mod tests {
         let decoded: DaemonRequest = serde_json::from_str(&json).unwrap();
         match decoded {
             DaemonRequest::ReleaseOverlaybd { dev_id } => assert_eq!(dev_id, 7),
-            _ => panic!("unexpected variant"),
-        }
-    }
-
-    #[test]
-    fn request_update_size_round_trip() {
-        let req = DaemonRequest::UpdateSize {
-            dev_id: 3,
-            new_sectors: 2048,
-        };
-        let json = serde_json::to_string(&req).unwrap();
-        let decoded: DaemonRequest = serde_json::from_str(&json).unwrap();
-        match decoded {
-            DaemonRequest::UpdateSize {
-                dev_id,
-                new_sectors,
-            } => {
-                assert_eq!(dev_id, 3);
-                assert_eq!(new_sectors, 2048);
-            }
             _ => panic!("unexpected variant"),
         }
     }
@@ -491,14 +447,6 @@ mod tests {
         let json = serde_json::to_string(&resp).unwrap();
         let decoded: DaemonResponse = serde_json::from_str(&json).unwrap();
         assert!(matches!(decoded, DaemonResponse::Released));
-    }
-
-    #[test]
-    fn response_size_updated_round_trip() {
-        let resp = DaemonResponse::SizeUpdated;
-        let json = serde_json::to_string(&resp).unwrap();
-        let decoded: DaemonResponse = serde_json::from_str(&json).unwrap();
-        assert!(matches!(decoded, DaemonResponse::SizeUpdated));
     }
 
     #[test]

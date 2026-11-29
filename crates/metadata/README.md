@@ -8,11 +8,10 @@ operator CLIs talk to the same service either in-process or over HTTP
 
 The SQL schema consists of eight tables: `snapshots`, `volumes`, `images`,
 `image_tags`, `build_jobs`, `layers`, `layer_heads`, and `gc_pins`. The artifact
-repository stores immutable blobs (`snapshot.json`, `vm_state.bin`,
-`firecracker-manifest.json`, optional `memory-startup.pack`, build logs, and
-content-addressed layers under `managed-layers/`). Local snapshots retain
-runnable files on their owner node, which retires its previous Local entries
-when starting with a fresh runtime.
+repository stores immutable blobs (`snapshot.json`, `vm_state.bin`, optional
+`memory-startup.pack`, build logs, and content-addressed layers under
+`managed-layers/`). Local snapshots retain runnable files on their owner node,
+which retires its previous Local entries when starting with a fresh runtime.
 
 Snapshot publication, promotion, volume creation/updates, and image publication
 register the managed layer graph and resource heads in one transaction.

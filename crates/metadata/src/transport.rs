@@ -208,6 +208,7 @@ define_meta_rpc! {
     write fn register_snapshot(record: SnapshotRecord => record, restored_layers: Vec<String> => &restored_layers) -> SnapshotEntry;
     write fn promote_snapshot(record: SnapshotRecord => record, restored_layers: Vec<String> => &restored_layers) -> Option<SnapshotEntry>;
     write fn retire_snapshot(id: SnapshotId => id) -> ();
+    write fn retire_local_snapshots(owner_node_id: String => &owner_node_id) -> u64;
 
     // GC pins (collect_garbage above)
     write fn register_pin(
@@ -215,7 +216,7 @@ define_meta_rpc! {
         resource_id: String => &resource_id,
         pin_id: Uuid => pin_id,
         owner_node_id: Option<String> => owner_node_id,
-    ) -> bool;
+    ) -> ();
     write fn release_pin(
         resource_kind: ResourceKind => resource_kind,
         resource_id: String => &resource_id,
@@ -234,8 +235,8 @@ define_meta_rpc! {
         restored_layers: Vec<String> => &restored_layers,
     ) -> VolumeRecord;
     write fn update_volume(record: VolumeRecord => record, restored_layers: Vec<String> => &restored_layers) -> VolumeRecord;
-    write fn delete_volume(volume_id: String => &volume_id) -> ();
-    write fn update_volume_lease(volume_id: String => &volume_id, op: VolumeLeaseOp => op) -> Option<String>;
+    write fn delete_volume(reference: String => &reference) -> Option<String>;
+    write fn update_volume_lease(reference: String => &reference, op: VolumeLeaseOp => op) -> Option<VolumeRecord>;
 
     // Images & Tags
     read fn get_image(digest: String => &digest) -> Option<PublishedImage>;

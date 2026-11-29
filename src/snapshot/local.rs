@@ -129,7 +129,7 @@ fn snapshot_disk_usage(root: &Path) -> std::io::Result<u64> {
 pub(crate) fn finish_snapshot(manifest: &mut SnapshotRuntimeManifest, root: &Path) -> Result<()> {
     manifest.validate_attached_drives()?;
     ensure!(
-        manifest.vm_state.path.is_file(),
+        manifest.vm_state_path.is_file(),
         "snapshot VM state is missing"
     );
     let root = fs::canonicalize(root).context("resolve snapshot directory")?;

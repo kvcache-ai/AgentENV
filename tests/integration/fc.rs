@@ -157,7 +157,7 @@ async fn microvm_lifecycle_and_snapshot_preserve_disk_state() -> Result<()> {
             SnapshotPlacement::Distributed,
         )
         .await?;
-    assert!(snapshot.runtime_manifest().vm_state.path.exists());
+    assert!(snapshot.runtime_manifest().vm_state_path.exists());
     assert!(snapshot
         .runtime_manifest()
         .memory
@@ -386,26 +386,36 @@ async fn run_memory_snapshot_format_and_resume_case() -> Result<()> {
     sandbox.start().await?;
 
     write_disk_marker(&mut sandbox).await?;
-    let snapshot_dir = tempfile::tempdir()?;
     let snapshot = sandbox
-        .capture_snapshot_to_dir(snapshot_dir.path(), SnapshotPlacement::Distributed)
+        .capture_snapshot(
+            agentenv::snapshot::SnapshotId::generate(),
+            SnapshotPlacement::Distributed,
+        )
         .await?;
     sandbox.stop().await?;
 
-    assert!(snapshot.vm_state_path.exists());
-    assert!(snapshot.mem_overlaybd_config.image_config_path.exists());
-    assert!(snapshot_dir
-        .path()
-        .join("mem_overlaybd/overlaybd.commit")
-        .exists());
-    assert!(snapshot_dir.path().join("mem_image.json").exists());
+    let manifest = snapshot.runtime_manifest();
+    let snapshot_dir = manifest
+        .vm_state_path
+        .parent()
+        .expect("snapshot dir")
+        .to_path_buf();
+    assert!(manifest.vm_state_path.exists());
+    assert!(manifest.memory.image_config_path.exists());
+    assert!(snapshot_dir.join("mem_overlaybd/overlaybd.commit").exists());
+    assert!(snapshot_dir.join("mem_image.json").exists());
     assert!(
-        !snapshot_dir.path().join("mem.bin").exists(),
+        !snapshot_dir.join("mem.bin").exists(),
         "direct OverlayBD snapshot should not create mem.bin"
     );
-    assert_memory_layer_is_raw(&snapshot.mem_overlaybd_config.image_config_path).await?;
+    assert_memory_layer_is_raw(&manifest.memory.image_config_path).await?;
 
-    let mut resumed = FirecrackerSandbox::from_snapshot_config(&snapshot, SandboxId::new(), None)?;
+    let mut resumed = FirecrackerSandbox::from_snapshot_files(
+        snapshot,
+        agentenv::sandbox::FirecrackerCommonConfig::from_global_config()?,
+        SandboxId::new(),
+        None,
+    )?;
     resumed.start().await?;
     verify_disk_marker(&mut resumed).await?;
     resumed.stop().await?;
@@ -483,8 +493,7 @@ async fn consecutive_captures_keep_memory_baseline_and_release_generations() -> 
     drop(sandbox);
     let baseline_dir = baseline
         .runtime_manifest()
-        .vm_state
-        .path
+        .vm_state_path
         .parent()
         .unwrap()
         .to_path_buf();
@@ -517,7 +526,7 @@ async fn consecutive_captures_keep_memory_baseline_and_release_generations() -> 
         )
         .await?;
         let manifest = captured.runtime_manifest();
-        let generation_dir = manifest.vm_state.path.parent().unwrap().to_path_buf();
+        let generation_dir = manifest.vm_state_path.parent().unwrap().to_path_buf();
         let memory_layers = lower_file_paths_from_image_config(&manifest.memory.image_config_path)?;
         assert_eq!(memory_layers.len(), baseline_layers.len() + 1);
         drop(captured);
@@ -766,8 +775,7 @@ async fn snapshot_chain_survives_after_parent_snapshot_handle_is_dropped() -> Re
     let first_snapshot_dir = fs::canonicalize(
         first_snapshot
             .runtime_manifest()
-            .vm_state
-            .path
+            .vm_state_path
             .parent()
             .unwrap(),
     )?;
@@ -812,8 +820,7 @@ async fn snapshot_chain_survives_after_parent_snapshot_handle_is_dropped() -> Re
     let second_snapshot_dir = fs::canonicalize(
         second_snapshot
             .runtime_manifest()
-            .vm_state
-            .path
+            .vm_state_path
             .parent()
             .unwrap(),
     )?;
@@ -896,8 +903,7 @@ async fn snapshot_chain_survives_after_parent_snapshot_handle_is_dropped() -> Re
     drop(resumed_again);
     let actual_snapshot_dir = dir_snapshot
         .runtime_manifest()
-        .vm_state
-        .path
+        .vm_state_path
         .parent()
         .unwrap();
     assert_eq!(

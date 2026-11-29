@@ -23,20 +23,18 @@ pub(crate) fn same_repo_blob_url(left: &str, right: &str) -> bool {
 pub(crate) fn layer_chain_for_refs(
     repository: &dyn Repository,
     references: &[LayerRef],
-    role: LayerRole,
 ) -> RepositoryResult<LayerChain> {
     let layers = references
         .iter()
         .cloned()
         .map(|reference| {
             let local_file = match &reference {
-                LayerRef::Managed(layer) => match repository.locate_blob(&BlobKey::Layer {
-                    digest: layer.digest.clone(),
-                    role,
-                })? {
-                    BlobLocation::Local(path) => Some(path),
-                    BlobLocation::Remote(_) => None,
-                },
+                LayerRef::Managed(layer) => {
+                    match repository.locate_blob(&BlobKey::Layer(layer.digest.clone()))? {
+                        BlobLocation::Local(path) => Some(path),
+                        BlobLocation::Remote(_) => None,
+                    }
+                }
                 LayerRef::External(_) => None,
             };
             Ok(LayerSource::Referenced {
@@ -58,7 +56,7 @@ pub(crate) async fn materialize_layer_config(
     layers: &[LayerRef],
     destination: &Path,
 ) -> RepositoryResult<PathBuf> {
-    let chain = layer_chain_for_refs(repository, layers, LayerRole::Rootfs)?;
+    let chain = layer_chain_for_refs(repository, layers)?;
     let image_config = chain.to_runtime_config();
     let parent = destination
         .parent()
@@ -115,10 +113,7 @@ pub(crate) async fn restore_missing_managed_layers(
             .directory_uuid()
             .map_err(|reason| RepositoryError::InvalidRequest { reason })?;
         if missing_uuids.contains(&uuid.to_string()) {
-            let key = BlobKey::Layer {
-                digest: layer.digest.clone(),
-                role: LayerRole::Rootfs,
-            };
+            let key = BlobKey::Layer(layer.digest.clone());
             if !repository.has_blob(&key).await? {
                 let source = uploads
                     .iter()
@@ -242,10 +237,7 @@ impl<'a, R: Repository + ?Sized> RepositoryLayerWriter<'a, R> {
                 reference: LayerRef::Managed(metadata),
                 local_file,
             } => {
-                let key = BlobKey::Layer {
-                    digest: metadata.digest.clone(),
-                    role,
-                };
+                let key = BlobKey::Layer(metadata.digest.clone());
                 match self.repository.locate_blob(&key)? {
                     BlobLocation::Remote(_) => {
                         let current = self
@@ -289,7 +281,7 @@ impl<'a, R: Repository + ?Sized> RepositoryLayerWriter<'a, R> {
                             }
                         }
                         self.repository
-                            .put_blob(&key, BlobBody::File(source))
+                            .put_layer(&metadata.digest, BlobBody::File(source), role)
                             .await?;
                     }
                 }
@@ -328,12 +320,8 @@ impl<'a, R: Repository + ?Sized> RepositoryLayerWriter<'a, R> {
             size: upload.size(),
             uuid,
         };
-        let key = BlobKey::Layer {
-            digest: layer.digest.clone(),
-            role,
-        };
         self.repository
-            .put_blob(&key, BlobBody::File(upload.path()))
+            .put_layer(&layer.digest, BlobBody::File(upload.path()), role)
             .await?;
         self.local_layers.push(upload);
         Ok(layer)

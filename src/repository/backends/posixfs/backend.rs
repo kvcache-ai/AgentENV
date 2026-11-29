@@ -6,9 +6,7 @@ use tokio::task;
 
 use super::artifacts;
 use crate::repository::interfaces::Repository;
-use crate::repository::{
-    BlobBody, BlobKey, BlobLocation, LayerRole, RepositoryError, RepositoryResult,
-};
+use crate::repository::{BlobBody, BlobKey, BlobLocation, RepositoryError, RepositoryResult};
 use crate::types::SnapshotId;
 
 #[derive(Clone)]
@@ -119,13 +117,7 @@ impl Repository for PosixFsRepository {
     async fn delete_managed_layers(&self, digests: &[String]) -> Vec<RepositoryResult<()>> {
         let mut results = Vec::with_capacity(digests.len());
         for digest in digests {
-            let path = artifacts::blob_path(
-                &self.root,
-                &BlobKey::Layer {
-                    digest: digest.clone(),
-                    role: LayerRole::Rootfs,
-                },
-            );
+            let path = artifacts::blob_path(&self.root, &BlobKey::Layer(digest.clone()));
             results.push(match tokio::fs::remove_file(&path).await {
                 Ok(()) => Ok(()),
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),

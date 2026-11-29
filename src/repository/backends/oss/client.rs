@@ -9,7 +9,7 @@ use object_store_operator::{
     build_object_store_operator, credential_source_from_fields, detect_addressing_style,
     normalized_credential, run_with_refresh, AddressingStyle, CachedCredentialSource,
     CredentialFields, CredentialSource, CredentialSourceOptions, ObjectStoreOperatorConfig,
-    ObjectStoreOperatorError, ObjectStoreService, OperatorWithCredential,
+    ObjectStoreOperatorError, OperatorWithCredential,
 };
 use opendal::{Error as OpenDalError, ErrorKind as OpenDalErrorKind, Operator};
 use overlaybd::backend::oss::upload_file_streaming;
@@ -38,36 +38,6 @@ pub(super) const UPLOAD_CONCURRENCY: usize = 8;
 const OSS_OPERATION_DURATION: &str = "agentenv_snapshot_oss_operation_duration_seconds";
 /// Maximum duration of a single non-retried delete attempt (GC sweeps).
 const SINGLE_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(4);
-
-/// Snapshot artifacts uploaded to OSS. Used as the `artifact` label on upload
-/// metrics and in upload completion logs so memory layers can be told apart
-/// from rootfs/attached-drive layers.
-#[derive(Clone, Copy, Debug)]
-pub(crate) enum OssUploadArtifact {
-    RootfsLayer,
-    AttachedDriveLayer,
-    MemoryLayer,
-    VmState,
-    FirecrackerManifest,
-    StartupPack,
-    CatalogRecord,
-    BuildLog,
-}
-
-impl OssUploadArtifact {
-    pub(crate) fn as_str(self) -> &'static str {
-        match self {
-            Self::RootfsLayer => "rootfs_layer",
-            Self::AttachedDriveLayer => "attached_drive_layer",
-            Self::MemoryLayer => "memory_layer",
-            Self::VmState => "vm_state",
-            Self::FirecrackerManifest => "manifest",
-            Self::StartupPack => "startup_pack",
-            Self::CatalogRecord => "record",
-            Self::BuildLog => "build_log",
-        }
-    }
-}
 
 /// An operator configuration and the operator last built from it.
 #[derive(Clone, Debug)]
@@ -167,7 +137,6 @@ impl OssClient {
         let detected_style = detect_addressing_style(&endpoint, &bucket)?;
         let addressing_style = addressing_override.unwrap_or(detected_style);
         let operator_config = ObjectStoreOperatorConfig {
-            service: ObjectStoreService::S3,
             addressing_style,
             bucket,
             endpoint,
@@ -356,13 +325,13 @@ impl OssClient {
         &self,
         key: &str,
         data: impl Into<Bytes>,
-        artifact: OssUploadArtifact,
+        artifact: &'static str,
     ) -> Result<()> {
         let data = data.into();
         let size = data.len() as u64;
         let oss_key = self.full_key(key);
         let mut metric =
-            MetricGuard::operation_artifact(OSS_OPERATION_DURATION, "put_bytes", artifact.as_str());
+            MetricGuard::operation_artifact(OSS_OPERATION_DURATION, "put_bytes", artifact);
         let result = self
             .run_with_operator(|operator| {
                 let data = data.clone();
@@ -376,7 +345,7 @@ impl OssClient {
             metrics::counter!(
                 "agentenv_snapshot_oss_upload_bytes_total",
                 "operation" => "put_bytes",
-                "artifact" => artifact.as_str(),
+                "artifact" => artifact,
             )
             .increment(size);
         }
@@ -389,13 +358,13 @@ impl OssClient {
         &self,
         key: &str,
         path: &Path,
-        artifact: OssUploadArtifact,
+        artifact: &'static str,
     ) -> Result<()> {
         let oss_key = self.full_key(key);
         let path = path.to_path_buf();
         let upload_concurrency = self.upload_concurrency;
         let mut metric =
-            MetricGuard::operation_artifact(OSS_OPERATION_DURATION, "put_file", artifact.as_str());
+            MetricGuard::operation_artifact(OSS_OPERATION_DURATION, "put_file", artifact);
         let start = Instant::now();
         let result: Result<u64> = async {
             let size = tokio::fs::metadata(&path)
@@ -428,12 +397,12 @@ impl OssClient {
                 metrics::counter!(
                     "agentenv_snapshot_oss_upload_bytes_total",
                     "operation" => "put_file",
-                    "artifact" => artifact.as_str(),
+                    "artifact" => artifact,
                 )
                 .increment(size);
                 info!(
                     key = %oss_key,
-                    artifact = artifact.as_str(),
+                    artifact,
                     size_bytes = size,
                     // A u64, because the JSON log format writes a u128 as
                     // text, and text cannot be summed or averaged.

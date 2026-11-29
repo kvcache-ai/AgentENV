@@ -9,36 +9,29 @@ use agentenv_http_server::apis::snapshots::*;
 use agentenv_http_server::models;
 
 use crate::repository::RepositoryError;
-use crate::snapshot::{SnapshotId, SnapshotRecord, SnapshotSource, SnapshotSourceKind};
+use crate::snapshot::{SnapshotEntry, SnapshotId, SnapshotPlacement, SnapshotSourceKind};
 
 use super::error::ApiError;
 use super::pagination::PaginationCursor;
 use super::ApiImpl;
 
-pub(super) fn snapshot_info_from_record(record: SnapshotRecord) -> models::SnapshotInfo {
-    let snapshot_id = record.id.to_string();
-    let image_ref = record.published_rootfs_image_ref().map(str::to_owned);
-    let names = if let Some(alias) = record.alias {
-        vec![alias.to_string()]
-    } else {
-        vec![]
-    };
+pub(super) fn snapshot_info_from_entry(entry: SnapshotEntry) -> models::SnapshotInfo {
+    let names = entry
+        .alias
+        .map(|alias| vec![alias.to_string()])
+        .unwrap_or_default();
     models::SnapshotInfo {
-        snapshot_id,
+        snapshot_id: entry.id.to_string(),
         names,
-        cpu_count: record.config.resources.cpu_count,
-        memory_mb: record.config.resources.memory_mib,
-        disk_size_mb: record.config.resources.disk_size_mib,
         created_at: chrono::DateTime::<chrono::Utc>::from(system_time_from_unix_ms(
-            record.created_at_unix_ms,
+            entry.created_at_unix_ms,
         )),
         updated_at: chrono::DateTime::<chrono::Utc>::from(system_time_from_unix_ms(
-            record.updated_at_unix_ms,
+            entry.updated_at_unix_ms,
         )),
-        image_ref,
-        snapshot_type: Some(match record.snapshot_type {
-            crate::snapshot::SnapshotPlacement::Local => models::SnapshotType::Local,
-            crate::snapshot::SnapshotPlacement::Distributed => models::SnapshotType::Distributed,
+        snapshot_type: entry.placement.map(|placement| match placement {
+            SnapshotPlacement::Local => models::SnapshotType::Local,
+            SnapshotPlacement::Distributed => models::SnapshotType::Distributed,
         }),
     }
 }
@@ -127,19 +120,13 @@ impl Snapshots<()> for ApiImpl {
             },
         );
 
-        let records = match self
-            .snapshot_manager
-            .list(crate::snapshot::SnapshotListFilter::by_ids(
-                page.items.into_iter().map(|entry| entry.id),
-            ))
-            .await
-        {
-            Ok(records) => records,
-            Err(err) => return Ok(server_error(&err)),
-        };
         Ok(
             SnapshotsGetResponse::Status200_SuccessfullyReturnedSnapshots {
-                body: records.into_iter().map(snapshot_info_from_record).collect(),
+                body: page
+                    .items
+                    .into_iter()
+                    .map(snapshot_info_from_entry)
+                    .collect(),
                 x_next_token: page.next_token,
             },
         )
@@ -186,7 +173,7 @@ impl Snapshots<()> for ApiImpl {
             Err(err) => return Ok(server_error(&err)),
         };
 
-        match self.snapshot_manager.delete(entry.id.to_string()).await {
+        match self.snapshot_manager.delete_id(entry.id).await {
             Ok(()) => {
                 Ok(SnapshotsSnapshotIdDeleteResponse::Status204_TheSnapshotWasDeletedSuccessfully)
             }
@@ -201,22 +188,21 @@ impl Snapshots<()> for ApiImpl {
         _cookies: &CookieJar,
         _claims: &Self::Claims,
         path_params: &models::SnapshotsSnapshotIdGetPathParams,
-        // The type hint only guides upstream request routing; the API
-        // semantics do not depend on it.
-        _query_params: &models::SnapshotsSnapshotIdGetQueryParams,
     ) -> Result<SnapshotsSnapshotIdGetResponse, ()> {
-        match self.snapshot_manager.get(&path_params.snapshot_id).await {
+        match self
+            .snapshot_manager
+            .get_metadata(&path_params.snapshot_id)
+            .await
+        {
             // Scope this endpoint to sandbox-sourced snapshots so it stays
             // consistent with the list API, which only exposes
             // `SnapshotSourceKind::Sandbox` records. Template records are
             // surfaced through the template APIs instead.
-            Ok(Some(record)) if matches!(record.config.source, SnapshotSource::Sandbox { .. }) => {
-                Ok(
-                    SnapshotsSnapshotIdGetResponse::Status200_SuccessfullyReturnedTheSnapshot(
-                        snapshot_info_from_record(record),
-                    ),
-                )
-            }
+            Ok(Some(entry)) if entry.source_kind == SnapshotSourceKind::Sandbox => Ok(
+                SnapshotsSnapshotIdGetResponse::Status200_SuccessfullyReturnedTheSnapshot(
+                    snapshot_info_from_entry(entry),
+                ),
+            ),
             Ok(_) => Ok(SnapshotsSnapshotIdGetResponse::Status404_NotFound(
                 ApiError::not_found(format!("snapshot '{}' not found", path_params.snapshot_id))
                     .into_model(),
@@ -248,9 +234,9 @@ impl Snapshots<()> for ApiImpl {
             .promote(&path_params.snapshot_id)
             .await
         {
-            Ok(Some(record)) => Ok(
+            Ok(Some(entry)) => Ok(
                 SnapshotsSnapshotIdPromotePostResponse::Status200_SnapshotIsAvailableAsDistributed(
-                    snapshot_info_from_record(record),
+                    snapshot_info_from_entry(entry),
                 ),
             ),
             Ok(None) => Ok(SnapshotsSnapshotIdPromotePostResponse::Status404_NotFound(
@@ -290,35 +276,30 @@ impl Snapshots<()> for ApiImpl {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::snapshot::{
-        rootfs_snapshot_image_tag, PersistedDiskImagePublication, SnapshotManifest,
-    };
+    use crate::snapshot::{SnapshotAlias, SnapshotState};
 
     #[test]
-    fn snapshot_info_includes_published_rootfs_image_ref() {
-        let mut record = SnapshotRecord::mock_ready(SnapshotManifest::mock());
-        let tag = rootfs_snapshot_image_tag(&record.id);
-        let expected = format!("registry.example/ns/app:{tag}");
-        record.manifest.as_mut().unwrap().disk_publications = vec![PersistedDiskImagePublication {
-            image_ref: expected.clone(),
-            tag,
-            manifest_digest: "sha256:manifest".to_string(),
-            repo_blob_url: "https://registry.example/v2/ns/app/blobs".to_string(),
-        }];
+    fn snapshot_info_maps_directory_entry_uniformly() {
+        let id = SnapshotId::generate();
+        let entry = SnapshotEntry {
+            id: id.clone(),
+            source_kind: SnapshotSourceKind::Sandbox,
+            alias: Some(SnapshotAlias::parse("checkpoint").unwrap()),
+            state: SnapshotState::Active,
+            placement: Some(SnapshotPlacement::Distributed),
+            owner_node_id: None,
+            source_sandbox_id: Some("sbx-1".into()),
+            created_at_unix_ms: 1_700_000_000_000,
+            updated_at_unix_ms: 1_700_000_000_500,
+        };
 
-        let info = snapshot_info_from_record(record);
+        let info = snapshot_info_from_entry(entry);
 
-        assert_eq!(info.image_ref.as_deref(), Some(expected.as_str()));
-    }
-
-    #[test]
-    fn snapshot_info_omits_image_ref_without_publication() {
-        let record = SnapshotRecord::mock_ready(SnapshotManifest::mock());
-
-        let info = snapshot_info_from_record(record);
-
-        assert_eq!(info.image_ref, None);
+        assert_eq!(info.snapshot_id, id.to_string());
+        assert_eq!(info.names, vec!["checkpoint".to_string()]);
+        assert_eq!(info.snapshot_type, Some(models::SnapshotType::Distributed));
         let serialized = serde_json::to_value(&info).expect("serialize SnapshotInfo");
         assert!(serialized.get("imageRef").is_none());
+        assert!(serialized.get("cpuCount").is_none());
     }
 }

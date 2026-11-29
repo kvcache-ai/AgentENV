@@ -36,22 +36,3 @@ pub(crate) enum ImageCacheGcBlockedReason {
     /// Deletion was attempted but the file removal failed.
     DeleteFailed(String),
 }
-
-/// Flat, dependency-free summary of a GC pass for callers outside the cache
-/// subsystem. Replaces external dependence on `ImageCacheGcBlocked`/`Reason`.
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub(crate) struct ImageCacheGcSummary {
-    pub(crate) collected: usize,
-    pub(crate) freed_bytes: u64,
-    pub(crate) retained: usize,
-}
-
-impl ImageCacheGcSummary {
-    pub(crate) fn from_report(report: &ImageCacheGcReport) -> Self {
-        Self {
-            collected: report.collected,
-            freed_bytes: report.freed_bytes,
-            retained: report.blocked.len(),
-        }
-    }
-}

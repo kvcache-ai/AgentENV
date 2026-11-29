@@ -34,9 +34,9 @@ pub use crate::types::{
 pub use ::envd::process::Signal;
 pub use access::{EnvdAccessToken, SandboxAccessTokenGenerator};
 pub use backend::{
-    publish_captured, PausedSandboxState, SandboxBackend, SandboxBackendFactory,
-    SandboxCaptureError, SandboxCaptureResult, SandboxExecutor, SandboxForkResult, SandboxForkSpec,
-    SandboxForkSpecs, SandboxRuntimeInfo,
+    PausedSandboxState, SandboxBackend, SandboxBackendFactory, SandboxCaptureError,
+    SandboxCaptureResult, SandboxExecutor, SandboxForkResult, SandboxForkSpec, SandboxForkSpecs,
+    SandboxRuntimeInfo,
 };
 pub use envd::EnvdApi;
 pub use firecracker::{

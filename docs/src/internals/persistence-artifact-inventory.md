@@ -103,7 +103,7 @@ lifetime rules:
    in progress. It is not the durable snapshot record.
 2. **The SQL metadata catalog + committed blob repository**: the SQL catalog
    (`crates/metadata/`) stores the snapshot directory, aliases, and GC state, while
-   the repository stores `snapshot.json`, `firecracker-manifest.json`, `vm_state.bin`,
+   the repository stores `snapshot.json`, `vm_state.bin`,
    `memory-startup.pack`, and referenced managed layers. Together they form the durable
    source of truth exposed by the template and snapshot APIs.
 3. **The node-local runtime cache** materializes runnable rootfs, memory, and
@@ -112,15 +112,14 @@ lifetime rules:
    derived runtime inputs and can be rebuilt from committed state.
 
 The committed `snapshot.json` records the captured runtime context, startup
-configuration, and rootfs, drive, and memory layer references. The Firecracker
-manifest records launch metadata such as virtual sizes and attached-drive
-configuration. Temporary upper files and generated `image.json` files are not
-committed snapshot truth.
+configuration, VMM launch metadata (backend, virtual sizes, drive slots), and
+rootfs, drive, and memory layer references. Temporary upper files and generated
+`image.json` files are not committed snapshot truth.
 
 During runtime resolution, AgentENV converts the committed layer references
-into node-local rootfs, memory, and attached-drive configs, hydrates the
-Firecracker manifest with node-local paths, and resolves the committed
-`vm_state.bin` into a runnable path.
+into node-local rootfs, memory, and attached-drive configs, builds the
+in-memory `SnapshotRuntimeManifest` with node-local paths, and resolves the
+committed `vm_state.bin` into a runnable path.
 
 ## Image Resolver
 
@@ -142,9 +141,8 @@ Owned by `src/repository/*`, `src/snapshot/runtime.rs`, and `src/snapshot/manife
 | Artifact | Location | Contents | Purpose | Lifecycle | Rebuildable |
 | --- | --- | --- | --- | --- | --- |
 | Legacy file-catalog documents (pre-0.3.0 read-only migration inputs) | POSIX/OSS paths under `catalog/`, `volumes/`, `images/` (including `images/builds/`), and `template-build/cache-head.json` (`src/migration.rs`) | Pre-SQL snapshot, template, volume, build-cache, published image, image tag, and imageOnly build JSON documents | Offline upgrade source read solely by `aenv-snapshot import` | Never read or written by v0.3.0 runtime paths; all active metadata lives in the SQL metadata catalog (`snapshots`, `volumes`, `images`, `image_tags`, `build_jobs`, `layers`, `layer_heads`, `gc_pins`). | No. |
-| Snapshot content document | POSIX: `<snapshot_store>/repository/snapshots/{id}/snapshot.json`; OSS: `artifacts/{id}/snapshot.json` | Committed snapshot configuration and layer manifest for SQL-indexed snapshots and templates | Portable payload paired with the SQL `snapshots` directory row | Written during Distributed publish or `aenv-snapshot import`. Removed by GC after the snapshot is retired and unpinned. | No. |
+| Snapshot content document | POSIX: `<snapshot_store>/repository/snapshots/{id}/snapshot.json`; OSS: `artifacts/{id}/snapshot.json` | Committed snapshot configuration, VMM launch metadata (backend, virtual sizes, drive slots), and layer manifest for SQL-indexed snapshots and templates | Portable payload paired with the SQL `snapshots` directory row | Written during Distributed publish or `aenv-snapshot import`. Removed by GC after the snapshot is retired and unpinned. | No. |
 | Template build logs | POSIX: `<snapshot_store>/repository/snapshots/build-logs/{id}.json`; OSS: `snapshots/build-logs/{id}.json` | Persisted build output log lines | Durable log retrieval for template and image builds | Written as an immutable blob when a build finishes or fails. | No. |
-| Firecracker manifest | POSIX: `<snapshot_store>/repository/snapshots/{id}/firecracker-manifest.json`; OSS: `artifacts/{id}/firecracker-manifest.json` | Firecracker snapshot shape, virtual sizes, attached-drive metadata; path fields are hydrated at runtime | Runtime manifest template for launching committed snapshots | Persisted during publish. Removed with per-snapshot artifacts. | Partially, but kept as durable artifact. |
 | VM state | POSIX: `<snapshot_store>/repository/snapshots/{id}/vm_state.bin`; OSS: `artifacts/{id}/vm_state.bin` | Firecracker VM state snapshot | Required to resume committed snapshots | Copied/uploaded during publish. Removed with per-snapshot artifacts. | No. |
 | Managed layers | POSIX: `<snapshot_store>/repository/managed-layers/{digest}.overlaybd.commit`; OSS: `managed-layers/{digest}` | Content-addressed rootfs, attached-drive, memory, volume, and published-image OverlayBD commit layers | Shared immutable layer storage for all durable resources | Imported during publish by descriptor or by hashing local descriptor-less layers. Reclaimed leaf-to-root by `aenv-snapshot gc` once no live `layer_heads` row, child layer, or SQL `gc_pins` row references them. | Not from metadata alone; can be re-fetched only if source still exists. |
 | Node-local pin ledger | `<snapshot.local_root>/pins.db/` | RocksDB map of `pin_id -> snapshot_id` | Tracks Distributed snapshot pins held by paused/running sandboxes on this node so crashes/restarts can reconcile and release orphaned SQL `gc_pins` rows | Written by `src/metadata.rs` alongside SQL `gc_pins` rows. Preserved across restarts so `release_orphan_pins` can release unreferenced pins. | No. |
@@ -194,7 +192,6 @@ Owned by `src/p2p/*`.
 Snapshot publication writes best-effort P2P catalog entries after repository commit:
 
 - `snapshot/v1/artifacts/{snapshot_id}/vm_state.bin`
-- `snapshot/v1/artifacts/{snapshot_id}/firecracker-manifest.json`
 - `overlaybd-layer/v1/sha256:<digest>` for referenced rootfs, memory, and attached-drive overlaybd commit layers
 - `overlaybd-layer/v1/uuid/<uuid>` for committed layers carrying a non-nil physical OverlayBD layer UUID
 

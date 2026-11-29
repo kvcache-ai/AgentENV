@@ -509,7 +509,6 @@ mod tests {
         SnapshotInfo {
             snapshot_id: id.to_string(),
             names: names.iter().map(|n| n.to_string()).collect(),
-            image_ref: None,
         }
     }
 

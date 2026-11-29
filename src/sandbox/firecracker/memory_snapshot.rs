@@ -10,7 +10,7 @@ use crate::sandbox::overlaybd_snapshot::{
     runtime_owned_roots_for_live_config, write_image_config,
 };
 use crate::sandbox::{SandboxCaptureError, SandboxCaptureResult};
-use crate::snapshot::SnapshotMemoryArtifacts;
+use crate::snapshot::SnapshotImageArtifacts;
 use crate::snapshot::SnapshotPlacement;
 use anyhow::{ensure, Context, Result};
 use firecracker_client::models::DirtyMemoryRanges;
@@ -60,7 +60,6 @@ pub(super) async fn save_paused_memory(
             None,
             "mem_compacted.commit",
             &roots,
-            OverlaybdCompactOutput::Raw,
             false,
         )
         .await?
@@ -93,12 +92,11 @@ pub(super) async fn capture_memory_snapshot(
     base_image_config_path: Option<&Path>,
     snapshot_dir: &Path,
     overlaybd_global_config_path: &Path,
-    memory_encoding: OverlaybdCompactOutput,
     upper_needs_sealing: &mut bool,
     placement: SnapshotPlacement,
     owned_roots: &[PathBuf],
     base_layers: &mut LayerChain,
-) -> Result<SnapshotMemoryArtifacts> {
+) -> Result<SnapshotImageArtifacts> {
     let compute_digest = placement == SnapshotPlacement::Distributed;
     let mut image = base_image_config_path
         .filter(|_| *upper_needs_sealing || compute_digest)
@@ -145,7 +143,7 @@ pub(super) async fn capture_memory_snapshot(
                     temporary = Some(file);
                     Ok(path)
                 },
-                memory_encoding,
+                OverlaybdCompactOutput::Raw,
             )
             .await?
             else {
@@ -197,16 +195,11 @@ pub(super) async fn capture_memory_snapshot(
             pid,
             dirty,
             &snapshot_dir.join("mem_overlaybd"),
-            memory_encoding,
             compute_digest,
         )
         .await?
     };
     let delta_path = delta.as_ref().map(|layer| layer.path.clone());
-    let compaction_output = match placement {
-        SnapshotPlacement::Local => OverlaybdCompactOutput::Raw,
-        SnapshotPlacement::Distributed => memory_encoding,
-    };
     tokio::fs::create_dir_all(snapshot_dir).await?;
     let (layers, compacted) = rewrite_lowers_with_runtime_roots(
         base_layers,
@@ -215,14 +208,13 @@ pub(super) async fn capture_memory_snapshot(
         delta,
         "mem_compacted.commit",
         &roots,
-        compaction_output,
         compute_digest,
     )
     .await?;
     if let Some(delta) = delta_path {
         record_sealed_upper_size("memory", &delta, compacted).await;
     }
-    Ok(SnapshotMemoryArtifacts {
+    Ok(SnapshotImageArtifacts {
         image_config_path: snapshot_dir.join("mem_image.json"),
         layers,
         virtual_size: checked_i64_to_u64(dirty.memory_size, "memory_size")?,
@@ -318,7 +310,6 @@ async fn write_dirty_memory_layer(
     firecracker_pid: Pid,
     dirty_ranges: &DirtyMemoryRanges,
     output_dir: &Path,
-    mode: OverlaybdCompactOutput,
     compute_digest: bool,
 ) -> Result<Option<LayerFile>> {
     let (mappings, memory_size) = dirty_ranges_to_segment_mappings(dirty_ranges)?;
@@ -332,7 +323,6 @@ async fn write_dirty_memory_layer(
         &mappings,
         memory_size,
         output_dir,
-        mode,
         compute_digest,
     )
     .await
@@ -555,7 +545,6 @@ mod tests {
             Some(&actual),
             &temp.path().join("snapshot"),
             global_config_path,
-            OverlaybdCompactOutput::Raw,
             &mut upper_needs_sealing,
             SnapshotPlacement::Local,
             &[],
@@ -834,7 +823,6 @@ mod tests {
             Some(&config),
             &temp.path().join("first"),
             global_config_path,
-            OverlaybdCompactOutput::Raw,
             &mut upper_needs_sealing,
             SnapshotPlacement::Local,
             &[],
@@ -851,7 +839,6 @@ mod tests {
             Some(&config),
             &temp.path().join("second"),
             global_config_path,
-            OverlaybdCompactOutput::Raw,
             &mut upper_needs_sealing,
             SnapshotPlacement::Local,
             &[],
@@ -895,7 +882,6 @@ mod tests {
                 Some(&config),
                 &output,
                 global_config_path,
-                OverlaybdCompactOutput::Raw,
                 &mut upper_needs_sealing,
                 if cycle % 2 == 0 {
                     SnapshotPlacement::Local
@@ -989,7 +975,6 @@ mod tests {
             &one_page_mapping(),
             OVERLAYBD_ALIGNMENT,
             temp.path(),
-            OverlaybdCompactOutput::Raw,
             false,
         )
         .await

@@ -39,15 +39,20 @@ fn require_component(value: &str, kind: &str) -> MetaResult<()> {
     Ok(())
 }
 
-async fn lock_volume(
+async fn lock_volume_by_ref(
     tx: &mut DbTx<'_>,
-    volume_id: &str,
+    reference: &str,
     context: &str,
 ) -> MetaResult<Option<VolumeRecord>> {
     tx.fetch_optional(
-        Sql::new(format!("SELECT {COLS} FROM volumes WHERE volume_id = $1"))
-            .for_update()
-            .bind(volume_id),
+        Sql::new(format!(
+            "SELECT {COLS} FROM volumes
+             WHERE volume_id = $1 OR name = $1
+             ORDER BY CASE WHEN volume_id = $1 THEN 0 ELSE 1 END
+             LIMIT 1"
+        ))
+        .for_update()
+        .bind(reference),
     )
     .await
     .meta_err(context)?
@@ -235,7 +240,8 @@ impl MetaServer {
         let relations = collect_disk_relations(&record.backing_layers)?;
         loop {
             let mut tx = self.database.begin("begin volume update").await?;
-            let Some(existing) = lock_volume(&mut tx, &record.id, "lock volume for update").await?
+            let Some(existing) =
+                lock_volume_by_ref(&mut tx, &record.id, "lock volume for update").await?
             else {
                 return Err(MetaError::VolumeNotFound {
                     lookup: record.id.clone(),
@@ -291,12 +297,13 @@ impl MetaServer {
         }
     }
 
-    pub async fn delete_volume(&self, volume_id: &str) -> MetaResult<()> {
-        require_component(volume_id, "id")?;
+    pub async fn delete_volume(&self, reference: &str) -> MetaResult<Option<String>> {
+        require_component(reference, "reference")?;
         let mut tx = self.database.begin("begin volume deletion").await?;
-        let Some(existing) = lock_volume(&mut tx, volume_id, "lock volume for deletion").await?
+        let Some(existing) =
+            lock_volume_by_ref(&mut tx, reference, "lock volume for deletion").await?
         else {
-            return Ok(());
+            return Ok(None);
         };
         if let Some(owner) = existing
             .reserved_by_sandbox_id
@@ -307,39 +314,34 @@ impl MetaServer {
                 owner,
             });
         }
-        tx.execute(Sql::new("DELETE FROM volumes WHERE volume_id = $1").bind(volume_id))
+        tx.execute(Sql::new("DELETE FROM volumes WHERE volume_id = $1").bind(&existing.id))
             .await
             .meta_err("delete volume row")?;
-        release_owner_heads(&mut tx, ResourceKind::Volume, volume_id).await?;
-        tx.commit("commit volume deletion").await
+        release_owner_heads(&mut tx, ResourceKind::Volume, &existing.id).await?;
+        tx.commit("commit volume deletion").await?;
+        Ok(Some(existing.id))
     }
 
     pub async fn update_volume_lease(
         &self,
-        volume_id: &str,
+        reference: &str,
         op: VolumeLeaseOp,
-    ) -> MetaResult<Option<String>> {
-        require_component(volume_id, "id")?;
+    ) -> MetaResult<Option<VolumeRecord>> {
+        require_component(reference, "reference")?;
         match &op {
             VolumeLeaseOp::Acquire { owner } | VolumeLeaseOp::Release { owner } => {
                 require_component(owner, "owner")?;
             }
-            VolumeLeaseOp::Transfer { from, to } => {
-                require_component(from, "owner")?;
-                require_component(to, "owner")?;
-                if from == to {
-                    return Ok(None);
-                }
-            }
         }
         let mut tx = self.database.begin("begin volume lease update").await?;
-        let Some(mut vol) = lock_volume(&mut tx, volume_id, "lock volume for lease update").await?
+        let Some(mut vol) =
+            lock_volume_by_ref(&mut tx, reference, "lock volume for lease update").await?
         else {
             return match op {
                 VolumeLeaseOp::Acquire { .. } => Err(MetaError::VolumeNotFound {
-                    lookup: volume_id.to_owned(),
+                    lookup: reference.to_owned(),
                 }),
-                VolumeLeaseOp::Transfer { .. } | VolumeLeaseOp::Release { .. } => Ok(None),
+                VolumeLeaseOp::Release { .. } => Ok(None),
             };
         };
         let prev = (
@@ -349,30 +351,26 @@ impl MetaServer {
         match &op {
             VolumeLeaseOp::Acquire { owner } => {
                 if vol.status != VolumeStatus::Ready {
-                    return Err(MetaError::unavailable(format!(
-                        "volume '{}' is not usable",
-                        vol.id
-                    )));
+                    return Err(MetaError::VolumeNotReady {
+                        id: vol.id,
+                        status: vol.status,
+                    });
                 }
                 match vol.mode {
                     VolumeMode::Exclusive => match &vol.reserved_by_sandbox_id {
-                        Some(current) => return Ok((current != owner).then(|| current.clone())),
+                        Some(current) if current != owner => {
+                            return Err(MetaError::VolumeReserved {
+                                id: vol.id,
+                                owner: current.clone(),
+                            });
+                        }
+                        Some(_) => {}
                         None => vol.reserved_by_sandbox_id = Some(owner.clone()),
                     },
                     VolumeMode::ReadOnly if !vol.read_only_mounts.contains(owner) => {
                         vol.read_only_mounts.push(owner.clone());
                     }
                     VolumeMode::ReadOnly => {}
-                }
-            }
-            VolumeLeaseOp::Transfer { from, to } => {
-                if vol.reserved_by_sandbox_id.as_deref() == Some(from.as_str()) {
-                    vol.reserved_by_sandbox_id = Some(to.clone());
-                }
-                let before = vol.read_only_mounts.len();
-                vol.read_only_mounts.retain(|entry| entry != from);
-                if vol.read_only_mounts.len() != before && !vol.read_only_mounts.contains(to) {
-                    vol.read_only_mounts.push(to.clone());
                 }
             }
             VolumeLeaseOp::Release { owner } => {
@@ -393,7 +391,7 @@ impl MetaServer {
                      SET reserved_by = $2, ro_mounts_json = $3
                      WHERE volume_id = $1",
                 )
-                .bind(volume_id)
+                .bind(&vol.id)
                 .bind(vol.reserved_by_sandbox_id.as_deref())
                 .bind(&ro_mounts_json),
             )
@@ -401,6 +399,6 @@ impl MetaServer {
             .meta_err("replace volume owner")?;
         }
         tx.commit("commit volume lease update").await?;
-        Ok(None)
+        Ok(Some(vol))
     }
 }

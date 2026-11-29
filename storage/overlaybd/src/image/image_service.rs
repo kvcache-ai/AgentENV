@@ -8,7 +8,6 @@ use crate::backend::cache::{
     BkDownloadSubmitError, CacheFnTransFunc, CachedFile, FileCacheBackend, FileCacheBackendOptions,
     StartupPackHandle, StartupPackLayer, StartupPackSubmission,
 };
-use crate::backend::local::LocalFile;
 use crate::backend::oss::OssBackend;
 use crate::backend::registryfs_v2::RegistryFsV2;
 use crate::config::{
@@ -18,27 +17,10 @@ use crate::config::{
 use crate::image::image_file::ImageFile;
 use crate::io::dispatch_file::{build_remote_io_runtime, RuntimeDispatchFile};
 use crate::io::virtual_file::VirtualFile;
-use crate::lsmt::file::CommitArgs;
 use anyhow::{bail, Context, Result};
 use tokio::sync::OnceCell;
-use uuid::Uuid;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(1);
-
-/// Upload shape for [`ImageService::export_upper_as_oss_sealed`].
-///
-/// Sized for the ceiling rather than for memory, because this entry point is
-/// library surface: it can be handed an image of any size, and the part size is
-/// what bounds how large that may be. S3 allows 10,000 parts, so 64 MiB caps a
-/// single object at ~625 GiB, where 16 MiB would cap it at 156 GiB — and
-/// exceeding the cap is not caught up front, it fails partway through the upload.
-///
-/// Upload memory is bounded by the part size and concurrency rather than the
-/// image size. Concurrency stays at 4 because past the point where it covers
-/// the round-trip time, more parts in flight buy little. See
-/// `backend::oss::upload_file_streaming` for both trade-offs.
-const OSS_SEALED_UPLOAD_PART_SIZE: usize = 64 * 1024 * 1024;
-const OSS_SEALED_UPLOAD_CONCURRENCY: usize = 4;
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
 enum RemoteOpenMode {
@@ -648,52 +630,6 @@ impl ImageService {
         let wrapped: Arc<dyn VirtualFile> =
             RuntimeDispatchFile::new(source, self.inner.remote_io_handle.clone());
         Ok(wrapped)
-    }
-
-    pub async fn export_upper_as_oss_sealed(
-        &self,
-        image: &ImageFile,
-        dest_url: &str,
-    ) -> Result<()> {
-        if !Self::is_oss_url(dest_url) {
-            bail!("destination url must use oss:// or s3://");
-        }
-        let remote_runtime = self.remote_runtime().await?;
-        let oss = remote_runtime
-            .oss_backend
-            .as_ref()
-            .ok_or_else(|| anyhow::anyhow!("OSS backend not enabled in config"))?;
-
-        let stage_dir =
-            Path::new(&self.inner.global_config.cache_config.cache_dir).join("oss-stage");
-        std::fs::create_dir_all(&stage_dir)
-            .with_context(|| format!("create oss stage dir {}", stage_dir.display()))?;
-        let stage_path = stage_dir.join(format!("{}.lsmt", Uuid::new_v4()));
-        let stage_file: Arc<dyn VirtualFile> = Arc::new(LocalFile::new(&stage_path)?);
-
-        let export_result = image
-            .export_upper_as_sealed(CommitArgs::new(stage_file.clone()))
-            .await;
-        if let Err(err) = export_result {
-            let _ = tokio::fs::remove_file(&stage_path).await;
-            return Err(err);
-        }
-
-        stage_file.sync().await?;
-        let upload_result = oss
-            .upload_path(
-                dest_url,
-                &stage_path,
-                OSS_SEALED_UPLOAD_PART_SIZE,
-                OSS_SEALED_UPLOAD_CONCURRENCY,
-                None,
-            )
-            .await;
-        // Always clean up the staging file regardless of upload outcome.
-        // The staging file is a full copy of the sealed upper layer and can
-        // be large; leaving it on disk across failures would accumulate waste.
-        let _ = tokio::fs::remove_file(&stage_path).await;
-        upload_result
     }
 
     fn set_result_file(&self, filename: &str, data: &str) -> Result<()> {

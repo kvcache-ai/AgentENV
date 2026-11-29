@@ -3,7 +3,7 @@ use std::time::Duration;
 
 use anyhow::Context;
 use opendal::layers::{RetryLayer, TimeoutLayer};
-use opendal::services::{Oss, S3};
+use opendal::services::S3;
 use thiserror::Error;
 
 use crate::auth::{CachedCredentialSource, ResolvedCredential};
@@ -26,18 +26,8 @@ impl AddressingStyle {
     }
 }
 
-/// The API an operator speaks. Every supported store speaks S3; Alibaba OSS's
-/// native API additionally appends to objects, which its S3 API cannot.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub enum ObjectStoreService {
-    #[default]
-    S3,
-    AliyunOss,
-}
-
 #[derive(Clone, Debug)]
 pub struct ObjectStoreOperatorConfig {
-    pub service: ObjectStoreService,
     pub bucket: String,
     pub endpoint: String,
     pub region: String,
@@ -99,12 +89,9 @@ pub fn build_object_store_operator(
     config: &ObjectStoreOperatorConfig,
     credential: Option<&ResolvedCredential>,
 ) -> ObjectStoreOperatorResult<Operator> {
-    let operator = match config.service {
-        ObjectStoreService::S3 => Operator::new(s3_builder(config, credential)),
-        ObjectStoreService::AliyunOss => Operator::new(aliyun_oss_builder(config, credential)),
-    }
-    .context("build OpenDAL object-store operator")
-    .map_err(ObjectStoreOperatorError::OperatorBuild)?;
+    let operator = Operator::new(s3_builder(config, credential))
+        .context("build OpenDAL object-store operator")
+        .map_err(ObjectStoreOperatorError::OperatorBuild)?;
 
     let timeout = config.timeout.unwrap_or(DEFAULT_TIMEOUT);
     let max_retries = config.max_retries.unwrap_or(DEFAULT_MAX_RETRIES);
@@ -118,25 +105,6 @@ pub fn build_object_store_operator(
     } else {
         operator.layer(RetryLayer::new().with_max_times(max_retries))
     })
-}
-
-fn aliyun_oss_builder(
-    config: &ObjectStoreOperatorConfig,
-    credential: Option<&ResolvedCredential>,
-) -> Oss {
-    let mut builder = Oss::default()
-        .bucket(&config.bucket)
-        .endpoint(&config.endpoint);
-    if let Some(credential) = credential {
-        builder = builder.access_key_id(&credential.access_key_id);
-        builder = builder.access_key_secret(&credential.secret_access_key);
-        if let Some(token) = credential.security_token.as_deref() {
-            builder = builder.security_token(token);
-        }
-    } else {
-        builder = builder.skip_signature();
-    }
-    builder
 }
 
 fn s3_builder(config: &ObjectStoreOperatorConfig, credential: Option<&ResolvedCredential>) -> S3 {

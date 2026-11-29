@@ -12,6 +12,7 @@ use anyhow::{ensure, Context, Result};
 /// so an interrupted startup can retry retirement on the next restart.
 pub(super) async fn cleanup_previous_runtime(
     config: &AppConfig,
+    node_id: &str,
     meta: Option<&MetaClient>,
 ) -> Result<()> {
     let stale_snapshots = {
@@ -34,6 +35,11 @@ pub(super) async fn cleanup_previous_runtime(
                         .context("retire stale host-local snapshot")?;
                 }
             }
+        }
+        if !node_id.is_empty() {
+            meta.retire_local_snapshots(node_id.to_owned())
+                .await
+                .context("retire previous node-local snapshots")?;
         }
     }
     let config = config.clone();
@@ -211,8 +217,8 @@ mod tests {
         std::os::unix::fs::symlink(&retained[1], &alias)?;
         // Removing a source name must not affect adopted private layers.
         fs::hard_link(stale[0].join("keep"), retained[1].join("adopted"))?;
-        cleanup_previous_runtime(&config, None).await?;
-        cleanup_previous_runtime(&config, None).await?;
+        cleanup_previous_runtime(&config, "", None).await?;
+        cleanup_previous_runtime(&config, "", None).await?;
         assert!(stale.iter().all(|path| !path.exists()));
         assert!(alias.is_symlink());
         for path in retained {
@@ -233,19 +239,19 @@ mod tests {
         let alias = temp.path().join("aliased-work");
         std::os::unix::fs::symlink(&work, &alias)?;
         config.snapshot.local_root = alias.join("not-created-yet");
-        assert!(cleanup_previous_runtime(&config, None).await.is_err());
+        assert!(cleanup_previous_runtime(&config, "", None).await.is_err());
         assert!(stale.is_dir());
         config.snapshot.local_root = snapshots.clone();
 
         let sqlite_path = config.database.sqlite_path.clone();
         config.database.sqlite_path = snapshots.join("metadata.sqlite3");
-        assert!(cleanup_previous_runtime(&config, None).await.is_err());
+        assert!(cleanup_previous_runtime(&config, "", None).await.is_err());
         assert!(stale.is_dir());
         config.database.sqlite_path = sqlite_path;
 
         fs::remove_dir(&config.snapshot.local_root)?;
         fs::write(&config.snapshot.local_root, b"not a directory")?;
-        assert!(cleanup_previous_runtime(&config, None).await.is_err());
+        assert!(cleanup_previous_runtime(&config, "", None).await.is_err());
         assert!(stale.is_dir());
         Ok(())
     }

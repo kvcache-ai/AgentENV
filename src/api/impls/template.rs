@@ -233,6 +233,11 @@ impl ApiImpl {
         };
 
         if let Some(entry) = entry {
+            if entry.source_kind != SnapshotSourceKind::Template {
+                return Err(ApiError::not_found(format!(
+                    "template {template_ref} not found"
+                )));
+            }
             let deleted_id = entry.id;
             self.snapshot_manager
                 .delete_id(deleted_id.clone())
@@ -244,20 +249,7 @@ impl ApiImpl {
         }
 
         if let Some(id) = parsed_id {
-            if let Some(job) = self.meta().get_build_job(id.clone()).await? {
-                self.meta().delete_build_job(id.clone()).await?;
-                if matches!(job.target, BuildTarget::Template { .. }) {
-                    self.snapshot_manager
-                        .delete_id(id.clone())
-                        .await
-                        .map_err(|err| ApiError::from_reusable_snapshot_manager(&err))?;
-                }
-            } else {
-                self.snapshot_manager
-                    .delete_id(id.clone())
-                    .await
-                    .map_err(|err| ApiError::from_reusable_snapshot_manager(&err))?;
-            }
+            self.meta().delete_build_job(id.clone()).await?;
             self.cleanup_build_logs(&id).await;
         }
         Ok(())
@@ -549,7 +541,7 @@ impl ApiImpl {
                         resolved_rootfs.overlaybd_config_path,
                         resolved_rootfs.raw_config,
                     )
-                    .with_base_context(resolved_rootfs.base_context.into());
+                    .with_base_context(resolved_rootfs.base_context);
                 self.template_builder
                     .build_and_publish_with_id(
                         self.snapshot_manager.as_ref(),
@@ -560,7 +552,10 @@ impl ApiImpl {
                     .map_err(|error| handle_steps_build_error(build_id, None, &error))?;
             }
             TemplateBuildBaseSource::Template(alias) => {
-                let base_runnable = match self.snapshot_manager.load_runnable(alias.as_ref()).await
+                let base_runnable = match self
+                    .snapshot_manager
+                    .load_runnable_distributed(alias.as_ref())
+                    .await
                 {
                     Ok(Some(runnable)) => runnable,
                     Ok(None) => {
@@ -598,6 +593,7 @@ impl ApiImpl {
         {
             warn!(%build_id, %error, "failed to mark template build job ready");
         }
+        info!(%build_id, "template build completed");
         Ok(())
     }
 
@@ -836,13 +832,7 @@ impl Templates<()> for ApiImpl {
             },
         );
 
-        match self
-            .snapshot_manager
-            .list(SnapshotListFilter::by_ids(
-                page.items.into_iter().map(|entry| entry.id),
-            ))
-            .await
-        {
+        match self.snapshot_manager.assemble_entries(page.items).await {
             Ok(records) => Ok(
                 V2TemplatesGetResponse::Status200_SuccessfullyReturnedAllTemplates {
                     body: records.into_iter().map(template_from_record).collect(),

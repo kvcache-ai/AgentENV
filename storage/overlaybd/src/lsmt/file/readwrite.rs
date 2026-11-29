@@ -1638,40 +1638,6 @@ impl LSMTFile {
         self.group_commit_size.load(Ordering::Acquire)
     }
 
-    /// Export the current RW layer's dirty blocks into a separate sealed LSMT file.
-    ///
-    /// Only the upper (RW) layer's mappings are read from the ComboIndex and
-    /// written in dense format (header + data + index + trailer) via `args.writer`.
-    /// The output is a valid single-layer sealed LSMT file, openable by
-    /// `LSMTReadOnlyFile::open`.
-    ///
-    /// The source LSMTFile is NOT modified — it remains writable after this call.
-    pub async fn export_upper_as_sealed(
-        &self,
-        mut args: CommitArgs,
-    ) -> Result<Option<LayerDescriptor>> {
-        let _exclusive = self.inflight.acquire_exclusive().await;
-        let (virtual_size, rw_mappings) = {
-            self.flush_group_commit().await?;
-            let virtual_size = self.virtual_size.load(Ordering::Acquire);
-            let idx = self.index.read().await;
-            (virtual_size, idx.upper.dump())
-        };
-        // The snapshot's parent is the topmost (newest) lower layer.
-        // After open_files_ro + stack_files, self.uuids is ordered as:
-        //   [newest_lower, ..., oldest_lower, upper_rw]
-        // So uuids[0] is the topmost lower layer — the RW layer's
-        // immediate parent in the UUID chain.
-        // For a single-layer file (len < 2), there is no parent.
-        args.parent_uuid = if self.uuids.len() >= 2 {
-            Some(self.uuids[0])
-        } else {
-            None
-        };
-
-        compact_to(&self.layers, &rw_mappings, virtual_size, args).await
-    }
-
     /// Core read logic that reads directly into the caller-provided buffer,
     /// avoiding intermediate allocations. Each layer segment is read via
     /// `read_at_into` so that data flows directly into `dst`.

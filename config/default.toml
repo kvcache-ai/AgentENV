@@ -249,10 +249,10 @@ p2p_enabled = true
 
 # OSS only: publish a compatible rootfs back to its source registry as
 # agentenv-snapshot-{snapshot_id}. Existing remote layers are reused by digest;
-# only new deltas are uploaded, and APIs return the tag as imageRef. Memory and
-# VM state remain in the snapshot repository. Requires an OverlayBD-capable
-# source registry and Docker push credentials. Locally converted images fall
-# back to object storage; incompatible remote layouts fail publication.
+# only new deltas are uploaded. Memory and VM state remain in the snapshot
+# repository. Requires an OverlayBD-capable source registry and Docker push
+# credentials. Locally converted images fall back to object storage;
+# incompatible remote layouts fail publication.
 # [snapshot.image_publish]
 # enabled = true
 

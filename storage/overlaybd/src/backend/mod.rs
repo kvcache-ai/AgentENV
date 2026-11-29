@@ -6,7 +6,3 @@ pub mod oss;
 pub mod registryfs_v2;
 pub mod switch;
 pub mod tar;
-
-// Backward-compatible path while implementation is aligned to overlaybd registryfs_v2.
-#[cfg(feature = "full")]
-pub use registryfs_v2 as remote;

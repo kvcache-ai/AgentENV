@@ -44,34 +44,34 @@ async fn posix_startup_pack_publish_resolve_and_resume() -> Result<()> {
             agentenv::snapshot::SnapshotPlacement::Distributed,
         )
         .await?;
-        let record = agentenv::sandbox::publish_captured(
-            &manager,
-            captured,
-            agentenv::snapshot::SnapshotPlacement::Distributed,
-            Some(SnapshotAlias::parse(&format!(
-                "posix-startup-pack-{}",
-                std::process::id()
-            ))?),
-            agentenv::snapshot::SnapshotConfig {
-                source: SnapshotSource::Sandbox {
-                    source_sandbox_id: source_id.to_string(),
-                    source_sandbox_metadata: None,
+        let record = manager
+            .publish_snapshot(
+                captured,
+                agentenv::snapshot::SnapshotPlacement::Distributed,
+                Some(SnapshotAlias::parse(&format!(
+                    "posix-startup-pack-{}",
+                    std::process::id()
+                ))?),
+                agentenv::snapshot::SnapshotConfig {
+                    source: SnapshotSource::Sandbox {
+                        source_sandbox_id: source_id.to_string(),
+                        source_sandbox_metadata: None,
+                    },
+                    context: agentenv::snapshot::CommandContext::default(),
+                    startup: None,
+                    resources: SandboxResources {
+                        cpu_count,
+                        memory_mib,
+                        disk_size_mib: rootfs_bytes.div_ceil(1 << 20).try_into()?,
+                    },
+                    runtime_versions,
+                    virtualization_mode: config.virtualization_mode,
+                    image_configs: agentenv::types::ImageConfigs::new(),
+                    volume_snapshots: Vec::new(),
+                    custom_extension_params: None,
                 },
-                context: agentenv::snapshot::CommandContext::default(),
-                startup: None,
-                resources: SandboxResources {
-                    cpu_count,
-                    memory_mib,
-                    disk_size_mib: rootfs_bytes.div_ceil(1 << 20).try_into()?,
-                },
-                runtime_versions,
-                virtualization_mode: config.virtualization_mode,
-                image_configs: agentenv::types::ImageConfigs::new(),
-                volume_snapshots: Vec::new(),
-                custom_extension_params: None,
-            },
-        )
-        .await?;
+            )
+            .await?;
 
         let attached = tokio::time::timeout(Duration::from_secs(15), async {
             loop {

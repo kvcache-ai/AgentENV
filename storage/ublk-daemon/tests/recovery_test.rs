@@ -517,14 +517,14 @@ async fn recover_restores_pool_devices_and_shared_refcount() {
 impl Env {
     async fn client(&self, binary: &Path, pool: Option<&PoolConfig>) -> Arc<UblkDaemonClient> {
         UblkDaemonClient::new(UblkDaemonSpawnConfig {
-            binary_path: binary,
+            binary_path: binary.to_path_buf(),
             socket_path: self.socket(),
-            global_config: &self.global_config,
-            resize_global_config: &self.global_config,
+            global_config: self.global_config.clone(),
+            resize_global_config: self.global_config.clone(),
             app_config: None,
             log_file: None,
-            metrics_listen_addr: "",
-            pool_config: pool,
+            metrics_listen_addr: String::new(),
+            pool_config: pool.cloned(),
             p2p_publish_url: None,
             recovery_enabled: true,
             qpl_job_pool_size: None,

@@ -126,7 +126,7 @@ async fn verify_cross_node_alias_restore(
     assert_eq!(looked_up.id, snapshot_id);
     let runnable = node_b.resolve_runnable(looked_up).await?;
     let runtime = runnable.manifest.runtime_manifest();
-    assert_eq!(std::fs::read(&runtime.vm_state.path)?, b"vm state");
+    assert_eq!(std::fs::read(&runtime.vm_state_path)?, b"vm state");
     assert!(runtime.rootfs.image_config_path.starts_with(node_b_local));
     assert!(runtime.memory.image_config_path.is_file());
     let rootfs_cfg: overlaybd::config::ImageConfig =
@@ -215,16 +215,14 @@ async fn remote_gc_uses_the_service_repository_and_respects_pins() -> Result<()>
     let id = record.id.clone();
     client.register_snapshot(record, Vec::new()).await?;
     let pin = uuid::Uuid::now_v7();
-    assert!(
-        client
-            .register_pin(
-                agentenv_domain::ResourceKind::Snapshot,
-                id.to_string(),
-                pin,
-                Some("node-a".into()),
-            )
-            .await?
-    );
+    client
+        .register_pin(
+            agentenv_domain::ResourceKind::Snapshot,
+            id.to_string(),
+            pin,
+            Some("node-a".into()),
+        )
+        .await?;
     client.retire_snapshot(id.clone()).await?;
     let files = |store: &Path| store.join("repository/snapshots").join(id.to_string());
     for store in [&server_store, &client_store] {
@@ -283,8 +281,7 @@ async fn remote_gc_uses_the_service_repository_and_respects_pins() -> Result<()>
         .await?
         .manifest
         .runtime_manifest()
-        .vm_state
-        .path
+        .vm_state_path
         .is_file());
     restarted.kill().await?;
 

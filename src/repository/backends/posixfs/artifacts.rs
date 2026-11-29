@@ -15,10 +15,10 @@ pub(super) fn blob_path(root: &Path, key: &BlobKey) -> PathBuf {
 
 pub(super) fn put_blob(root: &Path, key: &BlobKey, body: BlobBody<'_>) -> RepositoryResult<()> {
     match (key, body) {
-        (BlobKey::Layer { digest, .. }, BlobBody::File(source)) => {
+        (BlobKey::Layer(digest), BlobBody::File(source)) => {
             put_layer(digest, blob_path(root, key), source)
         }
-        (BlobKey::Layer { digest, .. }, BlobBody::Bytes(bytes)) => {
+        (BlobKey::Layer(digest), BlobBody::Bytes(bytes)) => {
             let mut staged = create_staging_file(Some(&root.join(BlobKey::POSIX_STAGING_DIR)))?;
             std::io::Write::write_all(&mut staged, &bytes).map_err(|error| {
                 RepositoryError::backend(format!("write '{}'", staged.path().display()), error)

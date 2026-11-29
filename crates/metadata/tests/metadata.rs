@@ -270,12 +270,18 @@ async fn exercise_directory(database: &DatabaseConfig) -> Result<()> {
         (source_filter.clone(), vec![&first.id]),
         (
             SnapshotListFilter {
-                snapshot_ids: Some(vec![second.id.clone()]),
+                snapshot_id_or_alias: Some(second.id.to_string()),
                 ..source_filter
             },
             vec![],
         ),
-        (SnapshotListFilter::by_ids([]), vec![]),
+        (
+            SnapshotListFilter {
+                sources: Some(vec![]),
+                ..SnapshotListFilter::default()
+            },
+            vec![],
+        ),
         (
             SnapshotListFilter {
                 source_sandbox_id: Some("\0".into()),
@@ -295,12 +301,9 @@ async fn exercise_directory(database: &DatabaseConfig) -> Result<()> {
     assert_eq!(entry, SnapshotEntry::from_record(&local));
     Box::pin(exercise_lifecycle(&client, &server, database, &local)).await?;
     client.retire_snapshot(first.id.clone()).await?;
-    let filter = SnapshotListFilter::by_ids([first.id.clone(), second.id.clone()]);
-    let listed = client.list_snapshots(filter).await?;
-    assert_eq!(
-        listed.iter().map(|entry| &entry.id).collect::<Vec<_>>(),
-        [&second.id]
-    );
+    let listed = client.list_snapshots(SnapshotListFilter::default()).await?;
+    assert!(!listed.iter().any(|entry| entry.id == first.id));
+    assert!(listed.iter().any(|entry| entry.id == second.id));
 
     let mut replacement = snapshot(Vec::new());
     replacement.alias = first.alias.clone();
@@ -385,17 +388,10 @@ async fn exercise_lifecycle(
     assert!(promote(promoted_record(&late, content.clone()))
         .await?
         .is_none());
+    // Retiring an unknown ID is a no-op and never inserts a dead row.
     retire(&late.id).await?;
     retire(&late.id).await?;
-    assert!(!client
-        .get_snapshot(late.id.to_string())
-        .await?
-        .unwrap()
-        .is_visible());
-    assert!(matches!(
-        register(late.clone()).await,
-        Err(MetaError::Unavailable { .. })
-    ));
+    assert!(client.get_snapshot(late.id.to_string()).await?.is_none());
     let mut uuid_aliased = snapshot(vec![LayerRef::Managed(layer('9'))]);
     uuid_aliased.alias = Some(SnapshotAlias::parse(&late.id.to_string())?);
     register(uuid_aliased.clone()).await?;
@@ -403,6 +399,21 @@ async fn exercise_lifecycle(
         client.get_snapshot(late.id.to_string()).await?.unwrap().id,
         uuid_aliased.id
     );
+
+    // Batch retirement marks all active Local rows owned by a node retired in one statement.
+    let node_local = local_record();
+    register(node_local.clone()).await?;
+    assert_eq!(
+        client
+            .retire_local_snapshots(node_local.owner_node_id.clone().unwrap())
+            .await?,
+        1
+    );
+    assert!(!client
+        .get_snapshot(node_local.id.to_string())
+        .await?
+        .unwrap()
+        .is_visible());
 
     let racing = local_record();
     register(racing.clone()).await?;
@@ -519,27 +530,23 @@ async fn exercise_pins_and_gc(
     ));
 
     let active_pin = Uuid::now_v7();
-    assert!(
-        client
-            .register_pin(
-                ResourceKind::Snapshot,
-                s0.id.to_string(),
-                active_pin,
-                Some("node-one".into()),
-            )
-            .await?
-    );
+    client
+        .register_pin(
+            ResourceKind::Snapshot,
+            s0.id.to_string(),
+            active_pin,
+            Some("node-one".into()),
+        )
+        .await?;
     // Repeated pin with the same pin_id is idempotent.
-    assert!(
-        client
-            .register_pin(
-                ResourceKind::Snapshot,
-                s0.id.to_string(),
-                active_pin,
-                Some("node-one".into()),
-            )
-            .await?
-    );
+    client
+        .register_pin(
+            ResourceKind::Snapshot,
+            s0.id.to_string(),
+            active_pin,
+            Some("node-one".into()),
+        )
+        .await?;
     assert_eq!(
         sql_rows(
             database,
@@ -751,17 +758,16 @@ async fn exercise_unified_resources(client: &MetaClient, database: &DatabaseConf
         vec![LayerRef::Managed(next_vol_layer)]
     );
 
-    assert_eq!(
-        client
-            .update_volume_lease(
-                created_ro.id.clone(),
-                VolumeLeaseOp::Acquire {
-                    owner: "sbx-ro".into(),
-                },
-            )
-            .await?,
-        None
-    );
+    let acquired_ro = client
+        .update_volume_lease(
+            created_ro.id.clone(),
+            VolumeLeaseOp::Acquire {
+                owner: "sbx-ro".into(),
+            },
+        )
+        .await?
+        .unwrap();
+    assert_eq!(acquired_ro.read_only_mounts, vec!["sbx-ro".to_string()]);
     assert!(matches!(
         client.delete_volume(created_ro.id.clone()).await,
         Err(MetaError::VolumeReserved { .. })
@@ -780,21 +786,24 @@ async fn exercise_unified_resources(client: &MetaClient, database: &DatabaseConf
             },
         )
         .await?;
-    client.delete_volume(created_ro.id.clone()).await?;
-
-    // Exclusive reservation & transfer.
     assert_eq!(
-        client
-            .update_volume_lease(
-                user_vol.id.clone(),
-                VolumeLeaseOp::Acquire {
-                    owner: "sbx-1".into(),
-                },
-            )
-            .await?,
-        None
+        client.delete_volume(created_ro.name.clone()).await?,
+        Some(created_ro.id.clone())
     );
-    assert_eq!(
+
+    // Exclusive reservation & conflict reporting (returning the locked record).
+    let acquired = client
+        .update_volume_lease(
+            user_vol.name.clone(),
+            VolumeLeaseOp::Acquire {
+                owner: "sbx-1".into(),
+            },
+        )
+        .await?
+        .unwrap();
+    assert_eq!(acquired.id, user_vol.id);
+    assert_eq!(acquired.reserved_by_sandbox_id.as_deref(), Some("sbx-1"));
+    assert!(matches!(
         client
             .update_volume_lease(
                 user_vol.id.clone(),
@@ -802,33 +811,14 @@ async fn exercise_unified_resources(client: &MetaClient, database: &DatabaseConf
                     owner: "sbx-2".into(),
                 },
             )
-            .await?
-            .as_deref(),
-        Some("sbx-1")
-    );
-    client
-        .update_volume_lease(
-            user_vol.id.clone(),
-            VolumeLeaseOp::Transfer {
-                from: "sbx-1".into(),
-                to: "sbx-2".into(),
-            },
-        )
-        .await?;
-    assert_eq!(
-        client
-            .get_volume(user_vol.id.clone())
-            .await?
-            .unwrap()
-            .reserved_by_sandbox_id
-            .as_deref(),
-        Some("sbx-2")
-    );
+            .await,
+        Err(MetaError::VolumeReserved { owner, .. }) if owner == "sbx-1"
+    ));
     client
         .update_volume_lease(
             user_vol.id.clone(),
             VolumeLeaseOp::Release {
-                owner: "sbx-2".into(),
+                owner: "sbx-1".into(),
             },
         )
         .await?;
@@ -966,22 +956,7 @@ async fn exercise_unified_resources(client: &MetaClient, database: &DatabaseConf
     client.create_build_job(cancelled.clone(), target).await?;
     assert!(client.delete_build_job(cancelled.clone()).await?);
     assert!(client.get_build_job(cancelled.clone()).await?.is_none());
-    client.retire_snapshot(cancelled.clone()).await?;
-    let late_record = SnapshotRecord::new(
-        cancelled,
-        SnapshotPlacement::Distributed,
-        None,
-        SnapshotConfig {
-            source: SnapshotSource::Template,
-            ..SnapshotConfig::mock()
-        },
-        Some(SnapshotManifest::mock()),
-        now_unix_ms(),
-    );
-    assert!(matches!(
-        client.register_snapshot(late_record, Vec::new()).await,
-        Err(MetaError::Unavailable { .. })
-    ));
+    assert!(client.get_snapshot(cancelled.to_string()).await?.is_none());
 
     // Image build job lifecycle.
     let img_job = SnapshotId::generate();
