@@ -67,14 +67,9 @@ async fn main() -> anyhow::Result<()> {
     agentenv_observability::init_prometheus_recorder()?;
 
     let cli = ServerCli::parse();
-    let config_manager = if let Some(config_path) = cli.config.as_deref() {
-        agentenv::cfg::ConfigManager::init_global_from_path(config_path)?
-    } else {
-        agentenv::cfg::ConfigManager::init_global()?
-    };
-    let config = config_manager.config();
-
     if cli.migrate_database {
+        let config = agentenv::cfg::ConfigManager::load_unvalidated(cli.config.as_deref())?;
+        config.database.validate()?;
         match config.database.store_config()? {
             agentenv::cfg::MetadataStoreConfig::Embedded(db) => {
                 db.migrate().await?;
@@ -86,6 +81,13 @@ async fn main() -> anyhow::Result<()> {
         }
         return Ok(());
     }
+
+    let config_manager = if let Some(config_path) = cli.config.as_deref() {
+        agentenv::cfg::ConfigManager::init_global_from_path(config_path)?
+    } else {
+        agentenv::cfg::ConfigManager::init_global()?
+    };
+    let config = config_manager.config();
 
     if cli.setup_only {
         agentenv::setup::ensure_provisioning(config).await?;

@@ -863,7 +863,8 @@ mod tests {
                             if n == 0 {
                                 return Ok::<_, std::io::Error>(());
                             }
-                            if String::from_utf8_lossy(&buf[..n]).contains("/rpc/register_snapshot")
+                            if String::from_utf8_lossy(&buf[..n])
+                                .contains("/rpc/v1/register_snapshot")
                             {
                                 entered.notify_one();
                                 release.notified().await;

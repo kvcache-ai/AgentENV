@@ -40,7 +40,7 @@ impl fmt::Debug for MetadataStoreConfig {
 }
 
 /// Validates and trims a PostgreSQL connection URL (`postgres://` or `postgresql://`).
-pub fn validate_postgres_url(url: Option<&str>, missing_msg: &str) -> Result<String> {
+fn validate_postgres_url(url: Option<&str>, missing_msg: &str) -> Result<String> {
     let url = url.unwrap_or_default().trim();
     ensure!(!url.is_empty(), "{missing_msg}");
     ensure!(
@@ -87,11 +87,11 @@ impl fmt::Debug for DatabaseConfig {
 
 impl DatabaseConfig {
     pub(super) fn normalize(&mut self, home: &Path, config_dir: &Path) -> Result<()> {
-        if let Some(address) = self.meta_address.as_mut() {
-            *address = address.trim().to_string();
-        }
-        if let Some(url) = self.postgres_url.as_mut() {
-            *url = url.trim().to_string();
+        for field in [&mut self.meta_address, &mut self.postgres_url] {
+            *field = field
+                .take()
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty());
         }
         if self.meta_address.is_none() && self.backend == DatabaseBackend::Sqlite {
             ensure!(
@@ -103,7 +103,7 @@ impl DatabaseConfig {
         Ok(())
     }
 
-    pub(super) fn validate(&self) -> Result<()> {
+    pub fn validate(&self) -> Result<()> {
         let custom_sqlite = self.sqlite_path != Path::new(DEFAULT_SQLITE_PATH);
         if let Some(address) = self.meta_address.as_deref() {
             ensure!(

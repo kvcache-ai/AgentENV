@@ -52,6 +52,8 @@ pub fn run(args: Args) -> Result<()> {
 struct Row {
     #[tabled(rename = "SNAPSHOT ID")]
     snapshot_id: String,
+    #[tabled(rename = "TYPE")]
+    snapshot_type: String,
     #[tabled(rename = "NAMES")]
     names: String,
 }
@@ -66,6 +68,10 @@ fn list(client: &Client, sandbox_id: Option<&str>, format: Format) -> Result<()>
     let snapshots = client.list_snapshots(sandbox_id)?;
     output::render(format, &snapshots, |snapshot: &SnapshotInfo| Row {
         snapshot_id: snapshot.snapshot_id.clone(),
+        snapshot_type: snapshot
+            .snapshot_type
+            .clone()
+            .unwrap_or_else(|| "-".to_string()),
         names: if snapshot.names.is_empty() {
             "-".to_string()
         } else {

@@ -448,6 +448,7 @@ Snapshot storage/build configuration.
 | Key | Type | Default | Description |
 |-----|------|---------|-------------|
 | `local_root` | string | `"$AENV_HOME/snapshots"` | Manager-owned node-local snapshot artifact/cache root. Relative explicit paths are resolved against the config file directory. |
+| `local_cache_path` | string | unset | Deprecated `v0.2.6` alias for `local_root`. Honored when `local_root` is left at its default. |
 | `max_local_artifact_bytes` | integer | unset | Node-wide soft admission limit for retained snapshot artifacts, excluding cache. Counts allocated bytes once per inode. Capture requests scan before pausing the VM and reuse a successful result for 60 seconds; concurrent requests share the check. In-flight captures and the reuse window can exceed the limit. Failed scans also remain cached until the next check. Does not reserve capacity or block pause/resume. |
 | `repository_backend` | string | `"posix_fs"` | Snapshot repository backend. Supported values: `"posix_fs"` and `"oss"` |
 | `p2p_enabled` | boolean | `true` | When enabled, the snapshot manager publishes committed snapshots to the P2P transport and attempts to resolve from it before falling back to the repository backend. |
@@ -455,6 +456,7 @@ Snapshot storage/build configuration.
 Environment variable overrides:
 
 - `AENV_SNAPSHOT_LOCAL_ROOT`
+- `AENV_SNAPSHOT_LOCAL_CACHE_PATH` (deprecated alias for `AENV_SNAPSHOT_LOCAL_ROOT`)
 - `AENV_SNAPSHOT_MAX_LOCAL_ARTIFACT_BYTES`
 
 ## `[snapshot.image_publish]`
@@ -480,9 +482,10 @@ and `[template_build]` were removed from the configuration schema.
 | `algorithm` | string | `"lz4"` | Compression algorithm: `lz4`, `zstd`, or `qpl`. `qpl` (Intel QPL / IAA) requires a build with the `qpl` feature on x86_64; startup fails otherwise. |
 | `workers` | integer | `1` | Number of blocking threads used to compress 4 KiB blocks within a layer. `1` is sequential; higher values run in parallel without changing the output layout. Clamped to 64. |
 
-Known impact: compressed layers are recorded without a layer uuid (ZFile
-layers carry no LSMT uuid), so P2P uuid-keyed acceleration does not apply to
-them. Snapshot P2P publication also skips digest-keyed advertisements for
+Known impact: compressed layers preserve any non-nil LSMT layer UUID (while
+layers originally written without a UUID remain `uuid = None`), so P2P
+UUID-keyed acceleration still applies to compressed layers that carry a
+committed UUID. Snapshot P2P publication skips digest-keyed advertisements for
 local raw layers whose digest is absent from the committed record — the
 record names the compressed bytes, so the raw digest key would never be
 looked up by consumers.

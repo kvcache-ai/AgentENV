@@ -9,7 +9,7 @@ use async_trait::async_trait;
 
 use super::store::{delete_snapshot_artifacts, read_snapshot_content};
 use crate::cfg::{AppConfig, MetadataStoreConfig};
-use crate::repository::Repository;
+use crate::repository::{Repository, RepositoryError};
 
 /// Opens the configured metadata service for a Node, applying embedded SQLite
 /// migrations when needed and wiring [`SnapshotGcStorage`] for embedded servers.
@@ -50,10 +50,22 @@ impl SnapshotGcStorage {
 impl GcStorage for SnapshotGcStorage {
     async fn delete_snapshot(&self, id: &SnapshotId) -> anyhow::Result<()> {
         let repo = self.0.as_ref();
-        let publications = read_snapshot_content(repo, id)
-            .await?
-            .map(|(_, manifest)| manifest.disk_publications)
-            .unwrap_or_default();
+        let publications = match read_snapshot_content(repo, id).await {
+            Ok(Some((_, manifest))) => manifest.disk_publications,
+            Ok(None) => Vec::new(),
+            Err(RepositoryError::Backend {
+                source: Some(source),
+                ..
+            }) if source.is::<serde_json::Error>() => {
+                tracing::warn!(
+                    snapshot_id = %id,
+                    error = %source,
+                    "retired snapshot.json is corrupt; deleting snapshot blobs anyway"
+                );
+                Vec::new()
+            }
+            Err(error) => return Err(error.into()),
+        };
         Ok(delete_snapshot_artifacts(repo, id, &publications).await?)
     }
 

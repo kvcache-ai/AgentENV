@@ -144,9 +144,10 @@ Images are referenced by the SHA256 of its canonical OverlayBD
 image description (`sha256:...`), rather than its original OCI manifest digest.
 The description binds the ordered layer digests, platform, and OCI runtime
 configuration, including entrypoint, command, environment, and healthcheck.
-Descriptions live at `images/descriptions/{digest}.json`; layer data uses the
-same content-addressed managed-layer storage as snapshots. Node-local paths are
-materialized on resolution and are not part of the image identity.
+Image descriptions and tags are stored in the shared SQL metadata database
+(`images` and `image_tags`), while layer data uses the same content-addressed
+managed-layer storage as snapshots. Node-local paths are materialized on
+resolution and are not part of the image identity.
 
 Builders and runtime nodes must use the same repository. Every compatible node
 with repository access can resolve an image independently of the build node's
@@ -178,12 +179,12 @@ namespace by its full name, such as `docker.io/aenv/app:v1`.
 
 Tags belong to their image name, like template tags. A build points the tag in
 `--name NAME:TAG` and every `--tag TAG` at its image, or `latest` if neither is
-given. Tags live at `images/tags/{name}/{tag}.json` in the shared repository.
+given. Tags are stored in the shared SQL `image_tags` table.
 
 A tag resolves to its digest when a sandbox, volume, or template build uses it.
 Sandboxes, snapshots, and node caches record only the digest, so moving a tag
-later does not change existing workloads. Each tag resolution reads one more
-repository object than a digest reference.
+later does not change existing workloads. Each tag resolution performs a SQL
+lookup to map the tag to its image digest.
 
 ### Published copies of pulled images
 
@@ -222,9 +223,8 @@ Images pulled with `fromImageRegistry` credentials, OverlayBD-native images
 and referrers, the Dockerfile builder image, references pinned by digest, and
 registries with a port are not published; `aenv pull --image` rejects them.
 Set `publish_pulled_images = false` to disable background publication. There
-is no API to
-remove published copies; delete `images/tags/<host>/...` and the matching
-`images/descriptions/` entries in the repository by hand.
+is currently no supported API or manual file-deletion procedure to remove
+published image descriptions or tags from the SQL catalog.
 
 ## Compose projects
 
