@@ -564,7 +564,7 @@ impl ApiImpl {
                     Box::pin(self.publish_built_image(&build_id, &name, &tags, &resolved)).await?;
                 }
                 BuildTarget::Template { alias, resources } => {
-                    let context = CommandContext::from(resolved.base_context);
+                    let context = resolved.base_context;
                     let (start, ready) =
                         build_startup_commands(&request, &context, resolved.raw_config.as_ref())?;
                     let mut spec = TemplateBuildSpec::new()
@@ -993,9 +993,9 @@ impl ApiImpl {
         match self.volume_manager.get(cache).await {
             Ok(volume) => {
                 cache_ready &= volume.status == VolumeStatus::Ready;
-                self.volume_manager
-                    .replace_owner_for(id, None, &[volume.id])
-                    .await?;
+                if volume.reserved_by_sandbox_id.as_deref() == Some(id) {
+                    self.volume_manager.release_for(id, &[volume.id]).await?;
+                }
             }
             Err(VolumeError::NotFound(_)) if !had_sandbox => {}
             Err(error) => return Err(error.into()),
@@ -1006,7 +1006,7 @@ impl ApiImpl {
     async fn fork_build_cache(&self, id: &str, work_name: &str) -> Result<VolumeRecord> {
         let size = ConfigManager::global_config().template_build.cache_size_mb;
         let source = match self.volume_manager.get(BUILD_CACHE_VOLUME).await {
-            Ok(seed) if seed.mode == VolumeMode::ReadOnly && seed.size_mb == size => Some(seed.id),
+            Ok(seed) if seed.mode == VolumeMode::ReadOnly && seed.size_mb == size => Some(seed),
             Ok(_) => {
                 warn!(build_id = id, "cache seed is incompatible with the configured builder; starting with an empty cache");
                 None
@@ -1017,10 +1017,11 @@ impl ApiImpl {
                 None
             }
         };
-        if let Some(seed_id) = source {
+        if let Some(seed) = source {
+            let seed_id = seed.id.clone();
             match self
                 .volume_manager
-                .create_reserved(work_name.to_owned(), Some(seed_id.clone()), size, id)
+                .create_reserved(work_name.to_owned(), Some(seed), size, id)
                 .await
             {
                 Ok(volume) => {

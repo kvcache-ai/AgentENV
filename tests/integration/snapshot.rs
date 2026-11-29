@@ -75,31 +75,32 @@ async fn publish_captured_snapshot_for_test(
     source_sandbox_id: SandboxId,
     captured_snapshot: std::sync::Arc<agentenv::snapshot::SnapshotHandle>,
 ) -> Result<SnapshotRecord> {
-    Ok(agentenv::sandbox::publish_captured(
-        snapshot_manager,
-        captured_snapshot,
-        agentenv::snapshot::SnapshotPlacement::Distributed,
-        Some(SnapshotAlias::parse(alias)?),
-        agentenv::snapshot::SnapshotConfig {
-            source: SnapshotSource::Sandbox {
-                source_sandbox_id: source_sandbox_id.to_string(),
-                source_sandbox_metadata: None,
+    Ok(snapshot_manager
+        .publish_snapshot(
+            captured_snapshot,
+            agentenv::snapshot::SnapshotPlacement::Distributed,
+            Some(SnapshotAlias::parse(alias)?),
+            agentenv::snapshot::SnapshotConfig {
+                source: SnapshotSource::Sandbox {
+                    source_sandbox_id: source_sandbox_id.to_string(),
+                    source_sandbox_metadata: None,
+                },
+                context: agentenv::snapshot::CommandContext::default(),
+                startup: None,
+                resources: SandboxResources {
+                    cpu_count: 1,
+                    memory_mib: 128,
+                    disk_size_mib: 0,
+                },
+                runtime_versions: sample_runtime_versions(),
+                virtualization_mode: agentenv::cfg::ConfigManager::global_config()
+                    .virtualization_mode,
+                image_configs: agentenv::types::ImageConfigs::new(),
+                volume_snapshots: Vec::new(),
+                custom_extension_params: None,
             },
-            context: agentenv::snapshot::CommandContext::default(),
-            startup: None,
-            resources: SandboxResources {
-                cpu_count: 1,
-                memory_mib: 128,
-                disk_size_mib: 0,
-            },
-            runtime_versions: sample_runtime_versions(),
-            virtualization_mode: agentenv::cfg::ConfigManager::global_config().virtualization_mode,
-            image_configs: agentenv::types::ImageConfigs::new(),
-            volume_snapshots: Vec::new(),
-            custom_extension_params: None,
-        },
-    )
-    .await?)
+        )
+        .await?)
 }
 
 struct DeterministicRng {
@@ -484,14 +485,9 @@ async fn local_snapshot_child_survives_source_deletion_and_temporal_resume() -> 
         memory_mib: 128,
         disk_size_mib: 0,
     };
-    let local = agentenv::sandbox::publish_captured(
-        &snapshot_manager,
-        captured,
-        SnapshotPlacement::Local,
-        None,
-        config,
-    )
-    .await?;
+    let local = snapshot_manager
+        .publish_snapshot(captured, SnapshotPlacement::Local, None, config)
+        .await?;
     source.stop().await?;
     drop(source);
 
@@ -499,8 +495,7 @@ async fn local_snapshot_child_survives_source_deletion_and_temporal_resume() -> 
     let local_root = runnable
         .manifest
         .runtime_manifest()
-        .vm_state
-        .path
+        .vm_state_path
         .parent()
         .context("Local snapshot root")?
         .to_path_buf();
@@ -590,14 +585,9 @@ async fn promoted_snapshot_launches_on_another_owner_and_preserves_local_child()
         memory_mib: 128,
         disk_size_mib: 0,
     };
-    let record = agentenv::sandbox::publish_captured(
-        &manager,
-        captured,
-        SnapshotPlacement::Local,
-        None,
-        config,
-    )
-    .await?;
+    let record = manager
+        .publish_snapshot(captured, SnapshotPlacement::Local, None, config)
+        .await?;
     let runnable = manager.resolve_runnable(record.clone()).await?;
     let launch = SandboxLaunchConfig {
         sandbox_id: SandboxId::new(),

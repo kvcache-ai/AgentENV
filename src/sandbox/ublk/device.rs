@@ -33,70 +33,43 @@ pub(crate) struct PackRecordingWindow {
 }
 
 #[derive(Clone, Debug)]
-pub(crate) enum UblkCreateSpec {
-    Overlaybd {
-        image_config: PathBuf,
-        global_config: PathBuf,
-        read_only_upper: bool,
-    },
+pub(crate) struct UblkCreateSpec {
+    pub(crate) image_config: PathBuf,
+    pub(crate) global_config: PathBuf,
+    pub(crate) read_only_upper: bool,
 }
 
 /// Configuration for spawning the `uvm-ublk-daemon` process.
-pub struct UblkDaemonConfig {
-    pub daemon_binary: PathBuf,
-    pub socket_path: PathBuf,
-    pub global_config: PathBuf,
-    /// OverlayBD global config used by the daemon only for overlaybd-resize.
-    pub resize_global_config: PathBuf,
-    pub app_config: Option<PathBuf>,
-    /// Log file path for the daemon. If `None`, the daemon logs to stderr.
-    pub log_file: Option<PathBuf>,
-    /// HTTP listen address for daemon metrics. Empty string disables it.
-    pub metrics_listen_addr: String,
-    /// Pool configuration. If `Some`, the daemon will enable warm pooling.
-    pub pool_config: Option<uvm_ublk_daemon::PoolConfig>,
-    /// Local HTTP endpoint used by the daemon to notify P2P layer publication.
-    pub p2p_publish_url: Option<String>,
-    /// Replace the daemon and recover its devices when it exits unexpectedly.
-    pub recovery_enabled: bool,
-    /// QPL job pool size passed to the daemon.
-    pub qpl_job_pool_size: usize,
-    /// Whether the daemon's QPL hardware decompression skips bounce buffers.
-    pub qpl_direct_decompress: bool,
-}
+pub type UblkDaemonConfig = UblkDaemonSpawnConfig;
 
-impl UblkDaemonConfig {
-    /// Resolve daemon configuration from the application config.
-    ///
-    /// Returns `Err` if the daemon binary cannot be found (fail-fast).
-    pub fn from_app_config(config: &crate::cfg::AppConfig) -> Result<Self> {
-        let ublk = &config.ublk;
-        let daemon_binary = ublk.daemon_binary_path.clone().ok_or_else(|| {
-            anyhow!(
-                "ublk daemon binary not found; \
-                 set ublk.daemon_binary_path in config"
-            )
-        })?;
+/// Resolve daemon configuration from the application config.
+///
+/// Returns `Err` if the daemon binary cannot be found (fail-fast).
+fn daemon_spawn_config_from_app_config(config: &crate::cfg::AppConfig) -> Result<UblkDaemonConfig> {
+    let ublk = &config.ublk;
+    let binary_path = ublk.daemon_binary_path.clone().ok_or_else(|| {
+        anyhow!(
+            "ublk daemon binary not found; \
+             set ublk.daemon_binary_path in config"
+        )
+    })?;
 
-        let pool_config = config.block_pool_config();
-
-        Ok(Self {
-            daemon_binary,
-            socket_path: ublk.daemon_socket_path.clone(),
-            global_config: ublk.overlaybd.global_config_path.clone(),
-            resize_global_config: config.resolved_overlaybd_resize_global_config_path(),
-            app_config: crate::cfg::ConfigManager::global()
-                .config_path()
-                .map(PathBuf::from),
-            log_file: ublk.daemon_log_path.clone(),
-            metrics_listen_addr: ublk.daemon_metrics_listen_addr.clone(),
-            pool_config,
-            p2p_publish_url: None,
-            recovery_enabled: ublk.recovery_enabled,
-            qpl_job_pool_size: config.qpl.ublk_daemon_job_pool_size,
-            qpl_direct_decompress: config.qpl.direct_decompress,
-        })
-    }
+    Ok(UblkDaemonSpawnConfig {
+        binary_path,
+        socket_path: ublk.daemon_socket_path.clone(),
+        global_config: ublk.overlaybd.global_config_path.clone(),
+        resize_global_config: config.resolved_overlaybd_resize_global_config_path(),
+        app_config: crate::cfg::ConfigManager::global()
+            .config_path()
+            .map(PathBuf::from),
+        log_file: ublk.daemon_log_path.clone(),
+        metrics_listen_addr: ublk.daemon_metrics_listen_addr.clone(),
+        pool_config: config.block_pool_config(),
+        p2p_publish_url: None,
+        recovery_enabled: ublk.recovery_enabled,
+        qpl_job_pool_size: Some(config.qpl.ublk_daemon_job_pool_size),
+        qpl_direct_decompress: Some(config.qpl.direct_decompress),
+    })
 }
 
 /// Global ublk device manager.
@@ -150,21 +123,7 @@ impl UblkDeviceManager {
                 let (client, pool_enabled) = match config {
                     Some(cfg) => {
                         let pool_enabled = cfg.pool_config.is_some();
-                        let client = UblkDaemonClient::new(UblkDaemonSpawnConfig {
-                            binary_path: &cfg.daemon_binary,
-                            socket_path: cfg.socket_path,
-                            global_config: &cfg.global_config,
-                            resize_global_config: &cfg.resize_global_config,
-                            app_config: cfg.app_config.as_deref(),
-                            log_file: cfg.log_file.as_deref(),
-                            metrics_listen_addr: &cfg.metrics_listen_addr,
-                            pool_config: cfg.pool_config.as_ref(),
-                            p2p_publish_url: cfg.p2p_publish_url.as_deref(),
-                            recovery_enabled: cfg.recovery_enabled,
-                            qpl_job_pool_size: Some(cfg.qpl_job_pool_size),
-                            qpl_direct_decompress: Some(cfg.qpl_direct_decompress),
-                        })
-                        .await?;
+                        let client = UblkDaemonClient::new(cfg).await?;
                         (Some(client), pool_enabled)
                     }
                     None => (None, false),
@@ -179,7 +138,7 @@ impl UblkDeviceManager {
     ///
     /// Returns an error if the daemon binary cannot be found.
     pub async fn init_global_from_config(config: &crate::cfg::AppConfig) -> Result<()> {
-        Self::init_global(Some(UblkDaemonConfig::from_app_config(config)?)).await?;
+        Self::init_global(Some(daemon_spawn_config_from_app_config(config)?)).await?;
         Ok(())
     }
 
@@ -188,7 +147,7 @@ impl UblkDeviceManager {
         config: &crate::cfg::AppConfig,
         p2p_publish_url: Option<&str>,
     ) -> Result<()> {
-        let mut daemon_config = UblkDaemonConfig::from_app_config(config)?;
+        let mut daemon_config = daemon_spawn_config_from_app_config(config)?;
         daemon_config.p2p_publish_url = p2p_publish_url.map(|s| s.to_string());
         Self::init_global(Some(daemon_config)).await?;
         Ok(())
@@ -272,16 +231,14 @@ impl UblkDeviceManager {
         debug!(?spec, "creating ublk device via daemon");
 
         let mut metric = MetricGuard::operation(UBLK_OPERATION_DURATION, "create_raw_overlaybd");
-        let created = match spec {
-            UblkCreateSpec::Overlaybd {
-                image_config,
-                global_config,
-                read_only_upper,
-            } => client
-                .create_overlaybd_with_upper_access(image_config, global_config, *read_only_upper)
-                .await
-                .context("create overlaybd device via daemon"),
-        };
+        let created = client
+            .create_overlaybd_with_upper_access(
+                &spec.image_config,
+                &spec.global_config,
+                spec.read_only_upper,
+            )
+            .await
+            .context("create overlaybd device via daemon");
         metric.finish(&created);
 
         let (dev_id, device_path) = created?;
@@ -404,7 +361,7 @@ impl UblkDeviceManager {
                 device_path,
             }
         } else {
-            self.create_raw_overlaybd_device(&UblkCreateSpec::Overlaybd {
+            self.create_raw_overlaybd_device(&UblkCreateSpec {
                 image_config: image_config.to_path_buf(),
                 global_config: global_config.to_path_buf(),
                 read_only_upper: false,
@@ -484,11 +441,16 @@ impl UblkDeviceManager {
         image: &overlaybd::config::ImageConfig,
         global_config: &Path,
         output_path: &Path,
-        mode: overlaybd::config::OverlaybdCompactOutput,
         compute_digest: bool,
     ) -> Result<overlaybd::layer::LayerFile> {
         self.require_client()?
-            .compact_layers(image, global_config, output_path, mode, compute_digest)
+            .compact_layers(
+                image,
+                global_config,
+                output_path,
+                overlaybd::config::OverlaybdCompactOutput::Raw,
+                compute_digest,
+            )
             .await
     }
 
@@ -610,7 +572,7 @@ impl UblkDeviceManager {
         virtual_size: Option<u64>,
         source_snapshot: Option<Arc<SnapshotHandle>>,
     ) -> Result<SharedReadOnlyDevice> {
-        let UblkCreateSpec::Overlaybd {
+        let UblkCreateSpec {
             image_config,
             global_config,
             read_only_upper,
@@ -855,10 +817,6 @@ impl SharedReadOnlyDevice {
         Arc::as_ptr(&self.inner) as usize
     }
 
-    pub fn image_config_path(&self) -> &Path {
-        &self.inner.image_config_key.0
-    }
-
     pub(crate) fn opened_image_config_path(&self) -> &Path {
         &self.inner.opened_image_config_path
     }
@@ -987,7 +945,7 @@ mod tests {
             .unwrap();
         });
         let manager = UblkDeviceManager::new(Some(UblkDaemonClient::new_for_test(socket)), true);
-        let mut spec = UblkCreateSpec::Overlaybd {
+        let mut spec = UblkCreateSpec {
             image_config: alias,
             global_config: dir.path().join("global.json"),
             read_only_upper: true,
@@ -1002,8 +960,7 @@ mod tests {
             device.canonical_image_config_path(),
             config.canonicalize().unwrap()
         );
-        let UblkCreateSpec::Overlaybd { image_config, .. } = &mut spec;
-        *image_config = config;
+        spec.image_config = config;
         let reused = manager
             .get_or_create_shared_mem(&spec, 4096, None)
             .await

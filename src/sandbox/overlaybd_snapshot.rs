@@ -8,7 +8,6 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 
 use anyhow::{ensure, Context, Result};
-use overlaybd::config::OverlaybdCompactOutput;
 use overlaybd::layer::LayerFile;
 use tracing::warn;
 
@@ -18,7 +17,7 @@ use crate::layer::{
 };
 use crate::sandbox::ublk::{OverlaybdRuntimeHandle, UblkDeviceManager};
 use crate::sandbox::SandboxCaptureError;
-use crate::snapshot::SnapshotRootfsArtifacts;
+use crate::snapshot::SnapshotImageArtifacts;
 
 /// Base budget for runtime-owned lowers, reduced by one per four stable lowers.
 /// This is a compaction threshold, not a limit on the total lower count.
@@ -164,7 +163,6 @@ pub(super) async fn rewrite_lowers_with_runtime_roots(
     appended_layer: Option<LayerFile>,
     compaction_output_name: &'static str,
     runtime_owned_roots: &[PathBuf],
-    compaction_output: OverlaybdCompactOutput,
     compute_digest: bool,
 ) -> Result<(LayerChain, bool)> {
     let range =
@@ -187,7 +185,6 @@ pub(super) async fn rewrite_lowers_with_runtime_roots(
                 &image,
                 overlaybd_global_config_path,
                 &output_dir.join(compaction_output_name),
-                compaction_output,
                 compute_digest,
             )
             .await?;
@@ -234,7 +231,7 @@ pub(super) async fn capture_disk_snapshot(
     kind: &'static str,
     owned_roots: &[PathBuf],
     compute_digest: bool,
-) -> Result<SnapshotRootfsArtifacts> {
+) -> Result<SnapshotImageArtifacts> {
     let layers = &mut runtime.layers;
     let live_runtime_image_config_path = &runtime.image_config_path;
     let roots = runtime_owned_roots_for_live_config(owned_roots, live_runtime_image_config_path);
@@ -269,11 +266,10 @@ pub(super) async fn capture_disk_snapshot(
         None,
         MANAGED_BASE_LAYER_FILE,
         &roots,
-        OverlaybdCompactOutput::Raw,
         compute_digest,
     )
     .await?;
-    Ok(SnapshotRootfsArtifacts {
+    Ok(SnapshotImageArtifacts {
         image_config_path: output_dir.join("image.json"),
         layers,
         virtual_size: runtime.actual_virtual_size,
@@ -366,7 +362,6 @@ mod tests {
             None,
             MANAGED_BASE_LAYER_FILE,
             &[sandbox],
-            OverlaybdCompactOutput::Raw,
             false,
         )
         .await
@@ -478,7 +473,6 @@ mod tests {
             None,
             MANAGED_BASE_LAYER_FILE,
             &[runtime],
-            OverlaybdCompactOutput::Raw,
             false,
         )
         .await
@@ -516,7 +510,6 @@ mod tests {
             Some(LayerFile::dense(path.clone(), Uuid::nil(), None)),
             "compacted.commit",
             &[],
-            OverlaybdCompactOutput::Raw,
             false,
         )
         .await
@@ -570,7 +563,6 @@ mod tests {
             None,
             MANAGED_BASE_LAYER_FILE,
             &runtime_owned_roots,
-            OverlaybdCompactOutput::Raw,
             false,
         )
         .await
@@ -661,7 +653,6 @@ mod tests {
             None,
             MANAGED_BASE_LAYER_FILE,
             &runtime_owned_roots,
-            OverlaybdCompactOutput::Raw,
             false,
         )
         .await

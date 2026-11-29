@@ -10,12 +10,11 @@ use super::regctl::Regctl;
 use super::target::{
     resolve_snapshot_image_target, snapshot_managed_publication_for_target, SnapshotImageTarget,
 };
-use crate::cfg::ConfigManager;
 use crate::digest;
 use crate::layer::{LayerRef, ManagedLayerRef};
 use crate::repository::{
     layer_chain_for_refs, open_from_config as open_repository_from_config, BlobKey, BlobLocation,
-    LayerRole, Repository, RepositoryError, RepositoryResult,
+    Repository, RepositoryError, RepositoryResult,
 };
 use crate::snapshot::acr::{
     build_oci_image_manifest, host_architecture_for_oci, snapshot_oci_config_blob, OciDescriptor,
@@ -42,9 +41,9 @@ fn layer_digest_size(layer: &LayerRef) -> (&str, u64) {
 
 /// Orchestrates committed-snapshot rootfs image export.
 pub struct SnapshotImageService {
-    meta: Option<agentenv_metadata::MetaClient>,
+    meta: agentenv_metadata::MetaClient,
     repository: Arc<dyn Repository>,
-    pins: Option<crate::metadata::NodePins>,
+    pins: crate::metadata::NodePins,
     regctl: Regctl,
 }
 
@@ -58,27 +57,10 @@ impl SnapshotImageService {
         let repository = open_repository_from_config(config)?;
         let pins = crate::metadata::NodePins::ephemeral(meta.clone(), "aenv-snapshot");
         Ok(Self {
-            meta: Some(meta),
+            meta,
             repository,
-            pins: Some(pins),
+            pins,
             regctl: Regctl::new(config.resolved_regctl_binary()),
-        })
-    }
-
-    /// Builds the service from the global config, intentionally skipping the
-    /// node-runtime resolver, artifact cache, layer store, and P2P machinery.
-    pub fn from_global_config(
-        meta: agentenv_metadata::MetaClient,
-        regctl_binary: impl Into<PathBuf>,
-    ) -> anyhow::Result<Self> {
-        let config = ConfigManager::global_config();
-        let repository = open_repository_from_config(config)?;
-        let pins = crate::metadata::NodePins::ephemeral(meta.clone(), "aenv-snapshot");
-        Ok(Self {
-            meta: Some(meta),
-            repository,
-            pins: Some(pins),
-            regctl: Regctl::new(regctl_binary),
         })
     }
 
@@ -95,8 +77,7 @@ impl SnapshotImageService {
                 reason: format!("snapshot '{}' has no committed images", record.id),
             })?;
         let layers = Self::selected_layers(manifest, image_index)?;
-        let mut image = layer_chain_for_refs(self.repository.as_ref(), layers, LayerRole::Rootfs)?
-            .to_runtime_config();
+        let mut image = layer_chain_for_refs(self.repository.as_ref(), layers)?.to_runtime_config();
         image.download_override = Some(DownloadConfig {
             enable: false,
             ..Default::default()
@@ -113,13 +94,7 @@ impl SnapshotImageService {
         &self,
         reference: &str,
     ) -> RepositoryResult<crate::snapshot::SnapshotRecord> {
-        let meta = self
-            .meta
-            .as_ref()
-            .ok_or_else(|| RepositoryError::Unsupported {
-                feature: "snapshot catalog lookup".to_owned(),
-            })?;
-        crate::snapshot::store::get_snapshot(meta, self.repository.as_ref(), reference)
+        crate::snapshot::store::get_snapshot(&self.meta, self.repository.as_ref(), reference)
             .await?
             .ok_or_else(|| RepositoryError::SnapshotNotFound {
                 lookup: reference.to_owned(),
@@ -150,15 +125,11 @@ impl SnapshotImageService {
             config.image_configs = crate::types::ImageConfigs::new();
             config.context = crate::snapshot::CommandContext::default();
         }
-        if let Some(pins) = &self.pins {
-            pins.pin_snapshot(&record.id).await?;
-        }
+        self.pins.pin_snapshot(&record.id).await?;
         let result = self
             .publish_committed_rootfs(&record.id, &config, &selected, target_repository, tag)
             .await;
-        if let Some(pins) = &self.pins {
-            pins.unpin_snapshot_and_wait(&record.id).await;
-        }
+        self.pins.unpin_snapshot_and_wait(&record.id).await;
         result
     }
 
@@ -333,10 +304,7 @@ impl SnapshotImageService {
         layer: &ManagedLayerRef,
         tempdir: &Path,
     ) -> RepositoryResult<PathBuf> {
-        let key = BlobKey::Layer {
-            digest: layer.digest.clone(),
-            role: LayerRole::Rootfs,
-        };
+        let key = BlobKey::Layer(layer.digest.clone());
         match self.repository.locate_blob(&key)? {
             BlobLocation::Local(path) => {
                 let metadata = tokio::fs::metadata(&path).await.map_err(|error| {
@@ -394,10 +362,7 @@ impl SnapshotImageService {
 
 #[cfg(test)]
 fn rootfs_layer_key(digest: &str) -> BlobKey {
-    BlobKey::Layer {
-        digest: digest.to_owned(),
-        role: LayerRole::Rootfs,
-    }
+    BlobKey::Layer(digest.to_owned())
 }
 
 /// Writes one regctl payload file (config or manifest JSON) into `tempdir`.
@@ -436,14 +401,23 @@ mod tests {
     const CROSS_URL: &str = "https://other.example/v2/team/app/blobs";
     const LEGACY_URL: &str = "https://reg.example/v2/legacy/app/blobs";
 
-    fn posix_service(root: PathBuf, regctl: impl Into<PathBuf>) -> SnapshotImageService {
+    async fn posix_service(
+        dir: &Path,
+        root: PathBuf,
+        regctl: impl Into<PathBuf>,
+    ) -> (agentenv_metadata::MetaServer, SnapshotImageService) {
         let repository: Arc<dyn Repository> = Arc::new(PosixFsRepository::new(root));
-        SnapshotImageService {
-            meta: None,
-            repository,
-            pins: None,
-            regctl: Regctl::new(regctl),
-        }
+        let (server, meta) = test_metadata(dir, Arc::clone(&repository)).await;
+        let pins = crate::metadata::NodePins::ephemeral(meta.clone(), "aenv-snapshot-test");
+        (
+            server,
+            SnapshotImageService {
+                meta,
+                repository,
+                pins,
+                regctl: Regctl::new(regctl),
+            },
+        )
     }
 
     fn seed_posix_layer(root: &Path, digest: &str, bytes: &[u8]) -> PathBuf {
@@ -498,14 +472,14 @@ mod tests {
             source_sandbox_metadata: None,
         };
         let lookup = uncommitted.id.to_string();
-        crate::snapshot::store::commit_local(&meta, repository.as_ref(), uncommitted)
+        crate::snapshot::store::commit_local(&meta, uncommitted)
             .await
             .unwrap();
         let pins = crate::metadata::NodePins::ephemeral(meta.clone(), "test-export");
         let service = SnapshotImageService {
-            meta: Some(meta),
+            meta,
             repository,
-            pins: Some(pins),
+            pins,
             regctl: Regctl::new("/nonexistent/regctl"),
         };
 
@@ -526,7 +500,8 @@ mod tests {
     async fn canonical_legacy_publication_uses_registry_truth() {
         let dir = TempDir::new().unwrap();
         let root = dir.path().join("repository");
-        let service = posix_service(root.clone(), install_fake_regctl(dir.path()));
+        let (_server, service) =
+            posix_service(dir.path(), root.clone(), install_fake_regctl(dir.path())).await;
         let snapshot_id = SnapshotId::generate();
         let publication = publication(rootfs_snapshot_image_tag(&snapshot_id), LEGACY_URL);
         let layer = managed_ref(b"managed bytes");
@@ -558,10 +533,12 @@ mod tests {
     #[tokio::test]
     async fn explicit_target_publishes_mixed_stack_end_to_end() {
         let dir = TempDir::new().unwrap();
-        let service = posix_service(
+        let (_server, service) = posix_service(
+            dir.path(),
             dir.path().join("repository"),
             install_fake_regctl(dir.path()),
-        );
+        )
+        .await;
         let layers = vec![
             external_ref(b"same-registry layer", SRC_URL),
             managed_ref(b"managed local layer"),
@@ -647,10 +624,12 @@ mod tests {
     #[tokio::test]
     async fn republish_is_reused_and_conflicting_ref_is_rejected() {
         let dir = TempDir::new().unwrap();
-        let service = posix_service(
+        let (_server, service) = posix_service(
+            dir.path(),
             dir.path().join("repository"),
             install_fake_regctl(dir.path()),
-        );
+        )
+        .await;
         let layer = managed_ref(b"managed layer bytes");
         let root = dir.path().join("repository");
         seed_posix_layer(&root, layer_digest_size(&layer).0, b"managed layer bytes");

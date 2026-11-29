@@ -145,10 +145,19 @@ impl<'a> Sweep<'a> {
                 .reap_released_heads(&mut cursor.after_head, limit)
                 .await?;
         }
+        sweep.purge_released_pins().await?;
         if let Some(error) = sweep.first_error {
             return Err(error);
         }
         Ok(sweep.report)
+    }
+
+    async fn purge_released_pins(&mut self) -> Result<()> {
+        let mut tx = self.conn.begin().await?;
+        tx.execute(Sql::new("DELETE FROM gc_pins WHERE released = TRUE"))
+            .await?;
+        tx.commit("purge released gc pins").await?;
+        Ok(())
     }
 
     fn paged_uuid_query(base: &str, order_col: &str, after: Option<Uuid>, limit: usize) -> Sql {

@@ -1,7 +1,6 @@
 use anyhow::{bail, Context, Result};
 use arc_swap::{ArcSwap, ArcSwapOption};
 use async_trait::async_trait;
-use clap::Args;
 use overlaybd::image_file::ImageFile;
 use overlaybd::image_service::ImageService;
 use overlaybd::virtual_file::{IoCtx, VirtualFile};
@@ -37,16 +36,6 @@ impl TargetState {
     }
 }
 
-#[derive(Debug, Clone, Args)]
-pub struct OverlaybdTargetConfig {
-    /// Path to overlaybd global config json.
-    #[arg(long)]
-    pub global_config: PathBuf,
-    /// Path to overlaybd image config json.
-    #[arg(long)]
-    pub image_config: PathBuf,
-}
-
 pub struct OverlaybdTarget {
     state: ArcSwap<TargetState>,
     recorder: ArcSwapOption<StartupPackRecorder>,
@@ -68,10 +57,6 @@ impl fmt::Debug for OverlaybdTarget {
 }
 
 impl OverlaybdTarget {
-    pub async fn from_config(config: &OverlaybdTargetConfig) -> Result<Self> {
-        Self::open(&config.global_config, &config.image_config).await
-    }
-
     pub async fn open(
         global_config_path: impl AsRef<Path>,
         image_config_path: impl AsRef<Path>,

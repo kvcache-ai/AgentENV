@@ -41,7 +41,7 @@ pub use snapshot::{
     CommandContext, CommittedAttachedDrive, MemoryStartupPackInfo, PersistedDiskImagePublication,
     SnapshotAlias, SnapshotConfig, SnapshotId, SnapshotListFilter, SnapshotManifest,
     SnapshotPlacement, SnapshotRecord, SnapshotRuntimeVersions, SnapshotSource, SnapshotSourceKind,
-    SnapshotVolume, StartupCommand, LAYERS_DIR,
+    SnapshotVolume, StartupCommand, FIRECRACKER_BACKEND, LAYERS_DIR,
 };
 pub use volume::{
     is_valid_volume_component, VolumeLeaseOp, VolumeMode, VolumeRecord, VolumeStatus,

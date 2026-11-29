@@ -17,7 +17,7 @@ use tokio::sync::oneshot;
 use uvm_ublk_daemon::protocol::{recv_message, send_message, DaemonRequest, DaemonResponse};
 use uvm_ublk_daemon::{
     CreateOverlaybdRuntimeDeviceRequest, InvalidRequestError, RestackSnapshotTerminalFailure,
-    SourceStateStrategy, UblkDaemonClient,
+    UblkDaemonClient,
 };
 
 // ════════════════════════════════════════════════════════════════════════════
@@ -228,7 +228,6 @@ mod client_tests {
                 requested_virtual_size,
                 known_source_virtual_size,
                 allow_shrink,
-                source_state_strategy,
             } => {
                 assert_eq!(*image, expected_image);
                 assert_eq!(source_root, PathBuf::from("/src"));
@@ -239,7 +238,6 @@ mod client_tests {
                 assert_eq!(requested_virtual_size, None);
                 assert_eq!(known_source_virtual_size, Some(8192));
                 assert!(!allow_shrink);
-                assert_eq!(source_state_strategy, SourceStateStrategy::Reuse);
                 DaemonResponse::OverlaybdRuntimeDeviceCreated {
                     dev_id: 11,
                     device_path: PathBuf::from("/dev/ublkb11"),
@@ -449,7 +447,6 @@ mod client_tests {
                     }
                 }
                 DaemonRequest::ReleaseOverlaybd { .. } => DaemonResponse::Released,
-                DaemonRequest::UpdateSize { .. } => DaemonResponse::SizeUpdated,
                 DaemonRequest::NotifySandboxReady { .. } => DaemonResponse::Ok,
                 DaemonRequest::StartPackRecording { .. } => DaemonResponse::Ok,
                 DaemonRequest::PackRecordingStatus { .. } => DaemonResponse::PackRecording {
@@ -938,27 +935,6 @@ mod server_tests {
 
         let client = server.client();
         client.release_overlaybd(15).await.unwrap();
-    }
-
-    #[tokio::test]
-    async fn update_size_success() {
-        let server = MockServer::start(Box::new(|req| match req {
-            DaemonRequest::UpdateSize {
-                dev_id,
-                new_sectors,
-            } => {
-                assert_eq!(dev_id, 25);
-                assert_eq!(new_sectors, 2048);
-                DaemonResponse::SizeUpdated
-            }
-            _ => DaemonResponse::Error {
-                message: "unexpected request".into(),
-            },
-        }))
-        .await;
-
-        let client = server.client();
-        client.update_size(25, 2048).await.unwrap();
     }
 
     #[tokio::test]

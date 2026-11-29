@@ -18,12 +18,8 @@ use super::{
     EnvdAccessToken, EnvdApi, Executor, FreshSandboxBuildSpec, ProcessHandle, ProcessOpts,
     ProcessOutput, SandboxLaunchConfig, SandboxNetworkPolicy,
 };
-use crate::repository::RepositoryResult;
 use crate::sandbox::CustomExtensionParams;
-use crate::snapshot::{
-    SnapshotAlias, SnapshotConfig, SnapshotHandle, SnapshotManager, SnapshotPlacement,
-    SnapshotRecord,
-};
+use crate::snapshot::{SnapshotHandle, SnapshotRecord};
 use crate::types::{RuntimeArtifactSet, SandboxId};
 
 /// A concrete sandbox backend's paused state.
@@ -105,20 +101,6 @@ pub struct SandboxForkSpec {
 pub struct SandboxRuntimeInfo {
     pub rootfs_virtual_size: Option<u64>,
     pub runtime_artifacts: RuntimeArtifactSet,
-}
-
-/// Publish an owned capture while keeping its artifacts alive through publication.
-#[tracing::instrument(skip(snapshots, captured_snapshot, alias, config), fields(snapshot_id = %captured_snapshot.id()))]
-pub async fn publish_captured(
-    snapshots: &SnapshotManager,
-    captured_snapshot: Arc<SnapshotHandle>,
-    placement: SnapshotPlacement,
-    alias: Option<SnapshotAlias>,
-    config: SnapshotConfig,
-) -> RepositoryResult<SnapshotRecord> {
-    snapshots
-        .publish_snapshot(captured_snapshot, placement, alias, config)
-        .await
 }
 
 /// Lifecycle interface for a single sandbox instance.

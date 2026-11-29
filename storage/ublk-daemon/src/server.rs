@@ -34,7 +34,7 @@ use uvm_ublk::{
 
 use crate::protocol::{
     recv_message, send_message, AccessMode, DaemonRequest, DaemonResponse, DeviceRole, DeviceSpec,
-    FailedRecovery, PackRecordingState, ResizeToolSpec, SnapshotDeviceResult, SourceStateStrategy,
+    FailedRecovery, PackRecordingState, ResizeToolSpec, SnapshotDeviceResult,
 };
 use crate::runtime::{self, MaterializeOverlaybdRuntimeRequest};
 
@@ -740,7 +740,6 @@ async fn handle_connection(
             requested_virtual_size,
             known_source_virtual_size,
             allow_shrink,
-            source_state_strategy,
         } => {
             let request = MaterializeOverlaybdRuntimeRequest {
                 image_service_cache: &image_service_cache,
@@ -756,7 +755,6 @@ async fn handle_connection(
                 resize_global_config: &resize_global_config,
                 resize_permit: Arc::clone(&resize_permit),
                 allow_shrink,
-                source_state_strategy,
             };
             handle_create_overlaybd_runtime_device(
                 request,
@@ -921,10 +919,6 @@ async fn handle_connection(
         DaemonRequest::ReleaseOverlaybd { dev_id } => {
             handle_release_overlaybd(&pool_state, ctrl_ring.clone(), dev_id).await
         }
-        DaemonRequest::UpdateSize {
-            dev_id,
-            new_sectors,
-        } => handle_update_size(&pool_state, dev_id, new_sectors).await,
         DaemonRequest::Shutdown => {
             shutdown.notify_one();
             Ok(DaemonResponse::Ok)
@@ -1045,14 +1039,6 @@ async fn handle_create_overlaybd_runtime_device(
     let image_service_cache = request.image_service_cache;
     let global_config = request.global_config;
     let runtime_dir = request.runtime_dir;
-    // Reuse still needs the source files when it opens the materialized config.
-    // Keep this guard through device creation; different sources and concurrent
-    // Reuse requests retain their existing parallelism.
-    let source_lock = image_service_cache.image_lock(request.source_root);
-    let (_reuse_guard, _consume_guard) = match request.source_state_strategy {
-        SourceStateStrategy::Reuse => (Some(source_lock.read().await), None),
-        SourceStateStrategy::Consume => (None, Some(source_lock.write().await)),
-    };
     let runtime = runtime::materialize_overlaybd_runtime(request)
         .await
         .with_context(|| format!("materialize overlaybd runtime in {}", runtime_dir.display()))?;
@@ -2505,47 +2491,6 @@ async fn idle_released_device(
     tracing::info!(dev_id, "device returned to idle pool on placeholder");
 }
 
-async fn handle_update_size(
-    pool_state: &Option<Arc<PoolState>>,
-    dev_id: u32,
-    new_sectors: u64,
-) -> Result<DaemonResponse> {
-    let pool = pool_state
-        .as_ref()
-        .ok_or_else(|| anyhow::anyhow!("warm pool not enabled"))?;
-
-    if !pool.supports_update_size() {
-        bail!("UBLK_F_UPDATE_SIZE not supported by kernel");
-    }
-
-    // Find the device in active exclusive or shared.
-    if let Some(entry) = pool.active_exclusive.get(&dev_id) {
-        let update = update_device_size(&entry.dev, new_sectors);
-        drop(entry);
-        update
-            .await
-            .with_context(|| format!("update size for exclusive dev_id={dev_id}"))?;
-        tracing::info!(dev_id, new_sectors, "updated exclusive device size");
-        return Ok(DaemonResponse::SizeUpdated);
-    }
-
-    if let Some(shared_key) = pool.shared_by_dev_id.get(&dev_id) {
-        let key = shared_key.clone();
-        drop(shared_key);
-        if let Some(entry) = pool.active_shared.get(&key) {
-            let update = update_device_size(&entry.dev, new_sectors);
-            drop(entry);
-            update
-                .await
-                .with_context(|| format!("update size for shared dev_id={dev_id}"))?;
-            tracing::info!(dev_id, new_sectors, "updated shared device size");
-            return Ok(DaemonResponse::SizeUpdated);
-        }
-    }
-
-    bail!("device {dev_id} not found in active pool");
-}
-
 // ── Helper functions ────────────────────────────────────────────────────────
 
 fn take_idle_device(pool: &PoolState, dev_sectors: u64) -> Option<PooledDevice> {
@@ -2832,111 +2777,6 @@ mod tests {
         next.as_mut().await;
         drop(next);
         assert!(cache.image_locks.is_empty());
-    }
-
-    #[tokio::test]
-    async fn consume_waits_until_reuse_has_opened_the_source() {
-        use std::future::{poll_fn, Future};
-        use std::task::Poll;
-
-        let dir = TempDir::new().unwrap();
-        let source = dir.path().join("source.json");
-        let upper_data = dir.path().join("upper.data");
-        let upper_index = dir.path().join("upper.index");
-        prepare_runtime_upper(
-            &upper_data,
-            Some(&upper_index),
-            8192,
-            UpperMode::LogStructured,
-        )
-        .unwrap();
-        std::fs::write(
-            &source,
-            serde_json::to_vec(&serde_json::json!({
-                "upper": {"data": upper_data, "index": upper_index}
-            }))
-            .unwrap(),
-        )
-        .unwrap();
-        let source_alias = dir.path().join("source-alias.json");
-        std::os::unix::fs::symlink(&source, &source_alias).unwrap();
-        let cache = ImageServiceCache::new(None);
-        // Hold image opening at an actual await after Reuse has materialized
-        // its config, while Consume could otherwise move its data/index pair.
-        let _opening_blocker = cache.services.lock().await;
-        let (ctrl_ring, _worker) = storage_util::io_ring::spawn_io_ring_worker(0);
-        let devices = DashMap::new();
-        let runtime_dirs = [
-            dir.path().join("reuse"),
-            dir.path().join("reuse-alias"),
-            dir.path().join("consume"),
-        ];
-        let create = |index: usize| {
-            handle_create_overlaybd_runtime_device(
-                MaterializeOverlaybdRuntimeRequest {
-                    image_service_cache: &cache,
-                    image: serde_json::from_slice(
-                        &std::fs::read(if index == 0 { &source } else { &source_alias }).unwrap(),
-                    )
-                    .unwrap(),
-                    source_root: dir.path(),
-                    global_config: &source,
-                    runtime_dir: runtime_dirs[index].as_path(),
-                    read_only: false,
-                    runtime_upper_mode: UpperMode::LogStructured,
-                    requested_virtual_size: None,
-                    known_source_virtual_size: Some(8192),
-                    resize_tool: None,
-                    resize_global_config: &source,
-                    resize_permit: Arc::new(Mutex::new(())),
-                    allow_shrink: false,
-                    source_state_strategy: if index < 2 {
-                        SourceStateStrategy::Reuse
-                    } else {
-                        SourceStateStrategy::Consume
-                    },
-                },
-                ctrl_ring.clone(),
-                &devices,
-                &None,
-                NewDeviceOptions::default(),
-            )
-        };
-        let mut reuse = std::pin::pin!(create(0));
-        poll_fn(|cx| {
-            assert!(reuse.as_mut().poll(cx).is_pending());
-            Poll::Ready(())
-        })
-        .await;
-        assert!(runtime_dirs[0].join("image.json").is_file());
-        let mut reuse_alias = std::pin::pin!(create(1));
-        poll_fn(|cx| {
-            assert!(reuse_alias.as_mut().poll(cx).is_pending());
-            Poll::Ready(())
-        })
-        .await;
-        assert!(
-            runtime_dirs[1].join("image.json").is_file(),
-            "Reuse requests should open concurrently"
-        );
-        let mut consume = std::pin::pin!(create(2));
-        assert!(
-            tokio::time::timeout(Duration::from_millis(100), &mut consume)
-                .await
-                .is_err()
-        );
-        assert!(
-            upper_data.is_file(),
-            "Consume moved data before Reuse opened it"
-        );
-        assert!(
-            upper_index.is_file(),
-            "Consume moved index before Reuse opened it"
-        );
-        assert!(
-            !runtime_dirs[2].exists(),
-            "Consume must wait before materialization"
-        );
     }
 
     /// Minimal local `ImageService`; placeholder images have no lowers, so this

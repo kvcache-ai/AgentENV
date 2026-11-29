@@ -6,7 +6,9 @@ use std::collections::HashMap;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CommandContext {
+    #[serde(default)]
     pub env_vars: HashMap<String, String>,
+    #[serde(default = "default_workdir", deserialize_with = "deserialize_workdir")]
     pub workdir: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub user: Option<String>,
@@ -112,11 +114,25 @@ impl CommandContext {
     }
 }
 
+fn default_workdir() -> String {
+    "/".to_string()
+}
+
+fn deserialize_workdir<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(normalize_workdir(
+        Option::<String>::deserialize(deserializer)?.unwrap_or_default(),
+    ))
+}
+
 fn normalize_workdir(workdir: String) -> String {
-    if workdir.trim().is_empty() {
-        "/".to_string()
+    let trimmed = workdir.trim();
+    if trimmed.is_empty() {
+        default_workdir()
     } else {
-        workdir
+        trimmed.to_string()
     }
 }
 

@@ -52,8 +52,7 @@ impl GcStorage for SnapshotGcStorage {
         let repo = self.0.as_ref();
         let publications = read_snapshot_content(repo, id)
             .await?
-            .and_then(|(_, manifest)| manifest)
-            .map(|manifest| manifest.disk_publications)
+            .map(|(_, manifest)| manifest.disk_publications)
             .unwrap_or_default();
         Ok(delete_snapshot_artifacts(repo, id, &publications).await?)
     }

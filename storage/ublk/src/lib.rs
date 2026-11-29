@@ -24,21 +24,12 @@ pub use dev::{UVMUblkDev, UVMUblkDevBuilder, UVMUblkTarget};
 pub use impls::startup_pack_recorder::{
     tmp_pack_path, FinalizeOutcome, RecordingVerdict, StartupPackReadGuard, StartupPackRecorder,
 };
-pub use impls::{OverlaybdTarget, OverlaybdTargetConfig};
+pub use impls::OverlaybdTarget;
 pub use io_buffer::{AutoRegBuffer, IOBuffer, IOBufferView, UserBuffer};
 pub use metrics::spawn_slow_io_scanner;
 use queue::UBLK_QUEUE_URING;
 pub use queue::{UVMUblkQueue, UblkDescOperation};
 use storage_util::io_ring::IoRingHandle;
-
-/// Spawn a dedicated io_uring worker thread for data-plane I/O and return
-/// an [`IoRingHandle`] that can be used cross-thread.
-///
-/// The returned `JoinHandle` keeps the worker thread alive; dropping it will
-/// cause the worker to exit once all outstanding requests complete.
-pub fn spawn_data_io_ring_worker(worker_id: usize) -> (IoRingHandle, std::thread::JoinHandle<()>) {
-    storage_util::io_ring::spawn_io_ring_worker::<io_uring::squeue::Entry>(worker_id)
-}
 
 pub async fn delete_dev(
     ctrl_ring: IoRingHandle<io_uring::squeue::Entry128>,

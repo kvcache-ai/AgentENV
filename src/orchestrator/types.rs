@@ -1,13 +1,11 @@
 use std::collections::HashMap;
 use std::fmt::Display;
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
-use crate::sandbox::CustomExtensionParams;
-use crate::snapshot::CommandContext;
+use crate::sandbox::{CustomExtensionParams, FreshSandboxBuildSpec};
 use crate::types::{ImageConfigs, SandboxId, SandboxResources};
 
 #[derive(Clone)]
@@ -15,12 +13,7 @@ pub enum SandboxLaunchSource {
     Snapshot(Box<crate::snapshot::SnapshotRecord<Arc<crate::snapshot::SnapshotHandle>>>),
     Image {
         image_ref: String,
-        overlaybd_config_path: PathBuf,
-        layers: crate::layer::LayerChain,
-        context: Box<CommandContext>,
-        resources: Option<crate::types::SandboxResources>,
-        extra_drives: Vec<crate::sandbox::ExtraDrive>,
-        extra_boot_args: Option<String>,
+        build_spec: Box<FreshSandboxBuildSpec>,
         /// Raw source image config metadata for the sandbox's resolved images.
         image_configs: Box<ImageConfigs>,
     },

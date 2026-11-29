@@ -1,4 +1,3 @@
-use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -18,7 +17,7 @@ use overlaybd::layer_metadata::{read_overlaybd_layer_virtual_size, resolve_local
 use overlaybd::virtual_file::VirtualFile;
 use tokio::io::AsyncReadExt;
 
-use crate::protocol::{ResizeToolSpec, SourceStateStrategy};
+use crate::protocol::ResizeToolSpec;
 use crate::server::ImageServiceCache;
 
 const GIB: u64 = 1024 * 1024 * 1024;
@@ -81,7 +80,6 @@ pub(crate) struct MaterializeOverlaybdRuntimeRequest<'a> {
     /// all share the single isolated resize cacheDir.
     pub(crate) resize_permit: Arc<tokio::sync::Mutex<()>>,
     pub(crate) allow_shrink: bool,
-    pub(crate) source_state_strategy: SourceStateStrategy,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -196,7 +194,6 @@ async fn materialize_runtime_contents(
         resize_global_config,
         resize_permit,
         allow_shrink,
-        source_state_strategy,
     } = request;
 
     let source_root = if source_root.as_os_str().is_empty() {
@@ -234,14 +231,6 @@ async fn materialize_runtime_contents(
             .map_err(|err| InvalidRequest(format!("{err:#}")))?;
 
     let upper_mode = resolve_upper_mode(&image, read_only, runtime_upper_mode)?;
-    if source_state_strategy == SourceStateStrategy::Consume
-        && matches!(upper_mode, ResolvedUpperMode::Create(_))
-    {
-        return Err(InvalidRequest(
-            "source state consume requires an existing writable OverlayBD upper".to_string(),
-        )
-        .into());
-    }
     if actual_virtual_size != base_virtual_size
         && !matches!(upper_mode, ResolvedUpperMode::Create(_))
     {
@@ -252,14 +241,6 @@ async fn materialize_runtime_contents(
     }
     let source_root = fs::canonicalize(&source_root)?;
     adopt_source_owned_lowers(&mut image, &source_root, runtime_dir).await?;
-    let upper_mode = match (source_state_strategy, upper_mode) {
-        (SourceStateStrategy::Consume, ResolvedUpperMode::Existing(upper)) => {
-            ResolvedUpperMode::Existing(
-                consume_existing_upper(upper, &source_root, runtime_dir).await?,
-            )
-        }
-        (_, upper_mode) => upper_mode,
-    };
     match &upper_mode {
         ResolvedUpperMode::Absent | ResolvedUpperMode::Existing(_) => {}
         ResolvedUpperMode::Create(mode) => {
@@ -409,12 +390,6 @@ async fn run_resize_tool(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
-    if let Some(lib_dir) = &tool.lib_dir {
-        command.env(
-            "LD_LIBRARY_PATH",
-            overlaybd_library_path(lib_dir, std::env::var_os("LD_LIBRARY_PATH").as_deref())?,
-        );
-    }
 
     let mut child = command
         .spawn()
@@ -462,14 +437,6 @@ async fn run_resize_tool(
         String::from_utf8_lossy(&stderr).trim()
     );
     Ok(())
-}
-
-fn overlaybd_library_path(lib_dir: &Path, inherited: Option<&OsStr>) -> Result<OsString> {
-    let mut paths = vec![lib_dir.to_path_buf()];
-    if let Some(inherited) = inherited.filter(|value| !value.is_empty()) {
-        paths.extend(std::env::split_paths(inherited));
-    }
-    std::env::join_paths(paths).context("construct overlaybd-resize LD_LIBRARY_PATH")
 }
 
 async fn read_bounded_output(mut reader: impl tokio::io::AsyncRead + Unpin) -> Result<Vec<u8>> {
@@ -611,86 +578,6 @@ async fn adopt_source_owned_lowers(
     Ok(())
 }
 
-async fn consume_existing_upper(
-    mut upper: UpperConfig,
-    source_root: &Path,
-    runtime_dir: &Path,
-) -> Result<UpperConfig> {
-    anyhow::ensure!(
-        upper.target.is_empty() && upper.gzip_index.is_empty(),
-        "consume does not support OverlayBD upper.target or upper.gzipIndex"
-    );
-    let source_data = ensure_source_owned_state(Path::new(&upper.data), source_root)?;
-    let source_index = (!upper.index.is_empty())
-        .then(|| ensure_source_owned_state(Path::new(&upper.index), source_root))
-        .transpose()?;
-    let data_path = runtime_dir.join(RUNTIME_UPPER_DATA_FILE);
-    consume_state_file(
-        &source_data,
-        &data_path,
-        upper.writable_mode() == UpperMode::Sparse,
-    )
-    .await?;
-    upper.data = data_path.to_string_lossy().into_owned();
-    if let Some(source) = source_index {
-        let destination = runtime_dir.join(RUNTIME_UPPER_INDEX_FILE);
-        consume_state_file(&source, &destination, false).await?;
-        upper.index = destination.to_string_lossy().into_owned();
-    }
-    Ok(upper)
-}
-
-fn ensure_source_owned_state(path: &Path, source_root: &Path) -> Result<PathBuf> {
-    let resolved = fs::canonicalize(path)
-        .with_context(|| format!("resolve OverlayBD source state {}", path.display()))?;
-    anyhow::ensure!(
-        resolved.starts_with(source_root),
-        "cannot consume OverlayBD source state {} outside source artifact root {}",
-        path.display(),
-        source_root.display()
-    );
-    Ok(resolved)
-}
-
-async fn consume_state_file(
-    source: &Path,
-    destination: &Path,
-    preserve_sparse_layout: bool,
-) -> Result<()> {
-    if let Some(parent) = destination.parent() {
-        tokio::fs::create_dir_all(parent)
-            .await
-            .with_context(|| format!("create OverlayBD runtime directory {}", parent.display()))?;
-    }
-
-    // Keep the normal same-filesystem rename fast path. A Temporal resume may
-    // place the persisted source and runtime directory on different mounts,
-    // in which case rename returns EXDEV and the source must be copied before
-    // it is consumed.
-    match tokio::fs::rename(source, destination).await {
-        Ok(()) => return Ok(()),
-        Err(error) if error.raw_os_error() != Some(libc::EXDEV) => {
-            return Err(error).with_context(|| {
-                format!(
-                    "consume OverlayBD source state {} into {}",
-                    source.display(),
-                    destination.display()
-                )
-            })
-        }
-        Err(_) => {}
-    }
-
-    copy_runtime_artifact(source, destination, preserve_sparse_layout).await?;
-    tokio::fs::remove_file(source).await.with_context(|| {
-        format!(
-            "remove consumed OverlayBD source state {}",
-            source.display()
-        )
-    })?;
-    Ok(())
-}
-
 async fn copy_runtime_artifact(
     source: &Path,
     destination: &Path,
@@ -777,7 +664,6 @@ mod tests {
     use super::*;
     use serde_json::{json, Value};
     use std::os::unix::fs::PermissionsExt;
-    use std::os::unix::fs::{FileExt, MetadataExt};
     use std::sync::Arc;
 
     use overlaybd::backend::local::LocalFile;
@@ -832,7 +718,6 @@ mod tests {
             resize_global_config: global_config,
             resize_permit: Arc::new(tokio::sync::Mutex::new(())),
             allow_shrink: false,
-            source_state_strategy: SourceStateStrategy::Reuse,
         }
     }
 
@@ -1034,165 +919,6 @@ mod tests {
         assert!(runtime_dir.join(RUNTIME_UPPER_INDEX_FILE).exists());
     }
 
-    #[tokio::test]
-    async fn consume_runtime_transfers_writable_upper_without_copying() {
-        let temp = tempfile::tempdir_in(".").unwrap();
-        let source_root = fs::canonicalize(temp.path()).unwrap();
-        let (cache, global_config) = test_cache(temp.path()).await;
-        let source_upper_data = source_root.join("source-upper.data");
-        let source_upper_index = source_root.join("source-upper.index");
-        prepare_runtime_upper(
-            &source_upper_data,
-            Some(&source_upper_index),
-            12288,
-            UpperMode::LogStructured,
-        )
-        .unwrap();
-        let source_upper_identity = |path: &Path| {
-            let metadata = fs::metadata(path).unwrap();
-            (metadata.dev(), metadata.ino())
-        };
-        let source_upper_data_identity = source_upper_identity(&source_upper_data);
-        let source_upper_index_identity = source_upper_identity(&source_upper_index);
-        // Keep the config in the test's working directory so its bare filename
-        // can be passed without changing the process-wide current directory.
-        let source_file = tempfile::NamedTempFile::new_in(".").unwrap();
-        fs::write(
-            source_file.path(),
-            serde_json::to_vec(&json!({
-                "lowers": [],
-                "upper": {
-                    "mode": "logStructured",
-                    "data": source_upper_data,
-                    "index": source_upper_index
-                },
-                "resultFile": ""
-            }))
-            .unwrap(),
-        )
-        .unwrap();
-        let source = Path::new(source_file.path().file_name().unwrap());
-        let runtime_dir = temp.path().join("runtime");
-        let mut request = materialize_test_request(&cache, source, &global_config, &runtime_dir);
-        request.source_state_strategy = SourceStateStrategy::Consume;
-
-        materialize_overlaybd_runtime(request).await.unwrap();
-
-        for (source, name, identity) in [
-            (
-                source_upper_data,
-                RUNTIME_UPPER_DATA_FILE,
-                source_upper_data_identity,
-            ),
-            (
-                source_upper_index,
-                RUNTIME_UPPER_INDEX_FILE,
-                source_upper_index_identity,
-            ),
-        ] {
-            assert!(!source.exists());
-            assert_eq!(
-                source_upper_identity(&runtime_dir.join(name)),
-                identity,
-                "Consume must rename the {name} inode"
-            );
-        }
-    }
-
-    #[tokio::test]
-    async fn consume_runtime_survives_source_deletion_across_filesystems() {
-        let temp = tempfile::tempdir().unwrap();
-        let destination = tempfile::tempdir_in("/dev/shm").unwrap();
-        if fs::metadata(temp.path()).unwrap().dev()
-            == fs::metadata(destination.path()).unwrap().dev()
-        {
-            eprintln!("cross-filesystem test requires /dev/shm on a different mount");
-            return;
-        }
-        let (cache, global_config) = test_cache(temp.path()).await;
-        let source_dir = temp.path().join("source");
-        fs::create_dir(&source_dir).unwrap();
-        let upper = source_dir.join("upper.data");
-        prepare_runtime_upper(&upper, None, 16384, UpperMode::Sparse).unwrap();
-        let upper_file = fs::OpenOptions::new().write(true).open(&upper).unwrap();
-        upper_file.write_all_at(&[0; 4096], 4096).unwrap();
-        upper_file.write_all_at(&[0xa7; 4096], 12288).unwrap();
-        drop(upper_file);
-        let lower = source_dir.join("lower.data");
-        create_sealed_lower(&lower, &source_dir.join("lower.index"), &[0x5a; 16384]).await;
-        let expected = fs::read(&lower).unwrap();
-        let source = write_source(
-            &source_dir,
-            json!({
-                "lowers": [{"file": lower}],
-                "download": {"delay": 37, "maxMBps": 23},
-                "upper": {"mode": "sparse", "data": upper},
-            }),
-        );
-        let runtime_dir = destination.path().join("runtime");
-        let mut request = materialize_test_request(&cache, &source, &global_config, &runtime_dir);
-        request.known_source_virtual_size = Some(16384);
-        request.source_state_strategy = SourceStateStrategy::Consume;
-        let runtime = materialize_overlaybd_runtime(request).await.unwrap();
-        assert!(!upper.exists());
-        fs::remove_dir_all(source_dir).unwrap();
-
-        let image = load_image_config(&runtime.runtime_image_config_path).unwrap();
-        let download = image.download_override.as_ref().unwrap();
-        assert_eq!(download.delay, 37);
-        assert_eq!(download.max_mbps, 23);
-        assert_eq!(image, runtime.image);
-        assert_eq!(fs::read(&image.lowers[0].file).unwrap(), expected);
-        assert!(Path::new(&image.upper.data).is_file());
-        let image = ImageFile::open(
-            image,
-            cache.get_or_create(&global_config).await.unwrap(),
-            None,
-        )
-        .await
-        .unwrap();
-        let restored = image.read_at(0, 16384).await.unwrap();
-        assert!(restored[..4096].iter().all(|byte| *byte == 0));
-        assert!(restored[4096..8192].iter().all(|byte| *byte == 0x5a));
-        assert!(restored[8192..12288].iter().all(|byte| *byte == 0xa7));
-        assert!(restored[12288..].iter().all(|byte| *byte == 0x5a));
-    }
-
-    #[tokio::test]
-    async fn consume_runtime_rejects_upper_outside_source_artifact_root() {
-        let temp = tempfile::tempdir().unwrap();
-        let (cache, global_config) = test_cache(temp.path()).await;
-        let source_dir = temp.path().join("source");
-        fs::create_dir_all(&source_dir).unwrap();
-        let external_upper = temp.path().join("external-upper.data");
-        prepare_runtime_upper(&external_upper, None, 12288, UpperMode::Sparse).unwrap();
-        let source = write_source(
-            &source_dir,
-            json!({
-                "lowers": [],
-                "upper": { "mode": "sparse", "data": external_upper },
-                "resultFile": ""
-            }),
-        );
-        let runtime_dir = temp.path().join("runtime");
-        let mut request = materialize_test_request(&cache, &source, &global_config, &runtime_dir);
-        request.known_source_virtual_size = Some(12288);
-        request.source_state_strategy = SourceStateStrategy::Consume;
-
-        let err = materialize_overlaybd_runtime(request).await.unwrap_err();
-
-        assert!(err.to_string().contains("outside source artifact root"));
-        assert!(external_upper.exists());
-
-        fs::write(&source, br#"{"lowers":[],"upper":{}}"#).unwrap();
-        let mut request = materialize_test_request(&cache, &source, &global_config, &runtime_dir);
-        request.known_source_virtual_size = Some(12288);
-        request.source_state_strategy = SourceStateStrategy::Consume;
-        let err = materialize_overlaybd_runtime(request).await.unwrap_err();
-        assert!(err.is::<InvalidRequest>(), "{err:#}");
-        assert!(!runtime_dir.exists());
-    }
-
     fn fake_resize_tool(dir: &Path, body: &str) -> PathBuf {
         let path = dir.join("fake-resize.sh");
         fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
@@ -1200,20 +926,6 @@ mod tests {
         permissions.set_mode(0o755);
         fs::set_permissions(&path, permissions).unwrap();
         path
-    }
-
-    #[test]
-    fn overlaybd_library_path_prepends_tool_lib_and_ignores_empty_inherited_value() {
-        let lib_dir = Path::new("/overlaybd/lib");
-        let inherited = std::env::join_paths(["/first", "/second"]).unwrap();
-        assert_eq!(
-            overlaybd_library_path(lib_dir, Some(&inherited)).unwrap(),
-            std::env::join_paths(["/overlaybd/lib", "/first", "/second"]).unwrap()
-        );
-        assert_eq!(
-            overlaybd_library_path(lib_dir, Some(OsStr::new(""))).unwrap(),
-            OsString::from("/overlaybd/lib")
-        );
     }
 
     #[tokio::test]
@@ -1260,7 +972,6 @@ mod tests {
         .unwrap();
         let runtime = temp.path().join("runtime");
         let observed = temp.path().join("observed");
-        let tool_lib = temp.path().join("tool-lib");
         let resize_global_config = temp.path().join("resize-overlaybd-global.json");
         fs::write(
             &resize_global_config,
@@ -1270,7 +981,7 @@ mod tests {
         let script = fake_resize_tool(
             temp.path(),
             &format!(
-                "pwd > '{observed}'; printf '%s\\n' \"$@\" >> '{observed}'; printf '%s\\n' \"$LD_LIBRARY_PATH\" >> '{observed}'; cp '{template_data}' upper.data; cp '{template_index}' upper.index",
+                "pwd > '{observed}'; printf '%s\\n' \"$@\" >> '{observed}'; cp '{template_data}' upper.data; cp '{template_index}' upper.index",
                 observed = observed.display(),
                 template_data = template_data.display(),
                 template_index = template_index.display(),
@@ -1278,7 +989,6 @@ mod tests {
         );
         let resize_tool = ResizeToolSpec {
             binary: script,
-            lib_dir: Some(tool_lib.clone()),
             timeout_secs: 60,
         };
         let resize_permit = Arc::new(tokio::sync::Mutex::new(()));
@@ -1301,17 +1011,13 @@ mod tests {
         assert_eq!(image.size_bytes(), 2 * GIB);
         drop(image);
         let observed = fs::read_to_string(observed).unwrap();
-        let expected_prefix = format!(
+        let expected = format!(
             "{}\n--config\n{}\n--size\n2\n--service_config_path\n{}\n",
             runtime.display(),
             materialized.runtime_image_config_path.display(),
             resize_global_config.display(),
         );
-        let library_path = observed.strip_prefix(&expected_prefix).unwrap().trim_end();
-        assert_eq!(
-            std::env::split_paths(OsStr::new(library_path)).next(),
-            Some(tool_lib)
-        );
+        assert_eq!(observed, expected);
 
         for (name, script, expected) in [
             (
@@ -1323,7 +1029,6 @@ mod tests {
         ] {
             let tool = ResizeToolSpec {
                 binary: fake_resize_tool(temp.path(), script),
-                lib_dir: None,
                 timeout_secs: 1,
             };
             let failed_runtime = temp.path().join(name);
@@ -1410,9 +1115,8 @@ mod tests {
             .unwrap()
             .join("runtime");
         request.runtime_dir = &relative_runtime;
-        request.source_state_strategy = SourceStateStrategy::Consume;
-        let consumed = materialize_overlaybd_runtime(request).await.unwrap();
-        let config_path = fs::canonicalize(consumed.runtime_image_config_path).unwrap();
+        let reused = materialize_overlaybd_runtime(request).await.unwrap();
+        let config_path = fs::canonicalize(reused.runtime_image_config_path).unwrap();
         let config = load_image_config(&config_path).unwrap();
         let lower = Path::new(&config.lowers[0].file);
         assert!(lower.starts_with(config_path.parent().unwrap()));

@@ -34,7 +34,5 @@ aenv snapshot list --sandbox-id <sandbox-id>
 | `--sandbox-id <id>` | Filter snapshots by source sandbox ID |
 | `--output <table\|json>` | Output format. Defaults to table on a TTY and JSON when redirected. |
 
-The table output includes an `IMAGE REF` column (`-` when no image was published); JSON output includes the optional `imageRef` field.
-
 To delete a snapshot, use `aenv template delete <snapshot-id>` or `aenv template delete <name>` — snapshots share the same underlying store as templates and are deleted through the same command.
 

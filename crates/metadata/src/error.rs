@@ -1,4 +1,4 @@
-use agentenv_domain::SnapshotId;
+use agentenv_domain::{SnapshotId, VolumeStatus};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -22,6 +22,8 @@ pub enum MetaError {
     VolumeNameConflict { name: String },
     #[error("volume '{id}' is reserved by '{owner}'")]
     VolumeReserved { id: String, owner: String },
+    #[error("volume '{id}' is in status '{}' and cannot be mounted", status.as_str())]
+    VolumeNotReady { id: String, status: VolumeStatus },
     #[error("build job '{id}' conflicts with the existing entry")]
     BuildConflict { id: SnapshotId },
     #[error("managed layers must be re-uploaded before publication: {uuids:?}")]

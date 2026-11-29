@@ -34,7 +34,8 @@ pub fn map_meta_error(error: MetaError) -> RepositoryError {
         },
         error @ (MetaError::VolumeNotFound { .. }
         | MetaError::VolumeNameConflict { .. }
-        | MetaError::VolumeReserved { .. }) => RepositoryError::InvalidRequest {
+        | MetaError::VolumeReserved { .. }
+        | MetaError::VolumeNotReady { .. }) => RepositoryError::InvalidRequest {
             reason: error.to_string(),
         },
         error @ MetaError::MissingLayers { .. } => RepositoryError::Unavailable {
@@ -85,7 +86,7 @@ pub trait SnapshotPinner: Send + Sync {
 const PINS_DB_DIR: &str = "pins.db";
 
 struct PinEntry {
-    pin_id: Option<Uuid>,
+    pin_id: Uuid,
     refs: usize,
 }
 
@@ -99,9 +100,11 @@ pub struct NodePins {
 
 impl NodePins {
     /// Opens `<root>/pins.db` and preloads persisted pins at refcount 0.
+    /// Any duplicate persisted pin for the same snapshot is released immediately.
     pub async fn open(meta: MetaClient, root: &Path, node_id: String) -> anyhow::Result<Self> {
         let db = LocalKvStore::open(root.join(PINS_DB_DIR), LocalStoreDurability::Sync).await?;
         let mut entries = HashMap::<SnapshotId, PinEntry>::new();
+        let mut duplicate_pins = Vec::new();
         for (key, value) in db.entries().await? {
             let Some((pin_id, snapshot_id)) = std::str::from_utf8(&key)
                 .ok()
@@ -115,10 +118,17 @@ impl NodePins {
                 let _ = db.delete(key).await;
                 continue;
             };
-            entries.entry(snapshot_id).or_insert(PinEntry {
-                pin_id: Some(pin_id),
-                refs: 0,
-            });
+            match entries.entry(snapshot_id) {
+                std::collections::hash_map::Entry::Occupied(entry) => {
+                    duplicate_pins.push((entry.key().clone(), pin_id));
+                }
+                std::collections::hash_map::Entry::Vacant(entry) => {
+                    entry.insert(PinEntry { pin_id, refs: 0 });
+                }
+            }
+        }
+        for (snapshot_id, pin_id) in duplicate_pins {
+            Self::release_now(&meta, Some(&db), snapshot_id, pin_id).await;
         }
         Ok(Self {
             meta,
@@ -142,15 +152,12 @@ impl NodePins {
 
     pub async fn pin_snapshot(&self, id: &SnapshotId) -> RepositoryResult<()> {
         if let Some(entry) = self.entries.lock().unwrap().get_mut(id) {
-            if entry.pin_id.is_some() {
-                entry.refs += 1;
-                return Ok(());
-            }
+            entry.refs += 1;
+            return Ok(());
         }
 
         let pin_id = Uuid::now_v7();
-        let pinned = self
-            .meta
+        self.meta
             .register_pin(
                 ResourceKind::Snapshot,
                 id.to_string(),
@@ -159,18 +166,6 @@ impl NodePins {
             )
             .await
             .map_err(map_meta_error)?;
-        if !pinned {
-            self.entries
-                .lock()
-                .unwrap()
-                .entry(id.clone())
-                .or_insert(PinEntry {
-                    pin_id: None,
-                    refs: 0,
-                })
-                .refs += 1;
-            return Ok(());
-        }
 
         if let Some(db) = &self.db {
             db.put(pin_id.to_string().into_bytes(), id.to_string().into_bytes())
@@ -181,23 +176,12 @@ impl NodePins {
         let duplicate = {
             let mut entries = self.entries.lock().unwrap();
             match entries.get_mut(id) {
-                Some(entry) if entry.pin_id.is_some() => {
+                Some(entry) => {
                     entry.refs += 1;
                     true
                 }
-                Some(entry) => {
-                    entry.pin_id = Some(pin_id);
-                    entry.refs += 1;
-                    false
-                }
                 None => {
-                    entries.insert(
-                        id.clone(),
-                        PinEntry {
-                            pin_id: Some(pin_id),
-                            refs: 1,
-                        },
-                    );
+                    entries.insert(id.clone(), PinEntry { pin_id, refs: 1 });
                     false
                 }
             }
@@ -227,16 +211,14 @@ impl NodePins {
             entry.refs -= 1;
             return None;
         }
-        entries.remove(id).and_then(|entry| entry.pin_id)
+        entries.remove(id).map(|entry| entry.pin_id)
     }
 
     pub fn release_orphans(&self) {
         let mut released = Vec::new();
         self.entries.lock().unwrap().retain(|id, entry| {
             if entry.refs == 0 {
-                if let Some(pin_id) = entry.pin_id {
-                    released.push((id.clone(), pin_id));
-                }
+                released.push((id.clone(), entry.pin_id));
                 false
             } else {
                 true
@@ -380,16 +362,14 @@ mod tests {
         node2.pin_snapshot(&s_paused.id).await?;
         node2.release_orphans();
         assert!(wait_pin_released(&server, &s_orphan.id, orphan_pin).await);
-        assert!(
-            server
-                .register_pin(
-                    ResourceKind::Snapshot,
-                    &s_paused.id.to_string(),
-                    paused_pin,
-                    Some("node-a".into()),
-                )
-                .await?
-        );
+        server
+            .register_pin(
+                ResourceKind::Snapshot,
+                &s_paused.id.to_string(),
+                paused_pin,
+                Some("node-a".into()),
+            )
+            .await?;
 
         node2.unpin_snapshot(&s_paused.id);
         assert!(wait_pin_released(&server, &s_paused.id, paused_pin).await);
@@ -398,40 +378,51 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn unregistered_and_ephemeral_snapshot_pins() -> anyhow::Result<()> {
+    async fn missing_duplicate_and_ephemeral_snapshot_pins() -> anyhow::Result<()> {
         let root = tempfile::tempdir()?;
         let (server, meta) = test_meta(root.path()).await;
 
         let record = sandbox_record();
         let node = NodePins::open(meta.clone(), root.path(), "node-a".into()).await?;
-        node.pin_snapshot(&record.id).await?;
+        assert!(matches!(
+            node.pin_snapshot(&record.id).await,
+            Err(RepositoryError::Unavailable { .. })
+        ));
         server.register_snapshot(record.clone(), &[]).await?;
         node.pin_snapshot(&record.id).await?;
-        node.unpin_snapshot(&record.id);
-        server.retire_snapshot(record.id.clone()).await?;
         drop(node);
 
+        // Simulate a crash leaving two persisted pins for the same snapshot in pins.db.
+        let extra_pin = Uuid::now_v7();
+        server
+            .register_pin(
+                ResourceKind::Snapshot,
+                &record.id.to_string(),
+                extra_pin,
+                Some("node-a".into()),
+            )
+            .await?;
         let kv =
             LocalKvStore::open(root.path().join(PINS_DB_DIR), LocalStoreDurability::Sync).await?;
+        kv.put(
+            extra_pin.to_string().into_bytes(),
+            record.id.to_string().into_bytes(),
+        )
+        .await?;
         let entries = kv.entries().await?;
-        assert_eq!(entries.len(), 1);
-        let pin_id = Uuid::parse_str(std::str::from_utf8(&entries[0].0)?)?;
+        assert_eq!(entries.len(), 2);
+        let persisted_pins: Vec<Uuid> = entries
+            .iter()
+            .map(|(k, _)| Uuid::parse_str(std::str::from_utf8(k).unwrap()).unwrap())
+            .collect();
         drop(kv);
 
-        assert!(
-            server
-                .register_pin(
-                    ResourceKind::Snapshot,
-                    &record.id.to_string(),
-                    pin_id,
-                    Some("node-a".into()),
-                )
-                .await?
-        );
+        server.retire_snapshot(record.id.clone()).await?;
         let node2 = NodePins::open(meta.clone(), root.path(), "node-a".into()).await?;
-        node2.pin_snapshot(&record.id).await?;
-        node2.unpin_snapshot(&record.id);
-        assert!(wait_pin_released(&server, &record.id, pin_id).await);
+        node2.release_orphans();
+        for pin_id in persisted_pins {
+            assert!(wait_pin_released(&server, &record.id, pin_id).await);
+        }
 
         let exported = sandbox_record();
         server.register_snapshot(exported.clone(), &[]).await?;

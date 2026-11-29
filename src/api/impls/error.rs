@@ -208,6 +208,7 @@ impl From<MetaError> for ApiError {
             | MetaError::AliasConflict { .. }
             | MetaError::VolumeNameConflict { .. }
             | MetaError::VolumeReserved { .. }
+            | MetaError::VolumeNotReady { .. }
             | MetaError::BuildConflict { .. } => Self::Conflict(err.to_string()),
             MetaError::MissingLayers { .. } | MetaError::Unavailable { .. } => {
                 Self::ServiceUnavailable(err.to_string())

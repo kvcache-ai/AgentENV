@@ -1,4 +1,3 @@
-use super::LayerRole;
 use crate::types::SnapshotId;
 
 /// One blob a repository stores. This is the only place that names blob paths;
@@ -7,7 +6,7 @@ use crate::types::SnapshotId;
 pub enum BlobKey {
     /// A content-addressed layer, stored once for every snapshot, volume, and
     /// published image that uses it.
-    Layer { digest: String, role: LayerRole },
+    Layer(String),
     /// One file of one snapshot, removed with the snapshot.
     Snapshot(SnapshotId, SnapshotFile),
     /// A build's persisted JSON log file.
@@ -18,7 +17,6 @@ pub enum BlobKey {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SnapshotFile {
     VmState,
-    FirecrackerManifest,
     Record,
     StartupManifest,
 }
@@ -28,7 +26,6 @@ impl SnapshotFile {
     pub(crate) const fn name(self) -> &'static str {
         match self {
             Self::VmState => "vm_state.bin",
-            Self::FirecrackerManifest => "firecracker-manifest.json",
             Self::Record => "snapshot.json",
             Self::StartupManifest => "memory-startup.pack",
         }
@@ -54,7 +51,7 @@ impl BlobKey {
     /// The object key in an object-store repository.
     pub(crate) fn path(&self) -> String {
         match self {
-            Self::Layer { digest, .. } => agentenv_domain::layer_path(digest),
+            Self::Layer(digest) => agentenv_domain::layer_path(digest),
             Self::Snapshot(id, file) => {
                 format!("{}/{}", agentenv_domain::snapshot_dir(id), file.name())
             }
@@ -62,10 +59,21 @@ impl BlobKey {
         }
     }
 
+    /// Label used on upload metrics and logs for this blob kind.
+    pub(crate) fn metric_label(&self) -> &'static str {
+        match self {
+            Self::Layer(_) => "layer",
+            Self::Snapshot(_, SnapshotFile::VmState) => "vm_state",
+            Self::Snapshot(_, SnapshotFile::StartupManifest) => "startup_pack",
+            Self::Snapshot(_, SnapshotFile::Record) => "record",
+            Self::BuildLog(_) => "build_log",
+        }
+    }
+
     /// The path in a POSIX repository, which predates the shared layout.
     pub(crate) fn posix_path(&self) -> String {
         match self {
-            Self::Layer { digest, .. } => agentenv_domain::posix_layer_path(digest),
+            Self::Layer(digest) => agentenv_domain::posix_layer_path(digest),
             Self::Snapshot(id, file) => {
                 format!(
                     "{}/{}",
@@ -84,10 +92,7 @@ mod tests {
 
     #[test]
     fn blob_paths_match_existing_repositories() {
-        let layer = BlobKey::Layer {
-            digest: "sha256:abc".to_owned(),
-            role: LayerRole::Rootfs,
-        };
+        let layer = BlobKey::Layer("sha256:abc".to_owned());
         assert_eq!(layer.path(), "managed-layers/sha256:abc");
         assert_eq!(
             layer.posix_path(),
@@ -100,11 +105,8 @@ mod tests {
             vm_state.posix_path(),
             format!("snapshots/{id}/vm_state.bin")
         );
-        let manifest = BlobKey::Snapshot(id.clone(), SnapshotFile::FirecrackerManifest);
-        assert_eq!(
-            manifest.path(),
-            format!("artifacts/{id}/firecracker-manifest.json")
-        );
+        let record = BlobKey::Snapshot(id.clone(), SnapshotFile::Record);
+        assert_eq!(record.path(), format!("artifacts/{id}/snapshot.json"));
         let startup = BlobKey::Snapshot(id.clone(), SnapshotFile::StartupManifest);
         assert_eq!(
             startup.posix_path(),

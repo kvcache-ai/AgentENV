@@ -26,8 +26,8 @@ pub use gc::{open_metadata, open_node_metadata, SnapshotGcStorage};
 pub(crate) use local::{create_snapshot_dir, finish_snapshot};
 pub use manager::SnapshotManager;
 pub use manifest::{
-    SnapshotAttachedDriveArtifacts, SnapshotMemoryArtifacts, SnapshotRootfsArtifacts,
-    SnapshotRuntimeManifest, FIRECRACKER_BACKEND, SNAPSHOT_ARTIFACT_LAYOUT,
+    SnapshotAttachedDriveArtifacts, SnapshotImageArtifacts, SnapshotRuntimeManifest,
+    FIRECRACKER_BACKEND,
 };
 pub use resolver::{build_snapshot_storage_from_config, RepositoryRuntimeResolver};
 pub use runtime::SnapshotHandle;

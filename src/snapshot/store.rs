@@ -31,22 +31,25 @@ const LIST_RECORD_CONCURRENCY: usize = 8;
 #[derive(serde::Deserialize, serde::Serialize)]
 struct SnapshotContentWire {
     config: SnapshotConfig,
-    manifest: Option<SnapshotManifest>,
+    manifest: SnapshotManifest,
 }
 
-/// Encodes a snapshot's immutable `snapshot.json` content payload.
+/// Encodes a Distributed snapshot's immutable `snapshot.json` content payload.
 pub(crate) fn encode_snapshot_content(record: &SnapshotRecord) -> serde_json::Result<Vec<u8>> {
+    let manifest = record.manifest.clone().ok_or_else(|| {
+        serde::ser::Error::custom("snapshot content requires a published manifest")
+    })?;
     serde_json::to_vec_pretty(&SnapshotContentWire {
         config: record.config.clone(),
-        manifest: record.manifest.clone(),
+        manifest,
     })
 }
 
-/// Reads a snapshot's immutable `snapshot.json` content blob from `repository`.
+/// Reads a Distributed snapshot's immutable `snapshot.json` content blob from `repository`.
 pub(crate) async fn read_snapshot_content(
     repository: &dyn Repository,
     id: &SnapshotId,
-) -> RepositoryResult<Option<(SnapshotConfig, Option<SnapshotManifest>)>> {
+) -> RepositoryResult<Option<(SnapshotConfig, SnapshotManifest)>> {
     let key = BlobKey::Snapshot(id.clone(), SnapshotFile::Record);
     let bytes = match repository.read_blob(&key).await {
         Ok(bytes) => bytes,
@@ -86,47 +89,52 @@ async fn write_content(
         .await
 }
 
-async fn assemble_record(
+pub(crate) async fn assemble_record(
     repository: &dyn Repository,
     entry: SnapshotEntry,
 ) -> RepositoryResult<SnapshotRecord> {
+    if entry.placement != Some(SnapshotPlacement::Distributed) {
+        return Err(RepositoryError::InvalidRequest {
+            reason: format!("snapshot '{}' is not published as Distributed", entry.id),
+        });
+    }
     let (config, manifest) = read_snapshot_content(repository, &entry.id)
         .await?
         .ok_or_else(|| RepositoryError::Unavailable {
             reason: format!("snapshot content '{}' is missing", entry.id),
         })?;
-    entry.into_record(config, manifest).map_err(map_meta_error)
-}
-
-async fn entry_for_id(
-    meta: &MetaClient,
-    id: &SnapshotId,
-) -> RepositoryResult<Option<SnapshotEntry>> {
-    Ok(meta
-        .get_snapshot(id.to_string())
-        .await
-        .map_err(map_meta_error)?
-        .filter(|entry| &entry.id == id))
+    entry
+        .into_record(config, Some(manifest))
+        .map_err(map_meta_error)
 }
 
 async fn prepare_distributed(
     meta: &MetaClient,
     id: &SnapshotId,
     alias: Option<&SnapshotAlias>,
+    promoting: Option<&SnapshotEntry>,
 ) -> RepositoryResult<()> {
-    if let Some(entry) = entry_for_id(meta, id).await? {
-        if !entry.is_visible() {
-            return Err(RepositoryError::Unavailable {
-                reason: format!("snapshot '{id}' is {}", entry.state),
-            });
-        }
-        if entry.placement == Some(SnapshotPlacement::Distributed) {
-            return Err(RepositoryError::InvalidRequest {
-                reason: format!("snapshot '{id}' is already committed"),
-            });
+    if promoting.is_none() {
+        if let Some(entry) = meta
+            .get_snapshot(id.to_string())
+            .await
+            .map_err(map_meta_error)?
+            .filter(|entry| &entry.id == id)
+        {
+            if !entry.is_visible() {
+                return Err(RepositoryError::Unavailable {
+                    reason: format!("snapshot '{id}' is {}", entry.state),
+                });
+            }
+            if entry.placement == Some(SnapshotPlacement::Distributed) {
+                return Err(RepositoryError::InvalidRequest {
+                    reason: format!("snapshot '{id}' is already committed"),
+                });
+            }
         }
     }
-    if let Some(alias) = alias {
+    let alias_unchanged = promoting.is_some_and(|entry| entry.alias.as_ref() == alias);
+    if let Some(alias) = alias.filter(|_| !alias_unchanged) {
         if let Some(entry) = meta
             .list_snapshots(SnapshotListFilter {
                 alias: Some(alias.to_string()),
@@ -150,7 +158,6 @@ async fn prepare_distributed(
 
 pub(crate) async fn commit_local(
     meta: &MetaClient,
-    repository: &dyn Repository,
     record: SnapshotRecord,
 ) -> RepositoryResult<SnapshotRecord> {
     if record.snapshot_type != SnapshotPlacement::Local {
@@ -161,7 +168,6 @@ pub(crate) async fn commit_local(
     record
         .validate()
         .map_err(|reason| RepositoryError::InvalidRequest { reason })?;
-    write_content(repository, &record).await?;
     let entry = meta
         .register_snapshot(record.clone(), Vec::new())
         .await
@@ -174,47 +180,10 @@ pub(crate) async fn commit_local(
 async fn commit_distributed(
     meta: &MetaClient,
     repository: &dyn Repository,
-    id: SnapshotId,
-    alias: Option<SnapshotAlias>,
-    config: SnapshotConfig,
-    manifest: SnapshotManifest,
+    record: SnapshotRecord,
     uploads: &[PreparedLayerUpload],
+    promoting: bool,
 ) -> RepositoryResult<SnapshotRecord> {
-    let previous = entry_for_id(meta, &id).await?;
-    if let Some(entry) = &previous {
-        if !entry.is_visible() {
-            return Err(RepositoryError::Unavailable {
-                reason: format!("snapshot '{id}' is {}", entry.state),
-            });
-        }
-        if entry.placement == Some(SnapshotPlacement::Distributed) {
-            if entry.alias != alias {
-                return Err(map_meta_error(MetaError::SnapshotConflict { id }));
-            }
-            return assemble_record(repository, entry.clone()).await;
-        }
-    }
-    let promoting = previous.is_some();
-    let now = now_unix_ms();
-    let config = if promoting {
-        read_snapshot_content(repository, &id)
-            .await?
-            .map(|(stored_config, _)| stored_config)
-            .unwrap_or(config)
-    } else {
-        config
-    };
-    let mut record = SnapshotRecord::new(
-        id,
-        SnapshotPlacement::Distributed,
-        alias,
-        config,
-        Some(manifest),
-        now,
-    );
-    if let Some(previous) = previous {
-        record.created_at_unix_ms = previous.created_at_unix_ms;
-    }
     record
         .validate()
         .map_err(|reason| RepositoryError::InvalidRequest { reason })?;
@@ -281,17 +250,24 @@ pub(crate) async fn list_snapshot_metadata(
     meta.list_snapshots(filter).await.map_err(map_meta_error)
 }
 
+pub(crate) async fn assemble_records(
+    repository: &dyn Repository,
+    entries: Vec<SnapshotEntry>,
+) -> RepositoryResult<Vec<SnapshotRecord>> {
+    stream::iter(entries)
+        .map(|entry| async move { assemble_record(repository, entry).await })
+        .buffered(LIST_RECORD_CONCURRENCY)
+        .try_collect()
+        .await
+}
+
 pub(crate) async fn list_snapshots(
     meta: &MetaClient,
     repository: &dyn Repository,
     filter: SnapshotListFilter,
 ) -> RepositoryResult<Vec<SnapshotRecord>> {
     let sql = list_snapshot_metadata(meta, filter).await?;
-    stream::iter(sql)
-        .map(|entry| async move { assemble_record(repository, entry).await })
-        .buffered(LIST_RECORD_CONCURRENCY)
-        .try_collect()
-        .await
+    assemble_records(repository, sql).await
 }
 
 fn managed_layers<'a>(
@@ -315,6 +291,7 @@ fn managed_layers<'a>(
 }
 
 /// Publish artifacts before committing their record to the metadata directory.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn publish_snapshot(
     meta: &MetaClient,
     repository: &dyn Repository,
@@ -323,6 +300,7 @@ pub(crate) async fn publish_snapshot(
     config: SnapshotConfig,
     manifest: SnapshotRuntimeManifest,
     recording: Option<StartupRecording>,
+    promoting: Option<&SnapshotEntry>,
 ) -> RepositoryResult<(SnapshotRecord, Vec<PreparedLayerUpload>)> {
     config
         .validate()
@@ -337,7 +315,7 @@ pub(crate) async fn publish_snapshot(
             reason: "snapshot rootfs has no layers".into(),
         });
     }
-    prepare_distributed(meta, &id, alias.as_ref()).await?;
+    prepare_distributed(meta, &id, alias.as_ref(), promoting).await?;
 
     let (mut committed, local_layers) =
         match store_snapshot(repository, &id, &config, &manifest).await {
@@ -356,17 +334,18 @@ pub(crate) async fn publish_snapshot(
         None => None,
     };
     let disk_publications = committed.disk_publications.clone();
-    match commit_distributed(
-        meta,
-        repository,
+    let mut record = SnapshotRecord::new(
         id.clone(),
+        SnapshotPlacement::Distributed,
         alias,
         config,
-        committed,
-        &local_layers,
-    )
-    .await
-    {
+        Some(committed),
+        now_unix_ms(),
+    );
+    if let Some(previous) = promoting {
+        record.created_at_unix_ms = previous.created_at_unix_ms;
+    }
+    match commit_distributed(meta, repository, record, &local_layers, promoting.is_some()).await {
         Ok(record) => {
             debug!(snapshot_id = %record.id, "published snapshot");
             Ok((record, local_layers))
@@ -438,7 +417,11 @@ async fn can_rollback_distributed(
     }
     matches!(
         meta.get_snapshot(id.to_string()).await,
-        Ok(entry) if !entry.as_ref().is_some_and(SnapshotEntry::is_visible)
+        Ok(entry)
+            if !matches!(
+                entry.as_ref().and_then(|entry| entry.placement),
+                Some(SnapshotPlacement::Distributed)
+            )
     )
 }
 
@@ -478,15 +461,7 @@ where
         repository
             .put_blob(
                 &BlobKey::Snapshot(id.clone(), SnapshotFile::VmState),
-                BlobBody::File(&manifest.vm_state.path),
-            )
-            .await?;
-        let manifest_bytes = serde_json::to_vec_pretty(manifest)
-            .map_err(|error| RepositoryError::backend("serialize firecracker manifest", error))?;
-        repository
-            .put_blob(
-                &BlobKey::Snapshot(id.clone(), SnapshotFile::FirecrackerManifest),
-                BlobBody::Bytes(manifest_bytes),
+                BlobBody::File(&manifest.vm_state_path),
             )
             .await?;
 
@@ -523,6 +498,11 @@ where
     match result {
         Ok((rootfs_layers, memory_layers, attached_drives)) => Ok((
             SnapshotManifest {
+                backend: manifest.backend.clone(),
+                memory_virtual_size: manifest.memory.virtual_size,
+                rootfs_virtual_size: manifest.rootfs.virtual_size,
+                volume_drive_slots: manifest.volume_drive_slots,
+                physical_extra_drive_count: manifest.physical_extra_drive_count,
                 rootfs_layers,
                 attached_drives,
                 memory_layers,
@@ -612,9 +592,7 @@ mod tests {
     use super::*;
     use crate::repository::backends::PosixFsRepository;
     use crate::snapshot::mock::{test_metadata, test_posix_storage, write_mock_built_artifacts};
-    use crate::snapshot::{
-        SnapshotHandle, SnapshotManager, SnapshotSource, SNAPSHOT_ARTIFACT_LAYOUT,
-    };
+    use crate::snapshot::{SnapshotHandle, SnapshotManager, SnapshotSource};
     use crate::types::ExtraDrive;
 
     #[test]
@@ -783,6 +761,11 @@ mod tests {
             .publish_snapshot(local_snap, SnapshotPlacement::Local, None, local_config)
             .await?;
         assert_eq!(local_record.snapshot_type, SnapshotPlacement::Local);
+        assert!(!root
+            .path()
+            .join("repository/snapshots")
+            .join(local_id.to_string())
+            .exists());
         assert!(tcp_node_a
             .load_runnable(local_id.to_string())
             .await?
@@ -795,20 +778,17 @@ mod tests {
             .path()
             .join("repository/snapshots")
             .join(local_id.to_string());
-        assert!(snapshot_dir
-            .join(SNAPSHOT_ARTIFACT_LAYOUT.vm_state)
-            .is_file());
+        assert!(snapshot_dir.join(SnapshotFile::VmState.name()).is_file());
 
         let promoted = node_a.promote(&local_id.to_string()).await?.unwrap();
-        assert_eq!(promoted.snapshot_type, SnapshotPlacement::Distributed);
+        assert_eq!(promoted.placement, Some(SnapshotPlacement::Distributed));
         assert!(node_b
             .load_runnable(local_id.to_string())
             .await?
             .unwrap()
             .manifest
             .runtime_manifest()
-            .vm_state
-            .path
+            .vm_state_path
             .is_file());
 
         // Direct Distributed publish with startup trace, alias conflict rollback, and duplicate drive guard.
@@ -883,6 +863,7 @@ mod tests {
                 SnapshotConfig::mock(),
                 SnapshotRuntimeManifest::for_test(32768, &[dup_drive.clone(), dup_drive]),
                 None,
+                None,
             )
             .await,
             Err(RepositoryError::InvalidRequest { .. })
@@ -943,19 +924,21 @@ mod tests {
             },
             ..SnapshotConfig::mock()
         };
-        let key = BlobKey::Layer {
-            digest: digest.clone(),
-            role: LayerRole::Memory,
-        };
+        let key = BlobKey::Layer(digest.clone());
         repo.put_blob(&key, BlobBody::File(&source)).await?;
         let first = commit_distributed(
             &meta,
             repo.as_ref(),
-            SnapshotId::generate(),
-            None,
-            make_config(),
-            manifest.clone(),
+            SnapshotRecord::new(
+                SnapshotId::generate(),
+                SnapshotPlacement::Distributed,
+                None,
+                make_config(),
+                Some(manifest.clone()),
+                now_unix_ms(),
+            ),
             &[],
+            false,
         )
         .await?;
         meta.retire_snapshot(first.id).await.unwrap();
@@ -966,11 +949,16 @@ mod tests {
         commit_distributed(
             &meta,
             repo.as_ref(),
-            next_id.clone(),
-            None,
-            make_config(),
-            manifest,
+            SnapshotRecord::new(
+                next_id.clone(),
+                SnapshotPlacement::Distributed,
+                None,
+                make_config(),
+                Some(manifest),
+                now_unix_ms(),
+            ),
             &[prepared],
+            false,
         )
         .await?;
         assert_eq!(repo.read_blob(&key).await?, bytes);

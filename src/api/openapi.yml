@@ -49,20 +49,8 @@ components:
       required: true
       schema:
         type: string
-    teamID:
-      name: teamID
-      in: path
-      required: true
-      schema:
-        type: string
     nodeID:
       name: nodeID
-      in: path
-      required: true
-      schema:
-        type: string
-    apiKeyID:
-      name: apiKeyID
       in: path
       required: true
       schema:
@@ -84,13 +72,6 @@ components:
         Optional hint declaring the snapshot's storage type, used only as an
         optimization. Behavior is undefined if the given type differs from
         the snapshot's actual type.
-    tag:
-      name: tag
-      in: path
-      required: true
-      schema:
-        type: string
-        description: Tag name
     paginationLimit:
       name: limit
       in: query
@@ -232,9 +213,6 @@ components:
       required:
         - snapshotID
         - names
-        - cpuCount
-        - memoryMB
-        - diskSizeMB
         - createdAt
         - updatedAt
       properties:
@@ -246,12 +224,6 @@ components:
           items:
             type: string
           description: User-provided aliases for the snapshot. Empty if no alias was assigned during snapshot creation.
-        cpuCount:
-          $ref: "#/components/schemas/CPUCount"
-        memoryMB:
-          $ref: "#/components/schemas/MemoryMB"
-        diskSizeMB:
-          $ref: "#/components/schemas/DiskSizeMB"
         createdAt:
           type: string
           format: date-time
@@ -260,12 +232,6 @@ components:
           type: string
           format: date-time
           description: Time when the snapshot was last updated
-        imageRef:
-          type: string
-          description: >
-            OverlayBD-native OCI image reference for the snapshot rootfs when
-            source-registry image publication was enabled and succeeded.
-            Omitted when no rootfs image was published.
         snapshotType:
           $ref: "#/components/schemas/SnapshotType"
           description: Storage availability of this reusable snapshot.
@@ -1008,12 +974,10 @@ components:
         - public
         - createdAt
         - updatedAt
-        - createdBy
         - lastSpawnedAt
         - spawnCount
         - buildCount
         - envdVersion
-        - aliases
         - names
         - buildStatus
       properties:
@@ -1138,7 +1102,6 @@ components:
       required:
         - templateID
         - public
-        - aliases
         - names
         - createdAt
         - updatedAt
@@ -2820,7 +2783,6 @@ paths:
           AdminTeamAuth: []
       parameters:
         - $ref: "#/components/parameters/snapshotID"
-        - $ref: "#/components/parameters/snapshotTypeHint"
       responses:
         "200":
           description: Successfully returned the snapshot

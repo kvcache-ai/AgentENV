@@ -14,12 +14,10 @@ use tempfile::TempDir;
 
 use crate::digest::FileDigest;
 use crate::repository::backends::PosixFsRepository;
-use crate::repository::{BlobKey, LayerRole};
+use crate::repository::{BlobKey, SnapshotFile};
 use crate::snapshot::mock::write_mock_built_artifacts;
 use crate::snapshot::store::store_snapshot;
-use crate::snapshot::{
-    CommittedAttachedDrive, SnapshotConfig, SnapshotId, SNAPSHOT_ARTIFACT_LAYOUT,
-};
+use crate::snapshot::{CommittedAttachedDrive, SnapshotConfig, SnapshotId};
 
 fn test_repository(root: &std::path::Path) -> PosixFsRepository {
     PosixFsRepository::new(root.to_path_buf())
@@ -27,13 +25,7 @@ fn test_repository(root: &std::path::Path) -> PosixFsRepository {
 
 /// Where a POSIX repository stores a layer, relative to its root.
 fn layer_file(digest: &str) -> PathBuf {
-    PathBuf::from(
-        BlobKey::Layer {
-            digest: digest.to_owned(),
-            role: LayerRole::Rootfs,
-        }
-        .posix_path(),
-    )
+    PathBuf::from(BlobKey::Layer(digest.to_owned()).posix_path())
 }
 
 fn assert_same_inode(left: &std::path::Path, right: &std::path::Path) {
@@ -66,7 +58,7 @@ async fn attached_drive_layers_publish_from_the_capture_chain() {
 
     // Write drive image.json with relative path to layers
     fs::write(
-        drive_dir.join(SNAPSHOT_ARTIFACT_LAYOUT.overlaybd_image_config_file),
+        drive_dir.join("image.json"),
         format!(
             r#"{{
   "repoBlobUrl": "",
@@ -96,10 +88,7 @@ async fn attached_drive_layers_publish_from_the_capture_chain() {
             ),
 
             drive_id: "data".to_string(),
-            image_config_path: local_dir
-                .join(SNAPSHOT_ARTIFACT_LAYOUT.drives_dir)
-                .join("data")
-                .join(SNAPSHOT_ARTIFACT_LAYOUT.overlaybd_image_config_file),
+            image_config_path: local_dir.join("drives/data/image.json"),
             read_only: true,
             mount_path: crate::types::ExtraDrive::default_mount_path("data"),
             virtual_size: Some(4096),
@@ -187,8 +176,8 @@ async fn store_snapshot_hard_links_local_publish_artifacts_when_possible() {
         .path()
         .join(agentenv_domain::posix_snapshot_dir(&snapshot_id));
     assert_same_inode(
-        &manifest.vm_state.path,
-        &snapshot_dir.join(SNAPSHOT_ARTIFACT_LAYOUT.vm_state),
+        &manifest.vm_state_path,
+        &snapshot_dir.join(SnapshotFile::VmState.name()),
     );
 
     match &built.rootfs_layers[0] {
@@ -288,25 +277,18 @@ async fn store_snapshot_keeps_mem_image_config_local_only() {
     .expect("collect built artifacts");
 
     assert_eq!(built.memory_layers.len(), 1);
+    assert_eq!(built.backend, manifest.backend);
+    assert_eq!(built.memory_virtual_size, manifest.memory.virtual_size);
+    assert_eq!(built.rootfs_virtual_size, manifest.rootfs.virtual_size);
     let snapshot_dir = tempdir
         .path()
         .join(agentenv_domain::posix_snapshot_dir(&snapshot_id));
-    let persisted_manifest: serde_json::Value = serde_json::from_slice(
-        &fs::read(snapshot_dir.join(SNAPSHOT_ARTIFACT_LAYOUT.firecracker_manifest))
-            .expect("read committed firecracker manifest"),
-    )
-    .expect("parse committed firecracker manifest");
-    assert!(persisted_manifest["vmState"].get("path").is_none());
-    assert!(persisted_manifest["memory"]
-        .get("imageConfigPath")
-        .is_none());
-    assert!(persisted_manifest["rootfs"]
-        .get("imageConfigPath")
-        .is_none());
     assert!(
-        !snapshot_dir
-            .join(SNAPSHOT_ARTIFACT_LAYOUT.memory_image_config)
-            .exists(),
+        !snapshot_dir.join("firecracker-manifest.json").exists(),
+        "committed snapshot dir should not persist separate firecracker-manifest.json"
+    );
+    assert!(
+        !snapshot_dir.join("mem_image.json").exists(),
         "committed snapshot dir should not persist mem_image.json"
     );
 }

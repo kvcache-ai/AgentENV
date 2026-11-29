@@ -152,9 +152,26 @@ impl SnapshotSource {
     }
 }
 
+/// Default VMM backend name for snapshots.
+pub const FIRECRACKER_BACKEND: &str = "firecracker";
+
+fn default_backend() -> String {
+    FIRECRACKER_BACKEND.to_string()
+}
+
 /// Published artifact inventory. Captured settings belong to SnapshotConfig.
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SnapshotManifest {
+    #[serde(default = "default_backend")]
+    pub backend: String,
+    #[serde(default)]
+    pub memory_virtual_size: u64,
+    #[serde(default)]
+    pub rootfs_virtual_size: u64,
+    #[serde(default)]
+    pub volume_drive_slots: usize,
+    #[serde(default)]
+    pub physical_extra_drive_count: usize,
     pub rootfs_layers: Vec<LayerRef>,
     pub attached_drives: Vec<CommittedAttachedDrive>,
     pub memory_layers: Vec<ManagedLayerRef>,
@@ -162,6 +179,23 @@ pub struct SnapshotManifest {
     pub disk_publications: Vec<PersistedDiskImagePublication>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub memory_startup: Option<MemoryStartupPackInfo>,
+}
+
+impl Default for SnapshotManifest {
+    fn default() -> Self {
+        Self {
+            backend: default_backend(),
+            memory_virtual_size: 0,
+            rootfs_virtual_size: 0,
+            volume_drive_slots: 0,
+            physical_extra_drive_count: 0,
+            rootfs_layers: Vec::new(),
+            attached_drives: Vec::new(),
+            memory_layers: Vec::new(),
+            disk_publications: Vec::new(),
+            memory_startup: None,
+        }
+    }
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -248,15 +282,6 @@ impl SnapshotRecord {
         }
         self.config.validate()
     }
-    pub fn published_rootfs_image_ref(&self) -> Option<&str> {
-        let manifest = self.manifest.as_ref()?;
-        let expected_tag = rootfs_snapshot_image_tag(&self.id);
-        manifest
-            .disk_publications
-            .iter()
-            .find(|publication| publication.tag == expected_tag)
-            .map(|publication| publication.image_ref.as_str())
-    }
     #[cfg(any(test, feature = "test-support"))]
     pub fn mock_ready(manifest: SnapshotManifest) -> Self {
         Self::new(
@@ -288,18 +313,6 @@ pub fn rootfs_snapshot_image_tag(snapshot_id: &SnapshotId) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn publication(
-        image_ref: impl Into<String>,
-        tag: impl Into<String>,
-    ) -> PersistedDiskImagePublication {
-        PersistedDiskImagePublication {
-            image_ref: image_ref.into(),
-            tag: tag.into(),
-            manifest_digest: "sha256:manifest".to_string(),
-            repo_blob_url: "https://registry.example/v2/ns/app/blobs".to_string(),
-        }
-    }
 
     #[test]
     fn committed_attached_drive_virtual_size_is_required_and_serialized() {
@@ -455,22 +468,6 @@ mod tests {
         );
         let value = serde_json::to_value(&layer).expect("serialize uuid layer");
         assert_eq!(value["uuid"], "11111111-2222-3333-4444-555555555555");
-    }
-
-    #[test]
-    fn returns_published_rootfs_image_ref_by_exact_tag() {
-        let mut record = SnapshotRecord::mock_ready(SnapshotManifest::mock());
-        let rootfs_tag = rootfs_snapshot_image_tag(&record.id);
-        let expected = format!("registry.example/ns/app:{rootfs_tag}");
-        record.manifest.as_mut().unwrap().disk_publications = vec![
-            publication(
-                "registry.example/ns/app:drive",
-                format!("{rootfs_tag}-drive-data-0123456789ab"),
-            ),
-            publication(expected.clone(), rootfs_tag),
-        ];
-
-        assert_eq!(record.published_rootfs_image_ref(), Some(expected.as_str()));
     }
 
     #[test]

@@ -1207,13 +1207,15 @@ async fn create_sandbox_from_image_uses_fresh_launch_metadata() -> Result<()> {
     let created = orchestrator
         .create_sandbox(CreateSandboxRequest {
             source: SandboxLaunchSource::Image {
-                layers: Default::default(),
                 image_ref: "ubuntu:24.04".to_string(),
-                overlaybd_config_path: PathBuf::from("/tmp/ubuntu-image.json"),
-                context: Default::default(),
-                resources: Some(resources),
-                extra_drives: Vec::new(),
-                extra_boot_args: None,
+                build_spec: Box::new(crate::sandbox::FreshSandboxBuildSpec {
+                    layers: Some(Default::default()),
+                    image_config_path: PathBuf::from("/tmp/ubuntu-image.json"),
+                    context: Default::default(),
+                    resources,
+                    extra_drives: Vec::new(),
+                    extra_boot_args: None,
+                }),
                 image_configs: Box::new(ImageConfigs::new()),
             },
             extra_drives: Vec::new(),
@@ -1311,7 +1313,7 @@ async fn pause_uses_runtime_config_when_source_config_was_evicted() -> Result<()
     assert_eq!(summary.collected, 0);
     assert!(commit_file.exists());
     assert!(
-        summary.retained >= 1,
+        !summary.blocked.is_empty(),
         "paused commit must be retained by its durable pin"
     );
     Ok(())
@@ -1330,7 +1332,8 @@ async fn sandbox_network_policy_is_applied_and_persisted() -> Result<()> {
         SandboxNetworkEgressPolicy::new(
             Some(vec!["8.8.8.8".to_string()]),
             Some(vec!["203.0.113.0/24".to_string()]),
-        )?,
+        )
+        .unwrap(),
     );
     let mut request = create_request(Some(60), &[]);
     request.network_policy = initial_policy.clone();
@@ -1341,12 +1344,12 @@ async fn sandbox_network_policy_is_applied_and_persisted() -> Result<()> {
     let updated_policy = SandboxNetworkPolicy::new(
         true,
         BaseSandboxNetworkPolicy::Allow,
-        SandboxNetworkEgressPolicy::new(None, Some(vec!["198.51.100.0/24".to_string()]))?,
+        SandboxNetworkEgressPolicy::new(None, Some(vec!["198.51.100.0/24".to_string()])).unwrap(),
     );
     let expected_policy = SandboxNetworkPolicy::new(
         false,
         BaseSandboxNetworkPolicy::Allow,
-        SandboxNetworkEgressPolicy::new(None, Some(vec!["198.51.100.0/24".to_string()]))?,
+        SandboxNetworkEgressPolicy::new(None, Some(vec!["198.51.100.0/24".to_string()])).unwrap(),
     );
     orchestrator
         .replace_sandbox_network_policy(created.id, updated_policy)
@@ -1377,13 +1380,10 @@ async fn wait_for_state(
             return Ok(metadata);
         }
         if std::time::Instant::now() >= deadline {
-            return Err(anyhow::anyhow!(
+            return Err(OrchestratorError::InternalError(format!(
                 "sandbox {} did not reach {:?}, final state: {:?}",
-                sandbox_id,
-                expected,
-                metadata.state
-            )
-            .into());
+                sandbox_id, expected, metadata.state
+            )));
         }
         sleep(STATE_POLL_INTERVAL).await;
     }
@@ -2713,14 +2713,11 @@ async fn volume_deletion_publication_and_terminal_cleanup_failures_are_retryable
         },
     ));
     let meta = transport::connect(&addr.to_string()).await?;
-    let volumes = Arc::new(
-        VolumeManager::open_with_metadata(
-            temp.path().join("volumes"),
-            repository.clone(),
-            meta.clone(),
-        )
-        .await?,
-    );
+    let volumes = Arc::new(VolumeManager::open_with_metadata(
+        temp.path().join("volumes"),
+        repository.clone(),
+        meta.clone(),
+    ));
     let behavior = Arc::new(MockBehavior::new());
     let thawed = Arc::new(AtomicBool::new(false));
     let thawed_hook = thawed.clone();
@@ -3003,14 +3000,11 @@ async fn buildkit_cache_publication_failure_releases_worker_after_stop() -> anyh
     let repository: Arc<dyn Repository> =
         Arc::new(PosixFsRepository::new(temp.path().join("repository")));
     let (_server, meta) = test_meta(temp.path()).await;
-    let volumes = Arc::new(
-        VolumeManager::open_with_metadata(
-            temp.path().join("volumes"),
-            repository.clone(),
-            meta.clone(),
-        )
-        .await?,
-    );
+    let volumes = Arc::new(VolumeManager::open_with_metadata(
+        temp.path().join("volumes"),
+        repository.clone(),
+        meta.clone(),
+    ));
     let behavior = Arc::new(MockBehavior::new());
     let orchestrator = TestOrchestrator::new_inner_with_volumes(
         InMemoryMetadataStore::new(),

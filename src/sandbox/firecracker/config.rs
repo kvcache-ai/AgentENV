@@ -497,7 +497,7 @@ impl FirecrackerSnapshotConfig {
 
         Ok(Self {
             common: snapshot_common,
-            vm_state_path: manifest.vm_state.path.clone(),
+            vm_state_path: manifest.vm_state_path.clone(),
             mem_overlaybd_config,
             mem_virtual_size: manifest.memory.virtual_size,
             pack_recording: false,

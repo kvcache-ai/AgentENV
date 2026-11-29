@@ -215,17 +215,14 @@ impl MetaServer {
         }
     }
 
-    /// Retain the identity and clear its alias even if retirement precedes registration.
+    /// Retire an active snapshot and release its alias. Unknown or already-retired IDs are no-ops.
     pub async fn retire_snapshot(&self, id: SnapshotId) -> MetaResult<()> {
-        // An unknown ID must compete on the same primary key as a late first registration.
         self.database
             .execute(
                 Sql::new(
-                    "INSERT INTO snapshots (snapshot_id, source_kind, alias, state, placement, owner_node_id, source_sandbox_id, created_at, updated_at)
-                     VALUES ($1, 'sandbox', NULL, 'reserved', NULL, NULL, NULL, $2, $2)
-                     ON CONFLICT (snapshot_id) DO UPDATE
-                     SET state = 'retired', alias = NULL, updated_at = EXCLUDED.updated_at
-                     WHERE snapshots.state = 'active'",
+                    "UPDATE snapshots
+                     SET state = 'retired', alias = NULL, updated_at = $2
+                     WHERE snapshot_id = $1 AND state = 'active'",
                 )
                 .bind(&id)
                 .bind(now_unix_ms()),
@@ -235,8 +232,26 @@ impl MetaServer {
         Ok(())
     }
 
+    /// Retire every active Local snapshot previously owned by `owner_node_id` in one SQL update.
+    pub async fn retire_local_snapshots(&self, owner_node_id: &str) -> MetaResult<u64> {
+        if owner_node_id.is_empty() {
+            return Ok(0);
+        }
+        self.database
+            .execute(
+                Sql::new(
+                    "UPDATE snapshots
+                     SET state = 'retired', updated_at = $2
+                     WHERE state = 'active' AND placement = 'local' AND owner_node_id = $1",
+                )
+                .bind(owner_node_id)
+                .bind(now_unix_ms()),
+            )
+            .await
+            .meta_err("retire node-local snapshots")
+    }
+
     pub async fn get_snapshot(&self, reference: &str) -> MetaResult<Option<SnapshotEntry>> {
-        let mut tombstone = None;
         if let Ok(id) = SnapshotId::parse(reference) {
             if let Some(row) = self
                 .database
@@ -249,12 +264,7 @@ impl MetaServer {
                 .await
                 .meta_err("get snapshot by ID")?
             {
-                let entry = decode_snapshot(row)?;
-                // Reaped identities still own their IDs; only unknown-ID tombstones allow alias lookup.
-                if entry.state != SnapshotState::Reserved {
-                    return Ok(Some(entry));
-                }
-                tombstone = Some(entry);
+                return decode_snapshot(row).map(Some);
             }
         }
         let alias =
@@ -270,15 +280,14 @@ impl MetaServer {
         {
             return decode_snapshot(row).map(Some);
         }
-        Ok(tombstone)
+        Ok(None)
     }
 
     pub async fn list_snapshots(
         &self,
         filter: SnapshotListFilter,
     ) -> MetaResult<Vec<SnapshotEntry>> {
-        if filter.snapshot_ids.as_ref().is_some_and(Vec::is_empty)
-            || filter.sources.as_ref().is_some_and(Vec::is_empty)
+        if filter.sources.as_ref().is_some_and(Vec::is_empty)
             || filter
                 .snapshot_id_or_alias
                 .as_ref()
@@ -293,9 +302,6 @@ impl MetaServer {
         let mut q = Sql::new(format!(
             "SELECT {COLS} FROM snapshots WHERE state = 'active'"
         ));
-        if let Some(ids) = &filter.snapshot_ids {
-            q.push(" AND snapshot_id IN (").push_in(ids).push(")");
-        }
         if let Some(alias) = &filter.alias {
             q.push(" AND alias = ").push_bind(alias.as_str());
         }
@@ -314,12 +320,6 @@ impl MetaServer {
             q.push(" AND source_kind IN (")
                 .push_in(sources.iter().map(|s| s.as_str()))
                 .push(")");
-        }
-        if let Some(placement) = filter.placement {
-            q.push(" AND placement = ").push_bind(placement.as_str());
-        }
-        if let Some(owner) = &filter.owner_node_id {
-            q.push(" AND owner_node_id = ").push_bind(owner.as_str());
         }
         q.push(" ORDER BY created_at DESC, snapshot_id ASC");
         if let Some(limit) = filter.limit {

@@ -12,7 +12,7 @@ use warm_pool::PoolConfig;
 
 use crate::protocol::{
     recv_message, AccessMode, DaemonRequest, DaemonResponse, DeviceRole, DeviceSpec,
-    PackRecordingState, SnapshotDeviceResult, SourceStateStrategy,
+    PackRecordingState, SnapshotDeviceResult,
 };
 use overlaybd::{
     config::{ImageConfig, OverlaybdCompactOutput, UpperMode},
@@ -111,16 +111,16 @@ pub struct UblkDaemonClient {
     inner: Arc<UblkDaemonClientInner>,
 }
 
-pub struct UblkDaemonSpawnConfig<'a> {
-    pub binary_path: &'a Path,
+pub struct UblkDaemonSpawnConfig {
+    pub binary_path: PathBuf,
     pub socket_path: PathBuf,
-    pub global_config: &'a Path,
-    pub resize_global_config: &'a Path,
-    pub app_config: Option<&'a Path>,
-    pub log_file: Option<&'a Path>,
-    pub metrics_listen_addr: &'a str,
-    pub pool_config: Option<&'a PoolConfig>,
-    pub p2p_publish_url: Option<&'a str>,
+    pub global_config: PathBuf,
+    pub resize_global_config: PathBuf,
+    pub app_config: Option<PathBuf>,
+    pub log_file: Option<PathBuf>,
+    pub metrics_listen_addr: String,
+    pub pool_config: Option<PoolConfig>,
+    pub p2p_publish_url: Option<String>,
     /// Replace the daemon and recover its devices when it exits unexpectedly.
     pub recovery_enabled: bool,
     /// QPL job pool size for the daemon; `None` keeps its default.
@@ -130,38 +130,7 @@ pub struct UblkDaemonSpawnConfig<'a> {
     pub qpl_direct_decompress: Option<bool>,
 }
 
-/// Owned copy of [`UblkDaemonSpawnConfig`], kept to start replacement daemons.
-struct DaemonCommand {
-    binary_path: PathBuf,
-    socket_path: PathBuf,
-    global_config: PathBuf,
-    resize_global_config: PathBuf,
-    app_config: Option<PathBuf>,
-    log_file: Option<PathBuf>,
-    metrics_listen_addr: String,
-    pool_config: Option<PoolConfig>,
-    p2p_publish_url: Option<String>,
-    qpl_job_pool_size: Option<usize>,
-    qpl_direct_decompress: Option<bool>,
-}
-
-impl DaemonCommand {
-    fn new(config: &UblkDaemonSpawnConfig<'_>) -> Self {
-        Self {
-            binary_path: config.binary_path.to_path_buf(),
-            socket_path: config.socket_path.clone(),
-            global_config: config.global_config.to_path_buf(),
-            resize_global_config: config.resize_global_config.to_path_buf(),
-            app_config: config.app_config.map(Path::to_path_buf),
-            log_file: config.log_file.map(Path::to_path_buf),
-            metrics_listen_addr: config.metrics_listen_addr.to_string(),
-            pool_config: config.pool_config.cloned(),
-            p2p_publish_url: config.p2p_publish_url.map(str::to_string),
-            qpl_job_pool_size: config.qpl_job_pool_size,
-            qpl_direct_decompress: config.qpl_direct_decompress,
-        }
-    }
-
+impl UblkDaemonSpawnConfig {
     /// Pool flags for the daemon command line.
     ///
     /// `--enable-pool` is passed whenever the server resolved the pool as
@@ -199,7 +168,7 @@ struct UblkDaemonClientInner {
     /// Populated with the exit status description when the daemon dies.
     death_reason: Mutex<Option<String>>,
     /// How to start a replacement daemon; `None` for test clients.
-    command: Option<DaemonCommand>,
+    command: Option<UblkDaemonSpawnConfig>,
     recovery_enabled: bool,
     /// Set while `restart()` replaces the daemon, so the old daemon's exit is
     /// logged as expected.
@@ -227,7 +196,7 @@ impl UblkDaemonClient {
     ///    and sets `daemon_dead` if it exits unexpectedly.
     ///
     /// Returns `Arc<Self>` because the watchdog task needs a reference.
-    pub async fn new(config: UblkDaemonSpawnConfig<'_>) -> Result<Arc<Self>> {
+    pub async fn new(config: UblkDaemonSpawnConfig) -> Result<Arc<Self>> {
         tracing::info!(
             binary = %config.binary_path.display(),
             socket = %config.socket_path.display(),
@@ -242,18 +211,19 @@ impl UblkDaemonClient {
             "spawning ublk daemon"
         );
 
-        let command = DaemonCommand::new(&config);
-        let child = Self::spawn_daemon(&command).await?;
+        let socket_path = config.socket_path.clone();
+        let recovery_enabled = config.recovery_enabled;
+        let child = Self::spawn_daemon(&config).await?;
 
         let client = Arc::new(Self {
             inner: Arc::new(UblkDaemonClientInner {
-                socket_path: config.socket_path,
+                socket_path,
                 daemon_dead: AtomicBool::new(false),
                 daemon_exited: tokio::sync::watch::channel(false).0,
                 shutting_down: AtomicBool::new(false),
                 death_reason: Mutex::new(None),
-                command: Some(command),
-                recovery_enabled: config.recovery_enabled,
+                command: Some(config),
+                recovery_enabled,
                 restarting: AtomicBool::new(false),
                 child_pid: AtomicU32::new(0),
                 generation: AtomicU64::new(0),
@@ -270,7 +240,7 @@ impl UblkDaemonClient {
     }
 
     /// Start a daemon process and wait until it is ready.
-    async fn spawn_daemon(command: &DaemonCommand) -> Result<tokio::process::Child> {
+    async fn spawn_daemon(command: &UblkDaemonSpawnConfig) -> Result<tokio::process::Child> {
         Self::wait_for_socket_available(&command.socket_path).await?;
 
         let mut cmd = tokio::process::Command::new(&command.binary_path);
@@ -674,20 +644,6 @@ impl UblkDaemonClient {
         &self,
         request: CreateOverlaybdRuntimeDeviceRequest<'_>,
     ) -> Result<OverlaybdRuntimeDevice> {
-        self.create_overlaybd_runtime_device_with_source_state_strategy(
-            request,
-            SourceStateStrategy::Reuse,
-        )
-        .await
-    }
-
-    /// Create an OverlayBD runtime while optionally consuming source-owned
-    /// state into the new runtime directory before opening the device.
-    pub async fn create_overlaybd_runtime_device_with_source_state_strategy(
-        &self,
-        request: CreateOverlaybdRuntimeDeviceRequest<'_>,
-        source_state_strategy: SourceStateStrategy,
-    ) -> Result<OverlaybdRuntimeDevice> {
         let request = DaemonRequest::CreateOverlaybdRuntimeDevice {
             image: Box::new(request.image),
             source_root: request.source_root.to_path_buf(),
@@ -698,7 +654,6 @@ impl UblkDaemonClient {
             requested_virtual_size: request.requested_virtual_size,
             known_source_virtual_size: request.known_source_virtual_size,
             allow_shrink: request.allow_shrink,
-            source_state_strategy,
         };
         match self.call(request).await? {
             DaemonResponse::OverlaybdRuntimeDeviceCreated {
@@ -889,20 +844,6 @@ impl UblkDaemonClient {
         let request = DaemonRequest::ReleaseOverlaybd { dev_id };
         match self.call(request).await? {
             DaemonResponse::Released => Ok(()),
-            response => fatal_exit(&format!("unexpected ublk response: {response:?}")),
-        }
-    }
-
-    /// Update the virtual size of a ublk device.
-    ///
-    /// Requires `UBLK_F_UPDATE_SIZE` capability.
-    pub async fn update_size(&self, dev_id: u32, new_sectors: u64) -> Result<()> {
-        let request = DaemonRequest::UpdateSize {
-            dev_id,
-            new_sectors,
-        };
-        match self.call(request).await? {
-            DaemonResponse::SizeUpdated => Ok(()),
             response => fatal_exit(&format!("unexpected ublk response: {response:?}")),
         }
     }
@@ -1617,8 +1558,11 @@ mod tests {
         assert!(err.is_err());
     }
 
-    fn daemon_command(app_config: Option<&str>, pool_config: Option<PoolConfig>) -> DaemonCommand {
-        DaemonCommand {
+    fn daemon_command(
+        app_config: Option<&str>,
+        pool_config: Option<PoolConfig>,
+    ) -> UblkDaemonSpawnConfig {
+        UblkDaemonSpawnConfig {
             binary_path: PathBuf::from("/bin/uvm-ublk-daemon"),
             socket_path: PathBuf::from("/tmp/test.sock"),
             global_config: PathBuf::from("/etc/overlaybd/global.json"),
@@ -1630,6 +1574,7 @@ mod tests {
             p2p_publish_url: None,
             qpl_job_pool_size: None,
             qpl_direct_decompress: None,
+            recovery_enabled: true,
         }
     }
 

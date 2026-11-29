@@ -58,6 +58,5 @@ pub struct VolumeRecord {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum VolumeLeaseOp {
     Acquire { owner: String },
-    Transfer { from: String, to: String },
     Release { owner: String },
 }

@@ -65,15 +65,12 @@ pub(crate) async fn test_api(
     )
     .await?;
     let meta = manager.meta().clone();
-    let volumes = Arc::new(
-        VolumeManager::open_with_metadata_and_limits(
-            root.path().join("volumes"),
-            manager.repository(),
-            meta.clone(),
-            limits,
-        )
-        .await?,
-    );
+    let volumes = Arc::new(VolumeManager::open_with_metadata_and_limits(
+        root.path().join("volumes"),
+        manager.repository(),
+        meta.clone(),
+        limits,
+    ));
     let resolver = Arc::new(
         ImageResolver::new(&AppConfig::default()).with_repository(manager.repository(), meta),
     );
@@ -295,12 +292,12 @@ async fn image_and_template_build_creation_alias_resolution_and_tombstone() -> R
         StatusCode::BAD_REQUEST
     );
 
-    // 3. Deleting a waiting template build leaves a snapshot tombstone blocking late publish.
+    // 3. Deleting a waiting template build removes the job cleanly without leaving a dead snapshot row.
     let (_, b3) = send(
         &api,
         Method::POST,
         "/v3/templates",
-        Some(json!({"name": "tombstone-tpl"})),
+        Some(json!({"name": "deleted-waiting-tpl"})),
     )
     .await?;
     let id3 = SnapshotId::parse(b3["buildID"].as_str().unwrap())?;
@@ -310,12 +307,18 @@ async fn image_and_template_build_creation_alias_resolution_and_tombstone() -> R
             .0,
         StatusCode::NO_CONTENT
     );
-    let (_, _, manifest3) = write_mock_built_artifacts(&root.path().join("late"))?;
-    assert!(api
-        .snapshot_manager
-        .publish(id3, None, SnapshotConfig::mock(), manifest3, None)
-        .await
-        .is_err());
+    assert_eq!(
+        send(
+            &api,
+            Method::GET,
+            &format!("/templates/{id3}/builds/{id3}/status"),
+            None,
+        )
+        .await?
+        .0,
+        StatusCode::NOT_FOUND
+    );
+    assert!(api.meta().get_snapshot(id3.to_string()).await?.is_none());
     Ok(())
 }
 
@@ -715,14 +718,11 @@ async fn supervision_cleanup_retries_and_sql_restart_recovery() -> Result<()> {
         )
         .with_node_id("test-node"),
     );
-    api.volume_manager = Arc::new(
-        VolumeManager::open_with_metadata(
-            root.path().join("retry-volumes"),
-            api.snapshot_manager.repository(),
-            tcp_meta,
-        )
-        .await?,
-    );
+    api.volume_manager = Arc::new(VolumeManager::open_with_metadata(
+        root.path().join("retry-volumes"),
+        api.snapshot_manager.repository(),
+        tcp_meta,
+    ));
 
     let retry_id = create_job(
         &api,
@@ -891,14 +891,11 @@ async fn builder_template_respects_delete_and_releases_pin_for_gc() -> Result<()
         FileBackedSandboxPersister::new_for_test(root.path().join("sandboxes")),
     )
     .await?;
-    let volumes = Arc::new(
-        VolumeManager::open_with_metadata(
-            root.path().join("volumes"),
-            Arc::clone(&repository),
-            meta.clone(),
-        )
-        .await?,
-    );
+    let volumes = Arc::new(VolumeManager::open_with_metadata(
+        root.path().join("volumes"),
+        Arc::clone(&repository),
+        meta.clone(),
+    ));
     let api = ApiImpl::new(
         orchestrator,
         Arc::clone(&manager),

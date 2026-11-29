@@ -209,14 +209,14 @@ async fn publish_capture(
         custom_extension_params: None,
     };
 
-    Ok(agentenv::sandbox::publish_captured(
-        snapshot_manager,
-        captured,
-        agentenv::snapshot::SnapshotPlacement::Distributed,
-        Some(SnapshotAlias::parse(alias)?),
-        config,
-    )
-    .await?)
+    Ok(snapshot_manager
+        .publish_snapshot(
+            captured,
+            agentenv::snapshot::SnapshotPlacement::Distributed,
+            Some(SnapshotAlias::parse(alias)?),
+            config,
+        )
+        .await?)
 }
 
 #[tokio::test]
@@ -230,8 +230,7 @@ async fn frozen_volumes_survive_deletion_without_vm_snapshot() -> Result<()> {
         root.path().join("volumes"),
         repository,
         snapshot_manager.meta().clone(),
-    )
-    .await?;
+    );
     let mut config = common::default_sandbox_config()?;
     config.vcpu_count = 2;
     config.mem_size_mib = 512;

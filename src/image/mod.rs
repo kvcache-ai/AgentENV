@@ -1,7 +1,6 @@
 pub(crate) mod buildkit;
 pub(crate) mod cache;
 pub(crate) mod commit_index;
-mod metadata;
 pub(crate) mod oci_image;
 mod published;
 mod reference;
@@ -13,8 +12,7 @@ use thiserror::Error;
 
 pub use agentenv_domain::{ImageTagRecord, PublishedImage};
 pub(crate) use cache::attach_local_layer_locations;
-pub use metadata::ImageBaseContext;
-pub(crate) use metadata::{env_vars_from_entries, ImageResolutionMetadata};
+pub(crate) use oci_image::ImageResolutionMetadata;
 pub use oci_image::LayerConversionKey;
 pub(crate) use published::PulledPublication;
 pub use resolver::{ImageResolver, ResolvedBlockImage};

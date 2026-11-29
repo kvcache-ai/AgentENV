@@ -9,14 +9,14 @@ use tracing::warn;
 
 use super::p2p::SnapshotP2pArtifact;
 use super::store;
-use super::{now_unix_ms, RepositoryRuntimeResolver, SnapshotListFilter, SNAPSHOT_ARTIFACT_LAYOUT};
+use super::{now_unix_ms, RepositoryRuntimeResolver, SnapshotListFilter};
 use crate::layer::PreparedLayerUpload;
 use crate::metadata::{NodePins, SnapshotPinner};
 use crate::p2p::P2pTransport;
-use crate::repository::{Repository, RepositoryError};
+use crate::repository::{Repository, RepositoryError, SnapshotFile};
 use crate::snapshot::{
     LayerRef, SnapshotAlias, SnapshotConfig, SnapshotHandle, SnapshotId, SnapshotPlacement,
-    SnapshotRecord, SnapshotRuntimeManifest, SnapshotSource,
+    SnapshotRecord, SnapshotRuntimeManifest, SnapshotSourceKind,
 };
 
 /// Concurrency limit for publishing snapshot artifacts to P2P after commit.
@@ -45,6 +45,12 @@ fn committed_layer_digests(layers: &[LayerRef]) -> HashSet<String> {
 }
 
 #[derive(Clone)]
+struct LocalSnapshot {
+    handle: Arc<SnapshotHandle>,
+    config: SnapshotConfig,
+}
+
+#[derive(Clone)]
 /// Coordinates committed snapshot lifecycle operations over repository-backed state.
 ///
 /// Durable reachability of committed snapshots is owned entirely by the
@@ -57,7 +63,7 @@ pub struct SnapshotManager {
     pins: Option<Arc<NodePins>>,
     repository: Arc<dyn Repository>,
     runtime_resolver: Arc<RepositoryRuntimeResolver>,
-    local_snapshots: Arc<DashMap<SnapshotId, Arc<SnapshotHandle>>>,
+    local_snapshots: Arc<DashMap<SnapshotId, LocalSnapshot>>,
     pub(super) node_id: String,
     p2p_transport: Option<Arc<dyn P2pTransport>>,
     mutation_locks: Arc<DashMap<SnapshotId, Arc<tokio::sync::Mutex<()>>>>,
@@ -154,35 +160,6 @@ impl SnapshotManager {
         }
     }
 
-    /// Retires Local snapshots previously owned by this node after process restart.
-    pub async fn retire_local_snapshots(&self) -> anyhow::Result<()> {
-        if self.node_id.is_empty() {
-            return Ok(());
-        }
-        loop {
-            let entries = store::list_snapshot_metadata(
-                &self.meta,
-                SnapshotListFilter {
-                    placement: Some(SnapshotPlacement::Local),
-                    owner_node_id: Some(self.node_id.clone()),
-                    limit: Some(256),
-                    ..SnapshotListFilter::default()
-                },
-            )
-            .await
-            .context("list metadata after runtime cleanup")?;
-            if entries.is_empty() {
-                break;
-            }
-            for entry in entries {
-                self.delete(entry.id.to_string())
-                    .await
-                    .context("retire previous node-local snapshot")?;
-            }
-        }
-        Ok(())
-    }
-
     async fn lock_snapshot_mutation(&self, id: SnapshotId) -> SnapshotMutationGuard<'_> {
         let lock = Arc::clone(
             self.mutation_locks
@@ -207,8 +184,7 @@ impl SnapshotManager {
     ) -> crate::repository::RepositoryResult<Option<SnapshotId>> {
         Ok(store::get_snapshot_metadata(&self.meta, reference)
             .await?
-            .map(|entry| entry.id)
-            .or_else(|| SnapshotId::parse(reference).ok()))
+            .map(|entry| entry.id))
     }
 
     /// Publishes into the repository and metadata directory, then performs
@@ -223,6 +199,19 @@ impl SnapshotManager {
         manifest: SnapshotRuntimeManifest,
         recording: Option<crate::snapshot::StartupRecording>,
     ) -> crate::repository::RepositoryResult<SnapshotRecord> {
+        self.publish_with_promotion(id, alias, config, manifest, recording, None)
+            .await
+    }
+
+    async fn publish_with_promotion(
+        &self,
+        id: SnapshotId,
+        alias: Option<SnapshotAlias>,
+        config: SnapshotConfig,
+        manifest: SnapshotRuntimeManifest,
+        recording: Option<crate::snapshot::StartupRecording>,
+        promoting: Option<&SnapshotEntry>,
+    ) -> crate::repository::RepositoryResult<SnapshotRecord> {
         let (record, local_layers) = super::publish_snapshot(
             &self.meta,
             self.repository.as_ref(),
@@ -231,6 +220,7 @@ impl SnapshotManager {
             config,
             manifest.clone(),
             recording,
+            promoting,
         )
         .await?;
         self.publish_p2p_artifacts(&record, &local_layers, &manifest)
@@ -250,33 +240,22 @@ impl SnapshotManager {
     ) -> crate::repository::RepositoryResult<SnapshotRecord> {
         let manager = self.clone();
         tokio::spawn(async move {
+            if placement == SnapshotPlacement::Local {
+                return manager.publish_local(snapshot, alias, config).await;
+            }
+            let recording = snapshot.take_startup_recording();
             manager
-                .publish_inner(snapshot, placement, alias, config)
+                .publish(
+                    snapshot.id().clone(),
+                    alias,
+                    config,
+                    snapshot.runtime_manifest().clone(),
+                    recording,
+                )
                 .await
         })
         .await
         .map_err(|error| RepositoryError::backend("finish snapshot publication", error))?
-    }
-
-    async fn publish_inner(
-        &self,
-        snapshot: Arc<SnapshotHandle>,
-        placement: SnapshotPlacement,
-        alias: Option<SnapshotAlias>,
-        config: SnapshotConfig,
-    ) -> crate::repository::RepositoryResult<SnapshotRecord> {
-        if placement == SnapshotPlacement::Local {
-            return self.publish_local(snapshot, alias, config).await;
-        }
-        let recording = snapshot.take_startup_recording();
-        self.publish(
-            snapshot.id().clone(),
-            alias,
-            config,
-            snapshot.runtime_manifest().clone(),
-            recording,
-        )
-        .await
     }
 
     async fn publish_local(
@@ -295,7 +274,7 @@ impl SnapshotManager {
             id.clone(),
             SnapshotPlacement::Local,
             alias,
-            config,
+            config.clone(),
             None,
             now_unix_ms(),
         );
@@ -306,7 +285,10 @@ impl SnapshotManager {
         let _mutation_guard = self.lock_snapshot_mutation(id.clone()).await;
         match self.local_snapshots.entry(id.clone()) {
             dashmap::mapref::entry::Entry::Vacant(entry) => {
-                entry.insert(Arc::clone(&snapshot));
+                entry.insert(LocalSnapshot {
+                    handle: Arc::clone(&snapshot),
+                    config,
+                });
             }
             dashmap::mapref::entry::Entry::Occupied(_) => {
                 return Err(RepositoryError::InvalidRequest {
@@ -314,13 +296,12 @@ impl SnapshotManager {
                 })
             }
         }
-        match store::commit_local(&self.meta, self.repository.as_ref(), record).await {
+        match store::commit_local(&self.meta, record).await {
             Ok(record) => Ok(record),
             Err(error) => {
                 // A failed response may follow a successful catalog write.
                 if matches!(
-                    store::get_snapshot(&self.meta, self.repository.as_ref(), &id.to_string())
-                        .await,
+                    store::get_snapshot_metadata(&self.meta, &id.to_string()).await,
                     Ok(None)
                 ) {
                     self.local_snapshots.remove(&id);
@@ -337,7 +318,7 @@ impl SnapshotManager {
     pub async fn promote(
         &self,
         id_or_alias: &str,
-    ) -> crate::repository::RepositoryResult<Option<SnapshotRecord>> {
+    ) -> crate::repository::RepositoryResult<Option<SnapshotEntry>> {
         let Some(snapshot_id) = self.resolve_snapshot_id(id_or_alias).await? else {
             return Ok(None);
         };
@@ -350,33 +331,33 @@ impl SnapshotManager {
     async fn promote_inner(
         &self,
         snapshot_id: SnapshotId,
-    ) -> crate::repository::RepositoryResult<Option<SnapshotRecord>> {
+    ) -> crate::repository::RepositoryResult<Option<SnapshotEntry>> {
         let _mutation_guard = self.lock_snapshot_mutation(snapshot_id.clone()).await;
-        let Some(record) = store::get_snapshot(
-            &self.meta,
-            self.repository.as_ref(),
-            &snapshot_id.to_string(),
-        )
-        .await?
-        .filter(|record| record.id == snapshot_id) else {
+        let Some(entry) = store::get_snapshot_metadata(&self.meta, &snapshot_id.to_string())
+            .await?
+            .filter(|entry| entry.id == snapshot_id)
+        else {
             return Ok(None);
         };
-        if !matches!(record.config.source, SnapshotSource::Sandbox { .. }) {
+        if entry.source_kind != SnapshotSourceKind::Sandbox {
             return Ok(None);
         }
-        if record.snapshot_type == SnapshotPlacement::Distributed {
-            self.local_snapshots.remove(&record.id);
-            return Ok(Some(record));
+        if entry.placement == Some(SnapshotPlacement::Distributed) {
+            self.local_snapshots.remove(&entry.id);
+            return Ok(Some(entry));
         }
-        let snapshot = self.acquire_local_snapshot(&record)?;
+        let local = self.acquire_local_snapshot(&entry)?;
         // Publish from the leased immutable manifest. The repository prepares
         // dense output without rewriting files used by existing Local readers.
+        let recording = local.handle.take_startup_recording();
         let promoted = self
-            .publish_inner(
-                snapshot,
-                SnapshotPlacement::Distributed,
-                record.alias.clone(),
-                record.config.clone(),
+            .publish_with_promotion(
+                local.handle.id().clone(),
+                entry.alias.clone(),
+                local.config,
+                local.handle.runtime_manifest().clone(),
+                recording,
+                Some(&entry),
             )
             .await
             .map_err(|error| match error {
@@ -384,42 +365,42 @@ impl SnapshotManager {
                 | RepositoryError::ManagedLayerNotFound { .. }) => RepositoryError::Unavailable {
                     reason: format!(
                         "publish Distributed closure for snapshot '{}': {error}",
-                        record.id
+                        entry.id
                     ),
                 },
                 error => error,
             })?;
 
-        self.local_snapshots.remove(&record.id);
-        Ok(Some(promoted))
+        self.local_snapshots.remove(&entry.id);
+        Ok(Some(SnapshotEntry::from_record(&promoted)))
     }
 
     fn require_local_owner(
         &self,
-        record: &SnapshotRecord,
+        entry: &SnapshotEntry,
     ) -> crate::repository::RepositoryResult<()> {
-        match record.owner_node_id.as_deref() {
+        match entry.owner_node_id.as_deref() {
             Some(owner) if owner == self.node_id => Ok(()),
             Some(owner) => Err(RepositoryError::Unavailable {
                 reason: format!(
                     "Local snapshot '{}' belongs to node '{owner}', not '{}'",
-                    record.id, self.node_id
+                    entry.id, self.node_id
                 ),
             }),
             None => Err(RepositoryError::Unavailable {
-                reason: format!("Local snapshot '{}' has no owner metadata", record.id),
+                reason: format!("Local snapshot '{}' has no owner metadata", entry.id),
             }),
         }
     }
 
     fn acquire_local_snapshot(
         &self,
-        canonical: &SnapshotRecord,
-    ) -> crate::repository::RepositoryResult<Arc<SnapshotHandle>> {
+        canonical: &SnapshotEntry,
+    ) -> crate::repository::RepositoryResult<LocalSnapshot> {
         self.require_local_owner(canonical)?;
         self.local_snapshots
             .get(&canonical.id)
-            .map(|entry| Arc::clone(entry.value()))
+            .map(|entry| entry.value().clone())
             .ok_or_else(|| RepositoryError::Unavailable {
                 reason: format!(
                     "Local snapshot '{}' is unavailable on this owner",
@@ -444,20 +425,12 @@ impl SnapshotManager {
             return;
         };
 
-        // Prepare the manifest and VM state.
-        let manifest_bytes = serde_json::to_vec(manifest).expect("manifest should serialize");
-        let mut artifacts = vec![
-            SnapshotP2pArtifact::fixed(
-                snapshot_id,
-                SNAPSHOT_ARTIFACT_LAYOUT.vm_state,
-                manifest.vm_state.path.clone(),
-            ),
-            SnapshotP2pArtifact::bytes(
-                snapshot_id,
-                SNAPSHOT_ARTIFACT_LAYOUT.firecracker_manifest,
-                manifest_bytes,
-            ),
-        ];
+        // Prepare the VM state.
+        let mut artifacts = vec![SnapshotP2pArtifact::fixed(
+            snapshot_id,
+            SnapshotFile::VmState.name(),
+            manifest.vm_state_path.clone(),
+        )];
 
         // Uploaded descriptors describe the committed bytes, including compressed
         // and dense-exported layers. Keep their files alive until P2P copies finish.
@@ -522,7 +495,7 @@ impl SnapshotManager {
                 if let Err(error) = artifact.publish(transport).await {
                     warn!(
                         key = %artifact.key,
-                        source = %artifact.source,
+                        source = %artifact.source.display(),
                         error = %error,
                         "failed to publish snapshot artifact to P2P"
                     );
@@ -551,6 +524,15 @@ impl SnapshotManager {
         store::list_snapshots(&self.meta, self.repository.as_ref(), filter)
             .await
             .context("list committed snapshots through repository")
+    }
+
+    pub(crate) async fn assemble_entries(
+        &self,
+        entries: Vec<SnapshotEntry>,
+    ) -> anyhow::Result<Vec<SnapshotRecord>> {
+        store::assemble_records(self.repository.as_ref(), entries)
+            .await
+            .context("load committed snapshots through repository")
     }
 
     pub(crate) async fn list_metadata(
@@ -649,29 +631,28 @@ impl SnapshotManager {
                     None => None,
                 };
                 let id = snapshot.id.clone();
-                let record = Arc::new(snapshot);
-                match self.runtime_resolver.resolve(Arc::clone(&record)).await {
+                match self.runtime_resolver.resolve(&snapshot).await {
                     Ok(handle) => {
                         let handle = match pin_guard.as_mut().and_then(|guard| guard.pins.take()) {
                             Some(pinner) => handle.with_unpin(pinner, id),
                             None => handle,
                         };
-                        let record =
-                            Arc::try_unwrap(record).unwrap_or_else(|shared| (*shared).clone());
-                        Ok(record.with_manifest(handle))
+                        Ok(snapshot.with_manifest(handle))
                     }
                     Err(error) => Err(anyhow::Error::new(error)),
                 }
             }
-            SnapshotPlacement::Local => self
-                .acquire_local_snapshot(&snapshot)
-                .map(|files| snapshot.with_manifest(files))
-                .map_err(anyhow::Error::new),
+            SnapshotPlacement::Local => {
+                let entry = SnapshotEntry::from_record(&snapshot);
+                self.acquire_local_snapshot(&entry)
+                    .map(|local| snapshot.with_manifest(local.handle))
+                    .map_err(anyhow::Error::new)
+            }
         };
         result.context("resolve committed snapshot into runnable runtime paths")
     }
 
-    /// Loads a committed public snapshot and immediately resolves it into runnable state.
+    /// Loads a committed snapshot (Local on its owner or Distributed) and resolves it into runnable state.
     #[tracing::instrument(
         skip(self, id_or_alias),
         fields(snapshot_ref = %id_or_alias.as_ref())
@@ -680,10 +661,60 @@ impl SnapshotManager {
         &self,
         id_or_alias: impl AsRef<str>,
     ) -> anyhow::Result<Option<SnapshotRecord<Arc<SnapshotHandle>>>> {
-        let Some(snapshot) = self.get(id_or_alias.as_ref()).await? else {
+        self.load_runnable_with_policy(id_or_alias.as_ref(), true)
+            .await
+    }
+
+    /// Loads a committed Distributed snapshot and resolves it into runnable state.
+    /// Rejects Local snapshots so callers that require promotion fail consistently.
+    #[tracing::instrument(
+        skip(self, id_or_alias),
+        fields(snapshot_ref = %id_or_alias.as_ref())
+    )]
+    pub async fn load_runnable_distributed(
+        &self,
+        id_or_alias: impl AsRef<str>,
+    ) -> anyhow::Result<Option<SnapshotRecord<Arc<SnapshotHandle>>>> {
+        self.load_runnable_with_policy(id_or_alias.as_ref(), false)
+            .await
+    }
+
+    async fn load_runnable_with_policy(
+        &self,
+        id_or_alias: &str,
+        allow_local: bool,
+    ) -> anyhow::Result<Option<SnapshotRecord<Arc<SnapshotHandle>>>> {
+        let Some(entry) = self.get_metadata(id_or_alias).await? else {
             return Ok(None);
         };
-        self.resolve_runnable(snapshot).await.map(Some)
+        match entry.placement {
+            Some(SnapshotPlacement::Local) if !allow_local => {
+                Err(anyhow::Error::new(RepositoryError::InvalidRequest {
+                    reason:
+                        "Local snapshots must be promoted to Distributed before starting a sandbox"
+                            .to_string(),
+                }))
+            }
+            Some(SnapshotPlacement::Local) => {
+                let local = self
+                    .acquire_local_snapshot(&entry)
+                    .context("resolve Local snapshot on owner node")?;
+                let record = entry
+                    .into_record(local.config, None)
+                    .map_err(crate::metadata::map_meta_error)
+                    .context("assemble Local runnable snapshot")?;
+                Ok(Some(record.with_manifest(local.handle)))
+            }
+            Some(SnapshotPlacement::Distributed) => {
+                let record = store::assemble_record(self.repository.as_ref(), entry)
+                    .await
+                    .with_context(|| {
+                        format!("load committed snapshot '{id_or_alias}' through repository")
+                    })?;
+                self.resolve_runnable(record).await.map(Some)
+            }
+            None => Ok(None),
+        }
     }
 }
 
@@ -792,16 +823,72 @@ mod tests {
     #[tokio::test]
     async fn cancelled_local_publication_keeps_its_capture_until_catalog_commit_finishes(
     ) -> anyhow::Result<()> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::{TcpListener, TcpStream};
+
         let root = TempDir::new()?;
-        let (server, mut manager) = local_manager(root.path()).await;
-        let primary = Arc::clone(&manager.repository);
+        let (server, base_manager) = local_manager(root.path()).await;
+        let server_listener = TcpListener::bind("127.0.0.1:0").await?;
+        let server_addr = server_listener.local_addr()?;
+        let (stop_server, stopped) = tokio::sync::oneshot::channel();
+        let serving = tokio::spawn(transport::serve_tcp(
+            server_listener,
+            server.clone(),
+            async move {
+                let _ = stopped.await;
+                Ok(())
+            },
+        ));
+
         let entered = Arc::new(tokio::sync::Notify::new());
         let release = Arc::new(tokio::sync::Notify::new());
-        manager.repository = Arc::new(DeferredPublicationRepository {
-            inner: Arc::clone(&primary),
-            entered: Arc::clone(&entered),
-            release: Arc::clone(&release),
+        let proxy_listener = TcpListener::bind("127.0.0.1:0").await?;
+        let proxy_addr = proxy_listener.local_addr()?;
+        let proxy_entered = Arc::clone(&entered);
+        let proxy_release = Arc::clone(&release);
+        let proxy_task = tokio::spawn(async move {
+            while let Ok((client_stream, _)) = proxy_listener.accept().await {
+                let Ok(server_stream) = TcpStream::connect(server_addr).await else {
+                    break;
+                };
+                let entered = Arc::clone(&proxy_entered);
+                let release = Arc::clone(&proxy_release);
+                tokio::spawn(async move {
+                    let (mut c_read, mut c_write) = client_stream.into_split();
+                    let (mut s_read, mut s_write) = server_stream.into_split();
+                    let to_server = async {
+                        let mut buf = vec![0_u8; 64 * 1024];
+                        loop {
+                            let n = c_read.read(&mut buf).await?;
+                            if n == 0 {
+                                return Ok::<_, std::io::Error>(());
+                            }
+                            if String::from_utf8_lossy(&buf[..n]).contains("/rpc/register_snapshot")
+                            {
+                                entered.notify_one();
+                                release.notified().await;
+                            }
+                            s_write.write_all(&buf[..n]).await?;
+                            s_write.flush().await?;
+                        }
+                    };
+                    let to_client = tokio::io::copy(&mut s_read, &mut c_write);
+                    let _ = tokio::select! {
+                        res = to_server => res.map(|()| 0),
+                        res = to_client => res,
+                    };
+                });
+            }
         });
+
+        let manager = SnapshotManager::from_parts(
+            transport::connect(&proxy_addr.to_string()).await?,
+            base_manager.repository(),
+            Arc::clone(&base_manager.runtime_resolver),
+            None,
+        )
+        .with_node_id("node-a");
+
         let capture_root = root.path().join("capture");
         let (config, capture) = local_capture(&capture_root);
         let id = capture.id().clone();
@@ -832,12 +919,16 @@ mod tests {
             }
         })
         .await?;
+        assert!(!root
+            .path()
+            .join("repository/snapshots")
+            .join(id.to_string())
+            .exists());
         let runnable = manager.load_runnable(id.to_string()).await?.unwrap();
         assert!(runnable
             .manifest
             .runtime_manifest()
-            .vm_state
-            .path
+            .vm_state_path
             .starts_with(&capture_root));
         manager.delete(id.to_string()).await?;
         assert!(capture_root.exists());
@@ -848,6 +939,9 @@ mod tests {
             }
         })
         .await?;
+        proxy_task.abort();
+        let _ = stop_server.send(());
+        serving.await??;
         server.close().await;
         Ok(())
     }
@@ -909,7 +1003,7 @@ mod tests {
         let tempdir = TempDir::new().unwrap();
         let (server, manager) = test_manager(tempdir.path()).await;
         let (_, _, mut manifest) = write_mock_built_artifacts(tempdir.path()).unwrap();
-        manifest.vm_state.path = tempdir.path().join("missing-vm-state");
+        manifest.vm_state_path = tempdir.path().join("missing-vm-state");
         let (recording, release, dropped) = pending_recording();
         assert!(manager
             .publish(
@@ -956,7 +1050,7 @@ mod tests {
         let id = SnapshotId::generate();
         seed_built_snapshot(&manager, id.clone(), "retained").await;
         let reader = manager.load_runnable("retained").await?.unwrap();
-        let vm_state = reader.manifest.runtime_manifest().vm_state.path.clone();
+        let vm_state = reader.manifest.runtime_manifest().vm_state_path.clone();
         let expected = std::fs::read(&vm_state)?;
 
         manager.delete("retained").await?;
@@ -999,16 +1093,18 @@ mod tests {
         let local = manager
             .publish_snapshot(capture, SnapshotPlacement::Local, None, config)
             .await?;
-        let reader = manager.resolve_runnable(local.clone()).await?;
+        let reference = local.id.to_string();
+        let reader = manager.load_runnable(&reference).await?.unwrap();
         let config = &reader.manifest.runtime_manifest().memory.image_config_path;
         let original = std::fs::read(config)?;
-        let reference = local.id.to_string();
+        assert!(!root.path().join("repository").exists());
         let blocked = root.path().join("repository/managed-layers");
+        std::fs::create_dir_all(blocked.parent().unwrap())?;
         std::fs::write(&blocked, b"blocked")?;
         assert!(manager.promote(&reference).await.is_err());
         assert_eq!(
-            manager.get(&reference).await?.unwrap().snapshot_type,
-            SnapshotPlacement::Local
+            manager.get_metadata(&reference).await?.unwrap().placement,
+            Some(SnapshotPlacement::Local)
         );
         std::fs::remove_file(blocked)?;
 
@@ -1017,19 +1113,17 @@ mod tests {
         let promoted = first?.unwrap();
         let repeated = repeated?.unwrap();
         let stored = manager.get(&reference).await?.unwrap();
-        for record in [&promoted, &repeated, &stored] {
-            let SnapshotSource::Sandbox {
-                source_sandbox_id,
-                source_sandbox_metadata,
-            } = &record.config.source
-            else {
-                panic!("promotion must preserve the sandbox source");
-            };
-            assert_eq!(source_sandbox_id, "sandbox-source");
-            assert_eq!(source_sandbox_metadata.as_ref(), Some(&source_metadata));
-        }
+        let SnapshotSource::Sandbox {
+            source_sandbox_id,
+            source_sandbox_metadata,
+        } = &stored.config.source
+        else {
+            panic!("promotion must preserve the sandbox source");
+        };
+        assert_eq!(source_sandbox_id, "sandbox-source");
+        assert_eq!(source_sandbox_metadata.as_ref(), Some(&source_metadata));
         assert_eq!(promoted.id, local.id);
-        assert_eq!(promoted.snapshot_type, SnapshotPlacement::Distributed);
+        assert_eq!(promoted.placement, Some(SnapshotPlacement::Distributed));
         assert!(promoted.owner_node_id.is_none());
         assert_eq!(repeated.updated_at_unix_ms, promoted.updated_at_unix_ms);
         assert_eq!(std::fs::read(config)?, original);
@@ -1084,7 +1178,7 @@ mod tests {
             .unwrap_err();
         assert!(manager.get(id.to_string()).await.is_err());
         let snapshot = manager.local_snapshots.get(&id).unwrap();
-        assert!(snapshot.runtime_manifest().vm_state.path.is_file());
+        assert!(snapshot.handle.runtime_manifest().vm_state_path.is_file());
         Ok(())
     }
 
@@ -1093,15 +1187,15 @@ mod tests {
         let root = TempDir::new()?;
         let (server, manager) = local_manager(root.path()).await;
         let (config, capture) = local_capture(&root.path().join("capture"));
-        let record = manager
+        let entry = manager
             .publish_snapshot(capture, SnapshotPlacement::Local, None, config)
             .await?;
-        let runnable = manager.load_runnable(record.id.to_string()).await?.unwrap();
+        let runnable = manager.load_runnable(entry.id.to_string()).await?.unwrap();
         let foreign = SnapshotManager {
             node_id: "node-b".to_string(),
             ..manager.clone()
         };
-        assert!(foreign.resolve_runnable(record.clone()).await.is_err());
+        assert!(foreign.load_runnable(entry.id.to_string()).await.is_err());
         drop(foreign);
         drop(manager);
 
@@ -1114,16 +1208,19 @@ mod tests {
         );
         restarted.node_id = "node-a".to_string();
         let error = restarted
-            .resolve_runnable(record.clone())
+            .load_runnable(entry.id.to_string())
             .await
             .unwrap_err();
         assert!(error.chain().any(|cause| matches!(
             cause.downcast_ref::<RepositoryError>(),
             Some(RepositoryError::Unavailable { .. })
         )));
-        restarted.delete(record.id.to_string()).await?;
-        assert!(restarted.get(record.id.to_string()).await?.is_none());
-        assert!(runnable.manifest.runtime_manifest().vm_state.path.is_file());
+        restarted.delete(entry.id.to_string()).await?;
+        assert!(restarted
+            .get_metadata(&entry.id.to_string())
+            .await?
+            .is_none());
+        assert!(runnable.manifest.runtime_manifest().vm_state_path.is_file());
         server.close().await;
         Ok(())
     }
@@ -1190,7 +1287,7 @@ mod tests {
             .rootfs
             .image_config_path
             .exists());
-        assert!(runnable.manifest.runtime_manifest().vm_state.path.exists());
+        assert!(runnable.manifest.runtime_manifest().vm_state_path.exists());
         server.close().await;
     }
 
@@ -1221,9 +1318,7 @@ mod tests {
             .await
             .expect("publish should commit");
 
-        let vm_state_key = fixed_artifact_key(&snapshot_id, SNAPSHOT_ARTIFACT_LAYOUT.vm_state);
-        let manifest_key =
-            fixed_artifact_key(&snapshot_id, SNAPSHOT_ARTIFACT_LAYOUT.firecracker_manifest);
+        let vm_state_key = fixed_artifact_key(&snapshot_id, SnapshotFile::VmState.name());
         let rootfs_layer_digest = crate::digest::FileDigest::describe(&rootfs_lower)
             .await
             .expect("describe rootfs lower");
@@ -1233,11 +1328,6 @@ mod tests {
             .lookup(&vm_state_key)
             .await
             .expect("lookup vm state")
-            .is_some());
-        assert!(p2p
-            .lookup(&manifest_key)
-            .await
-            .expect("lookup manifest")
             .is_some());
         assert!(p2p
             .lookup(&rootfs_layer_key)
@@ -1299,7 +1389,7 @@ mod tests {
             Some(p2p),
         );
         let error = resolver
-            .resolve(Arc::new(record))
+            .resolve(&record)
             .await
             .expect_err("missing vm state must not be fetched from peers");
         assert!(matches!(

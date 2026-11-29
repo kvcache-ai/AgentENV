@@ -111,12 +111,12 @@ async fn main() -> anyhow::Result<()> {
 }
 
 async fn run_node(config: &AppConfig, meta: agentenv_metadata::MetaClient) -> anyhow::Result<()> {
-    recovery::cleanup_previous_runtime(config, Some(&meta)).await?;
+    let identity = NodeIdentity::from_config(&config.node_identity);
+    recovery::cleanup_previous_runtime(config, &identity.id, Some(&meta)).await?;
 
     let api_key = ApiKey::resolve(config)?;
 
     let addr = std::env::var("API_ADDR").unwrap_or_else(|_| "0.0.0.0:8000".to_string());
-    let identity = NodeIdentity::from_config(&config.node_identity);
     let p2p_transport = agentenv::p2p::transport_from_config(config, &identity).await?;
     let p2p_local_endpoint = p2p_transport.local_endpoint();
     agentenv::image::initialize_image_cache_p2p_transport(Arc::clone(&p2p_transport));
@@ -138,24 +138,20 @@ async fn run_node(config: &AppConfig, meta: agentenv_metadata::MetaClient) -> an
         )
         .await?,
     );
-    snapshot_manager.retire_local_snapshots().await?;
     let cluster_cpu_arc: Arc<RwLock<Option<String>>> = Arc::new(RwLock::new(None));
     let template_builder = TemplateBuilder::with_cpu_config(Arc::clone(&cluster_cpu_arc));
     let image_resolver = ImageResolver::new(config)
         .with_repository(snapshot_manager.repository(), meta.clone())
         .with_pulled_image_publication();
-    let volume_manager = Arc::new(
-        VolumeManager::open_with_metadata_and_limits(
-            config.home_path.join("volumes"),
-            snapshot_manager.repository(),
-            meta.clone(),
-            VolumeLimits {
-                max_size_mb: config.volume.max_size_mb,
-                max_mounts: config.volume.max_volume_count,
-            },
-        )
-        .await?,
-    );
+    let volume_manager = Arc::new(VolumeManager::open_with_metadata_and_limits(
+        config.home_path.join("volumes"),
+        snapshot_manager.repository(),
+        meta.clone(),
+        VolumeLimits {
+            max_size_mb: config.volume.max_size_mb,
+            max_mounts: config.volume.max_volume_count,
+        },
+    ));
     let factory = FirecrackerSandboxFactory::with_cpu_config(Arc::clone(&cluster_cpu_arc));
     let orchestrator = Orchestrator::with_file_backed_store_factory_and_volumes(
         factory,

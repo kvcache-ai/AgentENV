@@ -63,7 +63,6 @@ pub(super) async fn commit_memory_upper(
                 Some(layer.clone()),
                 "mem_compacted.commit",
                 roots,
-                OverlaybdCompactOutput::Raw,
                 compute_digest,
             )
             .await?,
@@ -92,7 +91,6 @@ pub(super) async fn commit_memory_upper(
                 Some(layer),
                 "mem_compacted.commit",
                 roots,
-                OverlaybdCompactOutput::Raw,
                 compute_digest,
             )
             .await?
@@ -167,7 +165,6 @@ async fn write_memory_layer(
     mappings: &[SegmentMapping],
     virtual_size: u64,
     output_path: &Path,
-    mode: OverlaybdCompactOutput,
     concurrency: usize,
     compute_digest: bool,
 ) -> Result<LayerFile> {
@@ -177,7 +174,8 @@ async fn write_memory_layer(
             LocalFile::new(&lower_tmp)
                 .with_context(|| format!("create temp lower failed: {}", lower_tmp.display()))?,
         );
-        let mut commit_args = create_commit_args(output_file, mode, compute_digest).await?;
+        let mut commit_args =
+            create_commit_args(output_file, OverlaybdCompactOutput::Raw, compute_digest).await?;
         commit_args.concurrency = concurrency;
         let uuid = Uuid::new_v4();
         commit_args.uuid = Some(uuid);
@@ -218,7 +216,6 @@ pub(crate) async fn write_virtual_file_memory_layer(
     mappings: &[SegmentMapping],
     virtual_size: u64,
     output_dir: &Path,
-    mode: OverlaybdCompactOutput,
     compute_digest: bool,
 ) -> Result<Option<LayerFile>> {
     if mappings.is_empty() {
@@ -235,7 +232,6 @@ pub(crate) async fn write_virtual_file_memory_layer(
         mappings,
         virtual_size,
         &data_path,
-        mode,
         DIRECT_MEMORY_SNAPSHOT_COMPACTION_CONCURRENCY,
         compute_digest,
     )

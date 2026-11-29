@@ -3,7 +3,7 @@
 //! they are; everything else is fetched, P2P-first, into the node-local cache.
 //! A missing in-place file is an error, never a reason to fetch it from peers.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use futures::{stream, StreamExt, TryStreamExt};
@@ -13,7 +13,8 @@ use super::artifact_cache::{CacheHandle, LocalArtifactCache};
 use super::p2p;
 use super::{
     CommittedAttachedDrive, SnapshotAttachedDriveArtifacts, SnapshotHandle, SnapshotId,
-    SnapshotManifest, SnapshotPlacement, SnapshotRecord, SnapshotRuntimeManifest,
+    SnapshotImageArtifacts, SnapshotManifest, SnapshotPlacement, SnapshotRecord,
+    SnapshotRuntimeManifest,
 };
 use crate::cfg::{AppConfig, SnapshotRepositoryBackendKind};
 use crate::image::cache::{local_image_services_from_app_config, OverlaybdLayerStore};
@@ -88,24 +89,16 @@ impl RepositoryRuntimeResolver {
         }
     }
 
-    fn layer_chain(
-        &self,
-        references: &[LayerRef],
-        role: LayerRole,
-    ) -> RepositoryResult<LayerChain> {
-        layer_chain_for_refs(self.repository.as_ref(), references, role)
+    fn layer_chain(&self, references: &[LayerRef]) -> RepositoryResult<LayerChain> {
+        layer_chain_for_refs(self.repository.as_ref(), references)
     }
 
     async fn resolve_managed_layer(
         &self,
         index: usize,
         layer: ManagedLayerRef,
-        role: LayerRole,
     ) -> RepositoryResult<()> {
-        let key = BlobKey::Layer {
-            digest: layer.digest.clone(),
-            role,
-        };
+        let key = BlobKey::Layer(layer.digest.clone());
         let location = self.repository.locate_blob(&key)?;
         if !self.repository.has_blob(&key).await? {
             let location = match &location {
@@ -153,7 +146,7 @@ impl RepositoryRuntimeResolver {
                     .collect::<Vec<_>>();
                 // Existence checks stay inside the cold-cache operation.
                 stream::iter(managed)
-                    .map(|(index, layer)| self.resolve_managed_layer(index, layer, role))
+                    .map(|(index, layer)| self.resolve_managed_layer(index, layer))
                     .buffer_unordered(MANAGED_LAYER_RESOLVE_CONCURRENCY)
                     .try_for_each(|()| async { Ok(()) })
                     .await?;
@@ -168,7 +161,7 @@ impl RepositoryRuntimeResolver {
     }
     pub async fn resolve(
         &self,
-        snapshot: Arc<SnapshotRecord>,
+        snapshot: &SnapshotRecord,
     ) -> RepositoryResult<Arc<SnapshotHandle>> {
         if snapshot.snapshot_type != SnapshotPlacement::Distributed {
             return Err(RepositoryError::Unsupported {
@@ -185,7 +178,6 @@ impl RepositoryRuntimeResolver {
                 })?;
         let mut handles: Vec<CacheHandle> = Vec::new();
         let vm_state_path = self.vm_state_path(id, &mut handles).await?;
-        let committed_manifest = self.load_firecracker_manifest(id).await?;
 
         let memory_refs = committed
             .memory_layers
@@ -193,14 +185,14 @@ impl RepositoryRuntimeResolver {
             .cloned()
             .map(LayerRef::Managed)
             .collect::<Vec<_>>();
-        let memory_layers = self.layer_chain(&memory_refs, LayerRole::Memory)?;
+        let memory_layers = self.layer_chain(&memory_refs)?;
         let memory_handle = self
             .materialize_image_config(id, "memory/image.json", &memory_layers, LayerRole::Memory)
             .await?;
         let mem_image_config_path = memory_handle.path().to_path_buf();
         handles.push(memory_handle);
 
-        let rootfs_layers = self.layer_chain(&committed.rootfs_layers, LayerRole::Rootfs)?;
+        let rootfs_layers = self.layer_chain(&committed.rootfs_layers)?;
         let rootfs_handle = self
             .materialize_image_config(id, "rootfs/image.json", &rootfs_layers, LayerRole::Rootfs)
             .await?;
@@ -211,16 +203,29 @@ impl RepositoryRuntimeResolver {
             .resolve_attached_drives(id, committed, &mut handles)
             .await?;
 
-        let mut runtime_manifest = hydrate_runtime_manifest(
-            committed_manifest,
+        let runtime_manifest = SnapshotRuntimeManifest {
+            backend: committed.backend.clone(),
             vm_state_path,
-            mem_image_config_path,
-            rootfs_image_config_path,
-            memory_layers,
-            rootfs_layers,
+            memory: SnapshotImageArtifacts {
+                image_config_path: mem_image_config_path,
+                layers: memory_layers,
+                virtual_size: committed.memory_virtual_size,
+            },
+            rootfs: SnapshotImageArtifacts {
+                image_config_path: rootfs_image_config_path,
+                layers: rootfs_layers,
+                virtual_size: committed.rootfs_virtual_size,
+            },
             attached_drives,
-        )?;
-        runtime_manifest.memory_startup_pack = self.startup_pack(id, committed).await;
+            volume_drive_slots: committed.volume_drive_slots,
+            physical_extra_drive_count: committed.physical_extra_drive_count,
+            memory_startup_pack: self.startup_pack(id, committed).await,
+        };
+        runtime_manifest
+            .validate_attached_drives()
+            .map_err(|error| RepositoryError::InvalidRequest {
+                reason: format!("invalid attached drives in snapshot '{id}': {error:#}"),
+            })?;
 
         let handle = Arc::new(SnapshotHandle::new(id.clone(), runtime_manifest, handles));
         debug!(snapshot_id = %id, "resolved snapshot to local runnable paths");
@@ -304,41 +309,6 @@ impl RepositoryRuntimeResolver {
         Ok(path)
     }
 
-    async fn load_firecracker_manifest(
-        &self,
-        id: &SnapshotId,
-    ) -> RepositoryResult<SnapshotRuntimeManifest> {
-        let key = BlobKey::Snapshot(id.clone(), SnapshotFile::FirecrackerManifest);
-        let name = SnapshotFile::FirecrackerManifest.name();
-        if let BlobLocation::Local(path) = self.repository.locate_blob(&key)? {
-            return load_firecracker_manifest_from_path(&path).await;
-        }
-        if let Some(transport) = self.p2p_transport.as_ref() {
-            let p2p_key = p2p::fixed_artifact_key(id, name);
-            match p2p::fetch_artifact_bytes(transport, &p2p_key).await {
-                Ok(bytes) => match parse_firecracker_manifest(&bytes, &p2p_key) {
-                    Ok(manifest) => return Ok(manifest),
-                    Err(error) => {
-                        debug!(
-                            key = %p2p_key,
-                            error = %error,
-                            "P2P firecracker manifest parse failed; using repository fallback"
-                        );
-                    }
-                },
-                Err(error) => {
-                    debug!(
-                        key = %p2p_key,
-                        error = %error,
-                        "P2P firecracker manifest fetch failed; using repository fallback"
-                    );
-                }
-            }
-        }
-        let bytes = self.repository.read_blob(&key).await?;
-        parse_firecracker_manifest(&bytes, format!("{name} of snapshot '{id}'"))
-    }
-
     /// The startup manifest is used only when this node consumes it and the
     /// snapshot has one: in place when readable here, otherwise by URL.
     async fn startup_pack(
@@ -350,7 +320,10 @@ impl RepositoryRuntimeResolver {
             .snapshot
             .memory_startup_pack
             .consume_enabled;
-        let info = committed.memory_startup.as_ref();
+        if !consume_enabled {
+            return None;
+        }
+        let info = committed.memory_startup.as_ref()?;
         let key = BlobKey::Snapshot(id.clone(), SnapshotFile::StartupManifest);
         let source = match self.repository.locate_blob(&key).ok()? {
             BlobLocation::Remote(url) => {
@@ -366,7 +339,9 @@ impl RepositoryRuntimeResolver {
                 crate::snapshot::startup_pack::ResolvedStartupPackSource::LocalPath(path)
             }
         };
-        crate::snapshot::startup_pack::resolve_startup_pack_ref(info, consume_enabled, || source)
+        crate::snapshot::startup_pack::resolve_startup_pack_ref(Some(info), consume_enabled, || {
+            source
+        })
     }
 
     async fn resolve_attached_drives(
@@ -390,7 +365,7 @@ impl RepositoryRuntimeResolver {
                     reason: format!("attached drive '{drive_id}' virtual_size must be non-zero"),
                 });
             }
-            let drive_layers = self.layer_chain(layers, LayerRole::AttachedDrive)?;
+            let drive_layers = self.layer_chain(layers)?;
             let handle = self
                 .materialize_image_config(
                     id,
@@ -432,60 +407,9 @@ fn materialize_image_config_error(label: &str, error: anyhow::Error) -> Reposito
     RepositoryError::backend(format!("materialize {label} image config"), error)
 }
 
-fn parse_firecracker_manifest(
-    bytes: &[u8],
-    manifest_ref: impl AsRef<str>,
-) -> RepositoryResult<SnapshotRuntimeManifest> {
-    serde_json::from_slice(bytes).map_err(|error| {
-        RepositoryError::backend(
-            format!("parse firecracker manifest '{}'", manifest_ref.as_ref()),
-            error,
-        )
-    })
-}
-
-async fn load_firecracker_manifest_from_path(
-    path: &Path,
-) -> RepositoryResult<SnapshotRuntimeManifest> {
-    let bytes = tokio::fs::read(path).await.map_err(|error| {
-        if error.kind() == std::io::ErrorKind::NotFound {
-            return RepositoryError::ArtifactNotFound {
-                artifact: format!("firecracker manifest at {}", path.display()),
-            };
-        }
-        RepositoryError::backend(
-            format!("read firecracker manifest '{}'", path.display()),
-            error,
-        )
-    })?;
-    parse_firecracker_manifest(&bytes, path.display().to_string())
-}
-
-fn hydrate_runtime_manifest(
-    mut manifest: SnapshotRuntimeManifest,
-    vm_state_path: PathBuf,
-    memory_image_config_path: PathBuf,
-    rootfs_image_config_path: PathBuf,
-    memory_layers: LayerChain,
-    rootfs_layers: LayerChain,
-    attached_drives: Vec<SnapshotAttachedDriveArtifacts>,
-) -> RepositoryResult<SnapshotRuntimeManifest> {
-    manifest.attached_drives = attached_drives;
-    manifest
-        .validate_attached_drives()
-        .map_err(|error| RepositoryError::InvalidRequest {
-            reason: format!("hydrate attached drives in firecracker manifest: {error:#}"),
-        })?;
-    manifest.vm_state.path = vm_state_path;
-    manifest.memory.image_config_path = memory_image_config_path;
-    manifest.memory.layers = memory_layers;
-    manifest.rootfs.image_config_path = rootfs_image_config_path;
-    manifest.rootfs.layers = rootfs_layers;
-    Ok(manifest)
-}
-
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
     use std::time::Duration;
@@ -560,7 +484,7 @@ mod tests {
             }
             self.in_flight.fetch_sub(1, Ordering::SeqCst);
             let digest = match key {
-                BlobKey::Layer { digest, .. } => digest,
+                BlobKey::Layer(digest) => digest,
                 BlobKey::Snapshot(..) | BlobKey::BuildLog(_) => return Ok(true),
             };
             Ok(self.missing.as_deref() != Some(digest.as_str()))
@@ -597,7 +521,7 @@ mod tests {
                 })
             })
             .collect::<Vec<_>>();
-        let chain = resolver.layer_chain(&layers, LayerRole::Rootfs).unwrap();
+        let chain = resolver.layer_chain(&layers).unwrap();
         let error = resolver
             .materialize_image_config(
                 &SnapshotId::generate(),
@@ -634,7 +558,7 @@ mod tests {
                 })
             })
             .collect::<Vec<_>>();
-        let layers = resolver.layer_chain(&refs, LayerRole::Rootfs).unwrap();
+        let layers = resolver.layer_chain(&refs).unwrap();
         let id = SnapshotId::generate();
         let handle = resolver
             .materialize_image_config(&id, "rootfs/image.json", &layers, LayerRole::Rootfs)
@@ -684,7 +608,7 @@ mod tests {
             }),
         ];
         let resolver = test_resolver(tempdir.path(), Arc::new(TestRepository::default()));
-        let layers = resolver.layer_chain(&layers, LayerRole::Rootfs).unwrap();
+        let layers = resolver.layer_chain(&layers).unwrap();
         let handle = resolver
             .materialize_image_config(
                 &SnapshotId::generate(),
@@ -732,7 +656,7 @@ mod tests {
                 ..Default::default()
             }),
         );
-        let layers = resolver.layer_chain(&layers, LayerRole::Rootfs).unwrap();
+        let layers = resolver.layer_chain(&layers).unwrap();
         let handle = resolver
             .materialize_image_config(
                 &SnapshotId::generate(),

@@ -464,7 +464,6 @@ resumed_sandbox.stop().await?;
   - Creating a snapshot, resuming, creating a second snapshot.
   - Dropping the first snapshot handle.
   - Resuming from the second snapshot and verifying disk state.
-  - Also tests `capture_snapshot_to_dir` with snapshot-owned inherited layer adoption.
 
 - `microvm_can_access_internet`
   Confirms guest networking works before and after snapshot resume.

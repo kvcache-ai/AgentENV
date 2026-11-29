@@ -327,15 +327,6 @@ pub struct SnapshotsSnapshotIdGetPathParams {
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, validator::Validate)]
 #[cfg_attr(feature = "conversion", derive(frunk::LabelledGeneric))]
-pub struct SnapshotsSnapshotIdGetQueryParams {
-    /// Optional hint declaring the snapshot's storage type, used only as an optimization. Behavior is undefined if the given type differs from the snapshot's actual type.
-    #[serde(rename = "type")]
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub r#type: Option<models::SnapshotType>,
-}
-
-#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, validator::Validate)]
-#[cfg_attr(feature = "conversion", derive(frunk::LabelledGeneric))]
 pub struct SnapshotsSnapshotIdPromotePostPathParams {
     pub snapshot_id: String,
 }
@@ -10072,21 +10063,6 @@ pub struct SnapshotInfo {
     #[validate(custom(function = "check_xss_vec_string"))]
     pub names: Vec<String>,
 
-    /// CPU cores for the sandbox
-    #[serde(rename = "cpuCount")]
-    #[validate(range(min = 1u32))]
-    pub cpu_count: u32,
-
-    /// Memory for the sandbox in MiB
-    #[serde(rename = "memoryMB")]
-    #[validate(range(min = 128u32))]
-    pub memory_mb: u32,
-
-    /// Disk size for the sandbox in MiB
-    #[serde(rename = "diskSizeMB")]
-    #[validate(range(min = 0u32))]
-    pub disk_size_mb: u32,
-
     /// Time when the snapshot was created
     #[serde(rename = "createdAt")]
     pub created_at: chrono::DateTime<chrono::Utc>,
@@ -10094,12 +10070,6 @@ pub struct SnapshotInfo {
     /// Time when the snapshot was last updated
     #[serde(rename = "updatedAt")]
     pub updated_at: chrono::DateTime<chrono::Utc>,
-
-    /// OverlayBD-native OCI image reference for the snapshot rootfs when source-registry image publication was enabled and succeeded. Omitted when no rootfs image was published.
-    #[serde(rename = "imageRef")]
-    #[validate(custom(function = "check_xss_string"))]
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub image_ref: Option<String>,
 
     #[serde(rename = "snapshotType")]
     #[validate(nested)]
@@ -10112,21 +10082,14 @@ impl SnapshotInfo {
     pub fn new(
         snapshot_id: String,
         names: Vec<String>,
-        cpu_count: u32,
-        memory_mb: u32,
-        disk_size_mb: u32,
         created_at: chrono::DateTime<chrono::Utc>,
         updated_at: chrono::DateTime<chrono::Utc>,
     ) -> SnapshotInfo {
         SnapshotInfo {
             snapshot_id,
             names,
-            cpu_count,
-            memory_mb,
-            disk_size_mb,
             created_at,
             updated_at,
-            image_ref: None,
             snapshot_type: None,
         }
     }
@@ -10148,18 +10111,10 @@ impl std::fmt::Display for SnapshotInfo {
                     .collect::<Vec<_>>()
                     .join(","),
             ),
-            Some("cpuCount".to_string()),
-            Some(self.cpu_count.to_string()),
-            Some("memoryMB".to_string()),
-            Some(self.memory_mb.to_string()),
-            Some("diskSizeMB".to_string()),
-            Some(self.disk_size_mb.to_string()),
             // Skipping createdAt in query parameter serialization
 
             // Skipping updatedAt in query parameter serialization
-            self.image_ref
-                .as_ref()
-                .map(|image_ref| ["imageRef".to_string(), image_ref.to_string()].join(",")),
+
             // Skipping snapshotType in query parameter serialization
         ];
 
@@ -10184,12 +10139,8 @@ impl std::str::FromStr for SnapshotInfo {
         struct IntermediateRep {
             pub snapshot_id: Vec<String>,
             pub names: Vec<Vec<String>>,
-            pub cpu_count: Vec<u32>,
-            pub memory_mb: Vec<u32>,
-            pub disk_size_mb: Vec<u32>,
             pub created_at: Vec<chrono::DateTime<chrono::Utc>>,
             pub updated_at: Vec<chrono::DateTime<chrono::Utc>>,
-            pub image_ref: Vec<String>,
             pub snapshot_type: Vec<models::SnapshotType>,
         }
 
@@ -10223,18 +10174,6 @@ impl std::str::FromStr for SnapshotInfo {
                         );
                     }
                     #[allow(clippy::redundant_clone)]
-                    "cpuCount" => intermediate_rep.cpu_count.push(
-                        <u32 as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
-                    ),
-                    #[allow(clippy::redundant_clone)]
-                    "memoryMB" => intermediate_rep.memory_mb.push(
-                        <u32 as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
-                    ),
-                    #[allow(clippy::redundant_clone)]
-                    "diskSizeMB" => intermediate_rep.disk_size_mb.push(
-                        <u32 as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
-                    ),
-                    #[allow(clippy::redundant_clone)]
                     "createdAt" => intermediate_rep.created_at.push(
                         <chrono::DateTime<chrono::Utc> as std::str::FromStr>::from_str(val)
                             .map_err(|x| x.to_string())?,
@@ -10243,10 +10182,6 @@ impl std::str::FromStr for SnapshotInfo {
                     "updatedAt" => intermediate_rep.updated_at.push(
                         <chrono::DateTime<chrono::Utc> as std::str::FromStr>::from_str(val)
                             .map_err(|x| x.to_string())?,
-                    ),
-                    #[allow(clippy::redundant_clone)]
-                    "imageRef" => intermediate_rep.image_ref.push(
-                        <String as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
                     ),
                     #[allow(clippy::redundant_clone)]
                     "snapshotType" => intermediate_rep.snapshot_type.push(
@@ -10277,21 +10212,6 @@ impl std::str::FromStr for SnapshotInfo {
                 .into_iter()
                 .next()
                 .ok_or_else(|| "names missing in SnapshotInfo".to_string())?,
-            cpu_count: intermediate_rep
-                .cpu_count
-                .into_iter()
-                .next()
-                .ok_or_else(|| "cpuCount missing in SnapshotInfo".to_string())?,
-            memory_mb: intermediate_rep
-                .memory_mb
-                .into_iter()
-                .next()
-                .ok_or_else(|| "memoryMB missing in SnapshotInfo".to_string())?,
-            disk_size_mb: intermediate_rep
-                .disk_size_mb
-                .into_iter()
-                .next()
-                .ok_or_else(|| "diskSizeMB missing in SnapshotInfo".to_string())?,
             created_at: intermediate_rep
                 .created_at
                 .into_iter()
@@ -10302,7 +10222,6 @@ impl std::str::FromStr for SnapshotInfo {
                 .into_iter()
                 .next()
                 .ok_or_else(|| "updatedAt missing in SnapshotInfo".to_string())?,
-            image_ref: intermediate_rep.image_ref.into_iter().next(),
             snapshot_type: intermediate_rep.snapshot_type.into_iter().next(),
         })
     }

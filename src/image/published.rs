@@ -7,16 +7,16 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result};
-use serde_json::{json, Value};
+use serde_json::Value;
 use tracing::{debug, info, warn};
 
-use super::cache::{CachedImageConfig, OverlaybdLayerStore, SourceImageStore};
+use super::cache::{ImageCacheService, OverlaybdLayerStore};
 use super::oci_image;
 use super::resolver::{detect_arch, resolved_from_cached_config, ResolvedBlockImage};
 use super::{ImageError, ImageResult, PublishedImage};
 use crate::layer::{LayerRef, PreparedLayerUpload};
 use crate::metadata::{commit_with_layer_restore, map_meta_error, MetaClient, MetaError};
-use crate::repository::{BlobKey, BlobLocation, LayerRole, Repository};
+use crate::repository::{BlobKey, BlobLocation, Repository};
 use crate::types::ImageTag;
 
 const MAX_PULLED_PUBLICATION_CACHE: usize = 1024;
@@ -63,7 +63,7 @@ pub(crate) enum PulledPublication {
 pub(super) struct PublishedImageStore {
     repository: Arc<dyn Repository>,
     meta: MetaClient,
-    store: Arc<dyn SourceImageStore>,
+    cache: Arc<ImageCacheService>,
     overlaybd_layers: Arc<dyn OverlaybdLayerStore>,
     /// The source manifest of each pulled-image tag this node is publishing
     /// or has published, so repeated resolutions skip the repository.
@@ -77,13 +77,13 @@ impl PublishedImageStore {
     pub(super) fn new(
         repository: Arc<dyn Repository>,
         meta: MetaClient,
-        store: Arc<dyn SourceImageStore>,
+        cache: Arc<ImageCacheService>,
         overlaybd_layers: Arc<dyn OverlaybdLayerStore>,
     ) -> Self {
         Self {
             repository,
             meta,
-            store,
+            cache,
             overlaybd_layers,
             pulled_publications: Arc::new(Mutex::new(HashMap::new())),
             pulled_publication_locks: Arc::new(Mutex::new(HashMap::new())),
@@ -97,15 +97,14 @@ impl PublishedImageStore {
     ) -> Result<String> {
         // Capacity eviction takes this same source-image lock. Keep the local
         // converted layers rooted until the repository has committed them.
-        // OCI refs carry `"host/repo@sha256:..."`, while `SourceImageStore`
+        // OCI refs carry `"host/repo@sha256:..."`, while `ImageCacheService`
         // keys entries by the bare manifest digest.
         let lock_key = image
             .image_ref
             .rsplit_once('@')
             .map(|(_, digest)| digest)
             .unwrap_or(&image.image_ref);
-        let source = self.store.open(lock_key, None).await?;
-        let _source_lock = source.begin_conversion().await?;
+        let _source_lock = self.cache.begin_image_conversion(lock_key, None).await?;
         let config = image
             .raw_config
             .clone()
@@ -184,26 +183,20 @@ impl PublishedImageStore {
                 reason: format!("image requires {}", image.architecture),
             });
         }
-        let mut metadata = oci_image::parse_oci_image_config(
-            &serde_json::to_string(&json!({"config": image.config}))
-                .map_err(anyhow::Error::from)?,
-        )?;
-        let layers = crate::repository::layer_chain_for_refs(
-            self.repository.as_ref(),
-            &image.layers,
-            LayerRole::Rootfs,
-        )
-        .map_err(anyhow::Error::from)?;
+        let mut metadata = oci_image::parse_oci_container_config(Some(image.config.clone()))?;
+        let layers =
+            crate::repository::layer_chain_for_refs(self.repository.as_ref(), &image.layers)
+                .map_err(anyhow::Error::from)?;
         let mut runtime_config = layers.to_runtime_config();
         self.overlaybd_layers
             .attach_to_image_config(&mut runtime_config);
         let config = serde_json::to_value(runtime_config).map_err(anyhow::Error::from)?;
         metadata.layers = Some(layers);
         let scope = self.published_cache_scope(&image);
-        let source = self.store.open(digest, Some(&scope)).await?;
-        if let CachedImageConfig::Found {
-            image_config_path, ..
-        } = source.cached_config().await?
+        if let Some(image_config_path) = self
+            .cache
+            .lookup_image_config_path(digest, Some(&scope))
+            .await?
         {
             return Ok(resolved_from_cached_config(
                 digest,
@@ -211,9 +204,13 @@ impl PublishedImageStore {
                 metadata,
             ));
         }
-        let conversion = source.begin_conversion().await?;
-        let path = source
-            .publish_config(&config, metadata.clone(), conversion)
+        let conversion = self
+            .cache
+            .begin_image_conversion(digest, Some(&scope))
+            .await?;
+        let path = self
+            .cache
+            .publish_image_config(digest, Some(&scope), &config, None, conversion)
             .await?;
         Ok(resolved_from_cached_config(digest, path, metadata))
     }
@@ -228,10 +225,7 @@ impl PublishedImageStore {
             .and_then(|layer| match layer {
                 LayerRef::Managed(m) => self
                     .repository
-                    .locate_blob(&BlobKey::Layer {
-                        digest: m.digest.clone(),
-                        role: LayerRole::Rootfs,
-                    })
+                    .locate_blob(&BlobKey::Layer(m.digest.clone()))
                     .ok(),
                 LayerRef::External(_) => None,
             })
@@ -436,8 +430,10 @@ impl PublishedImageStore {
         }
         // Capacity eviction takes this same source-image lock. Keep the local
         // converted layers rooted until the repository has committed them.
-        let source = self.store.open(source_manifest_digest, None).await?;
-        let _source_lock = source.begin_conversion().await?;
+        let _source_lock = self
+            .cache
+            .begin_image_conversion(source_manifest_digest, None)
+            .await?;
         let (layers, uploads) = crate::repository::store_disk_layers_with_uploads(
             self.repository.as_ref(),
             &image_config_path,

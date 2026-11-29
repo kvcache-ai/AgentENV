@@ -5,9 +5,9 @@ use anyhow::Result;
 
 use super::{
     build_snapshot_storage_from_config, RepositoryRuntimeResolver, SnapshotGcStorage,
-    SnapshotManager, SnapshotRuntimeManifest, SNAPSHOT_ARTIFACT_LAYOUT,
+    SnapshotManager, SnapshotRuntimeManifest,
 };
-use crate::repository::Repository;
+use crate::repository::{Repository, SnapshotFile};
 
 pub fn snapshot_config_for_test(source: super::SnapshotSource) -> super::SnapshotConfig {
     crate::snapshot::SnapshotConfig {
@@ -85,7 +85,7 @@ pub async fn test_snapshot_manager(
 pub fn write_mock_built_artifacts(
     root: &Path,
 ) -> Result<(PathBuf, PathBuf, SnapshotRuntimeManifest)> {
-    std::fs::create_dir_all(root.join(SNAPSHOT_ARTIFACT_LAYOUT.rootfs_dir))?;
+    std::fs::create_dir_all(root.join("rootfs"))?;
 
     let rootfs_lower = root.join("base.overlaybd.commit");
     let memory_lower = root.join("mem.overlaybd.commit");
@@ -94,9 +94,12 @@ pub fn write_mock_built_artifacts(
     std::fs::write(&memory_lower, b"mem-layer")?;
     let rootfs_descriptor = crate::digest::FileDigest::describe_blocking(&rootfs_lower)?;
     let memory_descriptor = crate::digest::FileDigest::describe_blocking(&memory_lower)?;
-    std::fs::write(root.join(SNAPSHOT_ARTIFACT_LAYOUT.vm_state), b"vm state")?;
+    let vm_state = root.join(SnapshotFile::VmState.name());
+    let rootfs_image_config = root.join("rootfs/image.json");
+    let memory_image_config = root.join("mem_image.json");
+    std::fs::write(&vm_state, b"vm state")?;
     std::fs::write(
-        root.join(SNAPSHOT_ARTIFACT_LAYOUT.rootfs_image_config),
+        &rootfs_image_config,
         format!(
             r#"{{
   "repoBlobUrl": "",
@@ -110,7 +113,7 @@ pub fn write_mock_built_artifacts(
         ),
     )?;
     std::fs::write(
-        root.join(SNAPSHOT_ARTIFACT_LAYOUT.memory_image_config),
+        &memory_image_config,
         format!(
             r#"{{"lowers":[{{"file":"{}","digest":"{}","size":{}}}]}}"#,
             memory_lower.display(),
@@ -121,10 +124,10 @@ pub fn write_mock_built_artifacts(
 
     let mut manifest = SnapshotRuntimeManifest::new(
         crate::snapshot::FIRECRACKER_BACKEND,
-        root.join(SNAPSHOT_ARTIFACT_LAYOUT.vm_state),
-        root.join(SNAPSHOT_ARTIFACT_LAYOUT.memory_image_config),
+        vm_state,
+        memory_image_config,
         0,
-        root.join(SNAPSHOT_ARTIFACT_LAYOUT.rootfs_image_config),
+        rootfs_image_config,
         32768,
         &[],
     )?;

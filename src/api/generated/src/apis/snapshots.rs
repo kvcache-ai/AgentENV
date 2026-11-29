@@ -121,7 +121,6 @@ pub trait Snapshots<E: std::fmt::Debug + Send + Sync + 'static = ()>:
         cookies: &CookieJar,
         claims: &Self::Claims,
         path_params: &models::SnapshotsSnapshotIdGetPathParams,
-        query_params: &models::SnapshotsSnapshotIdGetQueryParams,
     ) -> Result<SnapshotsSnapshotIdGetResponse, E>;
 
     /// Promote a Local snapshot.

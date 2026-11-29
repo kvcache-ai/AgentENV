@@ -2,127 +2,58 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Result};
-use serde::{Deserialize, Serialize};
+
+pub use agentenv_domain::FIRECRACKER_BACKEND;
 
 use crate::layer::LayerChain;
-use crate::repository::SnapshotFile;
 use crate::types::{ExtraDrive, ExtraDriveKind};
-
-#[derive(Clone, Copy, Debug)]
-/// Shared relative artifact names used by local and committed snapshot layouts.
-pub struct SnapshotArtifactLayoutSpec {
-    pub firecracker_manifest: &'static str,
-    pub vm_state: &'static str,
-    pub memory_image_config: &'static str,
-    pub rootfs_dir: &'static str,
-    pub drives_dir: &'static str,
-    pub rootfs_image_config: &'static str,
-    pub overlaybd_image_config_file: &'static str,
-}
-
-pub const SNAPSHOT_ARTIFACT_LAYOUT: SnapshotArtifactLayoutSpec = SnapshotArtifactLayoutSpec {
-    firecracker_manifest: SnapshotFile::FirecrackerManifest.name(),
-    vm_state: SnapshotFile::VmState.name(),
-    memory_image_config: "mem_image.json",
-    rootfs_dir: "rootfs",
-    drives_dir: "drives",
-    rootfs_image_config: "rootfs/image.json",
-    overlaybd_image_config_file: "image.json",
-};
-
-pub(crate) const MANIFEST_FORMAT_VERSION: u32 = 1;
-
-/// Name `backend` takes when a record predates the field.
-pub const FIRECRACKER_BACKEND: &str = "firecracker";
 
 /// Names a restore knows how to reach a VMM by.
 const KNOWN_BACKENDS: &[&str] = &[FIRECRACKER_BACKEND];
 
-fn default_backend() -> String {
-    FIRECRACKER_BACKEND.to_string()
-}
-
-/// Manifest describing the on-disk layout of a captured sandbox.
+/// Node-local runtime artifact layout for a captured or resolved sandbox snapshot.
 ///
 /// The shape is the same whichever VMM took the capture: one VM-state file,
 /// an overlaybd image for the memory and one for the root filesystem, and a
 /// descriptor per attached drive. `backend` names the VMM, so a factory can
 /// refuse a snapshot it cannot restore.
 ///
-/// This is intentionally decoupled from in-memory snapshot representations.
-/// Snapshot-layer retrieve artifacts based on the manifest during snapshot
-/// publication, and reconstruct the manifest with hydrated paths during snapshot resolution.
-///
 /// All paths in the manifest should be absolute.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SnapshotRuntimeManifest {
-    /// Schema/version marker for persisted manifest format.
-    pub version: u32,
-    /// The VMM which took the capture. Records written before the field
-    /// existed carry Firecracker captures, so that is what a missing value
-    /// means.
-    #[serde(default = "default_backend")]
+    /// The VMM which took the capture.
     pub backend: String,
-    pub vm_state: SnapshotVmStateArtifacts,
-    pub memory: SnapshotMemoryArtifacts,
-    pub rootfs: SnapshotRootfsArtifacts,
+    pub vm_state_path: PathBuf,
+    pub memory: SnapshotImageArtifacts,
+    pub rootfs: SnapshotImageArtifacts,
     pub attached_drives: Vec<SnapshotAttachedDriveArtifacts>,
     /// Number of reserved virtio-block slots for launch-time drives.
-    #[serde(default)]
     pub volume_drive_slots: usize,
     /// Number of attached drives represented by IDs in the Firecracker snapshot.
     /// Later attached drives occupy the first reserved slots, and launch-time
     /// drives use the slots that follow them.
-    #[serde(default)]
     pub physical_extra_drive_count: usize,
     /// Runtime-only startup pack reference resolved from the committed
     /// record when consumption is enabled. It is absent for older snapshots,
     /// disabled consumption, and best-effort manifest resolution failures.
-    #[serde(skip)]
     pub memory_startup_pack: Option<crate::snapshot::ResolvedStartupPack>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SnapshotVmStateArtifacts {
-    #[serde(skip)]
-    pub path: PathBuf,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SnapshotMemoryArtifacts {
-    #[serde(skip)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SnapshotImageArtifacts {
     pub image_config_path: PathBuf,
-    #[serde(skip)]
     pub layers: LayerChain,
     pub virtual_size: u64,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SnapshotRootfsArtifacts {
-    #[serde(skip)]
-    pub image_config_path: PathBuf,
-    #[serde(skip)]
-    pub layers: LayerChain,
-    pub virtual_size: u64,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SnapshotAttachedDriveArtifacts {
     pub drive_id: String,
     pub read_only: bool,
-    #[serde(default)]
     pub mount_path: PathBuf,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sub_path: Option<PathBuf>,
     pub virtual_size: u64,
-    #[serde(skip)]
     pub image_config_path: PathBuf,
-    #[serde(skip)]
     pub layers: LayerChain,
 }
 
@@ -163,17 +94,14 @@ impl SnapshotRuntimeManifest {
             bail!("backend '{backend}' names no VMM a restore can reach");
         }
         Self {
-            version: MANIFEST_FORMAT_VERSION,
             backend: backend.to_string(),
-            vm_state: SnapshotVmStateArtifacts {
-                path: vm_state_path.into(),
-            },
-            memory: SnapshotMemoryArtifacts {
+            vm_state_path: vm_state_path.into(),
+            memory: SnapshotImageArtifacts {
                 image_config_path: mem_image_config_path.into(),
                 layers: LayerChain::default(),
                 virtual_size: mem_virtual_size,
             },
-            rootfs: SnapshotRootfsArtifacts {
+            rootfs: SnapshotImageArtifacts {
                 image_config_path: rootfs_image_config_path.into(),
                 layers: LayerChain::default(),
                 virtual_size: rootfs_virtual_size,
@@ -301,22 +229,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn attached_drive_virtual_size_is_required() {
-        let err = serde_json::from_value::<SnapshotAttachedDriveArtifacts>(serde_json::json!({
-            "driveId": "data",
-            "readOnly": true,
-            "mountPath": "/mnt/data"
-        }))
-        .expect_err("attached drive artifact should require virtualSize");
-
-        assert!(err.to_string().contains("virtualSize"));
-    }
-
-    #[test]
-    fn attached_drive_virtual_size_is_serialized_and_mapped_to_runtime_input() {
+    fn attached_drive_virtual_size_is_mapped_to_runtime_input() {
         let known = SnapshotAttachedDriveArtifacts {
             layers: Default::default(),
-
             drive_id: "data".to_string(),
             read_only: true,
             mount_path: PathBuf::from("/mnt/data"),
@@ -325,24 +240,16 @@ mod tests {
             image_config_path: PathBuf::from("drives/data/image.json"),
         };
 
-        let known_json = serde_json::to_value(&known).unwrap();
-        assert_eq!(known_json["virtualSize"], serde_json::json!(4096));
-
         let manifest = SnapshotRuntimeManifest {
-            version: MANIFEST_FORMAT_VERSION,
-            backend: default_backend(),
-            vm_state: SnapshotVmStateArtifacts {
-                path: PathBuf::from("vm_state.bin"),
-            },
-            memory: SnapshotMemoryArtifacts {
+            backend: FIRECRACKER_BACKEND.to_string(),
+            vm_state_path: PathBuf::from("vm_state.bin"),
+            memory: SnapshotImageArtifacts {
                 layers: Default::default(),
-
                 image_config_path: PathBuf::from("mem_image.json"),
                 virtual_size: 4096,
             },
-            rootfs: SnapshotRootfsArtifacts {
+            rootfs: SnapshotImageArtifacts {
                 layers: Default::default(),
-
                 image_config_path: PathBuf::from("rootfs/image.json"),
                 virtual_size: 4096,
             },
@@ -354,20 +261,6 @@ mod tests {
 
         let drives = manifest.extra_drives();
         assert_eq!(drives[0].virtual_size(), Some(4096));
-    }
-
-    #[test]
-    fn manifest_without_memory_startup_pack_parses_as_none() {
-        let json = serde_json::json!({
-            "version": MANIFEST_FORMAT_VERSION,
-            "vmState": {},
-            "memory": { "virtualSize": 4096 },
-            "rootfs": { "virtualSize": 4096 },
-            "attachedDrives": [],
-        });
-        let manifest: SnapshotRuntimeManifest =
-            serde_json::from_value(json).expect("old manifest must parse");
-        assert!(manifest.memory_startup_pack.is_none());
     }
 
     #[test]

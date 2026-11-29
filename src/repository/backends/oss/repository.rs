@@ -4,12 +4,10 @@ use std::sync::Arc;
 use anyhow::Result;
 use async_trait::async_trait;
 
-use super::client::{OssClient, OssUploadArtifact};
+use super::client::OssClient;
 use crate::cfg::{OssBackendConfig, SnapshotImageStoragePolicy, SnapshotPublishCompressionConfig};
 use crate::repository::interfaces::{LayerRole, PublishPolicy, Repository};
-use crate::repository::{
-    BlobBody, BlobKey, BlobLocation, RepositoryError, RepositoryResult, SnapshotFile,
-};
+use crate::repository::{BlobBody, BlobKey, BlobLocation, RepositoryError, RepositoryResult};
 use crate::types::SnapshotId;
 
 /// Manages the durable artifact layer of the OSS repository.
@@ -50,23 +48,6 @@ impl OssRepository {
     }
 }
 
-fn upload_artifact(key: &BlobKey) -> OssUploadArtifact {
-    match key {
-        BlobKey::Layer { role, .. } => match role {
-            LayerRole::Rootfs => OssUploadArtifact::RootfsLayer,
-            LayerRole::AttachedDrive => OssUploadArtifact::AttachedDriveLayer,
-            LayerRole::Memory => OssUploadArtifact::MemoryLayer,
-        },
-        BlobKey::Snapshot(_, SnapshotFile::VmState) => OssUploadArtifact::VmState,
-        BlobKey::Snapshot(_, SnapshotFile::FirecrackerManifest) => {
-            OssUploadArtifact::FirecrackerManifest
-        }
-        BlobKey::Snapshot(_, SnapshotFile::StartupManifest) => OssUploadArtifact::StartupPack,
-        BlobKey::Snapshot(_, SnapshotFile::Record) => OssUploadArtifact::CatalogRecord,
-        BlobKey::BuildLog(_) => OssUploadArtifact::BuildLog,
-    }
-}
-
 // ── Repository impl ────────────────────────────────────────────
 
 #[async_trait]
@@ -82,13 +63,7 @@ impl Repository for OssRepository {
     async fn delete_managed_layers(&self, digests: &[String]) -> Vec<RepositoryResult<()>> {
         let keys: Vec<String> = digests
             .iter()
-            .map(|digest| {
-                BlobKey::Layer {
-                    digest: digest.clone(),
-                    role: LayerRole::Rootfs,
-                }
-                .path()
-            })
+            .map(|digest| BlobKey::Layer(digest.clone()).path())
             .collect();
         self.client
             .delete_batch_once(&keys)
@@ -101,6 +76,28 @@ impl Repository for OssRepository {
             .collect()
     }
 
+    async fn put_layer(
+        &self,
+        digest: &str,
+        body: BlobBody<'_>,
+        role: LayerRole,
+    ) -> RepositoryResult<()> {
+        let object_key = BlobKey::Layer(digest.to_owned()).path();
+        let exists =
+            self.client.exists(&object_key).await.map_err(|error| {
+                RepositoryError::backend("check managed layer existence", error)
+            })?;
+        if exists {
+            return Ok(());
+        }
+        let artifact = role.metric_label();
+        match body {
+            BlobBody::File(source) => self.client.put_file(&object_key, source, artifact).await,
+            BlobBody::Bytes(bytes) => self.client.put_bytes(&object_key, bytes, artifact).await,
+        }
+        .map_err(|error| RepositoryError::backend(format!("upload '{object_key}'"), error))
+    }
+
     /// Layers are keyed by digest, so concurrent writers of one layer write
     /// identical bytes and the `exists → put` race is benign.
     ///
@@ -109,7 +106,7 @@ impl Repository for OssRepository {
     /// large files.
     async fn put_blob(&self, key: &BlobKey, body: BlobBody<'_>) -> RepositoryResult<()> {
         let object_key = key.path();
-        if matches!(key, BlobKey::Layer { .. }) {
+        if matches!(key, BlobKey::Layer(_)) {
             let exists = self.client.exists(&object_key).await.map_err(|error| {
                 RepositoryError::backend("check managed layer existence", error)
             })?;
@@ -117,7 +114,7 @@ impl Repository for OssRepository {
                 return Ok(());
             }
         }
-        let artifact = upload_artifact(key);
+        let artifact = key.metric_label();
         match body {
             BlobBody::File(source) => self.client.put_file(&object_key, source, artifact).await,
             BlobBody::Bytes(bytes) => self.client.put_bytes(&object_key, bytes, artifact).await,
