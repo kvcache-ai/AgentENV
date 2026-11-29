@@ -2,6 +2,7 @@ package scheduler
 
 import (
 	"errors"
+	"iter"
 	"sort"
 	"strings"
 	"sync"
@@ -29,7 +30,7 @@ type NodeRegistry interface {
 	Ingest(req *schedulerv1.HeartbeatRequest, fetchedAt time.Time, now time.Time, deliverIntersection bool) (node Node, cpuConfigJSON string, applied bool, err error)
 	ListObserved(clusterID string, now time.Time) []*schedulerv1.ObservedNode
 	ListP2pPeers(clusterID string, backend string, excludeNodeID string, now time.Time) []*schedulerv1.P2PPeer
-	FilterP2pPeers(clusterID string, backend string, nodeIDs []string, excludeNodeID string, now time.Time) []*schedulerv1.P2PPeer
+	FilterP2pPeers(clusterID string, backend string, nodeIDs iter.Seq[string], limit int, excludeNodeID string, now time.Time) []*schedulerv1.P2PPeer
 	GetObserved(nodeID string, clusterID string, now time.Time) (*schedulerv1.ObservedNode, bool)
 	// SchedulingSnapshot returns a copy of the resource counters from the latest
 	// heartbeat-reported NodeSnapshot for a node.
@@ -354,21 +355,17 @@ func (r *AtomicNodeRegistry) ListObserved(clusterID string, now time.Time) []*sc
 }
 
 func (r *AtomicNodeRegistry) ListP2pPeers(clusterID string, backend string, excludeNodeID string, now time.Time) []*schedulerv1.P2PPeer {
-	return r.filterP2pPeers(clusterID, backend, nil, excludeNodeID, now)
+	return r.filterP2pPeers(clusterID, backend, nil, 0, excludeNodeID, now)
 }
 
-func (r *AtomicNodeRegistry) FilterP2pPeers(clusterID string, backend string, nodeIDs []string, excludeNodeID string, now time.Time) []*schedulerv1.P2PPeer {
-	allowed := make(map[string]struct{}, len(nodeIDs))
-	for _, nodeID := range nodeIDs {
-		allowed[nodeID] = struct{}{}
-	}
-	if len(allowed) == 0 {
+func (r *AtomicNodeRegistry) FilterP2pPeers(clusterID string, backend string, nodeIDs iter.Seq[string], limit int, excludeNodeID string, now time.Time) []*schedulerv1.P2PPeer {
+	if nodeIDs == nil {
 		return nil
 	}
-	return r.filterP2pPeers(clusterID, backend, allowed, excludeNodeID, now)
+	return r.filterP2pPeers(clusterID, backend, nodeIDs, limit, excludeNodeID, now)
 }
 
-func (r *AtomicNodeRegistry) filterP2pPeers(clusterID string, backend string, allowed map[string]struct{}, excludeNodeID string, now time.Time) []*schedulerv1.P2PPeer {
+func (r *AtomicNodeRegistry) filterP2pPeers(clusterID string, backend string, nodeIDs iter.Seq[string], limit int, excludeNodeID string, now time.Time) []*schedulerv1.P2PPeer {
 	nowMs := now.UTC().UnixMilli()
 	trimmedCluster := strings.TrimSpace(clusterID)
 	trimmedBackend := strings.TrimSpace(backend)
@@ -376,29 +373,24 @@ func (r *AtomicNodeRegistry) filterP2pPeers(clusterID string, backend string, al
 
 	r.mu.RLock()
 	defer r.mu.RUnlock()
-	peers := make([]*schedulerv1.P2PPeer, 0, len(r.observed))
-	for _, record := range r.observed {
+	var peers []*schedulerv1.P2PPeer
+	appendPeer := func(record observedNodeRecord) {
 		if trimmedCluster != "" && record.node.GetClusterId() != trimmedCluster {
-			continue
+			return
 		}
 		node := r.deriveObservedNodeViewLocked(record, nowMs)
-		if len(allowed) > 0 {
-			if _, ok := allowed[node.GetNodeId()]; !ok {
-				continue
-			}
-		}
 		if node.GetNodeId() == trimmedExcludeNodeID {
-			continue
+			return
 		}
 		if node.GetSnapshot().GetStatus() != schedulerv1.NodeStatus_NODE_STATUS_READY {
-			continue
+			return
 		}
 		endpoint := record.p2pEndpoint
 		if endpoint.GetBackend() == "" || endpoint.GetAddress() == "" {
-			continue
+			return
 		}
 		if trimmedBackend != "" && endpoint.GetBackend() != trimmedBackend {
-			continue
+			return
 		}
 		peers = append(peers, &schedulerv1.P2PPeer{
 			NodeId:   node.GetNodeId(),
@@ -406,6 +398,23 @@ func (r *AtomicNodeRegistry) filterP2pPeers(clusterID string, backend string, al
 		})
 	}
 
+	if nodeIDs == nil {
+		peers = make([]*schedulerv1.P2PPeer, 0, len(r.observed))
+		for _, record := range r.observed {
+			appendPeer(record)
+		}
+		return peers
+	}
+
+	// The artifact iterator takes its read lock under the registry lock.
+	for nodeID := range nodeIDs {
+		if record, ok := r.observed[nodeID]; ok {
+			appendPeer(record)
+			if limit > 0 && len(peers) == limit {
+				break
+			}
+		}
+	}
 	return peers
 }
 

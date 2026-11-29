@@ -184,6 +184,35 @@ func TestListP2pPeersReturnsOnlyReadyMatchingPeers(t *testing.T) {
 	}
 }
 
+func TestFilterP2pPeersStopsAfterEnoughMatches(t *testing.T) {
+	registry := NewAtomicNodeRegistry([]Node{{ID: "node-b", Endpoint: "http://node-b"}}, defaultObservedReportTTL)
+	now := time.Unix(100, 0)
+	registry.Heartbeat(&schedulerv1.HeartbeatRequest{
+		NodeId:            "node-b",
+		ClusterId:         "cluster-1",
+		ServiceInstanceId: "svc-node-b",
+		Snapshot:          &schedulerv1.NodeSnapshot{Status: schedulerv1.NodeStatus_NODE_STATUS_READY},
+		P2PEndpoint:       &schedulerv1.P2PEndpoint{Backend: "iroh", Address: "node-b-iroh-endpoint"},
+	}, now)
+
+	visited := 0
+	nodeIDs := func(yield func(string) bool) {
+		for _, id := range []string{"stale", "node-b", "later"} {
+			visited++
+			if !yield(id) {
+				return
+			}
+		}
+	}
+	peers := registry.FilterP2pPeers("cluster-1", "iroh", nodeIDs, 1, "", now)
+	if len(peers) != 1 || peers[0].GetNodeId() != "node-b" || visited != 2 {
+		t.Fatalf("got %v after visiting %d candidates, want node-b after 2", peers, visited)
+	}
+	if peers := registry.FilterP2pPeers("cluster-1", "iroh", nil, 1, "", now); len(peers) != 0 {
+		t.Fatalf("empty candidates returned unindexed peers: %v", peers)
+	}
+}
+
 func TestListP2pPeersDropsExpiredAndUnregisteredNodes(t *testing.T) {
 	registry := NewAtomicNodeRegistry([]Node{
 		{ID: "node-a", Endpoint: "http://node-a"},

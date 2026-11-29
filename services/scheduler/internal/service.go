@@ -415,11 +415,12 @@ func (s *Service) LookupP2PArtifact(_ context.Context, req *schedulerv1.LookupP2
 		return nil, status.Error(codes.InvalidArgument, "cluster_id, backend, and key are required")
 	}
 
-	nodeIDs := s.artifacts.Lookup(req.GetClusterId(), req.GetBackend(), req.GetKey())
+	nodeIDs, limit := s.artifacts.Lookup(req.GetClusterId(), req.GetBackend(), req.GetKey())
 	peers := s.nodes.FilterP2pPeers(
 		req.GetClusterId(),
 		req.GetBackend(),
 		nodeIDs,
+		limit,
 		req.GetExcludeNodeId(),
 		time.Now(),
 	)
