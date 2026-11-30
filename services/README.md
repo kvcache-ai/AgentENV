@@ -179,6 +179,8 @@ Nodes that have not yet sent a heartbeat (no snapshot available) are always kept
 
 All fields are optional. Omitting a field (or setting the whole block to `null`) disables that particular check.
 
+The scheduler compares ratios derived from CPU counts and memory bytes without rounding down. A node exactly at a threshold remains eligible. Observed CPU usage still uses the whole percentage reported by the node.
+
 | Field | Type | Description |
 |---|---|---|
 | `max_sandbox_count` | uint32 | Maximum total sandbox count |
