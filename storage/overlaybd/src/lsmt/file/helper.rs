@@ -9,17 +9,24 @@ use std::io::{self, ErrorKind};
 use std::mem::size_of;
 use std::os::unix::fs::{FileExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, OnceLock, Weak};
 use std::time::{SystemTime, UNIX_EPOCH};
-use tokio::sync::{Mutex, OwnedMutexGuard};
+use tokio::sync::{Mutex, OwnedMutexGuard, Semaphore};
 use uuid::Uuid;
 use zerocopy::little_endian::{U32, U64};
 use zerocopy::{FromBytes, IntoBytes};
 
-use crate::io::virtual_file::VirtualFile;
+use crate::backend::local::LocalFile;
+use crate::backend::switch::SwitchFile;
+use crate::backend::tar::TarFile;
+use crate::io::virtual_file::{VirtualFile, VirtualFileWriter};
 use crate::lsmt::format::{DiskSegmentMapping, HeaderTrailer, NO_PHYSICAL_OFFSET};
 use crate::lsmt::index::{compress_raw_index, ReadOnlyIndex, Segment, SegmentMapping};
-use storage_util::{AlignedBuffer, CompactWriter};
+use storage_util::{AlignedBuffer, CompactBuffer, CompactWriter};
+
+pub(super) const MAX_LOCAL_COMPACT_READ_CONCURRENCY: usize = 16;
+const ORDERED_LOCAL_WRITE_CHANNEL_CAPACITY: usize = 16;
 
 /// Validate the headers and physical layout of an unsealed RW layer pair.
 ///
@@ -1224,13 +1231,241 @@ struct PreparedCompactChunk {
     index: Vec<SegmentMapping>,
 }
 
+pub(super) struct LocalCompactLayer {
+    file: LocalFile,
+    base_offset: u64,
+    limit: Option<u64>,
+}
+
+impl LocalCompactLayer {
+    fn read_at_into_sync(&self, offset: u64, dst: &mut [u8]) -> Result<usize> {
+        let max_len = match self.limit {
+            Some(limit) if offset >= limit => return Ok(0),
+            Some(limit) => limit.saturating_sub(offset).min(dst.len() as u64) as usize,
+            None => dst.len(),
+        };
+        let physical_offset = self
+            .base_offset
+            .checked_add(offset)
+            .context("local compact layer offset overflow")?;
+        self.file
+            .read_at_into_sync(physical_offset, &mut dst[..max_len])
+    }
+}
+
+/// Unwrap transparent local wrappers (`SwitchFile`, `TarFile`) down to the
+/// underlying [`LocalFile`] slice so local compaction keeps its blocking-pool
+/// parallel read path even when layers are opened through `ImageFile` or the
+/// tar adaptor.
+pub(super) async fn resolve_local_compact_layer(
+    layer: &Arc<dyn VirtualFile>,
+) -> Option<LocalCompactLayer> {
+    let mut current = Arc::clone(layer);
+    let mut base_offset = 0u64;
+    let mut limit: Option<u64> = None;
+
+    loop {
+        if let Some(local) = current
+            .as_any()
+            .and_then(|any| any.downcast_ref::<LocalFile>())
+        {
+            return Some(LocalCompactLayer {
+                file: local.clone_handle(),
+                base_offset,
+                limit,
+            });
+        }
+        if let Some(tar) = current
+            .as_any()
+            .and_then(|any| any.downcast_ref::<TarFile>())
+        {
+            let inner_avail = tar.payload_size().saturating_sub(base_offset);
+            limit = Some(limit.map_or(inner_avail, |prev| prev.min(inner_avail)));
+            base_offset = base_offset.checked_add(tar.base_offset())?;
+            current = Arc::clone(tar.inner_file());
+            continue;
+        }
+        if let Some(switch) = current
+            .as_any()
+            .and_then(|any| any.downcast_ref::<SwitchFile>())
+        {
+            let local = switch.local_file().await?;
+            current = local;
+            continue;
+        }
+        return None;
+    }
+}
+
+#[cfg(test)]
+pub(super) type LocalCompactReadHook = Arc<dyn Fn(&Path, bool) + Send + Sync>;
+
+#[cfg(test)]
+pub(super) static LOCAL_COMPACT_READ_HOOK: OnceLock<StdMutex<Option<LocalCompactReadHook>>> =
+    OnceLock::new();
+
+#[cfg(test)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum OrderedWriteEvent {
+    Enqueued,
+    Written,
+    Exited,
+}
+
+#[cfg(test)]
+pub(super) type OrderedLocalWriteHook = Arc<dyn Fn(&Path, OrderedWriteEvent) + Send + Sync>;
+
+#[cfg(test)]
+pub(super) static ORDERED_LOCAL_WRITE_HOOK: OnceLock<StdMutex<Option<OrderedLocalWriteHook>>> =
+    OnceLock::new();
+
+#[cfg(test)]
+fn notify_ordered_write_hook(path: &Path, event: OrderedWriteEvent) {
+    if let Some(hook) = ORDERED_LOCAL_WRITE_HOOK
+        .get()
+        .and_then(|slot| slot.lock().unwrap().clone())
+    {
+        hook(path, event);
+    }
+}
+
+#[cfg(test)]
+struct LocalReadHookExit(Option<(LocalCompactReadHook, PathBuf)>);
+
+#[cfg(test)]
+impl Drop for LocalReadHookExit {
+    fn drop(&mut self) {
+        if let Some((hook, path)) = self.0.take() {
+            hook(&path, false);
+        }
+    }
+}
+
+fn compact_read_chunk_local(
+    local_layers: &[Option<LocalCompactLayer>],
+    chunk: CompactChunk,
+    mut buffer: Box<dyn storage_util::CompactBuffer>,
+) -> Result<PreparedCompactChunk> {
+    #[cfg(test)]
+    let _hook = LOCAL_COMPACT_READ_HOOK
+        .get()
+        .and_then(|slot| slot.lock().unwrap().clone())
+        .and_then(|hook| {
+            let path = local_layers
+                .iter()
+                .flatten()
+                .next()?
+                .file
+                .path()
+                .to_path_buf();
+            hook(&path, true);
+            Some(LocalReadHookExit(Some((hook, path))))
+        });
+
+    let buffer_slice = buffer.as_mut().as_mut();
+    let mut buffer_offset = 0usize;
+    let mut index = Vec::with_capacity(chunk.entries.len());
+
+    let mut run_start = 0usize;
+    while run_start < chunk.entries.len() {
+        let first = &chunk.entries[run_start];
+        let layer_idx = first.tag as usize;
+        let local = local_layers
+            .get(layer_idx)
+            .and_then(Option::as_ref)
+            .context("Invalid layer tag")?;
+
+        let mut run_end = run_start + 1;
+        let mut run_len = first.len;
+        while run_end < chunk.entries.len() {
+            let previous = &chunk.entries[run_end - 1];
+            let next = &chunk.entries[run_end];
+            if next.tag as usize != layer_idx
+                || previous.src_offset.checked_add(previous.len as u64) != Some(next.src_offset)
+            {
+                break;
+            }
+            run_len += next.len;
+            run_end += 1;
+        }
+
+        let got = local.read_at_into_sync(
+            first.src_offset,
+            &mut buffer_slice[buffer_offset..buffer_offset + run_len],
+        )?;
+        ensure!(
+            got == run_len,
+            "failed to read {} bytes from source layer {} at offset {}, got {}",
+            run_len,
+            layer_idx,
+            first.src_offset,
+            got
+        );
+
+        for entry in &chunk.entries[run_start..run_end] {
+            let block_len = (entry.len / ALIGNMENT_USIZE) as u32;
+            let dest_phys = chunk.dest_moffset + (buffer_offset / ALIGNMENT_USIZE) as u64;
+            index.push(SegmentMapping::new(
+                entry.logical_offset,
+                block_len,
+                dest_phys,
+                false,
+                entry.tag,
+            ));
+
+            buffer_offset += entry.len;
+        }
+        run_start = run_end;
+    }
+
+    Ok(PreparedCompactChunk {
+        order: chunk.order,
+        destination_offset: chunk.dest_moffset * ALIGNMENT,
+        len: chunk.total_len,
+        buffer,
+        index,
+    })
+}
+
 /// Read all entries in `chunk` into a single writer-provided buffer.
+///
+/// When every referenced source layer is a [`LocalFile`], the whole chunk read
+/// runs in one `spawn_blocking` task so `buffer_unordered`/`buffered` executes
+/// reads across multiple OS threads instead of blocking the async worker.
 async fn compact_read_chunk(
     src_layers: &[Arc<dyn VirtualFile>],
+    local_layers: Option<&Arc<Vec<Option<LocalCompactLayer>>>>,
+    local_read_semaphore: Option<&Arc<Semaphore>>,
     writer: &dyn CompactWriter,
     chunk: CompactChunk,
 ) -> Result<PreparedCompactChunk> {
     let mut buffer = writer.alloc_buffer().await?;
+    if let Some(locals) = local_layers {
+        let all_local = chunk
+            .entries
+            .iter()
+            .all(|entry| locals.get(entry.tag as usize).is_some_and(Option::is_some));
+        if all_local {
+            let permit = match local_read_semaphore {
+                Some(sem) => Some(
+                    Arc::clone(sem)
+                        .acquire_owned()
+                        .await
+                        .context("acquire local compact read permit")?,
+                ),
+                None => None,
+            };
+            let locals = Arc::clone(locals);
+            let prepared = tokio::task::spawn_blocking(move || {
+                let _permit = permit;
+                compact_read_chunk_local(&locals, chunk, buffer)
+            })
+            .await
+            .context("join local compact read task")??;
+            return Ok(prepared);
+        }
+    }
+
     let buffer_slice = buffer.as_mut().as_mut();
     let mut buffer_offset = 0usize;
     let mut index = Vec::with_capacity(chunk.entries.len());
@@ -1307,10 +1542,19 @@ async fn compact_write_chunk(
 
 async fn compact_copy_chunk(
     src_layers: &[Arc<dyn VirtualFile>],
+    local_layers: Option<&Arc<Vec<Option<LocalCompactLayer>>>>,
+    local_read_semaphore: Option<&Arc<Semaphore>>,
     writer: &dyn CompactWriter,
     chunk: CompactChunk,
 ) -> Result<(usize, Vec<SegmentMapping>)> {
-    let prepared = compact_read_chunk(src_layers, writer, chunk).await?;
+    let prepared = compact_read_chunk(
+        src_layers,
+        local_layers,
+        local_read_semaphore,
+        writer,
+        chunk,
+    )
+    .await?;
     compact_write_chunk(writer, prepared).await
 }
 
@@ -1576,9 +1820,35 @@ pub async fn compact_to(
         }
 
         // Phase 2: Copy data blocks, potentially in parallel.
+        let local_layers: Option<Arc<Vec<Option<LocalCompactLayer>>>> = {
+            let mut mapped = Vec::with_capacity(src_layers.len());
+            for layer in src_layers {
+                mapped.push(resolve_local_compact_layer(layer).await);
+            }
+            mapped.iter().any(Option::is_some).then(|| Arc::new(mapped))
+        };
+        let all_local_sources = local_layers
+            .as_ref()
+            .is_some_and(|layers| layers.iter().all(Option::is_some));
+        let concurrency = if all_local_sources {
+            concurrency.min(MAX_LOCAL_COMPACT_READ_CONCURRENCY)
+        } else {
+            concurrency
+        };
+        let local_read_semaphore = (!all_local_sources
+            && local_layers.is_some()
+            && concurrency > MAX_LOCAL_COMPACT_READ_CONCURRENCY)
+            .then(|| Arc::new(Semaphore::new(MAX_LOCAL_COMPACT_READ_CONCURRENCY)));
         if concurrency == 1 {
             for chunk in chunks {
-                let (_, entries) = compact_copy_chunk(src_layers, writer.as_ref(), chunk).await?;
+                let (_, entries) = compact_copy_chunk(
+                    src_layers,
+                    local_layers.as_ref(),
+                    local_read_semaphore.as_ref(),
+                    writer.as_ref(),
+                    chunk,
+                )
+                .await?;
                 compact_index.extend(entries);
             }
         } else if writer.requires_ordered_writes() {
@@ -1586,14 +1856,119 @@ pub async fn compact_to(
             let mut prepared = stream::iter(chunks)
                 .map(|chunk| {
                     let layers = src_layers.clone();
+                    let locals = local_layers.clone();
+                    let local_sem = local_read_semaphore.clone();
                     let writer = writer.clone();
-                    async move { compact_read_chunk(&layers, writer.as_ref(), chunk).await }
+                    async move {
+                        compact_read_chunk(
+                            &layers,
+                            locals.as_ref(),
+                            local_sem.as_ref(),
+                            writer.as_ref(),
+                            chunk,
+                        )
+                        .await
+                    }
                 })
                 .buffered(concurrency);
 
-            while let Some(chunk) = prepared.next().await {
-                let (_, entries) = compact_write_chunk(writer.as_ref(), chunk?).await?;
-                compact_index.extend(entries);
+            if let Some(local_dest) = writer
+                .as_any()
+                .and_then(|any| any.downcast_ref::<VirtualFileWriter>())
+                .and_then(VirtualFileWriter::buffered_local_file)
+                .map(LocalFile::clone_handle)
+            {
+                struct CancelOnDrop(Arc<AtomicBool>);
+                impl Drop for CancelOnDrop {
+                    fn drop(&mut self) {
+                        self.0.store(true, Ordering::Release);
+                    }
+                }
+
+                let cancelled = Arc::new(AtomicBool::new(false));
+                let (tx, mut rx) = tokio::sync::mpsc::channel::<(u64, usize, Box<dyn CompactBuffer>)>(
+                    ORDERED_LOCAL_WRITE_CHANNEL_CAPACITY,
+                );
+                // Declared after `tx` so cancellation flips before `tx` closes.
+                let _cancel_guard = CancelOnDrop(Arc::clone(&cancelled));
+                let (done_tx, done_rx) = tokio::sync::oneshot::channel::<Result<()>>();
+                let writer_cancelled = Arc::clone(&cancelled);
+                #[cfg(test)]
+                let dest_path = local_dest.path().to_path_buf();
+                // Dedicated OS thread avoids occupying Tokio's blocking pool
+                // while idle on `blocking_recv()`, preventing reader/writer
+                // starvation deadlocks on bounded blocking pools.
+                std::thread::Builder::new()
+                    .name("overlaybd-compact-writer".to_string())
+                    .spawn(move || {
+                        let res = (|| -> Result<()> {
+                            while let Some((offset, len, buffer)) = rx.blocking_recv() {
+                                if writer_cancelled.load(Ordering::Acquire) {
+                                    return Ok(());
+                                }
+                                let data = AsRef::<[u8]>::as_ref(buffer.as_ref());
+                                ensure!(
+                                    len <= data.len(),
+                                    "ordered local compact write len exceeds buffer range"
+                                );
+                                let written =
+                                    local_dest.write_at_sync_pwrite(offset, &data[..len])?;
+                                ensure!(
+                                    written == len,
+                                    "ordered local compact short write at offset {}: expected {}, got {}",
+                                    offset,
+                                    len,
+                                    written
+                                );
+                                #[cfg(test)]
+                                notify_ordered_write_hook(
+                                    local_dest.path(),
+                                    OrderedWriteEvent::Written,
+                                );
+                            }
+                            Ok(())
+                        })();
+                        #[cfg(test)]
+                        notify_ordered_write_hook(local_dest.path(), OrderedWriteEvent::Exited);
+                        let _ = done_tx.send(res);
+                    })
+                    .context("spawn ordered local compact writer thread")?;
+
+                let mut read_err: Option<anyhow::Error> = None;
+                while let Some(chunk) = prepared.next().await {
+                    match chunk {
+                        Ok(chunk) => {
+                            compact_index.extend(chunk.index);
+                            if tx
+                                .send((chunk.destination_offset, chunk.len, chunk.buffer))
+                                .await
+                                .is_err()
+                            {
+                                break;
+                            }
+                            #[cfg(test)]
+                            notify_ordered_write_hook(&dest_path, OrderedWriteEvent::Enqueued);
+                        }
+                        Err(err) => {
+                            cancelled.store(true, Ordering::Release);
+                            read_err = Some(err);
+                            break;
+                        }
+                    }
+                }
+                drop(tx);
+                let write_result = done_rx
+                    .await
+                    .context("join ordered local compact writer thread")?;
+                if let Some(err) = read_err {
+                    return Err(err);
+                }
+                write_result?;
+            } else {
+                while let Some(chunk) = prepared.next().await {
+                    let (_, entries) = compact_write_chunk(writer.as_ref(), chunk?).await?;
+                    compact_index.extend(entries);
+                }
             }
         } else {
             // `buffer_unordered` already caps in-flight chunk copies at
@@ -1603,7 +1978,18 @@ pub async fn compact_to(
                 .map(|chunk| {
                     let writer = writer.clone();
                     let layers = src_layers.clone();
-                    async move { compact_copy_chunk(&layers, writer.as_ref(), chunk).await }
+                    let locals = local_layers.clone();
+                    let local_sem = local_read_semaphore.clone();
+                    async move {
+                        compact_copy_chunk(
+                            &layers,
+                            locals.as_ref(),
+                            local_sem.as_ref(),
+                            writer.as_ref(),
+                            chunk,
+                        )
+                        .await
+                    }
                 })
                 .buffer_unordered(concurrency)
                 .collect::<Vec<_>>()

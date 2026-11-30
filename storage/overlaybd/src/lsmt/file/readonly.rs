@@ -81,7 +81,7 @@ impl LSMTReadOnlyFile {
         let mut mappings = Vec::new();
         self.index.lookup(query, &mut mappings);
 
-        let writer: Arc<dyn CompactWriter> = Arc::new(VirtualFileWriter::new(dest_file));
+        let writer: Arc<dyn CompactWriter> = Arc::new(VirtualFileWriter::for_compaction(dest_file));
         let commit_args = CommitArgs::from_writer(writer);
         compact_to(&self.layers, &mappings, self.virtual_size, commit_args)
             .await
