@@ -35,7 +35,7 @@ use crate::digest::FileDigest;
 use crate::image::commit_index::{self, CommitIndex};
 use crate::image::local_layer::LocalLayer;
 use crate::image::oci_image::{ConvertedLayerP2pMetadata, ImageConversion, LayerConversionKey};
-use crate::image::ImageResolutionMetadata;
+use crate::image::{ImageResolutionMetadata, ImageResult};
 use crate::local_store::LocalStoreDurability;
 use crate::p2p::{
     P2pArtifactKey, P2pFetchOptions, P2pPublishMode, P2pPublishRequest, P2pTransport,
@@ -498,10 +498,11 @@ impl ImageCacheService {
         namespace: HoldNamespace,
         owner_id: &str,
         image_config_paths: Vec<PathBuf>,
-    ) -> Result<()> {
+    ) -> ImageResult<()> {
         let owner = ImageCacheHoldOwner::new(namespace.as_str(), owner_id.to_string())?;
-        self.acquire_hold_for_config_paths(owner, image_config_paths)
-            .await
+        Ok(self
+            .acquire_hold_for_config_paths(owner, image_config_paths)
+            .await?)
     }
 
     pub(crate) async fn release_protection_best_effort(
@@ -521,7 +522,7 @@ impl ImageCacheService {
         &self,
         namespace: HoldNamespace,
         live_owner_ids: &[String],
-    ) -> Result<()> {
+    ) -> ImageResult<()> {
         self.cleanup_stale_runtime_holds().await?;
         let live: BTreeSet<&str> = live_owner_ids.iter().map(String::as_str).collect();
         for key in self.list_hold_keys_in_namespace(namespace.as_str()).await? {

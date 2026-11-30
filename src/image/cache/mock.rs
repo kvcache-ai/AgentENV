@@ -2,6 +2,7 @@ use anyhow::Result;
 use async_trait::async_trait;
 
 use super::{RuntimeImageOwner, RuntimeImageRefs};
+use crate::image::ImageResult;
 use crate::types::RuntimeArtifactSet;
 use crate::types::SandboxId;
 
@@ -29,7 +30,11 @@ impl RecordingRuntimeImageRefs {
 
 #[async_trait]
 impl RuntimeImageRefs for RecordingRuntimeImageRefs {
-    async fn pin(&self, owner: RuntimeImageOwner, artifacts: RuntimeArtifactSet) -> Result<()> {
+    async fn pin(
+        &self,
+        owner: RuntimeImageOwner,
+        artifacts: RuntimeArtifactSet,
+    ) -> ImageResult<()> {
         self.pinned
             .lock()
             .expect("pinned refs mutex poisoned")
@@ -44,7 +49,7 @@ impl RuntimeImageRefs for RecordingRuntimeImageRefs {
             .push(owner);
     }
 
-    async fn reconcile_paused(&self, _live_paused: &[SandboxId]) -> Result<()> {
+    async fn reconcile_paused(&self, _live_paused: &[SandboxId]) -> ImageResult<()> {
         Ok(())
     }
 

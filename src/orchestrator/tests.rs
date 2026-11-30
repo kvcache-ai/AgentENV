@@ -3419,14 +3419,14 @@ async fn auto_evict_waits_for_startup_image_reconciliation() -> anyhow::Result<(
             &self,
             _owner: RuntimeImageOwner,
             _artifacts: RuntimeArtifactSet,
-        ) -> anyhow::Result<()> {
+        ) -> crate::image::ImageResult<()> {
             let interval = ConfigManager::global_config()
                 .orchestrator
                 .auto_evict_interval_ms;
             tokio::time::sleep(Duration::from_millis(interval) * 2).await;
             if self.fail_pin {
                 self.startup_finished.store(true, Ordering::SeqCst);
-                anyhow::bail!("paused image protection unavailable");
+                return Err(anyhow::anyhow!("paused image protection unavailable").into());
             }
             Ok(())
         }
@@ -3436,12 +3436,14 @@ async fn auto_evict_waits_for_startup_image_reconciliation() -> anyhow::Result<(
             self.released.notify_one();
         }
 
-        async fn reconcile_paused(&self, _live_paused: &[SandboxId]) -> anyhow::Result<()> {
+        async fn reconcile_paused(
+            &self,
+            _live_paused: &[SandboxId],
+        ) -> crate::image::ImageResult<()> {
             self.startup_finished.store(true, Ordering::SeqCst);
-            anyhow::ensure!(
-                !self.fail_reconcile,
-                "paused image reconciliation unavailable"
-            );
+            if self.fail_reconcile {
+                return Err(anyhow::anyhow!("paused image reconciliation unavailable").into());
+            }
             Ok(())
         }
 
