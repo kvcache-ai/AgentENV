@@ -2326,8 +2326,9 @@ where
 
             loop {
                 tokio::select! {
-                    _ = shutdown_rx.changed() => {
-                        if *shutdown_rx.borrow() {
+                    changed = shutdown_rx.changed() => {
+                        // A dropped orchestrator closes the channel: `changed()` then fails at once on every call.
+                        if changed.is_err() || *shutdown_rx.borrow() {
                             debug!("auto-evict task stopping because orchestrator is shutting down");
                             break;
                         }
@@ -2366,8 +2367,9 @@ where
 
             loop {
                 tokio::select! {
-                    _ = shutdown_rx.changed() => {
-                        if *shutdown_rx.borrow() {
+                    changed = shutdown_rx.changed() => {
+                        // A dropped orchestrator closes the channel: `changed()` then fails at once on every call.
+                        if changed.is_err() || *shutdown_rx.borrow() {
                             debug!("local image maintenance task stopping because orchestrator is shutting down");
                             break;
                         }

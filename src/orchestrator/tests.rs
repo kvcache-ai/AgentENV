@@ -3402,6 +3402,35 @@ async fn auto_evict_sandboxes_skips_non_running_and_non_expired_and_continues_on
     Ok(())
 }
 
+/// A dropped orchestrator closes the shutdown channel without sending `true`.
+/// Its background tasks must stop then. The clock is paused, so no tick can end them.
+#[tokio::test(start_paused = true)]
+async fn background_tasks_stop_when_the_orchestrator_is_dropped() {
+    async fn alive_tasks_reach(count: usize, within: std::time::Duration) -> usize {
+        let metrics = tokio::runtime::Handle::current().metrics();
+        let deadline = Instant::now() + within;
+        while metrics.num_alive_tasks() != count && Instant::now() < deadline {
+            tokio::task::yield_now().await;
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        metrics.num_alive_tasks()
+    }
+
+    setup();
+    let before = tokio::runtime::Handle::current()
+        .metrics()
+        .num_alive_tasks();
+    let orchestrator = make_orchestrator().await;
+    // Each task takes the first tick of its interval while the orchestrator lives.
+    alive_tasks_reach(before, std::time::Duration::from_millis(100)).await;
+    drop(orchestrator);
+    assert_eq!(
+        alive_tasks_reach(before, std::time::Duration::from_secs(5)).await,
+        before,
+        "a background task outlived its orchestrator"
+    );
+}
+
 #[tokio::test(start_paused = true)]
 async fn auto_evict_waits_for_startup_image_reconciliation() -> anyhow::Result<()> {
     #[derive(Debug)]
