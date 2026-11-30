@@ -2930,6 +2930,14 @@ pub struct ListedSandbox {
     #[validate(custom(function = "check_xss_string"))]
     pub envd_version: String,
 
+    /// Seconds the sandbox may stay paused and unused before it is deleted. Always null, because AgentENV does not implement paused retention. A paused sandbox can still be deleted at its timeout deadline, see expiresAt.
+    #[serde(rename = "pausedRetentionSeconds")]
+    pub paused_retention_seconds: Nullable<i64>,
+
+    /// Deadline after which AgentENV deletes the paused sandbox. Set only for a paused sandbox that is deleted on timeout (autoPause false) and has a deadline. It is the timeout deadline of the sandbox, the same value as endAt, and a pause does not restart it. Null for every other sandbox.
+    #[serde(rename = "expiresAt")]
+    pub expires_at: Nullable<chrono::DateTime<chrono::Utc>>,
+
     #[serde(rename = "volumeMounts")]
     #[validate(nested)]
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -2949,6 +2957,8 @@ impl ListedSandbox {
         disk_size_mb: u32,
         state: models::SandboxState,
         envd_version: String,
+        paused_retention_seconds: Nullable<i64>,
+        expires_at: Nullable<chrono::DateTime<chrono::Utc>>,
     ) -> ListedSandbox {
         ListedSandbox {
             template_id,
@@ -2963,6 +2973,8 @@ impl ListedSandbox {
             metadata: None,
             state,
             envd_version,
+            paused_retention_seconds,
+            expires_at,
             volume_mounts: None,
         }
     }
@@ -2997,6 +3009,14 @@ impl std::fmt::Display for ListedSandbox {
             // Skipping state in query parameter serialization
             Some("envdVersion".to_string()),
             Some(self.envd_version.to_string()),
+            Some("pausedRetentionSeconds".to_string()),
+            Some(
+                self.paused_retention_seconds
+                    .as_ref()
+                    .map_or("null".to_string(), |x| x.to_string()),
+            ),
+            // Skipping expiresAt in query parameter serialization
+
             // Skipping volumeMounts in query parameter serialization
         ];
 
@@ -3031,6 +3051,8 @@ impl std::str::FromStr for ListedSandbox {
             pub metadata: Vec<std::collections::HashMap<String, String>>,
             pub state: Vec<models::SandboxState>,
             pub envd_version: Vec<String>,
+            pub paused_retention_seconds: Vec<i64>,
+            pub expires_at: Vec<chrono::DateTime<chrono::Utc>>,
             pub volume_mounts: Vec<Vec<models::SandboxVolumeMount>>,
         }
 
@@ -3106,6 +3128,14 @@ impl std::str::FromStr for ListedSandbox {
                     "envdVersion" => intermediate_rep.envd_version.push(
                         <String as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
                     ),
+                    "pausedRetentionSeconds" => return std::result::Result::Err(
+                        "Parsing a nullable type in this style is not supported in ListedSandbox"
+                            .to_string(),
+                    ),
+                    "expiresAt" => return std::result::Result::Err(
+                        "Parsing a nullable type in this style is not supported in ListedSandbox"
+                            .to_string(),
+                    ),
                     "volumeMounts" => {
                         return std::result::Result::Err(
                             "Parsing a container in this style is not supported in ListedSandbox"
@@ -3178,6 +3208,12 @@ impl std::str::FromStr for ListedSandbox {
                 .into_iter()
                 .next()
                 .ok_or_else(|| "envdVersion missing in ListedSandbox".to_string())?,
+            paused_retention_seconds: std::result::Result::Err(
+                "Nullable types not supported in ListedSandbox".to_string(),
+            )?,
+            expires_at: std::result::Result::Err(
+                "Nullable types not supported in ListedSandbox".to_string(),
+            )?,
             volume_mounts: intermediate_rep.volume_mounts.into_iter().next(),
         })
     }
@@ -7022,6 +7058,14 @@ pub struct SandboxDetail {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub lifecycle: Option<models::SandboxLifecycle>,
 
+    /// Seconds the sandbox may stay paused and unused before it is deleted. Always null, because AgentENV does not implement paused retention. A paused sandbox can still be deleted at its timeout deadline, see expiresAt.
+    #[serde(rename = "pausedRetentionSeconds")]
+    pub paused_retention_seconds: Nullable<i64>,
+
+    /// Deadline after which AgentENV deletes the paused sandbox. Set only for a paused sandbox that is deleted on timeout (autoPause false) and has a deadline. It is the timeout deadline of the sandbox, the same value as endAt, and a pause does not restart it. Null for every other sandbox.
+    #[serde(rename = "expiresAt")]
+    pub expires_at: Nullable<chrono::DateTime<chrono::Utc>>,
+
     #[serde(rename = "volumeMounts")]
     #[validate(nested)]
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -7041,6 +7085,8 @@ impl SandboxDetail {
         memory_mb: u32,
         disk_size_mb: u32,
         state: models::SandboxState,
+        paused_retention_seconds: Nullable<i64>,
+        expires_at: Nullable<chrono::DateTime<chrono::Utc>>,
     ) -> SandboxDetail {
         SandboxDetail {
             template_id,
@@ -7060,6 +7106,8 @@ impl SandboxDetail {
             state,
             network: None,
             lifecycle: None,
+            paused_retention_seconds,
+            expires_at,
             volume_mounts: None,
         }
     }
@@ -7121,6 +7169,13 @@ impl std::fmt::Display for SandboxDetail {
             // Skipping network in query parameter serialization
 
             // Skipping lifecycle in query parameter serialization
+            Some("pausedRetentionSeconds".to_string()),
+            Some(
+                self.paused_retention_seconds
+                    .as_ref()
+                    .map_or("null".to_string(), |x| x.to_string()),
+            ),
+            // Skipping expiresAt in query parameter serialization
 
             // Skipping volumeMounts in query parameter serialization
         ];
@@ -7161,6 +7216,8 @@ impl std::str::FromStr for SandboxDetail {
             pub state: Vec<models::SandboxState>,
             pub network: Vec<models::SandboxNetworkConfig>,
             pub lifecycle: Vec<models::SandboxLifecycle>,
+            pub paused_retention_seconds: Vec<i64>,
+            pub expires_at: Vec<chrono::DateTime<chrono::Utc>>,
             pub volume_mounts: Vec<Vec<models::SandboxVolumeMount>>,
         }
 
@@ -7258,6 +7315,14 @@ impl std::str::FromStr for SandboxDetail {
                         <models::SandboxLifecycle as std::str::FromStr>::from_str(val)
                             .map_err(|x| x.to_string())?,
                     ),
+                    "pausedRetentionSeconds" => return std::result::Result::Err(
+                        "Parsing a nullable type in this style is not supported in SandboxDetail"
+                            .to_string(),
+                    ),
+                    "expiresAt" => return std::result::Result::Err(
+                        "Parsing a nullable type in this style is not supported in SandboxDetail"
+                            .to_string(),
+                    ),
                     "volumeMounts" => {
                         return std::result::Result::Err(
                             "Parsing a container in this style is not supported in SandboxDetail"
@@ -7339,6 +7404,12 @@ impl std::str::FromStr for SandboxDetail {
                 .ok_or_else(|| "state missing in SandboxDetail".to_string())?,
             network: intermediate_rep.network.into_iter().next(),
             lifecycle: intermediate_rep.lifecycle.into_iter().next(),
+            paused_retention_seconds: std::result::Result::Err(
+                "Nullable types not supported in SandboxDetail".to_string(),
+            )?,
+            expires_at: std::result::Result::Err(
+                "Nullable types not supported in SandboxDetail".to_string(),
+            )?,
             volume_mounts: intermediate_rep.volume_mounts.into_iter().next(),
         })
     }
