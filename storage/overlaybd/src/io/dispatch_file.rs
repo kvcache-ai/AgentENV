@@ -128,6 +128,10 @@ impl VirtualFile for RuntimeDispatchFile {
         self.dispatch("size", async move { inner.size().await })
             .await
     }
+
+    fn remote_qos_domain(&self) -> Option<crate::download_gate::QosDomain> {
+        self.inner.remote_qos_domain()
+    }
 }
 
 #[cfg(test)]

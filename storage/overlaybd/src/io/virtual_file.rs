@@ -76,6 +76,12 @@ pub trait VirtualFile: Send + Sync {
         None
     }
 
+    /// QoS origin class for remote network sources; returns `None` for purely
+    /// local files so local reads never influence remote download QoS.
+    fn remote_qos_domain(&self) -> Option<crate::download_gate::QosDomain> {
+        None
+    }
+
     /// Context-aware read. Default forwards to [`Self::read_at`], ignoring
     /// `ctx`. Implementations that can submit IO directly via the provided
     /// io_uring (e.g. `LocalFile`) override this and any layer that wants
