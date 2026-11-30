@@ -147,6 +147,6 @@ kubectl -n agentenv-system rollout restart deployment/agentenv-scheduler deploym
 
 ## Service Discovery
 
-The scheduler watches EndpointSlices for the headless `agentenv-nodes` Service and watches Pods for optional label-based discovery policy. It schedules only serving, non-terminating DaemonSet Pods. Pods matching `scheduler.discovery.kubernetes.no_schedule_pod_selector` stay discoverable as lingering/no-schedule nodes, while Pods matching `scheduler.discovery.kubernetes.ignore_pod_selector` are excluded. Both IPv4 and IPv6 endpoint addresses are supported.
+The scheduler watches EndpointSlices for the headless `agentenv-nodes` Service and watches Pods for optional label-based discovery policy. It schedules only serving, non-terminating DaemonSet Pods. A Pod that is in an EndpointSlice but does not serve yet is not a node: the scheduler answers its heartbeat with `node is not serving`, and the runtime logs that at info level until its first accepted heartbeat. A heartbeat from a node that no EndpointSlice names gets `node is not in scheduler node list`, which the runtime logs as an error. Pods matching `scheduler.discovery.kubernetes.no_schedule_pod_selector` stay discoverable as lingering/no-schedule nodes, while Pods matching `scheduler.discovery.kubernetes.ignore_pod_selector` are excluded. Both IPv4 and IPv6 endpoint addresses are supported.
 
 > Sandbox bindings remain in-memory, so the scheduler should run as a single replica. Bindings are lost on restart.

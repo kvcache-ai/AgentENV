@@ -674,6 +674,30 @@ func TestHeartbeatRejectsUnknownNode(t *testing.T) {
 	}
 }
 
+func TestHeartbeatAnswersNotServingNodeWithItsOwnStatus(t *testing.T) {
+	registry := NewAtomicNodeRegistry(nil, defaultObservedReportTTL)
+	registry.SetWithNotServing(nil, nil, []string{"node-starting"})
+	service := NewService(
+		zap.NewNop(),
+		registry,
+		NewStrategy("round_robin"),
+		NewInMemoryBindingStore(defaultObservedReportTTL),
+	)
+
+	_, err := service.Heartbeat(context.Background(), &schedulerv1.HeartbeatRequest{
+		NodeId:            "node-starting",
+		ServiceInstanceId: "svc-x",
+	})
+	if status.Code(err) != codes.FailedPrecondition {
+		t.Fatalf("expected failed precondition, got %v", err)
+	}
+	// The runtime matches this code and text to log the answer at info level
+	// while it starts.
+	if got := status.Convert(err).Message(); got != "node is not serving" {
+		t.Fatalf("expected message %q, got %q", "node is not serving", got)
+	}
+}
+
 func TestHeartbeatRejectsEmptyNodeID(t *testing.T) {
 	service := NewService(
 		zap.NewNop(),

@@ -48,6 +48,63 @@ func TestNodeRegistryHeartbeatRejectsUnknownNode(t *testing.T) {
 	}
 }
 
+func TestNodeRegistryHeartbeatTellsNotServingNodeFromUnknownNode(t *testing.T) {
+	registry := NewAtomicNodeRegistry(nil, 30*time.Second)
+	registry.SetWithNotServing(nil, nil, []string{"node-a"})
+
+	if err := heartbeatError(registry, "node-a"); !errors.Is(err, ErrNodeNotServing) {
+		t.Fatalf("expected ErrNodeNotServing for a node that does not serve, got %v", err)
+	}
+	if err := heartbeatError(registry, "node-b"); !errors.Is(err, ErrNodeNotInRegistry) {
+		t.Fatalf("expected ErrNodeNotInRegistry for a node that discovery does not know, got %v", err)
+	}
+	if got := len(registry.Snapshot( /* allowLingering */ true)); got != 0 {
+		t.Fatalf("a node that does not serve must stay out of the node list, got %d nodes", got)
+	}
+}
+
+func TestNodeRegistryAcceptsHeartbeatOnceNodeServes(t *testing.T) {
+	registry := NewAtomicNodeRegistry(nil, 30*time.Second)
+	registry.SetWithNotServing(nil, nil, []string{"node-a"})
+
+	registry.SetWithNotServing([]Node{{ID: "node-a", Endpoint: "http://node-a"}}, nil, nil)
+
+	if err := heartbeatError(registry, "node-a"); err != nil {
+		t.Fatalf("expected the heartbeat of a serving node to be accepted, got %v", err)
+	}
+}
+
+func TestNodeRegistryListedNodeIsNotNotServing(t *testing.T) {
+	registry := NewAtomicNodeRegistry(nil, 30*time.Second)
+
+	// Two endpoints of one pod may disagree for a moment. The node list wins.
+	registry.SetWithNotServing([]Node{{ID: "node-a", Endpoint: "http://node-a"}}, nil, []string{"node-a"})
+
+	if err := heartbeatError(registry, "node-a"); err != nil {
+		t.Fatalf("expected the heartbeat of a listed node to be accepted, got %v", err)
+	}
+}
+
+func TestNodeRegistrySetForgetsNotServingNodes(t *testing.T) {
+	registry := NewAtomicNodeRegistry(nil, 30*time.Second)
+	registry.SetWithNotServing(nil, nil, []string{"node-a"})
+
+	registry.Set(nil, nil)
+
+	if err := heartbeatError(registry, "node-a"); !errors.Is(err, ErrNodeNotInRegistry) {
+		t.Fatalf("expected ErrNodeNotInRegistry after the node left discovery, got %v", err)
+	}
+}
+
+func heartbeatError(registry *AtomicNodeRegistry, nodeID string) error {
+	_, _, err := registry.Heartbeat(&schedulerv1.HeartbeatRequest{
+		NodeId:            nodeID,
+		ClusterId:         "cluster-a",
+		ServiceInstanceId: "svc-" + nodeID,
+	}, time.Unix(100, 0))
+	return err
+}
+
 func TestObservedNodeBecomesUnhealthyAfterTTL(t *testing.T) {
 	registry := NewAtomicNodeRegistry([]Node{{ID: "node-a", Endpoint: "http://node-a"}}, time.Second)
 	start := time.Unix(100, 0)

@@ -280,6 +280,14 @@ func (s *Service) Heartbeat(_ context.Context, req *schedulerv1.HeartbeatRequest
 
 // ingestNodeError maps registry ingest failures to gRPC statuses.
 func ingestNodeError(logger *zap.Logger, nodeID string, err error) error {
+	if errors.Is(err, ErrNodeNotServing) {
+		// Every node sends heartbeats from its start, before its endpoint
+		// serves. It retries, so this answer is not worth a warning.
+		logger.Debug("scheduler refused observed registration for a node that is not serving",
+			zap.String("node_id", nodeID),
+		)
+		return status.Error(codes.FailedPrecondition, "node is not serving")
+	}
 	if errors.Is(err, ErrNodeNotInRegistry) {
 		logger.Warn("scheduler rejected observed registration for unknown node",
 			zap.String("node_id", nodeID),

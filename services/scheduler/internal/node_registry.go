@@ -41,6 +41,7 @@ type NodeRegistry interface {
 var (
 	ErrServiceInstanceMismatch = errors.New("service instance mismatch")
 	ErrNodeNotInRegistry       = errors.New("node is not in scheduler node list")
+	ErrNodeNotServing          = errors.New("node is not serving")
 	defaultObservedReportTTL   = 30 * time.Second
 )
 
@@ -71,6 +72,11 @@ type AtomicNodeRegistry struct {
 	// same text, so the intersection reads the keys of this map and its cost
 	// follows the number of distinct configurations, not the node count.
 	cpuConfigNodes map[string]map[string]int
+	// notServingIDs holds the nodes that discovery knows but that are not in
+	// nodesByID because they do not serve. A heartbeat from one of them fails
+	// with ErrNodeNotServing, not ErrNodeNotInRegistry, so a node that only
+	// has to wait can be told from a node that discovery does not know.
+	notServingIDs map[string]struct{}
 }
 
 func NewAtomicNodeRegistry(nodes []Node, observedTTL time.Duration) *AtomicNodeRegistry {
@@ -87,6 +93,7 @@ func NewAtomicNodeRegistry(nodes []Node, observedTTL time.Duration) *AtomicNodeR
 		cpuIntersection:  make(map[string]string),
 		intersectionSent: make(map[string]bool),
 		cpuConfigNodes:   make(map[string]map[string]int),
+		notServingIDs:    make(map[string]struct{}),
 	}
 	registry.Set(nodes, nil)
 	return registry
@@ -125,6 +132,12 @@ func (r *AtomicNodeRegistry) Resolve(nodeID string) (Node, bool) {
 // Set replaces the discovered node list. active nodes are serving and not
 // terminating; lingering nodes are serving but terminating (graceful shutdown).
 func (r *AtomicNodeRegistry) Set(active []Node, lingering []Node) {
+	r.SetWithNotServing(active, lingering, nil)
+}
+
+// SetWithNotServing is Set for a discovery that also knows nodes that do not
+// serve. notServing holds their IDs. They stay out of the node list.
+func (r *AtomicNodeRegistry) SetWithNotServing(active []Node, lingering []Node, notServing []string) {
 	byID := make(map[string]Node, len(active)+len(lingering))
 	for _, node := range active {
 		byID[node.ID] = node
@@ -146,11 +159,19 @@ func (r *AtomicNodeRegistry) Set(active []Node, lingering []Node) {
 		lIDs[node.ID] = true
 	}
 
+	notServingIDs := make(map[string]struct{}, len(notServing))
+	for _, nodeID := range notServing {
+		if _, listed := byID[nodeID]; !listed {
+			notServingIDs[nodeID] = struct{}{}
+		}
+	}
+
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.nodesByID = byID
 	r.sortedNodes = sorted
 	r.lingeringIDs = lIDs
+	r.notServingIDs = notServingIDs
 	affectedClusters := make(map[string]struct{})
 	for nodeID, record := range r.observed {
 		if _, ok := byID[nodeID]; ok {
@@ -197,6 +218,9 @@ func (r *AtomicNodeRegistry) heartbeatLocked(req *schedulerv1.HeartbeatRequest, 
 
 	node, ok := r.nodesByID[req.GetNodeId()]
 	if !ok {
+		if _, known := r.notServingIDs[req.GetNodeId()]; known {
+			return Node{}, "", ErrNodeNotServing
+		}
 		return Node{}, "", ErrNodeNotInRegistry
 	}
 

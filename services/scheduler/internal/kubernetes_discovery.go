@@ -197,16 +197,18 @@ func (d *KubernetesDiscovery) syncFromStore() {
 		return
 	}
 
-	objects := d.endpointSliceInformer.GetStore().List()
-	active, lingering := nodesFromEndpointSliceObjects(objects, d.config)
+	slices := endpointSlicesFromObjects(d.endpointSliceInformer.GetStore().List())
+	active, lingering := nodesFromEndpointSlices(slices, d.config)
 	active, lingering = d.filterNodesByPodLabels(active, lingering)
-	d.registry.Set(active, lingering)
+	notServing := d.withoutIgnoredPods(notServingNodeIDs(slices, d.config))
+	d.registry.SetWithNotServing(active, lingering, notServing)
 
 	d.logger.Debug("scheduler refreshed kubernetes-discovered nodes",
 		zap.String("namespace", d.config.Namespace),
 		zap.String("service_name", d.config.ServiceName),
 		zap.Int("active_count", len(active)),
 		zap.Int("lingering_count", len(lingering)),
+		zap.Int("not_serving_count", len(notServing)),
 	)
 }
 
@@ -223,7 +225,7 @@ func (d *KubernetesDiscovery) cacheSynced() bool {
 	return true
 }
 
-func nodesFromEndpointSliceObjects(objects []interface{}, cfg config.SchedulerDiscoveryKubernetesConfig) ([]Node, []Node) {
+func endpointSlicesFromObjects(objects []interface{}) []*discoveryv1.EndpointSlice {
 	slices := make([]*discoveryv1.EndpointSlice, 0, len(objects))
 	for _, object := range objects {
 		slice, ok := object.(*discoveryv1.EndpointSlice)
@@ -232,7 +234,7 @@ func nodesFromEndpointSliceObjects(objects []interface{}, cfg config.SchedulerDi
 		}
 		slices = append(slices, slice)
 	}
-	return nodesFromEndpointSlices(slices, cfg)
+	return slices
 }
 
 func nodesFromEndpointSlices(slices []*discoveryv1.EndpointSlice, cfg config.SchedulerDiscoveryKubernetesConfig) (active []Node, lingering []Node) {
@@ -278,6 +280,58 @@ func mapsValues(m map[string]Node) []Node {
 		nodes = append(nodes, node)
 	}
 	return nodes
+}
+
+// notServingNodeIDs returns the pods that the EndpointSlices name but that
+// nodesFromEndpointSlices leaves out because their endpoint says that it does
+// not serve, and that do not terminate. In practice these are pods that have
+// started and have not passed their readiness probe yet. They are not nodes of
+// the scheduler, but the scheduler knows them, so it can tell their heartbeat
+// from the heartbeat of a node that no EndpointSlice names.
+func notServingNodeIDs(slices []*discoveryv1.EndpointSlice, cfg config.SchedulerDiscoveryKubernetesConfig) []string {
+	var ids []string
+	for _, slice := range slices {
+		if slice == nil || !hasMatchingEndpointPort(slice.Ports, cfg.Port) {
+			continue
+		}
+		for _, endpoint := range slice.Endpoints {
+			if id, ok := notServingNodeID(endpoint); ok {
+				ids = append(ids, id)
+			}
+		}
+	}
+	return ids
+}
+
+// notServingNodeID reports the pod of an endpoint that explicitly does not
+// serve and does not terminate. An endpoint without a Serving condition is
+// not counted: nothing says that it will serve later.
+func notServingNodeID(endpoint discoveryv1.Endpoint) (string, bool) {
+	if endpoint.Conditions.Serving == nil || *endpoint.Conditions.Serving {
+		return "", false
+	}
+	if endpoint.Conditions.Terminating != nil && *endpoint.Conditions.Terminating {
+		return "", false
+	}
+	if endpoint.TargetRef == nil || endpoint.TargetRef.Name == "" {
+		return "", false
+	}
+	return endpoint.TargetRef.Name, true
+}
+
+// withoutIgnoredPods drops the pods that match ignore_pod_selector, so an
+// ignored pod is unknown to the scheduler whether it serves or not.
+func (d *KubernetesDiscovery) withoutIgnoredPods(nodeIDs []string) []string {
+	if d.ignorePodInformer == nil {
+		return nodeIDs
+	}
+	kept := make([]string, 0, len(nodeIDs))
+	for _, nodeID := range nodeIDs {
+		if !objectExistsInStore(d.ignorePodInformer, d.config.Namespace+"/"+nodeID) {
+			kept = append(kept, nodeID)
+		}
+	}
+	return kept
 }
 
 func hasMatchingEndpointPort(ports []discoveryv1.EndpointPort, port int32) bool {
