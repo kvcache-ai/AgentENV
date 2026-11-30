@@ -298,6 +298,17 @@ direct_decompress = true
 # consume_enabled = false
 # consume_timeout_secs = 30
 
+[snapshot.gc]
+# Periodically reclaim retired snapshots and unreferenced shared layers in the
+# background on processes hosting an embedded metadata server (single-node
+# server, direct-PostgreSQL nodes, or standalone `aenv-metadata serve`).
+# Multi-node PostgreSQL deployments coordinate via a PostgreSQL advisory lock.
+enabled = false
+# Seconds between background GC sweeps (300 = 5 minutes).
+interval_secs = 300
+# Maximum retired snapshots / released heads processed per sweep.
+batch_limit = 64
+
 [database]
 # Unified metadata catalog (snapshots, templates, build jobs, volumes,
 # published images, image tags, shared layers, and GC pins) backed by SQLite

@@ -115,6 +115,25 @@ impl Repository for PosixFsRepository {
     }
 
     async fn delete_managed_layers(&self, digests: &[String]) -> Vec<RepositoryResult<()>> {
+        if !digests.is_empty()
+            && !tokio::fs::metadata(&*self.root)
+                .await
+                .is_ok_and(|meta| meta.is_dir())
+        {
+            let message = format!(
+                "POSIX repository root '{}' is missing or inaccessible",
+                self.root.display()
+            );
+            return digests
+                .iter()
+                .map(|_| {
+                    Err(RepositoryError::Backend {
+                        message: message.clone(),
+                        source: None,
+                    })
+                })
+                .collect();
+        }
         let mut results = Vec::with_capacity(digests.len());
         for digest in digests {
             let path = artifacts::blob_path(&self.root, &BlobKey::Layer(digest.clone()));

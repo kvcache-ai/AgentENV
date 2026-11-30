@@ -162,6 +162,12 @@ volumes, and published images.
   aenv-snapshot gc --limit 64
   ```
 
+- To enable built-in periodic collection instead of an external cron job, set
+  `[snapshot.gc] enabled = true` (or `AENV_SNAPSHOT_GC_ENABLED=true`). The loop
+  runs only on processes hosting an embedded metadata server (single-node
+  `server`, direct-PostgreSQL nodes coordinated by PostgreSQL advisory lock, or
+  standalone `aenv-metadata serve`).
+
 ## Multi-Node Verification Checklist
 
 After deploying two or more runtime nodes against a shared PostgreSQL database

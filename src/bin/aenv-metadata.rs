@@ -129,6 +129,7 @@ async fn run_database(database: &DatabaseConfig, command: DatabaseCommand) -> Re
 }
 
 async fn serve(config: &AppConfig, database: &DatabaseConfig, listen: &str) -> Result<()> {
+    config.snapshot.gc.validate()?;
     let shutdown = shutdown_signal().context("register metadata service shutdown signals")?;
     let storage = agentenv::snapshot::SnapshotGcStorage::open(config)?;
     let server = MetaServer::open(database).await?.with_gc_storage(storage);
@@ -137,9 +138,22 @@ async fn serve(config: &AppConfig, database: &DatabaseConfig, listen: &str) -> R
             .await
             .context("bind metadata service listener")?;
         tracing::info!(address = %listener.local_addr()?, "metadata service listening");
-        transport::serve_tcp(listener, server.clone(), shutdown)
+        let (gc_stop_tx, gc_stop_rx) = tokio::sync::watch::channel(false);
+        let gc_task = config.snapshot.gc.enabled.then(|| {
+            server.spawn_background_gc(
+                std::time::Duration::from_secs(config.snapshot.gc.interval_secs),
+                config.snapshot.gc.batch_limit,
+                gc_stop_rx,
+            )
+        });
+        let serve_result = transport::serve_tcp(listener, server.clone(), shutdown)
             .await
-            .context("serve metadata service")
+            .context("serve metadata service");
+        let _ = gc_stop_tx.send(true);
+        if let Some(gc_task) = gc_task {
+            let _ = gc_task.await;
+        }
+        serve_result
     }
     .await;
     server.close().await;

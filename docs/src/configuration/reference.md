@@ -545,6 +545,27 @@ configuration with device prefetch; this is not a claim that device page cache
 is bypassed. The configured I/O engine is never changed. OSS retains its existing
 physical-range planner and executor. Prefetch is not a correctness dependency.
 
+## `[snapshot.gc]`
+
+Optional background garbage collection for retired snapshots and unreferenced
+shared layers. When enabled, the loop runs only on processes hosting an
+embedded metadata server (single-node `server`, direct-PostgreSQL `server`, or
+standalone `aenv-metadata serve`); nodes connected via `database.meta_address`
+leave collection to `aenv-metadata serve`. Multi-node PostgreSQL deployments
+coordinate via a PostgreSQL advisory lock.
+
+| Key | Type | Default | Description |
+|-----|------|---------|-------------|
+| `enabled` | boolean | `false` | Enable periodic background garbage collection. |
+| `interval_secs` | integer | `300` | Seconds between background GC sweeps (must be `> 0` when enabled). |
+| `batch_limit` | integer | `64` | Maximum retired snapshots / released heads processed per sweep (must be `> 0` when enabled). |
+
+Environment variable overrides:
+
+- `AENV_SNAPSHOT_GC_ENABLED`
+- `AENV_SNAPSHOT_GC_INTERVAL_SECS`
+- `AENV_SNAPSHOT_GC_BATCH_LIMIT`
+
 ## `[backend.posix_fs]`
 
 POSIX filesystem-backed snapshot repository configuration. This section is used when `snapshot.repository_backend = "posix_fs"`.

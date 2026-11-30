@@ -65,6 +65,22 @@ impl MetaClient {
         }
     }
 
+    /// Spawns periodic background GC when backed by an embedded [`MetaServer`].
+    /// Returns `None` for HTTP clients because the remote metadata service owns GC.
+    pub fn spawn_background_gc(
+        &self,
+        interval: Duration,
+        limit: u32,
+        stop: tokio::sync::watch::Receiver<bool>,
+    ) -> Option<tokio::task::JoinHandle<()>> {
+        match &self.inner {
+            MetaClientInner::Embedded(server) => {
+                Some(server.spawn_background_gc(interval, limit, stop))
+            }
+            MetaClientInner::Http { .. } => None,
+        }
+    }
+
     async fn http_call<Req, Resp>(
         client: &reqwest::Client,
         base_url: &str,

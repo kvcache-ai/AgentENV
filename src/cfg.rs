@@ -400,6 +400,35 @@ pub struct SnapshotConfig {
     pub publish_compression: SnapshotPublishCompressionConfig,
     #[config(nested)]
     pub memory_startup_pack: SnapshotStartupPackConfig,
+    #[config(nested)]
+    pub gc: SnapshotGcConfig,
+}
+
+/// Periodic background garbage collection for retired snapshots and unreferenced
+/// shared layers. Runs only on processes hosting an embedded metadata server.
+#[derive(Debug, Config, Clone)]
+pub struct SnapshotGcConfig {
+    #[config(default = false, env = "AENV_SNAPSHOT_GC_ENABLED")]
+    pub enabled: bool,
+    #[config(default = 300u64, env = "AENV_SNAPSHOT_GC_INTERVAL_SECS")]
+    pub interval_secs: u64,
+    #[config(default = 64u32, env = "AENV_SNAPSHOT_GC_BATCH_LIMIT")]
+    pub batch_limit: u32,
+}
+
+impl SnapshotGcConfig {
+    pub fn validate(&self) -> Result<()> {
+        if !self.enabled {
+            return Ok(());
+        }
+        if self.interval_secs == 0 {
+            bail!("snapshot.gc.interval_secs must be greater than 0");
+        }
+        if self.batch_limit == 0 {
+            bail!("snapshot.gc.batch_limit must be greater than 0");
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Config, Clone)]
@@ -843,6 +872,7 @@ impl_config_default!(
     VolumeConfig,
     MachineConfig,
     SnapshotConfig,
+    SnapshotGcConfig,
     SnapshotImagePublishConfig,
     SnapshotPublishCompressionConfig,
     UblkTomlConfig,
@@ -1152,6 +1182,7 @@ impl AppConfig {
 
     fn validate(&self) -> Result<()> {
         self.database.validate()?;
+        self.snapshot.gc.validate()?;
         self.validate_pool_config()?;
         self.image.cache.gc.validate()?;
         NetworkConfig::validate(&self.network)?;

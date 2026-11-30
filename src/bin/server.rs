@@ -219,7 +219,7 @@ async fn run_node(config: &AppConfig, meta: agentenv_metadata::MetaClient) -> an
         warn!(error = %format_args!("{error:#}"), "build recovery unavailable; will retry after startup");
     }
     let app = server::new(Arc::clone(&api_impl));
-    let (build_stop_tx, build_stop_rx) = watch::channel(false);
+    let (bg_stop_tx, bg_stop_rx) = watch::channel(false);
 
     // envd streams a command's lifecycle as a burst of tiny Connect-RPC frames.
     // With Nagle left on, the frame after the first one waits for the client's
@@ -230,7 +230,19 @@ async fn run_node(config: &AppConfig, meta: agentenv_metadata::MetaClient) -> an
         }
     });
     info!(target: "agentenv", addr = %addr, "API server listening");
-    let build_cleanup = api_impl.start_build_cleanup(build_stop_rx);
+    let build_cleanup = api_impl.start_build_cleanup(bg_stop_rx.clone());
+    let background_gc = config
+        .snapshot
+        .gc
+        .enabled
+        .then(|| {
+            meta.spawn_background_gc(
+                std::time::Duration::from_secs(config.snapshot.gc.interval_secs),
+                config.snapshot.gc.batch_limit,
+                bg_stop_rx,
+            )
+        })
+        .flatten();
     let volume_reclaimer =
         volume_manager.start_local_backing_reclaimer(std::time::Duration::from_secs(60));
 
@@ -278,8 +290,11 @@ async fn run_node(config: &AppConfig, meta: agentenv_metadata::MetaClient) -> an
         warn!(target: "agentenv", error = %err, "error occurred while shutting down orchestrator");
     }
 
-    let _ = build_stop_tx.send(true);
+    let _ = bg_stop_tx.send(true);
     let _ = build_cleanup.await;
+    if let Some(background_gc) = background_gc {
+        let _ = background_gc.await;
+    }
     volume_reclaimer.abort();
     let _ = volume_reclaimer.await;
 
