@@ -36,10 +36,10 @@
             const path_to_root = "../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../searchindex-5d4b2eef.js";
+            window.path_to_searchindex_js = "../searchindex-0e689ab9.js";
         </script>
         <!-- Start loading toc.js asap -->
-        <script src="../toc-7a242d67.js"></script>
+        <script src="../toc-3d33405e.js"></script>
     </head>
     <body>
     <div id="mdbook-help-container">
@@ -750,7 +750,7 @@ and <code>[template_build]</code> were removed from the configuration schema.</p
 </thead>
 <tbody>
 <tr><td><code>enabled</code></td><td>boolean</td><td><code>true</code></td><td>Compress memory layers and incremental read-write layers when uploading them to OSS/ACR.</td></tr>
-<tr><td><code>algorithm</code></td><td>string</td><td><code>"lz4"</code></td><td>Compression algorithm. Valid values are only <code>lz4</code> and <code>zstd</code>.</td></tr>
+<tr><td><code>algorithm</code></td><td>string</td><td><code>"lz4"</code></td><td>Compression algorithm: <code>lz4</code>, <code>zstd</code>, or <code>qpl</code>. <code>qpl</code> (Intel QPL / IAA) requires a build with the <code>qpl</code> feature on x86_64; startup fails otherwise.</td></tr>
 <tr><td><code>workers</code></td><td>integer</td><td><code>1</code></td><td>Number of blocking threads used to compress 4 KiB blocks within a layer. <code>1</code> is sequential; higher values run in parallel without changing the output layout. Clamped to 64.</td></tr>
 </tbody>
 </table>
@@ -761,6 +761,27 @@ them. Snapshot P2P publication also skips digest-keyed advertisements for
 local raw layers whose digest is absent from the committed record — the
 record names the compressed bytes, so the raw digest key would never be
 looked up by consumers.</p>
+<h2 id="qpl"><a class="header" href="#qpl"><code>[qpl]</code></a></h2>
+<p>Intel QPL (IAA) settings, used only by builds with the <code>qpl</code> feature. IAA work
+queues must be configured with <code>block_on_fault=1</code>. Each process creates its job
+pool when it first uses QPL and keeps it until exit. A hardware job takes about
+192 KiB, locked in memory with <code>mlock</code>; if <code>RLIMIT_MEMLOCK</code> is too low (the
+installed systemd unit sets <code>LimitMEMLOCK=infinity</code>), a warning is logged and
+the jobs stay unlocked. Without IAA the software path is used, and its pool
+holds at most 256 jobs. See <a href="../deployment/qpl.html">Intel IAA Compression (QPL)</a>
+for host setup and enablement.</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Key</th><th>Type</th><th>Default</th><th>Description</th></tr>
+</thead>
+<tbody>
+<tr><td><code>server_job_pool_size</code></td><td>integer</td><td><code>256</code></td><td>QPL jobs in the server, which compresses layers on publish. Valid range 1-4096.</td></tr>
+<tr><td><code>ublk_daemon_job_pool_size</code></td><td>integer</td><td><code>1024</code></td><td>QPL jobs in <code>uvm-ublk-daemon</code>, which decompresses layers on reads. Valid range 1-4096.</td></tr>
+<tr><td><code>direct_decompress</code></td><td>bool</td><td><code>true</code></td><td>Hardware decompression writes straight into the reader’s buffer. <code>false</code> writes into the job’s locked bounce buffer and copies, so the device does not fault on the reader’s pages. Applies to the server and <code>uvm-ublk-daemon</code>.</td></tr>
+</tbody>
+</table>
+</div>
 <h2 id="snapshotmemory_startup_pack"><a class="header" href="#snapshotmemory_startup_pack"><code>[snapshot.memory_startup_pack]</code></a></h2>
 <p>Optional startup-memory trace recording and best-effort prefetch for both
 <code>oss</code> and <code>posix_fs</code> repositories. It is disabled by default. Publishing never
