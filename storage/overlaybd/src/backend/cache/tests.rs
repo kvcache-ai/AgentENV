@@ -920,6 +920,148 @@ async fn test_foreground_waits_for_background_loader_at_refill_limit() {
     );
 }
 
+struct RemoteTaggedSource {
+    inner: Arc<ControlledSource>,
+    domain: crate::download_gate::QosDomain,
+}
+
+#[async_trait]
+impl VirtualFile for RemoteTaggedSource {
+    async fn read_at(&self, offset: u64, len: usize) -> Result<Bytes> {
+        self.inner.read_at(offset, len).await
+    }
+    async fn write_at(&self, offset: u64, data: &[u8]) -> Result<usize> {
+        self.inner.write_at(offset, data).await
+    }
+    async fn size(&self) -> Result<u64> {
+        self.inner.size().await
+    }
+    fn remote_qos_domain(&self) -> Option<crate::download_gate::QosDomain> {
+        Some(self.domain.clone())
+    }
+}
+
+#[tokio::test]
+async fn test_background_download_not_throttled_by_local_hits_or_healthy_remote_misses() {
+    let tmp = tempdir().unwrap();
+    let mut options = test_options(tmp.path());
+    options.block_size = 4096;
+    options.bk_download_max_inflight_blocks = 4;
+    let backend = FileCacheBackend::with_options(options).await.unwrap();
+
+    let domain = crate::download_gate::QosDomain::RegistryDirect(format!(
+        "test-qos-cache-{}",
+        std::process::id()
+    ));
+    let qos = crate::download_gate::global_qos();
+
+    let fg_ctrl = Arc::new(ControlledSource::new(vec![11u8; 2 * 4096], 4096));
+    let fg_file = backend
+        .open_file_with_source_size(
+            "qos-fg-file",
+            Arc::new(RemoteTaggedSource {
+                inner: Arc::clone(&fg_ctrl),
+                domain: domain.clone(),
+            }),
+            2 * 4096,
+        )
+        .await
+        .unwrap();
+
+    // Local cache hit never touches fg_inflight.
+    fg_file.read_at(0, 4096).await.unwrap();
+    fg_file.read_at(0, 4096).await.unwrap();
+    assert_eq!((fg_ctrl.calls(0), qos.fg_inflight(&domain)), (1, 0));
+
+    // Real foreground cache miss reports fg_inflight == 1.
+    fg_ctrl.gate_block(1);
+    let fg_reader = fg_file.clone();
+    let fg_miss = tokio::spawn(async move { fg_reader.read_at(4096, 4096).await });
+    fg_ctrl.wait_calls(1, 1).await;
+    assert_eq!(qos.fg_inflight(&domain), 1);
+
+    // 4-chunk background download dispatches all 4 in parallel and skips active_refills.
+    let bk_ctrl = Arc::new(ControlledSource::new(vec![22u8; 4 * 4096], 4096));
+    for block in 0..4 {
+        bk_ctrl.gate_block(block);
+    }
+    let bk_file = backend
+        .open_file_with_source_size(
+            "qos-bk-file",
+            Arc::new(RemoteTaggedSource {
+                inner: Arc::clone(&bk_ctrl),
+                domain: domain.clone(),
+            }),
+            4 * 4096,
+        )
+        .await
+        .unwrap();
+    let mut cfg = background_config();
+    cfg.block_size = 4096;
+    cfg.concurrency = 4;
+    cfg.max_inflight_blocks = 4;
+    backend
+        .submit_bk_download(bk_file.clone(), cfg, None)
+        .unwrap();
+
+    for block in 0..4 {
+        bk_ctrl.wait_calls(block, 1).await;
+    }
+    assert_eq!(backend.active_refills.load(Ordering::Relaxed), 1);
+
+    fg_ctrl.release_block(1);
+    for block in 0..4 {
+        bk_ctrl.release_block(block);
+    }
+    fg_miss.await.unwrap().unwrap();
+    wait_cached(bk_file.as_ref(), 0, 4 * 4096).await;
+    assert_eq!(qos.fg_inflight(&domain), 0);
+}
+
+#[tokio::test]
+async fn test_startup_pack_dispatches_when_background_file_slots_saturated() {
+    let tmp = tempdir().unwrap();
+    let mut options = test_options(tmp.path());
+    options.block_size = 4096;
+    options.bk_download_max_concurrent_files = 1;
+    options.bk_download_max_inflight_blocks = 2;
+    let backend = FileCacheBackend::with_options(options).await.unwrap();
+
+    // Saturate the single background file slot with a gated task.
+    let bk_src = Arc::new(ControlledSource::new(vec![9u8; 4096], 4096));
+    bk_src.gate_block(0);
+    let bk = backend
+        .open_file_with_source_size("sat-bg", bk_src.clone(), 4096)
+        .await
+        .unwrap();
+    let mut cfg = background_config();
+    cfg.block_size = 4096;
+    cfg.concurrency = 1;
+    backend.submit_bk_download(bk, cfg, None).unwrap();
+    bk_src.wait_calls(0, 1).await;
+
+    // Submit a startup pack while file_slots is full: dispatcher must still run it immediately.
+    let pack_src = Arc::new(ControlledSource::new(vec![0u8; 16], 16));
+    let handle = backend
+        .submit_startup_pack(crate::backend::cache::StartupPackSubmission {
+            task_key: "startup-under-saturated-bg".to_string(),
+            pack_source: pack_src.clone(),
+            pack_size: 16,
+            index_sha256: "0".repeat(64),
+            mem_virtual_size: 1 << 20,
+            layers: vec![],
+            timeout: Duration::from_secs(10),
+        })
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(2), handle.wait_terminal())
+        .await
+        .expect("startup pack must dispatch without waiting on background file_slots");
+    assert_eq!(pack_src.calls(0), 1);
+
+    bk_src.release_block(0);
+    backend.shutdown_bk_downloads().await;
+}
+
 #[tokio::test]
 async fn test_dropping_backend_clone_does_not_stop_background_downloads() {
     let tmp = tempdir().expect("create tempdir");

@@ -794,11 +794,6 @@ impl Drop for ImageFile {
 #[async_trait]
 impl VirtualFile for ImageFile {
     async fn read_at(&self, offset: u64, len: usize) -> Result<Bytes> {
-        // Foreground reads all pass through ImageFile (background downloads
-        // read their own source file directly and never get here), so this
-        // entry is the single place to count foreground in-flight reads for
-        // the background-download admission gate.
-        let _fg_guard = crate::download_gate::FgReadGuard::new();
         let state = self.state.read().await;
         match &state.base {
             ImageFileBase::ReadOnly(file) => file.read_at(offset, len).await,
@@ -807,7 +802,6 @@ impl VirtualFile for ImageFile {
     }
 
     async fn read_at_into(&self, offset: u64, dst: &mut [u8]) -> Result<usize> {
-        let _fg_guard = crate::download_gate::FgReadGuard::new();
         let state = self.state.read().await;
         match &state.base {
             ImageFileBase::ReadOnly(file) => file.read_at_into(offset, dst).await,
@@ -835,10 +829,6 @@ impl VirtualFile for ImageFile {
         len: usize,
     ) -> crate::io::virtual_file::LocalBoxFuture<'a, Result<Bytes>> {
         Box::pin(async move {
-            // Same foreground accounting as `read_at`: ublk queue threads
-            // enter through the ctx variants, so the guard must live inside
-            // this async body (created on first poll, dropped on completion).
-            let _fg_guard = crate::download_gate::FgReadGuard::new();
             let state = self.state.read().await;
             match &state.base {
                 ImageFileBase::ReadOnly(file) => file.read_at_with_ctx(ctx, offset, len).await,
@@ -855,9 +845,6 @@ impl VirtualFile for ImageFile {
         dst: &'a mut [u8],
     ) -> crate::io::virtual_file::LocalBoxFuture<'a, Result<usize>> {
         Box::pin(async move {
-            // See `read_at_with_ctx`: one guard per ImageFile read request,
-            // including the ublk `read_at_into_with_ctx` entry.
-            let _fg_guard = crate::download_gate::FgReadGuard::new();
             let state = self.state.read().await;
             match &state.base {
                 ImageFileBase::ReadOnly(file) => file.read_at_into_with_ctx(ctx, offset, dst).await,

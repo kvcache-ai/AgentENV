@@ -1601,6 +1601,17 @@ impl VirtualFile for RegistryFileImplV2 {
         *guard = Some(size);
         Ok(size)
     }
+
+    fn remote_qos_domain(&self) -> Option<crate::download_gate::QosDomain> {
+        let accel = self.backend.accelerate_address();
+        if accel.trim().is_empty() {
+            Some(crate::download_gate::QosDomain::RegistryDirect(
+                crate::metrics::normalize_host(&self.url),
+            ))
+        } else {
+            Some(crate::download_gate::QosDomain::RegistryP2p)
+        }
+    }
 }
 
 fn build_http_client(options: &RegistryFsV2Options) -> Result<Client> {

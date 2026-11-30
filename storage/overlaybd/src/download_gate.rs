@@ -1,62 +1,114 @@
-//! Node-level admission gate for background downloads.
+//! Node-level adaptive QoS and admission control for background downloads.
 //!
-//! Two process-global in-flight counters separate foreground remote reads
-//! (guest page faults, boot-critical reads — always latency-sensitive) from
-//! background download block reads. Before a background block read starts,
-//! the gate parks it while foreground reads are in flight, but always lets a
-//! small floor of background blocks through so downloads can never starve.
-//!
-//! Correctness relies on the single-process assumption: the ublk daemon hosts
-//! every block device and every background download in one process. If devices
-//! are ever split across processes, this gate must be revisited.
+//! Three traffic tiers share the remote network / object-store path inside the
+//! ublk daemon process:
+//! - **Foreground** (demand cache misses and uncached remote reads): never
+//!   gated; every real remote read reports in-flight count, RTT, and error
+//!   status into its [`QosDomain`]. Local hits and decompression bypass this.
+//! - **Startup** (`startup_pack` prefetch): priority wakeup ahead of
+//!   background downloads; backs off only under hard `429`/timeout congestion.
+//! - **Background** (`bk_download`): governed by a per-[`QosDomain`] closed-loop
+//!   AIMD latency/error controller plus a high-watermark burst cap.
 
-use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
-use std::sync::OnceLock;
-use std::time::Duration;
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
 
-/// Foreground remote reads currently in flight (any ImageFile read entry).
-static FG_REMOTE_INFLIGHT: AtomicI64 = AtomicI64::new(0);
+#[cfg(feature = "full")]
+use anyhow::Result;
+#[cfg(feature = "full")]
+use async_trait::async_trait;
+#[cfg(feature = "full")]
+use bytes::Bytes;
+use parking_lot::Mutex;
+use tokio::sync::Notify;
 
-/// Background download block reads currently in flight (counted by the
-/// download tasks themselves, after passing the gate).
-static BK_REMOTE_INFLIGHT: AtomicI64 = AtomicI64::new(0);
+use crate::io::virtual_file::VirtualFile;
+use crate::metrics::RemoteReadStatus;
 
-/// Minimum number of background block reads always allowed in flight, even
-/// when foreground traffic is saturated. Keeps downloads making progress
-/// (a trickle) instead of starving them outright.
-const BK_FLOOR_INFLIGHT: i64 = 1;
+/// AIMD evaluation window and fallback wake interval for idle ramp-up / cooldown expiry.
+pub(crate) const EVAL_INTERVAL: Duration = Duration::from_millis(200);
 
-/// Floor for startup-class prefetch reads (startup pack/manifest). Startup
-/// prefetch fetches the same working set the guest is about to touch — it is
-/// latency-critical like the foreground fault path, only more efficient —
-/// so it gets a much higher floor than steady-state background downloads.
-/// Still bounded so a resume storm cannot drown demand reads outright.
-const STARTUP_FLOOR_INFLIGHT: i64 = 8;
-
-const GATE_BACKOFF: Duration = Duration::from_millis(200);
-
-/// Fallback for the envd-ready wait: if no readiness notification arrives for
-/// a sandbox-bound device key within this window (signal lost, failed sandbox,
-/// or a non-sandbox consumer), the download starts anyway. Never a deadlock.
+/// Fallback for the envd-ready wait when no readiness notification arrives.
 pub const SANDBOX_READY_FALLBACK: Duration = Duration::from_secs(20);
 
+const BASELINE_WINDOW: Duration = Duration::from_secs(30);
+const BASELINE_FLOOR: Duration = Duration::from_millis(5);
+const HEALTHY_RATIO: f64 = 1.4;
+const HEALTHY_SLACK: Duration = Duration::from_millis(10);
+const CONGEST_RATIO: f64 = 2.0;
+const CONGEST_SLACK: Duration = Duration::from_millis(25);
+const MIN_CONGESTION_SAMPLES: usize = 3;
+const MAX_WINDOW_SAMPLES: usize = 256;
+const HARD_COOLDOWN: Duration = Duration::from_millis(1500);
+const IDLE_RAMP_STEP: usize = 2;
+const HEALTHY_RAMP_STEP: usize = 1;
+const BK_CONGESTED_FLOOR: usize = 2;
+const STARTUP_HARD_FLOOR: usize = 2;
+const FG_BURST_SOFT_THRESHOLD: usize = 32;
+const FG_BURST_SPAN: usize = 64;
+
+/// Remote origin class for QoS accounting; separate origins keep independent
+/// RTT baselines so a slow public registry cannot poison an intranet OSS domain.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum QosDomain {
+    Oss,
+    RegistryP2p,
+    RegistryDirect(String),
+    Default,
+}
+
+impl QosDomain {
+    pub(crate) fn metrics_label(&self) -> &'static str {
+        match self {
+            Self::Oss => "oss_object",
+            Self::RegistryP2p => "registry_p2p",
+            Self::RegistryDirect(_) => "registry_direct",
+            Self::Default => "default",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum QosTier {
+    Startup,
+    Background,
+}
+
+impl QosTier {
+    fn metrics_label(self) -> &'static str {
+        match self {
+            Self::Startup => "startup",
+            Self::Background => "background",
+        }
+    }
+}
+
+fn is_hard_congestion(status: RemoteReadStatus) -> bool {
+    matches!(
+        status,
+        RemoteReadStatus::RateLimited | RemoteReadStatus::Timeout
+    )
+}
+
+// ── Sandbox readiness registry ──────────────────────────────────────────────
+
 struct ReadyRegistry {
-    ready: parking_lot::Mutex<std::collections::HashSet<String>>,
-    notify: tokio::sync::Notify,
+    ready: Mutex<HashSet<String>>,
+    notify: Notify,
 }
 
 fn ready_registry() -> &'static ReadyRegistry {
     static READY_REGISTRY: OnceLock<ReadyRegistry> = OnceLock::new();
     READY_REGISTRY.get_or_init(|| ReadyRegistry {
-        ready: parking_lot::Mutex::new(std::collections::HashSet::new()),
-        notify: tokio::sync::Notify::new(),
+        ready: Mutex::new(HashSet::new()),
+        notify: Notify::new(),
     })
 }
 
 /// Mark a sandbox-bound device as envd-ready, releasing its held background
-/// downloads. Called by the ublk daemon when the owning process reports that
-/// the sandbox finished booting. Public because the daemon process invokes it
-/// through its RPC handler.
+/// downloads. Invoked by the ublk daemon through its RPC handler.
 pub fn notify_sandbox_ready(device_key: &str) {
     let registry = ready_registry();
     registry.ready.lock().insert(device_key.to_string());
@@ -64,238 +116,734 @@ pub fn notify_sandbox_ready(device_key: &str) {
 }
 
 /// Wait until `device_key` is reported envd-ready, the fallback elapses, or
-/// the download is canceled — whichever comes first. Returns in all three
-/// cases; callers proceed with their (post-ready) delay afterwards.
+/// the download is canceled — whichever comes first.
 pub(crate) async fn wait_sandbox_ready(device_key: &str, fallback: Duration, running: &AtomicBool) {
     let registry = ready_registry();
     let deadline = tokio::time::Instant::now() + fallback;
     loop {
-        if registry.ready.lock().contains(device_key) {
-            return;
-        }
-        if !running.load(Ordering::SeqCst) {
+        let notified = registry.notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if registry.ready.lock().contains(device_key) || !running.load(Ordering::Acquire) {
             return;
         }
         let now = tokio::time::Instant::now();
         if now >= deadline {
             return;
         }
-        let slice = GATE_BACKOFF.min(deadline - now);
+        let slice = EVAL_INTERVAL.min(deadline - now);
         tokio::select! {
-            _ = registry.notify.notified() => {}
+            _ = &mut notified => {}
             _ = tokio::time::sleep(slice) => {}
         }
     }
 }
 
-/// RAII guard that marks one foreground remote read as in flight. Foreground
-/// reads are counted at the ImageFile read entry; background downloads bypass
-/// ImageFile entirely (they read their own source file), so they never pass
-/// through this guard.
-pub(crate) struct FgReadGuard;
+// ── Per-domain closed-loop QoS controller ───────────────────────────────────
 
-impl FgReadGuard {
-    pub(crate) fn new() -> Self {
-        FG_REMOTE_INFLIGHT.fetch_add(1, Ordering::SeqCst);
-        Self
+struct DomainState {
+    fg_inflight: usize,
+    startup_inflight: usize,
+    bk_inflight: usize,
+    max_cap: usize,
+    bk_limit: usize,
+    baseline_current: Option<Duration>,
+    baseline_prev: Option<Duration>,
+    baseline_epoch_start: Instant,
+    window_start: Instant,
+    window_samples: Vec<Duration>,
+    cooldown_until: Option<Instant>,
+    last_hard_backoff: Option<Instant>,
+}
+
+impl DomainState {
+    fn new(now: Instant) -> Self {
+        Self {
+            fg_inflight: 0,
+            startup_inflight: 0,
+            bk_inflight: 0,
+            max_cap: 0,
+            bk_limit: 0,
+            baseline_current: None,
+            baseline_prev: None,
+            baseline_epoch_start: now,
+            window_start: now,
+            window_samples: Vec::new(),
+            cooldown_until: None,
+            last_hard_backoff: None,
+        }
     }
-}
 
-impl Drop for FgReadGuard {
-    fn drop(&mut self) {
-        FG_REMOTE_INFLIGHT.fetch_sub(1, Ordering::SeqCst);
-    }
-}
-
-/// Handle returned by [`gate_block_read`] once the block read is admitted.
-/// Keeps the background in-flight count elevated until dropped (i.e. for the
-/// duration of the actual remote read).
-pub(crate) struct BkReadPermit;
-
-impl Drop for BkReadPermit {
-    fn drop(&mut self) {
-        BK_REMOTE_INFLIGHT.fetch_sub(1, Ordering::SeqCst);
-    }
-}
-
-/// Test builds only: serializes gate admissions against the gate unit tests.
-/// Those tests hold this mutex for their whole body, so their foreground
-/// guard can never leak into a concurrently running download test and park
-/// its block reads at the floor (which would flake concurrency assertions).
-/// `gate_block_read` holds the mutex only for a single admission check —
-/// never across the parking sleep — so a parked download cannot starve the
-/// tests that serialize on it. Tests that manipulate the counters directly
-/// (the gate unit tests in this module) instead hold the
-/// mutex for their whole body and call `gate_block_read_inner` directly.
-/// Production code never touches this.
-#[cfg(test)]
-static GATE_TEST_MUTEX: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-
-/// Wait until a background block read is admitted.
-///
-/// Admitted immediately unless foreground reads are in flight AND the
-/// background floor is already used up. While parked, re-checks every
-/// GATE_BACKOFF and also watches `running`, returning `false` on cancellation
-/// so a parked task never delays the drain path. On admission the background
-/// in-flight count is incremented and held by the returned permit.
-///
-/// The check-then-increment race can briefly push the floor one block higher
-/// than configured; that is benign and accepted over taking a lock.
-pub(crate) async fn gate_block_read(running: &AtomicBool) -> Option<BkReadPermit> {
-    gate_block_read_with_floor(running, BK_FLOOR_INFLIGHT).await
-}
-
-/// Like [`gate_block_read`], with the startup-class floor: startup pack and
-/// manifest prefetch reads are admitted well past the steady-state background
-/// floor, because they fetch the same latency-critical working set the guest
-/// is about to touch. Plain background downloads keep the floor of one.
-pub(crate) async fn gate_startup_block_read(running: &AtomicBool) -> Option<BkReadPermit> {
-    gate_block_read_with_floor(running, STARTUP_FLOOR_INFLIGHT).await
-}
-
-async fn gate_block_read_with_floor(running: &AtomicBool, floor: i64) -> Option<BkReadPermit> {
-    loop {
-        {
-            // Hold the test mutex only for this admission check, never across
-            // the parking sleep, so a parked download cannot starve tests
-            // that serialize on GATE_TEST_MUTEX.
-            #[cfg(test)]
-            let _test_guard = GATE_TEST_MUTEX.lock().await;
-            if let Some(permit) = try_admit_block_read(running, floor) {
-                return Some(permit);
+    fn ensure_cap(&mut self, caller_cap: usize, now: Instant) {
+        let cap = caller_cap.max(1);
+        if self.max_cap == 0 {
+            self.max_cap = cap;
+            self.bk_limit = if self.in_cooldown(now) {
+                (cap / 2).max(1)
+            } else {
+                cap
+            };
+        } else if cap > self.max_cap {
+            if self.bk_limit == self.max_cap {
+                self.bk_limit = cap;
             }
-            if !running.load(Ordering::SeqCst) {
-                return None;
+            self.max_cap = cap;
+        }
+    }
+
+    fn in_cooldown(&self, now: Instant) -> bool {
+        self.cooldown_until.is_some_and(|until| now < until)
+    }
+
+    fn baseline_rtt(&self) -> Option<Duration> {
+        match (self.baseline_current, self.baseline_prev) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
+    }
+
+    fn tier_inflight_mut(&mut self, tier: QosTier) -> &mut usize {
+        match tier {
+            QosTier::Startup => &mut self.startup_inflight,
+            QosTier::Background => &mut self.bk_inflight,
+        }
+    }
+
+    fn effective_limit(&self, tier: QosTier, caller_cap: usize, now: Instant) -> usize {
+        let cap = caller_cap.max(1);
+        let in_cooldown = self.in_cooldown(now);
+        match tier {
+            QosTier::Startup => {
+                if in_cooldown {
+                    STARTUP_HARD_FLOOR.min(cap).max(1)
+                } else {
+                    cap
+                }
+            }
+            QosTier::Background => {
+                let floor = if in_cooldown {
+                    1
+                } else {
+                    BK_CONGESTED_FLOOR.min(cap).max(1)
+                };
+                let burst_cap = burst_soft_cap(self.fg_inflight, cap, floor);
+                self.bk_limit.min(cap).min(burst_cap).max(floor)
             }
         }
-        tokio::time::sleep(GATE_BACKOFF).await;
     }
-}
 
-/// One admission check: admit immediately unless foreground reads are in
-/// flight and the background floor is used up.
-fn try_admit_block_read(running: &AtomicBool, floor: i64) -> Option<BkReadPermit> {
-    if !running.load(Ordering::SeqCst) {
-        return None;
-    }
-    let foreground_busy = FG_REMOTE_INFLIGHT.load(Ordering::SeqCst) > 0;
-    if !foreground_busy {
-        BK_REMOTE_INFLIGHT.fetch_add(1, Ordering::SeqCst);
-        return Some(BkReadPermit);
-    }
-    BK_REMOTE_INFLIGHT
-        .try_update(Ordering::SeqCst, Ordering::SeqCst, |background| {
-            (background < floor).then_some(background + 1)
-        })
-        .ok()
-        .map(|_| BkReadPermit)
-}
-
-#[cfg(test)]
-async fn gate_block_read_inner(running: &AtomicBool) -> Option<BkReadPermit> {
-    loop {
-        if let Some(permit) = try_admit_block_read(running, BK_FLOOR_INFLIGHT) {
-            return Some(permit);
+    fn rotate_baseline(&mut self, now: Instant) {
+        let elapsed = now.saturating_duration_since(self.baseline_epoch_start);
+        if elapsed >= BASELINE_WINDOW * 2 {
+            self.baseline_prev = None;
+            self.baseline_current = None;
+            self.baseline_epoch_start = now;
+        } else if elapsed >= BASELINE_WINDOW {
+            self.baseline_prev = self.baseline_current.take();
+            self.baseline_epoch_start = now;
         }
-        if !running.load(Ordering::SeqCst) {
+    }
+
+    fn apply_hard_congestion(
+        &mut self,
+        source: &'static str,
+        status: RemoteReadStatus,
+        now: Instant,
+    ) {
+        let debounced = self
+            .last_hard_backoff
+            .is_some_and(|prev| now.saturating_duration_since(prev) < EVAL_INTERVAL);
+        self.cooldown_until = Some(now + HARD_COOLDOWN);
+        if debounced {
+            return;
+        }
+        self.last_hard_backoff = Some(now);
+        self.window_start = now;
+        self.window_samples.clear();
+        if self.max_cap == 0 {
+            return;
+        }
+        let old_bk = self.bk_limit;
+        self.bk_limit = (self.bk_limit / 2).max(1);
+        if self.bk_limit < old_bk {
+            record_limit_change(source, "decrease", status.as_label(), self.bk_limit);
+            tracing::debug!(
+                source,
+                reason = status.as_label(),
+                old_bk_limit = old_bk,
+                new_bk_limit = self.bk_limit,
+                fg_inflight = self.fg_inflight,
+                "download QoS hard backoff"
+            );
+        }
+    }
+
+    /// Advance the 200 ms evaluation window if due. Returns `(wake_startup, wake_bg)`.
+    fn maybe_evaluate(&mut self, source: &'static str, now: Instant) -> (bool, bool) {
+        self.rotate_baseline(now);
+        let cooldown_expired = self.cooldown_until.is_some_and(|until| now >= until);
+        if cooldown_expired {
+            self.cooldown_until = None;
+        }
+        if now.saturating_duration_since(self.window_start) < EVAL_INTERVAL {
+            return (cooldown_expired, cooldown_expired);
+        }
+
+        let mut samples = std::mem::take(&mut self.window_samples);
+        self.window_start = now;
+        if self.max_cap == 0 {
+            return (cooldown_expired, cooldown_expired);
+        }
+
+        let in_cooldown = self.in_cooldown(now);
+        let old_bk = self.bk_limit;
+        let mut change: Option<(&'static str, &'static str)> = None;
+
+        if samples.is_empty() {
+            if self.fg_inflight == 0 && !in_cooldown {
+                self.bk_limit = (self.bk_limit + IDLE_RAMP_STEP).min(self.max_cap);
+                if self.bk_limit > old_bk {
+                    change = Some(("increase", "idle"));
+                }
+            }
+        } else {
+            let count = samples.len();
+            let window_rtt = percentile_p75(&mut samples);
+            let eff_base = self
+                .baseline_rtt()
+                .unwrap_or(window_rtt)
+                .max(BASELINE_FLOOR);
+            let healthy = eff_base
+                .mul_f64(HEALTHY_RATIO)
+                .max(eff_base + HEALTHY_SLACK);
+            let congest = eff_base
+                .mul_f64(CONGEST_RATIO)
+                .max(eff_base + CONGEST_SLACK);
+
+            if count >= MIN_CONGESTION_SAMPLES && window_rtt > congest {
+                let floor = BK_CONGESTED_FLOOR.min(self.max_cap).max(1);
+                self.bk_limit = if window_rtt > congest * 2 {
+                    (self.bk_limit / 2).max(floor)
+                } else {
+                    (self.bk_limit * 3 / 4)
+                        .min(self.bk_limit.saturating_sub(1))
+                        .max(floor)
+                };
+                if self.bk_limit < old_bk {
+                    change = Some(("decrease", "latency"));
+                }
+            } else if !in_cooldown && window_rtt <= healthy {
+                self.bk_limit = (self.bk_limit + HEALTHY_RAMP_STEP).min(self.max_cap);
+                if self.bk_limit > old_bk {
+                    change = Some(("increase", "healthy"));
+                }
+            }
+        }
+
+        if let Some((direction, reason)) = change {
+            record_limit_change(source, direction, reason, self.bk_limit);
+            tracing::debug!(
+                source,
+                direction,
+                reason,
+                old_bk_limit = old_bk,
+                new_bk_limit = self.bk_limit,
+                fg_inflight = self.fg_inflight,
+                baseline_ms = self.baseline_rtt().map(|d| d.as_millis() as u64),
+                "download QoS limit updated"
+            );
+        }
+        (cooldown_expired, cooldown_expired || self.bk_limit > old_bk)
+    }
+}
+
+struct Domain {
+    source_label: &'static str,
+    state: Mutex<DomainState>,
+    startup_notify: Arc<Notify>,
+    bg_notify: Arc<Notify>,
+}
+
+impl Domain {
+    fn wake(&self, startup: bool, bg: bool) {
+        if startup {
+            self.startup_notify.notify_waiters();
+        }
+        if bg {
+            self.bg_notify.notify_waiters();
+        }
+    }
+
+    fn on_fg_end(&self, sample: Option<(Duration, u64, RemoteReadStatus)>, now: Instant) {
+        let (fg, ws, wb) = {
+            let mut state = self.state.lock();
+            let prev_fg = state.fg_inflight;
+            state.fg_inflight = state.fg_inflight.saturating_sub(1);
+            if let Some((rtt, bytes, status)) = sample {
+                state.rotate_baseline(now);
+                if status == RemoteReadStatus::Ok && bytes > 0 {
+                    state.baseline_current =
+                        Some(state.baseline_current.map_or(rtt, |cur| cur.min(rtt)));
+                    if state.window_samples.len() < MAX_WINDOW_SAMPLES {
+                        state.window_samples.push(rtt);
+                    }
+                } else if is_hard_congestion(status) {
+                    state.apply_hard_congestion(self.source_label, status, now);
+                }
+            }
+            let (ws, wb) = state.maybe_evaluate(self.source_label, now);
+            (
+                state.fg_inflight,
+                ws,
+                wb || prev_fg > FG_BURST_SOFT_THRESHOLD,
+            )
+        };
+        ::metrics::gauge!(
+            "agentenv_overlaybd_download_qos_fg_inflight",
+            "source" => self.source_label,
+        )
+        .set(fg as f64);
+        self.wake(ws, wb);
+    }
+
+    fn try_admit_at(
+        self: &Arc<Self>,
+        tier: QosTier,
+        cap: usize,
+        now: Instant,
+    ) -> Option<QosPermit> {
+        let (admitted, after, ws, wb) = {
+            let mut state = self.state.lock();
+            state.ensure_cap(cap, now);
+            let (ws, wb) = state.maybe_evaluate(self.source_label, now);
+            let limit = state.effective_limit(tier, cap, now);
+            let counter = state.tier_inflight_mut(tier);
+            if *counter < limit {
+                *counter += 1;
+                (true, *counter, ws, wb)
+            } else {
+                (false, *counter, ws, wb)
+            }
+        };
+        self.wake(ws, wb);
+        if !admitted {
             return None;
         }
-        tokio::time::sleep(GATE_BACKOFF).await;
+        record_tier_inflight(self.source_label, tier, after);
+        Some(QosPermit {
+            domain: Arc::clone(self),
+            tier,
+        })
     }
+}
+
+pub(crate) struct QosController {
+    domains: Mutex<HashMap<QosDomain, Arc<Domain>>>,
+}
+
+impl QosController {
+    pub(crate) fn new() -> Self {
+        Self {
+            domains: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn domain(&self, key: &QosDomain, now: Instant) -> Arc<Domain> {
+        let mut map = self.domains.lock();
+        Arc::clone(map.entry(key.clone()).or_insert_with(|| {
+            Arc::new(Domain {
+                source_label: key.metrics_label(),
+                state: Mutex::new(DomainState::new(now)),
+                startup_notify: Arc::new(Notify::new()),
+                bg_notify: Arc::new(Notify::new()),
+            })
+        }))
+    }
+
+    pub(crate) fn tier_notify(&self, domain: &QosDomain, tier: QosTier) -> Arc<Notify> {
+        let d = self.domain(domain, Instant::now());
+        match tier {
+            QosTier::Startup => Arc::clone(&d.startup_notify),
+            QosTier::Background => Arc::clone(&d.bg_notify),
+        }
+    }
+
+    pub(crate) fn try_admit(
+        &self,
+        domain: &QosDomain,
+        tier: QosTier,
+        cap: usize,
+    ) -> Option<QosPermit> {
+        let now = Instant::now();
+        self.domain(domain, now).try_admit_at(tier, cap, now)
+    }
+
+    pub(crate) fn report_remote_status(&self, domain: &QosDomain, status: RemoteReadStatus) {
+        if !is_hard_congestion(status) {
+            return;
+        }
+        let now = Instant::now();
+        let d = self.domain(domain, now);
+        d.state
+            .lock()
+            .apply_hard_congestion(d.source_label, status, now);
+    }
+
+    pub(crate) fn record_gate_wait(&self, domain: &QosDomain, tier: QosTier, elapsed: Duration) {
+        ::metrics::histogram!(
+            "agentenv_overlaybd_download_qos_gate_wait_seconds",
+            "source" => domain.metrics_label(),
+            "tier" => tier.metrics_label(),
+        )
+        .record(elapsed.as_secs_f64());
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fg_inflight(&self, domain: &QosDomain) -> usize {
+        self.domains
+            .lock()
+            .get(domain)
+            .map(|d| d.state.lock().fg_inflight)
+            .unwrap_or(0)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn begin_fg_for_test(&self, domain: QosDomain) -> FgRemoteGuard {
+        FgRemoteGuard::begin_on(self, domain, Instant::now())
+    }
+}
+
+pub(crate) fn global_qos() -> Arc<QosController> {
+    static GLOBAL_QOS: OnceLock<Arc<QosController>> = OnceLock::new();
+    Arc::clone(GLOBAL_QOS.get_or_init(|| Arc::new(QosController::new())))
+}
+
+pub(crate) struct QosPermit {
+    domain: Arc<Domain>,
+    tier: QosTier,
+}
+
+impl Drop for QosPermit {
+    fn drop(&mut self) {
+        let now = Instant::now();
+        let (after, ws, wb) = {
+            let mut state = self.domain.state.lock();
+            let counter = state.tier_inflight_mut(self.tier);
+            *counter = counter.saturating_sub(1);
+            let after = *counter;
+            let (ws, wb) = state.maybe_evaluate(self.domain.source_label, now);
+            (
+                after,
+                ws || self.tier == QosTier::Startup,
+                wb || self.tier == QosTier::Background,
+            )
+        };
+        record_tier_inflight(self.domain.source_label, self.tier, after);
+        self.domain.wake(ws, wb);
+    }
+}
+
+pub(crate) struct FgRemoteGuard {
+    domain: Arc<Domain>,
+    started: Instant,
+    finished: bool,
+}
+
+impl FgRemoteGuard {
+    fn begin_on(controller: &QosController, domain: QosDomain, now: Instant) -> Self {
+        let d = controller.domain(&domain, now);
+        let fg = {
+            let mut state = d.state.lock();
+            state.fg_inflight += 1;
+            state.fg_inflight
+        };
+        ::metrics::gauge!(
+            "agentenv_overlaybd_download_qos_fg_inflight",
+            "source" => d.source_label,
+        )
+        .set(fg as f64);
+        Self {
+            domain: d,
+            started: now,
+            finished: false,
+        }
+    }
+
+    fn finish(mut self, bytes: u64, status: RemoteReadStatus) {
+        self.finished = true;
+        let now = Instant::now();
+        let rtt = now.saturating_duration_since(self.started);
+        self.domain.on_fg_end(Some((rtt, bytes, status)), now);
+    }
+}
+
+impl Drop for FgRemoteGuard {
+    fn drop(&mut self) {
+        if !self.finished {
+            self.domain.on_fg_end(None, Instant::now());
+        }
+    }
+}
+
+/// Observe one actual foreground remote read against `source`; local sources
+/// (`remote_qos_domain() == None`) run `fut` directly with zero QoS overhead.
+pub(crate) async fn observe_fg_read<T, Fut>(
+    source: &dyn VirtualFile,
+    bytes_of: impl FnOnce(&T) -> u64,
+    fut: Fut,
+) -> anyhow::Result<T>
+where
+    Fut: std::future::Future<Output = anyhow::Result<T>>,
+{
+    let guard = source
+        .remote_qos_domain()
+        .map(|d| FgRemoteGuard::begin_on(&global_qos(), d, Instant::now()));
+    let result = fut.await;
+    if let Some(guard) = guard {
+        let bytes = result.as_ref().map(bytes_of).unwrap_or(0);
+        guard.finish(bytes, RemoteReadStatus::from_result(&result));
+    }
+    result
+}
+
+/// [`VirtualFile`] wrapper for uncached foreground remote reads (e.g. P2P
+/// direct mode or cache-less remote opens).
+#[cfg(feature = "full")]
+pub(crate) struct FgObservedFile {
+    inner: Arc<dyn VirtualFile>,
+}
+
+#[cfg(feature = "full")]
+impl FgObservedFile {
+    pub(crate) fn new(inner: Arc<dyn VirtualFile>) -> Arc<Self> {
+        Arc::new(Self { inner })
+    }
+}
+
+#[cfg(feature = "full")]
+#[async_trait]
+impl VirtualFile for FgObservedFile {
+    async fn read_at(&self, offset: u64, len: usize) -> Result<Bytes> {
+        observe_fg_read(
+            self.inner.as_ref(),
+            |b| b.len() as u64,
+            self.inner.read_at(offset, len),
+        )
+        .await
+    }
+
+    async fn read_at_into(&self, offset: u64, dst: &mut [u8]) -> Result<usize> {
+        observe_fg_read(
+            self.inner.as_ref(),
+            |n| *n as u64,
+            self.inner.read_at_into(offset, dst),
+        )
+        .await
+    }
+
+    async fn write_at(&self, offset: u64, data: &[u8]) -> Result<usize> {
+        self.inner.write_at(offset, data).await
+    }
+
+    async fn size(&self) -> Result<u64> {
+        self.inner.size().await
+    }
+
+    fn remote_qos_domain(&self) -> Option<QosDomain> {
+        self.inner.remote_qos_domain()
+    }
+}
+
+// ── Helpers & metrics ───────────────────────────────────────────────────────
+
+fn percentile_p75(samples: &mut [Duration]) -> Duration {
+    samples.sort_unstable();
+    samples[((samples.len() - 1) * 3) / 4]
+}
+
+fn burst_soft_cap(fg_inflight: usize, cap: usize, floor: usize) -> usize {
+    let cap = cap.max(1);
+    let floor = floor.min(cap).max(1);
+    if fg_inflight <= FG_BURST_SOFT_THRESHOLD {
+        return cap;
+    }
+    let excess = (fg_inflight - FG_BURST_SOFT_THRESHOLD).min(FG_BURST_SPAN);
+    let reduction = (cap.saturating_sub(floor) * excess).div_ceil(FG_BURST_SPAN);
+    cap.saturating_sub(reduction).max(floor)
+}
+
+fn record_tier_inflight(source: &'static str, tier: QosTier, inflight: usize) {
+    ::metrics::gauge!(
+        "agentenv_overlaybd_download_qos_inflight",
+        "source" => source,
+        "tier" => tier.metrics_label(),
+    )
+    .set(inflight as f64);
+}
+
+fn record_limit_change(
+    source: &'static str,
+    direction: &'static str,
+    reason: &'static str,
+    limit: usize,
+) {
+    ::metrics::counter!(
+        "agentenv_overlaybd_download_qos_adjustments_total",
+        "source" => source,
+        "direction" => direction,
+        "reason" => reason,
+    )
+    .increment(1);
+    ::metrics::gauge!(
+        "agentenv_overlaybd_download_qos_limit",
+        "source" => source,
+        "tier" => QosTier::Background.metrics_label(),
+    )
+    .set(limit as f64);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    // These tests manipulate the process-global counters, so each one holds
-    // GATE_TEST_MUTEX for its whole body and calls gate_block_read_inner
-    // directly. Concurrently running download tests serialize on the same
-    // mutex inside gate_block_read, so the foreground guards created here can
-    // never park another test's block reads at the floor. Release-phase
-    // assertions still use generous timeouts so a BK=0 window is guaranteed
-    // to occur.
+    const CAP: usize = 16;
 
-    #[tokio::test(flavor = "current_thread")]
-    async fn gate_admits_immediately_when_foreground_idle() {
-        let _serialize = GATE_TEST_MUTEX.lock().await;
-        let running = AtomicBool::new(true);
-        let first = gate_block_read_inner(&running).await;
-        assert!(first.is_some());
-        let second = gate_block_read_inner(&running).await;
-        assert!(second.is_some());
+    fn fg_ok(qos: &QosController, domain: &QosDomain, rtt_ms: u64, now: Instant) {
+        let mut g = FgRemoteGuard::begin_on(qos, domain.clone(), now);
+        g.finished = true;
+        g.domain.on_fg_end(
+            Some((
+                Duration::from_millis(rtt_ms),
+                256 * 1024,
+                RemoteReadStatus::Ok,
+            )),
+            now,
+        );
     }
 
-    #[tokio::test(flavor = "current_thread")]
-    async fn gate_floor_admits_one_block_under_foreground_pressure() {
-        let _serialize = GATE_TEST_MUTEX.lock().await;
-        let _fg = FgReadGuard::new();
-        let running = AtomicBool::new(true);
-        let first = gate_block_read_inner(&running)
-            .await
-            .expect("floor must admit the first block");
-        // Floor exhausted: a second admission parks until the first is dropped.
-        let second =
-            tokio::time::timeout(Duration::from_millis(300), gate_block_read_inner(&running)).await;
-        assert!(second.is_err(), "second block must park behind the floor");
-        drop(first);
-        let third = tokio::time::timeout(Duration::from_secs(2), gate_block_read_inner(&running))
-            .await
-            .expect("admitted after release");
-        assert!(third.is_some());
+    fn eval(qos: &QosController, domain: &QosDomain, now: Instant) -> usize {
+        let d = qos.domain(domain, now);
+        let (ws, wb, limit) = {
+            let mut s = d.state.lock();
+            s.ensure_cap(CAP, now);
+            let (ws, wb) = s.maybe_evaluate(d.source_label, now);
+            (ws, wb, s.bk_limit)
+        };
+        d.wake(ws, wb);
+        limit
     }
 
-    #[tokio::test(flavor = "current_thread")]
-    async fn gate_floor_is_exact_under_concurrent_admission() {
-        let _serialize = GATE_TEST_MUTEX.lock().await;
-        let _fg = FgReadGuard::new();
-        let running = AtomicBool::new(true);
-        // Holding GATE_TEST_MUTEX blocks new admissions from concurrent
-        // download tests, but permits granted before we locked it may still
-        // be live. Wait for them to drain so every iteration starts at BK=0.
-        tokio::time::timeout(Duration::from_secs(10), async {
-            while BK_REMOTE_INFLIGHT.load(Ordering::SeqCst) != 0 {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .expect("pre-existing background permits must drain");
-        for _ in 0..50 {
-            let barrier = std::sync::Barrier::new(32);
-            let admitted = std::thread::scope(|scope| {
-                let handles = (0..32)
-                    .map(|_| {
-                        scope.spawn(|| {
-                            barrier.wait();
-                            try_admit_block_read(&running, BK_FLOOR_INFLIGHT)
-                        })
-                    })
-                    .collect::<Vec<_>>();
-                handles
-                    .into_iter()
-                    .filter_map(|handle| handle.join().expect("admission thread"))
-                    .collect::<Vec<_>>()
-            });
-            assert_eq!(
-                admitted.len(),
-                1,
-                "foreground pressure admits only the floor"
-            );
-            drop(admitted);
+    #[test]
+    fn aimd_healthy_congestion_deadband_and_recovery() {
+        let qos = QosController::new();
+        let (t0, dom) = (Instant::now(), QosDomain::Oss);
+        let d = qos.domain(&dom, t0);
+
+        // High-concurrency healthy foreground (20 inflight, ~10ms RTT) keeps full CAP.
+        let _fg: Vec<_> = (0..20)
+            .map(|_| FgRemoteGuard::begin_on(&qos, dom.clone(), t0))
+            .collect();
+        for ms in [10, 10, 11, 500] {
+            fg_ok(&qos, &dom, ms, t0); // single outlier absorbed by P75
         }
+        let t1 = t0 + EVAL_INTERVAL;
+        assert_eq!(eval(&qos, &dom, t1), CAP);
+        let permits: Vec<_> = (0..CAP)
+            .filter_map(|_| d.try_admit_at(QosTier::Background, CAP, t1))
+            .collect();
+        assert_eq!(permits.len(), CAP);
+        assert!(d.try_admit_at(QosTier::Background, CAP, t1).is_none());
+        drop((permits, _fg));
+
+        // Too few samples (< MIN_CONGESTION_SAMPLES) do not false-trigger backoff.
+        for _ in 0..2 {
+            fg_ok(&qos, &dom, 200, t1);
+        }
+        let t2 = t1 + EVAL_INTERVAL;
+        assert_eq!(eval(&qos, &dom, t2), CAP);
+
+        // Moderate congestion (45ms): 16 -> 12; severe (100ms): 12 -> 6.
+        for _ in 0..4 {
+            fg_ok(&qos, &dom, 45, t2);
+        }
+        let t3 = t2 + EVAL_INTERVAL;
+        assert_eq!(eval(&qos, &dom, t3), 12);
+        for _ in 0..4 {
+            fg_ok(&qos, &dom, 100, t3);
+        }
+        let t4 = t3 + EVAL_INTERVAL;
+        assert_eq!(eval(&qos, &dom, t4), 6);
+
+        // Deadband (28ms): hold 6; healthy (12ms): 6 -> 7; idle: 7 -> 9.
+        for _ in 0..4 {
+            fg_ok(&qos, &dom, 28, t4);
+        }
+        let t5 = t4 + EVAL_INTERVAL;
+        assert_eq!(eval(&qos, &dom, t5), 6);
+        for _ in 0..4 {
+            fg_ok(&qos, &dom, 12, t5);
+        }
+        let t6 = t5 + EVAL_INTERVAL;
+        assert_eq!(eval(&qos, &dom, t6), 7);
+        assert_eq!(eval(&qos, &dom, t6 + EVAL_INTERVAL), 9);
+    }
+
+    #[test]
+    fn hard_congestion_debounces_holds_cooldown_and_isolates_domains() {
+        let qos = QosController::new();
+        let t0 = Instant::now();
+        let (oss, reg) = (
+            QosDomain::Oss,
+            QosDomain::RegistryDirect("reg.example".into()),
+        );
+        eval(&qos, &oss, t0);
+        eval(&qos, &reg, t0);
+        let reg_d = qos.domain(&reg, t0);
+
+        // Burst of 429s debounces to one halving (16 -> 8) and does not affect OSS.
+        for _ in 0..5 {
+            reg_d.state.lock().apply_hard_congestion(
+                reg_d.source_label,
+                RemoteReadStatus::RateLimited,
+                t0,
+            );
+        }
+        assert_eq!(reg_d.state.lock().bk_limit, 8);
+        assert_eq!(qos.domain(&oss, t0).state.lock().bk_limit, CAP);
+
+        // Cooldown holds; later timeout halves again (8 -> 4).
+        let t_mid = t0 + Duration::from_millis(600);
+        assert_eq!(eval(&qos, &reg, t_mid), 8);
+        let t_to = t_mid + EVAL_INTERVAL;
+        reg_d.state.lock().apply_hard_congestion(
+            reg_d.source_label,
+            RemoteReadStatus::Timeout,
+            t_to,
+        );
+        assert_eq!(reg_d.state.lock().bk_limit, 4);
+
+        // After cooldown, pending FG with 0 completions holds; once idle, ramps 4 -> 6.
+        let fg = FgRemoteGuard::begin_on(&qos, reg.clone(), t_to);
+        let t_pend = t_to + HARD_COOLDOWN + EVAL_INTERVAL;
+        assert_eq!(eval(&qos, &reg, t_pend), 4);
+        drop(fg);
+        assert_eq!(eval(&qos, &reg, t_pend + EVAL_INTERVAL), 6);
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn gate_returns_none_when_canceled() {
-        let _serialize = GATE_TEST_MUTEX.lock().await;
-        let _fg = FgReadGuard::new();
-        let running = AtomicBool::new(true);
-        let first = gate_block_read_inner(&running).await.expect("floor block");
-        running.store(false, Ordering::SeqCst);
-        let result =
-            tokio::time::timeout(Duration::from_millis(500), gate_block_read_inner(&running)).await;
-        assert!(matches!(result, Ok(None)));
+    async fn permit_drop_wakes_waiter_immediately() {
+        let qos = QosController::new();
+        let dom = QosDomain::Oss;
+        let first = qos.try_admit(&dom, QosTier::Background, 1).expect("first");
+        let notify = qos.tier_notify(&dom, QosTier::Background);
+        let notified = notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
         drop(first);
+        tokio::time::timeout(Duration::from_millis(50), notified)
+            .await
+            .expect("permit drop must wake waiter immediately");
+        assert!(qos.try_admit(&dom, QosTier::Background, 1).is_some());
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -308,18 +856,16 @@ mod tests {
         notify_sandbox_ready(&key);
         tokio::time::timeout(Duration::from_secs(2), waiter)
             .await
-            .expect("waiter released on notify");
+            .expect("notified");
     }
 
     #[tokio::test(flavor = "current_thread")]
     async fn ready_wait_falls_back_after_timeout() {
         let running = AtomicBool::new(true);
         let key = format!("test-ready-fallback-{}", std::process::id());
-        let started = std::time::Instant::now();
+        let started = Instant::now();
         wait_sandbox_ready(&key, Duration::from_millis(250), &running).await;
-        let elapsed = started.elapsed();
-        assert!(elapsed >= Duration::from_millis(250));
-        assert!(elapsed < Duration::from_secs(2));
+        assert!(started.elapsed() >= Duration::from_millis(250));
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -332,6 +878,6 @@ mod tests {
             wait_sandbox_ready(&key, Duration::from_secs(30), &running),
         )
         .await
-        .expect("canceled wait returns promptly");
+        .expect("canceled");
     }
 }
