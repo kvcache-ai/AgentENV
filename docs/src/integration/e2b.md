@@ -135,6 +135,14 @@ sandbox.beta_pause()
 sandbox.kill()
 ```
 
+### Paused retention
+
+AgentENV does not implement the paused retention of E2B.
+
+- A create request that sets `pausedRetentionSeconds` is accepted, and the field is ignored.
+- `PUT /sandboxes/{sandboxID}/paused-retention` returns 404.
+- In the sandbox list and in the sandbox detail, `pausedRetentionSeconds` is always null. `expiresAt` is the deadline of a paused sandbox that is deleted on timeout (`autoPause: false`), and null for every other sandbox. See [Auto-Eviction](../concepts/sandboxes/auto-eviction.md).
+
 ## E2B CLI
 
 AgentENV is compatible with the E2B CLI, but we recommend using the

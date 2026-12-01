@@ -1,6 +1,7 @@
 package config
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -168,6 +169,44 @@ func TestLoadRejectsInvalidGatewayRequestTimeoutEnvDuration(t *testing.T) {
 	}
 }
 
+func TestLoadValidatesEffectiveGatewayRequestTimeout(t *testing.T) {
+	for _, tc := range []struct {
+		name, file, env string
+		want            time.Duration
+	}{
+		{name: "zero file", file: "0s"},
+		{name: "negative file", file: "-1s"},
+		{name: "zero override", file: "45s", env: "0s"},
+		{name: "negative override", file: "45s", env: "-1s"},
+		{name: "positive override", file: "0s", env: "45s", want: 45 * time.Second},
+		{name: "positive below node timeout", file: "100ms", want: 100 * time.Millisecond},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("GATEWAY_REQUEST_TIMEOUT", tc.env)
+			path := filepath.Join(t.TempDir(), "config.json")
+			content := fmt.Sprintf(`{"gateway": {"request_timeout": %q}}`, tc.file)
+			if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+				t.Fatalf("write config file failed: %v", err)
+			}
+			cfg, err := Load(path, "gateway")
+			if tc.want == 0 {
+				if err == nil {
+					ctx, cancel := context.WithTimeout(context.Background(), cfg.Gateway.RequestTimeout)
+					defer cancel()
+					t.Fatalf("loaded request timeout %s; routing context error: %v", cfg.Gateway.RequestTimeout, ctx.Err())
+				}
+				if !strings.Contains(err.Error(), "gateway.request_timeout must be greater than zero") {
+					t.Fatalf("unexpected config error: %v", err)
+				}
+				return
+			}
+			if err != nil || cfg.Gateway.RequestTimeout != tc.want {
+				t.Fatalf("load returned request timeout %s, error %v; want %s", cfg.Gateway.RequestTimeout, err, tc.want)
+			}
+		})
+	}
+}
+
 func TestLoadGatewayConnectionTimeouts(t *testing.T) {
 	cfg, err := Load("", "gateway")
 	if err != nil {
@@ -218,6 +257,63 @@ func TestLoadRejectsInvalidGatewayConnectionTimeouts(t *testing.T) {
 			}
 			if tc.envKey != "" {
 				t.Setenv(tc.envKey, tc.envValue)
+			}
+			if _, err := Load(path, "gateway"); err == nil {
+				t.Fatal("expected load to fail")
+			}
+		})
+	}
+}
+
+func TestLoadGatewayClusterListNodeTimeout(t *testing.T) {
+	cfg, err := Load("", "gateway")
+	if err != nil {
+		t.Fatalf("load config failed: %v", err)
+	}
+	if cfg.Gateway.ClusterListNodeTimeout != DefaultGatewayClusterListNodeTimeout {
+		t.Fatalf("default = %s, want %s", cfg.Gateway.ClusterListNodeTimeout, DefaultGatewayClusterListNodeTimeout)
+	}
+
+	path := filepath.Join(t.TempDir(), "config.json")
+	content := `{"gateway": {"cluster_list_node_timeout": "2s"}}`
+	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+		t.Fatalf("write config file failed: %v", err)
+	}
+	cfg, err = Load(path, "gateway")
+	if err != nil {
+		t.Fatalf("load config failed: %v", err)
+	}
+	if cfg.Gateway.ClusterListNodeTimeout != 2*time.Second {
+		t.Fatalf("JSON value not applied: %s", cfg.Gateway.ClusterListNodeTimeout)
+	}
+
+	t.Setenv("GATEWAY_CLUSTER_LIST_NODE_TIMEOUT", "750ms")
+	cfg, err = Load(path, "gateway")
+	if err != nil {
+		t.Fatalf("load config failed: %v", err)
+	}
+	if cfg.Gateway.ClusterListNodeTimeout != 750*time.Millisecond {
+		t.Fatalf("env override not applied: %s", cfg.Gateway.ClusterListNodeTimeout)
+	}
+}
+
+func TestLoadRejectsInvalidGatewayClusterListNodeTimeout(t *testing.T) {
+	for _, tc := range []struct{ name, json, envValue string }{
+		{name: "numeric JSON", json: `{"gateway": {"cluster_list_node_timeout": 5}}`},
+		{name: "zero JSON", json: `{"gateway": {"cluster_list_node_timeout": "0s"}}`},
+		{name: "invalid env", envValue: "5"},
+		{name: "zero env", envValue: "0s"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := ""
+			if tc.json != "" {
+				path = filepath.Join(t.TempDir(), "config.json")
+				if err := os.WriteFile(path, []byte(tc.json), 0o644); err != nil {
+					t.Fatalf("write config file failed: %v", err)
+				}
+			}
+			if tc.envValue != "" {
+				t.Setenv("GATEWAY_CLUSTER_LIST_NODE_TIMEOUT", tc.envValue)
 			}
 			if _, err := Load(path, "gateway"); err == nil {
 				t.Fatal("expected load to fail")

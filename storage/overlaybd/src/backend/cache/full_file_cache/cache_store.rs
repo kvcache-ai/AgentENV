@@ -35,12 +35,18 @@ struct ReadCtx {
 pub(crate) struct RefillGuard<'a> {
     entry: &'a CacheEntry,
     block_id: u64,
-    active_refills: &'a AtomicU32,
+    /// Tracks foreground block refills against `DEFAULT_MAX_REFILLING`.
+    /// Background chunk refills pass `None` because their concurrency is
+    /// bounded separately by `ChunkAdmissionPool`, and counting 64 cache
+    /// blocks per 16 MiB chunk would prematurely disable foreground prefill.
+    active_refills: Option<&'a AtomicU32>,
 }
 
 impl Drop for RefillGuard<'_> {
     fn drop(&mut self) {
-        self.active_refills.fetch_sub(1, Ordering::Relaxed);
+        if let Some(active_refills) = self.active_refills {
+            active_refills.fetch_sub(1, Ordering::Relaxed);
+        }
         self.entry.finish_refill(self.block_id);
     }
 }
@@ -166,7 +172,12 @@ impl FileCacheBackend {
             let Some(source) = source else {
                 bail!("short cached read without source: got {written}, want {want}");
             };
-            let direct = reader.read_bytes(source.as_ref(), offset, want).await?;
+            let direct = crate::download_gate::observe_fg_read(
+                source.as_ref(),
+                |b| b.len() as u64,
+                reader.read_bytes(source.as_ref(), offset, want),
+            )
+            .await?;
             if direct.len() != want {
                 bail!(
                     "short read from source at offset {offset}: got {}, want {want}",
@@ -279,9 +290,12 @@ impl FileCacheBackend {
             let Some(source) = source else {
                 bail!("short cached read without source: got {written}, want {want}");
             };
-            let n = reader
-                .read(source.as_ref(), offset, &mut out[..want])
-                .await?;
+            let n = crate::download_gate::observe_fg_read(
+                source.as_ref(),
+                |n| *n as u64,
+                reader.read(source.as_ref(), offset, &mut out[..want]),
+            )
+            .await?;
             if n != want {
                 bail!("short read from source at offset {offset}: got {n}, want {want}");
             }
@@ -386,7 +400,12 @@ impl FileCacheBackend {
             .saturating_sub(offset)
             .min(block_size)
             .min(block_size_usize as u64) as usize;
-        let bytes = reader.read_bytes(source.as_ref(), offset, want).await?;
+        let bytes = crate::download_gate::observe_fg_read(
+            source.as_ref(),
+            |b| b.len() as u64,
+            reader.read_bytes(source.as_ref(), offset, want),
+        )
+        .await?;
         if bytes.len() != want {
             bail!(
                 "short read from source at offset {offset}: got {}, want {want}",
@@ -435,7 +454,13 @@ impl FileCacheBackend {
                 std::collections::hash_map::Entry::Vacant(slot) => {
                     let source = source.clone();
                     let fetch = async move {
-                        let bytes = source.read_at(offset, want).await.map_err(Arc::new)?;
+                        let bytes = crate::download_gate::observe_fg_read(
+                            source.as_ref(),
+                            |b| b.len() as u64,
+                            source.read_at(offset, want),
+                        )
+                        .await
+                        .map_err(Arc::new)?;
                         if bytes.len() != want {
                             return Err(Arc::new(anyhow!(
                                 "short read from source at offset {offset}: got {}, want {want}",
@@ -627,7 +652,7 @@ impl FileCacheBackend {
                         let _guard = RefillGuard {
                             entry: entry.as_ref(),
                             block_id,
-                            active_refills: &self.active_refills,
+                            active_refills: Some(&self.active_refills),
                         };
                         match self
                             .do_refill_block_generic(
@@ -717,7 +742,12 @@ impl FileCacheBackend {
         let buf_len = buf.len();
 
         // Read from source directly into the mmap region (zero-copy into page cache).
-        let n = reader.read(source.as_ref(), offset, buf).await?;
+        let n = crate::download_gate::observe_fg_read(
+            source.as_ref(),
+            |n| *n as u64,
+            reader.read(source.as_ref(), offset, buf),
+        )
+        .await?;
         if n != buf_len {
             bail!(
                 "short refill read for cache_id={cache_id}, offset={offset}, got {n}, want {buf_len}"
@@ -848,9 +878,12 @@ impl FileCacheBackend {
                         .min(block_size)
                         .min(block_size_usize as u64) as usize;
                     if want > 0 {
-                        let existed = reader
-                            .read_bytes(source.as_ref(), block_start, want)
-                            .await?;
+                        let existed = crate::download_gate::observe_fg_read(
+                            source.as_ref(),
+                            |b| b.len() as u64,
+                            reader.read_bytes(source.as_ref(), block_start, want),
+                        )
+                        .await?;
                         let n = existed.len().min(block.len());
                         block[..n].copy_from_slice(&existed[..n]);
                     }
@@ -1225,11 +1258,10 @@ impl CachedFile {
             match entry.acquire_refill(block_id).await {
                 AcquireRefillResult::InCache => {}
                 AcquireRefillResult::ShouldLoad => {
-                    self.backend.active_refills.fetch_add(1, Ordering::Relaxed);
                     let guard = RefillGuard {
                         entry: entry.as_ref(),
                         block_id,
-                        active_refills: &self.backend.active_refills,
+                        active_refills: None,
                     };
                     match runs.last_mut() {
                         Some(last) if last.last().expect("non-empty run").0 + 1 == block_id => {

@@ -254,10 +254,10 @@ pub struct CommitArgs {
 
 impl CommitArgs {
     /// Backward-compatible constructor: wraps a [`VirtualFile`] in a
-    /// [`VirtualFileWriter`] with sequential (concurrency = 1) writes.
+    /// [`VirtualFileWriter`] sized for compaction with sequential (concurrency = 1) writes.
     pub fn new(as_file: Arc<dyn VirtualFile>) -> Self {
         Self {
-            writer: Arc::new(VirtualFileWriter::new(as_file)),
+            writer: Arc::new(VirtualFileWriter::for_compaction(as_file)),
             user_tag: None,
             uuid: None,
             parent_uuid: None,

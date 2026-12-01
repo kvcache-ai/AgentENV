@@ -12,7 +12,7 @@ use tracing::info;
 use super::service::{HoldNamespace, ImageCacheService};
 use crate::cfg::{AppConfig, ConfigManager};
 use crate::image::oci_image::ImageConversion;
-use crate::image::ImageResolutionMetadata;
+use crate::image::{ImageResolutionMetadata, ImageResult};
 use crate::types::RuntimeArtifactSet;
 use crate::types::SandboxId;
 
@@ -69,11 +69,12 @@ pub(crate) trait OverlaybdLayerStore: Send + Sync + std::fmt::Debug {
 
 #[async_trait]
 pub(crate) trait RuntimeImageRefs: Send + Sync + std::fmt::Debug {
-    async fn pin(&self, owner: RuntimeImageOwner, artifacts: RuntimeArtifactSet) -> Result<()>;
+    async fn pin(&self, owner: RuntimeImageOwner, artifacts: RuntimeArtifactSet)
+        -> ImageResult<()>;
 
     async fn unpin_best_effort(&self, owner: RuntimeImageOwner);
 
-    async fn reconcile_paused(&self, live_paused: &[SandboxId]) -> Result<()>;
+    async fn reconcile_paused(&self, live_paused: &[SandboxId]) -> ImageResult<()>;
 
     async fn maintain_running(&self, running: Vec<(SandboxId, RuntimeArtifactSet)>) -> Result<()>;
 }
@@ -168,7 +169,11 @@ impl OverlaybdLayerStore for ImageCacheStore {
 
 #[async_trait]
 impl RuntimeImageRefs for ImageCacheStore {
-    async fn pin(&self, owner: RuntimeImageOwner, artifacts: RuntimeArtifactSet) -> Result<()> {
+    async fn pin(
+        &self,
+        owner: RuntimeImageOwner,
+        artifacts: RuntimeArtifactSet,
+    ) -> ImageResult<()> {
         let (namespace, id) = owner_namespace(owner);
         self.cache
             .protect(
@@ -186,7 +191,7 @@ impl RuntimeImageRefs for ImageCacheStore {
             .await;
     }
 
-    async fn reconcile_paused(&self, live_paused: &[SandboxId]) -> Result<()> {
+    async fn reconcile_paused(&self, live_paused: &[SandboxId]) -> ImageResult<()> {
         let ids: Vec<String> = live_paused.iter().map(|id| id.to_string()).collect();
         self.cache
             .reconcile_namespace(HoldNamespace::Paused, &ids)

@@ -2271,6 +2271,36 @@ async fn test_close_seal_and_reopen_returns_readable_lower() {
 }
 
 #[tokio::test]
+async fn test_close_seal_onto_lowers_keeps_metadata_whole_or_empty() {
+    let vsize = 64 * 1024u64;
+    let lower_dir = TempDir::new().unwrap();
+    let lower: Arc<dyn VirtualFile> =
+        create_sealed_layer(&lower_dir, "lower", vsize, &[(0, 0x11)]).await;
+    let lower_stack = open_files_ro(std::slice::from_ref(&lower)).await.unwrap();
+
+    // Through stack_files the lowers carry their metadata, and so does every
+    // restacked stack: one entry per layer.
+    let stacked_dir = TempDir::new().unwrap();
+    let (_, _, upper) = create_lsmt_env(&stacked_dir, vsize).await;
+    let stacked = stack_files(&upper, &lower_stack, false).await.unwrap();
+    let (restacked, _) = stacked.close_seal_onto_lowers().await.unwrap();
+    assert_eq!(restacked.metadata.len(), restacked.layers.len());
+
+    // Lowers passed to open directly have none. The restacked stack must not
+    // carry the sealed layer's entry alone, or every later restack of it would
+    // keep a partial list.
+    let direct_dir = TempDir::new().unwrap();
+    let (data, index, upper) = create_lsmt_env(&direct_dir, vsize).await;
+    drop(upper);
+    let direct = LSMTFile::open(data, Some(index), lower_stack.index_view(), vec![lower])
+        .await
+        .unwrap();
+    let (restacked, _) = direct.close_seal_onto_lowers().await.unwrap();
+    assert_eq!(restacked.layers.len(), 2);
+    assert!(restacked.metadata.is_empty());
+}
+
+#[tokio::test]
 async fn test_update_vsize_after_write_preserves_close_seal_descriptor() {
     let temp_dir = TempDir::new().unwrap();
     let (f_data, _f_index, lsmt) = create_lsmt_env(&temp_dir, 8 * 1024).await;
@@ -3786,6 +3816,7 @@ async fn open_mapped_read_stacks(
         merged_ro_index,
         vsize,
         vec![Uuid::nil()],
+        Vec::new(),
         LSMTFileType::ReadOnly,
     );
 
@@ -4145,4 +4176,516 @@ async fn dense_export_rewrites_sparse_offsets_without_changing_logical_data() {
         .unwrap()
         .iter()
         .all(|b| *b == 0));
+}
+
+#[tokio::test]
+async fn test_virtual_file_writer_uses_write_bytes_at_for_owned_vec_buffers() {
+    use storage_util::CompactWriter;
+
+    struct WriteBytesProbe {
+        write_bytes_calls: AtomicUsize,
+        write_at_calls: AtomicUsize,
+        recorded: TokioMutex<Vec<(u64, Vec<u8>)>>,
+    }
+
+    #[async_trait]
+    impl VirtualFile for WriteBytesProbe {
+        async fn read_at(&self, _offset: u64, _len: usize) -> Result<Bytes> {
+            bail!("write-only")
+        }
+
+        async fn write_at(&self, offset: u64, data: &[u8]) -> Result<usize> {
+            self.write_at_calls.fetch_add(1, AtomicOrdering::SeqCst);
+            self.recorded.lock().await.push((offset, data.to_vec()));
+            Ok(data.len())
+        }
+
+        async fn write_bytes_at(&self, offset: u64, data: Bytes) -> Result<usize> {
+            self.write_bytes_calls.fetch_add(1, AtomicOrdering::SeqCst);
+            self.recorded.lock().await.push((offset, data.to_vec()));
+            Ok(data.len())
+        }
+
+        async fn size(&self) -> Result<u64> {
+            Ok(0)
+        }
+    }
+
+    let probe = Arc::new(WriteBytesProbe {
+        write_bytes_calls: AtomicUsize::new(0),
+        write_at_calls: AtomicUsize::new(0),
+        recorded: TokioMutex::new(Vec::new()),
+    });
+    let writer = VirtualFileWriter::with_buffer_size(probe.clone(), 8192);
+    let mut buf = writer.alloc_buffer().await.unwrap();
+    buf.as_mut().as_mut()[..4096].fill(0xAB);
+    writer.write(buf, 4096, 4096).await.unwrap();
+
+    assert_eq!(probe.write_bytes_calls.load(AtomicOrdering::SeqCst), 1);
+    assert_eq!(probe.write_at_calls.load(AtomicOrdering::SeqCst), 0);
+    let recorded = probe.recorded.lock().await;
+    assert_eq!(recorded.len(), 1);
+    assert_eq!(recorded[0].0, 4096);
+    assert_eq!(recorded[0].1.as_slice(), &[0xAB; 4096]);
+}
+
+async fn create_sealed_test_layer(
+    dir: &std::path::Path,
+    name: &str,
+    vsize: u64,
+    chunk_size: usize,
+    expected: &mut [u8],
+    blocks: impl IntoIterator<Item = (usize, u8)>,
+) -> std::path::PathBuf {
+    let data_path = dir.join(format!("{name}.data"));
+    let idx_path = dir.join(format!("{name}.index"));
+    let rw = create_file_rw(LayerInfo::new(
+        Arc::new(LocalFile::new(&data_path).unwrap()),
+        Some(Arc::new(LocalFile::new(&idx_path).unwrap())),
+        vsize,
+    ))
+    .await
+    .unwrap();
+    for (blk, fill) in blocks {
+        let payload = vec![fill; chunk_size];
+        let off = blk * chunk_size;
+        rw.write_at(off as u64, &payload).await.unwrap();
+        expected[off..off + chunk_size].copy_from_slice(&payload);
+    }
+    rw.close_seal().await.unwrap();
+    data_path
+}
+
+async fn assert_compacted_file_matches(out_path: &std::path::Path, expected: &[u8], context: &str) {
+    let compacted = LSMTReadOnlyFile::open(Arc::new(LocalFile::open_ro(out_path).unwrap()))
+        .await
+        .unwrap();
+    let actual = compacted.read_at(0, expected.len()).await.unwrap();
+    assert_eq!(actual.as_ref(), expected, "mismatch for {context}");
+}
+
+#[tokio::test]
+async fn test_compact_to_local_files_parallel_preserves_multichunk_data() {
+    let temp = TempDir::new().unwrap();
+    let chunk_size = 64 * 1024usize;
+    let total_blocks = 40usize; // 2.5 MiB spanning multiple 1 MiB and 256 KiB chunks
+    let vsize = (total_blocks * chunk_size) as u64;
+    let mut expected = vec![0u8; vsize as usize];
+    let mut layer_files: Vec<Arc<dyn VirtualFile>> = Vec::new();
+
+    for layer_idx in 0..4usize {
+        let blocks = (0..total_blocks)
+            .filter(|blk| blk % 4 == layer_idx || (layer_idx == 3 && blk % 7 == 0))
+            .map(|blk| (blk, ((layer_idx * 37 + blk) & 0xff) as u8));
+        let data_path = create_sealed_test_layer(
+            temp.path(),
+            &format!("src-{layer_idx}"),
+            vsize,
+            chunk_size,
+            &mut expected,
+            blocks,
+        )
+        .await;
+        layer_files.push(Arc::new(LocalFile::open_ro(&data_path).unwrap()));
+    }
+
+    for (name, buf_size) in [
+        ("default-256k", None),
+        ("custom-1m", Some(1024 * 1024usize)),
+        ("small-64k", Some(64 * 1024usize)),
+    ] {
+        let out_path = temp.path().join(format!("compacted-{name}.commit"));
+        let out_file: Arc<dyn VirtualFile> = Arc::new(LocalFile::new(&out_path).unwrap());
+        let mut args = match buf_size {
+            None => CommitArgs::new(out_file),
+            Some(size) => CommitArgs::from_writer(Arc::new(VirtualFileWriter::with_buffer_size(
+                out_file, size,
+            ))),
+        };
+        args.uuid = Some(Uuid::new_v4());
+        args.concurrency = 32;
+
+        merge_files_ro(&layer_files, args).await.unwrap();
+        assert_compacted_file_matches(&out_path, &expected, name).await;
+    }
+}
+
+#[tokio::test]
+async fn test_virtual_file_writer_orders_small_buffered_local_writes() {
+    use storage_util::CompactWriter;
+
+    struct DummyRemoteFile;
+
+    #[async_trait]
+    impl VirtualFile for DummyRemoteFile {
+        async fn read_at(&self, _offset: u64, _len: usize) -> Result<Bytes> {
+            bail!("write-only")
+        }
+
+        async fn write_at(&self, _offset: u64, data: &[u8]) -> Result<usize> {
+            Ok(data.len())
+        }
+
+        async fn size(&self) -> Result<u64> {
+            Ok(0)
+        }
+    }
+
+    let temp = TempDir::new().unwrap();
+    let local: Arc<dyn VirtualFile> =
+        Arc::new(LocalFile::new(temp.path().join("out.commit")).unwrap());
+    let default_writer = VirtualFileWriter::new(local.clone());
+    assert_eq!(default_writer.buffer_size(), 32 * 1024);
+    assert!(default_writer.requires_ordered_writes());
+
+    let compact_args = CommitArgs::new(local.clone());
+    assert_eq!(compact_args.writer.buffer_size(), 256 * 1024);
+    assert!(compact_args.writer.requires_ordered_writes());
+
+    let large_writer = VirtualFileWriter::with_buffer_size(local, 1024 * 1024);
+    assert!(!large_writer.requires_ordered_writes());
+
+    let remote_writer = VirtualFileWriter::new(Arc::new(DummyRemoteFile));
+    assert_eq!(remote_writer.buffer_size(), 32 * 1024);
+    assert!(!remote_writer.requires_ordered_writes());
+
+    let remote_compact_args = CommitArgs::new(Arc::new(DummyRemoteFile));
+    assert_eq!(remote_compact_args.writer.buffer_size(), 32 * 1024);
+    assert!(!remote_compact_args.writer.requires_ordered_writes());
+}
+
+#[tokio::test]
+async fn test_compact_to_unwraps_tar_and_switch_local_layers() {
+    use crate::backend::switch::new_switch_file;
+    use crate::backend::tar::{new_tar_file_adaptor, new_tar_file_create};
+    use crate::lsmt::file::helper::resolve_local_compact_layer;
+
+    async fn wrap_tar(src: &std::path::Path, tar_path: &std::path::Path) -> Arc<dyn VirtualFile> {
+        let raw_bytes = std::fs::read(src).unwrap();
+        let tar_backing: Arc<dyn VirtualFile> = Arc::new(LocalFile::new(tar_path).unwrap());
+        let tar_writer = new_tar_file_create(tar_backing).await.unwrap();
+        tar_writer.write_at(0, &raw_bytes).await.unwrap();
+        tar_writer.close().await.unwrap();
+        new_tar_file_adaptor(Arc::new(LocalFile::open_ro(tar_path).unwrap()))
+            .await
+            .unwrap()
+    }
+
+    let temp = TempDir::new().unwrap();
+    let chunk_size = 64 * 1024usize;
+    let total_blocks = 24usize; // 1.5 MiB spanning multiple 256 KiB chunks
+    let vsize = (total_blocks * chunk_size) as u64;
+    let mut expected = vec![0u8; vsize as usize];
+    let mut wrapped_layers: Vec<Arc<dyn VirtualFile>> = Vec::new();
+
+    for layer_idx in 0..4usize {
+        let blocks = (0..total_blocks)
+            .filter(|blk| blk % 4 == layer_idx || (layer_idx == 3 && blk % 5 == 0))
+            .map(|blk| (blk, ((layer_idx * 53 + blk) & 0xff) as u8));
+        let data_path = create_sealed_test_layer(
+            temp.path(),
+            &format!("src-{layer_idx}"),
+            vsize,
+            chunk_size,
+            &mut expected,
+            blocks,
+        )
+        .await;
+
+        let wrapped: Arc<dyn VirtualFile> = match layer_idx {
+            0 => Arc::new(LocalFile::open_ro(&data_path).unwrap()),
+            1 => wrap_tar(&data_path, &temp.path().join("src-1.tar")).await,
+            2 => {
+                let local: Arc<dyn VirtualFile> = Arc::new(LocalFile::open_ro(&data_path).unwrap());
+                new_switch_file(local, true, None).await.unwrap()
+            }
+            // Exact ImageFile::open_ro_file stack: SwitchFile(TarFile(LocalFile))
+            _ => {
+                let tar = wrap_tar(&data_path, &temp.path().join("src-3.tar")).await;
+                new_switch_file(tar, true, None).await.unwrap()
+            }
+        };
+
+        assert!(
+            resolve_local_compact_layer(&wrapped).await.is_some(),
+            "layer {layer_idx} should unwrap to a LocalCompactLayer"
+        );
+        wrapped_layers.push(wrapped);
+    }
+
+    let out_path = temp.path().join("compacted-wrapped.commit");
+    let mut args = CommitArgs::new(Arc::new(LocalFile::new(&out_path).unwrap()));
+    args.uuid = Some(Uuid::new_v4());
+    args.concurrency = 32;
+
+    merge_files_ro(&wrapped_layers, args).await.unwrap();
+    assert_compacted_file_matches(&out_path, &expected, "wrapped-layers").await;
+}
+
+#[tokio::test]
+async fn test_compact_to_mixed_local_and_async_layers_caps_local_reads() {
+    use crate::lsmt::file::helper::{LOCAL_COMPACT_READ_HOOK, MAX_LOCAL_COMPACT_READ_CONCURRENCY};
+    use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+    use std::time::Duration;
+
+    struct OpaqueAsyncFile {
+        inner: Arc<dyn VirtualFile>,
+        read_calls: Arc<AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl VirtualFile for OpaqueAsyncFile {
+        async fn read_at(&self, offset: u64, len: usize) -> Result<Bytes> {
+            self.read_calls.fetch_add(1, AtomicOrdering::AcqRel);
+            self.inner.read_at(offset, len).await
+        }
+
+        async fn read_at_into(&self, offset: u64, dst: &mut [u8]) -> Result<usize> {
+            self.read_calls.fetch_add(1, AtomicOrdering::AcqRel);
+            self.inner.read_at_into(offset, dst).await
+        }
+
+        async fn write_at(&self, offset: u64, data: &[u8]) -> Result<usize> {
+            self.inner.write_at(offset, data).await
+        }
+
+        async fn size(&self) -> Result<u64> {
+            self.inner.size().await
+        }
+    }
+
+    struct ResetHook;
+    impl Drop for ResetHook {
+        fn drop(&mut self) {
+            if let Some(slot) = LOCAL_COMPACT_READ_HOOK.get() {
+                *slot.lock().unwrap() = None;
+            }
+        }
+    }
+
+    let temp = TempDir::new().unwrap();
+    let chunk_size = 256 * 1024usize;
+    let local_chunks = 24usize; // > MAX_LOCAL_COMPACT_READ_CONCURRENCY (16)
+    let async_chunks = 4usize;
+    let total_chunks = local_chunks + async_chunks;
+    let vsize = (total_chunks * chunk_size) as u64;
+    let mut expected = vec![0u8; vsize as usize];
+
+    let local_path = create_sealed_test_layer(
+        temp.path(),
+        "mixed-local",
+        vsize,
+        chunk_size,
+        &mut expected,
+        (0..local_chunks).map(|i| (i, ((i * 17 + 3) & 0xff) as u8)),
+    )
+    .await;
+    let async_path = create_sealed_test_layer(
+        temp.path(),
+        "mixed-async",
+        vsize,
+        chunk_size,
+        &mut expected,
+        (local_chunks..total_chunks).map(|i| (i, ((i * 29 + 11) & 0xff) as u8)),
+    )
+    .await;
+
+    let opaque_reads = Arc::new(AtomicUsize::new(0));
+    let layers: Vec<Arc<dyn VirtualFile>> = vec![
+        Arc::new(LocalFile::open_ro(&local_path).unwrap()),
+        Arc::new(OpaqueAsyncFile {
+            inner: Arc::new(LocalFile::open_ro(&async_path).unwrap()),
+            read_calls: Arc::clone(&opaque_reads),
+        }),
+    ];
+
+    let dir_prefix = temp.path().to_path_buf();
+    let (calls, active, peak) = (
+        Arc::new(AtomicUsize::new(0)),
+        Arc::new(AtomicUsize::new(0)),
+        Arc::new(AtomicUsize::new(0)),
+    );
+    let (c, a, p) = (Arc::clone(&calls), Arc::clone(&active), Arc::clone(&peak));
+    *LOCAL_COMPACT_READ_HOOK
+        .get_or_init(|| std::sync::Mutex::new(None))
+        .lock()
+        .unwrap() = Some(Arc::new(move |path, enter| {
+        if !path.starts_with(&dir_prefix) {
+            return;
+        }
+        if enter {
+            c.fetch_add(1, AtomicOrdering::AcqRel);
+            let cur = a.fetch_add(1, AtomicOrdering::AcqRel) + 1;
+            p.fetch_max(cur, AtomicOrdering::AcqRel);
+            std::thread::sleep(Duration::from_millis(20));
+        } else {
+            a.fetch_sub(1, AtomicOrdering::AcqRel);
+        }
+    }));
+    let _reset = ResetHook;
+
+    let out_path = temp.path().join("compacted-mixed.commit");
+    let mut args = CommitArgs::new(Arc::new(LocalFile::new(&out_path).unwrap()));
+    args.uuid = Some(Uuid::new_v4());
+    args.concurrency = 32;
+
+    merge_files_ro(&layers, args).await.unwrap();
+
+    assert_eq!(calls.load(AtomicOrdering::Acquire), local_chunks);
+    let observed_peak = peak.load(AtomicOrdering::Acquire);
+    assert!(
+        observed_peak > 1 && observed_peak <= MAX_LOCAL_COMPACT_READ_CONCURRENCY,
+        "mixed-stack local blocking reads must run in parallel and stay <= {MAX_LOCAL_COMPACT_READ_CONCURRENCY} (observed peak={observed_peak})"
+    );
+    assert!(opaque_reads.load(AtomicOrdering::Acquire) >= async_chunks);
+    assert_compacted_file_matches(&out_path, &expected, "mixed-layers").await;
+}
+
+#[test]
+fn test_compact_to_ordered_local_writes_succeed_with_single_blocking_thread() {
+    use std::time::Duration;
+
+    tokio::runtime::Builder::new_current_thread()
+        .max_blocking_threads(1)
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(async {
+            let temp = TempDir::new().unwrap();
+            let (chunk_size, total_chunks) = (256 * 1024usize, 8usize);
+            let vsize = (total_chunks * chunk_size) as u64;
+            let mut expected = vec![0u8; vsize as usize];
+            let mut layers: Vec<Arc<dyn VirtualFile>> = Vec::new();
+            for layer_idx in 0..2usize {
+                let data_path = create_sealed_test_layer(
+                    temp.path(),
+                    &format!("single-pool-{layer_idx}"),
+                    vsize,
+                    chunk_size,
+                    &mut expected,
+                    (0..total_chunks)
+                        .filter(|i| i % 2 == layer_idx)
+                        .map(|i| (i, ((layer_idx * 41 + i * 7 + 5) & 0xff) as u8)),
+                )
+                .await;
+                layers.push(Arc::new(LocalFile::open_ro(&data_path).unwrap()));
+            }
+            let out_path = temp.path().join("compacted-single-pool.commit");
+            let mut args = CommitArgs::new(Arc::new(LocalFile::new(&out_path).unwrap()));
+            args.uuid = Some(Uuid::new_v4());
+            args.concurrency = 16;
+
+            tokio::time::timeout(Duration::from_secs(5), merge_files_ro(&layers, args))
+                .await
+                .expect("compaction deadlocked with max_blocking_threads(1)")
+                .unwrap();
+            assert_compacted_file_matches(&out_path, &expected, "single-blocking-thread").await;
+        });
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_compact_to_ordered_local_write_cancellation_stops_queued_chunks() {
+    use crate::lsmt::file::helper::{OrderedWriteEvent, ORDERED_LOCAL_WRITE_HOOK};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering as AtomicOrdering};
+    use std::time::Duration;
+
+    struct ResetWriteHook;
+    impl Drop for ResetWriteHook {
+        fn drop(&mut self) {
+            if let Some(slot) = ORDERED_LOCAL_WRITE_HOOK.get() {
+                *slot.lock().unwrap() = None;
+            }
+        }
+    }
+
+    let temp = TempDir::new().unwrap();
+    let (chunk_size, total_chunks) = (256 * 1024usize, 24usize);
+    let vsize = (total_chunks * chunk_size) as u64;
+    let mut expected = vec![0u8; vsize as usize];
+    let src_path = create_sealed_test_layer(
+        temp.path(),
+        "cancel-src",
+        vsize,
+        chunk_size,
+        &mut expected,
+        (0..total_chunks).map(|i| (i, ((i * 19 + 7) & 0xff) as u8)),
+    )
+    .await;
+    let layers: Vec<Arc<dyn VirtualFile>> = vec![Arc::new(LocalFile::open_ro(&src_path).unwrap())];
+    let out_path = temp.path().join("compacted-cancel.commit");
+    let expected_out = out_path.clone();
+
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let queued = Arc::new(tokio::sync::Notify::new());
+    let exited = Arc::new(tokio::sync::Notify::new());
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let release_rx = std::sync::Mutex::new(release_rx);
+    let (enqueued, paused, cancelled, after_cancel) = (
+        Arc::new(AtomicUsize::new(0)),
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(AtomicUsize::new(0)),
+    );
+    let (en, qu, ex, eq, pa, ca, ac) = (
+        Arc::clone(&entered),
+        Arc::clone(&queued),
+        Arc::clone(&exited),
+        Arc::clone(&enqueued),
+        Arc::clone(&paused),
+        Arc::clone(&cancelled),
+        Arc::clone(&after_cancel),
+    );
+    *ORDERED_LOCAL_WRITE_HOOK
+        .get_or_init(|| std::sync::Mutex::new(None))
+        .lock()
+        .unwrap() = Some(Arc::new(move |path, event| {
+        if path != expected_out {
+            return;
+        }
+        match event {
+            OrderedWriteEvent::Enqueued => {
+                if eq.fetch_add(1, AtomicOrdering::AcqRel) + 1 == 2 {
+                    qu.notify_one();
+                }
+            }
+            OrderedWriteEvent::Written => {
+                if ca.load(AtomicOrdering::Acquire) {
+                    ac.fetch_add(1, AtomicOrdering::AcqRel);
+                } else if !pa.swap(true, AtomicOrdering::AcqRel) {
+                    en.notify_one();
+                    let _ = release_rx.lock().unwrap().recv();
+                }
+            }
+            OrderedWriteEvent::Exited => ex.notify_one(),
+        }
+    }));
+    let _reset = ResetWriteHook;
+
+    let mut args = CommitArgs::new(Arc::new(LocalFile::new(&out_path).unwrap()));
+    args.uuid = Some(Uuid::new_v4());
+    args.concurrency = 16;
+
+    let compact_task = tokio::spawn(async move { merge_files_ro(&layers, args).await });
+    tokio::time::timeout(Duration::from_secs(5), entered.notified())
+        .await
+        .expect("timed out waiting for ordered write thread");
+    tokio::time::timeout(Duration::from_secs(5), queued.notified())
+        .await
+        .expect("timed out waiting for queued chunk before cancellation");
+
+    compact_task.abort();
+    assert!(
+        compact_task.await.unwrap_err().is_cancelled(),
+        "aborted compaction task must report cancellation"
+    );
+    cancelled.store(true, AtomicOrdering::Release);
+    let _ = release_tx.send(());
+
+    tokio::time::timeout(Duration::from_secs(5), exited.notified())
+        .await
+        .expect("timed out waiting for ordered write thread to exit");
+    assert!(paused.load(AtomicOrdering::Acquire));
+    assert!(enqueued.load(AtomicOrdering::Acquire) >= 2);
+    assert_eq!(after_cancel.load(AtomicOrdering::Acquire), 0);
+    assert!(std::fs::metadata(&out_path).unwrap().len() < vsize);
 }

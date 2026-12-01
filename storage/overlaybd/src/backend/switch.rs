@@ -71,6 +71,10 @@ impl SwitchFile {
         self.m_filepath.read().await.clone()
     }
 
+    pub(crate) async fn local_file(&self) -> Option<Arc<dyn VirtualFile>> {
+        self.m_local_file.read().await.clone()
+    }
+
     /// Mark this switch file as a local file, all later IO will goto local.
     pub async fn set_switch_file(&self, filepath: impl AsRef<Path>) -> Result<()> {
         let path = filepath.as_ref();
@@ -112,6 +116,10 @@ pub async fn new_switch_file(
 
 #[async_trait]
 impl VirtualFile for SwitchFile {
+    fn as_any(&self) -> Option<&dyn std::any::Any> {
+        Some(self)
+    }
+
     async fn read_at(&self, offset: u64, len: usize) -> Result<Bytes> {
         self.current_file().await?.read_at(offset, len).await
     }

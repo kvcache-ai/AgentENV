@@ -449,6 +449,10 @@ impl VirtualFile for OssFile {
         *self.size_cache.lock().await = Some(size);
         Ok(size)
     }
+
+    fn remote_qos_domain(&self) -> Option<crate::download_gate::QosDomain> {
+        Some(crate::download_gate::QosDomain::Oss)
+    }
 }
 
 /// Stream `path` into `key`, in parts of `part_size` with `concurrency` of them

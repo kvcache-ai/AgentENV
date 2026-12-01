@@ -18,15 +18,19 @@
 //! cached file when it runs.
 
 use crate::config::DownloadConfig;
+use crate::download_gate::{
+    global_qos, QosController, QosDomain, QosPermit, QosTier, EVAL_INTERVAL,
+};
 use crate::io::virtual_file::VirtualFile;
-use anyhow::{anyhow, bail, Result};
+use crate::metrics::RemoteReadStatus;
+use anyhow::{bail, Result};
 use dashmap::DashMap;
 use std::collections::{HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use thiserror::Error;
-use tokio::sync::{Mutex, Semaphore};
+use tokio::sync::{Mutex, Notify, OwnedSemaphorePermit, Semaphore};
 use tokio::task::JoinSet;
 
 use super::full_file_cache::cache_pool::FileCacheBackend;
@@ -122,43 +126,230 @@ impl<T> FairReadyQueue<T> {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Unified priority-aware chunk admission pool
+// ---------------------------------------------------------------------------
+
+struct AdmissionSlotState {
+    inflight: usize,
+    /// Startup tasks currently blocked specifically on `inflight >= max_inflight`
+    /// (never counted when blocked on their own QoS cooldown cap).
+    startup_slot_waiters: usize,
+    closed: bool,
+}
+
+enum TrySlot {
+    Admitted(ChunkPermit),
+    BlockedOnSlot,
+    BlockedOnQos,
+    Closed,
+}
+
+/// Combines the per-scheduler scratch-memory cap (`max_inflight` concurrent
+/// chunks) with the process-wide adaptive [`QosController`] in a single
+/// non-blocking admission step: parked tasks hold no scratch slot, `Startup`
+/// preempts `Background` when waiting on scratch slots, and drops wake waiters
+/// via [`Notify`].
+pub(crate) struct ChunkAdmissionPool {
+    max_inflight: usize,
+    qos: Arc<QosController>,
+    state: parking_lot::Mutex<AdmissionSlotState>,
+    startup_notify: Notify,
+    bg_notify: Notify,
+}
+
+pub(crate) struct ChunkPermit {
+    pool: Arc<ChunkAdmissionPool>,
+    qos_permit: Option<QosPermit>,
+}
+
+impl Drop for ChunkPermit {
+    fn drop(&mut self) {
+        // Release the QoS tier slot first so woken waiters see both budgets free.
+        drop(self.qos_permit.take());
+        let has_startup_waiters = {
+            let mut state = self.pool.state.lock();
+            state.inflight = state.inflight.saturating_sub(1);
+            state.startup_slot_waiters > 0
+        };
+        if has_startup_waiters {
+            self.pool.startup_notify.notify_waiters();
+        }
+        self.pool.bg_notify.notify_waiters();
+    }
+}
+
+struct StartupSlotWaiterGuard<'a> {
+    pool: &'a ChunkAdmissionPool,
+    registered: bool,
+}
+
+impl StartupSlotWaiterGuard<'_> {
+    fn set(&mut self, waiting_for_slot: bool) {
+        if self.registered == waiting_for_slot {
+            return;
+        }
+        let wake_bg = {
+            let mut state = self.pool.state.lock();
+            if waiting_for_slot {
+                state.startup_slot_waiters += 1;
+                false
+            } else {
+                state.startup_slot_waiters = state.startup_slot_waiters.saturating_sub(1);
+                state.startup_slot_waiters == 0
+            }
+        };
+        self.registered = waiting_for_slot;
+        if wake_bg {
+            self.pool.bg_notify.notify_waiters();
+        }
+    }
+}
+
+impl Drop for StartupSlotWaiterGuard<'_> {
+    fn drop(&mut self) {
+        self.set(false);
+    }
+}
+
+impl ChunkAdmissionPool {
+    fn new(max_inflight: usize, qos: Arc<QosController>) -> Arc<Self> {
+        Arc::new(Self {
+            max_inflight: max_inflight.max(1),
+            qos,
+            state: parking_lot::Mutex::new(AdmissionSlotState {
+                inflight: 0,
+                startup_slot_waiters: 0,
+                closed: false,
+            }),
+            startup_notify: Notify::new(),
+            bg_notify: Notify::new(),
+        })
+    }
+
+    pub(crate) async fn acquire(
+        self: &Arc<Self>,
+        domain: QosDomain,
+        tier: QosTier,
+        running: &AtomicBool,
+    ) -> Option<ChunkPermit> {
+        let wait_start = Instant::now();
+        let mut waited = false;
+        let pool_notify = match tier {
+            QosTier::Startup => &self.startup_notify,
+            QosTier::Background => &self.bg_notify,
+        };
+        let qos_notify = self.qos.tier_notify(&domain, tier);
+        let mut startup_waiter = StartupSlotWaiterGuard {
+            pool: self,
+            registered: false,
+        };
+
+        loop {
+            let pool_fut = pool_notify.notified();
+            let qos_fut = qos_notify.notified();
+            tokio::pin!(pool_fut);
+            tokio::pin!(qos_fut);
+            pool_fut.as_mut().enable();
+            qos_fut.as_mut().enable();
+
+            if !running.load(Ordering::Acquire) {
+                return None;
+            }
+            match self.try_acquire(&domain, tier) {
+                TrySlot::Admitted(permit) => {
+                    startup_waiter.set(false);
+                    if waited {
+                        self.qos
+                            .record_gate_wait(&domain, tier, wait_start.elapsed());
+                    }
+                    return Some(permit);
+                }
+                TrySlot::Closed => return None,
+                TrySlot::BlockedOnSlot => {
+                    if tier == QosTier::Startup {
+                        startup_waiter.set(true);
+                    }
+                }
+                TrySlot::BlockedOnQos => {
+                    startup_waiter.set(false);
+                }
+            }
+
+            waited = true;
+            tokio::select! {
+                _ = &mut pool_fut => {}
+                _ = &mut qos_fut => {}
+                _ = tokio::time::sleep(EVAL_INTERVAL) => {}
+            }
+        }
+    }
+
+    fn try_acquire(self: &Arc<Self>, domain: &QosDomain, tier: QosTier) -> TrySlot {
+        let mut state = self.state.lock();
+        if state.closed {
+            return TrySlot::Closed;
+        }
+        if state.inflight >= self.max_inflight {
+            return TrySlot::BlockedOnSlot;
+        }
+        if tier == QosTier::Background && state.startup_slot_waiters > 0 {
+            return TrySlot::BlockedOnSlot;
+        }
+        let Some(qos_permit) = self.qos.try_admit(domain, tier, self.max_inflight) else {
+            return TrySlot::BlockedOnQos;
+        };
+        state.inflight += 1;
+        drop(state);
+        TrySlot::Admitted(ChunkPermit {
+            pool: Arc::clone(self),
+            qos_permit: Some(qos_permit),
+        })
+    }
+
+    pub(crate) fn report_remote_status(&self, domain: &QosDomain, status: RemoteReadStatus) {
+        self.qos.report_remote_status(domain, status);
+    }
+
+    fn close(&self) {
+        self.state.lock().closed = true;
+        self.startup_notify.notify_waiters();
+        self.bg_notify.notify_waiters();
+    }
+}
+
 pub(crate) struct BkDownloadScheduler {
     /// Registered tasks by cache_id; also the dedup map. A finished task only
     /// removes its own entry (pointer identity), never a newer registration.
     tasks: DashMap<String, Arc<BkDownloadTask>>,
     ready: StdMutex<FairReadyQueue<Arc<BkDownloadTask>>>,
-    ready_notify: tokio::sync::Notify,
+    ready_notify: Notify,
     /// Registered startup pack prefetches by task key (immutable pack
-    /// identity). Startup tasks are dispatched ahead of background tasks.
+    /// identity). Startup tasks run in their own `startup_slots` pool ahead
+    /// of background tasks and never wait on background `file_slots`.
     startup_tasks: DashMap<String, Arc<StartupPackTask>>,
     startup_ready: StdMutex<VecDeque<Arc<StartupPackTask>>>,
-    /// Cap on concurrently running startup pack tasks, carved out of the
-    /// file-slot budget so background tasks keep guaranteed progress.
+    /// Dedicated cap on concurrently running startup pack tasks.
     startup_slots: Arc<Semaphore>,
-    /// Startup packs queued for dispatch but not yet running (the signal
-    /// background tasks yield to at chunk boundaries). Counted rather than
-    /// derived from the queue: a task popped by the dispatcher but still
-    /// waiting for a file slot must keep backgrounds yielding.
-    startup_waiting: AtomicUsize,
     /// Fired whenever any pending-import set changes (registered, frames
     /// landed, task torn down). Background tasks that found only pending
     /// holes park on this.
-    pending_notify: Arc<tokio::sync::Notify>,
+    pending_notify: Arc<Notify>,
     /// Set once submission closes; checked together with `tasks` insertion so
     /// a submit racing shutdown either registers before the drain or fails.
     closed: StdMutex<bool>,
     running: Arc<AtomicBool>,
-    shutdown_notify: tokio::sync::Notify,
+    shutdown_notify: Notify,
     /// Live futures owned by the scheduler (dispatcher + timers + runs);
     /// shutdown waits for this to reach zero.
     active: AtomicUsize,
-    idle_notify: tokio::sync::Notify,
-    /// Cap on concurrently running layer tasks.
+    idle_notify: Notify,
+    /// Cap on concurrently running background-download layer tasks.
     file_slots: Arc<Semaphore>,
-    /// Cap on in-flight download chunks across all tasks; bounds total
-    /// scratch memory to `max_inflight_blocks` × the per-task download chunk
-    /// size (`download.blockSize`).
-    block_slots: Arc<Semaphore>,
+    /// Unified chunk admission pool bounding in-flight scratch memory to
+    /// `max_inflight_blocks × download.blockSize` while enforcing adaptive
+    /// QoS and `Startup > Background` priority.
+    admission: Arc<ChunkAdmissionPool>,
     max_inflight_blocks: usize,
     /// Global `download.blockSize` at scheduler creation. Per-image chunk
     /// overrides larger than this are clamped to it, so the scratch budget
@@ -183,26 +374,27 @@ impl BkDownloadScheduler {
         chunk_size: u32,
         hedge_timeout: Duration,
     ) -> Arc<Self> {
+        let max_inflight_blocks = max_inflight_blocks.max(1);
         let scheduler = Arc::new(Self {
             tasks: DashMap::new(),
             ready: StdMutex::new(FairReadyQueue::default()),
-            ready_notify: tokio::sync::Notify::new(),
+            ready_notify: Notify::new(),
             startup_tasks: DashMap::new(),
             startup_ready: StdMutex::new(VecDeque::new()),
-            // At most a quarter of the file budget runs startup packs, so
-            // regular downloads keep at least three quarters (and always one
-            // slot when the budget is 1).
+            // Dedicated startup-pack task slots: at most a quarter of the
+            // file budget (minimum 1), independent of background `file_slots`
+            // so saturated background downloads can never block startup
+            // dispatch. Scratch memory remains bounded by `admission`.
             startup_slots: Arc::new(Semaphore::new((max_concurrent_files.max(1) / 4).max(1))),
-            startup_waiting: AtomicUsize::new(0),
-            pending_notify: Arc::new(tokio::sync::Notify::new()),
+            pending_notify: Arc::new(Notify::new()),
             closed: StdMutex::new(false),
             running: Arc::new(AtomicBool::new(true)),
-            shutdown_notify: tokio::sync::Notify::new(),
+            shutdown_notify: Notify::new(),
             active: AtomicUsize::new(0),
-            idle_notify: tokio::sync::Notify::new(),
+            idle_notify: Notify::new(),
             file_slots: Arc::new(Semaphore::new(max_concurrent_files.max(1))),
-            block_slots: Arc::new(Semaphore::new(max_inflight_blocks.max(1))),
-            max_inflight_blocks: max_inflight_blocks.max(1),
+            admission: ChunkAdmissionPool::new(max_inflight_blocks, global_qos()),
+            max_inflight_blocks,
             chunk_size,
             hedge_timeout,
             override_mismatch_warned: AtomicBool::new(false),
@@ -327,7 +519,6 @@ impl BkDownloadScheduler {
                     let task = StartupPackTask::new(submission);
                     slot.insert(task.clone());
                     self.startup_ready.lock().unwrap().push_back(task);
-                    self.startup_waiting.fetch_add(1, Ordering::AcqRel);
                     self.ready_notify.notify_one();
                 }
             }
@@ -335,7 +526,6 @@ impl BkDownloadScheduler {
                 let task = StartupPackTask::new(submission);
                 slot.insert(task.clone());
                 self.startup_ready.lock().unwrap().push_back(task);
-                self.startup_waiting.fetch_add(1, Ordering::AcqRel);
                 self.ready_notify.notify_one();
             }
         }
@@ -346,18 +536,12 @@ impl BkDownloadScheduler {
         })
     }
 
-    /// True when a startup pack is queued for dispatch. Running background
-    /// tasks check this at chunk boundaries and yield their file slot.
-    fn startup_waiting(&self) -> bool {
-        self.startup_waiting.load(Ordering::Acquire) > 0
-    }
-
     pub(crate) fn running(&self) -> &Arc<AtomicBool> {
         &self.running
     }
 
-    pub(crate) fn block_slots(&self) -> &Arc<Semaphore> {
-        &self.block_slots
+    pub(crate) fn admission(&self) -> &Arc<ChunkAdmissionPool> {
+        &self.admission
     }
 
     /// Timer phase: wait for sandbox readiness and the configured delay
@@ -450,8 +634,8 @@ impl BkDownloadScheduler {
         *closed = true;
         self.running.store(false, Ordering::Release);
         self.file_slots.close();
-        self.block_slots.close();
         self.startup_slots.close();
+        self.admission.close();
         self.ready_notify.notify_waiters();
         self.pending_notify.notify_waiters();
         self.shutdown_notify.notify_waiters();
@@ -559,15 +743,7 @@ impl Drop for StartupPackHandle {
             if !task.is_terminal() {
                 task.cancel();
                 let mut ready = self.scheduler.startup_ready.lock().unwrap();
-                let before = ready.len();
                 ready.retain(|queued| !Arc::ptr_eq(queued, &task));
-                let removed = before - ready.len();
-                drop(ready);
-                if removed > 0 {
-                    self.scheduler
-                        .startup_waiting
-                        .fetch_sub(removed, Ordering::AcqRel);
-                }
             }
             self.scheduler
                 .startup_tasks
@@ -597,8 +773,7 @@ struct RunGuard {
 }
 
 impl RunGuard {
-    /// Keep the registration and the active count: used when the task is
-    /// requeued (pending-import wait or startup yield) instead of finished.
+    /// Keep the registration and the active count when requeued to wait on pending imports.
     fn defuse(mut self) -> Arc<BkDownloadTask> {
         self.armed = false;
         self.task.clone()
@@ -616,6 +791,19 @@ impl Drop for RunGuard {
     }
 }
 
+/// Drops a semaphore permit before waking `dispatch_loop` via `ready_notify`, even on panic/abort.
+struct SlotNotifyGuard {
+    permit: Option<OwnedSemaphorePermit>,
+    scheduler: Arc<BkDownloadScheduler>,
+}
+
+impl Drop for SlotNotifyGuard {
+    fn drop(&mut self) {
+        drop(self.permit.take());
+        self.scheduler.ready_notify.notify_one();
+    }
+}
+
 /// How a background task's run ended.
 enum RunOutcome {
     /// Complete (or terminally failed): deregister.
@@ -623,8 +811,6 @@ enum RunOutcome {
     /// Only pending-import holes remain: park until pending imports change,
     /// then requeue. Registration is kept.
     WaitPending,
-    /// A startup pack is queued: yield the file slot and requeue.
-    YieldStartup,
 }
 
 async fn dispatch_loop(scheduler: Arc<BkDownloadScheduler>) {
@@ -644,115 +830,114 @@ async fn dispatch_loop(scheduler: Arc<BkDownloadScheduler>) {
             break;
         }
 
-        // Startup packs dispatch ahead of background downloads.
-        let startup = scheduler.startup_ready.lock().unwrap().pop_front();
-        if let Some(task) = startup {
+        // Arm `ready_notify` BEFORE draining either queue so a concurrent
+        // submission or slot release cannot be missed before we park.
+        let notified = scheduler.ready_notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+
+        let mut dispatched = false;
+
+        // 1. Startup packs dispatch ahead of background downloads into their
+        //    own `startup_slots` pool, so saturated background `file_slots`
+        //    never delay a resume prefetch.
+        while scheduler.running.load(Ordering::Acquire) {
+            let Ok(startup_permit) = scheduler.startup_slots.clone().try_acquire_owned() else {
+                break;
+            };
+            let task = scheduler.startup_ready.lock().unwrap().pop_front();
+            let Some(task) = task else {
+                drop(startup_permit);
+                break;
+            };
             if task.fail_if_past_deadline() {
-                scheduler.startup_waiting.fetch_sub(1, Ordering::AcqRel);
+                drop(startup_permit);
                 continue;
             }
-            let startup_permit = tokio::select! {
-                permit = scheduler.startup_slots.clone().acquire_owned() => {
-                    match permit {
-                        Ok(permit) => permit,
-                        Err(_) => break,
-                    }
-                }
-                _ = scheduler.shutdown_notify.notified() => break,
-            };
-            let file_permit = tokio::select! {
-                permit = scheduler.file_slots.clone().acquire_owned() => {
-                    match permit {
-                        Ok(permit) => permit,
-                        Err(_) => break,
-                    }
-                }
-                _ = scheduler.shutdown_notify.notified() => break,
-            };
-            if !scheduler.running.load(Ordering::Acquire) {
-                break;
-            }
-            // The task is about to run: it no longer needs backgrounds to
-            // yield a slot.
-            scheduler.startup_waiting.fetch_sub(1, Ordering::AcqRel);
             scheduler.active.fetch_add(1, Ordering::AcqRel);
             let runner = scheduler.clone();
+            let slot_guard = SlotNotifyGuard {
+                permit: Some(startup_permit),
+                scheduler: runner.clone(),
+            };
             runs.spawn(async move {
-                let _startup_permit = startup_permit;
-                let _file_permit = file_permit;
+                let _slot_guard = slot_guard;
                 run_startup_pack_task(&task, &runner).await;
                 runner.active.fetch_sub(1, Ordering::AcqRel);
                 runner.idle_notify.notify_waiters();
             });
-            continue;
+            dispatched = true;
         }
 
-        let task = {
-            let notified = scheduler.ready_notify.notified();
-            tokio::pin!(notified);
-            notified.as_mut().enable();
+        // 2. Background downloads use `file_slots` without ever blocking the
+        //    dispatcher loop (so a newly queued startup pack is picked up on
+        //    the next wake immediately).
+        while scheduler.running.load(Ordering::Acquire) {
+            let Ok(file_permit) = scheduler.file_slots.clone().try_acquire_owned() else {
+                break;
+            };
             let task = scheduler.ready.lock().unwrap().pop();
-            match task {
-                Some(task) => task,
-                None => {
-                    notified.await;
-                    continue;
-                }
-            }
-        };
-        let permit = tokio::select! {
-            permit = scheduler.file_slots.clone().acquire_owned() => {
-                match permit {
-                    Ok(permit) => permit,
-                    Err(_) => break,
-                }
-            }
-            _ = scheduler.shutdown_notify.notified() => break,
-        };
-        if !scheduler.running.load(Ordering::Acquire) {
-            // Shutdown clears the registry itself; nothing to clean up.
-            break;
-        }
-        scheduler.active.fetch_add(1, Ordering::AcqRel);
-        // Construct the guard before spawn: dropping an unpolled future must
-        // still balance `active` and remove this registration.
-        let guard = RunGuard {
-            scheduler: scheduler.clone(),
-            task,
-            armed: true,
-        };
-        runs.spawn(async move {
-            let _permit = permit;
-            let outcome = run_task(&guard.task, &guard.scheduler).await;
-            match outcome {
-                RunOutcome::Done => {}
-                RunOutcome::WaitPending | RunOutcome::YieldStartup => {
-                    let scheduler = guard.scheduler.clone();
-                    let task = guard.defuse();
-                    scheduler.active.fetch_add(1, Ordering::AcqRel);
-                    tokio::spawn(async move {
-                        if matches!(outcome, RunOutcome::WaitPending) {
+            let Some(task) = task else {
+                drop(file_permit);
+                break;
+            };
+            scheduler.active.fetch_add(1, Ordering::AcqRel);
+            // Construct both guards before spawn: dropping an unpolled future
+            // must still release the slot, balance `active`, and remove this
+            // registration.
+            let slot_guard = SlotNotifyGuard {
+                permit: Some(file_permit),
+                scheduler: scheduler.clone(),
+            };
+            let guard = RunGuard {
+                scheduler: scheduler.clone(),
+                task,
+                armed: true,
+            };
+            runs.spawn(async move {
+                let _slot_guard = slot_guard;
+                let outcome = run_task(&guard.task, &guard.scheduler).await;
+                match outcome {
+                    RunOutcome::Done => {}
+                    RunOutcome::WaitPending => {
+                        let scheduler = guard.scheduler.clone();
+                        let task = guard.defuse();
+                        scheduler.active.fetch_add(1, Ordering::AcqRel);
+                        tokio::spawn(async move {
                             tokio::select! {
                                 _ = scheduler.pending_notify.notified() => {}
                                 _ = tokio::time::sleep(PENDING_WAIT_FALLBACK) => {}
                             }
-                        }
-                        if scheduler.running.load(Ordering::Acquire) {
-                            scheduler
-                                .ready
-                                .lock()
-                                .unwrap()
-                                .push(task.device_key.clone(), task);
-                            scheduler.ready_notify.notify_one();
-                        } else {
-                            remove_task(&scheduler.tasks, &task);
-                        }
-                        scheduler.active.fetch_sub(1, Ordering::AcqRel);
-                        scheduler.idle_notify.notify_waiters();
-                    });
+                            if scheduler.running.load(Ordering::Acquire) {
+                                scheduler
+                                    .ready
+                                    .lock()
+                                    .unwrap()
+                                    .push(task.device_key.clone(), task);
+                                scheduler.ready_notify.notify_one();
+                            } else {
+                                remove_task(&scheduler.tasks, &task);
+                            }
+                            scheduler.active.fetch_sub(1, Ordering::AcqRel);
+                            scheduler.idle_notify.notify_waiters();
+                        });
+                    }
                 }
-            }
-        });
+            });
+            dispatched = true;
+        }
+
+        if !scheduler.running.load(Ordering::Acquire) {
+            break;
+        }
+        if dispatched {
+            continue;
+        }
+
+        tokio::select! {
+            _ = &mut notified => {}
+            _ = scheduler.shutdown_notify.notified() => break,
+        }
     }
     // Dropping the JoinSet aborts any live run futures; cancellation lands at
     // a block boundary (an await point), where refill guards unwind safely.
@@ -835,7 +1020,6 @@ async fn run_task(task: &BkDownloadTask, scheduler: &BkDownloadScheduler) -> Run
         }
         let error = match outcome {
             ChunksOutcome::Done => return RunOutcome::Done,
-            ChunksOutcome::YieldStartup => return RunOutcome::YieldStartup,
             ChunksOutcome::Failed(error) => error,
         };
         let error_category = download_error_category(&error);
@@ -864,17 +1048,15 @@ async fn run_task(task: &BkDownloadTask, scheduler: &BkDownloadScheduler) -> Run
 enum ChunksOutcome {
     /// Every chunk was fetched.
     Done,
-    /// A startup pack is queued: yield at this chunk boundary so it can take
-    /// the file slot.
-    YieldStartup,
     /// First chunk error (partial progress is kept).
     Failed(anyhow::Error),
 }
 
 /// Download `chunks` of one layer with per-task concurrency, returning the
 /// first error seen (the task-level retry loop re-enumerates missing chunks
-/// afterwards, so partial progress is kept). Each chunk future owns one
-/// gate admission and one block slot for its whole fetch.
+/// afterwards, so partial progress is kept). Each chunk future acquires a
+/// unified admission permit (scratch slot + adaptive QoS) only when ready to
+/// issue I/O.
 async fn download_chunks(
     task: &BkDownloadTask,
     file: &Arc<CachedFile>,
@@ -890,11 +1072,6 @@ async fn download_chunks(
             && scheduler.running.load(Ordering::Acquire)
             && in_flight.len() < task.config.concurrency
         {
-            // A queued startup pack preempts background downloads at chunk
-            // boundaries so a long layer download cannot delay a resume.
-            if scheduler.startup_waiting() {
-                return ChunksOutcome::YieldStartup;
-            }
             let Some((start_block, len_blocks)) = pending.next() else {
                 break;
             };
@@ -902,7 +1079,7 @@ async fn download_chunks(
             let source = task.source.clone();
             let source_size = task.source_size;
             let running = scheduler.running.clone();
-            let block_slots = scheduler.block_slots.clone();
+            let admission = scheduler.admission.clone();
             let hedge_timeout = scheduler.hedge_timeout;
             let throttle = throttle.cloned();
             in_flight.spawn(async move {
@@ -912,7 +1089,7 @@ async fn download_chunks(
                     source_size,
                     (start_block, len_blocks),
                     &running,
-                    &block_slots,
+                    &admission,
                     hedge_timeout,
                 )
                 .await?;
@@ -938,32 +1115,30 @@ async fn download_chunks(
     }
 }
 
-/// One chunk refill: gate admission, then a block slot, then the actual read
-/// with a per-attempt timeout. A timeout drops the slow read (releasing the
-/// gate permit and block slot through RAII) and reissues the request on the
-/// next attempt. Returns the source bytes read (for throttling).
+/// One chunk refill: unified admission (scratch slot + adaptive QoS), then
+/// the actual read with a per-attempt timeout. A timeout drops the slow read
+/// (releasing the permit through RAII), reports hard congestion to QoS, and
+/// reissues the request on the next attempt. Returns the source bytes read
+/// (for throttling).
 async fn refill_chunk_with_hedge(
     file: &Arc<CachedFile>,
     source: &Arc<dyn VirtualFile>,
     source_size: u64,
     chunk: (u64, u32),
     running: &AtomicBool,
-    block_slots: &Semaphore,
+    admission: &Arc<ChunkAdmissionPool>,
     hedge_timeout: Duration,
 ) -> Result<u64> {
     let (start_block, len_blocks) = chunk;
+    let domain = source.remote_qos_domain().unwrap_or(QosDomain::Default);
     let mut attempt = 0u32;
     loop {
         attempt += 1;
         let result = {
-            // Take the bounded I/O slot first, then perform the final
-            // foreground-pressure admission. A task waiting for a slot must
-            // not pre-admit itself and bypass foreground pressure later.
-            let _slot = block_slots
-                .acquire()
+            let Some(_permit) = admission
+                .acquire(domain.clone(), QosTier::Background, running)
                 .await
-                .map_err(|_| anyhow!("background cache block slots closed"))?;
-            let Some(_gate) = crate::download_gate::gate_block_read(running).await else {
+            else {
                 bail!("background cache download canceled before chunk dispatch");
             };
             tokio::time::timeout(
@@ -971,12 +1146,17 @@ async fn refill_chunk_with_hedge(
                 file.background_refill_range(source, source_size, start_block, len_blocks),
             )
             .await
-            // Gate permit and block slot are released here, before any hedge
-            // backoff sleep.
+            // Admission permit (scratch slot + QoS tier slot) is released
+            // here, before reporting status or sleeping for hedge backoff.
         };
         match result {
-            Ok(result) => return result,
+            Ok(Ok(bytes)) => return Ok(bytes),
+            Ok(Err(err)) => {
+                admission.report_remote_status(&domain, RemoteReadStatus::from_error(&err));
+                return Err(err);
+            }
             Err(_) if attempt < HEDGE_MAX_ATTEMPTS && running.load(Ordering::Acquire) => {
+                admission.report_remote_status(&domain, RemoteReadStatus::Timeout);
                 tracing::warn!(
                     start_block,
                     attempt,
@@ -988,7 +1168,10 @@ async fn refill_chunk_with_hedge(
                 )
                 .await;
             }
-            Err(elapsed) => return Err(elapsed.into()),
+            Err(elapsed) => {
+                admission.report_remote_status(&domain, RemoteReadStatus::Timeout);
+                return Err(elapsed.into());
+            }
         }
     }
 }
@@ -1085,5 +1268,69 @@ mod tests {
         assert_eq!(queue.pop(), Some(4));
         assert_eq!(queue.pop(), Some(2));
         assert_eq!(queue.pop(), None);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn chunk_admission_pool_startup_preempts_background_without_slot_inversion() {
+        let qos = Arc::new(QosController::new());
+        let pool = ChunkAdmissionPool::new(4, Arc::clone(&qos));
+        let running = Arc::new(AtomicBool::new(true));
+        let dom = QosDomain::Oss;
+
+        // Under FG burst (Background floor = 2), parked Background tasks hold no
+        // scratch slots so Startup takes the remaining 2 slots immediately.
+        let _fg: Vec<_> = (0..100)
+            .map(|_| qos.begin_fg_for_test(dom.clone()))
+            .collect();
+        let bg1 = pool
+            .acquire(dom.clone(), QosTier::Background, &running)
+            .await
+            .unwrap();
+        let bg2 = pool
+            .acquire(dom.clone(), QosTier::Background, &running)
+            .await
+            .unwrap();
+
+        let parked_bg: Vec<_> = (0..4)
+            .map(|_| {
+                let (p, r, d) = (Arc::clone(&pool), Arc::clone(&running), dom.clone());
+                tokio::spawn(async move { p.acquire(d, QosTier::Background, &r).await })
+            })
+            .collect();
+        tokio::task::yield_now().await;
+
+        let st1 = tokio::time::timeout(
+            Duration::from_millis(50),
+            pool.acquire(dom.clone(), QosTier::Startup, &running),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let st2 = tokio::time::timeout(
+            Duration::from_millis(50),
+            pool.acquire(dom.clone(), QosTier::Startup, &running),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+
+        // All 4 slots full: a 3rd Startup waiter preempts parked Background on drop(bg1).
+        let (p, r, d) = (Arc::clone(&pool), Arc::clone(&running), dom.clone());
+        let st3 = tokio::spawn(async move { p.acquire(d, QosTier::Startup, &r).await });
+        tokio::task::yield_now().await;
+
+        drop(bg1);
+        let st3_permit = tokio::time::timeout(Duration::from_millis(50), st3)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(parked_bg.iter().all(|h| !h.is_finished()));
+
+        drop((bg2, st1, st2, st3_permit));
+        pool.close();
+        for h in parked_bg {
+            let _ = h.await;
+        }
     }
 }
