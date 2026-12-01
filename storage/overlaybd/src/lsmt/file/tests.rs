@@ -4494,6 +4494,7 @@ async fn test_fragmented_local_read_retries_incomplete_fragment() {
         ])),
         3 * 4096,
         vec![Uuid::nil()],
+        Vec::new(),
         LSMTFileType::ReadOnly,
     );
     let mut dst = [0xff; 3 * 4096];
