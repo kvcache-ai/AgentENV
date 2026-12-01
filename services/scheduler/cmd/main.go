@@ -103,13 +103,19 @@ func main() {
 		registry = scheduler.NewAtomicNodeRegistry(nil, cfg.Scheduler.ReportTTL)
 		switch strings.ToLower(strings.TrimSpace(cfg.Scheduler.Discovery.Mode)) {
 		case "kubernetes":
-			go runKubernetesDiscoveryWithRetry(sigCtx, logger, cfg.Scheduler.Discovery.Kubernetes, registry, discoveryReady)
+			go runKubernetesDiscoveryWithRetry(sigCtx, logger, cfg.Scheduler.Discovery.Kubernetes, cfg.Scheduler.AffinityLabelKeys, registry, discoveryReady)
 		default:
 			nodes := make([]scheduler.Node, 0, len(cfg.Scheduler.Nodes))
+			labels := make(map[string]map[string]string)
 			for _, n := range cfg.Scheduler.Nodes {
 				nodes = append(nodes, scheduler.Node{ID: n.ID, Endpoint: n.Endpoint})
+				if len(n.Labels) != 0 {
+					labels[n.ID] = n.Labels
+				} else {
+					delete(labels, n.ID)
+				}
 			}
-			registry.Set(nodes, nil)
+			registry.SetWithLabels(nodes, nil, labels)
 		}
 
 		svcOpts := []scheduler.ServiceOption{
@@ -118,6 +124,7 @@ func main() {
 				cfg.Scheduler.ArtifactLookupNodeLimit,
 			)),
 			scheduler.WithNodeResourceLimit(cfg.Scheduler.NodeResourceLimit),
+			scheduler.WithAffinityLabelKeys(cfg.Scheduler.AffinityLabelKeys),
 		}
 		svcOpts = append(svcOpts, leadership.ServiceOption())
 		svc = scheduler.NewService(
@@ -299,6 +306,7 @@ func runKubernetesDiscoveryWithRetry(
 	ctx context.Context,
 	logger *zap.Logger,
 	cfg config.SchedulerDiscoveryKubernetesConfig,
+	affinityLabelKeys []string,
 	registry *scheduler.AtomicNodeRegistry,
 	ready chan<- struct{},
 ) {
@@ -316,7 +324,7 @@ func runKubernetesDiscoveryWithRetry(
 		}
 
 		attempt++
-		discovery, err := scheduler.NewKubernetesDiscovery(logger, cfg, registry, ready)
+		discovery, err := scheduler.NewKubernetesDiscovery(logger, cfg, affinityLabelKeys, registry, ready)
 		if err != nil {
 			if errors.Is(err, rest.ErrNotInCluster) {
 				logger.Error("kubernetes discovery initialization failed with non-retryable error; stopping discovery loop",

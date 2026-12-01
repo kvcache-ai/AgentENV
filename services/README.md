@@ -171,6 +171,45 @@ If this ever becomes observable in practice, the tracked follow-up is a store-le
 
 The strategy interface receives `RichNode` values that carry the node identity (ID + endpoint) together with a `SchedulingSnapshot`: the sandbox counts, CPU, and memory counters from the node's latest heartbeat `NodeSnapshot`. It leaves out disk metrics and other report fields. Current built-in strategies ignore the snapshot, but custom strategy implementations can use it for load-aware decisions.
 
+### Sandbox creation label affinity
+
+Set `scheduler.affinity_label_keys` to list the sandbox metadata keys that
+express a placement preference. In static discovery, set the corresponding
+labels on each entry in `scheduler.nodes`.
+
+```json
+{
+  "scheduler": {
+    "affinity_label_keys": ["agentenv.io/pool"],
+    "nodes": [
+      {"id": "node-gpu", "endpoint": "http://node-gpu:8000", "labels": {"agentenv.io/pool": "gpu"}},
+      {"id": "node-cpu", "endpoint": "http://node-cpu:8000", "labels": {"agentenv.io/pool": "cpu"}}
+    ]
+  }
+}
+```
+
+With Kubernetes discovery, use the same `affinity_label_keys` setting and set
+`agentenv.io/pool: gpu` under the AgentENV workload's
+`spec.template.metadata.labels` for GPU Pods. The scheduler reads labels from
+each AgentENV Pod referenced by the discovery Service's EndpointSlices. Pod
+label updates apply to subsequent scheduling decisions. The scheduler needs
+Pod list/watch access in the discovery namespace, which the base deployment
+already grants.
+
+Include `"metadata": {"agentenv.io/pool": "gpu"}` in a create request to
+`POST /sandboxes`, `POST /v2/sandboxes`, or `POST /sandboxes-cold`. The
+scheduler prefers eligible nodes that match all configured keys present in
+the scheduling hint, including empty string values. The configured strategy
+picks within the preferred group, with independent round-robin counters
+for active label combinations. If the hint contains no configured key or
+no matching node is eligible, the same strategy picks from all eligible
+nodes. The gateway uses its existing best-effort hint extraction, so bodies
+beyond its 64 KiB inspection budget are scheduled without a preference.
+Routing to existing sandboxes continues to use their recorded bindings.
+
+Affinity is disabled when `affinity_label_keys` is omitted or empty.
+
 ### Node resource limit
 
 `scheduler.node_resource_limit` defines per-node resource thresholds that are evaluated **before** the strategy runs. Any node whose heartbeat snapshot exceeds a configured limit is removed from the candidate list, regardless of which strategy is in use. This is a generic guard-rail that sits above the strategy layer — strategies only see nodes that already passed the resource filter.

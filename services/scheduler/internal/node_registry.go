@@ -2,6 +2,7 @@ package scheduler
 
 import (
 	"errors"
+	"maps"
 	"sort"
 	"strings"
 	"sync"
@@ -14,6 +15,7 @@ import (
 
 type NodeRegistry interface {
 	Snapshot(allowLingering bool) []Node
+	SchedulingCandidates(requiredLabels map[string]string) []Node
 	Contains(node Node) bool
 	Resolve(nodeID string) (Node, bool)
 	// Ingest applies a heartbeat or pulled report only when it was captured
@@ -58,6 +60,7 @@ type observedNodeRecord struct {
 type AtomicNodeRegistry struct {
 	mu               sync.RWMutex
 	nodesByID        map[string]Node
+	labelsByID       map[string]map[string]string
 	lingeringIDs     map[string]bool
 	observedTTL      time.Duration
 	observed         map[string]observedNodeRecord
@@ -96,16 +99,36 @@ func NewAtomicNodeRegistry(nodes []Node, observedTTL time.Duration) *AtomicNodeR
 // lingering nodes unless allowLingering is true. Round robin depends on this
 // stable order.
 func (r *AtomicNodeRegistry) Snapshot(allowLingering bool) []Node {
+	return r.snapshot(allowLingering, nil)
+}
+
+func (r *AtomicNodeRegistry) SchedulingCandidates(requiredLabels map[string]string) []Node {
+	return r.snapshot(false, requiredLabels)
+}
+
+func (r *AtomicNodeRegistry) snapshot(allowLingering bool, requiredLabels map[string]string) []Node {
 	r.mu.RLock()
 	result := make([]Node, 0, len(r.sortedNodes))
 	for _, node := range r.sortedNodes {
 		if r.lingeringIDs[node.ID] && !allowLingering {
 			continue
 		}
+		if len(requiredLabels) != 0 && !matchesLabels(r.labelsByID[node.ID], requiredLabels) {
+			continue
+		}
 		result = append(result, node)
 	}
 	r.mu.RUnlock()
 	return result
+}
+
+func matchesLabels(nodeLabels, requiredLabels map[string]string) bool {
+	for key, want := range requiredLabels {
+		if value, exists := nodeLabels[key]; !exists || value != want {
+			return false
+		}
+	}
+	return true
 }
 
 func (r *AtomicNodeRegistry) Contains(node Node) bool {
@@ -125,6 +148,11 @@ func (r *AtomicNodeRegistry) Resolve(nodeID string) (Node, bool) {
 // Set replaces the discovered node list. active nodes are serving and not
 // terminating; lingering nodes are serving but terminating (graceful shutdown).
 func (r *AtomicNodeRegistry) Set(active []Node, lingering []Node) {
+	r.SetWithLabels(active, lingering, nil)
+}
+
+// SetWithLabels publishes discovery and its scheduling labels in one snapshot.
+func (r *AtomicNodeRegistry) SetWithLabels(active, lingering []Node, nodeLabels map[string]map[string]string) {
 	byID := make(map[string]Node, len(active)+len(lingering))
 	for _, node := range active {
 		byID[node.ID] = node
@@ -146,9 +174,18 @@ func (r *AtomicNodeRegistry) Set(active []Node, lingering []Node) {
 		lIDs[node.ID] = true
 	}
 
+	var labelsByID map[string]map[string]string
+	if len(nodeLabels) != 0 {
+		labelsByID = make(map[string]map[string]string, len(nodeLabels))
+		for id, labels := range nodeLabels {
+			labelsByID[id] = maps.Clone(labels)
+		}
+	}
+
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.nodesByID = byID
+	r.labelsByID = labelsByID
 	r.sortedNodes = sorted
 	r.lingeringIDs = lIDs
 	affectedClusters := make(map[string]struct{})

@@ -27,6 +27,7 @@ type Service struct {
 	store         BindingStore
 	artifacts     ArtifactStore
 	resourceLimit *config.NodeResourceLimit
+	affinity      *labelAffinity
 	leadership    leadershipView
 	// for test cases, inject for time-related function checking on `inRecoveryWindow`
 	now func() time.Time
@@ -108,20 +109,23 @@ func (s *Service) Schedule(_ context.Context, req *schedulerv1.ScheduleRequest) 
 		recordSchedulerSchedule(s.strategy.Name(), start, err)
 	}()
 
-	discovered := s.nodes.Snapshot( /* allowLingering */ false)
-	rich := make([]RichNode, 0, len(discovered))
-	for _, n := range discovered {
-		rich = append(rich, RichNode{
-			Node:     n,
-			Snapshot: s.nodes.SchedulingSnapshot(n.ID),
-		})
+	hint := req.GetHint()
+	var preferredLabels map[string]string
+	if s.affinity != nil {
+		preferredLabels = s.affinity.preferredLabels(hint)
 	}
 
-	rich = s.filterFreshObservations(rich)
-
-	eligible := FilterByResourceLimit(rich, s.resourceLimit)
-
-	node, selectErr := s.strategy.Select(eligible, req.GetHint())
+	rich, eligible := s.eligibleSchedulingNodes(preferredLabels)
+	strategy := s.strategy
+	if len(preferredLabels) != 0 {
+		if len(eligible) != 0 {
+			strategy = s.affinity.strategyForLabels(strategy, preferredLabels)
+		} else {
+			// Try all nodes with the same eligibility checks when the preferred group is unavailable.
+			rich, eligible = s.eligibleSchedulingNodes(nil)
+		}
+	}
+	node, selectErr := strategy.Select(eligible, hint)
 	if selectErr != nil {
 		s.logger.Debug("scheduler selection failed",
 			zap.String("strategy", s.strategy.Name()),
@@ -146,6 +150,19 @@ func (s *Service) Schedule(_ context.Context, req *schedulerv1.ScheduleRequest) 
 		zap.Int("eligible_nodes", len(eligible)),
 	)
 	return &schedulerv1.ScheduleResponse{Node: node.Node.ToProto()}, nil
+}
+
+func (s *Service) eligibleSchedulingNodes(labels map[string]string) (candidates, eligible []RichNode) {
+	discovered := s.nodes.SchedulingCandidates(labels)
+	candidates = make([]RichNode, 0, len(discovered))
+	for _, node := range discovered {
+		candidates = append(candidates, RichNode{
+			Node:     node,
+			Snapshot: s.nodes.SchedulingSnapshot(node.ID),
+		})
+	}
+	candidates = s.filterFreshObservations(candidates)
+	return candidates, FilterByResourceLimit(candidates, s.resourceLimit)
 }
 
 // filterFreshObservations applies the fresh-observations-only rule (#259):

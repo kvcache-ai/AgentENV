@@ -43,6 +43,32 @@ func TestDefaultSchedulerDiscoveryModeIsStatic(t *testing.T) {
 	}
 }
 
+func TestLoadSchedulerAffinityLabels(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.json")
+	const template = `{"scheduler":{"nodes":[{"id":"node-a","endpoint":"http://node-a","labels":{"agentenv.io/pool":"gpu"}}],"affinity_label_keys":[%q]}}`
+	for _, key := range []string{"agentenv.io/pool", "bad key"} {
+		if err := os.WriteFile(path, []byte(fmt.Sprintf(template, key)), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		cfg, err := LoadScheduler(path, false)
+		if key == "bad key" {
+			if err == nil || !strings.Contains(err.Error(), "scheduler.affinity_label_keys") {
+				t.Fatalf("invalid key returned %v", err)
+			}
+			continue
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		if keys := cfg.Scheduler.AffinityLabelKeys; len(keys) != 1 || keys[0] != key {
+			t.Fatalf("affinity keys = %v", keys)
+		}
+		if got := cfg.Scheduler.Nodes[0].Labels[key]; got != "gpu" {
+			t.Fatalf("pool label = %q, want gpu", got)
+		}
+	}
+}
+
 func TestLoadSchedulerAllowsQueryOnlyWithRedisWithoutNodes(t *testing.T) {
 	tmpDir := t.TempDir()
 	path := filepath.Join(tmpDir, "config.json")
