@@ -195,6 +195,28 @@ impl LocalFile {
         &self.inner.path
     }
 
+    #[cfg(all(target_os = "linux", target_env = "gnu", target_pointer_width = "64"))]
+    pub(crate) fn try_read_cached(&self, offset: u64, dst: &mut [u8]) -> bool {
+        let Ok(offset) = i64::try_from(offset) else {
+            return false;
+        };
+        let iov = libc::iovec {
+            iov_base: dst.as_mut_ptr().cast(),
+            iov_len: dst.len(),
+        };
+        // SAFETY: preadv2 borrows this writable slice only for the duration of the call.
+        let n = unsafe {
+            libc::preadv2(
+                self.inner.file.as_raw_fd(),
+                &iov,
+                1,
+                offset,
+                libc::RWF_NOWAIT,
+            )
+        };
+        n == dst.len() as isize
+    }
+
     pub(crate) fn is_buffered(&self) -> bool {
         !self.inner.direct_io
     }

@@ -326,6 +326,33 @@ impl LSMTReadOnlyFile {
                 }
             }
 
+            #[cfg(all(target_os = "linux", target_env = "gnu", target_pointer_width = "64"))]
+            if ops.len() >= 2 {
+                let cached_file = |op: &ReadOp| {
+                    if op.len > 4096 {
+                        return None;
+                    }
+                    self.layers[op.layer_idx]
+                        .as_any()?
+                        .downcast_ref::<crate::backend::local::LocalFile>()
+                        .filter(|file| file.is_buffered())
+                };
+                // Only consume complete cache hits. Retry a short read or miss from
+                // its original offset in the bounded async batch below.
+                let hits = ops
+                    .iter()
+                    .take_while(|op| {
+                        cached_file(op).is_some_and(|file| {
+                            file.try_read_cached(
+                                op.phys_offset,
+                                &mut step_buf[op.buf_offset..op.buf_offset + op.len],
+                            )
+                        })
+                    })
+                    .count();
+                ops.drain(..hits);
+            }
+
             if ops.len() == 1 {
                 let op = &ops[0];
                 read_exact(

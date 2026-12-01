@@ -4478,3 +4478,30 @@ async fn test_readonly_read_caps_in_flight_segment_concurrency() {
     );
     assert_eq!(current.load(std::sync::atomic::Ordering::SeqCst), 0);
 }
+
+#[tokio::test]
+async fn test_fragmented_local_read_retries_incomplete_fragment() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("fragments");
+    std::fs::write(&path, [0x5a; 4096 + 512]).unwrap();
+    let layer = Arc::new(LocalFile::open_ro(&path).unwrap());
+    // A logical hole keeps the two local reads disjoint.
+    let ro = LSMTReadOnlyFile::from_merged_layers(
+        vec![layer],
+        Arc::new(ReadOnlyIndex::new(vec![
+            SegmentMapping::new(0, 8, 0, false, 0),
+            SegmentMapping::new(16, 8, 8, false, 0),
+        ])),
+        3 * 4096,
+        vec![Uuid::nil()],
+        LSMTFileType::ReadOnly,
+    );
+    let mut dst = [0xff; 3 * 4096];
+    assert!(ro.read_at_into(0, &mut dst).await.is_err());
+
+    std::fs::write(&path, [0x7b; 8192]).unwrap();
+    assert_eq!(ro.read_at_into(0, &mut dst).await.unwrap(), dst.len());
+    assert_eq!(&dst[..4096], &[0x7b; 4096]);
+    assert_eq!(&dst[4096..8192], &[0; 4096]);
+    assert_eq!(&dst[8192..], &[0x7b; 4096]);
+}
