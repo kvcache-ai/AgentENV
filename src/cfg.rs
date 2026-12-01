@@ -497,6 +497,9 @@ pub struct OssBackendConfig {
     #[serde(alias = "addressingStyle", alias = "addressing-style")]
     pub addressing_style: Option<OssAddressingStyle>,
     pub cache_max_size_gb: Option<u64>,
+    /// Parts of one file upload in flight at once, from 1 to 32. Default 8.
+    /// The server holds about 64 MiB in memory for each part in flight.
+    pub upload_concurrency: Option<usize>,
 }
 
 #[derive(Debug, Deserialize, Clone, Copy, Default, PartialEq, Eq)]

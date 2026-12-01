@@ -958,6 +958,7 @@ mod tests {
             region: Some(" cn-hangzhou ".to_string()),
             addressing_style: None,
             cache_max_size_gb: Some(4),
+            upload_concurrency: None,
         }
     }
 

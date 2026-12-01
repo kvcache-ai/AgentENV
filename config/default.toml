@@ -312,6 +312,7 @@ direct_decompress = true
 # access_key_secret = "..."
 # security_token = "..."
 # cache_max_size_gb = 10              # 10 GiB node-local artifact cache
+# upload_concurrency = 8              # parts of one file upload in flight, 1 to 32
 
 [ublk]
 # Explicit daemon executable. The default is under $AENV_HOME/ublk.

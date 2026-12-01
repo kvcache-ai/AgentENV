@@ -25,15 +25,15 @@ use crate::prometheus::MetricGuard;
 /// `writer_with().chunk()`: without it opendal falls back to the service's
 /// minimum multipart part size (5 MiB), capping uploads at ~50 GiB.
 ///
-/// Upload memory is bounded by `CHUNK_SIZE` and `UPLOAD_CONCURRENCY`, not by
+/// Upload memory is bounded by `CHUNK_SIZE` and the upload concurrency, not by
 /// the layer size. See `overlaybd::backend::oss::upload_file_streaming` for why.
 /// Deliberately left as it was when the upload loop moved there: shrinking it
 /// would also shrink the largest uploadable object.
 const CHUNK_SIZE: usize = 64 * 1024 * 1024;
-/// Number of multipart parts uploaded concurrently per file. A single
+/// Default number of multipart parts uploaded concurrently per file. A single
 /// sequential stream tops out at roughly 100 MB/s to the OSS internal
 /// endpoint; concurrent parts multiply effective throughput.
-const UPLOAD_CONCURRENCY: usize = 8;
+pub(super) const UPLOAD_CONCURRENCY: usize = 8;
 const OSS_OPERATION_DURATION: &str = "agentenv_snapshot_oss_operation_duration_seconds";
 /// The longest one attempt of [`OssClient::put_bytes_before`] or
 /// [`OssClient::delete_before`] takes.
@@ -99,6 +99,8 @@ pub(crate) struct OssClient {
     /// Alibaba OSS's native API, which appends to objects. `None` on other
     /// stores.
     native_oss: Option<CachedOperator>,
+    /// Multipart parts of one file upload in flight at once.
+    upload_concurrency: usize,
 }
 
 impl OssClient {
@@ -146,7 +148,18 @@ impl OssClient {
             cached_operator: Arc::new(RwLock::new(None)),
             single_attempt,
             native_oss,
+            upload_concurrency: UPLOAD_CONCURRENCY,
         })
+    }
+
+    pub(crate) fn with_upload_concurrency(mut self, upload_concurrency: usize) -> Self {
+        self.upload_concurrency = upload_concurrency;
+        self
+    }
+
+    #[cfg(test)]
+    pub(super) fn upload_concurrency(&self) -> usize {
+        self.upload_concurrency
     }
 
     /// Whether [`Self::append`] works: only Alibaba OSS appends to objects.
@@ -498,6 +511,7 @@ impl OssClient {
     ) -> Result<()> {
         let oss_key = self.full_key(key);
         let path = path.to_path_buf();
+        let upload_concurrency = self.upload_concurrency;
         let mut metric =
             MetricGuard::operation_artifact(OSS_OPERATION_DURATION, "put_file", artifact.as_str());
         let start = Instant::now();
@@ -515,7 +529,7 @@ impl OssClient {
                         &oss_key,
                         &path,
                         CHUNK_SIZE,
-                        UPLOAD_CONCURRENCY,
+                        upload_concurrency,
                         None,
                     )
                     .await
