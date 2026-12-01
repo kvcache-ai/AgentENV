@@ -303,3 +303,80 @@ func TestBindingCacheRoutesRepeatedRequestWithoutSecondLookup(t *testing.T) {
 		t.Fatalf("upstream calls = %d, LookupNode calls = %d; want 2 and 1", upstreamCalls, lookupCalls)
 	}
 }
+
+func TestBindingCacheZeroRequestTimeoutPreservesLookup(t *testing.T) {
+	calls := 0
+	server := newTestServer(t, stubSchedulerClient{
+		lookupNodeFunc: func(ctx context.Context, _ *schedulerv1.LookupNodeRequest, _ ...grpc.CallOption) (*schedulerv1.LookupNodeResponse, error) {
+			calls++
+			if _, hasDeadline := ctx.Deadline(); hasDeadline {
+				return nil, status.Error(codes.Internal, "unexpected deadline with zero request timeout")
+			}
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			return &schedulerv1.LookupNodeResponse{Node: &schedulerv1.Node{NodeId: "node-1"}}, nil
+		},
+	}, 0, 1024, func(options *ServerOptions) {
+		options.BindingCacheTTL = time.Minute
+	})
+	for range 2 {
+		if _, err := server.lookupNode(context.Background(), "sbx-1"); err != nil {
+			t.Fatalf("lookup with zero request timeout failed: %v", err)
+		}
+	}
+	if calls != 1 {
+		t.Fatalf("LookupNode calls = %d, want one cached success", calls)
+	}
+}
+
+func TestBindingCacheDoesNotCacheNilNode(t *testing.T) {
+	calls := 0
+	server := newBindingCacheTestServer(t, stubSchedulerClient{
+		lookupNodeFunc: func(_ context.Context, _ *schedulerv1.LookupNodeRequest, _ ...grpc.CallOption) (*schedulerv1.LookupNodeResponse, error) {
+			calls++
+			return &schedulerv1.LookupNodeResponse{}, nil
+		},
+	}, time.Minute)
+	for range 2 {
+		node, err := server.lookupNode(context.Background(), "sbx-1")
+		if err != nil || node != nil {
+			t.Fatalf("nil-node lookup returned node %v, error %v", node, err)
+		}
+	}
+	if calls != 2 {
+		t.Fatalf("LookupNode calls = %d, want nil responses not to be cached", calls)
+	}
+}
+
+func TestBindingCachePrunesExpiredEntriesOnHit(t *testing.T) {
+	calls := make(map[string]int)
+	server := newBindingCacheTestServer(t, stubSchedulerClient{
+		lookupNodeFunc: func(_ context.Context, req *schedulerv1.LookupNodeRequest, _ ...grpc.CallOption) (*schedulerv1.LookupNodeResponse, error) {
+			calls[req.GetSandboxId()]++
+			return &schedulerv1.LookupNodeResponse{Node: &schedulerv1.Node{NodeId: req.GetSandboxId()}}, nil
+		},
+	}, time.Minute)
+	now := time.Unix(1_800_000_000, 0)
+	server.bindingCache.now = func() time.Time { return now }
+	if _, err := server.lookupNode(context.Background(), "expired"); err != nil {
+		t.Fatalf("first lookup failed: %v", err)
+	}
+	now = now.Add(30 * time.Second)
+	if _, err := server.lookupNode(context.Background(), "fresh"); err != nil {
+		t.Fatalf("second lookup failed: %v", err)
+	}
+	now = now.Add(31 * time.Second)
+	if _, err := server.lookupNode(context.Background(), "fresh"); err != nil {
+		t.Fatalf("fresh lookup failed: %v", err)
+	}
+	if calls["fresh"] != 1 {
+		t.Fatalf("fresh LookupNode calls = %d, want a cache hit", calls["fresh"])
+	}
+	if len(server.bindingCache.entries) != 1 {
+		t.Fatalf("cache entries after hit = %#v, want only fresh", server.bindingCache.entries)
+	}
+	if _, ok := server.bindingCache.entries["fresh"]; !ok {
+		t.Fatalf("cache entries after hit = %#v, want fresh", server.bindingCache.entries)
+	}
+}

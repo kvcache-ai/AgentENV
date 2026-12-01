@@ -429,6 +429,17 @@ type Config struct {
 	Gateway   GatewayConfig   `json:"gateway"`
 }
 
+func (c Config) EffectiveGatewayBindingCacheTTL() time.Duration {
+	ttl := c.Gateway.BindingCacheTTL
+	if ttl <= 0 {
+		return 0
+	}
+	if bindingTTL := c.Scheduler.BindingTTL; bindingTTL > 0 && bindingTTL < ttl {
+		return bindingTTL
+	}
+	return ttl
+}
+
 func Load(path string, service string) (Config, error) {
 	return load(path, service, false)
 }

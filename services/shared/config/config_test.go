@@ -359,6 +359,30 @@ func TestLoadGatewayBindingCacheTTL(t *testing.T) {
 	}
 }
 
+func TestEffectiveGatewayBindingCacheTTL(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		gatewayTTL time.Duration
+		bindingTTL time.Duration
+		want       time.Duration
+	}{
+		{name: "disabled", bindingTTL: 30 * time.Second},
+		{name: "gateway below binding TTL", gatewayTTL: 10 * time.Second, bindingTTL: 30 * time.Second, want: 10 * time.Second},
+		{name: "binding TTL caps gateway", gatewayTTL: 45 * time.Second, bindingTTL: 30 * time.Second, want: 30 * time.Second},
+		{name: "longer binding validity", gatewayTTL: 5 * time.Minute, bindingTTL: 105 * time.Second, want: 105 * time.Second},
+		{name: "unknown binding TTL", gatewayTTL: 45 * time.Second, want: 45 * time.Second},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := defaultConfig("gateway")
+			cfg.Gateway.BindingCacheTTL = tc.gatewayTTL
+			cfg.Scheduler.BindingTTL = tc.bindingTTL
+			if got := cfg.EffectiveGatewayBindingCacheTTL(); got != tc.want {
+				t.Fatalf("effective binding cache TTL = %s, want %s", got, tc.want)
+			}
+		})
+	}
+}
+
 func TestLoadRejectsInvalidGatewayBindingCacheTTL(t *testing.T) {
 	for _, tc := range []struct{ name, json, envValue string }{
 		{name: "numeric JSON", json: `{"gateway": {"binding_cache_ttl": 5}}`},

@@ -158,7 +158,7 @@ func main() {
 		DebugMode:                cfg.Gateway.DebugMode,
 		SandboxProxyDomains:      cfg.Gateway.SandboxProxyDomains,
 		QueryOnlySchedulerClient: queryOnlySchedulerClient,
-		BindingCacheTTL:          cfg.Gateway.BindingCacheTTL,
+		BindingCacheTTL:          cfg.EffectiveGatewayBindingCacheTTL(),
 	})
 	if err != nil {
 		logger.Fatal("init gateway server failed", zap.Error(err))
@@ -188,6 +188,7 @@ func main() {
 		zap.String("scheduler", cfg.Gateway.SchedulerAddr),
 		zap.String("query_only_scheduler", cfg.Gateway.QueryOnlySchedulerAddr),
 		zap.Duration("binding_cache_ttl", cfg.Gateway.BindingCacheTTL),
+		zap.Duration("effective_binding_cache_ttl", cfg.EffectiveGatewayBindingCacheTTL()),
 		zap.Strings("sandbox_proxy_domains", s.SandboxProxyDomains()),
 	)
 	httpServer := newHTTPServer(cfg.Gateway, listenAddr, s.Handler())

@@ -57,8 +57,14 @@ func (c *bindingCache) lookup(ctx context.Context, sandboxID string, fetch func(
 			return node, nil
 		}
 		// One caller disconnecting must not cancel the RPC for every waiter.
-		// Keep its metadata, but bound the detached lookup independently.
-		fetchCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), c.requestTimeout)
+		// Keep its metadata, and bound the detached lookup when configured.
+		fetchCtx := context.WithoutCancel(ctx)
+		var cancel context.CancelFunc
+		if c.requestTimeout > 0 {
+			fetchCtx, cancel = context.WithTimeout(fetchCtx, c.requestTimeout)
+		} else {
+			fetchCtx, cancel = context.WithCancel(fetchCtx)
+		}
 		defer cancel()
 		node, err := fetch(fetchCtx)
 		if err == nil && node != nil {
@@ -72,7 +78,8 @@ func (c *bindingCache) lookup(ctx context.Context, sandboxID string, fetch func(
 		if result.Err != nil {
 			return nil, result.Err
 		}
-		return result.Val.(*schedulerv1.Node), nil
+		node, _ := result.Val.(*schedulerv1.Node)
+		return node, nil
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	}
@@ -81,6 +88,7 @@ func (c *bindingCache) lookup(ctx context.Context, sandboxID string, fetch func(
 func (c *bindingCache) get(sandboxID string, now time.Time) *schedulerv1.Node {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	c.pruneExpiredLocked(now)
 	entry, ok := c.entries[sandboxID]
 	if !ok {
 		return nil
@@ -95,13 +103,18 @@ func (c *bindingCache) get(sandboxID string, now time.Time) *schedulerv1.Node {
 func (c *bindingCache) put(sandboxID string, node *schedulerv1.Node, now time.Time) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if !now.Before(c.nextPrune) {
-		for id, entry := range c.entries {
-			if !now.Before(entry.expiresAt) {
-				delete(c.entries, id)
-			}
-		}
-		c.nextPrune = now.Add(bindingCachePruneInterval)
-	}
+	c.pruneExpiredLocked(now)
 	c.entries[sandboxID] = bindingCacheEntry{node: node, expiresAt: now.Add(c.ttl)}
+}
+
+func (c *bindingCache) pruneExpiredLocked(now time.Time) {
+	if now.Before(c.nextPrune) {
+		return
+	}
+	for id, entry := range c.entries {
+		if !now.Before(entry.expiresAt) {
+			delete(c.entries, id)
+		}
+	}
+	c.nextPrune = now.Add(bindingCachePruneInterval)
 }
