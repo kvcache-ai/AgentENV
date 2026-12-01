@@ -8,6 +8,7 @@ use futures::{stream, StreamExt};
 use tracing::warn;
 
 use super::p2p::SnapshotP2pArtifact;
+use super::regctl::Regctl;
 use super::store;
 use super::{now_unix_ms, RepositoryRuntimeResolver, SnapshotListFilter};
 use crate::layer::PreparedLayerUpload;
@@ -62,6 +63,7 @@ pub struct SnapshotManager {
     meta: MetaClient,
     pins: Option<Arc<NodePins>>,
     repository: Arc<dyn Repository>,
+    regctl: Regctl,
     runtime_resolver: Arc<RepositoryRuntimeResolver>,
     local_snapshots: Arc<DashMap<SnapshotId, LocalSnapshot>>,
     pub(super) node_id: String,
@@ -100,6 +102,7 @@ impl SnapshotManager {
             NodePins::open(meta.clone(), &config.snapshot.local_root, node_id.clone()).await?,
         );
         let mut manager = Self::from_parts(meta, repository, runtime_resolver, p2p_transport);
+        manager.regctl = Regctl::new(config.resolved_regctl_binary());
         manager.pins = Some(pins);
         manager.node_id = node_id;
         Ok(manager)
@@ -116,6 +119,7 @@ impl SnapshotManager {
             meta,
             pins: None,
             repository,
+            regctl: Regctl::new("regctl"),
             runtime_resolver,
             local_snapshots: Arc::new(DashMap::new()),
             node_id: String::new(),
@@ -215,6 +219,7 @@ impl SnapshotManager {
         let (record, local_layers) = super::publish_snapshot(
             &self.meta,
             self.repository.as_ref(),
+            &self.regctl,
             id,
             alias,
             config,

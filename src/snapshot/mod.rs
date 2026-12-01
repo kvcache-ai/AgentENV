@@ -1,12 +1,14 @@
 pub(crate) mod acr;
 pub(crate) mod artifact_cache;
 mod gc;
+mod layer_size;
 mod local;
 mod manager;
 mod manifest;
 #[doc(hidden)]
 pub mod mock;
 mod p2p;
+mod regctl;
 mod resolver;
 mod runtime;
 pub(crate) mod startup_pack;

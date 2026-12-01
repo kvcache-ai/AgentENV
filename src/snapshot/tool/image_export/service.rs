@@ -6,12 +6,11 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use super::regctl::Regctl;
 use super::target::{
     resolve_snapshot_image_target, snapshot_managed_publication_for_target, SnapshotImageTarget,
 };
 use crate::digest;
-use crate::layer::{LayerRef, ManagedLayerRef};
+use crate::layer::LayerRef;
 use crate::repository::{
     layer_chain_for_refs, open_from_config as open_repository_from_config, BlobKey, BlobLocation,
     Repository, RepositoryError, RepositoryResult,
@@ -20,6 +19,8 @@ use crate::snapshot::acr::{
     build_oci_image_manifest, host_architecture_for_oci, snapshot_oci_config_blob, OciDescriptor,
     SnapshotOciConfigInput, SourceRegistryRepository,
 };
+use crate::snapshot::layer_size::{checked_layer_size, fill_missing_layer_size, is_managed_source};
+use crate::snapshot::regctl::Regctl;
 use crate::snapshot::{SnapshotId, SnapshotManifest};
 
 /// Outcome of one snapshot image export.
@@ -175,14 +176,21 @@ impl SnapshotImageService {
             SnapshotOciConfigInput::new(&config.context, config.image_configs.rootfs_config());
         let (config_bytes, config_digest, config_size) =
             snapshot_oci_config_blob(host_architecture_for_oci(), config_input)?;
-        let descriptors = committed
-            .rootfs_layers
-            .iter()
-            .map(|layer| {
-                let (digest, size) = layer_digest_size(layer);
-                OciDescriptor::overlaybd_layer(digest.to_string(), size)
-            })
-            .collect();
+        let target_repository = format!("{}/{}", target.registry, target.repository);
+        let mut layers = committed.rootfs_layers.clone();
+        let mut descriptors = Vec::with_capacity(layers.len());
+        for layer in &mut layers {
+            fill_missing_layer_size(
+                layer,
+                self.repository.as_ref(),
+                &self.regctl,
+                None,
+                Some(&target_repository),
+            )
+            .await?;
+            let (digest, size) = layer_digest_size(layer);
+            descriptors.push(OciDescriptor::overlaybd_layer(digest.to_string(), size));
+        }
         let manifest = build_oci_image_manifest(
             OciDescriptor::config(config_digest.clone(), config_size),
             descriptors,
@@ -199,9 +207,18 @@ impl SnapshotImageService {
                 "target image reference is recorded as a snapshot-managed publication and may be deleted when the snapshot is deleted"
             );
         }
-        let target_repository = format!("{}/{}", target.registry, target.repository);
         match self.regctl.manifest_head(&image_ref).await? {
             Some(existing) if existing == manifest_digest => {
+                // Older exporters could publish an incorrect descriptor for a
+                // blob already present at the target. Don't endorse it on reuse.
+                for layer in &layers {
+                    let (digest, size) = layer_digest_size(layer);
+                    let actual = self
+                        .regctl
+                        .require_blob_size(&target_repository, digest)
+                        .await?;
+                    checked_layer_size(digest, size, actual)?;
+                }
                 return Ok(SnapshotImageResult {
                     image_ref,
                     manifest_digest,
@@ -225,14 +242,15 @@ impl SnapshotImageService {
             .map_err(|e| RepositoryError::backend("create snapshot image export tempdir", e))?;
         let config_path = write_payload(tempdir.path(), "config.json", &config_bytes).await?;
         let manifest_path = write_payload(tempdir.path(), "manifest.json", &manifest).await?;
-        for layer in &committed.rootfs_layers {
+        for layer in &layers {
             self.ensure_layer_blob(&target, &target_repository, layer, tempdir.path())
                 .await?;
         }
-        if !self
+        if self
             .regctl
-            .blob_head(&target_repository, &config_digest)
+            .blob_size(&target_repository, &config_digest)
             .await?
+            .is_none()
         {
             self.regctl
                 .blob_put(&target_repository, &config_digest, &config_path)
@@ -256,41 +274,48 @@ impl SnapshotImageService {
         layer: &LayerRef,
         tempdir: &Path,
     ) -> RepositoryResult<()> {
-        let (layer_digest, _) = layer_digest_size(layer);
-        if self
+        let (layer_digest, size) = layer_digest_size(layer);
+        if let Some(actual) = self
             .regctl
-            .blob_head(target_repository, layer_digest)
+            .blob_size(target_repository, layer_digest)
             .await?
         {
+            checked_layer_size(layer_digest, size, actual)?;
             return Ok(());
         }
         match layer {
-            LayerRef::Managed(managed) => {
-                let path = self.materialize_managed_layer(managed, tempdir).await?;
-                self.regctl
-                    .blob_put(target_repository, layer_digest, &path)
-                    .await
-            }
-            LayerRef::External(external) => {
+            LayerRef::External(external)
+                if !is_managed_source(self.repository.as_ref(), &external.repo_blob_url) =>
+            {
                 let source = SourceRegistryRepository::parse(&external.repo_blob_url)?;
                 let source_repository = format!("{}/{}", source.registry, source.repository);
+                if source_repository == target_repository {
+                    return Err(RepositoryError::ArtifactNotFound {
+                        artifact: format!("{source_repository}@{layer_digest}"),
+                    });
+                }
+                let actual = self
+                    .regctl
+                    .require_blob_size(&source_repository, layer_digest)
+                    .await?;
+                checked_layer_size(layer_digest, size, actual)?;
                 if source.registry != target.registry {
                     self.regctl
                         .blob_pipe(&source_repository, target_repository, layer_digest)
                         .await
-                } else if source.repository != target.repository {
+                } else {
                     self.regctl
                         .blob_copy(&source_repository, target_repository, layer_digest)
                         .await
-                } else {
-                    // The head probe proved the blob absent; same repository
-                    // leaves nothing to transfer from.
-                    Err(RepositoryError::ArtifactNotFound {
-                        artifact: format!(
-                            "external rootfs layer blob {layer_digest} in source repository {source_repository}"
-                        ),
-                    })
                 }
+            }
+            _ => {
+                let path = self
+                    .materialize_managed_layer(layer_digest, size, tempdir)
+                    .await?;
+                self.regctl
+                    .blob_put(target_repository, layer_digest, &path)
+                    .await
             }
         }
     }
@@ -301,39 +326,30 @@ impl SnapshotImageService {
     /// committed record.
     async fn materialize_managed_layer(
         &self,
-        layer: &ManagedLayerRef,
+        digest: &str,
+        size: u64,
         tempdir: &Path,
     ) -> RepositoryResult<PathBuf> {
-        let key = BlobKey::Layer(layer.digest.clone());
+        let key = BlobKey::Layer(digest.to_string());
         match self.repository.locate_blob(&key)? {
             BlobLocation::Local(path) => {
                 let metadata = tokio::fs::metadata(&path).await.map_err(|error| {
                     if error.kind() == std::io::ErrorKind::NotFound {
                         RepositoryError::ManagedLayerNotFound {
-                            digest: layer.digest.clone(),
+                            digest: digest.to_string(),
                         }
                     } else {
                         RepositoryError::backend(
-                            format!(
-                                "stat managed layer '{}' at {}",
-                                layer.digest,
-                                path.display()
-                            ),
+                            format!("stat managed layer '{}' at {}", digest, path.display()),
                             error,
                         )
                     }
                 })?;
-                if metadata.len() != layer.size {
-                    return Err(RepositoryError::IntegrityMismatch {
-                        artifact: format!("managed layer '{}' at {}", layer.digest, path.display()),
-                        expected: layer.size.to_string(),
-                        actual: metadata.len().to_string(),
-                    });
-                }
+                checked_layer_size(digest, size, metadata.len())?;
                 Ok(path)
             }
             BlobLocation::Remote(_) => {
-                let name = layer.digest.replace([':', '/'], "_");
+                let name = digest.replace([':', '/'], "_");
                 let destination = tempdir.join(format!("{name}.overlaybd.commit"));
                 let downloaded = self
                     .repository
@@ -342,18 +358,12 @@ impl SnapshotImageService {
                     .map_err(|error| match error {
                         RepositoryError::ArtifactNotFound { .. } => {
                             RepositoryError::ManagedLayerNotFound {
-                                digest: layer.digest.clone(),
+                                digest: digest.to_string(),
                             }
                         }
                         other => other,
                     })?;
-                if downloaded != layer.size {
-                    return Err(RepositoryError::IntegrityMismatch {
-                        artifact: format!("managed layer '{}'", layer.digest),
-                        expected: layer.size.to_string(),
-                        actual: downloaded.to_string(),
-                    });
-                }
+                checked_layer_size(digest, size, downloaded)?;
                 Ok(destination)
             }
         }
@@ -382,14 +392,14 @@ mod tests {
     use serde_json::json;
     use tempfile::TempDir;
 
-    use super::super::regctl::fixture::{
-        argv_lines, blob_path, external_ref, install_fake_regctl, managed_ref, seed_blob,
-        seed_manifest, stored_manifest,
-    };
     use super::super::target::SnapshotImageTargetError;
     use super::*;
     use crate::repository::backends::PosixFsRepository;
     use crate::snapshot::mock::test_metadata;
+    use crate::snapshot::regctl::fixture::{
+        argv_lines, blob_path, external_ref, install_fake_regctl, managed_ref, seed_blob,
+        seed_manifest, stored_manifest,
+    };
     use crate::snapshot::{
         rootfs_snapshot_image_tag, CommandContext, PersistedDiskImagePublication,
         SnapshotPlacement, SnapshotRecord, SnapshotSource,
@@ -622,6 +632,109 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn export_resolves_legacy_sizes_before_building_or_reusing_a_manifest() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path().join("repository");
+        let (_server, service) =
+            posix_service(dir.path(), root.clone(), install_fake_regctl(dir.path())).await;
+        let managed_bytes = b"managed lower";
+        let external_bytes = b"external lower";
+        let mut managed = managed_ref(managed_bytes);
+        let mut external = external_ref(external_bytes, SRC_URL);
+        let LayerRef::Managed(m) = &mut managed else {
+            unreachable!()
+        };
+        m.size = 0;
+        let path = seed_posix_layer(&root, &m.digest, managed_bytes);
+        let LayerRef::External(e) = &mut external else {
+            unreachable!()
+        };
+        e.size = 0;
+        seed_blob(
+            dir.path(),
+            "reg.example/team/app",
+            &e.digest,
+            external_bytes,
+        );
+        let source = blob_path(dir.path(), "reg.example/team/app", &e.digest);
+        let record = committed_with_layers(vec![managed, external]);
+
+        let first = publish(&service, &record).await.unwrap();
+        let (body, _) = stored_manifest(dir.path(), TARGET_REF);
+        let manifest: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        for (layer, bytes) in manifest["layers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .zip([managed_bytes.as_slice(), external_bytes.as_slice()])
+        {
+            assert_eq!(layer["digest"], digest::sha256_digest(bytes));
+            assert_eq!(layer["size"], bytes.len());
+            assert_eq!(
+                layer["annotations"]["containerd.io/snapshot/overlaybd/blob-size"],
+                bytes.len().to_string()
+            );
+        }
+
+        // Existing blobs are sufficient even after their original sources disappear.
+        fs::remove_file(path).unwrap();
+        fs::remove_file(source).unwrap();
+        let reused = publish(&service, &record).await.unwrap();
+        assert!(reused.reused);
+        assert_eq!(reused.manifest_digest, first.manifest_digest);
+    }
+
+    #[tokio::test]
+    async fn export_rejects_wrong_declared_size_even_if_blob_is_already_at_target() {
+        let dir = TempDir::new().unwrap();
+        let (_server, service) = posix_service(
+            dir.path(),
+            dir.path().join("repository"),
+            install_fake_regctl(dir.path()),
+        )
+        .await;
+        let bytes = b"cached layer";
+        let mut layer = managed_ref(bytes);
+        let LayerRef::Managed(m) = &mut layer else {
+            unreachable!()
+        };
+        seed_blob(dir.path(), TARGET_REPOSITORY, &m.digest, bytes);
+        m.size += 1;
+        let wrong_descriptor = OciDescriptor::overlaybd_layer(m.digest.clone(), m.size);
+        let committed = committed_with_layers(vec![layer]);
+        let error = publish(&service, &committed).await.unwrap_err();
+        assert!(matches!(error, RepositoryError::IntegrityMismatch { .. }));
+        assert!(service
+            .regctl
+            .manifest_head(TARGET_REF)
+            .await
+            .unwrap()
+            .is_none());
+
+        // A tag written by an older exporter can match the incorrect metadata.
+        let cfg = crate::snapshot::SnapshotConfig::mock();
+        let input = SnapshotOciConfigInput::new(&cfg.context, cfg.image_configs.rootfs_config());
+        let (_, config_digest, config_size) =
+            snapshot_oci_config_blob(host_architecture_for_oci(), input).unwrap();
+        let old_manifest = build_oci_image_manifest(
+            OciDescriptor::config(config_digest, config_size),
+            vec![wrong_descriptor],
+            "snap-1",
+        )
+        .unwrap();
+        let old_digest = digest::sha256_digest(&old_manifest);
+        seed_manifest(dir.path(), TARGET_REF, &old_digest);
+        assert!(matches!(
+            publish(&service, &committed).await,
+            Err(RepositoryError::IntegrityMismatch { .. })
+        ));
+        assert_eq!(
+            service.regctl.manifest_head(TARGET_REF).await.unwrap(),
+            Some(old_digest)
+        );
+    }
+
+    #[tokio::test]
     async fn republish_is_reused_and_conflicting_ref_is_rejected() {
         let dir = TempDir::new().unwrap();
         let (_server, service) = posix_service(
@@ -642,10 +755,10 @@ mod tests {
         let second = publish(&service, &committed).await.unwrap();
         assert!(second.reused);
         assert_eq!(second.manifest_digest, first.manifest_digest);
-        assert_eq!(
-            argv_lines(dir.path()),
-            [format!("argv:manifest head {TARGET_REF}")]
-        );
+        let probes = argv_lines(dir.path());
+        assert_eq!(probes.len(), 2);
+        assert_eq!(probes[0], format!("argv:manifest head {TARGET_REF}"));
+        assert!(probes[1].starts_with(&format!("argv:blob head {TARGET_REPOSITORY} ")));
 
         seed_manifest(
             dir.path(),
