@@ -181,6 +181,12 @@ pub struct SandboxesSandboxIdPausePostPathParams {
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, validator::Validate)]
 #[cfg_attr(feature = "conversion", derive(frunk::LabelledGeneric))]
+pub struct SandboxesSandboxIdPausedRetentionPutPathParams {
+    pub sandbox_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, validator::Validate)]
+#[cfg_attr(feature = "conversion", derive(frunk::LabelledGeneric))]
 pub struct SandboxesSandboxIdRefreshesPostPathParams {
     pub sandbox_id: String,
 }
@@ -2930,11 +2936,11 @@ pub struct ListedSandbox {
     #[validate(custom(function = "check_xss_string"))]
     pub envd_version: String,
 
-    /// Seconds the sandbox may stay paused and unused before it is deleted. Always null, because AgentENV does not implement paused retention. A paused sandbox can still be deleted at its timeout deadline, see expiresAt.
+    /// Seconds the sandbox may stay paused and unused before it is deleted. Null when no retention is set.
     #[serde(rename = "pausedRetentionSeconds")]
     pub paused_retention_seconds: Nullable<i64>,
 
-    /// Deadline after which AgentENV deletes the paused sandbox. Set only for a paused sandbox that is deleted on timeout (autoPause false) and has a deadline. It is the timeout deadline of the sandbox, the same value as endAt, and a pause does not restart it. Null for every other sandbox.
+    /// When the paused sandbox will be deleted. Null while the sandbox is not paused. For a paused sandbox it is the earlier of the paused retention deadline and, when the timeout action is kill (autoPause false), the timeout deadline (endAt); null when neither applies.
     #[serde(rename = "expiresAt")]
     pub expires_at: Nullable<chrono::DateTime<chrono::Utc>>,
 
@@ -3755,6 +3761,14 @@ pub struct NewColdSandbox {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub auto_resume: Option<models::SandboxAutoResumeConfig>,
 
+    /// Seconds a paused sandbox may stay unused before it is deleted, from 1 hour to 100 years. The clock restarts every time the sandbox is paused. Null means the sandbox is never deleted automatically for being paused.
+    #[serde(rename = "pausedRetentionSeconds")]
+    #[validate(range(min = 3600u64, max = 3153600000u64))]
+    #[serde(deserialize_with = "deserialize_optional_nullable")]
+    #[serde(default = "default_optional_nullable")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub paused_retention_seconds: Option<Nullable<u64>>,
+
     /// Secure all system communication with sandbox
     #[serde(rename = "secure")]
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -3830,6 +3844,7 @@ impl NewColdSandbox {
             timeout: Some(15),
             auto_pause: Some(true),
             auto_resume: None,
+            paused_retention_seconds: None,
             secure: None,
             allow_internet_access: None,
             network: None,
@@ -3861,6 +3876,17 @@ impl std::fmt::Display for NewColdSandbox {
                 .as_ref()
                 .map(|auto_pause| ["autoPause".to_string(), auto_pause.to_string()].join(",")),
             // Skipping autoResume in query parameter serialization
+            self.paused_retention_seconds
+                .as_ref()
+                .map(|paused_retention_seconds| {
+                    [
+                        "pausedRetentionSeconds".to_string(),
+                        paused_retention_seconds
+                            .as_ref()
+                            .map_or("null".to_string(), |x| x.to_string()),
+                    ]
+                    .join(",")
+                }),
             self.secure
                 .as_ref()
                 .map(|secure| ["secure".to_string(), secure.to_string()].join(",")),
@@ -3921,6 +3947,7 @@ impl std::str::FromStr for NewColdSandbox {
             pub timeout: Vec<u32>,
             pub auto_pause: Vec<bool>,
             pub auto_resume: Vec<models::SandboxAutoResumeConfig>,
+            pub paused_retention_seconds: Vec<u64>,
             pub secure: Vec<bool>,
             pub allow_internet_access: Vec<bool>,
             pub network: Vec<models::SandboxNetworkConfig>,
@@ -3971,6 +3998,10 @@ impl std::str::FromStr for NewColdSandbox {
                     "autoResume" => intermediate_rep.auto_resume.push(
                         <models::SandboxAutoResumeConfig as std::str::FromStr>::from_str(val)
                             .map_err(|x| x.to_string())?,
+                    ),
+                    "pausedRetentionSeconds" => return std::result::Result::Err(
+                        "Parsing a nullable type in this style is not supported in NewColdSandbox"
+                            .to_string(),
                     ),
                     #[allow(clippy::redundant_clone)]
                     "secure" => intermediate_rep.secure.push(
@@ -4053,6 +4084,9 @@ impl std::str::FromStr for NewColdSandbox {
             timeout: intermediate_rep.timeout.into_iter().next(),
             auto_pause: intermediate_rep.auto_pause.into_iter().next(),
             auto_resume: intermediate_rep.auto_resume.into_iter().next(),
+            paused_retention_seconds: std::result::Result::Err(
+                "Nullable types not supported in NewColdSandbox".to_string(),
+            )?,
             secure: intermediate_rep.secure.into_iter().next(),
             allow_internet_access: intermediate_rep.allow_internet_access.into_iter().next(),
             network: intermediate_rep.network.into_iter().next(),
@@ -4135,6 +4169,14 @@ pub struct NewSandbox {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub auto_resume: Option<models::SandboxAutoResumeConfig>,
 
+    /// Seconds a paused sandbox may stay unused before it is deleted, from 1 hour to 100 years. The clock restarts every time the sandbox is paused. Null means the sandbox is never deleted automatically for being paused.
+    #[serde(rename = "pausedRetentionSeconds")]
+    #[validate(range(min = 3600u64, max = 3153600000u64))]
+    #[serde(deserialize_with = "deserialize_optional_nullable")]
+    #[serde(default = "default_optional_nullable")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub paused_retention_seconds: Option<Nullable<u64>>,
+
     /// Secure all system communication with sandbox
     #[serde(rename = "secure")]
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -4188,6 +4230,7 @@ impl NewSandbox {
             timeout: Some(15),
             auto_pause: Some(true),
             auto_resume: None,
+            paused_retention_seconds: None,
             secure: None,
             allow_internet_access: None,
             network: None,
@@ -4215,6 +4258,17 @@ impl std::fmt::Display for NewSandbox {
                 .as_ref()
                 .map(|auto_pause| ["autoPause".to_string(), auto_pause.to_string()].join(",")),
             // Skipping autoResume in query parameter serialization
+            self.paused_retention_seconds
+                .as_ref()
+                .map(|paused_retention_seconds| {
+                    [
+                        "pausedRetentionSeconds".to_string(),
+                        paused_retention_seconds
+                            .as_ref()
+                            .map_or("null".to_string(), |x| x.to_string()),
+                    ]
+                    .join(",")
+                }),
             self.secure
                 .as_ref()
                 .map(|secure| ["secure".to_string(), secure.to_string()].join(",")),
@@ -4265,6 +4319,7 @@ impl std::str::FromStr for NewSandbox {
             pub timeout: Vec<u32>,
             pub auto_pause: Vec<bool>,
             pub auto_resume: Vec<models::SandboxAutoResumeConfig>,
+            pub paused_retention_seconds: Vec<u64>,
             pub secure: Vec<bool>,
             pub allow_internet_access: Vec<bool>,
             pub network: Vec<models::SandboxNetworkConfig>,
@@ -4312,6 +4367,12 @@ impl std::str::FromStr for NewSandbox {
                         <models::SandboxAutoResumeConfig as std::str::FromStr>::from_str(val)
                             .map_err(|x| x.to_string())?,
                     ),
+                    "pausedRetentionSeconds" => {
+                        return std::result::Result::Err(
+                            "Parsing a nullable type in this style is not supported in NewSandbox"
+                                .to_string(),
+                        );
+                    }
                     #[allow(clippy::redundant_clone)]
                     "secure" => intermediate_rep.secure.push(
                         <bool as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
@@ -4377,6 +4438,9 @@ impl std::str::FromStr for NewSandbox {
             timeout: intermediate_rep.timeout.into_iter().next(),
             auto_pause: intermediate_rep.auto_pause.into_iter().next(),
             auto_resume: intermediate_rep.auto_resume.into_iter().next(),
+            paused_retention_seconds: std::result::Result::Err(
+                "Nullable types not supported in NewSandbox".to_string(),
+            )?,
             secure: intermediate_rep.secure.into_iter().next(),
             allow_internet_access: intermediate_rep.allow_internet_access.into_iter().next(),
             network: intermediate_rep.network.into_iter().next(),
@@ -4458,6 +4522,14 @@ pub struct NewSandboxV2 {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub auto_resume: Option<models::SandboxAutoResumeConfig>,
 
+    /// Seconds a paused sandbox may stay unused before it is deleted, from 1 hour to 100 years. The clock restarts every time the sandbox is paused. Null means the sandbox is never deleted automatically for being paused.
+    #[serde(rename = "pausedRetentionSeconds")]
+    #[validate(range(min = 3600u64, max = 3153600000u64))]
+    #[serde(deserialize_with = "deserialize_optional_nullable")]
+    #[serde(default = "default_optional_nullable")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub paused_retention_seconds: Option<Nullable<u64>>,
+
     /// Allow sandbox to access the internet. When set to false, it behaves the same as specifying denyOut to 0.0.0.0/0 in the network config.
     #[serde(rename = "allow_internet_access")]
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -4512,6 +4584,7 @@ impl NewSandboxV2 {
             timeout: Some(300),
             auto_pause: Some(true),
             auto_resume: None,
+            paused_retention_seconds: None,
             allow_internet_access: None,
             network: None,
             metadata: None,
@@ -4539,6 +4612,17 @@ impl std::fmt::Display for NewSandboxV2 {
                 .as_ref()
                 .map(|auto_pause| ["autoPause".to_string(), auto_pause.to_string()].join(",")),
             // Skipping autoResume in query parameter serialization
+            self.paused_retention_seconds
+                .as_ref()
+                .map(|paused_retention_seconds| {
+                    [
+                        "pausedRetentionSeconds".to_string(),
+                        paused_retention_seconds
+                            .as_ref()
+                            .map_or("null".to_string(), |x| x.to_string()),
+                    ]
+                    .join(",")
+                }),
             self.allow_internet_access
                 .as_ref()
                 .map(|allow_internet_access| {
@@ -4588,6 +4672,7 @@ impl std::str::FromStr for NewSandboxV2 {
             pub timeout: Vec<u32>,
             pub auto_pause: Vec<bool>,
             pub auto_resume: Vec<models::SandboxAutoResumeConfig>,
+            pub paused_retention_seconds: Vec<u64>,
             pub allow_internet_access: Vec<bool>,
             pub network: Vec<models::SandboxNetworkConfig>,
             pub metadata: Vec<std::collections::HashMap<String, String>>,
@@ -4634,6 +4719,10 @@ impl std::str::FromStr for NewSandboxV2 {
                     "autoResume" => intermediate_rep.auto_resume.push(
                         <models::SandboxAutoResumeConfig as std::str::FromStr>::from_str(val)
                             .map_err(|x| x.to_string())?,
+                    ),
+                    "pausedRetentionSeconds" => return std::result::Result::Err(
+                        "Parsing a nullable type in this style is not supported in NewSandboxV2"
+                            .to_string(),
                     ),
                     #[allow(clippy::redundant_clone)]
                     "allow_internet_access" => intermediate_rep.allow_internet_access.push(
@@ -4702,6 +4791,9 @@ impl std::str::FromStr for NewSandboxV2 {
             timeout: intermediate_rep.timeout.into_iter().next(),
             auto_pause: intermediate_rep.auto_pause.into_iter().next(),
             auto_resume: intermediate_rep.auto_resume.into_iter().next(),
+            paused_retention_seconds: std::result::Result::Err(
+                "Nullable types not supported in NewSandboxV2".to_string(),
+            )?,
             allow_internet_access: intermediate_rep.allow_internet_access.into_iter().next(),
             network: intermediate_rep.network.into_iter().next(),
             metadata: intermediate_rep.metadata.into_iter().next(),
@@ -7058,11 +7150,11 @@ pub struct SandboxDetail {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub lifecycle: Option<models::SandboxLifecycle>,
 
-    /// Seconds the sandbox may stay paused and unused before it is deleted. Always null, because AgentENV does not implement paused retention. A paused sandbox can still be deleted at its timeout deadline, see expiresAt.
+    /// Seconds the sandbox may stay paused and unused before it is deleted. Null when no retention is set.
     #[serde(rename = "pausedRetentionSeconds")]
     pub paused_retention_seconds: Nullable<i64>,
 
-    /// Deadline after which AgentENV deletes the paused sandbox. Set only for a paused sandbox that is deleted on timeout (autoPause false) and has a deadline. It is the timeout deadline of the sandbox, the same value as endAt, and a pause does not restart it. Null for every other sandbox.
+    /// When the paused sandbox will be deleted. Null while the sandbox is not paused. For a paused sandbox it is the earlier of the paused retention deadline and, when the timeout action is kill (autoPause false), the timeout deadline (endAt); null when neither applies.
     #[serde(rename = "expiresAt")]
     pub expires_at: Nullable<chrono::DateTime<chrono::Utc>>,
 
@@ -8933,6 +9025,257 @@ impl std::str::FromStr for SandboxOnTimeout {
             "kill" => std::result::Result::Ok(SandboxOnTimeout::Kill),
             "pause" => std::result::Result::Ok(SandboxOnTimeout::Pause),
             _ => std::result::Result::Err(format!(r#"Value not valid: {s}"#)),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, validator::Validate)]
+#[cfg_attr(feature = "conversion", derive(frunk::LabelledGeneric))]
+pub struct SandboxPausedRetentionRequest {
+    /// Seconds a paused sandbox may stay unused before it is deleted, from 1 hour to 100 years. The clock restarts every time the sandbox is paused. Null means the sandbox is never deleted automatically for being paused.
+    #[serde(rename = "pausedRetentionSeconds")]
+    #[validate(range(min = 3600u64, max = 3153600000u64))]
+    pub paused_retention_seconds: Nullable<u64>,
+}
+
+impl SandboxPausedRetentionRequest {
+    #[allow(clippy::new_without_default, clippy::too_many_arguments)]
+    pub fn new(paused_retention_seconds: Nullable<u64>) -> SandboxPausedRetentionRequest {
+        SandboxPausedRetentionRequest {
+            paused_retention_seconds,
+        }
+    }
+}
+
+/// Converts the SandboxPausedRetentionRequest value to the Query Parameters representation (style=form, explode=false)
+/// specified in https://swagger.io/docs/specification/serialization/
+/// Should be implemented in a serde serializer
+impl std::fmt::Display for SandboxPausedRetentionRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let params: Vec<Option<String>> = vec![
+            Some("pausedRetentionSeconds".to_string()),
+            Some(
+                self.paused_retention_seconds
+                    .as_ref()
+                    .map_or("null".to_string(), |x| x.to_string()),
+            ),
+        ];
+
+        write!(
+            f,
+            "{}",
+            params.into_iter().flatten().collect::<Vec<_>>().join(",")
+        )
+    }
+}
+
+/// Converts Query Parameters representation (style=form, explode=false) to a SandboxPausedRetentionRequest value
+/// as specified in https://swagger.io/docs/specification/serialization/
+/// Should be implemented in a serde deserializer
+impl std::str::FromStr for SandboxPausedRetentionRequest {
+    type Err = String;
+
+    fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
+        /// An intermediate representation of the struct to use for parsing.
+        #[derive(Default)]
+        #[allow(dead_code)]
+        struct IntermediateRep {
+            pub paused_retention_seconds: Vec<u64>,
+        }
+
+        let mut intermediate_rep = IntermediateRep::default();
+
+        // Parse into intermediate representation
+        let mut string_iter = s.split(',');
+        let mut key_result = string_iter.next();
+
+        while key_result.is_some() {
+            let val = match string_iter.next() {
+                Some(x) => x,
+                None => {
+                    return std::result::Result::Err(
+                        "Missing value while parsing SandboxPausedRetentionRequest".to_string(),
+                    );
+                }
+            };
+
+            if let Some(key) = key_result {
+                #[allow(clippy::match_single_binding)]
+                match key {
+                    "pausedRetentionSeconds" => return std::result::Result::Err("Parsing a nullable type in this style is not supported in SandboxPausedRetentionRequest".to_string()),
+                    _ => return std::result::Result::Err("Unexpected key while parsing SandboxPausedRetentionRequest".to_string())
+                }
+            }
+
+            // Get the next key
+            key_result = string_iter.next();
+        }
+
+        // Use the intermediate representation to return the struct
+        std::result::Result::Ok(SandboxPausedRetentionRequest {
+            paused_retention_seconds: std::result::Result::Err(
+                "Nullable types not supported in SandboxPausedRetentionRequest".to_string(),
+            )?,
+        })
+    }
+}
+
+// Methods for converting between header::IntoHeaderValue<SandboxPausedRetentionRequest> and HeaderValue
+
+#[cfg(feature = "server")]
+impl std::convert::TryFrom<header::IntoHeaderValue<SandboxPausedRetentionRequest>> for HeaderValue {
+    type Error = String;
+
+    fn try_from(
+        hdr_value: header::IntoHeaderValue<SandboxPausedRetentionRequest>,
+    ) -> std::result::Result<Self, Self::Error> {
+        let hdr_value = hdr_value.to_string();
+        match HeaderValue::from_str(&hdr_value) {
+            std::result::Result::Ok(value) => std::result::Result::Ok(value),
+            std::result::Result::Err(e) => std::result::Result::Err(format!(
+                r#"Invalid header value for SandboxPausedRetentionRequest - value: {hdr_value} is invalid {e}"#
+            )),
+        }
+    }
+}
+
+#[cfg(feature = "server")]
+impl std::convert::TryFrom<HeaderValue> for header::IntoHeaderValue<SandboxPausedRetentionRequest> {
+    type Error = String;
+
+    fn try_from(hdr_value: HeaderValue) -> std::result::Result<Self, Self::Error> {
+        match hdr_value.to_str() {
+            std::result::Result::Ok(value) => {
+                match <SandboxPausedRetentionRequest as std::str::FromStr>::from_str(value) {
+                    std::result::Result::Ok(value) => {
+                        std::result::Result::Ok(header::IntoHeaderValue(value))
+                    }
+                    std::result::Result::Err(err) => std::result::Result::Err(format!(
+                        r#"Unable to convert header value '{value}' into SandboxPausedRetentionRequest - {err}"#
+                    )),
+                }
+            }
+            std::result::Result::Err(e) => std::result::Result::Err(format!(
+                r#"Unable to convert header: {hdr_value:?} to string: {e}"#
+            )),
+        }
+    }
+}
+
+/// Seconds a paused sandbox may stay unused before it is deleted, from 1 hour to 100 years. The clock restarts every time the sandbox is paused. Null means the sandbox is never deleted automatically for being paused.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, validator::Validate)]
+#[cfg_attr(feature = "conversion", derive(frunk::LabelledGeneric))]
+pub struct SandboxPausedRetentionSeconds {}
+
+impl SandboxPausedRetentionSeconds {
+    #[allow(clippy::new_without_default, clippy::too_many_arguments)]
+    pub fn new() -> SandboxPausedRetentionSeconds {
+        SandboxPausedRetentionSeconds {}
+    }
+}
+
+/// Converts the SandboxPausedRetentionSeconds value to the Query Parameters representation (style=form, explode=false)
+/// specified in https://swagger.io/docs/specification/serialization/
+/// Should be implemented in a serde serializer
+impl std::fmt::Display for SandboxPausedRetentionSeconds {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let params: Vec<Option<String>> = vec![];
+
+        write!(
+            f,
+            "{}",
+            params.into_iter().flatten().collect::<Vec<_>>().join(",")
+        )
+    }
+}
+
+/// Converts Query Parameters representation (style=form, explode=false) to a SandboxPausedRetentionSeconds value
+/// as specified in https://swagger.io/docs/specification/serialization/
+/// Should be implemented in a serde deserializer
+impl std::str::FromStr for SandboxPausedRetentionSeconds {
+    type Err = String;
+
+    fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
+        /// An intermediate representation of the struct to use for parsing.
+        #[derive(Default)]
+        #[allow(dead_code)]
+        struct IntermediateRep {}
+
+        let mut intermediate_rep = IntermediateRep::default();
+
+        // Parse into intermediate representation
+        let mut string_iter = s.split(',');
+        let mut key_result = string_iter.next();
+
+        while key_result.is_some() {
+            let val = match string_iter.next() {
+                Some(x) => x,
+                None => {
+                    return std::result::Result::Err(
+                        "Missing value while parsing SandboxPausedRetentionSeconds".to_string(),
+                    );
+                }
+            };
+
+            if let Some(key) = key_result {
+                #[allow(clippy::match_single_binding)]
+                match key {
+                    _ => {
+                        return std::result::Result::Err(
+                            "Unexpected key while parsing SandboxPausedRetentionSeconds"
+                                .to_string(),
+                        );
+                    }
+                }
+            }
+
+            // Get the next key
+            key_result = string_iter.next();
+        }
+
+        // Use the intermediate representation to return the struct
+        std::result::Result::Ok(SandboxPausedRetentionSeconds {})
+    }
+}
+
+// Methods for converting between header::IntoHeaderValue<SandboxPausedRetentionSeconds> and HeaderValue
+
+#[cfg(feature = "server")]
+impl std::convert::TryFrom<header::IntoHeaderValue<SandboxPausedRetentionSeconds>> for HeaderValue {
+    type Error = String;
+
+    fn try_from(
+        hdr_value: header::IntoHeaderValue<SandboxPausedRetentionSeconds>,
+    ) -> std::result::Result<Self, Self::Error> {
+        let hdr_value = hdr_value.to_string();
+        match HeaderValue::from_str(&hdr_value) {
+            std::result::Result::Ok(value) => std::result::Result::Ok(value),
+            std::result::Result::Err(e) => std::result::Result::Err(format!(
+                r#"Invalid header value for SandboxPausedRetentionSeconds - value: {hdr_value} is invalid {e}"#
+            )),
+        }
+    }
+}
+
+#[cfg(feature = "server")]
+impl std::convert::TryFrom<HeaderValue> for header::IntoHeaderValue<SandboxPausedRetentionSeconds> {
+    type Error = String;
+
+    fn try_from(hdr_value: HeaderValue) -> std::result::Result<Self, Self::Error> {
+        match hdr_value.to_str() {
+            std::result::Result::Ok(value) => {
+                match <SandboxPausedRetentionSeconds as std::str::FromStr>::from_str(value) {
+                    std::result::Result::Ok(value) => {
+                        std::result::Result::Ok(header::IntoHeaderValue(value))
+                    }
+                    std::result::Result::Err(err) => std::result::Result::Err(format!(
+                        r#"Unable to convert header value '{value}' into SandboxPausedRetentionSeconds - {err}"#
+                    )),
+                }
+            }
+            std::result::Result::Err(e) => std::result::Result::Err(format!(
+                r#"Unable to convert header: {hdr_value:?} to string: {e}"#
+            )),
         }
     }
 }

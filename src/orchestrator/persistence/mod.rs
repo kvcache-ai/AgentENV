@@ -4,6 +4,7 @@ mod mock;
 
 use async_trait::async_trait;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
 
 use crate::orchestrator::store::SandboxMetadata;
 use crate::sandbox::{PausedSandboxState, SandboxBackendFactory};
@@ -83,6 +84,17 @@ pub trait SandboxPersister: Send + Sync {
         paused_state: &dyn PausedSandboxState,
     ) -> PersistenceResult<()>;
 
+    /// Replace the paused retention in the record of a paused sandbox and
+    /// restart its clock at `now`. Only the retention fields of the record
+    /// change. A sandbox without a paused record (resumed, resuming, or
+    /// deleted) has nothing to update.
+    async fn update_paused_retention(
+        &self,
+        sandbox_id: &SandboxId,
+        retention: Option<Duration>,
+        now: SystemTime,
+    ) -> PersistenceResult<()>;
+
     /// Mark a paused sandbox as resuming.
     async fn mark_resuming(&self, sandbox_id: &SandboxId) -> PersistenceResult<()>;
 
@@ -120,6 +132,15 @@ impl SandboxPersister for DisabledSandboxPersister {
         _metadata: &SandboxMetadata,
         _artifact_root: Option<&Path>,
         _paused_state: &dyn PausedSandboxState,
+    ) -> PersistenceResult<()> {
+        Ok(())
+    }
+
+    async fn update_paused_retention(
+        &self,
+        _sandbox_id: &SandboxId,
+        _retention: Option<Duration>,
+        _now: SystemTime,
     ) -> PersistenceResult<()> {
         Ok(())
     }

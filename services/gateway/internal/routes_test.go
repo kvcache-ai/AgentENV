@@ -32,6 +32,7 @@ func TestMatchPathRoute(t *testing.T) {
 		{name: "sandbox fork", method: http.MethodPost, path: "/sandboxes/sbx-123/fork", owner: ownerSandboxFork, id: "sbx-123"},
 		{name: "sandbox network update", method: http.MethodPut, path: "/sandboxes/sbx-123/network", owner: ownerSandbox, id: "sbx-123"},
 		{name: "network update wrong method", method: http.MethodPost, path: "/sandboxes/sbx-123/network"},
+		{name: "sandbox paused retention update", method: http.MethodPut, path: "/sandboxes/sbx-123/paused-retention", owner: ownerSandbox, id: "sbx-123"},
 		{name: "custom extension params get", method: http.MethodGet, path: "/sandboxes/sbx-123/custom-extension-params", owner: ownerSandbox, id: "sbx-123"},
 		{name: "custom extension params patch", method: http.MethodPatch, path: "/sandboxes/sbx-123/custom-extension-params", owner: ownerSandbox, id: "sbx-123"},
 		{name: "custom extension params post", method: http.MethodPost, path: "/sandboxes/sbx-123/custom-extension-params"},

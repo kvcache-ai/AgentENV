@@ -45,6 +45,7 @@ var pathRoutes = []pathRoute{
 	{http.MethodPost, "/sandboxes/{id}/fork", ownerSandboxFork},
 	{http.MethodPost, "/sandboxes/{id}/connect", ownerSandbox},
 	{http.MethodPost, "/sandboxes/{id}/timeout", ownerSandbox},
+	{http.MethodPut, "/sandboxes/{id}/paused-retention", ownerSandbox},
 	{http.MethodPost, "/sandboxes/{id}/refreshes", ownerSandbox},
 	{http.MethodPost, "/sandboxes/{id}/snapshots", ownerSandbox},
 	{http.MethodPut, "/sandboxes/{id}/network", ownerSandbox},

@@ -1175,6 +1175,7 @@ fn create_request(
         extra_drives_in_snapshot: false,
         timeout: timeout_secs.map(Duration::from_secs),
         timeout_action: SandboxTimeoutAction::Pause,
+        paused_retention: None,
         user_metadata,
         env_vars: None,
         network_policy: SandboxNetworkPolicy::default(),
@@ -1239,6 +1240,7 @@ async fn create_sandbox_from_image_uses_fresh_launch_metadata() -> Result<()> {
             extra_drives_in_snapshot: false,
             timeout: Some(Duration::from_secs(60)),
             timeout_action: SandboxTimeoutAction::Pause,
+            paused_retention: None,
             user_metadata: None,
             env_vars: None,
             network_policy: SandboxNetworkPolicy::default(),
@@ -3582,6 +3584,125 @@ async fn auto_evict_deletes_paused_sandbox_and_its_persisted_state() -> Result<(
         vec![RecordingCall::DeleteRecordAndArtifacts]
     );
     assert!(orchestrator.evict_expired_sandboxes().await?.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn paused_retention_deletes_a_paused_sandbox_after_its_deadline() -> Result<()> {
+    setup();
+    let hour = Duration::from_secs(3600);
+    let persister = RecordingPersister::default();
+    let orchestrator = make_orchestrator_without_background_with_factory_and_persister(
+        InMemoryMetadataStore::new(),
+        MockBackendFactory::new(),
+        persister.clone(),
+    );
+    let mut request = create_request(Some(60), &[]);
+    request.paused_retention = Some(2 * hour);
+    let created = orchestrator.create_sandbox(request).await?;
+    assert_eq!(created.paused_retention, Some(2 * hour));
+    assert_eq!(created.paused_retention_deadline, None);
+
+    // A running sandbox keeps a new retention for its next pause, and its
+    // persisted record is not touched.
+    persister.clear_calls();
+    orchestrator
+        .set_paused_retention(created.id, Some(hour))
+        .await?;
+    let running = orchestrator.get_sandbox(&created.id).await?.unwrap();
+    assert_eq!(running.paused_retention, Some(hour));
+    assert_eq!(running.paused_retention_deadline, None);
+    assert!(persister.calls().is_empty());
+
+    // Pause starts the clock. The timeout action is pause, so only the
+    // retention can delete the paused sandbox.
+    let before_pause = SystemTime::now();
+    orchestrator.pause_sandbox(created.id).await?;
+    let paused = orchestrator.get_sandbox(&created.id).await?.unwrap();
+    let deadline = paused.paused_retention_deadline.unwrap();
+    assert!(deadline >= before_pause + hour && deadline <= SystemTime::now() + hour);
+    assert!(orchestrator.evict_expired_sandboxes().await?.is_empty());
+
+    // Replacing the retention of a paused sandbox restarts the clock and
+    // updates the persisted record.
+    persister.clear_calls();
+    orchestrator
+        .set_paused_retention(created.id, Some(3 * hour))
+        .await?;
+    let paused = orchestrator.get_sandbox(&created.id).await?.unwrap();
+    assert!(paused.paused_retention_deadline.unwrap() >= before_pause + 3 * hour);
+    assert_eq!(
+        persister.calls(),
+        vec![RecordingCall::UpdatePausedRetention]
+    );
+
+    // Null removes the retention and its deadline.
+    orchestrator.set_paused_retention(created.id, None).await?;
+    let paused = orchestrator.get_sandbox(&created.id).await?.unwrap();
+    assert_eq!(paused.paused_retention, None);
+    assert_eq!(paused.eviction_deadline(), None);
+
+    // Resume clears the deadline and keeps the retention for the next pause.
+    orchestrator
+        .set_paused_retention(created.id, Some(hour))
+        .await?;
+    let resumed = orchestrator
+        .resume_sandbox(created.id, NewTimeout::UseExisting)
+        .await?;
+    assert_eq!(resumed.paused_retention, Some(hour));
+    assert_eq!(resumed.paused_retention_deadline, None);
+
+    // A paused sandbox whose retention deadline passed is deleted.
+    orchestrator.pause_sandbox(created.id).await?;
+    orchestrator
+        .store
+        .update_if_state(&created.id, &[SandboxState::Paused], |metadata| {
+            metadata.paused_retention_deadline = Some(std::time::UNIX_EPOCH);
+        })
+        .await?;
+    persister.clear_calls();
+    assert_eq!(
+        orchestrator.evict_expired_sandboxes().await?,
+        vec![created.id]
+    );
+    assert!(orchestrator.get_sandbox(&created.id).await?.is_none());
+    assert_eq!(
+        persister.calls(),
+        vec![RecordingCall::DeleteRecordAndArtifacts]
+    );
+    assert!(matches!(
+        orchestrator.set_paused_retention(created.id, None).await,
+        Err(OrchestratorError::SandboxNotFound(_))
+    ));
+    Ok(())
+}
+
+#[tokio::test]
+async fn paused_retention_is_unchanged_when_its_record_cannot_be_written() -> Result<()> {
+    setup();
+    let persister = RecordingPersister::default();
+    let orchestrator = make_orchestrator_without_background_with_factory_and_persister(
+        InMemoryMetadataStore::new(),
+        MockBackendFactory::new(),
+        persister.clone(),
+    );
+    let mut request = create_request(Some(60), &[]);
+    request.paused_retention = Some(Duration::from_secs(3600));
+    let created = orchestrator.create_sandbox(request).await?;
+    orchestrator.pause_sandbox(created.id).await?;
+    let before = orchestrator.get_sandbox(&created.id).await?.unwrap();
+
+    persister.fail_next(RecordingCall::UpdatePausedRetention);
+    assert!(matches!(
+        orchestrator.set_paused_retention(created.id, None).await,
+        Err(OrchestratorError::InternalError(_))
+    ));
+    let after = orchestrator.get_sandbox(&created.id).await?.unwrap();
+    assert_eq!(after.paused_retention, before.paused_retention);
+    assert_eq!(
+        after.paused_retention_deadline,
+        before.paused_retention_deadline
+    );
     Ok(())
 }
 

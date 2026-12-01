@@ -40,6 +40,14 @@ pub struct SandboxMetadata {
     pub timeout: Option<Duration>,
     pub timeout_action: SandboxTimeoutAction,
     pub expires_at: Option<SystemTime>,
+    /// How long the sandbox may stay paused before it is deleted. Applies from
+    /// the next pause when set on a running sandbox.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paused_retention: Option<Duration>,
+    /// When a paused sandbox is deleted for its paused retention. Set while
+    /// the sandbox is paused and a retention is set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paused_retention_deadline: Option<SystemTime>,
     pub auto_resume: bool,
     /// Virtualization mode used by this sandbox for its entire lifecycle.
     #[serde(default)]
@@ -82,6 +90,8 @@ impl Default for SandboxMetadata {
             timeout: None,
             timeout_action: SandboxTimeoutAction::Pause,
             expires_at: None,
+            paused_retention: None,
+            paused_retention_deadline: None,
             auto_resume: false,
             virtualization_mode: VirtualizationMode::default(),
             runtime_versions: SnapshotRuntimeVersions::new(
@@ -131,8 +141,43 @@ impl SandboxMetadata {
         self._set_timeout(timeout, from);
     }
 
+    /// Replaces the paused retention. A paused sandbox restarts its retention
+    /// clock at `now`; any other sandbox only keeps it for its next pause.
+    pub fn set_paused_retention(&mut self, retention: Option<Duration>, now: SystemTime) {
+        self.paused_retention = retention;
+        if self.state == SandboxState::Paused {
+            self.start_paused_retention(now);
+        }
+    }
+
+    /// Starts the paused retention clock at `now`.
+    pub fn start_paused_retention(&mut self, now: SystemTime) {
+        self.paused_retention_deadline = self
+            .paused_retention
+            .and_then(|retention| now.checked_add(retention));
+    }
+
+    /// When the auto-evict task acts on the sandbox: the timeout deadline
+    /// while it is not paused; while it is paused, the earlier of its paused
+    /// retention deadline and, when its timeout action is delete, its timeout
+    /// deadline.
+    pub fn eviction_deadline(&self) -> Option<SystemTime> {
+        if self.state != SandboxState::Paused {
+            return self.expires_at;
+        }
+        let timeout_deadline = match self.timeout_action {
+            SandboxTimeoutAction::Delete => self.expires_at,
+            SandboxTimeoutAction::Pause => None,
+        };
+        match (timeout_deadline, self.paused_retention_deadline) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
+    }
+
     pub fn is_expired(&self, now: SystemTime) -> bool {
-        self.expires_at.is_some_and(|deadline| deadline <= now)
+        self.eviction_deadline()
+            .is_some_and(|deadline| deadline <= now)
     }
 }
 
@@ -157,6 +202,46 @@ mod tests {
         metadata.set_timeout(None);
         assert_eq!(metadata.timeout, None);
         assert_eq!(metadata.expires_at, None);
+    }
+
+    #[test]
+    fn paused_retention_sets_the_eviction_deadline_of_a_paused_sandbox() {
+        let base = UNIX_EPOCH + Duration::from_secs(1_000);
+        let hour = Duration::from_secs(3600);
+        let mut metadata = SandboxMetadata {
+            state: SandboxState::Running,
+            timeout_action: SandboxTimeoutAction::Pause,
+            expires_at: Some(base + Duration::from_secs(10)),
+            ..Default::default()
+        };
+
+        // A running sandbox keeps the retention for its next pause.
+        metadata.set_paused_retention(Some(hour), base);
+        assert_eq!(metadata.paused_retention, Some(hour));
+        assert_eq!(metadata.paused_retention_deadline, None);
+        assert_eq!(metadata.eviction_deadline(), metadata.expires_at);
+
+        // Pause starts the clock. The timeout deadline does not apply to a
+        // paused sandbox whose timeout action is pause.
+        metadata.state = SandboxState::Paused;
+        metadata.start_paused_retention(base + hour);
+        assert_eq!(metadata.eviction_deadline(), Some(base + 2 * hour));
+        assert!(!metadata.is_expired(base + hour));
+        assert!(metadata.is_expired(base + 2 * hour));
+
+        // Replacing the retention of a paused sandbox restarts the clock.
+        metadata.set_paused_retention(Some(2 * hour), base + 3 * hour);
+        assert_eq!(metadata.eviction_deadline(), Some(base + 5 * hour));
+
+        // The earlier deadline wins when the timeout action is delete.
+        metadata.timeout_action = SandboxTimeoutAction::Delete;
+        assert_eq!(metadata.eviction_deadline(), metadata.expires_at);
+
+        // Null removes the retention.
+        metadata.set_paused_retention(None, base + 4 * hour);
+        assert_eq!(metadata.paused_retention_deadline, None);
+        metadata.timeout_action = SandboxTimeoutAction::Pause;
+        assert_eq!(metadata.eviction_deadline(), None);
     }
 
     #[test]

@@ -179,6 +179,7 @@ impl ApiImpl {
                         u64::from(body.timeout.unwrap_or(3600)) + 3900,
                     )),
                     timeout_action: SandboxTimeoutAction::Delete,
+                    paused_retention: None,
                     auto_resume: false,
                     user_metadata: None,
                     env_vars: None,
