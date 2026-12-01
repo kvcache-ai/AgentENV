@@ -17,7 +17,7 @@ use crate::io::virtual_file::{VirtualFile, VirtualFileWriter};
 use crate::lsmt::index::{LogIndex, ReadOnlyIndex, Segment, SegmentMapping};
 use storage_util::CompactWriter;
 
-const MAX_CONCURRENT_SEGMENT_READS: usize = 32;
+const MAX_CONCURRENT_SEGMENT_READS: usize = 8;
 
 pub struct LSMTReadOnlyFile {
     pub(super) index: Arc<dyn LogIndex>,
@@ -324,33 +324,6 @@ impl LSMTReadOnlyFile {
                 if local_rel < step {
                     step_buf[local_rel..step].fill(0);
                 }
-            }
-
-            #[cfg(all(target_os = "linux", target_env = "gnu", target_pointer_width = "64"))]
-            if ops.len() >= 2 {
-                let cached_file = |op: &ReadOp| {
-                    if op.len > 4096 {
-                        return None;
-                    }
-                    self.layers[op.layer_idx]
-                        .as_any()?
-                        .downcast_ref::<crate::backend::local::LocalFile>()
-                        .filter(|file| file.is_buffered())
-                };
-                // Only consume complete cache hits. Retry a short read or miss from
-                // its original offset in the bounded async batch below.
-                let hits = ops
-                    .iter()
-                    .take_while(|op| {
-                        cached_file(op).is_some_and(|file| {
-                            file.try_read_cached(
-                                op.phys_offset,
-                                &mut step_buf[op.buf_offset..op.buf_offset + op.len],
-                            )
-                        })
-                    })
-                    .count();
-                ops.drain(..hits);
             }
 
             if ops.len() == 1 {
