@@ -35,6 +35,8 @@ pub struct CreateSandboxRequest {
     pub extra_drives_in_snapshot: bool,
     pub timeout: Option<Duration>,
     pub timeout_action: super::SandboxTimeoutAction,
+    /// How long the sandbox may stay paused before it is deleted.
+    pub paused_retention: Option<Duration>,
     pub auto_resume: bool,
     pub user_metadata: Option<HashMap<String, String>>,
     pub env_vars: Option<HashMap<String, String>>,

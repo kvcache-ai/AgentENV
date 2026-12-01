@@ -87,3 +87,32 @@ first. If `duration` is omitted, the server's default sandbox timeout is used.
 `aenv connect` resumes a paused sandbox when it connects and ensures that its
 TTL is at least the default 300 seconds.
 
+## Paused Retention
+
+A paused retention deletes a sandbox after it stays paused for a set time. It
+applies to any paused sandbox, whatever its timeout action, so it also limits
+how long an automatically paused sandbox is kept.
+
+Set it at creation with `pausedRetentionSeconds` (3600 to 3153600000 seconds),
+or replace it later:
+
+```bash
+curl -X PUT \
+  -H 'X-API-Key: test-key' \
+  -H 'Content-Type: application/json' \
+  -d '{"pausedRetentionSeconds": 86400}' \
+  http://127.0.0.1:8000/sandboxes/<sandbox-id>/paused-retention
+```
+
+- The clock starts every time the sandbox is paused, including during a
+  graceful runtime shutdown, and the deadline survives a restart.
+- For a paused sandbox, the request restarts the clock: the sandbox is deleted
+  the given number of seconds after the request.
+- For a running sandbox, the request only stores the retention; it applies
+  from the next pause.
+- `null` removes the retention.
+
+The sandbox list and detail report the retention as `pausedRetentionSeconds`
+and the deletion time of a paused sandbox as `expiresAt`. When a sandbox
+configured for deletion (`autoPause: false`) is paused, `expiresAt` is the
+earlier of its timeout deadline and its paused retention deadline.

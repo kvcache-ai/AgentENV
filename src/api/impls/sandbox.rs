@@ -129,15 +129,28 @@ fn end_at(expires_at: Option<SystemTime>) -> chrono::DateTime<chrono::Utc> {
 
 /// The time at which the orchestrator deletes a paused sandbox by itself.
 ///
-/// Pause keeps the deadline of the sandbox. The orchestrator deletes a paused
-/// sandbox at that deadline only when its timeout action is delete. Every
-/// other sandbox has no such time.
+/// It is the earlier of the paused retention deadline and, when the timeout
+/// action is delete, the timeout deadline, which a pause does not restart.
+/// A sandbox that is not paused has no such time.
 fn paused_expires_at(m: &SandboxMetadata) -> Nullable<chrono::DateTime<chrono::Utc>> {
-    match (m.state, m.timeout_action, m.expires_at) {
-        (SandboxState::Paused, SandboxTimeoutAction::Delete, Some(deadline)) => {
-            Nullable::Present(deadline.into())
-        }
+    match (m.state, m.eviction_deadline()) {
+        (SandboxState::Paused, Some(deadline)) => Nullable::Present(deadline.into()),
         _ => Nullable::Null,
+    }
+}
+
+fn paused_retention_seconds_model(m: &SandboxMetadata) -> Nullable<i64> {
+    match m.paused_retention {
+        Some(retention) => Nullable::Present(retention.as_secs() as i64),
+        None => Nullable::Null,
+    }
+}
+
+/// The paused retention of a request. The generated models check its range.
+fn paused_retention_from_model(secs: Option<&Nullable<u64>>) -> Option<Duration> {
+    match secs {
+        Some(Nullable::Present(secs)) => Some(Duration::from_secs(*secs)),
+        Some(Nullable::Null) | None => None,
     }
 }
 
@@ -431,6 +444,7 @@ impl From<SandboxTimeoutAction> for models::SandboxOnTimeout {
 impl From<SandboxMetadata> for models::ListedSandbox {
     fn from(m: SandboxMetadata) -> Self {
         let expires_at = paused_expires_at(&m);
+        let paused_retention_seconds = paused_retention_seconds_model(&m);
         Self {
             template_id: m.snapshot_id,
             alias: m.snapshot_alias,
@@ -444,9 +458,7 @@ impl From<SandboxMetadata> for models::ListedSandbox {
             metadata: m.user_metadata,
             state: m.state.into(),
             envd_version: m.runtime_versions.envd_version.clone(),
-            // AgentENV has no paused retention period. The E2B API still
-            // requires the key in the answer.
-            paused_retention_seconds: Nullable::Null,
+            paused_retention_seconds,
             expires_at,
             volume_mounts: Some(volume_mounts_model(&m.volume_mounts)),
         }
@@ -519,6 +531,7 @@ impl From<SandboxMetadata> for models::SandboxDetail {
             m.network_policy.base_policy,
         ));
         let expires_at = paused_expires_at(&m);
+        let paused_retention_seconds = paused_retention_seconds_model(&m);
 
         Self {
             template_id: m.snapshot_id,
@@ -541,9 +554,7 @@ impl From<SandboxMetadata> for models::SandboxDetail {
                 auto_resume: m.auto_resume,
                 on_timeout: m.timeout_action.into(),
             }),
-            // AgentENV has no paused retention period. The E2B API still
-            // requires the key in the answer.
-            paused_retention_seconds: Nullable::Null,
+            paused_retention_seconds,
             expires_at,
             volume_mounts: Some(volume_mounts_model(&m.volume_mounts)),
         }
@@ -918,6 +929,7 @@ impl ApiImpl {
                 Some(false) => SandboxTimeoutAction::Delete,
                 _ => SandboxTimeoutAction::Pause,
             },
+            paused_retention: paused_retention_from_model(body.paused_retention_seconds.as_ref()),
             auto_resume: body.auto_resume.as_ref().is_some_and(|cfg| cfg.enabled),
             user_metadata: body.metadata.clone(),
             env_vars: body
@@ -1113,6 +1125,7 @@ impl Sandboxes<()> for ApiImpl {
                 Some(false) => SandboxTimeoutAction::Delete,
                 _ => SandboxTimeoutAction::Pause,
             },
+            paused_retention: paused_retention_from_model(body.paused_retention_seconds.as_ref()),
             auto_resume: body.auto_resume.as_ref().is_some_and(|cfg| cfg.enabled),
             user_metadata: body.metadata.clone(),
             env_vars: body
@@ -1362,6 +1375,7 @@ impl Sandboxes<()> for ApiImpl {
             timeout: Some(body.timeout.unwrap_or(300)),
             auto_pause: body.auto_pause,
             auto_resume: body.auto_resume.clone(),
+            paused_retention_seconds: body.paused_retention_seconds,
             secure: Some(true),
             allow_internet_access: body.allow_internet_access,
             network: body.network.clone(),
@@ -2243,6 +2257,48 @@ impl Sandboxes<()> for ApiImpl {
         }
     }
 
+    async fn sandboxes_sandbox_id_paused_retention_put(
+        &self,
+        _method: &Method,
+        _host: &Host,
+        _cookies: &CookieJar,
+        _claims: &Self::Claims,
+        path_params: &models::SandboxesSandboxIdPausedRetentionPutPathParams,
+        body: &models::SandboxPausedRetentionRequest,
+    ) -> Result<SandboxesSandboxIdPausedRetentionPutResponse, ()> {
+        let path_id = &path_params.sandbox_id;
+        let Ok(sandbox_id) = SandboxId::parse_str(path_id) else {
+            return Ok(
+                SandboxesSandboxIdPausedRetentionPutResponse::Status404_NotFound(
+                    sandbox_not_found(path_id),
+                ),
+            );
+        };
+        let retention = paused_retention_from_model(Some(&body.paused_retention_seconds));
+
+        match self
+            .orchestrator
+            .set_paused_retention(sandbox_id, retention)
+            .await
+        {
+            Ok(()) => Ok(
+                SandboxesSandboxIdPausedRetentionPutResponse::Status204_SuccessfullySetThePausedSandboxRetention,
+            ),
+            Err(OrchestratorError::SandboxNotFound(id)) => Ok(
+                SandboxesSandboxIdPausedRetentionPutResponse::Status404_NotFound(sandbox_not_found(id)),
+            ),
+            Err(OrchestratorError::InvalidSandboxState { state, .. }) => Ok(
+                SandboxesSandboxIdPausedRetentionPutResponse::Status409_Conflict(Self::error(
+                    409,
+                    format!("sandbox paused retention cannot be set from {state} state"),
+                )),
+            ),
+            Err(err) => Ok(
+                SandboxesSandboxIdPausedRetentionPutResponse::Status500_ServerError(err.into()),
+            ),
+        }
+    }
+
     async fn v2_sandboxes_get(
         &self,
         _method: &Method,
@@ -2426,6 +2482,93 @@ mod tests {
             }
         }
         Ok(())
+    }
+
+    #[test]
+    fn sandbox_answers_report_the_paused_retention() -> anyhow::Result<()> {
+        let at = |secs| SystemTime::UNIX_EPOCH + Duration::from_secs(secs);
+        let sandbox = |state, timeout_action, expires_at, retention_deadline| SandboxMetadata {
+            state,
+            timeout_action,
+            expires_at,
+            paused_retention: Some(Duration::from_secs(7200)),
+            paused_retention_deadline: retention_deadline,
+            ..Default::default()
+        };
+
+        for (metadata, expires_at) in [
+            // A running sandbox keeps the retention for its next pause.
+            (
+                sandbox(
+                    SandboxState::Running,
+                    SandboxTimeoutAction::Pause,
+                    Some(at(1_800_000_000)),
+                    None,
+                ),
+                serde_json::Value::Null,
+            ),
+            // A paused sandbox is deleted at its retention deadline.
+            (
+                sandbox(
+                    SandboxState::Paused,
+                    SandboxTimeoutAction::Pause,
+                    Some(at(1_000_000_000)),
+                    Some(at(1_800_000_000)),
+                ),
+                serde_json::json!("2027-01-15T08:00:00Z"),
+            ),
+            // ...or at its timeout deadline when that comes first and the
+            // timeout action is delete.
+            (
+                sandbox(
+                    SandboxState::Paused,
+                    SandboxTimeoutAction::Delete,
+                    Some(at(1_000_000_000)),
+                    Some(at(1_800_000_000)),
+                ),
+                serde_json::json!("2001-09-09T01:46:40Z"),
+            ),
+        ] {
+            for answer in sandbox_answers(&metadata)? {
+                assert_eq!(answer.get("expiresAt"), Some(&expires_at), "{answer}");
+                assert_eq!(
+                    answer.get("pausedRetentionSeconds"),
+                    Some(&serde_json::json!(7200)),
+                    "{answer}"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn paused_retention_requests_accept_null() {
+        let parse =
+            |body: &str| serde_json::from_str::<models::SandboxPausedRetentionRequest>(body);
+        let body = parse(r#"{"pausedRetentionSeconds": null}"#).unwrap();
+        assert_eq!(
+            paused_retention_from_model(Some(&body.paused_retention_seconds)),
+            None
+        );
+        let body = parse(r#"{"pausedRetentionSeconds": 3600}"#).unwrap();
+        assert_eq!(
+            paused_retention_from_model(Some(&body.paused_retention_seconds)),
+            Some(Duration::from_secs(3600))
+        );
+        // The key is required, and null is the way to remove the retention.
+        assert!(parse("{}").is_err());
+
+        let create = |body: &str| serde_json::from_str::<models::NewSandbox>(body).unwrap();
+        let body = create(r#"{"templateID": "t"}"#);
+        assert_eq!(
+            paused_retention_from_model(body.paused_retention_seconds.as_ref()),
+            None
+        );
+        let body = create(r#"{"templateID": "t", "pausedRetentionSeconds": 86400}"#);
+        assert_eq!(
+            paused_retention_from_model(body.paused_retention_seconds.as_ref()),
+            Some(Duration::from_secs(86400))
+        );
     }
 
     #[test]

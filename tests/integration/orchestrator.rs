@@ -213,6 +213,7 @@ async fn orchestrator_lifecycle() -> Result<()> {
                 extra_drives_in_snapshot: false,
                 timeout: Some(Duration::from_secs(30)),
                 timeout_action: SandboxTimeoutAction::Pause,
+                paused_retention: None,
                 user_metadata: Some(
                     [
                         ("team".to_string(), "alpha".to_string()),
@@ -448,6 +449,7 @@ async fn orchestrator_capture_snapshot_can_be_published_and_relaunched() -> Resu
                 extra_drives_in_snapshot: false,
                 timeout: Some(Duration::from_secs(30)),
                 timeout_action: SandboxTimeoutAction::Pause,
+                paused_retention: None,
                 user_metadata: Some(std::collections::HashMap::from([(
                     "team".to_string(),
                     "capture-test".to_string(),
@@ -554,6 +556,7 @@ async fn orchestrator_capture_snapshot_can_be_published_and_relaunched() -> Resu
                 extra_drives_in_snapshot: false,
                 timeout: Some(Duration::from_secs(30)),
                 timeout_action: SandboxTimeoutAction::Pause,
+                paused_retention: None,
                 user_metadata: None,
                 env_vars: None,
                 network_policy: SandboxNetworkPolicy::default(),

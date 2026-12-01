@@ -467,6 +467,7 @@ where
             source,
             timeout,
             timeout_action,
+            paused_retention,
             user_metadata,
             env_vars,
             auto_resume,
@@ -529,6 +530,7 @@ where
                     startup: committed.startup.clone(),
                     image_configs: launch_image_configs,
                     timeout_action,
+                    paused_retention,
                     auto_resume,
                     user_metadata,
                     network_policy,
@@ -595,6 +597,7 @@ where
                     context,
                     image_configs: launch_image_configs,
                     timeout_action,
+                    paused_retention,
                     auto_resume,
                     user_metadata,
                     network_policy,
@@ -1081,6 +1084,98 @@ where
         }
 
         Ok(Some(update_result.current))
+    }
+
+    /// Replaces the paused retention of a sandbox; `None` removes it.
+    ///
+    /// A paused sandbox restarts its retention clock now. Its persisted record
+    /// is written first, so a failed write leaves the sandbox unchanged. A
+    /// running sandbox keeps the retention for its next pause. A sandbox in a
+    /// transitional state is waited for.
+    #[tracing::instrument(skip(self), fields(sandbox_id = %sandbox_id))]
+    pub async fn set_paused_retention(
+        &self,
+        sandbox_id: SandboxId,
+        retention: Option<Duration>,
+    ) -> Result<()> {
+        self.ensure_accepting_lifecycle_operations()?;
+
+        loop {
+            let mut metadata = self
+                .store
+                .get(&sandbox_id)
+                .await?
+                .ok_or(OrchestratorError::SandboxNotFound(sandbox_id))?;
+            if matches!(
+                metadata.state,
+                SandboxState::Creating
+                    | SandboxState::Resuming
+                    | SandboxState::Snapshotting
+                    | SandboxState::Forking
+                    | SandboxState::Pausing
+            ) {
+                metadata = self.wait_for_transition(sandbox_id, metadata.state).await?;
+            }
+            let expected_state = match metadata.state {
+                SandboxState::Running | SandboxState::Paused => metadata.state,
+                SandboxState::Killing => {
+                    return Err(OrchestratorError::SandboxNotFound(sandbox_id))
+                }
+                state => return Err(OrchestratorError::InvalidSandboxState { sandbox_id, state }),
+            };
+
+            let now = SystemTime::now();
+            if expected_state == SandboxState::Paused {
+                if let Err(err) = self
+                    .persister
+                    .update_paused_retention(&sandbox_id, retention, now)
+                    .await
+                {
+                    warn!(error = ?err, "failed to persist the paused retention");
+                    return Err(OrchestratorError::InternalError(format!(
+                        "failed to persist the paused retention: {err:#}"
+                    )));
+                }
+            }
+
+            // The persisted record belongs to the pause read above. If the
+            // sandbox resumed and paused again since, that pause wrote a new
+            // record without this retention, so start over.
+            let pause = metadata.paused_state;
+            let mut applied = false;
+            let update = self
+                .store
+                .update_if_state(&sandbox_id, &[expected_state], |metadata| {
+                    let same_pause = match (&pause, &metadata.paused_state) {
+                        (Some(read), Some(current)) => Arc::ptr_eq(read, current),
+                        (None, None) => true,
+                        _ => false,
+                    };
+                    if same_pause {
+                        metadata.set_paused_retention(retention, now);
+                        applied = true;
+                    }
+                })
+                .await;
+            match update {
+                Ok(update) if applied => {
+                    info!(
+                        ?retention,
+                        deadline = ?update.current.paused_retention_deadline,
+                        "sandbox paused retention updated"
+                    );
+                    return Ok(());
+                }
+                Ok(_) => debug!("sandbox paused again while its retention was set, retrying"),
+                Err(StoreError::StateConflict {
+                    actual_state: SandboxState::Killing,
+                    ..
+                }) => return Err(OrchestratorError::SandboxNotFound(sandbox_id)),
+                // The state changed after it was read; read it again.
+                Err(StoreError::StateConflict { .. }) => {}
+                Err(err) => return Err(OrchestratorError::from(err)),
+            }
+        }
     }
 
     /// Stops and deletes the sandbox with the given ID.
@@ -1583,6 +1678,7 @@ where
                 .ok_or(OrchestratorError::SandboxNotFound(sandbox_id))?;
             metadata.state = SandboxState::Paused;
             metadata.paused_state = Some(paused_state.clone());
+            metadata.start_paused_retention(SystemTime::now());
             metadata
         };
         if let Err(err) = self
@@ -2268,9 +2364,8 @@ where
         for metadata in expired {
             let claimed_state = match (metadata.state, metadata.timeout_action) {
                 (SandboxState::Running, SandboxTimeoutAction::Pause) => SandboxState::Pausing,
-                (SandboxState::Running | SandboxState::Paused, SandboxTimeoutAction::Delete) => {
-                    SandboxState::Killing
-                }
+                (SandboxState::Running, SandboxTimeoutAction::Delete)
+                | (SandboxState::Paused, _) => SandboxState::Killing,
                 _ => continue,
             };
             // Use the same operation lock as explicit deletion before claiming Killing.
@@ -2280,9 +2375,9 @@ where
                 .claim_expired_sandbox(metadata.id, eviction_cutoff, metadata.state, claimed_state)
                 .await
             {
-                Ok(true) => match metadata.timeout_action {
-                    SandboxTimeoutAction::Pause => self.pause_sandbox_impl(metadata.id).await,
-                    SandboxTimeoutAction::Delete => {
+                Ok(true) => match claimed_state {
+                    SandboxState::Pausing => self.pause_sandbox_impl(metadata.id).await,
+                    _ => {
                         self.delete_sandbox_impl(metadata.id, metadata.state, &mut progress)
                             .await
                     }
@@ -2519,6 +2614,7 @@ where
                 move |metadata| {
                     metadata.resources = runtime_resources;
                     metadata.state = SandboxState::Running;
+                    metadata.paused_retention_deadline = None;
                     metadata.update_timeout(launch_timeout);
                 },
             )

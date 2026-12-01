@@ -1,11 +1,12 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::fs;
-use tokio::sync::OnceCell;
+use tokio::sync::{Mutex, OnceCell};
 use tracing::{debug, info, warn};
 use uuid::Uuid;
 
@@ -88,6 +89,9 @@ pub struct FileBackedSandboxPersister {
     virtualization_mode: VirtualizationMode,
     durability: LocalStoreDurability,
     db: OnceCell<LocalKvStore>,
+    /// Serializes every write of a record, so that a read-modify-write cannot
+    /// undo another write or bring back a deleted record.
+    record_changes: Mutex<()>,
 }
 
 impl FileBackedSandboxPersister {
@@ -97,6 +101,7 @@ impl FileBackedSandboxPersister {
             virtualization_mode,
             durability: LocalStoreDurability::Sync,
             db: OnceCell::new(),
+            record_changes: Mutex::new(()),
         }
     }
 
@@ -364,15 +369,49 @@ impl SandboxPersister for FileBackedSandboxPersister {
             artifact_root: artifact_root.to_path_buf(),
             state,
         };
-        let result = self.put_record(&record).await;
+        let result = {
+            let _changes = self.record_changes.lock().await;
+            self.put_record(&record).await
+        };
         if result.is_err() {
             let _ = Self::remove_artifact_root(artifact_root).await;
         }
         result
     }
 
+    async fn update_paused_retention(
+        &self,
+        sandbox_id: &SandboxId,
+        retention: Option<Duration>,
+        now: SystemTime,
+    ) -> PersistenceResult<()> {
+        debug!(sandbox_id = %sandbox_id, ?retention, "updating paused sandbox retention");
+        let _changes = self.record_changes.lock().await;
+        let Some(bytes) = self
+            .db()
+            .await?
+            .get(sandbox_id.to_string())
+            .await
+            .map_err(|source| {
+                SandboxPersistenceError::store("read paused sandbox record", source)
+            })?
+        else {
+            return Ok(());
+        };
+        let mut record = decode_record(&bytes)?;
+        if record.lifecycle != PersistedPausedLifecycle::Paused {
+            return Ok(());
+        }
+        // Change only the retention of the record. The record holds the
+        // metadata of a paused sandbox, so the clock restarts at `now`.
+        record.metadata.state = SandboxState::Paused;
+        record.metadata.set_paused_retention(retention, now);
+        self.put_record(&record).await
+    }
+
     async fn mark_resuming(&self, sandbox_id: &SandboxId) -> PersistenceResult<()> {
         debug!(sandbox_id = %sandbox_id, "marking paused sandbox as resuming");
+        let _changes = self.record_changes.lock().await;
         let mut record = self.get_record(sandbox_id).await?;
         record.lifecycle = PersistedPausedLifecycle::Resuming;
         self.put_record(&record).await
@@ -380,6 +419,7 @@ impl SandboxPersister for FileBackedSandboxPersister {
 
     async fn rollback_resuming(&self, sandbox_id: &SandboxId) -> PersistenceResult<()> {
         debug!(sandbox_id = %sandbox_id, "rolling back paused sandbox to paused");
+        let _changes = self.record_changes.lock().await;
         let mut record = self.get_record(sandbox_id).await?;
         record.lifecycle = PersistedPausedLifecycle::Paused;
         self.put_record(&record).await
@@ -387,11 +427,13 @@ impl SandboxPersister for FileBackedSandboxPersister {
 
     async fn delete_record(&self, sandbox_id: &SandboxId) -> PersistenceResult<()> {
         debug!(sandbox_id = %sandbox_id, "deleting paused sandbox record");
+        let _changes = self.record_changes.lock().await;
         self.remove_record(sandbox_id).await
     }
 
     async fn delete_record_and_artifacts(&self, sandbox_id: &SandboxId) -> PersistenceResult<()> {
         debug!(sandbox_id = %sandbox_id, "deleting paused sandbox record and artifacts");
+        let _changes = self.record_changes.lock().await;
         self.remove_record(sandbox_id).await?;
         Self::remove_artifact_root(&self.sandbox_artifact_root(sandbox_id)).await?;
         Ok(())
@@ -651,6 +693,58 @@ mod tests {
         assert!(loaded.is_empty());
         assert!(!has_record(&persister, &metadata.id).await?);
         assert!(!persister.sandbox_artifact_root(&metadata.id).exists());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn update_paused_retention_changes_only_the_retention_of_a_paused_record(
+    ) -> anyhow::Result<()> {
+        let temp = TempDir::new()?;
+        let persister = test_persister(temp.path());
+        let sandbox_id = SandboxId::new();
+        let snapshot_root = persister
+            .sandbox_artifact_root(&sandbox_id)
+            .join("snapshot");
+        let paused_state = paused_state(&snapshot_root);
+        let expires_at = Some(std::time::UNIX_EPOCH + Duration::from_secs(1_000));
+        let metadata = SandboxMetadata {
+            id: sandbox_id,
+            state: SandboxState::Paused,
+            expires_at,
+            paused_state: Some(Arc::clone(&paused_state)),
+            ..Default::default()
+        };
+        persister
+            .persist_paused(&metadata, Some(&snapshot_root), paused_state.as_ref())
+            .await?;
+
+        let hour = Duration::from_secs(3600);
+        let now = std::time::UNIX_EPOCH + Duration::from_secs(1_800_000_000);
+        persister
+            .update_paused_retention(&sandbox_id, Some(hour), now)
+            .await?;
+
+        let loaded = persister.load_all(&MockBackendFactory::new()).await?;
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].paused_retention, Some(hour));
+        assert_eq!(loaded[0].paused_retention_deadline, Some(now + hour));
+        assert_eq!(loaded[0].expires_at, expires_at);
+        assert!(loaded[0].paused_state.is_some());
+
+        // A resuming record keeps its retention.
+        persister.mark_resuming(&sandbox_id).await?;
+        persister
+            .update_paused_retention(&sandbox_id, None, now)
+            .await?;
+        let record = persister.get_record(&sandbox_id).await?;
+        assert_eq!(record.metadata.paused_retention, Some(hour));
+
+        // A resumed or deleted sandbox has no record, and none is created.
+        persister.delete_record(&sandbox_id).await?;
+        persister
+            .update_paused_retention(&sandbox_id, Some(hour), now)
+            .await?;
+        assert!(!has_record(&persister, &sandbox_id).await?);
         Ok(())
     }
 
