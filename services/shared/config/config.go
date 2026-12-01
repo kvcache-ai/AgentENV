@@ -12,6 +12,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"k8s.io/apimachinery/pkg/util/validation"
 )
 
 const defaultSchedulerArtifactStoreCapacity = 1_000_000
@@ -30,8 +32,9 @@ const (
 )
 
 type Node struct {
-	ID       string `json:"id"`
-	Endpoint string `json:"endpoint"`
+	ID       string            `json:"id"`
+	Endpoint string            `json:"endpoint"`
+	Labels   map[string]string `json:"labels,omitempty"`
 }
 
 type SchedulerDiscoveryKubernetesConfig struct {
@@ -107,6 +110,7 @@ type SchedulerConfig struct {
 	ArtifactStoreCapacity   int                           `json:"artifact_store_capacity"`
 	ArtifactLookupNodeLimit int                           `json:"artifact_lookup_node_limit"`
 	Nodes                   []Node                        `json:"nodes"`
+	AffinityLabelKeys       []string                      `json:"affinity_label_keys,omitempty"`
 	Discovery               SchedulerDiscoveryConfig      `json:"discovery"`
 	NodeResourceLimit       *NodeResourceLimit            `json:"node_resource_limit"`
 	LeaderElection          SchedulerLeaderElectionConfig `json:"leader_election"`
@@ -140,6 +144,7 @@ func (s *SchedulerConfig) UnmarshalJSON(data []byte) error {
 		ArtifactStoreCapacity   *int                      `json:"artifact_store_capacity"`
 		ArtifactLookupNodeLimit *int                      `json:"artifact_lookup_node_limit"`
 		Nodes                   *[]Node                   `json:"nodes"`
+		AffinityLabelKeys       *[]string                 `json:"affinity_label_keys"`
 		Discovery               *SchedulerDiscoveryConfig `json:"discovery"`
 		NodeResourceLimit       *NodeResourceLimit        `json:"node_resource_limit"`
 		LeaderElection          *leaderElectionWire       `json:"leader_election"`
@@ -161,6 +166,9 @@ func (s *SchedulerConfig) UnmarshalJSON(data []byte) error {
 	}
 	if parsed.Nodes != nil {
 		s.Nodes = *parsed.Nodes
+	}
+	if parsed.AffinityLabelKeys != nil {
+		s.AffinityLabelKeys = *parsed.AffinityLabelKeys
 	}
 	if parsed.Discovery != nil {
 		s.Discovery = *parsed.Discovery
@@ -685,6 +693,11 @@ func (c Config) validate(schedulerQueryOnly bool) error {
 		}
 		if c.Scheduler.ArtifactStoreCapacity <= 0 {
 			return errors.New("scheduler.artifact_store_capacity must be greater than zero")
+		}
+		for _, key := range c.Scheduler.AffinityLabelKeys {
+			if problems := validation.IsQualifiedName(key); len(problems) != 0 {
+				return fmt.Errorf("scheduler.affinity_label_keys contains invalid label key %q: %s", key, strings.Join(problems, ", "))
+			}
 		}
 		switch strings.ToLower(strings.TrimSpace(c.Scheduler.Discovery.Mode)) {
 		case "static":
