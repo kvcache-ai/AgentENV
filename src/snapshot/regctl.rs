@@ -19,6 +19,7 @@ use crate::repository::{RepositoryError, RepositoryResult};
 use crate::snapshot::acr::OCI_IMAGE_MANIFEST_MEDIA_TYPE;
 
 /// Stateless `regctl` CLI wrapper: no registry state of its own.
+#[derive(Clone)]
 pub(crate) struct Regctl {
     binary: PathBuf,
 }
@@ -63,16 +64,46 @@ impl Regctl {
         .await
     }
 
-    /// Probes whether `digest` exists as a blob in `repository`.
-    pub(crate) async fn blob_head(&self, repository: &str, digest: &str) -> RepositoryResult<bool> {
-        match run_regctl(&self.binary, &["blob", "head", repository, digest], None).await {
-            Ok(_) => Ok(true),
-            Err(ImageError::NotFound { .. }) => Ok(false),
+    /// Looks up a blob by digest without transferring its contents.
+    pub(crate) async fn blob_size(
+        &self,
+        repository: &str,
+        digest: &str,
+    ) -> RepositoryResult<Option<u64>> {
+        let args = [
+            "blob",
+            "head",
+            repository,
+            digest,
+            "--format",
+            "{{.GetDescriptor.Size}}",
+        ];
+        match run_regctl(&self.binary, &args, None).await {
+            Ok(output) => String::from_utf8_lossy(&output.stdout)
+                .trim()
+                .parse::<u64>()
+                .map(Some)
+                .map_err(|error| {
+                    RepositoryError::backend(format!("read size of {repository}@{digest}"), error)
+                }),
+            Err(ImageError::NotFound { .. }) => Ok(None),
             Err(error) => Err(RepositoryError::backend(
                 format!("regctl blob head {repository} {digest}"),
                 error,
             )),
         }
+    }
+
+    pub(crate) async fn require_blob_size(
+        &self,
+        repository: &str,
+        digest: &str,
+    ) -> RepositoryResult<u64> {
+        self.blob_size(repository, digest)
+            .await?
+            .ok_or_else(|| RepositoryError::ArtifactNotFound {
+                artifact: format!("layer {repository}@{digest}"),
+            })
     }
 
     /// Uploads a blob; the child reads the payload file descriptor directly,
@@ -295,7 +326,7 @@ printf 'argv:%s\n' "$*" >>"$dir/log"
 nf() { echo "regctl: $* [http 404]: not found" >&2; exit 1; }
 mkey() { printf '%s' "$1" | tr '/:@' '___'; }
 case "$1 $2" in
-"blob head") [ -f "$state/blobs/$3/$4" ] || nf "blob $3 $4" ;;
+"blob head") [ -f "$state/blobs/$3/$4" ] || nf "blob $3 $4"; wc -c < "$state/blobs/$3/$4" ;;
 "blob get") [ -f "$state/blobs/$3/$4" ] || nf "blob $3 $4"; cat "$state/blobs/$3/$4" ;;
 "blob put") mkdir -p "$state/blobs/$3"; cat >"$state/blobs/$3/$5" ;;
 "blob copy") [ -f "$state/blobs/$3/$5" ] || nf "blob $3 $5"; mkdir -p "$state/blobs/$4"; cp "$state/blobs/$3/$5" "$state/blobs/$4/$5" ;;

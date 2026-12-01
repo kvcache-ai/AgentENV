@@ -9,7 +9,9 @@ use tracing::{debug, info, warn};
 use super::acr::{
     rollback_disk_publications, AcrDiskImageExporter, DiskImageSubject, SnapshotOciConfigInput,
 };
+use super::layer_size::fill_missing_layer_size;
 use super::now_unix_ms;
+use super::regctl::Regctl;
 use super::startup_pack::build_startup_manifest;
 use super::{
     CommittedAttachedDrive, MemoryStartupPackInfo, PersistedDiskImagePublication, SnapshotAlias,
@@ -291,10 +293,11 @@ fn managed_layers<'a>(
 pub(crate) async fn publish_snapshot(
     meta: &MetaClient,
     repository: &dyn Repository,
+    regctl: &Regctl,
     id: SnapshotId,
     alias: Option<SnapshotAlias>,
-    config: SnapshotConfig,
-    manifest: SnapshotRuntimeManifest,
+    mut config: SnapshotConfig,
+    mut manifest: SnapshotRuntimeManifest,
     recording: Option<StartupRecording>,
     promoting: Option<&SnapshotEntry>,
 ) -> RepositoryResult<(SnapshotRecord, Vec<PreparedLayerUpload>)> {
@@ -312,6 +315,32 @@ pub(crate) async fn publish_snapshot(
         });
     }
     prepare_distributed(meta, &id, alias.as_ref(), promoting).await?;
+
+    let chains = [&mut manifest.rootfs.layers, &mut manifest.memory.layers]
+        .into_iter()
+        .chain(
+            manifest
+                .attached_drives
+                .iter_mut()
+                .map(|drive| &mut drive.layers),
+        );
+    for chain in chains {
+        for layer in &mut chain.layers {
+            if let LayerSource::Referenced {
+                reference,
+                local_file,
+            } = layer
+            {
+                fill_missing_layer_size(reference, repository, regctl, local_file.as_deref(), None)
+                    .await?;
+            }
+        }
+    }
+    for volume in &mut config.volume_snapshots {
+        for layer in &mut volume.layers {
+            fill_missing_layer_size(layer, repository, regctl, None, None).await?;
+        }
+    }
 
     let mut disk_publications = Vec::new();
     let mut sql_attempted = false;
@@ -858,6 +887,7 @@ mod tests {
             publish_snapshot(
                 node_a.meta(),
                 node_a.repository().as_ref(),
+                &Regctl::new("regctl"),
                 SnapshotId::generate(),
                 None,
                 SnapshotConfig::mock(),
@@ -874,6 +904,75 @@ mod tests {
 
         let _ = stop.send(());
         serving.await??;
+        server.close().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn publishing_a_child_resolves_inherited_sizes_without_changing_the_parent(
+    ) -> anyhow::Result<()> {
+        use crate::snapshot::regctl::fixture::{external_ref, install_fake_regctl, seed_blob};
+        let root = TempDir::new()?;
+        let (server, manager) = crate::snapshot::mock::test_snapshot_manager(root.path()).await;
+        let repo = manager.repository();
+        let parent_id = SnapshotId::generate();
+        let mut parent = manager
+            .publish_snapshot(
+                built_capture(root.path(), parent_id.clone()),
+                SnapshotPlacement::Distributed,
+                None,
+                SnapshotConfig::mock(),
+            )
+            .await?;
+        let manifest = parent.manifest.as_mut().unwrap();
+        let LayerRef::Managed(rootfs) = &mut manifest.rootfs_layers[0] else {
+            unreachable!()
+        };
+        let rootfs_size = rootfs.size;
+        let mem_size = manifest.memory_layers[0].size;
+        rootfs.size = 0;
+        manifest.memory_layers[0].size = 0;
+        let mut external = external_ref(b"registry base", "https://reg.example/v2/team/base/blobs");
+        let LayerRef::External(layer) = &mut external else {
+            unreachable!()
+        };
+        layer.size = 0;
+        seed_blob(
+            root.path(),
+            "reg.example/team/base",
+            &layer.digest,
+            b"registry base",
+        );
+        manifest.rootfs_layers.insert(0, external);
+        write_content(repo.as_ref(), &parent).await?;
+
+        let runnable = manager.load_runnable(parent_id.to_string()).await?.unwrap();
+        let child_id = SnapshotId::generate();
+        publish_snapshot(
+            manager.meta(),
+            repo.as_ref(),
+            &Regctl::new(install_fake_regctl(root.path())),
+            child_id.clone(),
+            None,
+            runnable.config,
+            runnable.manifest.runtime_manifest().clone(),
+            None,
+            None,
+        )
+        .await?;
+        let (_, child) = read_snapshot_content(repo.as_ref(), &child_id)
+            .await?
+            .unwrap();
+        assert!(matches!(&child.rootfs_layers[0], LayerRef::External(l) if l.size == 13));
+        assert!(
+            matches!(&child.rootfs_layers[1], LayerRef::Managed(l) if l.size == rootfs_size && l.size > 0)
+        );
+        assert_eq!(child.memory_layers[0].size, mem_size);
+        let (_, old) = read_snapshot_content(repo.as_ref(), &parent_id)
+            .await?
+            .unwrap();
+        assert_eq!(old.memory_layers[0].size, 0);
+        assert!(matches!(&old.rootfs_layers[0], LayerRef::External(l) if l.size == 0));
         server.close().await;
         Ok(())
     }
