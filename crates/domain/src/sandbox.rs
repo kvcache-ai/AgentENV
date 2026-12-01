@@ -20,6 +20,16 @@ impl Default for SandboxResources {
 /// Opaque JSON object passed to custom extension hooks.
 pub type CustomExtensionParams = serde_json::Map<String, serde_json::Value>;
 
+/// Guest operating system; selects the QEMU boot path.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum GuestOs {
+    #[default]
+    Linux,
+    /// A `windows-test:` disk booted through UEFI firmware.
+    Windows,
+}
+
 /// Node-wide virtualization backend and snapshot compatibility domain.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]

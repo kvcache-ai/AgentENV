@@ -3,13 +3,13 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Result};
 
-pub use agentenv_domain::FIRECRACKER_BACKEND;
+pub use agentenv_domain::{SnapshotQemuMachine, FIRECRACKER_BACKEND, QEMU_BACKEND};
 
 use crate::layer::LayerChain;
 use crate::types::{ExtraDrive, ExtraDriveKind};
 
 /// Names a restore knows how to reach a VMM by.
-const KNOWN_BACKENDS: &[&str] = &[FIRECRACKER_BACKEND];
+const KNOWN_BACKENDS: &[&str] = &[FIRECRACKER_BACKEND, QEMU_BACKEND];
 
 /// Node-local runtime artifact layout for a captured or resolved sandbox snapshot.
 ///
@@ -37,6 +37,9 @@ pub struct SnapshotRuntimeManifest {
     /// record when consumption is enabled. It is absent for older snapshots,
     /// disabled consumption, and best-effort manifest resolution failures.
     pub memory_startup_pack: Option<crate::snapshot::ResolvedStartupPack>,
+    /// Launch inputs a QEMU restore must reproduce; absent for Firecracker,
+    /// whose VM state describes the machine.
+    pub qemu: Option<SnapshotQemuMachine>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -113,6 +116,7 @@ impl SnapshotRuntimeManifest {
                 .filter(|drive| !drive.uses_reserved_slot())
                 .count(),
             memory_startup_pack: None,
+            qemu: None,
         }
         .with_extra_drives(attached_drives)
     }
@@ -257,6 +261,7 @@ mod tests {
             volume_drive_slots: 0,
             physical_extra_drive_count: 1,
             memory_startup_pack: None,
+            qemu: None,
         };
 
         let drives = manifest.extra_drives();

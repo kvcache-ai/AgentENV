@@ -516,6 +516,7 @@ where
                 memory_layers,
                 disk_publications,
                 memory_startup: None,
+                qemu: manifest.qemu.clone(),
             },
             layers.into_local_layers(),
         )),

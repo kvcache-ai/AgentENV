@@ -28,8 +28,8 @@ pub use gc::{open_metadata, open_metadata_read_only, open_node_metadata, Snapsho
 pub(crate) use local::{create_snapshot_dir, finish_snapshot};
 pub use manager::SnapshotManager;
 pub use manifest::{
-    SnapshotAttachedDriveArtifacts, SnapshotImageArtifacts, SnapshotRuntimeManifest,
-    FIRECRACKER_BACKEND,
+    SnapshotAttachedDriveArtifacts, SnapshotImageArtifacts, SnapshotQemuMachine,
+    SnapshotRuntimeManifest, FIRECRACKER_BACKEND, QEMU_BACKEND,
 };
 pub use resolver::{build_snapshot_storage_from_config, RepositoryRuntimeResolver};
 pub use runtime::SnapshotHandle;

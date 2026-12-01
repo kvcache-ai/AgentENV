@@ -556,6 +556,7 @@ where
                 };
 
                 let transitional_metadata = SandboxMetadata {
+                    backend: crate::sandbox::SandboxBackendKind::of_snapshot(record),
                     id: sandbox_id,
                     template_builder,
                     snapshot_id: record.id.to_string(),
@@ -2100,8 +2101,6 @@ where
         placement: crate::snapshot::SnapshotPlacement,
     ) -> Result<SnapshotCaptureResult> {
         info!("capturing sandbox snapshot");
-        self.require_snapshot_backend(sandbox_id, "snapshot")
-            .await?;
         let handle = self.begin_snapshot_operation(sandbox_id).await?;
         let result = {
             let mut sandbox = handle.lock().await;

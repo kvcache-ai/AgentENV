@@ -145,6 +145,13 @@ impl SandboxBackendFactory for FirecrackerSandboxFactory {
         launch_config: SandboxLaunchConfig,
         storage_root: &Path,
     ) -> Result<Box<dyn SandboxBackend>> {
+        if snapshot.manifest.runtime_manifest().backend == crate::sandbox::QEMU_BACKEND {
+            return Ok(Box::new(crate::sandbox::qemu::QemuSandbox::from_snapshot(
+                snapshot,
+                &launch_config,
+                storage_root,
+            )?));
+        }
         let sandbox =
             FirecrackerSandbox::from_snapshot(snapshot, &launch_config, Some(storage_root))?;
         Ok(Box::new(sandbox))

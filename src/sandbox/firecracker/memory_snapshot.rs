@@ -86,7 +86,7 @@ pub(crate) async fn save_paused_memory(
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum MemoryCaptureMode {
+pub(in crate::sandbox) enum MemoryCaptureMode {
     /// Ephemeral fork or default Local snapshot: minimize VM pause time with
     /// double-buffered sparse writes (no compression or digest).
     Sparse,
@@ -100,7 +100,7 @@ pub(super) enum MemoryCaptureMode {
 }
 
 impl MemoryCaptureMode {
-    pub(super) fn for_snapshot(
+    pub(in crate::sandbox) fn for_snapshot(
         placement: SnapshotPlacement,
         compression: &SnapshotPublishCompressionConfig,
     ) -> Self {
@@ -117,7 +117,7 @@ impl MemoryCaptureMode {
 /// Seal the resumed pause's memory upper once. Later captures write independent
 /// deltas and leave the replacement upper for the next pause.
 #[allow(clippy::too_many_arguments)]
-pub(super) async fn capture_memory_snapshot(
+pub(crate) async fn capture_memory_snapshot(
     pid: Pid,
     dirty: &DirtyMemoryRanges,
     base_image_config_path: Option<&Path>,

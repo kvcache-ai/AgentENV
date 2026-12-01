@@ -6932,7 +6932,7 @@ async fn restore_paused_sandbox_fails_on_backend_pin_error_but_allows_unavailabl
 }
 
 #[tokio::test]
-async fn qemu_cold_metadata_rejects_capture_without_disrupting_guest() -> Result<()> {
+async fn qemu_cold_metadata_allows_snapshot_and_rejects_fork() -> Result<()> {
     let orchestrator = make_orchestrator().await;
     let created = orchestrator
         .create_sandbox(CreateSandboxRequest {
@@ -6965,16 +6965,13 @@ async fn qemu_cold_metadata_rejects_capture_without_disrupting_guest() -> Result
         })
         .await?;
     assert_eq!(created.backend, crate::sandbox::SandboxBackendKind::Qemu);
-    assert!(matches!(
-        orchestrator
-            .capture_snapshot(
-                created.id,
-                crate::snapshot::SnapshotId::generate(),
-                crate::snapshot::SnapshotPlacement::Distributed,
-            )
-            .await,
-        Err(OrchestratorError::UnsupportedBackendOperation { .. })
-    ));
+    orchestrator
+        .capture_snapshot(
+            created.id,
+            crate::snapshot::SnapshotId::generate(),
+            crate::snapshot::SnapshotPlacement::Distributed,
+        )
+        .await?;
     assert!(matches!(
         orchestrator
             .fork_sandbox(created.id, 1, NewTimeout::UseExisting)

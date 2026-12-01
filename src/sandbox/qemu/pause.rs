@@ -8,10 +8,10 @@
 //! Resume maps the memory image through a shared read-only ublk device, so
 //! guest RAM is faulted in on demand.
 use super::*;
-use crate::layer::LayerChain;
+use firecracker_client::models::DirtyMemoryRanges;
+use nix::unistd::Pid;
 
-pub(crate) const QEMU_BACKEND: &str = "qemu";
-const VM_STATE_FILE_NAME: &str = "vm-state.mig";
+pub(super) const VM_STATE_FILE_NAME: &str = "vm-state.mig";
 pub(super) const UEFI_VARS_FILE_NAME: &str = "uefi-vars.fd";
 /// QEMU object id of the file-backed guest RAM on resume.
 const MEMORY_BACKEND_ID: &str = "mem";
@@ -105,7 +105,7 @@ impl QemuSandbox {
             "QEMU pause does not support attached drives yet"
         );
         ensure!(self.process.is_some(), "QEMU is not running");
-        let root = &self.storage_root;
+        let root = self.storage_root.clone();
         let vm_state = root.join(VM_STATE_FILE_NAME);
         // Its pause record was consumed before this VM could run again.
         match tokio::fs::remove_file(&vm_state).await {
@@ -115,14 +115,8 @@ impl QemuSandbox {
         }
         // `stop` drains and flushes block I/O before returning.
         qmp::execute(&self.socket(), "stop").await?;
-        qmp::execute_with_args(
-            &self.socket(),
-            "migrate",
-            Some(serde_json::json!({"uri": format!("file:{}", vm_state.display())})),
-        )
-        .await?;
-        self.wait_migration("migration").await?;
-        let (mem_overlaybd_config, mem_virtual_size) = self.save_memory().await?;
+        let (pid, dirty, mem_virtual_size) = self.capture_state_and_dirty_memory(&vm_state).await?;
+        let mem_overlaybd_config = self.save_memory(pid, &dirty).await?;
 
         // QEMU wrote UEFI variables straight to this file; `stop` flushed it.
         let uefi_vars_path =
@@ -159,15 +153,25 @@ impl QemuSandbox {
         })
     }
 
-    /// Write the RAM dirtied since boot (or since the restore this VM came
-    /// from) into the sandbox's sparse memory upper.
-    async fn save_memory(&self) -> Result<(OverlaybdConfig, u64)> {
+    /// Write the state-only `vm-state.mig` of the stopped guest and report the
+    /// RAM dirtied since boot (or since the restore this VM came from).
+    pub(super) async fn capture_state_and_dirty_memory(
+        &self,
+        vm_state_path: &Path,
+    ) -> Result<(Pid, DirtyMemoryRanges, u64)> {
         let pid = self
             .process
             .as_ref()
             .and_then(Child::id)
             .context("QEMU pid unavailable")?;
-        let dirty: firecracker_client::models::DirtyMemoryRanges = serde_json::from_value(
+        qmp::execute_with_args(
+            &self.socket(),
+            "migrate",
+            Some(serde_json::json!({"uri": format!("file:{}", vm_state_path.display())})),
+        )
+        .await?;
+        self.wait_migration("migration").await?;
+        let dirty: DirtyMemoryRanges = serde_json::from_value(
             qmp::execute(&self.socket(), "dirty-memory-ranges")
                 .await
                 .context("query dirty memory ranges; QEMU needs the AgentENV patch")?,
@@ -179,28 +183,44 @@ impl QemuSandbox {
             "QEMU reported {memory_size} bytes of guest RAM, expected {} MiB",
             self.launch.mem_size_mib()
         );
-        // QEMU sandboxes never boot from a snapshot, so there are no lowers.
-        let memory = crate::sandbox::firecracker::save_paused_memory(
-            nix::unistd::Pid::from_raw(pid as i32),
-            &dirty,
-            None,
+        Ok((Pid::from_raw(pid as i32), dirty, memory_size))
+    }
+
+    /// Write the dirty RAM into the sandbox's sparse memory upper, stacked on
+    /// the memory image this VM was restored from.
+    async fn save_memory(
+        &mut self,
+        pid: Pid,
+        dirty: &DirtyMemoryRanges,
+    ) -> Result<OverlaybdConfig> {
+        let source = self
+            .resources
+            .mem_ublk_device
+            .as_ref()
+            .map(crate::sandbox::ublk::SharedReadOnlyDevice::opened_image_config_path);
+        Ok(crate::sandbox::firecracker::save_paused_memory(
+            pid,
+            dirty,
+            source,
             &self.storage_root,
             &ConfigManager::global_config()
                 .memory_snapshot
                 .overlaybd_global_config_path,
-            &[],
-            &mut LayerChain::default(),
+            canonicalized_runtime_owned_roots(),
+            &mut self.memory_layers,
         )
-        .await?;
-        Ok((memory, memory_size))
+        .await?)
     }
 
-    /// On resume, open the memory image as a shared read-only ublk device.
+    /// On a snapshot launch or resume, open the memory image as a shared
+    /// read-only ublk device.
     /// Returns the device path and guest RAM size for [`add_memory_backend`].
     pub(super) async fn attach_memory(&mut self) -> Result<Option<(PathBuf, u64)>> {
         let Some(snapshot) = self.launch.snapshot() else {
             return Ok(None);
         };
+        let paused = matches!(self.launch, LaunchMode::Paused(_));
+        let memory_layers = snapshot.mem_overlaybd_config.resolve_layers().await?;
         let device = UblkDeviceManager::global()
             .get_or_create_shared_mem(
                 &UblkCreateSpec {
@@ -209,15 +229,17 @@ impl QemuSandbox {
                         .memory_snapshot
                         .overlaybd_global_config_path
                         .clone(),
-                    read_only_upper: true,
+                    read_only_upper: paused,
                 },
                 snapshot.mem_virtual_size,
-                None,
+                self.resources.source_snapshot.clone(),
             )
             .await
-            .context("create shared memory ublk device for QEMU resume")?;
+            .context("create or reuse shared memory ublk device for QEMU resume")?;
         let attached = (device.device_path().to_owned(), snapshot.mem_virtual_size);
         self.resources.mem_ublk_device = Some(device);
+        self.memory_layers = memory_layers;
+        self.memory_upper_needs_sealing = paused;
         Ok(Some(attached))
     }
 

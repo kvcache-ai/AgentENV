@@ -177,7 +177,7 @@ fn canonicalize_runtime_root(root: PathBuf) -> PathBuf {
     root
 }
 
-fn canonicalized_runtime_owned_roots() -> &'static [PathBuf] {
+pub(crate) fn canonicalized_runtime_owned_roots() -> &'static [PathBuf] {
     static RUNTIME_OWNED_ROOTS: std::sync::OnceLock<Vec<PathBuf>> = std::sync::OnceLock::new();
     RUNTIME_OWNED_ROOTS
         .get_or_init(|| {
@@ -823,7 +823,20 @@ impl FirecrackerSandbox {
         snapshot: &SnapshotRecord<Arc<SnapshotHandle>>,
         launch_config: &SandboxLaunchConfig,
     ) -> Result<FirecrackerSnapshotConfig> {
-        let mut snapshot_config = FirecrackerSnapshotConfig::from_runnable_snapshot(snapshot)?;
+        Self::apply_launch_to_snapshot_config(
+            FirecrackerSnapshotConfig::from_runnable_snapshot(snapshot)?,
+            snapshot,
+            launch_config,
+        )
+    }
+
+    /// Apply a launch request's drives, identity, auth, policy and metadata
+    /// to the config restored from `snapshot`.
+    pub(crate) fn apply_launch_to_snapshot_config(
+        mut snapshot_config: FirecrackerSnapshotConfig,
+        snapshot: &SnapshotRecord<Arc<SnapshotHandle>>,
+        launch_config: &SandboxLaunchConfig,
+    ) -> Result<FirecrackerSnapshotConfig> {
         let free_slots = snapshot.manifest.runtime_manifest().free_drive_slots();
         anyhow::ensure!(
             launch_config.extra_drives.len() <= free_slots,
@@ -1253,6 +1266,7 @@ impl FirecrackerSandbox {
                 volume_drive_slots: self.launch.common().volume_drive_slots,
                 physical_extra_drive_count,
                 memory_startup_pack: None,
+                qemu: None,
             })
         }
         .await;

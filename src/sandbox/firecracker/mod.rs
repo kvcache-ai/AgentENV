@@ -23,7 +23,9 @@ pub use config::{
 };
 pub use factory::FirecrackerSandboxFactory;
 pub(super) use instance::FirecrackerInstance;
-pub(crate) use memory_snapshot::save_paused_memory;
+pub(super) use memory_snapshot::MemoryCaptureMode;
+pub(crate) use memory_snapshot::{capture_memory_snapshot, save_paused_memory};
 pub(crate) use mmds::MmdsMetadata;
 pub use pool::FirecrackerPool;
+pub(crate) use sandbox::canonicalized_runtime_owned_roots;
 pub use sandbox::{FirecrackerPausedState, FirecrackerSandbox};

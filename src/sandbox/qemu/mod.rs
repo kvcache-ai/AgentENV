@@ -1,10 +1,11 @@
-//! Linux cold-start backend. Shared storage helpers intentionally remain in
+//! QEMU sandbox backend. Shared storage helpers intentionally remain in
 //! firecracker until the independent backend-neutral refactor lands.
 mod config;
 mod dhcp;
 mod metadata;
 mod pause;
 mod qmp;
+mod snapshot;
 mod windows;
 
 pub(crate) use config::QemuSnapshotConfig;
@@ -15,12 +16,13 @@ use config::LaunchMode;
 use super::{
     envd::EnvdInstance,
     extra_drive::{prepare_extra_drives, ExtraDrivePrepareMode},
-    firecracker::resources::SandboxResources,
+    firecracker::{canonicalized_runtime_owned_roots, resources::SandboxResources},
     ublk::{load_runtime_source, UblkCreateSpec},
     *,
 };
 use crate::{
     cfg::ConfigManager,
+    layer::LayerChain,
     snapshot::{SnapshotHandle, SnapshotId, SnapshotPlacement},
     types::SandboxId,
 };
@@ -53,6 +55,10 @@ pub(crate) struct QemuSandbox {
     envd: Option<EnvdInstance>,
     rootfs_size: Option<u64>,
     started: bool,
+    /// The paused memory upper must be sealed by the next snapshot.
+    memory_upper_needs_sealing: bool,
+    /// Layers of the memory image this VM was restored from.
+    memory_layers: LayerChain,
 }
 
 impl QemuSandbox {
@@ -114,6 +120,8 @@ impl QemuSandbox {
             envd: None,
             rootfs_size: None,
             started: false,
+            memory_upper_needs_sealing: false,
+            memory_layers: LayerChain::default(),
         })
     }
 
@@ -132,20 +140,7 @@ impl QemuSandbox {
         validate_kernel(self.launch.kernel_image())?;
         crate::deps::ensure_qemu(global).await?;
         let binary = global.resolved_qemu_binary_path();
-        let image = self
-            .launch
-            .common()
-            .rootfs_image_config
-            .clone()
-            .context("QEMU rootfs missing")?;
-        let rootfs_device = self
-            .attach_rootfs(
-                &image,
-                self.launch.common().rootfs_virtual_size,
-                None,
-                self.launch.common().rootfs_allow_shrink,
-            )
-            .await?;
+        let rootfs_device = self.attach_rootfs().await?;
         std::os::unix::fs::symlink(rootfs_device, self.work_dir.path().join("user-rootfs"))?;
         let memory = self.attach_memory().await?;
         let common = self.launch.common();
@@ -294,20 +289,30 @@ impl QemuSandbox {
         Ok(())
     }
 
-    /// Fresh launches build a runtime copy; resumes reopen the paused upper in place.
-    async fn attach_rootfs(
-        &mut self,
-        image: &OverlaybdConfig,
-        virtual_size: Option<u64>,
-        known_source_virtual_size: Option<u64>,
-        allow_shrink: bool,
-    ) -> Result<PathBuf> {
+    /// Fresh and snapshot launches build a runtime copy; resumes reopen the
+    /// paused upper in place.
+    async fn attach_rootfs(&mut self) -> Result<PathBuf> {
+        let common = self.launch.common();
+        let image = common
+            .rootfs_image_config
+            .clone()
+            .context("QEMU rootfs missing")?;
+        let (virtual_size, known_source_virtual_size, allow_shrink) = match &self.launch {
+            LaunchMode::Fresh(_) => (common.rootfs_virtual_size, None, common.rootfs_allow_shrink),
+            LaunchMode::Snapshot(_) | LaunchMode::Paused(_) => {
+                let size = common
+                    .rootfs_virtual_size
+                    .context("snapshot rootfs virtual size is missing")?;
+                (Some(size), Some(size), false)
+            }
+        };
         let global_config = &ConfigManager::global_config()
             .ublk
             .overlaybd
             .global_config_path;
         let layers = image.resolve_layers().await?;
         let manager = UblkDeviceManager::global();
+        let runtime_dir = self.storage_root.join("overlaybd");
         let runtime = if matches!(self.launch, LaunchMode::Paused(_)) {
             manager
                 .open_overlaybd_runtime(
@@ -318,6 +323,13 @@ impl QemuSandbox {
                 )
                 .await?
         } else {
+            if matches!(self.launch, LaunchMode::Snapshot(_)) {
+                match tokio::fs::remove_dir_all(&runtime_dir).await {
+                    Ok(()) => {}
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => return Err(error.into()),
+                }
+            }
             let (source, source_root) = load_runtime_source(&image.image_config_path)?;
             manager
                 .create_overlaybd_runtime_device(
@@ -325,7 +337,7 @@ impl QemuSandbox {
                         image: source,
                         source_root: &source_root,
                         global_config,
-                        runtime_dir: &self.storage_root.join("overlaybd"),
+                        runtime_dir: &runtime_dir,
                         read_only: false,
                         runtime_upper_mode: image.runtime_upper_mode,
                         requested_virtual_size: virtual_size,
@@ -444,7 +456,7 @@ fn add_drive(args: &mut Vec<String>, id: &str, path: &Path, read_only: bool, blo
 }
 fn unsupported<T>(operation: &str) -> SandboxCaptureResult<T> {
     Err(SandboxCaptureError::recoverable(anyhow::anyhow!(
-        "QEMU {operation} is not supported yet; only cold starts are available"
+        "QEMU {operation} is not supported yet"
     )))
 }
 
@@ -537,26 +549,17 @@ impl SandboxBackend for QemuSandbox {
         if let Some(dhcp) = self.dhcp.take() {
             dhcp.shutdown().await;
         }
+        self.memory_upper_needs_sealing = false;
         self.resources.release(Duration::from_secs(1)).await?;
         let _ = fs::remove_file(self.socket());
         Ok(())
     }
     async fn pause(&mut self) -> SandboxCaptureResult<Arc<dyn PausedSandboxState>> {
-        match self.pause_to_storage().await {
-            Ok(config) => Ok(Arc::new(QemuPausedState::new(config))),
-            Err(error) => {
-                let error = SandboxCaptureError::from(error);
-                if error.is_terminal() {
-                    return Err(error);
-                }
-                if let Err(resume_error) = self.resume().await {
-                    return Err(SandboxCaptureError::terminal(anyhow::anyhow!(
-                        "pause failed and QEMU could not be resumed: {error}; resume error: {resume_error:#}"
-                    )));
-                }
-                Err(error)
-            }
-        }
+        let config = match self.pause_to_storage().await {
+            Ok(config) => config,
+            Err(error) => return Err(self.recover_capture_error(error).await),
+        };
+        Ok(Arc::new(QemuPausedState::new(config)))
     }
     async fn resume(&mut self) -> Result<()> {
         qmp::execute(&self.socket(), "cont").await?;
@@ -564,10 +567,14 @@ impl SandboxBackend for QemuSandbox {
     }
     async fn snapshot(
         &mut self,
-        _: SnapshotId,
-        _: SnapshotPlacement,
+        snapshot_id: SnapshotId,
+        placement: SnapshotPlacement,
     ) -> SandboxCaptureResult<Arc<SnapshotHandle>> {
-        unsupported("snapshot")
+        let snapshot = self.capture_snapshot(snapshot_id, placement).await?;
+        qmp::execute(&self.socket(), "cont")
+            .await
+            .map_err(SandboxCaptureError::terminal)?;
+        Ok(snapshot)
     }
     async fn fork(
         &mut self,

@@ -36,26 +36,18 @@ impl QemuSandbox {
             "UEFI firmware missing at {}; the QEMU runtime must ship share/qemu/{UEFI_CODE_FILE_NAME}",
             uefi_code.display()
         );
-        let image = common
-            .rootfs_image_config
-            .clone()
-            .context("Windows rootfs missing")?;
-        self.attach_rootfs(
-            &image,
-            self.launch.common().rootfs_virtual_size,
-            None,
-            self.launch.common().rootfs_allow_shrink,
-        )
-        .await?;
+        self.attach_rootfs().await?;
         let memory = self.attach_memory().await?;
         // UEFI variables are guest state: each sandbox writes its own copy
-        // under the storage root, and a resume reopens it in place.
-        let uefi_vars = match self.launch.snapshot() {
-            Some(snapshot) => snapshot
+        // under the storage root, and a resume reopens it in place. A
+        // snapshot launch starts from the template; the guest-visible flash
+        // contents travel in the migration stream.
+        let uefi_vars = match &self.launch {
+            LaunchMode::Paused(snapshot) => snapshot
                 .uefi_vars_path
                 .clone()
                 .context("paused Windows UEFI vars missing")?,
-            None => {
+            LaunchMode::Fresh(_) | LaunchMode::Snapshot(_) => {
                 let template = firmware.join(UEFI_VARS_TEMPLATE_FILE_NAME);
                 let vars = self.storage_root.join(UEFI_VARS_FILE_NAME);
                 fs::copy(&template, &vars).with_context(|| {
@@ -126,7 +118,7 @@ impl QemuSandbox {
             pause::add_memory_backend(&mut args, device, *size)?;
         }
         self.spawn_in_netns(&binary, &args, &netns).await?;
-        if matches!(self.launch, LaunchMode::Paused(_)) {
+        if self.launch.snapshot().is_some() {
             self.load_vm_state().await?;
             qmp::execute(&self.socket(), "cont").await?;
         }

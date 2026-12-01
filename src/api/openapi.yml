@@ -812,7 +812,7 @@ components:
         backend:
           type: string
           enum: [firecracker, qemu]
-          description: VMM backend. Defaults to firecracker. QEMU supports Linux x86_64 KVM cold starts with pause/resume; snapshots and forks are not supported.
+          description: VMM backend. Defaults to firecracker. QEMU supports Linux x86_64 KVM cold starts, pause/resume and snapshots; forks are not supported.
         image:
           type: string
           description: >

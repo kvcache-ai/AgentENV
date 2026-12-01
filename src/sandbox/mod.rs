@@ -26,10 +26,11 @@ pub(crate) use custom_extension::{
     custom_extension_params_is_empty, CustomExtensionClient, CustomExtensionParams,
 };
 
+pub use crate::types::GuestOs;
 pub use crate::types::RuntimeArtifactSet;
 use crate::types::{ImageConfigs, SandboxId};
 
-pub use crate::snapshot::{SnapshotRuntimeManifest, FIRECRACKER_BACKEND};
+pub use crate::snapshot::{SnapshotRuntimeManifest, FIRECRACKER_BACKEND, QEMU_BACKEND};
 pub use crate::types::{
     normalize_mount_path, normalize_mount_path_for_drive, validate_drive_id, validate_mount_path,
     validate_sub_path, ExtraDrive, ExtraDriveKind,
@@ -67,14 +68,17 @@ pub enum SandboxBackendKind {
     Qemu,
 }
 
-/// Guest operating system; selects the QEMU boot path.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum GuestOs {
-    #[default]
-    Linux,
-    /// A `windows-test:` disk booted through UEFI firmware.
-    Windows,
+impl SandboxBackendKind {
+    /// The backend that restores `snapshot`: the VMM which captured it.
+    pub fn of_snapshot(
+        snapshot: &crate::snapshot::SnapshotRecord<std::sync::Arc<crate::snapshot::SnapshotHandle>>,
+    ) -> Self {
+        if snapshot.manifest.runtime_manifest().backend == QEMU_BACKEND {
+            Self::Qemu
+        } else {
+            Self::Firecracker
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
