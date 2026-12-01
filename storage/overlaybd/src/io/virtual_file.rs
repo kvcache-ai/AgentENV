@@ -48,6 +48,14 @@ impl<'a> IoCtx<'a> {
     }
 }
 
+/// A synchronous positional read that needs no async runtime. Calls may run
+/// on several threads at the same time.
+pub trait BlockingRead: Send + Sync {
+    /// Reads at `offset` into `dst` and returns the number of bytes read. A
+    /// count below `dst.len()` means that the source ends there.
+    fn read_at_into_sync(&self, offset: u64, dst: &mut [u8]) -> Result<usize>;
+}
+
 #[async_trait]
 pub trait VirtualFile: Send + Sync {
     async fn read_at(&self, offset: u64, len: usize) -> Result<Bytes>;
@@ -73,6 +81,11 @@ pub trait VirtualFile: Send + Sync {
     /// type (e.g. `LocalFile` for the zfile sync-pwrite fast path) override
     /// this to return `Some(self)`.
     fn as_any(&self) -> Option<&dyn std::any::Any> {
+        None
+    }
+
+    /// This file as a [`BlockingRead`], when it has a synchronous read.
+    fn into_blocking_read(self: Arc<Self>) -> Option<Arc<dyn BlockingRead>> {
         None
     }
 

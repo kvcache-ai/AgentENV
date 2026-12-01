@@ -671,6 +671,12 @@ pub struct MemorySnapshotConfig {
     /// Default: true; set the environment variable to false to use mincore.
     #[config(env = "AGENTENV_MEMORY_SNAPSHOT_TRACK_DIRTY_PAGES", default = true)]
     pub track_dirty_pages: bool,
+    /// Chunk reads of guest memory in flight while the capture of a
+    /// Distributed snapshot copies dirty memory into a new layer. Pauses,
+    /// Local snapshots and a capture that seals the upper of a resumed
+    /// pause write a sparse upper and do not use it.
+    #[config(default = 4usize)]
+    pub capture_concurrency: usize,
     #[config(nested)]
     pub background_download: MemorySnapshotBackgroundDownloadConfig,
 }

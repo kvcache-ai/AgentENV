@@ -11,7 +11,7 @@ use std::os::unix::fs::{FileExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use crate::io::virtual_file::VirtualFile;
+use crate::io::virtual_file::{BlockingRead, VirtualFile};
 #[cfg(feature = "io-uring")]
 use crate::io::virtual_file::{IoCtx, LocalBoxFuture};
 use crate::sys;
@@ -232,12 +232,6 @@ impl LocalFile {
         Self {
             inner: self.inner.clone(),
         }
-    }
-
-    /// Synchronous positional read into `dst` for callers already executing on
-    /// a dedicated blocking pool thread.
-    pub(crate) fn read_at_into_sync(&self, offset: u64, dst: &mut [u8]) -> Result<usize> {
-        self.inner.read_at_into_sync(offset, dst)
     }
 
     /// Run one blocking file operation on the Tokio blocking pool.
@@ -589,6 +583,14 @@ impl LocalFileInner {
     }
 }
 
+impl BlockingRead for LocalFile {
+    /// Synchronous positional read into `dst` for callers already executing on
+    /// a dedicated blocking pool thread.
+    fn read_at_into_sync(&self, offset: u64, dst: &mut [u8]) -> Result<usize> {
+        self.inner.read_at_into_sync(offset, dst)
+    }
+}
+
 #[async_trait]
 impl VirtualFile for LocalFile {
     async fn read_at(&self, offset: u64, len: usize) -> Result<Bytes> {
@@ -600,6 +602,10 @@ impl VirtualFile for LocalFile {
     }
 
     fn as_any(&self) -> Option<&dyn std::any::Any> {
+        Some(self)
+    }
+
+    fn into_blocking_read(self: Arc<Self>) -> Option<Arc<dyn BlockingRead>> {
         Some(self)
     }
 

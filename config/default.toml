@@ -420,6 +420,10 @@ fill_concurrency = 4
 # AGENTENV_MEMORY_SNAPSHOT_TRACK_DIRTY_PAGES=false.
 # track_dirty_pages = true
 
+# Chunk reads of guest memory in flight while the capture of a Distributed
+# snapshot copies dirty memory into a new layer. At most 16 run at once.
+capture_concurrency = 4
+
 [memory_snapshot.background_download]
 # Download missing blocks from remote memory layers; never start before envd
 # becomes ready.

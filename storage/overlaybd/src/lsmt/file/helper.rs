@@ -20,7 +20,7 @@ use zerocopy::{FromBytes, IntoBytes};
 use crate::backend::local::LocalFile;
 use crate::backend::switch::SwitchFile;
 use crate::backend::tar::TarFile;
-use crate::io::virtual_file::{VirtualFile, VirtualFileWriter};
+use crate::io::virtual_file::{BlockingRead, VirtualFile, VirtualFileWriter};
 use crate::lsmt::format::{DiskSegmentMapping, HeaderTrailer, NO_PHYSICAL_OFFSET};
 use crate::lsmt::index::{
     compress_raw_index, MutableIndex, ReadOnlyIndex, Segment, SegmentMapping,
@@ -1278,9 +1278,12 @@ struct PreparedCompactChunk {
 }
 
 pub(super) struct LocalCompactLayer {
-    file: LocalFile,
+    reader: Arc<dyn BlockingRead>,
     base_offset: u64,
     limit: Option<u64>,
+    /// The path of a [`LocalFile`], which the read hook of the tests reports.
+    #[cfg(test)]
+    path: Option<PathBuf>,
 }
 
 impl LocalCompactLayer {
@@ -1294,7 +1297,7 @@ impl LocalCompactLayer {
             .base_offset
             .checked_add(offset)
             .context("local compact layer offset overflow")?;
-        self.file
+        self.reader
             .read_at_into_sync(physical_offset, &mut dst[..max_len])
     }
 }
@@ -1302,7 +1305,8 @@ impl LocalCompactLayer {
 /// Unwrap transparent local wrappers (`SwitchFile`, `TarFile`) down to the
 /// underlying [`LocalFile`] slice so local compaction keeps its blocking-pool
 /// parallel read path even when layers are opened through `ImageFile` or the
-/// tar adaptor.
+/// tar adaptor. Any other file that offers a [`BlockingRead`] takes the same
+/// path.
 pub(super) async fn resolve_local_compact_layer(
     layer: &Arc<dyn VirtualFile>,
 ) -> Option<LocalCompactLayer> {
@@ -1311,14 +1315,16 @@ pub(super) async fn resolve_local_compact_layer(
     let mut limit: Option<u64> = None;
 
     loop {
-        if let Some(local) = current
-            .as_any()
-            .and_then(|any| any.downcast_ref::<LocalFile>())
-        {
+        if let Some(reader) = Arc::clone(&current).into_blocking_read() {
             return Some(LocalCompactLayer {
-                file: local.clone_handle(),
+                reader,
                 base_offset,
                 limit,
+                #[cfg(test)]
+                path: current
+                    .as_any()
+                    .and_then(|any| any.downcast_ref::<LocalFile>())
+                    .map(|local| local.path().to_path_buf()),
             });
         }
         if let Some(tar) = current
@@ -1400,10 +1406,7 @@ fn compact_read_chunk_local(
             let path = local_layers
                 .iter()
                 .flatten()
-                .next()?
-                .file
-                .path()
-                .to_path_buf();
+                .find_map(|layer| layer.path.clone())?;
             hook(&path, true);
             Some(LocalReadHookExit(Some((hook, path))))
         });
@@ -1475,7 +1478,7 @@ fn compact_read_chunk_local(
 
 /// Read all entries in `chunk` into a single writer-provided buffer.
 ///
-/// When every referenced source layer is a [`LocalFile`], the whole chunk read
+/// When every referenced source layer has a [`BlockingRead`], the whole chunk read
 /// runs in one `spawn_blocking` task so `buffer_unordered`/`buffered` executes
 /// reads across multiple OS threads instead of blocking the async worker.
 async fn compact_read_chunk(
