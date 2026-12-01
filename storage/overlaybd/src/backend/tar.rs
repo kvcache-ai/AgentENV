@@ -82,6 +82,10 @@ impl TarFile {
         self.base_offset
     }
 
+    pub(crate) fn inner_file(&self) -> &Arc<dyn VirtualFile> {
+        &self.file
+    }
+
     pub fn payload_size(&self) -> u64 {
         self.size.load(Ordering::Relaxed)
     }
@@ -119,6 +123,10 @@ impl fmt::Debug for TarFile {
 
 #[async_trait]
 impl VirtualFile for TarFile {
+    fn as_any(&self) -> Option<&dyn std::any::Any> {
+        Some(self)
+    }
+
     async fn read_at(&self, offset: u64, len: usize) -> Result<Bytes> {
         let size = self.payload_size();
         if len == 0 || offset >= size {

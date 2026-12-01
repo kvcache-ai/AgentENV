@@ -382,18 +382,18 @@ impl ImageService {
                 let cache_file = Self::open_cached_blob(cache, url, source, source_size).await?;
                 return Ok(cache_file);
             }
-            return Ok(source);
+            return Ok(crate::download_gate::FgObservedFile::new(source));
         }
         let remote_mode = *self.inner.remote_mode.read();
         match remote_mode {
-            RemoteOpenMode::Direct => Ok(source),
+            RemoteOpenMode::Direct => Ok(crate::download_gate::FgObservedFile::new(source)),
             RemoteOpenMode::Cached => {
                 if let Some(cache) = remote_runtime.file_cache.as_ref() {
                     let cache_file =
                         Self::open_cached_blob(cache, url, source, source_size).await?;
                     Ok(cache_file)
                 } else {
-                    Ok(source)
+                    Ok(crate::download_gate::FgObservedFile::new(source))
                 }
             }
         }

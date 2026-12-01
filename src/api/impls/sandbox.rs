@@ -127,6 +127,20 @@ fn end_at(expires_at: Option<SystemTime>) -> chrono::DateTime<chrono::Utc> {
         ))
 }
 
+/// The time at which the orchestrator deletes a paused sandbox by itself.
+///
+/// Pause keeps the deadline of the sandbox. The orchestrator deletes a paused
+/// sandbox at that deadline only when its timeout action is delete. Every
+/// other sandbox has no such time.
+fn paused_expires_at(m: &SandboxMetadata) -> Nullable<chrono::DateTime<chrono::Utc>> {
+    match (m.state, m.timeout_action, m.expires_at) {
+        (SandboxState::Paused, SandboxTimeoutAction::Delete, Some(deadline)) => {
+            Nullable::Present(deadline.into())
+        }
+        _ => Nullable::Null,
+    }
+}
+
 fn volume_mounts_model(mounts: &HashMap<String, String>) -> Vec<models::SandboxVolumeMount> {
     mounts
         .iter()
@@ -416,6 +430,7 @@ impl From<SandboxTimeoutAction> for models::SandboxOnTimeout {
 
 impl From<SandboxMetadata> for models::ListedSandbox {
     fn from(m: SandboxMetadata) -> Self {
+        let expires_at = paused_expires_at(&m);
         Self {
             template_id: m.snapshot_id,
             alias: m.snapshot_alias,
@@ -429,6 +444,10 @@ impl From<SandboxMetadata> for models::ListedSandbox {
             metadata: m.user_metadata,
             state: m.state.into(),
             envd_version: m.runtime_versions.envd_version.clone(),
+            // AgentENV has no paused retention period. The E2B API still
+            // requires the key in the answer.
+            paused_retention_seconds: Nullable::Null,
+            expires_at,
             volume_mounts: Some(volume_mounts_model(&m.volume_mounts)),
         }
     }
@@ -499,6 +518,7 @@ impl From<SandboxMetadata> for models::SandboxDetail {
         let allow_internet_access = Some(allow_internet_access_from_base_policy(
             m.network_policy.base_policy,
         ));
+        let expires_at = paused_expires_at(&m);
 
         Self {
             template_id: m.snapshot_id,
@@ -521,6 +541,10 @@ impl From<SandboxMetadata> for models::SandboxDetail {
                 auto_resume: m.auto_resume,
                 on_timeout: m.timeout_action.into(),
             }),
+            // AgentENV has no paused retention period. The E2B API still
+            // requires the key in the answer.
+            paused_retention_seconds: Nullable::Null,
+            expires_at,
             volume_mounts: Some(volume_mounts_model(&m.volume_mounts)),
         }
     }
@@ -2324,6 +2348,85 @@ mod tests {
     use super::*;
     use crate::orchestrator::SandboxOperation;
     use crate::sandbox::SandboxCaptureError;
+
+    /// A listed sandbox and the sandbox detail, as the API serializes them.
+    fn sandbox_answers(m: &SandboxMetadata) -> anyhow::Result<[serde_json::Value; 2]> {
+        Ok([
+            serde_json::to_value(models::ListedSandbox::from(m.clone()))?,
+            serde_json::to_value(models::SandboxDetail::from(m.clone()))?,
+        ])
+    }
+
+    #[test]
+    fn sandbox_answers_report_when_a_paused_sandbox_is_deleted() -> anyhow::Result<()> {
+        use serde_json::Value::Null;
+
+        let at = |secs| SystemTime::UNIX_EPOCH + Duration::from_secs(secs);
+        let sandbox = |state, timeout_action, expires_at| SandboxMetadata {
+            state,
+            timeout_action,
+            expires_at,
+            ..Default::default()
+        };
+
+        // The orchestrator deletes a paused sandbox at its deadline when its
+        // timeout action is delete. A deadline that has passed stays in the
+        // answer until the sandbox is gone.
+        for (deadline, text) in [
+            (1_800_000_000, "2027-01-15T08:00:00Z"),
+            (1_000_000_000, "2001-09-09T01:46:40Z"),
+        ] {
+            let deleted = sandbox(
+                SandboxState::Paused,
+                SandboxTimeoutAction::Delete,
+                Some(at(deadline)),
+            );
+            for answer in sandbox_answers(&deleted)? {
+                assert_eq!(
+                    answer.get("expiresAt"),
+                    Some(&serde_json::json!(text)),
+                    "{answer}"
+                );
+                assert_eq!(answer.get("expiresAt"), answer.get("endAt"), "{answer}");
+                assert_eq!(
+                    answer.get("pausedRetentionSeconds"),
+                    Some(&Null),
+                    "{answer}"
+                );
+            }
+        }
+
+        // No other sandbox is deleted while it is paused. The E2B API requires
+        // both keys in every answer, so they are null and not left out.
+        for kept in [
+            sandbox(SandboxState::Paused, SandboxTimeoutAction::Delete, None),
+            sandbox(
+                SandboxState::Paused,
+                SandboxTimeoutAction::Pause,
+                Some(at(1_000_000_000)),
+            ),
+            sandbox(
+                SandboxState::Running,
+                SandboxTimeoutAction::Delete,
+                Some(at(1_800_000_000)),
+            ),
+            sandbox(
+                SandboxState::Pausing,
+                SandboxTimeoutAction::Delete,
+                Some(at(1_800_000_000)),
+            ),
+        ] {
+            for answer in sandbox_answers(&kept)? {
+                assert_eq!(answer.get("expiresAt"), Some(&Null), "{answer}");
+                assert_eq!(
+                    answer.get("pausedRetentionSeconds"),
+                    Some(&Null),
+                    "{answer}"
+                );
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn hook_status_error_found_in_direct_anyhow_chain() {

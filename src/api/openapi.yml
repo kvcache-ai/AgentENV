@@ -531,6 +531,8 @@ components:
         - endAt
         - state
         - envdVersion
+        - pausedRetentionSeconds
+        - expiresAt
       properties:
         templateID:
           type: string
@@ -580,6 +582,25 @@ components:
           $ref: "#/components/schemas/SandboxNetworkConfig"
         lifecycle:
           $ref: "#/components/schemas/SandboxLifecycle"
+        pausedRetentionSeconds:
+          type: integer
+          format: int64
+          nullable: true
+          description: >-
+            Seconds the sandbox may stay paused and unused before it is
+            deleted. Always null, because AgentENV does not implement paused
+            retention. A paused sandbox can still be deleted at its timeout
+            deadline, see expiresAt.
+        expiresAt:
+          type: string
+          format: date-time
+          nullable: true
+          description: >-
+            Deadline after which AgentENV deletes the paused sandbox. Set only
+            for a paused sandbox that is deleted on timeout (autoPause false)
+            and has a deadline. It is the timeout deadline of the sandbox, the
+            same value as endAt, and a pause does not restart it. Null for
+            every other sandbox.
         volumeMounts:
           type: array
           items:
@@ -597,6 +618,8 @@ components:
         - endAt
         - state
         - envdVersion
+        - pausedRetentionSeconds
+        - expiresAt
       properties:
         templateID:
           type: string
@@ -631,6 +654,25 @@ components:
           $ref: "#/components/schemas/SandboxState"
         envdVersion:
           $ref: "#/components/schemas/EnvdVersion"
+        pausedRetentionSeconds:
+          type: integer
+          format: int64
+          nullable: true
+          description: >-
+            Seconds the sandbox may stay paused and unused before it is
+            deleted. Always null, because AgentENV does not implement paused
+            retention. A paused sandbox can still be deleted at its timeout
+            deadline, see expiresAt.
+        expiresAt:
+          type: string
+          format: date-time
+          nullable: true
+          description: >-
+            Deadline after which AgentENV deletes the paused sandbox. Set only
+            for a paused sandbox that is deleted on timeout (autoPause false)
+            and has a deadline. It is the timeout deadline of the sandbox, the
+            same value as endAt, and a pause does not restart it. Null for
+            every other sandbox.
         volumeMounts:
           type: array
           items:
