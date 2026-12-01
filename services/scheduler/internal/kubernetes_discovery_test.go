@@ -144,6 +144,7 @@ func TestNotServingNodeIDsNamesOnlyPodsThatDoNotServeYet(t *testing.T) {
 	stopping.Conditions.Terminating = boolPtr(true)
 	withoutPod := notServingEndpoint("agentenv-node-without-pod", "10.0.0.6")
 	withoutPod.TargetRef = nil
+	withoutAddress := notServingEndpoint("agentenv-node-without-address", "not-an-address")
 
 	ids := notServingNodeIDs([]*discoveryv1.EndpointSlice{
 		newEndpointSlice(8000,
@@ -153,6 +154,7 @@ func TestNotServingNodeIDsNamesOnlyPodsThatDoNotServeYet(t *testing.T) {
 			withoutCondition,
 			stopping,
 			withoutPod,
+			withoutAddress,
 		),
 		newEndpointSlice(9000, notServingEndpoint("agentenv-node-other-port", "10.0.0.7")),
 	}, defaultDiscoveryCfg)

@@ -305,7 +305,9 @@ func notServingNodeIDs(slices []*discoveryv1.EndpointSlice, cfg config.Scheduler
 
 // notServingNodeID reports the pod of an endpoint that explicitly does not
 // serve and does not terminate. An endpoint without a Serving condition is
-// not counted: nothing says that it will serve later.
+// not counted: nothing says that it will serve later. An endpoint without a
+// routable address is not counted either: nodeFromEndpoint would leave it out
+// even when it serves.
 func notServingNodeID(endpoint discoveryv1.Endpoint) (string, bool) {
 	if endpoint.Conditions.Serving == nil || *endpoint.Conditions.Serving {
 		return "", false
@@ -314,6 +316,9 @@ func notServingNodeID(endpoint discoveryv1.Endpoint) (string, bool) {
 		return "", false
 	}
 	if endpoint.TargetRef == nil || endpoint.TargetRef.Name == "" {
+		return "", false
+	}
+	if _, ok := selectRoutableEndpointAddress(endpoint.Addresses); !ok {
 		return "", false
 	}
 	return endpoint.TargetRef.Name, true
