@@ -1,11 +1,12 @@
 use std::io::IoSliceMut;
+use std::sync::Arc;
 
 use anyhow::{bail, Context, Result};
 use async_trait::async_trait;
 use bytes::Bytes;
 use nix::sys::uio::{process_vm_readv, RemoteIoVec};
 use nix::unistd::Pid;
-use overlaybd::virtual_file::VirtualFile;
+use overlaybd::virtual_file::{BlockingRead, VirtualFile};
 
 /// Reads memory from a remote process using `process_vm_readv`.
 pub(super) struct ProcessVmReader {
@@ -73,6 +74,14 @@ impl ProcessVmReader {
     }
 }
 
+impl BlockingRead for ProcessVmReader {
+    /// `offset` is a host virtual address (HVA), not a file offset.
+    fn read_at_into_sync(&self, offset: u64, dst: &mut [u8]) -> Result<usize> {
+        self.read_exact_remote(offset, dst)?;
+        Ok(dst.len())
+    }
+}
+
 #[async_trait]
 impl VirtualFile for ProcessVmReader {
     /// `offset` is a host virtual address (HVA), not a file offset.
@@ -97,6 +106,10 @@ impl VirtualFile for ProcessVmReader {
     async fn size(&self) -> Result<u64> {
         bail!("ProcessVmReader does not have a meaningful size")
     }
+
+    fn into_blocking_read(self: Arc<Self>) -> Option<Arc<dyn BlockingRead>> {
+        Some(self)
+    }
 }
 
 #[cfg(test)]
@@ -115,6 +128,14 @@ mod tests {
         let read = reader
             .read_at_into(source.as_ptr() as u64, &mut dst)
             .await?;
+        assert_eq!(read, source.len());
+        assert_eq!(dst, source);
+
+        let blocking = Arc::new(reader)
+            .into_blocking_read()
+            .context("ProcessVmReader must offer a blocking read")?;
+        dst.fill(0);
+        let read = blocking.read_at_into_sync(source.as_ptr() as u64, &mut dst)?;
         assert_eq!(read, source.len());
         assert_eq!(dst, source);
 

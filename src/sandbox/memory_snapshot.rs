@@ -3,6 +3,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use crate::cfg::ConfigManager;
 use crate::layer::LayerChain;
 use crate::sandbox::overlaybd_snapshot::{
     record_sealed_upper_size, rewrite_lowers_with_runtime_roots, snapshot_compaction_range,
@@ -21,7 +22,6 @@ use tracing::warn;
 use uuid::Uuid;
 
 pub(crate) const OVERLAYBD_ALIGNMENT: u64 = 512;
-const DIRECT_MEMORY_SNAPSHOT_COMPACTION_CONCURRENCY: usize = 32;
 
 /// Commit a resumed memory upper while retaining the current base until preparation succeeds.
 pub(super) async fn commit_memory_upper(
@@ -232,7 +232,9 @@ pub(crate) async fn write_virtual_file_memory_layer(
         mappings,
         virtual_size,
         &data_path,
-        DIRECT_MEMORY_SNAPSHOT_COMPACTION_CONCURRENCY,
+        ConfigManager::global_config()
+            .memory_snapshot
+            .capture_concurrency,
         compute_digest,
     )
     .await?;

@@ -4507,6 +4507,94 @@ async fn test_compact_to_mixed_local_and_async_layers_caps_local_reads() {
     assert_compacted_file_matches(&out_path, &expected, "mixed-layers").await;
 }
 
+#[tokio::test]
+async fn test_compact_to_reads_a_blocking_source_on_several_threads() {
+    use crate::io::virtual_file::BlockingRead;
+    use std::sync::{Condvar, Mutex as StdMutex};
+    use std::time::Duration;
+
+    const MIB: usize = 1024 * 1024;
+
+    /// A raw source that serves its bytes only through the blocking read.
+    struct BlockingOnlySource {
+        data: Vec<u8>,
+        reads_started: StdMutex<usize>,
+        read_started: Condvar,
+    }
+
+    impl BlockingRead for BlockingOnlySource {
+        fn read_at_into_sync(&self, offset: u64, dst: &mut [u8]) -> Result<usize> {
+            let mut reads_started = self.reads_started.lock().unwrap();
+            *reads_started += 1;
+            self.read_started.notify_all();
+            // The first read waits for a second one to start. Reads on one
+            // thread never overlap, so there the wait runs out.
+            let (reads_started, wait) = self
+                .read_started
+                .wait_timeout_while(reads_started, Duration::from_secs(30), |started| {
+                    *started < 2
+                })
+                .unwrap();
+            ensure!(!wait.timed_out(), "no second read started during the first");
+            drop(reads_started);
+
+            let start = offset as usize;
+            dst.copy_from_slice(&self.data[start..start + dst.len()]);
+            Ok(dst.len())
+        }
+    }
+
+    #[async_trait]
+    impl VirtualFile for BlockingOnlySource {
+        async fn read_at(&self, _offset: u64, _len: usize) -> Result<Bytes> {
+            bail!("compact_to must not use the async read of a blocking source")
+        }
+
+        async fn write_at(&self, _offset: u64, _data: &[u8]) -> Result<usize> {
+            bail!("BlockingOnlySource does not support write_at")
+        }
+
+        async fn size(&self) -> Result<u64> {
+            Ok(self.data.len() as u64)
+        }
+
+        fn into_blocking_read(self: Arc<Self>) -> Option<Arc<dyn BlockingRead>> {
+            Some(self)
+        }
+    }
+
+    // Each page holds its own byte, with a period of 251 pages, so the two
+    // halves of the source differ.
+    let data: Vec<u8> = (0..2 * MIB).map(|i| (i / 4096 % 251) as u8 + 1).collect();
+    // The two halves of the source land in the image in the other order, with
+    // a hole between them, as dirty memory ranges do.
+    let vsize = 3 * MIB;
+    let mut expected = vec![0u8; vsize];
+    expected[..MIB].copy_from_slice(&data[MIB..]);
+    expected[2 * MIB..].copy_from_slice(&data[..MIB]);
+    let sectors = |bytes: usize| (bytes / 512) as u64;
+    let mappings = [
+        SegmentMapping::new(0, sectors(MIB) as u32, sectors(MIB), false, 0),
+        SegmentMapping::new(sectors(2 * MIB), sectors(MIB) as u32, 0, false, 0),
+    ];
+
+    let source: Arc<dyn VirtualFile> = Arc::new(BlockingOnlySource {
+        data,
+        reads_started: StdMutex::new(0),
+        read_started: Condvar::new(),
+    });
+    let temp = TempDir::new().unwrap();
+    let out_path = temp.path().join("compacted-blocking-source.commit");
+    let mut args = CommitArgs::new(Arc::new(LocalFile::new(&out_path).unwrap()));
+    args.concurrency = 2;
+
+    compact_to(&[source], &mappings, vsize as u64, args)
+        .await
+        .unwrap();
+
+    assert_compacted_file_matches(&out_path, &expected, "blocking-source").await;
+}
+
 #[test]
 fn test_compact_to_ordered_local_writes_succeed_with_single_blocking_thread() {
     use std::time::Duration;
