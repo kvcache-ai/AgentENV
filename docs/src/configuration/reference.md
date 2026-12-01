@@ -554,6 +554,7 @@ OSS-backed snapshot repository configuration. This section is required when `sna
 | `region` | string | none | Region passed to the S3-compatible object-store client; required for current OSS backend |
 | `addressing_style` | string | auto-detect | Bucket addressing style, `"virtual"` or `"path"`. When unset, the backend auto-detects: Alibaba OSS and bucket-in-endpoint hosts use virtual-host style, other endpoints default to path style. Set either value when a provider's required or preferred style differs from the detected default |
 | `cache_max_size_gb` | integer | `10` | Maximum size of the node-local OSS artifact cache in GiB |
+| `upload_concurrency` | integer | `8` | Parts of one file upload in flight at once, from 1 to 32. More parts in flight upload a file faster until the network or the store limits the total. The server holds about 64 MiB in memory for each part in flight |
 
 Notes:
 

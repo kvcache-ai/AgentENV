@@ -4,6 +4,7 @@ use object_store_operator::{
     CredentialSource, CredentialSourceOptions,
 };
 
+use super::client::UPLOAD_CONCURRENCY;
 use crate::cfg::{OssAddressingStyle, OssBackendConfig, SnapshotImageStoragePolicy};
 
 #[derive(Debug, Clone)]
@@ -15,6 +16,7 @@ pub(crate) struct NormalizedOssConfig {
     credential_source: CredentialSource,
     snapshot_image_storage: SnapshotImageStoragePolicy,
     addressing_style: Option<AddressingStyle>,
+    upload_concurrency: usize,
 }
 
 impl NormalizedOssConfig {
@@ -59,6 +61,13 @@ impl NormalizedOssConfig {
             OssAddressingStyle::Path => AddressingStyle::Path,
             OssAddressingStyle::Virtual => AddressingStyle::Virtual,
         });
+        let upload_concurrency = config.upload_concurrency.unwrap_or(UPLOAD_CONCURRENCY);
+        // Each part in flight holds a 64 MiB buffer and a connection to the
+        // store, so 32 parts are about 2 GiB for one upload.
+        anyhow::ensure!(
+            (1..=32).contains(&upload_concurrency),
+            "backend.oss.upload_concurrency must be from 1 to 32, got {upload_concurrency}"
+        );
         Ok(Self {
             bucket,
             endpoint,
@@ -67,6 +76,7 @@ impl NormalizedOssConfig {
             credential_source,
             snapshot_image_storage,
             addressing_style,
+            upload_concurrency,
         })
     }
 
@@ -99,6 +109,10 @@ impl NormalizedOssConfig {
     pub(crate) fn snapshot_image_storage(&self) -> SnapshotImageStoragePolicy {
         self.snapshot_image_storage
     }
+
+    pub(crate) fn upload_concurrency(&self) -> usize {
+        self.upload_concurrency
+    }
 }
 
 #[cfg(test)]
@@ -118,6 +132,7 @@ mod tests {
             region: Some(" cn-hangzhou ".to_string()),
             addressing_style: None,
             cache_max_size_gb: Some(8),
+            upload_concurrency: None,
         }
     }
 
@@ -137,6 +152,25 @@ mod tests {
             normalized.snapshot_image_storage(),
             crate::cfg::SnapshotImageStoragePolicy::ObjectStorage
         );
+    }
+
+    #[test]
+    fn normalized_config_reads_upload_concurrency_from_1_to_32() {
+        let normalize = |upload_concurrency| {
+            let config = OssBackendConfig {
+                upload_concurrency,
+                ..sample_config()
+            };
+            NormalizedOssConfig::new(&config, SnapshotImageStoragePolicy::ObjectStorage)
+        };
+        assert_eq!(normalize(None).expect("default").upload_concurrency(), 8);
+        assert_eq!(normalize(Some(1)).expect("1").upload_concurrency(), 1);
+        assert_eq!(normalize(Some(32)).expect("32").upload_concurrency(), 32);
+        for out_of_range in [0, 33] {
+            let error = normalize(Some(out_of_range)).expect_err("out of range");
+            let expected = format!("upload_concurrency must be from 1 to 32, got {out_of_range}");
+            assert!(error.to_string().contains(&expected), "{error}");
+        }
     }
 
     #[test]

@@ -33,16 +33,17 @@ impl OssRepository {
         publish_compression: &SnapshotPublishCompressionConfig,
     ) -> Result<Self> {
         let config = NormalizedOssConfig::new(config, snapshot_image_storage)?;
-        let client = Arc::new(OssClient::new(
+        let client = OssClient::new(
             config.bucket().to_string(),
             config.endpoint().to_string(),
             config.region().to_string(),
             config.prefix().to_string(),
             config.credential_source(),
             config.addressing_style(),
-        )?);
+        )?
+        .with_upload_concurrency(config.upload_concurrency());
         Ok(Self::new(
-            client,
+            Arc::new(client),
             config.snapshot_image_storage(),
             publish_compression,
         ))
@@ -231,5 +232,29 @@ mod tests {
             repository.managed_layers_repo_blob_url().as_deref(),
             Some("s3://bucket/prefix/managed-layers")
         );
+    }
+
+    #[test]
+    fn from_config_gives_the_client_the_configured_upload_concurrency() {
+        let config = OssBackendConfig {
+            endpoint: "https://oss.example.com".to_string(),
+            bucket: "bucket".to_string(),
+            prefix: None,
+            credential_process: None,
+            access_key_id: Some("ak".to_string()),
+            access_key_secret: Some("sk".to_string()),
+            security_token: None,
+            region: Some("region".to_string()),
+            addressing_style: None,
+            cache_max_size_gb: None,
+            upload_concurrency: Some(16),
+        };
+        let repository = OssRepository::from_config(
+            &config,
+            SnapshotImageStoragePolicy::ObjectStorage,
+            &SnapshotPublishCompressionConfig::default(),
+        )
+        .expect("oss repository");
+        assert_eq!(repository.client.upload_concurrency(), 16);
     }
 }
