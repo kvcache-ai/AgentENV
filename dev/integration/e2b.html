@@ -36,7 +36,7 @@
             const path_to_root = "../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../searchindex-68816bd9.js";
+            window.path_to_searchindex_js = "../searchindex-fa88150a.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../toc-3d33405e.js"></script>
@@ -285,13 +285,6 @@ sandbox.beta_pause()
 # Kill the sandbox
 sandbox.kill()
 </code></pre>
-<h3 id="paused-retention"><a class="header" href="#paused-retention">Paused retention</a></h3>
-<p>AgentENV does not implement the paused retention of E2B.</p>
-<ul>
-<li>A create request that sets <code>pausedRetentionSeconds</code> is accepted, and the field is ignored.</li>
-<li><code>PUT /sandboxes/{sandboxID}/paused-retention</code> returns 404.</li>
-<li>In the sandbox list and in the sandbox detail, <code>pausedRetentionSeconds</code> is always null. <code>expiresAt</code> is the deadline of a paused sandbox that is deleted on timeout (<code>autoPause: false</code>), and null for every other sandbox. See <a href="../concepts/sandboxes/auto-eviction.html">Auto-Eviction</a>.</li>
-</ul>
 <h2 id="e2b-cli"><a class="header" href="#e2b-cli">E2B CLI</a></h2>
 <p>AgentENV is compatible with the E2B CLI, but we recommend using the
 <a href="../getting-started/aenv-cli/index.html">aenv CLI</a> for AgentENV workflows.</p>

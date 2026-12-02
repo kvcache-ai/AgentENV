@@ -36,7 +36,7 @@
             const path_to_root = "../../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../../searchindex-68816bd9.js";
+            window.path_to_searchindex_js = "../../searchindex-fa88150a.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../../toc-3d33405e.js"></script>
@@ -248,6 +248,31 @@ later. Refresh applies only to a running sandbox; resume a paused sandbox
 first. If <code>duration</code> is omitted, the server’s default sandbox timeout is used.</p>
 <p><code>aenv connect</code> resumes a paused sandbox when it connects and ensures that its
 TTL is at least the default 300 seconds.</p>
+<h2 id="paused-retention"><a class="header" href="#paused-retention">Paused Retention</a></h2>
+<p>A paused retention deletes a sandbox after it stays paused for a set time. It
+applies to any paused sandbox, whatever its timeout action, so it also limits
+how long an automatically paused sandbox is kept.</p>
+<p>Set it at creation with <code>pausedRetentionSeconds</code> (3600 to 3153600000 seconds),
+or replace it later:</p>
+<pre><code class="language-bash">curl -X PUT \
+  -H 'X-API-Key: test-key' \
+  -H 'Content-Type: application/json' \
+  -d '{"pausedRetentionSeconds": 86400}' \
+  http://127.0.0.1:8000/sandboxes/&lt;sandbox-id&gt;/paused-retention
+</code></pre>
+<ul>
+<li>The clock starts every time the sandbox is paused, including during a
+graceful runtime shutdown, and the deadline survives a restart.</li>
+<li>For a paused sandbox, the request restarts the clock: the sandbox is deleted
+the given number of seconds after the request.</li>
+<li>For a running sandbox, the request only stores the retention; it applies
+from the next pause.</li>
+<li><code>null</code> removes the retention.</li>
+</ul>
+<p>The sandbox list and detail report the retention as <code>pausedRetentionSeconds</code>
+and the deletion time of a paused sandbox as <code>expiresAt</code>. When a sandbox
+configured for deletion (<code>autoPause: false</code>) is paused, <code>expiresAt</code> is the
+earlier of its timeout deadline and its paused retention deadline.</p>
 
                     </main>
 
