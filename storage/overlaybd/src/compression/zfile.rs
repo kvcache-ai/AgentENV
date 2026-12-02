@@ -2245,7 +2245,7 @@ struct WorkerPool {
     stop_tx: tokio::sync::watch::Sender<Option<String>>,
     stop_rx: tokio::sync::watch::Receiver<Option<String>>,
     handles: Vec<std::thread::JoinHandle<()>>,
-    committer: Option<tokio::task::JoinHandle<CommitState>>,
+    committer: Option<std::thread::JoinHandle<CommitState>>,
     digester: Option<std::thread::JoinHandle<OutputDigest>>,
     #[cfg(test)]
     panic_on_work: std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -2402,7 +2402,15 @@ impl WorkerPool {
             .as_any()
             .and_then(|any| any.downcast_ref::<LocalFile>())
             .is_some_and(|local| local.is_buffered());
-        let committer = tokio::task::spawn_blocking(move || {
+        // The committer gets a thread of its own, like the workers, and does not
+        // run on Tokio's blocking pool. There it would hold a thread for the
+        // whole write, because it waits for compressed batches until this
+        // `WorkerPool` is finished. Tokio does not always start a new thread
+        // for the next blocking task, so that task can wait for the committer's
+        // thread to become free. `compact_to` reads its source data in such
+        // tasks, and the committer gets no batch before that data arrives, so
+        // both would wait forever.
+        let committer = std::thread::Builder::new().spawn(move || {
             let mut state = CommitState {
                 dest,
                 buffered_local,
@@ -2466,6 +2474,17 @@ impl WorkerPool {
             }
             state
         });
+        let committer = match committer {
+            Ok(committer) => committer,
+            Err(error) => {
+                record_error(
+                    &stop_tx,
+                    format!("failed to spawn zfile committer: {error}"),
+                );
+                drop(work_tx);
+                return Err(error.into());
+            }
+        };
 
         Ok(Self {
             work_tx: Some(work_tx),
@@ -2526,12 +2545,17 @@ impl WorkerPool {
 
     async fn finish(mut self, accepted: usize) -> Result<(u64, Vec<u32>, Option<OutputDigest>)> {
         self.work_tx.take();
-        let state = self
-            .committer
-            .take()
-            .expect("committer must exist")
-            .await
-            .map_err(|error| anyhow::anyhow!("zfile committer failed: {error}"))?;
+        let committer = self.committer.take().expect("committer must exist");
+        let state = tokio::task::spawn_blocking(move || {
+            committer.join().map_err(|payload| {
+                anyhow::anyhow!(
+                    "zfile committer panicked: {}",
+                    panic_payload_message(payload.as_ref())
+                )
+            })
+        })
+        .await
+        .map_err(|error| anyhow::anyhow!("zfile committer join failed: {error}"))??;
         let output_digest = match self.digester.take() {
             Some(digester) => Some(
                 tokio::task::spawn_blocking(move || {
@@ -4644,6 +4668,36 @@ mod tests {
         .await
         .expect("finalization deadlocked")
         .unwrap();
+    }
+
+    /// A builder with several workers must not keep a thread of Tokio's
+    /// blocking pool busy while it waits for data. `compact_to` reads the
+    /// source data on that pool, so if the builder held the last free thread,
+    /// the read could not run and the builder would wait forever. This runtime
+    /// has one blocking thread, so a builder that holds one fails the test on
+    /// every run.
+    #[test]
+    fn parallel_builder_leaves_the_blocking_pool_free() {
+        tokio::runtime::Builder::new_current_thread()
+            .max_blocking_threads(1)
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let args = CompressArgs {
+                    opt: CompressOptions::new(CompressOptions::LZ4, 4096, 0),
+                    overwrite_header: false,
+                    workers: 2,
+                };
+                let builder = ZFileBuilder::new(new_local_vfile().await, &args)
+                    .await
+                    .unwrap();
+                tokio::time::timeout(Duration::from_secs(5), tokio::task::spawn_blocking(|| ()))
+                    .await
+                    .expect("the builder holds the only blocking thread")
+                    .unwrap();
+                builder.close().await.unwrap();
+            });
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
