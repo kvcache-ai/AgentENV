@@ -37,7 +37,7 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-d041ed6e.js";
+            window.path_to_searchindex_js = "searchindex-3beb11cd.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-3d33405e.js"></script>
@@ -5213,6 +5213,7 @@ host sysctls; otherwise configure these kernel parameters on the host.</p>
 <tr><td><code>daemon_metrics_listen_addr</code></td><td>string</td><td><code>"0.0.0.0:9103"</code></td><td>HTTP listen address for daemon Prometheus metrics; empty string disables it</td></tr>
 <tr><td><code>recovery_enabled</code></td><td>bool</td><td><code>true</code></td><td>Create devices that survive a daemon restart or crash, using kernel ublk user recovery when supported. While no daemon serves a device, its I/O waits instead of failing</td></tr>
 <tr><td><code>recovery_concurrency</code></td><td>int</td><td>unset</td><td>Devices a replacement daemon recovers at the same time. Unset or <code>0</code> uses one per CPU</td></tr>
+<tr><td><code>queue_depth</code></td><td>int</td><td><code>16</code></td><td>Maximum concurrent requests per ublk queue (<code>1..=1024</code>)</td></tr>
 </tbody>
 </table>
 </div>
@@ -5220,6 +5221,7 @@ host sysctls; otherwise configure these kernel parameters on the host.</p>
 <ul>
 <li><code>AENV_UBLK_DAEMON_BINARY_PATH</code></li>
 <li><code>AENV_UBLK_DAEMON_METRICS_LISTEN_ADDR</code></li>
+<li><code>AENV_UBLK_QUEUE_DEPTH</code></li>
 </ul>
 <h2 id="ublkoverlaybd"><a class="header" href="#ublkoverlaybd"><code>[ublk.overlaybd]</code></a></h2>
 <p>OverlayBD configuration for ublk. Legacy <code>enabled</code> and <code>device_type</code> keys are ignored.</p>
@@ -5238,9 +5240,16 @@ host sysctls; otherwise configure these kernel parameters on the host.</p>
 <tr><td><code>download_enable</code></td><td>boolean</td><td><code>false</code></td><td>Enables overlaybd layer-level background download for remote layers</td></tr>
 <tr><td><code>p2p_lookup_timeout_ms</code></td><td>integer</td><td><code>300</code></td><td>Timeout for one foreground Overlaybd descriptor lookup through the localhost P2P HTTP facade. Timeout is treated as a cacheable miss.</td></tr>
 <tr><td><code>p2p_fetch_range_timeout_ms</code></td><td>integer</td><td><code>2000</code></td><td>Timeout for one foreground Overlaybd range fetch through the localhost P2P HTTP facade before falling back to the origin registry.</td></tr>
+<tr><td><code>upper_direct_io</code></td><td>boolean</td><td><code>false</code></td><td>Open writable OverlayBD <code>upper.data</code> files with <code>O_DIRECT</code> (paired with chunked preallocation on hybrid uppers) to avoid host page-cache writeback stalls and io_uring worker-thread offload. Written as <code>upperDirectIo</code> into generated overlaybd global configs.</td></tr>
+<tr><td><code>decompress_workers</code></td><td>integer</td><td><code>0</code></td><td>Shared daemon worker threads for offloading ZFile (LZ4/ZSTD) decompression off ublk queue threads (<code>0</code> decodes inline on the queue thread). Written as <code>decompressWorkers</code> into generated overlaybd global configs.</td></tr>
 </tbody>
 </table>
 </div>
+<p>Environment variable overrides:</p>
+<ul>
+<li><code>AENV_UBLK_OVERLAYBD_UPPER_DIRECT_IO</code></li>
+<li><code>AENV_UBLK_OVERLAYBD_DECOMPRESS_WORKERS</code></li>
+</ul>
 <h3 id="global_config_path-and-auto-generated-config"><a class="header" href="#global_config_path-and-auto-generated-config"><code>global_config_path</code> and auto-generated config</a></h3>
 <p>The file at the configured default path
 <code>$AENV_HOME/overlaybd/overlaybd-global.json</code> is <strong>auto-generated</strong> by the server
