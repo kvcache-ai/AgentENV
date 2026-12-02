@@ -466,11 +466,10 @@ impl LSMTFile {
     pub async fn data_stat(&self) -> Result<DataStat> {
         let total = self.rw_data_file.size().await?.saturating_sub(HEADER_SIZE);
         let virtual_size = self.virtual_size.load(Ordering::Acquire);
-        let query = Segment::new(0, virtual_size.div_ceil(ALIGNMENT) as u32);
         let mut mappings = Vec::new();
         {
             let idx = self.index.read().await;
-            idx.lookup(query, &mut mappings);
+            idx.lookup_range(0, virtual_size.div_ceil(ALIGNMENT), &mut mappings);
         }
         let valid_blocks: u64 = mappings
             .iter()
@@ -491,11 +490,10 @@ impl LSMTFile {
         if end_blk <= begin_blk {
             return Ok(0);
         }
-        let query = Segment::new(begin_blk, (end_blk - begin_blk) as u32);
         let mut mappings = Vec::new();
         {
             let idx = self.index.read().await;
-            idx.lookup(query, &mut mappings);
+            idx.lookup_range(begin_blk, end_blk, &mut mappings);
         }
         for m in mappings {
             if m.zeroed {
@@ -514,11 +512,10 @@ impl LSMTFile {
 
     pub async fn flatten_with_args(&self, args: CommitArgs) -> Result<Option<LayerDescriptor>> {
         let virtual_size = self.virtual_size.load(Ordering::Acquire);
-        let query = Segment::new(0, virtual_size.div_ceil(ALIGNMENT) as u32);
         let mut mappings = Vec::new();
         {
             let idx = self.index.read().await;
-            idx.lookup(query, &mut mappings);
+            idx.lookup_range(0, virtual_size.div_ceil(ALIGNMENT), &mut mappings);
         }
         compact_to(&self.layers, &mappings, virtual_size, args).await
     }
@@ -531,11 +528,10 @@ impl LSMTFile {
         self.flush_group_commit().await?;
 
         let virtual_size = self.virtual_size.load(Ordering::Acquire);
-        let query = Segment::new(0, (virtual_size.div_ceil(ALIGNMENT)) as u32);
         let mut mappings = Vec::new();
         {
             let idx = self.index.read().await;
-            idx.lookup(query, &mut mappings);
+            idx.lookup_range(0, virtual_size.div_ceil(ALIGNMENT), &mut mappings);
         }
         compact_to(&self.layers, &mappings, virtual_size, args).await
     }
@@ -996,11 +992,11 @@ impl LSMTFile {
         self.flush_group_commit().await?;
 
         let virtual_size = self.virtual_size.load(Ordering::Acquire);
-        let query = Segment::new(0, (virtual_size.div_ceil(ALIGNMENT)) as u32);
         let mut compact_index = Vec::new();
         {
             let idx = self.index.read().await;
-            idx.upper.lookup(query, &mut compact_index);
+            idx.upper
+                .lookup_range(0, virtual_size.div_ceil(ALIGNMENT), &mut compact_index);
         }
         for m in &mut compact_index {
             m.tag = 0;

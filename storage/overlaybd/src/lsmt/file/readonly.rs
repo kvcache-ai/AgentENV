@@ -77,9 +77,9 @@ impl LSMTReadOnlyFile {
             }
         }
 
-        let query = Segment::new(0, (self.virtual_size.div_ceil(ALIGNMENT)) as u32);
         let mut mappings = Vec::new();
-        self.index.lookup(query, &mut mappings);
+        self.index
+            .lookup_range(0, self.virtual_size.div_ceil(ALIGNMENT), &mut mappings);
 
         let writer: Arc<dyn CompactWriter> = Arc::new(VirtualFileWriter::for_compaction(dest_file));
         let commit_args = CommitArgs::from_writer(writer);
@@ -105,9 +105,9 @@ impl LSMTReadOnlyFile {
         args.parent_uuid = parse_uuid_field(&trailer.parent_uuid);
         args.user_tag = parse_user_tag_field(&trailer.user_tag);
 
-        let query = Segment::new(0, (self.virtual_size.div_ceil(ALIGNMENT)) as u32);
         let mut mappings = Vec::new();
-        self.index.lookup(query, &mut mappings);
+        self.index
+            .lookup_range(0, self.virtual_size.div_ceil(ALIGNMENT), &mut mappings);
 
         compact_to(&self.layers, &mappings, self.virtual_size, args).await
     }
@@ -149,9 +149,9 @@ impl LSMTReadOnlyFile {
     }
 
     pub fn data_stat(&self) -> DataStat {
-        let query = Segment::new(0, (self.virtual_size.div_ceil(ALIGNMENT)) as u32);
         let mut mappings = Vec::new();
-        self.index.lookup(query, &mut mappings);
+        self.index
+            .lookup_range(0, self.virtual_size.div_ceil(ALIGNMENT), &mut mappings);
         let valid_blocks: u64 = mappings
             .iter()
             .map(|m| m.length() as u64 * (!m.zeroed as u64))
@@ -172,9 +172,8 @@ impl LSMTReadOnlyFile {
         if end_blk <= begin_blk {
             return Ok(0);
         }
-        let query = Segment::new(begin_blk, (end_blk - begin_blk) as u32);
         let mut mappings = Vec::new();
-        self.index.lookup(query, &mut mappings);
+        self.index.lookup_range(begin_blk, end_blk, &mut mappings);
         for m in mappings {
             if m.zeroed {
                 continue;
@@ -185,9 +184,9 @@ impl LSMTReadOnlyFile {
     }
 
     pub async fn flatten(&self, args: CommitArgs) -> Result<Option<LayerDescriptor>> {
-        let query = Segment::new(0, (self.virtual_size.div_ceil(ALIGNMENT)) as u32);
         let mut mappings = Vec::new();
-        self.index.lookup(query, &mut mappings);
+        self.index
+            .lookup_range(0, self.virtual_size.div_ceil(ALIGNMENT), &mut mappings);
         compact_to(&self.layers, &mappings, self.virtual_size, args).await
     }
 

@@ -4689,3 +4689,67 @@ async fn test_compact_to_ordered_local_write_cancellation_stops_queued_chunks() 
     assert_eq!(after_cancel.load(AtomicOrdering::Acquire), 0);
     assert!(std::fs::metadata(&out_path).unwrap().len() < vsize);
 }
+
+#[tokio::test]
+async fn ro_layer_larger_than_2tib() {
+    let temp = TempDir::new().unwrap();
+    let vsize: u64 = 8 << 40;
+    let blk: usize = 4096;
+    let step: u64 = 64 << 30;
+
+    let fill = |buf: &mut [u8], offset: u64| {
+        for (i, chunk) in buf.as_chunks_mut::<8>().0.iter_mut().enumerate() {
+            *chunk = (offset + i as u64).to_le_bytes();
+        }
+    };
+
+    let rw_data_path = temp.path().join("rw.data");
+    let rw_index_path = temp.path().join("rw.index");
+    let rw_data: Arc<dyn VirtualFile> = Arc::new(LocalFile::new(&rw_data_path).unwrap());
+    let rw_index: Arc<dyn VirtualFile> = Arc::new(LocalFile::new(&rw_index_path).unwrap());
+    let rw = create_file_rw(LayerInfo::new(rw_data, Some(rw_index), vsize))
+        .await
+        .unwrap();
+
+    let mut data = vec![0u8; blk];
+    for i in 0u64..128 {
+        let offset = (i * 37 % 128) * step;
+        fill(&mut data, offset);
+        assert_eq!(rw.write_at(offset, &data).await.unwrap(), blk);
+    }
+
+    assert_eq!(
+        rw.data_stat().await.unwrap().valid_data_size,
+        (128 * blk) as u64
+    );
+    let mut rw_segs = Vec::new();
+    assert_eq!(rw.seek_data(0, vsize, &mut rw_segs).await.unwrap(), 128);
+
+    rw.close_seal().await.unwrap();
+    drop(rw);
+
+    let sealed_ro = LSMTReadOnlyFile::open(Arc::new(LocalFile::open_ro(&rw_data_path).unwrap()))
+        .await
+        .unwrap();
+    assert_eq!(sealed_ro.data_stat().valid_data_size, (128 * blk) as u64);
+    let mut ro_segs = Vec::new();
+    assert_eq!(sealed_ro.seek_data(0, vsize, &mut ro_segs).unwrap(), 128);
+
+    let committed_path = temp.path().join("layer.commit");
+    let committed_out: Arc<dyn VirtualFile> = Arc::new(LocalFile::new(&committed_path).unwrap());
+    sealed_ro.commit(committed_out).await.unwrap();
+
+    let layers: Vec<Arc<dyn VirtualFile>> =
+        vec![Arc::new(LocalFile::open_ro(&committed_path).unwrap())];
+    let ro = open_files_ro(&layers).await.unwrap();
+
+    let mut actual = vec![0u8; blk];
+    let mut expected = vec![0u8; blk];
+    let mut offset = 0u64;
+    while offset < vsize {
+        fill(&mut expected, offset);
+        assert_eq!(ro.read_at_into(offset, &mut actual).await.unwrap(), blk);
+        assert_eq!(actual, expected, "offset: {offset}");
+        offset += step;
+    }
+}

@@ -24,7 +24,7 @@ impl Segment {
     }
 
     pub fn end(&self) -> u64 {
-        self.offset + self.length as u64
+        self.offset.saturating_add(self.length as u64)
     }
 
     pub fn forward_offset_to(&mut self, x: u64) -> u64 {
@@ -184,6 +184,29 @@ pub fn compress_raw_index_predict(mapping: &[SegmentMapping]) -> usize {
 
 pub trait LogIndex: Send + Sync {
     fn lookup(&self, segment: Segment, dst: &mut Vec<SegmentMapping>) -> usize;
+
+    fn lookup_range(
+        &self,
+        mut begin_blk: u64,
+        end_blk: u64,
+        dst: &mut Vec<SegmentMapping>,
+    ) -> usize {
+        let start_len = dst.len();
+        while begin_blk < end_blk {
+            let step = (end_blk - begin_blk).min(u64::from(u32::MAX)) as u32;
+            let prev_len = dst.len();
+            self.lookup(Segment::new(begin_blk, step), dst);
+            if prev_len > start_len && dst.len() > prev_len {
+                let right = dst[prev_len];
+                if dst[prev_len - 1].can_merge_with(&right) {
+                    dst[prev_len - 1].segment.length += right.length();
+                    dst.remove(prev_len);
+                }
+            }
+            begin_blk += u64::from(step);
+        }
+        dst.len() - start_len
+    }
 }
 
 #[derive(Debug, Default, Clone)]
@@ -258,26 +281,31 @@ impl ReadOnlyIndex {
 
 impl LogIndex for ReadOnlyIndex {
     fn lookup(&self, query: Segment, dst: &mut Vec<SegmentMapping>) -> usize {
-        if query.length == 0 || self.mappings.is_empty() {
+        if query.length == 0 {
             return 0;
         }
-        let end_offset = query.end();
+        self.lookup_range(query.offset, query.end(), dst)
+    }
 
-        let idx = self.mappings.partition_point(|m| m.end() <= query.offset);
+    fn lookup_range(&self, begin_blk: u64, end_blk: u64, dst: &mut Vec<SegmentMapping>) -> usize {
+        if end_blk <= begin_blk || self.mappings.is_empty() {
+            return 0;
+        }
 
+        let idx = self.mappings.partition_point(|m| m.end() <= begin_blk);
         let start_len = dst.len();
 
         for m in self.mappings.iter().skip(idx) {
-            if m.offset() >= end_offset {
+            if m.offset() >= end_blk {
                 break;
             }
 
             let mut mp = *m;
-            if mp.offset() < query.offset {
-                mp.forward_offset_to(query.offset);
+            if mp.offset() < begin_blk {
+                mp.forward_offset_to(begin_blk);
             }
-            if mp.end() > end_offset {
-                mp.backward_end_to(end_offset);
+            if mp.end() > end_blk {
+                mp.backward_end_to(end_blk);
             }
 
             if mp.length() > 0 {
@@ -292,6 +320,7 @@ impl LogIndex for ReadOnlyIndex {
 pub trait BptConfig: Copy + Ord + Default + 'static {
     const KEYS_PER_NODE: usize;
     const MAX_LEVEL: usize;
+    const SENTINEL_OFFSET: u64;
     fn nodes_per_level() -> &'static [usize];
     fn level_start_id() -> &'static [usize];
     fn from_offset(offset: u64) -> Self;
@@ -301,6 +330,7 @@ pub trait BptConfig: Copy + Ord + Default + 'static {
 impl BptConfig for u64 {
     const KEYS_PER_NODE: usize = 8;
     const MAX_LEVEL: usize = 10;
+    const SENTINEL_OFFSET: u64 = u64::MAX;
 
     fn nodes_per_level() -> &'static [usize] {
         &[
@@ -323,6 +353,7 @@ impl BptConfig for u64 {
 impl BptConfig for u32 {
     const KEYS_PER_NODE: usize = 16;
     const MAX_LEVEL: usize = 7;
+    const SENTINEL_OFFSET: u64 = u32::MAX as u64;
 
     fn nodes_per_level() -> &'static [usize] {
         &[16, 272, 4624, 78608, 1336336, 22717712, 386200304]
@@ -361,12 +392,19 @@ impl<K: BptConfig> LinearizedBptree<K> {
     }
 
     pub fn build(&mut self, mapping: &[SegmentMapping]) -> Result<()> {
+        self.depth = -1;
+        self.node.clear();
         if mapping.is_empty() {
             bail!("empty mapping");
         }
+        if mapping
+            .iter()
+            .any(|m| m.offset() >= K::SENTINEL_OFFSET || m.end() > K::SENTINEL_OFFSET)
+        {
+            bail!("mapping offset exceeds key range");
+        }
 
         let mapping_size = mapping.len();
-        self.depth = -1;
 
         let nodes_per_level = K::nodes_per_level();
         for (i, node_count) in nodes_per_level.iter().enumerate().take(K::MAX_LEVEL) {
@@ -386,7 +424,7 @@ impl<K: BptConfig> LinearizedBptree<K> {
         let n_raw = level_start_id[depth_idx] + mapping_size + K::KEYS_PER_NODE - 1;
         let n = (n_raw / K::KEYS_PER_NODE) * K::KEYS_PER_NODE;
 
-        self.node = vec![K::from_offset(u64::MAX); n];
+        self.node = vec![K::from_offset(K::SENTINEL_OFFSET); n];
 
         let leaf_start = level_start_id[depth_idx];
         for (p, m) in (leaf_start..).zip(mapping.iter()) {
@@ -410,7 +448,7 @@ impl<K: BptConfig> LinearizedBptree<K> {
                     if lower_id < n {
                         self.node[pos] = self.node[lower_id];
                     } else {
-                        self.node[pos] = K::from_offset(u64::MAX);
+                        self.node[pos] = K::from_offset(K::SENTINEL_OFFSET);
                     }
                     pos += 1;
                 }
@@ -437,7 +475,7 @@ impl<K: BptConfig> LinearizedBptree<K> {
         if self.depth <= 0 {
             return 0;
         }
-        let x = K::from_offset(x_val);
+        let x = K::from_offset(x_val.min(K::SENTINEL_OFFSET - 1));
         let mut res = 0;
         let keys = K::KEYS_PER_NODE;
         let level_start = K::level_start_id();
@@ -472,7 +510,7 @@ pub struct IndexLBPT<K: BptConfig> {
 impl<K: BptConfig> IndexLBPT<K> {
     pub fn new(mappings: Vec<SegmentMapping>, virtual_size: u64) -> Self {
         let mut lbpt = LinearizedBptree::new();
-        lbpt.build(&mappings).expect("failed to build LBPT");
+        let _ = lbpt.build(&mappings);
 
         Self {
             mappings,
@@ -484,34 +522,43 @@ impl<K: BptConfig> IndexLBPT<K> {
 
 impl<K: BptConfig + Send + Sync> LogIndex for IndexLBPT<K> {
     fn lookup(&self, query: Segment, dst: &mut Vec<SegmentMapping>) -> usize {
-        if query.length == 0 || self.mappings.is_empty() || self.virtual_size == 0 {
+        if query.length == 0 {
+            return 0;
+        }
+        self.lookup_range(query.offset, query.end(), dst)
+    }
+
+    fn lookup_range(&self, begin_blk: u64, end_blk: u64, dst: &mut Vec<SegmentMapping>) -> usize {
+        if end_blk <= begin_blk || self.mappings.is_empty() || self.virtual_size == 0 {
             return 0;
         }
 
         let start_len = dst.len();
 
         let idx = if self.lbpt.depth != -1 {
-            let mut i = self.lbpt.search(query.offset);
-            if i < self.mappings.len() && self.mappings[i].end() <= query.offset {
+            if begin_blk >= K::SENTINEL_OFFSET {
+                return 0;
+            }
+            let mut i = self.lbpt.search(begin_blk);
+            if i < self.mappings.len() && self.mappings[i].end() <= begin_blk {
                 i += 1;
             }
             i
         } else {
-            self.mappings.partition_point(|m| m.end() <= query.offset)
+            self.mappings.partition_point(|m| m.end() <= begin_blk)
         };
 
-        let end_offset = query.end();
         for m in self.mappings.iter().skip(idx) {
-            if m.offset() >= end_offset {
+            if m.offset() >= end_blk {
                 break;
             }
 
             let mut mp = *m;
-            if mp.offset() < query.offset {
-                mp.forward_offset_to(query.offset);
+            if mp.offset() < begin_blk {
+                mp.forward_offset_to(begin_blk);
             }
-            if mp.end() > end_offset {
-                mp.backward_end_to(end_offset);
+            if mp.end() > end_blk {
+                mp.backward_end_to(end_blk);
             }
 
             if mp.length() > 0 {
@@ -603,18 +650,24 @@ impl LogIndex for MutableIndex {
         if query.length == 0 {
             return 0;
         }
-        let end_offset = query.end();
+        self.lookup_range(query.offset, query.end(), dst)
+    }
+
+    fn lookup_range(&self, begin_blk: u64, end_blk: u64, dst: &mut Vec<SegmentMapping>) -> usize {
+        if end_blk <= begin_blk {
+            return 0;
+        }
         let start_len = dst.len();
 
-        let query_start_key = SegmentMapping::new(query.offset, 0, 0, false, 0);
+        let query_start_key = SegmentMapping::new(begin_blk, 0, 0, false, 0);
         if let Some(left) = self.mappings.range(..query_start_key).next_back() {
-            if left.end() > query.offset {
+            if left.end() > begin_blk {
                 let mut mp = *left;
-                if mp.offset() < query.offset {
-                    mp.forward_offset_to(query.offset);
+                if mp.offset() < begin_blk {
+                    mp.forward_offset_to(begin_blk);
                 }
-                if mp.end() > end_offset {
-                    mp.backward_end_to(end_offset);
+                if mp.end() > end_blk {
+                    mp.backward_end_to(end_blk);
                 }
                 if mp.length() > 0 {
                     dst.push(mp);
@@ -622,12 +675,11 @@ impl LogIndex for MutableIndex {
             }
         }
 
-        let scan_end_key = SegmentMapping::new(end_offset, 0, 0, false, 0);
+        let scan_end_key = SegmentMapping::new(end_blk, 0, 0, false, 0);
         for m in self.mappings.range(query_start_key..scan_end_key) {
             let mut mp = *m;
-            // 此时 mp.offset >= query.offset，无需前向裁剪
-            if mp.end() > end_offset {
-                mp.backward_end_to(end_offset);
+            if mp.end() > end_blk {
+                mp.backward_end_to(end_blk);
             }
             if mp.length() > 0 {
                 dst.push(mp);
@@ -675,27 +727,30 @@ impl LogIndex for ComboIndex {
         if query.length == 0 {
             return 0;
         }
+        self.lookup_range(query.offset, query.end(), dst)
+    }
+
+    fn lookup_range(&self, begin_blk: u64, end_blk: u64, dst: &mut Vec<SegmentMapping>) -> usize {
+        if end_blk <= begin_blk {
+            return 0;
+        }
 
         let start_len = dst.len();
 
         let mut upper_results = Vec::new();
-        self.upper.lookup(query, &mut upper_results);
+        self.upper
+            .lookup_range(begin_blk, end_blk, &mut upper_results);
 
-        if self.lower.is_none() {
+        let Some(lower) = self.lower.as_ref() else {
             dst.extend(upper_results);
             return dst.len() - start_len;
-        }
+        };
 
-        let lower = self.lower.as_ref().unwrap();
-
-        let mut current_pos = query.offset;
-        let end_pos = query.end();
+        let mut current_pos = begin_blk;
 
         for m in upper_results {
             if m.offset() > current_pos {
-                let gap_len = (m.offset() - current_pos) as u32;
-                let gap_segment = Segment::new(current_pos, gap_len);
-                lower.lookup(gap_segment, dst);
+                lower.lookup_range(current_pos, m.offset(), dst);
             }
 
             dst.push(m);
@@ -703,10 +758,8 @@ impl LogIndex for ComboIndex {
             current_pos = m.end();
         }
 
-        if current_pos < end_pos {
-            let gap_len = (end_pos - current_pos) as u32;
-            let gap_segment = Segment::new(current_pos, gap_len);
-            lower.lookup(gap_segment, dst);
+        if current_pos < end_blk {
+            lower.lookup_range(current_pos, end_blk, dst);
         }
 
         dst.len() - start_len
@@ -1097,6 +1150,76 @@ mod tests {
         out.clear();
         idx.lookup(Segment::new(50, 10), &mut out);
         assert!(out.is_empty());
+    }
+
+    #[test]
+    fn test_index_lbpt_lookup_beyond_32bit_keys() {
+        let mappings = vec![
+            SegmentMapping::new(0, 10, 0, false, 0),
+            SegmentMapping::new(10, 10, 50, false, 0),
+            SegmentMapping::new(100, 10, 20, false, 0),
+        ];
+        let idx = IndexLBPT::<u32>::new(mappings, 8 << 40);
+        assert!(idx.lbpt.depth > 0);
+
+        let mut out = Vec::new();
+        assert_eq!(idx.lookup(Segment::new(5, 10), &mut out), 2);
+
+        for offset in [(1u64 << 32) - 1, 1u64 << 32, (1u64 << 33) + 105] {
+            out.clear();
+            assert_eq!(
+                idx.lookup(Segment::new(offset, 10), &mut out),
+                0,
+                "offset: {offset}"
+            );
+            assert!(out.is_empty(), "offset: {offset}");
+        }
+
+        let high = SegmentMapping::new((1u64 << 33) + 100, 10, 40, false, 0);
+        let fallback_idx = IndexLBPT::<u32>::new(vec![sm(100, 10, 20), high], 8 << 40);
+        assert_eq!(fallback_idx.lbpt.depth, -1);
+        out.clear();
+        assert_eq!(
+            fallback_idx.lookup(Segment::new((1u64 << 33) + 105, 10), &mut out),
+            1
+        );
+        assert_eq!(
+            out[0],
+            SegmentMapping::new((1u64 << 33) + 105, 5, 45, false, 0)
+        );
+    }
+
+    #[test]
+    fn test_lookup_range_spans_beyond_u32_sectors() {
+        let boundary = u64::from(u32::MAX);
+        let straddle = SegmentMapping::new(boundary - 4, 10, 200, false, 0);
+        let high = SegmentMapping::new(boundary + 100, 8, 500, false, 0);
+        let lower = Arc::new(ReadOnlyIndex::new(vec![sm(0, 8, 10), straddle, high]));
+
+        let mut out = Vec::new();
+        let n = lower.lookup_range(0, u64::MAX, &mut out);
+        assert_eq!(n, 3);
+        assert_eq!(out, vec![sm(0, 8, 10), straddle, high]);
+
+        let mut upper = MutableIndex::new();
+        let top = SegmentMapping::new(boundary * 3, 4, 900, false, 0);
+        upper.insert(top);
+        let combo = ComboIndex::new(upper, Some(lower), 1);
+        out.clear();
+        assert_eq!(combo.lookup_range(0, u64::MAX, &mut out), 4);
+        assert_eq!(out[3].offset(), boundary * 3);
+
+        // Direct LinearizedBptree::search at/above SENTINEL_OFFSET on multi-level trees
+        let mappings_u32: Vec<_> = (0u64..17).map(|i| sm(i * 10, 5, i * 10)).collect();
+        let mut tree32 = LinearizedBptree::<u32>::new();
+        tree32.build(&mappings_u32).unwrap();
+        assert_eq!(tree32.search(u64::from(u32::MAX)), 16);
+        assert_eq!(tree32.search((1u64 << 33) + 5), 16);
+
+        let mappings_u64: Vec<_> = (0u64..9).map(|i| sm(i * 10, 5, i * 10)).collect();
+        let mut tree64 = LinearizedBptree::<u64>::new();
+        tree64.build(&mappings_u64).unwrap();
+        assert_eq!(tree64.search(u64::MAX), 8);
     }
 
     #[test]
