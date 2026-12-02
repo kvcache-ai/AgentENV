@@ -35,6 +35,16 @@ const GRPC_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 #[error("node is not in the scheduler's configured node list")]
 struct HeartbeatNodeNotConfigured;
 
+/// Returned by [`ObservabilityReporter::send_heartbeat`] when the scheduler
+/// knows this node from discovery but does not list it because the node does
+/// not serve. A scheduler with Kubernetes discovery gives this answer to every
+/// node between its start and its first passed readiness probe, so the
+/// reporter loop logs it at `info!` until the scheduler has accepted a
+/// heartbeat of this process.
+#[derive(Debug, thiserror::Error)]
+#[error("node is not serving")]
+struct HeartbeatNodeNotServing;
+
 #[derive(Clone)]
 struct ReporterConfig {
     scheduler_endpoint: String,
@@ -145,6 +155,27 @@ impl ObservabilityReporter {
                              AENV_NODE_ID matches a node name in the scheduler \
                              nodes configuration"
                         );
+                        wait = backoff;
+                        backoff = cmp::min(backoff.saturating_mul(2), MAX_REPORT_BACKOFF);
+                    }
+                    Err(ref err) if err.is::<HeartbeatNodeNotServing>() => {
+                        if ever_heartbeat_succeeded.load(Ordering::Relaxed) {
+                            error!(
+                                node_id = %service.node_id(),
+                                scheduler_endpoint = %config.scheduler_endpoint,
+                                retry_after_secs = backoff.as_secs(),
+                                "scheduler rejected heartbeat: this node stopped \
+                                 serving, so the scheduler no longer lists it"
+                            );
+                        } else {
+                            info!(
+                                node_id = %service.node_id(),
+                                scheduler_endpoint = %config.scheduler_endpoint,
+                                retry_after_secs = backoff.as_secs(),
+                                "scheduler does not list this node yet because it \
+                                 is not serving; retrying heartbeat"
+                            );
+                        }
                         wait = backoff;
                         backoff = cmp::min(backoff.saturating_mul(2), MAX_REPORT_BACKOFF);
                     }
@@ -286,15 +317,7 @@ impl ObservabilityReporter {
         let response = SchedulerClient::new(scheduler_channel.clone())
             .heartbeat(request)
             .await
-            .map_err(|s| {
-                if s.code() == tonic::Code::InvalidArgument
-                    && s.message().contains("node is not in scheduler node list")
-                {
-                    anyhow::Error::new(HeartbeatNodeNotConfigured)
-                } else {
-                    anyhow::Error::from(s).context("heartbeat rpc failed")
-                }
-            })?
+            .map_err(heartbeat_error)?
             .into_inner();
 
         *cpu_config_json = None;
@@ -511,6 +534,21 @@ impl ReporterConfig {
     }
 }
 
+/// Maps a failed heartbeat RPC to the error that the reporter loop logs. The
+/// scheduler names its two reasons to refuse a node by status code and text.
+fn heartbeat_error(status: tonic::Status) -> anyhow::Error {
+    let (code, message) = (status.code(), status.message());
+    if code == tonic::Code::InvalidArgument
+        && message.contains("node is not in scheduler node list")
+    {
+        anyhow::Error::new(HeartbeatNodeNotConfigured)
+    } else if code == tonic::Code::FailedPrecondition && message.contains("node is not serving") {
+        anyhow::Error::new(HeartbeatNodeNotServing)
+    } else {
+        anyhow::Error::from(status).context("heartbeat rpc failed")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -589,6 +627,33 @@ mod tests {
             msg.contains("node is not in"),
             "error message should be descriptive, got: {msg}"
         );
+    }
+
+    #[test]
+    fn test_heartbeat_error_tells_not_serving_node_from_unlisted_node() {
+        let unlisted = heartbeat_error(tonic::Status::invalid_argument(
+            "node is not in scheduler node list",
+        ));
+        assert!(unlisted.is::<HeartbeatNodeNotConfigured>());
+
+        let not_serving =
+            heartbeat_error(tonic::Status::failed_precondition("node is not serving"));
+        assert!(not_serving.is::<HeartbeatNodeNotServing>());
+    }
+
+    #[test]
+    fn test_heartbeat_error_keeps_other_failures_generic() {
+        for status in [
+            tonic::Status::invalid_argument("node_id and service_instance_id are required"),
+            tonic::Status::failed_precondition("service instance mismatch"),
+            tonic::Status::unavailable("node is not serving"),
+        ] {
+            let err = heartbeat_error(status);
+            assert!(
+                !err.is::<HeartbeatNodeNotConfigured>() && !err.is::<HeartbeatNodeNotServing>(),
+                "only the scheduler's two answers to an unlisted node are special, got: {err:#}"
+            );
+        }
     }
 
     #[test]

@@ -137,6 +137,45 @@ func TestNodesFromEndpointSlicesNotServingTerminatingIsExcluded(t *testing.T) {
 	}
 }
 
+func TestNotServingNodeIDsNamesOnlyPodsThatDoNotServeYet(t *testing.T) {
+	withoutCondition := servingEndpoint("agentenv-node-without-condition", "10.0.0.4")
+	withoutCondition.Conditions.Serving = nil
+	stopping := notServingEndpoint("agentenv-node-stopping", "10.0.0.5")
+	stopping.Conditions.Terminating = boolPtr(true)
+	withoutPod := notServingEndpoint("agentenv-node-without-pod", "10.0.0.6")
+	withoutPod.TargetRef = nil
+	withoutAddress := notServingEndpoint("agentenv-node-without-address", "not-an-address")
+
+	ids := notServingNodeIDs([]*discoveryv1.EndpointSlice{
+		newEndpointSlice(8000,
+			notServingEndpoint("agentenv-node-starting", "10.0.0.1"),
+			servingEndpoint("agentenv-node-serving", "10.0.0.2"),
+			terminatingEndpoint("agentenv-node-lingering", "10.0.0.3"),
+			withoutCondition,
+			stopping,
+			withoutPod,
+			withoutAddress,
+		),
+		newEndpointSlice(9000, notServingEndpoint("agentenv-node-other-port", "10.0.0.7")),
+	}, defaultDiscoveryCfg)
+
+	if got := strings.Join(ids, ","); got != "agentenv-node-starting" {
+		t.Fatalf("expected only agentenv-node-starting, got %q", got)
+	}
+}
+
+func TestWithoutIgnoredPodsDropsIgnoredPod(t *testing.T) {
+	discovery := newDiscoveryWithPodLabelSelectors(t, "agentenv.io/discovery=ignore", "",
+		newPod("agentenv-node-a", map[string]string{"agentenv.io/discovery": "ignore"}),
+	)
+
+	ids := discovery.withoutIgnoredPods([]string{"agentenv-node-a", "agentenv-node-b"})
+
+	if got := strings.Join(ids, ","); got != "agentenv-node-b" {
+		t.Fatalf("expected only agentenv-node-b, got %q", got)
+	}
+}
+
 func TestNodesFromEndpointSlicesFormatsIPv6Endpoint(t *testing.T) {
 	active, _ := nodesFromEndpointSlices([]*discoveryv1.EndpointSlice{
 		newEndpointSlice(8000, servingEndpoint("agentenv-node-v6", "2001:db8::10")),
