@@ -85,7 +85,7 @@ impl QosTier {
     }
 }
 
-fn is_hard_congestion(status: RemoteReadStatus) -> bool {
+pub(crate) fn is_hard_congestion(status: RemoteReadStatus) -> bool {
     matches!(
         status,
         RemoteReadStatus::RateLimited | RemoteReadStatus::Timeout
