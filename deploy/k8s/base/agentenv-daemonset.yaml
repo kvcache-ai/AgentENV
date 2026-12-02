@@ -36,6 +36,12 @@ spec:
                   optional: true
             - name: AENV_VIRTUALIZATION_MODE
               value: "kvm"
+            # Keep serving after SIGTERM while /health fails readiness probes
+            # (5s period * 3 failures = up to 15s) plus propagation to
+            # EndpointSlices and the scheduler, so gateway cluster lists stop
+            # dialing this pod before port 8000 closes.
+            - name: AENV_SHUTDOWN_SETTLE_SECS
+              value: "25"
             - name: API_ADDR
               value: "0.0.0.0:8000"
             - name: AENV_UBLK_DAEMON_BINARY_PATH

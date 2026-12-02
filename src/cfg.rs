@@ -96,12 +96,15 @@ pub struct AppConfig {
     pub deps_path: PathBuf,
     #[config(default = "kvm", env = "AENV_VIRTUALIZATION_MODE")]
     pub virtualization_mode: VirtualizationMode,
-    /// Seconds to keep serving after stopping the reporter, which tries to
-    /// unregister the node from the scheduler. Requests already forwarded to this
-    /// runtime can finish during the wait. Longer requests can still be interrupted
-    /// when their sandboxes pause. With 0, the listener closes as soon as SIGTERM
-    /// or Ctrl-C arrives. Values above 3600 seconds (one hour) are rejected at startup.
-    #[config(default = 0u64)]
+    /// Seconds to keep serving after failing `/health` (503) and stopping the
+    /// reporter, which tries to unregister the node from the scheduler. Failing
+    /// `/health` lets readiness probes remove the pod from service endpoints
+    /// before the listener closes, while requests already forwarded to this
+    /// runtime can finish during the wait. Longer requests can still be
+    /// interrupted when their sandboxes pause. With 0, the listener closes as
+    /// soon as SIGTERM or Ctrl-C arrives. Values above 3600 seconds (one hour)
+    /// are rejected at startup.
+    #[config(default = 0u64, env = "AENV_SHUTDOWN_SETTLE_SECS")]
     pub shutdown_settle_secs: u64,
     #[config(nested)]
     pub firecracker: FirecrackerConfig,
@@ -1643,6 +1646,23 @@ mod tests {
             );
         }
         Ok(())
+    }
+
+    #[test]
+    fn shutdown_settle_secs_exposes_env_override() {
+        let field = AppConfig::META
+            .fields
+            .iter()
+            .find(|field| field.name == "shutdown_settle_secs")
+            .expect("shutdown_settle_secs field must exist");
+        match field.kind {
+            confique::meta::FieldKind::Leaf { env, .. } => {
+                assert_eq!(env, Some("AENV_SHUTDOWN_SETTLE_SECS"));
+            }
+            confique::meta::FieldKind::Nested { .. } => {
+                panic!("shutdown_settle_secs must be a leaf field");
+            }
+        }
     }
 
     /// Dotted paths of every leaf key in the configuration schema.

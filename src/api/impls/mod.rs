@@ -10,6 +10,7 @@ mod template;
 mod template_helpers;
 mod volumes;
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use anyhow::Error as AnyhowError;
@@ -64,6 +65,7 @@ pub struct ApiImpl {
     api_key: ApiKey,
     build_sessions: Arc<image_build::BuildSessions>,
     build_logs: crate::template::logs::BuildLogs,
+    shutting_down: Arc<AtomicBool>,
 }
 
 impl ApiImpl {
@@ -90,7 +92,18 @@ impl ApiImpl {
             api_key,
             build_sessions: Arc::new(image_build::BuildSessions::default()),
             build_logs: Default::default(),
+            shutting_down: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    /// Marks the server as shutting down so readiness probes on `/health` fail
+    /// while the listener remains open to serve draining traffic.
+    pub fn begin_shutdown(&self) {
+        self.shutting_down.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn shutdown_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.shutting_down)
     }
 
     pub(crate) fn orchestrator(&self) -> Arc<Orchestrator> {

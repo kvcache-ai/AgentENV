@@ -179,6 +179,7 @@ async fn main() -> anyhow::Result<()> {
         warn!(error = %format_args!("{error:#}"), "build recovery unavailable; will retry after startup");
     }
     let app = server::new(Arc::clone(&api_impl));
+    let shutdown_api = Arc::clone(&api_impl);
     let shutdown_orchestrator = Arc::clone(&orchestrator);
     let (shutdown_tx, shutdown_rx) = oneshot::channel::<Option<ObservabilityReporter>>();
     let shutdown_settle = std::time::Duration::from_secs(config.shutdown_settle_secs);
@@ -233,10 +234,14 @@ async fn main() -> anyhow::Result<()> {
     axum::serve(listener, app)
         .with_graceful_shutdown(async move {
             shutdown_signal().await;
+            // Fail readiness probes immediately so Kubernetes removes this
+            // endpoint from discovery before the listener closes.
+            shutdown_api.begin_shutdown();
             if !shutdown_settle.is_zero() {
                 stop_reporter(reporter.take()).await;
-                // Keep accepting connections so requests already forwarded to
-                // this runtime can finish before cleanup pauses their sandboxes.
+                // Keep accepting connections so readiness probes fail and the
+                // scheduler stops listing this node, while requests already
+                // forwarded to it can finish before cleanup pauses their sandboxes.
                 info!(target: "agentenv", settle_secs = shutdown_settle.as_secs(), "serving requests already on their way before stopping the API server");
                 tokio::time::sleep(shutdown_settle).await;
             }
