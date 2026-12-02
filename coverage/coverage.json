@@ -5,21 +5,21 @@
     "total": 0
   },
   "functions": {
-    "coverage": "78.61%",
-    "missed": 1539,
+    "coverage": "78.64%",
+    "missed": 1537,
     "total": 7195
   },
-  "generated_at": "2026-12-02T03:51:42Z",
+  "generated_at": "2026-12-02T06:49:33Z",
   "lines": {
-    "coverage": "81.13%",
-    "missed": 11465,
+    "coverage": "81.15%",
+    "missed": 11456,
     "total": 60769
   },
   "package": "workspace",
   "regions": {
-    "coverage": "77.66%",
-    "missed": 14197,
+    "coverage": "77.67%",
+    "missed": 14187,
     "total": 63547
   },
-  "run_url": "https://github.com/kvcache-ai/AgentENV/actions/runs/46804371568"
+  "run_url": "https://github.com/kvcache-ai/AgentENV/actions/runs/46825850306"
 }
