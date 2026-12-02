@@ -37,7 +37,7 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-fa88150a.js";
+            window.path_to_searchindex_js = "searchindex-d041ed6e.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-3d33405e.js"></script>
@@ -5158,6 +5158,7 @@ physical-range planner and executor. Prefetch is not a correctness dependency.</
 <tr><td><code>region</code></td><td>string</td><td>none</td><td>Region passed to the S3-compatible object-store client; required for current OSS backend</td></tr>
 <tr><td><code>addressing_style</code></td><td>string</td><td>auto-detect</td><td>Bucket addressing style, <code>"virtual"</code> or <code>"path"</code>. When unset, the backend auto-detects: Alibaba OSS and bucket-in-endpoint hosts use virtual-host style, other endpoints default to path style. Set either value when a provider’s required or preferred style differs from the detected default</td></tr>
 <tr><td><code>cache_max_size_gb</code></td><td>integer</td><td><code>10</code></td><td>Maximum size of the node-local OSS artifact cache in GiB</td></tr>
+<tr><td><code>upload_concurrency</code></td><td>integer</td><td><code>8</code></td><td>Parts of one file upload in flight at once, from 1 to 32. More parts in flight upload a file faster until the network or the store limits the total. The server holds about 64 MiB in memory for each part in flight</td></tr>
 </tbody>
 </table>
 </div>
