@@ -218,11 +218,22 @@ Include `"metadata": {"agentenv.io/pool": "gpu"}` in a create request to
 scheduler prefers eligible nodes that match all configured keys present in
 the scheduling hint, including empty string values. The configured strategy
 picks within the preferred group, with independent round-robin counters
-for active label combinations. If the hint contains no configured key or
-no matching node is eligible, the same strategy picks from all eligible
-nodes. The gateway uses its existing best-effort hint extraction, so bodies
-beyond its 64 KiB inspection budget are scheduled without a preference.
-Routing to existing sandboxes continues to use their recorded bindings.
+for active label combinations. By default, if no matching node is eligible,
+the same strategy picks from all eligible nodes.
+
+Set `scheduler.affinity_strict` to `true` to disable this fallback. When the
+hint contains configured affinity keys but no matching node passes the existing
+eligibility checks (including draining state, resource limits, and leadership
+recovery), scheduling returns gRPC `Unavailable` with the message
+`no eligible nodes match label affinity`; the gateway returns HTTP 503 with
+the same message. The setting defaults to `false` and applies to both static
+and Kubernetes discovery.
+
+In either mode, hints containing no configured key use ordinary scheduling.
+The gateway retains its best-effort hint extraction, so bodies beyond its
+64 KiB inspection budget are scheduled without an affinity constraint, even
+in strict mode. Routing to existing sandboxes continues to use their recorded
+bindings.
 
 Affinity is disabled when `affinity_label_keys` is omitted or empty.
 

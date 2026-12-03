@@ -111,6 +111,7 @@ type SchedulerConfig struct {
 	ArtifactLookupNodeLimit int                           `json:"artifact_lookup_node_limit"`
 	Nodes                   []Node                        `json:"nodes"`
 	AffinityLabelKeys       []string                      `json:"affinity_label_keys,omitempty"`
+	AffinityStrict          bool                          `json:"affinity_strict,omitempty"`
 	Discovery               SchedulerDiscoveryConfig      `json:"discovery"`
 	NodeResourceLimit       *NodeResourceLimit            `json:"node_resource_limit"`
 	LeaderElection          SchedulerLeaderElectionConfig `json:"leader_election"`
@@ -145,6 +146,7 @@ func (s *SchedulerConfig) UnmarshalJSON(data []byte) error {
 		ArtifactLookupNodeLimit *int                      `json:"artifact_lookup_node_limit"`
 		Nodes                   *[]Node                   `json:"nodes"`
 		AffinityLabelKeys       *[]string                 `json:"affinity_label_keys"`
+		AffinityStrict          *bool                     `json:"affinity_strict"`
 		Discovery               *SchedulerDiscoveryConfig `json:"discovery"`
 		NodeResourceLimit       *NodeResourceLimit        `json:"node_resource_limit"`
 		LeaderElection          *leaderElectionWire       `json:"leader_election"`
@@ -169,6 +171,9 @@ func (s *SchedulerConfig) UnmarshalJSON(data []byte) error {
 	}
 	if parsed.AffinityLabelKeys != nil {
 		s.AffinityLabelKeys = *parsed.AffinityLabelKeys
+	}
+	if parsed.AffinityStrict != nil {
+		s.AffinityStrict = *parsed.AffinityStrict
 	}
 	if parsed.Discovery != nil {
 		s.Discovery = *parsed.Discovery

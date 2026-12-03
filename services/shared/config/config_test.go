@@ -69,6 +69,33 @@ func TestLoadSchedulerAffinityLabels(t *testing.T) {
 	}
 }
 
+func TestLoadSchedulerAffinityStrict(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		field string
+		want  bool
+	}{
+		{"omitted", "", false},
+		{"disabled", `,"affinity_strict":false`, false},
+		{"enabled", `,"affinity_strict":true`, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "config.json")
+			body := `{"scheduler":{"nodes":[{"id":"node-a","endpoint":"http://node-a"}],"affinity_label_keys":["pool"]` + tc.field + `}}`
+			if err := os.WriteFile(path, []byte(body), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			cfg, err := LoadScheduler(path, false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if cfg.Scheduler.AffinityStrict != tc.want {
+				t.Fatalf("affinity strict = %v; want %v", cfg.Scheduler.AffinityStrict, tc.want)
+			}
+		})
+	}
+}
+
 func TestLoadSchedulerAllowsQueryOnlyWithRedisWithoutNodes(t *testing.T) {
 	tmpDir := t.TempDir()
 	path := filepath.Join(tmpDir, "config.json")
