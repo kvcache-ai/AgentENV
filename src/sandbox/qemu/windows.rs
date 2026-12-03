@@ -2,8 +2,6 @@
 //! converted at resolve time; QEMU boots it through UEFI firmware.
 use super::pause::UEFI_VARS_FILE_NAME;
 use super::*;
-use std::net::TcpListener;
-use std::sync::atomic::{AtomicU32, Ordering};
 
 /// OVMF firmware and its variable-store template, shipped in the QEMU
 /// runtime's `share/qemu` beside the BIOS blobs.
@@ -19,14 +17,9 @@ impl QemuSandbox {
             "Windows test disks do not support attached drives"
         );
         ensure!(
-            common.network_policy.is_none(),
-            "Windows test disks do not implement egress policies"
-        );
-        ensure!(
             common.envd_access_token.is_none(),
             "Windows test disks do not support secure mode yet"
         );
-        let control_plane_port = common.control_plane_port;
         crate::deps::ensure_qemu(global).await?;
         let binary = global.resolved_qemu_binary_path();
         let firmware = binary
@@ -72,18 +65,8 @@ impl QemuSandbox {
         std::os::unix::fs::symlink(&uefi_code, self.work_dir.path().join("uefi-code.fd"))?;
         fs::write(self.work_dir.path().join("backend"), b"qemu-windows-test\n")?;
 
-        // Existing AgentENV routes are IP + guest port. Give each test VM a
-        // different loopback IP, preserving the envd port and proxy interface.
-        static NEXT_IP: AtomicU32 = AtomicU32::new(1);
-        let (ip, reservation) = (0..256)
-            .find_map(|_| {
-                let n = NEXT_IP.fetch_add(1, Ordering::Relaxed);
-                let ip = Ipv4Addr::new(127, 77, ((n >> 8) & 255) as u8, (n & 255) as u8);
-                TcpListener::bind((ip, control_plane_port))
-                    .ok()
-                    .map(|s| (ip, s))
-            })
-            .context("no free Windows test envd loopback address")?;
+        // Same slot as Linux guests; the guest takes its address over DHCP.
+        let netns = self.attach_network().await?;
         let mut args: Vec<String> = vec![
             "-machine".into(),
             "q35".into(),
@@ -113,10 +96,7 @@ impl QemuSandbox {
             "-device".into(),
             "virtio-blk-pci,drive=os,bootindex=1".into(),
             "-netdev".into(),
-            format!(
-                "user,id=net0,hostfwd=tcp:{ip}:{}-:49983",
-                control_plane_port
-            ),
+            "tap,id=net0,ifname=tap0,script=no,downscript=no".into(),
             "-device".into(),
             "virtio-net-pci,netdev=net0,romfile=".into(),
             "-display".into(),
@@ -134,46 +114,11 @@ impl QemuSandbox {
             args.push("-S".into());
             pause::add_memory_backend(&mut args, device, *size)?;
         }
-        let mut command = Command::new(binary);
-        command
-            .args(&args)
-            .current_dir(self.work_dir.path())
-            .process_group(0)
-            .stdin(Stdio::null())
-            .stdout(Stdio::from(fs::File::create(
-                self.log_dir.join("qemu-stdout.log"),
-            )?))
-            .stderr(Stdio::from(fs::File::create(
-                self.log_dir.join("qemu-stderr.log"),
-            )?));
-        drop(reservation);
-        self.process =
-            Some(crate::privileges::spawn_tokio_command_scoped(command, &[], || Ok(())).await?);
-        self.windows_ip = Some(ip);
-        self.envd = Some(EnvdInstance::new(
-            format!("http://{ip}:{}", control_plane_port),
-            None,
-        ));
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-        loop {
-            if let Some(status) = self.process.as_mut().unwrap().try_wait()? {
-                bail!(
-                    "Windows QEMU exited ({status}): {}",
-                    fs::read_to_string(self.log_dir.join("qemu-stderr.log")).unwrap_or_default()
-                );
-            }
-            if qmp::execute(&self.socket(), "query-status").await.is_ok() {
-                if matches!(self.launch, LaunchMode::Paused(_)) {
-                    self.load_vm_state().await?;
-                    qmp::execute(&self.socket(), "cont").await?;
-                }
-                return Ok(());
-            }
-            ensure!(
-                tokio::time::Instant::now() < deadline,
-                "Windows QMP startup timed out"
-            );
-            tokio::time::sleep(Duration::from_millis(20)).await;
+        self.spawn_in_netns(&binary, &args, &netns).await?;
+        if matches!(self.launch, LaunchMode::Paused(_)) {
+            self.load_vm_state().await?;
+            qmp::execute(&self.socket(), "cont").await?;
         }
+        Ok(())
     }
 }

@@ -1,6 +1,7 @@
 //! Linux cold-start backend. Shared storage helpers intentionally remain in
 //! firecracker until the independent backend-neutral refactor lands.
 mod config;
+mod dhcp;
 mod metadata;
 mod pause;
 mod qmp;
@@ -40,7 +41,6 @@ use uvm_ublk_daemon::CreateOverlaybdRuntimeDeviceRequest;
 
 pub(crate) struct QemuSandbox {
     pub(crate) guest_os: GuestOs,
-    windows_ip: Option<Ipv4Addr>,
     launch: LaunchMode,
     work_dir: Arc<TempDir>,
     /// Service-owned stable directory; OverlayBD runtime state lives here.
@@ -48,6 +48,7 @@ pub(crate) struct QemuSandbox {
     log_dir: PathBuf,
     process: Option<Child>,
     metadata: Option<metadata::MetadataServer>,
+    dhcp: Option<dhcp::DhcpServer>,
     resources: SandboxResources,
     envd: Option<EnvdInstance>,
     rootfs_size: Option<u64>,
@@ -102,13 +103,13 @@ impl QemuSandbox {
         fs::create_dir_all(&log_dir)?;
         Ok(Self {
             guest_os: GuestOs::Linux,
-            windows_ip: None,
             launch,
             work_dir,
             storage_root: storage_root.to_owned(),
             log_dir,
             process: None,
             metadata: None,
+            dhcp: None,
             resources: Default::default(),
             envd: None,
             rootfs_size: None,
@@ -178,23 +179,8 @@ impl QemuSandbox {
             &mut self.resources.extra_drive_runtimes,
         )
         .await?;
-        let slot = self.resources.network_slot.insert(
-            NetworkManager::global()
-                .allocate_configured(common.network_policy.clone())
-                .await?,
-        );
-        let netns = slot.namespace_path();
-        let interaction_ip = slot.host_interaction_ip;
-        let ip_arg = slot.build_ip_boot_arg();
-        self.metadata = Some(metadata::MetadataServer::start(
-            &netns,
-            serde_json::to_value(
-                common
-                    .mmds_metadata
-                    .as_ref()
-                    .context("QEMU metadata missing")?,
-            )?,
-        )?);
+        let netns = self.attach_network().await?;
+        let ip_arg = self.slot()?.build_ip_boot_arg();
         let mut args = launch_args(
             &self.launch,
             &ip_arg,
@@ -212,10 +198,52 @@ impl QemuSandbox {
                 true,
             );
         }
-        let ns = fs::File::open(&netns)?;
+        self.spawn_in_netns(&binary, &args, &netns).await?;
+        self.load_vm_state().await?;
+        qmp::execute(&self.socket(), "cont").await?;
+        Ok(())
+    }
+
+    fn slot(&self) -> Result<&crate::sandbox::network::SlotLease> {
+        self.resources
+            .network_slot
+            .as_ref()
+            .context("QEMU network slot missing")
+    }
+
+    /// Allocate the network slot and start the services the guest reaches
+    /// through it. Returns the slot's network namespace.
+    async fn attach_network(&mut self) -> Result<PathBuf> {
+        let common = self.launch.common();
+        let slot = self.resources.network_slot.insert(
+            NetworkManager::global()
+                .allocate_configured(common.network_policy.clone())
+                .await?,
+        );
+        let netns = slot.namespace_path();
+        let guest = slot.guest_ipv4();
+        self.metadata = Some(metadata::MetadataServer::start(
+            &netns,
+            serde_json::to_value(
+                common
+                    .mmds_metadata
+                    .as_ref()
+                    .context("QEMU metadata missing")?,
+            )?,
+        )?);
+        if self.guest_os == GuestOs::Windows {
+            self.dhcp = Some(dhcp::DhcpServer::start(&netns, guest)?);
+        }
+        Ok(netns)
+    }
+
+    /// Start QEMU inside the slot's namespace, wait for QMP, and point envd
+    /// at the slot's host interaction address.
+    async fn spawn_in_netns(&mut self, binary: &Path, args: &[String], netns: &Path) -> Result<()> {
+        let ns = fs::File::open(netns)?;
         let mut command = Command::new(binary);
         command
-            .args(&args)
+            .args(args)
             .current_dir(self.work_dir.path())
             .process_group(0)
             .stdin(Stdio::null())
@@ -254,12 +282,15 @@ impl QemuSandbox {
             );
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
+        let common = self.launch.common();
         self.envd = Some(EnvdInstance::new(
-            format!("http://{interaction_ip}:{}", common.control_plane_port),
+            format!(
+                "http://{}:{}",
+                self.slot()?.host_interaction_ip,
+                common.control_plane_port
+            ),
             common.envd_access_token.clone(),
         ));
-        self.load_vm_state().await?;
-        qmp::execute(&self.socket(), "cont").await?;
         Ok(())
     }
 
@@ -503,6 +534,9 @@ impl SandboxBackend for QemuSandbox {
         if let Some(mut metadata) = self.metadata.take() {
             metadata.shutdown().await;
         }
+        if let Some(dhcp) = self.dhcp.take() {
+            dhcp.shutdown().await;
+        }
         self.resources.release(Duration::from_secs(1)).await?;
         let _ = fs::remove_file(self.socket());
         Ok(())
@@ -548,12 +582,10 @@ impl SandboxBackend for QemuSandbox {
         Ok(())
     }
     fn host_interaction_ip(&self) -> Option<Ipv4Addr> {
-        self.windows_ip.or_else(|| {
-            self.resources
-                .network_slot
-                .as_ref()
-                .map(|s| s.host_interaction_ip)
-        })
+        self.resources
+            .network_slot
+            .as_ref()
+            .map(|s| s.host_interaction_ip)
     }
     fn runtime_info(&self) -> SandboxRuntimeInfo {
         let mut paths = self.image_paths();
@@ -615,6 +647,7 @@ impl Drop for QemuSandbox {
             envd.invalidate();
         }
         let metadata = self.metadata.take();
+        let dhcp = self.dhcp.take();
         let mut child = self.process.take();
         if let Some(child) = child.as_mut() {
             let _ = child.start_kill();
@@ -628,6 +661,9 @@ impl Drop for QemuSandbox {
                 }
                 if let Some(mut metadata) = metadata {
                     metadata.shutdown().await;
+                }
+                if let Some(dhcp) = dhcp {
+                    dhcp.shutdown().await;
                 }
                 if let Err(error) = resources.release(Duration::from_secs(1)).await {
                     tracing::warn!(%error, "QEMU cleanup failed");
