@@ -23,26 +23,22 @@ impl UnixSocketClient {
         Self { client }
     }
 
-    pub async fn request<B, R>(
+    async fn send<B>(
         &self,
         method: hyper::Method,
         path: &str,
         body: Option<&B>,
-    ) -> Result<R>
+    ) -> Result<(hyper::StatusCode, Bytes)>
     where
         B: Serialize + ?Sized,
-        R: DeserializeOwned,
     {
         let uri: Uri = format!("http://localhost{}", path)
             .parse()
             .context("Failed to parse URI")?;
-
-        let body_bytes = if let Some(b) = body {
-            serde_json::to_vec(b).context("Failed to serialize body")?
-        } else {
-            vec![]
+        let body_bytes = match body {
+            Some(b) => serde_json::to_vec(b).context("Failed to serialize body")?,
+            None => Vec::new(),
         };
-
         let req = hyper::Request::builder()
             .method(method)
             .uri(uri)
@@ -53,32 +49,37 @@ impl UnixSocketClient {
 
         let res = self.client.request(req).await.context("Request failed")?;
         let status = res.status();
-
-        if !status.is_success() {
-            let bytes = res
-                .collect()
-                .await
-                .context("Failed to read error body")?
-                .to_bytes();
-            let error_msg = String::from_utf8_lossy(&bytes);
-            return Err(anyhow!("Request failed: {} - {}", status, error_msg));
-        }
-
         let bytes = res
             .collect()
             .await
             .context("Failed to read response body")?
             .to_bytes();
+        Ok((status, bytes))
+    }
 
-        // Handle empty response
+    pub async fn request<B, R>(
+        &self,
+        method: hyper::Method,
+        path: &str,
+        body: Option<&B>,
+    ) -> Result<R>
+    where
+        B: Serialize + ?Sized,
+        R: DeserializeOwned,
+    {
+        let (status, bytes) = self.send(method, path, body).await?;
+        if !status.is_success() {
+            return Err(anyhow!(
+                "Request failed: {} - {}",
+                status,
+                String::from_utf8_lossy(&bytes)
+            ));
+        }
         if bytes.is_empty() {
             return serde_json::from_str("null")
                 .context("Failed to deserialize null for empty response");
         }
-
-        let response_body: R =
-            serde_json::from_slice(&bytes).context("Failed to deserialize response body")?;
-        Ok(response_body)
+        serde_json::from_slice(&bytes).context("Failed to deserialize response body")
     }
 
     // Helper for requests without response body
@@ -96,9 +97,8 @@ impl UnixSocketClient {
         Ok(())
     }
 
-    /// Sends a request without deserializing a body and returns the HTTP status
-    /// code alongside the UTF-8 error/response text so callers can distinguish
-    /// unsupported endpoints from fatal backend failures.
+    /// Sends a request and returns `(status, response_text)` without failing on
+    /// non-2xx HTTP status codes so callers can distinguish unsupported routes.
     pub async fn request_no_content_status<B>(
         &self,
         method: hyper::Method,
@@ -108,33 +108,62 @@ impl UnixSocketClient {
     where
         B: Serialize + ?Sized,
     {
-        let uri: Uri = format!("http://localhost{}", path)
-            .parse()
-            .context("Failed to parse URI")?;
-
-        let body_bytes = if let Some(b) = body {
-            serde_json::to_vec(b).context("Failed to serialize body")?
-        } else {
-            vec![]
-        };
-
-        let req = hyper::Request::builder()
-            .method(method)
-            .uri(uri)
-            .header(hyper::header::CONTENT_TYPE, "application/json")
-            .header(hyper::header::ACCEPT, "application/json")
-            .body(Full::new(Bytes::from(body_bytes)))
-            .context("Failed to build request")?;
-
-        let res = self.client.request(req).await.context("Request failed")?;
-        let status = res.status();
-        let bytes = res
-            .collect()
-            .await
-            .context("Failed to read response body")?
-            .to_bytes();
+        let (status, bytes) = self.send(method, path, body).await?;
         Ok((status, String::from_utf8_lossy(&bytes).into_owned()))
     }
+}
+
+#[cfg(test)]
+pub(super) type MockApiLog = std::sync::Arc<std::sync::Mutex<Vec<(String, String, String)>>>;
+
+#[cfg(test)]
+pub(super) async fn spawn_mock_http_server(
+    socket_path: &std::path::Path,
+    responses: Vec<(hyper::StatusCode, &'static str)>,
+) -> Result<(MockApiLog, tokio::task::JoinHandle<()>)> {
+    use hyper::body::Incoming;
+    use hyper::server::conn::http1;
+    use hyper::service::service_fn;
+    use hyper::{Request, Response};
+    use hyper_util::rt::TokioIo;
+    use std::convert::Infallible;
+    use tokio::net::UnixListener;
+
+    let listener = UnixListener::bind(socket_path)?;
+    let seen: MockApiLog = Default::default();
+    let seen_server = std::sync::Arc::clone(&seen);
+    let handle = tokio::spawn(async move {
+        for (status, body) in responses {
+            let (stream, _) = listener.accept().await.unwrap();
+            let seen_req = std::sync::Arc::clone(&seen_server);
+            http1::Builder::new()
+                .keep_alive(false)
+                .serve_connection(
+                    TokioIo::new(stream),
+                    service_fn(move |req: Request<Incoming>| {
+                        let seen_req = std::sync::Arc::clone(&seen_req);
+                        async move {
+                            let (m, p) = (req.method().to_string(), req.uri().path().to_string());
+                            let raw = req.collect().await.unwrap().to_bytes();
+                            seen_req.lock().unwrap().push((
+                                m,
+                                p,
+                                String::from_utf8_lossy(&raw).into_owned(),
+                            ));
+                            Ok::<_, Infallible>(
+                                Response::builder()
+                                    .status(status)
+                                    .body(Full::new(Bytes::from_static(body.as_bytes())))
+                                    .unwrap(),
+                            )
+                        }
+                    }),
+                )
+                .await
+                .unwrap();
+        }
+    });
+    Ok((seen, handle))
 }
 
 #[cfg(test)]
