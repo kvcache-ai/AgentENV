@@ -2,9 +2,9 @@
 //! the request buffers of a ublk zero-copy device.
 //!
 //! Such a buffer has no userspace mapping. A file can be read straight into
-//! it with `ReadFixed`; code that needs the data in userspace moves it
-//! through [`RegisteredBufCopy`], staged in memory bounded by a
-//! [`BounceBudget`].
+//! it with `ReadFixed` and written straight from it with `WriteFixed`; code
+//! that needs the data in userspace moves it through [`RegisteredBufCopy`],
+//! staged in memory bounded by a [`BounceBudget`].
 
 use std::ops::{Deref, DerefMut};
 use std::os::fd::{AsRawFd, RawFd};
@@ -90,6 +90,39 @@ impl<'a> RegisteredBuf<'a> {
             // For a kernel-registered buffer the address is an offset into
             // the buffer, not a pointer.
             let entry = opcode::ReadFixed::new(
+                io_uring::types::Fd(fd),
+                (self.offset + done as u64) as _,
+                (self.len - done) as _,
+                self.index,
+            )
+            .offset(file_offset + done as u64)
+            .build();
+            let res = ring.submit(entry).await?;
+            if res == 0 {
+                break;
+            }
+            if res > 0 {
+                done += res as usize;
+            } else if res != -libc::EINTR {
+                return Err(std::io::Error::from_raw_os_error(-res));
+            }
+        }
+        Ok(done)
+    }
+
+    /// Write this window to `fd` at `file_offset` straight from the buffer.
+    /// Returns the number of bytes written, short only if the file stops
+    /// accepting data.
+    pub async fn write_to<S: IoUringSubmitter + ?Sized>(
+        self,
+        ring: &S,
+        fd: RawFd,
+        file_offset: u64,
+    ) -> std::io::Result<usize> {
+        let mut done = 0;
+        while done < self.len {
+            // As in `read_from`, the address is an offset into the buffer.
+            let entry = opcode::WriteFixed::new(
                 io_uring::types::Fd(fd),
                 (self.offset + done as u64) as _,
                 (self.len - done) as _,

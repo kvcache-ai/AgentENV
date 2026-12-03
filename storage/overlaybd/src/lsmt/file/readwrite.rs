@@ -18,11 +18,88 @@ use crate::io::vfile_io::{read_exact, DirectRead, DirectWrite, FileReader, FileW
 use crate::io::vfile_io::{CtxRead, CtxWrite};
 use crate::io::virtual_file::VirtualFile;
 #[cfg(feature = "io-uring")]
-use crate::io::virtual_file::{IoCtx, LocalBoxFuture, RegisteredBuf};
+use crate::io::virtual_file::{write_registered_bounced, IoCtx, LocalBoxFuture, RegisteredBuf};
 use crate::lsmt::format::{DiskSegmentMapping, HeaderTrailer, NO_PHYSICAL_OFFSET};
 use crate::lsmt::index::{
     ComboIndex, LogIndex, MutableIndex, ReadOnlyIndex, Segment, SegmentMapping,
 };
+
+/// The data of a write: bytes in userspace, or a registered buffer (a ublk
+/// zero-copy request) that is written to the upper file without passing
+/// through userspace.
+trait WriteSource: Copy {
+    fn len(&self) -> usize;
+    fn slice(self, start: usize, len: usize) -> Self;
+    /// The data, if it is in userspace.
+    fn bytes(&self) -> Option<&[u8]>;
+    /// The data, if it is in a registered buffer.
+    #[cfg(feature = "io-uring")]
+    fn registered<'r>(self) -> Option<RegisteredBuf<'r>>
+    where
+        Self: 'r;
+}
+
+impl WriteSource for &[u8] {
+    fn len(&self) -> usize {
+        <[u8]>::len(self)
+    }
+
+    fn slice(self, start: usize, len: usize) -> Self {
+        &self[start..start + len]
+    }
+
+    fn bytes(&self) -> Option<&[u8]> {
+        Some(self)
+    }
+
+    #[cfg(feature = "io-uring")]
+    fn registered<'r>(self) -> Option<RegisteredBuf<'r>>
+    where
+        Self: 'r,
+    {
+        None
+    }
+}
+
+#[cfg(feature = "io-uring")]
+impl WriteSource for RegisteredBuf<'_> {
+    fn len(&self) -> usize {
+        RegisteredBuf::len(self)
+    }
+
+    fn slice(self, start: usize, len: usize) -> Self {
+        RegisteredBuf::slice(self, start, len)
+    }
+
+    fn bytes(&self) -> Option<&[u8]> {
+        None
+    }
+
+    fn registered<'r>(self) -> Option<RegisteredBuf<'r>>
+    where
+        Self: 'r,
+    {
+        Some(self)
+    }
+}
+
+/// Write all of `src` to `file` at `offset` through `writer`.
+async fn write_from<W: FileWriter, S: WriteSource>(
+    writer: &W,
+    file: &dyn VirtualFile,
+    offset: u64,
+    src: S,
+) -> Result<()> {
+    if let Some(data) = src.bytes() {
+        writer.write(file, offset, data).await?;
+        return Ok(());
+    }
+    #[cfg(feature = "io-uring")]
+    if let Some(src) = src.registered() {
+        return writer.write_registered(file, offset, src).await;
+    }
+    unreachable!("a write source holds either bytes or a registered buffer")
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum InflightKind {
@@ -1126,11 +1203,11 @@ impl LSMTFile {
         Ok(())
     }
 
-    async fn write_internal_generic<W: FileWriter>(
+    async fn write_internal_generic<W: FileWriter, S: WriteSource>(
         &self,
         writer: &W,
         offset: u64,
-        data: &[u8],
+        data: S,
     ) -> Result<usize> {
         ensure!(!self.sealed.load(Ordering::Acquire), "File is sealed.");
 
@@ -1145,9 +1222,9 @@ impl LSMTFile {
         let mut total_written = 0;
         let max_io_size = self.max_io_size.load(Ordering::Acquire);
 
-        while !remaining_data.is_empty() {
+        while remaining_data.len() > 0 {
             let chunk_len = std::cmp::min(remaining_data.len(), max_io_size);
-            let chunk = &remaining_data[..chunk_len];
+            let chunk = remaining_data.slice(0, chunk_len);
             let start_blk = current_offset / ALIGNMENT;
             let end_blk = start_blk + (chunk_len as u64 / ALIGNMENT);
             let _write_guard = self.inflight.acquire_write(start_blk, end_blk).await;
@@ -1239,13 +1316,13 @@ impl LSMTFile {
                     self.ensure_preallocated(max_append_end).await;
                 }
                 for op in &ops {
-                    writer
-                        .write(
-                            self.rw_data_file.as_ref(),
-                            op.phys_offset,
-                            &chunk[op.data_offset..op.data_offset + op.len],
-                        )
-                        .await?;
+                    write_from(
+                        writer,
+                        self.rw_data_file.as_ref(),
+                        op.phys_offset,
+                        chunk.slice(op.data_offset, op.len),
+                    )
+                    .await?;
                 }
                 if max_append_end > 0 && self.prealloc_chunk_size.load(Ordering::Relaxed) == 0 {
                     self.writeback
@@ -1280,7 +1357,7 @@ impl LSMTFile {
                     }
                 }
 
-                remaining_data = &remaining_data[chunk_len..];
+                remaining_data = remaining_data.slice(chunk_len, remaining_data.len() - chunk_len);
                 current_offset += chunk_len as u64;
                 total_written += chunk_len;
                 continue;
@@ -1288,9 +1365,7 @@ impl LSMTFile {
 
             if self.file_type == LSMTFileType::SparseReadWrite {
                 let phys_offset = HEADER_SIZE + current_offset;
-                writer
-                    .write(self.rw_data_file.as_ref(), phys_offset, chunk)
-                    .await?;
+                write_from(writer, self.rw_data_file.as_ref(), phys_offset, chunk).await?;
                 let m_mem = SegmentMapping::new(
                     start_blk,
                     (chunk_len / ALIGNMENT_USIZE) as u32,
@@ -1301,12 +1376,16 @@ impl LSMTFile {
                 let mut idx = self.index.write().await;
                 idx.insert(m_mem);
 
-                remaining_data = &remaining_data[chunk_len..];
+                remaining_data = remaining_data.slice(chunk_len, remaining_data.len() - chunk_len);
                 current_offset += chunk_len as u64;
                 total_written += chunk_len;
                 continue;
             }
 
+            // The seal digest covers every append, so it needs the data.
+            let chunk = chunk
+                .bytes()
+                .context("log-structured upper writes need the data in userspace")?;
             let mut idx = self.index.write().await;
             let phys_offset = self.data_append_offset()?;
             writer
@@ -1334,7 +1413,7 @@ impl LSMTFile {
             self.append_index_mappings_generic(&idx, writer, std::slice::from_ref(&disk_m))
                 .await?;
 
-            remaining_data = &remaining_data[chunk_len..];
+            remaining_data = remaining_data.slice(chunk_len, remaining_data.len() - chunk_len);
             current_offset += chunk_len as u64;
             total_written += chunk_len;
         }
@@ -1880,5 +1959,24 @@ impl VirtualFile for LSMTFile {
         data: &'a [u8],
     ) -> LocalBoxFuture<'a, Result<usize>> {
         Box::pin(self.write_internal_with_ctx(ctx, offset, data))
+    }
+
+    #[cfg(feature = "io-uring")]
+    fn write_registered_with_ctx<'a>(
+        &'a self,
+        ctx: IoCtx<'a>,
+        offset: u64,
+        src: RegisteredBuf<'a>,
+    ) -> LocalBoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            // A log-structured upper hashes what it appends; the other
+            // layouts write the request straight into the upper file.
+            if self.file_type == LSMTFileType::ReadWrite {
+                return write_registered_bounced(self, ctx, offset, src).await;
+            }
+            self.write_internal_generic(&CtxWrite { ctx }, offset, src)
+                .await?;
+            Ok(())
+        })
     }
 }

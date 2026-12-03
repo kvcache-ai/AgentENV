@@ -13,7 +13,9 @@ use std::sync::Arc;
 
 use crate::io::virtual_file::VirtualFile;
 #[cfg(feature = "io-uring")]
-use crate::io::virtual_file::{read_registered_bounced, IoCtx, LocalBoxFuture, RegisteredBuf};
+use crate::io::virtual_file::{
+    read_registered_bounced, write_registered_bounced, IoCtx, LocalBoxFuture, RegisteredBuf,
+};
 use crate::sys;
 #[cfg(feature = "io-uring")]
 use storage_util::io_ring::{self, IoUringSubmitter};
@@ -692,6 +694,40 @@ impl VirtualFile for LocalFile {
         data: &'a [u8],
     ) -> LocalBoxFuture<'a, Result<usize>> {
         Box::pin(self.inner.write_at_via(ctx.ring(), offset, data))
+    }
+
+    #[cfg(feature = "io-uring")]
+    fn write_registered_with_ctx<'a>(
+        &'a self,
+        ctx: IoCtx<'a>,
+        offset: u64,
+        src: RegisteredBuf<'a>,
+    ) -> LocalBoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            // Small buffered writes are cheaper as a copy plus a synchronous
+            // pwrite than through io_uring; see `write_buffered_at_via`.
+            if !self.inner.direct_io && src.len() <= BUFFERED_PWRITE_FAST_PATH_MAX {
+                return write_registered_bounced(self, ctx, offset, src).await;
+            }
+            let fd = self.inner.file.as_raw_fd();
+            match src.write_to(ctx.ring(), fd, offset).await {
+                Ok(n) => {
+                    ensure!(
+                        n == src.len(),
+                        "short write of {} at {offset}: expect {}, wrote {n}",
+                        self.inner.path.display(),
+                        src.len()
+                    );
+                    Ok(())
+                }
+                // As for reads: direct I/O rejects misaligned requests.
+                Err(err) if self.inner.direct_io && err.raw_os_error() == Some(libc::EINVAL) => {
+                    write_registered_bounced(self, ctx, offset, src).await
+                }
+                Err(err) => Err(err)
+                    .with_context(|| format!("write {} at {offset}", self.inner.path.display())),
+            }
+        })
     }
 
     #[cfg(feature = "io-uring")]

@@ -416,12 +416,15 @@ async fn devices_serve_identical_data_in_every_mode() {
         eprintln!("skipping zero-copy half: kernel lacks ublk auto buffer registration");
         return;
     }
+    // A log-structured upper takes writes through bounce memory; hybrid and
+    // sparse uppers write them straight from the request.
     exercise_device(&fixture, &ctrl_ring, "zero-copy", true, 0, log).await;
     exercise_device(&fixture, &ctrl_ring, "zero-copy-hybrid", true, 0, hybrid).await;
     let sparse = UpperMode::Sparse;
     exercise_device(&fixture, &ctrl_ring, "zero-copy-sparse", true, 0, sparse).await;
-    // Direct-I/O layer and upper files, read straight from the request where
-    // the alignment allows and through bounce memory where it does not.
+    // Direct-I/O layer and upper files, read and written straight from the
+    // request where the alignment allows and through bounce memory where it
+    // does not.
     for (name, mode) in [
         ("zero-copy-direct", log),
         ("zero-copy-hybrid-direct", hybrid),
