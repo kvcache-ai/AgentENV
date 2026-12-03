@@ -18,6 +18,9 @@
 # Usage:
 #   curl -fsSL https://github.com/kvcache-ai/AgentENV/releases/latest/download/install.sh | sudo bash
 #
+# Install a specific release or prerelease (defaults to latest stable):
+#   curl -fsSL https://raw.githubusercontent.com/kvcache-ai/AgentENV/main/scripts/install.sh | sudo AENV_VERSION=<tag> bash
+#
 # Override the AgentENV data directory:
 #   sudo AENV_HOME_PATH=/path/to/aenv/data bash install.sh
 
@@ -73,7 +76,16 @@ if [[ "$OS" != "linux" ]]; then
     exit 1
 fi
 
-RELEASE_API="https://api.github.com/repos/${REPO}/releases/latest"
+VERSION="${AENV_VERSION:-latest}"
+if [[ "$VERSION" == "latest" ]]; then
+    RELEASE_API="https://api.github.com/repos/${REPO}/releases/latest"
+else
+    if [[ ! "$VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.]+)?$ ]]; then
+        echo "error: invalid AENV_VERSION='${VERSION}'; expected 'latest' or a SemVer tag such as vX.Y.Z or vX.Y.Z-beta.1" >&2
+        exit 1
+    fi
+    RELEASE_API="https://api.github.com/repos/${REPO}/releases/tags/${VERSION}"
+fi
 if [[ "$VIRTUALIZATION_MODE" == "pvm" ]]; then
     TARBALL="aenv-server-${OS}-${ARCH_TAG}-pvm.tar.gz"
 else
