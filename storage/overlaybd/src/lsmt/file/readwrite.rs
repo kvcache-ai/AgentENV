@@ -1441,6 +1441,25 @@ impl LSMTFile {
     }
 
     pub async fn close_seal(&self) -> Result<Option<LayerDescriptor>> {
+        let (descriptor, _, _) = self.close_seal_impl().await?;
+        Ok(descriptor)
+    }
+
+    /// Seal the upper and return its descriptor and single-layer index mappings.
+    pub async fn close_seal_with_mappings(
+        &self,
+    ) -> Result<(Option<LayerDescriptor>, Vec<SegmentMapping>)> {
+        let (descriptor, mappings, _) = self.close_seal_impl().await?;
+        Ok((descriptor, mappings))
+    }
+
+    async fn close_seal_impl(
+        &self,
+    ) -> Result<(
+        Option<LayerDescriptor>,
+        Vec<SegmentMapping>,
+        ReadOnlyLayerMetadata,
+    )> {
         ensure!(
             !self.sealed.swap(true, Ordering::SeqCst),
             "File has already been sealed."
@@ -1451,12 +1470,12 @@ impl LSMTFile {
 
         let virtual_size = self.virtual_size.load(Ordering::Acquire);
         let query = Segment::new(0, (virtual_size.div_ceil(ALIGNMENT)) as u32);
-        let mut compact_index = Vec::new();
+        let mut sealed_mappings = Vec::new();
         {
             let idx = self.index.read().await;
-            idx.upper.lookup(query, &mut compact_index);
+            idx.upper.lookup(query, &mut sealed_mappings);
         }
-        for m in &mut compact_index {
+        for m in &mut sealed_mappings {
             m.tag = 0;
             if m.zeroed {
                 m.moffset = NO_PHYSICAL_OFFSET;
@@ -1474,8 +1493,8 @@ impl LSMTFile {
         };
 
         let mut index_bytes =
-            Vec::with_capacity(compact_index.len() * size_of::<DiskSegmentMapping>());
-        for m in &compact_index {
+            Vec::with_capacity(sealed_mappings.len() * size_of::<DiskSegmentMapping>());
+        for m in &sealed_mappings {
             let dm = DiskSegmentMapping::from_memory(m);
             index_bytes.extend_from_slice(dm.as_bytes());
         }
@@ -1511,9 +1530,10 @@ impl LSMTFile {
         let mut trailer =
             HeaderTrailer::read_from_bytes(&header_bytes[..size_of::<HeaderTrailer>()])
                 .map_err(|_| anyhow!("invalid rw data header"))?;
+        let header = trailer;
         trailer.virtual_size = U64::new(virtual_size);
         trailer.index_offset = U64::new(index_offset);
-        trailer.index_size = U64::new(compact_index.len() as u64);
+        trailer.index_size = U64::new(sealed_mappings.len() as u64);
 
         trailer.set_sealed();
         trailer.set_data_file();
@@ -1535,7 +1555,11 @@ impl LSMTFile {
             self.rw_data_file.truncate(final_size).await?;
         }
 
-        Ok(tracker.as_ref().map(AppendDigestTracker::descriptor))
+        Ok((
+            tracker.as_ref().map(AppendDigestTracker::descriptor),
+            sealed_mappings,
+            ReadOnlyLayerMetadata::new(final_size, &header, &trailer),
+        ))
     }
 
     pub async fn close_seal_and_reopen(
@@ -1578,6 +1602,22 @@ impl LSMTFile {
         &self,
         compacted: Option<&LSMTReadOnlyFile>,
     ) -> Result<(LSMTReadOnlyFile, Option<LayerDescriptor>)> {
+        let (descriptor, mappings, metadata) = self.close_seal_impl().await?;
+        let lower = self
+            .restack_lower(self.rw_data_file.clone(), mappings, metadata, compacted)
+            .await?;
+        Ok((lower, descriptor))
+    }
+
+    /// Build the lower stack for the next upper using the mappings just sealed.
+    /// `top` is the newly sealed layer's file and `mappings` is its index.
+    async fn restack_lower(
+        &self,
+        top: Arc<dyn VirtualFile>,
+        mappings: Vec<SegmentMapping>,
+        top_metadata: ReadOnlyLayerMetadata,
+        compacted: Option<&LSMTReadOnlyFile>,
+    ) -> Result<LSMTReadOnlyFile> {
         let (lower_index, lowers, lower_uuids, lower_metadata) = match compacted {
             Some(stack) => (
                 stack.index_view.clone(),
@@ -1592,22 +1632,19 @@ impl LSMTFile {
                 self.lower_metadata.as_slice(),
             ),
         };
-        let (sealed, descriptor) = self.close_seal_and_reopen().await?;
-        let sealed_index = sealed
-            .index_view
-            .clone()
-            .context("sealed upper has no readonly index")?;
-        let index = match lower_index {
-            Some(lower) => Arc::new(sealed_index.stack_onto(&lower)?),
+        let sealed_index = ReadOnlyIndex::new(mappings);
+        let merged = match lower_index {
+            Some(lower) => sealed_index.stack_onto(&lower)?,
             None => sealed_index,
         };
-        let layers = sealed.layers.iter().chain(lowers).cloned().collect();
-        let uuids = sealed.uuids.iter().chain(lower_uuids).copied().collect();
-        let chained: Vec<_> = sealed
-            .metadata
-            .iter()
-            .chain(lower_metadata)
-            .cloned()
+        let mut layers = Vec::with_capacity(lowers.len() + 1);
+        layers.push(top);
+        layers.extend(lowers.iter().cloned());
+        let mut uuids = Vec::with_capacity(lower_uuids.len() + 1);
+        uuids.push(top_metadata.uuid);
+        uuids.extend_from_slice(lower_uuids);
+        let chained: Vec<_> = std::iter::once(top_metadata)
+            .chain(lower_metadata.iter().cloned())
             .collect();
         // As in open_files_ro: the topmost layer that records a virtual size.
         let virtual_size = chained
@@ -1623,15 +1660,14 @@ impl LSMTFile {
         } else {
             Vec::new()
         };
-        let stack = LSMTReadOnlyFile::from_merged_layers(
+        Ok(LSMTReadOnlyFile::from_merged_layers(
             layers,
-            index,
+            Arc::new(merged),
             virtual_size,
             uuids,
             metadata,
             LSMTFileType::ReadOnly,
-        );
-        Ok((stack, descriptor))
+        ))
     }
 
     pub fn get_index_group_commit_size(&self) -> usize {
