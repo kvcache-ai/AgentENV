@@ -4419,12 +4419,25 @@ async fn failed_teardown_terminates_instance() -> anyhow::Result<()> {
                     )
                     .await;
             }
+            "shutdown" => {
+                // Fail all three pause attempts, so that shutdown reaches the loop
+                // that stops unsaved sandboxes.
+                for attempt in 1..=3 {
+                    behavior.push_action(
+                        MockOperation::Pause,
+                        MockAction::Fail {
+                            message: format!("pause rejected, attempt {attempt}"),
+                        },
+                    );
+                }
+                let _ = orchestrator.shutdown().await;
+            }
             _ => unreachable!(),
         }
         std::fs::write(root.join("returned"), b"operation returned")?;
         panic!("failed stop returned to caller");
     }
-    for case in ["pause", "resume", "capture"] {
+    for case in ["pause", "resume", "capture", "shutdown"] {
         let root = tempfile::tempdir()?;
         let output = std::process::Command::new(std::env::current_exe()?)
             .args([
@@ -5084,20 +5097,91 @@ async fn shutdown_retries_pause_failures_and_preserves_sandbox_on_success() -> R
     Ok(())
 }
 
+#[tokio::test(start_paused = true)]
+async fn shutdown_preserves_sandbox_that_finishes_snapshot_during_final_pass() -> Result<()> {
+    setup();
+    for fail_save in [false, true] {
+        let behavior = Arc::new(MockBehavior::new());
+        behavior.push_action(
+            MockOperation::Snapshot,
+            MockAction::SucceedAfter(Duration::from_secs(121)),
+        );
+        let persister = RecordingPersister::default();
+        if fail_save {
+            persister.fail_next(RecordingCall::PersistPaused);
+        }
+        let orchestrator = make_orchestrator_without_background_with_factory_and_persister(
+            InMemoryMetadataStore::new(),
+            MockBackendFactory::with_behavior(behavior.clone()),
+            persister.clone(),
+        );
+        let created = orchestrator
+            .create_sandbox(create_request(Some(600), &[]))
+            .await?;
+        let capture = orchestrator.clone().capture_snapshot_inner(
+            created.id,
+            crate::snapshot::SnapshotId::generate(),
+            crate::snapshot::SnapshotPlacement::Distributed,
+        );
+        tokio::pin!(capture);
+        assert!(futures::poll!(&mut capture).is_pending());
+        let cleanup = orchestrator.run_shutdown_cleanup();
+        tokio::pin!(cleanup);
+        assert!(futures::poll!(&mut cleanup).is_pending());
+
+        // Let the first two shutdown waits time out, then finish the snapshot
+        // while the third and final pass is waiting.
+        for _ in 0..2 {
+            tokio::time::advance(Duration::from_secs(60)).await;
+            assert!(futures::poll!(&mut cleanup).is_pending());
+        }
+        tokio::time::advance(Duration::from_secs(1)).await;
+        capture.await?;
+        let result = cleanup.await;
+
+        let mut expected_calls = vec![
+            RecordingCall::PrepareRuntimeRoot,
+            RecordingCall::PersistPaused,
+        ];
+        if fail_save {
+            // A failed save deletes the record that it started to write.
+            expected_calls.push(RecordingCall::DeleteRecord);
+        }
+        assert_eq!(
+            persister.calls(),
+            expected_calls,
+            "shutdown must try to save the sandbox during its final pass"
+        );
+        let metadata = orchestrator.get_sandbox(&created.id).await?.unwrap();
+        if fail_save {
+            let error = result.expect_err("failed persistence must fail shutdown");
+            assert!(error.to_string().contains("forced persist_paused failure"));
+            assert_eq!(metadata.state, SandboxState::Running);
+        } else {
+            result?;
+            assert_eq!(metadata.state, SandboxState::Paused);
+        }
+        assert_eq!(behavior.stop_calls(), 1);
+        assert!(orchestrator.sandboxes.read().await.is_empty());
+    }
+    Ok(())
+}
+
 #[tokio::test]
-async fn shutdown_returns_error_after_exhausting_pause_retries() -> Result<()> {
+async fn shutdown_stops_unsaved_sandboxes_after_exhausting_pause_retries() -> Result<()> {
     setup();
     let behavior = Arc::new(MockBehavior::new());
-    for pass in 1..=3 {
+    for attempt in 1..=6 {
         behavior.push_action(
             MockOperation::Pause,
             MockAction::Fail {
-                message: format!("shutdown pause failure pass {pass}"),
+                message: format!("shutdown pause failure attempt {attempt}"),
             },
         );
     }
     let orchestrator =
-        make_orchestrator_with_factory(MockBackendFactory::with_behavior(behavior)).await;
+        make_orchestrator_with_factory(MockBackendFactory::with_behavior(Arc::clone(&behavior)))
+            .await;
 
     let created = orchestrator
         .create_sandbox(create_request(
@@ -5106,11 +5190,28 @@ async fn shutdown_returns_error_after_exhausting_pause_retries() -> Result<()> {
         ))
         .await?;
 
+    let second = orchestrator
+        .create_sandbox(create_request(Some(60), &[]))
+        .await?;
+    // A request can retain a handle while shutdown releases the guest's resources.
+    let handles = orchestrator.sandboxes.read().await.clone();
+
     let err = orchestrator
         .shutdown()
         .await
         .expect_err("shutdown should fail after exhausting pause retries");
     assert!(matches!(err, OrchestratorError::InternalError(_)));
+    assert!(err.to_string().contains("shutdown pause failure"));
+    assert_eq!(behavior.stop_calls(), 2);
+    for id in [created.id, second.id] {
+        assert_eq!(
+            orchestrator.proxy_lookup_for(&id).await?,
+            ProxyLookupResult::RouteMissing
+        );
+    }
+    let weak_handles: Vec<_> = handles.values().map(Arc::downgrade).collect();
+    drop(handles);
+    assert!(weak_handles.iter().all(|handle| handle.upgrade().is_none()));
 
     let metadata = orchestrator
         .get_sandbox(&created.id)
