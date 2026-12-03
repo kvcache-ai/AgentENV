@@ -1051,12 +1051,10 @@ impl Sandboxes<()> for ApiImpl {
                 || body.secure == Some(true)
                 || body.disk_size_mb.is_some()
                 || body.attached_drives.as_ref().is_some_and(|v| !v.is_empty())
-                || body.extra_boot_args.is_some()
-                || body.network.is_some()
-                || body.allow_internet_access == Some(false))
+                || body.extra_boot_args.is_some())
         {
             return Ok(SandboxesColdPostResponse::Status400_BadRequest(
-                ApiError::bad_request("windows-test requires qemu; secure mode, disk resize, attached drives, boot args and network policies are not implemented").into_model(),
+                ApiError::bad_request("windows-test requires qemu; secure mode, disk resize, attached drives and boot args are not implemented").into_model(),
             ));
         }
         // TODO: Move cold-start image resolution into an async create operation
