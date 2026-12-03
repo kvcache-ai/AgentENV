@@ -34,7 +34,9 @@ IMAGE_CONFIG=/path/to/image.json
 UBLK_ID=1
 
 # This will start a command in current shell
-./target/debug/uvm-ublk create --nr-queues 1 --depth 16 "$UBLK_ID" overlaybd \
+# (zero-copy is used when the kernel supports it; --no-zero-copy forces copy
+# mode, and --depth / --io-buf-size-kb override the queue sizing)
+./target/debug/uvm-ublk create --nr-queues 1 "$UBLK_ID" overlaybd \
     --global-config "$GLOBAL_CONFIG" \
     --image-config "$IMAGE_CONFIG"
 

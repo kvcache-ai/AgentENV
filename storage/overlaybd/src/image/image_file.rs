@@ -877,6 +877,26 @@ impl VirtualFile for ImageFile {
     }
 
     #[cfg(feature = "io-uring")]
+    fn read_registered_with_ctx<'a>(
+        &'a self,
+        ctx: crate::io::virtual_file::IoCtx<'a>,
+        offset: u64,
+        dst: crate::io::virtual_file::RegisteredBuf<'a>,
+    ) -> crate::io::virtual_file::LocalBoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            let state = self.state.read().await;
+            match &state.base {
+                ImageFileBase::ReadOnly(file) => {
+                    file.read_registered_with_ctx(ctx, offset, dst).await
+                }
+                ImageFileBase::ReadWrite(file) => {
+                    file.read_registered_with_ctx(ctx, offset, dst).await
+                }
+            }
+        })
+    }
+
+    #[cfg(feature = "io-uring")]
     fn write_at_with_ctx<'a>(
         &'a self,
         ctx: crate::io::virtual_file::IoCtx<'a>,
@@ -891,6 +911,26 @@ impl VirtualFile for ImageFile {
                 .context("writing read-only image file")?
                 .write_at_with_ctx(ctx, offset, data)
                 .await
+        })
+    }
+
+    #[cfg(feature = "io-uring")]
+    fn write_registered_with_ctx<'a>(
+        &'a self,
+        ctx: crate::io::virtual_file::IoCtx<'a>,
+        offset: u64,
+        src: crate::io::virtual_file::RegisteredBuf<'a>,
+    ) -> crate::io::virtual_file::LocalBoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            let state = self.state.read().await;
+            state
+                .base
+                .writable()
+                .context("writing read-only image file")?
+                .write_registered_with_ctx(ctx, offset, src)
+                .await?;
+            self.update_size_metadata(Self::base_size(&state.base).await?);
+            Ok(())
         })
     }
 

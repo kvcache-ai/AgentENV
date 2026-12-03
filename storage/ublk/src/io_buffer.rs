@@ -5,8 +5,42 @@ use std::cell::OnceCell;
 use std::ops::Range;
 use std::rc::Rc;
 
-use storage_util::io_ring::AsyncIoRing;
+use std::os::unix::fs::FileExt;
+use storage_util::io_ring::{AsyncIoRing, BounceBudget, RegisteredBuf, RegisteredBufCopy};
 
+/// What the zero-copy buffers of one queue share.
+pub struct ZeroCopyQueue {
+    /// The ublk char device, which serves user copy through `pread`/`pwrite`.
+    cdev: std::fs::File,
+    queue_id: u16,
+    read_bounce: BounceBudget,
+    write_bounce: BounceBudget,
+}
+
+/// Bounce memory one queue may hold per direction. Read and write budgets are
+/// separate so a read waiting for bounce memory never waits on a write that
+/// in turn waits for a lock the read holds.
+///
+/// Together they match the 4 MiB a copy-mode queue pins for its slots, and
+/// are held only while such I/O is in flight.
+const BOUNCE_BUDGET_BYTES: u32 = 2 * 1024 * 1024;
+
+impl ZeroCopyQueue {
+    pub fn new(cdev: std::fs::File, queue_id: u16) -> Self {
+        Self {
+            cdev,
+            queue_id,
+            read_bounce: BounceBudget::new(BOUNCE_BUDGET_BYTES),
+            write_bounce: BounceBudget::new(BOUNCE_BUDGET_BYTES),
+        }
+    }
+}
+
+/// The request buffer of a zero-copy slot (see
+/// [`ublk_caps::ZERO_COPY_FLAGS`](crate::ublk_caps::ZERO_COPY_FLAGS)).
+///
+/// It owns no memory: while the slot holds a request, the kernel registers
+/// the request's pages at this buffer's io_uring buffer index.
 pub struct AutoRegBuffer {
     inner: Rc<AutoRegBufferInner>,
 }
@@ -17,6 +51,8 @@ struct AutoRegBufferInner {
     /// The size of this buffer, it will be filled according to
     /// [ublk_sys::ublksrv_io_desc] after ublk server get IO request.
     size: usize,
+    tag: u16,
+    queue: Rc<ZeroCopyQueue>,
 }
 
 impl Drop for AutoRegBufferInner {
@@ -26,7 +62,12 @@ impl Drop for AutoRegBufferInner {
 }
 
 impl AutoRegBuffer {
-    pub async fn new(ring: AsyncIoRing, size: usize) -> Result<Self> {
+    pub async fn new(
+        ring: AsyncIoRing,
+        size: usize,
+        tag: u16,
+        queue: Rc<ZeroCopyQueue>,
+    ) -> Result<Self> {
         let data = ublk_sys::ublk_auto_buf_reg {
             index: ring
                 .occupy_sparse_buffer_index()
@@ -35,12 +76,31 @@ impl AutoRegBuffer {
             ..Default::default()
         };
         Ok(Self {
-            inner: Rc::new(AutoRegBufferInner { data, ring, size }),
+            inner: Rc::new(AutoRegBufferInner {
+                data,
+                ring,
+                size,
+                tag,
+                queue,
+            }),
         })
     }
 
     pub fn as_ublk_auto_buf_reg(&self) -> &ublk_sys::ublk_auto_buf_reg {
         &self.inner.data
+    }
+
+    /// The first `len` bytes of the request this slot currently holds.
+    pub fn registered(&self, len: usize) -> RegisteredBuf<'_> {
+        RegisteredBuf::new(self.inner.data.index, len, self)
+    }
+
+    /// The char device position that addresses this slot's request data.
+    fn user_copy_pos(&self, buf_offset: u64) -> u64 {
+        ublk_sys::UBLKSRV_IO_BUF_OFFSET as u64
+            + (u64::from(self.inner.queue.queue_id) << ublk_sys::UBLK_QID_OFF)
+            + (u64::from(self.inner.tag) << ublk_sys::UBLK_TAG_OFF)
+            + buf_offset
     }
 
     /// Read the data from io_ring_file_idx into buffer.
@@ -111,6 +171,32 @@ impl AutoRegBuffer {
             done += res as usize;
         }
         Ok(done)
+    }
+}
+
+impl RegisteredBufCopy for AutoRegBuffer {
+    /// Copy `src` into the read request this slot holds.
+    fn copy_in(&self, buf_offset: u64, src: &[u8]) -> std::io::Result<()> {
+        self.inner
+            .queue
+            .cdev
+            .write_all_at(src, self.user_copy_pos(buf_offset))
+    }
+
+    /// Fill `dst` from the write request this slot holds.
+    fn copy_out(&self, buf_offset: u64, dst: &mut [u8]) -> std::io::Result<()> {
+        self.inner
+            .queue
+            .cdev
+            .read_exact_at(dst, self.user_copy_pos(buf_offset))
+    }
+
+    fn read_bounce(&self) -> &BounceBudget {
+        &self.inner.queue.read_bounce
+    }
+
+    fn write_bounce(&self) -> &BounceBudget {
+        &self.inner.queue.write_bounce
     }
 }
 

@@ -18,7 +18,7 @@ use crate::io::vfile_io::{read_exact, DirectRead, DirectWrite, FileReader, FileW
 use crate::io::vfile_io::{CtxRead, CtxWrite};
 use crate::io::virtual_file::VirtualFile;
 #[cfg(feature = "io-uring")]
-use crate::io::virtual_file::{IoCtx, LocalBoxFuture};
+use crate::io::virtual_file::{IoCtx, LocalBoxFuture, RegisteredBuf};
 use crate::lsmt::format::{DiskSegmentMapping, HeaderTrailer, NO_PHYSICAL_OFFSET};
 use crate::lsmt::index::{
     ComboIndex, LogIndex, MutableIndex, ReadOnlyIndex, Segment, SegmentMapping,
@@ -1619,45 +1619,11 @@ impl LSMTFile {
             let query = Segment::new(begin_blk, count_blk as u32);
 
             let mut mappings: Vec<SegmentMapping> = Vec::new();
-            if matches!(
-                self.file_type,
-                LSMTFileType::HybridReadWrite | LSMTFileType::SparseReadWrite
-            ) {
-                let end_blk = begin_blk + count_blk;
-                let _upper_read_guard = {
-                    let idx = self.index.read().await;
-                    idx.lookup(query, &mut mappings);
-                    let reads_upper = mappings
-                        .iter()
-                        .any(|m| !m.zeroed && m.tag as usize == self.rw_tag);
-                    match self
-                        .inflight
-                        .try_acquire_read_if(begin_blk, end_blk, reads_upper)
-                    {
-                        Ok(guard) => guard,
-                        Err(()) => {
-                            drop(idx);
-                            let g = self.inflight.acquire_upper_read(begin_blk, end_blk).await;
-                            mappings.clear();
-                            self.index.read().await.lookup(query, &mut mappings);
-                            Some(g)
-                        }
-                    }
-                };
-                self.read_mappings_into_generic(
-                    reader, mappings, begin_blk, count_blk, step, buf_pos, buf,
-                )
-                .await?;
-            } else {
-                {
-                    let idx = self.index.read().await;
-                    idx.lookup(query, &mut mappings);
-                }
-                self.read_mappings_into_generic(
-                    reader, mappings, begin_blk, count_blk, step, buf_pos, buf,
-                )
-                .await?;
-            }
+            let _upper_read_guard = self.lookup_for_read(query, &mut mappings).await;
+            self.read_mappings_into_generic(
+                reader, mappings, begin_blk, count_blk, step, buf_pos, buf,
+            )
+            .await?;
 
             remaining -= step;
             curr_offset += step as u64;
@@ -1665,6 +1631,42 @@ impl LSMTFile {
         }
 
         Ok(read_len)
+    }
+
+    /// Look `query` up in the index for a read, into `mappings`. On a hybrid
+    /// or sparse upper, a read of upper data also gets an in-flight guard,
+    /// which the caller holds until the data is read.
+    async fn lookup_for_read(
+        &self,
+        query: Segment,
+        mappings: &mut Vec<SegmentMapping>,
+    ) -> Option<InflightRangeGuard<'_>> {
+        if !matches!(
+            self.file_type,
+            LSMTFileType::HybridReadWrite | LSMTFileType::SparseReadWrite
+        ) {
+            self.index.read().await.lookup(query, mappings);
+            return None;
+        }
+        let (begin_blk, end_blk) = (query.offset, query.end());
+        let idx = self.index.read().await;
+        idx.lookup(query, mappings);
+        let reads_upper = mappings
+            .iter()
+            .any(|m| !m.zeroed && m.tag as usize == self.rw_tag);
+        match self
+            .inflight
+            .try_acquire_read_if(begin_blk, end_blk, reads_upper)
+        {
+            Ok(guard) => guard,
+            Err(()) => {
+                drop(idx);
+                let g = self.inflight.acquire_upper_read(begin_blk, end_blk).await;
+                mappings.clear();
+                self.index.read().await.lookup(query, mappings);
+                Some(g)
+            }
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1840,6 +1842,33 @@ impl VirtualFile for LSMTFile {
                 return Ok(0);
             }
             self.read_internal_into_with_ctx(ctx, offset, dst).await
+        })
+    }
+
+    /// Reads into a registered buffer under the same in-flight range rule
+    /// as `read_internal_into_generic`.
+    #[cfg(feature = "io-uring")]
+    fn read_registered_with_ctx<'a>(
+        &'a self,
+        ctx: IoCtx<'a>,
+        offset: u64,
+        dst: RegisteredBuf<'a>,
+    ) -> LocalBoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            check_alignment(offset, dst.len())?;
+            let virtual_size = self.virtual_size.load(Ordering::Acquire);
+            let end = offset.saturating_add(dst.len() as u64);
+            ensure!(
+                end <= virtual_size,
+                "read past virtual size: {end} > {virtual_size}"
+            );
+            let begin_blk = offset / ALIGNMENT;
+            let count_blk = u32::try_from(dst.len() / ALIGNMENT_USIZE).context("read too large")?;
+            let mut mappings: Vec<SegmentMapping> = Vec::new();
+            let _upper_read_guard = self
+                .lookup_for_read(Segment::new(begin_blk, count_blk), &mut mappings)
+                .await;
+            read_mappings_registered(&self.layers, mappings, begin_blk, ctx, dst).await
         })
     }
 

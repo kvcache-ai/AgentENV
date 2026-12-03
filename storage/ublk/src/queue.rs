@@ -4,10 +4,11 @@ use anyhow::{anyhow, bail, Context, Result};
 use io_uring::{opcode::UringCmd16, types::Fixed};
 use nix::sys::mman::{mmap, munmap, MapFlags, ProtFlags};
 use std::os::fd::AsFd;
+use std::rc::Rc;
 use std::{cell::OnceCell, ops::Deref};
 use ublk_sys::ublk_auto_buf_reg_to_sqe_addr;
 
-use crate::IOBuffer;
+use crate::{ublk_caps, IOBuffer, ZeroCopyQueue};
 use storage_util::io_ring::{AsyncIoRing, AsyncIoRingBuilder, RingFuture};
 
 thread_local! {
@@ -64,6 +65,8 @@ pub struct UVMUblkQueue {
     pub ring: AsyncIoRing,
     io_desc: UblkQueueIoDesc,
     cdev_idx: u32,
+    /// Present on a zero-copy device.
+    pub(crate) zero_copy: Option<Rc<ZeroCopyQueue>>,
 }
 
 /// The io descriptor array for a queue
@@ -202,6 +205,16 @@ impl UVMUblkQueue {
         let cdev_idx = ring
             .register_fd(cdev.as_fd())
             .context("register ublk char device into io uring")?;
+        let zero_copy = if dev_info.flags & ublk_caps::ZERO_COPY_FLAGS == ublk_caps::ZERO_COPY_FLAGS
+        {
+            let cdev = cdev
+                .as_fd()
+                .try_clone_to_owned()
+                .context("duplicate ublk char device for user copy")?;
+            Some(Rc::new(ZeroCopyQueue::new(cdev.into(), queue_id)))
+        } else {
+            None
+        };
         Ok(Self {
             dev_info,
             queue_id,
@@ -209,11 +222,8 @@ impl UVMUblkQueue {
             ring,
             io_desc,
             cdev_idx,
+            zero_copy,
         })
-    }
-
-    pub fn is_zero_copy(&self) -> bool {
-        (self.dev_info.flags & (ublk_sys::UBLK_F_AUTO_BUF_REG as u64)) != 0
     }
 
     pub fn iodepth(&self) -> usize {

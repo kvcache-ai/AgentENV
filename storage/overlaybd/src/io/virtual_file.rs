@@ -12,6 +12,8 @@ use std::sync::Arc;
 
 #[cfg(feature = "io-uring")]
 use storage_util::io_ring::AsyncIoRing;
+#[cfg(feature = "io-uring")]
+pub use storage_util::io_ring::RegisteredBuf;
 use storage_util::{CompactBuffer, CompactWriter, LayerDescriptor};
 #[cfg(any(feature = "full", all(test, target_os = "linux")))]
 use tokio::sync::Mutex;
@@ -46,6 +48,53 @@ impl<'a> IoCtx<'a> {
     pub fn ring(&self) -> &'a AsyncIoRing {
         self.ring
     }
+}
+
+/// Read exactly `dst.len()` bytes of `file` at `offset` into a registered
+/// buffer by way of bounce memory. This is how files whose data only exists
+/// in userspace (compressed or remote layers) serve a zero-copy request.
+#[cfg(feature = "io-uring")]
+pub async fn read_registered_bounced<F: VirtualFile + ?Sized>(
+    file: &F,
+    ctx: IoCtx<'_>,
+    offset: u64,
+    dst: RegisteredBuf<'_>,
+) -> Result<()> {
+    let mut bounce = dst.bounce().await;
+    let mut done = 0;
+    while done < bounce.len() {
+        let n = file
+            .read_at_into_with_ctx(ctx, offset + done as u64, &mut bounce[done..])
+            .await?;
+        if n == 0 {
+            bail!("unexpected EOF: still need {} byte(s)", bounce.len() - done);
+        }
+        done += n;
+    }
+    dst.copy_from(&bounce)
+        .context("copy bounce buffer into registered buffer")
+}
+
+/// Write all of the registered buffer `src` to `file` at `offset` by way of
+/// bounce memory, for files that need the data in userspace.
+#[cfg(feature = "io-uring")]
+pub async fn write_registered_bounced<F: VirtualFile + ?Sized>(
+    file: &F,
+    ctx: IoCtx<'_>,
+    offset: u64,
+    src: RegisteredBuf<'_>,
+) -> Result<()> {
+    let bounce = src
+        .copy_to_bounce()
+        .await
+        .context("copy registered buffer into bounce buffer")?;
+    let written = file.write_at_with_ctx(ctx, offset, &bounce).await?;
+    anyhow::ensure!(
+        written == bounce.len(),
+        "short write at {offset}: expect {}, wrote {written}",
+        bounce.len()
+    );
+    Ok(())
 }
 
 #[async_trait]
@@ -121,6 +170,33 @@ pub trait VirtualFile: Send + Sync {
             dst[..n].copy_from_slice(&data[..n]);
             Ok(n)
         })
+    }
+
+    /// Read exactly `dst.len()` bytes at `offset` into a registered buffer:
+    /// the request buffer of a ublk zero-copy device, which has no userspace
+    /// mapping. Files that can read straight into it override this; the
+    /// default stages the data in bounce memory and copies it in.
+    #[cfg(feature = "io-uring")]
+    fn read_registered_with_ctx<'a>(
+        &'a self,
+        ctx: IoCtx<'a>,
+        offset: u64,
+        dst: RegisteredBuf<'a>,
+    ) -> LocalBoxFuture<'a, Result<()>> {
+        Box::pin(read_registered_bounced(self, ctx, offset, dst))
+    }
+
+    /// Write all of the registered buffer `src` at `offset`. Files that can
+    /// write straight from it override this; the default copies the data into
+    /// bounce memory and writes that.
+    #[cfg(feature = "io-uring")]
+    fn write_registered_with_ctx<'a>(
+        &'a self,
+        ctx: IoCtx<'a>,
+        offset: u64,
+        src: RegisteredBuf<'a>,
+    ) -> LocalBoxFuture<'a, Result<()>> {
+        Box::pin(write_registered_bounced(self, ctx, offset, src))
     }
 
     /// Context-aware write. Default forwards to [`Self::write_at`].

@@ -216,7 +216,13 @@ impl OverlaybdTarget {
                 }
                 Ok(n)
             }
-            IOBuffer::AutoReg(_) => bail!("overlaybd target does not support zero-copy IO buffer"),
+            IOBuffer::AutoReg(auto_buf) => {
+                state
+                    .image
+                    .read_registered_with_ctx(ctx, offset, auto_buf.registered(len))
+                    .await?;
+                Ok(len)
+            }
         }
     }
 
@@ -231,13 +237,19 @@ impl OverlaybdTarget {
         if len == 0 {
             return Ok(0);
         }
-        let data = match buf {
-            IOBuffer::User(user_buf) => user_buf.subslice(0, len),
-            IOBuffer::AutoReg(_) => {
-                bail!("overlaybd target does not support zero-copy IO buffer");
+        let written = match buf {
+            IOBuffer::User(user_buf) => {
+                let data = user_buf.subslice(0, len);
+                state.image.write_at_with_ctx(ctx, offset, data).await?
+            }
+            IOBuffer::AutoReg(auto_buf) => {
+                state
+                    .image
+                    .write_registered_with_ctx(ctx, offset, auto_buf.registered(len))
+                    .await?;
+                len
             }
         };
-        let written = state.image.write_at_with_ctx(ctx, offset, data).await?;
         if written != len {
             bail!("overlaybd target short write at offset {offset}: expect {len}, wrote {written}");
         }

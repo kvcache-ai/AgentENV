@@ -80,7 +80,9 @@ Async userspace block device server using Linux's ublk kernel driver. Exposes Ov
 **Target implementation** (`UVMUblkTarget` trait):
 - `OverlaybdTarget`: wraps `ImageFile` for full layered image I/O
 
-**I/O buffers**: `AutoRegBuffer` (zero-copy via sparse buffer table, kernel 6.8+) or `UserBuffer` (traditional allocation).
+**I/O buffers**: devices use zero-copy when the kernel's ublk feature flags include `UBLK_F_AUTO_BUF_REG` (Linux 6.16) and `UBLK_F_USER_COPY`, and copy mode otherwise; `UVMUblkCtrlBuilder::auto_zero_copy` picks the mode and sizes the queue for it.
+- **Zero-copy** (`AutoRegBuffer`, queue depth 32, requests up to 1 MiB): the kernel registers each request's pages as an io_uring fixed buffer. Uncompressed local layer files are read straight into them. A slot holds no memory. Data that has to pass through userspace is copied with `pread`/`pwrite` on the char device: ZFile-compressed and remote layers, and all writes, are staged whole in bounce memory, capped at 2 MiB per direction per queue.
+- **Copy mode** (`UserBuffer`, queue depth 16, requests up to 256 KiB): every slot pins a buffer as large as the biggest request, 4 MiB per queue, and the kernel copies each request through it.
 
 **Key files**: `lib.rs` (public API), `ctrl.rs` (device controller), `dev.rs` (device + queue management), `queue.rs` (I/O descriptor handling), `io_buffer.rs`, `impls/overlaybd_target.rs`.
 

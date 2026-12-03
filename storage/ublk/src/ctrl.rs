@@ -106,6 +106,11 @@ fn open_ctrl_file() -> Result<std::fs::File> {
         .map_err(ctrl_open_error)
 }
 
+/// Queue depth of a zero-copy device.
+const ZERO_COPY_DEPTH: u16 = 32;
+/// Largest request of a zero-copy device.
+const ZERO_COPY_IO_BUF_BYTES: u32 = 1024 * 1024;
+
 pub struct UVMUblkCtrlBuilder<'a> {
     name: &'a str,
     nr_queues: u16,
@@ -161,13 +166,31 @@ impl<'a> UVMUblkCtrlBuilder<'a> {
         self
     }
 
+    /// Serve I/O on the request's own pages instead of per-slot buffers; see
+    /// [`ublk_caps::ZERO_COPY_FLAGS`]. The kernel must support those flags.
     pub fn zero_copy(mut self, zc: bool) -> Self {
         if zc {
-            self.ctrl_flags |= ublk_sys::UBLK_F_AUTO_BUF_REG as u64;
+            self.ctrl_flags |= ublk_caps::ZERO_COPY_FLAGS;
         } else {
-            self.ctrl_flags &= !(ublk_sys::UBLK_F_AUTO_BUF_REG as u64);
+            self.ctrl_flags &= !ublk_caps::ZERO_COPY_FLAGS;
         }
         self
+    }
+
+    /// Use zero-copy when the kernel's `get_features` flags allow it, and
+    /// size the queue for the chosen mode.
+    ///
+    /// A zero-copy slot holds no memory, so the queue can be deep and accept
+    /// large requests. A copy-mode slot pins a buffer as large as the biggest
+    /// request, so that mode keeps the small defaults.
+    pub fn auto_zero_copy(self, features: u64) -> Self {
+        if features & ublk_caps::ZERO_COPY_FLAGS == ublk_caps::ZERO_COPY_FLAGS {
+            self.zero_copy(true)
+                .depth(ZERO_COPY_DEPTH)
+                .max_io_buf_bytes(ZERO_COPY_IO_BUF_BYTES)
+        } else {
+            self.zero_copy(false)
+        }
     }
 
     /// Keep the device recoverable when its ublk server exits: I/O queues
@@ -602,7 +625,7 @@ mod tests {
     fn user_recovery_toggles_recovery_and_reissue_flags() {
         let recovery =
             (ublk_sys::UBLK_F_USER_RECOVERY | ublk_sys::UBLK_F_USER_RECOVERY_REISSUE) as u64;
-        let zero_copy = ublk_sys::UBLK_F_AUTO_BUF_REG as u64;
+        let zero_copy = (ublk_sys::UBLK_F_AUTO_BUF_REG | ublk_sys::UBLK_F_USER_COPY) as u64;
 
         let builder = UVMUblkCtrlBuilder::new()
             .zero_copy(true)
@@ -611,5 +634,32 @@ mod tests {
 
         let builder = builder.user_recovery(false);
         assert_eq!(builder.ctrl_flags, zero_copy);
+    }
+
+    #[test]
+    fn auto_zero_copy_follows_kernel_features() {
+        let copy = UVMUblkCtrlBuilder::new();
+        let (copy_depth, copy_buf) = (copy.depth, copy.io_buf_bytes);
+
+        // Zero-copy needs both flags: auto buffer registration alone leaves
+        // no way to move userspace data into a request.
+        for features in [0, ublk_sys::UBLK_F_AUTO_BUF_REG as u64] {
+            let builder = UVMUblkCtrlBuilder::new().auto_zero_copy(features);
+            assert_eq!(builder.ctrl_flags & ublk_caps::ZERO_COPY_FLAGS, 0);
+            assert_eq!(
+                (builder.depth, builder.io_buf_bytes),
+                (copy_depth, copy_buf)
+            );
+        }
+
+        let builder = UVMUblkCtrlBuilder::new().auto_zero_copy(ublk_caps::ZERO_COPY_FLAGS);
+        assert_eq!(
+            builder.ctrl_flags & ublk_caps::ZERO_COPY_FLAGS,
+            ublk_caps::ZERO_COPY_FLAGS
+        );
+        assert_eq!(
+            (builder.depth, builder.io_buf_bytes),
+            (ZERO_COPY_DEPTH, ZERO_COPY_IO_BUF_BYTES)
+        );
     }
 }

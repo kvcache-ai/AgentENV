@@ -350,24 +350,29 @@ fn main() -> Result<()> {
                 "ublk user recovery is unsupported; devices will not survive daemon restarts"
             );
         }
+        // Unset leaves each device the default of its mode: 16 in copy
+        // mode, 32 zero-copy.
         let queue_depth = match std::env::var("AENV_UBLK_QUEUE_DEPTH") {
-            Ok(v) if !v.trim().is_empty() => v
-                .trim()
-                .parse::<u16>()
-                .with_context(|| format!("parse AENV_UBLK_QUEUE_DEPTH={v:?}"))?,
+            Ok(v) if !v.trim().is_empty() => Some(
+                v.trim()
+                    .parse::<u16>()
+                    .with_context(|| format!("parse AENV_UBLK_QUEUE_DEPTH={v:?}"))?,
+            ),
             _ => daemon_config
                 .as_ref()
                 .and_then(|c| c.ublk.as_ref())
-                .and_then(|u| u.queue_depth)
-                .unwrap_or(16),
+                .and_then(|u| u.queue_depth),
         };
-        anyhow::ensure!(
-            (1..=1024).contains(&queue_depth),
-            "invalid ublk.queue_depth={queue_depth}; expected 1..=1024"
-        );
-        server.set_queue_depth(queue_depth);
+        if let Some(queue_depth) = queue_depth {
+            anyhow::ensure!(
+                (1..=1024).contains(&queue_depth),
+                "invalid ublk.queue_depth={queue_depth}; expected 1..=1024"
+            );
+            server.set_queue_depth(queue_depth);
+        }
 
         server.set_user_recovery(recovery_enabled && recovery_supported);
+        server.set_ublk_features(features);
         if let Some(concurrency) = daemon_config
             .as_ref()
             .and_then(|config| config.ublk.as_ref())
@@ -379,7 +384,8 @@ fn main() -> Result<()> {
         tracing::info!(
             features = format!("{:#x}", features),
             user_recovery = recovery_enabled && recovery_supported,
-            queue_depth,
+            queue_depth = queue_depth.map_or_else(|| "default".to_string(), |d| d.to_string()),
+            zero_copy = features & ublk_caps::ZERO_COPY_FLAGS == ublk_caps::ZERO_COPY_FLAGS,
             "detected ublk features"
         );
 

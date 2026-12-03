@@ -13,7 +13,7 @@ use std::sync::Arc;
 
 use crate::io::virtual_file::VirtualFile;
 #[cfg(feature = "io-uring")]
-use crate::io::virtual_file::{IoCtx, LocalBoxFuture};
+use crate::io::virtual_file::{read_registered_bounced, IoCtx, LocalBoxFuture, RegisteredBuf};
 use crate::sys;
 #[cfg(feature = "io-uring")]
 use storage_util::io_ring::{self, IoUringSubmitter};
@@ -652,6 +652,36 @@ impl VirtualFile for LocalFile {
         dst: &'a mut [u8],
     ) -> LocalBoxFuture<'a, Result<usize>> {
         Box::pin(self.inner.read_at_into_via(ctx.ring(), offset, dst))
+    }
+
+    #[cfg(feature = "io-uring")]
+    fn read_registered_with_ctx<'a>(
+        &'a self,
+        ctx: IoCtx<'a>,
+        offset: u64,
+        dst: RegisteredBuf<'a>,
+    ) -> LocalBoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            let fd = self.inner.file.as_raw_fd();
+            match dst.read_from(ctx.ring(), fd, offset).await {
+                Ok(n) => {
+                    ensure!(
+                        n == dst.len(),
+                        "short read of {} at {offset}: expect {}, got {n}",
+                        self.inner.path.display(),
+                        dst.len()
+                    );
+                    Ok(())
+                }
+                // Direct I/O rejects a request whose offset, length or pages
+                // do not meet the device's alignment; the bounce path aligns.
+                Err(err) if self.inner.direct_io && err.raw_os_error() == Some(libc::EINVAL) => {
+                    read_registered_bounced(self, ctx, offset, dst).await
+                }
+                Err(err) => Err(err)
+                    .with_context(|| format!("read {} at {offset}", self.inner.path.display())),
+            }
+        })
     }
 
     #[cfg(feature = "io-uring")]

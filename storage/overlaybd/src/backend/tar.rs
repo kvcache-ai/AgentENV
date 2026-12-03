@@ -1,6 +1,6 @@
 use crate::io::virtual_file::VirtualFile;
 #[cfg(feature = "io-uring")]
-use crate::io::virtual_file::{IoCtx, LocalBoxFuture};
+use crate::io::virtual_file::{IoCtx, LocalBoxFuture, RegisteredBuf};
 use anyhow::{ensure, Context, Result};
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -202,6 +202,26 @@ impl VirtualFile for TarFile {
             let max_len = size.saturating_sub(offset).min(dst.len() as u64) as usize;
             self.file
                 .read_at_into_with_ctx(ctx, offset + self.base_offset, &mut dst[..max_len])
+                .await
+        })
+    }
+
+    #[cfg(feature = "io-uring")]
+    fn read_registered_with_ctx<'a>(
+        &'a self,
+        ctx: IoCtx<'a>,
+        offset: u64,
+        dst: RegisteredBuf<'a>,
+    ) -> LocalBoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            let end = offset.saturating_add(dst.len() as u64);
+            anyhow::ensure!(
+                end <= self.payload_size(),
+                "read past tar payload end: {end} > {}",
+                self.payload_size()
+            );
+            self.file
+                .read_registered_with_ctx(ctx, offset + self.base_offset, dst)
                 .await
         })
     }

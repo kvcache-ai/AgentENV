@@ -3,7 +3,7 @@ use super::tar::new_tar_file_adaptor;
 use crate::compression::zfile::{is_zfile, zfile_open_ro_vfile};
 use crate::io::virtual_file::VirtualFile;
 #[cfg(feature = "io-uring")]
-use crate::io::virtual_file::{IoCtx, LocalBoxFuture};
+use crate::io::virtual_file::{IoCtx, LocalBoxFuture, RegisteredBuf};
 use anyhow::{bail, Context, Result};
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -203,6 +203,19 @@ impl VirtualFile for SwitchFile {
         Box::pin(async move {
             let file = self.current_file()?;
             file.read_at_into_with_ctx(ctx, offset, dst).await
+        })
+    }
+
+    #[cfg(feature = "io-uring")]
+    fn read_registered_with_ctx<'a>(
+        &'a self,
+        ctx: IoCtx<'a>,
+        offset: u64,
+        dst: RegisteredBuf<'a>,
+    ) -> LocalBoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            let file = self.current_file()?;
+            file.read_registered_with_ctx(ctx, offset, dst).await
         })
     }
 

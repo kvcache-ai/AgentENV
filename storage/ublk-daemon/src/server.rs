@@ -395,10 +395,19 @@ impl UblkDaemonServer {
         self.new_device.user_recovery = enabled;
     }
 
-    /// Configure queue depth for newly created ublk devices.
+    /// Configure queue depth for newly created ublk devices, in place of
+    /// the default of each device's mode.
     /// Must be called before `enable_pool()` and `run()`.
     pub fn set_queue_depth(&mut self, queue_depth: u16) {
-        self.new_device.queue_depth = queue_depth;
+        self.new_device.queue_depth = Some(queue_depth);
+    }
+
+    /// Tell the daemon the kernel's ublk feature flags (see
+    /// [`detect_ublk_features`](Self::detect_ublk_features)), so new devices
+    /// use zero-copy where the kernel supports it.
+    /// Must be called before `enable_pool()` and `run()`.
+    pub fn set_ublk_features(&mut self, features: u64) {
+        self.new_device.features = features;
     }
 
     /// Set how many devices `Recover` reattaches at the same time.
@@ -1961,31 +1970,30 @@ fn owner_tag_for(socket_path: &Path) -> u64 {
 }
 
 /// How the daemon creates new ublk devices.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Default)]
 struct NewDeviceOptions {
     /// Create devices with ublk user recovery so they survive daemon restarts.
     user_recovery: bool,
     /// See [`owner_tag_for`].
     owner_tag: u64,
-    /// Queue depth per ublk queue.
-    queue_depth: u16,
-}
-
-impl Default for NewDeviceOptions {
-    fn default() -> Self {
-        Self {
-            user_recovery: false,
-            owner_tag: 0,
-            queue_depth: 16,
-        }
-    }
+    /// Queue depth per ublk queue; `None` uses the default of the device's
+    /// mode.
+    queue_depth: Option<u16>,
+    /// The kernel's ublk feature flags, which decide whether devices use
+    /// zero-copy.
+    features: u64,
 }
 
 impl NewDeviceOptions {
     fn ctrl_builder(self) -> UVMUblkCtrlBuilder<'static> {
-        UVMUblkCtrlBuilder::new()
+        let builder = UVMUblkCtrlBuilder::new()
             .name("overlaybd-blk")
-            .depth(self.queue_depth)
+            .auto_zero_copy(self.features);
+        let builder = match self.queue_depth {
+            Some(depth) => builder.depth(depth),
+            None => builder,
+        };
+        builder
             .user_recovery(self.user_recovery)
             .owner_tag(self.owner_tag)
     }

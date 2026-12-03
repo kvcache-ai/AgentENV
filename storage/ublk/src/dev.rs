@@ -40,7 +40,8 @@ impl<T: UVMUblkTarget> UVMUblkDevBuilder<T> {
         let mut ctrl = self.ctrl;
         tracing::info!(
             requested_dev_id = ctrl.dev_info.dev_id,
-            zero_copy = (ctrl.dev_info.flags & (ublk_sys::UBLK_F_SUPPORT_ZERO_COPY as u64)) != 0,
+            zero_copy =
+                ctrl.dev_info.flags & ublk_caps::ZERO_COPY_FLAGS == ublk_caps::ZERO_COPY_FLAGS,
             "try add_dev"
         );
         ctrl.add_dev()
@@ -48,7 +49,8 @@ impl<T: UVMUblkTarget> UVMUblkDevBuilder<T> {
             .context("add dev when build UVMUblkDev")?;
         tracing::info!(
             dev_id = ctrl.dev_info.dev_id,
-            zero_copy = (ctrl.dev_info.flags & (ublk_sys::UBLK_F_SUPPORT_ZERO_COPY as u64)) != 0,
+            zero_copy =
+                ctrl.dev_info.flags & ublk_caps::ZERO_COPY_FLAGS == ublk_caps::ZERO_COPY_FLAGS,
             "device has been added to ublkdrv"
         );
         let params = tgt.ublk_dev_params(&ctrl.dev_info);
@@ -185,9 +187,9 @@ impl UVMUblkQueue {
     /// - `tag`: a slot id within the the queue (corresponding to the depth).
     async fn slot_task<T: UVMUblkTarget>(self: Rc<Self>, tag: u16, tgt: Arc<T>) -> Result<()> {
         let bufsize = self.dev_info.max_io_buf_bytes;
-        let mut buf = if self.is_zero_copy() {
+        let mut buf = if let Some(zero_copy) = &self.zero_copy {
             IOBuffer::AutoReg(
-                AutoRegBuffer::new(self.ring.clone(), bufsize as _)
+                AutoRegBuffer::new(self.ring.clone(), bufsize as _, tag, zero_copy.clone())
                     .await
                     .context("allocate io auto_ref buffer")?,
             )

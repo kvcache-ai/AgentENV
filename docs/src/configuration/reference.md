@@ -605,7 +605,7 @@ Userspace block device configuration. Rootfs is served through an OverlayBD-back
 | `daemon_metrics_listen_addr` | string | `"0.0.0.0:9103"` | HTTP listen address for daemon Prometheus metrics; empty string disables it |
 | `recovery_enabled` | bool | `true` | Create devices that survive a daemon restart or crash, using kernel ublk user recovery when supported. While no daemon serves a device, its I/O waits instead of failing |
 | `recovery_concurrency` | int | unset | Devices a replacement daemon recovers at the same time. Unset or `0` uses one per CPU |
-| `queue_depth` | int | `16` | Maximum concurrent requests per ublk queue (`1..=1024`) |
+| `queue_depth` | int | `16` | Maximum concurrent requests per ublk queue (`1..=1024`). Left unset, zero-copy devices use `32`. |
 
 Environment variable override:
 

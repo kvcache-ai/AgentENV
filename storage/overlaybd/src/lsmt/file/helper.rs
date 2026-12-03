@@ -20,6 +20,8 @@ use zerocopy::{FromBytes, IntoBytes};
 use crate::backend::local::LocalFile;
 use crate::backend::switch::SwitchFile;
 use crate::backend::tar::TarFile;
+#[cfg(feature = "io-uring")]
+use crate::io::virtual_file::{IoCtx, RegisteredBuf};
 use crate::io::virtual_file::{VirtualFile, VirtualFileWriter};
 use crate::lsmt::format::{DiskSegmentMapping, HeaderTrailer, NO_PHYSICAL_OFFSET};
 use crate::lsmt::index::{compress_raw_index, ReadOnlyIndex, Segment, SegmentMapping};
@@ -968,6 +970,57 @@ pub async fn create_mappings_from_sparse(
         cursor = end;
     }
     Ok(mappings)
+}
+
+/// Fill the registered buffer `dst`, which covers the blocks from `begin_blk`
+/// on, from `mappings`: the index lookup result for exactly that block range.
+/// Mapped data is read from its layer; holes and zeroed mappings read as
+/// zeroes.
+#[cfg(feature = "io-uring")]
+pub(super) async fn read_mappings_registered(
+    layers: &[Arc<dyn VirtualFile>],
+    mappings: Vec<SegmentMapping>,
+    begin_blk: u64,
+    ctx: IoCtx<'_>,
+    dst: RegisteredBuf<'_>,
+) -> Result<()> {
+    let end_blk = begin_blk + (dst.len() / ALIGNMENT_USIZE) as u64;
+    let window = |from_blk: u64, to_blk: u64| {
+        dst.slice(
+            ((from_blk - begin_blk) * ALIGNMENT) as usize,
+            ((to_blk - from_blk) * ALIGNMENT) as usize,
+        )
+    };
+
+    let mut current_blk = begin_blk;
+    for m in mappings {
+        ensure!(
+            m.offset() >= current_blk && m.end() <= end_blk,
+            "index mapping [{}, {}) outside the unread range [{current_blk}, {end_blk})",
+            m.offset(),
+            m.end()
+        );
+        if m.offset() > current_blk {
+            window(current_blk, m.offset())
+                .fill_zero(ctx.ring())
+                .await?;
+        }
+        if m.zeroed {
+            window(m.offset(), m.end()).fill_zero(ctx.ring()).await?;
+        } else {
+            let layer = layers
+                .get(m.tag as usize)
+                .with_context(|| format!("Invalid layer tag {}", m.tag))?;
+            layer
+                .read_registered_with_ctx(ctx, m.moffset * ALIGNMENT, window(m.offset(), m.end()))
+                .await?;
+        }
+        current_blk = m.end();
+    }
+    if current_blk < end_blk {
+        window(current_blk, end_blk).fill_zero(ctx.ring()).await?;
+    }
+    Ok(())
 }
 
 pub(super) fn check_alignment(offset: u64, len: usize) -> Result<()> {
