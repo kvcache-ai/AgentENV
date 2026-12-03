@@ -27,6 +27,15 @@ impl DatabaseConfig {
         }
     }
 
+    pub(crate) async fn open_read_only(&self) -> Result<DatabasePool> {
+        match self {
+            Self::Sqlite { path } => Ok(DatabasePool::Sqlite(
+                pools::open_sqlite_read_only(path).await?,
+            )),
+            Self::Postgres { url } => Ok(DatabasePool::Postgres(pools::open_postgres(url).await?)),
+        }
+    }
+
     pub async fn migrate(&self) -> Result<()> {
         let database = self.open().await?;
         let result = database.migrate().await;

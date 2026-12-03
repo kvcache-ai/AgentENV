@@ -48,6 +48,36 @@ fn database_cli_is_read_only_until_migrate() -> Result<()> {
     assert_eq!(ready["pending"], json!([]));
     assert_eq!(ready["applied"], json!([1]));
 
+    // `aenv-snapshot import --all --dry-run` keeps the SQLite file unchanged even when read-only.
+    let cfg = directory.path().join("config.toml");
+    std::fs::write(
+        &cfg,
+        format!(
+            "[backend.posix_fs]\nsnapshot_store = {:?}\n",
+            directory.path().join("store")
+        ),
+    )?;
+    let before = std::fs::read(&path)?;
+    std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o444))?;
+    let dry_run = Command::new(env!("CARGO_BIN_EXE_aenv-snapshot"))
+        .arg("--config")
+        .arg(&cfg)
+        .args(["import", "--all", "--dry-run"])
+        .env("AENV_DATABASE_BACKEND", "sqlite")
+        .env("AENV_DATABASE_SQLITE_PATH", &path)
+        .output()?;
+    std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o644))?;
+    assert!(
+        dry_run.status.success(),
+        "{}",
+        String::from_utf8_lossy(&dry_run.stdout)
+    );
+    assert_eq!(
+        serde_json::from_slice::<Value>(&dry_run.stdout)?["dry_run"],
+        true
+    );
+    assert_eq!(std::fs::read(&path)?, before);
+
     // Conflicting backend flags must fail fast instead of falling back silently.
     for (args, expected) in [
         (

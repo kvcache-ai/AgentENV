@@ -24,7 +24,7 @@ pub use agentenv_domain::{
     SnapshotSourceKind, SnapshotVolume, StartupCommand,
 };
 pub use agentenv_metadata::{SnapshotEntry, SnapshotState};
-pub use gc::{open_metadata, open_node_metadata, SnapshotGcStorage};
+pub use gc::{open_metadata, open_metadata_read_only, open_node_metadata, SnapshotGcStorage};
 pub(crate) use local::{create_snapshot_dir, finish_snapshot};
 pub use manager::SnapshotManager;
 pub use manifest::{

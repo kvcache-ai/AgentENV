@@ -25,13 +25,31 @@ pub async fn open_node_metadata(config: &AppConfig) -> anyhow::Result<MetaClient
 /// Opens the configured metadata service, dialing `database.meta_address` when
 /// set or starting an embedded [`MetaServer`] with [`SnapshotGcStorage`].
 pub async fn open_metadata(config: &AppConfig) -> anyhow::Result<MetaClient> {
+    open_metadata_with_mode(config, false).await
+}
+
+/// Opens the configured metadata service read-only when backed by embedded
+/// SQLite, avoiding file creation or journal-mode writes on backups.
+pub async fn open_metadata_read_only(config: &AppConfig) -> anyhow::Result<MetaClient> {
+    open_metadata_with_mode(config, true).await
+}
+
+async fn open_metadata_with_mode(
+    config: &AppConfig,
+    read_only: bool,
+) -> anyhow::Result<MetaClient> {
     match config.database.store_config()? {
         MetadataStoreConfig::Remote { address } => agentenv_metadata::transport::connect(&address)
             .await
             .with_context(|| format!("connect to metadata server at '{address}'")),
         MetadataStoreConfig::Embedded(db) => {
-            let storage = SnapshotGcStorage::open(config)?;
-            let server = MetaServer::open(&db).await?.with_gc_storage(storage);
+            let server = if read_only {
+                MetaServer::open_read_only(&db).await?
+            } else {
+                MetaServer::open(&db)
+                    .await?
+                    .with_gc_storage(SnapshotGcStorage::open(config)?)
+            };
             Ok(agentenv_metadata::transport::embedded(server))
         }
     }

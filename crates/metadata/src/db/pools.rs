@@ -37,6 +37,15 @@ pub(super) async fn open_sqlite(path: &Path) -> Result<SqlitePool> {
         .context("open SQLite database")
 }
 
+/// Open an existing SQLite database read-only without creating files or
+/// switching its journal mode.
+pub(super) async fn open_sqlite_read_only(path: &Path) -> Result<SqlitePool> {
+    let options = SqliteConnectOptions::new().filename(path).read_only(true);
+    SqlitePool::connect_with(options)
+        .await
+        .context("open SQLite database read-only")
+}
+
 /// Inspect an existing SQLite database read-only; an absent file remains absent.
 pub(super) async fn sqlite_migration_status(path: &Path) -> Result<MigrationStatus> {
     if !path.try_exists().context("inspect SQLite database file")? {
@@ -119,7 +128,22 @@ mod tests {
             .fetch_one(&reopened)
             .await?;
         assert_eq!(current, 2);
+
+        let backup = root.path().join("backup.sqlite3");
+        sqlx::query("VACUUM INTO ?")
+            .bind(backup.to_str().unwrap())
+            .execute(&reopened)
+            .await?;
         reopened.close().await;
+
+        let backup_bytes = std::fs::read(&backup)?;
+        let ro = open_sqlite_read_only(&backup).await?;
+        let read_back: i64 = sqlx::query_scalar("SELECT value FROM counter")
+            .fetch_one(&ro)
+            .await?;
+        assert_eq!(read_back, 2);
+        ro.close().await;
+        assert_eq!(std::fs::read(&backup)?, backup_bytes);
         Ok(())
     }
 }
