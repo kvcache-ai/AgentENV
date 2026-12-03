@@ -318,6 +318,69 @@ func TestLoadRejectsInvalidGatewayConnectionTimeouts(t *testing.T) {
 	}
 }
 
+func TestLoadGatewayScheduleHintMaxBodyBytes(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		body    string
+		want    int64
+		wantErr bool
+	}{
+		{"default", `{}`, 65536, false},
+		{"larger", `{"gateway":{"schedule_hint_max_body_bytes":1048576}}`, 1048576, false},
+		{"smaller", `{"gateway":{"schedule_hint_max_body_bytes":1024}}`, 1024, false},
+		{"zero", `{"gateway":{"schedule_hint_max_body_bytes":0}}`, 0, true},
+		{"negative", `{"gateway":{"schedule_hint_max_body_bytes":-1}}`, 0, true},
+		{"overflow", `{"gateway":{"schedule_hint_max_body_bytes":9223372036854775807}}`, 0, true},
+		{"string", `{"gateway":{"schedule_hint_max_body_bytes":"1MiB"}}`, 0, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "config.json")
+			if err := os.WriteFile(path, []byte(tc.body), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			cfg, err := Load(path, "gateway")
+			if tc.wantErr {
+				if err == nil {
+					t.Fatal("expected invalid body limit to fail")
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if cfg.Gateway.ScheduleHintMaxBodyBytes != tc.want {
+				t.Fatalf("body limit = %d; want %d", cfg.Gateway.ScheduleHintMaxBodyBytes, tc.want)
+			}
+		})
+	}
+}
+
+func TestLoadGatewayScheduleHintRejectOversized(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		body string
+		want bool
+	}{
+		{"default", `{}`, false},
+		{"skip", `{"gateway":{"schedule_hint_reject_oversized":false}}`, false},
+		{"reject", `{"gateway":{"schedule_hint_reject_oversized":true}}`, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "config.json")
+			if err := os.WriteFile(path, []byte(tc.body), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			cfg, err := Load(path, "gateway")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if cfg.Gateway.ScheduleHintRejectOversized != tc.want {
+				t.Fatalf("reject oversized = %v; want %v", cfg.Gateway.ScheduleHintRejectOversized, tc.want)
+			}
+		})
+	}
+}
+
 func TestLoadGatewayClusterListNodeTimeout(t *testing.T) {
 	cfg, err := Load("", "gateway")
 	if err != nil {

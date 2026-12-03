@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"math"
 	"net"
 	"net/http"
 	"net/http/httputil"
@@ -16,6 +17,7 @@ import (
 	"time"
 
 	schedulerv1 "agentenv/services/api/proto"
+	"agentenv/services/shared/config"
 
 	"go.uber.org/zap"
 	"google.golang.org/grpc/codes"
@@ -45,12 +47,14 @@ const (
 )
 
 type ServerOptions struct {
-	APIKey                   string
-	RequestTimeout           time.Duration
-	MaxResponseSize          int64
-	DebugMode                bool
-	SandboxProxyDomains      []string
-	QueryOnlySchedulerClient schedulerv1.SchedulerClient
+	APIKey                      string
+	RequestTimeout              time.Duration
+	MaxResponseSize             int64
+	ScheduleHintMaxBodyBytes    int64
+	ScheduleHintRejectOversized bool
+	DebugMode                   bool
+	SandboxProxyDomains         []string
+	QueryOnlySchedulerClient    schedulerv1.SchedulerClient
 	// ClusterListNodeTimeout bounds each node call of a cluster sandbox list.
 	// Zero sets no limit per node, and only RequestTimeout bounds the list.
 	ClusterListNodeTimeout time.Duration
@@ -71,12 +75,20 @@ type Server struct {
 	debugMode           bool
 	sandboxProxyDomains []string
 	// clusterListNodeTimeout is ServerOptions.ClusterListNodeTimeout.
-	clusterListNodeTimeout time.Duration
+	clusterListNodeTimeout      time.Duration
+	scheduleHintMaxBodyBytes    int64
+	scheduleHintRejectOversized bool
 }
 
 func NewServer(logger *zap.Logger, schedulerClient schedulerv1.SchedulerClient, options ServerOptions) (*Server, error) {
 	if options.APIKey == "" {
 		return nil, errors.New("API key is required")
+	}
+	if options.ScheduleHintMaxBodyBytes == 0 {
+		options.ScheduleHintMaxBodyBytes = config.DefaultGatewayScheduleHintMaxBodyBytes
+	}
+	if options.ScheduleHintMaxBodyBytes < 0 || options.ScheduleHintMaxBodyBytes == math.MaxInt64 {
+		return nil, errors.New("schedule hint max body bytes must be greater than zero and less than 9223372036854775807")
 	}
 	sandboxProxyDomains, err := normalizeProxyDomains(options.SandboxProxyDomains)
 	if err != nil {
@@ -100,7 +112,9 @@ func NewServer(logger *zap.Logger, schedulerClient schedulerv1.SchedulerClient, 
 		debugMode:           options.DebugMode,
 		sandboxProxyDomains: sandboxProxyDomains,
 
-		clusterListNodeTimeout: options.ClusterListNodeTimeout,
+		clusterListNodeTimeout:      options.ClusterListNodeTimeout,
+		scheduleHintMaxBodyBytes:    options.ScheduleHintMaxBodyBytes,
+		scheduleHintRejectOversized: options.ScheduleHintRejectOversized,
 	}, nil
 }
 
@@ -306,9 +320,12 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request) {
 			if buildReadFallback || isCatalogRequest(r) {
 				scheduleReq.SandboxAgnostic = true
 			} else {
-				hint, err := buildScheduleHint(r)
+				hint, err := buildScheduleHint(r, s.scheduleHintMaxBodyBytes, s.scheduleHintRejectOversized)
 				if err != nil {
-					// this only happens it cannot read request body, so the request cannot continue
+					if errors.Is(err, errScheduleHintBodyTooLarge) {
+						http.Error(w, err.Error(), http.StatusRequestEntityTooLarge)
+						return
+					}
 					s.logger.Warn("Fatal error when building schedule hint",
 						zap.String("method", r.Method),
 						zap.String("path", r.URL.Path),

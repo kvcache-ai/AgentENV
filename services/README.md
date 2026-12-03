@@ -230,10 +230,12 @@ the same message. The setting defaults to `false` and applies to both static
 and Kubernetes discovery.
 
 In either mode, hints containing no configured key use ordinary scheduling.
-The gateway retains its best-effort hint extraction, so bodies beyond its
-64 KiB inspection budget are scheduled without an affinity constraint, even
-in strict mode. Routing to existing sandboxes continues to use their recorded
-bindings.
+By default, the gateway retains its best-effort hint extraction, so bodies beyond
+`gateway.schedule_hint_max_body_bytes` (default 64 KiB) are scheduled without
+an affinity constraint, even in strict mode. Set
+`gateway.schedule_hint_reject_oversized` to `true` to return HTTP 413 for these
+creation requests before scheduling or forwarding instead. Routing to existing
+sandboxes continues to use their recorded bindings.
 
 Affinity is disabled when `affinity_label_keys` is omitted or empty.
 
@@ -277,6 +279,8 @@ When all nodes are filtered out, sandbox placement and build allocation requests
 - `gateway.request_timeout` bounds scheduler route resolution and regular control-plane requests. Data-plane requests routed by sandbox headers or host-based sandbox domains, streaming requests, and WebSocket connections reuse the client context after routing and are not cut off by this timeout.
 - `gateway.read_header_timeout` (default `10s`) closes connections that do not finish the TLS handshake, or separately the HTTP/1.x request headers, in time, and `gateway.idle_timeout` (default `120s`) closes idle keep-alive connections. Both apply to the main and metrics listeners and must be duration strings greater than zero; `GATEWAY_READ_HEADER_TIMEOUT` and `GATEWAY_IDLE_TIMEOUT` override them. There is no overall read or write timeout, so long uploads, SSE, streaming responses, and WebSocket connections are not cut off. Keep `gateway.idle_timeout` above the idle timeout of any load balancer in front of the gateway (for example `620s` behind a Google Cloud load balancer). Request header size stays bounded by the Go default `MaxHeaderBytes` (1 MiB). The scheduler metrics listener uses the same default limits.
 - `gateway.forward_response_size` only limits how much of a successful `POST /sandboxes` response the gateway buffers while extracting a sandbox ID for `RecordAssignment`; it is not a global response-size cap for all proxied traffic.
+- `gateway.schedule_hint_max_body_bytes` limits request buffering while extracting scheduling hints for sandbox creation. It accepts a positive integer number of bytes and defaults to `65536` (64 KiB); set it to `1048576` for 1 MiB, for example. Requests above this budget follow `schedule_hint_reject_oversized`; by default they are forwarded in full but scheduled without hint metadata, including affinity labels. Restart the gateway after changing the configuration.
+- `gateway.schedule_hint_reject_oversized` selects the behavior when a sandbox creation request exceeds `schedule_hint_max_body_bytes`. Defaults to `false`: skip hint parsing and forward the complete request. Set it to `true` to return HTTP 413 without scheduling or forwarding. Bodies exactly at the limit are still parsed; requests without a known Content-Length follow the same rule. This setting does not change malformed-JSON handling. Restart the gateway after changing the configuration.
 - Cluster list requests (`GET /sandboxes`, `GET /v2/sandboxes`) fan out to every scheduler node and merge results in the gateway. Direct requests to a backend node remain node-scoped.
 - Cluster list requests are strict all-or-nothing by default: if any node times out, returns a non-2xx response, or cannot be reached, the gateway fails the whole list request rather than returning partial data.
 - `gateway.cluster_list_node_timeout` (default `5s`) bounds each node call of a cluster list, so one node that accepts the call and never answers cannot hold the list until `gateway.request_timeout`. It must be a duration string greater than zero; `GATEWAY_CLUSTER_LIST_NODE_TIMEOUT` overrides it.
