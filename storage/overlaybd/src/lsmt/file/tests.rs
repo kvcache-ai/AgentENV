@@ -1405,6 +1405,52 @@ async fn test_hybrid_reopen_preserves_in_place_update() {
 }
 
 #[tokio::test]
+async fn test_upper_reopen_repairs_a_torn_index_tail_before_appending() {
+    for hybrid in [false, true] {
+        let temp_dir = TempDir::new().unwrap();
+        let (data, index, upper) = if hybrid {
+            create_hybrid_lsmt_env(&temp_dir, 1024 * 1024).await
+        } else {
+            create_lsmt_env(&temp_dir, 1024 * 1024).await
+        };
+        let first = [0x44; 4096];
+        let second = [0x55; 4096];
+        upper.write_at(0, &first).await.unwrap();
+        drop(upper);
+
+        let whole = index.size().await.unwrap();
+        index.write_at(whole, &[0xff]).await.unwrap();
+        let reopened = open_lsmt_env(data.clone(), index.clone(), vec![])
+            .await
+            .unwrap();
+        assert_eq!(index.size().await.unwrap(), whole);
+        assert_eq!(reopened.read_at(0, first.len()).await.unwrap(), &first[..]);
+        reopened.write_at(4096, &second).await.unwrap();
+        drop(reopened);
+
+        let reopened = open_lsmt_env(data, index, vec![]).await.unwrap();
+        assert_eq!(
+            reopened.read_at(4096, second.len()).await.unwrap(),
+            &second[..]
+        );
+    }
+}
+
+#[tokio::test]
+async fn test_upper_reopen_rejects_an_index_shorter_than_its_header() {
+    let temp_dir = TempDir::new().unwrap();
+    let (data, index, upper) = create_lsmt_env(&temp_dir, 1024 * 1024).await;
+    drop(upper);
+    index.truncate(HEADER_SIZE - 1).await.unwrap();
+
+    let Err(err) = open_lsmt_env(data, index.clone(), vec![]).await else {
+        panic!("an index shorter than its header was accepted");
+    };
+    assert_err_contains(&err, "index file is smaller than its header");
+    assert_eq!(index.size().await.unwrap(), HEADER_SIZE - 1);
+}
+
+#[tokio::test]
 async fn test_hybrid_read_waits_for_in_place_write() {
     let temp_dir = TempDir::new().unwrap();
     let (data_file, _index_file, lsmt) =

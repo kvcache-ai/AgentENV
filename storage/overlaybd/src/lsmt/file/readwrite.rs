@@ -321,6 +321,22 @@ impl LSMTFile {
         }
     }
 
+    /// Cuts a partial mapping from the index file of a log-structured upper.
+    /// Returns whether anything was cut.
+    pub async fn truncate_torn_index_tail(index_file: &Arc<dyn VirtualFile>) -> Result<bool> {
+        let size = index_file.size().await?;
+        ensure!(
+            size >= HEADER_SIZE,
+            "index file is smaller than its header: {size} bytes"
+        );
+        let torn = (size - HEADER_SIZE) % size_of::<DiskSegmentMapping>() as u64;
+        if torn == 0 {
+            return Ok(false);
+        }
+        index_file.truncate(size - torn).await?;
+        Ok(true)
+    }
+
     // NOTE: the lower_layers order is as following:
     // [top layer, top - 1 layer, ... , bottom layer].
     // Top means the newest (the direct parent of upper) and the bottom means the oldest (base layer).
@@ -372,19 +388,12 @@ impl LSMTFile {
                 mutable_index.insert(m);
             }
         } else if let Some(ref idx_file) = rw_index_file {
+            Self::truncate_torn_index_tail(idx_file).await?;
             let idx_file_size = idx_file.size().await?;
             rw_index_append_offset = idx_file_size;
             if idx_file_size > HEADER_SIZE {
                 let mapping_area_size = idx_file_size - HEADER_SIZE;
                 let stride = size_of::<DiskSegmentMapping>() as u64;
-
-                if !mapping_area_size.is_multiple_of(stride) {
-                    bail!(
-                        "Index file corrupted: size {} is not aligned",
-                        mapping_area_size
-                    );
-                }
-
                 let count = mapping_area_size / stride;
                 let mappings =
                     load_index_and_reset_tags(idx_file, HEADER_SIZE, count as usize).await?;
