@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"net"
 	"net/netip"
 	"net/url"
@@ -17,6 +18,9 @@ import (
 )
 
 const defaultSchedulerArtifactStoreCapacity = 1_000_000
+
+// DefaultGatewayScheduleHintMaxBodyBytes bounds request buffering for scheduling hints.
+const DefaultGatewayScheduleHintMaxBodyBytes = 64 * 1024
 
 // Connection limits for the Go HTTP listeners. There is deliberately no read
 // or write timeout: proxied SSE, WebSocket and streaming responses may last
@@ -308,18 +312,20 @@ func (t GatewayTLSConfig) MarshalJSON() ([]byte, error) {
 }
 
 type GatewayConfig struct {
-	HTTPSListenAddr        string           `json:"https_listen_addr"`
-	TLS                    GatewayTLSConfig `json:"tls"`
-	HTTPListenAddr         string           `json:"http_listen_addr"`
-	MetricsListenAddr      string           `json:"metrics_listen_addr"`
-	SchedulerAddr          string           `json:"scheduler_addr"`
-	QueryOnlySchedulerAddr string           `json:"query_only_scheduler_addr"`
-	RequestTimeout         time.Duration    `json:"request_timeout"`
-	ReadHeaderTimeout      time.Duration    `json:"read_header_timeout"`
-	IdleTimeout            time.Duration    `json:"idle_timeout"`
-	ClusterListNodeTimeout time.Duration    `json:"cluster_list_node_timeout"`
-	ForwardResponseSize    int64            `json:"forward_response_size"`
-	SandboxProxyDomains    []string         `json:"sandbox_proxy_domains"`
+	HTTPSListenAddr             string           `json:"https_listen_addr"`
+	TLS                         GatewayTLSConfig `json:"tls"`
+	HTTPListenAddr              string           `json:"http_listen_addr"`
+	MetricsListenAddr           string           `json:"metrics_listen_addr"`
+	SchedulerAddr               string           `json:"scheduler_addr"`
+	QueryOnlySchedulerAddr      string           `json:"query_only_scheduler_addr"`
+	RequestTimeout              time.Duration    `json:"request_timeout"`
+	ReadHeaderTimeout           time.Duration    `json:"read_header_timeout"`
+	IdleTimeout                 time.Duration    `json:"idle_timeout"`
+	ClusterListNodeTimeout      time.Duration    `json:"cluster_list_node_timeout"`
+	ForwardResponseSize         int64            `json:"forward_response_size"`
+	ScheduleHintMaxBodyBytes    int64            `json:"schedule_hint_max_body_bytes"`
+	ScheduleHintRejectOversized bool             `json:"schedule_hint_reject_oversized"`
+	SandboxProxyDomains         []string         `json:"sandbox_proxy_domains"`
 	// DebugMode enables debug-only behaviors in the gateway such as exposing
 	// the backend node id on proxied responses. It is off by default.
 	DebugMode bool `json:"debug_mode"`
@@ -327,19 +333,21 @@ type GatewayConfig struct {
 
 func (g *GatewayConfig) UnmarshalJSON(data []byte) error {
 	type wire struct {
-		HTTPSListenAddr        *string           `json:"https_listen_addr"`
-		TLS                    *GatewayTLSConfig `json:"tls"`
-		HTTPListenAddr         *string           `json:"http_listen_addr"`
-		MetricsListenAddr      *string           `json:"metrics_listen_addr"`
-		SchedulerAddr          *string           `json:"scheduler_addr"`
-		QueryOnlySchedulerAddr *string           `json:"query_only_scheduler_addr"`
-		RequestTimeout         json.RawMessage   `json:"request_timeout"`
-		ReadHeaderTimeout      json.RawMessage   `json:"read_header_timeout"`
-		IdleTimeout            json.RawMessage   `json:"idle_timeout"`
-		ClusterListNodeTimeout json.RawMessage   `json:"cluster_list_node_timeout"`
-		ForwardResponseSize    *int64            `json:"forward_response_size"`
-		SandboxProxyDomains    *[]string         `json:"sandbox_proxy_domains"`
-		DebugMode              *bool             `json:"debug_mode"`
+		HTTPSListenAddr             *string           `json:"https_listen_addr"`
+		TLS                         *GatewayTLSConfig `json:"tls"`
+		HTTPListenAddr              *string           `json:"http_listen_addr"`
+		MetricsListenAddr           *string           `json:"metrics_listen_addr"`
+		SchedulerAddr               *string           `json:"scheduler_addr"`
+		QueryOnlySchedulerAddr      *string           `json:"query_only_scheduler_addr"`
+		RequestTimeout              json.RawMessage   `json:"request_timeout"`
+		ReadHeaderTimeout           json.RawMessage   `json:"read_header_timeout"`
+		IdleTimeout                 json.RawMessage   `json:"idle_timeout"`
+		ClusterListNodeTimeout      json.RawMessage   `json:"cluster_list_node_timeout"`
+		ForwardResponseSize         *int64            `json:"forward_response_size"`
+		ScheduleHintMaxBodyBytes    *int64            `json:"schedule_hint_max_body_bytes"`
+		ScheduleHintRejectOversized *bool             `json:"schedule_hint_reject_oversized"`
+		SandboxProxyDomains         *[]string         `json:"sandbox_proxy_domains"`
+		DebugMode                   *bool             `json:"debug_mode"`
 	}
 
 	parsed := wire{}
@@ -367,6 +375,12 @@ func (g *GatewayConfig) UnmarshalJSON(data []byte) error {
 	}
 	if parsed.ForwardResponseSize != nil {
 		g.ForwardResponseSize = *parsed.ForwardResponseSize
+	}
+	if parsed.ScheduleHintMaxBodyBytes != nil {
+		g.ScheduleHintMaxBodyBytes = *parsed.ScheduleHintMaxBodyBytes
+	}
+	if parsed.ScheduleHintRejectOversized != nil {
+		g.ScheduleHintRejectOversized = *parsed.ScheduleHintRejectOversized
 	}
 	if parsed.SandboxProxyDomains != nil {
 		g.SandboxProxyDomains = *parsed.SandboxProxyDomains
@@ -487,17 +501,18 @@ func defaultConfig(service string) Config {
 			},
 		},
 		Gateway: GatewayConfig{
-			HTTPSListenAddr:        ":8080",
-			TLS:                    GatewayTLSConfig{Mode: "off"},
-			HTTPListenAddr:         ":8080",
-			MetricsListenAddr:      ":9102",
-			SchedulerAddr:          "127.0.0.1:9090",
-			RequestTimeout:         30 * time.Second,
-			ReadHeaderTimeout:      DefaultHTTPReadHeaderTimeout,
-			IdleTimeout:            DefaultHTTPIdleTimeout,
-			ClusterListNodeTimeout: DefaultGatewayClusterListNodeTimeout,
-			ForwardResponseSize:    4 << 20,
-			SandboxProxyDomains:    []string{},
+			HTTPSListenAddr:          ":8080",
+			TLS:                      GatewayTLSConfig{Mode: "off"},
+			HTTPListenAddr:           ":8080",
+			MetricsListenAddr:        ":9102",
+			SchedulerAddr:            "127.0.0.1:9090",
+			RequestTimeout:           30 * time.Second,
+			ReadHeaderTimeout:        DefaultHTTPReadHeaderTimeout,
+			IdleTimeout:              DefaultHTTPIdleTimeout,
+			ClusterListNodeTimeout:   DefaultGatewayClusterListNodeTimeout,
+			ForwardResponseSize:      4 << 20,
+			ScheduleHintMaxBodyBytes: DefaultGatewayScheduleHintMaxBodyBytes,
+			SandboxProxyDomains:      []string{},
 		},
 	}
 }
@@ -770,6 +785,9 @@ func (c Config) validate(schedulerQueryOnly bool) error {
 		}
 		if c.Gateway.RequestTimeout <= 0 {
 			return errors.New("gateway.request_timeout must be greater than zero")
+		}
+		if c.Gateway.ScheduleHintMaxBodyBytes <= 0 || c.Gateway.ScheduleHintMaxBodyBytes == math.MaxInt64 {
+			return errors.New("gateway.schedule_hint_max_body_bytes must be greater than zero and less than 9223372036854775807")
 		}
 		// Zero disables the limit in net/http, so it is rejected rather than
 		// silently reopening slow-client connection exhaustion.

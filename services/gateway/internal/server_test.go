@@ -15,6 +15,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"testing/iotest"
 	"time"
 
 	schedulerv1 "agentenv/services/api/proto"
@@ -354,6 +355,141 @@ func TestGatewayReturnsLabelAffinitySchedulingError(t *testing.T) {
 				t.Fatalf("schedule calls = %d, upstream calls = %d; want 1, 0", scheduleCalls, upstreamCalls)
 			}
 		})
+	}
+}
+
+func TestGatewayConfiguredScheduleHintBodyLimit(t *testing.T) {
+	const base = `{"metadata":{"pool":"gpu"}}`
+	body := base + strings.Repeat(" ", 65537-len(base))
+	for _, tc := range []struct {
+		name     string
+		limit    int64
+		wantPool string
+	}{
+		{"default", 0, ""},
+		{"increased", 131072, "gpu"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, path := range []string{"/sandboxes", "/v2/sandboxes", "/sandboxes-cold"} {
+				scheduled := false
+				server := newTestServer(t, stubSchedulerClient{
+					scheduleFunc: func(_ context.Context, req *schedulerv1.ScheduleRequest, _ ...grpc.CallOption) (*schedulerv1.ScheduleResponse, error) {
+						scheduled = true
+						metadata := req.GetHint().GetNewSandbox().GetMetadata()
+						if path == "/sandboxes-cold" {
+							metadata = req.GetHint().GetNewColdSandbox().GetMetadata()
+						}
+						if metadata["pool"] != tc.wantPool {
+							t.Fatalf("%s: pool = %q; want %q", path, metadata["pool"], tc.wantPool)
+						}
+						return nil, status.Error(codes.Unavailable, "no nodes available")
+					},
+				}, time.Second, 1024, func(options *ServerOptions) {
+					options.ScheduleHintMaxBodyBytes = tc.limit
+				})
+				response := httptest.NewRecorder()
+				authenticatedTestHandler(server).ServeHTTP(response, httptest.NewRequest(http.MethodPost, path, strings.NewReader(body)))
+				if !scheduled || response.Code != http.StatusServiceUnavailable {
+					t.Fatalf("%s: scheduled = %v, status = %d; want true, 503", path, scheduled, response.Code)
+				}
+			}
+		})
+	}
+}
+
+func TestGatewayOversizedScheduleHintPolicy(t *testing.T) {
+	for _, path := range []string{"/sandboxes", "/v2/sandboxes", "/sandboxes-cold"} {
+		t.Run(path, func(t *testing.T) {
+			for _, tc := range []struct {
+				name          string
+				reject        bool
+				size          int
+				unknownLength bool
+				wantStatus    int
+				wantPool      string
+			}{
+				{"skip", false, 129, false, http.StatusNoContent, ""},
+				{"skip unknown length", false, 129, true, http.StatusNoContent, ""},
+				{"reject", true, 129, false, http.StatusRequestEntityTooLarge, ""},
+				{"reject unknown length", true, 129, true, http.StatusRequestEntityTooLarge, ""},
+				{"at limit", true, 128, false, http.StatusNoContent, "gpu"},
+				{"at limit unknown length", true, 128, true, http.StatusNoContent, "gpu"},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					const base = `{"metadata":{"pool":"gpu"}}`
+					body := base + strings.Repeat(" ", tc.size-len(base))
+					forwarded := make(chan string, 1)
+					upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+						data, err := io.ReadAll(r.Body)
+						if err != nil {
+							t.Error(err)
+						}
+						forwarded <- string(data)
+						w.WriteHeader(http.StatusNoContent)
+					}))
+					defer upstream.Close()
+					scheduled := false
+					server := newTestServer(t, stubSchedulerClient{
+						scheduleFunc: func(_ context.Context, req *schedulerv1.ScheduleRequest, _ ...grpc.CallOption) (*schedulerv1.ScheduleResponse, error) {
+							scheduled = true
+							metadata := req.GetHint().GetNewSandbox().GetMetadata()
+							if path == "/sandboxes-cold" {
+								metadata = req.GetHint().GetNewColdSandbox().GetMetadata()
+							}
+							if metadata["pool"] != tc.wantPool {
+								t.Fatalf("pool = %q; want %q", metadata["pool"], tc.wantPool)
+							}
+							return &schedulerv1.ScheduleResponse{Node: &schedulerv1.Node{NodeId: "node", Endpoint: upstream.URL}}, nil
+						},
+					}, time.Second, 1024, func(options *ServerOptions) {
+						options.ScheduleHintMaxBodyBytes = 128
+						options.ScheduleHintRejectOversized = tc.reject
+					})
+					request := httptest.NewRequest(http.MethodPost, path, strings.NewReader(body))
+					if tc.unknownLength {
+						request.ContentLength = -1
+						request.TransferEncoding = []string{"chunked"}
+					}
+					response := httptest.NewRecorder()
+					authenticatedTestHandler(server).ServeHTTP(response, request)
+					if response.Code != tc.wantStatus {
+						t.Fatalf("status = %d, body = %q; want %d", response.Code, response.Body.String(), tc.wantStatus)
+					}
+					if tc.wantStatus == http.StatusRequestEntityTooLarge {
+						if scheduled || len(forwarded) != 0 || strings.TrimSpace(response.Body.String()) != "request body exceeds scheduling hint size limit" {
+							t.Fatalf("oversized request was scheduled or forwarded, or returned an incorrect error: %s", response.Body.String())
+						}
+					} else if !scheduled || len(forwarded) != 1 || <-forwarded != body {
+						t.Fatal("request was not scheduled and forwarded with its full body")
+					}
+				})
+			}
+		})
+	}
+}
+
+func TestGatewayScheduleHintReadErrorStillReturnsBadRequest(t *testing.T) {
+	server := newTestServer(t, stubSchedulerClient{}, time.Second, 1024, func(options *ServerOptions) {
+		options.ScheduleHintRejectOversized = true
+	})
+	request := httptest.NewRequest(http.MethodPost, "/sandboxes", nil)
+	request.Body = io.NopCloser(iotest.ErrReader(io.ErrUnexpectedEOF))
+	response := httptest.NewRecorder()
+	authenticatedTestHandler(server).ServeHTTP(response, request)
+	if response.Code != http.StatusBadRequest || strings.TrimSpace(response.Body.String()) != "failed to read request body" {
+		t.Fatalf("read error response = %d %q; want 400", response.Code, response.Body.String())
+	}
+}
+
+func TestNewServerRejectsInvalidScheduleHintBodyLimit(t *testing.T) {
+	for _, limit := range []int64{-1, 1<<63 - 1} {
+		_, err := NewServer(zap.NewNop(), stubSchedulerClient{}, ServerOptions{
+			APIKey:                   testAPIKey,
+			ScheduleHintMaxBodyBytes: limit,
+		})
+		if err == nil {
+			t.Fatalf("NewServer accepted invalid schedule hint body limit %d", limit)
+		}
 	}
 }
 
