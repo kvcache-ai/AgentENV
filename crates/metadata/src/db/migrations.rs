@@ -26,7 +26,7 @@ impl MigrationStatus {
     pub fn ensure_ready(&self) -> Result<()> {
         ensure!(
             self.pending.is_empty(),
-            "metadata database has pending migrations {:?}; run aenv-metadata db migrate before starting its consumers",
+            "metadata database has pending migrations {:?}; run `server db migrate` before starting its consumers",
             self.pending
         );
         Ok(())

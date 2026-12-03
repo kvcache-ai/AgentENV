@@ -46,6 +46,28 @@ impl OssRepository {
             },
         }
     }
+
+    async fn put_object(
+        &self,
+        object_key: &str,
+        body: BlobBody<'_>,
+        artifact: &'static str,
+        skip_if_exists: bool,
+    ) -> RepositoryResult<()> {
+        if skip_if_exists {
+            let exists = self.client.exists(object_key).await.map_err(|error| {
+                RepositoryError::backend("check managed layer existence", error)
+            })?;
+            if exists {
+                return Ok(());
+            }
+        }
+        match body {
+            BlobBody::File(source) => self.client.put_file(object_key, source, artifact).await,
+            BlobBody::Bytes(bytes) => self.client.put_bytes(object_key, bytes, artifact).await,
+        }
+        .map_err(|error| RepositoryError::backend(format!("upload '{object_key}'"), error))
+    }
 }
 
 // ── Repository impl ────────────────────────────────────────────
@@ -83,19 +105,8 @@ impl Repository for OssRepository {
         role: LayerRole,
     ) -> RepositoryResult<()> {
         let object_key = BlobKey::Layer(digest.to_owned()).path();
-        let exists =
-            self.client.exists(&object_key).await.map_err(|error| {
-                RepositoryError::backend("check managed layer existence", error)
-            })?;
-        if exists {
-            return Ok(());
-        }
-        let artifact = role.metric_label();
-        match body {
-            BlobBody::File(source) => self.client.put_file(&object_key, source, artifact).await,
-            BlobBody::Bytes(bytes) => self.client.put_bytes(&object_key, bytes, artifact).await,
-        }
-        .map_err(|error| RepositoryError::backend(format!("upload '{object_key}'"), error))
+        self.put_object(&object_key, body, role.metric_label(), true)
+            .await
     }
 
     /// Layers are keyed by digest, so concurrent writers of one layer write
@@ -106,20 +117,13 @@ impl Repository for OssRepository {
     /// large files.
     async fn put_blob(&self, key: &BlobKey, body: BlobBody<'_>) -> RepositoryResult<()> {
         let object_key = key.path();
-        if matches!(key, BlobKey::Layer(_)) {
-            let exists = self.client.exists(&object_key).await.map_err(|error| {
-                RepositoryError::backend("check managed layer existence", error)
-            })?;
-            if exists {
-                return Ok(());
-            }
-        }
-        let artifact = key.metric_label();
-        match body {
-            BlobBody::File(source) => self.client.put_file(&object_key, source, artifact).await,
-            BlobBody::Bytes(bytes) => self.client.put_bytes(&object_key, bytes, artifact).await,
-        }
-        .map_err(|error| RepositoryError::backend(format!("upload '{object_key}'"), error))
+        self.put_object(
+            &object_key,
+            body,
+            key.metric_label(),
+            matches!(key, BlobKey::Layer(_)),
+        )
+        .await
     }
 
     fn locate_blob(&self, key: &BlobKey) -> RepositoryResult<BlobLocation> {

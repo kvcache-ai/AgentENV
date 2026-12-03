@@ -19,9 +19,9 @@ pub(crate) use crate::types::now_unix_ms;
 pub(crate) use agentenv_domain::rootfs_snapshot_image_tag;
 pub use agentenv_domain::{
     CommandContext, CommittedAttachedDrive, ExternalLayer, LayerRef, ManagedLayerRef,
-    PersistedDiskImagePublication, SnapshotAlias, SnapshotConfig, SnapshotId, SnapshotListFilter,
-    SnapshotManifest, SnapshotPlacement, SnapshotRecord, SnapshotRuntimeVersions, SnapshotSource,
-    SnapshotSourceKind, SnapshotVolume, StartupCommand,
+    PersistedDiskImagePublication, SnapshotAlias, SnapshotConfig, SnapshotId, SnapshotListCursor,
+    SnapshotListFilter, SnapshotManifest, SnapshotPlacement, SnapshotRecord,
+    SnapshotRuntimeVersions, SnapshotSource, SnapshotSourceKind, SnapshotVolume, StartupCommand,
 };
 pub use agentenv_metadata::{SnapshotEntry, SnapshotState};
 pub use gc::{open_metadata, open_metadata_read_only, open_node_metadata, SnapshotGcStorage};

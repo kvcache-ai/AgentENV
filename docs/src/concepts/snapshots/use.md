@@ -26,8 +26,10 @@ Create the snapshot:
 aenv snapshot create <sandbox-id> --name my-checkpoint
 ```
 
-The command prints the published image reference when publication succeeds.
-Use that reference to cold-start a sandbox:
+The command prints `Created snapshot <snapshot-id>`. When source-registry
+publication succeeds, the rootfs is published to the original source repository
+under the tag `agentenv-snapshot-<snapshot-id>` and can be used to cold-start a
+sandbox:
 
 ```bash
 aenv start --cold registry.example.com/team/app:agentenv-snapshot-<snapshot-id>
@@ -36,26 +38,28 @@ aenv start --cold registry.example.com/team/app:agentenv-snapshot-<snapshot-id>
 ## Export an Existing Snapshot Disk Image
 
 You can manually export the rootfs (or an attached drive via `--image-idx`) of
-an existing snapshot as an OCI image using the unified `aenv-snapshot` CLI
-(included in the runtime Docker image at `/usr/local/bin/aenv-snapshot`, or
-built from source with `cargo build -p agentenv --bin aenv-snapshot`):
+an existing snapshot as a standalone OCI image using `aenv-snapshot-image`
+(built from source with `make build-snapshot-image`):
 
 ```bash
-aenv-snapshot export-image <snapshot-id-or-alias> \
+make build-snapshot-image
+sudo install -m 0755 target/debug/aenv-snapshot-image /usr/local/bin/aenv-snapshot-image
+
+IMAGE_REF=$(aenv-snapshot-image <snapshot-id-or-alias> \
   --target-repository registry.example.com/team/app \
-  --tag release-1
+  --tag release-1)
+aenv start --cold "$IMAGE_REF"
 ```
 
-`aenv-snapshot export-image` prints a JSON object on stdout (including
-`image_ref`), and supports inspecting snapshots (`aenv-snapshot info <snapshot>`)
-and rendering read-only OverlayBD configs (`aenv-snapshot build-image-config <snapshot>`).
+`aenv-snapshot-image` writes a single bare image reference line to stdout (logs
+go to stderr), so it composes directly in scripts.
 
 | Argument or option | Default | Description |
 | --- | --- | --- |
 | `<snapshot-id-or-alias>` | Required | Snapshot whose disk image is exported. |
-| `--target-repository <registry/repository>` | Required | Destination OCI repository including the registry host. |
+| `--target-repository <registry/repository>` | Snapshot's recorded publication repository or unique external source | Destination OCI repository including the registry host. |
 | `--image-idx <index>` | `0` | Disk image to export: `0` for rootfs, `1..=N` for attached drives in committed order. |
-| `--tag <tag>` | `latest` | Tag for the exported image. |
+| `--tag <tag>` | `latest` for an explicit target, or `snapshot-<snapshot-id>` when inferred | Tag for the exported image. |
 | `--config <path>` | `AENV_CONFIG_PATH`, then the default config path | AgentENV config used to locate the snapshot directory and repository. |
 
 The exported image can be stored in an OCI registry, shared independently of
@@ -65,36 +69,3 @@ captured root filesystem and OCI runtime configuration (such as `Env` and
 `WorkingDir`), but not the snapshot's memory or running-process state; attached
 drive exports (`--image-idx 1..=N`) publish the drive layers with a minimal OCI
 config.
-
-```bash
-IMAGE_REF=$(aenv-snapshot export-image <snapshot-id-or-alias> \
-  --target-repository registry.example.com/team/app \
-  --tag release-1 | jq -r '.image_ref')
-
-aenv start --cold "$IMAGE_REF"
-```
-
-### Compatibility Wrapper (`aenv-snapshot-image`)
-
-For scripts written against earlier releases, `aenv-snapshot-image` remains
-available via `make build-snapshot-image` and shares the same underlying export
-implementation. When migrating scripts from `aenv-snapshot-image` to
-`aenv-snapshot export-image`, note two interface differences:
-
-1. **Target repository**: `aenv-snapshot-image` allows omitting
-   `--target-repository` (inferring the repository from the snapshot's recorded
-   publication or unique external source), whereas `aenv-snapshot export-image`
-   requires `--target-repository` explicitly.
-2. **Stdout format**: `aenv-snapshot-image` writes a single bare image reference
-   line to stdout (directly usable in `IMAGE=$(aenv-snapshot-image ...)`),
-   whereas `aenv-snapshot export-image` writes structured JSON.
-
-```bash
-make build-snapshot-image
-sudo install -m 0755 target/debug/aenv-snapshot-image /usr/local/bin/aenv-snapshot-image
-
-IMAGE=$(aenv-snapshot-image <snapshot-id-or-alias> \
-  --target-repository registry.example.com/team/app \
-  --tag release-1)
-aenv start --cold "$IMAGE"
-```

@@ -578,26 +578,6 @@ async fn adopt_source_owned_lowers(
     Ok(())
 }
 
-async fn copy_runtime_artifact(
-    source: &Path,
-    destination: &Path,
-    preserve_sparse_layout: bool,
-) -> Result<()> {
-    if preserve_sparse_layout {
-        storage_util::copy_sparse_file(source, destination).await
-    } else {
-        tokio::fs::copy(source, destination).await.map(|_| ())
-    }
-    .with_context(|| {
-        format!(
-            "copy OverlayBD artifact {} into {} across filesystems",
-            source.display(),
-            destination.display()
-        )
-    })?;
-    Ok(())
-}
-
 async fn link_immutable_layer(source: &Path, destination: &Path) -> Result<()> {
     if let Some(parent) = destination.parent() {
         tokio::fs::create_dir_all(parent)
@@ -607,7 +587,15 @@ async fn link_immutable_layer(source: &Path, destination: &Path) -> Result<()> {
     match tokio::fs::hard_link(source, destination).await {
         Ok(()) => Ok(()),
         Err(error) if error.raw_os_error() == Some(libc::EXDEV) => {
-            copy_runtime_artifact(source, destination, true).await
+            storage_util::copy_sparse_file(source, destination)
+                .await
+                .with_context(|| {
+                    format!(
+                        "copy OverlayBD artifact {} into {} across filesystems",
+                        source.display(),
+                        destination.display()
+                    )
+                })
         }
         Err(error) => Err(error).with_context(|| {
             format!(

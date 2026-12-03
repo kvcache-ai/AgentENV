@@ -246,6 +246,16 @@ func TestSnapshotOwnerDialFailureReturnsServiceUnavailable(t *testing.T) {
 	if resp.Code != http.StatusServiceUnavailable {
 		t.Fatalf("status = %d, want 503; body=%q", resp.Code, resp.Body.String())
 	}
+	var payload struct {
+		Code    int    `json:"code"`
+		Message string `json:"message"`
+	}
+	if err := json.Unmarshal(resp.Body.Bytes(), &payload); err != nil {
+		t.Fatalf("decode 503 body %q as json: %v", resp.Body.String(), err)
+	}
+	if payload.Code != http.StatusServiceUnavailable || payload.Message != "snapshot owner unavailable" {
+		t.Fatalf("503 payload = %+v, want code=503 message=%q", payload, "snapshot owner unavailable")
+	}
 }
 
 func observedNodeResponse(nodeID, endpoint string, nodeStatus schedulerv1.NodeStatus) *schedulerv1.GetNodeResponse {

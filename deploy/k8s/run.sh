@@ -181,7 +181,7 @@ bootstrap_in_cluster_postgres_credentials() {
 
   if [[ "${DRY_RUN}" == "1" ]]; then
     POSTGRES_PASSWORD_VALUE="$(desired_postgres_password)" || return 1
-    DATABASE_POSTGRES_URL_VALUE="$(postgres_url_for_password "${POSTGRES_PASSWORD_VALUE}")"
+    DATABASE_URL_VALUE="$(postgres_url_for_password "${POSTGRES_PASSWORD_VALUE}")"
     return 0
   fi
 
@@ -196,7 +196,7 @@ bootstrap_in_cluster_postgres_credentials() {
       return 1
     fi
     POSTGRES_PASSWORD_VALUE="${existing_password}"
-    DATABASE_POSTGRES_URL_VALUE="$(postgres_url_for_password "${POSTGRES_PASSWORD_VALUE}")"
+    DATABASE_URL_VALUE="$(postgres_url_for_password "${POSTGRES_PASSWORD_VALUE}")"
     return 0
   fi
 
@@ -213,7 +213,7 @@ bootstrap_in_cluster_postgres_credentials() {
   # authoritative whether this command succeeds or reports AlreadyExists.
   "${KUBECTL_BIN}" ${KUBECTL_TARGET_ARGS[@]+"${KUBECTL_TARGET_ARGS[@]}"} -n "${NAMESPACE}" create secret generic agentenv-database \
     --from-file="POSTGRES_PASSWORD=${pw_file}" \
-    --from-file="AENV_DATABASE_POSTGRES_URL=${url_file}" >/dev/null 2>"${create_error}" || true
+    --from-file="AENV_DATABASE_URL=${url_file}" >/dev/null 2>"${create_error}" || true
 
   if ! POSTGRES_PASSWORD_VALUE="$(read_existing_secret_key "agentenv-database" "POSTGRES_PASSWORD")"; then
     return 1
@@ -223,24 +223,24 @@ bootstrap_in_cluster_postgres_credentials() {
     echo "failed to bootstrap Secret ${NAMESPACE}/agentenv-database" >&2
     return 1
   fi
-  DATABASE_POSTGRES_URL_VALUE="$(postgres_url_for_password "${POSTGRES_PASSWORD_VALUE}")"
+  DATABASE_URL_VALUE="$(postgres_url_for_password "${POSTGRES_PASSWORD_VALUE}")"
 }
 
-resolve_external_postgres_url() {
-  if [[ -n "${AENV_DATABASE_POSTGRES_URL:-}" ]]; then
-    DATABASE_POSTGRES_URL_VALUE="${AENV_DATABASE_POSTGRES_URL}"
+resolve_external_database_url() {
+  if [[ -n "${AENV_DATABASE_URL:-}" ]]; then
+    DATABASE_URL_VALUE="${AENV_DATABASE_URL}"
     return 0
   fi
   if [[ "${DRY_RUN}" == "1" ]]; then
-    DATABASE_POSTGRES_URL_VALUE="postgresql://agentenv:dry-run@postgres.example.internal:5432/agentenv"
+    DATABASE_URL_VALUE="postgresql://agentenv:dry-run@postgres.example.internal:5432/agentenv"
     return 0
   fi
-  if ! DATABASE_POSTGRES_URL_VALUE="$(read_existing_secret_key "agentenv-database" "AENV_DATABASE_POSTGRES_URL")"; then
+  if ! DATABASE_URL_VALUE="$(read_existing_secret_key "agentenv-database" "AENV_DATABASE_URL")"; then
     return 1
   fi
-  if [[ -z "${DATABASE_POSTGRES_URL_VALUE}" ]]; then
-    echo "AENV_DATABASE_POSTGRES_URL is required for multi-node Kubernetes overlay '${OVERLAY_NAME}'." >&2
-    echo "Set AENV_DATABASE_POSTGRES_URL to a shared external PostgreSQL URL, or use K8S_OVERLAY=postgres / K8S_OVERLAY=metadata for in-cluster PostgreSQL." >&2
+  if [[ -z "${DATABASE_URL_VALUE}" ]]; then
+    echo "AENV_DATABASE_URL is required for multi-node Kubernetes overlay '${OVERLAY_NAME}'." >&2
+    echo "Set AENV_DATABASE_URL to a shared external PostgreSQL URL, or use K8S_OVERLAY=postgres / K8S_OVERLAY=metadata for in-cluster PostgreSQL." >&2
     return 1
   fi
 }
@@ -318,27 +318,27 @@ if [[ "${MODE}" != "delete" ]]; then
   render_secret_literal "${TEMP_DIR}/k8s/base/kustomization.yaml" "AENV_API_KEY" "${API_KEY_VALUE}"
 
   POSTGRES_PASSWORD_VALUE=""
-  DATABASE_POSTGRES_URL_VALUE=""
+  DATABASE_URL_VALUE=""
   case "${OVERLAY_NAME}" in
     local-dev)
       ;;
     postgres|metadata)
       if [[ "${MODE}" == "render" ]]; then
         POSTGRES_PASSWORD_VALUE="REDACTED"
-        DATABASE_POSTGRES_URL_VALUE="postgresql://agentenv:REDACTED@postgres:5432/agentenv"
+        DATABASE_URL_VALUE="postgresql://agentenv:REDACTED@postgres:5432/agentenv"
       else
         bootstrap_in_cluster_postgres_credentials || exit 1
       fi
       render_secret_literal "${TEMP_DIR}/k8s/overlays/postgres/kustomization.yaml" "POSTGRES_PASSWORD" "${POSTGRES_PASSWORD_VALUE}"
-      render_secret_literal "${TEMP_DIR}/k8s/overlays/postgres/kustomization.yaml" "AENV_DATABASE_POSTGRES_URL" "${DATABASE_POSTGRES_URL_VALUE}"
+      render_secret_literal "${TEMP_DIR}/k8s/overlays/postgres/kustomization.yaml" "AENV_DATABASE_URL" "${DATABASE_URL_VALUE}"
       ;;
     *)
       if [[ "${MODE}" == "render" ]]; then
-        DATABASE_POSTGRES_URL_VALUE="postgresql://agentenv:REDACTED@postgres.example.internal:5432/agentenv"
+        DATABASE_URL_VALUE="postgresql://agentenv:REDACTED@postgres.example.internal:5432/agentenv"
       else
-        resolve_external_postgres_url || exit 1
+        resolve_external_database_url || exit 1
       fi
-      render_secret_literal "${TEMP_DIR}/k8s/base/kustomization.yaml" "AENV_DATABASE_POSTGRES_URL" "${DATABASE_POSTGRES_URL_VALUE}"
+      render_secret_literal "${TEMP_DIR}/k8s/base/kustomization.yaml" "AENV_DATABASE_URL" "${DATABASE_URL_VALUE}"
       ;;
   esac
   [[ "${restore_xtrace}" == "0" ]] || set -x

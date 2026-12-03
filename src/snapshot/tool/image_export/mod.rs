@@ -1,4 +1,4 @@
-//! Standalone rootfs OCI image export (`aenv-snapshot export-image`, `aenv-snapshot-image`).
+//! Standalone snapshot disk OCI image export (`aenv-snapshot-image`) and inspection helpers.
 
 mod service;
 mod target;

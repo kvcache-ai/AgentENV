@@ -285,22 +285,18 @@ impl Volumes<()> for ApiImpl {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::api::impls::template::tests::test_api;
+    use crate::api::impls::template::tests::{test_api, test_api_without_template};
     use crate::volume::VolumeLimits;
 
     #[tokio::test]
     async fn volume_create_with_from_volume_and_image_returns_400() -> anyhow::Result<()> {
-        let (_root, api, _template) = test_api(VolumeLimits::default()).await?;
-        let parent = api
-            .volume_manager
-            .create("parent".to_owned(), VolumeMode::Exclusive, None, None, 1024)
-            .await?;
+        let (_root, api) = test_api_without_template(VolumeLimits::default()).await?;
 
         let body = models::NewVolume {
             name: "child".to_string(),
             size_mb: Some(1024),
             mode: Some("exclusive".to_string()),
-            from_volume: Some(parent.id.clone()),
+            from_volume: Some("vol_0123456789abcdef0123456789abcdef".to_string()),
             image: Some("bogus-image-reference".to_string()),
         };
         let response = api

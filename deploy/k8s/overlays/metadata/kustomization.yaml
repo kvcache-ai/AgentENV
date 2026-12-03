@@ -4,18 +4,13 @@ kind: Kustomization
 namespace: agentenv-system
 
 # Optional overlay: runs in-cluster PostgreSQL (with PVC) behind a dedicated
-# `aenv-metadata` service. Only `agentenv-metadata` holds PostgreSQL credentials
-# and runs schema migrations; runtime nodes connect over TCP via AENV_META_ADDRESS.
+# `server metadata serve` Deployment. Only `agentenv-metadata` holds PostgreSQL
+# credentials and runs schema migrations; runtime nodes connect over HTTP via
+# AENV_DATABASE_URL=http://agentenv-metadata:9230.
 
 resources:
   - ../postgres
   - metadata.yaml
-
-configMapGenerator:
-  - name: agentenv-database-config
-    behavior: replace
-    literals:
-      - AENV_META_ADDRESS=agentenv-metadata:9230
 
 generatorOptions:
   disableNameSuffixHash: true
@@ -38,5 +33,6 @@ patches:
             containers:
               - name: agentenv
                 env:
-                  - name: AENV_DATABASE_POSTGRES_URL
-                    $patch: delete
+                  - name: AENV_DATABASE_URL
+                    value: http://agentenv-metadata:9230
+                    valueFrom: null

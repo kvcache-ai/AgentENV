@@ -1,5 +1,3 @@
-use std::time::SystemTime;
-
 use agentenv_domain::{
     BuildErrorReason, BuildJobRecord, BuildJobTransition, BuildStatus, BuildTarget,
     SnapshotSourceKind,
@@ -16,7 +14,7 @@ use tracing::{info, warn, Instrument};
 use super::{
     buildkit::BuildKind,
     error::ApiError,
-    pagination::PaginationCursor,
+    snapshots::{paginate_snapshot_metadata, parse_descending_snapshot_cursor},
     template_helpers::{
         template_build_spec_from_start_request, template_build_start_base_source,
         template_registry_auth, TemplateBuildBaseSource,
@@ -779,55 +777,30 @@ impl Templates<()> for ApiImpl {
         _claims: &Self::Claims,
         query_params: &models::V2TemplatesGetQueryParams,
     ) -> Result<V2TemplatesGetResponse, ()> {
-        let cursor = match query_params.next_token.as_deref() {
-            Some(token) => match PaginationCursor::<SnapshotId>::parse(token) {
-                Ok(cursor) if cursor.is_descending() => cursor,
-                Ok(_) => {
-                    return Ok(V2TemplatesGetResponse::Status400_BadRequest(
-                        ApiError::bad_request("next token was issued for a different sort order")
-                            .into_model(),
-                    ));
-                }
-                Err(err) => {
-                    return Ok(V2TemplatesGetResponse::Status400_BadRequest(
-                        ApiError::bad_request(format!("invalid next token: {err}")).into_model(),
-                    ));
-                }
-            },
-            None => PaginationCursor::new_descending(SystemTime::now(), SnapshotId::max()),
+        let cursor = match parse_descending_snapshot_cursor(query_params.next_token.as_deref()) {
+            Ok(cursor) => cursor,
+            Err(error) => {
+                return Ok(V2TemplatesGetResponse::Status400_BadRequest(
+                    error.into_model(),
+                ));
+            }
         };
 
-        let summaries = match self
-            .snapshot_manager
-            .list_metadata(SnapshotListFilter::templates())
-            .await
+        let page = match paginate_snapshot_metadata(
+            &self.snapshot_manager,
+            SnapshotListFilter::templates(),
+            cursor,
+            query_params.limit,
+        )
+        .await
         {
-            Ok(summaries) => summaries,
+            Ok(page) => page,
             Err(err) => {
                 return Ok(V2TemplatesGetResponse::Status500_ServerError(
                     ApiError::from_snapshot_manager(&err).into_server_error_model(),
                 ));
             }
         };
-
-        let page = cursor.paginate_sorted(
-            summaries,
-            query_params.limit,
-            |record, cursor| {
-                PaginationCursor::compare_desc(
-                    SystemTime::from(datetime_from_unix_ms(record.created_at_unix_ms)),
-                    &record.id,
-                    cursor.time(),
-                    cursor.value(),
-                )
-            },
-            |record| {
-                PaginationCursor::new_descending(
-                    SystemTime::from(datetime_from_unix_ms(record.created_at_unix_ms)),
-                    record.id.clone(),
-                )
-            },
-        );
 
         match self.snapshot_manager.assemble_entries(page.items).await {
             Ok(records) => Ok(

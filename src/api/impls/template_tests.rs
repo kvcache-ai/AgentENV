@@ -34,9 +34,9 @@ use crate::{
 
 const TEST_API_KEY: &str = "build-cleanup-test-api-key-0123456789";
 
-pub(crate) async fn test_api(
+pub(crate) async fn test_api_without_template(
     limits: VolumeLimits,
-) -> Result<(tempfile::TempDir, ApiImpl, SnapshotRecord)> {
+) -> Result<(tempfile::TempDir, ApiImpl)> {
     use crate::{
         api_key::ApiKey,
         cfg::AppConfig,
@@ -48,16 +48,6 @@ pub(crate) async fn test_api(
     let root = tempfile::tempdir()?;
     let (_server, manager) = test_snapshot_manager(root.path()).await;
     let manager = Arc::new(manager.with_node_id("test-node"));
-    let (_, _, manifest) = write_mock_built_artifacts(&root.path().join("artifacts"))?;
-    let record = manager
-        .publish(
-            SnapshotId::generate(),
-            Some(SnapshotAlias::parse("test-template")?),
-            SnapshotConfig::mock(),
-            manifest,
-            None,
-        )
-        .await?;
     let orchestrator = Orchestrator::new(
         InMemoryMetadataStore::new(),
         FirecrackerSandboxFactory::new(),
@@ -84,6 +74,24 @@ pub(crate) async fn test_api(
         Vec::new(),
         ApiKey::new(TEST_API_KEY)?,
     );
+    Ok((root, api))
+}
+
+pub(crate) async fn test_api(
+    limits: VolumeLimits,
+) -> Result<(tempfile::TempDir, ApiImpl, SnapshotRecord)> {
+    let (root, api) = test_api_without_template(limits).await?;
+    let (_, _, manifest) = write_mock_built_artifacts(&root.path().join("artifacts"))?;
+    let record = api
+        .snapshot_manager
+        .publish(
+            SnapshotId::generate(),
+            Some(SnapshotAlias::parse("test-template")?),
+            SnapshotConfig::mock(),
+            manifest,
+            None,
+        )
+        .await?;
     Ok((root, api, record))
 }
 

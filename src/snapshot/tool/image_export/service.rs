@@ -12,8 +12,8 @@ use super::target::{
 use crate::digest;
 use crate::layer::LayerRef;
 use crate::repository::{
-    layer_chain_for_refs, open_from_config as open_repository_from_config, BlobKey, BlobLocation,
-    Repository, RepositoryError, RepositoryResult,
+    open_from_config as open_repository_from_config, BlobKey, BlobLocation, Repository,
+    RepositoryError, RepositoryResult,
 };
 use crate::snapshot::acr::{
     build_oci_image_manifest, host_architecture_for_oci, snapshot_oci_config_blob, OciDescriptor,
@@ -56,7 +56,7 @@ impl SnapshotImageService {
         meta: agentenv_metadata::MetaClient,
     ) -> anyhow::Result<Self> {
         let repository = open_repository_from_config(config)?;
-        let pins = crate::metadata::NodePins::ephemeral(meta.clone(), "aenv-snapshot");
+        let pins = crate::metadata::NodePins::ephemeral(meta.clone(), "aenv-snapshot-image");
         Ok(Self {
             meta,
             repository,
@@ -65,36 +65,7 @@ impl SnapshotImageService {
         })
     }
 
-    pub fn build_image_config(
-        &self,
-        record: &crate::snapshot::SnapshotRecord,
-        image_index: usize,
-    ) -> RepositoryResult<overlaybd::config::ImageConfig> {
-        use overlaybd::config::DownloadConfig;
-        let manifest = record
-            .manifest
-            .as_ref()
-            .ok_or_else(|| RepositoryError::InvalidRequest {
-                reason: format!("snapshot '{}' has no committed images", record.id),
-            })?;
-        let layers = Self::selected_layers(manifest, image_index)?;
-        let mut image = layer_chain_for_refs(self.repository.as_ref(), layers)?.to_runtime_config();
-        image.download_override = Some(DownloadConfig {
-            enable: false,
-            ..Default::default()
-        });
-        overlaybd::config::validate_image_config(&image).map_err(|error| {
-            RepositoryError::InvalidRequest {
-                reason: format!("invalid snapshot image configuration: {error}"),
-            }
-        })?;
-        Ok(image)
-    }
-
-    pub async fn record(
-        &self,
-        reference: &str,
-    ) -> RepositoryResult<crate::snapshot::SnapshotRecord> {
+    async fn record(&self, reference: &str) -> RepositoryResult<crate::snapshot::SnapshotRecord> {
         crate::snapshot::store::get_snapshot(&self.meta, self.repository.as_ref(), reference)
             .await?
             .ok_or_else(|| RepositoryError::SnapshotNotFound {

@@ -1,5 +1,5 @@
 //! Offline migration of pre-SQL POSIX and OSS repository catalogs into SQL
-//! metadata (`aenv-snapshot import`).
+//! metadata (`server snapshot import`).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
@@ -56,7 +56,7 @@ impl ResourceImportReport {
     }
 }
 
-/// Summary printed as JSON by `aenv-snapshot import`.
+/// Summary printed as JSON by `server snapshot import`.
 #[derive(Debug, Default, Serialize)]
 pub struct RepositoryImportReport {
     #[serde(skip_serializing_if = "std::ops::Not::not")]
@@ -716,10 +716,11 @@ impl<'a> Importer<'a> {
         }
 
         let expected_bytes = encode_snapshot_content(&record)?;
-        let expected: Value = serde_json::from_slice(&expected_bytes)?;
         let content_key = BlobKey::Snapshot(id.clone(), SnapshotFile::Record);
         match self.repo.read_blob(&content_key).await {
+            Ok(bytes) if bytes == expected_bytes => {}
             Ok(bytes) => {
+                let expected: Value = serde_json::from_slice(&expected_bytes)?;
                 let raw_actual: Value = serde_json::from_slice(&bytes)
                     .with_context(|| format!("decode existing snapshot.json for '{id}'"))?;
                 let mut actual = raw_actual.clone();

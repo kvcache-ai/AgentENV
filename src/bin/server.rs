@@ -1,3 +1,4 @@
+use std::process::ExitCode;
 use std::sync::{Arc, RwLock};
 
 use agentenv::api::{server, ApiImpl};
@@ -17,6 +18,8 @@ use clap::Parser;
 use tokio::sync::{oneshot, watch};
 use tracing::{info, warn};
 
+#[path = "server/admin.rs"]
+mod admin;
 #[path = "server/recovery.rs"]
 mod recovery;
 
@@ -44,10 +47,6 @@ struct ServerCli {
     #[arg(long, conflicts_with = "setup_only")]
     setup_host: bool,
 
-    /// Apply the configured embedded metadata database migrations and exit.
-    #[arg(long, conflicts_with_all = ["setup_only", "setup_host"])]
-    migrate_database: bool,
-
     /// Account that will run AENV after host provisioning.
     #[arg(long, default_value = "aenv", requires = "setup_host")]
     runtime_user: String,
@@ -57,30 +56,36 @@ struct ServerCli {
     runtime_group: String,
 
     /// Path to config file (same as AENV_CONFIG_PATH).
-    #[arg(long)]
+    #[arg(long, global = true)]
     config: Option<std::path::PathBuf>,
+
+    #[command(subcommand)]
+    command: Option<admin::Command>,
 }
 
 #[tokio::main]
-async fn main() -> anyhow::Result<()> {
+async fn main() -> ExitCode {
+    let cli = ServerCli::parse();
+    if let Some(command) = cli.command {
+        if cli.setup_only || cli.setup_host {
+            eprintln!("Error: --setup-only and --setup-host cannot be combined with subcommands");
+            return ExitCode::FAILURE;
+        }
+        return admin::run(cli.config.as_deref(), command).await;
+    }
+
+    match run_server(cli).await {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("Error: {error:?}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+async fn run_server(cli: ServerCli) -> anyhow::Result<()> {
     agentenv::logging::init();
     agentenv_observability::init_prometheus_recorder()?;
-
-    let cli = ServerCli::parse();
-    if cli.migrate_database {
-        let config = agentenv::cfg::ConfigManager::load_unvalidated(cli.config.as_deref())?;
-        config.database.validate()?;
-        match config.database.store_config()? {
-            agentenv::cfg::MetadataStoreConfig::Embedded(db) => {
-                db.migrate().await?;
-                info!(target: "agentenv", "database migrations complete");
-            }
-            agentenv::cfg::MetadataStoreConfig::Remote { .. } => {
-                info!(target: "agentenv", "remote metadata service owns database migrations");
-            }
-        }
-        return Ok(());
-    }
 
     let config_manager = if let Some(config_path) = cli.config.as_deref() {
         agentenv::cfg::ConfigManager::init_global_from_path(config_path)?

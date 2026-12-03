@@ -3,8 +3,8 @@
 `agentenv-metadata` is the sole metadata catalog in SQLite or PostgreSQL for
 snapshots, ready templates, template build jobs, persistent volumes, published
 images, image tags, shared managed layers, and GC pins. Runtime nodes and
-operator CLIs talk to the same service either in-process or over HTTP
-(`aenv-metadata serve`).
+operator commands talk to the same service either in-process or over HTTP
+(`server metadata serve`).
 
 The SQL schema consists of eight tables: `snapshots`, `volumes`, `images`,
 `image_tags`, `build_jobs`, `layers`, `layer_heads`, and `gc_pins`. The artifact
@@ -21,36 +21,33 @@ artifacts.
 
 ## Configure
 
-Embedded SQLite is the single-node default; the node initializes its schema on
-startup. Use one shared PostgreSQL database or standalone TCP metadata service
-for all nodes sharing a repository. The three modes (`backend = "sqlite"`,
-`backend = "postgres"` with `postgres_url`, and `meta_address`) are mutually
-exclusive.
+Embedded SQLite (`sqlite://$AENV_HOME/metadata.sqlite3`) is the single-node
+default; the node initializes its schema on startup. Use one shared PostgreSQL
+database (`postgresql://...`) or standalone HTTP metadata service (`http://...`)
+in `[database].url` (`AENV_DATABASE_URL`) for all nodes sharing a repository.
 
-For direct PostgreSQL deployments, run `server --migrate-database` or
-`aenv-metadata --backend postgres db migrate` before starting runtime nodes.
-Supply the connection string through `AENV_DATABASE_POSTGRES_URL` and select it
-with `AENV_DATABASE_BACKEND=postgres`.
+For direct PostgreSQL deployments, run `server db migrate` before starting
+runtime nodes, with `AENV_DATABASE_URL=postgresql://...` (or `--database-url`).
 
 Upgrading from a pre-0.3.0 file-catalog deployment is an offline cutover: drain
 (resume or delete) pre-0.3.0 paused sandboxes before stopping old nodes, apply
-schema migrations, then run `aenv-snapshot import --all --dry-run` followed by
-`aenv-snapshot import --all` (with `--skip-local` if old Local records remain)
+schema migrations, then run `server snapshot import --all --dry-run` followed by
+`server snapshot import --all` (with `--skip-local` if old Local records remain)
 before starting upgraded nodes. Runtime nodes never read un-imported legacy
 repository documents or legacy paused-sandbox formats.
 
 To run a separate metadata process, migrate its database, start the service,
-and set `AENV_META_ADDRESS=127.0.0.1:9230` on clients that can reach it:
+and set `AENV_DATABASE_URL=http://127.0.0.1:9230` on clients that can reach it:
 
 ```sh
-aenv-metadata --sqlite-path /var/lib/aenv/metadata.sqlite3 db migrate
-aenv-metadata --sqlite-path /var/lib/aenv/metadata.sqlite3 serve --listen 127.0.0.1:9230
+server db migrate --database-url sqlite:///var/lib/aenv/metadata.sqlite3
+server metadata serve --database-url sqlite:///var/lib/aenv/metadata.sqlite3 --listen 127.0.0.1:9230
 ```
 
-TCP defaults to loopback and is intended for trusted networks. The `db status`
-and `db check` commands inspect applied migrations without creating or mutating
-the database. Once deployed, keep applied migrations immutable and add
-forward-only migration files.
+HTTP RPC defaults to loopback and is intended for trusted networks. The
+`server db status` and `server db check` commands inspect applied migrations
+without creating or mutating the database. Once deployed, keep applied
+migrations immutable and add forward-only migration files.
 
 ## Layer Retention and Garbage Collection
 
@@ -60,20 +57,17 @@ layers keep their original URLs. All managed rootfs, memory, attached-drive,
 volume, and published-image layers live under `managed-layers/`.
 
 The Metadata process owns the complete collection pass. Run
-`aenv-snapshot gc --limit 64` with the node's metadata connection settings to
+`server snapshot gc --limit 64` with the node's metadata connection settings to
 reap retired unpinned Distributed snapshots and delete unreferenced managed
-layer leaves wave by wave under a single-leader lock. Over TCP, the client sends
-the limit and `aenv-metadata serve` uses its own repository configuration
-(`--config PATH` or `AENV_CONFIG_PATH`). Database administration commands do not
-require a repository configuration.
+layer leaves wave by wave under a single-leader lock. Over HTTP, the client
+sends the limit and `server metadata serve` uses its own repository
+configuration (`--config PATH` or `AENV_CONFIG_PATH`). Database administration
+commands do not require a repository configuration.
 
-Use `aenv-snapshot import --all [--dry-run] [--skip-local]` to audit and import
-all pre-0.3.0 snapshots, templates, volumes, published images, image tags, and
-`imageOnly` build jobs, or `aenv-snapshot import <snapshot-id>...` (or stdin)
-for selected Distributed snapshots.
-
-The runtime image includes `aenv-metadata`. To build it from source, run
-`cargo build --locked -p agentenv --bin aenv-metadata`.
+Use `server snapshot import --all [--dry-run] [--skip-local]` to audit and
+import all pre-0.3.0 snapshots, templates, volumes, published images, image
+tags, and `imageOnly` build jobs, or `server snapshot import <snapshot-id>...`
+(or stdin) for selected Distributed snapshots.
 
 ## Test
 

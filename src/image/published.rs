@@ -187,23 +187,24 @@ impl PublishedImageStore {
         let layers =
             crate::repository::layer_chain_for_refs(self.repository.as_ref(), &image.layers)
                 .map_err(anyhow::Error::from)?;
-        let mut runtime_config = layers.to_runtime_config();
-        self.overlaybd_layers
-            .attach_to_image_config(&mut runtime_config);
-        let config = serde_json::to_value(runtime_config).map_err(anyhow::Error::from)?;
-        metadata.layers = Some(layers);
         let scope = self.published_cache_scope(&image);
         if let Some(image_config_path) = self
             .cache
             .lookup_image_config_path(digest, Some(&scope))
             .await?
         {
+            metadata.layers = Some(layers);
             return Ok(resolved_from_cached_config(
                 digest,
                 image_config_path,
                 metadata,
             ));
         }
+        let mut runtime_config = layers.to_runtime_config();
+        self.overlaybd_layers
+            .attach_to_image_config(&mut runtime_config);
+        let config = serde_json::to_value(runtime_config).map_err(anyhow::Error::from)?;
+        metadata.layers = Some(layers);
         let conversion = self
             .cache
             .begin_image_conversion(digest, Some(&scope))

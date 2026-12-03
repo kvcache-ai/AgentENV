@@ -3,10 +3,13 @@ use serde_json::{json, Value};
 use std::path::Path;
 use std::process::{Command, Output};
 
+fn sqlite_url(path: &Path) -> String {
+    format!("sqlite://{}", path.display())
+}
+
 fn database_command(path: &Path, command: &str) -> Result<Output> {
-    Ok(Command::new(env!("CARGO_BIN_EXE_aenv-metadata"))
-        .env("AENV_DATABASE_BACKEND", "sqlite")
-        .env("AENV_DATABASE_SQLITE_PATH", path)
+    Ok(Command::new(env!("CARGO_BIN_EXE_server"))
+        .env("AENV_DATABASE_URL", sqlite_url(path))
         .args(["db", command])
         .output()?)
 }
@@ -48,7 +51,7 @@ fn database_cli_is_read_only_until_migrate() -> Result<()> {
     assert_eq!(ready["pending"], json!([]));
     assert_eq!(ready["applied"], json!([1]));
 
-    // `aenv-snapshot import --all --dry-run` keeps the SQLite file unchanged even when read-only.
+    // `server snapshot import --all --dry-run` keeps the SQLite file unchanged even when read-only.
     let cfg = directory.path().join("config.toml");
     std::fs::write(
         &cfg,
@@ -59,12 +62,11 @@ fn database_cli_is_read_only_until_migrate() -> Result<()> {
     )?;
     let before = std::fs::read(&path)?;
     std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o444))?;
-    let dry_run = Command::new(env!("CARGO_BIN_EXE_aenv-snapshot"))
+    let dry_run = Command::new(env!("CARGO_BIN_EXE_server"))
         .arg("--config")
         .arg(&cfg)
-        .args(["import", "--all", "--dry-run"])
-        .env("AENV_DATABASE_BACKEND", "sqlite")
-        .env("AENV_DATABASE_SQLITE_PATH", &path)
+        .args(["snapshot", "import", "--all", "--dry-run"])
+        .env("AENV_DATABASE_URL", sqlite_url(&path))
         .output()?;
     std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o644))?;
     assert!(
@@ -78,38 +80,17 @@ fn database_cli_is_read_only_until_migrate() -> Result<()> {
     );
     assert_eq!(std::fs::read(&path)?, before);
 
-    // Conflicting backend flags must fail fast instead of falling back silently.
-    for (args, expected) in [
+    // Invalid or remote database URLs must fail fast for direct `server db` operations.
+    for (url, expected) in [
+        ("mysql://agentenv@localhost/agentenv", "database.url"),
         (
-            &[
-                "--backend",
-                "sqlite",
-                "--postgres-url",
-                "postgresql://agentenv@localhost/agentenv",
-                "db",
-                "status",
-            ][..],
-            "database.backend = sqlite",
-        ),
-        (
-            &[
-                "--backend",
-                "postgres",
-                "--sqlite-path",
-                "/tmp/metadata.sqlite3",
-                "--postgres-url",
-                "postgresql://agentenv@localhost/agentenv",
-                "db",
-                "status",
-            ][..],
-            "database.backend = postgres",
+            "http://127.0.0.1:9230",
+            "configuration targets remote metadata service",
         ),
     ] {
-        let out = Command::new(env!("CARGO_BIN_EXE_aenv-metadata"))
-            .env_remove("AENV_DATABASE_BACKEND")
-            .env_remove("AENV_DATABASE_SQLITE_PATH")
-            .env_remove("AENV_DATABASE_POSTGRES_URL")
-            .args(args)
+        let out = Command::new(env!("CARGO_BIN_EXE_server"))
+            .env_remove("AENV_DATABASE_URL")
+            .args(["db", "status", "--database-url", url])
             .output()?;
         assert!(!out.status.success());
         assert!(String::from_utf8_lossy(&out.stderr).contains(expected));
@@ -197,24 +178,22 @@ async fn remote_gc_uses_the_service_repository_and_respects_pins() -> Result<()>
     std::fs::write(
         &client_cfg,
         format!(
-            "[database]\nmeta_address = \"{address}\"\n[backend.posix_fs]\nsnapshot_store = {:?}\n",
+            "[database]\nurl = \"http://{address}\"\n[backend.posix_fs]\nsnapshot_store = {:?}\n",
             client_store
         ),
     )?;
 
     let spawn_daemon = || -> Result<tokio::process::Child> {
-        Ok(
-            tokio::process::Command::new(env!("CARGO_BIN_EXE_aenv-metadata"))
-                .args(["--backend", "sqlite", "--sqlite-path"])
-                .arg(&database)
-                .args(["serve", "--listen"])
-                .arg(address.to_string())
-                .arg("--config")
-                .arg(&server_cfg)
-                .env("AENV_HOME_PATH", root.path())
-                .kill_on_drop(true)
-                .spawn()?,
-        )
+        Ok(tokio::process::Command::new(env!("CARGO_BIN_EXE_server"))
+            .args(["metadata", "serve", "--database-url"])
+            .arg(sqlite_url(&database))
+            .args(["--listen"])
+            .arg(address.to_string())
+            .arg("--config")
+            .arg(&server_cfg)
+            .env("AENV_HOME_PATH", root.path())
+            .kill_on_drop(true)
+            .spawn()?)
     };
     let addr = address.to_string();
     async fn connect(
@@ -260,10 +239,10 @@ async fn remote_gc_uses_the_service_repository_and_respects_pins() -> Result<()>
         std::fs::write(files(store).join("vm_state.bin"), b"retained")?;
     }
     let gc = || -> Result<Value> {
-        let output = Command::new(env!("CARGO_BIN_EXE_aenv-snapshot"))
+        let output = Command::new(env!("CARGO_BIN_EXE_server"))
             .arg("--config")
             .arg(&client_cfg)
-            .args(["gc", "--limit", "1"])
+            .args(["snapshot", "gc", "--limit", "1"])
             .env("AENV_HOME_PATH", root.path())
             .output()?;
         anyhow::ensure!(

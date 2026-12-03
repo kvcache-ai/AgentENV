@@ -16,9 +16,10 @@ aenv snapshot create <sandbox-id> --name my-base
 |------|-------------|
 | `--name <name>` | Snapshot name or alias. If omitted, the generated snapshot ID identifies the snapshot. |
 
-When source-registry image publication is enabled on the server, the command
-also prints the published OverlayBD-native image reference on an `Image:` line;
-that reference can be passed to `aenv start --cold <image-reference>`.
+The command prints `Created snapshot <snapshot-id>`. When source-registry image
+publication is enabled on the server, the rootfs is also published to the
+source repository as `agentenv-snapshot-<snapshot-id>`, which can be passed to
+`aenv start --cold <source-repository>:agentenv-snapshot-<snapshot-id>`.
 
 ## `aenv snapshot list`
 

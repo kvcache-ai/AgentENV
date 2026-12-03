@@ -193,10 +193,23 @@ fn check_attached_drive_overlap(
 }
 
 #[derive(Default)]
+struct VolumeLaunchCleanup {
+    reserved_ids: Vec<String>,
+    created_ids: Vec<String>,
+}
+
+impl VolumeLaunchCleanup {
+    async fn rollback(&self, manager: &VolumeManager, owner: &str) {
+        let _ = manager.release_for(owner, &self.reserved_ids).await;
+        cleanup_volume_ids(manager, &self.created_ids).await;
+    }
+}
+
+#[derive(Default)]
 struct PreparedVolumeMounts {
     drives: Vec<ExtraDrive>,
     mounts: HashMap<String, String>,
-    volume_ids: Vec<String>,
+    cleanup: VolumeLaunchCleanup,
 }
 
 async fn prepare_volume_mounts(
@@ -209,10 +222,14 @@ async fn prepare_volume_mounts(
     };
     let owner = sandbox_id.to_string();
     let (drives, mounts) = resolve_volume_mounts(&api.volume_manager, mounts, &owner).await?;
+    let reserved_ids = mounts.values().cloned().collect();
     Ok(PreparedVolumeMounts {
         drives,
-        volume_ids: mounts.values().cloned().collect(),
         mounts,
+        cleanup: VolumeLaunchCleanup {
+            reserved_ids,
+            created_ids: Vec::new(),
+        },
     })
 }
 
@@ -346,64 +363,52 @@ async fn restore_snapshot_volume_mounts(
     api: &ApiImpl,
     sandbox_id: SandboxId,
     snapshot: &crate::snapshot::SnapshotRecord<std::sync::Arc<crate::snapshot::SnapshotHandle>>,
-) -> Result<(PreparedVolumeMounts, Vec<String>), ApiError> {
+) -> Result<PreparedVolumeMounts, ApiError> {
     let owner = sandbox_id.to_string();
-    let mut drives = Vec::with_capacity(snapshot.config.volume_snapshots.len());
-    let mut mounts = HashMap::with_capacity(snapshot.config.volume_snapshots.len());
-    let mut volume_ids = Vec::with_capacity(snapshot.config.volume_snapshots.len());
-    for volume_snapshot in &snapshot.config.volume_snapshots {
-        let mount_path = match normalize_mount_path(volume_snapshot.mount_path.clone().into()) {
-            Ok(path) => path,
-            Err(error) => {
-                let _ = api.volume_manager.release_for(&owner, &volume_ids).await;
-                cleanup_volume_ids(&api.volume_manager, &volume_ids).await;
-                return Err(ApiError::bad_request(error.to_string()));
-            }
-        };
-        let name = format!("volume-restore-{}", Uuid::now_v7().simple());
-        let child = match api
-            .volume_manager
-            .create_from_snapshot(
-                name,
-                volume_snapshot.mode,
-                volume_snapshot.size_mb,
-                volume_snapshot.layers.clone(),
-                Some(&owner),
-            )
-            .await
-        {
-            Ok(child) => child,
-            Err(error) => {
-                let _ = api.volume_manager.release_for(&owner, &volume_ids).await;
-                cleanup_volume_ids(&api.volume_manager, &volume_ids).await;
-                return Err(ApiError::from(error));
-            }
-        };
-        volume_ids.push(child.id.clone());
-        let normalized_path = mount_path.to_string_lossy().into_owned();
-        let drive = match api
-            .volume_manager
-            .prepare_mount_drive(&child, mount_path)
-            .await
-        {
-            Ok(drive) => drive,
-            Err(error) => {
-                let _ = api.volume_manager.release_for(&owner, &volume_ids).await;
-                cleanup_volume_ids(&api.volume_manager, &volume_ids).await;
-                return Err(ApiError::from(error));
-            }
-        };
-        drives.push(drive);
-        mounts.insert(normalized_path, child.id);
-    }
-    Ok((
-        PreparedVolumeMounts {
-            drives,
-            volume_ids: volume_ids.clone(),
-            mounts,
+    let count = snapshot.config.volume_snapshots.len();
+    let mut prepared = PreparedVolumeMounts {
+        drives: Vec::with_capacity(count),
+        mounts: HashMap::with_capacity(count),
+        cleanup: VolumeLaunchCleanup {
+            reserved_ids: Vec::with_capacity(count),
+            created_ids: Vec::with_capacity(count),
         },
-        volume_ids,
-    ))
+    };
+    let result = async {
+        for volume_snapshot in &snapshot.config.volume_snapshots {
+            let mount_path = normalize_mount_path(volume_snapshot.mount_path.clone().into())
+                .map_err(|error| ApiError::bad_request(error.to_string()))?;
+            let name = format!("volume-restore-{}", Uuid::now_v7().simple());
+            let child = api
+                .volume_manager
+                .create_from_snapshot(
+                    name,
+                    volume_snapshot.mode,
+                    volume_snapshot.size_mb,
+                    volume_snapshot.layers.clone(),
+                    Some(&owner),
+                )
+                .await
+                .map_err(ApiError::from)?;
+            prepared.cleanup.reserved_ids.push(child.id.clone());
+            prepared.cleanup.created_ids.push(child.id.clone());
+            let normalized_path = mount_path.to_string_lossy().into_owned();
+            let drive = api
+                .volume_manager
+                .prepare_mount_drive(&child, mount_path)
+                .await
+                .map_err(ApiError::from)?;
+            prepared.drives.push(drive);
+            prepared.mounts.insert(normalized_path, child.id);
+        }
+        Ok(())
+    }
+    .await;
+    if let Err(error) = result {
+        prepared.cleanup.rollback(&api.volume_manager, &owner).await;
+        return Err(error);
+    }
+    Ok(prepared)
 }
 
 impl From<SandboxTimeoutAction> for models::SandboxOnTimeout {
@@ -892,16 +897,13 @@ impl ApiImpl {
         tokio::spawn(
             async move {
                 let sandbox_id = SandboxId::new();
-                let (
-                    PreparedVolumeMounts {
-                        drives: volume_drives,
-                        mounts: volume_mounts,
-                        volume_ids: reserved_volume_ids,
-                    },
-                    restored_volume_ids,
-                ) = if let Some(mounts) = explicit_volume_mounts {
+                let PreparedVolumeMounts {
+                    drives: volume_drives,
+                    mounts: volume_mounts,
+                    cleanup: volume_cleanup,
+                } = if let Some(mounts) = explicit_volume_mounts {
                     match prepare_volume_mounts(&api, sandbox_id, mounts.as_ref()).await {
-                        Ok(prepared) => (prepared, Vec::new()),
+                        Ok(prepared) => prepared,
                         Err(error) => {
                             let _ = response_tx.send(match error {
                                 ApiError::Conflict(_) => {
@@ -936,11 +938,9 @@ impl ApiImpl {
                     }
                 };
                 if response_tx.is_closed() {
-                    let _ = api
-                        .volume_manager
-                        .release_for(&sandbox_id.to_string(), &reserved_volume_ids)
+                    volume_cleanup
+                        .rollback(&api.volume_manager, &sandbox_id.to_string())
                         .await;
-                    cleanup_volume_ids(&api.volume_manager, &restored_volume_ids).await;
                     return;
                 }
                 // Attached drives take the first free slots, before volumes.
@@ -976,11 +976,9 @@ impl ApiImpl {
                         }
                     }
                     Err(err) => {
-                        let _ = api
-                            .volume_manager
-                            .release_for(&sandbox_id.to_string(), &reserved_volume_ids)
+                        volume_cleanup
+                            .rollback(&api.volume_manager, &sandbox_id.to_string())
                             .await;
-                        cleanup_volume_ids(&api.volume_manager, &restored_volume_ids).await;
                         // The custom extension rejected the start hook with a 4xx
                         // (start-resume for template-based creates).
                         if let Some(message) = hook_client_error_message(&err) {
@@ -1126,7 +1124,7 @@ impl Sandboxes<()> for ApiImpl {
                 let PreparedVolumeMounts {
                     drives: volume_drives,
                     mounts: volume_mounts,
-                    volume_ids: reserved_volume_ids,
+                    cleanup: volume_cleanup,
                 } = match prepare_volume_mounts(&api, sandbox_id, requested_volume_mounts.as_ref())
                     .await
                 {
@@ -1149,9 +1147,8 @@ impl Sandboxes<()> for ApiImpl {
                     }
                 };
                 if response_tx.is_closed() {
-                    let _ = api
-                        .volume_manager
-                        .release_for(&sandbox_id.to_string(), &reserved_volume_ids)
+                    volume_cleanup
+                        .rollback(&api.volume_manager, &sandbox_id.to_string())
                         .await;
                     return;
                 }
@@ -1201,9 +1198,8 @@ impl Sandboxes<()> for ApiImpl {
                         }
                     }
                     Err(err) => {
-                        let _ = api
-                            .volume_manager
-                            .release_for(&sandbox_id.to_string(), &reserved_volume_ids)
+                        volume_cleanup
+                            .rollback(&api.volume_manager, &sandbox_id.to_string())
                             .await;
                         let invalid_request = match &err {
                             OrchestratorError::SandboxOperationFailed { source, .. } => {

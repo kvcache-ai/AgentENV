@@ -9,10 +9,13 @@ use agentenv_http_server::apis::snapshots::*;
 use agentenv_http_server::models;
 
 use crate::repository::RepositoryError;
-use crate::snapshot::{SnapshotEntry, SnapshotId, SnapshotPlacement, SnapshotSourceKind};
+use crate::snapshot::{
+    SnapshotEntry, SnapshotId, SnapshotListCursor, SnapshotListFilter, SnapshotManager,
+    SnapshotPlacement, SnapshotSourceKind,
+};
 
 use super::error::ApiError;
-use super::pagination::PaginationCursor;
+use super::pagination::{Paginated, PaginationCursor};
 use super::ApiImpl;
 
 pub(super) fn snapshot_info_from_entry(entry: SnapshotEntry) -> models::SnapshotInfo {
@@ -44,6 +47,65 @@ fn system_time_from_unix_ms(unix_ms: i64) -> SystemTime {
     }
 }
 
+pub(super) fn parse_descending_snapshot_cursor(
+    token: Option<&str>,
+) -> Result<Option<SnapshotListCursor>, ApiError> {
+    let Some(token) = token else {
+        return Ok(None);
+    };
+    let cursor = PaginationCursor::<SnapshotId>::parse(token)
+        .map_err(|err| ApiError::bad_request(format!("invalid next token: {err}")))?;
+    if !cursor.is_descending() {
+        return Err(ApiError::bad_request(
+            "next token was issued for a different sort order",
+        ));
+    }
+    let dt = chrono::DateTime::<chrono::Utc>::from(cursor.time());
+    let ms = dt.timestamp_millis();
+    if dt.timestamp_subsec_nanos() % 1_000_000 == 0 {
+        Ok(Some(SnapshotListCursor {
+            created_at_unix_ms: ms,
+            snapshot_id: cursor.value().clone(),
+        }))
+    } else {
+        Ok(ms.checked_add(1).map(|next_ms| SnapshotListCursor {
+            created_at_unix_ms: next_ms,
+            snapshot_id: SnapshotId::max(),
+        }))
+    }
+}
+
+pub(super) async fn paginate_snapshot_metadata(
+    manager: &SnapshotManager,
+    mut filter: SnapshotListFilter,
+    cursor: Option<SnapshotListCursor>,
+    limit: Option<u32>,
+) -> anyhow::Result<Paginated<SnapshotEntry>> {
+    if matches!(limit, Some(0)) {
+        return Ok(Paginated {
+            items: Vec::new(),
+            next_token: None,
+        });
+    }
+    filter.cursor = cursor;
+    filter.limit = limit.and_then(|value| value.checked_add(1));
+    let mut items = manager.list_metadata(filter).await?;
+    let next_token = match limit.and_then(|value| usize::try_from(value).ok()) {
+        Some(limit) if items.len() > limit => {
+            items.truncate(limit);
+            items.last().map(|entry| {
+                PaginationCursor::new_descending(
+                    system_time_from_unix_ms(entry.created_at_unix_ms),
+                    entry.id.clone(),
+                )
+                .encode()
+            })
+        }
+        _ => None,
+    };
+    Ok(Paginated { items, next_token })
+}
+
 #[async_trait]
 impl Snapshots<()> for ApiImpl {
     type Claims = super::Claims;
@@ -56,22 +118,13 @@ impl Snapshots<()> for ApiImpl {
         _claims: &Self::Claims,
         query_params: &models::SnapshotsGetQueryParams,
     ) -> Result<SnapshotsGetResponse, ()> {
-        let cursor = match query_params.next_token.as_deref() {
-            Some(token) => match PaginationCursor::<SnapshotId>::parse(token) {
-                Ok(cursor) if cursor.is_descending() => cursor,
-                Ok(_) => {
-                    return Ok(SnapshotsGetResponse::Status400_BadRequest(
-                        ApiError::bad_request("next token was issued for a different sort order")
-                            .into_model(),
-                    ));
-                }
-                Err(err) => {
-                    return Ok(SnapshotsGetResponse::Status400_BadRequest(
-                        ApiError::bad_request(format!("invalid next token: {err}")).into_model(),
-                    ));
-                }
-            },
-            None => PaginationCursor::new_descending(SystemTime::now(), SnapshotId::max()),
+        let cursor = match parse_descending_snapshot_cursor(query_params.next_token.as_deref()) {
+            Ok(cursor) => cursor,
+            Err(error) => {
+                return Ok(SnapshotsGetResponse::Status400_BadRequest(
+                    error.into_model(),
+                ));
+            }
         };
 
         let server_error = |err: &anyhow::Error| match ApiError::from_reusable_snapshot_manager(err)
@@ -89,36 +142,20 @@ impl Snapshots<()> for ApiImpl {
                 .map_or(unqualified, |(name, _)| name)
                 .to_owned()
         });
-        let summaries = match self
-            .snapshot_manager
-            .list_metadata(crate::snapshot::SnapshotListFilter::sandbox_snapshots(
+        let page = match paginate_snapshot_metadata(
+            &self.snapshot_manager,
+            SnapshotListFilter::sandbox_snapshots(
                 query_params.sandbox_id.clone(),
                 snapshot_name_filter,
-            ))
-            .await
+            ),
+            cursor,
+            query_params.limit,
+        )
+        .await
         {
-            Ok(summaries) => summaries,
+            Ok(page) => page,
             Err(err) => return Ok(server_error(&err)),
         };
-
-        let page = cursor.paginate_sorted(
-            summaries,
-            query_params.limit,
-            |record, cursor| {
-                PaginationCursor::compare_desc(
-                    system_time_from_unix_ms(record.created_at_unix_ms),
-                    &record.id,
-                    cursor.time(),
-                    cursor.value(),
-                )
-            },
-            |record| {
-                PaginationCursor::new_descending(
-                    system_time_from_unix_ms(record.created_at_unix_ms),
-                    record.id.clone(),
-                )
-            },
-        );
 
         Ok(
             SnapshotsGetResponse::Status200_SuccessfullyReturnedSnapshots {

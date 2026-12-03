@@ -1,4 +1,11 @@
-use super::SnapshotSourceKind;
+use super::{SnapshotId, SnapshotSourceKind};
+
+/// Descending keyset cursor (`created_at DESC, snapshot_id ASC`) for snapshot listing.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct SnapshotListCursor {
+    pub created_at_unix_ms: i64,
+    pub snapshot_id: SnapshotId,
+}
 
 /// Snapshot record list filter.
 ///
@@ -16,6 +23,9 @@ pub struct SnapshotListFilter {
     pub source_sandbox_id: Option<String>,
     /// Restrict results to records with these source kinds.
     pub sources: Option<Vec<SnapshotSourceKind>>,
+    /// Optional exclusive keyset cursor returning rows strictly after `(created_at DESC, snapshot_id ASC)`.
+    #[serde(default)]
+    pub cursor: Option<SnapshotListCursor>,
     /// Optional maximum number of rows returned.
     #[serde(default)]
     pub limit: Option<u32>,

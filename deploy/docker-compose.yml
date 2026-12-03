@@ -8,8 +8,8 @@ x-agentenv-base: &agentenv-base
   environment: &agentenv-environment
     AENV_API_KEY:
     AENV_CONFIG_PATH: /workspace/config/default.toml
-    AENV_DATABASE_BACKEND: postgres
-    AENV_DATABASE_POSTGRES_URL: postgresql://agentenv:agentenv@postgres:5432/agentenv
+    AENV_DATABASE_URL: postgresql://agentenv:agentenv@postgres:5432/agentenv
+    AENV_SNAPSHOT_GC_ENABLED: ${AENV_SNAPSHOT_GC_ENABLED:-true}
     AENV_VIRTUALIZATION_MODE: ${AENV_VIRTUALIZATION_MODE:-kvm}
     API_ADDR: 0.0.0.0:8000
     AENV_UBLK_DAEMON_BINARY_PATH: /usr/local/bin/uvm-ublk-daemon
@@ -57,7 +57,7 @@ services:
       dockerfile: deploy/docker/Dockerfile.agentenv
       args:
         APT_MIRROR_BASE: ${APT_MIRROR_BASE:-}
-    entrypoint: ["/usr/local/bin/aenv-metadata"]
+    entrypoint: ["/server"]
     command: ["db", "migrate"]
     working_dir: /workspace
     depends_on:

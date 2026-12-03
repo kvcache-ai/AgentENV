@@ -6,7 +6,7 @@ pub(crate) mod image;
 pub(crate) mod network;
 use anyhow::{anyhow, bail, Context, Result};
 use confique::{Config, Layer};
-pub use database::{DatabaseBackend, DatabaseConfig, MetadataStoreConfig};
+pub use database::{DatabaseConfig, MetadataStoreConfig};
 pub use image::{
     ImageCacheConfig, ImageConfig, ImageRemoteBlocksCacheConfig, ImageResolverConfig,
     ResolvedImageCacheConfig, ResolvedImageCacheGcConfig,
@@ -1558,7 +1558,7 @@ impl ConfigManager {
     }
 
     /// Loads and path-normalizes [`AppConfig`] without running node-runtime validation
-    /// so standalone daemons (such as `aenv-metadata serve`) can share a node config file.
+    /// so administrative subcommands (such as `server metadata serve`) can share a node config file.
     pub fn load_unvalidated(explicit_path: Option<&Path>) -> Result<AppConfig> {
         let (path, required) = match explicit_path {
             Some(path) => (path.to_path_buf(), true),
@@ -1789,57 +1789,56 @@ mod tests {
         let workspace = Path::new(env!("CARGO_MANIFEST_DIR"));
         ConfigManager::new_from_path(&workspace.join("config/default.toml"))?;
 
-        // `[database]` accepts each distinct mode and rejects conflicting combinations.
-        let check = |meta: Option<&str>,
-                     backend: DatabaseBackend,
-                     pg: Option<&str>,
-                     sqlite: Option<&str>|
-         -> Result<DatabaseConfig> {
+        // `[database].url` routes SQLite, PostgreSQL, and remote metadata URLs cleanly.
+        let check = |raw: &str| -> Result<DatabaseConfig> {
             let mut db = DatabaseConfig {
-                meta_address: meta.map(str::to_owned),
-                backend,
-                postgres_url: pg.map(str::to_owned),
-                ..DatabaseConfig::default()
+                url: raw.to_owned(),
             };
-            if let Some(path) = sqlite {
-                db.sqlite_path = PathBuf::from(path);
-            }
             db.normalize(Path::new("/var/lib/aenv"), Path::new("/etc/aenv"))?;
             db.validate()?;
             Ok(db)
         };
-        let (sq, pg) = (DatabaseBackend::Sqlite, DatabaseBackend::Postgres);
-        let url = Some("postgresql://a@db/a");
         assert_eq!(
-            check(None, sq, None, None)?.embedded_sqlite_path(),
+            check("")?.embedded_sqlite_path(),
             Some(Path::new("/var/lib/aenv/metadata.sqlite3"))
         );
         assert_eq!(
-            check(None, pg, Some(" postgresql://a@db/a "), None)?
-                .postgres_url
-                .as_deref(),
-            url
+            check("   ")?.embedded_sqlite_path(),
+            Some(Path::new("/var/lib/aenv/metadata.sqlite3"))
         );
         assert_eq!(
-            check(Some(" agentenv-metadata:9230 "), sq, None, None)?
-                .meta_address
-                .as_deref(),
-            Some("agentenv-metadata:9230")
+            check("sqlite://nested/meta.sqlite3")?.embedded_sqlite_path(),
+            Some(Path::new("/etc/aenv/nested/meta.sqlite3"))
         );
-        let remote_db = check(Some("agentenv-metadata:9230"), sq, None, None)?;
+        assert_eq!(
+            check("sqlite:///tmp/meta.sqlite3")?.embedded_sqlite_path(),
+            Some(Path::new("/tmp/meta.sqlite3"))
+        );
+        let pg_db = check(" postgresql://agentenv:super-secret@db/a ")?;
+        assert!(matches!(
+            pg_db.store_config()?,
+            MetadataStoreConfig::Embedded(agentenv_metadata::DatabaseConfig::Postgres { url })
+                if url == "postgresql://agentenv:super-secret@db/a"
+        ));
+        assert!(!format!("{pg_db:?}").contains("super-secret"));
+        let remote_db = check(" http://agentenv-metadata:9230/ ")?;
         assert!(matches!(
             remote_db.store_config()?,
-            MetadataStoreConfig::Remote { address } if address == "agentenv-metadata:9230"
+            MetadataStoreConfig::Remote { address } if address == "http://agentenv-metadata:9230"
+        ));
+        assert!(matches!(
+            check("https://meta.example.internal:9230")?.store_config()?,
+            MetadataStoreConfig::Remote { address } if address == "https://meta.example.internal:9230"
         ));
 
-        // `ConfigManager::load_unvalidated` skips node `[database]` mutual-exclusion checks
+        // `ConfigManager::load_unvalidated` skips node-runtime validation
         // while still normalizing paths and synthesizing default POSIX storage.
         let temp = tempdir()?;
         let node_cfg = temp.path().join("node.toml");
         std::fs::write(
             &node_cfg,
             "home_path = \"./state\"\n\
-             [database]\nmeta_address = \"agentenv-metadata:9230\"\nbackend = \"postgres\"\n\
+             [database]\nurl = \"http://agentenv-metadata:9230\"\n\
              [backend.posix_fs]\nsnapshot_store = \"$AENV_HOME/store\"\n",
         )?;
         let storage_cfg = ConfigManager::load_unvalidated_with_env(&node_cfg, true, None)?;
@@ -1872,22 +1871,14 @@ mod tests {
         )?;
         assert!(ConfigManager::load_unvalidated_with_env(&bad_snapshot_cfg, true, None).is_err());
 
-        assert_eq!(check(Some("  "), sq, None, None)?.meta_address, None);
-        for (m, b, p, s) in [
-            (Some("127.0.0.1:9230"), sq, url, None),
-            (Some("127.0.0.1:9230"), pg, None, None),
-            (
-                Some("127.0.0.1:9230"),
-                sq,
-                None,
-                Some("/tmp/custom.sqlite3"),
-            ),
-            (None, sq, url, None),
-            (None, pg, None, None),
-            (None, pg, Some("http://db/a"), None),
-            (None, pg, url, Some("/tmp/custom.sqlite3")),
+        for invalid in [
+            "sqlite://",
+            "agentenv-metadata:9230",
+            "mysql://db/a",
+            "postgresql:///no-host",
+            "http://",
         ] {
-            assert!(check(m, b, p, s).is_err());
+            assert!(check(invalid).is_err(), "expected error for {invalid:?}");
         }
         Ok(())
     }

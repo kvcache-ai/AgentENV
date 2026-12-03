@@ -301,7 +301,7 @@ direct_decompress = true
 [snapshot.gc]
 # Periodically reclaim retired snapshots and unreferenced shared layers in the
 # background on processes hosting an embedded metadata server (single-node
-# server, direct-PostgreSQL nodes, or standalone `aenv-metadata serve`).
+# server, direct-PostgreSQL nodes, or standalone `server metadata serve`).
 # Multi-node PostgreSQL deployments coordinate via a PostgreSQL advisory lock.
 enabled = false
 # Seconds between background GC sweeps (300 = 5 minutes).
@@ -311,14 +311,11 @@ batch_limit = 64
 
 [database]
 # Unified metadata catalog (snapshots, templates, build jobs, volumes,
-# published images, image tags, shared layers, and GC pins) backed by SQLite
-# (single-node default) or shared PostgreSQL / standalone aenv-metadata service
-# when multiple nodes share a repository. SQLite, PostgreSQL, and meta_address
-# modes are mutually exclusive.
-backend = "sqlite"
-sqlite_path = "$AENV_HOME/metadata.sqlite3"
-# postgres_url = "postgresql://agentenv@localhost/agentenv"
-# meta_address = "127.0.0.1:9230"
+# published images, image tags, shared layers, and GC pins):
+# - sqlite://<path> (default): embedded SQLite for single-node deployments
+# - postgres://... or postgresql://...: direct PostgreSQL for multi-node deployments
+# - http://... or https://...: standalone `server metadata serve` endpoint
+url = "sqlite://$AENV_HOME/metadata.sqlite3"
 
 # POSIX storage defaults under AENV_HOME. Set this for a shared or independent
 # snapshot filesystem.
