@@ -319,6 +319,44 @@ func TestGatewayLeavesDataPlaneAuthorizationToRuntime(t *testing.T) {
 	}
 }
 
+func TestGatewayReturnsLabelAffinitySchedulingError(t *testing.T) {
+	const message = "no eligible nodes match label affinity"
+	for _, path := range []string{"/sandboxes", "/v2/sandboxes", "/sandboxes-cold"} {
+		t.Run(path, func(t *testing.T) {
+			upstreamCalls := 0
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				upstreamCalls++
+				w.WriteHeader(http.StatusCreated)
+			}))
+			defer upstream.Close()
+			scheduleCalls := 0
+			server := newTestServer(t, stubSchedulerClient{
+				scheduleFunc: func(_ context.Context, req *schedulerv1.ScheduleRequest, _ ...grpc.CallOption) (*schedulerv1.ScheduleResponse, error) {
+					scheduleCalls++
+					metadata := req.GetHint().GetNewSandbox().GetMetadata()
+					if path == "/sandboxes-cold" {
+						metadata = req.GetHint().GetNewColdSandbox().GetMetadata()
+					}
+					if metadata["pool"] != "gpu" {
+						t.Fatalf("scheduling metadata = %v; want pool=gpu", metadata)
+					}
+					return &schedulerv1.ScheduleResponse{Node: &schedulerv1.Node{NodeId: "fallback", Endpoint: upstream.URL}},
+						status.Error(codes.Unavailable, message)
+				},
+			}, time.Second, 1024)
+			response := httptest.NewRecorder()
+			request := httptest.NewRequest(http.MethodPost, path, strings.NewReader(`{"metadata":{"pool":"gpu"}}`))
+			authenticatedTestHandler(server).ServeHTTP(response, request)
+			if response.Code != http.StatusServiceUnavailable || strings.TrimSpace(response.Body.String()) != message {
+				t.Fatalf("response = %d %q; want 503 with affinity error", response.Code, response.Body.String())
+			}
+			if scheduleCalls != 1 || upstreamCalls != 0 {
+				t.Fatalf("schedule calls = %d, upstream calls = %d; want 1, 0", scheduleCalls, upstreamCalls)
+			}
+		})
+	}
+}
+
 func TestGatewayRejectsIncompleteProxyRouteBeforeScheduling(t *testing.T) {
 	scheduleCalls := 0
 	server := newTestServer(t, stubSchedulerClient{
