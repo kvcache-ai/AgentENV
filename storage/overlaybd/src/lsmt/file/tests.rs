@@ -2338,6 +2338,46 @@ async fn test_close_seal_and_reopen_returns_readable_lower() {
 }
 
 #[tokio::test]
+async fn test_close_seal_onto_lowers_reuses_the_sealed_index() {
+    let temp_dir = TempDir::new().unwrap();
+    let vsize = 64 * 1024;
+    let lower: Arc<dyn VirtualFile> =
+        create_sealed_layer(&temp_dir, "lower", vsize, &[(0, 0x11), (4096, 0x22)]).await;
+    let lower_stack = open_files_ro(std::slice::from_ref(&lower)).await.unwrap();
+    let (data, index, upper) = create_lsmt_env(&temp_dir, vsize).await;
+    upper.write_at(0, &[0x33; 4096]).await.unwrap();
+    drop(upper);
+
+    let index_offset = data.size().await.unwrap();
+    let data_without_index_reads =
+        Arc::new(FailingIndexReadFile::new(data.clone(), index_offset, 1));
+    let upper = open_file_rw(data_without_index_reads, Some(index))
+        .await
+        .unwrap();
+    let upper = stack_files(&upper, &lower_stack, false).await.unwrap();
+    let (restacked, _) = upper.close_seal_onto_lowers().await.unwrap();
+
+    assert_eq!(restacked.read_at(0, 4096).await.unwrap(), &[0x33; 4096][..]);
+    assert_eq!(
+        restacked.read_at(4096, 4096).await.unwrap(),
+        &[0x22; 4096][..]
+    );
+    let reopened = open_files_ro(&[lower, data]).await.unwrap();
+    assert_eq!(
+        restacked.index_view().unwrap().mappings(),
+        reopened.index_view().unwrap().mappings()
+    );
+    assert_eq!(
+        PremergedIndexCacheKey::from_metadata(&restacked.metadata)
+            .unwrap()
+            .digest,
+        PremergedIndexCacheKey::from_metadata(&reopened.metadata)
+            .unwrap()
+            .digest,
+    );
+}
+
+#[tokio::test]
 async fn test_close_seal_onto_lowers_keeps_metadata_whole_or_empty() {
     let vsize = 64 * 1024u64;
     let lower_dir = TempDir::new().unwrap();
