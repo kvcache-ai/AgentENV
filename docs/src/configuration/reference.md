@@ -445,7 +445,7 @@ Snapshot storage/build configuration.
 | Key | Type | Default | Description |
 |-----|------|---------|-------------|
 | `local_root` | string | `"$AENV_HOME/snapshots"` | Manager-owned node-local snapshot artifact/cache root. Relative explicit paths are resolved against the config file directory. |
-| `local_cache_path` | string | unset | Deprecated `v0.2.6` alias for `local_root`. Honored when `local_root` is left at its default. |
+| `local_cache_path` | string | unset | Deprecated pre-0.3.0 alias for `local_root`. Honored when `local_root` is left at its default. |
 | `max_local_artifact_bytes` | integer | unset | Node-wide soft admission limit for retained snapshot artifacts, excluding cache. Counts allocated bytes once per inode. Capture requests scan before pausing the VM and reuse a successful result for 60 seconds; concurrent requests share the check. In-flight captures and the reuse window can exceed the limit. Failed scans also remain cached until the next check. Does not reserve capacity or block pause/resume. |
 | `repository_backend` | string | `"posix_fs"` | Snapshot repository backend. Supported values: `"posix_fs"` and `"oss"` |
 | `p2p_enabled` | boolean | `true` | When enabled, the snapshot manager publishes committed snapshots to the P2P transport and attempts to resolve from it before falling back to the repository backend. |

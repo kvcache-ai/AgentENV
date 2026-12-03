@@ -37,7 +37,7 @@ dependencies = [
 
 [[package]]
 name = "aenv"
-version = "0.3.0-rc.1"
+version = "0.3.0-beta.1"
 dependencies = [
  "anyhow",
  "bytes",
@@ -109,7 +109,7 @@ dependencies = [
 
 [[package]]
 name = "agentenv"
-version = "0.3.0-rc.1"
+version = "0.3.0-beta.1"
 dependencies = [
  "agentenv-domain",
  "agentenv-metadata",

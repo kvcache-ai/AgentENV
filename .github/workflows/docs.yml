@@ -147,17 +147,21 @@ jobs:
                 > versions.json.tmp
               mv versions.json.tmp versions.json
 
-              # Only promote this build to /latest/ if it is the highest known
-              # version. This lets maintainers rebuild an older tag (e.g. via
-              # workflow_dispatch with a "ref" input) to pick up a docs-only
-              # fix without accidentally rolling /latest/ back to stale content.
-              newest_version="$(jq -r '.versions[].version' versions.json | sort -V | tail -n1)"
-              if [[ "$newest_version" == "$VERSION" ]]; then
-                rm -rf latest
-                mkdir -p latest
-                cp -a "$book_output"/. latest/
+              # Only promote stable (non-prerelease) releases to /latest/, and
+              # only when this tag is the highest known stable version. This
+              # keeps /latest/ pinned to the latest stable release when publishing
+              # prerelease tags or rebuilding older stable tags.
+              if [[ "$VERSION" == *-* ]]; then
+                echo "Skipping /latest/ update: ${VERSION} is a prerelease."
               else
-                echo "Skipping /latest/ update: ${VERSION} is not the newest known version (${newest_version})."
+                newest_version="$(jq -r '.versions[].version | select(contains("-") | not)' versions.json | sort -V | tail -n1)"
+                if [[ "$newest_version" == "$VERSION" ]]; then
+                  rm -rf latest
+                  mkdir -p latest
+                  cp -a "$book_output"/. latest/
+                else
+                  echo "Skipping /latest/ update: ${VERSION} is not the newest known stable version (${newest_version})."
+                fi
               fi
             fi
 
