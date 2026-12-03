@@ -1,3 +1,4 @@
+use std::future::IntoFuture;
 use std::process::ExitCode;
 use std::sync::{Arc, RwLock};
 
@@ -22,6 +23,8 @@ use tracing::{info, warn};
 mod admin;
 #[path = "server/recovery.rs"]
 mod recovery;
+#[path = "server/shutdown.rs"]
+mod shutdown;
 
 #[global_allocator]
 static ALLOC: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
@@ -258,8 +261,9 @@ async fn run_node(config: &AppConfig, meta: agentenv_metadata::MetaClient) -> an
 
     // When a termination signal arrives, stop reporting and shut down sandboxes
     // so long-lived sandbox proxy connections close and axum's graceful drain
-    // can finish. Host-level daemons (pool, ublk, P2P) tear down only after
-    // axum::serve exits (and unconditionally even on early serve errors).
+    // can finish. Host-level daemons (pool, ublk, P2P) tear down after
+    // axum::serve exits or its drain reaches the limit in `shutdown::run` (and
+    // unconditionally even on early serve errors).
     let signal_stop = tokio::spawn(async move {
         if signal_rx.await.is_ok() {
             if let Some(mut handle) = reporter_on_signal.lock().await.take() {
@@ -275,14 +279,14 @@ async fn run_node(config: &AppConfig, meta: agentenv_metadata::MetaClient) -> an
         }
     });
 
-    let serve_result = axum::serve(listener, app)
+    let server = axum::serve(listener, app)
         .with_graceful_shutdown(async move {
             shutdown_signal().await;
             let _ = signal_tx.send(());
         })
-        .await;
+        .into_future();
 
-    let _ = signal_stop.await;
+    let serve_result = shutdown::run(server, signal_stop).await;
     // Ensure reporter and orchestrator shut down even if axum::serve returned
     // an error before a termination signal fired.
     if let Some(mut handle) = reporter.lock().await.take() {
