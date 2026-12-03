@@ -5,7 +5,7 @@ use std::process::ExitCode;
 use agentenv::cfg::ConfigManager;
 use agentenv::migration::{import_from_config, parse_snapshot_ids, ImportOptions};
 use agentenv::snapshot::tool::image_export::SnapshotImageService;
-use agentenv::snapshot::{open_metadata, SnapshotId};
+use agentenv::snapshot::{open_metadata, open_metadata_read_only, SnapshotId};
 use clap::{Parser, Subcommand};
 use serde_json::{json, Value};
 
@@ -90,7 +90,15 @@ async fn main() -> ExitCode {
 async fn run(cli: Cli) -> anyhow::Result<(Value, ExitCode)> {
     let config = ConfigManager::load_unvalidated(cli.config.as_deref())?;
     config.database.validate()?;
-    let meta = open_metadata(&config).await?;
+    let meta = if matches!(
+        &cli.command,
+        Command::Import { dry_run: true, .. }
+            | Command::Image(ImageCommand::Info { .. } | ImageCommand::BuildImageConfig { .. })
+    ) {
+        open_metadata_read_only(&config).await?
+    } else {
+        open_metadata(&config).await?
+    };
     let result = async {
         match cli.command {
             Command::Gc { limit } => Ok((

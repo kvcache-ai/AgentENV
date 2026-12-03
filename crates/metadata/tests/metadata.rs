@@ -814,6 +814,36 @@ async fn exercise_unified_resources(client: &MetaClient, database: &DatabaseConf
             .await,
         Err(MetaError::VolumeReserved { owner, .. }) if owner == "sbx-1"
     ));
+    // Inheriting layers from an exclusively reserved source fails in SQL;
+    // owner-authorized clones that pass explicit layers still succeed.
+    assert!(matches!(
+        client
+            .create_volume(
+                VolumeRecord {
+                    id: format!("vol_race_{vol_suffix}"),
+                    name: format!("race-{vol_suffix}"),
+                    backing_layers: Vec::new(),
+                    ..user_vol.clone()
+                },
+                Some(user_vol.id.clone()),
+                Vec::new(),
+            )
+            .await,
+        Err(MetaError::VolumeReserved { owner, .. }) if owner == "sbx-1"
+    ));
+    let owner_fork = client
+        .create_volume(
+            VolumeRecord {
+                id: format!("vol_fork_{vol_suffix}"),
+                name: format!("fork-{vol_suffix}"),
+                ..user_vol.clone()
+            },
+            Some(user_vol.id.clone()),
+            Vec::new(),
+        )
+        .await?;
+    assert_eq!(owner_fork.backing_layers, user_vol.backing_layers);
+    client.delete_volume(owner_fork.id).await?;
     client
         .update_volume_lease(
             user_vol.id.clone(),

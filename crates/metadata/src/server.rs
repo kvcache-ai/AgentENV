@@ -19,12 +19,26 @@ pub struct MetaServer {
 
 impl MetaServer {
     pub async fn open(config: &DatabaseConfig) -> anyhow::Result<Self> {
+        Self::open_with_mode(config, false).await
+    }
+
+    /// Opens metadata without mutating SQLite files (no file creation or WAL
+    /// journal-mode switch), for read-only inspection such as `import --dry-run`.
+    pub async fn open_read_only(config: &DatabaseConfig) -> anyhow::Result<Self> {
+        Self::open_with_mode(config, true).await
+    }
+
+    async fn open_with_mode(config: &DatabaseConfig, read_only: bool) -> anyhow::Result<Self> {
         // Inspect SQLite read-only first so missing/uninitialized files are never
-        // created on disk when callers (such as `import --dry-run`) open metadata.
+        // created on disk when callers open metadata.
         if matches!(config, DatabaseConfig::Sqlite { .. }) {
             config.status().await?.ensure_ready()?;
         }
-        let database = config.open().await?;
+        let database = if read_only {
+            config.open_read_only().await?
+        } else {
+            config.open().await?
+        };
         let ready = database
             .migration_status()
             .await

@@ -147,7 +147,7 @@ impl MetaServer {
                 let Some(row) = tx
                     .fetch_optional(
                         Sql::new(
-                            "SELECT status, backing_layers_json FROM volumes WHERE volume_id = $1",
+                            "SELECT status, backing_layers_json, reserved_by FROM volumes WHERE volume_id = $1",
                         )
                         .for_share()
                         .bind(source_id),
@@ -159,12 +159,21 @@ impl MetaServer {
                         lookup: source_id.to_owned(),
                     });
                 };
-                if row.get::<String>(0)? != VolumeStatus::Ready.as_str() {
-                    return Err(MetaError::unavailable(format!(
-                        "source volume '{source_id}' is not ready"
-                    )));
+                let status = VolumeStatus::parse(&row.get::<String>(0)?)
+                    .map_err(|e| MetaError::backend("decode source volume status", e))?;
+                if status != VolumeStatus::Ready {
+                    return Err(MetaError::VolumeNotReady {
+                        id: source_id.to_owned(),
+                        status,
+                    });
                 }
                 if backing_layers.is_empty() {
+                    if let Some(owner) = row.get::<Option<String>>(2)? {
+                        return Err(MetaError::VolumeReserved {
+                            id: source_id.to_owned(),
+                            owner,
+                        });
+                    }
                     backing_layers = serde_json::from_str(&row.get::<String>(1)?)
                         .map_err(|e| MetaError::backend("decode source volume layers", e))?;
                 }
