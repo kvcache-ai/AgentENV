@@ -432,7 +432,8 @@ async fn devices_serve_identical_data_in_every_mode() {
         exercise_device(&fixture, &ctrl_ring, name, true, IO_ENGINE_LIBAIO, mode).await;
     }
     // With decompression workers, overlapping reads of the compressed layer
-    // are decoded on the pool. The pool is process-wide, so this comes last.
+    // are decoded on the pool; in zero-copy mode the workers also copy the
+    // data into the request. The pool is process-wide, so this comes last.
     overlaybd::zfile::configure_decompress_workers(2);
     exercise_device(&fixture, &ctrl_ring, "copy-workers", false, 0, hybrid).await;
     exercise_device(&fixture, &ctrl_ring, "zero-copy-workers", true, 0, hybrid).await;

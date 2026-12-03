@@ -45,6 +45,12 @@ pub trait FileReader {
         offset: u64,
         len: usize,
     ) -> impl Future<Output = Result<Bytes>> + 'a;
+
+    /// Whether a future reading through this reader stays on the thread
+    /// that created it until it completes or is dropped.
+    fn thread_bound(&self) -> bool {
+        false
+    }
 }
 
 /// Writes bytes into a [`VirtualFile`]. Mirrors [`FileReader`] for the write
@@ -118,6 +124,11 @@ impl<'c> FileReader for CtxRead<'c> {
         len: usize,
     ) -> impl Future<Output = Result<Bytes>> + 'a {
         file.read_at_with_ctx(self.ctx, offset, len)
+    }
+
+    /// The [`IoCtx`] borrows a ring that never leaves its thread.
+    fn thread_bound(&self) -> bool {
+        true
     }
 }
 

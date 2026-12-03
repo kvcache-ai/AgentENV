@@ -229,6 +229,12 @@ impl LocalFile {
         self.inner.write_at_sync_pwrite(offset, buf)
     }
 
+    /// Fill `dst` from `offset` if the page cache holds all of it, without
+    /// waiting for the disk; see [`sys::read_cached`].
+    pub(crate) fn read_cached(&self, offset: u64, dst: &mut [u8]) -> bool {
+        sys::read_cached(self.inner.file.as_fd(), offset, dst)
+    }
+
     /// Cheap handle clone sharing the underlying file descriptor and state.
     pub(crate) fn clone_handle(&self) -> Self {
         Self {

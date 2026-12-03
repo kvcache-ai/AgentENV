@@ -5,6 +5,7 @@ use std::cell::OnceCell;
 use std::ops::Range;
 use std::rc::Rc;
 
+use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::fs::FileExt;
 use storage_util::io_ring::{AsyncIoRing, BounceBudget, RegisteredBuf, RegisteredBufCopy};
 
@@ -22,7 +23,8 @@ pub struct ZeroCopyQueue {
 /// in turn waits for a lock the read holds.
 ///
 /// Together they match the 4 MiB a copy-mode queue pins for its slots, and
-/// are held only while such I/O is in flight.
+/// are held only while such I/O is in flight. ZFile layers do not use them:
+/// they copy decoded data into the request a batch at a time.
 const BOUNCE_BUDGET_BYTES: u32 = 2 * 1024 * 1024;
 
 impl ZeroCopyQueue {
@@ -189,6 +191,15 @@ impl RegisteredBufCopy for AutoRegBuffer {
             .queue
             .cdev
             .read_exact_at(dst, self.user_copy_pos(buf_offset))
+    }
+
+    /// The kernel serves user copy on the char device to any thread, for as
+    /// long as the request is in flight.
+    fn copy_in_file(&self, buf_offset: u64) -> Option<(RawFd, u64)> {
+        Some((
+            self.inner.queue.cdev.as_raw_fd(),
+            self.user_copy_pos(buf_offset),
+        ))
     }
 
     fn read_bounce(&self) -> &BounceBudget {

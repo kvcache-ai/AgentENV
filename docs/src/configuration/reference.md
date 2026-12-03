@@ -629,7 +629,7 @@ OverlayBD configuration for ublk. Legacy `enabled` and `device_type` keys are ig
 | `p2p_lookup_timeout_ms` | integer | `300` | Timeout for one foreground Overlaybd descriptor lookup through the localhost P2P HTTP facade. Timeout is treated as a cacheable miss. |
 | `p2p_fetch_range_timeout_ms` | integer | `2000` | Timeout for one foreground Overlaybd range fetch through the localhost P2P HTTP facade before falling back to the origin registry. |
 | `upper_direct_io` | boolean | `false` | Open writable OverlayBD `upper.data` files with `O_DIRECT` (paired with chunked preallocation on hybrid uppers) to avoid host page-cache writeback stalls and io_uring worker-thread offload. Written as `upperDirectIo` into generated overlaybd global configs. |
-| `decompress_workers` | integer | `0` | Shared daemon worker threads for offloading ZFile (LZ4/ZSTD) decompression off ublk queue threads (`0` decodes inline on the queue thread). Written as `decompressWorkers` into generated overlaybd global configs. |
+| `decompress_workers` | integer | `0` | Shared daemon worker threads for offloading ZFile (LZ4/ZSTD) decompression off ublk queue threads (`0` decodes inline on the queue thread). A read that is the only one in flight on its queue thread decodes inline when it is under 512 KiB, since waking workers would cost more than it saves; a larger one hands its batches to the workers and its queue thread decodes alongside them. For local layer files the workers read the compressed batches themselves. Written as `decompressWorkers` into generated overlaybd global configs. |
 
 Environment variable overrides:
 

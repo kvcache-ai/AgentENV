@@ -23,6 +23,14 @@ pub trait RegisteredBufCopy {
     /// Fill `dst` from the buffer, starting `buf_offset` bytes in.
     fn copy_out(&self, buf_offset: u64, dst: &mut [u8]) -> std::io::Result<()>;
 
+    /// A file descriptor and the position at which a plain `pwrite` stores
+    /// data `buf_offset` bytes into the buffer, from any thread. `None` if
+    /// only [`copy_in`](Self::copy_in) reaches the buffer.
+    fn copy_in_file(&self, buf_offset: u64) -> Option<(RawFd, u64)> {
+        let _ = buf_offset;
+        None
+    }
+
     /// Bounds the memory staged for reads that cannot go straight into the
     /// buffer.
     fn read_bounce(&self) -> &BounceBudget;
@@ -169,6 +177,20 @@ impl<'a> RegisteredBuf<'a> {
         self.copy.copy_in(self.offset, src)
     }
 
+    /// A handle that copies into this window from another thread, if the
+    /// buffer can be reached that way.
+    ///
+    /// The handle holds the owner's file descriptor by number, so it must not
+    /// be used once this window's borrow has ended.
+    pub fn remote_writer(self) -> Option<RegisteredBufWriter> {
+        let (fd, pos) = self.copy.copy_in_file(self.offset)?;
+        Some(RegisteredBufWriter {
+            fd,
+            pos,
+            len: self.len,
+        })
+    }
+
     /// Staging memory as long as this window, for data that has to pass
     /// through userspace before [`copy_from`](Self::copy_from).
     pub async fn bounce(self) -> BounceBuf<'a> {
@@ -181,6 +203,54 @@ impl<'a> RegisteredBuf<'a> {
         let mut bounce = self.copy.write_bounce().alloc(self.len).await;
         self.copy.copy_out(self.offset, &mut bounce)?;
         Ok(bounce)
+    }
+}
+
+/// Copies into a window of a registered buffer from any thread; see
+/// [`RegisteredBuf::remote_writer`].
+#[derive(Clone, Copy)]
+pub struct RegisteredBufWriter {
+    fd: RawFd,
+    pos: u64,
+    len: usize,
+}
+
+impl RegisteredBufWriter {
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// Copy `src`, which must be exactly as long as the window, into it.
+    pub fn write_all(&self, src: &[u8]) -> std::io::Result<()> {
+        assert_eq!(src.len(), self.len, "source does not match window length");
+        let mut done = 0;
+        while done < src.len() {
+            let rest = &src[done..];
+            // SAFETY: `rest` is initialized memory of `rest.len()` bytes.
+            let n = unsafe {
+                libc::pwrite(
+                    self.fd,
+                    rest.as_ptr().cast(),
+                    rest.len(),
+                    (self.pos + done as u64) as libc::off_t,
+                )
+            };
+            match n {
+                n if n > 0 => done += n as usize,
+                0 => return Err(std::io::ErrorKind::WriteZero.into()),
+                _ => {
+                    let err = std::io::Error::last_os_error();
+                    if err.kind() != std::io::ErrorKind::Interrupted {
+                        return Err(err);
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 }
 
