@@ -97,7 +97,7 @@ implementation rather than after mistakes.
   and `RepositoryRuntimeResolver`. All snapshots, ready templates, build jobs,
   volumes, published images, image tags, shared managed layers, and GC pins live
   exclusively in SQL; runtime nodes never read pre-0.3.0 file-catalog documents. Legacy repositories are migrated offline via
-  `aenv-snapshot import --all`, and node-local `pins.db` + SQL `gc_pins`
+  `server snapshot import --all`, and node-local `pins.db` + SQL `gc_pins`
   protect Distributed snapshots during restore and export.
 - **Snapshot/template:** A committed checkpoint contains VM state and references
   to memory, rootfs, attached-drive, and volume layers. Capture leaves the source
@@ -217,7 +217,7 @@ Reuse shared helpers: `src/local_store.rs` (`LocalKvStore`, explicit
 - **Registries:** Use configured `regctl` and `ImageResolver`. Preserve lazy reads
   for OverlayBD-native images. Private registries use the runtime user's Docker
   credentials. Preserve OSS object-storage/source-registry publication policies;
-  `aenv-snapshot-image` exports rootfs only and must verify registry conflicts.
+  `aenv-snapshot-image` exports a snapshot disk (rootfs by default, or `--image-idx`) and must verify registry conflicts.
 - **P2P:** Depend on `P2pTransport`. Reuse layer identity from
   `src/overlaybd/p2p/artifact.rs`. Publish snapshot artifacts after repository commit,
   best-effort.

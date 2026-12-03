@@ -4,9 +4,9 @@ use std::sync::{Arc, Mutex};
 use agentenv_domain::{
     BuildErrorReason, BuildJobTransition, BuildStatus, BuildTarget, ExternalLayer, ImageTag,
     LayerRef, ManagedLayerRef, PublishedImage, ResourceKind, SandboxResources, SnapshotAlias,
-    SnapshotConfig, SnapshotId, SnapshotListFilter, SnapshotManifest, SnapshotPlacement,
-    SnapshotRecord, SnapshotSource, SnapshotVolume, VolumeLeaseOp, VolumeMode, VolumeRecord,
-    VolumeStatus,
+    SnapshotConfig, SnapshotId, SnapshotListCursor, SnapshotListFilter, SnapshotManifest,
+    SnapshotPlacement, SnapshotRecord, SnapshotSource, SnapshotVolume, VolumeLeaseOp, VolumeMode,
+    VolumeRecord, VolumeStatus,
 };
 use agentenv_metadata::{
     transport, DatabaseConfig, GcStorage, MetaClient, MetaError, MetaServer, SnapshotEntry,
@@ -288,6 +288,27 @@ async fn exercise_directory(database: &DatabaseConfig) -> Result<()> {
                 ..SnapshotListFilter::default()
             },
             vec![],
+        ),
+        (
+            SnapshotListFilter {
+                cursor: Some(SnapshotListCursor {
+                    created_at_unix_ms: local.created_at_unix_ms,
+                    snapshot_id: local.id.clone(),
+                }),
+                limit: Some(1),
+                ..SnapshotListFilter::default()
+            },
+            vec![distributed_ids[0]],
+        ),
+        (
+            SnapshotListFilter {
+                cursor: Some(SnapshotListCursor {
+                    created_at_unix_ms: first.created_at_unix_ms,
+                    snapshot_id: distributed_ids[0].clone(),
+                }),
+                ..SnapshotListFilter::default()
+            },
+            vec![distributed_ids[1]],
         ),
     ] {
         let listed = client.list_snapshots(filter).await?;

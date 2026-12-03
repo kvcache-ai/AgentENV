@@ -62,7 +62,7 @@ CARGO_QPL_FLAG = $(if $(filter 1,$(QPL)),--features qpl,)
 
 .PHONY: all build release \
 	build-server build-server-release \
-	build-snapshot build-metadata build-snapshot-image \
+	build-snapshot-image \
 	build-aenv build-aenv-release install-aenv uninstall-aenv \
 	build-ublk install-ublk \
 	fmt clippy \
@@ -92,12 +92,6 @@ build-server:
 
 build-server-release:
 	$(CARGO) build --release -p agentenv --bin server $(CARGO_QPL_FLAG)
-
-build-snapshot:
-	$(CARGO) build -p agentenv --bin aenv-snapshot
-
-build-metadata:
-	$(CARGO) build -p agentenv --bin aenv-metadata
 
 build-snapshot-image:
 	$(CARGO) build -p agentenv --bin aenv-snapshot-image

@@ -259,6 +259,7 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request) {
 	setGatewayRouteSource(w, routeSource)
 	var node *schedulerv1.Node
 	ownerBound := false
+	buildReadFallback := false
 
 	if hasSandbox {
 		rpcStart := time.Now()
@@ -267,6 +268,7 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request) {
 		if buildReadRequest && status.Code(err) == codes.NotFound {
 			// Completed and v2 template builds use the shared metadata catalog.
 			hasSandbox = false
+			buildReadFallback = true
 			routeSource = routeSourceSchedule
 			setGatewayRouteSource(w, routeSource)
 		} else if err != nil {
@@ -277,17 +279,6 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if !hasSandbox {
-		hint, err := buildScheduleHint(r)
-		if err != nil {
-			// this only happens it cannot read request body, so the request cannot continue
-			s.logger.Warn("Fatal error when building schedule hint",
-				zap.String("method", r.Method),
-				zap.String("path", r.URL.Path),
-				zap.Error(err),
-			)
-			http.Error(w, "failed to read request body", http.StatusBadRequest)
-			return
-		}
 		if operation != snapshotOperationNone {
 			routedNode, routedOwnerBound, routingErr := s.routeSnapshotRequest(
 				routingCtx, r, operation, snapshotRef,
@@ -303,20 +294,29 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request) {
 					w.WriteHeader(http.StatusUnauthorized)
 					return
 				}
-				s.writeJSON(w, routingErr.statusCode, struct {
-					Code    int    `json:"code"`
-					Message string `json:"message"`
-				}{
-					Code:    routingErr.statusCode,
-					Message: routingErr.message,
-				})
+				s.writeJSONError(w, routingErr.statusCode, routingErr.message)
 				return
 			}
 			node = routedNode
 			ownerBound = routedOwnerBound
 		} else {
+			scheduleReq := &schedulerv1.ScheduleRequest{SandboxAgnostic: true}
+			if !buildReadFallback {
+				hint, err := buildScheduleHint(r)
+				if err != nil {
+					// this only happens it cannot read request body, so the request cannot continue
+					s.logger.Warn("Fatal error when building schedule hint",
+						zap.String("method", r.Method),
+						zap.String("path", r.URL.Path),
+						zap.Error(err),
+					)
+					http.Error(w, "failed to read request body", http.StatusBadRequest)
+					return
+				}
+				scheduleReq = &schedulerv1.ScheduleRequest{Hint: hint}
+			}
 			rpcStart := time.Now()
-			resp, err := s.scheduler.Schedule(routingCtx, &schedulerv1.ScheduleRequest{Hint: hint})
+			resp, err := s.scheduler.Schedule(routingCtx, scheduleReq)
 			recordGatewaySchedulerRPC("Schedule", rpcStart, err)
 			if err != nil {
 				s.writeSchedulerError(w, err)
@@ -345,7 +345,7 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request) {
 	upstreamURL, err := joinUpstream(node.GetEndpoint(), decodedPath, escapedPath, r.URL.RawQuery)
 	if err != nil {
 		if ownerBound {
-			http.Error(w, "snapshot owner unavailable", http.StatusServiceUnavailable)
+			s.writeJSONError(w, http.StatusServiceUnavailable, "snapshot owner unavailable")
 		} else {
 			http.Error(w, "invalid upstream endpoint", http.StatusBadGateway)
 		}
@@ -376,6 +376,16 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request) {
 			ownerBound:       ownerBound,
 		},
 	)
+}
+
+func (s *Server) writeJSONError(w http.ResponseWriter, statusCode int, message string) {
+	s.writeJSON(w, statusCode, struct {
+		Code    int    `json:"code"`
+		Message string `json:"message"`
+	}{
+		Code:    statusCode,
+		Message: message,
+	})
 }
 
 func (s *Server) writeSchedulerError(w http.ResponseWriter, err error) {
@@ -484,7 +494,7 @@ func (s *Server) proxyRequest(
 			}
 			if options.ownerBound {
 				s.logger.Warn("snapshot owner proxy request failed", fields...)
-				http.Error(rw, "snapshot owner unavailable", http.StatusServiceUnavailable)
+				s.writeJSONError(rw, http.StatusServiceUnavailable, "snapshot owner unavailable")
 				return
 			}
 

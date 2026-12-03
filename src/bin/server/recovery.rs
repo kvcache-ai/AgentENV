@@ -243,11 +243,11 @@ mod tests {
         assert!(stale.is_dir());
         config.snapshot.local_root = snapshots.clone();
 
-        let sqlite_path = config.database.sqlite_path.clone();
-        config.database.sqlite_path = snapshots.join("metadata.sqlite3");
+        let database_url = config.database.url.clone();
+        config.database.url = format!("sqlite://{}", snapshots.join("metadata.sqlite3").display());
         assert!(cleanup_previous_runtime(&config, "", None).await.is_err());
         assert!(stale.is_dir());
-        config.database.sqlite_path = sqlite_path;
+        config.database.url = database_url;
 
         fs::remove_dir(&config.snapshot.local_root)?;
         fs::write(&config.snapshot.local_root, b"not a directory")?;

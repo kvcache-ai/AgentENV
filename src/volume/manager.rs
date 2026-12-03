@@ -389,13 +389,10 @@ impl VolumeManager {
                 reference,
                 expected_owner,
             } => {
-                let parent = match self.get(&reference).await {
-                    Ok(parent) => parent,
-                    Err(VolumeError::NotFound(_)) => {
-                        return Err(VolumeError::SourceNotFound(reference));
-                    }
-                    Err(error) => return Err(error),
-                };
+                let parent = self.get(&reference).await.map_err(|error| match error {
+                    VolumeError::NotFound(_) => VolumeError::SourceNotFound(reference),
+                    other => other,
+                })?;
                 self.prepare_clone_source(
                     &id,
                     parent,

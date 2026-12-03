@@ -321,6 +321,15 @@ impl MetaServer {
                 .push_in(sources.iter().map(|s| s.as_str()))
                 .push(")");
         }
+        if let Some(cursor) = &filter.cursor {
+            q.push(" AND created_at <= ")
+                .push_bind(cursor.created_at_unix_ms)
+                .push(" AND (created_at < ")
+                .push_bind(cursor.created_at_unix_ms)
+                .push(" OR snapshot_id > ")
+                .push_bind(&cursor.snapshot_id)
+                .push(")");
+        }
         q.push(" ORDER BY created_at DESC, snapshot_id ASC");
         if let Some(limit) = filter.limit {
             q.push(" LIMIT ").push_bind(i64::from(limit));

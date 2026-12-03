@@ -29,9 +29,6 @@ configMapGenerator:
   - name: sandbox-proxy-config
     literals:
       - SANDBOX_PROXY_DOMAINS=
-  - name: agentenv-database-config
-    literals:
-      - AENV_DATABASE_BACKEND=postgres
 
 secretGenerator:
   - name: agentenv-auth
@@ -39,7 +36,7 @@ secretGenerator:
       - AENV_API_KEY=
   - name: agentenv-database
     literals:
-      - AENV_DATABASE_POSTGRES_URL=
+      - AENV_DATABASE_URL=
 
 images:
   - name: agentenv-gateway

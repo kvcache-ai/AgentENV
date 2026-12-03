@@ -282,6 +282,35 @@ impl SnapshotRecord {
         }
         self.config.validate()
     }
+
+    /// Returns every managed layer chain referenced by this snapshot (rootfs,
+    /// memory, and attached drives for Distributed snapshots, plus any volume
+    /// snapshots), preserving each chain's parent-to-child order.
+    pub fn managed_layer_chains(&self) -> Vec<Vec<&ManagedLayerRef>> {
+        fn managed_refs(layers: &[LayerRef]) -> Vec<&ManagedLayerRef> {
+            layers
+                .iter()
+                .filter_map(|layer| match layer {
+                    LayerRef::Managed(layer) => Some(layer),
+                    LayerRef::External(_) => None,
+                })
+                .collect()
+        }
+        let mut chains = Vec::new();
+        if self.snapshot_type == SnapshotPlacement::Distributed {
+            if let Some(manifest) = self.manifest.as_ref() {
+                chains.push(managed_refs(&manifest.rootfs_layers));
+                chains.push(manifest.memory_layers.iter().collect());
+                for CommittedAttachedDrive::Overlaybd { layers, .. } in &manifest.attached_drives {
+                    chains.push(managed_refs(layers));
+                }
+            }
+        }
+        for volume in &self.config.volume_snapshots {
+            chains.push(managed_refs(&volume.layers));
+        }
+        chains
+    }
     #[cfg(any(test, feature = "test-support"))]
     pub fn mock_ready(manifest: SnapshotManifest) -> Self {
         Self::new(

@@ -383,7 +383,7 @@ async fn wait_for_status(
 ) -> Result<TemplateBuildInfo> {
     loop {
         let path = format!(
-            "/templates/{}/builds/{}/status",
+            "/templates/{}/builds/{}/status?limit=0",
             session.template_id, session.build_id
         );
         let status: TemplateBuildInfo =

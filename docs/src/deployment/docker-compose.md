@@ -35,9 +35,10 @@ before starting the stack. The Rust and Go toolchains are installed in the image
 build stages, so they are not required on the host.
 
 The Compose stack also starts a shared `postgres:17.4` instance and runs a
-one-shot `database-migrate` container (`aenv-metadata db migrate`) before
+one-shot `database-migrate` container (`server db migrate`) before
 starting `agentenv-a` and `agentenv-b`, so both nodes share SQL metadata and the
-POSIX `agentenv-snapshot-store` volume. See
+POSIX `agentenv-snapshot-store` volume (with background snapshot GC enabled by
+default via `AENV_SNAPSHOT_GC_ENABLED=true`). See
 [Snapshot Metadata & Multi-Node Storage](./snapshot-metadata.md) for deployment
 modes, migrations, and legacy repository import.
 

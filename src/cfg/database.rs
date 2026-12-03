@@ -1,22 +1,15 @@
 use std::fmt;
 use std::path::{Path, PathBuf};
 
-use anyhow::{ensure, Result};
+use anyhow::{bail, ensure, Result};
 use confique::Config;
-use serde::Deserialize;
 
-use super::{impl_config_default, parse_required_path, parse_trimmed_string, resolve_path};
+use super::{impl_config_default, resolve_path};
 
-const DEFAULT_SQLITE_PATH: &str = "$AENV_HOME/metadata.sqlite3";
+pub const DEFAULT_SQLITE_URL: &str = "sqlite://$AENV_HOME/metadata.sqlite3";
+const SQLITE_SCHEME: &str = "sqlite://";
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum DatabaseBackend {
-    Sqlite,
-    Postgres,
-}
-
-/// Validated metadata store target derived from `[database]` settings.
+/// Validated metadata store target derived from `[database].url`.
 #[derive(Clone)]
 pub enum MetadataStoreConfig {
     Remote { address: String },
@@ -26,7 +19,10 @@ pub enum MetadataStoreConfig {
 impl fmt::Debug for MetadataStoreConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Remote { address } => f.debug_struct("Remote").field("address", address).finish(),
+            Self::Remote { address } => {
+                let display = redact_url_for_debug(address);
+                f.debug_struct("Remote").field("address", &display).finish()
+            }
             Self::Embedded(agentenv_metadata::DatabaseConfig::Sqlite { path }) => f
                 .debug_struct("EmbeddedSqlite")
                 .field("path", path)
@@ -39,34 +35,29 @@ impl fmt::Debug for MetadataStoreConfig {
     }
 }
 
-/// Validates and trims a PostgreSQL connection URL (`postgres://` or `postgresql://`).
-fn validate_postgres_url(url: Option<&str>, missing_msg: &str) -> Result<String> {
-    let url = url.unwrap_or_default().trim();
-    ensure!(!url.is_empty(), "{missing_msg}");
-    ensure!(
-        url::Url::parse(url)
-            .is_ok_and(|parsed| matches!(parsed.scheme(), "postgres" | "postgresql")),
-        "database.postgres_url must be a PostgreSQL connection URL"
-    );
-    Ok(url.to_owned())
+fn redact_url_for_debug(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    if trimmed.starts_with("postgres://")
+        || trimmed.starts_with("postgresql://")
+        || url::Url::parse(trimmed).is_ok_and(|parsed| parsed.password().is_some())
+    {
+        "<redacted>"
+    } else {
+        trimmed
+    }
 }
 
 #[derive(Clone, Config)]
 pub struct DatabaseConfig {
-    /// Optional TCP address of a standalone `aenv-metadata serve` instance.
-    /// Mutually exclusive with PostgreSQL and custom SQLite settings.
-    #[config(env = "AENV_META_ADDRESS", parse_env = parse_trimmed_string)]
-    pub meta_address: Option<String>,
-    #[config(default = "sqlite", env = "AENV_DATABASE_BACKEND")]
-    pub backend: DatabaseBackend,
+    /// Unified metadata database target URL:
+    /// - `sqlite://<path>` (default `sqlite://$AENV_HOME/metadata.sqlite3`): embedded SQLite
+    /// - `postgres://...` or `postgresql://...`: embedded PostgreSQL
+    /// - `http://...` or `https://...`: standalone `server metadata serve` endpoint
     #[config(
-        default = "$AENV_HOME/metadata.sqlite3",
-        env = "AENV_DATABASE_SQLITE_PATH",
-        parse_env = parse_required_path
+        default = "sqlite://$AENV_HOME/metadata.sqlite3",
+        env = "AENV_DATABASE_URL"
     )]
-    pub sqlite_path: PathBuf,
-    #[config(env = "AENV_DATABASE_POSTGRES_URL")]
-    pub postgres_url: Option<String>,
+    pub url: String,
 }
 
 impl_config_default!(DatabaseConfig);
@@ -74,116 +65,90 @@ impl_config_default!(DatabaseConfig);
 impl fmt::Debug for DatabaseConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("DatabaseConfig")
-            .field("meta_address", &self.meta_address)
-            .field("backend", &self.backend)
-            .field("sqlite_path", &self.sqlite_path)
-            .field(
-                "postgres_url",
-                &self.postgres_url.as_ref().map(|_| "<redacted>"),
-            )
+            .field("url", &redact_url_for_debug(&self.url))
             .finish()
     }
 }
 
 impl DatabaseConfig {
     pub(super) fn normalize(&mut self, home: &Path, config_dir: &Path) -> Result<()> {
-        for field in [&mut self.meta_address, &mut self.postgres_url] {
-            *field = field
-                .take()
-                .map(|s| s.trim().to_owned())
-                .filter(|s| !s.is_empty());
+        let trimmed = self.url.trim();
+        if trimmed.is_empty() {
+            self.url = DEFAULT_SQLITE_URL.to_owned();
+        } else if trimmed.len() != self.url.len() {
+            self.url = trimmed.to_owned();
         }
-        if self.meta_address.is_none() && self.backend == DatabaseBackend::Sqlite {
-            ensure!(
-                !self.sqlite_path.as_os_str().is_empty(),
-                "database.sqlite_path must not be empty"
-            );
-            self.sqlite_path = resolve_path(home, config_dir, &self.sqlite_path);
+        if let Some(raw_path) = self.url.strip_prefix(SQLITE_SCHEME) {
+            if !raw_path.is_empty() {
+                let resolved = resolve_path(home, config_dir, Path::new(raw_path));
+                self.url = format!("{SQLITE_SCHEME}{}", resolved.display());
+            }
         }
         Ok(())
+    }
+
+    /// Applies an explicit CLI `--database-url` override and normalizes any SQLite path.
+    pub fn apply_override(&mut self, url: &str, home: &Path, base_dir: &Path) -> Result<()> {
+        self.url = url.to_owned();
+        self.normalize(home, base_dir)
     }
 
     pub fn validate(&self) -> Result<()> {
-        let custom_sqlite = self.sqlite_path != Path::new(DEFAULT_SQLITE_PATH);
-        if let Some(address) = self.meta_address.as_deref() {
-            ensure!(
-                !address.trim().is_empty(),
-                "database.meta_address must not be empty"
-            );
-            ensure!(
-                self.postgres_url.is_none(),
-                "database.meta_address cannot be combined with database.postgres_url"
-            );
-            ensure!(
-                self.backend != DatabaseBackend::Postgres,
-                "database.meta_address cannot be combined with database.backend = postgres"
-            );
-            ensure!(
-                !custom_sqlite,
-                "database.meta_address cannot be combined with database.sqlite_path"
-            );
-            return Ok(());
-        }
-        match self.backend {
-            DatabaseBackend::Sqlite => {
-                ensure!(
-                    self.postgres_url.is_none(),
-                    "database.postgres_url cannot be set when database.backend = sqlite"
-                );
-                ensure!(
-                    !self.sqlite_path.as_os_str().is_empty(),
-                    "database.sqlite_path must not be empty"
-                );
-            }
-            DatabaseBackend::Postgres => {
-                ensure!(
-                    !custom_sqlite,
-                    "database.sqlite_path cannot be set when database.backend = postgres"
-                );
-                validate_postgres_url(
-                    self.postgres_url.as_deref(),
-                    "database.postgres_url is required when database.backend = postgres",
-                )?;
-            }
-        }
-        Ok(())
+        self.store_config().map(|_| ())
     }
 
     pub fn embedded_sqlite_path(&self) -> Option<&Path> {
-        (self.meta_address.is_none() && self.backend == DatabaseBackend::Sqlite)
-            .then_some(self.sqlite_path.as_path())
+        self.url
+            .trim()
+            .strip_prefix(SQLITE_SCHEME)
+            .filter(|path| !path.is_empty())
+            .map(Path::new)
     }
 
-    /// Parses `[database]` into its mutually exclusive runtime mode so callers
-    /// cannot accidentally read `sqlite_path` when `meta_address` is configured.
+    /// Parses `[database].url` into its embedded database or remote metadata service target.
     pub fn store_config(&self) -> Result<MetadataStoreConfig> {
-        if let Some(address) = self.meta_address.as_deref() {
-            let address = address.trim();
+        let trimmed = self.url.trim();
+        ensure!(!trimmed.is_empty(), "database.url must not be empty");
+        if let Some(raw_path) = trimmed.strip_prefix(SQLITE_SCHEME) {
             ensure!(
-                !address.is_empty(),
-                "database.meta_address must not be empty"
+                !raw_path.is_empty(),
+                "database.url sqlite:// path must not be empty"
             );
-            return Ok(MetadataStoreConfig::Remote {
-                address: address.to_owned(),
-            });
-        }
-        let embedded = match self.backend {
-            DatabaseBackend::Sqlite => {
-                ensure!(
-                    !self.sqlite_path.as_os_str().is_empty(),
-                    "database.sqlite_path must not be empty"
-                );
+            return Ok(MetadataStoreConfig::Embedded(
                 agentenv_metadata::DatabaseConfig::Sqlite {
-                    path: self.sqlite_path.clone(),
-                }
+                    path: PathBuf::from(raw_path),
+                },
+            ));
+        }
+        let parsed = url::Url::parse(trimmed).map_err(|_| {
+            anyhow::anyhow!(
+                "database.url must be a sqlite://, postgres://, postgresql://, http://, or https:// URL"
+            )
+        })?;
+        match parsed.scheme() {
+            "postgres" | "postgresql" => {
+                ensure!(
+                    parsed.has_host(),
+                    "database.url PostgreSQL URL must include a host"
+                );
+                Ok(MetadataStoreConfig::Embedded(
+                    agentenv_metadata::DatabaseConfig::Postgres {
+                        url: trimmed.to_owned(),
+                    },
+                ))
             }
-            DatabaseBackend::Postgres => agentenv_metadata::DatabaseConfig::Postgres {
-                url: validate_postgres_url(
-                    self.postgres_url.as_deref(),
-                    "database.postgres_url is required when database.backend = postgres",
-                )?,
-            },
-        };
-        Ok(MetadataStoreConfig::Embedded(embedded))
+            "http" | "https" => {
+                ensure!(
+                    parsed.has_host(),
+                    "database.url metadata service URL must include a host"
+                );
+                Ok(MetadataStoreConfig::Remote {
+                    address: trimmed.trim_end_matches('/').to_owned(),
+                })
+            }
+            _ => bail!(
+                "database.url must use sqlite://, postgres://, postgresql://, http://, or https://"
+            ),
+        }
     }
 }

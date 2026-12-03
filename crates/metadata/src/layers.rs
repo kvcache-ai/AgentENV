@@ -3,10 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use agentenv_domain::{
-    CommittedAttachedDrive, LayerRef, ManagedLayerRef, ResourceKind, SnapshotPlacement,
-    SnapshotRecord,
-};
+use agentenv_domain::{LayerRef, ManagedLayerRef, ResourceKind, SnapshotPlacement, SnapshotRecord};
 use uuid::Uuid;
 
 use crate::db::{DbTx, MetaSqlExt, Sql};
@@ -92,32 +89,12 @@ fn collect_chains<'a>(
 }
 
 pub(crate) fn collect_snapshot_relations(record: &SnapshotRecord) -> MetaResult<LayerRelations> {
-    let volumes = record
-        .config
-        .volume_snapshots
-        .iter()
-        .map(|v| managed_refs(&v.layers));
-    match record.snapshot_type {
-        SnapshotPlacement::Local => collect_chains(volumes),
-        SnapshotPlacement::Distributed => {
-            let manifest = record.manifest.as_ref().ok_or_else(|| {
-                MetaError::invalid("Distributed snapshots require a published manifest")
-            })?;
-            let drives = manifest.attached_drives.iter().map(|d| {
-                let CommittedAttachedDrive::Overlaybd { layers, .. } = d;
-                managed_refs(layers)
-            });
-            collect_chains(
-                [
-                    managed_refs(&manifest.rootfs_layers),
-                    manifest.memory_layers.iter().collect(),
-                ]
-                .into_iter()
-                .chain(drives)
-                .chain(volumes),
-            )
-        }
+    if record.snapshot_type == SnapshotPlacement::Distributed && record.manifest.is_none() {
+        return Err(MetaError::invalid(
+            "Distributed snapshots require a published manifest",
+        ));
     }
+    collect_chains(record.managed_layer_chains())
 }
 
 pub(crate) fn collect_disk_relations(layers: &[LayerRef]) -> MetaResult<LayerRelations> {

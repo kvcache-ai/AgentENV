@@ -1,6 +1,7 @@
 //! Physical GC storage adapter for snapshot artifacts and shared managed layers.
 
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use agentenv_domain::{is_sha256_digest, SnapshotId};
 use agentenv_metadata::{GcStorage, MetaClient, MetaServer};
@@ -11,19 +12,54 @@ use super::store::{delete_snapshot_artifacts, read_snapshot_content};
 use crate::cfg::{AppConfig, MetadataStoreConfig};
 use crate::repository::{Repository, RepositoryError};
 
+const REMOTE_METADATA_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+const REMOTE_METADATA_INITIAL_BACKOFF: Duration = Duration::from_millis(250);
+const REMOTE_METADATA_MAX_BACKOFF: Duration = Duration::from_secs(2);
+
 /// Opens the configured metadata service for a Node, applying embedded SQLite
-/// migrations when needed and wiring [`SnapshotGcStorage`] for embedded servers.
+/// migrations when needed, retrying briefly while a standalone metadata service
+/// finishes booting, and wiring [`SnapshotGcStorage`] for embedded servers.
 pub async fn open_node_metadata(config: &AppConfig) -> anyhow::Result<MetaClient> {
-    if let MetadataStoreConfig::Embedded(db @ agentenv_metadata::DatabaseConfig::Sqlite { .. }) =
-        config.database.store_config()?
-    {
-        db.migrate().await?;
+    match config.database.store_config()? {
+        MetadataStoreConfig::Embedded(db @ agentenv_metadata::DatabaseConfig::Sqlite { .. }) => {
+            db.migrate().await?;
+            open_metadata(config).await
+        }
+        MetadataStoreConfig::Embedded(_) => open_metadata(config).await,
+        MetadataStoreConfig::Remote { address } => connect_remote_with_retry(&address).await,
     }
-    open_metadata(config).await
 }
 
-/// Opens the configured metadata service, dialing `database.meta_address` when
-/// set or starting an embedded [`MetaServer`] with [`SnapshotGcStorage`].
+async fn connect_remote_with_retry(address: &str) -> anyhow::Result<MetaClient> {
+    let deadline = Instant::now() + REMOTE_METADATA_CONNECT_TIMEOUT;
+    let mut backoff = REMOTE_METADATA_INITIAL_BACKOFF;
+    loop {
+        match agentenv_metadata::transport::connect(address).await {
+            Ok(client) => return Ok(client),
+            Err(error) => {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return Err(error)
+                        .with_context(|| format!("connect to metadata server at '{address}'"));
+                }
+                let delay = backoff.min(remaining);
+                tracing::warn!(
+                    target: "agentenv",
+                    address = %address,
+                    error = %error,
+                    retry_in_ms = delay.as_millis() as u64,
+                    "metadata service not ready yet; retrying startup connection"
+                );
+                tokio::time::sleep(delay).await;
+                backoff = (backoff * 2).min(REMOTE_METADATA_MAX_BACKOFF);
+            }
+        }
+    }
+}
+
+/// Opens the configured metadata service, dialing a remote `http(s)://`
+/// `database.url` when configured or starting an embedded [`MetaServer`] with
+/// [`SnapshotGcStorage`].
 pub async fn open_metadata(config: &AppConfig) -> anyhow::Result<MetaClient> {
     open_metadata_with_mode(config, false).await
 }

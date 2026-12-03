@@ -9,7 +9,7 @@ logs, and content-addressed layers under `managed-layers/`).
 Every runtime node in a multi-node cluster must share **both**:
 
 1. **One shared metadata database** (direct PostgreSQL or a standalone
-   `aenv-metadata serve` service), and
+   `server metadata serve` service), and
 2. **One shared artifact repository** (a shared POSIX filesystem or the same
    OSS bucket and prefix).
 
@@ -19,24 +19,22 @@ point at the same POSIX or OSS artifact store.
 
 ## Deployment Modes
 
-Configure `[database]` in `config/default.toml` (or the corresponding
-`AENV_DATABASE_*` / `AENV_META_ADDRESS` environment variables). The three modes
-are mutually exclusive—mixing `meta_address` with PostgreSQL or custom SQLite
-settings, or setting `postgres_url` when `backend = "sqlite"`, fails startup
-validation immediately.
+Configure `[database].url` in `config/default.toml` (or the `AENV_DATABASE_URL`
+environment variable). The URL scheme selects the topology:
 
-| Topology | Configuration | Migration owner | Typical use |
+| Topology | Configuration (`database.url` / `AENV_DATABASE_URL`) | Migration owner | Typical use |
 | --- | --- | --- | --- |
-| **Single-node SQLite (default)** | `backend = "sqlite"`, `sqlite_path = "$AENV_HOME/metadata.sqlite3"` | Node initializes and migrates on startup | Single-host installs, local development (`local-dev` overlay) |
-| **Multi-node direct PostgreSQL** | `backend = "postgres"`, `postgres_url = "postgresql://..."` | Explicit migration step (`aenv-metadata db migrate` or `server --migrate-database`) before nodes start | Docker Compose, Kubernetes `default` / `ha` (external PostgreSQL), Kubernetes `postgres` overlay |
-| **Multi-node standalone Metadata service** | Nodes set `meta_address = "agentenv-metadata:9230"`; `aenv-metadata serve` owns `postgres_url` | `aenv-metadata --backend postgres db migrate` before starting `aenv-metadata serve` | Clusters that centralize PostgreSQL credentials and connection pooling (`metadata` overlay) |
+| **Single-node SQLite (default)** | `sqlite://$AENV_HOME/metadata.sqlite3` (or unset) | Node initializes and migrates on startup | Single-host installs, local development (`local-dev` overlay) |
+| **Multi-node direct PostgreSQL (recommended default)** | `postgresql://...` (or `postgres://...`) | Explicit `server db migrate` before nodes start | Docker Compose, Kubernetes `default` / `ha` (external PostgreSQL), Kubernetes `postgres` overlay |
+| **Multi-node standalone Metadata service** | Nodes set `http://agentenv-metadata:9230`; `server metadata serve` owns `postgresql://...` | `server db migrate` before starting `server metadata serve` | Clusters that centralize PostgreSQL credentials and connection pooling (`metadata` overlay, trusted internal network only) |
 
 ### Docker Compose
 
 `deploy/docker-compose.yml` starts a `postgres:17.4` container, runs
-`aenv-metadata db migrate` once before starting `agentenv-a` and `agentenv-b`,
-and points both nodes directly at the shared PostgreSQL database and shared
-POSIX `agentenv-snapshot-store` volume.
+`server db migrate` once before starting `agentenv-a` and `agentenv-b`, points
+both nodes directly at the shared PostgreSQL database and shared POSIX
+`agentenv-snapshot-store` volume, and enables background snapshot GC by default
+(`AENV_SNAPSHOT_GC_ENABLED=true`).
 
 ### Kubernetes
 
@@ -45,14 +43,14 @@ POSIX `agentenv-snapshot-store` volume.
    a Kustomize patch) and pass your PostgreSQL connection URL:
 
    ```bash
-   AENV_DATABASE_POSTGRES_URL="postgresql://agentenv:secret@db.example.internal:5432/agentenv" \
+   AENV_DATABASE_URL="postgresql://agentenv:secret@db.example.internal:5432/agentenv" \
      make k8s-apply
    ```
 
    On subsequent applies, `deploy/k8s/run.sh` reuses the existing
-   `Secret/agentenv-database` if `AENV_DATABASE_POSTGRES_URL` is omitted. Each
-   runtime Pod's `database-migrate` initContainer runs `/server --migrate-database`
-   (protected by PostgreSQL advisory locks) before starting the server.
+   `Secret/agentenv-database` if `AENV_DATABASE_URL` is omitted. Each runtime
+   Pod's `database-migrate` initContainer runs `/server db migrate` (protected
+   by PostgreSQL advisory locks) before starting the server.
 
 2. **Optional in-cluster PostgreSQL overlay (`K8S_OVERLAY=postgres`)**:
    Provisions a single-replica `postgres:17.4` StatefulSet backed by a
@@ -65,22 +63,26 @@ POSIX `agentenv-snapshot-store` volume.
 
 3. **Optional standalone Metadata service overlay (`K8S_OVERLAY=metadata`)**:
    Runs the in-cluster PostgreSQL StatefulSet plus an `agentenv-metadata`
-   Deployment and ClusterIP Service (`agentenv-metadata:9230`). Only
-   `agentenv-metadata` holds `AENV_DATABASE_POSTGRES_URL` and runs schema
-   migrations; runtime Pods connect over TCP via `AENV_META_ADDRESS`:
+   Deployment (`server metadata serve`) and ClusterIP Service
+   (`agentenv-metadata:9230`). Only `agentenv-metadata` holds the PostgreSQL
+   credentials and runs schema migrations; runtime Pods connect over HTTP via
+   `AENV_DATABASE_URL=http://agentenv-metadata:9230` (and retry briefly on
+   startup while `agentenv-metadata` finishes booting):
 
    ```bash
    K8S_OVERLAY=metadata bash deploy/k8s/run.sh apply
    ```
 
-   > When running `aenv-snapshot gc` through a standalone `agentenv-metadata`
-   > service backed by a POSIX repository, mount the shared POSIX snapshot store
-   > into `Deployment/agentenv-metadata` at the same path configured in
+   > The standalone metadata RPC endpoint uses plain HTTP without built-in
+   > authentication and is intended only for trusted cluster-internal networks.
+   > When running GC through a standalone `agentenv-metadata` service backed by
+   > a POSIX repository, mount the shared POSIX snapshot store into
+   > `Deployment/agentenv-metadata` at the same path configured in
    > `agentenv.toml` (OSS repositories need only credentials/config).
 
 4. **Local single-node k3s development (`K8S_OVERLAY=local-dev`)**:
-   Uses node-local SQLite so single-node development does not require a
-   PostgreSQL instance. Do not use `local-dev` for multi-node sharing.
+   Leaves `AENV_DATABASE_URL` unset so the node uses local SQLite without
+   requiring PostgreSQL. Do not use `local-dev` for multi-node sharing.
 
 ## Schema Migrations vs. Legacy Repository Import
 
@@ -92,21 +94,21 @@ steps**:
 Schema migrations create or advance the SQL tables (`snapshots`, `volumes`,
 `images`, `image_tags`, `build_jobs`, `layers`, `layer_heads`, `gc_pins`) and
 validate migration checksums. Nodes connected to PostgreSQL or a remote
-`aenv-metadata` service never run DDL automatically during normal startup.
+`server metadata serve` instance never run DDL automatically during normal
+startup.
 
 ```bash
-# Apply forward migrations to PostgreSQL
-aenv-metadata --backend postgres --postgres-url "$AENV_DATABASE_POSTGRES_URL" db migrate
+# Apply forward migrations (uses AENV_DATABASE_URL / config `[database].url`, or --database-url)
+server db migrate
 
 # Verify migration history without mutating the database
-aenv-metadata --backend postgres --postgres-url "$AENV_DATABASE_POSTGRES_URL" db check
+server db check
 ```
 
-Equivalent node-config wrapper (honors `AENV_CONFIG_PATH` and `AENV_DATABASE_*`):
-
-```bash
-server --migrate-database
-```
+For bare-metal systemd installations running SQLite under the `aenv` service
+account, run SQLite administration and import commands as that account (for
+example `sudo -u aenv AENV_CONFIG_PATH=/var/lib/aenv/config/config.toml server db migrate`)
+so `metadata.sqlite3` remains writable by the service.
 
 ### 2. Legacy Repository Import (Upgrading Pre-0.3.0 POSIX or OSS Repositories)
 
@@ -122,24 +124,24 @@ Before stopping pre-0.3.0 nodes for upgrade:
    v0.3.0 stores paused sandboxes under `$AENV_HOME/sandboxes` with sparse
    memory/rootfs uppers and does not read legacy paused state.
 2. **Apply database schema migrations** (step 1 above).
-3. **Run `aenv-snapshot import` offline** against the shared repository before
+3. **Run `server snapshot import` offline** against the shared repository before
    starting upgraded nodes:
 
 ```bash
 # 1. Validate legacy documents, layer SHA-256 digests, and SQL state without writing
-aenv-snapshot import --all --dry-run
+server snapshot import --all --dry-run
 
 # 2. Import all legacy snapshots, ready templates, volumes, published images,
 #    image tags, and imageOnly build jobs (add --skip-local to skip old Local snapshots;
 #    BuildKit caches and builder templates are recreated automatically on demand)
-aenv-snapshot import --all --skip-local
+server snapshot import --all --skip-local
 ```
 
 To import only specific Distributed snapshot IDs instead of scanning the full
 repository, pass snapshot IDs as positional arguments or pipe them on stdin:
 
 ```bash
-aenv-snapshot import <snapshot-id>...
+server snapshot import <snapshot-id>...
 ```
 
 Imported resources preserve content-addressed layer deduplication under
@@ -149,7 +151,7 @@ volumes, and published images.
 
 ## Garbage Collection & Pin Reconciliation
 
-- **SQL `gc_pins` table** prevents `aenv-snapshot gc` from reclaiming retired
+- **SQL `gc_pins` table** prevents `server snapshot gc` from reclaiming retired
   snapshots and managed layers still referenced by running or paused sandboxes
   across the cluster.
 - **Node-local `<snapshot.local_root>/pins.db/` (RocksDB)** records which SQL
@@ -159,14 +161,14 @@ volumes, and published images.
   and repository:
 
   ```bash
-  aenv-snapshot gc --limit 64
+  server snapshot gc --limit 64
   ```
 
 - To enable built-in periodic collection instead of an external cron job, set
   `[snapshot.gc] enabled = true` (or `AENV_SNAPSHOT_GC_ENABLED=true`). The loop
   runs only on processes hosting an embedded metadata server (single-node
   `server`, direct-PostgreSQL nodes coordinated by PostgreSQL advisory lock, or
-  standalone `aenv-metadata serve`).
+  standalone `server metadata serve`).
 
 ## Multi-Node Verification Checklist
 

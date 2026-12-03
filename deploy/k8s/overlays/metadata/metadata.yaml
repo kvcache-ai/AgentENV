@@ -1,3 +1,11 @@
+# Standalone metadata RPC service for trusted cluster-internal networks.
+# The HTTP JSON RPC endpoint has no built-in authentication or TLS; keep the
+# Service cluster-internal (ClusterIP) and restrict network access accordingly.
+#
+# When using `snapshot.repository_backend = "posix_fs"` (the default), mount
+# the shared POSIX snapshot store into the `metadata` container at the same
+# path configured in `agentenv.toml` so GC can reclaim physical blobs. OSS
+# repositories only require credentials/config.
 apiVersion: v1
 kind: Service
 metadata:
@@ -32,37 +40,32 @@ spec:
         - name: database-migrate
           image: agentenv-runtime:latest
           imagePullPolicy: IfNotPresent
-          command: ["/usr/local/bin/aenv-metadata"]
-          args: ["--backend", "postgres", "db", "migrate"]
+          command: ["/server"]
+          args: ["db", "migrate"]
           env:
-            - name: AENV_DATABASE_BACKEND
-              value: postgres
-            - name: AENV_DATABASE_POSTGRES_URL
+            - name: AENV_DATABASE_URL
               valueFrom:
                 secretKeyRef:
                   name: agentenv-database
-                  key: AENV_DATABASE_POSTGRES_URL
+                  key: AENV_DATABASE_URL
       containers:
         - name: metadata
           image: agentenv-runtime:latest
           imagePullPolicy: IfNotPresent
-          command: ["/usr/local/bin/aenv-metadata"]
+          command: ["/server"]
           args:
-            - "--backend"
-            - "postgres"
+            - "metadata"
             - "serve"
             - "--listen"
             - "0.0.0.0:9230"
             - "--config"
             - "/workspace/config/agentenv.toml"
           env:
-            - name: AENV_DATABASE_BACKEND
-              value: postgres
-            - name: AENV_DATABASE_POSTGRES_URL
+            - name: AENV_DATABASE_URL
               valueFrom:
                 secretKeyRef:
                   name: agentenv-database
-                  key: AENV_DATABASE_POSTGRES_URL
+                  key: AENV_DATABASE_URL
           ports:
             - name: rpc
               containerPort: 9230
@@ -81,6 +84,9 @@ spec:
               mountPath: /workspace/config/agentenv.toml
               subPath: agentenv.toml
               readOnly: true
+            # For posix_fs deployments, also mount the shared snapshot store here:
+            # - name: shared-snapshot-store
+            #   mountPath: /mnt/aenv-snapshots
       volumes:
         - name: agentenv-config
           configMap:

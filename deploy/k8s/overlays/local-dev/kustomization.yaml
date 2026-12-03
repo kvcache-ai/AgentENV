@@ -6,15 +6,10 @@ namespace: agentenv-system
 resources:
   - ../../base
 
-# Single-node local k3s development uses node-local SQLite without requiring an
-# external PostgreSQL instance. Multi-node clusters must use the default
-# (external PostgreSQL), postgres, or metadata overlay instead.
-configMapGenerator:
-  - name: agentenv-database-config
-    behavior: replace
-    literals:
-      - AENV_DATABASE_BACKEND=sqlite
-
+# Single-node local k3s development leaves AENV_DATABASE_URL unset so the node
+# uses its default local SQLite catalog without requiring PostgreSQL. Multi-node
+# clusters must use the default (external PostgreSQL), postgres, or metadata
+# overlay instead.
 secretGenerator:
   - name: agentenv-runtime-secrets
     literals:

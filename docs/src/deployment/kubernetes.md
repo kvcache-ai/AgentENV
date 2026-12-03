@@ -60,7 +60,7 @@ sudo bash scripts/docker-setup.sh
 make k8s-render
 
 # Apply to cluster (default and ha overlays require a shared external PostgreSQL URL on first apply)
-AENV_DATABASE_POSTGRES_URL="postgresql://agentenv:secret@db.example.internal:5432/agentenv" \
+AENV_DATABASE_URL="postgresql://agentenv:secret@db.example.internal:5432/agentenv" \
   make k8s-apply
 ```
 

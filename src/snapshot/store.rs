@@ -1,7 +1,7 @@
 //! Durable snapshot storage over the SQL metadata directory (`MetaClient`),
 //! immutable artifact [`Repository`], and optional source-registry export.
 
-use agentenv_domain::{SnapshotListFilter, SnapshotPlacement, SnapshotVolume};
+use agentenv_domain::{SnapshotListFilter, SnapshotPlacement};
 use agentenv_metadata::{MetaClient, MetaError, SnapshotEntry};
 use futures::{stream, StreamExt, TryStreamExt};
 use tracing::{debug, info, warn};
@@ -19,9 +19,7 @@ use super::{
     StartupRecording,
 };
 use crate::cfg::SnapshotImageStoragePolicy;
-use crate::layer::{
-    ExternalLayer, LayerChain, LayerRef, LayerSource, ManagedLayerRef, PreparedLayerUpload,
-};
+use crate::layer::{ExternalLayer, LayerChain, LayerRef, LayerSource, PreparedLayerUpload};
 use crate::metadata::{commit_with_layer_restore, map_meta_error};
 use crate::repository::{
     same_repo_blob_url, BlobBody, BlobKey, LayerRole, Repository, RepositoryError,
@@ -186,11 +184,12 @@ async fn commit_distributed(
     uploads: &[PreparedLayerUpload],
     promoting: bool,
 ) -> RepositoryResult<SnapshotRecord> {
-    let manifest = record
-        .manifest
-        .as_ref()
-        .expect("published Distributed manifest");
-    let layers: Vec<_> = managed_layers(manifest, &record.config.volume_snapshots).collect();
+    debug_assert!(record.manifest.is_some(), "published Distributed manifest");
+    let layers: Vec<_> = record
+        .managed_layer_chains()
+        .into_iter()
+        .flatten()
+        .collect();
     let entry = commit_with_layer_restore(
         repository,
         &layers,
@@ -266,26 +265,6 @@ pub(crate) async fn list_snapshots(
 ) -> RepositoryResult<Vec<SnapshotRecord>> {
     let sql = list_snapshot_metadata(meta, filter).await?;
     assemble_records(repository, sql).await
-}
-
-fn managed_layers<'a>(
-    manifest: &'a SnapshotManifest,
-    volume_snapshots: &'a [SnapshotVolume],
-) -> impl Iterator<Item = &'a ManagedLayerRef> {
-    manifest.memory_layers.iter().chain(
-        manifest
-            .rootfs_layers
-            .iter()
-            .chain(manifest.attached_drives.iter().flat_map(|drive| {
-                let CommittedAttachedDrive::Overlaybd { layers, .. } = drive;
-                layers
-            }))
-            .chain(volume_snapshots.iter().flat_map(|volume| &volume.layers))
-            .filter_map(|layer| match layer {
-                LayerRef::Managed(layer) => Some(layer),
-                LayerRef::External(_) => None,
-            }),
-    )
 }
 
 /// Publish artifacts before committing their record to the metadata directory.
@@ -619,6 +598,7 @@ mod tests {
     use tokio::net::{TcpListener, TcpStream};
 
     use super::*;
+    use crate::layer::ManagedLayerRef;
     use crate::repository::backends::PosixFsRepository;
     use crate::snapshot::mock::{test_metadata, test_posix_storage, write_mock_built_artifacts};
     use crate::snapshot::{SnapshotHandle, SnapshotManager, SnapshotSource};

@@ -431,15 +431,12 @@ Custom extension service configuration. When `url` is unset, the integration is 
 
 Unified SQL metadata catalog settings (`snapshots`, `volumes`, `images`,
 `image_tags`, `build_jobs`, `layers`, `layer_heads`, `gc_pins`). Use a shared
-PostgreSQL database or standalone `aenv-metadata` service for nodes sharing a
-repository. SQLite, PostgreSQL, and `meta_address` modes are mutually exclusive.
+PostgreSQL database or standalone `server metadata serve` service for nodes
+sharing a repository.
 
 | Key | Environment | Default | Description |
 |-----|-------------|---------|-------------|
-| `backend` | `AENV_DATABASE_BACKEND` | `"sqlite"` | Embedded database backend: `"sqlite"` or `"postgres"`. Cannot be `"postgres"` when `meta_address` is set. |
-| `sqlite_path` | `AENV_DATABASE_SQLITE_PATH` | `"$AENV_HOME/metadata.sqlite3"` | SQLite file. The node initializes its schema on startup. Cannot be customized when `backend = "postgres"` or `meta_address` is set. |
-| `postgres_url` | `AENV_DATABASE_POSTGRES_URL` | unset | PostgreSQL connection URL (`postgres://` or `postgresql://`). Run `server --migrate-database` or `aenv-metadata db migrate` before node startup. Rejected when `backend = "sqlite"` or `meta_address` is set. |
-| `meta_address` | `AENV_META_ADDRESS` | unset | Connect to a standalone `aenv-metadata serve` service over TCP. Mutually exclusive with `backend = "postgres"`, `postgres_url`, and custom `sqlite_path`. |
+| `url` | `AENV_DATABASE_URL` | `"sqlite://$AENV_HOME/metadata.sqlite3"` | Metadata catalog target URL. Use `sqlite://<path>` for single-node embedded SQLite (initialized automatically on startup), `postgres://...` or `postgresql://...` for direct PostgreSQL (run `server db migrate` before node startup), or `http://...` / `https://...` to connect to a standalone `server metadata serve` service. |
 
 ## `[snapshot]`
 
@@ -550,9 +547,9 @@ physical-range planner and executor. Prefetch is not a correctness dependency.
 Optional background garbage collection for retired snapshots and unreferenced
 shared layers. When enabled, the loop runs only on processes hosting an
 embedded metadata server (single-node `server`, direct-PostgreSQL `server`, or
-standalone `aenv-metadata serve`); nodes connected via `database.meta_address`
-leave collection to `aenv-metadata serve`. Multi-node PostgreSQL deployments
-coordinate via a PostgreSQL advisory lock.
+standalone `server metadata serve`); nodes connected via an `http(s)://`
+`database.url` leave collection to `server metadata serve`. Multi-node
+PostgreSQL deployments coordinate via a PostgreSQL advisory lock.
 
 | Key | Type | Default | Description |
 |-----|------|---------|-------------|

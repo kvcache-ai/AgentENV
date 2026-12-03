@@ -1688,20 +1688,22 @@ func TestTemplateBuildStatusFallsBackOnlyForMissingBindings(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			scheduled := false
+			sandboxAgnostic := false
 			server := newTestServer(t, stubSchedulerClient{
 				lookupNodeFunc: func(context.Context, *schedulerv1.LookupNodeRequest, ...grpc.CallOption) (*schedulerv1.LookupNodeResponse, error) {
 					return nil, status.Error(tc.lookupCode, "lookup failed")
 				},
-				scheduleFunc: func(context.Context, *schedulerv1.ScheduleRequest, ...grpc.CallOption) (*schedulerv1.ScheduleResponse, error) {
+				scheduleFunc: func(_ context.Context, req *schedulerv1.ScheduleRequest, _ ...grpc.CallOption) (*schedulerv1.ScheduleResponse, error) {
 					scheduled = true
+					sandboxAgnostic = req.GetSandboxAgnostic()
 					return &schedulerv1.ScheduleResponse{Node: &schedulerv1.Node{NodeId: "repository-node", Endpoint: upstream.URL}}, nil
 				},
 			}, time.Second, 1024)
 			response := httptest.NewRecorder()
 			request := httptest.NewRequest(http.MethodGet, "/templates/template-123/builds/build-123/"+tc.resource, nil)
 			authenticatedTestHandler(server).ServeHTTP(response, request)
-			if response.Code != tc.wantStatus || scheduled != tc.wantSchedule {
-				t.Fatalf("status=%d scheduled=%t, want status=%d scheduled=%t", response.Code, scheduled, tc.wantStatus, tc.wantSchedule)
+			if response.Code != tc.wantStatus || scheduled != tc.wantSchedule || (tc.wantSchedule && !sandboxAgnostic) {
+				t.Fatalf("status=%d scheduled=%t sandboxAgnostic=%t, want status=%d scheduled=%t", response.Code, scheduled, sandboxAgnostic, tc.wantStatus, tc.wantSchedule)
 			}
 		})
 	}

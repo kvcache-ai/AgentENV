@@ -855,14 +855,22 @@ impl ApiImpl {
 
     pub(super) async fn builder_template(&self) -> Result<SnapshotRecord<Arc<SnapshotHandle>>> {
         let alias = builder_template_alias()?;
-        if let Some(snapshot) = self.snapshot_manager.load_runnable(&alias).await? {
+        if let Some(snapshot) = self
+            .snapshot_manager
+            .load_runnable_distributed(&alias)
+            .await?
+        {
             info!(snapshot_id = %snapshot.id, "reusing prepared Dockerfile builder template");
             return Ok(snapshot);
         }
         let api = self.clone();
         tokio::spawn(async move {
             let _init = api.builds.builder_init.lock().await;
-            if let Some(snapshot) = api.snapshot_manager.load_runnable(&alias).await? {
+            if let Some(snapshot) = api
+                .snapshot_manager
+                .load_runnable_distributed(&alias)
+                .await?
+            {
                 info!(snapshot_id = %snapshot.id, "reusing prepared Dockerfile builder template");
                 return Ok(snapshot);
             }
@@ -906,7 +914,7 @@ impl ApiImpl {
             }
         }
         self.snapshot_manager
-            .load_runnable(alias)
+            .load_runnable_distributed(alias)
             .await?
             .context("prepared builder template is missing")
     }

@@ -22,7 +22,7 @@ in services/README.md.
 Deploy:
 
 ```bash
-K8S_OVERLAY=ha AENV_DATABASE_POSTGRES_URL='postgresql://...' bash deploy/k8s/run.sh apply
+K8S_OVERLAY=ha AENV_DATABASE_URL='postgresql://...' bash deploy/k8s/run.sh apply
 ```
 
 Prerequisites:

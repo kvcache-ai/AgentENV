@@ -15,7 +15,7 @@ pub(super) async fn open_postgres(url: &str) -> Result<PgPool> {
     let options = tracing::dispatcher::with_default(&tracing::Dispatch::none(), || {
         url.parse::<PgConnectOptions>()
     })
-    .map_err(|_| anyhow!("invalid database.postgres_url"))?;
+    .map_err(|_| anyhow!("invalid database.url"))?;
     PgPool::connect_with(options)
         .await
         .context("connect PostgreSQL database")
@@ -82,7 +82,7 @@ mod tests {
                 "postgresql://localhost/db?passwrod=private-password&sslmode=private-password",
             ))
             .unwrap_err();
-            assert_eq!(error.to_string(), "invalid database.postgres_url");
+            assert_eq!(error.to_string(), "invalid database.url");
             tracing::warn!("parser returned");
         });
         let log = std::fs::read_to_string(output.path()).unwrap();
