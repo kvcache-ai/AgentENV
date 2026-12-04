@@ -13,7 +13,7 @@ use futures_util::stream::{self, StreamExt, TryStreamExt};
 use std::cell::{Cell, RefCell};
 use std::cmp::min;
 use std::ops::Range;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 #[cfg(feature = "io-uring")]
@@ -1509,6 +1509,43 @@ pub struct ZFileRO {
     valid_mode: ValidMode,
     data_verify: bool,
     metrics: ZFileReadMetrics,
+    readahead: SeqReadahead,
+}
+
+/// Compressed bytes a sequential reader keeps prefetched past its pread.
+const READAHEAD_BYTES: u64 = 4 * 1024 * 1024;
+
+/// Read-ahead over the compressed file for preads that follow each other.
+///
+/// The kernel's own readahead never sees a sequential stream: pool workers
+/// read their batches out of order, and `POSIX_FADV_WILLNEED` leaves no
+/// readahead marks behind. Without this, a reader at queue depth one waits
+/// for the disk on every pread.
+#[derive(Default)]
+struct SeqReadahead {
+    /// Compressed end of the last pread.
+    last_end: AtomicU64,
+    /// Compressed offset prefetched up to.
+    until: AtomicU64,
+}
+
+impl SeqReadahead {
+    /// The compressed range to prefetch for a pread covering `[begin, end)`.
+    fn plan(&self, begin: u64, end: u64) -> Range<u64> {
+        let prev = self.last_end.swap(end, Ordering::Relaxed);
+        // Pieces of one guest request can arrive out of order; anything
+        // within one pread's length of the last end counts as a stream.
+        if begin.abs_diff(prev) > end - begin {
+            self.until.store(end, Ordering::Relaxed);
+            return begin..end;
+        }
+        let target = end.saturating_add(READAHEAD_BYTES);
+        let from = self
+            .until
+            .fetch_max(target, Ordering::Relaxed)
+            .clamp(begin, target);
+        from..target
+    }
 }
 
 impl ZFileRO {
@@ -1983,7 +2020,14 @@ impl ZFileRO {
         {
             let begin = self.jump_table.offset_at(begin_idx)?;
             let end = self.jump_table.offset_at(end_idx)?;
-            file.prefetch(begin, end.saturating_sub(begin));
+            let ahead = self.readahead.plan(begin, end.max(begin));
+            // What this pread needs is asked for here; the rest, ahead of
+            // it, in the background.
+            let now = ahead.start..ahead.end.min(end).max(ahead.start);
+            file.prefetch(now.start, now.end - now.start);
+            if ahead.end > now.end {
+                file.prefetch_in_background(now.end, ahead.end - now.end);
+            }
         }
 
         // Batches handed to the pool, by their number in `group`, with what
@@ -2365,6 +2409,7 @@ pub async fn zfile_open_ro(file: Arc<dyn VirtualFile>, verify: bool) -> Result<Z
         valid_mode: ValidMode::Normal,
         data_verify,
         metrics: ZFileReadMetrics::new(codec),
+        readahead: SeqReadahead::default(),
     })
 }
 
@@ -5708,6 +5753,26 @@ mod tests {
                 assert_eq!(observation.stats.checksum_retries, 3);
             }
         }
+    }
+
+    #[test]
+    fn seq_readahead_runs_ahead_of_a_stream_and_not_of_jumps() {
+        let ra = SeqReadahead::default();
+        // A stream from the start is asked for with the window past it.
+        assert_eq!(ra.plan(0, 100), 0..100 + READAHEAD_BYTES);
+        // Its next pread asks only for what the window has not covered.
+        assert_eq!(
+            ra.plan(100, 200),
+            100 + READAHEAD_BYTES..200 + READAHEAD_BYTES
+        );
+        // A jump asks for just the pread.
+        let far = 1 << 40;
+        assert_eq!(ra.plan(far, far + 100), far..far + 100);
+        // A stream from there runs ahead again, starting at its own pread.
+        assert_eq!(
+            ra.plan(far + 100, far + 200),
+            far + 100..far + 200 + READAHEAD_BYTES
+        );
     }
 
     #[tokio::test(flavor = "current_thread")]

@@ -252,6 +252,34 @@ impl LocalFile {
         }
     }
 
+    /// [`Self::prefetch`] on a background thread, for a range the caller
+    /// does not need yet. Asking the kernel for a page costs the asker about
+    /// as much as copying it, so this keeps read-ahead off request threads.
+    /// The hint is dropped if the thread is behind.
+    pub(crate) fn prefetch_in_background(&self, offset: u64, len: u64) {
+        static QUEUE: std::sync::OnceLock<
+            Option<std::sync::mpsc::SyncSender<(LocalFile, u64, u64)>>,
+        > = std::sync::OnceLock::new();
+        let queue = QUEUE.get_or_init(|| {
+            let (tx, rx) = std::sync::mpsc::sync_channel::<(LocalFile, u64, u64)>(64);
+            std::thread::Builder::new()
+                .name("obd-readahead".into())
+                .spawn(move || {
+                    for (file, offset, len) in rx {
+                        file.prefetch(offset, len);
+                    }
+                })
+                .ok()
+                .map(|_| tx)
+        });
+        match queue {
+            Some(tx) => {
+                let _ = tx.try_send((self.clone_handle(), offset, len));
+            }
+            None => self.prefetch(offset, len),
+        }
+    }
+
     /// Cheap handle clone sharing the underlying file descriptor and state.
     pub(crate) fn clone_handle(&self) -> Self {
         Self {
