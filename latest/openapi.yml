@@ -369,6 +369,18 @@ components:
         enabled:
           $ref: "#/components/schemas/SandboxAutoResumeEnabled"
 
+    SandboxPausedRetentionSeconds:
+      type: integer
+      format: int64
+      nullable: true
+      minimum: 3600
+      maximum: 3153600000
+      description: >-
+        Seconds a paused sandbox may stay unused before it is deleted, from 1
+        hour to 100 years. The clock restarts every time the sandbox is
+        paused. Null means the sandbox is never deleted automatically for
+        being paused.
+
     SandboxOnTimeout:
       type: string
       description: Action taken when the sandbox times out.
@@ -531,6 +543,8 @@ components:
         - endAt
         - state
         - envdVersion
+        - pausedRetentionSeconds
+        - expiresAt
       properties:
         templateID:
           type: string
@@ -580,6 +594,22 @@ components:
           $ref: "#/components/schemas/SandboxNetworkConfig"
         lifecycle:
           $ref: "#/components/schemas/SandboxLifecycle"
+        pausedRetentionSeconds:
+          type: integer
+          format: int64
+          nullable: true
+          description: >-
+            Seconds the sandbox may stay paused and unused before it is
+            deleted. Null when no retention is set.
+        expiresAt:
+          type: string
+          format: date-time
+          nullable: true
+          description: >-
+            When the paused sandbox will be deleted. Null while the sandbox is
+            not paused. For a paused sandbox it is the earlier of the paused
+            retention deadline and, when the timeout action is kill (autoPause
+            false), the timeout deadline (endAt); null when neither applies.
         volumeMounts:
           type: array
           items:
@@ -597,6 +627,8 @@ components:
         - endAt
         - state
         - envdVersion
+        - pausedRetentionSeconds
+        - expiresAt
       properties:
         templateID:
           type: string
@@ -631,6 +663,22 @@ components:
           $ref: "#/components/schemas/SandboxState"
         envdVersion:
           $ref: "#/components/schemas/EnvdVersion"
+        pausedRetentionSeconds:
+          type: integer
+          format: int64
+          nullable: true
+          description: >-
+            Seconds the sandbox may stay paused and unused before it is
+            deleted. Null when no retention is set.
+        expiresAt:
+          type: string
+          format: date-time
+          nullable: true
+          description: >-
+            When the paused sandbox will be deleted. Null while the sandbox is
+            not paused. For a paused sandbox it is the earlier of the paused
+            retention deadline and, when the timeout action is kill (autoPause
+            false), the timeout deadline (endAt); null when neither applies.
         volumeMounts:
           type: array
           items:
@@ -666,6 +714,8 @@ components:
           description: Automatically pauses the sandbox after the timeout
         autoResume:
           $ref: "#/components/schemas/SandboxAutoResumeConfig"
+        pausedRetentionSeconds:
+          $ref: "#/components/schemas/SandboxPausedRetentionSeconds"
         secure:
           type: boolean
           description: Secure all system communication with sandbox
@@ -715,6 +765,8 @@ components:
           description: Automatically pauses the sandbox after the timeout
         autoResume:
           $ref: "#/components/schemas/SandboxAutoResumeConfig"
+        pausedRetentionSeconds:
+          $ref: "#/components/schemas/SandboxPausedRetentionSeconds"
         allow_internet_access:
           type: boolean
           description:
@@ -782,6 +834,8 @@ components:
           description: Automatically pauses the sandbox after the timeout
         autoResume:
           $ref: "#/components/schemas/SandboxAutoResumeConfig"
+        pausedRetentionSeconds:
+          $ref: "#/components/schemas/SandboxPausedRetentionSeconds"
         secure:
           type: boolean
           description: Secure all system communication with sandbox
@@ -840,6 +894,14 @@ components:
           format: int32
           minimum: 1
           default: 300
+
+    SandboxPausedRetentionRequest:
+      type: object
+      required:
+        - pausedRetentionSeconds
+      properties:
+        pausedRetentionSeconds:
+          $ref: "#/components/schemas/SandboxPausedRetentionSeconds"
 
     SandboxTimeoutRequest:
       type: object
@@ -2446,6 +2508,44 @@ paths:
           $ref: "#/components/responses/401"
         "404":
           $ref: "#/components/responses/404"
+        "500":
+          $ref: "#/components/responses/500"
+
+  /sandboxes/{sandboxID}/paused-retention:
+    put:
+      summary: Set the paused sandbox retention
+      description: >-
+        Replace the sandbox's paused retention (pausedRetentionSeconds); null
+        removes it. For a paused sandbox the clock restarts: the retention
+        deadline becomes the time of the request plus the new retention, or
+        is removed when the retention is removed. A running sandbox keeps the
+        new retention for when it is next paused.
+      security:
+        - ApiKeyAuth: []
+        - AuthProviderBearerAuth: []
+          AuthProviderTeamAuth: []
+        - AdminApiKeyAuth: []
+          AdminTeamAuth: []
+      tags: [sandboxes]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/SandboxPausedRetentionRequest"
+      parameters:
+        - $ref: "#/components/parameters/sandboxID"
+      responses:
+        "204":
+          description: Successfully set the paused sandbox retention
+        "400":
+          $ref: "#/components/responses/400"
+        "401":
+          $ref: "#/components/responses/401"
+        "404":
+          $ref: "#/components/responses/404"
+        "409":
+          $ref: "#/components/responses/409"
         "500":
           $ref: "#/components/responses/500"
 

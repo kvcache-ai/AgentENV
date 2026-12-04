@@ -37,10 +37,10 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-48dc211b.js";
+            window.path_to_searchindex_js = "searchindex-3beb11cd.js";
         </script>
         <!-- Start loading toc.js asap -->
-        <script src="toc-7a242d67.js"></script>
+        <script src="toc-3d33405e.js"></script>
     </head>
     <body>
     <div id="mdbook-help-container">
@@ -1653,6 +1653,177 @@ id aenv
 <h3 id="snapshot-or-paused-sandbox-mode-mismatch"><a class="header" href="#snapshot-or-paused-sandbox-mode-mismatch">Snapshot or paused-sandbox mode mismatch</a></h3>
 <p>The persisted state was created in the other virtualization mode. Restore it on a node using its original mode, or rebuild the workload and capture a new snapshot in the target mode.</p>
 <div style="break-before: page; page-break-before: always;"></div>
+<h1 id="intel-iaa-compression-qpl"><a class="header" href="#intel-iaa-compression-qpl">Intel IAA Compression (QPL)</a></h1>
+<p>AgentENV can compress published snapshot layers with the
+<a href="https://www.intel.com/content/www/us/en/developer/tools/query-processing-library/overview.html">Intel Query Processing Library (QPL)</a>.
+QPL offloads DEFLATE compression and decompression to the Intel In-Memory
+Analytics Accelerator (IAA), which is built into 4th Gen and later Intel Xeon
+Scalable processors. This moves the CPU cost of compressing layers on publish,
+and of decompressing them when sandboxes read them, onto the accelerator.</p>
+<p>Using QPL takes two opt-ins: AgentENV must be built with the <code>qpl</code> feature,
+and the node configuration must select the <code>qpl</code> compression algorithm.</p>
+<blockquote class="blockquote-tag blockquote-tag-note">
+<p class="blockquote-tag-title"><svg viewbox="0 0 16 16" width="18" height="18"><path d="M0 8a8 8 0 1 1 16 0A8 8 0 0 1 0 8Zm8-6.5a6.5 6.5 0 1 0 0 13 6.5 6.5 0 0 0 0-13ZM6.5 7.75A.75.75 0 0 1 7.25 7h1a.75.75 0 0 1 .75.75v2.75h.25a.75.75 0 0 1 0 1.5h-2a.75.75 0 0 1 0-1.5h.25v-2h-.25a.75.75 0 0 1-.75-.75ZM8 6a1 1 0 1 1 0-2 1 1 0 0 1 0 2Z"></path></svg>Note</p>
+<p>Prebuilt release binaries and Docker images are built without the <code>qpl</code>
+feature. Build AgentENV from source to use QPL.</p>
+</blockquote>
+<h2 id="how-it-works"><a class="header" href="#how-it-works">How It Works</a></h2>
+<p>QPL is one of the algorithms of
+<a href="#snapshotpublish_compression"><code>[snapshot.publish_compression]</code></a>.
+Local layers always stay raw. When a snapshot is published, memory layers and
+incremental read-write layers are rewritten as ZFile layers in which every
+4 KiB block is one raw DEFLATE stream compressed by QPL.</p>
+<ul>
+<li>The server compresses layers when it publishes snapshots.</li>
+<li><code>uvm-ublk-daemon</code> decompresses blocks on demand when a sandbox reads a
+QPL-compressed layer.</li>
+<li>Runs of blocks are submitted to IAA up to 32 at a time, so the accelerator
+stays busy while the calling thread waits.</li>
+</ul>
+<p>Each process creates a pool of QPL jobs the first time it uses QPL. If a
+hardware job can be created, the pool uses IAA (the hardware path). Otherwise
+it uses QPL’s software implementation on the CPU (the software path) for the
+life of the process. Both paths produce and read the same data, so the
+software path is a functional fallback rather than a performance mode.</p>
+<h2 id="compatibility"><a class="header" href="#compatibility">Compatibility</a></h2>
+<p>QPL layers use ZFile compression codec 3, which is specific to AgentENV:</p>
+<ul>
+<li>Only AgentENV builds with the <code>qpl</code> feature can read them, on either path.
+Upstream OverlayBD and AgentENV builds without the feature cannot, and a
+resume from such a layer fails on those nodes.</li>
+<li>Every node that may resume a snapshot published with <code>qpl</code> must be built
+with the feature. Do not select <code>qpl</code> in a cluster that also runs nodes
+without it.</li>
+<li>When <code>[snapshot.image_publish]</code> is enabled, QPL layers are also pushed to
+the source registry, where other OverlayBD consumers cannot read them.</li>
+<li>Changing <code>algorithm</code> later affects only new publications. Snapshots already
+published with <code>qpl</code> still need QPL-enabled nodes.</li>
+</ul>
+<h2 id="requirements"><a class="header" href="#requirements">Requirements</a></h2>
+<p>Build host:</p>
+<ul>
+<li>x86_64.</li>
+<li>QPL 1.9.0 installed as a shared library with its pkg-config file
+(<code>qpl.pc</code>). AgentENV’s bindings match QPL 1.9.0 exactly, and the build
+fails if pkg-config finds another version.</li>
+<li>QPL’s build prerequisites when building it from source: CMake 3.16.3 or
+newer, NASM 2.15 or newer, and a C++17 compiler.</li>
+</ul>
+<p>Every runtime node:</p>
+<ul>
+<li><code>libqpl.so.1</code> from the same QPL 1.9.0 installation, and <code>libstdc++</code>.</li>
+</ul>
+<p>Runtime nodes that use the hardware path additionally need:</p>
+<ul>
+<li>A 4th Gen or later Intel Xeon Scalable processor with IAA devices.</li>
+<li>Intel VT-d enabled in the BIOS and <code>intel_iommu=on,sm_on</code> on the kernel
+command line.</li>
+<li>The <code>idxd</code> driver with shared virtual memory support
+(<code>CONFIG_INTEL_IDXD_SVM</code>). Linux 5.18 supports IAA 1.0 and Linux 6.3 supports
+IAA 2.0; AgentENV already requires Linux 6.8.</li>
+<li><code>accel-config</code> and its library <code>libaccel-config</code>, which QPL loads at
+runtime.</li>
+<li>Enabled IAA work queues configured as described in
+<a href="#step-2-configure-iaa-work-queues">Step 2</a>.</li>
+</ul>
+<h2 id="enable-qpl-compression"><a class="header" href="#enable-qpl-compression">Enable QPL Compression</a></h2>
+<h3 id="step-1-install-qpl-190"><a class="header" href="#step-1-install-qpl-190">Step 1: Install QPL 1.9.0</a></h3>
+<p>Install QPL 1.9.0 on the build host and on every runtime node. If your
+distribution ships QPL 1.9.0 as a shared library with <code>qpl.pc</code>, install that
+package. Otherwise build it from source:</p>
+<pre><code class="language-bash">git clone --branch v1.9.0 https://github.com/intel/qpl.git
+cmake -S qpl -B qpl/build \
+  -DCMAKE_BUILD_TYPE=Release \
+  -DCMAKE_INSTALL_PREFIX=/usr \
+  -DQPL_LIBRARY_TYPE=SHARED \
+  -DQPL_BUILD_TESTS=OFF \
+  -DQPL_BUILD_EXAMPLES=OFF
+cmake --build qpl/build --parallel "$(nproc)"
+sudo cmake --install qpl/build
+</code></pre>
+<p>Confirm that pkg-config finds it:</p>
+<pre><code class="language-bash">pkg-config --modversion qpl
+</code></pre>
+<p>The command must print <code>1.9.0</code>. If you install QPL under another prefix, add
+the directory that contains <code>qpl.pc</code> to <code>PKG_CONFIG_PATH</code> when building, and
+make <code>libqpl.so.1</code> visible to the dynamic loader on runtime nodes.</p>
+<h3 id="step-2-configure-iaa-work-queues"><a class="header" href="#step-2-configure-iaa-work-queues">Step 2: Configure IAA Work Queues</a></h3>
+<p>Skip this step if the node only uses the software path.</p>
+<p>IAA devices are disabled at boot. List them:</p>
+<pre><code class="language-bash">lspci -d 8086:0cfe
+ls -d /sys/bus/dsa/devices/iax*
+</code></pre>
+<p>Configure every IAA device with one shared work queue that uses all of the
+device’s engines:</p>
+<pre><code class="language-bash">for dev in /sys/bus/dsa/devices/iax*; do
+  iax=$(basename "$dev")
+  id=${iax#iax}
+  size=$(cat "$dev/max_work_queues_size")
+  for engine in $(seq 0 $(($(cat "$dev/max_engines") - 1))); do
+    sudo accel-config config-engine "$iax/engine$id.$engine" -g 0
+  done
+  sudo accel-config config-wq "$iax/wq$id.0" -g 0 -m shared -y user -d user \
+    -n agentenv -s "$size" -t "$size" -p 10 -b 1
+  sudo accel-config enable-device "$iax"
+  sudo accel-config enable-wq "$iax/wq$id.0"
+done
+</code></pre>
+<p>Keep these settings:</p>
+<ul>
+<li><strong><code>-b 1</code> (<code>block_on_fault=1</code>) is required.</strong> IAA writes decompressed blocks
+directly into buffers whose pages may not be resident yet, and the work
+queue must let the device wait for the kernel to fault them in.</li>
+<li><strong>Shared mode (<code>-m shared</code>).</strong> QPL only uses shared work queues.</li>
+<li><strong>Every IAA device.</strong> Batched QPL jobs use only the devices on the NUMA node
+of the calling thread, so do not leave a NUMA node without an enabled work
+queue.</li>
+</ul>
+<p>Give the AgentENV runtime user access to the work queue device nodes, for
+example:</p>
+<pre><code class="language-bash">sudo chown -R &lt;runtime-user&gt; /dev/iax
+</code></pre>
+<p>The configuration does not survive a reboot. Save it once, and load it at
+boot before AgentENV starts, for example from a systemd unit:</p>
+<pre><code class="language-bash">sudo accel-config save-config -s /etc/accel-config/agentenv.conf
+sudo accel-config load-config -c /etc/accel-config/agentenv.conf -e
+</code></pre>
+<h3 id="step-3-build-agentenv-with-qpl"><a class="header" href="#step-3-build-agentenv-with-qpl">Step 3: Build AgentENV with QPL</a></h3>
+<p>Pass <code>QPL=1</code> to the build targets. It adds the <code>qpl</code> feature to both the
+server, which compresses layers, and <code>uvm-ublk-daemon</code>, which decompresses
+them:</p>
+<pre><code class="language-bash">make release QPL=1
+API_ADDR=0.0.0.0:8000 make start-server-release QPL=1
+</code></pre>
+<p>See <a href="#manual-compile-single-node">Manual Compile</a> for the rest of the source build.</p>
+<h3 id="step-4-select-qpl-in-the-configuration"><a class="header" href="#step-4-select-qpl-in-the-configuration">Step 4: Select QPL in the Configuration</a></h3>
+<p>In the AgentENV config file (<code>config/default.toml</code>, or the file selected by
+<code>AENV_CONFIG_PATH</code>):</p>
+<pre><code class="language-toml">[snapshot.publish_compression]
+enabled = true
+algorithm = "qpl"
+</code></pre>
+<p>A build without the <code>qpl</code> feature refuses to start with this setting. The
+job pool sizes and the decompression mode are under
+<a href="#qpl"><code>[qpl]</code></a>; the defaults suit most nodes.</p>
+<h3 id="step-5-verify"><a class="header" href="#step-5-verify">Step 5: Verify</a></h3>
+<p>Each process creates its job pool on first use, so the log lines below appear
+on the first snapshot publication (server) or the first read of a QPL layer
+(<code>uvm-ublk-daemon</code>), not at startup:</p>
+<ul>
+<li><code>QPL job pool ready</code> with <code>path=Hardware</code>: IAA is in use.</li>
+<li><code>IAA hardware path unavailable; QPL job pool uses the software path</code>: no
+usable work queue was found. Check Step 2 and the device node permissions.</li>
+<li><code>cannot lock QPL buffers in memory</code>: raise <code>RLIMIT_MEMLOCK</code> for the
+AgentENV processes.</li>
+</ul>
+<h2 id="references"><a class="header" href="#references">References</a></h2>
+<ul>
+<li><a href="https://www.intel.com/content/www/us/en/developer/tools/query-processing-library/overview.html">Intel QPL overview</a></li>
+<li><a href="https://intel.github.io/qpl/documentation/get_started_docs/installation.html">Intel QPL installation guide</a></li>
+<li><a href="https://www.intel.com/content/www/us/en/content-details/780887/intel-in-memory-analytics-accelerator-intel-iaa.html">Intel IAA user guide</a></li>
+<li><a href="https://github.com/intel/idxd-config">accel-config (idxd-config)</a></li>
+</ul>
+<div style="break-before: page; page-break-before: always;"></div>
 <h1 id="run-python-code"><a class="header" href="#run-python-code">Run Python Code</a></h1>
 <p>This quickstart imports the official Python image as an AgentENV template,
 starts a sandbox, and executes Python code inside it. The Python program is
@@ -2943,6 +3114,31 @@ later. Refresh applies only to a running sandbox; resume a paused sandbox
 first. If <code>duration</code> is omitted, the server’s default sandbox timeout is used.</p>
 <p><code>aenv connect</code> resumes a paused sandbox when it connects and ensures that its
 TTL is at least the default 300 seconds.</p>
+<h2 id="paused-retention"><a class="header" href="#paused-retention">Paused Retention</a></h2>
+<p>A paused retention deletes a sandbox after it stays paused for a set time. It
+applies to any paused sandbox, whatever its timeout action, so it also limits
+how long an automatically paused sandbox is kept.</p>
+<p>Set it at creation with <code>pausedRetentionSeconds</code> (3600 to 3153600000 seconds),
+or replace it later:</p>
+<pre><code class="language-bash">curl -X PUT \
+  -H 'X-API-Key: test-key' \
+  -H 'Content-Type: application/json' \
+  -d '{"pausedRetentionSeconds": 86400}' \
+  http://127.0.0.1:8000/sandboxes/&lt;sandbox-id&gt;/paused-retention
+</code></pre>
+<ul>
+<li>The clock starts every time the sandbox is paused, including during a
+graceful runtime shutdown, and the deadline survives a restart.</li>
+<li>For a paused sandbox, the request restarts the clock: the sandbox is deleted
+the given number of seconds after the request.</li>
+<li>For a running sandbox, the request only stores the retention; it applies
+from the next pause.</li>
+<li><code>null</code> removes the retention.</li>
+</ul>
+<p>The sandbox list and detail report the retention as <code>pausedRetentionSeconds</code>
+and the deletion time of a paused sandbox as <code>expiresAt</code>. When a sandbox
+configured for deletion (<code>autoPause: false</code>) is paused, <code>expiresAt</code> is the
+earlier of its timeout deadline and its paused retention deadline.</p>
 <div style="break-before: page; page-break-before: always;"></div>
 <h1 id="networking"><a class="header" href="#networking">Networking</a></h1>
 <p>Each sandbox has an isolated network stack. Networking controls two separate boundaries:</p>
@@ -4178,7 +4374,7 @@ using round robin or random selection.</p>
 <tr><td><code>metrics_listen_addr</code></td><td><code>":9102"</code></td><td>Separate HTTP listener for Prometheus metrics. Overridden by <code>GATEWAY_METRICS_LISTEN_ADDR</code>.</td></tr>
 <tr><td><code>scheduler_addr</code></td><td><code>"127.0.0.1:9090"</code></td><td>Main Scheduler gRPC target; normally <code>host:port</code>, without an HTTP URL prefix. Overridden by <code>GATEWAY_SCHEDULER_ADDR</code>.</td></tr>
 <tr><td><code>query_only_scheduler_addr</code></td><td><code>""</code></td><td>Optional separate Scheduler for <code>LookupNode</code>; empty reuses the main Scheduler. Overridden by <code>GATEWAY_QUERY_ONLY_SCHEDULER_ADDR</code>. A separate query-only Scheduler is started with the command-line flag <code>--query-only</code>, not a JSON field. It requires <code>scheduler.redis_addr</code> pointing to the shared binding store and supports only the binding lookup RPC.</td></tr>
-<tr><td><code>request_timeout</code></td><td><code>"30s"</code></td><td>Timeout for routing and bounded control-plane/scheduled requests. Use a duration string such as <code>"30s"</code>, not numeric seconds. Overridden by <code>GATEWAY_REQUEST_TIMEOUT</code>.</td></tr>
+<tr><td><code>request_timeout</code></td><td><code>"30s"</code></td><td>Timeout for routing and bounded control-plane/scheduled requests. The effective timeout must be a positive duration, not numeric seconds. <code>"0s"</code> does not disable it. Overridden by <code>GATEWAY_REQUEST_TIMEOUT</code>.</td></tr>
 <tr><td><code>read_header_timeout</code></td><td><code>"10s"</code></td><td>Time a client has to complete the TLS handshake and, separately, to send HTTP/1.x request headers on the main and metrics listeners; slower connections are closed. HTTP/2 header frames are not covered by this limit. Must be greater than zero. Overridden by <code>GATEWAY_READ_HEADER_TIMEOUT</code>.</td></tr>
 <tr><td><code>idle_timeout</code></td><td><code>"120s"</code></td><td>Time an idle keep-alive connection stays open between requests. Set it above the idle timeout of any load balancer in front of the gateway, for example <code>"620s"</code> behind a Google Cloud load balancer, whose backend keep-alive timeout is 600s. Must be greater than zero. Overridden by <code>GATEWAY_IDLE_TIMEOUT</code>.</td></tr>
 <tr><td><code>cluster_list_node_timeout</code></td><td><code>"5s"</code></td><td>Time each node has to answer a cluster sandbox list (<code>GET /sandboxes</code>, <code>GET /v2/sandboxes</code>). A node that takes longer counts as failed: it fails the list, or is left out of it when the caller sends <code>x-agentenv-allow-partial: true</code>. Keep it below <code>request_timeout</code>, which still bounds the list as a whole. Must be greater than zero. Overridden by <code>GATEWAY_CLUSTER_LIST_NODE_TIMEOUT</code>.</td></tr>
@@ -4857,7 +5053,7 @@ and <code>[template_build]</code> were removed from the configuration schema.</p
 </thead>
 <tbody>
 <tr><td><code>enabled</code></td><td>boolean</td><td><code>true</code></td><td>Compress memory layers and incremental read-write layers when uploading them to OSS/ACR.</td></tr>
-<tr><td><code>algorithm</code></td><td>string</td><td><code>"lz4"</code></td><td>Compression algorithm. Valid values are only <code>lz4</code> and <code>zstd</code>.</td></tr>
+<tr><td><code>algorithm</code></td><td>string</td><td><code>"lz4"</code></td><td>Compression algorithm: <code>lz4</code>, <code>zstd</code>, or <code>qpl</code>. <code>qpl</code> (Intel QPL / IAA) requires a build with the <code>qpl</code> feature on x86_64; startup fails otherwise.</td></tr>
 <tr><td><code>workers</code></td><td>integer</td><td><code>1</code></td><td>Number of blocking threads used to compress 4 KiB blocks within a layer. <code>1</code> is sequential; higher values run in parallel without changing the output layout. Clamped to 64.</td></tr>
 </tbody>
 </table>
@@ -4868,6 +5064,27 @@ them. Snapshot P2P publication also skips digest-keyed advertisements for
 local raw layers whose digest is absent from the committed record — the
 record names the compressed bytes, so the raw digest key would never be
 looked up by consumers.</p>
+<h2 id="qpl"><a class="header" href="#qpl"><code>[qpl]</code></a></h2>
+<p>Intel QPL (IAA) settings, used only by builds with the <code>qpl</code> feature. IAA work
+queues must be configured with <code>block_on_fault=1</code>. Each process creates its job
+pool when it first uses QPL and keeps it until exit. A hardware job takes about
+192 KiB, locked in memory with <code>mlock</code>; if <code>RLIMIT_MEMLOCK</code> is too low (the
+installed systemd unit sets <code>LimitMEMLOCK=infinity</code>), a warning is logged and
+the jobs stay unlocked. Without IAA the software path is used, and its pool
+holds at most 256 jobs. See <a href="#intel-iaa-compression-qpl">Intel IAA Compression (QPL)</a>
+for host setup and enablement.</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Key</th><th>Type</th><th>Default</th><th>Description</th></tr>
+</thead>
+<tbody>
+<tr><td><code>server_job_pool_size</code></td><td>integer</td><td><code>256</code></td><td>QPL jobs in the server, which compresses layers on publish. Valid range 1-4096.</td></tr>
+<tr><td><code>ublk_daemon_job_pool_size</code></td><td>integer</td><td><code>1024</code></td><td>QPL jobs in <code>uvm-ublk-daemon</code>, which decompresses layers on reads. Valid range 1-4096.</td></tr>
+<tr><td><code>direct_decompress</code></td><td>bool</td><td><code>true</code></td><td>Hardware decompression writes straight into the reader’s buffer. <code>false</code> writes into the job’s locked bounce buffer and copies, so the device does not fault on the reader’s pages. Applies to the server and <code>uvm-ublk-daemon</code>.</td></tr>
+</tbody>
+</table>
+</div>
 <h2 id="snapshotmemory_startup_pack"><a class="header" href="#snapshotmemory_startup_pack"><code>[snapshot.memory_startup_pack]</code></a></h2>
 <p>Optional startup-memory trace recording and best-effort prefetch for both
 <code>oss</code> and <code>posix_fs</code> repositories. It is disabled by default. Publishing never
@@ -4941,6 +5158,7 @@ physical-range planner and executor. Prefetch is not a correctness dependency.</
 <tr><td><code>region</code></td><td>string</td><td>none</td><td>Region passed to the S3-compatible object-store client; required for current OSS backend</td></tr>
 <tr><td><code>addressing_style</code></td><td>string</td><td>auto-detect</td><td>Bucket addressing style, <code>"virtual"</code> or <code>"path"</code>. When unset, the backend auto-detects: Alibaba OSS and bucket-in-endpoint hosts use virtual-host style, other endpoints default to path style. Set either value when a provider’s required or preferred style differs from the detected default</td></tr>
 <tr><td><code>cache_max_size_gb</code></td><td>integer</td><td><code>10</code></td><td>Maximum size of the node-local OSS artifact cache in GiB</td></tr>
+<tr><td><code>upload_concurrency</code></td><td>integer</td><td><code>8</code></td><td>Parts of one file upload in flight at once, from 1 to 32. More parts in flight upload a file faster until the network or the store limits the total. The server holds about 64 MiB in memory for each part in flight</td></tr>
 </tbody>
 </table>
 </div>
@@ -4995,6 +5213,7 @@ host sysctls; otherwise configure these kernel parameters on the host.</p>
 <tr><td><code>daemon_metrics_listen_addr</code></td><td>string</td><td><code>"0.0.0.0:9103"</code></td><td>HTTP listen address for daemon Prometheus metrics; empty string disables it</td></tr>
 <tr><td><code>recovery_enabled</code></td><td>bool</td><td><code>true</code></td><td>Create devices that survive a daemon restart or crash, using kernel ublk user recovery when supported. While no daemon serves a device, its I/O waits instead of failing</td></tr>
 <tr><td><code>recovery_concurrency</code></td><td>int</td><td>unset</td><td>Devices a replacement daemon recovers at the same time. Unset or <code>0</code> uses one per CPU</td></tr>
+<tr><td><code>queue_depth</code></td><td>int</td><td><code>16</code></td><td>Maximum concurrent requests per ublk queue (<code>1..=1024</code>)</td></tr>
 </tbody>
 </table>
 </div>
@@ -5002,6 +5221,7 @@ host sysctls; otherwise configure these kernel parameters on the host.</p>
 <ul>
 <li><code>AENV_UBLK_DAEMON_BINARY_PATH</code></li>
 <li><code>AENV_UBLK_DAEMON_METRICS_LISTEN_ADDR</code></li>
+<li><code>AENV_UBLK_QUEUE_DEPTH</code></li>
 </ul>
 <h2 id="ublkoverlaybd"><a class="header" href="#ublkoverlaybd"><code>[ublk.overlaybd]</code></a></h2>
 <p>OverlayBD configuration for ublk. Legacy <code>enabled</code> and <code>device_type</code> keys are ignored.</p>
@@ -5020,9 +5240,16 @@ host sysctls; otherwise configure these kernel parameters on the host.</p>
 <tr><td><code>download_enable</code></td><td>boolean</td><td><code>false</code></td><td>Enables overlaybd layer-level background download for remote layers</td></tr>
 <tr><td><code>p2p_lookup_timeout_ms</code></td><td>integer</td><td><code>300</code></td><td>Timeout for one foreground Overlaybd descriptor lookup through the localhost P2P HTTP facade. Timeout is treated as a cacheable miss.</td></tr>
 <tr><td><code>p2p_fetch_range_timeout_ms</code></td><td>integer</td><td><code>2000</code></td><td>Timeout for one foreground Overlaybd range fetch through the localhost P2P HTTP facade before falling back to the origin registry.</td></tr>
+<tr><td><code>upper_direct_io</code></td><td>boolean</td><td><code>false</code></td><td>Open writable OverlayBD <code>upper.data</code> files with <code>O_DIRECT</code> (paired with chunked preallocation on hybrid uppers) to avoid host page-cache writeback stalls and io_uring worker-thread offload. Written as <code>upperDirectIo</code> into generated overlaybd global configs.</td></tr>
+<tr><td><code>decompress_workers</code></td><td>integer</td><td><code>0</code></td><td>Shared daemon worker threads for offloading ZFile (LZ4/ZSTD) decompression off ublk queue threads (<code>0</code> decodes inline on the queue thread). Written as <code>decompressWorkers</code> into generated overlaybd global configs.</td></tr>
 </tbody>
 </table>
 </div>
+<p>Environment variable overrides:</p>
+<ul>
+<li><code>AENV_UBLK_OVERLAYBD_UPPER_DIRECT_IO</code></li>
+<li><code>AENV_UBLK_OVERLAYBD_DECOMPRESS_WORKERS</code></li>
+</ul>
 <h3 id="global_config_path-and-auto-generated-config"><a class="header" href="#global_config_path-and-auto-generated-config"><code>global_config_path</code> and auto-generated config</a></h3>
 <p>The file at the configured default path
 <code>$AENV_HOME/overlaybd/overlaybd-global.json</code> is <strong>auto-generated</strong> by the server
@@ -5219,7 +5446,7 @@ export E2B_API_KEY=${AENV_API_KEY}
 <tr><td><code>GATEWAY_METRICS_LISTEN_ADDR</code></td><td><code>:9102</code></td><td>Prometheus metrics listen address</td></tr>
 <tr><td><code>GATEWAY_SCHEDULER_ADDR</code></td><td><code>127.0.0.1:9090</code></td><td>Scheduler gRPC address for routing and node lookup</td></tr>
 <tr><td><code>GATEWAY_QUERY_ONLY_SCHEDULER_ADDR</code></td><td>unset</td><td>Optional secondary scheduler gRPC address used only for sandbox data-plane <code>LookupNode</code> queries. When set, creation and control-plane calls still go to <code>GATEWAY_SCHEDULER_ADDR</code>.</td></tr>
-<tr><td><code>GATEWAY_REQUEST_TIMEOUT</code></td><td><code>30s</code></td><td>Override the gateway’s HTTP request timeout (for example, <code>1m30s</code>)</td></tr>
+<tr><td><code>GATEWAY_REQUEST_TIMEOUT</code></td><td><code>30s</code></td><td>Override <code>gateway.request_timeout</code> with a positive duration such as <code>1m30s</code>. <code>0s</code> does not disable routing deadlines.</td></tr>
 <tr><td><code>GATEWAY_READ_HEADER_TIMEOUT</code></td><td><code>10s</code></td><td>Override <code>gateway.read_header_timeout</code>: time allowed for the TLS handshake and, separately, for HTTP/1.x request headers</td></tr>
 <tr><td><code>GATEWAY_IDLE_TIMEOUT</code></td><td><code>120s</code></td><td>Override <code>gateway.idle_timeout</code>: time an idle keep-alive connection stays open</td></tr>
 <tr><td><code>GATEWAY_CLUSTER_LIST_NODE_TIMEOUT</code></td><td><code>5s</code></td><td>Override <code>gateway.cluster_list_node_timeout</code>: time each node has to answer a cluster sandbox list</td></tr>
@@ -7628,6 +7855,77 @@ pub trait P2pTransport: Send + Sync {
 <p>This boundary keeps the transport reusable and avoids baking module-specific cache semantics into <code>src/p2p</code>.</p>
 <p>The image resolver uses the same boundary for standard OCI conversion artifacts. After a converted OverlayBD commit is durable in the node-local image cache, the image module publishes it under <code>oci-layer/v1/{context-hash}</code>. The hash is serialized from <code>LayerConversionKey</code>; descriptor metadata contains only the protocol version, output commit digest, and size. A consumer still resolves the source OCI manifest/config from the registry, then looks up each conversion context in P2P before falling back to local OCI download and conversion.
 Fetched bytes are verified as a sealed OverlayBD layer before being indexed locally. P2P publication and lookup failures are acceleration misses, while successful publications are recorded on the owning image-cache hard commit so GC can unpublish them before deleting the file.</p>
+<div style="break-before: page; page-break-before: always;"></div>
+<h1 id="zfile-codec-benchmark"><a class="header" href="#zfile-codec-benchmark">zfile Codec Benchmark</a></h1>
+<p><code>storage/overlaybd/benches/zfile_read_benchmark.rs</code> is a Criterion benchmark for
+the zfile read and compress paths. It compares the codecs used for snapshot
+layers (LZ4, ZSTD, and QPL/IAA with the <code>qpl</code> feature).</p>
+<h2 id="groups"><a class="header" href="#groups">Groups</a></h2>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Group</th><th>Data</th><th>What it measures</th></tr>
+</thead>
+<tbody>
+<tr><td><code>throughput</code></td><td>in-memory zfile, 4 KiB blocks</td><td><code>read_at_into</code> latency/throughput: 4 KiB random QD1, 128 KiB sequential QD1, 4 KiB random QD16 on one shared handle</td></tr>
+<tr><td><code>block_size</code></td><td>in-memory zfile</td><td>4 KiB random reads with 4 KiB vs 64 KiB zfile blocks</td></tr>
+<tr><td><code>compress_throughput</code></td><td>in-memory</td><td>full <code>zfile_compress</code> pipeline, plus compression ratio of the complete artifact</td></tr>
+</tbody>
+</table>
+</div>
+<p>Cases named <code>*_real_*</code> run only when
+<code>ZFILE_BENCH_DATASET</code> names an external real-data file (not one of the built-in
+synthetic datasets below). QPL cases run only with <code>--features qpl</code>.</p>
+<h2 id="why-the-real-data-cases"><a class="header" href="#why-the-real-data-cases">Why the real-data cases</a></h2>
+<p>The built-in datasets are generated from fixed seeds:</p>
+<ul>
+<li><code>random</code>: pseudo-random bytes, effectively incompressible;</li>
+<li><code>compressible</code>: a short repeating tile;</li>
+<li><code>mixed</code>: alternating 4 KiB chunks of the two.</li>
+</ul>
+<p>Neither extreme looks like real image or memory data, so these datasets cannot
+show how the codecs actually differ:</p>
+<ul>
+<li>On random data, every codec stores near-literal blocks, so decompression is
+close to a <code>memcpy</code>. On the compressible tile, every codec gets a near-zero
+ratio.</li>
+<li><code>mixed</code> only reflects the 50/50 split: every codec lands near a ratio of 0.5.</li>
+</ul>
+<p>Results from one host (Xeon 6767P, Silesia corpus as the real-data file) show
+this. On synthetic data LZ4 and ZSTD look the same; on real data they are 4x
+apart in read latency and clearly different in ratio:</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Case</th><th style="text-align: right">LZ4</th><th style="text-align: right">ZSTD</th></tr>
+</thead>
+<tbody>
+<tr><td><code>random4k_qd1</code> read (synthetic random)</td><td style="text-align: right">434 ns</td><td style="text-align: right">447 ns</td></tr>
+<tr><td><code>real_random4k_qd1</code> read</td><td style="text-align: right">1.46 µs</td><td style="text-align: right">6.21 µs</td></tr>
+<tr><td><code>mixed_bs4k</code> ratio (synthetic)</td><td style="text-align: right">0.515</td><td style="text-align: right">0.514</td></tr>
+<tr><td><code>real_bs4k</code> ratio</td><td style="text-align: right">0.582</td><td style="text-align: right">0.426</td></tr>
+</tbody>
+</table>
+</div>
+<p>The real-data cases run the same read patterns and compress pipeline on a real
+file. Any file representative of the target workload works. The suggested input
+is the concatenated <a href="https://sun.aei.polsl.pl/~sdeor/index.php?page=silesia">Silesia corpus</a>:
+about 200 MiB of text, executables, databases, XML, and images. The file is
+truncated to whole 64 KiB units and loaded once.</p>
+<h2 id="running"><a class="header" href="#running">Running</a></h2>
+<pre><code class="language-bash"># Suggested real-data file: the concatenated Silesia corpus
+git clone --depth 1 https://github.com/zlib-ng/corpora
+cat corpora/silesia/* &gt; silesia-all
+
+# LZ4/ZSTD only
+ZFILE_BENCH_DATASET=$PWD/silesia-all cargo bench -p overlaybd --bench zfile_read
+
+# Include QPL (build requirements: scripts/build-with-qpl.sh)
+ZFILE_BENCH_DATASET=$PWD/silesia-all cargo bench -p overlaybd --features qpl --bench zfile_read
+</code></pre>
+<p>The zlib-ng mirror stores <code>dickens</code> and <code>webster</code> with LF line endings, so
+<code>silesia-all</code> built from it is about 1 MiB smaller than the official Silesia
+zip. Use the same source file when comparing runs.</p>
 
                     </main>
 
