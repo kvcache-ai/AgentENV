@@ -9,17 +9,17 @@
     "missed": 1537,
     "total": 7195
   },
-  "generated_at": "2026-12-04T04:31:19Z",
+  "generated_at": "2026-12-04T04:54:50Z",
   "lines": {
     "coverage": "81.15%",
-    "missed": 11457,
+    "missed": 11454,
     "total": 60775
   },
   "package": "workspace",
   "regions": {
     "coverage": "77.68%",
-    "missed": 14188,
+    "missed": 14184,
     "total": 63556
   },
-  "run_url": "https://github.com/kvcache-ai/AgentENV/actions/runs/47254987164"
+  "run_url": "https://github.com/kvcache-ai/AgentENV/actions/runs/47265723032"
 }
