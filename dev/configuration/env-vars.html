@@ -36,10 +36,10 @@
             const path_to_root = "../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../searchindex-3beb11cd.js";
+            window.path_to_searchindex_js = "../searchindex-2321ebba.js";
         </script>
         <!-- Start loading toc.js asap -->
-        <script src="../toc-3d33405e.js"></script>
+        <script src="../toc-df37d106.js"></script>
     </head>
     <body>
     <div id="mdbook-help-container">
@@ -191,6 +191,8 @@
 </thead>
 <tbody>
 <tr><td><code>SANDBOX_PROXY_DOMAINS</code></td><td>empty</td><td>Comma-separated DNS domains for host-based sandbox data-plane URLs. In multi-node deployments this single value is applied to both gateway routing and runtime sandbox response metadata.</td></tr>
+<tr><td><code>K8S_OVERLAY</code></td><td><code>default</code></td><td>Kubernetes Kustomize overlay selected by <code>deploy/k8s/run.sh</code>: <code>default</code> (external PostgreSQL), <code>ha</code> (HA scheduler + external PostgreSQL), <code>postgres</code> (in-cluster PostgreSQL StatefulSet), <code>metadata</code> (in-cluster PostgreSQL + standalone <code>server metadata serve</code> Deployment), or <code>local-dev</code> (single-node SQLite).</td></tr>
+<tr><td><code>AENV_POSTGRES_PASSWORD</code></td><td>generated and persisted in <code>Secret/agentenv-database</code></td><td>Optional PostgreSQL password for Kubernetes <code>postgres</code> and <code>metadata</code> overlays. Once initialized, <code>deploy/k8s/run.sh</code> reuses the existing Secret and refuses conflicting passwords.</td></tr>
 </tbody>
 </table>
 </div>
@@ -219,14 +221,19 @@
 <tr><td><code>AENV_RUNTIME_PATH</code></td><td><code>/run/aenv</code></td><td>Override the transient runtime directory used for network namespace mount points and the default ublk daemon socket.</td></tr>
 <tr><td><code>AENV_DEPS_PATH</code></td><td><code>$AENV_HOME/deps</code></td><td>Override root directory for auto-downloaded runtime assets (Firecracker, kernel, tools drive).</td></tr>
 <tr><td><code>AENV_VIRTUALIZATION_MODE</code></td><td><code>kvm</code></td><td>Select the node virtualization mode. Leave unset for normal installations; set to <code>pvm</code> only when following the <a href="../deployment/pvm.html">PVM Deployment</a> guide.</td></tr>
-<tr><td><code>AENV_SNAPSHOT_LOCAL_CACHE_PATH</code></td><td><code>$AENV_HOME/snapshot-local-cache</code></td><td>Override the snapshot manager’s node-local artifact/cache root</td></tr>
+<tr><td><code>AENV_SNAPSHOT_LOCAL_ROOT</code></td><td><code>$AENV_HOME/snapshots</code></td><td>Override the snapshot manager’s node-local artifact/cache root</td></tr>
+<tr><td><code>AENV_SNAPSHOT_MAX_LOCAL_ARTIFACT_BYTES</code></td><td>unset</td><td>Node-wide retained snapshot artifact admission limit, excluding cache</td></tr>
+<tr><td><code>AENV_SNAPSHOT_GC_ENABLED</code></td><td><code>false</code></td><td>Enable periodic background snapshot/layer garbage collection on processes hosting an embedded metadata server</td></tr>
+<tr><td><code>AENV_SNAPSHOT_GC_INTERVAL_SECS</code></td><td><code>300</code></td><td>Seconds between background snapshot GC sweeps</td></tr>
+<tr><td><code>AENV_SNAPSHOT_GC_BATCH_LIMIT</code></td><td><code>64</code></td><td>Maximum retired snapshots / released heads processed per background GC sweep</td></tr>
 <tr><td><code>AENV_SNAPSHOT_STORE</code></td><td><code>$AENV_HOME/snapshot-store</code></td><td>Override the posix_fs snapshot repository root directory</td></tr>
+<tr><td><code>AENV_DATABASE_URL</code></td><td><code>sqlite://$AENV_HOME/metadata.sqlite3</code></td><td>Metadata catalog target URL: <code>sqlite://&lt;path&gt;</code> (single-node default), <code>postgres://...</code> / <code>postgresql://...</code> (multi-node direct PostgreSQL), or <code>http://...</code> / <code>https://...</code> (standalone <code>server metadata serve</code> endpoint).</td></tr>
 <tr><td><code>AENV_UBLK_DAEMON_BINARY_PATH</code></td><td><code>$AENV_HOME/ublk/uvm-ublk-daemon</code></td><td>Override path to the <code>uvm-ublk-daemon</code> binary</td></tr>
 <tr><td><code>AENV_UBLK_DAEMON_METRICS_LISTEN_ADDR</code></td><td><code>0.0.0.0:9103</code></td><td>Override ublk daemon Prometheus metrics listen address; empty string disables it</td></tr>
 <tr><td><code>AENV_FORCE_SYSCTL_TUNING</code></td><td>unset</td><td>Set to <code>1</code> to force sysctl tuning in a privileged container with writable host sysctls. Normally skipped automatically inside containers.</td></tr>
 <tr><td><code>AENV_FIRECRACKER_WORK_DIR</code></td><td><code>$AENV_HOME/firecracker-work</code></td><td>Override the parent directory for per-sandbox Firecracker work directories.</td></tr>
 <tr><td><code>AENV_FIRECRACKER_SERIAL_DIR</code></td><td><code>$AENV_HOME/logs/serial</code></td><td>Override the directory for persistent Firecracker serial output. Files are grouped under <code>{serial_dir}/{sandbox_id}/</code>.</td></tr>
-<tr><td><code>AENV_PERSISTED_SANDBOX_STORE_PATH</code></td><td><code>$AENV_HOME/persisted-sandboxes</code></td><td>Override the directory where paused sandbox state is persisted across server restarts.</td></tr>
+<tr><td><code>AENV_PERSISTED_SANDBOX_STORE_PATH</code></td><td><code>$AENV_HOME/sandboxes</code></td><td>Override the directory where paused sandbox state is persisted across server restarts.</td></tr>
 </tbody>
 </table>
 </div>

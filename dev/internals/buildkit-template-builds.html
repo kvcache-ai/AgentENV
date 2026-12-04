@@ -36,10 +36,10 @@
             const path_to_root = "../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../searchindex-3beb11cd.js";
+            window.path_to_searchindex_js = "../searchindex-2321ebba.js";
         </script>
         <!-- Start loading toc.js asap -->
-        <script src="../toc-3d33405e.js"></script>
+        <script src="../toc-df37d106.js"></script>
     </head>
     <body>
     <div id="mdbook-help-container">
@@ -187,31 +187,31 @@ lifecycle behind <code>aenv build</code>. For the user-facing command and config
 see <a href="../concepts/templates/creating.html#aenv-build">Create Your Template</a>.</p>
 <h2 id="worker-preparation-and-reuse"><a class="header" href="#worker-preparation-and-reuse">Worker Preparation and Reuse</a></h2>
 <p>The server provisions and releases an internal worker for each Dockerfile build.
-The first build prepares a reusable builder snapshot in a private namespace of
-the configured snapshot repository. Nodes sharing that repository restore the
-same builder and attach a new cache volume before starting BuildKit.</p>
+The first build prepares a reusable builder template snapshot (<code>aenv-builder-&lt;hash&gt;</code>)
+in the configured snapshot repository. Nodes sharing that repository restore the
+same builder template and attach a new cache volume before starting BuildKit.</p>
 <p>Concurrent first requests on one node share initialization. Simultaneous first
 builds on different nodes may both prepare a builder; subsequent builds reuse
 the published snapshot. Builder image, CPU, memory, virtualization mode, and
 readiness setup identify that snapshot, so changing those inputs prepares a new
-one. Workers are internal and do not appear in public sandbox listings or
-endpoints.</p>
+one. Deleting the builder template lets the next build recreate it while active
+workers finish cleanly. Workers are internal and do not appear in public sandbox
+listings or endpoints.</p>
 <h2 id="build-cache-lifecycle"><a class="header" href="#build-cache-lifecycle">Build Cache Lifecycle</a></h2>
-<p>Each build clones the latest immutable cache seed into its own writable volume.
-Sequential builds inherit the preceding build’s instruction cache and
-<code>RUN --mount=type=cache</code> data. Concurrent builds can fork the same seed without
-waiting; their additions are not merged, and the last successfully published
-cache becomes the next seed.</p>
-<p>After image import, the node stops BuildKit, checkpoints and publishes its cache
+<p>Each build clones the shared read-only cache volume (<code>aenv-buildkit-cache</code>) into
+its own writable work volume (<code>aenv-buildkit-work-&lt;build-id&gt;</code>). Sequential builds
+inherit the preceding build’s instruction cache and <code>RUN --mount=type=cache</code> data.
+Concurrent builds fork the same shared volume without waiting; their additions are
+not merged, and the last successfully published cache updates <code>aenv-buildkit-cache</code>
+in place.</p>
+<p>After image import, the node stops BuildKit, checkpoints and publishes its work
 volume through the normal volume capture path, and stops the VM without saving
-its memory, rootfs, or device state. A failed shutdown or cache capture keeps the
-previous shared seed. Volume ownership remains held until the VM stops.</p>
-<p>Cache publication uploads only missing layers. Failure to publish the cache does
-not fail an otherwise successful template build or replace the previous seed.
-Old cache volumes are removed after active children release their leases. Cache
-head updates and pending retirements are committed together, while cleanup
-retries retirements independently. BuildKit’s garbage collector manages the
-cache contents.</p>
+its memory, rootfs, or device state. A failed shutdown or cache capture leaves
+the shared cache unchanged. Volume ownership remains held until the VM stops.</p>
+<p>Cache publication uploads only missing layers and atomically swaps the shared
+volume’s backing layers so superseded layers become eligible for SQL layer GC
+once active clones release them. Failure to publish the cache does not fail an
+otherwise successful build. BuildKit’s garbage collector manages the cache contents.</p>
 <h2 id="image-publication"><a class="header" href="#image-publication">Image Publication</a></h2>
 <p>The node reads the completed image directly from the builder by SHA-256 digest,
 verifies its bytes, and converts only missing layers by reusing the
@@ -225,11 +225,11 @@ existing API-key trust boundary.</p>
 <h2 id="cancellation-and-recovery"><a class="header" href="#cancellation-and-recovery">Cancellation and Recovery</a></h2>
 <p>Cancellation and deadlines release the worker and discard its incomplete cache
 child. If the client disappears, the build deadline eventually triggers the
-same cleanup. Server restart recovers unfinished builds and cache reservations
-from the durable journal. Failed cleanup is retained and retried while the
-server runs. Active builds prevent template deletion until cancellation or
-completion, and an unreadable journal entry does not block recovery of other
-builds or prevent server startup.</p>
+same cleanup. Server restart queries <code>build_jobs</code> rows owned by the restarting
+node in the metadata database, releases any orphaned work cache volumes, and
+marks interrupted builds as failed. Failed cleanup is retained in memory and
+retried while the server runs. Active builds prevent template deletion until
+cancellation or completion.</p>
 
                     </main>
 

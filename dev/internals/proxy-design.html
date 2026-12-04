@@ -36,10 +36,10 @@
             const path_to_root = "../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../searchindex-3beb11cd.js";
+            window.path_to_searchindex_js = "../searchindex-2321ebba.js";
         </script>
         <!-- Start loading toc.js asap -->
-        <script src="../toc-3d33405e.js"></script>
+        <script src="../toc-df37d106.js"></script>
     </head>
     <body>
     <div id="mdbook-help-container">
@@ -378,6 +378,37 @@ forwarded as application headers.</li>
 <li>Transport or connection failures return <code>502 Bad Gateway</code>.</li>
 <li>Handshake timeout returns <code>504 Gateway Timeout</code>.</li>
 </ul>
+<h2 id="connect-semantics"><a class="header" href="#connect-semantics">CONNECT Semantics</a></h2>
+<p>The proxy supports the HTTP <code>CONNECT</code> method as a raw TCP tunnel into a
+sandbox. Routing headers or a configured sandbox proxy host select the sandbox
+and target port. At the gateway, the CONNECT request-target authority supplies
+the host route: <code>CONNECT 8080-&lt;sandbox-id&gt;.&lt;proxy-domain&gt;:443</code> selects sandbox
+port 8080, ignoring the authority port 443. If the authority is not a sandbox
+proxy host, routing falls back to the sandbox headers. The proxy only dials
+the selected sandbox’s interaction address, never the arbitrary authority.</p>
+<ul>
+<li>Routing headers, paused auto-resume, host-based routing, and sandbox
+authorization apply unchanged. Private service ports require the traffic
+access token; secure envd ports require the envd access token before the
+tunnel opens. An API key does not replace either token.</li>
+<li>Only HTTP/1.1 is supported; other versions return <code>501 Not Implemented</code>
+(HTTP/2 CONNECT has no upgrade mechanism).</li>
+<li>The upstream TCP connection is established before the <code>200 OK</code> reply, so
+an unreachable sandbox port yields an HTTP error instead of a silently
+broken tunnel.</li>
+<li>After <code>200 OK</code>, bytes are forwarded bidirectionally with no framing,
+idle timeout, or inspection.</li>
+<li>Multi-node deployments work too: the gateway cannot reuse its
+<code>httputil.ReverseProxy</code> path (it only bridges 101 upgrades), so it relays
+CONNECT explicitly — hijack the client connection, replay the CONNECT
+request with routing headers to the owning node, then bridge raw bytes.
+The established tunnel is exempt from the gateway routing timeout.</li>
+</ul>
+<p>Tunnel failure behavior:</p>
+<ul>
+<li>Sandbox TCP connect failure returns <code>502 Bad Gateway</code>.</li>
+<li>Sandbox TCP connect timeout returns <code>504 Gateway Timeout</code>.</li>
+</ul>
 <h2 id="error-mapping"><a class="header" href="#error-mapping">Error Mapping</a></h2>
 <ul>
 <li><code>400 Bad Request</code>
@@ -400,6 +431,11 @@ forwarded as application headers.</li>
 for example <code>paused</code> or <code>killing</code></li>
 </ul>
 </li>
+<li><code>501 Not Implemented</code>
+<ul>
+<li>CONNECT over a non-HTTP/1.1 connection</li>
+</ul>
+</li>
 <li><code>502 Bad Gateway</code>
 <ul>
 <li>Upstream transport/connect failure</li>
@@ -412,6 +448,7 @@ for example <code>paused</code> or <code>killing</code></li>
 <li>Paused sandbox auto-resume timed out</li>
 <li>Upstream response header timeout</li>
 <li>Upstream websocket handshake timeout</li>
+<li>CONNECT sandbox TCP connect timeout</li>
 </ul>
 </li>
 </ul>
@@ -447,10 +484,19 @@ for example <code>paused</code> or <code>killing</code></li>
   -H 'X-API-Key: test-key' \
   'http://8080-&lt;sandbox-uuid&gt;.sandbox.example.com/status'
 </code></pre>
+<h3 id="connect"><a class="header" href="#connect">CONNECT</a></h3>
+<pre><code class="language-bash">curl -i --proxytunnel -x 'http://127.0.0.1:8000' \
+  --proxy-header 'x-agentenv-sandbox-id: &lt;sandbox-uuid&gt;' \
+  --proxy-header 'x-agentenv-target-port: 8080' \
+  --proxy-header 'e2b-traffic-access-token: &lt;trafficAccessToken&gt;' \
+  'http://ignored.example/'
+</code></pre>
+<p>The host-based route works as well: point the CONNECT authority at
+<code>&lt;port&gt;-&lt;sandbox-uuid&gt;.&lt;proxy-domain&gt;</code> and no routing headers are needed.</p>
 <h2 id="testing-notes"><a class="header" href="#testing-notes">Testing Notes</a></h2>
 <p>Relevant test coverage exists in:</p>
 <ul>
-<li><code>src/api/proxy.rs</code> unit tests (HTTP, SSE, large body, websocket, headers, path preservation, error mapping)</li>
+<li><code>src/api/proxy.rs</code> unit tests (HTTP, SSE, large body, websocket, CONNECT tunnel, headers, path preservation, error mapping)</li>
 <li><code>src/orchestrator/service.rs</code> unit tests (route publication/removal behavior and stale-handle guard)</li>
 <li>Integration lifecycle tests in <code>tests/integration/orchestrator.rs</code></li>
 <li>E2E proxy suite in <code>scripts/tests/e2e/suites/06_proxy.sh</code> (header compatibility and paused auto-resume behavior)</li>

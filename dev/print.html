@@ -37,10 +37,10 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-3beb11cd.js";
+            window.path_to_searchindex_js = "searchindex-2321ebba.js";
         </script>
         <!-- Start loading toc.js asap -->
-        <script src="toc-3d33405e.js"></script>
+        <script src="toc-df37d106.js"></script>
     </head>
     <body>
     <div id="mdbook-help-container">
@@ -675,9 +675,10 @@ aenv snapshot create &lt;sandbox-id&gt; --name my-base
 </tbody>
 </table>
 </div>
-<p>When source-registry image publication is enabled on the server, the command
-also prints the published OverlayBD-native image reference on an <code>Image:</code> line;
-that reference can be passed to <code>aenv start --cold &lt;image-reference&gt;</code>.</p>
+<p>The command prints <code>Created snapshot &lt;snapshot-id&gt;</code>. When source-registry image
+publication is enabled on the server, the rootfs is also published to the
+source repository as <code>agentenv-snapshot-&lt;snapshot-id&gt;</code>, which can be passed to
+<code>aenv start --cold &lt;source-repository&gt;:agentenv-snapshot-&lt;snapshot-id&gt;</code>.</p>
 <h2 id="aenv-snapshot-list"><a class="header" href="#aenv-snapshot-list"><code>aenv snapshot list</code></a></h2>
 <p>List persistent snapshots. Alias: <code>aenv snapshot ls</code>, <code>aenv snap ls</code>.</p>
 <pre><code class="language-bash">aenv snapshot list
@@ -694,7 +695,6 @@ aenv snapshot list --sandbox-id &lt;sandbox-id&gt;
 </tbody>
 </table>
 </div>
-<p>The table output includes an <code>IMAGE REF</code> column (<code>-</code> when no image was published); JSON output includes the optional <code>imageRef</code> field.</p>
 <p>To delete a snapshot, use <code>aenv template delete &lt;snapshot-id&gt;</code> or <code>aenv template delete &lt;name&gt;</code> — snapshots share the same underlying store as templates and are deleted through the same command.</p>
 <div style="break-before: page; page-break-before: always;"></div>
 <h1 id="volumes"><a class="header" href="#volumes">Volumes</a></h1>
@@ -912,6 +912,13 @@ make deploy-up
 <p><code>make deploy-up</code> builds the runtime, gateway, and scheduler images with Docker Compose
 before starting the stack. The Rust and Go toolchains are installed in the image
 build stages, so they are not required on the host.</p>
+<p>The Compose stack also starts a shared <code>postgres:17.4</code> instance and runs a
+one-shot <code>database-migrate</code> container (<code>server db migrate</code>) before
+starting <code>agentenv-a</code> and <code>agentenv-b</code>, so both nodes share SQL metadata and the
+POSIX <code>agentenv-snapshot-store</code> volume (with background snapshot GC enabled by
+default via <code>AENV_SNAPSHOT_GC_ENABLED=true</code>). See
+<a href="#snapshot-metadata--multi-node-storage">Snapshot Metadata &amp; Multi-Node Storage</a> for deployment
+modes, migrations, and legacy repository import.</p>
 <p>Runtime nodes mount the host’s upstream DNS configuration read-only for guest
 networks, including template builders. The <code>make deploy-*</code> targets select
 <code>/run/systemd/resolve/resolv.conf</code> when available, otherwise <code>/etc/resolv.conf</code>.
@@ -1024,10 +1031,11 @@ network.</p>
 <li>root access for the AgentENV installation</li>
 <li>network reachability to the Scheduler</li>
 <li>shared storage across all runtime nodes, using either POSIXFS or OSS</li>
+<li>a shared PostgreSQL 17+ database (or standalone <code>server metadata serve</code> instance) initialized via <code>server db migrate</code> — see <a href="#snapshot-metadata--multi-node-storage">Snapshot &amp; Resource Metadata</a></li>
 </ul>
 <p>On the control-plane host:</p>
 <ul>
-<li>Go 1.21 or later</li>
+<li>Go 1.25 or later</li>
 <li>network reachability to every runtime node</li>
 <li>a checkout of the AgentENV repository</li>
 </ul>
@@ -1064,12 +1072,14 @@ secrets.</p>
 <p>Node A uses:</p>
 <pre><code class="language-bash">API_ADDR="0.0.0.0:8000"
 AENV_NODE_ID="node-a"
+AENV_DATABASE_URL="postgresql://agentenv:&lt;password&gt;@10.0.0.20:5432/agentenv"
 AENV_OBSERVABILITY_SCHEDULER_REPORT_ENABLED="true"
 AENV_OBSERVABILITY_SCHEDULER_ENDPOINT="http://10.0.0.10:9090"
 </code></pre>
 <p>Node B uses the same values except for its unique node ID:</p>
 <pre><code class="language-bash">API_ADDR="0.0.0.0:8000"
 AENV_NODE_ID="node-b"
+AENV_DATABASE_URL="postgresql://agentenv:&lt;password&gt;@10.0.0.20:5432/agentenv"
 AENV_OBSERVABILITY_SCHEDULER_REPORT_ENABLED="true"
 AENV_OBSERVABILITY_SCHEDULER_ENDPOINT="http://10.0.0.10:9090"
 </code></pre>
@@ -1278,6 +1288,7 @@ AENV_OBSERVABILITY_SCHEDULER_ENDPOINT = http://10.0.0.10:9090
 <li><code>build-essential</code> (<code>sudo apt install -y build-essential</code>)</li>
 <li><code>kubectl</code> with Kustomize support</li>
 <li>shared storage across all runtime nodes, using either POSIXFS or OSS</li>
+<li>shared PostgreSQL metadata for multi-node overlays (external PostgreSQL for <code>default</code> / <code>ha</code>, or the optional in-cluster <code>postgres</code> / <code>metadata</code> overlays; see <a href="#snapshot-metadata--multi-node-storage">Snapshot Metadata &amp; Multi-Node Storage</a>)</li>
 </ul>
 <p>The provided manifests use standard KVM. To prepare a separate PVM node pool
 when standard KVM is unavailable, see <a href="#pvm-deployment">PVM Deployment</a>.</p>
@@ -1299,9 +1310,20 @@ sudo bash scripts/docker-setup.sh
 # Render manifests (preview)
 make k8s-render
 
-# Apply to cluster
-make k8s-apply
+# Apply to cluster (default and ha overlays require a shared external PostgreSQL URL on first apply)
+AENV_DATABASE_URL="postgresql://agentenv:secret@db.example.internal:5432/agentenv" \
+  make k8s-apply
 </code></pre>
+<p>For clusters without an external PostgreSQL database, deploy the optional
+in-cluster PostgreSQL overlay (<code>K8S_OVERLAY=postgres</code>) or standalone metadata
+service overlay (<code>K8S_OVERLAY=metadata</code>):</p>
+<pre><code class="language-bash">K8S_OVERLAY=postgres bash deploy/k8s/run.sh apply
+# or:
+K8S_OVERLAY=metadata bash deploy/k8s/run.sh apply
+</code></pre>
+<p>See <a href="#snapshot-metadata--multi-node-storage">Snapshot Metadata &amp; Multi-Node Storage</a> for
+overlay details, secret reuse behavior, schema migrations, and upgrading
+pre-0.3.0 repositories.</p>
 <p><code>make k8s-apply</code> generates a 256-bit API key on the first deployment and stores
 it in <code>Secret/agentenv-auth</code>. Later applies reuse it. Read the key locally when
 configuring clients:</p>
@@ -1366,6 +1388,86 @@ namespace:</p>
 <blockquote>
 <p>Sandbox bindings remain in-memory, so the scheduler should run as a single replica. Bindings are lost on restart.</p>
 </blockquote>
+<div style="break-before: page; page-break-before: always;"></div>
+<h1 id="snapshot-metadata--multi-node-storage"><a class="header" href="#snapshot-metadata--multi-node-storage">Snapshot Metadata &amp; Multi-Node Storage</a></h1>
+<p>Starting in v0.3.0, durable catalog metadata lives in SQL (<code>snapshots</code>, <code>volumes</code>,
+<code>images</code>, <code>image_tags</code>, <code>build_jobs</code>, <code>layers</code>, <code>layer_heads</code>, <code>gc_pins</code>), while
+the artifact repository stores immutable blobs (<code>snapshot.json</code>, <code>vm_state.bin</code>,
+<code>memory-startup.pack</code>, build logs, and <code>managed-layers/</code>).</p>
+<p>Multi-node clusters must share <strong>both</strong> one metadata database (PostgreSQL or
+<code>server metadata serve</code>) and one artifact repository (shared POSIX or the same
+OSS bucket/prefix). Local SQLite is single-node only.</p>
+<h2 id="deployment-modes"><a class="header" href="#deployment-modes">Deployment Modes</a></h2>
+<p>Set <code>[database].url</code> in <code>config/default.toml</code> or <code>AENV_DATABASE_URL</code>; the URL
+scheme selects the topology:</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Topology</th><th><code>database.url</code> / <code>AENV_DATABASE_URL</code></th><th>Migration owner</th><th>Typical use</th></tr>
+</thead>
+<tbody>
+<tr><td><strong>Single-node SQLite (default)</strong></td><td><code>sqlite://$AENV_HOME/metadata.sqlite3</code> (or unset)</td><td>Auto-migrates on startup</td><td>Single-host installs, <code>local-dev</code> overlay</td></tr>
+<tr><td><strong>Direct PostgreSQL (recommended multi-node)</strong></td><td><code>postgresql://...</code> or <code>postgres://...</code></td><td>Explicit <code>server db migrate</code></td><td>Docker Compose, K8s <code>default</code> / <code>ha</code> / <code>postgres</code></td></tr>
+<tr><td><strong>Standalone Metadata service</strong></td><td>Nodes: <code>http://agentenv-metadata:9230</code>; service: <code>postgresql://...</code></td><td>Explicit <code>server db migrate</code></td><td>Centralized DB credentials/pooling (<code>metadata</code> overlay)</td></tr>
+</tbody>
+</table>
+</div>
+<ul>
+<li><strong>Docker Compose</strong> (<code>deploy/docker-compose.yml</code>): runs <code>postgres:17.4</code>, executes
+<code>server db migrate</code> before starting <code>agentenv-a</code> / <code>agentenv-b</code>, shares
+<code>agentenv-snapshot-store</code>, and sets <code>AENV_SNAPSHOT_GC_ENABLED=true</code>.</li>
+<li><strong>Kubernetes</strong>:
+<ul>
+<li><code>default</code> / <code>ha</code>: pass <code>AENV_DATABASE_URL="postgresql://..." make k8s-apply</code>
+on first apply (later applies reuse <code>Secret/agentenv-database</code>); initContainers
+run <code>/server db migrate</code>.</li>
+<li><code>K8S_OVERLAY=postgres</code>: deploys in-cluster <code>postgres:17.4</code> (<code>10Gi</code> PVC).</li>
+<li><code>K8S_OVERLAY=metadata</code>: adds <code>Deployment/agentenv-metadata</code> (<code>server metadata serve</code>)
+on <code>agentenv-metadata:9230</code> (plain HTTP, trusted cluster network only; mount
+the shared POSIX store if running POSIX GC through it).</li>
+<li><code>K8S_OVERLAY=local-dev</code>: single-node SQLite for local k3s development.</li>
+</ul>
+</li>
+</ul>
+<h2 id="schema-migrations-vs-legacy-repository-import"><a class="header" href="#schema-migrations-vs-legacy-repository-import">Schema Migrations vs. Legacy Repository Import</a></h2>
+<h3 id="1-database-schema-migrations-ddl"><a class="header" href="#1-database-schema-migrations-ddl">1. Database Schema Migrations (DDL)</a></h3>
+<p>Nodes connected to PostgreSQL or a remote metadata service never run DDL on
+startup. Apply and verify forward migrations explicitly:</p>
+<pre><code class="language-bash">server db migrate
+server db check
+</code></pre>
+<p>For bare-metal systemd SQLite installs, run admin commands as the <code>aenv</code> user
+(e.g. <code>sudo -u aenv AENV_CONFIG_PATH=/var/lib/aenv/config/config.toml server db migrate</code>).</p>
+<h3 id="2-legacy-repository-import-pre-030-upgrade"><a class="header" href="#2-legacy-repository-import-pre-030-upgrade">2. Legacy Repository Import (Pre-0.3.0 Upgrade)</a></h3>
+<p>v0.3.0 nodes do not read pre-0.3.0 file-catalog documents or legacy
+<code>persisted-sandboxes/</code> state. Before upgrading existing <code>v0.2.x</code> deployments:</p>
+<ol>
+<li><strong>Drain paused sandboxes</strong> on old nodes (resume, delete, or snapshot them) and
+stop old writers.</li>
+<li><strong>Apply schema migrations</strong> (<code>server db migrate</code>).</li>
+<li><strong>Import legacy repository data offline</strong> before starting upgraded nodes:</li>
+</ol>
+<pre><code class="language-bash"># Validate legacy documents, layer digests, and SQL state without writing
+server snapshot import --all --dry-run
+
+# Import snapshots, ready templates, volumes, published images, tags, and imageOnly builds
+server snapshot import --all --skip-local
+
+# Or import specific Distributed snapshot IDs (positional args or stdin)
+server snapshot import &lt;snapshot-id&gt;...
+</code></pre>
+<p>Imported resources keep <code>managed-layers/</code> deduplication and register <code>layer_heads</code>
+so GC protects shared layers across all resource types.</p>
+<h2 id="garbage-collection--pin-reconciliation"><a class="header" href="#garbage-collection--pin-reconciliation">Garbage Collection &amp; Pin Reconciliation</a></h2>
+<ul>
+<li>SQL <code>gc_pins</code> protects retired snapshots and managed layers still used by
+running or paused sandboxes; node-local <code>&lt;snapshot.local_root&gt;/pins.db/</code>
+reconciles orphaned pins after restarts.</li>
+<li>Run manually via <code>server snapshot gc --limit 64</code>, or enable the built-in loop
+with <code>[snapshot.gc] enabled = true</code> (<code>AENV_SNAPSHOT_GC_ENABLED=true</code>) on
+embedded metadata processes (single-node <code>server</code>, direct PostgreSQL nodes, or
+<code>server metadata serve</code>).</li>
+</ul>
 <div style="break-before: page; page-break-before: always;"></div>
 <h1 id="manual-compile-single-node"><a class="header" href="#manual-compile-single-node">Manual Compile (Single Node)</a></h1>
 <p>Run AgentENV directly from source on a single Linux host, useful for development and testing.</p>
@@ -2471,9 +2573,10 @@ to image builds; worker resources come from the server configuration.</p>
 image description (<code>sha256:...</code>), rather than its original OCI manifest digest.
 The description binds the ordered layer digests, platform, and OCI runtime
 configuration, including entrypoint, command, environment, and healthcheck.
-Descriptions live at <code>images/descriptions/{digest}.json</code>; layer data uses the
-same content-addressed managed-layer storage as snapshots. Node-local paths are
-materialized on resolution and are not part of the image identity.</p>
+Image descriptions and tags are stored in the shared SQL metadata database
+(<code>images</code> and <code>image_tags</code>), while layer data uses the same content-addressed
+managed-layer storage as snapshots. Node-local paths are materialized on
+resolution and are not part of the image identity.</p>
 <p>Builders and runtime nodes must use the same repository. Every compatible node
 with repository access can resolve an image independently of the build node’s
 cache. Local cache eviction does not remove published images. With a POSIX
@@ -2485,10 +2588,10 @@ result. Uploaded immutable objects may remain for reuse after a failed build.</p
 name the image, and no template is created. The builder, status, and logs
 endpoints under <code>/templates/{templateID}/builds/{buildID}</code> then work as for a
 Dockerfile template build, and a ready status reports <code>imageDigest</code>. The build
-record lives at <code>images/builds/{buildID}.json</code>, so any node reports the
-status after the worker exits. <code>DELETE /templates/{templateID}</code> removes the
-build record and logs and keeps the published image and its tags. Upgrade the
-server, gateway, and CLI together to use image builds.</p>
+record lives in the SQL <code>build_jobs</code> table (<code>agentenv-metadata</code>), so any node
+reports the status after the worker exits. <code>DELETE /templates/{templateID}</code>
+removes the build record and logs and keeps the published image and its tags.
+Upgrade the server, gateway, and CLI together to use image builds.</p>
 <h3 id="tag-images"><a class="header" href="#tag-images">Tag images</a></h3>
 <p>An image tag is a mutable <code>name:tag</code> pointer to one image built under that
 name. Reference it as <code>aenv/name:tag</code> wherever a <code>sha256:...</code> image reference
@@ -2500,11 +2603,11 @@ start with <code>.</code> or <code>-</code>. Each is at most 128 characters. Sho
 namespace by its full name, such as <code>docker.io/aenv/app:v1</code>.</p>
 <p>Tags belong to their image name, like template tags. A build points the tag in
 <code>--name NAME:TAG</code> and every <code>--tag TAG</code> at its image, or <code>latest</code> if neither is
-given. Tags live at <code>images/tags/{name}/{tag}.json</code> in the shared repository.</p>
+given. Tags are stored in the shared SQL <code>image_tags</code> table.</p>
 <p>A tag resolves to its digest when a sandbox, volume, or template build uses it.
 Sandboxes, snapshots, and node caches record only the digest, so moving a tag
-later does not change existing workloads. Each tag resolution reads one more
-repository object than a digest reference.</p>
+later does not change existing workloads. Each tag resolution performs a SQL
+lookup to map the tag to its image digest.</p>
 <h3 id="published-copies-of-pulled-images"><a class="header" href="#published-copies-of-pulled-images">Published copies of pulled images</a></h3>
 <p>When a cold start, an image drive, a volume, or a template build pulls a
 standard OCI image, the server publishes the converted image to the shared
@@ -2533,9 +2636,8 @@ architecture is left unchanged.</p>
 and referrers, the Dockerfile builder image, references pinned by digest, and
 registries with a port are not published; <code>aenv pull --image</code> rejects them.
 Set <code>publish_pulled_images = false</code> to disable background publication. There
-is no API to
-remove published copies; delete <code>images/tags/&lt;host&gt;/...</code> and the matching
-<code>images/descriptions/</code> entries in the repository by hand.</p>
+is currently no supported API or manual file-deletion procedure to remove
+published image descriptions or tags from the SQL catalog.</p>
 <h2 id="compose-projects"><a class="header" href="#compose-projects">Compose projects</a></h2>
 <p><code>aenv compose up</code> runs a Docker Compose project inside one sandbox. It uses
 only the existing sandbox API: the CLI plans the project locally, builds the
@@ -3522,6 +3624,20 @@ the template ID is an alias that resolves to it.</li>
 <li><strong>Running sandboxes</strong> can produce new snapshots, capturing their current
 state for later reuse or branching.</li>
 </ul>
+<h2 id="temporal-and-local-state"><a class="header" href="#temporal-and-local-state">Temporal and Local State</a></h2>
+<p>Temporal pause preserves a single-use continuation for resume on its node.
+It drains in-flight disk I/O and flushes buffered indexes so the state can be
+reopened, without fsyncing the disk upper files in that checkpoint step. The
+latest paused state is not guaranteed to survive host power loss or a kernel crash.</p>
+<p>Local snapshots keep immutable state independently of the source sandbox for
+later publication. They remain available only while the publishing owner process
+retains them. Creation succeeds after their files are ready and shared catalog
+metadata is committed. They are not recovered into a new process after a restart.</p>
+<p>Promotion publishes the same snapshot ID through the Distributed repository
+before releasing the Local store’s reference. Existing readers retain their
+artifact leases. Deletion retires the catalog entry and releases the Local
+store’s reference. Garbage collection reclaims retired repository artifacts
+after their last pin is released.</p>
 <h2 id="what-a-snapshot-preserves"><a class="header" href="#what-a-snapshot-preserves">What a Snapshot Preserves</a></h2>
 <p>A snapshot preserves:</p>
 <ul>
@@ -3570,6 +3686,13 @@ aenv start &lt;snapshot-id&gt;
 <p>This creates a separate sandbox with a new sandbox ID. It inherits the captured
 filesystem, running processes, memory state, environment variables, runtime
 configuration, and resource settings.</p>
+<p>The HTTP endpoint <code>POST /sandboxes/{sandboxID}/snapshots</code> also accepts
+<code>{"snapshotType":"local"}</code> to create an owner-local snapshot. Omitting
+<code>snapshotType</code> selects <code>distributed</code>. Local snapshots do not accept <code>name</code>.
+Use <code>POST /snapshots/{snapshotID}/promote</code> to publish an existing Local snapshot
+as Distributed without recapturing the VM. <code>POST /sandboxes</code> requires a Distributed
+snapshot, so promote a Local snapshot before using it to create a sandbox.
+Repeating promotion returns the same Distributed snapshot.</p>
 <div style="break-before: page; page-break-before: always;"></div>
 <h1 id="manage-snapshots"><a class="header" href="#manage-snapshots">Manage Snapshots</a></h1>
 <p>This page provides the basic commands for managing a snapshot.</p>
@@ -3601,10 +3724,20 @@ aenv snapshot list --sandbox-id &lt;sandbox-id&gt;
 </code></pre>
 <p>Success returns <code>204</code>. Missing snapshots, already deleted snapshots, and
 template builds return <code>404</code>; delete template builds through the template API.</p>
-<p>Snapshots and templates share the same catalog. Delete a snapshot by passing
-its required ID or alias to the template delete command:</p>
+<p>The template delete command also accepts a snapshot ID or alias.</p>
 <pre><code class="language-bash">aenv template delete &lt;snapshot-id-or-name&gt;
 </code></pre>
+<h2 id="collect-and-migrate-stored-snapshots"><a class="header" href="#collect-and-migrate-stored-snapshots">Collect and Migrate Stored Snapshots</a></h2>
+<p>Use <code>server snapshot</code> with the Node’s metadata and repository configuration:</p>
+<pre><code class="language-bash">server snapshot gc --limit 64
+server snapshot import --all --dry-run
+server snapshot import --all --skip-local
+</code></pre>
+<p>Deleting a snapshot retires it in SQL and releases its alias; <code>gc</code> reclaims
+unpinned retired artifacts and unreferenced <code>managed-layers/</code>. For standalone
+OCI disk export, use <code>aenv-snapshot-image</code> (<a href="#use-a-snapshot-rootfs-as-an-oci-image">Use a Snapshot Rootfs as an OCI Image</a>);
+for full upgrade and GC details, see
+<a href="#snapshot-metadata--multi-node-storage">Snapshot Metadata &amp; Multi-Node Storage</a>.</p>
 <div style="break-before: page; page-break-before: always;"></div>
 <h1 id="use-a-snapshot-rootfs-as-an-oci-image"><a class="header" href="#use-a-snapshot-rootfs-as-an-oci-image">Use a Snapshot Rootfs as an OCI Image</a></h1>
 <p>Capturing a snapshot and starting it with <code>aenv start &lt;snapshot&gt;</code> restores the complete snapshot state. If
@@ -3625,49 +3758,47 @@ enabled = true
 <p>Create the snapshot:</p>
 <pre><code class="language-bash">aenv snapshot create &lt;sandbox-id&gt; --name my-checkpoint
 </code></pre>
-<p>The command prints the published image reference when publication succeeds.
-Use that reference to cold-start a sandbox:</p>
+<p>The command prints <code>Created snapshot &lt;snapshot-id&gt;</code>. When source-registry
+publication succeeds, the rootfs is published to the original source repository
+under the tag <code>agentenv-snapshot-&lt;snapshot-id&gt;</code> and can be used to cold-start a
+sandbox:</p>
 <pre><code class="language-bash">aenv start --cold registry.example.com/team/app:agentenv-snapshot-&lt;snapshot-id&gt;
 </code></pre>
-<h2 id="export-an-existing-snapshot-rootfs"><a class="header" href="#export-an-existing-snapshot-rootfs">Export an Existing Snapshot Rootfs</a></h2>
-<p>You can manually export the rootfs of an existing snapshot as an OCI image.
-This is done with <code>aenv-snapshot-image</code>, which is not included in the regular
-AgentENV installation packages and must first be built and installed from the
-repository:</p>
-<pre><code class="language-bash">git clone https://github.com/kvcache-ai/AgentENV.git
-cd AgentENV
-make build-snapshot-image
+<h2 id="export-an-existing-snapshot-disk-image"><a class="header" href="#export-an-existing-snapshot-disk-image">Export an Existing Snapshot Disk Image</a></h2>
+<p>You can manually export the rootfs (or an attached drive via <code>--image-idx</code>) of
+an existing snapshot as a standalone OCI image using <code>aenv-snapshot-image</code>
+(built from source with <code>make build-snapshot-image</code>):</p>
+<pre><code class="language-bash">make build-snapshot-image
 sudo install -m 0755 target/debug/aenv-snapshot-image /usr/local/bin/aenv-snapshot-image
-</code></pre>
-<p>Export the rootfs:</p>
-<pre><code class="language-bash">aenv-snapshot-image &lt;snapshot-id-or-alias&gt; \
+
+IMAGE_REF=$(aenv-snapshot-image &lt;snapshot-id-or-alias&gt; \
   --target-repository registry.example.com/team/app \
-  --tag release-1
+  --tag release-1)
+aenv start --cold "$IMAGE_REF"
 </code></pre>
+<p><code>aenv-snapshot-image</code> writes a single bare image reference line to stdout (logs
+go to stderr), so it composes directly in scripts.</p>
 <div class="table-wrapper">
 <table>
 <thead>
 <tr><th>Argument or option</th><th>Default</th><th>Description</th></tr>
 </thead>
 <tbody>
-<tr><td><code>&lt;snapshot-id-or-alias&gt;</code></td><td>Required</td><td>Snapshot whose rootfs is exported.</td></tr>
-<tr><td><code>--target-repository &lt;registry/repository&gt;</code></td><td>Inferred from the snapshot</td><td>Destination OCI repository. Specify it when a unique source repository cannot be inferred.</td></tr>
-<tr><td><code>--tag &lt;tag&gt;</code></td><td><code>latest</code> for an explicit destination; otherwise <code>snapshot-&lt;snapshot-id&gt;</code></td><td>Tag for the exported image.</td></tr>
-<tr><td><code>--config &lt;path&gt;</code></td><td><code>AENV_CONFIG_PATH</code>, then the default config path</td><td>AgentENV config used to locate the snapshot repository.</td></tr>
+<tr><td><code>&lt;snapshot-id-or-alias&gt;</code></td><td>Required</td><td>Snapshot whose disk image is exported.</td></tr>
+<tr><td><code>--target-repository &lt;registry/repository&gt;</code></td><td>Snapshot’s recorded publication repository or unique external source</td><td>Destination OCI repository including the registry host.</td></tr>
+<tr><td><code>--image-idx &lt;index&gt;</code></td><td><code>0</code></td><td>Disk image to export: <code>0</code> for rootfs, <code>1..=N</code> for attached drives in committed order.</td></tr>
+<tr><td><code>--tag &lt;tag&gt;</code></td><td><code>latest</code> for an explicit target, or <code>snapshot-&lt;snapshot-id&gt;</code> when inferred</td><td>Tag for the exported image.</td></tr>
+<tr><td><code>--config &lt;path&gt;</code></td><td><code>AENV_CONFIG_PATH</code>, then the default config path</td><td>AgentENV config used to locate the snapshot directory and repository.</td></tr>
 </tbody>
 </table>
 </div>
 <p>The exported image can be stored in an OCI registry, shared independently of
-the AgentENV snapshot repository, and used to cold-start new sandboxes. The new
-sandbox inherits the exported root filesystem and OCI runtime configuration,
-but not the snapshot’s memory or running-process state.</p>
-<p>You can capture it and start a sandbox from the resulting image:</p>
-<pre><code class="language-bash">aenv-snapshot-image &lt;snapshot-id-or-alias&gt; \
-  --target-repository registry.example.com/team/app \
-  --tag release-1
-
-aenv start --cold &lt;image_ref&gt;
-</code></pre>
+the AgentENV snapshot repository, and used to cold-start new sandboxes. When
+exporting the rootfs (<code>--image-idx 0</code>), the exported image inherits the
+captured root filesystem and OCI runtime configuration (such as <code>Env</code> and
+<code>WorkingDir</code>), but not the snapshot’s memory or running-process state; attached
+drive exports (<code>--image-idx 1..=N</code>) publish the drive layers with a minimal OCI
+config.</p>
 <div style="break-before: page; page-break-before: always;"></div>
 <h1 id="optional-p2p-visibility"><a class="header" href="#optional-p2p-visibility">Optional P2P Visibility</a></h1>
 <p>P2P visibility lets nodes discover and fetch committed snapshot artifacts from
@@ -3887,21 +4018,36 @@ and 5xx for extension-internal failures.</p>
 <tr><th>Hook</th><th>When</th><th>Request</th><th>Response</th></tr>
 </thead>
 <tbody>
-<tr><td><code>start-fresh</code></td><td>Before a fresh sandbox boots, after its network slot is allocated</td><td><code>sandboxId</code>, <code>sandboxInstanceId</code>, <code>networkNamespacePath</code>, <code>hostInteractionIp</code>, <code>customExtensionParams</code></td><td>optional <code>extraBootArgs</code> appended to the kernel cmdline</td></tr>
+<tr><td><code>start-fresh</code></td><td>Before a fresh sandbox boots, after its network slot is allocated</td><td><code>sandboxId</code>, <code>sandboxInstanceId</code>, <code>networkNamespacePath</code>, <code>hostInteractionIp</code>, <code>customExtensionParams</code>, <code>metadata</code></td><td>optional <code>extraBootArgs</code> appended to the kernel cmdline</td></tr>
 <tr><td><code>start-resume</code></td><td>Before a sandbox resumes from a snapshot (template launch, resume after pause, fork child)</td><td>same as above</td><td>none</td></tr>
-<tr><td><code>patch-params</code></td><td>When a user PATCHes the sandbox’s params</td><td><code>sandboxId</code>, <code>patch</code> (verbatim user body)</td><td>updated <strong>full</strong> <code>customExtensionParams</code></td></tr>
+<tr><td><code>patch-params</code></td><td>When a user PATCHes the sandbox’s params</td><td><code>sandboxId</code>, <code>patch</code> (verbatim user body), <code>metadata</code></td><td>updated <strong>full</strong> <code>customExtensionParams</code></td></tr>
 <tr><td><code>stop</code></td><td>When the sandbox runtime is torn down, before the network slot is released</td><td><code>sandboxId</code>, <code>sandboxInstanceId</code></td><td>none</td></tr>
 </tbody>
 </table>
 </div>
 <p>Notes:</p>
 <ul>
-<li><strong>Instance identity.</strong> A <code>sandboxId</code> is reused across pause/resume cycles. Every <code>start-fresh</code> / <code>start-resume</code> carries a fresh <code>sandboxInstanceId</code> identifying that runtime instance, and the subsequent <code>stop</code> carries the same value. Because <code>stop</code> is best-effort and may be reordered (e.g. a pause’s <code>stop</code> arriving after the resume’s <code>start-resume</code>), treat <code>(sandboxId, sandboxInstanceId)</code> as the identity of a running instance and ignore <code>stop</code> notifications whose <code>sandboxInstanceId</code> is not the latest started instance for that sandbox.</li>
-<li><strong><code>stop</code> also fires on pause.</strong> Pausing persists the sandbox state and then stops the VM process and releases the network namespace; the subsequent resume creates a fresh runtime and fires <code>start-resume</code>. In-place pause+resume during snapshot capture does not fire any hook (and keeps the same <code>sandboxInstanceId</code>).</li>
-<li><code>stop</code> is best-effort: delivery failures are only logged, and it is also fired fire-and-forget if a started sandbox is dropped without an explicit stop.</li>
-<li><code>networkNamespacePath</code> is the host path of the sandbox’s netns file (e.g. <code>/var/run/netns/agentenv-ns-*</code>), so the extension can enter the namespace (e.g. <code>nsenter --net=...</code>) to set up firewall rules or VPN interfaces.</li>
-<li><code>hostInteractionIp</code> is the per-runtime IPv4 address that AgentENV routes to this sandbox. It can change after pause/resume, so extensions must use the value from the current start hook rather than caching an older one.</li>
-<li>Concurrent <code>patch-params</code> calls to the same sandbox are not serialized; if your patch semantics are not commutative, handle concurrency in the extension.</li>
+<li>
+<p><strong>Instance identity.</strong> A <code>sandboxId</code> is reused across pause/resume cycles. Every <code>start-fresh</code> / <code>start-resume</code> carries a fresh <code>sandboxInstanceId</code> identifying that runtime instance, and the subsequent <code>stop</code> carries the same value. Because <code>stop</code> is best-effort and may be reordered (e.g. a pause’s <code>stop</code> arriving after the resume’s <code>start-resume</code>), treat <code>(sandboxId, sandboxInstanceId)</code> as the identity of a running instance and ignore <code>stop</code> notifications whose <code>sandboxInstanceId</code> is not the latest started instance for that sandbox.</p>
+</li>
+<li>
+<p><strong><code>stop</code> also fires on pause.</strong> Pausing persists the sandbox state and then stops the VM process and releases the network namespace; the subsequent resume creates a fresh runtime and fires <code>start-resume</code>. In-place pause+resume during snapshot capture does not fire any hook (and keeps the same <code>sandboxInstanceId</code>).</p>
+</li>
+<li>
+<p><code>stop</code> is best-effort: delivery failures are only logged, and it is also fired fire-and-forget if a started sandbox is dropped without an explicit stop.</p>
+</li>
+<li>
+<p><code>networkNamespacePath</code> is the host path of the sandbox’s netns file (e.g. <code>/var/run/netns/agentenv-ns-*</code>), so the extension can enter the namespace (e.g. <code>nsenter --net=...</code>) to set up firewall rules or VPN interfaces.</p>
+</li>
+<li>
+<p><code>hostInteractionIp</code> is the per-runtime IPv4 address that AgentENV routes to this sandbox. It can change after pause/resume, so extensions must use the value from the current start hook rather than caching an older one.</p>
+</li>
+<li>
+<p>Concurrent <code>patch-params</code> calls to the same sandbox are not serialized; if your patch semantics are not commutative, handle concurrency in the extension.</p>
+</li>
+<li>
+<p><code>metadata</code> is the user-provided string map from the create request. A new sandbox does not inherit the source snapshot’s metadata. Pause/resume preserves the same sandbox’s metadata, and fork children inherit their parent’s metadata. <code>patch-params</code> receives the current sandbox metadata separately from the verbatim patch.</p>
+</li>
 </ul>
 <h2 id="minimal-extension-example"><a class="header" href="#minimal-extension-example">Minimal Extension Example</a></h2>
 <pre><code class="language-python">from fastapi import FastAPI, Request
@@ -4870,7 +5016,7 @@ egress destinations regardless of <code>always_denied_cidrs</code>.</p>
 <tr><td><code>metrics_prometheus_max_age_secs</code></td><td>integer</td><td><code>60</code></td><td>Stop exporting resource values at this local sample age; also bounded by <code>metrics_retention_secs</code>. Zero makes every sample unavailable.</td></tr>
 <tr><td><code>default_sandbox_timeout_secs</code></td><td>integer</td><td><code>15</code></td><td>Default keep-alive timeout for sandboxes</td></tr>
 <tr><td><code>auto_resume_min_sandbox_timeout_secs</code></td><td>integer</td><td><code>300</code></td><td>When a data-plane request targets a non-running sandbox, automatically resume it (if auto-resume is enabled) and refresh its timeout for no-less than this duration</td></tr>
-<tr><td><code>persisted_sandbox_store_path</code></td><td>string</td><td><code>"$AENV_HOME/persisted-sandboxes"</code></td><td>Directory for persisted sandbox state</td></tr>
+<tr><td><code>persisted_sandbox_store_path</code></td><td>string</td><td><code>"$AENV_HOME/sandboxes"</code></td><td>Directory for persisted sandbox state</td></tr>
 </tbody>
 </table>
 </div>
@@ -5009,6 +5155,21 @@ snapshot publication/runtime resolution as an optional acceleration path.</p>
 </tbody>
 </table>
 </div>
+<h2 id="database"><a class="header" href="#database"><code>[database]</code></a></h2>
+<p>Unified SQL metadata catalog settings (<code>snapshots</code>, <code>volumes</code>, <code>images</code>,
+<code>image_tags</code>, <code>build_jobs</code>, <code>layers</code>, <code>layer_heads</code>, <code>gc_pins</code>). Use a shared
+PostgreSQL database or standalone <code>server metadata serve</code> service for nodes
+sharing a repository.</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Key</th><th>Environment</th><th>Default</th><th>Description</th></tr>
+</thead>
+<tbody>
+<tr><td><code>url</code></td><td><code>AENV_DATABASE_URL</code></td><td><code>"sqlite://$AENV_HOME/metadata.sqlite3"</code></td><td>Metadata catalog target URL. Use <code>sqlite://&lt;path&gt;</code> for single-node embedded SQLite (initialized automatically on startup), <code>postgres://...</code> or <code>postgresql://...</code> for direct PostgreSQL (run <code>server db migrate</code> before node startup), or <code>http://...</code> / <code>https://...</code> to connect to a standalone <code>server metadata serve</code> service.</td></tr>
+</tbody>
+</table>
+</div>
 <h2 id="snapshot"><a class="header" href="#snapshot"><code>[snapshot]</code></a></h2>
 <p>Snapshot storage/build configuration.</p>
 <div class="table-wrapper">
@@ -5017,7 +5178,9 @@ snapshot publication/runtime resolution as an optional acceleration path.</p>
 <tr><th>Key</th><th>Type</th><th>Default</th><th>Description</th></tr>
 </thead>
 <tbody>
-<tr><td><code>local_cache_path</code></td><td>string</td><td><code>"$AENV_HOME/snapshot-local-cache"</code></td><td>Manager-owned node-local snapshot artifact/cache root. Relative explicit paths are resolved against the config file directory.</td></tr>
+<tr><td><code>local_root</code></td><td>string</td><td><code>"$AENV_HOME/snapshots"</code></td><td>Manager-owned node-local snapshot artifact/cache root. Relative explicit paths are resolved against the config file directory.</td></tr>
+<tr><td><code>local_cache_path</code></td><td>string</td><td>unset</td><td>Deprecated pre-0.3.0 alias for <code>local_root</code>. Honored when <code>local_root</code> is left at its default.</td></tr>
+<tr><td><code>max_local_artifact_bytes</code></td><td>integer</td><td>unset</td><td>Node-wide soft admission limit for retained snapshot artifacts, excluding cache. Counts allocated bytes once per inode. Capture requests scan before pausing the VM and reuse a successful result for 60 seconds; concurrent requests share the check. In-flight captures and the reuse window can exceed the limit. Failed scans also remain cached until the next check. Does not reserve capacity or block pause/resume.</td></tr>
 <tr><td><code>repository_backend</code></td><td>string</td><td><code>"posix_fs"</code></td><td>Snapshot repository backend. Supported values: <code>"posix_fs"</code> and <code>"oss"</code></td></tr>
 <tr><td><code>p2p_enabled</code></td><td>boolean</td><td><code>true</code></td><td>When enabled, the snapshot manager publishes committed snapshots to the P2P transport and attempts to resolve from it before falling back to the repository backend.</td></tr>
 </tbody>
@@ -5025,7 +5188,9 @@ snapshot publication/runtime resolution as an optional acceleration path.</p>
 </div>
 <p>Environment variable overrides:</p>
 <ul>
-<li><code>AENV_SNAPSHOT_LOCAL_CACHE_PATH</code></li>
+<li><code>AENV_SNAPSHOT_LOCAL_ROOT</code></li>
+<li><code>AENV_SNAPSHOT_LOCAL_CACHE_PATH</code> (deprecated alias for <code>AENV_SNAPSHOT_LOCAL_ROOT</code>)</li>
+<li><code>AENV_SNAPSHOT_MAX_LOCAL_ARTIFACT_BYTES</code></li>
 </ul>
 <h2 id="snapshotimage_publish"><a class="header" href="#snapshotimage_publish"><code>[snapshot.image_publish]</code></a></h2>
 <p>Source-registry image publication. Only takes effect when <code>snapshot.repository_backend = "oss"</code>.</p>
@@ -5035,7 +5200,7 @@ snapshot publication/runtime resolution as an optional acceleration path.</p>
 <tr><th>Key</th><th>Type</th><th>Default</th><th>Description</th></tr>
 </thead>
 <tbody>
-<tr><td><code>enabled</code></td><td>boolean</td><td><code>false</code></td><td>When enabled, publishing a snapshot also pushes its rootfs as an OverlayBD-native OCI image tag <code>agentenv-snapshot-{snapshot_id}</code> to the original source registry. Requires source images to be OverlayBD-native in that registry and push credentials in the Docker config (<code>~/.docker/config.json</code>). Existing remote layers are referenced by digest; only new delta layers are uploaded. The published reference is exposed as <code>imageRef</code> in snapshot APIs. Memory and VM-state artifacts always remain in the snapshot repository.</td></tr>
+<tr><td><code>enabled</code></td><td>boolean</td><td><code>false</code></td><td>When enabled, publishing a snapshot also pushes its rootfs as an OverlayBD-native OCI image tag <code>agentenv-snapshot-{snapshot_id}</code> to the original source registry. Requires source images to be OverlayBD-native in that registry and push credentials in the Docker config (<code>~/.docker/config.json</code>). Existing remote layers are referenced by digest; only new delta layers are uploaded. Memory and VM-state artifacts always remain in the snapshot repository.</td></tr>
 </tbody>
 </table>
 </div>
@@ -5058,9 +5223,10 @@ and <code>[template_build]</code> were removed from the configuration schema.</p
 </tbody>
 </table>
 </div>
-<p>Known impact: compressed layers are recorded without a layer uuid (ZFile
-layers carry no LSMT uuid), so P2P uuid-keyed acceleration does not apply to
-them. Snapshot P2P publication also skips digest-keyed advertisements for
+<p>Known impact: compressed layers preserve any non-nil LSMT layer UUID (while
+layers originally written without a UUID remain <code>uuid = None</code>), so P2P
+UUID-keyed acceleration still applies to compressed layers that carry a
+committed UUID. Snapshot P2P publication skips digest-keyed advertisements for
 local raw layers whose digest is absent from the committed record — the
 record names the compressed bytes, so the raw digest key would never be
 looked up by consumers.</p>
@@ -5124,6 +5290,31 @@ retaining the device lease until the read finishes. <code>O_DIRECT</code>
 configuration with device prefetch; this is not a claim that device page cache
 is bypassed. The configured I/O engine is never changed. OSS retains its existing
 physical-range planner and executor. Prefetch is not a correctness dependency.</p>
+<h2 id="snapshotgc"><a class="header" href="#snapshotgc"><code>[snapshot.gc]</code></a></h2>
+<p>Optional background garbage collection for retired snapshots and unreferenced
+shared layers. When enabled, the loop runs only on processes hosting an
+embedded metadata server (single-node <code>server</code>, direct-PostgreSQL <code>server</code>, or
+standalone <code>server metadata serve</code>); nodes connected via an <code>http(s)://</code>
+<code>database.url</code> leave collection to <code>server metadata serve</code>. Multi-node
+PostgreSQL deployments coordinate via a PostgreSQL advisory lock.</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Key</th><th>Type</th><th>Default</th><th>Description</th></tr>
+</thead>
+<tbody>
+<tr><td><code>enabled</code></td><td>boolean</td><td><code>false</code></td><td>Enable periodic background garbage collection.</td></tr>
+<tr><td><code>interval_secs</code></td><td>integer</td><td><code>300</code></td><td>Seconds between background GC sweeps (must be <code>&gt; 0</code> when enabled).</td></tr>
+<tr><td><code>batch_limit</code></td><td>integer</td><td><code>64</code></td><td>Maximum retired snapshots / released heads processed per sweep (must be <code>&gt; 0</code> when enabled).</td></tr>
+</tbody>
+</table>
+</div>
+<p>Environment variable overrides:</p>
+<ul>
+<li><code>AENV_SNAPSHOT_GC_ENABLED</code></li>
+<li><code>AENV_SNAPSHOT_GC_INTERVAL_SECS</code></li>
+<li><code>AENV_SNAPSHOT_GC_BATCH_LIMIT</code></li>
+</ul>
 <h2 id="backendposix_fs"><a class="header" href="#backendposix_fs"><code>[backend.posix_fs]</code></a></h2>
 <p>POSIX filesystem-backed snapshot repository configuration. This section is used when <code>snapshot.repository_backend = "posix_fs"</code>.</p>
 <div class="table-wrapper">
@@ -5223,6 +5414,18 @@ host sysctls; otherwise configure these kernel parameters on the host.</p>
 <li><code>AENV_UBLK_DAEMON_METRICS_LISTEN_ADDR</code></li>
 <li><code>AENV_UBLK_QUEUE_DEPTH</code></li>
 </ul>
+<p>The daemon’s <code>/metrics</code> endpoint includes OverlayBD device I/O metrics,
+aggregated across devices with <code>target="overlaybd"</code> (no device ID label):</p>
+<ul>
+<li><code>agentenv_ublk_io_requests_total{target,op,errno}</code>: completed requests; <code>errno="none"</code> on success, otherwise the positive errno number. <code>op</code> is <code>read</code>, <code>write</code>, or <code>other</code> (including flush, discard, and invalid requests).</li>
+<li><code>agentenv_ublk_io_bytes_total{target,op}</code>: successfully completed read/write bytes.</li>
+<li><code>agentenv_ublk_io_duration_seconds{target,op}</code>: read/write completion latency, including errors; the largest finite bucket is 30 seconds.</li>
+<li><code>agentenv_ublk_io_in_flight{target,op,slow_io}</code>: pending reads/writes, sampled every 5 seconds; <code>slow_io="true"</code> means pending for at least 30 seconds.</li>
+</ul>
+<p>The in-flight gauge includes requests still waiting on remote storage. Requests
+cancelled during device teardown leave the gauge on the next scan and do not
+count as completed requests. Series reset to zero after the last device is
+released. These metrics use the existing daemon metrics listener setting above.</p>
 <h2 id="ublkoverlaybd"><a class="header" href="#ublkoverlaybd"><code>[ublk.overlaybd]</code></a></h2>
 <p>OverlayBD configuration for ublk. Legacy <code>enabled</code> and <code>device_type</code> keys are ignored.</p>
 <div class="table-wrapper">
@@ -5321,10 +5524,10 @@ and are then re-fetched on demand.</p>
 </div>
 <h2 id="template_build"><a class="header" href="#template_build"><code>[template_build]</code></a></h2>
 <p>Managed Dockerfile builder resources. The first Dockerfile
-build on a node prepares a reusable internal builder template. Each build mounts
-a separate clone of the repository’s shared cache seed; concurrent builds do not
-queue for cache ownership. The last successfully published cache becomes the next
-seed, with best-effort reuse of concurrent branches.
+build on a node prepares a reusable builder template (<code>aenv-builder-&lt;hash&gt;</code>). Each build mounts
+a separate clone of the repository’s shared cache volume (<code>aenv-buildkit-cache</code>); concurrent builds do not
+queue for cache ownership. The last successfully published cache updates the shared
+cache volume, with best-effort reuse of concurrent branches.
 Builder resources do not change the resulting template’s CPU or memory.</p>
 <div class="table-wrapper">
 <table>
@@ -5351,6 +5554,8 @@ Builder resources do not change the resulting template’s CPU or memory.</p>
 </thead>
 <tbody>
 <tr><td><code>SANDBOX_PROXY_DOMAINS</code></td><td>empty</td><td>Comma-separated DNS domains for host-based sandbox data-plane URLs. In multi-node deployments this single value is applied to both gateway routing and runtime sandbox response metadata.</td></tr>
+<tr><td><code>K8S_OVERLAY</code></td><td><code>default</code></td><td>Kubernetes Kustomize overlay selected by <code>deploy/k8s/run.sh</code>: <code>default</code> (external PostgreSQL), <code>ha</code> (HA scheduler + external PostgreSQL), <code>postgres</code> (in-cluster PostgreSQL StatefulSet), <code>metadata</code> (in-cluster PostgreSQL + standalone <code>server metadata serve</code> Deployment), or <code>local-dev</code> (single-node SQLite).</td></tr>
+<tr><td><code>AENV_POSTGRES_PASSWORD</code></td><td>generated and persisted in <code>Secret/agentenv-database</code></td><td>Optional PostgreSQL password for Kubernetes <code>postgres</code> and <code>metadata</code> overlays. Once initialized, <code>deploy/k8s/run.sh</code> reuses the existing Secret and refuses conflicting passwords.</td></tr>
 </tbody>
 </table>
 </div>
@@ -5379,14 +5584,19 @@ Builder resources do not change the resulting template’s CPU or memory.</p>
 <tr><td><code>AENV_RUNTIME_PATH</code></td><td><code>/run/aenv</code></td><td>Override the transient runtime directory used for network namespace mount points and the default ublk daemon socket.</td></tr>
 <tr><td><code>AENV_DEPS_PATH</code></td><td><code>$AENV_HOME/deps</code></td><td>Override root directory for auto-downloaded runtime assets (Firecracker, kernel, tools drive).</td></tr>
 <tr><td><code>AENV_VIRTUALIZATION_MODE</code></td><td><code>kvm</code></td><td>Select the node virtualization mode. Leave unset for normal installations; set to <code>pvm</code> only when following the <a href="#pvm-deployment">PVM Deployment</a> guide.</td></tr>
-<tr><td><code>AENV_SNAPSHOT_LOCAL_CACHE_PATH</code></td><td><code>$AENV_HOME/snapshot-local-cache</code></td><td>Override the snapshot manager’s node-local artifact/cache root</td></tr>
+<tr><td><code>AENV_SNAPSHOT_LOCAL_ROOT</code></td><td><code>$AENV_HOME/snapshots</code></td><td>Override the snapshot manager’s node-local artifact/cache root</td></tr>
+<tr><td><code>AENV_SNAPSHOT_MAX_LOCAL_ARTIFACT_BYTES</code></td><td>unset</td><td>Node-wide retained snapshot artifact admission limit, excluding cache</td></tr>
+<tr><td><code>AENV_SNAPSHOT_GC_ENABLED</code></td><td><code>false</code></td><td>Enable periodic background snapshot/layer garbage collection on processes hosting an embedded metadata server</td></tr>
+<tr><td><code>AENV_SNAPSHOT_GC_INTERVAL_SECS</code></td><td><code>300</code></td><td>Seconds between background snapshot GC sweeps</td></tr>
+<tr><td><code>AENV_SNAPSHOT_GC_BATCH_LIMIT</code></td><td><code>64</code></td><td>Maximum retired snapshots / released heads processed per background GC sweep</td></tr>
 <tr><td><code>AENV_SNAPSHOT_STORE</code></td><td><code>$AENV_HOME/snapshot-store</code></td><td>Override the posix_fs snapshot repository root directory</td></tr>
+<tr><td><code>AENV_DATABASE_URL</code></td><td><code>sqlite://$AENV_HOME/metadata.sqlite3</code></td><td>Metadata catalog target URL: <code>sqlite://&lt;path&gt;</code> (single-node default), <code>postgres://...</code> / <code>postgresql://...</code> (multi-node direct PostgreSQL), or <code>http://...</code> / <code>https://...</code> (standalone <code>server metadata serve</code> endpoint).</td></tr>
 <tr><td><code>AENV_UBLK_DAEMON_BINARY_PATH</code></td><td><code>$AENV_HOME/ublk/uvm-ublk-daemon</code></td><td>Override path to the <code>uvm-ublk-daemon</code> binary</td></tr>
 <tr><td><code>AENV_UBLK_DAEMON_METRICS_LISTEN_ADDR</code></td><td><code>0.0.0.0:9103</code></td><td>Override ublk daemon Prometheus metrics listen address; empty string disables it</td></tr>
 <tr><td><code>AENV_FORCE_SYSCTL_TUNING</code></td><td>unset</td><td>Set to <code>1</code> to force sysctl tuning in a privileged container with writable host sysctls. Normally skipped automatically inside containers.</td></tr>
 <tr><td><code>AENV_FIRECRACKER_WORK_DIR</code></td><td><code>$AENV_HOME/firecracker-work</code></td><td>Override the parent directory for per-sandbox Firecracker work directories.</td></tr>
 <tr><td><code>AENV_FIRECRACKER_SERIAL_DIR</code></td><td><code>$AENV_HOME/logs/serial</code></td><td>Override the directory for persistent Firecracker serial output. Files are grouped under <code>{serial_dir}/{sandbox_id}/</code>.</td></tr>
-<tr><td><code>AENV_PERSISTED_SANDBOX_STORE_PATH</code></td><td><code>$AENV_HOME/persisted-sandboxes</code></td><td>Override the directory where paused sandbox state is persisted across server restarts.</td></tr>
+<tr><td><code>AENV_PERSISTED_SANDBOX_STORE_PATH</code></td><td><code>$AENV_HOME/sandboxes</code></td><td>Override the directory where paused sandbox state is persisted across server restarts.</td></tr>
 </tbody>
 </table>
 </div>
@@ -5531,8 +5741,8 @@ export E2B_API_KEY=${AENV_API_KEY}
 <li>Optional cache layer for decompressed block caching</li>
 </ul>
 <p><strong>Compression</strong>: zstd (level 3) with random-access jump tables and CRC32C checksums.</p>
-<p><strong>Snapshot</strong>: <code>ImageFile::create_snapshot_and_restack()</code> is the primary pause path. It seals the live upper layer via <code>LSMTFile::close_seal_and_reopen()</code> so the upper becomes the newest lower layer, then reopens a fresh writable upper in place. <code>image/snapshot.rs::export_upper_as_snapshot_layer()</code> retains the explicit upper-export path used by packaging and export flows.</p>
-<p><strong>Key files</strong>: <code>image/image_file.rs</code> (high-level image), <code>lsmt/file/</code> (LSMT stacking: <code>readonly.rs</code> for <code>LSMTReadOnlyFile</code>, <code>readwrite.rs</code> for <code>LSMTFile</code>, <code>stack.rs</code> for open/merge/stack helpers), <code>lsmt/format.rs</code> (binary format), <code>lsmt/index.rs</code> (segment mapping), <code>compression/zfile.rs</code> (compression), <code>image/snapshot.rs</code>.</p>
+<p><strong>Snapshot</strong>: <code>ImageFile::create_snapshot_and_restack()</code> is the primary pause path. It seals the live upper layer via <code>LSMTFile::close_seal_and_reopen()</code> so the upper becomes the newest lower layer, then reopens a fresh writable upper in place. <code>layer/file.rs</code> handles dense/compressed layer export and descriptor inspection for repository publication.</p>
+<p><strong>Key files</strong>: <code>image/image_file.rs</code> (high-level image), <code>lsmt/file/</code> (LSMT stacking: <code>readonly.rs</code> for <code>LSMTReadOnlyFile</code>, <code>readwrite.rs</code> for <code>LSMTFile</code>, <code>stack.rs</code> for open/merge/stack helpers), <code>lsmt/format.rs</code> (binary format), <code>lsmt/index.rs</code> (segment mapping), <code>compression/zfile.rs</code> (compression), <code>layer/file.rs</code>.</p>
 <h3 id="ublk-storageublk"><a class="header" href="#ublk-storageublk">ublk (<code>storage/ublk/</code>)</a></h3>
 <p>Async userspace block device server using Linux’s ublk kernel driver. Exposes OverlayBD images as <code>/dev/ublkbN</code> block devices.</p>
 <p><strong>Device lifecycle</strong>:</p>
@@ -5587,7 +5797,7 @@ export E2B_API_KEY=${AENV_API_KEY}
 <h3 id="memory-snapshot-restore"><a class="header" href="#memory-snapshot-restore">Memory Snapshot Restore</a></h3>
 <p>Memory snapshot restore uses ublk-backed overlaybd devices rather than userfaultfd. On resume, a read-only ublk device is created from the stacked memory overlaybd layers and passed to Firecracker as a <code>BackendType::File</code> memory backend. Firecracker mmaps the block device and COWs pages into anonymous memory on first write, so the underlying device is never modified.</p>
 <p><strong>Sharing</strong>: Multiple sandboxes booting from the same snapshot template share a single memory ublk device via reference counting. This allows the Linux page cache to be reused across all sandboxes using the same memory image, significantly reducing I/O for concurrent launches from the same template.</p>
-<p><strong>Memory snapshot creation</strong>: On pause, Firecracker creates a state-only diff snapshot. AgentENV queries Firecracker’s dirty/present memory ranges, reads the selected memory with <code>process_vm_readv</code>, and directly creates the OverlayBD memory layer. Parent layers from previous snapshots are stacked, forming the full layered memory image.</p>
+<p><strong>Memory snapshot creation</strong>: On pause, Firecracker creates a state-only diff snapshot. AgentENV queries Firecracker’s dirty/present memory ranges, reads the selected memory with <code>process_vm_readv</code>, and directly creates the OverlayBD memory layer. Parent layers from previous snapshots are stacked, forming the full layered memory image. Sparse memory uppers record effective mappings in a sibling <code>upper.index</code>, so capture and resume reopen them without scanning filesystem extents. Sealed lowers embed their index and do not retain a separate sidecar.</p>
 <blockquote>
 <p><strong>Note</strong>: <code>storage/uffd-core/</code> contains an alternative userfaultfd-based memory restore implementation that is retained for reference but excluded from the workspace build.</p>
 </blockquote>
@@ -5982,7 +6192,7 @@ under <code>&lt;image-cache-root&gt;/configs</code>.</li>
 <li><code>from_global_config_with_user_image(...)</code> builds a config from an already
 resolved overlaybd image config.</li>
 <li>Runtime launches from committed snapshots are built through
-<code>FirecrackerSandbox::from_snapshot(&amp;RunnableSnapshot, &amp;SandboxLaunchConfig)</code>.</li>
+<code>FirecrackerSandbox::from_snapshot(&amp;RunnableSnapshot, &amp;SandboxLaunchConfig, Option&lt;&amp;Path&gt;)</code>.</li>
 <li><code>uid</code>/<code>gid</code>: File ownership (default <code>0</code>).</li>
 </ul>
 </li>
@@ -6066,25 +6276,25 @@ paired with that snapshot.</li>
 <li><strong>Purpose</strong>: lifecycle controller for a single Firecracker instance.</li>
 <li><strong>Main methods (detailed)</strong>
 <ul>
-<li><code>FirecrackerSandbox::new(FirecrackerSandboxConfig)</code>
+<li><code>FirecrackerSandbox::new(FirecrackerSandboxConfig, SandboxId, Option&lt;&amp;Path&gt;)</code>
 <ul>
 <li>Creates a sandbox handle for a fresh boot.</li>
 <li>Does not start Firecracker; it only prepares the object.</li>
 <li>Each sandbox gets its own temporary work directory.</li>
 </ul>
 </li>
-<li><code>FirecrackerSandbox::resume_from_snapshot_config(&amp;FirecrackerSnapshotConfig)</code>
+<li><code>FirecrackerSandbox::from_snapshot_config(&amp;FirecrackerSnapshotConfig, SandboxId, Option&lt;&amp;Path&gt;)</code>
 <ul>
-<li>Creates a new sandbox handle and immediately starts it from a snapshot config.</li>
+<li>Creates a new sandbox handle from a snapshot config; call <code>start()</code> to launch it.</li>
 <li>Uses the node’s currently configured Firecracker, whether taking a prewarmed
 process or starting a new one. Cross-version snapshot compatibility is
 provided by that Firecracker runtime.</li>
 <li>Uses <code>vm_state_path</code>, the memory overlay image config, and
 <code>base_rootfs_path</code> from the config.</li>
-<li>Returns a running sandbox after Firecracker and envd are ready.</li>
+<li><code>start()</code> returns after Firecracker and envd are ready.</li>
 </ul>
 </li>
-<li><code>FirecrackerSandbox::from_snapshot(&amp;RunnableSnapshot, &amp;SandboxLaunchConfig)</code>
+<li><code>FirecrackerSandbox::from_snapshot(&amp;RunnableSnapshot, &amp;SandboxLaunchConfig, Option&lt;&amp;Path&gt;)</code>
 <ul>
 <li>Creates a sandbox handle from committed snapshot state resolved for a node.</li>
 <li>Uses snapshot <code>vm_state.bin</code> plus node-local materialized
@@ -6179,7 +6389,7 @@ let mut cfg = FirecrackerSandboxConfig::new(
 );
 cfg.boot_args = Some("console=ttyS0 reboot=k panic=1 pci=off init=/init".into());
 
-let mut sandbox = FirecrackerSandbox::new(cfg)?;
+let mut sandbox = FirecrackerSandbox::new(cfg, agentenv::types::SandboxId::new(), None)?;
 sandbox.start().await?;
 
 // Run a command inside the VM
@@ -6187,10 +6397,13 @@ let output = sandbox.run_command("echo", &amp;["hello"]).await?;
 assert_eq!(output.exit_code, 0);
 println!("{}", output.stdout);
 
-let snapshot = sandbox.pause().await?;
+let snapshot = sandbox.capture_snapshot(agentenv::snapshot::SnapshotPlacement::Distributed).await?;
 sandbox.stop().await?;
 
-let mut resumed_sandbox = FirecrackerSandbox::resume_from_snapshot_config(&amp;snapshot).await?;
+let mut resumed_sandbox = FirecrackerSandbox::from_snapshot_config(
+    &amp;snapshot, agentenv::types::SandboxId::new(), None,
+)?;
+resumed_sandbox.start().await?;
 resumed_sandbox.stop().await?;
 <span class="boring">}</span></code></pre>
 <h3 id="runtime-prerequisites"><a class="header" href="#runtime-prerequisites">Runtime prerequisites</a></h3>
@@ -6239,7 +6452,7 @@ default_sandbox_timeout_secs = 15
 
 [snapshot]
 repository_backend = "posix_fs"
-local_cache_path = "$AENV_HOME/snapshot-local-cache"
+local_root = "$AENV_HOME/snapshots"
 
 [backend.posix_fs]
 snapshot_store = "$AENV_HOME/snapshot-store"
@@ -6294,7 +6507,7 @@ AgentENV derives it from <code>deps_path</code> and the bundled dependency manif
 are normalized before image resolution.</li>
 <li>Resolved image configs are cached under
 <code>&lt;image-cache-root&gt;/configs/&lt;slug&gt;-&lt;hash&gt;-image.json</code>; local layer
-products are cached under <code>&lt;image-cache-root&gt;/layers/</code>; overlaybd-native
+products are cached under <code>&lt;image-cache-root&gt;/commits/</code>; overlaybd-native
 remote block reads are cached under <code>&lt;image-cache-root&gt;/remote-blocks/</code>.</li>
 <li>Registry authentication uses docker credentials from
 <code>~/.docker/config.json</code> or <code>$DOCKER_CONFIG/config.json</code>.</li>
@@ -6337,7 +6550,7 @@ ready after VM start (default: 30).</li>
 <li>
 <p><code>[snapshot]</code></p>
 <ul>
-<li><code>local_cache_path</code>: Manager-owned node-local snapshot artifact/cache root. Defaults to <code>$AENV_HOME/snapshot-local-cache</code>.</li>
+<li><code>local_root</code>: Manager-owned node-local snapshot artifact/cache root. Defaults to <code>$AENV_HOME/snapshots</code>.</li>
 <li><code>repository_backend</code>: Snapshot repository backend. Defaults to <code>posix_fs</code>.</li>
 </ul>
 </li>
@@ -6448,7 +6661,7 @@ config), it returns an error and the test fails.</p>
 <li>Resolves the effective committed snapshot store root.</li>
 </ul>
 </li>
-<li><code>AppConfig::resolved_snapshot_local_cache_path()</code> -&gt; <code>PathBuf</code>
+<li><code>AppConfig::snapshot.local_root</code> -&gt; <code>PathBuf</code>
 <ul>
 <li>Resolves the effective manager-owned node-local snapshot cache root.</li>
 </ul>
@@ -6468,10 +6681,13 @@ sandbox.start().await?;
 let output = sandbox.run_command("echo", &amp;["hello"]).await?;
 assert_eq!(output.exit_code, 0);
 
-let snapshot = sandbox.pause().await?;
+let snapshot = sandbox.capture_snapshot(agentenv::snapshot::SnapshotPlacement::Distributed).await?;
 sandbox.stop().await?;
 
-let mut resumed_sandbox = FirecrackerSandbox::resume_from_snapshot_config(&amp;snapshot).await?;
+let mut resumed_sandbox = FirecrackerSandbox::from_snapshot_config(
+    &amp;snapshot, agentenv::types::SandboxId::new(), None,
+)?;
+resumed_sandbox.start().await?;
 resumed_sandbox.stop().await?;
 <span class="boring">}</span></code></pre>
 <h2 id="3-what-the-integration-tests-validate"><a class="header" href="#3-what-the-integration-tests-validate">3) What the Integration Tests Validate</a></h2>
@@ -6530,7 +6746,6 @@ Validates multi-level snapshot chains by:</p>
 <li>Creating a snapshot, resuming, creating a second snapshot.</li>
 <li>Dropping the first snapshot handle.</li>
 <li>Resuming from the second snapshot and verifying disk state.</li>
-<li>Also tests <code>pause_to_dir</code> with snapshot-owned inherited layer adoption.</li>
 </ul>
 </li>
 <li>
@@ -6780,18 +6995,11 @@ let output = handle.wait().await?;
 <span class="boring">}</span></code></pre>
 <p>The process API uses envd’s gRPC <code>ProcessClient</code> under the hood. It requires
 the envd daemon to be running inside the guest VM.</p>
-<h3 id="run-different-scripts-for-multiple-snapshot-resumes"><a class="header" href="#run-different-scripts-for-multiple-snapshot-resumes">Run different scripts for multiple snapshot resumes</a></h3>
-<p><code>/init</code> is not re-executed after resume, so per-instance behavior must come
-from per-instance disk contents.</p>
-<p>A typical pattern:</p>
-<ol>
-<li>Start a base VM and <code>pause()</code> to create a snapshot.</li>
-<li>For each instance, copy the snapshot rootfs and write a per-instance file
-into it (for example using <code>debugfs</code>).</li>
-<li>Create a <code>FirecrackerSnapshotConfig</code> that points to that per-instance rootfs and resume.</li>
-</ol>
-<p>The guest must keep a long-running dispatcher (started during the initial
-boot) that watches for these per-instance files and executes them after resume.</p>
+<h3 id="guest-execution-after-snapshot-launch"><a class="header" href="#guest-execution-after-snapshot-launch">Guest execution after snapshot launch</a></h3>
+<p>A restored VM does not rerun its original kernel boot or <code>/init</code>. Apply per-instance
+work through <code>SandboxExecutor</code>/envd after readiness, or through a guest dispatcher
+already running in the captured VM. Each child owns its writable disk state;
+shared source artifacts remain immutable.</p>
 <h2 id="6-fresh-sandbox-throughput-benchmarks"><a class="header" href="#6-fresh-sandbox-throughput-benchmarks">6) Fresh Sandbox Throughput Benchmarks</a></h2>
 <p>The <code>snapshot</code> benchmark has two base-image launch measurements:</p>
 <ul>
@@ -6869,18 +7077,16 @@ committed snapshot lifecycle operations live in <code>SnapshotManager</code>.</l
 <h3 id="snapshot-first-internals"><a class="header" href="#snapshot-first-internals">Snapshot-first internals</a></h3>
 <ul>
 <li>
-<p><code>StoredSnapshot</code> / <code>RunnableSnapshot</code> (<code>src/snapshot/types/</code>)</p>
+<p><code>SnapshotRecord</code> (<code>crates/domain/src/snapshot/record.rs</code>) / <code>SnapshotHandle</code> (<code>src/snapshot/runtime.rs</code>)</p>
 <ul>
-<li><code>StoredSnapshot</code> is the durable committed manifest state.</li>
-<li>It stores snapshot metadata plus logical rootfs / attached-drive layer
-descriptions and memory layers.</li>
-<li>Snapshot publication also persists <code>firecracker-manifest.json</code> for
-launch-time metadata such as rootfs/memory virtual size and attached-drive
-<code>read_only</code> flags.</li>
+<li><code>SnapshotRecord</code> holds durable committed snapshot metadata, launch-time VMM
+metadata (backend, rootfs/memory virtual sizes, drive slot counts), and
+logical rootfs / attached-drive / memory layer inventories
+(<code>SnapshotManifest</code>).</li>
 <li>It does not store fixed local artifact locations such as <code>mem_image.json</code>
 or runtime-derived <code>rootfs/image.json</code>.</li>
-<li><code>RunnableSnapshot</code> is a node-local resolved view with concrete artifact
-paths and runtime-ready overlaybd image configs.</li>
+<li><code>SnapshotRecord&lt;Arc&lt;SnapshotHandle&gt;&gt;</code> is a node-local resolved view with
+concrete artifact paths and runtime-ready overlaybd image configs.</li>
 </ul>
 </li>
 <li>
@@ -6905,7 +7111,7 @@ paths.</li>
 <li>Start a temporary Firecracker sandbox with the requested CPU/memory.</li>
 <li>Execute template steps in order.</li>
 <li>Probe <code>envd</code>, kernel, and firecracker versions from the running guest and executable.</li>
-<li>Pause the sandbox and export a <code>FirecrackerSnapshotManifest</code> carrying metadata for repository publication</li>
+<li>Pause the sandbox and capture a <code>SnapshotRuntimeManifest</code> carrying metadata for repository publication</li>
 <li>Publish those local artifacts into the configured snapshot repository.</li>
 </ol>
 <p>The important boundary is:</p>
@@ -6920,7 +7126,7 @@ paths.</li>
 <p>The default backend is the POSIX filesystem backend. Given a backend root like
 <code>/path/to/store/repository</code>:</p>
 <ul>
-<li>committed snapshot manifest:
+<li>committed snapshot content (config + manifest + VMM metadata):
 <ul>
 <li><code>/path/to/store/repository/snapshots/&lt;id&gt;/snapshot.json</code></li>
 </ul>
@@ -6928,7 +7134,6 @@ paths.</li>
 <li>committed fixed-layout files:
 <ul>
 <li><code>/path/to/store/repository/snapshots/&lt;id&gt;/vm_state.bin</code></li>
-<li><code>/path/to/store/repository/snapshots/&lt;id&gt;/firecracker-manifest.json</code></li>
 </ul>
 </li>
 <li>shared managed layers:
@@ -6936,14 +7141,12 @@ paths.</li>
 <li><code>/path/to/store/repository/managed-layers/&lt;digest&gt;.overlaybd.commit</code></li>
 </ul>
 </li>
-<li>alias bindings:
+<li>directory metadata and alias bindings:
 <ul>
-<li><code>/path/to/store/repository/catalog/aliases/&lt;alias&gt;</code></li>
-<li><code>/path/to/store/repository/catalog/aliases/&lt;alias&gt;.lock</code></li>
+<li>SQL <code>snapshots</code> table (<code>agentenv-metadata</code>), enforced by unique alias indexes</li>
 </ul>
 </li>
 </ul>
-<p>Alias locking is per-alias, not a single global <code>aliases.lock</code> file.</p>
 <p><code>snapshot.json</code> intentionally does not repeat local build-artifact paths such
 as <code>mem_image.json</code> or <code>rootfs/image.json</code>. Runtime code derives node-local
 image configs from:</p>
@@ -6953,9 +7156,6 @@ image configs from:</p>
 <li>attached drive id</li>
 <li>managed layer digest</li>
 </ul>
-<p><code>firecracker-manifest.json</code> complements this by persisting launch-time virtual
-size and attached-drive mode metadata without embedding node-local runtime
-paths.</p>
 <h2 id="4-load-and-launch-flow"><a class="header" href="#4-load-and-launch-flow">4) Load and Launch Flow</a></h2>
 <p>Typical runtime usage is:</p>
 <ol>
@@ -6973,8 +7173,8 @@ node-local launch inputs:</p>
 <li><code>rootfs.layers</code> -&gt; runtime <code>rootfs/image.json</code></li>
 <li><code>attached_drives[].layers</code> -&gt; runtime <code>drives/&lt;id&gt;/image.json</code></li>
 <li><code>attached_drives[].read_only</code> -&gt; runtime mount mode for <code>drives/&lt;id&gt;</code></li>
-<li><code>firecracker-manifest.json</code> -&gt; runtime manifest hydrated with node-local
-artifact paths</li>
+<li><code>snapshot.json</code> VMM metadata -&gt; in-memory <code>SnapshotRuntimeManifest</code> with
+node-local artifact paths</li>
 <li>committed <code>vm_state.bin</code> -&gt; runnable vm-state path</li>
 </ul>
 <h2 id="5-minimal-example"><a class="header" href="#5-minimal-example">5) Minimal Example</a></h2>
@@ -7030,7 +7230,7 @@ sandbox.stop().await?;
 <p>The template-facing state transition is:</p>
 <ol>
 <li>local build artifacts</li>
-<li>committed <code>snapshot.json</code> + <code>firecracker-manifest.json</code> + fixed files + managed layers</li>
+<li>committed <code>snapshot.json</code> + <code>vm_state.bin</code> + managed layers</li>
 <li>node-local runtime-derived image configs</li>
 <li>Firecracker resume inputs</li>
 </ol>
@@ -7053,8 +7253,8 @@ across sandbox capture, publish, resolve, launch, and rebuild flows, including:<
 </ul>
 <p><code>crates/e2e-tests/tests/snapshot_oss_e2e_test.rs</code> covers OSS-backed snapshot publication,
 resolution, alias cleanup, missing managed-layer failure modes, and deletion.</p>
-<p>Snapshot storage unit tests under <code>src/snapshot/backends/</code> and
-<code>src/snapshot/store/</code> cover, against a POSIX repository:</p>
+<p>Snapshot storage unit tests in <code>src/snapshot/store.rs</code> cover, against a POSIX
+repository:</p>
 <ul>
 <li>artifact import</li>
 <li>alias handling</li>
@@ -7077,31 +7277,31 @@ lifecycle behind <code>aenv build</code>. For the user-facing command and config
 see <a href="#aenv-build">Create Your Template</a>.</p>
 <h2 id="worker-preparation-and-reuse"><a class="header" href="#worker-preparation-and-reuse">Worker Preparation and Reuse</a></h2>
 <p>The server provisions and releases an internal worker for each Dockerfile build.
-The first build prepares a reusable builder snapshot in a private namespace of
-the configured snapshot repository. Nodes sharing that repository restore the
-same builder and attach a new cache volume before starting BuildKit.</p>
+The first build prepares a reusable builder template snapshot (<code>aenv-builder-&lt;hash&gt;</code>)
+in the configured snapshot repository. Nodes sharing that repository restore the
+same builder template and attach a new cache volume before starting BuildKit.</p>
 <p>Concurrent first requests on one node share initialization. Simultaneous first
 builds on different nodes may both prepare a builder; subsequent builds reuse
 the published snapshot. Builder image, CPU, memory, virtualization mode, and
 readiness setup identify that snapshot, so changing those inputs prepares a new
-one. Workers are internal and do not appear in public sandbox listings or
-endpoints.</p>
+one. Deleting the builder template lets the next build recreate it while active
+workers finish cleanly. Workers are internal and do not appear in public sandbox
+listings or endpoints.</p>
 <h2 id="build-cache-lifecycle"><a class="header" href="#build-cache-lifecycle">Build Cache Lifecycle</a></h2>
-<p>Each build clones the latest immutable cache seed into its own writable volume.
-Sequential builds inherit the preceding build’s instruction cache and
-<code>RUN --mount=type=cache</code> data. Concurrent builds can fork the same seed without
-waiting; their additions are not merged, and the last successfully published
-cache becomes the next seed.</p>
-<p>After image import, the node stops BuildKit, checkpoints and publishes its cache
+<p>Each build clones the shared read-only cache volume (<code>aenv-buildkit-cache</code>) into
+its own writable work volume (<code>aenv-buildkit-work-&lt;build-id&gt;</code>). Sequential builds
+inherit the preceding build’s instruction cache and <code>RUN --mount=type=cache</code> data.
+Concurrent builds fork the same shared volume without waiting; their additions are
+not merged, and the last successfully published cache updates <code>aenv-buildkit-cache</code>
+in place.</p>
+<p>After image import, the node stops BuildKit, checkpoints and publishes its work
 volume through the normal volume capture path, and stops the VM without saving
-its memory, rootfs, or device state. A failed shutdown or cache capture keeps the
-previous shared seed. Volume ownership remains held until the VM stops.</p>
-<p>Cache publication uploads only missing layers. Failure to publish the cache does
-not fail an otherwise successful template build or replace the previous seed.
-Old cache volumes are removed after active children release their leases. Cache
-head updates and pending retirements are committed together, while cleanup
-retries retirements independently. BuildKit’s garbage collector manages the
-cache contents.</p>
+its memory, rootfs, or device state. A failed shutdown or cache capture leaves
+the shared cache unchanged. Volume ownership remains held until the VM stops.</p>
+<p>Cache publication uploads only missing layers and atomically swaps the shared
+volume’s backing layers so superseded layers become eligible for SQL layer GC
+once active clones release them. Failure to publish the cache does not fail an
+otherwise successful build. BuildKit’s garbage collector manages the cache contents.</p>
 <h2 id="image-publication"><a class="header" href="#image-publication">Image Publication</a></h2>
 <p>The node reads the completed image directly from the builder by SHA-256 digest,
 verifies its bytes, and converts only missing layers by reusing the
@@ -7115,14 +7315,25 @@ existing API-key trust boundary.</p>
 <h2 id="cancellation-and-recovery"><a class="header" href="#cancellation-and-recovery">Cancellation and Recovery</a></h2>
 <p>Cancellation and deadlines release the worker and discard its incomplete cache
 child. If the client disappears, the build deadline eventually triggers the
-same cleanup. Server restart recovers unfinished builds and cache reservations
-from the durable journal. Failed cleanup is retained and retried while the
-server runs. Active builds prevent template deletion until cancellation or
-completion, and an unreadable journal entry does not block recovery of other
-builds or prevent server startup.</p>
+same cleanup. Server restart queries <code>build_jobs</code> rows owned by the restarting
+node in the metadata database, releases any orphaned work cache volumes, and
+marks interrupted builds as failed. Failed cleanup is retained in memory and
+retried while the server runs. Active builds prevent template deletion until
+cancellation or completion.</p>
 <div style="break-before: page; page-break-before: always;"></div>
 <h1 id="persistence-artifact-inventory"><a class="header" href="#persistence-artifact-inventory">Persistence Artifact Inventory</a></h1>
 <p>This document lists AgentENV artifacts that can remain on disk or in object storage beyond a single function call. It is organized by the module that owns each artifact’s lifecycle.</p>
+<h2 id="upgrading-node-local-state-to-03"><a class="header" href="#upgrading-node-local-state-to-03">Upgrading node-local state to 0.3</a></h2>
+<p>Paused sandboxes and process-local snapshots from earlier versions are not guaranteed to
+resume directly with the 0.3 node-state layout. Before replacing a node, finish or drain
+its running sandboxes. Resume paused instances and publish a Distributed snapshot when
+their state must be kept; promote any Local snapshots that must survive the upgrade.
+Start the upgraded node with fresh runtime, persisted-sandbox and local snapshot state
+directories.</p>
+<p>Before starting 0.3 nodes against an existing repository, initialize the SQL metadata
+schema (<code>server db migrate</code>) and import pre-0.3
+durable snapshots, templates, builders, volumes, and published images via
+<code>server snapshot import --all</code>. Keep the underlying repository and volume blobs intact.</p>
 <h2 id="path-roots"><a class="header" href="#path-roots">Path Roots</a></h2>
 <div class="table-wrapper">
 <table>
@@ -7136,10 +7347,10 @@ builds or prevent server startup.</p>
 <tr><td>Managed sandbox access-token seed</td><td><code>$AENV_HOME/secrets/sandbox-access-token-hash-seed</code></td><td><code>src/sandbox/access.rs</code></td><td>Node-local secret used to derive envd and traffic tokens when <code>[sandbox].access_token_hash_seed</code> is unset. It must be preserved with persisted secure or private-ingress sandboxes.</td></tr>
 <tr><td>Firecracker sandbox work dirs</td><td><code>$AENV_HOME/firecracker-work</code> with <code>agentenv-fc-</code> children</td><td><code>src/sandbox/firecracker/*</code></td><td>Per-sandbox runtime directories for sockets, symlinks, ublk runtime dirs, local logs, and writable OverlayBD upper layer data (<code>overlaybd/upper.data</code>, <code>overlaybd/upper.index</code>). An explicit <code>[firecracker].work_dir</code> overrides the root.</td></tr>
 <tr><td><code>firecracker.serial_dir</code></td><td><code>$AENV_HOME/logs/serial</code></td><td><code>src/sandbox/firecracker/*</code></td><td>Durable Firecracker stdout/stderr root, grouped by sandbox ID. An explicit <code>[firecracker].serial_dir</code> overrides the root.</td></tr>
-<tr><td><code>managed_snapshot_root</code></td><td><code>&lt;firecracker-work-base&gt;/managed-snapshots</code></td><td><code>src/sandbox/firecracker/*</code></td><td>In-process live snapshot artifact root used to keep captured snapshots alive until publish or drop.</td></tr>
-<tr><td><code>persisted_sandbox_store_path</code></td><td><code>$AENV_HOME/persisted-sandboxes</code></td><td><code>src/orchestrator/persistence/*</code></td><td>Durable paused sandbox records and artifacts.</td></tr>
+<tr><td><code>persisted_sandbox_store_path</code></td><td><code>$AENV_HOME/sandboxes</code></td><td><code>src/orchestrator/persistence/*</code></td><td>Durable paused sandbox records and artifacts.</td></tr>
 <tr><td><code>snapshot_store</code></td><td><code>$AENV_HOME/snapshot-store</code></td><td><code>src/repository/*</code></td><td>Durable committed snapshot repository root. The configured backend uses <code>&lt;snapshot_store&gt;/repository</code>. Relative explicit paths are resolved against the config file directory.</td></tr>
-<tr><td><code>snapshot.local_cache_path</code></td><td><code>$AENV_HOME/snapshot-local-cache</code></td><td><code>src/snapshot/artifact_cache.rs</code>, runtime resolvers</td><td>Node-local cache for materialized runtime artifacts. Relative explicit paths are resolved against the config file directory.</td></tr>
+<tr><td><code>snapshot.local_root</code></td><td><code>$AENV_HOME/snapshots</code></td><td><code>src/snapshot/local.rs</code>, <code>src/snapshot/artifact_cache.rs</code>, <code>src/metadata.rs</code></td><td>Node-local root for process-local snapshots (<code>&lt;snapshot-id&gt;/</code>), materialized runtime cache (<code>cache/</code>), and durable node-local RocksDB pin ledger (<code>pins.db/</code>). Relative explicit paths are resolved against the config file directory.</td></tr>
+<tr><td><code>database.url</code></td><td><code>sqlite://$AENV_HOME/metadata.sqlite3</code></td><td><code>crates/metadata/*</code>, <code>src/cfg/database.rs</code></td><td>Default single-node embedded SQLite metadata catalog (<code>snapshots</code>, <code>volumes</code>, <code>images</code>, <code>image_tags</code>, <code>build_jobs</code>, <code>layers</code>, <code>layer_heads</code>, <code>gc_pins</code>). Multi-node clusters use shared PostgreSQL (<code>postgresql://...</code>) or a standalone <code>server metadata serve</code> service (<code>http://...</code>) instead.</td></tr>
 <tr><td><code>image.cache.root_dir</code></td><td><code>$AENV_HOME/image-cache</code></td><td><code>src/image/*</code>, overlaybd runtime</td><td>Node-local image cache root. Contains <code>configs/</code>, <code>indexes/</code>, <code>commits/</code>, and <code>remote-blocks/</code>. The offline C++ tools own isolated sibling cache roots: <code>convert-blocks/</code> (<code>overlaybd-apply</code>) and <code>resize-blocks/</code> (<code>overlaybd-resize</code>).</td></tr>
 <tr><td><code>p2p.store_dir</code></td><td><code>$AENV_HOME/p2p/store</code></td><td><code>src/p2p/*</code>, <code>src/cfg.rs</code></td><td>Local store for P2P artifact transport backends. Relative explicit paths are resolved against the config file directory.</td></tr>
 <tr><td><code>image.cache.remote_blocks</code></td><td><code>&lt;image.cache.root_dir&gt;/remote-blocks</code></td><td>overlaybd runtime config</td><td>Remote block cache root. Overlaybd also stores <code>premerged-index/</code> under this cache dir. Its size limit comes from <code>image.cache.remote_blocks.max_size_gb</code>.</td></tr>
@@ -7178,13 +7389,13 @@ builds or prevent server startup.</p>
 <tr><th>Artifact</th><th>Location</th><th>Contents</th><th>Purpose</th><th>Lifecycle</th><th>Rebuildable</th></tr>
 </thead>
 <tbody>
-<tr><td>Managed live snapshot root</td><td><code>&lt;firecracker-work-base&gt;/managed-snapshots/{sandbox_id}/{uuid}/...</code></td><td>Firecracker snapshot artifacts kept alive in-process</td><td>Holds captured running-sandbox snapshots until publish, and supports in-process pause state</td><td>Created by <code>FirecrackerSandbox::pause()</code> or <code>snapshot()</code>. Removed when <code>PersistentSnapshotRootGuard</code> drops.</td><td>No.</td></tr>
+<tr><td>Managed live snapshot root</td><td><code>&lt;snapshot.local_root&gt;/&lt;snapshot-id&gt;/...</code></td><td>Firecracker snapshot artifacts kept alive in-process</td><td>Holds captured running-sandbox snapshots until publish, and supports in-process pause state</td><td>Created by <code>FirecrackerSandbox::pause()</code> or <code>snapshot()</code>. Removed when the last <code>Arc&lt;Snapshot&gt;</code> releases its owned directory.</td><td>No.</td></tr>
 <tr><td>Snapshot VM state</td><td>snapshot artifact dir <code>vm_state.bin</code></td><td>Firecracker VM state</td><td>Pause/resume and snapshot publish input</td><td>Created by Firecracker’s state-only diff snapshot. Owner depends on caller: persister, managed root, or repository publish input.</td><td>No.</td></tr>
 <tr><td>Memory overlaybd layer</td><td>snapshot artifact dir <code>mem_overlaybd/overlaybd.commit</code></td><td>Sealed OverlayBD layer for memory pages</td><td>Runtime memory restore and publish input</td><td>Created directly from Firecracker dirty/present memory ranges read with <code>process_vm_readv</code>. Imported into repository managed layers during publish.</td><td>No.</td></tr>
 <tr><td>Memory image config</td><td>snapshot artifact dir <code>mem_image.json</code></td><td>Overlaybd image config stacking memory layers</td><td>Resume paused sandbox and publish memory layers</td><td>Written after memory conversion. Later repository resolvers regenerate runtime memory configs from committed layers.</td><td>Yes after publish; no for paused sandbox unless layers are known.</td></tr>
 <tr><td>Rootfs snapshot config</td><td>snapshot artifact dir <code>rootfs/image.json</code></td><td>Overlaybd image config for captured rootfs state</td><td>Resume paused sandbox and publish rootfs layers</td><td>Staged from live runtime config after restack/seal.</td><td>Yes only from associated layers and metadata.</td></tr>
 <tr><td>Rootfs snapshot layer</td><td>snapshot artifact dir <code>rootfs/snapshot.commit</code></td><td>Sealed writable upper from live rootfs</td><td>Captures disk writes since previous lower stack</td><td>Created by ublk daemon restack for writable overlaybd rootfs.</td><td>No.</td></tr>
-<tr><td>Inherited runtime layers</td><td>snapshot artifact dir <code>rootfs/inherited-layers/{index}/{source-file}</code></td><td>Snapshot-owned hard links or copies of inherited runtime-created lower suffixes</td><td>Removes dependence on previous managed snapshot or persisted sandbox artifact roots</td><td>Created during pause when inherited lowers come from the managed snapshot root or another sandbox/generation under the same persisted <code>artifacts</code> root.</td><td>No.</td></tr>
+<tr><td>Retained runtime layers</td><td>snapshot artifact dir <code>rootfs/layers/{index}/{source-file}</code></td><td>Snapshot-owned hard links or sparse-preserving copies of local lower layers outside the snapshot root</td><td>Removes dependence on live sandbox storage, previous snapshots, or reclaimable image-cache commits</td><td>Created during capture adoption (<code>src/sandbox/overlaybd_snapshot.rs</code>) and image-config finalization (<code>LayerChain::finalize_retained_config</code> in <code>src/layer/retain.rs</code>).</td><td>No.</td></tr>
 <tr><td>Attached-drive snapshot dirs</td><td>snapshot artifact dir <code>drives/{drive_id}/...</code></td><td>Per-drive image config and snapshot layer</td><td>Captures writable attached-drive state</td><td>Created alongside rootfs snapshot for each drive.</td><td>No.</td></tr>
 <tr><td>Firecracker work dir</td><td>configured work root, or consumed pool tempfile dir</td><td>API socket, symlinks, runtime dirs, local logs</td><td>Firecracker CWD for a sandbox</td><td>Created when sandbox handle is built, or moved from a warm pool entry; removed by owning <code>TempDir</code>.</td><td>Yes, except live state.</td></tr>
 <tr><td>Firecracker serial logs</td><td><code>firecracker.serial_dir/{sandbox_id}/*</code>, or warm pool work dir logs</td><td>Firecracker stdout/stderr</td><td>Debugging</td><td>Opened on spawn and appended only when <code>firecracker.log_level</code> is non-empty or an explicit Rust capture destination is set. Enabled warm logs are relocated when a warm process is consumed. Configured serial output is not automatically GC’d.</td><td>No, but disposable.</td></tr>
@@ -7224,27 +7435,27 @@ builds or prevent server startup.</p>
 lifetime rules:</p>
 <ol>
 <li><strong>Builder staging</strong> is a manager-owned temporary workspace under
-<code>&lt;snapshot.local_cache_path&gt;/snapshots/&lt;id&gt;/</code>. It holds local rootfs,
+<code>&lt;snapshot.local_root&gt;/&lt;id&gt;/</code>. It holds local rootfs,
 memory, VM-state, and attached-drive artifacts while a build or capture is
 in progress. It is not the durable snapshot record.</li>
-<li><strong>The committed snapshot repository</strong> stores the snapshot catalog,
-aliases, <code>snapshot.json</code>, <code>firecracker-manifest.json</code>, <code>vm_state.bin</code>, and
-referenced managed layers. This is the durable source of truth exposed by
-the template and snapshot APIs.</li>
+<li><strong>The SQL metadata catalog + committed blob repository</strong>: the SQL catalog
+(<code>crates/metadata/</code>) stores the snapshot directory, aliases, and GC state, while
+the repository stores <code>snapshot.json</code>, <code>vm_state.bin</code>,
+<code>memory-startup.pack</code>, and referenced managed layers. Together they form the durable
+source of truth exposed by the template and snapshot APIs.</li>
 <li><strong>The node-local runtime cache</strong> materializes runnable rootfs, memory, and
 drive <code>image.json</code> files under
-<code>&lt;snapshot.local_cache_path&gt;/runtime/&lt;id&gt;/</code> before launch. These files are
+<code>&lt;snapshot.local_root&gt;/cache/runtime/&lt;id&gt;/</code> before launch. These files are
 derived runtime inputs and can be rebuilt from committed state.</li>
 </ol>
 <p>The committed <code>snapshot.json</code> records the captured runtime context, startup
-configuration, and rootfs, drive, and memory layer references. The Firecracker
-manifest records launch metadata such as virtual sizes and attached-drive
-configuration. Temporary upper files and generated <code>image.json</code> files are not
-committed snapshot truth.</p>
+configuration, VMM launch metadata (backend, virtual sizes, drive slots), and
+rootfs, drive, and memory layer references. Temporary upper files and generated
+<code>image.json</code> files are not committed snapshot truth.</p>
 <p>During runtime resolution, AgentENV converts the committed layer references
-into node-local rootfs, memory, and attached-drive configs, hydrates the
-Firecracker manifest with node-local paths, and resolves the committed
-<code>vm_state.bin</code> into a runnable path.</p>
+into node-local rootfs, memory, and attached-drive configs, builds the
+in-memory <code>SnapshotRuntimeManifest</code> with node-local paths, and resolves the
+committed <code>vm_state.bin</code> into a runnable path.</p>
 <h2 id="image-resolver"><a class="header" href="#image-resolver">Image Resolver</a></h2>
 <p>Owned by <code>src/image/*</code>.</p>
 <div class="table-wrapper">
@@ -7263,38 +7474,38 @@ Firecracker manifest with node-local paths, and resolves the committed
 </table>
 </div>
 <h2 id="snapshot-repository"><a class="header" href="#snapshot-repository">Snapshot Repository</a></h2>
-<p>Owned by <code>src/repository/*</code> and <code>src/snapshot/types/*</code>.</p>
+<p>Owned by <code>src/repository/*</code>, <code>src/snapshot/runtime.rs</code>, and <code>src/snapshot/manifest.rs</code>, with persistent business records defined in <code>crates/domain/</code>.</p>
 <div class="table-wrapper">
 <table>
 <thead>
 <tr><th>Artifact</th><th>Location</th><th>Contents</th><th>Purpose</th><th>Lifecycle</th><th>Rebuildable</th></tr>
 </thead>
 <tbody>
-<tr><td>Snapshot records</td><td>POSIX: <code>&lt;snapshot_store&gt;/repository/catalog/records/{id}.json</code>; OSS: <code>catalog/records/{id}.json</code></td><td>Snapshot ID, alias, source, resources, build status, committed logical metadata</td><td>Durable user-visible snapshot/template metadata</td><td>Shared documents written by <code>src/snapshot/catalog.rs</code>. Created before template build or at publish. Updated when committed or errored. Snapshot delete marks it <code>deleting</code> first, so no startup manifest is attached afterwards, and deletes it last.</td><td>No.</td></tr>
-<tr><td>Snapshot aliases</td><td>POSIX: <code>&lt;snapshot_store&gt;/repository/catalog/aliases/{alias}</code>; OSS: <code>catalog/aliases/{alias}.json</code></td><td>Alias-to-snapshot binding</td><td>Name lookup for templates/snapshots</td><td>Shared documents. Claimed after the record is written; released before the record is deleted. A binding whose record is gone is stale and is removed by the next lookup or claim.</td><td>Partially, from records if aliases are still recorded.</td></tr>
-<tr><td>Shared documents (snapshot records and aliases, volume records and names, build logs, build-cache state)</td><td>Paths named in <code>src/repository/layout.rs</code>. POSIX: one file each, updated under a lock file. OSS: one <code>{name}.json</code> object each. S3 stores replace it only if its ETag is unchanged. Alibaba OSS cannot, so every write holds a lease on the appendable lock object <code>locks/{path}</code> (see <code>src/repository/backends/oss/lease.rs</code>).</td><td>Volume state, reservations, and name bindings; template build logs; the shared build-cache seed</td><td>Updated atomically by the snapshot and volume catalogs and the template builder on every node</td><td>A released lease deletes its lock object. A holder that dies leaves it until a contender takes it over 30 seconds later.</td><td>No.</td></tr>
-<tr><td>Firecracker manifest</td><td>POSIX: <code>&lt;snapshot_store&gt;/repository/snapshots/{id}/firecracker-manifest.json</code>; OSS: <code>artifacts/{id}/firecracker-manifest.json</code></td><td>Firecracker snapshot shape, virtual sizes, attached-drive metadata; path fields are hydrated at runtime</td><td>Runtime manifest template for launching committed snapshots</td><td>Persisted during publish. Removed with per-snapshot artifacts.</td><td>Partially, but kept as durable artifact.</td></tr>
+<tr><td>Legacy file-catalog documents (pre-0.3.0 read-only migration inputs)</td><td>POSIX/OSS paths under <code>catalog/</code>, <code>volumes/</code>, <code>images/</code> (including <code>images/builds/</code>), and <code>template-build/cache-head.json</code> (<code>src/migration.rs</code>)</td><td>Pre-SQL snapshot, template, volume, build-cache, published image, image tag, and imageOnly build JSON documents</td><td>Offline upgrade source read solely by <code>server snapshot import</code></td><td>Never read or written by v0.3.0 runtime paths; all active metadata lives in the SQL metadata catalog (<code>snapshots</code>, <code>volumes</code>, <code>images</code>, <code>image_tags</code>, <code>build_jobs</code>, <code>layers</code>, <code>layer_heads</code>, <code>gc_pins</code>).</td><td>No.</td></tr>
+<tr><td>Snapshot content document</td><td>POSIX: <code>&lt;snapshot_store&gt;/repository/snapshots/{id}/snapshot.json</code>; OSS: <code>artifacts/{id}/snapshot.json</code></td><td>Committed snapshot configuration, VMM launch metadata (backend, virtual sizes, drive slots), and layer manifest for SQL-indexed snapshots and templates</td><td>Portable payload paired with the SQL <code>snapshots</code> directory row</td><td>Written during Distributed publish or <code>server snapshot import</code>. Removed by GC after the snapshot is retired and unpinned.</td><td>No.</td></tr>
+<tr><td>Template build logs</td><td>POSIX: <code>&lt;snapshot_store&gt;/repository/snapshots/build-logs/{id}.json</code>; OSS: <code>snapshots/build-logs/{id}.json</code></td><td>Persisted build output log lines</td><td>Durable log retrieval for template and image builds</td><td>Written as an immutable blob when a build finishes or fails.</td><td>No.</td></tr>
 <tr><td>VM state</td><td>POSIX: <code>&lt;snapshot_store&gt;/repository/snapshots/{id}/vm_state.bin</code>; OSS: <code>artifacts/{id}/vm_state.bin</code></td><td>Firecracker VM state snapshot</td><td>Required to resume committed snapshots</td><td>Copied/uploaded during publish. Removed with per-snapshot artifacts.</td><td>No.</td></tr>
-<tr><td>Managed snapshot layers</td><td>POSIX: <code>&lt;snapshot_store&gt;/repository/managed-layers/{digest}.overlaybd.commit</code>; OSS: <code>managed-layers/{digest}</code></td><td>Content-addressed rootfs, attached-drive, and memory overlaybd commit layers</td><td>Shared immutable layer storage for committed snapshots</td><td>Imported during publish by descriptor or by hashing local descriptor-less layers. Usually not removed with a single snapshot.</td><td>Not from metadata alone; can be re-fetched only if source still exists.</td></tr>
+<tr><td>Managed layers</td><td>POSIX: <code>&lt;snapshot_store&gt;/repository/managed-layers/{digest}.overlaybd.commit</code>; OSS: <code>managed-layers/{digest}</code></td><td>Content-addressed rootfs, attached-drive, memory, volume, and published-image OverlayBD commit layers</td><td>Shared immutable layer storage for all durable resources</td><td>Imported during publish by descriptor or by hashing local descriptor-less layers. Reclaimed leaf-to-root by <code>server snapshot gc</code> once no live <code>layer_heads</code> row, child layer, or SQL <code>gc_pins</code> row references them.</td><td>Not from metadata alone; can be re-fetched only if source still exists.</td></tr>
+<tr><td>Node-local pin ledger</td><td><code>&lt;snapshot.local_root&gt;/pins.db/</code></td><td>RocksDB map of <code>pin_id -&gt; snapshot_id</code></td><td>Tracks Distributed snapshot pins held by paused/running sandboxes on this node so crashes/restarts can reconcile and release orphaned SQL <code>gc_pins</code> rows</td><td>Written by <code>src/metadata.rs</code> alongside SQL <code>gc_pins</code> rows. Preserved across restarts so <code>release_orphan_pins</code> can release unreferenced pins.</td><td>No.</td></tr>
 <tr><td>Staging files</td><td>POSIX: <code>&lt;snapshot_store&gt;/repository/staging/*</code>; OSS: process temp dir</td><td>Dense-exported and recontainerized layers prepared for storage</td><td>On POSIX, the same filesystem as <code>managed-layers/</code>, so a prepared layer is hard-linked in without a copy</td><td>Temporary files, removed once the publish that made them is done. A process that crashes mid-publish leaves its files behind.</td><td>Yes.</td></tr>
-<tr><td>Source-registry publications</td><td><code>SnapshotRecord.committed.disk_publications</code> plus remote OCI registry objects</td><td>Published rootfs/attached-drive image refs and manifest digests</td><td>Lets compatible snapshot deltas live in their source registry</td><td>Created during OSS publish when image publishing is enabled. Rolled back on failure or delete when possible.</td><td>Registry-owned; record is required to locate.</td></tr>
+<tr><td>Source-registry publications</td><td><code>SnapshotRecord.manifest.disk_publications</code> plus remote OCI registry objects</td><td>Published rootfs/attached-drive image refs and manifest digests</td><td>Lets compatible snapshot deltas live in their source registry</td><td>Created during OSS publish when image publishing is enabled. Rolled back on failure or delete when possible.</td><td>Registry-owned; record is required to locate.</td></tr>
 </tbody>
 </table>
 </div>
 <p>Repository records are the logical source of truth for committed snapshots. Build-time and runtime <code>image.json</code> files should not become committed truth unless they contain data that cannot be derived from committed metadata.</p>
 <h2 id="snapshot-runtime-resolution"><a class="header" href="#snapshot-runtime-resolution">Snapshot Runtime Resolution</a></h2>
-<p>Owned by <code>src/snapshot/artifact_cache.rs</code>, <code>src/snapshot/runtime_support.rs</code>, and backend runtime resolvers.</p>
+<p>Owned by <code>src/snapshot/artifact_cache.rs</code> and <code>src/snapshot/resolver.rs</code>.</p>
 <div class="table-wrapper">
 <table>
 <thead>
 <tr><th>Artifact</th><th>Location</th><th>Contents</th><th>Purpose</th><th>Lifecycle</th><th>Rebuildable</th></tr>
 </thead>
 <tbody>
-<tr><td>Runtime rootfs config</td><td><code>&lt;snapshot_local_cache_path&gt;/runtime/{snapshot_id}/rootfs/image.json</code></td><td>Node-local overlaybd config for committed rootfs layers</td><td>Launch committed snapshot on the current node</td><td>Materialized during snapshot resolve and pinned by <code>RunnableSnapshot</code> lease. LRU-evictable after unpinned.</td><td>Yes.</td></tr>
-<tr><td>Runtime memory config</td><td><code>&lt;snapshot_local_cache_path&gt;/runtime/{snapshot_id}/memory/image.json</code></td><td>Node-local overlaybd config for committed memory layers</td><td>Provides memory backend image to Firecracker resume</td><td>Materialized during snapshot resolve and pinned by lease. LRU-evictable after unpinned.</td><td>Yes.</td></tr>
-<tr><td>Runtime attached-drive configs</td><td><code>&lt;snapshot_local_cache_path&gt;/runtime/{snapshot_id}/drives/{drive_id}/image.json</code></td><td>Node-local overlaybd configs for attached drives</td><td>Launch committed snapshot with attached drives</td><td>Materialized during snapshot resolve and pinned by lease. LRU-evictable after unpinned.</td><td>Yes.</td></tr>
-<tr><td>OSS cached VM state</td><td><code>&lt;snapshot_local_cache_path&gt;/artifacts/{id}/vm_state.bin</code></td><td>Downloaded VM state object</td><td>Avoids repeated object-store download while pinned/cached</td><td>Downloaded by OSS resolver through <code>LocalArtifactCache</code>. LRU-evictable after unpinned.</td><td>Yes, by downloading again.</td></tr>
-<tr><td>POSIX VM state reference</td><td>Repository <code>vm_state.bin</code> path</td><td>Direct path into POSIX repository</td><td>Avoids copying VM state into local runtime cache</td><td>Checked during resolve. Lifetime follows repository artifact.</td><td>No; repository artifact is source.</td></tr>
+<tr><td>Runtime rootfs config</td><td><code>&lt;snapshot.local_root&gt;/cache/runtime/{id}/rootfs/image.json</code></td><td>Node-local config for committed rootfs layers</td><td>Distributed snapshot launch</td><td>Pinned by cache handles held inside Snapshot; LRU-evictable after release.</td><td>Yes.</td></tr>
+<tr><td>Runtime memory config</td><td><code>&lt;snapshot.local_root&gt;/cache/runtime/{id}/memory/image.json</code></td><td>Node-local config for committed memory layers</td><td>Shared read-only memory backing</td><td>Pinned by cache handles held inside Snapshot; LRU-evictable after release.</td><td>Yes.</td></tr>
+<tr><td>Runtime attached-drive configs</td><td><code>&lt;snapshot.local_root&gt;/cache/runtime/{id}/drives/{drive_id}/image.json</code></td><td>Node-local configs for committed attached drives</td><td>Distributed snapshot launch</td><td>Pinned by cache handles held inside Snapshot; LRU-evictable after release.</td><td>Yes.</td></tr>
+<tr><td>OSS cached VM state</td><td><code>&lt;snapshot.local_root&gt;/cache/artifacts/{id}/vm_state.bin</code></td><td>Downloaded VM state</td><td>Avoid repeated downloads while pinned</td><td>Downloaded through LocalArtifactCache and held by Snapshot.</td><td>Yes, while the repository object exists.</td></tr>
+<tr><td>POSIX cached VM state</td><td><code>&lt;snapshot.local_root&gt;/cache/runtime/{id}/vm_state.bin</code></td><td>Independent name for repository VM state</td><td>Keep a successful resolve usable after repository deletion</td><td>Hard-linked into the cache, with copy fallback when hard links are unavailable; held by a cache handle inside Snapshot.</td><td>From the repository while it exists; an acquired handle remains valid after deletion.</td></tr>
 </tbody>
 </table>
 </div>
@@ -7308,11 +7519,13 @@ Firecracker manifest with node-local paths, and resolves the committed
 </thead>
 <tbody>
 <tr><td>Paused sandbox record DB</td><td><code>&lt;persisted_sandbox_store_path&gt;/records.db</code></td><td>RocksDB keyed by sandbox ID; values are compact JSON records containing version, lifecycle, sandbox metadata, artifact root, and backend state</td><td>Restores paused sandboxes after server restart</td><td>Record written after pause succeeds. Marked <code>resuming</code> before resume. Rolled back on resume failure. Deleted on resume/delete.</td></tr>
-<tr><td>Paused sandbox artifact generation</td><td><code>&lt;persisted_sandbox_store_path&gt;/artifacts/{sandbox_id}/{uuid}/...</code></td><td>Firecracker snapshot artifacts generated by <code>pause_to_dir</code></td><td>Durable artifacts for one paused sandbox generation</td><td>Allocated before pause, populated by backend, referenced by paused record. Removed during explicit delete or <code>load_all</code> orphan cleanup.</td></tr>
+<tr><td>Sandbox runtime storage</td><td><code>&lt;persisted_sandbox_store_path&gt;/{sandbox_id}/...</code></td><td>Runtime disks, sparse memory and VM state saved by pause</td><td>Stable storage owned by one logical sandbox</td><td>Prepared before launch and reused across pause/resume. A successful resume removes only the paused record. Explicit deletion retires the artifact directory before asynchronous reclamation; <code>load_all</code> also cleans up orphans.</td></tr>
 </tbody>
 </table>
 </div>
 <p>Paused sandbox artifacts are not committed snapshot repository artifacts. They are owned by the sandbox persister and should not be shared as snapshot truth.</p>
+<p>On startup after the previous runtime has stopped, the server removes old UUID snapshot directories and known Firecracker/temporary-persister workspaces before starting a new daemon or warm pool. Snapshot <code>cache/</code>, the node-local RocksDB <code>pins.db/</code> ledger, external logs, and unknown entries are retained; directory symlinks are not followed. The persister restores valid Paused records and removes invalid/Resuming records, orphan UUID sandbox directories, and <code>.retired-&lt;uuid&gt;</code> directories. Cleanup failure aborts startup. Restarting the server while its old child processes remain alive is unsupported.</p>
+<p>The sandbox, snapshot and Firecracker work roots must be disjoint and separate from image cache, repository, dependency, P2P, volume and serial-log roots. Existing symlinked ancestors are resolved when checking these boundaries. No old-layout migration is performed.</p>
 <h2 id="p2p-artifact-transport-1"><a class="header" href="#p2p-artifact-transport-1">P2P Artifact Transport</a></h2>
 <p>Owned by <code>src/p2p/*</code>.</p>
 <div class="table-wrapper">
@@ -7329,8 +7542,8 @@ Firecracker manifest with node-local paths, and resolves the committed
 <p>Snapshot publication writes best-effort P2P catalog entries after repository commit:</p>
 <ul>
 <li><code>snapshot/v1/artifacts/{snapshot_id}/vm_state.bin</code></li>
-<li><code>snapshot/v1/artifacts/{snapshot_id}/firecracker-manifest.json</code></li>
 <li><code>overlaybd-layer/v1/sha256:&lt;digest&gt;</code> for referenced rootfs, memory, and attached-drive overlaybd commit layers</li>
+<li><code>overlaybd-layer/v1/uuid/&lt;uuid&gt;</code> for committed layers carrying a non-nil physical OverlayBD layer UUID</li>
 </ul>
 <p>Those P2P entries are optional copies, not committed snapshot truth. Clearing <code>&lt;p2p.store_dir&gt;</code> can reduce peer-to-peer availability and force peers back to OSS or origin-registry reads, but it must not make a committed snapshot invalid by itself.</p>
 <h2 id="ublk-daemon-runtime"><a class="header" href="#ublk-daemon-runtime">Ublk Daemon Runtime</a></h2>
@@ -7572,6 +7785,37 @@ forwarded as application headers.</li>
 <li>Transport or connection failures return <code>502 Bad Gateway</code>.</li>
 <li>Handshake timeout returns <code>504 Gateway Timeout</code>.</li>
 </ul>
+<h2 id="connect-semantics"><a class="header" href="#connect-semantics">CONNECT Semantics</a></h2>
+<p>The proxy supports the HTTP <code>CONNECT</code> method as a raw TCP tunnel into a
+sandbox. Routing headers or a configured sandbox proxy host select the sandbox
+and target port. At the gateway, the CONNECT request-target authority supplies
+the host route: <code>CONNECT 8080-&lt;sandbox-id&gt;.&lt;proxy-domain&gt;:443</code> selects sandbox
+port 8080, ignoring the authority port 443. If the authority is not a sandbox
+proxy host, routing falls back to the sandbox headers. The proxy only dials
+the selected sandbox’s interaction address, never the arbitrary authority.</p>
+<ul>
+<li>Routing headers, paused auto-resume, host-based routing, and sandbox
+authorization apply unchanged. Private service ports require the traffic
+access token; secure envd ports require the envd access token before the
+tunnel opens. An API key does not replace either token.</li>
+<li>Only HTTP/1.1 is supported; other versions return <code>501 Not Implemented</code>
+(HTTP/2 CONNECT has no upgrade mechanism).</li>
+<li>The upstream TCP connection is established before the <code>200 OK</code> reply, so
+an unreachable sandbox port yields an HTTP error instead of a silently
+broken tunnel.</li>
+<li>After <code>200 OK</code>, bytes are forwarded bidirectionally with no framing,
+idle timeout, or inspection.</li>
+<li>Multi-node deployments work too: the gateway cannot reuse its
+<code>httputil.ReverseProxy</code> path (it only bridges 101 upgrades), so it relays
+CONNECT explicitly — hijack the client connection, replay the CONNECT
+request with routing headers to the owning node, then bridge raw bytes.
+The established tunnel is exempt from the gateway routing timeout.</li>
+</ul>
+<p>Tunnel failure behavior:</p>
+<ul>
+<li>Sandbox TCP connect failure returns <code>502 Bad Gateway</code>.</li>
+<li>Sandbox TCP connect timeout returns <code>504 Gateway Timeout</code>.</li>
+</ul>
 <h2 id="error-mapping"><a class="header" href="#error-mapping">Error Mapping</a></h2>
 <ul>
 <li><code>400 Bad Request</code>
@@ -7594,6 +7838,11 @@ forwarded as application headers.</li>
 for example <code>paused</code> or <code>killing</code></li>
 </ul>
 </li>
+<li><code>501 Not Implemented</code>
+<ul>
+<li>CONNECT over a non-HTTP/1.1 connection</li>
+</ul>
+</li>
 <li><code>502 Bad Gateway</code>
 <ul>
 <li>Upstream transport/connect failure</li>
@@ -7606,6 +7855,7 @@ for example <code>paused</code> or <code>killing</code></li>
 <li>Paused sandbox auto-resume timed out</li>
 <li>Upstream response header timeout</li>
 <li>Upstream websocket handshake timeout</li>
+<li>CONNECT sandbox TCP connect timeout</li>
 </ul>
 </li>
 </ul>
@@ -7641,10 +7891,19 @@ for example <code>paused</code> or <code>killing</code></li>
   -H 'X-API-Key: test-key' \
   'http://8080-&lt;sandbox-uuid&gt;.sandbox.example.com/status'
 </code></pre>
+<h3 id="connect"><a class="header" href="#connect">CONNECT</a></h3>
+<pre><code class="language-bash">curl -i --proxytunnel -x 'http://127.0.0.1:8000' \
+  --proxy-header 'x-agentenv-sandbox-id: &lt;sandbox-uuid&gt;' \
+  --proxy-header 'x-agentenv-target-port: 8080' \
+  --proxy-header 'e2b-traffic-access-token: &lt;trafficAccessToken&gt;' \
+  'http://ignored.example/'
+</code></pre>
+<p>The host-based route works as well: point the CONNECT authority at
+<code>&lt;port&gt;-&lt;sandbox-uuid&gt;.&lt;proxy-domain&gt;</code> and no routing headers are needed.</p>
 <h2 id="testing-notes"><a class="header" href="#testing-notes">Testing Notes</a></h2>
 <p>Relevant test coverage exists in:</p>
 <ul>
-<li><code>src/api/proxy.rs</code> unit tests (HTTP, SSE, large body, websocket, headers, path preservation, error mapping)</li>
+<li><code>src/api/proxy.rs</code> unit tests (HTTP, SSE, large body, websocket, CONNECT tunnel, headers, path preservation, error mapping)</li>
 <li><code>src/orchestrator/service.rs</code> unit tests (route publication/removal behavior and stale-handle guard)</li>
 <li>Integration lifecycle tests in <code>tests/integration/orchestrator.rs</code></li>
 <li>E2E proxy suite in <code>scripts/tests/e2e/suites/06_proxy.sh</code> (header compatibility and paused auto-resume behavior)</li>
@@ -7683,15 +7942,21 @@ make -C services run-gateway
 <h2 id="deployment"><a class="header" href="#deployment">Deployment</a></h2>
 <h3 id="docker-compose"><a class="header" href="#docker-compose">Docker Compose</a></h3>
 <pre><code class="language-bash"># Run scripts/docker-setup.sh first for host prerequisites.
-make deploy-up      # gateway + scheduler + 2 backend nodes
+make deploy-up      # PostgreSQL + gateway + scheduler + 2 backend nodes
 make deploy-ps      # status
 make deploy-logs    # logs
 make deploy-down    # teardown
 </code></pre>
+<p>The migration service and both backend Nodes use the same PostgreSQL database.
+The Nodes share a volume for snapshot artifacts.</p>
 <h3 id="kubernetes"><a class="header" href="#kubernetes">Kubernetes</a></h3>
 <pre><code class="language-bash">make k8s-render     # render manifests
 make k8s-apply      # apply to cluster
 </code></pre>
+<p>The migration init container reads the Node’s runtime config and mounts its
+database storage. SQLite is suitable for a single Node. Deployments with
+multiple Nodes need a shared database or metadata service and a shared
+artifact repository.</p>
 <p>Deployment model:</p>
 <ul>
 <li><code>gateway</code>: Deployment + ClusterIP Service</li>
@@ -7829,18 +8094,16 @@ pub trait P2pTransport: Send + Sync {
 <li>Fixed Firecracker artifacts under <code>snapshot/v1/artifacts/{snapshot_id}/{relative_path}</code>:
 <ul>
 <li><code>vm_state.bin</code> is published from its local file path.</li>
-<li><code>firecracker-manifest.json</code> is serialized from the committed manifest and published as bytes.</li>
 </ul>
 </li>
 <li>Overlaybd layers referenced by the snapshot’s rootfs, memory, and attached-drive image configs. These are not published under a snapshot-specific key. They reuse the overlaybd layer artifact protocol owned by <code>src/overlaybd/p2p/artifact.rs</code>, with keys like <code>overlaybd-layer/v1/sha256:&lt;digest&gt;</code> and <code>LayerMetadata</code> understood by the overlaybd HTTP facade.</li>
 </ul>
 <p>The OSS repository returns the committed record together with the prepared local layer uploads. The manager publishes their existing digest/size descriptors without computing SHA256 again, and keeps compressed or dense-exported temporary files alive until the post-commit P2P copies finish. These local paths never enter the durable record. UUID publication from the runtime image configs remains available; duplicate digest keys are published once.</p>
-<p>Digest-keyed publication from runtime image configs is still guarded against the committed record: a local layer is only advertised under <code>overlaybd-layer/v1/sha256:&lt;digest&gt;</code> when that digest is one the record references for the same subject (memory, rootfs, or the matching attached drive). When <code>[snapshot.publish_compression]</code> recontainerizes a raw local layer as ZFile, the prepared upload supplies the compressed bytes and their descriptor; the original raw digest is skipped. ZFile layers carry no LSMT uuid (<code>uuid = None</code> in the committed record). Publishing these digest keys does not add a digest-only OSS read route; that consumer path is a separate change.</p>
+<p>Digest-keyed publication from runtime image configs is still guarded against the committed record: a local layer is only advertised under <code>overlaybd-layer/v1/sha256:&lt;digest&gt;</code> when that digest is one the record references for the same subject (memory, rootfs, or the matching attached drive). When <code>[snapshot.publish_compression]</code> recontainerizes a raw local layer as ZFile, the prepared upload supplies the compressed bytes and their descriptor; the original raw digest is skipped, while any non-nil LSMT layer UUID is preserved in the committed record (<code>uuid = None</code> only for layers with a nil source UUID). Publishing these digest keys does not add a digest-only OSS read route; that consumer path is a separate change.</p>
 <p>That split is important. Snapshot fixed artifacts are scoped to one snapshot ID and are only consumed by snapshot runtime resolvers. Overlaybd commit layers are content-addressed and may be consumed by any overlaybd runtime path, including foreground range reads through <code>/p2p-http/{origin}</code>. Do not add a second snapshot-specific key format for overlaybd layers; doing so publishes bytes that overlaybd cannot discover.</p>
 <p>OSS snapshot resolution consumes fixed artifacts through P2P first:</p>
 <ul>
 <li><code>vm_state.bin</code> is fetched into the node-local <code>LocalArtifactCache</code> from P2P, falling back to OSS on miss or fetch failure.</li>
-<li><code>firecracker-manifest.json</code> is fetched with <code>fetch_bytes</code> from P2P, parsed in memory, and falls back to OSS on miss, fetch failure, or parse failure.</li>
 </ul>
 <p>POSIX snapshot resolution does not consume P2P. A POSIX repository is already a directly accessible committed artifact store; if a required file is missing, the resolver returns <code>ArtifactNotFound</code> instead of repairing the repository from peers. Overlaybd layer acceleration for runtime block reads remains the responsibility of the overlaybd P2P facade, not the POSIX snapshot resolver.</p>
 <p>Snapshot P2P publish is best-effort. A failed P2P publish logs a warning and does not roll back the committed snapshot record. This preserves the repository as the source of truth while making newly published artifacts visible to peers before slower backend downloads or uploads become the bottleneck.</p>

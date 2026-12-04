@@ -36,10 +36,10 @@
             const path_to_root = "../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../searchindex-3beb11cd.js";
+            window.path_to_searchindex_js = "../searchindex-2321ebba.js";
         </script>
         <!-- Start loading toc.js asap -->
-        <script src="../toc-3d33405e.js"></script>
+        <script src="../toc-df37d106.js"></script>
     </head>
     <body>
     <div id="mdbook-help-container">
@@ -239,8 +239,8 @@
 <li>Optional cache layer for decompressed block caching</li>
 </ul>
 <p><strong>Compression</strong>: zstd (level 3) with random-access jump tables and CRC32C checksums.</p>
-<p><strong>Snapshot</strong>: <code>ImageFile::create_snapshot_and_restack()</code> is the primary pause path. It seals the live upper layer via <code>LSMTFile::close_seal_and_reopen()</code> so the upper becomes the newest lower layer, then reopens a fresh writable upper in place. <code>image/snapshot.rs::export_upper_as_snapshot_layer()</code> retains the explicit upper-export path used by packaging and export flows.</p>
-<p><strong>Key files</strong>: <code>image/image_file.rs</code> (high-level image), <code>lsmt/file/</code> (LSMT stacking: <code>readonly.rs</code> for <code>LSMTReadOnlyFile</code>, <code>readwrite.rs</code> for <code>LSMTFile</code>, <code>stack.rs</code> for open/merge/stack helpers), <code>lsmt/format.rs</code> (binary format), <code>lsmt/index.rs</code> (segment mapping), <code>compression/zfile.rs</code> (compression), <code>image/snapshot.rs</code>.</p>
+<p><strong>Snapshot</strong>: <code>ImageFile::create_snapshot_and_restack()</code> is the primary pause path. It seals the live upper layer via <code>LSMTFile::close_seal_and_reopen()</code> so the upper becomes the newest lower layer, then reopens a fresh writable upper in place. <code>layer/file.rs</code> handles dense/compressed layer export and descriptor inspection for repository publication.</p>
+<p><strong>Key files</strong>: <code>image/image_file.rs</code> (high-level image), <code>lsmt/file/</code> (LSMT stacking: <code>readonly.rs</code> for <code>LSMTReadOnlyFile</code>, <code>readwrite.rs</code> for <code>LSMTFile</code>, <code>stack.rs</code> for open/merge/stack helpers), <code>lsmt/format.rs</code> (binary format), <code>lsmt/index.rs</code> (segment mapping), <code>compression/zfile.rs</code> (compression), <code>layer/file.rs</code>.</p>
 <h3 id="ublk-storageublk"><a class="header" href="#ublk-storageublk">ublk (<code>storage/ublk/</code>)</a></h3>
 <p>Async userspace block device server using Linux’s ublk kernel driver. Exposes OverlayBD images as <code>/dev/ublkbN</code> block devices.</p>
 <p><strong>Device lifecycle</strong>:</p>
@@ -295,7 +295,7 @@
 <h3 id="memory-snapshot-restore"><a class="header" href="#memory-snapshot-restore">Memory Snapshot Restore</a></h3>
 <p>Memory snapshot restore uses ublk-backed overlaybd devices rather than userfaultfd. On resume, a read-only ublk device is created from the stacked memory overlaybd layers and passed to Firecracker as a <code>BackendType::File</code> memory backend. Firecracker mmaps the block device and COWs pages into anonymous memory on first write, so the underlying device is never modified.</p>
 <p><strong>Sharing</strong>: Multiple sandboxes booting from the same snapshot template share a single memory ublk device via reference counting. This allows the Linux page cache to be reused across all sandboxes using the same memory image, significantly reducing I/O for concurrent launches from the same template.</p>
-<p><strong>Memory snapshot creation</strong>: On pause, Firecracker creates a state-only diff snapshot. AgentENV queries Firecracker’s dirty/present memory ranges, reads the selected memory with <code>process_vm_readv</code>, and directly creates the OverlayBD memory layer. Parent layers from previous snapshots are stacked, forming the full layered memory image.</p>
+<p><strong>Memory snapshot creation</strong>: On pause, Firecracker creates a state-only diff snapshot. AgentENV queries Firecracker’s dirty/present memory ranges, reads the selected memory with <code>process_vm_readv</code>, and directly creates the OverlayBD memory layer. Parent layers from previous snapshots are stacked, forming the full layered memory image. Sparse memory uppers record effective mappings in a sibling <code>upper.index</code>, so capture and resume reopen them without scanning filesystem extents. Sealed lowers embed their index and do not retain a separate sidecar.</p>
 <blockquote>
 <p><strong>Note</strong>: <code>storage/uffd-core/</code> contains an alternative userfaultfd-based memory restore implementation that is retained for reference but excluded from the workspace build.</p>
 </blockquote>

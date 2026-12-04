@@ -36,10 +36,10 @@
             const path_to_root = "../../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../../searchindex-3beb11cd.js";
+            window.path_to_searchindex_js = "../../searchindex-2321ebba.js";
         </script>
         <!-- Start loading toc.js asap -->
-        <script src="../../toc-3d33405e.js"></script>
+        <script src="../../toc-df37d106.js"></script>
     </head>
     <body>
     <div id="mdbook-help-container">
@@ -199,9 +199,10 @@ aenv snapshot create &lt;sandbox-id&gt; --name my-base
 </tbody>
 </table>
 </div>
-<p>When source-registry image publication is enabled on the server, the command
-also prints the published OverlayBD-native image reference on an <code>Image:</code> line;
-that reference can be passed to <code>aenv start --cold &lt;image-reference&gt;</code>.</p>
+<p>The command prints <code>Created snapshot &lt;snapshot-id&gt;</code>. When source-registry image
+publication is enabled on the server, the rootfs is also published to the
+source repository as <code>agentenv-snapshot-&lt;snapshot-id&gt;</code>, which can be passed to
+<code>aenv start --cold &lt;source-repository&gt;:agentenv-snapshot-&lt;snapshot-id&gt;</code>.</p>
 <h2 id="aenv-snapshot-list"><a class="header" href="#aenv-snapshot-list"><code>aenv snapshot list</code></a></h2>
 <p>List persistent snapshots. Alias: <code>aenv snapshot ls</code>, <code>aenv snap ls</code>.</p>
 <pre><code class="language-bash">aenv snapshot list
@@ -218,7 +219,6 @@ aenv snapshot list --sandbox-id &lt;sandbox-id&gt;
 </tbody>
 </table>
 </div>
-<p>The table output includes an <code>IMAGE REF</code> column (<code>-</code> when no image was published); JSON output includes the optional <code>imageRef</code> field.</p>
 <p>To delete a snapshot, use <code>aenv template delete &lt;snapshot-id&gt;</code> or <code>aenv template delete &lt;name&gt;</code> — snapshots share the same underlying store as templates and are deleted through the same command.</p>
 
                     </main>

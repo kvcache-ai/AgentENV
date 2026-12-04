@@ -36,10 +36,10 @@
             const path_to_root = "../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../searchindex-3beb11cd.js";
+            window.path_to_searchindex_js = "../searchindex-2321ebba.js";
         </script>
         <!-- Start loading toc.js asap -->
-        <script src="../toc-3d33405e.js"></script>
+        <script src="../toc-df37d106.js"></script>
     </head>
     <body>
     <div id="mdbook-help-container">
@@ -228,18 +228,16 @@ committed snapshot lifecycle operations live in <code>SnapshotManager</code>.</l
 <h3 id="snapshot-first-internals"><a class="header" href="#snapshot-first-internals">Snapshot-first internals</a></h3>
 <ul>
 <li>
-<p><code>StoredSnapshot</code> / <code>RunnableSnapshot</code> (<code>src/snapshot/types/</code>)</p>
+<p><code>SnapshotRecord</code> (<code>crates/domain/src/snapshot/record.rs</code>) / <code>SnapshotHandle</code> (<code>src/snapshot/runtime.rs</code>)</p>
 <ul>
-<li><code>StoredSnapshot</code> is the durable committed manifest state.</li>
-<li>It stores snapshot metadata plus logical rootfs / attached-drive layer
-descriptions and memory layers.</li>
-<li>Snapshot publication also persists <code>firecracker-manifest.json</code> for
-launch-time metadata such as rootfs/memory virtual size and attached-drive
-<code>read_only</code> flags.</li>
+<li><code>SnapshotRecord</code> holds durable committed snapshot metadata, launch-time VMM
+metadata (backend, rootfs/memory virtual sizes, drive slot counts), and
+logical rootfs / attached-drive / memory layer inventories
+(<code>SnapshotManifest</code>).</li>
 <li>It does not store fixed local artifact locations such as <code>mem_image.json</code>
 or runtime-derived <code>rootfs/image.json</code>.</li>
-<li><code>RunnableSnapshot</code> is a node-local resolved view with concrete artifact
-paths and runtime-ready overlaybd image configs.</li>
+<li><code>SnapshotRecord&lt;Arc&lt;SnapshotHandle&gt;&gt;</code> is a node-local resolved view with
+concrete artifact paths and runtime-ready overlaybd image configs.</li>
 </ul>
 </li>
 <li>
@@ -264,7 +262,7 @@ paths.</li>
 <li>Start a temporary Firecracker sandbox with the requested CPU/memory.</li>
 <li>Execute template steps in order.</li>
 <li>Probe <code>envd</code>, kernel, and firecracker versions from the running guest and executable.</li>
-<li>Pause the sandbox and export a <code>FirecrackerSnapshotManifest</code> carrying metadata for repository publication</li>
+<li>Pause the sandbox and capture a <code>SnapshotRuntimeManifest</code> carrying metadata for repository publication</li>
 <li>Publish those local artifacts into the configured snapshot repository.</li>
 </ol>
 <p>The important boundary is:</p>
@@ -279,7 +277,7 @@ paths.</li>
 <p>The default backend is the POSIX filesystem backend. Given a backend root like
 <code>/path/to/store/repository</code>:</p>
 <ul>
-<li>committed snapshot manifest:
+<li>committed snapshot content (config + manifest + VMM metadata):
 <ul>
 <li><code>/path/to/store/repository/snapshots/&lt;id&gt;/snapshot.json</code></li>
 </ul>
@@ -287,7 +285,6 @@ paths.</li>
 <li>committed fixed-layout files:
 <ul>
 <li><code>/path/to/store/repository/snapshots/&lt;id&gt;/vm_state.bin</code></li>
-<li><code>/path/to/store/repository/snapshots/&lt;id&gt;/firecracker-manifest.json</code></li>
 </ul>
 </li>
 <li>shared managed layers:
@@ -295,14 +292,12 @@ paths.</li>
 <li><code>/path/to/store/repository/managed-layers/&lt;digest&gt;.overlaybd.commit</code></li>
 </ul>
 </li>
-<li>alias bindings:
+<li>directory metadata and alias bindings:
 <ul>
-<li><code>/path/to/store/repository/catalog/aliases/&lt;alias&gt;</code></li>
-<li><code>/path/to/store/repository/catalog/aliases/&lt;alias&gt;.lock</code></li>
+<li>SQL <code>snapshots</code> table (<code>agentenv-metadata</code>), enforced by unique alias indexes</li>
 </ul>
 </li>
 </ul>
-<p>Alias locking is per-alias, not a single global <code>aliases.lock</code> file.</p>
 <p><code>snapshot.json</code> intentionally does not repeat local build-artifact paths such
 as <code>mem_image.json</code> or <code>rootfs/image.json</code>. Runtime code derives node-local
 image configs from:</p>
@@ -312,9 +307,6 @@ image configs from:</p>
 <li>attached drive id</li>
 <li>managed layer digest</li>
 </ul>
-<p><code>firecracker-manifest.json</code> complements this by persisting launch-time virtual
-size and attached-drive mode metadata without embedding node-local runtime
-paths.</p>
 <h2 id="4-load-and-launch-flow"><a class="header" href="#4-load-and-launch-flow">4) Load and Launch Flow</a></h2>
 <p>Typical runtime usage is:</p>
 <ol>
@@ -332,8 +324,8 @@ node-local launch inputs:</p>
 <li><code>rootfs.layers</code> -&gt; runtime <code>rootfs/image.json</code></li>
 <li><code>attached_drives[].layers</code> -&gt; runtime <code>drives/&lt;id&gt;/image.json</code></li>
 <li><code>attached_drives[].read_only</code> -&gt; runtime mount mode for <code>drives/&lt;id&gt;</code></li>
-<li><code>firecracker-manifest.json</code> -&gt; runtime manifest hydrated with node-local
-artifact paths</li>
+<li><code>snapshot.json</code> VMM metadata -&gt; in-memory <code>SnapshotRuntimeManifest</code> with
+node-local artifact paths</li>
 <li>committed <code>vm_state.bin</code> -&gt; runnable vm-state path</li>
 </ul>
 <h2 id="5-minimal-example"><a class="header" href="#5-minimal-example">5) Minimal Example</a></h2>
@@ -389,7 +381,7 @@ sandbox.stop().await?;
 <p>The template-facing state transition is:</p>
 <ol>
 <li>local build artifacts</li>
-<li>committed <code>snapshot.json</code> + <code>firecracker-manifest.json</code> + fixed files + managed layers</li>
+<li>committed <code>snapshot.json</code> + <code>vm_state.bin</code> + managed layers</li>
 <li>node-local runtime-derived image configs</li>
 <li>Firecracker resume inputs</li>
 </ol>
@@ -412,8 +404,8 @@ across sandbox capture, publish, resolve, launch, and rebuild flows, including:<
 </ul>
 <p><code>crates/e2e-tests/tests/snapshot_oss_e2e_test.rs</code> covers OSS-backed snapshot publication,
 resolution, alias cleanup, missing managed-layer failure modes, and deletion.</p>
-<p>Snapshot storage unit tests under <code>src/snapshot/backends/</code> and
-<code>src/snapshot/store/</code> cover, against a POSIX repository:</p>
+<p>Snapshot storage unit tests in <code>src/snapshot/store.rs</code> cover, against a POSIX
+repository:</p>
 <ul>
 <li>artifact import</li>
 <li>alias handling</li>

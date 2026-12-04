@@ -36,10 +36,10 @@
             const path_to_root = "../../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../../searchindex-3beb11cd.js";
+            window.path_to_searchindex_js = "../../searchindex-2321ebba.js";
         </script>
         <!-- Start loading toc.js asap -->
-        <script src="../../toc-3d33405e.js"></script>
+        <script src="../../toc-df37d106.js"></script>
     </head>
     <body>
     <div id="mdbook-help-container">
@@ -208,6 +208,13 @@ aenv start &lt;snapshot-id&gt;
 <p>This creates a separate sandbox with a new sandbox ID. It inherits the captured
 filesystem, running processes, memory state, environment variables, runtime
 configuration, and resource settings.</p>
+<p>The HTTP endpoint <code>POST /sandboxes/{sandboxID}/snapshots</code> also accepts
+<code>{"snapshotType":"local"}</code> to create an owner-local snapshot. Omitting
+<code>snapshotType</code> selects <code>distributed</code>. Local snapshots do not accept <code>name</code>.
+Use <code>POST /snapshots/{snapshotID}/promote</code> to publish an existing Local snapshot
+as Distributed without recapturing the VM. <code>POST /sandboxes</code> requires a Distributed
+snapshot, so promote a Local snapshot before using it to create a sandbox.
+Repeating promotion returns the same Distributed snapshot.</p>
 
                     </main>
 

@@ -36,10 +36,10 @@
             const path_to_root = "../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../searchindex-3beb11cd.js";
+            window.path_to_searchindex_js = "../searchindex-2321ebba.js";
         </script>
         <!-- Start loading toc.js asap -->
-        <script src="../toc-3d33405e.js"></script>
+        <script src="../toc-df37d106.js"></script>
     </head>
     <body>
     <div id="mdbook-help-container">
@@ -567,7 +567,7 @@ egress destinations regardless of <code>always_denied_cidrs</code>.</p>
 <tr><td><code>metrics_prometheus_max_age_secs</code></td><td>integer</td><td><code>60</code></td><td>Stop exporting resource values at this local sample age; also bounded by <code>metrics_retention_secs</code>. Zero makes every sample unavailable.</td></tr>
 <tr><td><code>default_sandbox_timeout_secs</code></td><td>integer</td><td><code>15</code></td><td>Default keep-alive timeout for sandboxes</td></tr>
 <tr><td><code>auto_resume_min_sandbox_timeout_secs</code></td><td>integer</td><td><code>300</code></td><td>When a data-plane request targets a non-running sandbox, automatically resume it (if auto-resume is enabled) and refresh its timeout for no-less than this duration</td></tr>
-<tr><td><code>persisted_sandbox_store_path</code></td><td>string</td><td><code>"$AENV_HOME/persisted-sandboxes"</code></td><td>Directory for persisted sandbox state</td></tr>
+<tr><td><code>persisted_sandbox_store_path</code></td><td>string</td><td><code>"$AENV_HOME/sandboxes"</code></td><td>Directory for persisted sandbox state</td></tr>
 </tbody>
 </table>
 </div>
@@ -706,6 +706,21 @@ snapshot publication/runtime resolution as an optional acceleration path.</p>
 </tbody>
 </table>
 </div>
+<h2 id="database"><a class="header" href="#database"><code>[database]</code></a></h2>
+<p>Unified SQL metadata catalog settings (<code>snapshots</code>, <code>volumes</code>, <code>images</code>,
+<code>image_tags</code>, <code>build_jobs</code>, <code>layers</code>, <code>layer_heads</code>, <code>gc_pins</code>). Use a shared
+PostgreSQL database or standalone <code>server metadata serve</code> service for nodes
+sharing a repository.</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Key</th><th>Environment</th><th>Default</th><th>Description</th></tr>
+</thead>
+<tbody>
+<tr><td><code>url</code></td><td><code>AENV_DATABASE_URL</code></td><td><code>"sqlite://$AENV_HOME/metadata.sqlite3"</code></td><td>Metadata catalog target URL. Use <code>sqlite://&lt;path&gt;</code> for single-node embedded SQLite (initialized automatically on startup), <code>postgres://...</code> or <code>postgresql://...</code> for direct PostgreSQL (run <code>server db migrate</code> before node startup), or <code>http://...</code> / <code>https://...</code> to connect to a standalone <code>server metadata serve</code> service.</td></tr>
+</tbody>
+</table>
+</div>
 <h2 id="snapshot"><a class="header" href="#snapshot"><code>[snapshot]</code></a></h2>
 <p>Snapshot storage/build configuration.</p>
 <div class="table-wrapper">
@@ -714,7 +729,9 @@ snapshot publication/runtime resolution as an optional acceleration path.</p>
 <tr><th>Key</th><th>Type</th><th>Default</th><th>Description</th></tr>
 </thead>
 <tbody>
-<tr><td><code>local_cache_path</code></td><td>string</td><td><code>"$AENV_HOME/snapshot-local-cache"</code></td><td>Manager-owned node-local snapshot artifact/cache root. Relative explicit paths are resolved against the config file directory.</td></tr>
+<tr><td><code>local_root</code></td><td>string</td><td><code>"$AENV_HOME/snapshots"</code></td><td>Manager-owned node-local snapshot artifact/cache root. Relative explicit paths are resolved against the config file directory.</td></tr>
+<tr><td><code>local_cache_path</code></td><td>string</td><td>unset</td><td>Deprecated pre-0.3.0 alias for <code>local_root</code>. Honored when <code>local_root</code> is left at its default.</td></tr>
+<tr><td><code>max_local_artifact_bytes</code></td><td>integer</td><td>unset</td><td>Node-wide soft admission limit for retained snapshot artifacts, excluding cache. Counts allocated bytes once per inode. Capture requests scan before pausing the VM and reuse a successful result for 60 seconds; concurrent requests share the check. In-flight captures and the reuse window can exceed the limit. Failed scans also remain cached until the next check. Does not reserve capacity or block pause/resume.</td></tr>
 <tr><td><code>repository_backend</code></td><td>string</td><td><code>"posix_fs"</code></td><td>Snapshot repository backend. Supported values: <code>"posix_fs"</code> and <code>"oss"</code></td></tr>
 <tr><td><code>p2p_enabled</code></td><td>boolean</td><td><code>true</code></td><td>When enabled, the snapshot manager publishes committed snapshots to the P2P transport and attempts to resolve from it before falling back to the repository backend.</td></tr>
 </tbody>
@@ -722,7 +739,9 @@ snapshot publication/runtime resolution as an optional acceleration path.</p>
 </div>
 <p>Environment variable overrides:</p>
 <ul>
-<li><code>AENV_SNAPSHOT_LOCAL_CACHE_PATH</code></li>
+<li><code>AENV_SNAPSHOT_LOCAL_ROOT</code></li>
+<li><code>AENV_SNAPSHOT_LOCAL_CACHE_PATH</code> (deprecated alias for <code>AENV_SNAPSHOT_LOCAL_ROOT</code>)</li>
+<li><code>AENV_SNAPSHOT_MAX_LOCAL_ARTIFACT_BYTES</code></li>
 </ul>
 <h2 id="snapshotimage_publish"><a class="header" href="#snapshotimage_publish"><code>[snapshot.image_publish]</code></a></h2>
 <p>Source-registry image publication. Only takes effect when <code>snapshot.repository_backend = "oss"</code>.</p>
@@ -732,7 +751,7 @@ snapshot publication/runtime resolution as an optional acceleration path.</p>
 <tr><th>Key</th><th>Type</th><th>Default</th><th>Description</th></tr>
 </thead>
 <tbody>
-<tr><td><code>enabled</code></td><td>boolean</td><td><code>false</code></td><td>When enabled, publishing a snapshot also pushes its rootfs as an OverlayBD-native OCI image tag <code>agentenv-snapshot-{snapshot_id}</code> to the original source registry. Requires source images to be OverlayBD-native in that registry and push credentials in the Docker config (<code>~/.docker/config.json</code>). Existing remote layers are referenced by digest; only new delta layers are uploaded. The published reference is exposed as <code>imageRef</code> in snapshot APIs. Memory and VM-state artifacts always remain in the snapshot repository.</td></tr>
+<tr><td><code>enabled</code></td><td>boolean</td><td><code>false</code></td><td>When enabled, publishing a snapshot also pushes its rootfs as an OverlayBD-native OCI image tag <code>agentenv-snapshot-{snapshot_id}</code> to the original source registry. Requires source images to be OverlayBD-native in that registry and push credentials in the Docker config (<code>~/.docker/config.json</code>). Existing remote layers are referenced by digest; only new delta layers are uploaded. Memory and VM-state artifacts always remain in the snapshot repository.</td></tr>
 </tbody>
 </table>
 </div>
@@ -755,9 +774,10 @@ and <code>[template_build]</code> were removed from the configuration schema.</p
 </tbody>
 </table>
 </div>
-<p>Known impact: compressed layers are recorded without a layer uuid (ZFile
-layers carry no LSMT uuid), so P2P uuid-keyed acceleration does not apply to
-them. Snapshot P2P publication also skips digest-keyed advertisements for
+<p>Known impact: compressed layers preserve any non-nil LSMT layer UUID (while
+layers originally written without a UUID remain <code>uuid = None</code>), so P2P
+UUID-keyed acceleration still applies to compressed layers that carry a
+committed UUID. Snapshot P2P publication skips digest-keyed advertisements for
 local raw layers whose digest is absent from the committed record — the
 record names the compressed bytes, so the raw digest key would never be
 looked up by consumers.</p>
@@ -821,6 +841,31 @@ retaining the device lease until the read finishes. <code>O_DIRECT</code>
 configuration with device prefetch; this is not a claim that device page cache
 is bypassed. The configured I/O engine is never changed. OSS retains its existing
 physical-range planner and executor. Prefetch is not a correctness dependency.</p>
+<h2 id="snapshotgc"><a class="header" href="#snapshotgc"><code>[snapshot.gc]</code></a></h2>
+<p>Optional background garbage collection for retired snapshots and unreferenced
+shared layers. When enabled, the loop runs only on processes hosting an
+embedded metadata server (single-node <code>server</code>, direct-PostgreSQL <code>server</code>, or
+standalone <code>server metadata serve</code>); nodes connected via an <code>http(s)://</code>
+<code>database.url</code> leave collection to <code>server metadata serve</code>. Multi-node
+PostgreSQL deployments coordinate via a PostgreSQL advisory lock.</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Key</th><th>Type</th><th>Default</th><th>Description</th></tr>
+</thead>
+<tbody>
+<tr><td><code>enabled</code></td><td>boolean</td><td><code>false</code></td><td>Enable periodic background garbage collection.</td></tr>
+<tr><td><code>interval_secs</code></td><td>integer</td><td><code>300</code></td><td>Seconds between background GC sweeps (must be <code>&gt; 0</code> when enabled).</td></tr>
+<tr><td><code>batch_limit</code></td><td>integer</td><td><code>64</code></td><td>Maximum retired snapshots / released heads processed per sweep (must be <code>&gt; 0</code> when enabled).</td></tr>
+</tbody>
+</table>
+</div>
+<p>Environment variable overrides:</p>
+<ul>
+<li><code>AENV_SNAPSHOT_GC_ENABLED</code></li>
+<li><code>AENV_SNAPSHOT_GC_INTERVAL_SECS</code></li>
+<li><code>AENV_SNAPSHOT_GC_BATCH_LIMIT</code></li>
+</ul>
 <h2 id="backendposix_fs"><a class="header" href="#backendposix_fs"><code>[backend.posix_fs]</code></a></h2>
 <p>POSIX filesystem-backed snapshot repository configuration. This section is used when <code>snapshot.repository_backend = "posix_fs"</code>.</p>
 <div class="table-wrapper">
@@ -920,6 +965,18 @@ host sysctls; otherwise configure these kernel parameters on the host.</p>
 <li><code>AENV_UBLK_DAEMON_METRICS_LISTEN_ADDR</code></li>
 <li><code>AENV_UBLK_QUEUE_DEPTH</code></li>
 </ul>
+<p>The daemon’s <code>/metrics</code> endpoint includes OverlayBD device I/O metrics,
+aggregated across devices with <code>target="overlaybd"</code> (no device ID label):</p>
+<ul>
+<li><code>agentenv_ublk_io_requests_total{target,op,errno}</code>: completed requests; <code>errno="none"</code> on success, otherwise the positive errno number. <code>op</code> is <code>read</code>, <code>write</code>, or <code>other</code> (including flush, discard, and invalid requests).</li>
+<li><code>agentenv_ublk_io_bytes_total{target,op}</code>: successfully completed read/write bytes.</li>
+<li><code>agentenv_ublk_io_duration_seconds{target,op}</code>: read/write completion latency, including errors; the largest finite bucket is 30 seconds.</li>
+<li><code>agentenv_ublk_io_in_flight{target,op,slow_io}</code>: pending reads/writes, sampled every 5 seconds; <code>slow_io="true"</code> means pending for at least 30 seconds.</li>
+</ul>
+<p>The in-flight gauge includes requests still waiting on remote storage. Requests
+cancelled during device teardown leave the gauge on the next scan and do not
+count as completed requests. Series reset to zero after the last device is
+released. These metrics use the existing daemon metrics listener setting above.</p>
 <h2 id="ublkoverlaybd"><a class="header" href="#ublkoverlaybd"><code>[ublk.overlaybd]</code></a></h2>
 <p>OverlayBD configuration for ublk. Legacy <code>enabled</code> and <code>device_type</code> keys are ignored.</p>
 <div class="table-wrapper">
@@ -1018,10 +1075,10 @@ and are then re-fetched on demand.</p>
 </div>
 <h2 id="template_build"><a class="header" href="#template_build"><code>[template_build]</code></a></h2>
 <p>Managed Dockerfile builder resources. The first Dockerfile
-build on a node prepares a reusable internal builder template. Each build mounts
-a separate clone of the repository’s shared cache seed; concurrent builds do not
-queue for cache ownership. The last successfully published cache becomes the next
-seed, with best-effort reuse of concurrent branches.
+build on a node prepares a reusable builder template (<code>aenv-builder-&lt;hash&gt;</code>). Each build mounts
+a separate clone of the repository’s shared cache volume (<code>aenv-buildkit-cache</code>); concurrent builds do not
+queue for cache ownership. The last successfully published cache updates the shared
+cache volume, with best-effort reuse of concurrent branches.
 Builder resources do not change the resulting template’s CPU or memory.</p>
 <div class="table-wrapper">
 <table>

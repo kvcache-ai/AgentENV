@@ -36,10 +36,10 @@
             const path_to_root = "../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../searchindex-3beb11cd.js";
+            window.path_to_searchindex_js = "../searchindex-2321ebba.js";
         </script>
         <!-- Start loading toc.js asap -->
-        <script src="../toc-3d33405e.js"></script>
+        <script src="../toc-df37d106.js"></script>
     </head>
     <body>
     <div id="mdbook-help-container">
@@ -226,10 +226,11 @@ network.</p>
 <li>root access for the AgentENV installation</li>
 <li>network reachability to the Scheduler</li>
 <li>shared storage across all runtime nodes, using either POSIXFS or OSS</li>
+<li>a shared PostgreSQL 17+ database (or standalone <code>server metadata serve</code> instance) initialized via <code>server db migrate</code> — see <a href="snapshot-metadata.html">Snapshot &amp; Resource Metadata</a></li>
 </ul>
 <p>On the control-plane host:</p>
 <ul>
-<li>Go 1.21 or later</li>
+<li>Go 1.25 or later</li>
 <li>network reachability to every runtime node</li>
 <li>a checkout of the AgentENV repository</li>
 </ul>
@@ -266,12 +267,14 @@ secrets.</p>
 <p>Node A uses:</p>
 <pre><code class="language-bash">API_ADDR="0.0.0.0:8000"
 AENV_NODE_ID="node-a"
+AENV_DATABASE_URL="postgresql://agentenv:&lt;password&gt;@10.0.0.20:5432/agentenv"
 AENV_OBSERVABILITY_SCHEDULER_REPORT_ENABLED="true"
 AENV_OBSERVABILITY_SCHEDULER_ENDPOINT="http://10.0.0.10:9090"
 </code></pre>
 <p>Node B uses the same values except for its unique node ID:</p>
 <pre><code class="language-bash">API_ADDR="0.0.0.0:8000"
 AENV_NODE_ID="node-b"
+AENV_DATABASE_URL="postgresql://agentenv:&lt;password&gt;@10.0.0.20:5432/agentenv"
 AENV_OBSERVABILITY_SCHEDULER_REPORT_ENABLED="true"
 AENV_OBSERVABILITY_SCHEDULER_ENDPOINT="http://10.0.0.10:9090"
 </code></pre>

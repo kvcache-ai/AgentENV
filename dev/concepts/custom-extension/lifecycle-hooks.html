@@ -36,10 +36,10 @@
             const path_to_root = "../../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../../searchindex-3beb11cd.js";
+            window.path_to_searchindex_js = "../../searchindex-2321ebba.js";
         </script>
         <!-- Start loading toc.js asap -->
-        <script src="../../toc-3d33405e.js"></script>
+        <script src="../../toc-df37d106.js"></script>
     </head>
     <body>
     <div id="mdbook-help-container">
@@ -196,21 +196,36 @@ and 5xx for extension-internal failures.</p>
 <tr><th>Hook</th><th>When</th><th>Request</th><th>Response</th></tr>
 </thead>
 <tbody>
-<tr><td><code>start-fresh</code></td><td>Before a fresh sandbox boots, after its network slot is allocated</td><td><code>sandboxId</code>, <code>sandboxInstanceId</code>, <code>networkNamespacePath</code>, <code>hostInteractionIp</code>, <code>customExtensionParams</code></td><td>optional <code>extraBootArgs</code> appended to the kernel cmdline</td></tr>
+<tr><td><code>start-fresh</code></td><td>Before a fresh sandbox boots, after its network slot is allocated</td><td><code>sandboxId</code>, <code>sandboxInstanceId</code>, <code>networkNamespacePath</code>, <code>hostInteractionIp</code>, <code>customExtensionParams</code>, <code>metadata</code></td><td>optional <code>extraBootArgs</code> appended to the kernel cmdline</td></tr>
 <tr><td><code>start-resume</code></td><td>Before a sandbox resumes from a snapshot (template launch, resume after pause, fork child)</td><td>same as above</td><td>none</td></tr>
-<tr><td><code>patch-params</code></td><td>When a user PATCHes the sandbox’s params</td><td><code>sandboxId</code>, <code>patch</code> (verbatim user body)</td><td>updated <strong>full</strong> <code>customExtensionParams</code></td></tr>
+<tr><td><code>patch-params</code></td><td>When a user PATCHes the sandbox’s params</td><td><code>sandboxId</code>, <code>patch</code> (verbatim user body), <code>metadata</code></td><td>updated <strong>full</strong> <code>customExtensionParams</code></td></tr>
 <tr><td><code>stop</code></td><td>When the sandbox runtime is torn down, before the network slot is released</td><td><code>sandboxId</code>, <code>sandboxInstanceId</code></td><td>none</td></tr>
 </tbody>
 </table>
 </div>
 <p>Notes:</p>
 <ul>
-<li><strong>Instance identity.</strong> A <code>sandboxId</code> is reused across pause/resume cycles. Every <code>start-fresh</code> / <code>start-resume</code> carries a fresh <code>sandboxInstanceId</code> identifying that runtime instance, and the subsequent <code>stop</code> carries the same value. Because <code>stop</code> is best-effort and may be reordered (e.g. a pause’s <code>stop</code> arriving after the resume’s <code>start-resume</code>), treat <code>(sandboxId, sandboxInstanceId)</code> as the identity of a running instance and ignore <code>stop</code> notifications whose <code>sandboxInstanceId</code> is not the latest started instance for that sandbox.</li>
-<li><strong><code>stop</code> also fires on pause.</strong> Pausing persists the sandbox state and then stops the VM process and releases the network namespace; the subsequent resume creates a fresh runtime and fires <code>start-resume</code>. In-place pause+resume during snapshot capture does not fire any hook (and keeps the same <code>sandboxInstanceId</code>).</li>
-<li><code>stop</code> is best-effort: delivery failures are only logged, and it is also fired fire-and-forget if a started sandbox is dropped without an explicit stop.</li>
-<li><code>networkNamespacePath</code> is the host path of the sandbox’s netns file (e.g. <code>/var/run/netns/agentenv-ns-*</code>), so the extension can enter the namespace (e.g. <code>nsenter --net=...</code>) to set up firewall rules or VPN interfaces.</li>
-<li><code>hostInteractionIp</code> is the per-runtime IPv4 address that AgentENV routes to this sandbox. It can change after pause/resume, so extensions must use the value from the current start hook rather than caching an older one.</li>
-<li>Concurrent <code>patch-params</code> calls to the same sandbox are not serialized; if your patch semantics are not commutative, handle concurrency in the extension.</li>
+<li>
+<p><strong>Instance identity.</strong> A <code>sandboxId</code> is reused across pause/resume cycles. Every <code>start-fresh</code> / <code>start-resume</code> carries a fresh <code>sandboxInstanceId</code> identifying that runtime instance, and the subsequent <code>stop</code> carries the same value. Because <code>stop</code> is best-effort and may be reordered (e.g. a pause’s <code>stop</code> arriving after the resume’s <code>start-resume</code>), treat <code>(sandboxId, sandboxInstanceId)</code> as the identity of a running instance and ignore <code>stop</code> notifications whose <code>sandboxInstanceId</code> is not the latest started instance for that sandbox.</p>
+</li>
+<li>
+<p><strong><code>stop</code> also fires on pause.</strong> Pausing persists the sandbox state and then stops the VM process and releases the network namespace; the subsequent resume creates a fresh runtime and fires <code>start-resume</code>. In-place pause+resume during snapshot capture does not fire any hook (and keeps the same <code>sandboxInstanceId</code>).</p>
+</li>
+<li>
+<p><code>stop</code> is best-effort: delivery failures are only logged, and it is also fired fire-and-forget if a started sandbox is dropped without an explicit stop.</p>
+</li>
+<li>
+<p><code>networkNamespacePath</code> is the host path of the sandbox’s netns file (e.g. <code>/var/run/netns/agentenv-ns-*</code>), so the extension can enter the namespace (e.g. <code>nsenter --net=...</code>) to set up firewall rules or VPN interfaces.</p>
+</li>
+<li>
+<p><code>hostInteractionIp</code> is the per-runtime IPv4 address that AgentENV routes to this sandbox. It can change after pause/resume, so extensions must use the value from the current start hook rather than caching an older one.</p>
+</li>
+<li>
+<p>Concurrent <code>patch-params</code> calls to the same sandbox are not serialized; if your patch semantics are not commutative, handle concurrency in the extension.</p>
+</li>
+<li>
+<p><code>metadata</code> is the user-provided string map from the create request. A new sandbox does not inherit the source snapshot’s metadata. Pause/resume preserves the same sandbox’s metadata, and fork children inherit their parent’s metadata. <code>patch-params</code> receives the current sandbox metadata separately from the verbatim patch.</p>
+</li>
 </ul>
 <h2 id="minimal-extension-example"><a class="header" href="#minimal-extension-example">Minimal Extension Example</a></h2>
 <pre><code class="language-python">from fastapi import FastAPI, Request

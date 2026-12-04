@@ -36,10 +36,10 @@
             const path_to_root = "../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../searchindex-3beb11cd.js";
+            window.path_to_searchindex_js = "../searchindex-2321ebba.js";
         </script>
         <!-- Start loading toc.js asap -->
-        <script src="../toc-3d33405e.js"></script>
+        <script src="../toc-df37d106.js"></script>
     </head>
     <body>
     <div id="mdbook-help-container">
@@ -212,6 +212,7 @@
 <li><code>build-essential</code> (<code>sudo apt install -y build-essential</code>)</li>
 <li><code>kubectl</code> with Kustomize support</li>
 <li>shared storage across all runtime nodes, using either POSIXFS or OSS</li>
+<li>shared PostgreSQL metadata for multi-node overlays (external PostgreSQL for <code>default</code> / <code>ha</code>, or the optional in-cluster <code>postgres</code> / <code>metadata</code> overlays; see <a href="./snapshot-metadata.html">Snapshot Metadata &amp; Multi-Node Storage</a>)</li>
 </ul>
 <p>The provided manifests use standard KVM. To prepare a separate PVM node pool
 when standard KVM is unavailable, see <a href="./pvm.html">PVM Deployment</a>.</p>
@@ -233,9 +234,20 @@ sudo bash scripts/docker-setup.sh
 # Render manifests (preview)
 make k8s-render
 
-# Apply to cluster
-make k8s-apply
+# Apply to cluster (default and ha overlays require a shared external PostgreSQL URL on first apply)
+AENV_DATABASE_URL="postgresql://agentenv:secret@db.example.internal:5432/agentenv" \
+  make k8s-apply
 </code></pre>
+<p>For clusters without an external PostgreSQL database, deploy the optional
+in-cluster PostgreSQL overlay (<code>K8S_OVERLAY=postgres</code>) or standalone metadata
+service overlay (<code>K8S_OVERLAY=metadata</code>):</p>
+<pre><code class="language-bash">K8S_OVERLAY=postgres bash deploy/k8s/run.sh apply
+# or:
+K8S_OVERLAY=metadata bash deploy/k8s/run.sh apply
+</code></pre>
+<p>See <a href="./snapshot-metadata.html">Snapshot Metadata &amp; Multi-Node Storage</a> for
+overlay details, secret reuse behavior, schema migrations, and upgrading
+pre-0.3.0 repositories.</p>
 <p><code>make k8s-apply</code> generates a 256-bit API key on the first deployment and stores
 it in <code>Secret/agentenv-auth</code>. Later applies reuse it. Read the key locally when
 configuring clients:</p>
@@ -309,7 +321,7 @@ namespace:</p>
                                 <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M41.4 233.4c-12.5 12.5-12.5 32.8 0 45.3l160 160c12.5 12.5 32.8 12.5 45.3 0s12.5-32.8 0-45.3L109.3 256 246.6 118.6c12.5-12.5 12.5-32.8 0-45.3s-32.8-12.5-45.3 0l-160 160z"/></svg></span>
                             </a>
 
-                            <a rel="next prefetch" href="../deployment/manual-compile.html" class="mobile-nav-chapters next" title="Next chapter" aria-label="Next chapter" aria-keyshortcuts="Right">
+                            <a rel="next prefetch" href="../deployment/snapshot-metadata.html" class="mobile-nav-chapters next" title="Next chapter" aria-label="Next chapter" aria-keyshortcuts="Right">
                                 <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M278.6 233.4c12.5 12.5 12.5 32.8 0 45.3l-160 160c-12.5 12.5-32.8 12.5-45.3 0s-12.5-32.8 0-45.3L210.7 256 73.4 118.6c-12.5-12.5-12.5-32.8 0-45.3s32.8-12.5 45.3 0l160 160z"/></svg></span>
                             </a>
 
@@ -323,7 +335,7 @@ namespace:</p>
                         <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M41.4 233.4c-12.5 12.5-12.5 32.8 0 45.3l160 160c12.5 12.5 32.8 12.5 45.3 0s12.5-32.8 0-45.3L109.3 256 246.6 118.6c12.5-12.5 12.5-32.8 0-45.3s-32.8-12.5-45.3 0l-160 160z"/></svg></span>
                     </a>
 
-                    <a rel="next prefetch" href="../deployment/manual-compile.html" class="nav-chapters next" title="Next chapter" aria-label="Next chapter" aria-keyshortcuts="Right">
+                    <a rel="next prefetch" href="../deployment/snapshot-metadata.html" class="nav-chapters next" title="Next chapter" aria-label="Next chapter" aria-keyshortcuts="Right">
                         <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M278.6 233.4c12.5 12.5 12.5 32.8 0 45.3l-160 160c-12.5 12.5-32.8 12.5-45.3 0s-12.5-32.8 0-45.3L210.7 256 73.4 118.6c-12.5-12.5-12.5-32.8 0-45.3s32.8-12.5 45.3 0l160 160z"/></svg></span>
                     </a>
             </nav>

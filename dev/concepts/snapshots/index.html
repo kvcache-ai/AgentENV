@@ -36,10 +36,10 @@
             const path_to_root = "../../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../../searchindex-3beb11cd.js";
+            window.path_to_searchindex_js = "../../searchindex-2321ebba.js";
         </script>
         <!-- Start loading toc.js asap -->
-        <script src="../../toc-3d33405e.js"></script>
+        <script src="../../toc-df37d106.js"></script>
     </head>
     <body>
     <div id="mdbook-help-container">
@@ -192,6 +192,20 @@ the template ID is an alias that resolves to it.</li>
 <li><strong>Running sandboxes</strong> can produce new snapshots, capturing their current
 state for later reuse or branching.</li>
 </ul>
+<h2 id="temporal-and-local-state"><a class="header" href="#temporal-and-local-state">Temporal and Local State</a></h2>
+<p>Temporal pause preserves a single-use continuation for resume on its node.
+It drains in-flight disk I/O and flushes buffered indexes so the state can be
+reopened, without fsyncing the disk upper files in that checkpoint step. The
+latest paused state is not guaranteed to survive host power loss or a kernel crash.</p>
+<p>Local snapshots keep immutable state independently of the source sandbox for
+later publication. They remain available only while the publishing owner process
+retains them. Creation succeeds after their files are ready and shared catalog
+metadata is committed. They are not recovered into a new process after a restart.</p>
+<p>Promotion publishes the same snapshot ID through the Distributed repository
+before releasing the Local store’s reference. Existing readers retain their
+artifact leases. Deletion retires the catalog entry and releases the Local
+store’s reference. Garbage collection reclaims retired repository artifacts
+after their last pin is released.</p>
 <h2 id="what-a-snapshot-preserves"><a class="header" href="#what-a-snapshot-preserves">What a Snapshot Preserves</a></h2>
 <p>A snapshot preserves:</p>
 <ul>

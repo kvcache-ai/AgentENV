@@ -36,10 +36,10 @@
             const path_to_root = "../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../searchindex-3beb11cd.js";
+            window.path_to_searchindex_js = "../searchindex-2321ebba.js";
         </script>
         <!-- Start loading toc.js asap -->
-        <script src="../toc-3d33405e.js"></script>
+        <script src="../toc-df37d106.js"></script>
     </head>
     <body>
     <div id="mdbook-help-container">
@@ -183,6 +183,17 @@
                     <main>
                         <h1 id="persistence-artifact-inventory"><a class="header" href="#persistence-artifact-inventory">Persistence Artifact Inventory</a></h1>
 <p>This document lists AgentENV artifacts that can remain on disk or in object storage beyond a single function call. It is organized by the module that owns each artifact’s lifecycle.</p>
+<h2 id="upgrading-node-local-state-to-03"><a class="header" href="#upgrading-node-local-state-to-03">Upgrading node-local state to 0.3</a></h2>
+<p>Paused sandboxes and process-local snapshots from earlier versions are not guaranteed to
+resume directly with the 0.3 node-state layout. Before replacing a node, finish or drain
+its running sandboxes. Resume paused instances and publish a Distributed snapshot when
+their state must be kept; promote any Local snapshots that must survive the upgrade.
+Start the upgraded node with fresh runtime, persisted-sandbox and local snapshot state
+directories.</p>
+<p>Before starting 0.3 nodes against an existing repository, initialize the SQL metadata
+schema (<code>server db migrate</code>) and import pre-0.3
+durable snapshots, templates, builders, volumes, and published images via
+<code>server snapshot import --all</code>. Keep the underlying repository and volume blobs intact.</p>
 <h2 id="path-roots"><a class="header" href="#path-roots">Path Roots</a></h2>
 <div class="table-wrapper">
 <table>
@@ -196,10 +207,10 @@
 <tr><td>Managed sandbox access-token seed</td><td><code>$AENV_HOME/secrets/sandbox-access-token-hash-seed</code></td><td><code>src/sandbox/access.rs</code></td><td>Node-local secret used to derive envd and traffic tokens when <code>[sandbox].access_token_hash_seed</code> is unset. It must be preserved with persisted secure or private-ingress sandboxes.</td></tr>
 <tr><td>Firecracker sandbox work dirs</td><td><code>$AENV_HOME/firecracker-work</code> with <code>agentenv-fc-</code> children</td><td><code>src/sandbox/firecracker/*</code></td><td>Per-sandbox runtime directories for sockets, symlinks, ublk runtime dirs, local logs, and writable OverlayBD upper layer data (<code>overlaybd/upper.data</code>, <code>overlaybd/upper.index</code>). An explicit <code>[firecracker].work_dir</code> overrides the root.</td></tr>
 <tr><td><code>firecracker.serial_dir</code></td><td><code>$AENV_HOME/logs/serial</code></td><td><code>src/sandbox/firecracker/*</code></td><td>Durable Firecracker stdout/stderr root, grouped by sandbox ID. An explicit <code>[firecracker].serial_dir</code> overrides the root.</td></tr>
-<tr><td><code>managed_snapshot_root</code></td><td><code>&lt;firecracker-work-base&gt;/managed-snapshots</code></td><td><code>src/sandbox/firecracker/*</code></td><td>In-process live snapshot artifact root used to keep captured snapshots alive until publish or drop.</td></tr>
-<tr><td><code>persisted_sandbox_store_path</code></td><td><code>$AENV_HOME/persisted-sandboxes</code></td><td><code>src/orchestrator/persistence/*</code></td><td>Durable paused sandbox records and artifacts.</td></tr>
+<tr><td><code>persisted_sandbox_store_path</code></td><td><code>$AENV_HOME/sandboxes</code></td><td><code>src/orchestrator/persistence/*</code></td><td>Durable paused sandbox records and artifacts.</td></tr>
 <tr><td><code>snapshot_store</code></td><td><code>$AENV_HOME/snapshot-store</code></td><td><code>src/repository/*</code></td><td>Durable committed snapshot repository root. The configured backend uses <code>&lt;snapshot_store&gt;/repository</code>. Relative explicit paths are resolved against the config file directory.</td></tr>
-<tr><td><code>snapshot.local_cache_path</code></td><td><code>$AENV_HOME/snapshot-local-cache</code></td><td><code>src/snapshot/artifact_cache.rs</code>, runtime resolvers</td><td>Node-local cache for materialized runtime artifacts. Relative explicit paths are resolved against the config file directory.</td></tr>
+<tr><td><code>snapshot.local_root</code></td><td><code>$AENV_HOME/snapshots</code></td><td><code>src/snapshot/local.rs</code>, <code>src/snapshot/artifact_cache.rs</code>, <code>src/metadata.rs</code></td><td>Node-local root for process-local snapshots (<code>&lt;snapshot-id&gt;/</code>), materialized runtime cache (<code>cache/</code>), and durable node-local RocksDB pin ledger (<code>pins.db/</code>). Relative explicit paths are resolved against the config file directory.</td></tr>
+<tr><td><code>database.url</code></td><td><code>sqlite://$AENV_HOME/metadata.sqlite3</code></td><td><code>crates/metadata/*</code>, <code>src/cfg/database.rs</code></td><td>Default single-node embedded SQLite metadata catalog (<code>snapshots</code>, <code>volumes</code>, <code>images</code>, <code>image_tags</code>, <code>build_jobs</code>, <code>layers</code>, <code>layer_heads</code>, <code>gc_pins</code>). Multi-node clusters use shared PostgreSQL (<code>postgresql://...</code>) or a standalone <code>server metadata serve</code> service (<code>http://...</code>) instead.</td></tr>
 <tr><td><code>image.cache.root_dir</code></td><td><code>$AENV_HOME/image-cache</code></td><td><code>src/image/*</code>, overlaybd runtime</td><td>Node-local image cache root. Contains <code>configs/</code>, <code>indexes/</code>, <code>commits/</code>, and <code>remote-blocks/</code>. The offline C++ tools own isolated sibling cache roots: <code>convert-blocks/</code> (<code>overlaybd-apply</code>) and <code>resize-blocks/</code> (<code>overlaybd-resize</code>).</td></tr>
 <tr><td><code>p2p.store_dir</code></td><td><code>$AENV_HOME/p2p/store</code></td><td><code>src/p2p/*</code>, <code>src/cfg.rs</code></td><td>Local store for P2P artifact transport backends. Relative explicit paths are resolved against the config file directory.</td></tr>
 <tr><td><code>image.cache.remote_blocks</code></td><td><code>&lt;image.cache.root_dir&gt;/remote-blocks</code></td><td>overlaybd runtime config</td><td>Remote block cache root. Overlaybd also stores <code>premerged-index/</code> under this cache dir. Its size limit comes from <code>image.cache.remote_blocks.max_size_gb</code>.</td></tr>
@@ -238,13 +249,13 @@
 <tr><th>Artifact</th><th>Location</th><th>Contents</th><th>Purpose</th><th>Lifecycle</th><th>Rebuildable</th></tr>
 </thead>
 <tbody>
-<tr><td>Managed live snapshot root</td><td><code>&lt;firecracker-work-base&gt;/managed-snapshots/{sandbox_id}/{uuid}/...</code></td><td>Firecracker snapshot artifacts kept alive in-process</td><td>Holds captured running-sandbox snapshots until publish, and supports in-process pause state</td><td>Created by <code>FirecrackerSandbox::pause()</code> or <code>snapshot()</code>. Removed when <code>PersistentSnapshotRootGuard</code> drops.</td><td>No.</td></tr>
+<tr><td>Managed live snapshot root</td><td><code>&lt;snapshot.local_root&gt;/&lt;snapshot-id&gt;/...</code></td><td>Firecracker snapshot artifacts kept alive in-process</td><td>Holds captured running-sandbox snapshots until publish, and supports in-process pause state</td><td>Created by <code>FirecrackerSandbox::pause()</code> or <code>snapshot()</code>. Removed when the last <code>Arc&lt;Snapshot&gt;</code> releases its owned directory.</td><td>No.</td></tr>
 <tr><td>Snapshot VM state</td><td>snapshot artifact dir <code>vm_state.bin</code></td><td>Firecracker VM state</td><td>Pause/resume and snapshot publish input</td><td>Created by Firecracker’s state-only diff snapshot. Owner depends on caller: persister, managed root, or repository publish input.</td><td>No.</td></tr>
 <tr><td>Memory overlaybd layer</td><td>snapshot artifact dir <code>mem_overlaybd/overlaybd.commit</code></td><td>Sealed OverlayBD layer for memory pages</td><td>Runtime memory restore and publish input</td><td>Created directly from Firecracker dirty/present memory ranges read with <code>process_vm_readv</code>. Imported into repository managed layers during publish.</td><td>No.</td></tr>
 <tr><td>Memory image config</td><td>snapshot artifact dir <code>mem_image.json</code></td><td>Overlaybd image config stacking memory layers</td><td>Resume paused sandbox and publish memory layers</td><td>Written after memory conversion. Later repository resolvers regenerate runtime memory configs from committed layers.</td><td>Yes after publish; no for paused sandbox unless layers are known.</td></tr>
 <tr><td>Rootfs snapshot config</td><td>snapshot artifact dir <code>rootfs/image.json</code></td><td>Overlaybd image config for captured rootfs state</td><td>Resume paused sandbox and publish rootfs layers</td><td>Staged from live runtime config after restack/seal.</td><td>Yes only from associated layers and metadata.</td></tr>
 <tr><td>Rootfs snapshot layer</td><td>snapshot artifact dir <code>rootfs/snapshot.commit</code></td><td>Sealed writable upper from live rootfs</td><td>Captures disk writes since previous lower stack</td><td>Created by ublk daemon restack for writable overlaybd rootfs.</td><td>No.</td></tr>
-<tr><td>Inherited runtime layers</td><td>snapshot artifact dir <code>rootfs/inherited-layers/{index}/{source-file}</code></td><td>Snapshot-owned hard links or copies of inherited runtime-created lower suffixes</td><td>Removes dependence on previous managed snapshot or persisted sandbox artifact roots</td><td>Created during pause when inherited lowers come from the managed snapshot root or another sandbox/generation under the same persisted <code>artifacts</code> root.</td><td>No.</td></tr>
+<tr><td>Retained runtime layers</td><td>snapshot artifact dir <code>rootfs/layers/{index}/{source-file}</code></td><td>Snapshot-owned hard links or sparse-preserving copies of local lower layers outside the snapshot root</td><td>Removes dependence on live sandbox storage, previous snapshots, or reclaimable image-cache commits</td><td>Created during capture adoption (<code>src/sandbox/overlaybd_snapshot.rs</code>) and image-config finalization (<code>LayerChain::finalize_retained_config</code> in <code>src/layer/retain.rs</code>).</td><td>No.</td></tr>
 <tr><td>Attached-drive snapshot dirs</td><td>snapshot artifact dir <code>drives/{drive_id}/...</code></td><td>Per-drive image config and snapshot layer</td><td>Captures writable attached-drive state</td><td>Created alongside rootfs snapshot for each drive.</td><td>No.</td></tr>
 <tr><td>Firecracker work dir</td><td>configured work root, or consumed pool tempfile dir</td><td>API socket, symlinks, runtime dirs, local logs</td><td>Firecracker CWD for a sandbox</td><td>Created when sandbox handle is built, or moved from a warm pool entry; removed by owning <code>TempDir</code>.</td><td>Yes, except live state.</td></tr>
 <tr><td>Firecracker serial logs</td><td><code>firecracker.serial_dir/{sandbox_id}/*</code>, or warm pool work dir logs</td><td>Firecracker stdout/stderr</td><td>Debugging</td><td>Opened on spawn and appended only when <code>firecracker.log_level</code> is non-empty or an explicit Rust capture destination is set. Enabled warm logs are relocated when a warm process is consumed. Configured serial output is not automatically GC’d.</td><td>No, but disposable.</td></tr>
@@ -284,27 +295,27 @@
 lifetime rules:</p>
 <ol>
 <li><strong>Builder staging</strong> is a manager-owned temporary workspace under
-<code>&lt;snapshot.local_cache_path&gt;/snapshots/&lt;id&gt;/</code>. It holds local rootfs,
+<code>&lt;snapshot.local_root&gt;/&lt;id&gt;/</code>. It holds local rootfs,
 memory, VM-state, and attached-drive artifacts while a build or capture is
 in progress. It is not the durable snapshot record.</li>
-<li><strong>The committed snapshot repository</strong> stores the snapshot catalog,
-aliases, <code>snapshot.json</code>, <code>firecracker-manifest.json</code>, <code>vm_state.bin</code>, and
-referenced managed layers. This is the durable source of truth exposed by
-the template and snapshot APIs.</li>
+<li><strong>The SQL metadata catalog + committed blob repository</strong>: the SQL catalog
+(<code>crates/metadata/</code>) stores the snapshot directory, aliases, and GC state, while
+the repository stores <code>snapshot.json</code>, <code>vm_state.bin</code>,
+<code>memory-startup.pack</code>, and referenced managed layers. Together they form the durable
+source of truth exposed by the template and snapshot APIs.</li>
 <li><strong>The node-local runtime cache</strong> materializes runnable rootfs, memory, and
 drive <code>image.json</code> files under
-<code>&lt;snapshot.local_cache_path&gt;/runtime/&lt;id&gt;/</code> before launch. These files are
+<code>&lt;snapshot.local_root&gt;/cache/runtime/&lt;id&gt;/</code> before launch. These files are
 derived runtime inputs and can be rebuilt from committed state.</li>
 </ol>
 <p>The committed <code>snapshot.json</code> records the captured runtime context, startup
-configuration, and rootfs, drive, and memory layer references. The Firecracker
-manifest records launch metadata such as virtual sizes and attached-drive
-configuration. Temporary upper files and generated <code>image.json</code> files are not
-committed snapshot truth.</p>
+configuration, VMM launch metadata (backend, virtual sizes, drive slots), and
+rootfs, drive, and memory layer references. Temporary upper files and generated
+<code>image.json</code> files are not committed snapshot truth.</p>
 <p>During runtime resolution, AgentENV converts the committed layer references
-into node-local rootfs, memory, and attached-drive configs, hydrates the
-Firecracker manifest with node-local paths, and resolves the committed
-<code>vm_state.bin</code> into a runnable path.</p>
+into node-local rootfs, memory, and attached-drive configs, builds the
+in-memory <code>SnapshotRuntimeManifest</code> with node-local paths, and resolves the
+committed <code>vm_state.bin</code> into a runnable path.</p>
 <h2 id="image-resolver"><a class="header" href="#image-resolver">Image Resolver</a></h2>
 <p>Owned by <code>src/image/*</code>.</p>
 <div class="table-wrapper">
@@ -323,38 +334,38 @@ Firecracker manifest with node-local paths, and resolves the committed
 </table>
 </div>
 <h2 id="snapshot-repository"><a class="header" href="#snapshot-repository">Snapshot Repository</a></h2>
-<p>Owned by <code>src/repository/*</code> and <code>src/snapshot/types/*</code>.</p>
+<p>Owned by <code>src/repository/*</code>, <code>src/snapshot/runtime.rs</code>, and <code>src/snapshot/manifest.rs</code>, with persistent business records defined in <code>crates/domain/</code>.</p>
 <div class="table-wrapper">
 <table>
 <thead>
 <tr><th>Artifact</th><th>Location</th><th>Contents</th><th>Purpose</th><th>Lifecycle</th><th>Rebuildable</th></tr>
 </thead>
 <tbody>
-<tr><td>Snapshot records</td><td>POSIX: <code>&lt;snapshot_store&gt;/repository/catalog/records/{id}.json</code>; OSS: <code>catalog/records/{id}.json</code></td><td>Snapshot ID, alias, source, resources, build status, committed logical metadata</td><td>Durable user-visible snapshot/template metadata</td><td>Shared documents written by <code>src/snapshot/catalog.rs</code>. Created before template build or at publish. Updated when committed or errored. Snapshot delete marks it <code>deleting</code> first, so no startup manifest is attached afterwards, and deletes it last.</td><td>No.</td></tr>
-<tr><td>Snapshot aliases</td><td>POSIX: <code>&lt;snapshot_store&gt;/repository/catalog/aliases/{alias}</code>; OSS: <code>catalog/aliases/{alias}.json</code></td><td>Alias-to-snapshot binding</td><td>Name lookup for templates/snapshots</td><td>Shared documents. Claimed after the record is written; released before the record is deleted. A binding whose record is gone is stale and is removed by the next lookup or claim.</td><td>Partially, from records if aliases are still recorded.</td></tr>
-<tr><td>Shared documents (snapshot records and aliases, volume records and names, build logs, build-cache state)</td><td>Paths named in <code>src/repository/layout.rs</code>. POSIX: one file each, updated under a lock file. OSS: one <code>{name}.json</code> object each. S3 stores replace it only if its ETag is unchanged. Alibaba OSS cannot, so every write holds a lease on the appendable lock object <code>locks/{path}</code> (see <code>src/repository/backends/oss/lease.rs</code>).</td><td>Volume state, reservations, and name bindings; template build logs; the shared build-cache seed</td><td>Updated atomically by the snapshot and volume catalogs and the template builder on every node</td><td>A released lease deletes its lock object. A holder that dies leaves it until a contender takes it over 30 seconds later.</td><td>No.</td></tr>
-<tr><td>Firecracker manifest</td><td>POSIX: <code>&lt;snapshot_store&gt;/repository/snapshots/{id}/firecracker-manifest.json</code>; OSS: <code>artifacts/{id}/firecracker-manifest.json</code></td><td>Firecracker snapshot shape, virtual sizes, attached-drive metadata; path fields are hydrated at runtime</td><td>Runtime manifest template for launching committed snapshots</td><td>Persisted during publish. Removed with per-snapshot artifacts.</td><td>Partially, but kept as durable artifact.</td></tr>
+<tr><td>Legacy file-catalog documents (pre-0.3.0 read-only migration inputs)</td><td>POSIX/OSS paths under <code>catalog/</code>, <code>volumes/</code>, <code>images/</code> (including <code>images/builds/</code>), and <code>template-build/cache-head.json</code> (<code>src/migration.rs</code>)</td><td>Pre-SQL snapshot, template, volume, build-cache, published image, image tag, and imageOnly build JSON documents</td><td>Offline upgrade source read solely by <code>server snapshot import</code></td><td>Never read or written by v0.3.0 runtime paths; all active metadata lives in the SQL metadata catalog (<code>snapshots</code>, <code>volumes</code>, <code>images</code>, <code>image_tags</code>, <code>build_jobs</code>, <code>layers</code>, <code>layer_heads</code>, <code>gc_pins</code>).</td><td>No.</td></tr>
+<tr><td>Snapshot content document</td><td>POSIX: <code>&lt;snapshot_store&gt;/repository/snapshots/{id}/snapshot.json</code>; OSS: <code>artifacts/{id}/snapshot.json</code></td><td>Committed snapshot configuration, VMM launch metadata (backend, virtual sizes, drive slots), and layer manifest for SQL-indexed snapshots and templates</td><td>Portable payload paired with the SQL <code>snapshots</code> directory row</td><td>Written during Distributed publish or <code>server snapshot import</code>. Removed by GC after the snapshot is retired and unpinned.</td><td>No.</td></tr>
+<tr><td>Template build logs</td><td>POSIX: <code>&lt;snapshot_store&gt;/repository/snapshots/build-logs/{id}.json</code>; OSS: <code>snapshots/build-logs/{id}.json</code></td><td>Persisted build output log lines</td><td>Durable log retrieval for template and image builds</td><td>Written as an immutable blob when a build finishes or fails.</td><td>No.</td></tr>
 <tr><td>VM state</td><td>POSIX: <code>&lt;snapshot_store&gt;/repository/snapshots/{id}/vm_state.bin</code>; OSS: <code>artifacts/{id}/vm_state.bin</code></td><td>Firecracker VM state snapshot</td><td>Required to resume committed snapshots</td><td>Copied/uploaded during publish. Removed with per-snapshot artifacts.</td><td>No.</td></tr>
-<tr><td>Managed snapshot layers</td><td>POSIX: <code>&lt;snapshot_store&gt;/repository/managed-layers/{digest}.overlaybd.commit</code>; OSS: <code>managed-layers/{digest}</code></td><td>Content-addressed rootfs, attached-drive, and memory overlaybd commit layers</td><td>Shared immutable layer storage for committed snapshots</td><td>Imported during publish by descriptor or by hashing local descriptor-less layers. Usually not removed with a single snapshot.</td><td>Not from metadata alone; can be re-fetched only if source still exists.</td></tr>
+<tr><td>Managed layers</td><td>POSIX: <code>&lt;snapshot_store&gt;/repository/managed-layers/{digest}.overlaybd.commit</code>; OSS: <code>managed-layers/{digest}</code></td><td>Content-addressed rootfs, attached-drive, memory, volume, and published-image OverlayBD commit layers</td><td>Shared immutable layer storage for all durable resources</td><td>Imported during publish by descriptor or by hashing local descriptor-less layers. Reclaimed leaf-to-root by <code>server snapshot gc</code> once no live <code>layer_heads</code> row, child layer, or SQL <code>gc_pins</code> row references them.</td><td>Not from metadata alone; can be re-fetched only if source still exists.</td></tr>
+<tr><td>Node-local pin ledger</td><td><code>&lt;snapshot.local_root&gt;/pins.db/</code></td><td>RocksDB map of <code>pin_id -&gt; snapshot_id</code></td><td>Tracks Distributed snapshot pins held by paused/running sandboxes on this node so crashes/restarts can reconcile and release orphaned SQL <code>gc_pins</code> rows</td><td>Written by <code>src/metadata.rs</code> alongside SQL <code>gc_pins</code> rows. Preserved across restarts so <code>release_orphan_pins</code> can release unreferenced pins.</td><td>No.</td></tr>
 <tr><td>Staging files</td><td>POSIX: <code>&lt;snapshot_store&gt;/repository/staging/*</code>; OSS: process temp dir</td><td>Dense-exported and recontainerized layers prepared for storage</td><td>On POSIX, the same filesystem as <code>managed-layers/</code>, so a prepared layer is hard-linked in without a copy</td><td>Temporary files, removed once the publish that made them is done. A process that crashes mid-publish leaves its files behind.</td><td>Yes.</td></tr>
-<tr><td>Source-registry publications</td><td><code>SnapshotRecord.committed.disk_publications</code> plus remote OCI registry objects</td><td>Published rootfs/attached-drive image refs and manifest digests</td><td>Lets compatible snapshot deltas live in their source registry</td><td>Created during OSS publish when image publishing is enabled. Rolled back on failure or delete when possible.</td><td>Registry-owned; record is required to locate.</td></tr>
+<tr><td>Source-registry publications</td><td><code>SnapshotRecord.manifest.disk_publications</code> plus remote OCI registry objects</td><td>Published rootfs/attached-drive image refs and manifest digests</td><td>Lets compatible snapshot deltas live in their source registry</td><td>Created during OSS publish when image publishing is enabled. Rolled back on failure or delete when possible.</td><td>Registry-owned; record is required to locate.</td></tr>
 </tbody>
 </table>
 </div>
 <p>Repository records are the logical source of truth for committed snapshots. Build-time and runtime <code>image.json</code> files should not become committed truth unless they contain data that cannot be derived from committed metadata.</p>
 <h2 id="snapshot-runtime-resolution"><a class="header" href="#snapshot-runtime-resolution">Snapshot Runtime Resolution</a></h2>
-<p>Owned by <code>src/snapshot/artifact_cache.rs</code>, <code>src/snapshot/runtime_support.rs</code>, and backend runtime resolvers.</p>
+<p>Owned by <code>src/snapshot/artifact_cache.rs</code> and <code>src/snapshot/resolver.rs</code>.</p>
 <div class="table-wrapper">
 <table>
 <thead>
 <tr><th>Artifact</th><th>Location</th><th>Contents</th><th>Purpose</th><th>Lifecycle</th><th>Rebuildable</th></tr>
 </thead>
 <tbody>
-<tr><td>Runtime rootfs config</td><td><code>&lt;snapshot_local_cache_path&gt;/runtime/{snapshot_id}/rootfs/image.json</code></td><td>Node-local overlaybd config for committed rootfs layers</td><td>Launch committed snapshot on the current node</td><td>Materialized during snapshot resolve and pinned by <code>RunnableSnapshot</code> lease. LRU-evictable after unpinned.</td><td>Yes.</td></tr>
-<tr><td>Runtime memory config</td><td><code>&lt;snapshot_local_cache_path&gt;/runtime/{snapshot_id}/memory/image.json</code></td><td>Node-local overlaybd config for committed memory layers</td><td>Provides memory backend image to Firecracker resume</td><td>Materialized during snapshot resolve and pinned by lease. LRU-evictable after unpinned.</td><td>Yes.</td></tr>
-<tr><td>Runtime attached-drive configs</td><td><code>&lt;snapshot_local_cache_path&gt;/runtime/{snapshot_id}/drives/{drive_id}/image.json</code></td><td>Node-local overlaybd configs for attached drives</td><td>Launch committed snapshot with attached drives</td><td>Materialized during snapshot resolve and pinned by lease. LRU-evictable after unpinned.</td><td>Yes.</td></tr>
-<tr><td>OSS cached VM state</td><td><code>&lt;snapshot_local_cache_path&gt;/artifacts/{id}/vm_state.bin</code></td><td>Downloaded VM state object</td><td>Avoids repeated object-store download while pinned/cached</td><td>Downloaded by OSS resolver through <code>LocalArtifactCache</code>. LRU-evictable after unpinned.</td><td>Yes, by downloading again.</td></tr>
-<tr><td>POSIX VM state reference</td><td>Repository <code>vm_state.bin</code> path</td><td>Direct path into POSIX repository</td><td>Avoids copying VM state into local runtime cache</td><td>Checked during resolve. Lifetime follows repository artifact.</td><td>No; repository artifact is source.</td></tr>
+<tr><td>Runtime rootfs config</td><td><code>&lt;snapshot.local_root&gt;/cache/runtime/{id}/rootfs/image.json</code></td><td>Node-local config for committed rootfs layers</td><td>Distributed snapshot launch</td><td>Pinned by cache handles held inside Snapshot; LRU-evictable after release.</td><td>Yes.</td></tr>
+<tr><td>Runtime memory config</td><td><code>&lt;snapshot.local_root&gt;/cache/runtime/{id}/memory/image.json</code></td><td>Node-local config for committed memory layers</td><td>Shared read-only memory backing</td><td>Pinned by cache handles held inside Snapshot; LRU-evictable after release.</td><td>Yes.</td></tr>
+<tr><td>Runtime attached-drive configs</td><td><code>&lt;snapshot.local_root&gt;/cache/runtime/{id}/drives/{drive_id}/image.json</code></td><td>Node-local configs for committed attached drives</td><td>Distributed snapshot launch</td><td>Pinned by cache handles held inside Snapshot; LRU-evictable after release.</td><td>Yes.</td></tr>
+<tr><td>OSS cached VM state</td><td><code>&lt;snapshot.local_root&gt;/cache/artifacts/{id}/vm_state.bin</code></td><td>Downloaded VM state</td><td>Avoid repeated downloads while pinned</td><td>Downloaded through LocalArtifactCache and held by Snapshot.</td><td>Yes, while the repository object exists.</td></tr>
+<tr><td>POSIX cached VM state</td><td><code>&lt;snapshot.local_root&gt;/cache/runtime/{id}/vm_state.bin</code></td><td>Independent name for repository VM state</td><td>Keep a successful resolve usable after repository deletion</td><td>Hard-linked into the cache, with copy fallback when hard links are unavailable; held by a cache handle inside Snapshot.</td><td>From the repository while it exists; an acquired handle remains valid after deletion.</td></tr>
 </tbody>
 </table>
 </div>
@@ -368,11 +379,13 @@ Firecracker manifest with node-local paths, and resolves the committed
 </thead>
 <tbody>
 <tr><td>Paused sandbox record DB</td><td><code>&lt;persisted_sandbox_store_path&gt;/records.db</code></td><td>RocksDB keyed by sandbox ID; values are compact JSON records containing version, lifecycle, sandbox metadata, artifact root, and backend state</td><td>Restores paused sandboxes after server restart</td><td>Record written after pause succeeds. Marked <code>resuming</code> before resume. Rolled back on resume failure. Deleted on resume/delete.</td></tr>
-<tr><td>Paused sandbox artifact generation</td><td><code>&lt;persisted_sandbox_store_path&gt;/artifacts/{sandbox_id}/{uuid}/...</code></td><td>Firecracker snapshot artifacts generated by <code>pause_to_dir</code></td><td>Durable artifacts for one paused sandbox generation</td><td>Allocated before pause, populated by backend, referenced by paused record. Removed during explicit delete or <code>load_all</code> orphan cleanup.</td></tr>
+<tr><td>Sandbox runtime storage</td><td><code>&lt;persisted_sandbox_store_path&gt;/{sandbox_id}/...</code></td><td>Runtime disks, sparse memory and VM state saved by pause</td><td>Stable storage owned by one logical sandbox</td><td>Prepared before launch and reused across pause/resume. A successful resume removes only the paused record. Explicit deletion retires the artifact directory before asynchronous reclamation; <code>load_all</code> also cleans up orphans.</td></tr>
 </tbody>
 </table>
 </div>
 <p>Paused sandbox artifacts are not committed snapshot repository artifacts. They are owned by the sandbox persister and should not be shared as snapshot truth.</p>
+<p>On startup after the previous runtime has stopped, the server removes old UUID snapshot directories and known Firecracker/temporary-persister workspaces before starting a new daemon or warm pool. Snapshot <code>cache/</code>, the node-local RocksDB <code>pins.db/</code> ledger, external logs, and unknown entries are retained; directory symlinks are not followed. The persister restores valid Paused records and removes invalid/Resuming records, orphan UUID sandbox directories, and <code>.retired-&lt;uuid&gt;</code> directories. Cleanup failure aborts startup. Restarting the server while its old child processes remain alive is unsupported.</p>
+<p>The sandbox, snapshot and Firecracker work roots must be disjoint and separate from image cache, repository, dependency, P2P, volume and serial-log roots. Existing symlinked ancestors are resolved when checking these boundaries. No old-layout migration is performed.</p>
 <h2 id="p2p-artifact-transport"><a class="header" href="#p2p-artifact-transport">P2P Artifact Transport</a></h2>
 <p>Owned by <code>src/p2p/*</code>.</p>
 <div class="table-wrapper">
@@ -389,8 +402,8 @@ Firecracker manifest with node-local paths, and resolves the committed
 <p>Snapshot publication writes best-effort P2P catalog entries after repository commit:</p>
 <ul>
 <li><code>snapshot/v1/artifacts/{snapshot_id}/vm_state.bin</code></li>
-<li><code>snapshot/v1/artifacts/{snapshot_id}/firecracker-manifest.json</code></li>
 <li><code>overlaybd-layer/v1/sha256:&lt;digest&gt;</code> for referenced rootfs, memory, and attached-drive overlaybd commit layers</li>
+<li><code>overlaybd-layer/v1/uuid/&lt;uuid&gt;</code> for committed layers carrying a non-nil physical OverlayBD layer UUID</li>
 </ul>
 <p>Those P2P entries are optional copies, not committed snapshot truth. Clearing <code>&lt;p2p.store_dir&gt;</code> can reduce peer-to-peer availability and force peers back to OSS or origin-registry reads, but it must not make a committed snapshot invalid by itself.</p>
 <h2 id="ublk-daemon-runtime"><a class="header" href="#ublk-daemon-runtime">Ublk Daemon Runtime</a></h2>

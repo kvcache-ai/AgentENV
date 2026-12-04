@@ -36,10 +36,10 @@
             const path_to_root = "../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../searchindex-3beb11cd.js";
+            window.path_to_searchindex_js = "../searchindex-2321ebba.js";
         </script>
         <!-- Start loading toc.js asap -->
-        <script src="../toc-3d33405e.js"></script>
+        <script src="../toc-df37d106.js"></script>
     </head>
     <body>
     <div id="mdbook-help-container">
@@ -304,18 +304,16 @@ pub trait P2pTransport: Send + Sync {
 <li>Fixed Firecracker artifacts under <code>snapshot/v1/artifacts/{snapshot_id}/{relative_path}</code>:
 <ul>
 <li><code>vm_state.bin</code> is published from its local file path.</li>
-<li><code>firecracker-manifest.json</code> is serialized from the committed manifest and published as bytes.</li>
 </ul>
 </li>
 <li>Overlaybd layers referenced by the snapshot’s rootfs, memory, and attached-drive image configs. These are not published under a snapshot-specific key. They reuse the overlaybd layer artifact protocol owned by <code>src/overlaybd/p2p/artifact.rs</code>, with keys like <code>overlaybd-layer/v1/sha256:&lt;digest&gt;</code> and <code>LayerMetadata</code> understood by the overlaybd HTTP facade.</li>
 </ul>
 <p>The OSS repository returns the committed record together with the prepared local layer uploads. The manager publishes their existing digest/size descriptors without computing SHA256 again, and keeps compressed or dense-exported temporary files alive until the post-commit P2P copies finish. These local paths never enter the durable record. UUID publication from the runtime image configs remains available; duplicate digest keys are published once.</p>
-<p>Digest-keyed publication from runtime image configs is still guarded against the committed record: a local layer is only advertised under <code>overlaybd-layer/v1/sha256:&lt;digest&gt;</code> when that digest is one the record references for the same subject (memory, rootfs, or the matching attached drive). When <code>[snapshot.publish_compression]</code> recontainerizes a raw local layer as ZFile, the prepared upload supplies the compressed bytes and their descriptor; the original raw digest is skipped. ZFile layers carry no LSMT uuid (<code>uuid = None</code> in the committed record). Publishing these digest keys does not add a digest-only OSS read route; that consumer path is a separate change.</p>
+<p>Digest-keyed publication from runtime image configs is still guarded against the committed record: a local layer is only advertised under <code>overlaybd-layer/v1/sha256:&lt;digest&gt;</code> when that digest is one the record references for the same subject (memory, rootfs, or the matching attached drive). When <code>[snapshot.publish_compression]</code> recontainerizes a raw local layer as ZFile, the prepared upload supplies the compressed bytes and their descriptor; the original raw digest is skipped, while any non-nil LSMT layer UUID is preserved in the committed record (<code>uuid = None</code> only for layers with a nil source UUID). Publishing these digest keys does not add a digest-only OSS read route; that consumer path is a separate change.</p>
 <p>That split is important. Snapshot fixed artifacts are scoped to one snapshot ID and are only consumed by snapshot runtime resolvers. Overlaybd commit layers are content-addressed and may be consumed by any overlaybd runtime path, including foreground range reads through <code>/p2p-http/{origin}</code>. Do not add a second snapshot-specific key format for overlaybd layers; doing so publishes bytes that overlaybd cannot discover.</p>
 <p>OSS snapshot resolution consumes fixed artifacts through P2P first:</p>
 <ul>
 <li><code>vm_state.bin</code> is fetched into the node-local <code>LocalArtifactCache</code> from P2P, falling back to OSS on miss or fetch failure.</li>
-<li><code>firecracker-manifest.json</code> is fetched with <code>fetch_bytes</code> from P2P, parsed in memory, and falls back to OSS on miss, fetch failure, or parse failure.</li>
 </ul>
 <p>POSIX snapshot resolution does not consume P2P. A POSIX repository is already a directly accessible committed artifact store; if a required file is missing, the resolver returns <code>ArtifactNotFound</code> instead of repairing the repository from peers. Overlaybd layer acceleration for runtime block reads remains the responsibility of the overlaybd P2P facade, not the POSIX snapshot resolver.</p>
 <p>Snapshot P2P publish is best-effort. A failed P2P publish logs a warning and does not roll back the committed snapshot record. This preserves the repository as the source of truth while making newly published artifacts visible to peers before slower backend downloads or uploads become the bottleneck.</p>

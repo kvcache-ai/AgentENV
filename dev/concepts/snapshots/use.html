@@ -36,10 +36,10 @@
             const path_to_root = "../../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../../searchindex-3beb11cd.js";
+            window.path_to_searchindex_js = "../../searchindex-2321ebba.js";
         </script>
         <!-- Start loading toc.js asap -->
-        <script src="../../toc-3d33405e.js"></script>
+        <script src="../../toc-df37d106.js"></script>
     </head>
     <body>
     <div id="mdbook-help-container">
@@ -200,49 +200,47 @@ enabled = true
 <p>Create the snapshot:</p>
 <pre><code class="language-bash">aenv snapshot create &lt;sandbox-id&gt; --name my-checkpoint
 </code></pre>
-<p>The command prints the published image reference when publication succeeds.
-Use that reference to cold-start a sandbox:</p>
+<p>The command prints <code>Created snapshot &lt;snapshot-id&gt;</code>. When source-registry
+publication succeeds, the rootfs is published to the original source repository
+under the tag <code>agentenv-snapshot-&lt;snapshot-id&gt;</code> and can be used to cold-start a
+sandbox:</p>
 <pre><code class="language-bash">aenv start --cold registry.example.com/team/app:agentenv-snapshot-&lt;snapshot-id&gt;
 </code></pre>
-<h2 id="export-an-existing-snapshot-rootfs"><a class="header" href="#export-an-existing-snapshot-rootfs">Export an Existing Snapshot Rootfs</a></h2>
-<p>You can manually export the rootfs of an existing snapshot as an OCI image.
-This is done with <code>aenv-snapshot-image</code>, which is not included in the regular
-AgentENV installation packages and must first be built and installed from the
-repository:</p>
-<pre><code class="language-bash">git clone https://github.com/kvcache-ai/AgentENV.git
-cd AgentENV
-make build-snapshot-image
+<h2 id="export-an-existing-snapshot-disk-image"><a class="header" href="#export-an-existing-snapshot-disk-image">Export an Existing Snapshot Disk Image</a></h2>
+<p>You can manually export the rootfs (or an attached drive via <code>--image-idx</code>) of
+an existing snapshot as a standalone OCI image using <code>aenv-snapshot-image</code>
+(built from source with <code>make build-snapshot-image</code>):</p>
+<pre><code class="language-bash">make build-snapshot-image
 sudo install -m 0755 target/debug/aenv-snapshot-image /usr/local/bin/aenv-snapshot-image
-</code></pre>
-<p>Export the rootfs:</p>
-<pre><code class="language-bash">aenv-snapshot-image &lt;snapshot-id-or-alias&gt; \
+
+IMAGE_REF=$(aenv-snapshot-image &lt;snapshot-id-or-alias&gt; \
   --target-repository registry.example.com/team/app \
-  --tag release-1
+  --tag release-1)
+aenv start --cold "$IMAGE_REF"
 </code></pre>
+<p><code>aenv-snapshot-image</code> writes a single bare image reference line to stdout (logs
+go to stderr), so it composes directly in scripts.</p>
 <div class="table-wrapper">
 <table>
 <thead>
 <tr><th>Argument or option</th><th>Default</th><th>Description</th></tr>
 </thead>
 <tbody>
-<tr><td><code>&lt;snapshot-id-or-alias&gt;</code></td><td>Required</td><td>Snapshot whose rootfs is exported.</td></tr>
-<tr><td><code>--target-repository &lt;registry/repository&gt;</code></td><td>Inferred from the snapshot</td><td>Destination OCI repository. Specify it when a unique source repository cannot be inferred.</td></tr>
-<tr><td><code>--tag &lt;tag&gt;</code></td><td><code>latest</code> for an explicit destination; otherwise <code>snapshot-&lt;snapshot-id&gt;</code></td><td>Tag for the exported image.</td></tr>
-<tr><td><code>--config &lt;path&gt;</code></td><td><code>AENV_CONFIG_PATH</code>, then the default config path</td><td>AgentENV config used to locate the snapshot repository.</td></tr>
+<tr><td><code>&lt;snapshot-id-or-alias&gt;</code></td><td>Required</td><td>Snapshot whose disk image is exported.</td></tr>
+<tr><td><code>--target-repository &lt;registry/repository&gt;</code></td><td>Snapshot’s recorded publication repository or unique external source</td><td>Destination OCI repository including the registry host.</td></tr>
+<tr><td><code>--image-idx &lt;index&gt;</code></td><td><code>0</code></td><td>Disk image to export: <code>0</code> for rootfs, <code>1..=N</code> for attached drives in committed order.</td></tr>
+<tr><td><code>--tag &lt;tag&gt;</code></td><td><code>latest</code> for an explicit target, or <code>snapshot-&lt;snapshot-id&gt;</code> when inferred</td><td>Tag for the exported image.</td></tr>
+<tr><td><code>--config &lt;path&gt;</code></td><td><code>AENV_CONFIG_PATH</code>, then the default config path</td><td>AgentENV config used to locate the snapshot directory and repository.</td></tr>
 </tbody>
 </table>
 </div>
 <p>The exported image can be stored in an OCI registry, shared independently of
-the AgentENV snapshot repository, and used to cold-start new sandboxes. The new
-sandbox inherits the exported root filesystem and OCI runtime configuration,
-but not the snapshot’s memory or running-process state.</p>
-<p>You can capture it and start a sandbox from the resulting image:</p>
-<pre><code class="language-bash">aenv-snapshot-image &lt;snapshot-id-or-alias&gt; \
-  --target-repository registry.example.com/team/app \
-  --tag release-1
-
-aenv start --cold &lt;image_ref&gt;
-</code></pre>
+the AgentENV snapshot repository, and used to cold-start new sandboxes. When
+exporting the rootfs (<code>--image-idx 0</code>), the exported image inherits the
+captured root filesystem and OCI runtime configuration (such as <code>Env</code> and
+<code>WorkingDir</code>), but not the snapshot’s memory or running-process state; attached
+drive exports (<code>--image-idx 1..=N</code>) publish the drive layers with a minimal OCI
+config.</p>
 
                     </main>
 
