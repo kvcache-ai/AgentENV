@@ -105,6 +105,12 @@ capacity_gb = 100
 [image.cache.remote_blocks]
 # Maximum registry-backed remote block-cache size in GiB.
 max_size_gb = 100
+# Bytes fetched from the registry for each cache miss, and the cache's block
+# size: a power of two, at least 4096 (262144 = 256 KiB). A larger value reads
+# an image with fewer, larger requests, but each miss waits for more bytes and
+# the node fetches and stores data that a sandbox may never read. A change
+# empties this cache at the next start, because cached blocks keep the old size.
+# refill_size = 262144
 
 [image.cache.gc]
 # Reconcile cache metadata and delete unreferenced hard commits in the

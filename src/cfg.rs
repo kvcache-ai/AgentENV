@@ -1185,6 +1185,7 @@ impl AppConfig {
         self.snapshot.gc.validate()?;
         self.validate_pool_config()?;
         self.image.cache.gc.validate()?;
+        self.image.cache.remote_blocks.validate()?;
         NetworkConfig::validate(&self.network)?;
         if self.ublk.queue_depth == 0 || self.ublk.queue_depth > 1024 {
             bail!(
@@ -2232,6 +2233,27 @@ mod tests {
                 }
                 None => result.expect("supported memory snapshot options should be valid"),
             }
+        }
+    }
+
+    #[test]
+    fn validate_accepts_only_refill_sizes_that_overlaybd_accepts() {
+        for refill_size in [0, 2048, 3 * 4096] {
+            let mut config = AppConfig::default();
+            config.image.cache.remote_blocks.refill_size = refill_size;
+            let err = config.validate().unwrap_err();
+            assert!(
+                err.to_string()
+                    .contains("image.cache.remote_blocks.refill_size"),
+                "expected a refill_size error for {refill_size}, got: {err}"
+            );
+        }
+        for refill_size in [4096, 262144, 4 * 1024 * 1024] {
+            let mut config = AppConfig::default();
+            config.image.cache.remote_blocks.refill_size = refill_size;
+            config
+                .validate()
+                .unwrap_or_else(|err| panic!("refill_size {refill_size} must be valid: {err}"));
         }
     }
 
