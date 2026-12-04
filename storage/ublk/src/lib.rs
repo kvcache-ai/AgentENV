@@ -24,7 +24,7 @@ pub use impls::startup_pack_recorder::{
     tmp_pack_path, FinalizeOutcome, RecordingVerdict, StartupPackReadGuard, StartupPackRecorder,
 };
 pub use impls::{OverlaybdTarget, OverlaybdTargetConfig};
-pub use io_buffer::{AutoRegBuffer, IOBuffer, IOBufferView, UserBuffer};
+pub use io_buffer::{AutoRegBuffer, IOBuffer, IOBufferView, UserBuffer, ZeroCopyQueue};
 use queue::UBLK_QUEUE_URING;
 pub use queue::{UVMUblkQueue, UblkDescOperation};
 use storage_util::io_ring::IoRingHandle;

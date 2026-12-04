@@ -1,6 +1,6 @@
 use crate::io::virtual_file::VirtualFile;
 #[cfg(feature = "io-uring")]
-use crate::io::virtual_file::{IoCtx, LocalBoxFuture};
+use crate::io::virtual_file::{IoCtx, LocalBoxFuture, RegisteredBuf};
 use anyhow::{bail, ensure, Context, Result};
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -546,6 +546,26 @@ impl VirtualFile for PrefetchFile {
                 }
             }
             Ok(data)
+        })
+    }
+
+    #[cfg(feature = "io-uring")]
+    fn read_registered_with_ctx<'a>(
+        &'a self,
+        ctx: IoCtx<'a>,
+        offset: u64,
+        dst: RegisteredBuf<'a>,
+    ) -> LocalBoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            self.src_file
+                .read_registered_with_ctx(ctx, offset, dst)
+                .await?;
+            if self.prefetcher.mode == PrefetchMode::Record {
+                if let Ok(trace) = TraceRecord::new_read(self.layer_index, dst.len(), offset) {
+                    self.prefetcher.record(trace);
+                }
+            }
+            Ok(())
         })
     }
 

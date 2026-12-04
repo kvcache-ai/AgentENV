@@ -44,13 +44,18 @@ struct CreateArgs {
     #[arg(long, default_value_t = 1)]
     nr_queues: u16,
     /// The depth of the queues, which is the concurrency within each queue.
-    #[arg(long, default_value_t = 16)]
-    depth: u16,
-    /// The max io buffer for each slot with the queue. For example, if the
-    /// depth is 16, and io_buf_size_kb is 256, then each queue will allocate
-    /// 4 MB buffer, 256 KB for each slot within the queue.
-    #[arg(long, default_value_t = 256)]
-    io_buf_size_kb: u32,
+    /// Defaults to what suits the selected data path.
+    #[arg(long)]
+    depth: Option<u16>,
+    /// The largest request the device accepts. Defaults to what suits the
+    /// selected data path. Without zero-copy every slot of a queue allocates
+    /// a buffer this large: at depth 16 and 256 KB, 4 MB per queue.
+    #[arg(long)]
+    io_buf_size_kb: Option<u32>,
+    /// Serve I/O through per-slot buffers even when the kernel supports ublk
+    /// zero-copy.
+    #[arg(long)]
+    no_zero_copy: bool,
     /// The log level, possible values includes: "off", "error", "warn", "info", "debug", "trace".
     #[arg(long, default_value = "info")]
     log_level: LevelFilter,
@@ -67,14 +72,33 @@ async fn create_device(args: CreateArgs, device: Device) -> Result<()> {
         bail!("currently only support single queue");
     }
     let (ctrl_ring, _) = spawn_io_ring_worker::<io_uring::squeue::Entry128>(0);
-    let ctrl = UVMUblkCtrlBuilder::new()
+    let features = if args.no_zero_copy {
+        0
+    } else {
+        // GET_FEATURES does not address a device; dev_id is only a field.
+        UVMUblkCtrlBuilder::new()
+            .dev_id(0)
+            .build(ctrl_ring.clone())
+            .context("build ctrl for feature detection")?
+            .get_features()
+            .await
+            .unwrap_or_else(|err| {
+                tracing::warn!(?err, "failed to detect ublk features; not using zero-copy");
+                0
+            })
+    };
+    let mut builder = UVMUblkCtrlBuilder::new()
         .nr_queues(args.nr_queues)
-        .depth(args.depth)
-        .max_io_buf_bytes(args.io_buf_size_kb * 1024)
+        .auto_zero_copy(features)
         .dev_id(args.dev_id)
-        .name("overlaybd-blk")
-        .build(ctrl_ring)
-        .context("build ctrl")?;
+        .name("overlaybd-blk");
+    if let Some(depth) = args.depth {
+        builder = builder.depth(depth);
+    }
+    if let Some(io_buf_size_kb) = args.io_buf_size_kb {
+        builder = builder.max_io_buf_bytes(io_buf_size_kb * 1024);
+    }
+    let ctrl = builder.build(ctrl_ring).context("build ctrl")?;
     match device {
         Device::Overlaybd(dev_args) => {
             let tgt = OverlaybdTarget::from_config(&dev_args)

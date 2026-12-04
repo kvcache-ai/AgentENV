@@ -3,7 +3,7 @@ use crate::backend::local::LocalFile;
 use crate::io::vfile_io::CtxRead;
 use crate::io::vfile_io::{read_exact, DirectRead, FileReader};
 #[cfg(feature = "io-uring")]
-use crate::io::virtual_file::{IoCtx, LocalBoxFuture};
+use crate::io::virtual_file::{IoCtx, LocalBoxFuture, RegisteredBuf};
 use crate::io::virtual_file::{OutputDigest, VirtualFile};
 use crate::metrics::{ZFileCodec, ZFileReadMetrics, ZFileReadStats, ZFileReadStatus};
 use anyhow::{bail, ensure, Context, Result};
@@ -16,6 +16,8 @@ use std::ops::Range;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+#[cfg(feature = "io-uring")]
+use storage_util::io_ring::RegisteredBufWriter;
 use storage_util::LayerDescriptor;
 
 pub const MAX_READ_SIZE: usize = 65_536;
@@ -68,6 +70,8 @@ const LOCAL_COMPRESSED_POOL_CAP: usize = 2;
 const GLOBAL_COMPRESSED_POOL_CAP: usize = 64; // 64 × 64 KiB = 4 MiB daemon-wide cap
 const OFFLOAD_MIN_BLOCKS_LZ4: usize = 16;
 const OFFLOAD_MIN_BLOCKS_ZSTD: usize = 2;
+/// A pread alone on its thread uses the pool from this many bytes on.
+const LONE_OFFLOAD_MIN_BYTES: usize = 512 * 1024;
 
 static GLOBAL_COMPRESSED_BUFFER_POOL: parking_lot::Mutex<Vec<Vec<u8>>> =
     parking_lot::Mutex::new(Vec::new());
@@ -144,6 +148,152 @@ struct PreadWindow {
     block_size: usize,
 }
 
+impl PreadWindow {
+    /// How many bytes of the pread's output come from the blocks before
+    /// block `idx`.
+    fn output_end(&self, idx: usize) -> usize {
+        let block_begin = idx as u64 * self.block_size as u64;
+        (block_begin.clamp(self.offset, self.end + 1) - self.offset) as usize
+    }
+}
+
+/// Where a pread puts its output: memory, or a registered buffer, which has
+/// no userspace mapping and is filled by copying. A strategy type rather
+/// than an enum, so that a pread into memory stays `Send`.
+trait PreadOutput: Sized {
+    /// What it takes to get an output range back after a pool worker could
+    /// not fill it.
+    type Retry;
+
+    fn len(&self) -> usize;
+
+    fn split_at(self, mid: usize) -> (Self, Self);
+
+    /// This output as something a pool worker can fill, if it can be.
+    fn for_worker(self) -> std::result::Result<(DecodeDst, Self::Retry), Self>;
+
+    /// The output [`Self::for_worker`] turned into `dst`.
+    ///
+    /// # Safety
+    /// `retry` and `dst` come from one `for_worker` call, and no worker
+    /// uses `dst` any more.
+    unsafe fn retry(retry: Self::Retry, dst: DecodeDst) -> Self;
+
+    /// The output's own memory, if it has any.
+    fn as_mem(&mut self) -> Option<&mut [u8]>;
+
+    /// Copy `src` into an output that has no memory of its own.
+    fn copy_from(&self, src: &[u8]) -> Result<()>;
+}
+
+impl PreadOutput for &mut [u8] {
+    type Retry = ();
+
+    fn len(&self) -> usize {
+        <[u8]>::len(self)
+    }
+
+    fn split_at(self, mid: usize) -> (Self, Self) {
+        self.split_at_mut(mid)
+    }
+
+    fn for_worker(self) -> std::result::Result<(DecodeDst, ()), Self> {
+        Ok((
+            DecodeDst::Mem(SendMutPtr(self.as_mut_ptr()), <[u8]>::len(self)),
+            (),
+        ))
+    }
+
+    unsafe fn retry(_: (), dst: DecodeDst) -> Self {
+        match dst {
+            // SAFETY: per the contract, this is the range `for_worker` took
+            // from an exclusive borrow, and nothing else uses it.
+            DecodeDst::Mem(ptr, len) => unsafe { std::slice::from_raw_parts_mut(ptr.0, len) },
+            #[cfg(feature = "io-uring")]
+            DecodeDst::Registered(_) => unreachable!("memory is lent to workers as memory"),
+        }
+    }
+
+    fn as_mem(&mut self) -> Option<&mut [u8]> {
+        Some(self)
+    }
+
+    fn copy_from(&self, _: &[u8]) -> Result<()> {
+        unreachable!("memory is decoded into directly")
+    }
+}
+
+#[cfg(feature = "io-uring")]
+impl PreadOutput for RegisteredBuf<'_> {
+    type Retry = Self;
+
+    fn len(&self) -> usize {
+        RegisteredBuf::len(self)
+    }
+
+    fn split_at(self, mid: usize) -> (Self, Self) {
+        (
+            self.slice(0, mid),
+            self.slice(mid, RegisteredBuf::len(&self) - mid),
+        )
+    }
+
+    fn for_worker(self) -> std::result::Result<(DecodeDst, Self), Self> {
+        match self.remote_writer() {
+            Some(writer) => Ok((DecodeDst::Registered(writer), self)),
+            None => Err(self),
+        }
+    }
+
+    unsafe fn retry(retry: Self, _: DecodeDst) -> Self {
+        retry
+    }
+
+    fn as_mem(&mut self) -> Option<&mut [u8]> {
+        None
+    }
+
+    fn copy_from(&self, src: &[u8]) -> Result<()> {
+        RegisteredBuf::copy_from(*self, src).context("copy decoded batch into registered buffer")
+    }
+}
+
+/// Where a pool worker puts a decoded batch.
+enum DecodeDst {
+    Mem(SendMutPtr, usize),
+    /// Decoded into the worker's own memory, then copied in.
+    #[cfg(feature = "io-uring")]
+    Registered(RegisteredBufWriter),
+}
+
+/// Decoded batches larger than this are not kept as staging memory.
+const MAX_DECODED_STAGING: usize = 1024 * 1024;
+
+std::thread_local! {
+    /// What a queue thread keeps between the batches it decodes, for the
+    /// pool or into a registered buffer. Moved out by value, so no borrow is
+    /// held across an `.await`.
+    static THREAD_SCRATCH: Cell<WorkerScratch> = Cell::new(WorkerScratch::default());
+}
+
+/// What a pool worker keeps between batches.
+#[derive(Default)]
+struct WorkerScratch {
+    /// One block, for blocks only part of which is wanted.
+    block: Vec<u8>,
+    /// A decoded batch on its way into a registered buffer.
+    staging: Vec<u8>,
+}
+
+impl WorkerScratch {
+    /// Drop staging memory a large batch grew past what is worth keeping.
+    fn trim(&mut self) {
+        if self.staging.len() > MAX_DECODED_STAGING {
+            self.staging = Vec::new();
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 struct BatchSpan {
     begin_idx: usize,
@@ -173,45 +323,104 @@ struct DecodeState<'a> {
 struct BlockDecodeSpec {
     compressed_start: u32,
     compressed_len: u32,
-    expected_crc: Option<u32>,
     dst_offset: u32,
     cp_begin: u32,
     cp_len: u32,
 }
 
+std::thread_local! {
+    /// Preads in flight on this thread that could use the decompression
+    /// pool; see [`ThreadBoundPread`].
+    static THREAD_BOUND_PREADS: Cell<usize> = const { Cell::new(0) };
+}
+
+/// Counts a pread in [`THREAD_BOUND_PREADS`] while it is in flight. Only for
+/// preads that are dropped on the thread that started them.
+struct ThreadBoundPread;
+
+impl ThreadBoundPread {
+    fn enter() -> Self {
+        THREAD_BOUND_PREADS.with(|n| n.set(n.get() + 1));
+        Self
+    }
+
+    /// Whether this is the only such pread on its thread.
+    fn is_alone(&self) -> bool {
+        THREAD_BOUND_PREADS.with(Cell::get) == 1
+    }
+}
+
+impl Drop for ThreadBoundPread {
+    fn drop(&mut self) {
+        THREAD_BOUND_PREADS.with(|n| n.set(n.get() - 1));
+    }
+}
+
 #[derive(Clone, Copy)]
 struct SendMutPtr(*mut u8);
-// SAFETY: A single worker writes `dst[..dst_len]` while `DecodeFuture` holds an
-// exclusive `&mut [u8]` borrow and blocks in `Drop` until `DecodeDone` marks done.
+// SAFETY: A single worker writes the range behind the pointer while a
+// `DecodeGroup` holds an exclusive `&mut [u8]` borrow of it and blocks in
+// `Drop` until that worker is done.
 unsafe impl Send for SendMutPtr {}
+// SAFETY: as for `Send`; nothing reads through a shared `DecodeTask`.
+unsafe impl Sync for SendMutPtr {}
 
+/// What the batches one pread handed to the pool share: their codec and
+/// their completion. Workers wake the pread once, when its last batch
+/// finishes.
 struct DecodeDone {
-    state: parking_lot::Mutex<(bool, Option<std::task::Waker>, Option<PooledBuffer>)>,
+    compressor: Arc<dyn Compressor>,
+    block_size: usize,
+    /// Each encoded block is followed by its CRC.
+    verify: bool,
+    state: parking_lot::Mutex<DecodeDoneState>,
     cvar: parking_lot::Condvar,
 }
 
-struct DecodeTask {
-    compressor: Arc<dyn Compressor>,
-    block_size: usize,
-    compressed: PooledBuffer,
-    specs: Vec<BlockDecodeSpec>,
-    dst_ptr: SendMutPtr,
-    dst_len: usize,
-    done: Arc<DecodeDone>,
+#[derive(Default)]
+struct DecodeDoneState {
+    /// Batches handed to the pool and not finished yet.
+    pending: usize,
+    waker: Option<std::task::Waker>,
+    /// Batches a worker could not decode, for the inline path to retry.
+    failed: Vec<DecodeTask>,
 }
 
-fn execute_decode_task(task: DecodeTask, scratch: &mut Vec<u8>) {
-    struct Finish {
-        done: Arc<DecodeDone>,
-        fallback: Option<PooledBuffer>,
+/// One coalesced batch to decode into its own range of a pread's output.
+struct DecodeTask {
+    /// The batch's number among those its pread handed to the pool.
+    batch: usize,
+    encoded: Encoded,
+    specs: Vec<BlockDecodeSpec>,
+    dst: DecodeDst,
+}
+
+/// A batch's encoded bytes.
+enum Encoded {
+    Read(PooledBuffer),
+    /// Not read yet: the worker reads them from the page cache itself.
+    Unread {
+        file: LocalFile,
+        offset: u64,
+        len: usize,
+    },
+}
+
+fn execute_decode_task(done: &DecodeDone, task: DecodeTask, scratch: &mut WorkerScratch) {
+    struct Finish<'d> {
+        done: &'d DecodeDone,
+        fallback: Option<DecodeTask>,
     }
-    impl Drop for Finish {
+    impl Drop for Finish<'_> {
         fn drop(&mut self) {
             let waker = {
                 let mut st = self.done.state.lock();
-                st.0 = true;
-                st.2 = self.fallback.take();
-                st.1.take()
+                st.pending -= 1;
+                st.failed.extend(self.fallback.take());
+                if st.pending > 0 {
+                    return;
+                }
+                st.waker.take()
             };
             self.done.cvar.notify_all();
             if let Some(w) = waker {
@@ -220,28 +429,50 @@ fn execute_decode_task(task: DecodeTask, scratch: &mut Vec<u8>) {
         }
     }
 
-    let DecodeTask {
-        compressor,
-        block_size,
-        compressed,
-        specs,
-        dst_ptr,
-        dst_len,
-        done,
-    } = task;
     let mut finish = Finish {
         done,
-        fallback: Some(compressed),
+        fallback: Some(task),
     };
-    let src_buf: &[u8] = finish.fallback.as_deref().expect("compressed batch");
-    // SAFETY: `DecodeFuture` exclusively borrows `dst[..dst_len]` until `finish` drops.
-    let dst = unsafe { std::slice::from_raw_parts_mut(dst_ptr.0, dst_len) };
+    let task = finish.fallback.as_ref().expect("decode task");
+    let block_size = done.block_size;
+    let mut owned;
+    let src_buf: &[u8] = match &task.encoded {
+        Encoded::Read(c) => c,
+        Encoded::Unread { file, offset, len } => {
+            owned = PooledBuffer::take(*len);
+            let mut filled = 0;
+            while filled < *len {
+                match file.read_at_into_sync(offset + filled as u64, &mut owned[filled..]) {
+                    Ok(n) if n > 0 => filled += n,
+                    _ => return,
+                }
+            }
+            &owned
+        }
+    };
+    let dst: &mut [u8] = match &task.dst {
+        // SAFETY: `DecodeGroup` exclusively borrows this range until `finish` drops.
+        DecodeDst::Mem(ptr, len) => unsafe { std::slice::from_raw_parts_mut(ptr.0, *len) },
+        #[cfg(feature = "io-uring")]
+        DecodeDst::Registered(writer) => {
+            if scratch.staging.len() < writer.len() {
+                scratch.staging.resize(writer.len(), 0);
+            }
+            &mut scratch.staging[..writer.len()]
+        }
+    };
+    let scratch = &mut scratch.block;
 
-    for spec in &specs {
+    for spec in &task.specs {
         let src = &src_buf[spec.compressed_start as usize
             ..(spec.compressed_start + spec.compressed_len) as usize];
-        if spec.expected_crc.is_some_and(|exp| crc32c_salt(src) != exp) {
-            return;
+        if done.verify {
+            let end = (spec.compressed_start + spec.compressed_len) as usize;
+            match src_buf.get(end..end + 4) {
+                Some(b) if crc32c_salt(src) == u32::from_le_bytes(b.try_into().expect("crc32")) => {
+                }
+                _ => return,
+            }
         }
         let (dst_off, cp_begin, cp_len) = (
             spec.dst_offset as usize,
@@ -250,7 +481,7 @@ fn execute_decode_task(task: DecodeTask, scratch: &mut Vec<u8>) {
         );
         if cp_begin == 0 && cp_len == block_size {
             if !matches!(
-                compressor.decompress(src, &mut dst[dst_off..dst_off + cp_len]),
+                done.compressor.decompress(src, &mut dst[dst_off..dst_off + cp_len]),
                 Ok(n) if n == cp_len
             ) {
                 return;
@@ -259,7 +490,7 @@ fn execute_decode_task(task: DecodeTask, scratch: &mut Vec<u8>) {
             if scratch.len() < block_size {
                 scratch.resize(block_size, 0);
             }
-            match compressor.decompress(src, &mut scratch[..block_size]) {
+            match done.compressor.decompress(src, &mut scratch[..block_size]) {
                 Ok(n) if cp_begin + cp_len <= n => {
                     dst[dst_off..dst_off + cp_len]
                         .copy_from_slice(&scratch[cp_begin..cp_begin + cp_len]);
@@ -268,46 +499,118 @@ fn execute_decode_task(task: DecodeTask, scratch: &mut Vec<u8>) {
             }
         }
     }
+    // `DecodeGroup` keeps the registered buffer's request in flight until
+    // `finish` drops.
+    #[cfg(feature = "io-uring")]
+    if let DecodeDst::Registered(writer) = &task.dst {
+        if writer.write_all(dst).is_err() {
+            return;
+        }
+    }
     finish.fallback = None;
 }
 
-struct DecodeFuture<'a> {
-    done: Option<Arc<DecodeDone>>,
-    _dst: std::marker::PhantomData<&'a mut [u8]>,
+/// The batches of one pread on the decompression pool, each decoding into
+/// its own range of the pread's output.
+///
+/// The pread hands batches over as it reads them and waits once for all of
+/// them, so workers decode while it reads on. Dropping the group blocks
+/// until every batch has finished, so no output range is released while a
+/// worker may write to it.
+struct DecodeGroup<O> {
+    pool: Arc<DecompressPool>,
+    done: Arc<DecodeDone>,
+    /// The output the batches' ranges are borrowed from.
+    _output: std::marker::PhantomData<O>,
 }
 
-impl std::future::Future for DecodeFuture<'_> {
-    type Output = Option<PooledBuffer>;
-
-    fn poll(
-        mut self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<Self::Output> {
-        let mut st = self.done.as_ref().expect("polled after ready").state.lock();
-        if st.0 {
-            let fallback = st.2.take();
-            drop(st);
-            self.done = None;
-            return std::task::Poll::Ready(fallback);
+impl<O> DecodeGroup<O> {
+    fn new(
+        pool: Arc<DecompressPool>,
+        compressor: Arc<dyn Compressor>,
+        block_size: usize,
+        verify: bool,
+    ) -> Self {
+        Self {
+            pool,
+            done: Arc::new(DecodeDone {
+                compressor,
+                block_size,
+                verify,
+                state: parking_lot::Mutex::default(),
+                cvar: parking_lot::Condvar::new(),
+            }),
+            _output: std::marker::PhantomData,
         }
-        st.1 = Some(cx.waker().clone());
-        std::task::Poll::Pending
+    }
+
+    /// Have the pool decode batch number `batch` into `dst`, a range of
+    /// this group's output.
+    fn submit(&self, batch: usize, encoded: Encoded, specs: Vec<BlockDecodeSpec>, dst: DecodeDst) {
+        self.done.state.lock().pending += 1;
+        let task = DecodeTask {
+            batch,
+            encoded,
+            specs,
+            dst,
+        };
+        self.pool.push(&self.done, task);
+    }
+
+    /// Decode queued batches on this thread, newest first, until this group
+    /// has none left or the next one would wait for the disk. The workers
+    /// take the oldest, so the two meet in the middle.
+    fn help(&self) {
+        let mut scratch = THREAD_SCRATCH.take();
+        while self.done.state.lock().pending > 0 {
+            let Some((done, mut task)) = self.pool.shared.0.lock().0.pop_back() else {
+                break;
+            };
+            if let Encoded::Unread { file, offset, len } = &task.encoded {
+                let mut compressed = PooledBuffer::take(*len);
+                if !file.read_cached(*offset, &mut compressed) {
+                    // Back for a worker to read from the disk. `push` wakes
+                    // one: the workers may have found the queue empty while
+                    // this thread held the batch, and gone to sleep.
+                    self.pool.push(&done, task);
+                    break;
+                }
+                task.encoded = Encoded::Read(compressed);
+            }
+            execute_decode_task(&done, task, &mut scratch);
+        }
+        scratch.trim();
+        THREAD_SCRATCH.set(scratch);
+    }
+
+    /// Wait for every submitted batch. Returns those that failed to decode.
+    async fn wait(&self) -> Vec<DecodeTask> {
+        std::future::poll_fn(|cx| {
+            let mut st = self.done.state.lock();
+            if st.pending == 0 {
+                return std::task::Poll::Ready(std::mem::take(&mut st.failed));
+            }
+            st.waker = Some(cx.waker().clone());
+            std::task::Poll::Pending
+        })
+        .await
     }
 }
 
-impl Drop for DecodeFuture<'_> {
+impl<O> Drop for DecodeGroup<O> {
     fn drop(&mut self) {
-        if let Some(done) = self.done.take() {
-            let mut st = done.state.lock();
-            while !st.0 {
-                done.cvar.wait(&mut st);
-            }
+        let mut st = self.done.state.lock();
+        while st.pending > 0 {
+            self.done.cvar.wait(&mut st);
         }
     }
 }
 
 type PoolQueue = (
-    parking_lot::Mutex<(Vec<DecodeTask>, bool)>,
+    parking_lot::Mutex<(
+        std::collections::VecDeque<(Arc<DecodeDone>, DecodeTask)>,
+        bool,
+    )>,
     parking_lot::Condvar,
 );
 
@@ -325,8 +628,11 @@ impl Drop for DecompressPool {
 
 impl DecompressPool {
     fn new(workers: usize) -> Arc<Self> {
-        let shared = Arc::new((
-            parking_lot::Mutex::new((Vec::with_capacity(workers * 4), false)),
+        let shared: Arc<PoolQueue> = Arc::new((
+            parking_lot::Mutex::new((
+                std::collections::VecDeque::with_capacity(workers * 4),
+                false,
+            )),
             parking_lot::Condvar::new(),
         ));
         let mut spawned = 0usize;
@@ -335,12 +641,12 @@ impl DecompressPool {
             if std::thread::Builder::new()
                 .name(format!("obd-decomp-{id}"))
                 .spawn(move || {
-                    let mut scratch = Vec::new();
+                    let mut scratch = WorkerScratch::default();
                     loop {
-                        let task = {
+                        let (done, task) = {
                             let mut q = shared.0.lock();
                             loop {
-                                if let Some(t) = q.0.pop() {
+                                if let Some(t) = q.0.pop_front() {
                                     break t;
                                 }
                                 if q.1 {
@@ -349,7 +655,8 @@ impl DecompressPool {
                                 shared.1.wait(&mut q);
                             }
                         };
-                        execute_decode_task(task, &mut scratch);
+                        execute_decode_task(&done, task, &mut scratch);
+                        scratch.trim();
                     }
                 })
                 .is_ok()
@@ -363,44 +670,21 @@ impl DecompressPool {
         Arc::new(Self { workers, shared })
     }
 
-    fn submit<'a>(
-        &self,
-        compressor: Arc<dyn Compressor>,
-        block_size: usize,
-        compressed: PooledBuffer,
-        specs: Vec<BlockDecodeSpec>,
-        dst: &'a mut [u8],
-    ) -> DecodeFuture<'a> {
-        let done = Arc::new(DecodeDone {
-            state: parking_lot::Mutex::new((false, None, None)),
-            cvar: parking_lot::Condvar::new(),
-        });
-        let task = DecodeTask {
-            compressor,
-            block_size,
-            compressed,
-            specs,
-            dst_ptr: SendMutPtr(dst.as_mut_ptr()),
-            dst_len: dst.len(),
-            done: Arc::clone(&done),
-        };
+    /// Queue `task` for a worker, or decode it here if the pool has none.
+    fn push(&self, done: &Arc<DecodeDone>, task: DecodeTask) {
         let inline = {
             let mut q = self.shared.0.lock();
             if q.1 {
                 Some(task)
             } else {
-                q.0.push(task);
+                q.0.push_back((Arc::clone(done), task));
                 None
             }
         };
         if let Some(task) = inline {
-            execute_decode_task(task, &mut Vec::new());
+            execute_decode_task(done, task, &mut WorkerScratch::default());
         } else {
             self.shared.1.notify_one();
-        }
-        DecodeFuture {
-            done: Some(done),
-            _dst: std::marker::PhantomData,
         }
     }
 }
@@ -1363,10 +1647,10 @@ impl ZFileRO {
     /// exact counters (plus, for sampled preads, the duration histograms)
     /// exactly once per logical pread — on success and on every error exit
     /// alike. The block loop itself only ever touches plain stack integers.
-    async fn pread_generic<R: FileReader>(
+    async fn pread_generic<R: FileReader, O: PreadOutput>(
         &self,
         reader: &R,
-        buf: &mut [u8],
+        buf: O,
         offset: u64,
     ) -> Result<usize> {
         let sampled = sample_zfile_pread();
@@ -1389,10 +1673,10 @@ impl ZFileRO {
     /// instead of the thread-local sampler — so tests can drive
     /// success/retry/error flows and assert the aggregated counters without
     /// installing a metrics recorder.
-    async fn pread_observed<R: FileReader>(
+    async fn pread_observed<R: FileReader, O: PreadOutput>(
         &self,
         reader: &R,
-        buf: &mut [u8],
+        buf: O,
         offset: u64,
         sampled: bool,
     ) -> (Result<usize>, ZFilePreadObservation) {
@@ -1492,7 +1776,6 @@ impl ZFileRO {
 
     fn fill_decode_specs(
         &self,
-        compressed: &[u8],
         batch: BatchSpan,
         win: PreadWindow,
         specs: &mut Vec<BlockDecodeSpec>,
@@ -1501,14 +1784,9 @@ impl ZFileRO {
         specs.reserve(batch.end_idx - batch.begin_idx);
         for idx in batch.begin_idx..batch.end_idx {
             let s = self.block_slice(idx, batch, win)?;
-            let expected_crc = self.data_verify.then(|| {
-                let off = s.merged_begin + s.compressed_size;
-                u32::from_le_bytes(compressed[off..off + 4].try_into().expect("crc32 size"))
-            });
             specs.push(BlockDecodeSpec {
                 compressed_start: u32::try_from(s.merged_begin).context("compressed_start u32")?,
                 compressed_len: u32::try_from(s.compressed_size).context("compressed_len u32")?,
-                expected_crc,
                 dst_offset: u32::try_from(out_len).context("dst_offset u32")?,
                 cp_begin: u32::try_from(s.cp_begin).context("cp_begin u32")?,
                 cp_len: u32::try_from(s.cp_len).context("cp_len u32")?,
@@ -1516,56 +1794,6 @@ impl ZFileRO {
             out_len += s.cp_len;
         }
         Ok(out_len)
-    }
-
-    async fn decode_batch<R: FileReader>(
-        &self,
-        reader: &R,
-        compressed: PooledBuffer,
-        batch: BatchSpan,
-        win: PreadWindow,
-        dst: &mut [u8],
-        state: &mut DecodeState<'_>,
-    ) -> Result<usize> {
-        let threshold = if self.ht.opt.algo == CompressOptions::ZSTD {
-            OFFLOAD_MIN_BLOCKS_ZSTD
-        } else {
-            OFFLOAD_MIN_BLOCKS_LZ4
-        };
-        if self.valid_mode == ValidMode::Normal && batch.end_idx - batch.begin_idx >= threshold {
-            if let Some(pool) = active_decompress_pool() {
-                let start = state.decompress_clock.is_some().then(Instant::now);
-                let mut specs = Vec::with_capacity(batch.end_idx - batch.begin_idx);
-                let out_len = self.fill_decode_specs(&compressed, batch, win, &mut specs)?;
-                ensure!(
-                    out_len <= dst.len(),
-                    "decoded batch size {out_len} exceeds destination buffer {}",
-                    dst.len()
-                );
-                let fallback = pool
-                    .submit(
-                        Arc::clone(&self.compressor),
-                        win.block_size,
-                        compressed,
-                        specs,
-                        &mut dst[..out_len],
-                    )
-                    .await;
-                if let (Some(clock), Some(t0)) = (state.decompress_clock.as_deref_mut(), start) {
-                    *clock += t0.elapsed();
-                }
-                match fallback {
-                    None => return Ok(out_len),
-                    Some(compressed) => {
-                        return self
-                            .decode_batch_inline(reader, &compressed, batch, win, dst, state)
-                            .await;
-                    }
-                }
-            }
-        }
-        self.decode_batch_inline(reader, &compressed, batch, win, dst, state)
-            .await
     }
 
     async fn decode_batch_inline<R: FileReader>(
@@ -1687,10 +1915,10 @@ impl ZFileRO {
         Ok(written)
     }
 
-    async fn pread_inner<R: FileReader>(
+    async fn pread_inner<R: FileReader, O: PreadOutput>(
         &self,
         reader: &R,
-        buf: &mut [u8],
+        buf: O,
         offset: u64,
         stats: &mut ZFileReadStats,
         decompress_clock: Option<&mut Duration>,
@@ -1726,51 +1954,230 @@ impl ZFileRO {
             decompress_clock,
         };
 
-        let mut written = 0usize;
+        let offload_min_blocks = if self.ht.opt.algo == CompressOptions::ZSTD {
+            OFFLOAD_MIN_BLOCKS_ZSTD
+        } else {
+            OFFLOAD_MIN_BLOCKS_LZ4
+        };
+        let pool = if self.valid_mode == ValidMode::Normal {
+            active_decompress_pool()
+        } else {
+            None
+        };
+        let on_thread = (pool.is_some() && reader.thread_bound()).then(ThreadBoundPread::enter);
+        // Workers read a buffered local file themselves, which takes the
+        // page-cache copy off this thread.
+        let local = pool
+            .as_ref()
+            .and_then(|_| self.file.as_any()?.downcast_ref::<LocalFile>())
+            .filter(|f| f.is_buffered());
+        // Waking workers costs a lone pread more than it saves until the
+        // pread has a few batches to decode.
+        let small = clamped < LONE_OFFLOAD_MIN_BYTES;
+        // Workers reading their batches from a cold file would each ask the
+        // disk for one small batch, out of order, which defeats readahead.
+        // Start the pread's whole compressed range in one go instead; the
+        // workers then find their batches cached or already on the way.
+        if let Some(file) =
+            local.filter(|_| !(small && on_thread.as_ref().is_some_and(ThreadBoundPread::is_alone)))
+        {
+            let begin = self.jump_table.offset_at(begin_idx)?;
+            let end = self.jump_table.offset_at(end_idx)?;
+            file.prefetch(begin, end.saturating_sub(begin));
+        }
+
+        // Batches handed to the pool, by their number in `group`, with what
+        // it takes to retry them here.
+        let mut offloaded: Vec<(BatchSpan, O::Retry)> = Vec::new();
+        let mut group: Option<DecodeGroup<O>> = None;
+        let (mut rest, _) = buf.split_at(clamped);
         let mut batch_begin_idx = begin_idx;
         while batch_begin_idx < end_idx {
             let batch = self.plan_batch(batch_begin_idx, end_idx)?;
-            let mut compressed = PooledBuffer::take(batch.len);
+            batch_begin_idx = batch.end_idx;
             state.stats.read_batches += 1;
             state.stats.encoded_bytes += batch.len as u64;
-            read_exact(reader, self.file.as_ref(), batch.begin, &mut compressed).await?;
+            let out_len = win.output_end(batch.end_idx) - win.output_end(batch.begin_idx);
+            let (mut dst, tail) = rest.split_at(out_len);
+            rest = tail;
 
-            // Codecs that batch decode a run of whole blocks in one call; any
-            // failure falls through to the per-block loop, which retries.
+            // Codecs that batch decode a run of whole blocks in one call do
+            // that on this thread.
             let block_count = batch.end_idx - batch.begin_idx;
-            if self.compressor.nbatch() > 1
+            let whole_blocks = self.compressor.nbatch() > 1
                 && self.valid_mode == ValidMode::Normal
                 && block_count > 1
                 && (batch.begin_idx != begin_idx || offset.is_multiple_of(block_size as u64))
-                && (batch.end_idx != end_idx || (end + 1).is_multiple_of(block_size as u64))
-            {
-                let out_len = block_count * block_size;
-                if self.decompress_whole_blocks(
-                    &compressed,
-                    batch.begin,
-                    batch.begin_idx..batch.end_idx,
-                    &mut buf[written..written + out_len],
-                    state.decompress_clock.as_deref_mut(),
-                )? {
-                    written += out_len;
-                    batch_begin_idx = batch.end_idx;
-                    continue;
+                && (batch.end_idx != end_idx || (end + 1).is_multiple_of(block_size as u64));
+
+            // A pread that is alone on its thread has nothing else to serve
+            // there, so the thread decodes too: all of a small pread, and
+            // the last batch of a large one before it helps with the rest.
+            let alone = on_thread.as_ref().is_some_and(ThreadBoundPread::is_alone);
+            let here = alone && (small || batch.end_idx == end_idx);
+            let offload =
+                pool.is_some() && !(whole_blocks || here || block_count < offload_min_blocks);
+            let mut compressed = if offload && local.is_some() {
+                None
+            } else {
+                Some(self.read_batch(reader, batch).await?)
+            };
+            if let (Some(pool), true) = (&pool, offload) {
+                match dst.for_worker() {
+                    Ok((dst, retry)) => {
+                        let mut specs = Vec::with_capacity(block_count);
+                        let decoded_len = self.fill_decode_specs(batch, win, &mut specs)?;
+                        ensure!(
+                            decoded_len == out_len,
+                            "decoded batch size {decoded_len} differs from its output range {out_len}"
+                        );
+                        // Hand the batch over and go on; the workers decode
+                        // meanwhile and are waited for once, below.
+                        let encoded = match compressed.take() {
+                            Some(c) => Encoded::Read(c),
+                            None => Encoded::Unread {
+                                file: local.expect("local file").clone_handle(),
+                                offset: batch.begin,
+                                len: batch.len,
+                            },
+                        };
+                        group
+                            .get_or_insert_with(|| {
+                                DecodeGroup::new(
+                                    Arc::clone(pool),
+                                    Arc::clone(&self.compressor),
+                                    block_size,
+                                    self.data_verify,
+                                )
+                            })
+                            .submit(offloaded.len(), encoded, specs, dst);
+                        offloaded.push((batch, retry));
+                        continue;
+                    }
+                    Err(unreachable_from_workers) => dst = unreachable_from_workers,
                 }
             }
-
-            written += self
-                .decode_batch(
-                    reader,
-                    compressed,
-                    batch,
-                    win,
-                    &mut buf[written..],
-                    &mut state,
-                )
-                .await?;
-            batch_begin_idx = batch.end_idx;
+            let compressed = match compressed {
+                Some(c) => c,
+                None => self.read_batch(reader, batch).await?,
+            };
+            self.decode_batch_here(
+                reader,
+                &compressed,
+                batch,
+                win,
+                dst,
+                whole_blocks,
+                &mut state,
+            )
+            .await?;
         }
-        Ok(written)
+
+        if let Some(group) = group {
+            let start = state.decompress_clock.is_some().then(Instant::now);
+            if on_thread.as_ref().is_some_and(ThreadBoundPread::is_alone) {
+                group.help();
+            }
+            let failed = group.wait().await;
+            if let (Some(clock), Some(t0)) = (state.decompress_clock.as_deref_mut(), start) {
+                *clock += t0.elapsed();
+            }
+            // Batches the workers could not decode get the inline path's
+            // evict-and-reread retries.
+            let mut offloaded: Vec<_> = offloaded.into_iter().map(Some).collect();
+            for task in failed {
+                let (batch, retry) = offloaded[task.batch].take().expect("a batch fails once");
+                // SAFETY: `retry` was stored with the batch `task.dst` was
+                // made for, and `wait` returns only batches no worker holds.
+                let dst = unsafe { O::retry(retry, task.dst) };
+                let compressed = match task.encoded {
+                    Encoded::Read(c) => c,
+                    Encoded::Unread { .. } => self.read_batch(reader, batch).await?,
+                };
+                self.decode_batch_here(reader, &compressed, batch, win, dst, false, &mut state)
+                    .await?;
+            }
+        }
+        Ok(clamped)
+    }
+
+    async fn read_batch<R: FileReader>(
+        &self,
+        reader: &R,
+        batch: BatchSpan,
+    ) -> Result<PooledBuffer> {
+        let mut compressed = PooledBuffer::take(batch.len);
+        read_exact(reader, self.file.as_ref(), batch.begin, &mut compressed).await?;
+        Ok(compressed)
+    }
+
+    /// Decode one batch on this thread. Output for a registered buffer is
+    /// decoded into staging memory a batch at a time and copied in, which
+    /// keeps the staging memory small and in cache.
+    #[allow(clippy::too_many_arguments)]
+    async fn decode_batch_here<R: FileReader, O: PreadOutput>(
+        &self,
+        reader: &R,
+        compressed: &[u8],
+        batch: BatchSpan,
+        win: PreadWindow,
+        mut dst: O,
+        whole_blocks: bool,
+        state: &mut DecodeState<'_>,
+    ) -> Result<()> {
+        if let Some(mem) = dst.as_mem() {
+            return self
+                .decode_batch_to_mem(reader, compressed, batch, win, mem, whole_blocks, state)
+                .await;
+        }
+        let len = dst.len();
+        let mut scratch = THREAD_SCRATCH.take();
+        if scratch.staging.len() < len {
+            scratch.staging.resize(len, 0);
+        }
+        self.decode_batch_to_mem(
+            reader,
+            compressed,
+            batch,
+            win,
+            &mut scratch.staging[..len],
+            whole_blocks,
+            state,
+        )
+        .await?;
+        dst.copy_from(&scratch.staging[..len])?;
+        scratch.trim();
+        THREAD_SCRATCH.set(scratch);
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn decode_batch_to_mem<R: FileReader>(
+        &self,
+        reader: &R,
+        compressed: &[u8],
+        batch: BatchSpan,
+        win: PreadWindow,
+        mem: &mut [u8],
+        whole_blocks: bool,
+        state: &mut DecodeState<'_>,
+    ) -> Result<()> {
+        // Any failure of the whole-block decode falls through to the
+        // per-block loop, which retries.
+        if whole_blocks
+            && self.decompress_whole_blocks(
+                compressed,
+                batch.begin,
+                batch.begin_idx..batch.end_idx,
+                mem,
+                state.decompress_clock.as_deref_mut(),
+            )?
+        {
+            return Ok(());
+        }
+        self.decode_batch_inline(reader, compressed, batch, win, mem, state)
+            .await?;
+        Ok(())
     }
 }
 
@@ -1818,6 +2225,23 @@ impl VirtualFile for ZFileRO {
         dst: &'a mut [u8],
     ) -> LocalBoxFuture<'a, Result<usize>> {
         Box::pin(async move { self.pread_with_ctx(ctx, dst, offset).await })
+    }
+
+    /// Decodes batch by batch and copies each batch into the request,
+    /// instead of staging the whole request in bounce memory.
+    #[cfg(feature = "io-uring")]
+    fn read_registered_with_ctx<'a>(
+        &'a self,
+        ctx: IoCtx<'a>,
+        offset: u64,
+        dst: RegisteredBuf<'a>,
+    ) -> LocalBoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            let len = dst.len();
+            let n = self.pread_generic(&CtxRead { ctx }, dst, offset).await?;
+            ensure!(n == len, "short read at {offset}: expect {len}, got {n}");
+            Ok(())
+        })
     }
 }
 
@@ -4794,16 +5218,28 @@ mod tests {
         }
     );
 
+    /// The process-wide decompression pool, configured for one test at a
+    /// time and switched off again when dropped.
+    struct TestPool(#[allow(dead_code)] tokio::sync::MutexGuard<'static, ()>);
+
+    impl TestPool {
+        async fn with_workers(workers: usize) -> Self {
+            static TURN: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+            let turn = TURN.lock().await;
+            configure_decompress_workers(workers);
+            Self(turn)
+        }
+    }
+
+    impl Drop for TestPool {
+        fn drop(&mut self) {
+            configure_decompress_workers(0);
+        }
+    }
+
     #[tokio::test(flavor = "current_thread")]
     async fn decompress_pool_offloads_large_and_inline_small_reads_accurately() {
-        struct ResetPool;
-        impl Drop for ResetPool {
-            fn drop(&mut self) {
-                configure_decompress_workers(0);
-            }
-        }
-        let _reset = ResetPool;
-        configure_decompress_workers(2);
+        let _pool = TestPool::with_workers(2).await;
 
         let raw_len = 512 * 1024;
         let raw_data = sample_data(raw_len);
@@ -4869,5 +5305,504 @@ mod tests {
             .expect("post-cancel offloaded read");
         assert_eq!(got, verify.len());
         assert_eq!(&verify[..], &raw_data[128 * 1024..256 * 1024]);
+    }
+
+    /// LZ4 that counts the blocks decoded on pool workers and on other
+    /// threads.
+    struct ThreadCountingLz4 {
+        inner: Box<dyn Compressor>,
+        on_workers: Arc<AtomicUsize>,
+        elsewhere: Arc<AtomicUsize>,
+        /// Decode slowly off the workers, so that they get to queued work
+        /// before a helping thread has done all of it.
+        slow_elsewhere: Arc<AtomicBool>,
+    }
+
+    impl Compressor for ThreadCountingLz4 {
+        fn max_dst_size(&self) -> usize {
+            self.inner.max_dst_size()
+        }
+
+        fn src_block_size(&self) -> usize {
+            self.inner.src_block_size()
+        }
+
+        fn compress(&mut self, src: &[u8], dst: &mut [u8]) -> Result<usize> {
+            self.inner.compress(src, dst)
+        }
+
+        fn decompress(&self, src: &[u8], dst: &mut [u8]) -> Result<usize> {
+            let on_worker = std::thread::current()
+                .name()
+                .is_some_and(|name| name.starts_with("obd-decomp-"));
+            if on_worker {
+                &self.on_workers
+            } else {
+                if self.slow_elsewhere.load(Ordering::Relaxed) {
+                    std::thread::sleep(Duration::from_micros(200));
+                }
+                &self.elsewhere
+            }
+            .fetch_add(1, Ordering::Relaxed);
+            self.inner.decompress(src, dst)
+        }
+    }
+
+    /// Yields before every read, so concurrent preads overlap, and flips the
+    /// byte at `corrupt_at` in the next read that covers it.
+    struct YieldingFile {
+        inner: Arc<CountingMemoryFile>,
+        corrupt_at: AtomicU64,
+    }
+
+    #[async_trait::async_trait]
+    impl VirtualFile for YieldingFile {
+        async fn read_at(&self, offset: u64, len: usize) -> Result<Bytes> {
+            let mut buf = vec![0u8; len];
+            let n = self.read_at_into(offset, &mut buf).await?;
+            buf.truncate(n);
+            Ok(Bytes::from(buf))
+        }
+
+        async fn read_at_into(&self, offset: u64, dst: &mut [u8]) -> Result<usize> {
+            tokio::task::yield_now().await;
+            let n = self.inner.read_at_into(offset, dst).await?;
+            let at = self.corrupt_at.load(Ordering::SeqCst);
+            if (offset..offset + n as u64).contains(&at) {
+                self.corrupt_at.store(u64::MAX, Ordering::SeqCst);
+                dst[(at - offset) as usize] ^= 0xff;
+            }
+            Ok(n)
+        }
+
+        async fn write_at(&self, _offset: u64, _data: &[u8]) -> Result<usize> {
+            bail!("read-only test file")
+        }
+
+        async fn size(&self) -> Result<u64> {
+            self.inner.size().await
+        }
+    }
+
+    /// [`DirectRead`] for a caller that stays on its thread, as the ublk
+    /// queue's `CtxRead` does.
+    struct ThreadBoundRead;
+
+    impl FileReader for ThreadBoundRead {
+        fn read<'a>(
+            &'a self,
+            file: &'a dyn VirtualFile,
+            offset: u64,
+            dst: &'a mut [u8],
+        ) -> impl std::future::Future<Output = Result<usize>> + 'a {
+            file.read_at_into(offset, dst)
+        }
+
+        fn read_bytes<'a>(
+            &'a self,
+            file: &'a dyn VirtualFile,
+            offset: u64,
+            len: usize,
+        ) -> impl std::future::Future<Output = Result<Bytes>> + 'a {
+            file.read_at(offset, len)
+        }
+
+        fn thread_bound(&self) -> bool {
+            true
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn decompress_pool_takes_overlapping_preads_and_helps_a_large_lone_one() {
+        let _pool = TestPool::with_workers(2).await;
+
+        // Half of every block is zeroes, so a 64 KiB batch holds about 30
+        // blocks: enough to offload, and a 1 MiB read spans several batches.
+        let raw_len = 1024 * 1024;
+        let mut raw_data = sample_data(raw_len);
+        for block in raw_data.chunks_mut(4096) {
+            block[..2048].fill(0);
+        }
+        let src = Arc::new(CountingMemoryFile::new(raw_data.clone()));
+        let compressed = Arc::new(CountingMemoryFile::new(Vec::new()));
+        let opt = CompressOptions::new(CompressOptions::LZ4, 4096, 1);
+        zfile_compress(src, compressed.clone(), &CompressArgs::new(opt))
+            .await
+            .expect("compress fixture");
+        let file = Arc::new(YieldingFile {
+            inner: compressed,
+            corrupt_at: AtomicU64::new(u64::MAX),
+        });
+        let mut reader = zfile_open_ro(file.clone(), true).await.expect("open zfile");
+        let on_workers = Arc::new(AtomicUsize::new(0));
+        let elsewhere = Arc::new(AtomicUsize::new(0));
+        let slow_elsewhere = Arc::new(AtomicBool::new(false));
+        reader.compressor = Arc::new(ThreadCountingLz4 {
+            inner: lz4_compressor(),
+            on_workers: on_workers.clone(),
+            elsewhere: elsewhere.clone(),
+            slow_elsewhere: slow_elsewhere.clone(),
+        });
+        let (begin, end) = (1234, raw_len - 5678);
+        let mut out = vec![0u8; end - begin];
+
+        // 1. A pread that may move between threads hands every batch that is
+        //    large enough to the pool.
+        let n = reader
+            .pread(&mut out, begin as u64)
+            .await
+            .expect("offloaded read");
+        assert_eq!(n, out.len());
+        assert_eq!(&out[..], &raw_data[begin..end]);
+        assert!(on_workers.swap(0, Ordering::Relaxed) > 200);
+
+        // 2. A small pread alone on its thread decodes everything itself.
+        let small = LONE_OFFLOAD_MIN_BYTES - 4096;
+        out.fill(0);
+        elsewhere.store(0, Ordering::Relaxed);
+        let (res, _) = reader
+            .pread_observed(&ThreadBoundRead, &mut out[..small], begin as u64, false)
+            .await;
+        assert_eq!(res.expect("small lone read"), small);
+        assert_eq!(&out[..small], &raw_data[begin..begin + small]);
+        assert_eq!(on_workers.load(Ordering::Relaxed), 0);
+        assert!(elsewhere.swap(0, Ordering::Relaxed) > 100);
+
+        //    A large one shares its batches with the pool: its thread
+        //    decodes the last batch and whatever the workers have not taken.
+        out.fill(0);
+        slow_elsewhere.store(true, Ordering::Relaxed);
+        let (res, _) = reader
+            .pread_observed(&ThreadBoundRead, &mut out[..], begin as u64, false)
+            .await;
+        slow_elsewhere.store(false, Ordering::Relaxed);
+        assert_eq!(res.expect("large lone read"), out.len());
+        assert_eq!(&out[..], &raw_data[begin..end]);
+        let (pooled, here) = (
+            on_workers.swap(0, Ordering::Relaxed),
+            elsewhere.load(Ordering::Relaxed),
+        );
+        assert!(pooled > 0 && here > 0, "pooled={pooled}, here={here}");
+        assert!(pooled + here > 200);
+
+        // 3. Two such preads in flight at once use the pool.
+        let half = raw_len / 2;
+        let (mut first, mut second) = (vec![0u8; half], vec![0u8; half]);
+        let ((res1, _), (res2, _)) = tokio::join!(
+            reader.pread_observed(&ThreadBoundRead, &mut first[..], 0, false),
+            reader.pread_observed(&ThreadBoundRead, &mut second[..], half as u64, false),
+        );
+        assert_eq!(res1.expect("first overlapping read"), half);
+        assert_eq!(res2.expect("second overlapping read"), half);
+        assert_eq!(&first[..], &raw_data[..half]);
+        assert_eq!(&second[..], &raw_data[half..]);
+        assert!(on_workers.swap(0, Ordering::Relaxed) > 0);
+
+        // 4. A batch that arrives corrupted fails on its worker and is
+        //    decoded inline, after the bad block is read again.
+        let (block_begin, _) = reader
+            .compressed_block_extent(half as u64)
+            .expect("block extent");
+        file.corrupt_at.store(block_begin + 10, Ordering::SeqCst);
+        out.fill(0);
+        let (res, observation) = reader
+            .pread_observed(&DirectRead, &mut out[..], begin as u64, false)
+            .await;
+        assert_eq!(res.expect("read with a corrupted batch"), out.len());
+        assert_eq!(&out[..], &raw_data[begin..end]);
+        assert_eq!(file.corrupt_at.load(Ordering::SeqCst), u64::MAX);
+        assert_eq!(observation.stats.checksum_retries, 1);
+
+        // 5. Dropping a pread with batches on the pool waits for them
+        //    before its buffer goes away.
+        for _ in 0..8 {
+            let mut scratch = vec![0u8; half];
+            let fut = reader.pread(&mut scratch, 0);
+            tokio::pin!(fut);
+            for _ in 0..3 {
+                let done = std::future::poll_fn(|cx| {
+                    std::task::Poll::Ready(std::future::Future::poll(fut.as_mut(), cx).is_ready())
+                })
+                .await;
+                assert!(!done, "the read finished before it was dropped");
+            }
+        }
+        out.fill(0);
+        let n = reader
+            .pread(&mut out, begin as u64)
+            .await
+            .expect("read after cancellations");
+        assert_eq!(n, out.len());
+        assert_eq!(&out[..], &raw_data[begin..end]);
+    }
+
+    /// A file standing in for a registered buffer: it is filled by `pwrite`,
+    /// from any thread if `remote`.
+    #[cfg(feature = "io-uring")]
+    struct FileBackedBuf {
+        file: std::fs::File,
+        remote: bool,
+        bounce: storage_util::io_ring::BounceBudget,
+    }
+
+    #[cfg(feature = "io-uring")]
+    impl storage_util::io_ring::RegisteredBufCopy for FileBackedBuf {
+        fn copy_in(&self, buf_offset: u64, src: &[u8]) -> std::io::Result<()> {
+            std::os::unix::fs::FileExt::write_all_at(&self.file, src, buf_offset)
+        }
+
+        fn copy_out(&self, buf_offset: u64, dst: &mut [u8]) -> std::io::Result<()> {
+            std::os::unix::fs::FileExt::read_exact_at(&self.file, dst, buf_offset)
+        }
+
+        fn copy_in_file(&self, buf_offset: u64) -> Option<(std::os::fd::RawFd, u64)> {
+            self.remote
+                .then(|| (std::os::fd::AsRawFd::as_raw_fd(&self.file), buf_offset))
+        }
+
+        fn read_bounce(&self) -> &storage_util::io_ring::BounceBudget {
+            &self.bounce
+        }
+
+        fn write_bounce(&self) -> &storage_util::io_ring::BounceBudget {
+            &self.bounce
+        }
+    }
+
+    #[cfg(feature = "io-uring")]
+    #[tokio::test(flavor = "current_thread")]
+    async fn pread_fills_a_registered_buffer_inline_and_from_pool_workers() {
+        use storage_util::io_ring::RegisteredBufCopy;
+
+        let _pool = TestPool::with_workers(2).await;
+
+        // Compressible, as in the test above, so batches are offloaded.
+        let raw_len = 1024 * 1024;
+        let mut raw_data = sample_data(raw_len);
+        for block in raw_data.chunks_mut(4096) {
+            block[..2048].fill(0);
+        }
+        let src = Arc::new(CountingMemoryFile::new(raw_data.clone()));
+        let compressed = Arc::new(CountingMemoryFile::new(Vec::new()));
+        let opt = CompressOptions::new(CompressOptions::LZ4, 4096, 1);
+        zfile_compress(src, compressed.clone(), &CompressArgs::new(opt))
+            .await
+            .expect("compress fixture");
+        let file = Arc::new(YieldingFile {
+            inner: compressed,
+            corrupt_at: AtomicU64::new(u64::MAX),
+        });
+        let mut reader = zfile_open_ro(file.clone(), true).await.expect("open zfile");
+        let on_workers = Arc::new(AtomicUsize::new(0));
+        let elsewhere = Arc::new(AtomicUsize::new(0));
+        let slow_elsewhere = Arc::new(AtomicBool::new(false));
+        reader.compressor = Arc::new(ThreadCountingLz4 {
+            inner: lz4_compressor(),
+            on_workers: on_workers.clone(),
+            elsewhere: elsewhere.clone(),
+            slow_elsewhere: slow_elsewhere.clone(),
+        });
+        let (begin, end) = (1234, raw_len - 5678);
+        // The request starts 4096 bytes into the registered buffer.
+        let window = 4096;
+        let read_back = |buf: &FileBackedBuf| {
+            let mut out = vec![0u8; end - begin];
+            buf.copy_out(window as u64, &mut out).expect("read back");
+            out
+        };
+        let new_buf = |remote| FileBackedBuf {
+            file: tempfile::tempfile().expect("backing file"),
+            remote,
+            bounce: storage_util::io_ring::BounceBudget::new(1),
+        };
+
+        // 1. Workers decode into their own memory and copy into the buffer.
+        let buf = new_buf(true);
+        let dst = RegisteredBuf::new(0, window + end - begin, &buf).slice(window, end - begin);
+        let (res, _) = reader
+            .pread_observed(&DirectRead, dst, begin as u64, false)
+            .await;
+        assert_eq!(res.expect("read through workers"), end - begin);
+        assert_eq!(read_back(&buf), &raw_data[begin..end]);
+        assert!(on_workers.swap(0, Ordering::Relaxed) > 200);
+
+        // 2. A batch that arrives corrupted is retried inline, into the
+        //    same range of the buffer.
+        let (block_begin, _) = reader
+            .compressed_block_extent((raw_len / 2) as u64)
+            .expect("block extent");
+        file.corrupt_at.store(block_begin + 10, Ordering::SeqCst);
+        let buf = new_buf(true);
+        let dst = RegisteredBuf::new(0, window + end - begin, &buf).slice(window, end - begin);
+        let (res, observation) = reader
+            .pread_observed(&DirectRead, dst, begin as u64, false)
+            .await;
+        assert_eq!(res.expect("read with a corrupted batch"), end - begin);
+        assert_eq!(read_back(&buf), &raw_data[begin..end]);
+        assert_eq!(observation.stats.checksum_retries, 1);
+        on_workers.store(0, Ordering::Relaxed);
+
+        // 3. A buffer only its owner's thread can reach is filled inline,
+        //    a batch at a time.
+        let buf = new_buf(false);
+        let dst = RegisteredBuf::new(0, window + end - begin, &buf).slice(window, end - begin);
+        let (res, _) = reader
+            .pread_observed(&DirectRead, dst, begin as u64, false)
+            .await;
+        assert_eq!(res.expect("inline read"), end - begin);
+        assert_eq!(read_back(&buf), &raw_data[begin..end]);
+        assert_eq!(on_workers.load(Ordering::Relaxed), 0);
+
+        // 4. So is a small pread that is alone on its thread.
+        let small = LONE_OFFLOAD_MIN_BYTES - 4096;
+        let buf = new_buf(true);
+        let dst = RegisteredBuf::new(0, window + small, &buf).slice(window, small);
+        let (res, _) = reader
+            .pread_observed(&ThreadBoundRead, dst, begin as u64, false)
+            .await;
+        assert_eq!(res.expect("small lone read"), small);
+        let mut filled = vec![0u8; small];
+        buf.copy_out(window as u64, &mut filled).expect("read back");
+        assert_eq!(filled, &raw_data[begin..begin + small]);
+        assert_eq!(on_workers.load(Ordering::Relaxed), 0);
+
+        // 5. A large one is filled by its thread and the workers together.
+        let buf = new_buf(true);
+        let dst = RegisteredBuf::new(0, window + end - begin, &buf).slice(window, end - begin);
+        elsewhere.store(0, Ordering::Relaxed);
+        slow_elsewhere.store(true, Ordering::Relaxed);
+        let (res, _) = reader
+            .pread_observed(&ThreadBoundRead, dst, begin as u64, false)
+            .await;
+        slow_elsewhere.store(false, Ordering::Relaxed);
+        assert_eq!(res.expect("large lone read"), end - begin);
+        assert_eq!(read_back(&buf), &raw_data[begin..end]);
+        assert!(on_workers.load(Ordering::Relaxed) > 0);
+        assert!(elsewhere.load(Ordering::Relaxed) > 0);
+    }
+
+    /// Workers read the batches of a buffered local file themselves, and a
+    /// thread helping them takes only what the page cache holds.
+    #[tokio::test(flavor = "current_thread")]
+    async fn decompress_pool_workers_read_a_local_file_themselves() {
+        let _pool = TestPool::with_workers(2).await;
+
+        let raw_len = 1024 * 1024;
+        let mut raw_data = sample_data(raw_len);
+        for block in raw_data.chunks_mut(4096) {
+            block[..2048].fill(0);
+        }
+        let (begin, end) = (1234, raw_len - 5678);
+        let mut out = vec![0u8; end - begin];
+        // With and without a CRC after every block.
+        for verify in [1, 0] {
+            let tmp = NamedTempFile::new().expect("temp file");
+            let src = Arc::new(CountingMemoryFile::new(raw_data.clone()));
+            let dst: Arc<dyn VirtualFile> = Arc::new(LocalFile::new(tmp.path()).expect("create"));
+            let opt = CompressOptions::new(CompressOptions::LZ4, 4096, verify);
+            zfile_compress(src, dst, &CompressArgs::new(opt))
+                .await
+                .expect("compress fixture");
+            let local: Arc<dyn VirtualFile> =
+                Arc::new(LocalFile::open_ro(tmp.path()).expect("reopen"));
+            let mut reader = zfile_open_ro(local, true).await.expect("open zfile");
+            let on_workers = Arc::new(AtomicUsize::new(0));
+            let elsewhere = Arc::new(AtomicUsize::new(0));
+            let slow_elsewhere = Arc::new(AtomicBool::new(false));
+            reader.compressor = Arc::new(ThreadCountingLz4 {
+                inner: lz4_compressor(),
+                on_workers: on_workers.clone(),
+                elsewhere: elsewhere.clone(),
+                slow_elsewhere: slow_elsewhere.clone(),
+            });
+
+            // 1. Every batch large enough goes to the workers, unread.
+            let (res, observation) = reader
+                .pread_observed(&DirectRead, &mut out[..], begin as u64, false)
+                .await;
+            assert_eq!(res.expect("read through workers"), out.len());
+            assert_eq!(&out[..], &raw_data[begin..end]);
+            assert!(on_workers.swap(0, Ordering::Relaxed) > 200);
+            assert!(elsewhere.swap(0, Ordering::Relaxed) < OFFLOAD_MIN_BLOCKS_LZ4);
+            assert!(observation.stats.read_batches > 4);
+
+            // 2. A large pread alone on its thread helps them.
+            out.fill(0);
+            slow_elsewhere.store(true, Ordering::Relaxed);
+            let (res, _) = reader
+                .pread_observed(&ThreadBoundRead, &mut out[..], begin as u64, false)
+                .await;
+            slow_elsewhere.store(false, Ordering::Relaxed);
+            assert_eq!(res.expect("large lone read"), out.len());
+            assert_eq!(&out[..], &raw_data[begin..end]);
+            assert!(on_workers.swap(0, Ordering::Relaxed) > 0);
+            assert!(elsewhere.swap(0, Ordering::Relaxed) > 0);
+
+            // 3. Damage on disk is not decoded into the output: a worker
+            //    rejects the block, and so do the inline retries.
+            if verify == 1 {
+                let (block_begin, block_len) = reader
+                    .compressed_block_extent((raw_len / 2) as u64)
+                    .expect("block extent");
+                let file = std::fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(tmp.path())
+                    .expect("open for damage");
+                let at = block_begin + block_len / 2;
+                let mut byte = [0u8];
+                std::os::unix::fs::FileExt::read_exact_at(&file, &mut byte, at).expect("read");
+                byte[0] ^= 0xff;
+                std::os::unix::fs::FileExt::write_all_at(&file, &byte, at).expect("damage");
+                let (res, observation) = reader
+                    .pread_observed(&DirectRead, &mut out[..], begin as u64, false)
+                    .await;
+                let err = res.expect_err("damaged block").to_string();
+                assert!(err.contains("checksum verification failed"), "{err}");
+                assert_eq!(observation.stats.checksum_retries, 3);
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn decompress_pool_wakes_a_worker_for_a_batch_help_puts_back() {
+        let _pool = TestPool::with_workers(1).await;
+        let pool = active_decompress_pool().expect("pool");
+        // Let the worker find the queue empty and go to sleep.
+        std::thread::sleep(Duration::from_millis(50));
+
+        // A batch left in the queue with no worker woken, as when the
+        // workers emptied the queue while `help` held its last batch. It
+        // is past the end of the file, so it is never in the page cache
+        // and `help` puts it back for a worker.
+        let tmp = NamedTempFile::new().expect("temp file");
+        let file = LocalFile::open_ro(tmp.path()).expect("open");
+        let mut out = vec![0u8; 4096];
+        let group: DecodeGroup<&mut [u8]> =
+            DecodeGroup::new(Arc::clone(&pool), lz4_compressor().into(), 4096, false);
+        group.done.state.lock().pending += 1;
+        pool.shared.0.lock().0.push_back((
+            Arc::clone(&group.done),
+            DecodeTask {
+                batch: 0,
+                encoded: Encoded::Unread {
+                    file,
+                    offset: 0,
+                    len: out.len(),
+                },
+                specs: Vec::new(),
+                dst: DecodeDst::Mem(SendMutPtr(out.as_mut_ptr()), out.len()),
+            },
+        ));
+
+        group.help();
+        let waited = tokio::time::timeout(Duration::from_secs(10), group.wait()).await;
+        // Wake the worker either way, so that a failure is reported instead
+        // of `group` blocking forever when it drops.
+        pool.shared.1.notify_all();
+        let failed = waited.expect("a worker takes the batch help put back");
+        // The worker cannot read past the end either, so the batch comes
+        // back for the inline retries.
+        assert_eq!(failed.len(), 1);
     }
 }

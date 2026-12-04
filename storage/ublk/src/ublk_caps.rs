@@ -29,6 +29,17 @@ pub const UBLK_F_UPDATE_SIZE: u64 = 1 << 10;
 pub const USER_RECOVERY_FLAGS: u64 =
     (ublk_sys::UBLK_F_USER_RECOVERY | ublk_sys::UBLK_F_USER_RECOVERY_REISSUE) as u64;
 
+/// Feature flags of a zero-copy device.
+///
+/// `UBLK_F_AUTO_BUF_REG` (Linux 6.16) has the kernel register each request's
+/// pages as an io_uring fixed buffer, so file I/O goes straight to and from
+/// the request. `UBLK_F_USER_COPY` covers the rest: data that has to pass
+/// through userspace is copied with `pread`/`pwrite` on the char device.
+///
+/// A zero-copy device needs both bits in `UVMUblkCtrl::get_features`.
+pub const ZERO_COPY_FLAGS: u64 =
+    (ublk_sys::UBLK_F_AUTO_BUF_REG | ublk_sys::UBLK_F_USER_COPY) as u64;
+
 #[cfg(test)]
 mod tests {
     use super::*;

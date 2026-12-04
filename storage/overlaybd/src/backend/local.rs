@@ -13,7 +13,9 @@ use std::sync::Arc;
 
 use crate::io::virtual_file::VirtualFile;
 #[cfg(feature = "io-uring")]
-use crate::io::virtual_file::{IoCtx, LocalBoxFuture};
+use crate::io::virtual_file::{
+    read_registered_bounced, write_registered_bounced, IoCtx, LocalBoxFuture, RegisteredBuf,
+};
 use crate::sys;
 #[cfg(feature = "io-uring")]
 use storage_util::io_ring::{self, IoUringSubmitter};
@@ -225,6 +227,29 @@ impl LocalFile {
     /// the async `write_at` path.
     pub fn write_at_sync_pwrite(&self, offset: u64, buf: &[u8]) -> Result<usize> {
         self.inner.write_at_sync_pwrite(offset, buf)
+    }
+
+    /// Fill `dst` from `offset` if the page cache holds all of it, without
+    /// waiting for the disk; see [`sys::read_cached`].
+    pub(crate) fn read_cached(&self, offset: u64, dst: &mut [u8]) -> bool {
+        sys::read_cached(self.inner.file.as_fd(), offset, dst)
+    }
+
+    /// Start reading a range into the page cache without waiting; see
+    /// [`sys::prefetch_page_cache`].
+    ///
+    /// Linux reads at most one readahead window (`read_ahead_kb`, or the
+    /// device's largest request if that is larger) per call, so a longer
+    /// range is asked for a window at a time.
+    pub(crate) fn prefetch(&self, offset: u64, len: u64) {
+        const STEP: u64 = 128 * 1024;
+        let end = offset.saturating_add(len);
+        let mut at = offset;
+        while at < end {
+            let n = STEP.min(end - at);
+            sys::prefetch_page_cache(self.inner.file.as_fd(), at, n);
+            at += n;
+        }
     }
 
     /// Cheap handle clone sharing the underlying file descriptor and state.
@@ -655,6 +680,36 @@ impl VirtualFile for LocalFile {
     }
 
     #[cfg(feature = "io-uring")]
+    fn read_registered_with_ctx<'a>(
+        &'a self,
+        ctx: IoCtx<'a>,
+        offset: u64,
+        dst: RegisteredBuf<'a>,
+    ) -> LocalBoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            let fd = self.inner.file.as_raw_fd();
+            match dst.read_from(ctx.ring(), fd, offset).await {
+                Ok(n) => {
+                    ensure!(
+                        n == dst.len(),
+                        "short read of {} at {offset}: expect {}, got {n}",
+                        self.inner.path.display(),
+                        dst.len()
+                    );
+                    Ok(())
+                }
+                // Direct I/O rejects a request whose offset, length or pages
+                // do not meet the device's alignment; the bounce path aligns.
+                Err(err) if self.inner.direct_io && err.raw_os_error() == Some(libc::EINVAL) => {
+                    read_registered_bounced(self, ctx, offset, dst).await
+                }
+                Err(err) => Err(err)
+                    .with_context(|| format!("read {} at {offset}", self.inner.path.display())),
+            }
+        })
+    }
+
+    #[cfg(feature = "io-uring")]
     fn write_at_with_ctx<'a>(
         &'a self,
         ctx: IoCtx<'a>,
@@ -662,6 +717,40 @@ impl VirtualFile for LocalFile {
         data: &'a [u8],
     ) -> LocalBoxFuture<'a, Result<usize>> {
         Box::pin(self.inner.write_at_via(ctx.ring(), offset, data))
+    }
+
+    #[cfg(feature = "io-uring")]
+    fn write_registered_with_ctx<'a>(
+        &'a self,
+        ctx: IoCtx<'a>,
+        offset: u64,
+        src: RegisteredBuf<'a>,
+    ) -> LocalBoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            // Small buffered writes are cheaper as a copy plus a synchronous
+            // pwrite than through io_uring; see `write_buffered_at_via`.
+            if !self.inner.direct_io && src.len() <= BUFFERED_PWRITE_FAST_PATH_MAX {
+                return write_registered_bounced(self, ctx, offset, src).await;
+            }
+            let fd = self.inner.file.as_raw_fd();
+            match src.write_to(ctx.ring(), fd, offset).await {
+                Ok(n) => {
+                    ensure!(
+                        n == src.len(),
+                        "short write of {} at {offset}: expect {}, wrote {n}",
+                        self.inner.path.display(),
+                        src.len()
+                    );
+                    Ok(())
+                }
+                // As for reads: direct I/O rejects misaligned requests.
+                Err(err) if self.inner.direct_io && err.raw_os_error() == Some(libc::EINVAL) => {
+                    write_registered_bounced(self, ctx, offset, src).await
+                }
+                Err(err) => Err(err)
+                    .with_context(|| format!("write {} at {offset}", self.inner.path.display())),
+            }
+        })
     }
 
     #[cfg(feature = "io-uring")]

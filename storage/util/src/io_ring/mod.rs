@@ -3,9 +3,13 @@ use std::future::Future;
 use std::os::fd::RawFd;
 use std::pin::Pin;
 
+mod registered_buf;
 mod uring;
 mod worker;
 
+pub use registered_buf::{
+    BounceBudget, BounceBuf, RegisteredBuf, RegisteredBufCopy, RegisteredBufWriter,
+};
 use uring::AsyncIoRingSQE;
 pub use uring::{AsyncIoRing, AsyncIoRingBuilder, RingFuture};
 pub use worker::{spawn_io_ring_worker, IoRingHandle, IoRingWorker, RegisterableBuf, URING};

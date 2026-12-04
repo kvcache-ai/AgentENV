@@ -12,7 +12,7 @@ use uuid::Uuid;
 use crate::io::vfile_io::CtxRead;
 use crate::io::vfile_io::{read_exact, DirectRead, FileReader};
 #[cfg(feature = "io-uring")]
-use crate::io::virtual_file::{IoCtx, LocalBoxFuture};
+use crate::io::virtual_file::{IoCtx, LocalBoxFuture, RegisteredBuf};
 use crate::io::virtual_file::{VirtualFile, VirtualFileWriter};
 use crate::lsmt::index::{LogIndex, ReadOnlyIndex, Segment, SegmentMapping};
 use storage_util::CompactWriter;
@@ -469,6 +469,30 @@ impl VirtualFile for LSMTReadOnlyFile {
                 return Ok(0);
             }
             self.read_internal_into_with_ctx(ctx, offset, dst).await
+        })
+    }
+
+    #[cfg(feature = "io-uring")]
+    fn read_registered_with_ctx<'a>(
+        &'a self,
+        ctx: IoCtx<'a>,
+        offset: u64,
+        dst: RegisteredBuf<'a>,
+    ) -> LocalBoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            check_alignment(offset, dst.len())?;
+            let end = offset.saturating_add(dst.len() as u64);
+            ensure!(
+                end <= self.virtual_size,
+                "read past virtual size: {end} > {}",
+                self.virtual_size
+            );
+            let begin_blk = offset / ALIGNMENT;
+            let count_blk = u32::try_from(dst.len() / ALIGNMENT_USIZE).context("read too large")?;
+            let mut mappings: Vec<SegmentMapping> = Vec::new();
+            self.index
+                .lookup(Segment::new(begin_blk, count_blk), &mut mappings);
+            read_mappings_registered(&self.layers, mappings, begin_blk, ctx, dst).await
         })
     }
 }

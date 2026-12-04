@@ -18,9 +18,9 @@
 //!
 //! [`AsyncIoRing`]: storage_util::io_ring::AsyncIoRing
 
-#[cfg(feature = "io-uring")]
-use crate::io::virtual_file::IoCtx;
 use crate::io::virtual_file::VirtualFile;
+#[cfg(feature = "io-uring")]
+use crate::io::virtual_file::{IoCtx, RegisteredBuf};
 use anyhow::{bail, Context, Result};
 use bytes::Bytes;
 use std::future::Future;
@@ -45,6 +45,12 @@ pub trait FileReader {
         offset: u64,
         len: usize,
     ) -> impl Future<Output = Result<Bytes>> + 'a;
+
+    /// Whether a future reading through this reader stays on the thread
+    /// that created it until it completes or is dropped.
+    fn thread_bound(&self) -> bool {
+        false
+    }
 }
 
 /// Writes bytes into a [`VirtualFile`]. Mirrors [`FileReader`] for the write
@@ -56,6 +62,16 @@ pub trait FileWriter {
         offset: u64,
         data: &'a [u8],
     ) -> impl Future<Output = Result<usize>> + 'a;
+
+    /// Write all of the registered buffer `src`, which only a context-aware
+    /// writer can do.
+    #[cfg(feature = "io-uring")]
+    fn write_registered<'a>(
+        &'a self,
+        file: &'a dyn VirtualFile,
+        offset: u64,
+        src: RegisteredBuf<'a>,
+    ) -> impl Future<Output = Result<()>> + 'a;
 }
 
 /// Direct read strategy — dispatches to [`VirtualFile::read_at_into`].
@@ -109,6 +125,11 @@ impl<'c> FileReader for CtxRead<'c> {
     ) -> impl Future<Output = Result<Bytes>> + 'a {
         file.read_at_with_ctx(self.ctx, offset, len)
     }
+
+    /// The [`IoCtx`] borrows a ring that never leaves its thread.
+    fn thread_bound(&self) -> bool {
+        true
+    }
 }
 
 /// Direct write strategy — dispatches to [`VirtualFile::write_at`].
@@ -122,6 +143,18 @@ impl FileWriter for DirectWrite {
         data: &'a [u8],
     ) -> impl Future<Output = Result<usize>> + 'a {
         file.write_at(offset, data)
+    }
+
+    #[cfg(feature = "io-uring")]
+    fn write_registered<'a>(
+        &'a self,
+        _file: &'a dyn VirtualFile,
+        _offset: u64,
+        _src: RegisteredBuf<'a>,
+    ) -> impl Future<Output = Result<()>> + 'a {
+        std::future::ready(Err(anyhow::anyhow!(
+            "writing a registered buffer needs an io_uring context"
+        )))
     }
 }
 
@@ -141,6 +174,15 @@ impl<'c> FileWriter for CtxWrite<'c> {
         data: &'a [u8],
     ) -> impl Future<Output = Result<usize>> + 'a {
         file.write_at_with_ctx(self.ctx, offset, data)
+    }
+
+    fn write_registered<'a>(
+        &'a self,
+        file: &'a dyn VirtualFile,
+        offset: u64,
+        src: RegisteredBuf<'a>,
+    ) -> impl Future<Output = Result<()>> + 'a {
+        file.write_registered_with_ctx(self.ctx, offset, src)
     }
 }
 
