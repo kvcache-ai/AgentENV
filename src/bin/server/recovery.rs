@@ -60,7 +60,9 @@ pub(super) async fn cleanup_previous_runtime(
             }
         }
         remove_stale_directories(work, |name| {
-            name.starts_with("agentenv-fc-") || name.starts_with("agentenv-sandboxes-")
+            name.starts_with("agentenv-fc-")
+                || name.starts_with("agentenv-qemu-")
+                || name.starts_with("agentenv-sandboxes-")
         })
     })
     .await

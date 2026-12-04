@@ -28,7 +28,7 @@ use tempfile::NamedTempFile;
 const FIRECRACKER_DIRTY_PAGE_SIZE: u64 = 4096;
 const SPARSE_MEMORY_WRITE_CHUNK_SIZE: usize = 4 * 1024 * 1024;
 
-pub(super) async fn save_paused_memory(
+pub(crate) async fn save_paused_memory(
     pid: Pid,
     dirty: &DirtyMemoryRanges,
     base_image_config_path: Option<&Path>,

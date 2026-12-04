@@ -592,6 +592,7 @@ where
                 image_configs,
             } => {
                 let mut build_spec = *build_spec;
+                let backend = build_spec.backend;
                 build_spec.extra_drives.extend(launch_extra_drives);
                 let resources = build_spec.resources;
                 let context = build_spec.context.clone();
@@ -615,6 +616,7 @@ where
                 };
 
                 let transitional_metadata = SandboxMetadata {
+                    backend,
                     id: sandbox_id,
                     template_builder,
                     snapshot_id: image_ref,
@@ -733,6 +735,9 @@ where
         new_timeout: NewTimeout,
     ) -> Result<Vec<SandboxForkOutcome>> {
         self.ensure_accepting_lifecycle_operations()?;
+
+        self.require_snapshot_backend(source_sandbox_id, "fork")
+            .await?;
         info!("forking sandboxes");
 
         let source_handle = {
@@ -954,6 +959,18 @@ where
                 "failed fork {sandbox_id} teardown failed: {error:#}"
             ))
         });
+    }
+
+    async fn require_snapshot_backend(&self, id: SandboxId, operation: &'static str) -> Result<()> {
+        let metadata = self
+            .store
+            .get(&id)
+            .await?
+            .ok_or(OrchestratorError::SandboxNotFound(id))?;
+        if metadata.backend == crate::sandbox::SandboxBackendKind::Qemu {
+            return Err(OrchestratorError::UnsupportedBackendOperation { operation });
+        }
+        Ok(())
     }
 
     /// Retrieves the metadata for a sandbox by its ID.
@@ -2083,6 +2100,8 @@ where
         placement: crate::snapshot::SnapshotPlacement,
     ) -> Result<SnapshotCaptureResult> {
         info!("capturing sandbox snapshot");
+        self.require_snapshot_backend(sandbox_id, "snapshot")
+            .await?;
         let handle = self.begin_snapshot_operation(sandbox_id).await?;
         let result = {
             let mut sandbox = handle.lock().await;
@@ -2198,6 +2217,34 @@ where
             .await?;
 
         Ok(())
+    }
+
+    /// VNC socket of a running sandbox's graphical console; `None` when its
+    /// backend exports none.
+    pub async fn vnc_socket(&self, sandbox_id: SandboxId) -> Result<Option<std::path::PathBuf>> {
+        let metadata = self
+            .store
+            .get(&sandbox_id)
+            .await?
+            .ok_or(OrchestratorError::SandboxNotFound(sandbox_id))?;
+        if metadata.state != SandboxState::Running || metadata.template_builder {
+            return Err(OrchestratorError::InvalidSandboxState {
+                sandbox_id,
+                state: metadata.state,
+            });
+        }
+        let sandbox = self
+            .sandboxes
+            .read()
+            .await
+            .get(&sandbox_id)
+            .cloned()
+            .ok_or(OrchestratorError::InvalidSandboxState {
+                sandbox_id,
+                state: metadata.state,
+            })?;
+        let socket = sandbox.lock().await.vnc_socket();
+        Ok(socket)
     }
 
     /// Patch the custom extension params of a running sandbox.

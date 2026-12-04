@@ -1,15 +1,3 @@
-use super::DEFAULT_TIMEOUT_SECS;
-use crate::client::Client;
-use crate::grpc::{build_start_request, pty_envs, StartOpts, Transport};
-use crate::pty::{terminal_size, RawModeGuard};
-use anyhow::Result;
-use clap::Args as ClapArgs;
-use envd::process::{
-    process_event, process_input, process_selector, stream_input_request, ConnectRequest,
-    ConnectResponse, ProcessInput, ProcessSelector, Pty, SendInputRequest, StartResponse,
-    StreamInputRequest, UpdateRequest,
-};
-use futures::{channel::mpsc, Stream, StreamExt};
 use std::io::{Read, Write};
 use std::pin::Pin;
 use std::sync::{
@@ -17,6 +5,33 @@ use std::sync::{
     Arc,
 };
 use std::time::{Duration, Instant};
+
+use super::DEFAULT_TIMEOUT_SECS;
+use crate::client::{buildkit::bridge, Client};
+use crate::grpc::{build_start_request, pty_envs, StartOpts, Transport};
+use crate::pty::{terminal_size, RawModeGuard};
+use anyhow::{anyhow, bail, ensure, Context, Result};
+use clap::Args as ClapArgs;
+use des::{
+    cipher::{generic_array::GenericArray, BlockEncrypt, KeyInit},
+    Des,
+};
+use envd::process::{
+    process_event, process_input, process_selector, stream_input_request, ConnectRequest,
+    ConnectResponse, ProcessInput, ProcessSelector, Pty, SendInputRequest, StartResponse,
+    StreamInputRequest, UpdateRequest,
+};
+use futures::{channel::mpsc, SinkExt, Stream, StreamExt};
+use tokio::{
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
+    net::TcpListener,
+    task::JoinSet,
+};
+use tokio_tungstenite::{tungstenite::Message, WebSocketStream};
+
+const VNC_RFB_VERSION: &[u8; 12] = b"RFB 003.008\n";
+const SECURITY_NONE: u8 = 1;
+const SECURITY_VNC: u8 = 2;
 
 const EXIT_SANDBOX_PAUSED: i32 = 130;
 const WATCHDOG_INTERVAL: Duration = Duration::from_secs(1);
@@ -49,13 +64,224 @@ const INTERACTIVE_SHELL_DISPATCHER: &str = concat!(
 pub struct Args {
     #[arg(add = crate::commands::completion::add_active_sandbox_candidates())]
     sandbox_id: String,
+    /// Open the graphical console in a VNC viewer (QEMU Windows sandboxes only)
+    #[arg(long)]
+    vnc: bool,
 }
 
 pub fn run(args: Args) -> Result<()> {
     let client = Client::from_env()?;
     let rt = super::tokio_rt()?;
+    if args.vnc {
+        return rt.block_on(open_vnc(&client, &args.sandbox_id));
+    }
     let code = rt.block_on(attach(&client, &args.sandbox_id))?;
     std::process::exit(code);
+}
+
+/// Bridge a local port to the sandbox console, open the system VNC viewer on
+/// it, and keep the sandbox alive until interrupted.
+async fn open_vnc(client: &Client, sandbox_id: &str) -> Result<()> {
+    client.connect_sandbox(sandbox_id, DEFAULT_TIMEOUT_SECS)?;
+    let mut probe = client.open_vnc(sandbox_id).await?;
+    let _ = probe.close(None).await;
+    let password = random_vnc_password()?;
+    let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await?;
+    let port = listener.local_addr()?.port();
+    let url = format!("vnc://:{password}@127.0.0.1:{port}");
+    eprintln!("VNC console of {sandbox_id} at 127.0.0.1:{port} (password {password}); press Ctrl-C to close");
+    let opener = if cfg!(target_os = "macos") {
+        "open"
+    } else {
+        "xdg-open"
+    };
+    match std::process::Command::new(opener).arg(&url).status() {
+        Ok(status) if status.success() => {}
+        Ok(status) => eprintln!("{opener} {url} exited with {status}; connect a viewer manually"),
+        Err(error) => eprintln!("could not run {opener}: {error}; connect a viewer manually"),
+    }
+
+    let keepalive = async {
+        let mut interval = tokio::time::interval(SESSION_KEEPALIVE_INTERVAL);
+        interval.tick().await;
+        loop {
+            interval.tick().await;
+            refresh_session_keepalive(client.clone(), sandbox_id.to_owned()).await;
+        }
+    };
+    tokio::select! {
+        result = vnc_tunnel(client, sandbox_id, listener, &password) => result,
+        () = keepalive => Ok(()),
+        _ = tokio::signal::ctrl_c() => Ok(()),
+    }
+}
+
+/// Serve VNC viewers on `listener`, one console connection per viewer.
+async fn vnc_tunnel(
+    client: &Client,
+    sandbox_id: &str,
+    listener: TcpListener,
+    password: &str,
+) -> Result<()> {
+    let sandbox_id = sandbox_id.to_owned();
+    let mut connections = JoinSet::new();
+    loop {
+        tokio::select! {
+            connection = listener.accept() => {
+                let (mut stream, _) = connection?;
+                stream.set_nodelay(true)?;
+                let client = client.clone();
+                let sandbox_id = sandbox_id.clone();
+                let password = password.to_owned();
+                connections.spawn(async move {
+                    let mut socket = client.open_vnc(&sandbox_id).await?;
+                    let pending = tokio::time::timeout(Duration::from_secs(30), async {
+                        let pending = server_handshake(&mut socket).await?;
+                        viewer_handshake(&mut stream, &password).await?;
+                        Ok::<_, anyhow::Error>(pending)
+                    })
+                    .await
+                    .context("VNC handshake timed out")??;
+                    stream.write_all(&pending).await?;
+                    bridge(stream, socket).await
+                });
+            }
+            Some(result) = connections.join_next() => {
+                if let Err(error) = result? {
+                    eprintln!("VNC connection closed: {error:#}");
+                }
+            }
+        }
+    }
+}
+
+/// A random password for VNC authentication, which uses at most 8 characters.
+fn random_vnc_password() -> Result<String> {
+    let mut bytes = [0u8; 4];
+    getrandom::fill(&mut bytes).map_err(|error| anyhow!("generate VNC password: {error}"))?;
+    Ok(hex(&bytes))
+}
+
+/// Negotiate RFB 3.8 without authentication with the server, up to the
+/// point where it waits for ClientInit. Returns bytes read past that point.
+async fn server_handshake<S>(socket: &mut WebSocketStream<S>) -> Result<Vec<u8>>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let mut buffer = Vec::new();
+    let version = read_message_bytes(socket, &mut buffer, 12).await?;
+    ensure!(
+        version.starts_with(b"RFB 003."),
+        "VNC server sent an invalid version"
+    );
+    socket
+        .send(Message::Binary(VNC_RFB_VERSION.to_vec().into()))
+        .await?;
+    let count = read_message_bytes(socket, &mut buffer, 1).await?[0];
+    if count == 0 {
+        let length = u32::from_be_bytes(
+            read_message_bytes(socket, &mut buffer, 4)
+                .await?
+                .try_into()
+                .unwrap(),
+        );
+        let reason = read_message_bytes(socket, &mut buffer, length as usize).await?;
+        bail!("VNC server refused: {}", String::from_utf8_lossy(&reason));
+    }
+    let types = read_message_bytes(socket, &mut buffer, count.into()).await?;
+    ensure!(
+        types.contains(&SECURITY_NONE),
+        "VNC server requires authentication"
+    );
+    socket
+        .send(Message::Binary(vec![SECURITY_NONE].into()))
+        .await?;
+    let result = read_message_bytes(socket, &mut buffer, 4).await?;
+    ensure!(result == [0; 4], "VNC server rejected the connection");
+    Ok(buffer)
+}
+
+async fn read_message_bytes<S>(
+    socket: &mut WebSocketStream<S>,
+    buffer: &mut Vec<u8>,
+    length: usize,
+) -> Result<Vec<u8>>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    while buffer.len() < length {
+        match socket.next().await.context("VNC server closed")?? {
+            Message::Binary(bytes) => buffer.extend_from_slice(&bytes),
+            Message::Close(_) => bail!("VNC server closed"),
+            Message::Text(_) => bail!("expected binary VNC stream"),
+            _ => {}
+        }
+    }
+    Ok(buffer.drain(..length).collect())
+}
+
+/// Act as an RFB server towards the viewer: offer only VNC authentication
+/// and check its response to a random challenge.
+async fn viewer_handshake<T>(stream: &mut T, password: &str) -> Result<()>
+where
+    T: AsyncRead + AsyncWrite + Unpin,
+{
+    stream.write_all(VNC_RFB_VERSION).await?;
+    let mut version = [0u8; 12];
+    stream.read_exact(&mut version).await?;
+    let minor: u32 = std::str::from_utf8(&version)
+        .ok()
+        .and_then(|v| v.strip_prefix("RFB 003."))
+        .and_then(|v| v.trim_end().parse().ok())
+        .context("VNC viewer sent an invalid version")?;
+    if minor < 7 {
+        // RFB 3.3: the server picks the security type.
+        stream
+            .write_all(&u32::from(SECURITY_VNC).to_be_bytes())
+            .await?;
+    } else {
+        stream.write_all(&[1, SECURITY_VNC]).await?;
+        ensure!(
+            stream.read_u8().await? == SECURITY_VNC,
+            "VNC viewer chose an unsupported security type"
+        );
+    }
+    let mut challenge = [0u8; 16];
+    getrandom::fill(&mut challenge).map_err(|error| anyhow!("generate VNC challenge: {error}"))?;
+    stream.write_all(&challenge).await?;
+    let mut response = [0u8; 16];
+    stream.read_exact(&mut response).await?;
+    if response == vnc_auth_response(password.as_bytes(), challenge) {
+        stream.write_all(&0u32.to_be_bytes()).await?;
+        return Ok(());
+    }
+    stream.write_all(&1u32.to_be_bytes()).await?;
+    if minor >= 8 {
+        let reason = b"wrong VNC password";
+        stream
+            .write_all(&(reason.len() as u32).to_be_bytes())
+            .await?;
+        stream.write_all(reason).await?;
+    }
+    bail!("VNC viewer sent a wrong password")
+}
+
+/// VNC authentication: DES-encrypt the challenge with the password,
+/// NUL-padded to 8 bytes with each byte's bits reversed, as the key.
+fn vnc_auth_response(password: &[u8], mut challenge: [u8; 16]) -> [u8; 16] {
+    let mut key = [0u8; 8];
+    for (slot, byte) in key.iter_mut().zip(password) {
+        *slot = byte.reverse_bits();
+    }
+    let cipher = Des::new(GenericArray::from_slice(&key));
+    for block in challenge.chunks_exact_mut(8) {
+        cipher.encrypt_block(GenericArray::from_mut_slice(block));
+    }
+    challenge
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
 pub(crate) async fn attach(client: &Client, sandbox_id: &str) -> Result<i32> {
@@ -835,6 +1061,7 @@ mod tests {
     use super::*;
     use envd::process::ProcessEvent;
     use futures::stream;
+    use tokio_tungstenite::tungstenite::protocol::Role;
 
     fn start_response(event: process_event::Event) -> StartResponse {
         StartResponse {
@@ -947,5 +1174,97 @@ mod tests {
         assert!(reconnect_in_flight);
         assert!(reconnect_rx.try_recv().is_ok());
         assert!(probe.deadline > Instant::now());
+    }
+    #[test]
+    fn auth_response_matches_reference_des() {
+        // openssl enc -des-ecb -nopad -K 0001020304050607 of "12345678";
+        // the key bytes are the bit-reversed password bytes.
+        let password = [0x00, 0x80, 0x40, 0xc0, 0x20, 0xa0, 0x60, 0xe0];
+        let response = vnc_auth_response(&password, *b"1234567812345678");
+        assert_eq!(hex(&response[..8]), "a811d08843995e4a");
+        assert_eq!(response[..8], response[8..]);
+    }
+
+    async fn run_viewer(minor: u32, password: &str) -> Result<(Vec<u8>, Result<()>)> {
+        let (mut bridge_end, mut viewer) = tokio::io::duplex(1024);
+        let server = tokio::spawn(async move {
+            let result = viewer_handshake(&mut bridge_end, "s3cret").await;
+            drop(bridge_end);
+            result
+        });
+        let mut version = [0u8; 12];
+        viewer.read_exact(&mut version).await?;
+        assert_eq!(&version, VNC_RFB_VERSION);
+        viewer
+            .write_all(format!("RFB 003.{minor:03}\n").as_bytes())
+            .await?;
+        if minor < 7 {
+            assert_eq!(viewer.read_u32().await?, 2);
+        } else {
+            let mut types = [0u8; 2];
+            viewer.read_exact(&mut types).await?;
+            assert_eq!(types, [1, SECURITY_VNC]);
+            viewer.write_u8(SECURITY_VNC).await?;
+        }
+        let mut challenge = [0u8; 16];
+        viewer.read_exact(&mut challenge).await?;
+        viewer
+            .write_all(&vnc_auth_response(password.as_bytes(), challenge))
+            .await?;
+        let mut rest = Vec::new();
+        viewer.read_to_end(&mut rest).await?;
+        Ok((rest, server.await?))
+    }
+
+    #[tokio::test]
+    async fn viewer_handshake_accepts_right_password() -> Result<()> {
+        for minor in [3, 7, 8, 889] {
+            let (rest, result) = run_viewer(minor, "s3cret").await?;
+            result?;
+            assert_eq!(rest, [0, 0, 0, 0], "RFB 3.{minor}");
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn viewer_handshake_rejects_wrong_password() -> Result<()> {
+        let (rest, result) = run_viewer(8, "wrong").await?;
+        assert!(result.is_err());
+        assert_eq!(&rest[..4], &[0, 0, 0, 1]);
+        assert_eq!(&rest[8..], b"wrong VNC password");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn server_handshake_selects_no_authentication() -> Result<()> {
+        let (client, server) = tokio::io::duplex(1024);
+        let mut socket = WebSocketStream::from_raw_socket(client, Role::Client, None).await;
+        let mut server = WebSocketStream::from_raw_socket(server, Role::Server, None).await;
+        let qemu = tokio::spawn(async move {
+            server
+                .send(Message::Binary(VNC_RFB_VERSION.to_vec().into()))
+                .await?;
+            let mut buffer = Vec::new();
+            assert_eq!(
+                read_message_bytes(&mut server, &mut buffer, 12).await?,
+                VNC_RFB_VERSION
+            );
+            // Split frames must reassemble.
+            server.send(Message::Binary(vec![1].into())).await?;
+            server
+                .send(Message::Binary(vec![SECURITY_NONE].into()))
+                .await?;
+            assert_eq!(
+                read_message_bytes(&mut server, &mut buffer, 1).await?,
+                [SECURITY_NONE]
+            );
+            server
+                .send(Message::Binary(vec![0, 0, 0, 0, 0xaa].into()))
+                .await?;
+            Ok::<_, anyhow::Error>(server)
+        });
+        assert_eq!(server_handshake(&mut socket).await?, [0xaa]);
+        qemu.await??;
+        Ok(())
     }
 }

@@ -206,6 +206,13 @@ pub trait SandboxBackend: Send + 'static {
     /// Obtain the IP address that the sandbox can use to interact with the host.
     fn host_interaction_ip(&self) -> Option<std::net::Ipv4Addr>;
 
+    /// Host-local socket of a VNC server exporting the guest's graphical
+    /// console, when the backend has one. It requires no authentication:
+    /// callers gate access to it.
+    fn vnc_socket(&self) -> Option<PathBuf> {
+        None
+    }
+
     /// Return runtime facts that are only known after the backend has started.
     fn runtime_info(&self) -> SandboxRuntimeInfo;
 

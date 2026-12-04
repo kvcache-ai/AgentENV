@@ -1209,6 +1209,8 @@ async fn create_sandbox_from_image_uses_fresh_launch_metadata() -> Result<()> {
             source: SandboxLaunchSource::Image {
                 image_ref: "ubuntu:24.04".to_string(),
                 build_spec: Box::new(crate::sandbox::FreshSandboxBuildSpec {
+                    backend: Default::default(),
+                    guest_os: Default::default(),
                     layers: Some(Default::default()),
                     image_config_path: PathBuf::from("/tmp/ubuntu-image.json"),
                     context: Default::default(),
@@ -1316,6 +1318,32 @@ async fn pause_uses_runtime_config_when_source_config_was_evicted() -> Result<()
         !summary.blocked.is_empty(),
         "paused commit must be retained by its durable pin"
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn vnc_socket_reports_backend_console() -> Result<()> {
+    setup();
+    let behavior = Arc::new(MockBehavior::new());
+    let orchestrator =
+        make_orchestrator_with_factory(MockBackendFactory::with_behavior(Arc::clone(&behavior)))
+            .await;
+    let created = orchestrator
+        .create_sandbox(create_request(Some(60), &[]))
+        .await?;
+    assert!(orchestrator.vnc_socket(created.id).await?.is_none());
+
+    behavior.set_vnc_socket(PathBuf::from("/run/vnc.socket"));
+    assert_eq!(
+        orchestrator.vnc_socket(created.id).await?,
+        Some(PathBuf::from("/run/vnc.socket"))
+    );
+
+    let missing = SandboxId::new();
+    assert!(matches!(
+        orchestrator.vnc_socket(missing).await,
+        Err(OrchestratorError::SandboxNotFound(id)) if id == missing
+    ));
     Ok(())
 }
 
@@ -6899,5 +6927,65 @@ async fn restore_paused_sandbox_fails_on_backend_pin_error_but_allows_unavailabl
             .state,
         SandboxState::Paused
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn qemu_cold_metadata_rejects_capture_without_disrupting_guest() -> Result<()> {
+    let orchestrator = make_orchestrator().await;
+    let created = orchestrator
+        .create_sandbox(CreateSandboxRequest {
+            source: SandboxLaunchSource::Image {
+                image_ref: "ubuntu:22.04".into(),
+                build_spec: Box::new(crate::sandbox::FreshSandboxBuildSpec {
+                    backend: crate::sandbox::SandboxBackendKind::Qemu,
+                    guest_os: Default::default(),
+                    layers: Some(Default::default()),
+                    image_config_path: "/tmp/qemu-test-image.json".into(),
+                    context: Default::default(),
+                    resources: Default::default(),
+                    extra_drives: vec![],
+                    extra_boot_args: None,
+                }),
+                image_configs: Default::default(),
+            },
+            extra_drives: vec![],
+            extra_drives_in_snapshot: false,
+            timeout: Some(Duration::from_secs(300)),
+            timeout_action: SandboxTimeoutAction::Delete,
+            paused_retention: None,
+            auto_resume: false,
+            user_metadata: None,
+            env_vars: None,
+            network_policy: Default::default(),
+            secure: false,
+            custom_extension_params: None,
+            volume_mounts: Default::default(),
+        })
+        .await?;
+    assert_eq!(created.backend, crate::sandbox::SandboxBackendKind::Qemu);
+    assert!(matches!(
+        orchestrator
+            .capture_snapshot(
+                created.id,
+                crate::snapshot::SnapshotId::generate(),
+                crate::snapshot::SnapshotPlacement::Distributed,
+            )
+            .await,
+        Err(OrchestratorError::UnsupportedBackendOperation { .. })
+    ));
+    assert!(matches!(
+        orchestrator
+            .fork_sandbox(created.id, 1, NewTimeout::UseExisting)
+            .await,
+        Err(OrchestratorError::UnsupportedBackendOperation { .. })
+    ));
+    assert_eq!(
+        orchestrator.get_sandbox(&created.id).await?.unwrap().state,
+        SandboxState::Running
+    );
+    assert_proxy_ready(&orchestrator, &created.id).await?;
+    orchestrator.delete_sandbox(created.id).await?;
+    assert!(orchestrator.get_sandbox(&created.id).await?.is_none());
     Ok(())
 }
