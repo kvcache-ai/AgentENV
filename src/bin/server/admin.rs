@@ -80,6 +80,10 @@ pub(super) enum SnapshotCommand {
         /// Skip Local snapshots instead of failing when importing with `--all`.
         #[arg(long)]
         skip_local: bool,
+        /// Skip downloading and SHA-256 hashing layer blobs; still verifies
+        /// blob existence, byte size, and layer UUIDs via lightweight probes.
+        #[arg(long)]
+        skip_verify: bool,
         /// Snapshot IDs to import (bare UUID or `aenv-snapshot-<uuid>`).
         snapshots: Vec<String>,
     },
@@ -232,6 +236,7 @@ async fn run_snapshot_command(
                 all,
                 dry_run,
                 skip_local,
+                skip_verify,
                 snapshots,
             } => {
                 let ids = if all {
@@ -252,6 +257,7 @@ async fn run_snapshot_command(
                         all,
                         dry_run,
                         skip_local,
+                        skip_verify,
                     },
                 )
                 .await?;
@@ -362,6 +368,7 @@ mod tests {
             "--all",
             "--dry-run",
             "--skip-local",
+            "--skip-verify",
         ])
         .unwrap();
         assert!(matches!(
@@ -372,6 +379,7 @@ mod tests {
                     all: true,
                     dry_run: true,
                     skip_local: true,
+                    skip_verify: true,
                     snapshots,
                 },
             }) if snapshots.is_empty()
@@ -387,6 +395,7 @@ mod tests {
                     all: false,
                     dry_run: false,
                     skip_local: false,
+                    skip_verify: false,
                     snapshots,
                 },
                 ..

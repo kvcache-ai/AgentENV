@@ -12,7 +12,10 @@ use agentenv_domain::{
 };
 use agentenv_metadata::{MetaClient, SnapshotEntry};
 use anyhow::{bail, ensure, Context, Result};
-use overlaybd::layer::LayerFile;
+use async_trait::async_trait;
+use bytes::Bytes;
+use overlaybd::layer::{read_sealed_layer_uuids, read_sealed_layer_uuids_from_file};
+use overlaybd::virtual_file::VirtualFile;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio::task;
@@ -36,6 +39,7 @@ pub struct ImportOptions {
     pub all: bool,
     pub dry_run: bool,
     pub skip_local: bool,
+    pub skip_verify: bool,
 }
 
 #[derive(Debug, Default, Serialize)]
@@ -105,6 +109,88 @@ pub fn parse_snapshot_ids<'a>(
     }
     ensure!(!ids.is_empty(), "at least one snapshot ID is required");
     Ok(ids)
+}
+
+const LAYER_EDGE_HEAD_BYTES: usize = 1024;
+const LAYER_EDGE_TAIL_BYTES: usize = 4096;
+
+struct OssRangeFile {
+    client: Arc<OssClient>,
+    key: String,
+    size: u64,
+    head: Bytes,
+    tail: Bytes,
+    tail_offset: u64,
+}
+
+impl OssRangeFile {
+    async fn open(client: Arc<OssClient>, key: String, size: u64) -> Result<Self> {
+        let head_len = size.min(LAYER_EDGE_HEAD_BYTES as u64);
+        let tail_offset = size.saturating_sub(LAYER_EDGE_TAIL_BYTES as u64);
+        let (head, tail, tail_offset) = if tail_offset <= head_len {
+            let all = client.get_range(&key, 0..size).await?;
+            (all, Bytes::new(), size)
+        } else {
+            let (head, tail) = tokio::try_join!(
+                client.get_range(&key, 0..head_len),
+                client.get_range(&key, tail_offset..size),
+            )?;
+            (head, tail, tail_offset)
+        };
+        Ok(Self {
+            client,
+            key,
+            size,
+            head,
+            tail,
+            tail_offset,
+        })
+    }
+
+    fn from_prefetched(
+        client: Arc<OssClient>,
+        key: String,
+        size: u64,
+        head: Bytes,
+        tail: Bytes,
+    ) -> Self {
+        let tail_offset = size.saturating_sub(tail.len() as u64);
+        Self {
+            client,
+            key,
+            size,
+            head,
+            tail,
+            tail_offset,
+        }
+    }
+}
+
+#[async_trait]
+impl VirtualFile for OssRangeFile {
+    async fn read_at(&self, offset: u64, len: usize) -> Result<Bytes> {
+        if len == 0 || offset >= self.size {
+            return Ok(Bytes::new());
+        }
+        let end = offset.saturating_add(len as u64).min(self.size);
+        if end <= self.head.len() as u64 {
+            return Ok(self.head.slice(offset as usize..end as usize));
+        }
+        if offset >= self.tail_offset && end <= self.tail_offset + self.tail.len() as u64 {
+            let start = (offset - self.tail_offset) as usize;
+            let stop = (end - self.tail_offset) as usize;
+            return Ok(self.tail.slice(start..stop));
+        }
+        self.client.get_range(&self.key, offset..end).await
+    }
+
+    async fn write_at(&self, _offset: u64, _data: &[u8]) -> Result<usize> {
+        bail!("OSS range file is read-only")
+    }
+
+    async fn size(&self) -> Result<u64> {
+        Ok(self.size)
+    }
 }
 
 enum LegacySource {
@@ -421,6 +507,133 @@ struct CacheHead {
     retired: HashSet<String>,
 }
 
+async fn fetch_layer_to_staging(
+    repo: &dyn Repository,
+    key: &BlobKey,
+    digest: &str,
+    stat_size: u64,
+) -> Result<tempfile::NamedTempFile> {
+    let file = repo.staging_file()?;
+    let downloaded = repo.fetch_blob(key, file.path()).await?;
+    ensure!(
+        downloaded == stat_size,
+        "managed layer '{digest}' size changed during download"
+    );
+    Ok(file)
+}
+
+async fn probe_layer_uuid(
+    repo: &dyn Repository,
+    source: &LegacySource,
+    location: BlobLocation,
+    key: &BlobKey,
+    digest: &str,
+    stat_size: u64,
+) -> Result<Uuid> {
+    match location {
+        BlobLocation::Local(path) => Ok(read_sealed_layer_uuids(&path).await?.0),
+        BlobLocation::Remote(_) => match source {
+            LegacySource::Oss(client) => {
+                let object_key = key.path();
+                let label = object_key.clone();
+                let file =
+                    Arc::new(OssRangeFile::open(Arc::clone(client), object_key, stat_size).await?);
+                Ok(read_sealed_layer_uuids_from_file(file, &label).await?.0)
+            }
+            LegacySource::Posix(_) => {
+                let file = fetch_layer_to_staging(repo, key, digest, stat_size).await?;
+                Ok(read_sealed_layer_uuids(file.path()).await?.0)
+            }
+        },
+    }
+}
+
+async fn audit_layer_blob(
+    repo: &dyn Repository,
+    source: &LegacySource,
+    digest: &str,
+    trusted_uuid: Option<Uuid>,
+    skip_verify: bool,
+) -> Result<(u64, Uuid)> {
+    let key = BlobKey::Layer(digest.to_owned());
+    let location = repo.locate_blob(&key)?;
+
+    if !skip_verify {
+        if let (BlobLocation::Remote(_), LegacySource::Oss(client)) = (&location, source) {
+            let object_key = key.path();
+            let streamed = match client
+                .stream_hash_with_edges(&object_key, LAYER_EDGE_HEAD_BYTES, LAYER_EDGE_TAIL_BYTES)
+                .await
+            {
+                Ok(streamed) => streamed,
+                Err(error) if OssClient::is_not_found_error(&error) => {
+                    bail!("missing managed layer '{digest}'");
+                }
+                Err(error) => {
+                    return Err(error).with_context(|| format!("hash managed layer '{digest}'"));
+                }
+            };
+            ensure!(streamed.size > 0, "managed layer '{digest}' is empty");
+            ensure!(
+                streamed.sha256 == digest,
+                "managed layer '{digest}' digest mismatch: actual {} ({} bytes)",
+                streamed.sha256,
+                streamed.size
+            );
+            let label = object_key.clone();
+            let file = Arc::new(OssRangeFile::from_prefetched(
+                Arc::clone(client),
+                object_key,
+                streamed.size,
+                streamed.head,
+                streamed.tail,
+            ));
+            let uuid = read_sealed_layer_uuids_from_file(file, &label)
+                .await
+                .with_context(|| format!("read UUID of managed layer '{digest}'"))?
+                .0;
+            return Ok((streamed.size, uuid));
+        }
+    }
+
+    let stat_size = repo
+        .stat_blob(&key)
+        .await?
+        .with_context(|| format!("missing managed layer '{digest}'"))?;
+    ensure!(stat_size > 0, "managed layer '{digest}' is empty");
+
+    let uuid = if skip_verify {
+        match trusted_uuid {
+            Some(uuid) => uuid,
+            None => probe_layer_uuid(repo, source, location, &key, digest, stat_size)
+                .await
+                .with_context(|| format!("read UUID of managed layer '{digest}'"))?,
+        }
+    } else {
+        let (path, _staging) = match location {
+            BlobLocation::Local(path) => (path, None),
+            BlobLocation::Remote(_) => {
+                let file = fetch_layer_to_staging(repo, &key, digest, stat_size).await?;
+                (file.path().to_path_buf(), Some(file))
+            }
+        };
+        let actual = FileDigest::describe(&path)
+            .await
+            .with_context(|| format!("hash managed layer '{digest}'"))?;
+        ensure!(
+            actual.size == stat_size && actual.sha256 == digest,
+            "managed layer '{digest}' digest mismatch: actual {} ({} bytes)",
+            actual.sha256,
+            actual.size
+        );
+        read_sealed_layer_uuids(&path)
+            .await
+            .with_context(|| format!("read UUID of managed layer '{digest}'"))?
+            .0
+    };
+    Ok((stat_size, uuid))
+}
+
 struct Importer<'a> {
     repo: &'a dyn Repository,
     source: &'a LegacySource,
@@ -481,44 +694,21 @@ impl<'a> Importer<'a> {
         let (size, uuid) = match self.audited_layers.get(&layer.digest).copied() {
             Some(cached) => cached,
             None => {
-                let key = BlobKey::Layer(layer.digest.clone());
-                let stat_size = self
-                    .repo
-                    .stat_blob(&key)
-                    .await?
-                    .with_context(|| format!("missing managed layer '{}'", layer.digest))?;
-                ensure!(stat_size > 0, "managed layer '{}' is empty", layer.digest);
-
-                let (path, _staging) = match self.repo.locate_blob(&key)? {
-                    BlobLocation::Local(path) => (path, None),
-                    BlobLocation::Remote(_) => {
-                        let file = self.repo.staging_file()?;
-                        let downloaded = self.repo.fetch_blob(&key, file.path()).await?;
-                        ensure!(
-                            downloaded == stat_size,
-                            "managed layer '{}' size changed during download",
-                            layer.digest
-                        );
-                        (file.path().to_path_buf(), Some(file))
-                    }
-                };
-                let actual = FileDigest::describe(&path)
-                    .await
-                    .with_context(|| format!("hash managed layer '{}'", layer.digest))?;
-                ensure!(
-                    actual.size == stat_size && actual.sha256 == layer.digest,
-                    "managed layer '{}' digest mismatch: actual {} ({} bytes)",
-                    layer.digest,
-                    actual.sha256,
-                    actual.size
-                );
-                let uuid = LayerFile::from_path(path, None)
-                    .await
-                    .with_context(|| format!("read UUID of managed layer '{}'", layer.digest))?
-                    .uuid;
-                self.audited_layers
-                    .insert(layer.digest.clone(), (stat_size, uuid));
-                (stat_size, uuid)
+                let trusted_uuid = layer
+                    .uuid
+                    .as_deref()
+                    .and_then(|raw| Uuid::parse_str(raw).ok())
+                    .filter(|uuid| !uuid.is_nil());
+                let audited = audit_layer_blob(
+                    self.repo,
+                    self.source,
+                    &layer.digest,
+                    trusted_uuid,
+                    self.options.skip_verify,
+                )
+                .await?;
+                self.audited_layers.insert(layer.digest.clone(), audited);
+                audited
             }
         };
         ensure!(
@@ -1635,7 +1825,7 @@ mod tests {
             let (repo, source, meta) = (&repo, &source, &meta);
             async move { import_repository(repo, source, meta, &[id], ImportOptions::default()).await }
         };
-        let import_all = |dry_run: bool| {
+        let import_all = |dry_run: bool, skip_verify: bool| {
             import_from_config(
                 &import_config,
                 &meta,
@@ -1644,6 +1834,7 @@ mod tests {
                     all: true,
                     dry_run,
                     skip_local: true,
+                    skip_verify,
                 },
             )
         };
@@ -1939,7 +2130,7 @@ mod tests {
             )?;
         }
 
-        let dry = import_all(true).await?;
+        let dry = import_all(true, false).await?;
         assert!(dry.dry_run && !dry.has_failures(), "{dry:?}");
         assert_eq!(dry.skipped_local, vec![local_id]);
         assert_eq!(dry.skipped_uncommitted, vec![uncommitted_id]);
@@ -1947,7 +2138,7 @@ mod tests {
         assert_eq!(dry.volumes.imported, vec!["vol_user"]);
         assert!(server.get_snapshot("python-tpl").await?.is_none());
 
-        assert!(!import_all(false).await?.has_failures());
+        assert!(!import_all(false, false).await?.has_failures());
         assert_eq!(
             server
                 .get_snapshot("python-tpl")
@@ -1992,10 +2183,10 @@ mod tests {
             BuildStatus::Error
         );
 
-        let rerun = import_all(false).await?;
+        let rerun = import_all(false, false).await?;
         assert!(!rerun.has_failures() && rerun.imported.is_empty() && rerun.reused.len() == 4);
 
-        // 5. Dangling image tag & corrupted layer bytes fail digest verification; unrelated pin intact.
+        // 5. Dangling image tag & corrupted layer bytes fail digest verification; --skip-verify skips hashing while still probing trailer UUID and checking existence.
         write_doc(
             &repo_root,
             "images/tags/orphan/v1.json",
@@ -2013,9 +2204,16 @@ mod tests {
         raw_layer[0] ^= 0xFF;
         fs::remove_file(&layer_path)?;
         fs::write(&layer_path, raw_layer)?;
-        let corrupted = import_all(true).await?;
+        let corrupted = import_all(true, false).await?;
         assert!(corrupted.image_tags.failed["orphan:v1"].contains("missing published image"));
         assert!(corrupted.failed[&template_id].contains("digest mismatch"));
+        let skipped_verify = import_all(true, true).await?;
+        assert!(skipped_verify.image_tags.failed["orphan:v1"].contains("missing published image"));
+        assert!(!skipped_verify.failed.contains_key(&template_id));
+        assert!(skipped_verify.reused.contains(&template_id));
+        fs::remove_file(&layer_path)?;
+        let missing_layer = import_all(true, true).await?;
+        assert!(missing_layer.failed[&template_id].contains("missing managed layer"));
 
         server.retire_snapshot(unrelated.id.clone()).await?;
         server
