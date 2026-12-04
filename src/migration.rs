@@ -3,6 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
+use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -14,6 +15,7 @@ use agentenv_metadata::{MetaClient, SnapshotEntry};
 use anyhow::{bail, ensure, Context, Result};
 use async_trait::async_trait;
 use bytes::Bytes;
+use futures::stream::{self, StreamExt};
 use overlaybd::layer::{read_sealed_layer_uuids, read_sealed_layer_uuids_from_file};
 use overlaybd::virtual_file::VirtualFile;
 use serde::{Deserialize, Serialize};
@@ -32,14 +34,27 @@ use crate::snapshot::{
     SnapshotAlias, SnapshotId, SnapshotManifest, SnapshotPlacement, SnapshotRecord,
 };
 
-const OSS_LIST_PAGE_SIZE: usize = 256;
+pub const DEFAULT_IMPORT_CONCURRENCY: usize = 16;
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ImportOptions {
     pub all: bool,
     pub dry_run: bool,
     pub skip_local: bool,
     pub skip_verify: bool,
+    pub concurrency: usize,
+}
+
+impl Default for ImportOptions {
+    fn default() -> Self {
+        Self {
+            all: false,
+            dry_run: false,
+            skip_local: false,
+            skip_verify: false,
+            concurrency: DEFAULT_IMPORT_CONCURRENCY,
+        }
+    }
 }
 
 #[derive(Debug, Default, Serialize)]
@@ -265,39 +280,26 @@ impl LegacySource {
         nested_tags: bool,
         parse_id: fn(&str) -> Option<String>,
     ) -> Result<Vec<String>> {
-        let rels = match self {
+        let mut rels = match self {
             Self::Posix(root) => {
                 let root = root.clone();
                 task::spawn_blocking(move || -> RepositoryResult<Vec<String>> {
                     let mut entries = Vec::new();
                     collect_posix_files(&root.join(prefix), "", nested_tags, &mut entries)?;
-                    entries.sort_unstable();
                     Ok(entries)
                 })
                 .await
                 .context("join legacy directory scan")??
             }
-            Self::Oss(client) => {
-                let mut rels = Vec::new();
-                let mut start_after: Option<String> = None;
-                loop {
-                    let keys = client
-                        .list_keys_page(prefix, start_after.as_deref(), OSS_LIST_PAGE_SIZE)
-                        .await
-                        .with_context(|| format!("list '{prefix}'"))?;
-                    let full = keys.len() == OSS_LIST_PAGE_SIZE;
-                    start_after = keys.last().cloned();
-                    rels.extend(
-                        keys.into_iter()
-                            .filter_map(|k| k.strip_prefix(prefix).map(str::to_owned)),
-                    );
-                    if !full {
-                        break;
-                    }
-                }
-                rels
-            }
+            Self::Oss(client) => client
+                .list_keys_recursive(prefix)
+                .await
+                .with_context(|| format!("list '{prefix}'"))?
+                .into_iter()
+                .filter_map(|key| key.strip_prefix(prefix).map(str::to_owned))
+                .collect(),
         };
+        rels.sort_unstable();
         Ok(rels.into_iter().filter_map(|rel| parse_id(&rel)).collect())
     }
 }
@@ -387,6 +389,22 @@ pub async fn import_from_config(
     import_repository(repo.as_ref(), &source, meta, ids, options).await
 }
 
+async fn map_buffered<'a, T, U, F, Fut>(items: &'a [T], concurrency: usize, f: F) -> Vec<(T, U)>
+where
+    T: Clone,
+    F: Fn(&'a T) -> Fut,
+    Fut: Future<Output = U>,
+{
+    stream::iter(items)
+        .map(|item| {
+            let fut = f(item);
+            async move { (item.clone(), fut.await) }
+        })
+        .buffered(concurrency)
+        .collect()
+        .await
+}
+
 async fn import_repository(
     repository: &dyn Repository,
     source: &LegacySource,
@@ -394,6 +412,7 @@ async fn import_repository(
     ids: &[SnapshotId],
     options: ImportOptions,
 ) -> Result<RepositoryImportReport> {
+    ensure!(options.concurrency > 0, "--concurrency must be at least 1");
     if options.all {
         ensure!(
             ids.is_empty(),
@@ -403,100 +422,262 @@ async fn import_repository(
         ensure!(!options.skip_local, "--skip-local requires --all");
     }
 
+    let concurrency = options.concurrency;
     let mut importer = Importer::new(repository, source, meta, options);
     let mut report = RepositoryImportReport {
         dry_run: options.dry_run,
         ..RepositoryImportReport::default()
     };
 
-    let snapshot_ids = if options.all {
-        source
-            .list_ids("catalog/records/", false, |rel| {
-                flat_json_id(rel, |id| SnapshotId::parse(id).is_ok())
-            })
-            .await?
-            .into_iter()
-            .map(|raw| SnapshotId::parse(&raw))
-            .collect::<Result<Vec<_>>>()?
-    } else {
-        ids.to_vec()
-    };
-    for id in &snapshot_ids {
-        if let Err(error) = importer.import_snapshot(id, &mut report).await {
-            report.failed.insert(id.clone(), format!("{error:#}"));
+    let catalog = discover_legacy_catalog(source, ids, options.all).await?;
+
+    let prepared_snapshots = map_buffered(&catalog.snapshot_ids, concurrency, |id| {
+        importer.prepare_snapshot(id)
+    })
+    .await;
+    let prepared_volumes = map_buffered(&catalog.volume_ids, concurrency, |id| {
+        importer.prepare_volume(id, &catalog.cache)
+    })
+    .await;
+    let prepared_images = map_buffered(&catalog.image_digests, concurrency, |digest| {
+        importer.prepare_image(digest)
+    })
+    .await;
+
+    let mut unique_layers = BTreeMap::new();
+    for (_, result) in &prepared_snapshots {
+        if let Ok(PreparedSnapshot::Ready(ready)) = result {
+            collect_managed_layers(
+                ready.record.managed_layer_chains().into_iter().flatten(),
+                &mut unique_layers,
+            );
         }
     }
-    if !options.all {
-        return Ok(report);
+    for (_, result) in &prepared_volumes {
+        if let Ok(PreparedVolume::Ready(ready)) = result {
+            collect_managed_layers(
+                managed_refs(&ready.record.backing_layers),
+                &mut unique_layers,
+            );
+        }
+    }
+    for (_, result) in &prepared_images {
+        if let Ok(prepared) = result {
+            collect_managed_layers(managed_refs(&prepared.image.layers), &mut unique_layers);
+        }
     }
 
-    let cache = match source
-        .read("template-build/cache-head.json")
-        .await
-        .context("read legacy build cache state")?
-    {
+    importer.audited_layers = audit_unique_layers(
+        repository,
+        source,
+        unique_layers,
+        options.skip_verify,
+        concurrency,
+    )
+    .await;
+
+    let mut pending_snapshots = Vec::new();
+    for (id, prepared) in prepared_snapshots {
+        match prepared {
+            Ok(PreparedSnapshot::SkipDeleting) => report.skipped_deleting.push(id),
+            Ok(PreparedSnapshot::SkipLocal) => report.skipped_local.push(id),
+            Ok(PreparedSnapshot::SkipUncommitted) => report.skipped_uncommitted.push(id),
+            Ok(PreparedSnapshot::Ready(ready)) => match importer.plan_snapshot(*ready) {
+                Ok(SnapshotPlan::Reused) => report.reused.push(id),
+                Ok(SnapshotPlan::DryRunImported) => report.imported.push(id),
+                Ok(SnapshotPlan::Pending(commit)) => pending_snapshots.push(commit),
+                Err(error) => {
+                    report.failed.insert(id, format!("{error:#}"));
+                }
+            },
+            Err(error) => {
+                report.failed.insert(id, format!("{error:#}"));
+            }
+        }
+    }
+    let mut snapshot_commits = stream::iter(pending_snapshots)
+        .map(|commit| {
+            let id = commit.id();
+            let fut = importer.commit_snapshot(commit);
+            async move { (id, fut.await) }
+        })
+        .buffered(concurrency);
+    while let Some((id, outcome)) = snapshot_commits.next().await {
+        match outcome {
+            Ok(true) => report.imported.push(id),
+            Ok(false) => report.reused.push(id),
+            Err(error) => {
+                report.failed.insert(id, format!("{error:#}"));
+            }
+        }
+    }
+    drop(snapshot_commits);
+
+    let mut pending_volumes = Vec::new();
+    for (id, prepared) in prepared_volumes {
+        match prepared {
+            Ok(PreparedVolume::SkipDeleting) => report.volumes.skipped_deleting.push(id),
+            Ok(PreparedVolume::SkipInternal) => {}
+            Ok(PreparedVolume::Ready(ready)) => match importer.plan_volume(*ready) {
+                Ok(None) => report.volumes.reused.push(id),
+                Ok(Some(_)) if options.dry_run => report.volumes.imported.push(id),
+                Ok(Some(record)) => pending_volumes.push(record),
+                Err(error) => {
+                    report.volumes.failed.insert(id, format!("{error:#}"));
+                }
+            },
+            Err(error) => {
+                report.volumes.failed.insert(id, format!("{error:#}"));
+            }
+        }
+    }
+    let mut volume_commits = stream::iter(pending_volumes)
+        .map(|record| {
+            let id = record.id.clone();
+            async move {
+                let result = meta
+                    .create_volume(record, None, Vec::new())
+                    .await
+                    .with_context(|| format!("create volume '{id}'"));
+                (id, result)
+            }
+        })
+        .buffered(concurrency);
+    while let Some((id, outcome)) = volume_commits.next().await {
+        match outcome {
+            Ok(_) => report.volumes.imported.push(id),
+            Err(error) => {
+                report.volumes.failed.insert(id, format!("{error:#}"));
+            }
+        }
+    }
+    drop(volume_commits);
+
+    let mut pending_images = Vec::new();
+    for (digest, prepared) in prepared_images {
+        match prepared {
+            Ok(prepared) => match importer.plan_image(&digest, prepared) {
+                Ok(None) => report.images.reused.push(digest),
+                Ok(Some(_)) if options.dry_run => report.images.imported.push(digest),
+                Ok(Some(image)) => pending_images.push((digest, image)),
+                Err(error) => {
+                    report.images.failed.insert(digest, format!("{error:#}"));
+                }
+            },
+            Err(error) => {
+                report.images.failed.insert(digest, format!("{error:#}"));
+            }
+        }
+    }
+    let mut image_commits = stream::iter(pending_images)
+        .map(|(digest, image)| async move {
+            let result = async {
+                let stored = meta
+                    .put_image(image, Vec::new())
+                    .await
+                    .with_context(|| format!("put published image '{digest}'"))?;
+                ensure!(
+                    stored == digest,
+                    "stored published image digest '{stored}' does not match '{digest}'"
+                );
+                Ok(())
+            }
+            .await;
+            (digest, result)
+        })
+        .buffered(concurrency);
+    while let Some((digest, outcome)) = image_commits.next().await {
+        match outcome {
+            Ok(()) => report.images.imported.push(digest),
+            Err(error) => {
+                report.images.failed.insert(digest, format!("{error:#}"));
+            }
+        }
+    }
+    drop(image_commits);
+    importer.available_images.extend(
+        report
+            .images
+            .imported
+            .iter()
+            .chain(&report.images.reused)
+            .cloned(),
+    );
+
+    let tag_results = map_buffered(&catalog.image_tags, concurrency, |tag| {
+        importer.import_image_tag(tag)
+    })
+    .await;
+    record_resource_outcomes(tag_results, &mut report.image_tags);
+
+    let build_results = map_buffered(&catalog.image_builds, concurrency, |raw_id| {
+        importer.import_image_build(raw_id)
+    })
+    .await;
+    record_resource_outcomes(build_results, &mut report.image_builds);
+
+    Ok(report)
+}
+
+#[derive(Default)]
+struct DiscoveredCatalog {
+    snapshot_ids: Vec<SnapshotId>,
+    cache: CacheHead,
+    volume_ids: Vec<String>,
+    image_digests: Vec<String>,
+    image_tags: Vec<String>,
+    image_builds: Vec<String>,
+}
+
+async fn discover_legacy_catalog(
+    source: &LegacySource,
+    ids: &[SnapshotId],
+    all: bool,
+) -> Result<DiscoveredCatalog> {
+    if !all {
+        return Ok(DiscoveredCatalog {
+            snapshot_ids: ids.to_vec(),
+            ..DiscoveredCatalog::default()
+        });
+    }
+    let (raw_snapshots, cache_bytes, volume_ids, image_digests, image_tags, image_builds) = tokio::try_join!(
+        source.list_ids("catalog/records/", false, |rel| {
+            flat_json_id(rel, |id| SnapshotId::parse(id).is_ok())
+        }),
+        async {
+            source
+                .read("template-build/cache-head.json")
+                .await
+                .context("read legacy build cache state")
+        },
+        source.list_ids("volumes/records/", false, |rel| {
+            flat_json_id(rel, is_valid_volume_component)
+        }),
+        source.list_ids("images/descriptions/", false, |rel| {
+            flat_json_id(rel, is_sha256_digest)
+        }),
+        source.list_ids("images/tags/", true, tag_id_from_rel),
+        source.list_ids("images/builds/", false, |rel| {
+            flat_json_id(rel, |id| SnapshotId::parse(id).is_ok())
+        }),
+    )?;
+    let snapshot_ids = raw_snapshots
+        .into_iter()
+        .map(|raw| SnapshotId::parse(&raw))
+        .collect::<Result<Vec<_>>>()?;
+    let cache = match cache_bytes {
         Some(bytes) => serde_json::from_slice::<CacheHead>(&bytes)
             .context("parse legacy template-build/cache-head.json")?,
         None => CacheHead::default(),
     };
-
-    for id in &source
-        .list_ids("volumes/records/", false, |rel| {
-            flat_json_id(rel, is_valid_volume_component)
-        })
-        .await?
-    {
-        if let Err(error) = importer
-            .import_volume(id, &cache, &mut report.volumes)
-            .await
-        {
-            report
-                .volumes
-                .failed
-                .insert(id.clone(), format!("{error:#}"));
-        }
-    }
-    for digest in &source
-        .list_ids("images/descriptions/", false, |rel| {
-            flat_json_id(rel, is_sha256_digest)
-        })
-        .await?
-    {
-        if let Err(error) = importer.import_image(digest, &mut report.images).await {
-            report
-                .images
-                .failed
-                .insert(digest.clone(), format!("{error:#}"));
-        }
-    }
-    for tag in &source
-        .list_ids("images/tags/", true, tag_id_from_rel)
-        .await?
-    {
-        if let Err(error) = importer.import_image_tag(tag, &mut report.image_tags).await {
-            report
-                .image_tags
-                .failed
-                .insert(tag.clone(), format!("{error:#}"));
-        }
-    }
-    for raw_id in &source
-        .list_ids("images/builds/", false, |rel| {
-            flat_json_id(rel, |id| SnapshotId::parse(id).is_ok())
-        })
-        .await?
-    {
-        if let Err(error) = importer
-            .import_image_build(raw_id, &mut report.image_builds)
-            .await
-        {
-            report
-                .image_builds
-                .failed
-                .insert(raw_id.clone(), format!("{error:#}"));
-        }
-    }
-    Ok(report)
+    Ok(DiscoveredCatalog {
+        snapshot_ids,
+        cache,
+        volume_ids,
+        image_digests,
+        image_tags,
+        image_builds,
+    })
 }
 
 #[derive(Default, Deserialize)]
@@ -505,6 +686,153 @@ struct CacheHead {
     current: Option<String>,
     #[serde(default)]
     retired: HashSet<String>,
+}
+
+struct ReadySnapshot {
+    record: SnapshotRecord,
+    existing: Option<SnapshotEntry>,
+    existing_content: Option<Vec<u8>>,
+}
+
+enum PreparedSnapshot {
+    SkipDeleting,
+    SkipLocal,
+    SkipUncommitted,
+    Ready(Box<ReadySnapshot>),
+}
+
+enum SnapshotCommit {
+    RewriteContent {
+        id: SnapshotId,
+        content: Vec<u8>,
+    },
+    Register {
+        record: Box<SnapshotRecord>,
+        needs_promote: bool,
+        content: Option<Vec<u8>>,
+    },
+}
+
+impl SnapshotCommit {
+    fn id(&self) -> SnapshotId {
+        match self {
+            Self::RewriteContent { id, .. } => id.clone(),
+            Self::Register { record, .. } => record.id.clone(),
+        }
+    }
+}
+
+enum SnapshotPlan {
+    Reused,
+    DryRunImported,
+    Pending(SnapshotCommit),
+}
+
+struct ReadyVolume {
+    record: VolumeRecord,
+    existing: Option<VolumeRecord>,
+}
+
+enum PreparedVolume {
+    SkipDeleting,
+    SkipInternal,
+    Ready(Box<ReadyVolume>),
+}
+
+struct PreparedImage {
+    image: PublishedImage,
+    existing: Option<PublishedImage>,
+}
+
+enum ResourceOutcome {
+    Imported,
+    Reused,
+    SkippedDeleting,
+}
+
+fn record_resource_outcomes(
+    results: Vec<(String, Result<ResourceOutcome>)>,
+    report: &mut ResourceImportReport,
+) {
+    for (id, result) in results {
+        match result {
+            Ok(ResourceOutcome::Imported) => report.imported.push(id),
+            Ok(ResourceOutcome::Reused) => report.reused.push(id),
+            Ok(ResourceOutcome::SkippedDeleting) => report.skipped_deleting.push(id),
+            Err(error) => {
+                report.failed.insert(id, format!("{error:#}"));
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+enum DeclaredUuid {
+    #[default]
+    None,
+    One(Uuid),
+    Conflict,
+}
+
+#[derive(Default)]
+struct LayerAuditInput {
+    declared_uuid: DeclaredUuid,
+}
+
+impl LayerAuditInput {
+    fn record(&mut self, layer: &ManagedLayerRef) {
+        let Some(raw) = layer.uuid.as_deref() else {
+            return;
+        };
+        let parsed = Uuid::parse_str(raw).ok().filter(|uuid| !uuid.is_nil());
+        self.declared_uuid = match (self.declared_uuid, parsed) {
+            (DeclaredUuid::None, Some(uuid)) => DeclaredUuid::One(uuid),
+            (DeclaredUuid::One(prev), Some(uuid)) if prev == uuid => DeclaredUuid::One(uuid),
+            _ => DeclaredUuid::Conflict,
+        };
+    }
+
+    fn trusted_uuid(&self) -> Option<Uuid> {
+        match self.declared_uuid {
+            DeclaredUuid::One(uuid) => Some(uuid),
+            DeclaredUuid::None | DeclaredUuid::Conflict => None,
+        }
+    }
+}
+
+fn managed_refs(layers: &[LayerRef]) -> impl Iterator<Item = &ManagedLayerRef> {
+    layers.iter().filter_map(|layer| match layer {
+        LayerRef::Managed(managed) => Some(managed),
+        LayerRef::External(_) => None,
+    })
+}
+
+fn normalize_managed_refs(layers: &mut [LayerRef], managed_url: Option<&str>) {
+    let Some(managed_url) = managed_url else {
+        return;
+    };
+    for layer in layers {
+        if let LayerRef::External(ext) = layer {
+            if ext.repo_blob_url.trim_end_matches('/') == managed_url {
+                *layer = LayerRef::Managed(ManagedLayerRef {
+                    digest: std::mem::take(&mut ext.digest),
+                    size: ext.size,
+                    uuid: None,
+                });
+            }
+        }
+    }
+}
+
+fn collect_managed_layers<'a>(
+    layers: impl IntoIterator<Item = &'a ManagedLayerRef>,
+    out: &mut BTreeMap<String, LayerAuditInput>,
+) {
+    for layer in layers {
+        if is_sha256_digest(&layer.digest) {
+            out.entry(layer.digest.clone()).or_default().record(layer);
+        }
+    }
 }
 
 async fn fetch_layer_to_staging(
@@ -634,13 +962,33 @@ async fn audit_layer_blob(
     Ok((stat_size, uuid))
 }
 
+async fn audit_unique_layers(
+    repo: &dyn Repository,
+    source: &LegacySource,
+    unique_layers: BTreeMap<String, LayerAuditInput>,
+    skip_verify: bool,
+    concurrency: usize,
+) -> HashMap<String, Result<(u64, Uuid), String>> {
+    stream::iter(unique_layers)
+        .map(|(digest, input)| async move {
+            let outcome =
+                audit_layer_blob(repo, source, &digest, input.trusted_uuid(), skip_verify)
+                    .await
+                    .map_err(|error| format!("{error:#}"));
+            (digest, outcome)
+        })
+        .buffer_unordered(concurrency)
+        .collect()
+        .await
+}
+
 struct Importer<'a> {
     repo: &'a dyn Repository,
     source: &'a LegacySource,
     meta: &'a MetaClient,
     options: ImportOptions,
     managed_url: Option<String>,
-    audited_layers: HashMap<String, (u64, Uuid)>,
+    audited_layers: HashMap<String, Result<(u64, Uuid), String>>,
     layer_identities: HashMap<Uuid, (Option<Uuid>, String)>,
     claimed_snapshot_ids: HashSet<SnapshotId>,
     claimed_snapshot_aliases: HashMap<SnapshotAlias, SnapshotId>,
@@ -685,31 +1033,16 @@ impl<'a> Importer<'a> {
         Ok((raw, deleting))
     }
 
-    async fn audit_managed_layer(&mut self, layer: &ManagedLayerRef) -> Result<(u64, Uuid)> {
+    fn resolve_audited_layer(&self, layer: &ManagedLayerRef) -> Result<(u64, Uuid)> {
         ensure!(
             is_sha256_digest(&layer.digest),
             "invalid managed layer digest '{}'",
             layer.digest
         );
-        let (size, uuid) = match self.audited_layers.get(&layer.digest).copied() {
-            Some(cached) => cached,
-            None => {
-                let trusted_uuid = layer
-                    .uuid
-                    .as_deref()
-                    .and_then(|raw| Uuid::parse_str(raw).ok())
-                    .filter(|uuid| !uuid.is_nil());
-                let audited = audit_layer_blob(
-                    self.repo,
-                    self.source,
-                    &layer.digest,
-                    trusted_uuid,
-                    self.options.skip_verify,
-                )
-                .await?;
-                self.audited_layers.insert(layer.digest.clone(), audited);
-                audited
-            }
+        let (size, uuid) = match self.audited_layers.get(&layer.digest) {
+            Some(Ok(audited)) => *audited,
+            Some(Err(message)) => bail!("{message}"),
+            None => bail!("managed layer '{}' was not audited", layer.digest),
         };
         ensure!(
             layer.size == 0 || layer.size == size,
@@ -727,24 +1060,15 @@ impl<'a> Importer<'a> {
         Ok((size, uuid))
     }
 
-    async fn audit_disk_chain(
-        &mut self,
+    fn apply_disk_chain(
+        &self,
         layers: &mut [LayerRef],
         delta: &mut BTreeMap<Uuid, (Option<Uuid>, String)>,
     ) -> Result<()> {
         let mut managed = Vec::new();
         for layer in layers {
-            if let LayerRef::External(ext) = layer {
-                if self.managed_url.as_deref() == Some(ext.repo_blob_url.trim_end_matches('/')) {
-                    *layer = LayerRef::Managed(ManagedLayerRef {
-                        digest: std::mem::take(&mut ext.digest),
-                        size: ext.size,
-                        uuid: None,
-                    });
-                }
-            }
             if let LayerRef::Managed(m) = layer {
-                let (size, uuid) = self.audit_managed_layer(m).await?;
+                let (size, uuid) = self.resolve_audited_layer(m)?;
                 m.size = size;
                 m.uuid = (!uuid.is_nil()).then(|| uuid.to_string());
                 managed.push(&*m);
@@ -753,15 +1077,7 @@ impl<'a> Importer<'a> {
         stage_chain_identities(managed, &self.layer_identities, delta)
     }
 
-    async fn import_snapshot(
-        &mut self,
-        id: &SnapshotId,
-        report: &mut RepositoryImportReport,
-    ) -> Result<()> {
-        ensure!(
-            !self.claimed_snapshot_ids.contains(id),
-            "snapshot '{id}' appears multiple times in this batch"
-        );
+    async fn prepare_snapshot(&self, id: &SnapshotId) -> Result<PreparedSnapshot> {
         let id_str = id.to_string();
         let (raw, deleting) = self
             .read_legacy_json(
@@ -772,8 +1088,7 @@ impl<'a> Importer<'a> {
             .await?;
         if deleting {
             ensure!(self.options.all, "legacy snapshot '{id}' is deleting");
-            report.skipped_deleting.push(id.clone());
-            return Ok(());
+            return Ok(PreparedSnapshot::SkipDeleting);
         }
         let mut record = decode_legacy_snapshot_record(raw)
             .with_context(|| format!("parse legacy snapshot '{id}'"))?;
@@ -784,26 +1099,80 @@ impl<'a> Importer<'a> {
                 self.options.all && self.options.skip_local,
                 "snapshot '{id}' is Local; promote it on its owner before importing"
             );
-            report.skipped_local.push(id.clone());
-            return Ok(());
+            return Ok(PreparedSnapshot::SkipLocal);
         }
         if record.manifest.is_none() {
             ensure!(
                 self.options.all,
                 "snapshot '{id}' is missing committed manifest"
             );
-            report.skipped_uncommitted.push(id.clone());
-            return Ok(());
+            return Ok(PreparedSnapshot::SkipUncommitted);
         }
         record.validate().map_err(anyhow::Error::msg)?;
 
-        let existing = match self
-            .meta
-            .get_snapshot(id_str.clone())
-            .await
-            .context("query SQL snapshot directory")?
-            .filter(|entry| &entry.id == id)
-        {
+        let alias = record.alias.as_ref();
+        let vm_key = BlobKey::Snapshot(id.clone(), SnapshotFile::VmState);
+        let content_key = BlobKey::Snapshot(id.clone(), SnapshotFile::Record);
+        let (
+            existing_entry,
+            alias_bytes,
+            alias_matches,
+            vm_state_size,
+            backend_bytes,
+            existing_content,
+        ) = tokio::try_join!(
+            async {
+                self.meta
+                    .get_snapshot(id_str)
+                    .await
+                    .context("query SQL snapshot directory")
+            },
+            async {
+                match alias {
+                    Some(alias) => self
+                        .source
+                        .read_alias("catalog/aliases", alias.as_ref())
+                        .await
+                        .map_err(anyhow::Error::from),
+                    None => Ok(None),
+                }
+            },
+            async {
+                match alias {
+                    Some(alias) => self
+                        .meta
+                        .list_snapshots(agentenv_domain::SnapshotListFilter {
+                            alias: Some(alias.to_string()),
+                            limit: Some(1),
+                            ..Default::default()
+                        })
+                        .await
+                        .context("check SQL snapshot alias"),
+                    None => Ok(Vec::new()),
+                }
+            },
+            async {
+                self.repo
+                    .stat_blob(&vm_key)
+                    .await
+                    .map_err(anyhow::Error::from)
+            },
+            async {
+                self.source
+                    .read_legacy_firecracker_manifest(id)
+                    .await
+                    .map_err(anyhow::Error::from)
+            },
+            async {
+                match self.repo.read_blob(&content_key).await {
+                    Ok(bytes) => Ok(Some(bytes)),
+                    Err(RepositoryError::ArtifactNotFound { .. }) => Ok(None),
+                    Err(error) => Err(anyhow::Error::from(error)),
+                }
+            },
+        )?;
+
+        let existing = match existing_entry.filter(|entry| &entry.id == id) {
             Some(entry) => {
                 ensure!(entry.is_visible(), "snapshot '{id}' is retired");
                 Some(entry)
@@ -812,73 +1181,81 @@ impl<'a> Importer<'a> {
         };
 
         if let Some(alias) = record.alias.as_ref() {
-            let bytes = self
-                .source
-                .read_alias("catalog/aliases", alias.as_ref())
-                .await?
-                .with_context(|| {
-                    format!("legacy alias '{alias}' is missing for snapshot '{id}'")
-                })?;
+            let bytes = alias_bytes.with_context(|| {
+                format!("legacy alias '{alias}' is missing for snapshot '{id}'")
+            })?;
             let bound: SnapshotId = serde_json::from_slice(&bytes)
                 .with_context(|| format!("parse legacy alias '{alias}'"))?;
             ensure!(
                 bound == *id,
                 "legacy alias '{alias}' already points to '{bound}'"
             );
-            if let Some(owner) = self
-                .claimed_snapshot_aliases
-                .get(alias)
-                .filter(|owner| *owner != id)
-            {
-                bail!("legacy alias '{alias}' conflicts with snapshot '{owner}' in this batch");
-            }
-            if let Some(other) = self
-                .meta
-                .list_snapshots(agentenv_domain::SnapshotListFilter {
-                    alias: Some(alias.to_string()),
-                    limit: Some(1),
-                    ..Default::default()
-                })
-                .await
-                .context("check SQL snapshot alias")?
-                .into_iter()
-                .find(|entry| &entry.id != id)
-            {
+            if let Some(other) = alias_matches.into_iter().find(|entry| &entry.id != id) {
                 bail!("SQL alias '{alias}' already points to '{}'", other.id);
             }
         }
 
-        let vm_key = BlobKey::Snapshot(id.clone(), SnapshotFile::VmState);
-        let vm_state_size = self
-            .repo
-            .stat_blob(&vm_key)
-            .await?
-            .with_context(|| format!("snapshot '{id}' is missing vm_state.bin"))?;
+        let vm_state_size =
+            vm_state_size.with_context(|| format!("snapshot '{id}' is missing vm_state.bin"))?;
         ensure!(vm_state_size > 0, "snapshot '{id}' has empty vm_state.bin");
-        let backend_bytes = self
-            .source
-            .read_legacy_firecracker_manifest(id)
-            .await?
+        let backend_bytes = backend_bytes
             .with_context(|| format!("snapshot '{id}' is missing firecracker-manifest.json"))?;
         apply_legacy_backend_manifest(
             &backend_bytes,
             record.manifest.as_mut().expect("validated manifest"),
         )?;
 
+        let managed_url = self.managed_url.as_deref();
+        for volume in &mut record.config.volume_snapshots {
+            normalize_managed_refs(&mut volume.layers, managed_url);
+        }
+        if let Some(manifest) = record.manifest.as_mut() {
+            normalize_managed_refs(&mut manifest.rootfs_layers, managed_url);
+            for CommittedAttachedDrive::Overlaybd { layers, .. } in &mut manifest.attached_drives {
+                normalize_managed_refs(layers, managed_url);
+            }
+        }
+
+        Ok(PreparedSnapshot::Ready(Box::new(ReadySnapshot {
+            record,
+            existing,
+            existing_content,
+        })))
+    }
+
+    fn plan_snapshot(&mut self, ready: ReadySnapshot) -> Result<SnapshotPlan> {
+        let ReadySnapshot {
+            mut record,
+            existing,
+            existing_content,
+        } = ready;
+        let id = record.id.clone();
+        ensure!(
+            !self.claimed_snapshot_ids.contains(&id),
+            "snapshot '{id}' appears multiple times in this batch"
+        );
+        if let Some(alias) = record.alias.as_ref() {
+            if let Some(owner) = self
+                .claimed_snapshot_aliases
+                .get(alias)
+                .filter(|owner| *owner != &id)
+            {
+                bail!("legacy alias '{alias}' conflicts with snapshot '{owner}' in this batch");
+            }
+        }
+
         let mut delta = BTreeMap::new();
         for volume in &mut record.config.volume_snapshots {
-            self.audit_disk_chain(&mut volume.layers, &mut delta)
-                .await?;
+            self.apply_disk_chain(&mut volume.layers, &mut delta)?;
         }
         {
             let manifest = record.manifest.as_mut().expect("validated manifest");
-            self.audit_disk_chain(&mut manifest.rootfs_layers, &mut delta)
-                .await?;
+            self.apply_disk_chain(&mut manifest.rootfs_layers, &mut delta)?;
             for CommittedAttachedDrive::Overlaybd { layers, .. } in &mut manifest.attached_drives {
-                self.audit_disk_chain(layers, &mut delta).await?;
+                self.apply_disk_chain(layers, &mut delta)?;
             }
             for layer in &mut manifest.memory_layers {
-                let (size, uuid) = self.audit_managed_layer(layer).await?;
+                let (size, uuid) = self.resolve_audited_layer(layer)?;
                 layer.size = size;
                 layer.uuid = (!uuid.is_nil()).then(|| uuid.to_string());
             }
@@ -906,10 +1283,9 @@ impl<'a> Importer<'a> {
         }
 
         let expected_bytes = encode_snapshot_content(&record)?;
-        let content_key = BlobKey::Snapshot(id.clone(), SnapshotFile::Record);
-        match self.repo.read_blob(&content_key).await {
-            Ok(bytes) if bytes == expected_bytes => {}
-            Ok(bytes) => {
+        let content_to_put = match existing_content {
+            Some(bytes) if bytes == expected_bytes => None,
+            Some(bytes) => {
                 let expected: Value = serde_json::from_slice(&expected_bytes)?;
                 let raw_actual: Value = serde_json::from_slice(&bytes)
                     .with_context(|| format!("decode existing snapshot.json for '{id}'"))?;
@@ -919,44 +1295,76 @@ impl<'a> Importer<'a> {
                     actual == expected,
                     "existing snapshot.json for '{id}' has different content"
                 );
-                if raw_actual != expected && !self.options.dry_run {
-                    self.repo
-                        .put_blob(&content_key, BlobBody::Bytes(expected_bytes))
-                        .await?;
-                }
+                (raw_actual != expected && !self.options.dry_run).then_some(expected_bytes)
             }
-            Err(RepositoryError::ArtifactNotFound { .. }) => {
+            None => {
                 ensure!(
                     existing.is_none() || needs_promote,
                     "registered snapshot '{id}' is missing snapshot.json"
                 );
-                if !self.options.dry_run {
-                    self.repo
-                        .put_blob(&content_key, BlobBody::Bytes(expected_bytes))
-                        .await?;
-                }
+                (!self.options.dry_run).then_some(expected_bytes)
             }
-            Err(error) => return Err(error.into()),
+        };
+
+        self.layer_identities.extend(delta);
+        self.claimed_snapshot_ids.insert(id.clone());
+        if let Some(alias) = record.alias.clone() {
+            self.claimed_snapshot_aliases.insert(alias, id.clone());
         }
 
         if existing.is_some() && !needs_promote {
-            report.reused.push(id.clone());
+            Ok(match content_to_put {
+                Some(content) => {
+                    SnapshotPlan::Pending(SnapshotCommit::RewriteContent { id, content })
+                }
+                None => SnapshotPlan::Reused,
+            })
+        } else if self.options.dry_run {
+            Ok(SnapshotPlan::DryRunImported)
         } else {
-            if !self.options.dry_run {
+            Ok(SnapshotPlan::Pending(SnapshotCommit::Register {
+                record: Box::new(record),
+                needs_promote,
+                content: content_to_put,
+            }))
+        }
+    }
+
+    async fn commit_snapshot(&self, commit: SnapshotCommit) -> Result<bool> {
+        match commit {
+            SnapshotCommit::RewriteContent { id, content } => {
+                let content_key = BlobKey::Snapshot(id, SnapshotFile::Record);
+                self.repo
+                    .put_blob(&content_key, BlobBody::Bytes(content))
+                    .await?;
+                Ok(false)
+            }
+            SnapshotCommit::Register {
+                record,
+                needs_promote,
+                content,
+            } => {
+                let id = record.id.clone();
+                if let Some(bytes) = content {
+                    let content_key = BlobKey::Snapshot(id.clone(), SnapshotFile::Record);
+                    self.repo
+                        .put_blob(&content_key, BlobBody::Bytes(bytes))
+                        .await?;
+                }
                 if needs_promote {
                     self.meta
-                        .promote_snapshot(record.clone(), Vec::new())
+                        .promote_snapshot(*record, Vec::new())
                         .await
                         .with_context(|| format!("promote snapshot '{id}'"))?;
                 } else {
                     self.meta
-                        .register_snapshot(record.clone(), Vec::new())
+                        .register_snapshot(*record, Vec::new())
                         .await
                         .with_context(|| format!("register snapshot '{id}'"))?;
                 }
                 let still_live = self
                     .source
-                    .recheck_snapshot_live(id)
+                    .recheck_snapshot_live(&id)
                     .await
                     .with_context(|| format!("recheck legacy snapshot '{id}' after register"))?;
                 if !still_live {
@@ -966,24 +1374,12 @@ impl<'a> Importer<'a> {
                         .with_context(|| format!("retire concurrently deleted snapshot '{id}'"))?;
                     bail!("legacy snapshot '{id}' was deleted during import");
                 }
+                Ok(true)
             }
-            report.imported.push(id.clone());
         }
-
-        self.layer_identities.extend(delta);
-        self.claimed_snapshot_ids.insert(id.clone());
-        if let Some(alias) = record.alias {
-            self.claimed_snapshot_aliases.insert(alias, id.clone());
-        }
-        Ok(())
     }
 
-    async fn import_volume(
-        &mut self,
-        volume_id: &str,
-        cache: &CacheHead,
-        report: &mut ResourceImportReport,
-    ) -> Result<()> {
+    async fn prepare_volume(&self, volume_id: &str, cache: &CacheHead) -> Result<PreparedVolume> {
         ensure!(
             is_valid_volume_component(volume_id),
             "invalid legacy volume id '{volume_id}'"
@@ -996,8 +1392,7 @@ impl<'a> Importer<'a> {
             )
             .await?;
         if deleting {
-            report.skipped_deleting.push(volume_id.to_owned());
-            return Ok(());
+            return Ok(PreparedVolume::SkipDeleting);
         }
         let mut record: VolumeRecord = serde_json::from_value(raw)
             .with_context(|| format!("decode legacy volume '{volume_id}'"))?;
@@ -1020,15 +1415,36 @@ impl<'a> Importer<'a> {
                         .is_some_and(|s| Uuid::parse_str(s).is_ok())
                 })
         {
-            return Ok(());
+            return Ok(PreparedVolume::SkipInternal);
         }
         record.reserved_by_sandbox_id = None;
         record.read_only_mounts.clear();
 
-        let alias_bytes = self
-            .source
-            .read_alias("volumes/aliases", &record.name)
-            .await?
+        let (alias_bytes, existing_by_id, existing_by_name) = tokio::try_join!(
+            async {
+                self.source
+                    .read_alias("volumes/aliases", &record.name)
+                    .await
+                    .map_err(anyhow::Error::from)
+            },
+            async {
+                self.meta
+                    .get_volume(record.id.clone())
+                    .await
+                    .context("query SQL volume catalog")
+            },
+            async {
+                if record.name == record.id {
+                    Ok(None)
+                } else {
+                    self.meta
+                        .get_volume(record.name.clone())
+                        .await
+                        .context("check SQL volume name")
+                }
+            },
+        )?;
+        let alias_bytes = alias_bytes
             .with_context(|| format!("legacy volume alias '{}' is missing", record.name))?;
         let bound: String = serde_json::from_slice(&alias_bytes)
             .with_context(|| format!("parse legacy volume alias '{}'", record.name))?;
@@ -1037,6 +1453,39 @@ impl<'a> Importer<'a> {
             "legacy volume alias '{}' already points to '{bound}'",
             record.name
         );
+
+        normalize_managed_refs(&mut record.backing_layers, self.managed_url.as_deref());
+
+        let existing = match existing_by_id {
+            Some(existing) if existing.id == record.id => Some(existing),
+            Some(other) => bail!(
+                "volume ID '{}' collides with volume '{}'",
+                record.id,
+                other.id
+            ),
+            None => {
+                if let Some(other) = existing_by_name {
+                    bail!(
+                        "volume name '{}' already belongs to '{}'",
+                        record.name,
+                        other.id
+                    );
+                }
+                None
+            }
+        };
+
+        Ok(PreparedVolume::Ready(Box::new(ReadyVolume {
+            record,
+            existing,
+        })))
+    }
+
+    fn plan_volume(&mut self, ready: ReadyVolume) -> Result<Option<VolumeRecord>> {
+        let ReadyVolume {
+            mut record,
+            existing,
+        } = ready;
         ensure!(
             self.claimed_volume_names
                 .get(&record.name)
@@ -1046,129 +1495,99 @@ impl<'a> Importer<'a> {
         );
 
         let mut delta = BTreeMap::new();
-        self.audit_disk_chain(&mut record.backing_layers, &mut delta)
-            .await?;
+        self.apply_disk_chain(&mut record.backing_layers, &mut delta)?;
 
-        let existing = match self
-            .meta
-            .get_volume(record.id.clone())
-            .await
-            .context("query SQL volume catalog")?
-        {
-            Some(existing) if existing.id == record.id => {
-                ensure!(
-                    existing == record,
-                    "volume '{}' already exists in SQL with different metadata",
-                    record.id
-                );
-                true
-            }
-            Some(other) => bail!(
-                "volume ID '{}' collides with volume '{}'",
-                record.id,
-                other.id
-            ),
-            None => {
-                if let Some(other) = self
-                    .meta
-                    .get_volume(record.name.clone())
-                    .await
-                    .context("check SQL volume name")?
-                {
-                    bail!(
-                        "volume name '{}' already belongs to '{}'",
-                        record.name,
-                        other.id
-                    );
-                }
-                false
-            }
-        };
-
-        if existing {
-            report.reused.push(record.id.clone());
+        let to_create = if let Some(existing) = existing {
+            ensure!(
+                existing == record,
+                "volume '{}' already exists in SQL with different metadata",
+                record.id
+            );
+            self.claimed_volume_names.insert(record.name, record.id);
+            None
         } else {
-            if !self.options.dry_run {
-                self.meta
-                    .create_volume(record.clone(), None, Vec::new())
-                    .await
-                    .with_context(|| format!("create volume '{}'", record.id))?;
-            }
-            report.imported.push(record.id.clone());
-        }
+            self.claimed_volume_names
+                .insert(record.name.clone(), record.id.clone());
+            Some(record)
+        };
         self.layer_identities.extend(delta);
-        self.claimed_volume_names
-            .insert(record.name, record.id.clone());
-        Ok(())
+        Ok(to_create)
     }
 
-    async fn import_image(
-        &mut self,
-        digest: &str,
-        report: &mut ResourceImportReport,
-    ) -> Result<()> {
+    async fn prepare_image(&self, digest: &str) -> Result<PreparedImage> {
         ensure!(is_sha256_digest(digest), "invalid image digest '{digest}'");
-        let bytes = self
-            .source
-            .read(&format!("images/descriptions/{digest}.json"))
-            .await?
-            .with_context(|| format!("legacy published image '{digest}' not found"))?;
+        let (bytes, existing) = tokio::try_join!(
+            async {
+                self.source
+                    .read(&format!("images/descriptions/{digest}.json"))
+                    .await
+                    .map_err(anyhow::Error::from)
+            },
+            async {
+                self.meta
+                    .get_image(digest.to_owned())
+                    .await
+                    .context("query SQL published image")
+            },
+        )?;
+        let bytes =
+            bytes.with_context(|| format!("legacy published image '{digest}' not found"))?;
         let image = PublishedImage::decode(digest, &bytes)
             .with_context(|| format!("verify legacy published image '{digest}'"))?;
+        ensure!(
+            image
+                .layers
+                .iter()
+                .all(|layer| matches!(layer, LayerRef::Managed(_))),
+            "published image '{digest}' must only reference managed layers"
+        );
+        Ok(PreparedImage { image, existing })
+    }
 
-        let mut managed = Vec::with_capacity(image.layers.len());
-        for layer in &image.layers {
-            let LayerRef::Managed(m) = layer else {
-                bail!("published image '{digest}' must only reference managed layers");
-            };
-            self.audit_managed_layer(m).await?;
-            managed.push(m);
+    fn plan_image(
+        &mut self,
+        digest: &str,
+        prepared: PreparedImage,
+    ) -> Result<Option<PublishedImage>> {
+        let PreparedImage { image, existing } = prepared;
+        let managed: Vec<&ManagedLayerRef> = managed_refs(&image.layers).collect();
+        for layer in &managed {
+            self.resolve_audited_layer(layer)?;
         }
         let mut delta = BTreeMap::new();
         stage_chain_identities(managed, &self.layer_identities, &mut delta)?;
 
-        if let Some(existing) = self
-            .meta
-            .get_image(digest.to_owned())
-            .await
-            .context("query SQL published image")?
-        {
+        let to_put = if let Some(existing) = existing {
             ensure!(
                 existing == image,
                 "published image '{digest}' already exists in SQL with different payload"
             );
-            report.reused.push(digest.to_owned());
+            None
         } else {
-            if !self.options.dry_run {
-                let stored = self
-                    .meta
-                    .put_image(image, Vec::new())
-                    .await
-                    .with_context(|| format!("put published image '{digest}'"))?;
-                ensure!(
-                    stored == digest,
-                    "stored published image digest '{stored}' does not match '{digest}'"
-                );
-            }
-            report.imported.push(digest.to_owned());
-        }
+            Some(image)
+        };
         self.layer_identities.extend(delta);
-        self.available_images.insert(digest.to_owned());
-        Ok(())
+        Ok(to_put)
     }
 
-    async fn import_image_tag(
-        &self,
-        raw_tag: &str,
-        report: &mut ResourceImportReport,
-    ) -> Result<()> {
+    async fn import_image_tag(&self, raw_tag: &str) -> Result<ResourceOutcome> {
         let tag =
             ImageTag::parse(raw_tag).with_context(|| format!("parse image tag '{raw_tag}'"))?;
-        let bytes = self
-            .source
-            .read(&format!("images/tags/{}/{}.json", tag.name(), tag.tag()))
-            .await?
-            .with_context(|| format!("legacy image tag '{tag}' not found"))?;
+        let (bytes, existing) = tokio::try_join!(
+            async {
+                self.source
+                    .read(&format!("images/tags/{}/{}.json", tag.name(), tag.tag()))
+                    .await
+                    .map_err(anyhow::Error::from)
+            },
+            async {
+                self.meta
+                    .get_image_tag(tag.clone())
+                    .await
+                    .context("query SQL image tag")
+            },
+        )?;
+        let bytes = bytes.with_context(|| format!("legacy image tag '{tag}' not found"))?;
         let record: ImageTagRecord = serde_json::from_slice(&bytes)
             .with_context(|| format!("parse legacy image tag '{tag}'"))?;
         ensure!(
@@ -1189,19 +1608,14 @@ impl<'a> Importer<'a> {
             record.image_digest
         );
 
-        if let Some((existing, _)) = self
-            .meta
-            .get_image_tag(tag.clone())
-            .await
-            .context("query SQL image tag")?
-        {
+        if let Some((existing, _)) = existing {
             ensure!(
                 existing.image_digest == record.image_digest
                     && existing.source_manifest_digest == record.source_manifest_digest,
                 "image tag '{tag}' already exists in SQL pointing to '{}'",
                 existing.image_digest
             );
-            report.reused.push(raw_tag.to_owned());
+            Ok(ResourceOutcome::Reused)
         } else {
             if !self.options.dry_run {
                 self.meta
@@ -1209,28 +1623,26 @@ impl<'a> Importer<'a> {
                     .await
                     .with_context(|| format!("put image tag '{raw_tag}'"))?;
             }
-            report.imported.push(raw_tag.to_owned());
+            Ok(ResourceOutcome::Imported)
         }
-        Ok(())
     }
 
-    async fn import_image_build(
-        &self,
-        raw_id: &str,
-        report: &mut ResourceImportReport,
-    ) -> Result<()> {
+    async fn import_image_build(&self, raw_id: &str) -> Result<ResourceOutcome> {
         let id = SnapshotId::parse(raw_id)
             .with_context(|| format!("parse legacy image build ID '{raw_id}'"))?;
-        let (raw, deleting) = self
-            .read_legacy_json(
-                &format!("images/builds/{id}.json"),
-                "image build",
-                &id.to_string(),
-            )
-            .await?;
+        let id_str = id.to_string();
+        let path = format!("images/builds/{id_str}.json");
+        let ((raw, deleting), existing) = tokio::try_join!(
+            self.read_legacy_json(&path, "image build", &id_str),
+            async {
+                self.meta
+                    .get_build_job(id.clone())
+                    .await
+                    .context("query SQL build job")
+            },
+        )?;
         if deleting {
-            report.skipped_deleting.push(raw_id.to_owned());
-            return Ok(());
+            return Ok(ResourceOutcome::SkippedDeleting);
         }
         let legacy: LegacyImageBuildRecord = serde_json::from_value(raw)
             .with_context(|| format!("decode legacy image build '{id}'"))?;
@@ -1281,19 +1693,13 @@ impl<'a> Importer<'a> {
             ),
         };
 
-        let existing_status = if let Some(existing) = self
-            .meta
-            .get_build_job(id.clone())
-            .await
-            .context("query SQL build job")?
-        {
+        let existing_status = if let Some(existing) = existing {
             if existing.target == target
                 && existing.status == desired_status
                 && existing.result_image_digest == desired_digest
                 && existing.error_reason == desired_error
             {
-                report.reused.push(raw_id.to_owned());
-                return Ok(());
+                return Ok(ResourceOutcome::Reused);
             }
             let resumable_partial = existing.target == target
                 && existing.result_image_digest.is_none()
@@ -1340,8 +1746,7 @@ impl<'a> Importer<'a> {
                 }
             }
         }
-        report.imported.push(raw_id.to_owned());
-        Ok(())
+        Ok(ResourceOutcome::Imported)
     }
 }
 
@@ -1606,7 +2011,10 @@ fn stage_chain_identities<'a>(
     Ok(())
 }
 
-fn normalize_zero_layer_sizes(content: &mut Value, audited: &HashMap<String, (u64, Uuid)>) {
+fn normalize_zero_layer_sizes(
+    content: &mut Value,
+    audited: &HashMap<String, Result<(u64, Uuid), String>>,
+) {
     let fill = |layers: Option<&mut Value>, wrapped: bool| {
         let Some(items) = layers.and_then(Value::as_array_mut) else {
             return;
@@ -1621,7 +2029,7 @@ fn normalize_zero_layer_sizes(content: &mut Value, audited: &HashMap<String, (u6
                 continue;
             };
             if obj.get("size").and_then(Value::as_u64) == Some(0) {
-                if let Some(&(actual, _)) = obj
+                if let Some(Ok((actual, _))) = obj
                     .get("digest")
                     .and_then(Value::as_str)
                     .and_then(|digest| audited.get(digest))
@@ -1835,9 +2243,23 @@ mod tests {
                     dry_run,
                     skip_local: true,
                     skip_verify,
+                    concurrency: 4,
                 },
             )
         };
+        assert!(import_repository(
+            &repo,
+            &source,
+            &meta,
+            &[],
+            ImportOptions {
+                all: true,
+                concurrency: 0,
+                ..ImportOptions::default()
+            },
+        )
+        .await
+        .is_err());
 
         let unrelated = sandbox_record();
         server.register_snapshot(unrelated.clone(), &[]).await?;
