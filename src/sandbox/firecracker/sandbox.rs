@@ -13,12 +13,16 @@ use tempfile::TempDir;
 use tracing::{debug, trace, warn};
 use uvm_ublk_daemon::CreateOverlaybdRuntimeDeviceRequest;
 
+use super::clear_policy::{DynamicClearPolicy, LocalClearPlan};
 use super::config::{
     create_firecracker_work_dir, logging_enabled, FirecrackerCommonConfig,
     FirecrackerRuntimePolicy, FirecrackerSandboxConfig, FirecrackerSnapshotConfig,
     MAX_EXTRA_DRIVES,
 };
-use super::memory_snapshot::{capture_memory_snapshot, save_paused_memory};
+use super::instance::ClearDirtyMemoryOutcome;
+use super::memory_snapshot::{
+    capture_memory_snapshot, save_paused_memory, DeferredMemoryLayerReclaim, RuntimeMemoryBaseline,
+};
 use super::mmds::MmdsMetadata;
 use super::pool::{warm_stdio_paths, FirecrackerPool};
 use super::resources::SandboxResources;
@@ -26,7 +30,9 @@ use super::FirecrackerInstance;
 use crate::sandbox::custom_extension::{
     CustomExtensionClient, CustomExtensionHookGuard, CustomExtensionParams,
 };
-use crate::sandbox::overlaybd_snapshot::capture_disk_snapshot;
+use crate::sandbox::overlaybd_snapshot::{
+    capture_disk_snapshot, runtime_owned_roots_for_live_config, snapshot_compaction_range,
+};
 use crate::snapshot::{
     SnapshotAttachedDriveArtifacts, SnapshotRuntimeManifest, FIRECRACKER_BACKEND,
 };
@@ -190,6 +196,16 @@ fn canonicalized_runtime_owned_roots() -> &'static [PathBuf] {
 
 // ── FirecrackerSandbox ───────────────────────────────────────────────────────
 
+/// Tracks whether a paused sandbox has dirty memory awaiting CLEAR before
+/// in-place resume, or became unrecoverable after a failed/cancelled clear.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+enum PauseMemoryClearState {
+    #[default]
+    Idle,
+    PendingClear,
+    BaselinePoisoned,
+}
+
 /// A Firecracker microVM-backed sandbox instance.
 ///
 /// Internal state is managed via the high-level lifecycle methods.
@@ -216,9 +232,13 @@ pub struct FirecrackerSandbox {
     initial_guest_drive_mounts: Vec<(usize, ExtraDrive)>,
     // The paused upper must be sealed once before this runtime exports a snapshot.
     memory_upper_needs_sealing: bool,
+    pause_memory_clear_state: PauseMemoryClearState,
+    clear_policy: DynamicClearPolicy,
     // Set once `start_resume` begins opening writable persisted storage.
     paused_state_consumed: bool,
     memory_layers: LayerChain,
+    pending_memory_layer_reclaims: Vec<DeferredMemoryLayerReclaim>,
+    memory_layer_reclaim_task: Option<tokio::task::JoinHandle<()>>,
     current_rootfs_virtual_size: Option<u64>,
 }
 
@@ -332,6 +352,7 @@ impl SandboxBackend for FirecrackerSandbox {
 
     /// Pauses the VM and returns the paused state wrapped as a [`PausedSandboxState`].
     async fn pause(&mut self) -> SandboxCaptureResult<Arc<dyn PausedSandboxState>> {
+        self.ensure_dirty_baseline_reliable()?;
         if self.has_writable_persistent_volumes() {
             let envd = self
                 .envd_instance
@@ -344,6 +365,9 @@ impl SandboxBackend for FirecrackerSandbox {
             Ok(config) => config,
             Err(error) => return Err(self.recover_capture_error(error).await),
         };
+        if self.clear_policy.is_active() && matches!(self.launch, LaunchMode::Paused(_)) {
+            self.memory_upper_needs_sealing = true;
+        }
         Ok(Arc::new(FirecrackerPausedState::new(snapshot_config)))
     }
 
@@ -353,8 +377,7 @@ impl SandboxBackend for FirecrackerSandbox {
         placement: SnapshotPlacement,
     ) -> SandboxCaptureResult<Arc<SnapshotHandle>> {
         let snapshot = self.capture_snapshot(snapshot_id, placement).await?;
-        self.fc_instance
-            .resume()
+        FirecrackerSandbox::resume(self)
             .await
             .map_err(SandboxCaptureError::terminal)?;
         Ok(snapshot)
@@ -568,13 +591,28 @@ impl FirecrackerSandbox {
         self.id
     }
 
-    async fn recover_capture_error(&self, error: anyhow::Error) -> SandboxCaptureError {
+    fn ensure_dirty_baseline_reliable(&self) -> SandboxCaptureResult<()> {
+        if self.pause_memory_clear_state == PauseMemoryClearState::BaselinePoisoned {
+            return Err(SandboxCaptureError::terminal(anyhow::anyhow!(
+                "sandbox dirty-memory baseline is poisoned after an incomplete clear or memory commit; stop and recreate the sandbox"
+            )));
+        }
+        Ok(())
+    }
+
+    async fn recover_capture_error(&mut self, error: anyhow::Error) -> SandboxCaptureError {
         let capture_error = SandboxCaptureError::from(error);
         if capture_error.is_terminal() {
             return capture_error;
         }
+        if self.pause_memory_clear_state == PauseMemoryClearState::PendingClear {
+            self.pause_memory_clear_state = PauseMemoryClearState::Idle;
+        }
         match self.fc_instance.resume().await {
-            Ok(()) => capture_error,
+            Ok(()) => {
+                self.spawn_pending_memory_layer_reclaims();
+                capture_error
+            }
             Err(resume_error) => SandboxCaptureError::terminal(anyhow::anyhow!(
                 "capture failed: {capture_error}; resume failed: {resume_error:#}"
             )),
@@ -995,6 +1033,7 @@ impl FirecrackerSandbox {
         snapshot_id: SnapshotId,
         placement: SnapshotPlacement,
     ) -> SandboxCaptureResult<Arc<SnapshotHandle>> {
+        self.ensure_dirty_baseline_reliable()?;
         let directory = Arc::new(create_snapshot_dir(&snapshot_id).await?);
         if self.has_writable_persistent_volumes() {
             let envd = self
@@ -1005,7 +1044,8 @@ impl FirecrackerSandbox {
         }
         self.fc_instance.pause().await?;
         let capture = async {
-            let mut manifest = self.write_snapshot(directory.path(), placement).await?;
+            let (mut manifest, pending_clear) =
+                self.write_snapshot(directory.path(), placement).await?;
             let source = self.resources.source_snapshot.clone();
             let work_dir = Arc::clone(&self.work_dir);
             let capture_directory = Arc::clone(&directory);
@@ -1020,6 +1060,7 @@ impl FirecrackerSandbox {
             })
             .await
             .context("finish snapshot task failed")??;
+            self.finish_clear_decision(pending_clear);
             if placement == SnapshotPlacement::Distributed {
                 let mut common = self.launch.common().clone();
                 common.network_policy = self.current_network_policy.clone();
@@ -1170,6 +1211,7 @@ impl FirecrackerSandbox {
         let (memory, disks) = tokio::join!(memory, disks);
         let memory = memory?;
         let (path, extra_drives) = disks?;
+        self.clear_policy.record_dirty_without_clear();
         Ok(FirecrackerSnapshotConfig {
             common: self.snapshot_common_with_storage(path, size, extra_drives),
             vm_state_path,
@@ -1180,11 +1222,51 @@ impl FirecrackerSandbox {
         })
     }
 
+    fn reset_memory_clear_state(&mut self) {
+        self.pause_memory_clear_state = PauseMemoryClearState::Idle;
+        self.clear_policy.reset();
+    }
+
+    fn would_compact_next_memory_delta(&self, source: Option<&Path>) -> bool {
+        if !self.clear_policy.is_active() {
+            return false;
+        }
+        let mut roots = source
+            .map(|path| {
+                runtime_owned_roots_for_live_config(canonicalized_runtime_owned_roots(), path)
+            })
+            .unwrap_or_else(|| canonicalized_runtime_owned_roots().to_vec());
+        let runtime_mem = self.storage_root.join("mem_overlaybd");
+        let runtime_mem_root = std::fs::canonicalize(&runtime_mem).unwrap_or(runtime_mem);
+        if !roots.contains(&runtime_mem_root) {
+            roots.push(runtime_mem_root);
+        }
+        let probe = overlaybd::layer::LayerFile::sealed_sparse(
+            self.storage_root.join("mem_overlaybd/probe.commit"),
+            uuid::Uuid::nil(),
+        );
+        snapshot_compaction_range(&self.memory_layers, &roots, Some(&probe), false).is_some()
+    }
+
+    fn finish_clear_decision(&mut self, pending: Option<(DirtyMemoryRanges, LocalClearPlan)>) {
+        if let Some((dirty, plan)) = pending {
+            self.clear_policy.commit_local_capture(&dirty, &plan);
+            if plan.clear_after {
+                self.pause_memory_clear_state = PauseMemoryClearState::PendingClear;
+            }
+        } else {
+            self.clear_policy.record_dirty_without_clear();
+        }
+    }
+
     async fn write_snapshot(
         &mut self,
         snapshot_dir: &Path,
         placement: SnapshotPlacement,
-    ) -> Result<SnapshotRuntimeManifest> {
+    ) -> Result<(
+        SnapshotRuntimeManifest,
+        Option<(DirtyMemoryRanges, LocalClearPlan)>,
+    )> {
         let captured = async {
             let vm_state_path = snapshot_dir.join(VM_STATE_FILE_NAME);
             let (pid, dirty, _) = self.capture_state_and_dirty_memory(&vm_state_path).await?;
@@ -1193,6 +1275,16 @@ impl FirecrackerSandbox {
                 .mem_ublk_device
                 .as_ref()
                 .map(crate::sandbox::ublk::SharedReadOnlyDevice::opened_image_config_path);
+            let local_plan = (placement == SnapshotPlacement::Local
+                && self.launch.common().track_dirty_pages)
+                .then(|| {
+                    self.clear_policy.plan_local_capture(
+                        &dirty,
+                        self.would_compact_next_memory_delta(source),
+                        self.memory_upper_needs_sealing,
+                    )
+                });
+            let advance_baseline = local_plan.is_some_and(|plan| plan.advance_baseline);
             let memory = capture_memory_snapshot(
                 pid,
                 &dirty,
@@ -1205,6 +1297,11 @@ impl FirecrackerSandbox {
                 placement,
                 canonicalized_runtime_owned_roots(),
                 &mut self.memory_layers,
+                RuntimeMemoryBaseline {
+                    runtime_dir: &self.storage_root,
+                    advance: advance_baseline,
+                    deferred_reclaims: Some(&mut self.pending_memory_layer_reclaims),
+                },
             )
             .await?;
             let rootfs = capture_disk_snapshot(
@@ -1227,7 +1324,7 @@ impl FirecrackerSandbox {
                 .iter()
                 .filter(|drive| !drive.is_volume() && !drive.uses_reserved_slot())
                 .count();
-            Ok(SnapshotRuntimeManifest {
+            let manifest = SnapshotRuntimeManifest {
                 backend: FIRECRACKER_BACKEND.to_string(),
                 vm_state_path,
                 memory,
@@ -1236,7 +1333,8 @@ impl FirecrackerSandbox {
                 volume_drive_slots: self.launch.common().volume_drive_slots,
                 physical_extra_drive_count,
                 memory_startup_pack: None,
-            })
+            };
+            Ok((manifest, local_plan.map(|plan| (dirty, plan))))
         }
         .await;
         if captured.is_err() {
@@ -1262,9 +1360,63 @@ impl FirecrackerSandbox {
     /// Resume a paused sandbox in-place.
     ///
     /// Use this when you want to keep the same sandbox instance.
-    pub async fn resume(&self) -> Result<()> {
+    pub async fn resume(&mut self) -> Result<()> {
+        self.ensure_dirty_baseline_reliable()?;
+        if self.pause_memory_clear_state == PauseMemoryClearState::PendingClear {
+            // Poison before awaiting CLEAR so cancellation mid-request cannot
+            // resume a VM whose KVM dirty log may have been partially cleared.
+            self.pause_memory_clear_state = PauseMemoryClearState::BaselinePoisoned;
+            match self.fc_instance.clear_dirty_memory_ranges().await? {
+                ClearDirtyMemoryOutcome::Cleared => {
+                    self.pause_memory_clear_state = PauseMemoryClearState::Idle;
+                }
+                ClearDirtyMemoryOutcome::Unsupported => {
+                    warn!(
+                        sandbox_id = %self.id,
+                        "Firecracker does not expose PUT /vm/dirty-memory-ranges/clear; \
+                         disabling incremental CLEAR for this sandbox"
+                    );
+                    self.clear_policy.mark_unsupported();
+                    self.pause_memory_clear_state = PauseMemoryClearState::Idle;
+                }
+            }
+        }
         debug!("resuming paused sandbox in-place");
-        self.fc_instance.resume().await
+        let result = self.fc_instance.resume().await;
+        // Reclaim replaced runtime memory layers after the parent VM has resumed
+        // so last-link filesystem block frees do not extend guest pause downtime.
+        self.spawn_pending_memory_layer_reclaims();
+        result
+    }
+
+    fn spawn_pending_memory_layer_reclaims(&mut self) {
+        if self.pending_memory_layer_reclaims.is_empty() {
+            return;
+        }
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let reclaims = std::mem::take(&mut self.pending_memory_layer_reclaims);
+        let previous = self.memory_layer_reclaim_task.take();
+        let work_dir = Arc::clone(&self.work_dir);
+        self.memory_layer_reclaim_task = Some(runtime.spawn(async move {
+            let _work_dir = work_dir;
+            if let Some(prev) = previous {
+                let _ = prev.await;
+            }
+            for reclaim in reclaims {
+                reclaim.execute().await;
+            }
+        }));
+    }
+
+    async fn drain_memory_layer_reclaims(&mut self) {
+        self.spawn_pending_memory_layer_reclaims();
+        // Keep the join handle owned by the sandbox if this drain is cancelled.
+        if let Some(task) = self.memory_layer_reclaim_task.as_mut() {
+            let _ = task.await;
+        }
+        self.memory_layer_reclaim_task = None;
     }
 
     /// Stop the Firecracker process and release network resources.
@@ -1285,7 +1437,9 @@ impl FirecrackerSandbox {
         self.frozen_volume_mounts.clear();
 
         self.memory_upper_needs_sealing = false;
+        self.reset_memory_clear_state();
         self.resources.release(timeout).await?;
+        self.drain_memory_layer_reclaims().await;
 
         debug!("firecracker sandbox stopped");
         Ok(())
@@ -1510,6 +1664,8 @@ impl FirecrackerSandbox {
         }
         let child = self.fc_instance.take_process();
         let resources = std::mem::take(&mut self.resources);
+        let pending_reclaims = std::mem::take(&mut self.pending_memory_layer_reclaims);
+        let reclaim_task = self.memory_layer_reclaim_task.take();
         if child.is_none()
             && resources.rootfs_runtime.is_none()
             && resources.mem_ublk_device.is_none()
@@ -1519,6 +1675,8 @@ impl FirecrackerSandbox {
             && resources.network_slot.is_none()
             && resources.startup_prefetch_task.is_none()
             && resources.custom_extension_hook_guard.is_none()
+            && pending_reclaims.is_empty()
+            && reclaim_task.is_none()
         {
             return None;
         }
@@ -1551,6 +1709,12 @@ impl FirecrackerSandbox {
             retained.1.release(timeout).await.unwrap_or_else(|error| {
                 fatal_exit(&format!("sandbox device teardown failed: {error:#}"))
             });
+            if let Some(task) = reclaim_task {
+                let _ = task.await;
+            }
+            for reclaim in pending_reclaims {
+                reclaim.execute().await;
+            }
             drop(retained.complete());
         }))
     }
@@ -1563,8 +1727,14 @@ impl FirecrackerSandbox {
         if let LaunchMode::Snapshot(config) | LaunchMode::Paused(config) = &mut launch {
             // Restore with the node's current runtime, matching the prewarmed pool.
             // Captured guest assets remain unchanged.
-            config.common.firecracker_binary =
-                ConfigManager::global_config().resolved_firecracker_binary_path();
+            let global = ConfigManager::global_config();
+            config.common.firecracker_binary = global.resolved_firecracker_binary_path();
+            config.common.incremental_local_clear = global.memory_snapshot.incremental_local_clear;
+            config.common.incremental_local_clear_max_ratio =
+                global.memory_snapshot.incremental_local_clear_max_ratio;
+            config.common.incremental_local_clear_fallback_captures = global
+                .memory_snapshot
+                .incremental_local_clear_fallback_captures;
             config
                 .common
                 .mmds_metadata
@@ -1579,6 +1749,11 @@ impl FirecrackerSandbox {
         let current_network_policy = launch.common().network_policy.clone();
         let current_custom_extension_params = launch.common().custom_extension_params.clone();
         debug!(work_dir = %work_dir.path().display(), "sandbox work directory prepared");
+
+        let clear_enabled =
+            launch.common().track_dirty_pages && launch.common().incremental_local_clear;
+        let clear_max_ratio = launch.common().incremental_local_clear_max_ratio;
+        let clear_fallback_captures = launch.common().incremental_local_clear_fallback_captures;
 
         Ok(Self {
             id,
@@ -1600,13 +1775,22 @@ impl FirecrackerSandbox {
             frozen_volume_mounts: Vec::new(),
             initial_guest_drive_mounts: Vec::new(),
             memory_upper_needs_sealing: false,
+            pause_memory_clear_state: PauseMemoryClearState::Idle,
+            clear_policy: DynamicClearPolicy::new(
+                clear_enabled,
+                clear_max_ratio,
+                clear_fallback_captures,
+            ),
             paused_state_consumed: false,
             memory_layers: LayerChain::default(),
+            pending_memory_layer_reclaims: Vec::new(),
+            memory_layer_reclaim_task: None,
         })
     }
 
     #[tracing::instrument(skip(self, config))]
     async fn start_fresh(&mut self, config: FirecrackerSandboxConfig) -> Result<()> {
+        self.reset_memory_clear_state();
         let work_dir = self.work_dir.path();
         debug!(work_dir = %work_dir.display(), "starting fresh sandbox");
 
@@ -1814,6 +1998,7 @@ impl FirecrackerSandbox {
             self.acquire_shared_mem_device(&config, is_paused).await?
         };
         self.memory_upper_needs_sealing = is_paused;
+        self.reset_memory_clear_state();
 
         // ── Load snapshot and resume ──
         if needs_socket_wait {
@@ -3729,6 +3914,191 @@ mod tests {
         let snapshot_config =
             FirecrackerSandbox::snapshot_config_for_launch(&snapshot, &launch_config)?;
         assert_eq!(snapshot_config.common.user_metadata, None);
+        Ok(())
+    }
+
+    fn test_sandbox_with_mock_api(root: &Path, socket_path: PathBuf) -> Result<FirecrackerSandbox> {
+        let mut config = FirecrackerSandboxConfig::new(
+            PathBuf::from("/bin/true"),
+            PathBuf::from("/dev/null"),
+            "0.1.1".to_string(),
+            root.join("image.json"),
+        );
+        config.common.incremental_local_clear = true;
+        let mut sandbox = FirecrackerSandbox::new(config, SandboxId::new(), Some(root))?;
+        sandbox.fc_instance.redirect_api_for_test(socket_path);
+        Ok(sandbox)
+    }
+
+    #[tokio::test]
+    async fn resume_clear_lifecycle_handles_success_recovery_and_unsupported() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let socket = temp.path().join("mock-fc.sock");
+        let (seen, server) = super::super::socket::spawn_mock_http_server(
+            &socket,
+            vec![
+                // 1) PendingClear -> PUT clear + PATCH Resumed
+                (hyper::StatusCode::NO_CONTENT, ""),
+                (hyper::StatusCode::NO_CONTENT, ""),
+                // 2) recover_capture_error revokes PendingClear -> PATCH Resumed only
+                (hyper::StatusCode::NO_CONTENT, ""),
+                // 3) Unsupported 404 -> degrades cleanly + PATCH Resumed
+                (
+                    hyper::StatusCode::NOT_FOUND,
+                    r#"{"fault_message":"not found"}"#,
+                ),
+                (hyper::StatusCode::NO_CONTENT, ""),
+            ],
+        )
+        .await?;
+
+        let mut sandbox = test_sandbox_with_mock_api(temp.path(), socket)?;
+        sandbox.pause_memory_clear_state = PauseMemoryClearState::PendingClear;
+        sandbox.resume().await?;
+        assert_eq!(
+            sandbox.pause_memory_clear_state,
+            PauseMemoryClearState::Idle
+        );
+
+        sandbox.pause_memory_clear_state = PauseMemoryClearState::PendingClear;
+        let err = sandbox
+            .recover_capture_error(anyhow::anyhow!("transient failure"))
+            .await;
+        assert!(!err.is_terminal());
+        assert_eq!(
+            sandbox.pause_memory_clear_state,
+            PauseMemoryClearState::Idle
+        );
+
+        sandbox.pause_memory_clear_state = PauseMemoryClearState::PendingClear;
+        sandbox.resume().await?;
+        server.await?;
+
+        assert!(!sandbox.clear_policy.is_active());
+        let paths: Vec<String> = seen
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(_, path, _)| path.clone())
+            .collect();
+        assert_eq!(
+            paths,
+            vec![
+                "/vm/dirty-memory-ranges/clear",
+                "/vm",
+                "/vm",
+                "/vm/dirty-memory-ranges/clear",
+                "/vm",
+            ]
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn resume_poisons_instance_when_clear_fails_and_blocks_retry_or_capture() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let socket = temp.path().join("mock-fc-fail.sock");
+        let (seen, server) = super::super::socket::spawn_mock_http_server(
+            &socket,
+            vec![(
+                hyper::StatusCode::INTERNAL_SERVER_ERROR,
+                r#"{"fault_message":"partial KVM dirty-log failure"}"#,
+            )],
+        )
+        .await?;
+
+        let mut sandbox = test_sandbox_with_mock_api(temp.path(), socket)?;
+        sandbox.pause_memory_clear_state = PauseMemoryClearState::PendingClear;
+        assert!(format!("{:#}", sandbox.resume().await.unwrap_err())
+            .contains("partial KVM dirty-log failure"));
+        assert_eq!(
+            sandbox.pause_memory_clear_state,
+            PauseMemoryClearState::BaselinePoisoned
+        );
+        assert!(sandbox.resume().await.is_err());
+        assert!(SandboxBackend::pause(&mut sandbox)
+            .await
+            .unwrap_err()
+            .is_terminal());
+        assert!(sandbox
+            .capture_snapshot(
+                crate::snapshot::SnapshotId::generate(),
+                SnapshotPlacement::Local
+            )
+            .await
+            .unwrap_err()
+            .is_terminal());
+        server.await?;
+        assert_eq!(seen.lock().unwrap().len(), 1);
+        sandbox.stop().await?;
+        assert_eq!(
+            sandbox.pause_memory_clear_state,
+            PauseMemoryClearState::Idle
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn deferred_memory_layer_reclaim_runs_after_resume_and_drains_on_stop() -> Result<()> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let temp = tempfile::tempdir()?;
+        let runtime = temp.path().join("runtime");
+        let mem_dir = runtime.join("mem_overlaybd");
+        std::fs::create_dir_all(&mem_dir)?;
+        let (old1, old2, kept) = (
+            mem_dir.join("layer-old-1.commit"),
+            mem_dir.join("layer-old-2.commit"),
+            mem_dir.join("layer-new.commit"),
+        );
+        std::fs::write(&old1, b"old1")?;
+        std::fs::write(&old2, b"old2")?;
+        std::fs::write(&kept, b"kept")?;
+
+        let socket = temp.path().join("mock-fc-reclaim.sock");
+        let listener = tokio::net::UnixListener::bind(&socket)?;
+        let check = old1.clone();
+        let server = tokio::spawn(async move {
+            let (mut s, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 256];
+            let _ = s.read(&mut buf).await;
+            let existed = check.exists();
+            let _ = s
+                .write_all(
+                    b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                )
+                .await;
+            existed
+        });
+
+        let retained = LayerChain::from(vec![crate::layer::LayerSource::File(
+            overlaybd::layer::LayerFile::sealed_sparse(kept.clone(), uuid::Uuid::new_v4()),
+        )]);
+        let mut sandbox = test_sandbox_with_mock_api(temp.path(), socket)?;
+        sandbox
+            .pending_memory_layer_reclaims
+            .push(DeferredMemoryLayerReclaim {
+                anchor_config_path: runtime.join("mem_image.json"),
+                previous: vec![old1.clone()],
+                retained: retained.clone(),
+            });
+
+        sandbox.resume().await?;
+        assert!(
+            server.await?,
+            "old layer must not be unlinked before Firecracker resumes"
+        );
+        assert!(sandbox.pending_memory_layer_reclaims.is_empty());
+
+        sandbox
+            .pending_memory_layer_reclaims
+            .push(DeferredMemoryLayerReclaim {
+                anchor_config_path: runtime.join("mem_image.json"),
+                previous: vec![old2.clone()],
+                retained,
+            });
+        sandbox.stop().await?;
+        assert!(!old1.exists() && !old2.exists() && kept.exists());
         Ok(())
     }
 }
