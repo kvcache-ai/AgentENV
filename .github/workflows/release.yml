@@ -259,11 +259,13 @@ jobs:
           } > CHANGES.md.tmp
           mv CHANGES.md.tmp CHANGES.md
 
-      - name: Create GitHub Release
+      - name: Create draft GitHub Release
+        id: create_release
         uses: softprops/action-gh-release@v3
         with:
+          draft: true
           prerelease: ${{ contains(github.ref_name, '-') }}
-          make_latest: ${{ contains(github.ref_name, '-') && 'false' || 'true' }}
+          fail_on_unmatched_files: true
           body_path: CHANGES.md
           files: |
             scripts/install-cli.sh
@@ -276,6 +278,30 @@ jobs:
             dist/aenv-server-linux-x86_64-pvm.tar.gz
             dist/aenv-server-linux-x86_64.tar.gz
             dist/aenv-server-linux-aarch64.tar.gz
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_ID: ${{ steps.create_release.outputs.id }}
+          IS_PRERELEASE: ${{ contains(github.ref_name, '-') }}
+          MAKE_LATEST: ${{ contains(github.ref_name, '-') && 'false' || 'true' }}
+        run: |
+          set -euo pipefail
+          test -n "${RELEASE_ID}"
+          asset_count="$(gh api "repos/${GITHUB_REPOSITORY}/releases/${RELEASE_ID}" --jq '.assets | length')"
+          if [[ "${asset_count}" -eq 0 ]]; then
+            echo "ERROR: draft release ${RELEASE_ID} has no uploaded assets" >&2
+            exit 1
+          fi
+          jq -n \
+            --argjson draft false \
+            --argjson prerelease "${IS_PRERELEASE}" \
+            --arg make_latest "${MAKE_LATEST}" \
+            '{draft: $draft, prerelease: $prerelease, make_latest: $make_latest}' \
+            | gh api -X PATCH \
+                "repos/${GITHUB_REPOSITORY}/releases/${RELEASE_ID}" \
+                --input - \
+                --jq '{id, tag_name, draft, prerelease, immutable, assets: (.assets | length), html_url}'
 
       - uses: actions/upload-artifact@v7
         with:
