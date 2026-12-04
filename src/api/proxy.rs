@@ -486,6 +486,10 @@ async fn proxy_http_request(
     let (body, activity_rx) = track_request_body_activity(body);
     let upstream_request = Request::from_parts(parts, body);
     let waited = tokio::select! {
+        // Poll the upstream first. Without a fixed order, `select!` picks at
+        // random between two ready branches, and a response that has arrived
+        // could become a 502.
+        biased;
         waited = wait_for_upstream_response_headers_with_activity_timeout(
             api_impl.proxy_client().request(upstream_request),
             activity_rx,
