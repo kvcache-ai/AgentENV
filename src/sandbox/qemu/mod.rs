@@ -587,6 +587,10 @@ impl SandboxBackend for QemuSandbox {
             .as_ref()
             .map(|s| s.host_interaction_ip)
     }
+    fn vnc_socket(&self) -> Option<PathBuf> {
+        (self.guest_os == GuestOs::Windows && self.process.is_some())
+            .then(|| self.work_dir.path().join(windows::VNC_SOCKET_FILE_NAME))
+    }
     fn runtime_info(&self) -> SandboxRuntimeInfo {
         let mut paths = self.image_paths();
         if let Some(runtime) = &self.resources.rootfs_runtime {

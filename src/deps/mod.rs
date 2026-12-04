@@ -150,6 +150,7 @@ pub(crate) async fn ensure_qemu(config: &AppConfig) -> Result<()> {
         ("QEMU q35 BIOS", "bios-256k.bin"),
         ("QEMU UEFI firmware", "edk2-x86_64-code.fd"),
         ("QEMU UEFI variable template", "edk2-i386-vars.fd"),
+        ("QEMU VNC keymap", "keymaps/en-us"),
     ] {
         validate_explicit_file(name, &unpacked.join("share/qemu").join(file), false)?;
     }

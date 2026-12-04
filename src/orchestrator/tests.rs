@@ -1322,6 +1322,32 @@ async fn pause_uses_runtime_config_when_source_config_was_evicted() -> Result<()
 }
 
 #[tokio::test]
+async fn vnc_socket_reports_backend_console() -> Result<()> {
+    setup();
+    let behavior = Arc::new(MockBehavior::new());
+    let orchestrator =
+        make_orchestrator_with_factory(MockBackendFactory::with_behavior(Arc::clone(&behavior)))
+            .await;
+    let created = orchestrator
+        .create_sandbox(create_request(Some(60), &[]))
+        .await?;
+    assert!(orchestrator.vnc_socket(created.id).await?.is_none());
+
+    behavior.set_vnc_socket(PathBuf::from("/run/vnc.socket"));
+    assert_eq!(
+        orchestrator.vnc_socket(created.id).await?,
+        Some(PathBuf::from("/run/vnc.socket"))
+    );
+
+    let missing = SandboxId::new();
+    assert!(matches!(
+        orchestrator.vnc_socket(missing).await,
+        Err(OrchestratorError::SandboxNotFound(id)) if id == missing
+    ));
+    Ok(())
+}
+
+#[tokio::test]
 async fn sandbox_network_policy_is_applied_and_persisted() -> Result<()> {
     setup();
     let behavior = Arc::new(MockBehavior::new());

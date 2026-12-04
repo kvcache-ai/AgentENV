@@ -3,10 +3,23 @@ use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 use std::time::{Duration, SystemTime};
 
 use async_trait::async_trait;
+use axum::{
+    extract::{
+        ws::{Message, WebSocket, WebSocketUpgrade},
+        Path, State,
+    },
+    response::Response as AxumResponse,
+    routing::get,
+    Router,
+};
 use axum_extra::extract::CookieJar;
+use futures::{SinkExt, StreamExt};
 use headers::Host;
 use http::Method;
-
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::UnixStream,
+};
 use tracing::{warn, Instrument};
 use uuid::Uuid;
 
@@ -540,6 +553,65 @@ impl From<SandboxMetadata> for models::SandboxDetail {
     }
 }
 
+// Hand-written WebSocket console route, mounted alongside the generated API.
+pub(crate) fn vnc_router<I: AsRef<ApiImpl> + Clone + Send + Sync + 'static>(state: I) -> Router {
+    Router::new()
+        .route("/sandboxes/{sandbox_id}/vnc", get(connect_vnc::<I>))
+        .with_state(state)
+}
+
+async fn connect_vnc<I: AsRef<ApiImpl>>(
+    State(state): State<I>,
+    Path(sandbox_id): Path<String>,
+    ws: WebSocketUpgrade,
+) -> AxumResponse {
+    match state.as_ref().open_vnc(&sandbox_id).await {
+        Ok(stream) => ws.on_upgrade(move |socket| async move {
+            if let Err(error) = bridge_vnc(socket, stream).await {
+                tracing::debug!(%sandbox_id, %error, "VNC connection closed");
+            }
+        }),
+        Err(error) => error.into_response(),
+    }
+}
+
+async fn bridge_vnc(socket: WebSocket, stream: UnixStream) -> anyhow::Result<()> {
+    let (mut sender, mut receiver) = socket.split();
+    let (mut read, mut write) = stream.into_split();
+    let upstream = async {
+        while let Some(message) = receiver.next().await {
+            match message? {
+                Message::Binary(bytes) => write.write_all(&bytes).await?,
+                Message::Close(_) => break,
+                Message::Ping(_) | Message::Pong(_) => {}
+                Message::Text(_) => anyhow::bail!("expected binary VNC stream"),
+            }
+        }
+        Ok::<_, anyhow::Error>(())
+    };
+    let downstream = async {
+        let mut buffer = vec![0u8; 64 * 1024];
+        let mut ping = tokio::time::interval(Duration::from_secs(20));
+        loop {
+            tokio::select! {
+                n = read.read(&mut buffer) => {
+                    let n = n?;
+                    if n == 0 {
+                        break;
+                    }
+                    sender.send(Message::Binary(buffer[..n].to_vec().into())).await?;
+                }
+                _ = ping.tick() => sender.send(Message::Ping(Vec::new().into())).await?,
+            }
+        }
+        Ok::<_, anyhow::Error>(())
+    };
+    tokio::select! {
+        result = upstream => result,
+        result = downstream => result,
+    }
+}
+
 impl ApiImpl {
     fn sandbox_model(&self, metadata: SandboxMetadata) -> models::Sandbox {
         let traffic_access_token = (!metadata.network_policy.allow_public_traffic)
@@ -573,6 +645,29 @@ impl ApiImpl {
             .first()
             .map(|domain| Nullable::Present(domain.clone()));
         sandbox
+    }
+
+    async fn open_vnc(&self, sandbox_id: &str) -> Result<UnixStream, ApiError> {
+        let id = SandboxId::parse_str(sandbox_id)
+            .map_err(|_| ApiError::not_found(format!("sandbox {sandbox_id} not found")))?;
+        let socket = match self.orchestrator().vnc_socket(id).await {
+            Ok(Some(socket)) => socket,
+            Ok(None) => {
+                return Err(ApiError::bad_request(
+                    "VNC is only supported for QEMU Windows sandboxes",
+                ))
+            }
+            Err(OrchestratorError::InvalidSandboxState { state, .. }) => {
+                return Err(ApiError::conflict(format!(
+                    "sandbox {sandbox_id} is {state:?}, not running"
+                )))
+            }
+            Err(error) => return Err(error.into()),
+        };
+        tokio::time::timeout(Duration::from_secs(5), UnixStream::connect(&socket))
+            .await
+            .map_err(|_| ApiError::GatewayTimeout("VNC connection timed out".into()))?
+            .map_err(|error| ApiError::BadGateway(format!("VNC connection failed: {error}")))
     }
 }
 

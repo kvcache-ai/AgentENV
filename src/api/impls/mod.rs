@@ -5,7 +5,7 @@ pub(crate) mod buildkit;
 mod error;
 mod images;
 mod pagination;
-mod sandbox;
+pub(crate) mod sandbox;
 mod snapshots;
 pub(crate) mod template;
 mod template_helpers;

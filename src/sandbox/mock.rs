@@ -71,6 +71,7 @@ pub struct MockBehavior {
     on_operation: Mutex<HashMap<MockOperation, Arc<dyn Fn() + Send + Sync>>>,
     runtime_info: Mutex<SandboxRuntimeInfo>,
     envd: Mutex<Option<Arc<dyn super::EnvdApi>>>,
+    vnc_socket: Mutex<Option<std::path::PathBuf>>,
     source_config_paths: Mutex<Vec<std::path::PathBuf>>,
     stop_calls: AtomicUsize,
     update_network_calls: AtomicUsize,
@@ -83,6 +84,10 @@ impl MockBehavior {
 
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn set_vnc_socket(&self, socket: std::path::PathBuf) {
+        *self.vnc_socket.lock().unwrap() = Some(socket);
     }
 
     pub fn push_action(&self, operation: MockOperation, action: MockAction) {
@@ -377,6 +382,10 @@ impl SandboxBackend for MockSandboxBackend {
 
     fn host_interaction_ip(&self) -> Option<std::net::Ipv4Addr> {
         self.host_ip
+    }
+
+    fn vnc_socket(&self) -> Option<std::path::PathBuf> {
+        self.behavior.vnc_socket.lock().unwrap().clone()
     }
 
     fn runtime_info(&self) -> SandboxRuntimeInfo {
