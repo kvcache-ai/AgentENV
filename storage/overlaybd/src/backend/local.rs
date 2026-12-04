@@ -235,6 +235,23 @@ impl LocalFile {
         sys::read_cached(self.inner.file.as_fd(), offset, dst)
     }
 
+    /// Start reading a range into the page cache without waiting; see
+    /// [`sys::prefetch_page_cache`].
+    ///
+    /// Linux reads at most one readahead window (`read_ahead_kb`, or the
+    /// device's largest request if that is larger) per call, so a longer
+    /// range is asked for a window at a time.
+    pub(crate) fn prefetch(&self, offset: u64, len: u64) {
+        const STEP: u64 = 128 * 1024;
+        let end = offset.saturating_add(len);
+        let mut at = offset;
+        while at < end {
+            let n = STEP.min(end - at);
+            sys::prefetch_page_cache(self.inner.file.as_fd(), at, n);
+            at += n;
+        }
+    }
+
     /// Cheap handle clone sharing the underlying file descriptor and state.
     pub(crate) fn clone_handle(&self) -> Self {
         Self {

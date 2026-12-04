@@ -569,7 +569,10 @@ impl<O> DecodeGroup<O> {
             if let Encoded::Unread { file, offset, len } = &task.encoded {
                 let mut compressed = PooledBuffer::take(*len);
                 if !file.read_cached(*offset, &mut compressed) {
-                    self.pool.shared.0.lock().0.push_back((done, task));
+                    // Back for a worker to read from the disk. `push` wakes
+                    // one: the workers may have found the queue empty while
+                    // this thread held the batch, and gone to sleep.
+                    self.pool.push(&done, task);
                     break;
                 }
                 task.encoded = Encoded::Read(compressed);
@@ -1971,6 +1974,17 @@ impl ZFileRO {
         // Waking workers costs a lone pread more than it saves until the
         // pread has a few batches to decode.
         let small = clamped < LONE_OFFLOAD_MIN_BYTES;
+        // Workers reading their batches from a cold file would each ask the
+        // disk for one small batch, out of order, which defeats readahead.
+        // Start the pread's whole compressed range in one go instead; the
+        // workers then find their batches cached or already on the way.
+        if let Some(file) =
+            local.filter(|_| !(small && on_thread.as_ref().is_some_and(ThreadBoundPread::is_alone)))
+        {
+            let begin = self.jump_table.offset_at(begin_idx)?;
+            let end = self.jump_table.offset_at(end_idx)?;
+            file.prefetch(begin, end.saturating_sub(begin));
+        }
 
         // Batches handed to the pool, by their number in `group`, with what
         // it takes to retry them here.
@@ -5694,5 +5708,47 @@ mod tests {
                 assert_eq!(observation.stats.checksum_retries, 3);
             }
         }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn decompress_pool_wakes_a_worker_for_a_batch_help_puts_back() {
+        let _pool = TestPool::with_workers(1).await;
+        let pool = active_decompress_pool().expect("pool");
+        // Let the worker find the queue empty and go to sleep.
+        std::thread::sleep(Duration::from_millis(50));
+
+        // A batch left in the queue with no worker woken, as when the
+        // workers emptied the queue while `help` held its last batch. It
+        // is past the end of the file, so it is never in the page cache
+        // and `help` puts it back for a worker.
+        let tmp = NamedTempFile::new().expect("temp file");
+        let file = LocalFile::open_ro(tmp.path()).expect("open");
+        let mut out = vec![0u8; 4096];
+        let group: DecodeGroup<&mut [u8]> =
+            DecodeGroup::new(Arc::clone(&pool), lz4_compressor().into(), 4096, false);
+        group.done.state.lock().pending += 1;
+        pool.shared.0.lock().0.push_back((
+            Arc::clone(&group.done),
+            DecodeTask {
+                batch: 0,
+                encoded: Encoded::Unread {
+                    file,
+                    offset: 0,
+                    len: out.len(),
+                },
+                specs: Vec::new(),
+                dst: DecodeDst::Mem(SendMutPtr(out.as_mut_ptr()), out.len()),
+            },
+        ));
+
+        group.help();
+        let waited = tokio::time::timeout(Duration::from_secs(10), group.wait()).await;
+        // Wake the worker either way, so that a failure is reported instead
+        // of `group` blocking forever when it drops.
+        pool.shared.1.notify_all();
+        let failed = waited.expect("a worker takes the batch help put back");
+        // The worker cannot read past the end either, so the batch comes
+        // back for the inline retries.
+        assert_eq!(failed.len(), 1);
     }
 }

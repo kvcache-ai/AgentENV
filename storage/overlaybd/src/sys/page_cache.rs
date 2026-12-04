@@ -18,6 +18,13 @@ pub fn evict_page_cache(fd: BorrowedFd<'_>, offset: u64, len: u64) -> SysResult<
     imp::evict_page_cache(fd, offset, len)
 }
 
+/// Start reading `[offset, offset + len)` into the page cache, without
+/// waiting for it. Advisory: what is already resident is left alone, and a
+/// failure, or a platform that cannot do it (macOS), only loses the head start.
+pub fn prefetch_page_cache(fd: BorrowedFd<'_>, offset: u64, len: u64) {
+    imp::prefetch_page_cache(fd, offset, len)
+}
+
 /// Fill `dst` from `offset` if the page cache holds all of it, without
 /// waiting for the device. Returns whether `dst` was filled.
 ///
@@ -50,6 +57,15 @@ mod imp {
         usize::try_from(n) == Ok(dst.len())
     }
 
+    pub(super) fn prefetch_page_cache(fd: BorrowedFd<'_>, offset: u64, len: u64) {
+        let (Ok(offset), Ok(len)) = (to_off_t(offset), to_off_t(len)) else {
+            return;
+        };
+        // SAFETY: `fd` is a live borrowed descriptor and `posix_fadvise` only
+        // reads its scalar arguments.
+        unsafe { libc::posix_fadvise(fd.as_raw_fd(), offset, len, libc::POSIX_FADV_WILLNEED) };
+    }
+
     pub(super) fn evict_page_cache(fd: BorrowedFd<'_>, offset: u64, len: u64) -> SysResult<()> {
         let offset = to_off_t(offset)?;
         let len = to_off_t(len)?;
@@ -76,6 +92,9 @@ mod imp {
     pub(super) fn read_cached(_fd: BorrowedFd<'_>, _offset: u64, _dst: &mut [u8]) -> bool {
         false
     }
+
+    /// Darwin has no `posix_fadvise`; reads find the data the ordinary way.
+    pub(super) fn prefetch_page_cache(_fd: BorrowedFd<'_>, _offset: u64, _len: u64) {}
 
     /// Darwin has no `posix_fadvise`. `F_NOCACHE` changes the caching policy for
     /// all future I/O on the descriptor rather than evicting a range that is
