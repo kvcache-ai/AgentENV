@@ -4,8 +4,12 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::future::Future;
+use std::io::IsTerminal;
+use std::ops::Deref;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use agentenv_domain::{
     is_sha256_digest, is_valid_volume_component, BuildErrorReason, BuildJobTransition, BuildStatus,
@@ -16,6 +20,7 @@ use anyhow::{bail, ensure, Context, Result};
 use async_trait::async_trait;
 use bytes::Bytes;
 use futures::stream::{self, StreamExt};
+use indicatif::{ProgressBar, ProgressDrawTarget, ProgressState, ProgressStyle};
 use overlaybd::layer::{read_sealed_layer_uuids, read_sealed_layer_uuids_from_file};
 use overlaybd::virtual_file::VirtualFile;
 use serde::{Deserialize, Serialize};
@@ -43,6 +48,7 @@ pub struct ImportOptions {
     pub skip_local: bool,
     pub skip_verify: bool,
     pub concurrency: usize,
+    pub show_progress: bool,
 }
 
 impl Default for ImportOptions {
@@ -53,6 +59,7 @@ impl Default for ImportOptions {
             skip_local: false,
             skip_verify: false,
             concurrency: DEFAULT_IMPORT_CONCURRENCY,
+            show_progress: false,
         }
     }
 }
@@ -106,6 +113,116 @@ impl RepositoryImportReport {
             || !self.images.failed.is_empty()
             || !self.image_tags.failed.is_empty()
             || !self.image_builds.failed.is_empty()
+    }
+
+    fn progress_summary(&self) -> String {
+        let imported = self.imported.len()
+            + self.volumes.imported.len()
+            + self.images.imported.len()
+            + self.image_tags.imported.len()
+            + self.image_builds.imported.len();
+        let reused = self.reused.len()
+            + self.volumes.reused.len()
+            + self.images.reused.len()
+            + self.image_tags.reused.len()
+            + self.image_builds.reused.len();
+        let skipped = self.skipped_local.len()
+            + self.skipped_uncommitted.len()
+            + self.skipped_deleting.len()
+            + self.volumes.skipped_deleting.len()
+            + self.image_builds.skipped_deleting.len();
+        let failed = self.failed.len()
+            + self.volumes.failed.len()
+            + self.images.failed.len()
+            + self.image_tags.failed.len()
+            + self.image_builds.failed.len();
+        format!("imported={imported} reused={reused} skipped={skipped} failed={failed}")
+    }
+}
+
+struct ProgressGuard(ProgressBar);
+
+impl Deref for ProgressGuard {
+    type Target = ProgressBar;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl Drop for ProgressGuard {
+    fn drop(&mut self) {
+        self.0.finish_and_clear();
+    }
+}
+
+struct ImportProgress {
+    enabled: bool,
+    tty: bool,
+}
+
+impl ImportProgress {
+    const ITEMS_TEMPLATE: &'static str =
+        "{prefix:.bold} [{wide_bar:.cyan/blue}] {pos}/{len} ({rate}) ETA {eta} {msg}";
+    const BYTES_TEMPLATE: &'static str =
+        "{prefix:.bold} [{wide_bar:.cyan/blue}] {bytes}/{total_bytes} {bytes_per_sec} ETA {eta} {msg}";
+
+    fn new(enabled: bool) -> Self {
+        let tty = enabled
+            && std::io::stderr().is_terminal()
+            && std::env::var_os("TERM").is_none_or(|term| term != "dumb");
+        Self { enabled, tty }
+    }
+
+    fn spinner(&self, message: &str) -> ProgressGuard {
+        if !self.tty {
+            self.note(format!("{message}..."));
+            return ProgressGuard(ProgressBar::hidden());
+        }
+        let bar = ProgressBar::with_draw_target(None, ProgressDrawTarget::stderr_with_hz(10));
+        bar.set_style(
+            ProgressStyle::with_template("{spinner:.cyan} {msg} [{elapsed_precise}]")
+                .expect("valid spinner template"),
+        );
+        bar.set_message(message.to_owned());
+        bar.enable_steady_tick(Duration::from_millis(100));
+        ProgressGuard(bar)
+    }
+
+    fn make_bar(&self, total: u64, prefix: &'static str, template: &'static str) -> ProgressGuard {
+        if !self.tty || total == 0 {
+            return ProgressGuard(ProgressBar::hidden());
+        }
+        let bar =
+            ProgressBar::with_draw_target(Some(total), ProgressDrawTarget::stderr_with_hz(10));
+        bar.set_style(
+            ProgressStyle::with_template(template)
+                .expect("valid progress template")
+                .with_key(
+                    "rate",
+                    |state: &ProgressState, w: &mut dyn std::fmt::Write| {
+                        let _ = write!(w, "{:.1}/s", state.per_sec());
+                    },
+                )
+                .progress_chars("=>-"),
+        );
+        bar.set_prefix(prefix);
+        bar.enable_steady_tick(Duration::from_millis(100));
+        ProgressGuard(bar)
+    }
+
+    fn items_bar(&self, prefix: &'static str, total: u64) -> ProgressGuard {
+        self.make_bar(total, prefix, Self::ITEMS_TEMPLATE)
+    }
+
+    fn bytes_bar(&self, prefix: &'static str, total_bytes: u64) -> ProgressGuard {
+        self.make_bar(total_bytes, prefix, Self::BYTES_TEMPLATE)
+    }
+
+    fn note(&self, line: impl AsRef<str>) {
+        if self.enabled {
+            eprintln!("{}", line.as_ref());
+        }
     }
 }
 
@@ -389,7 +506,12 @@ pub async fn import_from_config(
     import_repository(repo.as_ref(), &source, meta, ids, options).await
 }
 
-async fn map_buffered<'a, T, U, F, Fut>(items: &'a [T], concurrency: usize, f: F) -> Vec<(T, U)>
+async fn map_buffered<'a, T, U, F, Fut>(
+    items: &'a [T],
+    concurrency: usize,
+    bar: &'a ProgressBar,
+    f: F,
+) -> Vec<(T, U)>
 where
     T: Clone,
     F: Fn(&'a T) -> Fut,
@@ -398,7 +520,11 @@ where
     stream::iter(items)
         .map(|item| {
             let fut = f(item);
-            async move { (item.clone(), fut.await) }
+            async move {
+                let out = fut.await;
+                bar.inc(1);
+                (item.clone(), out)
+            }
         })
         .buffered(concurrency)
         .collect()
@@ -422,6 +548,8 @@ async fn import_repository(
         ensure!(!options.skip_local, "--skip-local requires --all");
     }
 
+    let started = Instant::now();
+    let progress = ImportProgress::new(options.show_progress);
     let concurrency = options.concurrency;
     let mut importer = Importer::new(repository, source, meta, options);
     let mut report = RepositoryImportReport {
@@ -429,20 +557,47 @@ async fn import_repository(
         ..RepositoryImportReport::default()
     };
 
-    let catalog = discover_legacy_catalog(source, ids, options.all).await?;
+    let catalog = {
+        let _discover = progress.spinner("Discovering legacy resources");
+        discover_legacy_catalog(source, ids, options.all).await?
+    };
+    if options.all {
+        progress.note(format!(
+            "Discovered {} snapshots, {} volumes, {} images, {} tags, {} builds",
+            catalog.snapshot_ids.len(),
+            catalog.volume_ids.len(),
+            catalog.image_digests.len(),
+            catalog.image_tags.len(),
+            catalog.image_builds.len(),
+        ));
+    } else {
+        progress.note(format!(
+            "Preparing {} targeted snapshots",
+            catalog.snapshot_ids.len()
+        ));
+    }
 
-    let prepared_snapshots = map_buffered(&catalog.snapshot_ids, concurrency, |id| {
+    let prepare_total = (catalog.snapshot_ids.len()
+        + catalog.volume_ids.len()
+        + catalog.image_digests.len()) as u64;
+    let prepare_bar = progress.items_bar("Metadata", prepare_total);
+
+    let prepared_snapshots = map_buffered(&catalog.snapshot_ids, concurrency, &prepare_bar, |id| {
         importer.prepare_snapshot(id)
     })
     .await;
-    let prepared_volumes = map_buffered(&catalog.volume_ids, concurrency, |id| {
+    let prepared_volumes = map_buffered(&catalog.volume_ids, concurrency, &prepare_bar, |id| {
         importer.prepare_volume(id, &catalog.cache)
     })
     .await;
-    let prepared_images = map_buffered(&catalog.image_digests, concurrency, |digest| {
-        importer.prepare_image(digest)
-    })
+    let prepared_images = map_buffered(
+        &catalog.image_digests,
+        concurrency,
+        &prepare_bar,
+        |digest| importer.prepare_image(digest),
+    )
     .await;
+    drop(prepare_bar);
 
     let mut unique_layers = BTreeMap::new();
     for (_, result) in &prepared_snapshots {
@@ -473,11 +628,25 @@ async fn import_repository(
         unique_layers,
         options.skip_verify,
         concurrency,
+        &progress,
     )
     .await;
 
+    let apply_total = (prepared_snapshots.len()
+        + prepared_volumes.len()
+        + prepared_images.len()
+        + catalog.image_tags.len()
+        + catalog.image_builds.len()) as u64;
+    let apply_prefix = if options.dry_run {
+        "Dry-run "
+    } else {
+        "Import  "
+    };
+    let apply_bar = progress.items_bar(apply_prefix, apply_total);
+
     let mut pending_snapshots = Vec::new();
     for (id, prepared) in prepared_snapshots {
+        let mut finished = true;
         match prepared {
             Ok(PreparedSnapshot::SkipDeleting) => report.skipped_deleting.push(id),
             Ok(PreparedSnapshot::SkipLocal) => report.skipped_local.push(id),
@@ -485,7 +654,10 @@ async fn import_repository(
             Ok(PreparedSnapshot::Ready(ready)) => match importer.plan_snapshot(*ready) {
                 Ok(SnapshotPlan::Reused) => report.reused.push(id),
                 Ok(SnapshotPlan::DryRunImported) => report.imported.push(id),
-                Ok(SnapshotPlan::Pending(commit)) => pending_snapshots.push(commit),
+                Ok(SnapshotPlan::Pending(commit)) => {
+                    pending_snapshots.push(commit);
+                    finished = false;
+                }
                 Err(error) => {
                     report.failed.insert(id, format!("{error:#}"));
                 }
@@ -494,7 +666,11 @@ async fn import_repository(
                 report.failed.insert(id, format!("{error:#}"));
             }
         }
+        if finished {
+            apply_bar.inc(1);
+        }
     }
+    apply_bar.set_message(report.progress_summary());
     let mut snapshot_commits = stream::iter(pending_snapshots)
         .map(|commit| {
             let id = commit.id();
@@ -510,18 +686,24 @@ async fn import_repository(
                 report.failed.insert(id, format!("{error:#}"));
             }
         }
+        apply_bar.inc(1);
+        apply_bar.set_message(report.progress_summary());
     }
     drop(snapshot_commits);
 
     let mut pending_volumes = Vec::new();
     for (id, prepared) in prepared_volumes {
+        let mut finished = true;
         match prepared {
             Ok(PreparedVolume::SkipDeleting) => report.volumes.skipped_deleting.push(id),
             Ok(PreparedVolume::SkipInternal) => {}
             Ok(PreparedVolume::Ready(ready)) => match importer.plan_volume(*ready) {
                 Ok(None) => report.volumes.reused.push(id),
                 Ok(Some(_)) if options.dry_run => report.volumes.imported.push(id),
-                Ok(Some(record)) => pending_volumes.push(record),
+                Ok(Some(record)) => {
+                    pending_volumes.push(record);
+                    finished = false;
+                }
                 Err(error) => {
                     report.volumes.failed.insert(id, format!("{error:#}"));
                 }
@@ -530,7 +712,11 @@ async fn import_repository(
                 report.volumes.failed.insert(id, format!("{error:#}"));
             }
         }
+        if finished {
+            apply_bar.inc(1);
+        }
     }
+    apply_bar.set_message(report.progress_summary());
     let mut volume_commits = stream::iter(pending_volumes)
         .map(|record| {
             let id = record.id.clone();
@@ -550,16 +736,22 @@ async fn import_repository(
                 report.volumes.failed.insert(id, format!("{error:#}"));
             }
         }
+        apply_bar.inc(1);
+        apply_bar.set_message(report.progress_summary());
     }
     drop(volume_commits);
 
     let mut pending_images = Vec::new();
     for (digest, prepared) in prepared_images {
+        let mut finished = true;
         match prepared {
             Ok(prepared) => match importer.plan_image(&digest, prepared) {
                 Ok(None) => report.images.reused.push(digest),
                 Ok(Some(_)) if options.dry_run => report.images.imported.push(digest),
-                Ok(Some(image)) => pending_images.push((digest, image)),
+                Ok(Some(image)) => {
+                    pending_images.push((digest, image));
+                    finished = false;
+                }
                 Err(error) => {
                     report.images.failed.insert(digest, format!("{error:#}"));
                 }
@@ -568,7 +760,11 @@ async fn import_repository(
                 report.images.failed.insert(digest, format!("{error:#}"));
             }
         }
+        if finished {
+            apply_bar.inc(1);
+        }
     }
+    apply_bar.set_message(report.progress_summary());
     let mut image_commits = stream::iter(pending_images)
         .map(|(digest, image)| async move {
             let result = async {
@@ -593,6 +789,8 @@ async fn import_repository(
                 report.images.failed.insert(digest, format!("{error:#}"));
             }
         }
+        apply_bar.inc(1);
+        apply_bar.set_message(report.progress_summary());
     }
     drop(image_commits);
     importer.available_images.extend(
@@ -604,18 +802,26 @@ async fn import_repository(
             .cloned(),
     );
 
-    let tag_results = map_buffered(&catalog.image_tags, concurrency, |tag| {
+    let tag_results = map_buffered(&catalog.image_tags, concurrency, &apply_bar, |tag| {
         importer.import_image_tag(tag)
     })
     .await;
     record_resource_outcomes(tag_results, &mut report.image_tags);
+    apply_bar.set_message(report.progress_summary());
 
-    let build_results = map_buffered(&catalog.image_builds, concurrency, |raw_id| {
+    let build_results = map_buffered(&catalog.image_builds, concurrency, &apply_bar, |raw_id| {
         importer.import_image_build(raw_id)
     })
     .await;
     record_resource_outcomes(build_results, &mut report.image_builds);
+    drop(apply_bar);
 
+    progress.note(format!(
+        "{} complete in {:.1}s: {}",
+        apply_prefix.trim(),
+        started.elapsed().as_secs_f64(),
+        report.progress_summary()
+    ));
     Ok(report)
 }
 
@@ -776,11 +982,13 @@ enum DeclaredUuid {
 
 #[derive(Default)]
 struct LayerAuditInput {
+    declared_size: u64,
     declared_uuid: DeclaredUuid,
 }
 
 impl LayerAuditInput {
     fn record(&mut self, layer: &ManagedLayerRef) {
+        self.declared_size = self.declared_size.max(layer.size);
         let Some(raw) = layer.uuid.as_deref() else {
             return;
         };
@@ -882,6 +1090,7 @@ async fn audit_layer_blob(
     digest: &str,
     trusted_uuid: Option<Uuid>,
     skip_verify: bool,
+    on_bytes: &(impl Fn(u64) + Send + Sync),
 ) -> Result<(u64, Uuid)> {
     let key = BlobKey::Layer(digest.to_owned());
     let location = repo.locate_blob(&key)?;
@@ -890,7 +1099,12 @@ async fn audit_layer_blob(
         if let (BlobLocation::Remote(_), LegacySource::Oss(client)) = (&location, source) {
             let object_key = key.path();
             let streamed = match client
-                .stream_hash_with_edges(&object_key, LAYER_EDGE_HEAD_BYTES, LAYER_EDGE_TAIL_BYTES)
+                .stream_hash_with_edges(
+                    &object_key,
+                    LAYER_EDGE_HEAD_BYTES,
+                    LAYER_EDGE_TAIL_BYTES,
+                    on_bytes,
+                )
                 .await
             {
                 Ok(streamed) => streamed,
@@ -968,14 +1182,82 @@ async fn audit_unique_layers(
     unique_layers: BTreeMap<String, LayerAuditInput>,
     skip_verify: bool,
     concurrency: usize,
+    progress: &ImportProgress,
 ) -> HashMap<String, Result<(u64, Uuid), String>> {
+    let total_layers = unique_layers.len() as u64;
+    if total_layers == 0 {
+        return HashMap::new();
+    }
+    let total_declared_bytes: u64 = unique_layers
+        .values()
+        .map(|input| input.declared_size)
+        .sum();
+    let track_bytes = !skip_verify && total_declared_bytes > 0;
+    let bar = if track_bytes {
+        progress.bytes_bar("Verify  ", total_declared_bytes)
+    } else {
+        let prefix = if skip_verify { "Layers  " } else { "Verify  " };
+        progress.items_bar(prefix, total_layers)
+    };
+    let completed = AtomicU64::new(0);
+    let non_tty_log = (!progress.tty && progress.enabled).then(|| {
+        progress.note(format!(
+            "{} {total_layers} unique layers (concurrency={concurrency})...",
+            if skip_verify { "Probing" } else { "Verifying" }
+        ));
+        std::sync::Mutex::new(Instant::now())
+    });
+
     stream::iter(unique_layers)
-        .map(|(digest, input)| async move {
-            let outcome =
-                audit_layer_blob(repo, source, &digest, input.trusted_uuid(), skip_verify)
-                    .await
-                    .map_err(|error| format!("{error:#}"));
-            (digest, outcome)
+        .map(|(digest, input)| {
+            let bar = &*bar;
+            let completed = &completed;
+            let non_tty_log = non_tty_log.as_ref();
+            async move {
+                let reported = AtomicU64::new(0);
+                let on_bytes = |streamed: u64| {
+                    if !track_bytes {
+                        return;
+                    }
+                    let prev = reported.load(Ordering::Relaxed);
+                    if streamed > prev {
+                        reported.store(streamed, Ordering::Relaxed);
+                        if streamed > input.declared_size {
+                            bar.inc_length(streamed - prev.max(input.declared_size));
+                        }
+                        bar.inc(streamed - prev);
+                    }
+                };
+                let outcome = audit_layer_blob(
+                    repo,
+                    source,
+                    &digest,
+                    input.trusted_uuid(),
+                    skip_verify,
+                    &on_bytes,
+                )
+                .await
+                .map_err(|error| format!("{error:#}"));
+                let done = completed.fetch_add(1, Ordering::Relaxed) + 1;
+                if track_bytes {
+                    let target = match &outcome {
+                        Ok((actual_size, _)) => (*actual_size).max(input.declared_size),
+                        Err(_) => input.declared_size,
+                    };
+                    on_bytes(target);
+                    bar.set_message(format!("{done}/{total_layers} layers"));
+                } else {
+                    bar.inc(1);
+                }
+                if let Some(last_log) = non_tty_log {
+                    let mut guard = last_log.lock().expect("progress log lock");
+                    if done == total_layers || guard.elapsed() >= Duration::from_secs(5) {
+                        eprintln!("Layers: {done}/{total_layers}");
+                        *guard = Instant::now();
+                    }
+                }
+                (digest, outcome)
+            }
         })
         .buffer_unordered(concurrency)
         .collect()
@@ -2244,6 +2526,7 @@ mod tests {
                     skip_local: true,
                     skip_verify,
                     concurrency: 4,
+                    show_progress: false,
                 },
             )
         };

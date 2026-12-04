@@ -238,16 +238,19 @@ impl OssClient {
 
     /// Stream an object directly into SHA-256 without writing a local file,
     /// retaining at most `head_len` leading bytes and `tail_len` trailing bytes.
+    /// `on_progress` receives the cumulative byte count read in the current attempt.
     pub(crate) async fn stream_hash_with_edges(
         &self,
         key: &str,
         head_len: usize,
         tail_len: usize,
+        on_progress: impl Fn(u64) + Send + Sync,
     ) -> Result<StreamedObjectHash> {
         let mut metric = MetricGuard::operation(OSS_OPERATION_DURATION, "stream_hash");
+        let on_progress = &on_progress;
         let result = self
             .run_with_key(key, move |operator, key| async move {
-                stream_object_hash(&operator, &key, head_len, tail_len).await
+                stream_object_hash(&operator, &key, head_len, tail_len, on_progress).await
             })
             .await
             .with_context(|| format!("oss stream hash '{key}'"));
@@ -594,6 +597,7 @@ async fn stream_object_hash(
     key: &str,
     head_len: usize,
     tail_len: usize,
+    on_progress: &(impl Fn(u64) + Send + Sync),
 ) -> opendal::Result<StreamedObjectHash> {
     let mut hasher = openssl::sha::Sha256::new();
     let mut size = 0_u64;
@@ -625,6 +629,7 @@ async fn stream_object_hash(
             }
             size += bytes.len() as u64;
         }
+        on_progress(size);
     }
 
     Ok(StreamedObjectHash {
