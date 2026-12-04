@@ -2219,6 +2219,34 @@ where
         Ok(())
     }
 
+    /// VNC socket of a running sandbox's graphical console; `None` when its
+    /// backend exports none.
+    pub async fn vnc_socket(&self, sandbox_id: SandboxId) -> Result<Option<std::path::PathBuf>> {
+        let metadata = self
+            .store
+            .get(&sandbox_id)
+            .await?
+            .ok_or(OrchestratorError::SandboxNotFound(sandbox_id))?;
+        if metadata.state != SandboxState::Running || metadata.template_builder {
+            return Err(OrchestratorError::InvalidSandboxState {
+                sandbox_id,
+                state: metadata.state,
+            });
+        }
+        let sandbox = self
+            .sandboxes
+            .read()
+            .await
+            .get(&sandbox_id)
+            .cloned()
+            .ok_or(OrchestratorError::InvalidSandboxState {
+                sandbox_id,
+                state: metadata.state,
+            })?;
+        let socket = sandbox.lock().await.vnc_socket();
+        Ok(socket)
+    }
+
     /// Patch the custom extension params of a running sandbox.
     ///
     /// The patch document is passed through verbatim to the custom

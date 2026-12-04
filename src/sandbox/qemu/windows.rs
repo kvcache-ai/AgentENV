@@ -7,6 +7,9 @@ use super::*;
 /// runtime's `share/qemu` beside the BIOS blobs.
 const UEFI_CODE_FILE_NAME: &str = "edk2-x86_64-code.fd";
 const UEFI_VARS_TEMPLATE_FILE_NAME: &str = "edk2-i386-vars.fd";
+/// QEMU's VNC server for the guest console listens on this work-dir socket,
+/// without authentication; the API gates access to it.
+pub(super) const VNC_SOCKET_FILE_NAME: &str = "vnc.socket";
 
 impl QemuSandbox {
     pub(super) async fn boot_windows(&mut self) -> Result<()> {
@@ -103,6 +106,14 @@ impl QemuSandbox {
             "none".into(),
             "-vga".into(),
             "std".into(),
+            // A USB tablet reports absolute pointer positions, so the VNC
+            // cursor tracks the guest's.
+            "-device".into(),
+            "qemu-xhci".into(),
+            "-device".into(),
+            "usb-tablet".into(),
+            "-vnc".into(),
+            format!("unix:{VNC_SOCKET_FILE_NAME}"),
             "-qmp".into(),
             "unix:qemu.socket,server=on,wait=off".into(),
             "-serial".into(),

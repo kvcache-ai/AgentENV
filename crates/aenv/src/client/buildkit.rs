@@ -105,7 +105,10 @@ impl Client {
     }
 }
 
-async fn bridge<T, S>(stream: T, socket: tokio_tungstenite::WebSocketStream<S>) -> Result<()>
+pub(crate) async fn bridge<T, S>(
+    stream: T,
+    socket: tokio_tungstenite::WebSocketStream<S>,
+) -> Result<()>
 where
     T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
@@ -124,7 +127,7 @@ where
                     Err(error) => return Err(error.into()),
                 },
                 Message::Close(_) => break,
-                Message::Text(_) => bail!("expected binary BuildKit stream"),
+                Message::Text(_) => bail!("expected binary WebSocket stream"),
                 _ => {}
             }
         }
