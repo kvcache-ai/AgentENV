@@ -203,6 +203,7 @@ Overlaybd registryfs_v2 remote block cache settings. The directory is always
 |-----|------|---------|-------------|
 | `max_size_gb` | integer | `100` | Maximum size of the overlaybd remote block cache in GiB. This value is written to generated overlaybd `cacheConfig.cacheSizeGB` |
 | `open_evict_idle_secs` | integer | `600` | Idle age in seconds after which a cache entry held open by a running sandbox may have its cached blocks reclaimed under capacity pressure. The entry is kept and refills on demand; `0` disables open-entry eviction. Written to generated overlaybd `cacheConfig.openEvictIdleSecs` and applies to both `remote-blocks` and `memory-blocks` caches |
+| `refill_size` | integer | `262144` | Bytes fetched from the registry for each cache miss, which is also the cache's block size. Must be a power of two of at least `4096`. A larger value reads an image with fewer, larger requests, but each miss waits for more bytes and the node fetches and stores data that a sandbox may never read. A change empties the `remote-blocks` cache at the next start, because cached blocks keep the size they were written with. Written to generated overlaybd `cacheConfig.refillSize` for the `remote-blocks` cache only; the `memory-blocks` cache keeps `262144` |
 
 Resolved image data is cached under:
 
