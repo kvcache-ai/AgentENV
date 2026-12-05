@@ -590,6 +590,22 @@ impl AppConfig {
             SnapshotImageStoragePolicy::ObjectStorage
         }
     }
+
+    /// Effective layer compression policy for snapshots published to the
+    /// configured repository (`repository_backend`).
+    ///
+    /// `PosixFsRepository` stores uncompressed `Raw` layers
+    /// (`PublishPolicy::default`), whereas `OssRepository` applies
+    /// `snapshot.publish_compression`.
+    pub fn effective_snapshot_publish_compression(&self) -> SnapshotPublishCompressionConfig {
+        match self.snapshot.repository_backend {
+            SnapshotRepositoryBackendKind::PosixFs => SnapshotPublishCompressionConfig {
+                enabled: false,
+                ..self.snapshot.publish_compression.clone()
+            },
+            SnapshotRepositoryBackendKind::Oss => self.snapshot.publish_compression.clone(),
+        }
+    }
 }
 
 #[derive(Debug, Config, Clone)]
@@ -2872,6 +2888,12 @@ mod tests {
         config
             .validate()
             .expect("disabled publish compression is not validated");
+
+        config.snapshot.publish_compression.enabled = true;
+        config.snapshot.repository_backend = SnapshotRepositoryBackendKind::PosixFs;
+        assert!(!config.effective_snapshot_publish_compression().enabled);
+        config.snapshot.repository_backend = SnapshotRepositoryBackendKind::Oss;
+        assert!(config.effective_snapshot_publish_compression().enabled);
     }
 
     #[test]

@@ -60,6 +60,7 @@ pub(super) async fn save_paused_memory(
             None,
             "mem_compacted.commit",
             &roots,
+            OverlaybdCompactOutput::Raw,
             false,
         )
         .await?
@@ -92,12 +93,17 @@ pub(super) async fn capture_memory_snapshot(
     base_image_config_path: Option<&Path>,
     snapshot_dir: &Path,
     overlaybd_global_config_path: &Path,
+    memory_encoding: OverlaybdCompactOutput,
     upper_needs_sealing: &mut bool,
     placement: SnapshotPlacement,
     owned_roots: &[PathBuf],
     base_layers: &mut LayerChain,
 ) -> Result<SnapshotImageArtifacts> {
     let compute_digest = placement == SnapshotPlacement::Distributed;
+    let compaction_output = match placement {
+        SnapshotPlacement::Local => OverlaybdCompactOutput::Raw,
+        SnapshotPlacement::Distributed => memory_encoding,
+    };
     let mut image = base_image_config_path
         .filter(|_| *upper_needs_sealing || compute_digest)
         .map(load_image_config)
@@ -116,6 +122,7 @@ pub(super) async fn capture_memory_snapshot(
             base_image_config_path.unwrap(),
             overlaybd_global_config_path,
             &roots,
+            compaction_output,
             compute_digest,
         )
         .await?;
@@ -143,7 +150,7 @@ pub(super) async fn capture_memory_snapshot(
                     temporary = Some(file);
                     Ok(path)
                 },
-                OverlaybdCompactOutput::Raw,
+                memory_encoding,
             )
             .await?
             else {
@@ -195,6 +202,7 @@ pub(super) async fn capture_memory_snapshot(
             pid,
             dirty,
             &snapshot_dir.join("mem_overlaybd"),
+            memory_encoding,
             compute_digest,
         )
         .await?
@@ -208,6 +216,7 @@ pub(super) async fn capture_memory_snapshot(
         delta,
         "mem_compacted.commit",
         &roots,
+        compaction_output,
         compute_digest,
     )
     .await?;
@@ -310,6 +319,7 @@ async fn write_dirty_memory_layer(
     firecracker_pid: Pid,
     dirty_ranges: &DirtyMemoryRanges,
     output_dir: &Path,
+    mode: OverlaybdCompactOutput,
     compute_digest: bool,
 ) -> Result<Option<LayerFile>> {
     let (mappings, memory_size) = dirty_ranges_to_segment_mappings(dirty_ranges)?;
@@ -323,6 +333,7 @@ async fn write_dirty_memory_layer(
         &mappings,
         memory_size,
         output_dir,
+        mode,
         compute_digest,
     )
     .await
@@ -499,6 +510,8 @@ mod tests {
     use async_trait::async_trait;
     use bytes::Bytes;
     use firecracker_client::models::DirtyMemoryRange;
+    use overlaybd::backend::switch::new_switch_file;
+    use overlaybd::config::CompressionAlgorithm;
     use overlaybd::index_file::open_file_ro;
     use overlaybd::layer_metadata::resolve_local_layer_path;
     use std::fs;
@@ -545,6 +558,7 @@ mod tests {
             Some(&actual),
             &temp.path().join("snapshot"),
             global_config_path,
+            OverlaybdCompactOutput::Raw,
             &mut upper_needs_sealing,
             SnapshotPlacement::Local,
             &[],
@@ -823,6 +837,7 @@ mod tests {
             Some(&config),
             &temp.path().join("first"),
             global_config_path,
+            OverlaybdCompactOutput::Raw,
             &mut upper_needs_sealing,
             SnapshotPlacement::Local,
             &[],
@@ -839,6 +854,7 @@ mod tests {
             Some(&config),
             &temp.path().join("second"),
             global_config_path,
+            OverlaybdCompactOutput::Raw,
             &mut upper_needs_sealing,
             SnapshotPlacement::Local,
             &[],
@@ -847,6 +863,47 @@ mod tests {
         .await?
         .layers
         .to_runtime_config();
+        let distributed = capture_memory_snapshot(
+            Pid::this(),
+            &dirty,
+            Some(&config),
+            &temp.path().join("distributed"),
+            global_config_path,
+            OverlaybdCompactOutput::ZFile {
+                algorithm: CompressionAlgorithm::Lz4,
+                workers: 1,
+            },
+            &mut upper_needs_sealing,
+            SnapshotPlacement::Distributed,
+            &[],
+            &mut layers,
+        )
+        .await?;
+        let Some(LayerSource::File(distributed_delta)) = distributed.layers.layers.last() else {
+            panic!("expected distributed memory delta file");
+        };
+        assert!(!distributed_delta.is_sparse_rw());
+        let descriptor = distributed_delta
+            .descriptor
+            .as_ref()
+            .expect("distributed capture must record descriptor");
+        let actual = crate::digest::FileDigest::describe_blocking(&distributed_delta.path)?;
+        assert_eq!(descriptor.digest, actual.sha256);
+        assert_eq!(descriptor.size, actual.size);
+        let distributed_path = distributed_delta.path.display().to_string();
+        let distributed_layer = open_file_ro(
+            new_switch_file(
+                Arc::new(LocalFile::open_ro(&distributed_delta.path)?),
+                true,
+                Some(distributed_path.as_str()),
+            )
+            .await?,
+        )
+        .await?;
+        assert_eq!(
+            distributed_layer.read_at(4096, 4096).await?,
+            vec![0xa5; 4096]
+        );
         let first_layer: Arc<dyn VirtualFile> = Arc::new(LocalFile::open_ro(
             &first_image.lowers.last().unwrap().file,
         )?);
@@ -882,6 +939,7 @@ mod tests {
                 Some(&config),
                 &output,
                 global_config_path,
+                OverlaybdCompactOutput::Raw,
                 &mut upper_needs_sealing,
                 if cycle % 2 == 0 {
                     SnapshotPlacement::Local
@@ -936,6 +994,78 @@ mod tests {
         .await?;
         assert_eq!(first_layer.read_at(0, 4096).await?, vec![0x5a; 4096]);
         assert_eq!(second_layer.read_at(4096, 4096).await?, vec![0xa5; 4096]);
+
+        // Default PosixFs uses Raw layers even when `publish_compression.enabled = true`,
+        // so pause -> resume -> Local -> Distributed -> promote(Local) registers the
+        // shared paused layer UUID with matching Raw digests.
+        let posix_root = temp.path().join("posix-promote");
+        let posix_runtime = posix_root.join("runtime");
+        fs::create_dir_all(&posix_runtime)?;
+        let (server, manager) = crate::snapshot::mock::test_snapshot_manager(&posix_root).await;
+        let manager = manager.with_node_id("node-a");
+        let posix_encoding = OverlaybdCompactOutput::from(
+            &crate::cfg::AppConfig::default().effective_snapshot_publish_compression(),
+        );
+        assert_eq!(posix_encoding, OverlaybdCompactOutput::Raw);
+        let mut posix_layers = LayerChain::default();
+        let posix_paused = save_paused_memory(
+            Pid::this(),
+            &dirty,
+            None,
+            &posix_runtime,
+            global_config_path,
+            &[],
+            &mut posix_layers,
+        )
+        .await?;
+        let mut posix_needs_seal = true;
+        let sbx_cfg = crate::snapshot::SnapshotConfig {
+            source: crate::snapshot::SnapshotSource::Sandbox {
+                source_sandbox_id: "sbx-posix".into(),
+                source_sandbox_metadata: None,
+            },
+            ..crate::snapshot::SnapshotConfig::mock()
+        };
+        let mut published = Vec::new();
+        for (placement, ranges) in [
+            (SnapshotPlacement::Local, &clean),
+            (SnapshotPlacement::Distributed, &dirty),
+        ] {
+            let dir = tempfile::tempdir_in(&posix_root)?;
+            let (_, _, mut manifest) =
+                crate::snapshot::mock::write_mock_built_artifacts(dir.path())?;
+            manifest.memory = capture_memory_snapshot(
+                Pid::this(),
+                ranges,
+                Some(&posix_paused.image_config_path),
+                dir.path(),
+                global_config_path,
+                posix_encoding,
+                &mut posix_needs_seal,
+                placement,
+                &[],
+                &mut posix_layers,
+            )
+            .await?;
+            let id = crate::snapshot::SnapshotId::generate();
+            let handle = Arc::new(crate::snapshot::SnapshotHandle::new(id, manifest, dir));
+            published.push(
+                manager
+                    .publish_snapshot(handle, placement, None, sbx_cfg.clone())
+                    .await?,
+            );
+        }
+        let local_id = &published[0].id;
+        assert!(manager.promote(&local_id.to_string()).await?.is_some());
+        let (_, promoted_manifest) =
+            crate::snapshot::store::read_snapshot_content(manager.repository().as_ref(), local_id)
+                .await?
+                .unwrap();
+        assert_eq!(
+            promoted_manifest.memory_layers[0].digest,
+            published[1].manifest.as_ref().unwrap().memory_layers[0].digest,
+        );
+        server.close().await;
         Ok(())
     }
 
@@ -975,6 +1105,7 @@ mod tests {
             &one_page_mapping(),
             OVERLAYBD_ALIGNMENT,
             temp.path(),
+            OverlaybdCompactOutput::Raw,
             false,
         )
         .await
