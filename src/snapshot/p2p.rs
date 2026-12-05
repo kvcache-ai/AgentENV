@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
-use overlaybd::layer_metadata::read_overlaybd_layer_uuid;
+use overlaybd::layer::read_sealed_layer_uuids;
 use tracing::{debug, info, warn};
 use uuid::Uuid;
 
@@ -75,7 +75,7 @@ impl SnapshotP2pArtifact {
     /// raw-digest key would never be looked up by consumers.
     ///
     /// UUID publication is restricted to identities in the committed record.
-    pub(crate) fn local_overlaybd_layers(
+    pub(crate) async fn local_overlaybd_layers(
         layers: &LayerChain,
         committed_digests: &HashSet<String>,
         committed_uuids: &HashSet<String>,
@@ -107,8 +107,8 @@ impl SnapshotP2pArtifact {
             if committed_uuids.is_empty() {
                 continue;
             }
-            let uuid = match read_overlaybd_layer_uuid(path) {
-                Ok(uuid) if !uuid.is_nil() => uuid,
+            let uuid = match read_sealed_layer_uuids(path).await {
+                Ok((uuid, _)) if !uuid.is_nil() => uuid,
                 Ok(_) => {
                     info!(
                         path = %path.display(),
@@ -193,20 +193,32 @@ pub(crate) async fn fetch_artifact(
 mod tests {
     use super::*;
     use overlaybd::backend::local::LocalFile;
-    use overlaybd::index_file::{create_file_rw, LayerInfo};
+    use overlaybd::index_file::{CommitArgs, LSMTFile};
     use overlaybd::virtual_file::VirtualFile;
+    use overlaybd::zfile::{CompressArgs, CompressOptions, ZFileCompactWriter};
     use std::sync::Arc;
 
-    async fn write_sealed_layer(path: &Path, uuid: Uuid) {
-        let index_path = path.with_extension("index");
-        let data_file: Arc<dyn VirtualFile> = Arc::new(LocalFile::new(path).expect("data file"));
-        let index_file: Arc<dyn VirtualFile> =
-            Arc::new(LocalFile::new(index_path).expect("index file"));
-        let mut info = LayerInfo::new(data_file, Some(index_file), 8192);
-        info.uuid = uuid;
-        let file = create_file_rw(info).await.expect("create rw layer");
-        file.write_at(0, &[0x5a; 4096]).await.expect("write layer");
-        file.close_seal().await.expect("seal layer");
+    async fn write_sealed_layer(path: &Path, uuid: Uuid, zfile: bool) {
+        let data: Arc<dyn VirtualFile> =
+            Arc::new(LocalFile::new(path.with_extension("data")).expect("data file"));
+        let index: Arc<dyn VirtualFile> =
+            Arc::new(LocalFile::new(path.with_extension("index")).expect("index file"));
+        let layer = LSMTFile::create(data, Some(index), 8192, false)
+            .await
+            .expect("create rw layer");
+        layer.write_at(0, &[0x5a; 4096]).await.expect("write layer");
+        let output: Arc<dyn VirtualFile> = Arc::new(LocalFile::new(path).expect("output"));
+        let mut args = if zfile {
+            let opt = CompressOptions::new(CompressOptions::LZ4, 4096, 0);
+            let writer = ZFileCompactWriter::new(output, &CompressArgs::new(opt))
+                .await
+                .expect("zfile writer");
+            CommitArgs::from_writer(Arc::new(writer))
+        } else {
+            CommitArgs::new(output)
+        };
+        args.uuid = Some(uuid);
+        layer.commit_with_args(args).await.expect("seal layer");
     }
 
     #[tokio::test]
@@ -239,7 +251,8 @@ mod tests {
             &layers,
             &HashSet::from([described_digest]),
             &HashSet::new(),
-        );
+        )
+        .await;
 
         assert_eq!(artifacts.len(), 1);
         assert_eq!(artifacts[0].publish_mode, P2pPublishMode::Copy);
@@ -259,7 +272,7 @@ mod tests {
         let temp = tempfile::TempDir::new().expect("tempdir");
         let layer_path = temp.path().join("snapshot.commit");
         let uuid = Uuid::parse_str("44444444-5555-6666-7777-888888888888").unwrap();
-        write_sealed_layer(&layer_path, uuid).await;
+        write_sealed_layer(&layer_path, uuid, false).await;
         let raw_descriptor = crate::digest::FileDigest::describe(&layer_path)
             .await
             .expect("describe raw layer");
@@ -282,7 +295,8 @@ mod tests {
             &layers,
             &committed_digests,
             &committed_uuids,
-        );
+        )
+        .await;
 
         assert_eq!(artifacts.len(), 1);
         assert_eq!(
@@ -301,8 +315,8 @@ mod tests {
         let skipped_layer_path = temp.path().join("skipped.commit");
         let committed_uuid = Uuid::parse_str("22222222-3333-4444-5555-666666666666").unwrap();
         let skipped_uuid = Uuid::parse_str("33333333-4444-5555-6666-777777777777").unwrap();
-        write_sealed_layer(&committed_layer_path, committed_uuid).await;
-        write_sealed_layer(&skipped_layer_path, skipped_uuid).await;
+        write_sealed_layer(&committed_layer_path, committed_uuid, true).await;
+        write_sealed_layer(&skipped_layer_path, skipped_uuid, false).await;
         let committed_descriptor = crate::digest::FileDigest::describe(&committed_layer_path)
             .await
             .expect("describe committed layer");
@@ -328,7 +342,8 @@ mod tests {
             &layers,
             &committed_digests,
             &committed_uuids,
-        );
+        )
+        .await;
 
         assert_eq!(artifacts.len(), 2);
         assert!(artifacts

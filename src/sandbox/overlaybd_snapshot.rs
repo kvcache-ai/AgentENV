@@ -8,6 +8,7 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 
 use anyhow::{ensure, Context, Result};
+use overlaybd::config::OverlaybdCompactOutput;
 use overlaybd::layer::LayerFile;
 use tracing::warn;
 
@@ -163,6 +164,7 @@ pub(super) async fn rewrite_lowers_with_runtime_roots(
     appended_layer: Option<LayerFile>,
     compaction_output_name: &'static str,
     runtime_owned_roots: &[PathBuf],
+    compaction_output: OverlaybdCompactOutput,
     compute_digest: bool,
 ) -> Result<(LayerChain, bool)> {
     let range =
@@ -185,6 +187,7 @@ pub(super) async fn rewrite_lowers_with_runtime_roots(
                 &image,
                 overlaybd_global_config_path,
                 &output_dir.join(compaction_output_name),
+                compaction_output,
                 compute_digest,
             )
             .await?;
@@ -266,6 +269,7 @@ pub(super) async fn capture_disk_snapshot(
         None,
         MANAGED_BASE_LAYER_FILE,
         &roots,
+        OverlaybdCompactOutput::Raw,
         compute_digest,
     )
     .await?;
@@ -362,6 +366,7 @@ mod tests {
             None,
             MANAGED_BASE_LAYER_FILE,
             &[sandbox],
+            OverlaybdCompactOutput::Raw,
             false,
         )
         .await
@@ -473,6 +478,7 @@ mod tests {
             None,
             MANAGED_BASE_LAYER_FILE,
             &[runtime],
+            OverlaybdCompactOutput::Raw,
             false,
         )
         .await
@@ -510,6 +516,7 @@ mod tests {
             Some(LayerFile::dense(path.clone(), Uuid::nil(), None)),
             "compacted.commit",
             &[],
+            OverlaybdCompactOutput::Raw,
             false,
         )
         .await
@@ -563,6 +570,7 @@ mod tests {
             None,
             MANAGED_BASE_LAYER_FILE,
             &runtime_owned_roots,
+            OverlaybdCompactOutput::Raw,
             false,
         )
         .await
@@ -653,6 +661,7 @@ mod tests {
             None,
             MANAGED_BASE_LAYER_FILE,
             &runtime_owned_roots,
+            OverlaybdCompactOutput::Raw,
             false,
         )
         .await
@@ -665,6 +674,71 @@ mod tests {
         assert_eq!(compacted, output_dir.join(MANAGED_BASE_LAYER_FILE));
         assert!(compacted.exists());
         assert!(!compacted.with_extension("commit.tmp").exists());
+
+        // `commit_memory_upper` must also write ZFile + descriptor directly on compaction.
+        let mem_dir = runtime_root.join("mem_overlaybd");
+        std::fs::create_dir_all(&mem_dir).expect("create memory runtime dir");
+        let (upper_data, upper_index) = (mem_dir.join("upper.data"), mem_dir.join("upper.index"));
+        overlaybd::helper::prepare_runtime_upper(
+            &upper_data,
+            Some(&upper_index),
+            4096,
+            overlaybd::config::UpperMode::Sparse,
+        )
+        .unwrap();
+        let file = LocalFile::open_rw(&upper_data, false).unwrap();
+        overlaybd::index_file::write_sparse_upper(&file, 0, &[0xCC; 4096])
+            .await
+            .unwrap();
+        overlaybd::index_file::checkpoint_sparse_index(
+            &upper_index,
+            vec![overlaybd::index::Segment::new(0, 8)],
+        )
+        .await
+        .unwrap();
+        let mut mem_chain = chain;
+        let mut mem_image = mem_chain.to_runtime_config();
+        mem_image.upper = overlaybd::config::UpperConfig {
+            data: upper_data.display().to_string(),
+            index: upper_index.display().to_string(),
+            mode: Some(overlaybd::config::UpperMode::Sparse),
+            ..Default::default()
+        };
+        let mem_config_path = mem_dir.join("image.json");
+        write_image_config(&mem_config_path, &mem_image, "test memory image").unwrap();
+        let zfile = OverlaybdCompactOutput::ZFile {
+            algorithm: overlaybd::config::CompressionAlgorithm::Lz4,
+            workers: 1,
+        };
+        crate::sandbox::memory_snapshot::commit_memory_upper(
+            &mut mem_image,
+            &mut mem_chain,
+            &mem_config_path,
+            &ConfigManager::global_config()
+                .ublk
+                .overlaybd
+                .global_config_path,
+            &runtime_owned_roots,
+            zfile,
+            true,
+        )
+        .await
+        .unwrap();
+        let LayerSource::File(compacted_mem) = &mem_chain.layers[124] else {
+            panic!("expected compacted memory layer file");
+        };
+        assert_eq!(
+            overlaybd::zfile::is_zfile(Arc::new(LocalFile::open_ro(&compacted_mem.path).unwrap()))
+                .await
+                .unwrap(),
+            1,
+        );
+        let expected_desc =
+            crate::digest::FileDigest::describe_blocking(&compacted_mem.path).unwrap();
+        let actual_desc = compacted_mem.descriptor.as_ref().unwrap();
+        assert_eq!(actual_desc.digest, expected_desc.sha256);
+        assert_eq!(actual_desc.size, expected_desc.size);
+
         UblkDeviceManager::global()
             .shutdown_daemon()
             .await

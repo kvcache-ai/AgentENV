@@ -9,6 +9,7 @@ use firecracker_client::models::DirtyMemoryRanges;
 use futures::stream::{self, StreamExt};
 use nix::libc;
 use nix::unistd::Pid;
+use overlaybd::config::OverlaybdCompactOutput;
 use tempfile::TempDir;
 use tracing::{debug, trace, warn};
 use uvm_ublk_daemon::CreateOverlaybdRuntimeDeviceRequest;
@@ -1193,14 +1194,18 @@ impl FirecrackerSandbox {
                 .mem_ublk_device
                 .as_ref()
                 .map(crate::sandbox::ublk::SharedReadOnlyDevice::opened_image_config_path);
+            let config = ConfigManager::global_config();
+            let publish_compression = config.effective_snapshot_publish_compression();
+            let memory_encoding = OverlaybdCompactOutput::from(&publish_compression);
+            let compute_disk_digest = placement == SnapshotPlacement::Distributed
+                && matches!(memory_encoding, OverlaybdCompactOutput::Raw);
             let memory = capture_memory_snapshot(
                 pid,
                 &dirty,
                 source,
                 snapshot_dir,
-                &ConfigManager::global_config()
-                    .memory_snapshot
-                    .overlaybd_global_config_path,
+                &config.memory_snapshot.overlaybd_global_config_path,
+                memory_encoding,
                 &mut self.memory_upper_needs_sealing,
                 placement,
                 canonicalized_runtime_owned_roots(),
@@ -1215,11 +1220,13 @@ impl FirecrackerSandbox {
                 &snapshot_dir.join("rootfs"),
                 "rootfs",
                 canonicalized_runtime_owned_roots(),
-                placement == SnapshotPlacement::Distributed,
+                compute_disk_digest,
             )
             .await
             .context("snapshot overlaybd runtime state to persistent dir")?;
-            let attached_drives = self.snapshot_extra_drives(snapshot_dir, placement).await?;
+            let attached_drives = self
+                .snapshot_extra_drives(snapshot_dir, compute_disk_digest)
+                .await?;
             let physical_extra_drive_count = self
                 .launch
                 .common()
@@ -2532,7 +2539,7 @@ impl FirecrackerSandbox {
     async fn snapshot_extra_drives(
         &mut self,
         snapshot_dir: &Path,
-        placement: SnapshotPlacement,
+        compute_digest: bool,
     ) -> Result<Vec<SnapshotAttachedDriveArtifacts>> {
         let captures = self
             .extra_drives_with_runtimes()?
@@ -2547,7 +2554,7 @@ impl FirecrackerSandbox {
                     &output_dir,
                     "drive",
                     canonicalized_runtime_owned_roots(),
-                    placement == SnapshotPlacement::Distributed,
+                    compute_digest,
                 )
                 .await
                 .with_context(|| format!("snapshot extra drive '{}'", drive.drive_id()))?;
