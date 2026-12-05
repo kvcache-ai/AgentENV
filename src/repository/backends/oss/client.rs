@@ -55,6 +55,14 @@ impl CachedOperator {
     }
 }
 
+/// SHA-256 digest and leading/trailing byte slices captured from one streamed OSS read.
+pub(crate) struct StreamedObjectHash {
+    pub(crate) size: u64,
+    pub(crate) sha256: String,
+    pub(crate) head: Bytes,
+    pub(crate) tail: Bytes,
+}
+
 /// Thin wrapper around the OSS client used by the repository and resolver.
 #[derive(Clone, Debug)]
 pub(crate) struct OssClient {
@@ -208,6 +216,48 @@ impl OssClient {
         result
     }
 
+    /// Read a byte range `[start, end)` from an object into memory.
+    pub(crate) async fn get_range(&self, key: &str, range: std::ops::Range<u64>) -> Result<Bytes> {
+        let mut metric = MetricGuard::operation(OSS_OPERATION_DURATION, "get_range");
+        let result = self
+            .run_with_key(key, move |operator, key| {
+                let range = range.clone();
+                async move {
+                    operator
+                        .read_with(&key)
+                        .range(range)
+                        .await
+                        .map(|buffer| buffer.to_bytes())
+                }
+            })
+            .await
+            .with_context(|| format!("oss get range '{key}'"));
+        metric.finish(&result);
+        result
+    }
+
+    /// Stream an object directly into SHA-256 without writing a local file,
+    /// retaining at most `head_len` leading bytes and `tail_len` trailing bytes.
+    /// `on_progress` receives the cumulative byte count read in the current attempt.
+    pub(crate) async fn stream_hash_with_edges(
+        &self,
+        key: &str,
+        head_len: usize,
+        tail_len: usize,
+        on_progress: impl Fn(u64) + Send + Sync,
+    ) -> Result<StreamedObjectHash> {
+        let mut metric = MetricGuard::operation(OSS_OPERATION_DURATION, "stream_hash");
+        let on_progress = &on_progress;
+        let result = self
+            .run_with_key(key, move |operator, key| async move {
+                stream_object_hash(&operator, &key, head_len, tail_len, on_progress).await
+            })
+            .await
+            .with_context(|| format!("oss stream hash '{key}'"));
+        metric.finish(&result);
+        result
+    }
+
     /// Download an object directly to a local file (atomic: temp + rename).
     pub(crate) async fn get_to_file(&self, key: &str, dest: &Path) -> Result<u64> {
         let mut metric = MetricGuard::operation(OSS_OPERATION_DURATION, "get_to_file");
@@ -263,7 +313,7 @@ impl OssClient {
     }
 
     /// List all files recursively under a prefix.
-    async fn list_keys_recursive(&self, prefix: &str) -> Result<Vec<String>> {
+    pub(crate) async fn list_keys_recursive(&self, prefix: &str) -> Result<Vec<String>> {
         let keys = self
             .run_with_key(prefix, |operator, prefix| async move {
                 let entries = operator.list_with(&prefix).recursive(true).await?;
@@ -276,46 +326,6 @@ impl OssClient {
             })
             .await
             .with_context(|| format!("oss list '{prefix}'"))?;
-
-        Ok(self.strip_prefix_keys(keys))
-    }
-
-    /// Lists at most `limit` files after a repository-relative key.
-    pub(crate) async fn list_keys_page(
-        &self,
-        prefix: &str,
-        start_after: Option<&str>,
-        limit: usize,
-    ) -> Result<Vec<String>> {
-        let full_prefix = self.full_key(prefix);
-        let full_start_after = start_after.map(|key| self.full_key(key));
-        let keys = self
-            .run_with_operator(|operator| {
-                let full_prefix = full_prefix.clone();
-                let full_start_after = full_start_after.clone();
-                async move {
-                    let builder = operator
-                        .lister_with(&full_prefix)
-                        .recursive(true)
-                        .limit(limit);
-                    let mut lister = match full_start_after.as_deref() {
-                        Some(key) => builder.start_after(key).await?,
-                        None => builder.await?,
-                    };
-                    let mut keys = Vec::with_capacity(limit);
-                    while keys.len() < limit {
-                        let Some(entry) = lister.try_next().await? else {
-                            break;
-                        };
-                        if !entry.metadata().mode().is_dir() {
-                            keys.push(entry.path().to_string());
-                        }
-                    }
-                    Ok(keys)
-                }
-            })
-            .await
-            .with_context(|| format!("oss list page '{prefix}'"))?;
 
         Ok(self.strip_prefix_keys(keys))
     }
@@ -580,6 +590,54 @@ async fn download_object_to_file(
         .map_err(|err| io_error_to_opendal(err, "rename downloaded object into place"))?;
 
     Ok(size)
+}
+
+async fn stream_object_hash(
+    operator: &Operator,
+    key: &str,
+    head_len: usize,
+    tail_len: usize,
+    on_progress: &(impl Fn(u64) + Send + Sync),
+) -> opendal::Result<StreamedObjectHash> {
+    let mut hasher = openssl::sha::Sha256::new();
+    let mut size = 0_u64;
+    let mut head = Vec::with_capacity(head_len);
+    let mut tail = Vec::with_capacity(tail_len);
+    let mut stream = operator.reader(key).await?.into_stream(..).await?;
+    while let Some(buffer) = stream.try_next().await? {
+        for chunk in buffer {
+            let bytes = chunk.as_ref();
+            if bytes.is_empty() {
+                continue;
+            }
+            hasher.update(bytes);
+            if head.len() < head_len {
+                let need = (head_len - head.len()).min(bytes.len());
+                head.extend_from_slice(&bytes[..need]);
+            }
+            if tail_len > 0 {
+                if bytes.len() >= tail_len {
+                    tail.clear();
+                    tail.extend_from_slice(&bytes[bytes.len() - tail_len..]);
+                } else {
+                    let overflow = (tail.len() + bytes.len()).saturating_sub(tail_len);
+                    if overflow > 0 {
+                        tail.drain(..overflow);
+                    }
+                    tail.extend_from_slice(bytes);
+                }
+            }
+            size += bytes.len() as u64;
+        }
+        on_progress(size);
+    }
+
+    Ok(StreamedObjectHash {
+        size,
+        sha256: format!("sha256:{}", hex::encode(hasher.finish())),
+        head: Bytes::from(head),
+        tail: Bytes::from(tail),
+    })
 }
 
 fn io_error_to_opendal(error: std::io::Error, message: &'static str) -> OpenDalError {

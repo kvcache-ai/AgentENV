@@ -94,20 +94,30 @@ pub struct RestackResult {
     pub compacted_lowers: Option<(Range<usize>, LayerFile)>,
 }
 
-async fn open_layer_file(path: &Path) -> Result<Arc<dyn VirtualFile>> {
-    let file = new_tar_file_adaptor(Arc::new(LocalFile::open_ro(path)?)).await?;
-    Ok(new_switch_file(file, true, path.to_str()).await?)
+async fn open_layer_vfile(
+    file: Arc<dyn VirtualFile>,
+    label: Option<&str>,
+) -> Result<Arc<dyn VirtualFile>> {
+    let file = new_tar_file_adaptor(file).await?;
+    Ok(new_switch_file(file, true, label).await?)
 }
 
-/// Read the logical layer UUID and optional parent UUID from a sealed layer's trailer,
-/// transparently handling raw, ZFile-compressed, and tar-wrapped layers.
-pub async fn read_sealed_layer_uuids(path: &Path) -> Result<(Uuid, Option<Uuid>)> {
-    let file = open_layer_file(path).await?;
+async fn open_layer_file(path: &Path) -> Result<Arc<dyn VirtualFile>> {
+    open_layer_vfile(Arc::new(LocalFile::open_ro(path)?), path.to_str()).await
+}
+
+/// Read the logical layer UUID and optional parent UUID from a sealed layer's trailer
+/// over any random-access [`VirtualFile`], transparently handling raw, ZFile-compressed,
+/// and tar-wrapped layers.
+pub async fn read_sealed_layer_uuids_from_file(
+    file: Arc<dyn VirtualFile>,
+    label: &str,
+) -> Result<(Uuid, Option<Uuid>)> {
+    let file = open_layer_vfile(file, Some(label)).await?;
     let size = file.size().await?;
     ensure!(
         size >= HeaderTrailer::SPACE,
-        "overlaybd layer {} is too small for trailer",
-        path.display()
+        "overlaybd layer {label} is too small for trailer"
     );
     let raw = file
         .read_at(
@@ -116,11 +126,10 @@ pub async fn read_sealed_layer_uuids(path: &Path) -> Result<(Uuid, Option<Uuid>)
         )
         .await?;
     let trailer = HeaderTrailer::read_from_bytes(&raw)
-        .map_err(|_| anyhow::anyhow!("invalid overlaybd trailer: {}", path.display()))?;
+        .map_err(|_| anyhow::anyhow!("invalid overlaybd trailer: {label}"))?;
     ensure!(
         trailer.verify_magic() && trailer.is_trailer() && trailer.is_sealed(),
-        "overlaybd trailer mismatch for {}",
-        path.display()
+        "overlaybd trailer mismatch for {label}"
     );
     let parse_uuid = |field: &[u8]| {
         let raw = field.split(|b| *b == 0).next().unwrap_or(&[]);
@@ -133,6 +142,13 @@ pub async fn read_sealed_layer_uuids(path: &Path) -> Result<(Uuid, Option<Uuid>)
         parse_uuid(&trailer.uuid).unwrap_or_else(Uuid::nil),
         parse_uuid(&trailer.parent_uuid),
     ))
+}
+
+/// Read the logical layer UUID and optional parent UUID from a sealed layer's trailer,
+/// transparently handling raw, ZFile-compressed, and tar-wrapped layers.
+pub async fn read_sealed_layer_uuids(path: &Path) -> Result<(Uuid, Option<Uuid>)> {
+    let label = path.display().to_string();
+    read_sealed_layer_uuids_from_file(Arc::new(LocalFile::open_ro(path)?), &label).await
 }
 
 /// Re-encode one sealed layer without changing its logical identity.

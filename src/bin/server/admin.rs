@@ -3,7 +3,9 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use agentenv::cfg::{AppConfig, ConfigManager, MetadataStoreConfig};
-use agentenv::migration::{import_from_config, parse_snapshot_ids, ImportOptions};
+use agentenv::migration::{
+    import_from_config, parse_snapshot_ids, ImportOptions, DEFAULT_IMPORT_CONCURRENCY,
+};
 use agentenv::snapshot::{open_metadata, open_metadata_read_only, SnapshotId};
 use agentenv_metadata::{transport, DatabaseConfig, MetaServer};
 use anyhow::{bail, Context, Result};
@@ -80,6 +82,13 @@ pub(super) enum SnapshotCommand {
         /// Skip Local snapshots instead of failing when importing with `--all`.
         #[arg(long)]
         skip_local: bool,
+        /// Skip downloading and SHA-256 hashing layer blobs; still verifies
+        /// blob existence, byte size, and layer UUIDs via lightweight probes.
+        #[arg(long)]
+        skip_verify: bool,
+        /// Maximum concurrent repository reads and layer verifications.
+        #[arg(long, default_value_t = DEFAULT_IMPORT_CONCURRENCY)]
+        concurrency: usize,
         /// Snapshot IDs to import (bare UUID or `aenv-snapshot-<uuid>`).
         snapshots: Vec<String>,
     },
@@ -232,8 +241,11 @@ async fn run_snapshot_command(
                 all,
                 dry_run,
                 skip_local,
+                skip_verify,
+                concurrency,
                 snapshots,
             } => {
+                anyhow::ensure!(concurrency > 0, "--concurrency must be at least 1");
                 let ids = if all {
                     anyhow::ensure!(
                         snapshots.is_empty(),
@@ -252,6 +264,9 @@ async fn run_snapshot_command(
                         all,
                         dry_run,
                         skip_local,
+                        skip_verify,
+                        concurrency,
+                        show_progress: true,
                     },
                 )
                 .await?;
@@ -362,6 +377,9 @@ mod tests {
             "--all",
             "--dry-run",
             "--skip-local",
+            "--skip-verify",
+            "--concurrency",
+            "32",
         ])
         .unwrap();
         assert!(matches!(
@@ -372,6 +390,8 @@ mod tests {
                     all: true,
                     dry_run: true,
                     skip_local: true,
+                    skip_verify: true,
+                    concurrency: 32,
                     snapshots,
                 },
             }) if snapshots.is_empty()
@@ -387,6 +407,8 @@ mod tests {
                     all: false,
                     dry_run: false,
                     skip_local: false,
+                    skip_verify: false,
+                    concurrency: DEFAULT_IMPORT_CONCURRENCY,
                     snapshots,
                 },
                 ..

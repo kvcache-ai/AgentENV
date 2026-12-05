@@ -65,6 +65,10 @@ server snapshot import --all --dry-run
 # Import snapshots, ready templates, volumes, published images, tags, and imageOnly builds
 server snapshot import --all --skip-local
 
+# For large object-storage buckets, increase concurrency and skip full blob
+# downloads/SHA-256 hashing (still checks existence, byte size, and layer UUIDs)
+server snapshot import --all --skip-local --skip-verify --concurrency 32
+
 # Or import specific Distributed snapshot IDs (positional args or stdin)
 server snapshot import <snapshot-id>...
 ```
