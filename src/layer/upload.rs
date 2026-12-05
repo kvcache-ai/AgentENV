@@ -198,6 +198,7 @@ mod tests {
             enabled: false,
             algorithm: OverlaybdCompressionAlgorithm::Zstd,
             workers: 4,
+            precompress_local: false,
         };
         assert_eq!(
             OverlaybdCompactOutput::from(&disabled),
@@ -208,6 +209,7 @@ mod tests {
             enabled: true,
             algorithm: OverlaybdCompressionAlgorithm::Zstd,
             workers: 4,
+            precompress_local: false,
         };
         assert_eq!(
             OverlaybdCompactOutput::from(&zstd),
@@ -221,6 +223,7 @@ mod tests {
             enabled: true,
             algorithm: OverlaybdCompressionAlgorithm::Lz4,
             workers: usize::MAX,
+            precompress_local: false,
         };
         assert_eq!(
             OverlaybdCompactOutput::from(&clamped),

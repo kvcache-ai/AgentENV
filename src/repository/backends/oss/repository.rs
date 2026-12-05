@@ -218,6 +218,7 @@ mod tests {
                 enabled: true,
                 algorithm: crate::cfg::OverlaybdCompressionAlgorithm::Zstd,
                 workers: 4,
+                precompress_local: false,
             },
         );
         let policy = repository.publish_policy();
