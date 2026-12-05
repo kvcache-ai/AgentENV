@@ -42,6 +42,7 @@ qpl = ["overlaybd/qpl"]
 [dev-dependencies]
 agentenv-domain = { path = "crates/domain", features = ["test-support"] }
 tokio = { version = "1", features = ["test-util"] }
+tokio-util = "0.7"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 
