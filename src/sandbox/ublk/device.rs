@@ -441,16 +441,11 @@ impl UblkDeviceManager {
         image: &overlaybd::config::ImageConfig,
         global_config: &Path,
         output_path: &Path,
+        output: overlaybd::config::OverlaybdCompactOutput,
         compute_digest: bool,
     ) -> Result<overlaybd::layer::LayerFile> {
         self.require_client()?
-            .compact_layers(
-                image,
-                global_config,
-                output_path,
-                overlaybd::config::OverlaybdCompactOutput::Raw,
-                compute_digest,
-            )
+            .compact_layers(image, global_config, output_path, output, compute_digest)
             .await
     }
 

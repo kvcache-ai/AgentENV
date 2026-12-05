@@ -283,6 +283,7 @@ async fn snapshot_oss_publish_retains_dense_delta_for_p2p() -> Result<()> {
                 enabled,
                 algorithm: OverlaybdCompressionAlgorithm::Lz4,
                 workers: 1,
+                precompress_local: false,
             },
         )?;
         let (_server, meta) = test_metadata(workspace.path(), Arc::clone(&repository)).await;
@@ -524,6 +525,7 @@ async fn snapshot_oss_publish_compresses_raw_layers_when_enabled() -> Result<()>
             enabled: true,
             algorithm: OverlaybdCompressionAlgorithm::Lz4,
             workers: 1,
+            precompress_local: false,
         },
     )?;
     let (_server, meta) = test_metadata(workspace.path(), Arc::clone(&repository)).await;

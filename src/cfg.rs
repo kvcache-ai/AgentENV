@@ -437,10 +437,12 @@ pub struct SnapshotImagePublishConfig {
     pub enabled: bool,
 }
 
-/// Publish-time compression for snapshot layers uploaded to OSS/ACR. Local
-/// layers always stay raw so local resume pays no decompression cost; when
-/// enabled, memory layers and incremental read-write layers are compressed
-/// once as they are uploaded, cutting network bytes for cross-node resume.
+/// Compression for snapshot layers uploaded to OSS/ACR. Local snapshot memory
+/// layers stay uncompressed sparse by default so local resume pays no
+/// decompression cost, unless `precompress_local` opts into capture-time
+/// encoding; Distributed snapshot memory layers are written in the configured
+/// format at capture time, and incremental read-write disk layers are
+/// compressed once as they are uploaded.
 #[derive(Debug, Config, Clone)]
 pub struct SnapshotPublishCompressionConfig {
     #[config(default = true)]
@@ -451,6 +453,12 @@ pub struct SnapshotPublishCompressionConfig {
     /// layer. 1 = sequential (identical output layout at any value).
     #[config(default = 1)]
     pub workers: usize,
+    /// Precompress reusable Local snapshot memory layers with digests at
+    /// capture time so promotion skips re-encoding and staging writes.
+    /// Ephemeral forks remain uncompressed sparse; ignored when `enabled` is
+    /// `false`.
+    #[config(default = false)]
+    pub precompress_local: bool,
 }
 
 /// Intel QPL (IAA) codec settings; only builds with the `qpl` feature use them.
@@ -588,6 +596,22 @@ impl AppConfig {
             SnapshotImageStoragePolicy::SourceRegistry
         } else {
             SnapshotImageStoragePolicy::ObjectStorage
+        }
+    }
+
+    /// Effective layer compression policy for snapshots published to the
+    /// configured repository (`repository_backend`).
+    ///
+    /// `PosixFsRepository` stores uncompressed `Raw` layers
+    /// (`PublishPolicy::default`), whereas `OssRepository` applies
+    /// `snapshot.publish_compression`.
+    pub fn effective_snapshot_publish_compression(&self) -> SnapshotPublishCompressionConfig {
+        match self.snapshot.repository_backend {
+            SnapshotRepositoryBackendKind::PosixFs => SnapshotPublishCompressionConfig {
+                enabled: false,
+                ..self.snapshot.publish_compression.clone()
+            },
+            SnapshotRepositoryBackendKind::Oss => self.snapshot.publish_compression.clone(),
         }
     }
 }
@@ -2872,6 +2896,12 @@ mod tests {
         config
             .validate()
             .expect("disabled publish compression is not validated");
+
+        config.snapshot.publish_compression.enabled = true;
+        config.snapshot.repository_backend = SnapshotRepositoryBackendKind::PosixFs;
+        assert!(!config.effective_snapshot_publish_compression().enabled);
+        config.snapshot.repository_backend = SnapshotRepositoryBackendKind::Oss;
+        assert!(config.effective_snapshot_publish_compression().enabled);
     }
 
     #[test]

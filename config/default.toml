@@ -256,10 +256,11 @@ p2p_enabled = true
 # [snapshot.image_publish]
 # enabled = true
 
-# Compress memory layers and incremental read-write layers once, when they are
-# uploaded to OSS/ACR. Local layers always stay raw, so local resume pays no
-# decompression cost; enabled by default to cut network bytes for cross-node
-# resume. Disable when upload CPU matters more than transfer bytes.
+# Compress snapshot memory layers and incremental read-write disk layers for
+# OSS/ACR publication. Distributed memory layers are encoded at capture time and
+# disk deltas are compressed on upload; Local memory layers stay uncompressed
+# sparse unless `precompress_local = true`. Enabled by default to cut network
+# bytes for cross-node resume; disable when CPU matters more than transfer bytes.
 [snapshot.publish_compression]
 enabled = true
 # Supported algorithms are "lz4", "zstd", and "qpl" (Intel QPL/IAA; needs a
@@ -268,6 +269,10 @@ algorithm = "lz4"
 # Workers compressing 4 KiB blocks. One is sequential; higher values run in
 # parallel without changing the output layout.
 workers = 1
+# Write reusable Local snapshot memory layers in the configured compressed
+# format with digests at capture time so promotion avoids re-encoding and
+# staging writes. Ephemeral forks still write uncompressed sparse layers.
+precompress_local = false
 
 # Intel QPL (IAA) job pools, used only by builds with the `qpl` feature. Each
 # process creates its pool when it first uses QPL. A hardware job takes about

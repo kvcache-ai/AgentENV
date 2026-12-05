@@ -32,7 +32,7 @@ pub fn open_from_config(config: &AppConfig) -> Result<Arc<dyn Repository>> {
             Ok(Arc::new(OssRepository::from_config(
                 oss_config,
                 config.image_storage_policy(),
-                &config.snapshot.publish_compression,
+                &config.effective_snapshot_publish_compression(),
             )?))
         }
     }

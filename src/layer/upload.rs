@@ -1,12 +1,12 @@
 //! Publish-time preparation of local OverlayBD layers.
 //!
-//! Local layers always stay raw so local resume pays no decompression cost.
 //! When `[snapshot.publish_compression]` is enabled, the OSS/ACR upload paths
-//! recontainerize each raw local layer as zfile via single-layer
-//! metadata-preserving export before upload: the compressed bytes are what gets
-//! uploaded, so every content reference derived here (managed-layer digest/size,
-//! OSS object key, ACR blob digest and overlaybd blob annotations) describes
-//! the uploaded bytes while preserving the layer's logical UUID and parent UUID.
+//! recontainerize raw or sparse local layers as zfile via single-layer
+//! metadata-preserving export before upload, while dense layers already encoded
+//! in the target format reuse their capture-time descriptors directly without
+//! staging: the uploaded bytes match every content reference derived here
+//! (managed-layer digest/size, OSS object key, ACR blob digest and overlaybd
+//! blob annotations) while preserving the layer's logical UUID and parent UUID.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -61,6 +61,41 @@ impl PreparedLayerUpload {
     pub(crate) fn size(&self) -> u64 {
         self.size
     }
+
+    /// Reuses an already-encoded dense layer whose descriptor was computed at
+    /// capture time without allocating a staging file or spawning a blocking
+    /// runtime.
+    async fn reuse_complete(
+        source: &overlaybd::layer::LayerFile,
+        mode: OverlaybdCompactOutput,
+    ) -> Result<Option<(Self, Option<String>)>> {
+        let Some(descriptor) = source
+            .descriptor
+            .as_ref()
+            .filter(|_| !source.is_sparse_rw())
+        else {
+            return Ok(None);
+        };
+        if matches!(mode, OverlaybdCompactOutput::ZFile { .. })
+            && is_zfile(Arc::new(LocalFile::open_ro(&source.path)?)).await? != 1
+        {
+            return Ok(None);
+        }
+        anyhow::ensure!(
+            tokio::fs::metadata(&source.path).await?.len() == descriptor.size,
+            "layer size differs from its descriptor: {}",
+            source.path.display()
+        );
+        Ok(Some((
+            Self {
+                path: source.path.clone(),
+                digest: descriptor.digest.clone(),
+                size: descriptor.size,
+                _temp: None,
+            },
+            (!source.uuid.is_nil()).then(|| source.uuid.to_string()),
+        )))
+    }
 }
 
 /// Prepare a captured physical layer for upload under `mode`, preserving its
@@ -77,6 +112,12 @@ pub(crate) async fn prepare_layer_file_upload<F>(
 where
     F: FnOnce() -> Result<NamedTempFile> + Send + 'static,
 {
+    if let Some(reused) = PreparedLayerUpload::reuse_complete(&source, mode)
+        .await
+        .with_context(|| format!("prepare layer '{}'", source.path.display()))?
+    {
+        return Ok(reused);
+    }
     tokio::task::spawn_blocking(move || {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -157,6 +198,7 @@ mod tests {
             enabled: false,
             algorithm: OverlaybdCompressionAlgorithm::Zstd,
             workers: 4,
+            precompress_local: false,
         };
         assert_eq!(
             OverlaybdCompactOutput::from(&disabled),
@@ -167,6 +209,7 @@ mod tests {
             enabled: true,
             algorithm: OverlaybdCompressionAlgorithm::Zstd,
             workers: 4,
+            precompress_local: false,
         };
         assert_eq!(
             OverlaybdCompactOutput::from(&zstd),
@@ -180,6 +223,7 @@ mod tests {
             enabled: true,
             algorithm: OverlaybdCompressionAlgorithm::Lz4,
             workers: usize::MAX,
+            precompress_local: false,
         };
         assert_eq!(
             OverlaybdCompactOutput::from(&clamped),
@@ -431,6 +475,24 @@ mod tests {
         assert_eq!(prepared.path(), zfile);
         assert_eq!(prepared.digest(), "sha256:declared");
         assert_eq!(prepared.size(), zfile_size);
+
+        let mismatched = LayerFile::dense(
+            zfile,
+            uuid,
+            Some(overlaybd::LayerDescriptor {
+                digest: "sha256:declared".to_string(),
+                size: zfile_size + 1,
+            }),
+        );
+        let err = prepare_layer_file_upload(mismatched, zfile_mode(), || {
+            panic!("mismatched descriptor must fail before staging")
+        })
+        .await
+        .expect_err("size mismatch must fail");
+        assert!(
+            format!("{err:#}").contains("layer size differs from its descriptor"),
+            "{err:#}"
+        );
     }
 
     #[tokio::test]

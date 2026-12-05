@@ -2,7 +2,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use agentenv::cfg::ConfigManager;
+use agentenv::cfg::{ConfigManager, OverlaybdCompressionAlgorithm};
 use agentenv::sandbox::{
     BaseSandboxNetworkPolicy, FirecrackerPausedState, FirecrackerSandbox, PausedSandboxState,
     ProcessOutput, SandboxBackend, SandboxExecutor, SandboxNetworkEgressPolicy,
@@ -14,7 +14,7 @@ use anyhow::{bail, Context, Result};
 use overlaybd::backend::local::LocalFile;
 use overlaybd::config::ImageConfig;
 use overlaybd::virtual_file::VirtualFile;
-use overlaybd::zfile::is_zfile;
+use overlaybd::zfile::{is_zfile, zfile_open_ro, CompressOptions};
 
 use crate::common;
 
@@ -97,15 +97,20 @@ async fn verify_disk_marker(sandbox: &mut FirecrackerSandbox) -> Result<()> {
     Ok(())
 }
 
-/// Assert that the newest local memory lower of `snapshot` is a raw LSMT
-/// layer (no ZFile wrapper). Capture-time compression was removed: local
-/// layers always stay raw, so local resume pays no decompression cost.
-/// Compression, when enabled via `[snapshot.publish_compression]`, happens
-/// once at publish time on the repository upload path.
-///
-/// Image config lowers are ordered bottom-to-top (oldest base layer first), so
-/// the newest local lower is the last entry with a `file` path.
-async fn assert_memory_layer_is_raw(image_config_path: &Path) -> Result<()> {
+/// Assert that the newest local memory lower matches the effective repository
+/// publish compression policy for `placement`.
+async fn assert_memory_layer_matches_config(
+    image_config_path: &Path,
+    placement: SnapshotPlacement,
+) -> Result<()> {
+    let publish_compression =
+        ConfigManager::global_config().effective_snapshot_publish_compression();
+    let should_compress = match placement {
+        SnapshotPlacement::Distributed => publish_compression.enabled,
+        SnapshotPlacement::Local => {
+            publish_compression.enabled && publish_compression.precompress_local
+        }
+    };
     let image_config: ImageConfig = serde_json::from_slice(
         &fs::read(image_config_path)
             .with_context(|| format!("read image config {}", image_config_path.display()))?,
@@ -120,26 +125,22 @@ async fn assert_memory_layer_is_raw(image_config_path: &Path) -> Result<()> {
         .rev()
         .find(|lower| !lower.file.is_empty())
         .context("memory snapshot should reference at least one local lower")?;
-    let lower_path = Path::new(&newest_lower.file);
-    let lower_path = if lower_path.is_absolute() {
-        lower_path.to_path_buf()
-    } else {
-        image_config_dir.join(lower_path)
+    let lower_path = image_config_dir.join(&newest_lower.file);
+    let file: Arc<dyn VirtualFile> = Arc::new(LocalFile::open_ro(&lower_path)?);
+    let zfile_flag = is_zfile(file.clone()).await?;
+    if !should_compress {
+        assert_eq!(zfile_flag, 0, "{} should be raw", lower_path.display());
+        return Ok(());
+    }
+    let expected_algo = match publish_compression.algorithm {
+        OverlaybdCompressionAlgorithm::Lz4 => CompressOptions::LZ4,
+        OverlaybdCompressionAlgorithm::Zstd => CompressOptions::ZSTD,
+        OverlaybdCompressionAlgorithm::Qpl => CompressOptions::QPL,
     };
-
-    let file: Arc<dyn VirtualFile> = Arc::new(
-        LocalFile::open_ro(&lower_path)
-            .with_context(|| format!("open memory lower {}", lower_path.display()))?,
-    );
-    let zfile_flag = is_zfile(file)
-        .await
-        .with_context(|| format!("probe zfile header of {}", lower_path.display()))?;
-    assert_eq!(
-        zfile_flag,
-        0,
-        "memory lower {} should be a raw LSMT layer",
-        lower_path.display()
-    );
+    assert_eq!(zfile_flag, 1, "{} should be ZFile", lower_path.display());
+    let zfile = zfile_open_ro(file, false).await?;
+    assert_eq!(zfile.options().algo, expected_algo);
+    assert_eq!(zfile.options().block_size, 4096);
     Ok(())
 }
 
@@ -378,8 +379,8 @@ async fn oci_tools_share_a_readonly_device_across_concurrent_launches() -> Resul
 
 /// Shared body of the memory snapshot format test: pause a marked sandbox into
 /// a temp dir, assert the direct OverlayBD snapshot artifact layout, validate
-/// that the newest memory lower is a raw LSMT layer, and verify that a resume
-/// round-trip preserves guest disk state.
+/// that the newest memory lower matches `[snapshot.publish_compression]`, and
+/// verify that a resume round-trip preserves guest disk state.
 async fn run_memory_snapshot_format_and_resume_case() -> Result<()> {
     let sandbox_config = common::default_sandbox_config()?;
     let mut sandbox = FirecrackerSandbox::new(sandbox_config, SandboxId::new(), None)?;
@@ -408,7 +409,11 @@ async fn run_memory_snapshot_format_and_resume_case() -> Result<()> {
         !snapshot_dir.join("mem.bin").exists(),
         "direct OverlayBD snapshot should not create mem.bin"
     );
-    assert_memory_layer_is_raw(&manifest.memory.image_config_path).await?;
+    assert_memory_layer_matches_config(
+        &manifest.memory.image_config_path,
+        SnapshotPlacement::Distributed,
+    )
+    .await?;
 
     let mut resumed = FirecrackerSandbox::from_snapshot_files(
         snapshot,
@@ -423,7 +428,8 @@ async fn run_memory_snapshot_format_and_resume_case() -> Result<()> {
 }
 
 /// Direct OverlayBD memory layers are built from Firecracker memory ranges
-/// without an intermediate raw memory file, and are always written raw.
+/// without an intermediate raw memory file and match the configured publish
+/// compression format.
 #[tokio::test]
 async fn memory_snapshot_format_matches_config_and_resumes() -> Result<()> {
     common::setup().await;
@@ -611,6 +617,13 @@ async fn repeated_capture_and_pause_compacts_live_disks_without_losing_old_snaps
                 SnapshotPlacement::Local,
             )
             .await?;
+        if capture == 1 {
+            assert_memory_layer_matches_config(
+                &snapshot.runtime_manifest().memory.image_config_path,
+                SnapshotPlacement::Local,
+            )
+            .await?;
+        }
         if capture == 3 {
             assert_eq!(
                 lower_file_paths_from_image_config(
@@ -769,9 +782,13 @@ async fn snapshot_chain_survives_after_parent_snapshot_handle_is_dropped() -> Re
             SnapshotPlacement::Distributed,
         )
         .await?;
-    assert_memory_layer_is_raw(&first_snapshot.runtime_manifest().memory.image_config_path).await?;
     sandbox.stop().await?;
     drop(sandbox);
+    assert_memory_layer_matches_config(
+        &first_snapshot.runtime_manifest().memory.image_config_path,
+        SnapshotPlacement::Distributed,
+    )
+    .await?;
     let first_snapshot_dir = fs::canonicalize(
         first_snapshot
             .runtime_manifest()
@@ -813,10 +830,13 @@ async fn snapshot_chain_survives_after_parent_snapshot_handle_is_dropped() -> Re
             SnapshotPlacement::Distributed,
         )
         .await?;
-    assert_memory_layer_is_raw(&second_snapshot.runtime_manifest().memory.image_config_path)
-        .await?;
     resumed.stop().await?;
     drop(resumed);
+    assert_memory_layer_matches_config(
+        &second_snapshot.runtime_manifest().memory.image_config_path,
+        SnapshotPlacement::Distributed,
+    )
+    .await?;
     let second_snapshot_dir = fs::canonicalize(
         second_snapshot
             .runtime_manifest()

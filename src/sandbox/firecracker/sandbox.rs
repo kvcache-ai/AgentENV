@@ -9,6 +9,7 @@ use firecracker_client::models::DirtyMemoryRanges;
 use futures::stream::{self, StreamExt};
 use nix::libc;
 use nix::unistd::Pid;
+use overlaybd::config::OverlaybdCompactOutput;
 use tempfile::TempDir;
 use tracing::{debug, trace, warn};
 use uvm_ublk_daemon::CreateOverlaybdRuntimeDeviceRequest;
@@ -18,7 +19,7 @@ use super::config::{
     FirecrackerRuntimePolicy, FirecrackerSandboxConfig, FirecrackerSnapshotConfig,
     MAX_EXTRA_DRIVES,
 };
-use super::memory_snapshot::{capture_memory_snapshot, save_paused_memory};
+use super::memory_snapshot::{capture_memory_snapshot, save_paused_memory, MemoryCaptureMode};
 use super::mmds::MmdsMetadata;
 use super::pool::{warm_stdio_paths, FirecrackerPool};
 use super::resources::SandboxResources;
@@ -366,7 +367,7 @@ impl SandboxBackend for FirecrackerSandbox {
     ) -> SandboxCaptureResult<Vec<SandboxForkResult>> {
         // The capture seals writable volumes into their backings with memory.
         let snapshot = self
-            .capture_snapshot(SnapshotId::generate(), SnapshotPlacement::Local)
+            .capture_snapshot_with_mode(SnapshotId::generate(), MemoryCaptureMode::Sparse)
             .await?;
         let mut common = self.launch.common().clone();
         common.network_policy = self.current_network_policy.clone();
@@ -995,6 +996,16 @@ impl FirecrackerSandbox {
         snapshot_id: SnapshotId,
         placement: SnapshotPlacement,
     ) -> SandboxCaptureResult<Arc<SnapshotHandle>> {
+        let compression = ConfigManager::global_config().effective_snapshot_publish_compression();
+        let mode = MemoryCaptureMode::for_snapshot(placement, &compression);
+        self.capture_snapshot_with_mode(snapshot_id, mode).await
+    }
+
+    async fn capture_snapshot_with_mode(
+        &mut self,
+        snapshot_id: SnapshotId,
+        mode: MemoryCaptureMode,
+    ) -> SandboxCaptureResult<Arc<SnapshotHandle>> {
         let directory = Arc::new(create_snapshot_dir(&snapshot_id).await?);
         if self.has_writable_persistent_volumes() {
             let envd = self
@@ -1005,7 +1016,7 @@ impl FirecrackerSandbox {
         }
         self.fc_instance.pause().await?;
         let capture = async {
-            let mut manifest = self.write_snapshot(directory.path(), placement).await?;
+            let mut manifest = self.write_snapshot(directory.path(), mode).await?;
             let source = self.resources.source_snapshot.clone();
             let work_dir = Arc::clone(&self.work_dir);
             let capture_directory = Arc::clone(&directory);
@@ -1020,7 +1031,7 @@ impl FirecrackerSandbox {
             })
             .await
             .context("finish snapshot task failed")??;
-            if placement == SnapshotPlacement::Distributed {
+            if mode == MemoryCaptureMode::Distributed {
                 let mut common = self.launch.common().clone();
                 common.network_policy = self.current_network_policy.clone();
                 common.custom_extension_params = self.current_custom_extension_params.clone();
@@ -1183,7 +1194,7 @@ impl FirecrackerSandbox {
     async fn write_snapshot(
         &mut self,
         snapshot_dir: &Path,
-        placement: SnapshotPlacement,
+        mode: MemoryCaptureMode,
     ) -> Result<SnapshotRuntimeManifest> {
         let captured = async {
             let vm_state_path = snapshot_dir.join(VM_STATE_FILE_NAME);
@@ -1193,16 +1204,20 @@ impl FirecrackerSandbox {
                 .mem_ublk_device
                 .as_ref()
                 .map(crate::sandbox::ublk::SharedReadOnlyDevice::opened_image_config_path);
+            let config = ConfigManager::global_config();
+            let publish_compression = config.effective_snapshot_publish_compression();
+            let memory_encoding = OverlaybdCompactOutput::from(&publish_compression);
+            let compute_disk_digest = mode == MemoryCaptureMode::Distributed
+                && matches!(memory_encoding, OverlaybdCompactOutput::Raw);
             let memory = capture_memory_snapshot(
                 pid,
                 &dirty,
                 source,
                 snapshot_dir,
-                &ConfigManager::global_config()
-                    .memory_snapshot
-                    .overlaybd_global_config_path,
+                &config.memory_snapshot.overlaybd_global_config_path,
+                memory_encoding,
                 &mut self.memory_upper_needs_sealing,
-                placement,
+                mode,
                 canonicalized_runtime_owned_roots(),
                 &mut self.memory_layers,
             )
@@ -1215,11 +1230,13 @@ impl FirecrackerSandbox {
                 &snapshot_dir.join("rootfs"),
                 "rootfs",
                 canonicalized_runtime_owned_roots(),
-                placement == SnapshotPlacement::Distributed,
+                compute_disk_digest,
             )
             .await
             .context("snapshot overlaybd runtime state to persistent dir")?;
-            let attached_drives = self.snapshot_extra_drives(snapshot_dir, placement).await?;
+            let attached_drives = self
+                .snapshot_extra_drives(snapshot_dir, compute_disk_digest)
+                .await?;
             let physical_extra_drive_count = self
                 .launch
                 .common()
@@ -2532,7 +2549,7 @@ impl FirecrackerSandbox {
     async fn snapshot_extra_drives(
         &mut self,
         snapshot_dir: &Path,
-        placement: SnapshotPlacement,
+        compute_digest: bool,
     ) -> Result<Vec<SnapshotAttachedDriveArtifacts>> {
         let captures = self
             .extra_drives_with_runtimes()?
@@ -2547,7 +2564,7 @@ impl FirecrackerSandbox {
                     &output_dir,
                     "drive",
                     canonicalized_runtime_owned_roots(),
-                    placement == SnapshotPlacement::Distributed,
+                    compute_digest,
                 )
                 .await
                 .with_context(|| format!("snapshot extra drive '{}'", drive.drive_id()))?;
