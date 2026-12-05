@@ -37,7 +37,7 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-492eef5a.js";
+            window.path_to_searchindex_js = "searchindex-2562f540.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-df37d106.js"></script>
@@ -5205,21 +5205,25 @@ sharing a repository.</p>
 </table>
 </div>
 <h2 id="snapshotpublish_compression"><a class="header" href="#snapshotpublish_compression"><code>[snapshot.publish_compression]</code></a></h2>
-<p>Publish-time compression for snapshot layers uploaded to OSS/ACR. Local layers
-always stay raw, so local resume pays no decompression cost; enabled by default,
-memory layers and incremental read-write layers are compressed once as they
-are uploaded, cutting network bytes for cross-node resume. This is the only
-compression switch; the legacy capture-time knobs under <code>[memory_snapshot]</code>
-and <code>[template_build]</code> were removed from the configuration schema.</p>
+<p>Compression for snapshot layers uploaded to OSS/ACR. Enabled by default,
+Distributed snapshot memory layers are written in the configured compressed
+format at capture time, and incremental read-write disk layers are compressed
+once as they are uploaded, cutting network bytes for cross-node resume. Local
+snapshot memory layers stay uncompressed sparse by default so local resume pays
+no decompression cost unless <code>precompress_local = true</code> opts into capture-time
+encoding. This is the only compression section; the legacy knobs under
+<code>[memory_snapshot]</code> and <code>[template_build]</code> were removed from the configuration
+schema.</p>
 <div class="table-wrapper">
 <table>
 <thead>
 <tr><th>Key</th><th>Type</th><th>Default</th><th>Description</th></tr>
 </thead>
 <tbody>
-<tr><td><code>enabled</code></td><td>boolean</td><td><code>true</code></td><td>Compress memory layers and incremental read-write layers when uploading them to OSS/ACR.</td></tr>
+<tr><td><code>enabled</code></td><td>boolean</td><td><code>true</code></td><td>Compress memory layers and incremental read-write layers for OSS/ACR publication.</td></tr>
 <tr><td><code>algorithm</code></td><td>string</td><td><code>"lz4"</code></td><td>Compression algorithm: <code>lz4</code>, <code>zstd</code>, or <code>qpl</code>. <code>qpl</code> (Intel QPL / IAA) requires a build with the <code>qpl</code> feature on x86_64; startup fails otherwise.</td></tr>
 <tr><td><code>workers</code></td><td>integer</td><td><code>1</code></td><td>Number of blocking threads used to compress 4 KiB blocks within a layer. <code>1</code> is sequential; higher values run in parallel without changing the output layout. Clamped to 64.</td></tr>
+<tr><td><code>precompress_local</code></td><td>boolean</td><td><code>false</code></td><td>When <code>true</code> (and <code>enabled = true</code>), write reusable <code>Local</code> snapshot memory layers in the configured compressed format with digests at capture time so <code>promote</code> uploads them directly without re-encoding or staging writes. Ephemeral <code>fork</code> captures always remain uncompressed sparse.</td></tr>
 </tbody>
 </table>
 </div>
