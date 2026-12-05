@@ -437,10 +437,12 @@ pub struct SnapshotImagePublishConfig {
     pub enabled: bool,
 }
 
-/// Publish-time compression for snapshot layers uploaded to OSS/ACR. Local
-/// layers always stay raw so local resume pays no decompression cost; when
-/// enabled, memory layers and incremental read-write layers are compressed
-/// once as they are uploaded, cutting network bytes for cross-node resume.
+/// Compression for snapshot layers uploaded to OSS/ACR. Local snapshot memory
+/// layers stay uncompressed sparse by default so local resume pays no
+/// decompression cost, unless `precompress_local` opts into capture-time
+/// encoding; Distributed snapshot memory layers are written in the configured
+/// format at capture time, and incremental read-write disk layers are
+/// compressed once as they are uploaded.
 #[derive(Debug, Config, Clone)]
 pub struct SnapshotPublishCompressionConfig {
     #[config(default = true)]
@@ -451,6 +453,12 @@ pub struct SnapshotPublishCompressionConfig {
     /// layer. 1 = sequential (identical output layout at any value).
     #[config(default = 1)]
     pub workers: usize,
+    /// Precompress reusable Local snapshot memory layers with digests at
+    /// capture time so promotion skips re-encoding and staging writes.
+    /// Ephemeral forks remain uncompressed sparse; ignored when `enabled` is
+    /// `false`.
+    #[config(default = false)]
+    pub precompress_local: bool,
 }
 
 /// Intel QPL (IAA) codec settings; only builds with the `qpl` feature use them.

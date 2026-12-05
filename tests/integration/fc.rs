@@ -107,7 +107,9 @@ async fn assert_memory_layer_matches_config(
         ConfigManager::global_config().effective_snapshot_publish_compression();
     let should_compress = match placement {
         SnapshotPlacement::Distributed => publish_compression.enabled,
-        SnapshotPlacement::Local => false,
+        SnapshotPlacement::Local => {
+            publish_compression.enabled && publish_compression.precompress_local
+        }
     };
     let image_config: ImageConfig = serde_json::from_slice(
         &fs::read(image_config_path)

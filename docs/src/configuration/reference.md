@@ -466,18 +466,22 @@ Source-registry image publication. Only takes effect when `snapshot.repository_b
 
 ## `[snapshot.publish_compression]`
 
-Publish-time compression for snapshot layers uploaded to OSS/ACR. Local layers
-always stay raw, so local resume pays no decompression cost; enabled by default,
-memory layers and incremental read-write layers are compressed once as they
-are uploaded, cutting network bytes for cross-node resume. This is the only
-compression switch; the legacy capture-time knobs under `[memory_snapshot]`
-and `[template_build]` were removed from the configuration schema.
+Compression for snapshot layers uploaded to OSS/ACR. Enabled by default,
+Distributed snapshot memory layers are written in the configured compressed
+format at capture time, and incremental read-write disk layers are compressed
+once as they are uploaded, cutting network bytes for cross-node resume. Local
+snapshot memory layers stay uncompressed sparse by default so local resume pays
+no decompression cost unless `precompress_local = true` opts into capture-time
+encoding. This is the only compression section; the legacy knobs under
+`[memory_snapshot]` and `[template_build]` were removed from the configuration
+schema.
 
 | Key | Type | Default | Description |
 |-----|------|---------|-------------|
-| `enabled` | boolean | `true` | Compress memory layers and incremental read-write layers when uploading them to OSS/ACR. |
+| `enabled` | boolean | `true` | Compress memory layers and incremental read-write layers for OSS/ACR publication. |
 | `algorithm` | string | `"lz4"` | Compression algorithm: `lz4`, `zstd`, or `qpl`. `qpl` (Intel QPL / IAA) requires a build with the `qpl` feature on x86_64; startup fails otherwise. |
 | `workers` | integer | `1` | Number of blocking threads used to compress 4 KiB blocks within a layer. `1` is sequential; higher values run in parallel without changing the output layout. Clamped to 64. |
+| `precompress_local` | boolean | `false` | When `true` (and `enabled = true`), write reusable `Local` snapshot memory layers in the configured compressed format with digests at capture time so `promote` uploads them directly without re-encoding or staging writes. Ephemeral `fork` captures always remain uncompressed sparse. |
 
 Known impact: compressed layers preserve any non-nil LSMT layer UUID (while
 layers originally written without a UUID remain `uuid = None`), so P2P
