@@ -45,10 +45,12 @@ dependencies = [
  "clap",
  "clap_complete",
  "crossterm",
+ "des",
  "directories",
  "envd",
  "flate2",
  "futures",
+ "getrandom 0.3.4",
  "indicatif",
  "libc",
  "prost",
@@ -2124,6 +2126,15 @@ dependencies = [
  "rustc_version",
  "syn 2.0.117",
  "unicode-xid",
+]
+
+[[package]]
+name = "des"
+version = "0.8.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ffdd80ce8ce993de27e9f063a444a4d53ce8e8db4c1f00cc03af5ad5a9867a1e"
+dependencies = [
+ "cipher 0.4.4",
 ]
 
 [[package]]

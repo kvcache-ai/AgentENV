@@ -37,3 +37,5 @@ ureq = { version = "2", features = ["json", "tls"] }
 walkdir = "2"
 shell-util = { path = "../../crates/shell-util" }
 uuid = { version = "1", features = ["v4"] }
+des = "0.8"
+getrandom = "0.3"
