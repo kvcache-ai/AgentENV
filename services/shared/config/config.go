@@ -310,6 +310,7 @@ type GatewayConfig struct {
 	SchedulerAddr          string           `json:"scheduler_addr"`
 	QueryOnlySchedulerAddr string           `json:"query_only_scheduler_addr"`
 	RequestTimeout         time.Duration    `json:"request_timeout"`
+	BindingCacheTTL        time.Duration    `json:"binding_cache_ttl"`
 	ReadHeaderTimeout      time.Duration    `json:"read_header_timeout"`
 	IdleTimeout            time.Duration    `json:"idle_timeout"`
 	ClusterListNodeTimeout time.Duration    `json:"cluster_list_node_timeout"`
@@ -329,6 +330,7 @@ func (g *GatewayConfig) UnmarshalJSON(data []byte) error {
 		SchedulerAddr          *string           `json:"scheduler_addr"`
 		QueryOnlySchedulerAddr *string           `json:"query_only_scheduler_addr"`
 		RequestTimeout         json.RawMessage   `json:"request_timeout"`
+		BindingCacheTTL        json.RawMessage   `json:"binding_cache_ttl"`
 		ReadHeaderTimeout      json.RawMessage   `json:"read_header_timeout"`
 		IdleTimeout            json.RawMessage   `json:"idle_timeout"`
 		ClusterListNodeTimeout json.RawMessage   `json:"cluster_list_node_timeout"`
@@ -376,6 +378,13 @@ func (g *GatewayConfig) UnmarshalJSON(data []byte) error {
 			return err
 		}
 		g.RequestTimeout = d
+	}
+	if len(bytes.TrimSpace(parsed.BindingCacheTTL)) > 0 {
+		d, err := parseSchedulerDuration(parsed.BindingCacheTTL, "gateway.binding_cache_ttl")
+		if err != nil {
+			return err
+		}
+		g.BindingCacheTTL = d
 	}
 	if len(bytes.TrimSpace(parsed.ReadHeaderTimeout)) > 0 {
 		d, err := parseSchedulerDuration(parsed.ReadHeaderTimeout, "gateway.read_header_timeout")
@@ -426,6 +435,17 @@ type Config struct {
 	LogFormat string          `json:"log_format"`
 	Scheduler SchedulerConfig `json:"scheduler"`
 	Gateway   GatewayConfig   `json:"gateway"`
+}
+
+func (c Config) EffectiveGatewayBindingCacheTTL() time.Duration {
+	ttl := c.Gateway.BindingCacheTTL
+	if ttl <= 0 {
+		return 0
+	}
+	if bindingTTL := c.Scheduler.BindingTTL; bindingTTL > 0 && bindingTTL < ttl {
+		return bindingTTL
+	}
+	return ttl
 }
 
 func Load(path string, service string) (Config, error) {
@@ -576,6 +596,14 @@ func overrideWithEnv(cfg *Config) error {
 			return fmt.Errorf("invalid GATEWAY_CLUSTER_LIST_NODE_TIMEOUT %q: %w", v, err)
 		}
 		cfg.Gateway.ClusterListNodeTimeout = d
+	}
+
+	if v := strings.TrimSpace(os.Getenv("GATEWAY_BINDING_CACHE_TTL")); v != "" {
+		d, err := time.ParseDuration(v)
+		if err != nil {
+			return fmt.Errorf("invalid GATEWAY_BINDING_CACHE_TTL %q: %w", v, err)
+		}
+		cfg.Gateway.BindingCacheTTL = d
 	}
 
 	if v := strings.TrimSpace(os.Getenv("GATEWAY_DEBUG_MODE")); v != "" {
@@ -778,6 +806,9 @@ func (c Config) validate(schedulerQueryOnly bool) error {
 		// would again hold a cluster list until the request timeout.
 		if c.Gateway.ClusterListNodeTimeout <= 0 {
 			return errors.New("gateway.cluster_list_node_timeout must be greater than zero")
+		}
+		if c.Gateway.BindingCacheTTL < 0 || c.Gateway.BindingCacheTTL > 5*time.Minute {
+			return errors.New("gateway.binding_cache_ttl must be between 0s and 5m")
 		}
 	}
 	return nil
