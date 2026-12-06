@@ -28,6 +28,10 @@ use tokio::time::Duration;
 
 pub(super) const MAX_EXTRA_DRIVES: usize = (b'z' - b'c' + 1) as usize;
 
+fn default_clear_dirty_pages_max_overlap_ratio() -> f64 {
+    super::clear_policy::DEFAULT_CLEAR_DIRTY_PAGES_MAX_OVERLAP_RATIO
+}
+
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 pub struct FirecrackerRuntimePolicy {
     pub socket_timeout: Duration,
@@ -73,6 +77,12 @@ pub struct FirecrackerCommonConfig {
     pub runtime_policy: FirecrackerRuntimePolicy,
     /// Enable Firecracker KVM dirty-page tracking for memory snapshot capture.
     pub track_dirty_pages: bool,
+    /// Enable incremental dirty-memory CLEAR for memory snapshots.
+    #[serde(default)]
+    pub clear_dirty_pages: bool,
+    /// Maximum overlap fraction in `(0.0, 1.0]` before skipping one CLEAR.
+    #[serde(default = "default_clear_dirty_pages_max_overlap_ratio")]
+    pub clear_dirty_pages_max_overlap_ratio: f64,
     pub envd_version: String,
     /// Control plane port inside the VM (default: 49983).
     pub control_plane_port: u16,
@@ -133,6 +143,8 @@ impl FirecrackerCommonConfig {
             firecracker_log_level: None,
             runtime_policy,
             track_dirty_pages: true,
+            clear_dirty_pages: false,
+            clear_dirty_pages_max_overlap_ratio: default_clear_dirty_pages_max_overlap_ratio(),
             envd_version: EnvdConfig::default().version,
             control_plane_port: ToolsConfig::default().control_plane_port,
             env_vars: None,
@@ -163,6 +175,9 @@ impl FirecrackerCommonConfig {
         common.envd_version = config.envd.version.clone();
         common.disk_rate_limit = config.machine.disk_rate_limit.clone();
         common.track_dirty_pages = config.memory_snapshot.track_dirty_pages;
+        common.clear_dirty_pages = config.memory_snapshot.clear_dirty_pages;
+        common.clear_dirty_pages_max_overlap_ratio =
+            config.memory_snapshot.clear_dirty_pages_max_overlap_ratio;
         common.rootfs_allow_shrink = config.ublk.overlaybd.allow_shrink;
         common.control_plane_port = config.tools.control_plane_port;
         common.firecracker_work_base_dir = config.firecracker.work_dir.clone();
