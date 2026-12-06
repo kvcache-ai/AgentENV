@@ -161,3 +161,8 @@ aenv delete <sandbox-id>  # alias: aenv rm
 
 Deletion is permanent, but snapshots
 previously created from the sandbox are unaffected.
+
+Through the API, `DELETE /sandboxes/{sandboxID}?discard=true` deletes the sandbox
+without exporting its writable volumes. Each volume it mounts is then deleted too,
+unless another sandbox still uses it. Deleting an absent sandbox with
+`discard=true` succeeds.

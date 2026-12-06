@@ -1713,7 +1713,7 @@ paths:
 
     delete:
       summary: Kill sandbox
-      description: Kill a sandbox
+      description: Kill a sandbox. By default, its writable volume layers are exported before the sandbox is removed. Set discard=true to drop them instead.
       tags: [sandboxes]
       security:
         - ApiKeyAuth: []
@@ -1723,6 +1723,16 @@ paths:
           AdminTeamAuth: []
       parameters:
         - $ref: "#/components/parameters/sandboxID"
+        - name: discard
+          in: query
+          description: >-
+            Drop the sandbox's writable state instead of exporting it. The VM is stopped without
+            freezing or publishing its volumes; each volume it mounts is detached and deleted unless
+            another sandbox still uses it. Deleting an absent sandbox with discard=true succeeds.
+          required: false
+          schema:
+            type: boolean
+            default: false
       responses:
         "204":
           description: The sandbox was killed successfully

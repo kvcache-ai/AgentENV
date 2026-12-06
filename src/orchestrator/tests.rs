@@ -2963,6 +2963,311 @@ async fn volume_deletion_publication_and_terminal_cleanup_failures_are_retryable
     Ok(())
 }
 
+/// Lists every file under `root`, so a test can tell what a delete wrote.
+fn repository_files(root: &Path) -> std::collections::BTreeSet<PathBuf> {
+    fn visit(dir: &Path, files: &mut std::collections::BTreeSet<PathBuf>) {
+        for entry in std::fs::read_dir(dir).expect("read repository directory") {
+            let path = entry.expect("read repository entry").path();
+            if path.is_dir() {
+                visit(&path, files);
+            } else {
+                files.insert(path);
+            }
+        }
+    }
+    let mut files = std::collections::BTreeSet::new();
+    visit(root, &mut files);
+    files
+}
+
+/// Starts a running sandbox with one reserved volume. The volume has a published
+/// base and a local layer nobody has published, so an export has data to publish
+/// and a discard has local data to drop.
+async fn sandbox_with_unpublished_volume(
+    temp: &TempDir,
+    behavior: Arc<MockBehavior>,
+) -> anyhow::Result<(Arc<TestOrchestrator>, Arc<VolumeManager>, SandboxId, String)> {
+    use crate::snapshot::repository::backends::{PosixFsBackend, PosixFsBackendConfig};
+    use crate::volume::VolumeMode;
+    use overlaybd::config::{load_image_config, ImageConfig, LayerConfig};
+
+    setup();
+    let backend = PosixFsBackend::new(PosixFsBackendConfig {
+        root: temp.path().join("repository"),
+        cache_root: Some(temp.path().join("cache")),
+        runtime_cache_root: Some(temp.path().join("runtime")),
+    })?;
+    let volumes = Arc::new(
+        VolumeManager::open_with_repository(temp.path().join("volumes"), backend.repository())
+            .await?,
+    );
+    let orchestrator = TestOrchestrator::new_inner_with_volumes(
+        InMemoryMetadataStore::new(),
+        MockBackendFactory::with_behavior(behavior),
+        DisabledSandboxPersister,
+        test_runtime_image_refs(),
+        Some(volumes.clone()),
+    )
+    .await?;
+    let sandbox = orchestrator
+        .create_sandbox(create_request(Some(60), &[]))
+        .await?;
+
+    let base = temp.path().join("base.commit");
+    std::fs::write(&base, b"published base")?;
+    let source = temp.path().join("source.json");
+    let source_config = ImageConfig {
+        lowers: vec![LayerConfig {
+            file: base.to_string_lossy().into_owned(),
+            ..LayerConfig::default()
+        }],
+        ..ImageConfig::default()
+    };
+    std::fs::write(&source, serde_json::to_vec(&source_config)?)?;
+    let volume = volumes
+        .create(
+            "scratch".to_owned(),
+            VolumeMode::Exclusive,
+            None,
+            Some(source),
+            1024,
+        )
+        .await?;
+
+    let local_layer = temp.path().join("unpublished.commit");
+    std::fs::write(&local_layer, b"unpublished writes")?;
+    let local_config_path = volume
+        .backing_image_config
+        .clone()
+        .expect("created volume has a local backing config");
+    let mut local_config = load_image_config(&local_config_path)?;
+    local_config.lowers.push(LayerConfig {
+        file: local_layer.to_string_lossy().into_owned(),
+        ..LayerConfig::default()
+    });
+    std::fs::write(&local_config_path, serde_json::to_vec(&local_config)?)?;
+
+    volumes.reserve(&volume.id, &sandbox.id.to_string()).await?;
+    orchestrator
+        .store
+        .update_if_state(&sandbox.id, &[SandboxState::Running], |metadata| {
+            metadata
+                .volume_mounts
+                .insert("/cache".to_owned(), volume.id.clone());
+        })
+        .await?;
+    Ok((orchestrator, volumes, sandbox.id, volume.id))
+}
+
+#[tokio::test]
+async fn default_delete_exports_writable_volume_layers() -> anyhow::Result<()> {
+    use crate::volume::VolumeStatus;
+    use std::sync::atomic::AtomicUsize;
+
+    let temp = TempDir::new()?;
+    let behavior = Arc::new(MockBehavior::new());
+    let freezes = Arc::new(AtomicUsize::new(0));
+    let counted = freezes.clone();
+    behavior.set_on_operation(
+        MockOperation::SnapshotVolumes,
+        Arc::new(move || {
+            counted.fetch_add(1, Ordering::SeqCst);
+        }),
+    );
+    let (orchestrator, volumes, sandbox_id, volume_id) =
+        sandbox_with_unpublished_volume(&temp, behavior.clone()).await?;
+    let repository = temp.path().join("repository");
+    let before = repository_files(&repository);
+
+    orchestrator.delete_sandbox(sandbox_id).await?;
+
+    assert_eq!(
+        freezes.load(Ordering::SeqCst),
+        1,
+        "export freezes and seals volumes"
+    );
+    let written = repository_files(&repository).difference(&before).count();
+    assert!(written > 0, "export publishes the unpublished layer");
+    let record = volumes.get(&volume_id).await?;
+    assert_eq!(record.status, VolumeStatus::Ready);
+    assert!(record.reserved_by_sandbox_id.is_none());
+    assert_eq!(behavior.stop_calls(), 1);
+    assert!(orchestrator.get_sandbox(&sandbox_id).await?.is_none());
+    Ok(())
+}
+
+#[tokio::test]
+async fn discard_delete_drops_writable_volume_layers_without_export() -> anyhow::Result<()> {
+    use crate::volume::VolumeError;
+    use std::sync::atomic::AtomicUsize;
+
+    let temp = TempDir::new()?;
+    let behavior = Arc::new(MockBehavior::new());
+    let freezes = Arc::new(AtomicUsize::new(0));
+    let counted = freezes.clone();
+    behavior.set_on_operation(
+        MockOperation::SnapshotVolumes,
+        Arc::new(move || {
+            counted.fetch_add(1, Ordering::SeqCst);
+        }),
+    );
+    let (orchestrator, volumes, sandbox_id, volume_id) =
+        sandbox_with_unpublished_volume(&temp, behavior.clone()).await?;
+    let repository = temp.path().join("repository");
+    let local_backing = volumes.data_dir(&volume_id);
+    let before = repository_files(&repository);
+
+    orchestrator.discard_sandbox(sandbox_id).await?;
+
+    assert_eq!(
+        freezes.load(Ordering::SeqCst),
+        0,
+        "discard neither freezes nor seals"
+    );
+    assert_eq!(behavior.stop_calls(), 1);
+    let written: Vec<_> = repository_files(&repository)
+        .difference(&before)
+        .cloned()
+        .collect();
+    assert!(
+        written.is_empty(),
+        "discard must not write to the repository: {written:?}"
+    );
+    assert!(matches!(
+        volumes.get(&volume_id).await,
+        Err(VolumeError::NotFound(_))
+    ));
+    assert!(
+        !local_backing.exists(),
+        "discard removes the local writable layer"
+    );
+    assert!(orchestrator.get_sandbox(&sandbox_id).await?.is_none());
+    Ok(())
+}
+
+#[tokio::test]
+async fn discard_delete_of_absent_sandbox_succeeds() -> anyhow::Result<()> {
+    setup();
+    let orchestrator = make_orchestrator().await;
+    let absent = SandboxId::new();
+
+    orchestrator.discard_sandbox(absent).await?;
+    orchestrator.discard_sandbox(absent).await?;
+    assert!(matches!(
+        orchestrator.delete_sandbox(absent).await,
+        Err(OrchestratorError::SandboxNotFound(_))
+    ));
+    Ok(())
+}
+
+#[tokio::test]
+async fn concurrent_discard_deletes_tear_down_once_and_all_succeed() -> anyhow::Result<()> {
+    setup();
+    let behavior = Arc::new(MockBehavior::new());
+    behavior.push_action(
+        MockOperation::Stop,
+        MockAction::SucceedAfter(Duration::from_millis(200)),
+    );
+    let orchestrator =
+        make_orchestrator_with_factory(MockBackendFactory::with_behavior(behavior.clone())).await;
+    let sandbox = orchestrator
+        .create_sandbox(create_request(Some(60), &[]))
+        .await?;
+
+    let (first, second, third) = tokio::join!(
+        orchestrator.discard_sandbox(sandbox.id),
+        orchestrator.discard_sandbox(sandbox.id),
+        orchestrator.discard_sandbox(sandbox.id),
+    );
+    first?;
+    second?;
+    third?;
+    assert_eq!(
+        behavior.stop_calls(),
+        1,
+        "concurrent discards share one teardown"
+    );
+    assert!(orchestrator.get_sandbox(&sandbox.id).await?.is_none());
+    Ok(())
+}
+
+#[tokio::test]
+async fn discard_arriving_during_export_deletes_the_volumes() -> anyhow::Result<()> {
+    use crate::volume::VolumeError;
+
+    setup();
+    let behavior = Arc::new(MockBehavior::new());
+    behavior.push_action(
+        MockOperation::Stop,
+        MockAction::SucceedAfter(Duration::from_millis(200)),
+    );
+    let stopping = Arc::new(tokio::sync::Notify::new());
+    let notify = stopping.clone();
+    behavior.set_on_operation(MockOperation::Stop, Arc::new(move || notify.notify_one()));
+    let temp = TempDir::new()?;
+    let (orchestrator, volumes, sandbox_id, volume_id) =
+        sandbox_with_unpublished_volume(&temp, behavior.clone()).await?;
+
+    let export = {
+        let orchestrator = orchestrator.clone();
+        tokio::spawn(async move { orchestrator.delete_sandbox(sandbox_id).await })
+    };
+    // The export has already published its volumes and is stopping the VM when the
+    // discard arrives. The discard must still delete those volumes.
+    tokio::time::timeout(Duration::from_secs(5), stopping.notified()).await?;
+    orchestrator.discard_sandbox(sandbox_id).await?;
+    export.await??;
+
+    assert!(matches!(
+        volumes.get(&volume_id).await,
+        Err(VolumeError::NotFound(_))
+    ));
+    assert_eq!(behavior.stop_calls(), 1);
+    assert!(orchestrator.get_sandbox(&sandbox_id).await?.is_none());
+    Ok(())
+}
+
+#[tokio::test]
+async fn discard_retry_after_failed_export_stop_does_not_recapture() -> anyhow::Result<()> {
+    use std::sync::atomic::AtomicUsize;
+
+    setup();
+    let behavior = Arc::new(MockBehavior::new());
+    behavior.push_action(
+        MockOperation::Stop,
+        MockAction::Fail {
+            message: "stop failed".to_owned(),
+        },
+    );
+    let freezes = Arc::new(AtomicUsize::new(0));
+    let counted = freezes.clone();
+    behavior.set_on_operation(
+        MockOperation::SnapshotVolumes,
+        Arc::new(move || {
+            counted.fetch_add(1, Ordering::SeqCst);
+        }),
+    );
+    let orchestrator =
+        make_orchestrator_with_factory(MockBackendFactory::with_behavior(behavior.clone())).await;
+    let mut request = create_request(Some(60), &[]);
+    request
+        .volume_mounts
+        .insert("/data".to_owned(), "volume".to_owned());
+    let sandbox = orchestrator.create_sandbox(request).await?;
+
+    assert!(orchestrator.delete_sandbox(sandbox.id).await.is_err());
+    orchestrator.discard_sandbox(sandbox.id).await?;
+
+    assert_eq!(
+        freezes.load(Ordering::SeqCst),
+        1,
+        "the failed export froze volumes once"
+    );
+    assert_eq!(behavior.stop_calls(), 2);
+    assert!(orchestrator.get_sandbox(&sandbox.id).await?.is_none());
+    Ok(())
+}
+
 #[tokio::test]
 async fn buildkit_workers_are_hidden_but_keep_scheduler_bindings() -> Result<()> {
     let orchestrator = make_orchestrator().await;

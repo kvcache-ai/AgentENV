@@ -14,6 +14,10 @@ sandbox, AgentENV commits the latest writes from its writable volumes so they
 can be mounted by another sandbox later. If this commit cannot be completed
 safely, AgentENV prevents the incomplete volume data from being mounted.
 
+Discarding is the exception. `DELETE /sandboxes/{sandboxID}?discard=true` stops the
+sandbox without committing its writable volumes, then deletes each volume it mounts
+unless another sandbox still uses it. Use it only when that volume data is not needed.
+
 Pausing is different: it preserves the complete sandbox state, including its
 memory and root filesystem, for a later resume.
 

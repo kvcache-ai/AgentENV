@@ -474,6 +474,37 @@ impl VolumeManager {
         Ok(())
     }
 
+    /// Detaches `owner` from each volume, then deletes the volumes no other owner
+    /// still holds. Idempotent: volumes already deleted are skipped, and a volume
+    /// reserved or mounted read-only by another owner is kept.
+    pub async fn discard_for_owner(
+        &self,
+        owner: &str,
+        volume_ids: &[String],
+    ) -> Result<(), VolumeError> {
+        for volume_id in volume_ids {
+            match self.get(volume_id).await {
+                Ok(_) => {}
+                Err(VolumeError::NotFound(_)) => continue,
+                Err(error) => return Err(error),
+            }
+            self.replace_owner_for(owner, None, std::slice::from_ref(volume_id))
+                .await?;
+            match self.delete(volume_id).await {
+                Ok(()) | Err(VolumeError::NotFound(_)) => {}
+                Err(VolumeError::Reserved(holder)) => {
+                    debug!(
+                        volume_id = %volume_id,
+                        %holder,
+                        "volume still held by another owner; detached without deleting"
+                    );
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) async fn create_child_for_owner(
         &self,
         reference: &str,
@@ -1076,6 +1107,31 @@ mod tests {
                 sha256_digest(b"external volume layer")
             );
         }
+    }
+
+    #[tokio::test]
+    async fn discard_for_owner_deletes_only_volumes_nobody_else_holds() {
+        let temp = tempfile::tempdir().unwrap();
+        let manager = manager_at(temp.path()).await;
+        let volume = published_volume(temp.path(), &manager).await;
+        manager.reserve(&volume.id, "sandbox-a").await.unwrap();
+
+        // Another owner's hold keeps the volume in place.
+        manager
+            .discard_for_owner("sandbox-b", std::slice::from_ref(&volume.id))
+            .await
+            .unwrap();
+        let held = manager.get(&volume.id).await.unwrap();
+        assert_eq!(held.reserved_by_sandbox_id.as_deref(), Some("sandbox-a"));
+
+        // Repeating the discard is safe, including for a volume already gone.
+        let ids = vec![volume.id.clone(), "vol_already_gone".to_owned()];
+        manager.discard_for_owner("sandbox-a", &ids).await.unwrap();
+        manager.discard_for_owner("sandbox-a", &ids).await.unwrap();
+        assert!(matches!(
+            manager.get(&volume.id).await,
+            Err(VolumeError::NotFound(_))
+        ));
     }
 
     #[tokio::test]

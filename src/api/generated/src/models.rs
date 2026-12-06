@@ -127,6 +127,15 @@ pub struct SandboxesSandboxIdDeletePathParams {
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, validator::Validate)]
 #[cfg_attr(feature = "conversion", derive(frunk::LabelledGeneric))]
+pub struct SandboxesSandboxIdDeleteQueryParams {
+    /// Drop the sandbox's writable state instead of exporting it. The VM is stopped without freezing or publishing its volumes; each volume it mounts is detached and deleted unless another sandbox still uses it. Deleting an absent sandbox with discard=true succeeds.
+    #[serde(rename = "discard")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub discard: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, validator::Validate)]
+#[cfg_attr(feature = "conversion", derive(frunk::LabelledGeneric))]
 pub struct SandboxesSandboxIdForkPostPathParams {
     pub sandbox_id: String,
 }

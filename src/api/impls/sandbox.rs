@@ -1171,6 +1171,7 @@ impl Sandboxes<()> for ApiImpl {
         _cookies: &CookieJar,
         _claims: &Self::Claims,
         path_params: &models::SandboxesSandboxIdDeletePathParams,
+        query_params: &models::SandboxesSandboxIdDeleteQueryParams,
     ) -> Result<SandboxesSandboxIdDeleteResponse, ()> {
         let path_id = &path_params.sandbox_id;
         let Ok(sandbox_id) = SandboxId::parse_str(path_id) else {
@@ -1178,7 +1179,12 @@ impl Sandboxes<()> for ApiImpl {
                 sandbox_not_found(path_id),
             ));
         };
-        match self.orchestrator.delete_sandbox(sandbox_id).await {
+        let result = if query_params.discard.unwrap_or(false) {
+            self.orchestrator.discard_sandbox(sandbox_id).await
+        } else {
+            self.orchestrator.delete_sandbox(sandbox_id).await
+        };
+        match result {
             Ok(_) => {
                 Ok(SandboxesSandboxIdDeleteResponse::Status204_TheSandboxWasKilledSuccessfully)
             }

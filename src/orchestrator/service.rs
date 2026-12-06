@@ -39,15 +39,53 @@ use super::{OrchestratorError, Result, SandboxForkOutcome, SandboxOperation};
 
 type SandboxHandle = Arc<Mutex<Box<dyn SandboxBackend>>>;
 
+/// What a delete call asks for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DeleteMode {
+    /// Freeze, seal and publish writable volumes before the VM stops.
+    Export,
+    /// Stop without freezing or publishing; detach and delete the volumes.
+    Discard,
+}
+
+/// The teardown of one sandbox, shared by every delete call for it.
+#[derive(Default)]
+struct Deletion {
+    /// Discard calls currently waiting on, or running, this teardown. A teardown that
+    /// has not yet released its volumes honors them, so a discard that arrives mid-delete
+    /// still deletes them. A discard that gives up before then leaves no trace.
+    discard_waiters: std::sync::atomic::AtomicUsize,
+    progress: Mutex<DeleteProgress>,
+}
+
+/// Counts one discard call in `Deletion::discard_waiters` until it returns.
+struct DiscardWaiter<'a>(&'a std::sync::atomic::AtomicUsize);
+
+impl<'a> DiscardWaiter<'a> {
+    fn register(waiters: &'a std::sync::atomic::AtomicUsize) -> Self {
+        waiters.fetch_add(1, Ordering::SeqCst);
+        Self(waiters)
+    }
+}
+
+impl Drop for DiscardWaiter<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 #[derive(Default)]
 enum DeleteProgress {
     #[default]
     Capture,
+    /// `discard` is sticky: a teardown that skipped capture keeps discarding on retry.
     Stop {
         capture_failed: bool,
+        discard: bool,
     },
     Release {
         capture_failed: bool,
+        discard: bool,
     },
     Done,
 }
@@ -112,7 +150,7 @@ pub struct Orchestrator<
     persister: P,
     sandboxes: RwLock<HashMap<SandboxId, SandboxHandle>>,
     template_build_ids: RwLock<HashSet<SandboxId>>,
-    deletions: Mutex<HashMap<SandboxId, Arc<Mutex<DeleteProgress>>>>,
+    deletions: Mutex<HashMap<SandboxId, Arc<Deletion>>>,
     proxy_routes: RwLock<ProxyRouteTable>,
     next_proxy_route_version: AtomicU64,
     counters: OrchestratorCounters,
@@ -1054,14 +1092,27 @@ where
     /// the in-progress operation to finish before proceeding with deletion, preventing
     /// races where an ongoing operation might overwrite the `Killing` state.
     pub async fn delete_sandbox(self: &Arc<Self>, sandbox_id: SandboxId) -> Result<()> {
+        self.run_delete(sandbox_id, DeleteMode::Export).await
+    }
+
+    /// Stops and deletes the sandbox without exporting its writable state.
+    ///
+    /// The VM stops without freezing or publishing its volumes, and each volume it
+    /// mounts is detached and deleted. Repeated and concurrent calls converge on one
+    /// teardown; an absent sandbox counts as already deleted.
+    pub async fn discard_sandbox(self: &Arc<Self>, sandbox_id: SandboxId) -> Result<()> {
+        self.run_delete(sandbox_id, DeleteMode::Discard).await
+    }
+
+    async fn run_delete(self: &Arc<Self>, sandbox_id: SandboxId, mode: DeleteMode) -> Result<()> {
         let this = Arc::clone(self);
         self.run_cancellation_safe("delete", sandbox_id, async move {
-            this.delete_sandbox_inner(sandbox_id).await
+            this.delete_sandbox_inner(sandbox_id, mode).await
         })
         .await
     }
 
-    async fn deletion_progress(&self, sandbox_id: SandboxId) -> Arc<Mutex<DeleteProgress>> {
+    async fn deletion_for(&self, sandbox_id: SandboxId) -> Arc<Deletion> {
         self.deletions
             .lock()
             .await
@@ -1073,18 +1124,29 @@ where
     #[tracing::instrument(
         name = "delete_sandbox",
         skip(self),
-        fields(sandbox_id = %sandbox_id)
+        fields(sandbox_id = %sandbox_id, ?mode)
     )]
-    async fn delete_sandbox_inner(self: &Arc<Self>, sandbox_id: SandboxId) -> Result<()> {
+    async fn delete_sandbox_inner(
+        self: &Arc<Self>,
+        sandbox_id: SandboxId,
+        mode: DeleteMode,
+    ) -> Result<()> {
         info!("deleting sandbox");
-        let deletion = self.deletion_progress(sandbox_id).await;
-        let mut progress = deletion.lock().await;
+        let deletion = self.deletion_for(sandbox_id).await;
+        let _discard_waiter = (mode == DeleteMode::Discard)
+            .then(|| DiscardWaiter::register(&deletion.discard_waiters));
+        let mut progress = deletion.progress.lock().await;
         match *progress {
             DeleteProgress::Done => return Ok(()),
             DeleteProgress::Capture => {}
             _ => {
                 return self
-                    .delete_sandbox_impl(sandbox_id, SandboxState::Killing, &mut progress)
+                    .delete_sandbox_impl(
+                        sandbox_id,
+                        SandboxState::Killing,
+                        &deletion,
+                        &mut progress,
+                    )
                     .await
             }
         }
@@ -1159,13 +1221,17 @@ where
                 Err(err) => {
                     if matches!(err, StoreError::SandboxNotFound { .. }) {
                         self.deletions.lock().await.remove(&sandbox_id);
+                        if mode == DeleteMode::Discard {
+                            info!("sandbox already deleted; discard is complete");
+                            return Ok(());
+                        }
                     }
                     return Err(OrchestratorError::from(err));
                 }
             }
         };
 
-        self.delete_sandbox_impl(sandbox_id, previous_state, &mut progress)
+        self.delete_sandbox_impl(sandbox_id, previous_state, &deletion, &mut progress)
             .await
     }
 
@@ -1212,6 +1278,7 @@ where
         self: &Arc<Self>,
         sandbox_id: SandboxId,
         previous_state: SandboxState,
+        deletion: &Deletion,
         progress: &mut DeleteProgress,
     ) -> Result<()> {
         let metadata = self.store.get(&sandbox_id).await?;
@@ -1224,7 +1291,9 @@ where
         let (handle, removed_route) = self.detach_sandbox_handle_and_route(&sandbox_id).await;
         let mut capture_error = None;
 
-        if matches!(progress, DeleteProgress::Capture) {
+        if matches!(progress, DeleteProgress::Capture)
+            && deletion.discard_waiters.load(Ordering::SeqCst) == 0
+        {
             let mut volumes_frozen = false;
             let capture_result: std::result::Result<(), SandboxCaptureError> = async {
                 if let Some(handle) = handle.as_ref() {
@@ -1275,25 +1344,54 @@ where
             }
             *progress = DeleteProgress::Stop {
                 capture_failed: capture_error.is_some(),
+                discard: false,
+            };
+        } else if matches!(progress, DeleteProgress::Capture) {
+            // A discard never freezes, seals or publishes the volumes it drops.
+            *progress = DeleteProgress::Stop {
+                capture_failed: false,
+                discard: true,
             };
         }
 
         let cleanup: anyhow::Result<()> = async {
-            if let DeleteProgress::Stop { capture_failed } = *progress {
+            if let DeleteProgress::Stop {
+                capture_failed,
+                discard,
+            } = *progress
+            {
                 if let Some(handle) = handle.as_ref() {
                     handle.lock().await.stop().await?;
                 }
-                *progress = DeleteProgress::Release { capture_failed };
+                *progress = DeleteProgress::Release {
+                    capture_failed,
+                    discard,
+                };
             }
-            if let DeleteProgress::Release { capture_failed } = *progress {
+            if let DeleteProgress::Release {
+                capture_failed,
+                discard,
+            } = *progress
+            {
+                // A discard still waiting on this teardown makes it discard. The decision
+                // is recorded before any volume is touched, so a retry keeps it.
+                let discard = discard || deletion.discard_waiters.load(Ordering::SeqCst) > 0;
+                *progress = DeleteProgress::Release {
+                    capture_failed,
+                    discard,
+                };
                 if let Some(manager) = self.volume_manager.as_ref() {
                     let owner = sandbox_id.to_string();
-                    // An incomplete restack may leave image.json pointing at old
-                    // layers. Never publish that backing as a successful capture.
-                    if capture_failed {
-                        manager.fail_backings(&owner, &volume_ids).await?;
+                    if discard {
+                        manager.discard_for_owner(&owner, &volume_ids).await?;
+                    } else {
+                        // An incomplete restack may leave image.json pointing at old
+                        // layers. Never publish that backing as a successful capture.
+                        if capture_failed {
+                            manager.fail_backings(&owner, &volume_ids).await?;
+                        }
+                        manager.replace_owner_for(&owner, None, &volume_ids).await?;
                     }
-                    manager.replace_owner_for(&owner, None, &volume_ids).await?;
                 }
                 self.remove_deleted_sandbox(sandbox_id).await?;
                 *progress = DeleteProgress::Done;
@@ -2271,8 +2369,8 @@ where
                 SandboxTimeoutAction::Delete => SandboxState::Killing,
             };
             // Use the same operation lock as explicit deletion before claiming Killing.
-            let deletion = self.deletion_progress(metadata.id).await;
-            let mut progress = deletion.lock().await;
+            let deletion = self.deletion_for(metadata.id).await;
+            let mut progress = deletion.progress.lock().await;
             let result = match self
                 .claim_expired_running_sandbox(metadata.id, eviction_cutoff, claimed_state)
                 .await
@@ -2280,8 +2378,13 @@ where
                 Ok(true) => match metadata.timeout_action {
                     SandboxTimeoutAction::Pause => self.pause_sandbox_impl(metadata.id).await,
                     SandboxTimeoutAction::Delete => {
-                        self.delete_sandbox_impl(metadata.id, SandboxState::Running, &mut progress)
-                            .await
+                        self.delete_sandbox_impl(
+                            metadata.id,
+                            SandboxState::Running,
+                            &deletion,
+                            &mut progress,
+                        )
+                        .await
                     }
                 }
                 .map(|_| true),
@@ -2806,7 +2909,8 @@ where
                     }
                     SandboxState::Running => {
                         let result = if metadata.template_builder {
-                            self.delete_sandbox_inner(sandbox_id).await
+                            self.delete_sandbox_inner(sandbox_id, DeleteMode::Export)
+                                .await
                         } else {
                             self.pause_sandbox_inner(sandbox_id).await
                         };
