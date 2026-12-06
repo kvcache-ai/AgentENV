@@ -31,6 +31,26 @@ use super::socket::UnixSocketClient;
 const MMDS_SIZE_LIMIT: usize = 1_048_576;
 const HTTP_API_MAX_PAYLOAD_SIZE: usize = MMDS_SIZE_LIMIT;
 
+/// Outcome of `PUT /vm/dirty-memory-ranges/clear`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum ClearDirtyMemoryOutcome {
+    /// Firecracker accepted the request and cleared KVM dirty tracking.
+    Cleared,
+    /// Host Firecracker binary does not expose the CLEAR endpoint; zero dirty
+    /// records were modified and callers may safely degrade to cumulative mode.
+    Unsupported,
+}
+
+fn is_unsupported_clear_response(status: hyper::StatusCode, body: &str) -> bool {
+    matches!(
+        status,
+        hyper::StatusCode::NOT_FOUND
+            | hyper::StatusCode::METHOD_NOT_ALLOWED
+            | hyper::StatusCode::NOT_IMPLEMENTED
+    ) || (status == hyper::StatusCode::BAD_REQUEST
+        && body.contains("Invalid request method and/or path"))
+}
+
 pub(crate) struct FirecrackerInstance {
     client: UnixSocketClient,
     work_dir: PathBuf,
@@ -506,6 +526,38 @@ impl FirecrackerInstance {
             .context("Failed to get dirty memory ranges")
     }
 
+    /// Clears Firecracker's committed dirty memory records while paused.
+    ///
+    /// Call only after the caller has durably retained a complete memory baseline.
+    /// Returns [`ClearDirtyMemoryOutcome::Unsupported`] when the host Firecracker
+    /// binary does not expose the endpoint (zero dirty records touched). Any other
+    /// failure may have partially cleared KVM dirty logs and must be treated as
+    /// terminal by the caller.
+    #[tracing::instrument(skip(self))]
+    pub(super) async fn clear_dirty_memory_ranges(&self) -> Result<ClearDirtyMemoryOutcome> {
+        let (status, body) = self
+            .client
+            .request_no_content_status(
+                Method::PUT,
+                "/vm/dirty-memory-ranges/clear",
+                Some(&serde_json::json!({})),
+            )
+            .await
+            .context("Failed to clear dirty memory ranges")?;
+        if status.is_success() {
+            return Ok(ClearDirtyMemoryOutcome::Cleared);
+        }
+        if is_unsupported_clear_response(status, &body) {
+            return Ok(ClearDirtyMemoryOutcome::Unsupported);
+        }
+        bail!("Failed to clear dirty memory ranges: {status} - {body}");
+    }
+
+    #[cfg(test)]
+    pub(super) fn redirect_api_for_test(&mut self, socket_path: PathBuf) {
+        self.client = UnixSocketClient::new(socket_path);
+    }
+
     /// Loads a snapshot with a file-backed memory backend.
     /// Pre-boot only.
     #[tracing::instrument(skip(self, network_overrides), fields(snapshot_path = %snapshot_path.display(), mem_backend_path = %mem_backend_path.display(), network_override_count = network_overrides.len()))]
@@ -773,5 +825,23 @@ mod tests {
         );
 
         Ok(())
+    }
+
+    #[test]
+    fn is_unsupported_clear_response_matches_only_missing_endpoint_errors() {
+        use hyper::StatusCode;
+        assert!(is_unsupported_clear_response(StatusCode::NOT_FOUND, ""));
+        assert!(is_unsupported_clear_response(
+            StatusCode::BAD_REQUEST,
+            r#"{"fault_message":"Invalid request method and/or path: PUT /vm/dirty-memory-ranges/clear."}"#,
+        ));
+        assert!(!is_unsupported_clear_response(
+            StatusCode::BAD_REQUEST,
+            r#"{"fault_message":"VM must be paused"}"#,
+        ));
+        assert!(!is_unsupported_clear_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "dirty log failure",
+        ));
     }
 }
