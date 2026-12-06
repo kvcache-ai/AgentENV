@@ -435,6 +435,15 @@ fill_concurrency = 4
 # snapshot copies dirty memory into a new layer. At most 16 run at once.
 capture_concurrency = 4
 
+# Opt-in: clear Firecracker KVM dirty-page tracking after committing memory
+# snapshot baselines so subsequent snapshots export only incremental deltas.
+# Enable with AGENTENV_MEMORY_SNAPSHOT_CLEAR_DIRTY_PAGES=true.
+# clear_dirty_pages = false
+
+# Skip one incremental CLEAR when at least this fraction of dirty pages in
+# (0.0, 1.0] overlaps with the previous cleared capture.
+# clear_dirty_pages_max_overlap_ratio = 0.75
+
 [memory_snapshot.background_download]
 # Download missing blocks from remote memory layers; never start before envd
 # becomes ready.

@@ -716,6 +716,8 @@ the default path on every startup.
 | `overlaybd_global_config_path` | string | `"$AENV_HOME/overlaybd/mem-overlaybd-global.json"` | Path to the overlaybd global config used for the memory-snapshot ublk backend. Regenerated at startup (manual edits are overwritten); change only to relocate the generated file. |
 | `track_dirty_pages` | bool | `true` | Enable Firecracker KVM dirty-page tracking for memory snapshots. PVM automatically disables it because this combination has not been tested. Memory snapshot packaging always uses the direct OverlayBD path. Set `AGENTENV_MEMORY_SNAPSHOT_TRACK_DIRTY_PAGES=false` to disable it. |
 | `capture_concurrency` | integer | `4` | Chunk reads of guest memory in flight while the capture of a Distributed snapshot copies dirty memory into a new layer. Each read runs on a blocking thread, and at most 16 run at once. Pauses, Local snapshots and a capture that seals the upper of a resumed pause write a sparse upper and do not use it. |
+| `clear_dirty_pages` | bool | `false` | Opt-in: commit memory snapshot baselines into the runtime chain and call Firecracker `PUT /vm/dirty-memory-ranges/clear` before resuming so subsequent snapshots export only new dirty pages. Automatically degrades if the host Firecracker binary does not expose the endpoint. Set `AGENTENV_MEMORY_SNAPSHOT_CLEAR_DIRTY_PAGES=true` to enable. |
+| `clear_dirty_pages_max_overlap_ratio` | float | `0.75` | Overlap threshold in `(0.0, 1.0]` between the current dirty pages and the previous cleared capture; meeting or exceeding it skips one CLEAR before resuming on the next dirty capture. Override with `AGENTENV_MEMORY_SNAPSHOT_CLEAR_DIRTY_PAGES_MAX_OVERLAP_RATIO`. |
 
 ## `[memory_snapshot.background_download]`
 

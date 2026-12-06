@@ -701,6 +701,18 @@ pub struct MemorySnapshotConfig {
     /// pause write a sparse upper and do not use it.
     #[config(default = 4usize)]
     pub capture_concurrency: usize,
+    /// Enable opt-in incremental dirty-memory CLEAR (`PUT /vm/dirty-memory-ranges/clear`)
+    /// for memory snapshots when `track_dirty_pages` is enabled.
+    /// Default: false; set the environment variable to true to enable.
+    #[config(env = "AGENTENV_MEMORY_SNAPSHOT_CLEAR_DIRTY_PAGES", default = false)]
+    pub clear_dirty_pages: bool,
+    /// Maximum overlap fraction in `(0.0, 1.0]` with the previous cleared
+    /// capture before skipping one incremental CLEAR.
+    #[config(
+        env = "AGENTENV_MEMORY_SNAPSHOT_CLEAR_DIRTY_PAGES_MAX_OVERLAP_RATIO",
+        default = 0.75f64
+    )]
+    pub clear_dirty_pages_max_overlap_ratio: f64,
     #[config(nested)]
     pub background_download: MemorySnapshotBackgroundDownloadConfig,
 }
@@ -1360,8 +1372,13 @@ impl AppConfig {
     }
 
     fn validate_memory_snapshot_options(&self) -> Result<()> {
-        let memory = &self.memory_snapshot;
-        if !memory.track_dirty_pages {
+        let ratio = self.memory_snapshot.clear_dirty_pages_max_overlap_ratio;
+        if !ratio.is_finite() || ratio <= 0.0 || ratio > 1.0 {
+            bail!(
+                "memory_snapshot.clear_dirty_pages_max_overlap_ratio must be in (0.0, 1.0], got {ratio}"
+            );
+        }
+        if !self.memory_snapshot.track_dirty_pages {
             return Ok(());
         }
         if self.virtualization_mode == VirtualizationMode::Pvm {
