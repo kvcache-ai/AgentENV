@@ -7,7 +7,7 @@ use crate::sandbox::memory_snapshot::{
     write_virtual_file_memory_layer, OVERLAYBD_ALIGNMENT,
 };
 use crate::sandbox::overlaybd_snapshot::{
-    record_sealed_upper_size, rewrite_lowers_with_runtime_roots,
+    record_sealed_upper_size, rewrite_lowers_with_prefix, rewrite_lowers_with_runtime_roots,
     runtime_owned_roots_for_live_config, write_image_config,
 };
 use crate::sandbox::{SandboxCaptureError, SandboxCaptureResult};
@@ -39,10 +39,16 @@ pub(super) async fn save_paused_memory(
     base_layers: &mut LayerChain,
 ) -> SandboxCaptureResult<crate::sandbox::OverlaybdConfig> {
     let config_path = runtime_dir.join("mem_image.json");
-    let upper = runtime_dir.join("mem_overlaybd/upper.data");
     if config_path.exists() {
+        let image = load_image_config(&config_path)?;
+        let upper = if image.upper.data.is_empty() {
+            runtime_dir.join("mem_overlaybd/upper.data")
+        } else {
+            PathBuf::from(&image.upper.data)
+        };
         write_dirty_memory_to_sparse_upper(pid, dirty, &upper).await?;
     } else {
+        let upper = runtime_dir.join("mem_overlaybd/upper.data");
         tokio::fs::create_dir_all(upper.parent().unwrap())
             .await
             .context("prepare memory upper")?;
@@ -114,8 +120,238 @@ impl MemoryCaptureMode {
     }
 }
 
-/// Seal the resumed pause's memory upper once. Later captures write independent
-/// deltas and leave the replacement upper for the next pause.
+fn canonical_or_owned(path: &Path) -> PathBuf {
+    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+/// Replaced runtime memory layers whose filesystem unlink can run after the
+/// parent VM resumes rather than inside the `pause -> resume` critical section.
+#[derive(Debug, Clone)]
+pub(super) struct DeferredMemoryLayerReclaim {
+    pub(super) anchor_config_path: PathBuf,
+    pub(super) previous: Vec<PathBuf>,
+    pub(super) retained: LayerChain,
+}
+
+impl DeferredMemoryLayerReclaim {
+    pub(super) async fn execute(self) {
+        remove_replaced_memory_layers(&self.anchor_config_path, &self.previous, &self.retained)
+            .await;
+    }
+}
+
+/// Runtime-owned baseline context for incremental Local CLEAR and deferred reclaim.
+pub(super) struct RuntimeMemoryBaseline<'a> {
+    pub(super) runtime_dir: &'a Path,
+    pub(super) advance: bool,
+    pub(super) deferred_reclaims: Option<&'a mut Vec<DeferredMemoryLayerReclaim>>,
+}
+
+#[cfg(test)]
+impl<'a> RuntimeMemoryBaseline<'a> {
+    fn disabled(runtime_dir: &'a Path) -> Self {
+        Self {
+            runtime_dir,
+            advance: false,
+            deferred_reclaims: None,
+        }
+    }
+
+    fn advancing(runtime_dir: &'a Path) -> Self {
+        Self {
+            runtime_dir,
+            advance: true,
+            deferred_reclaims: None,
+        }
+    }
+}
+
+async fn reclaim_or_defer_memory_layers(
+    anchor_config_path: PathBuf,
+    previous: Vec<PathBuf>,
+    retained: &LayerChain,
+    deferred_reclaims: Option<&mut Vec<DeferredMemoryLayerReclaim>>,
+) {
+    if let Some(deferred) = deferred_reclaims {
+        if !previous.is_empty() {
+            deferred.push(DeferredMemoryLayerReclaim {
+                anchor_config_path,
+                previous,
+                retained: retained.clone(),
+            });
+        }
+    } else {
+        remove_replaced_memory_layers(&anchor_config_path, &previous, retained).await;
+    }
+}
+
+/// Keep `runtime_dir/mem_image.json` consistent after `base_layers` changes:
+/// update lowers in place when it backs the live resumed paused device (staging
+/// a fresh empty upper at a new path when advancing after CLEAR so publish
+/// failure leaves the prior config and upper intact, returning replaced upper
+/// paths for post-commit reclaim), or drop stale in-place pause configs on
+/// non-paused launches.
+fn sync_runtime_memory_config(
+    runtime_dir: &Path,
+    live_config_path: Option<&Path>,
+    layers: &LayerChain,
+    reset_upper_virtual_size: Option<u64>,
+) -> Result<Vec<PathBuf>> {
+    let config_path = runtime_dir.join("mem_image.json");
+    if !config_path.exists() {
+        return Ok(Vec::new());
+    }
+    let is_live_config = live_config_path
+        .is_some_and(|live| canonical_or_owned(live) == canonical_or_owned(&config_path));
+    if is_live_config {
+        let mut image = load_image_config(&config_path)?;
+        let projected = layers.to_runtime_config();
+        image.lowers = projected.lowers;
+        image.repo_blob_url = projected.repo_blob_url;
+        let mut replaced_upper = Vec::new();
+        let mut staged_upper = None;
+        if let Some(virtual_size) =
+            reset_upper_virtual_size.filter(|_| !image.upper.data.is_empty())
+        {
+            let old_data = PathBuf::from(&image.upper.data);
+            let old_index = if image.upper.index.is_empty() {
+                old_data.with_extension("index")
+            } else {
+                PathBuf::from(&image.upper.index)
+            };
+            replaced_upper.push(old_data);
+            replaced_upper.push(old_index);
+
+            let mem_dir = runtime_dir.join("mem_overlaybd");
+            std::fs::create_dir_all(&mem_dir)?;
+            let new_data = mem_dir.join(format!("upper-{}.data", uuid::Uuid::new_v4()));
+            let new_index = new_data.with_extension("index");
+            if let Err(err) = prepare_sparse_memory_upper(&new_data, virtual_size) {
+                let _ = std::fs::remove_file(&new_data);
+                let _ = std::fs::remove_file(&new_index);
+                return Err(err);
+            }
+            image.upper.data = new_data.display().to_string();
+            image.upper.index = new_index.display().to_string();
+            staged_upper = Some((new_data, new_index));
+        }
+        if let Err(err) = write_image_config(&config_path, &image, "advanced memory base") {
+            if let Some((new_data, new_index)) = staged_upper {
+                let _ = std::fs::remove_file(&new_data);
+                let _ = std::fs::remove_file(&new_index);
+            }
+            return Err(err);
+        }
+        Ok(replaced_upper)
+    } else {
+        if let Err(err) = std::fs::remove_file(&config_path) {
+            if err.kind() != std::io::ErrorKind::NotFound {
+                return Err(err.into());
+            }
+        }
+        Ok(Vec::new())
+    }
+}
+
+/// Promote newly produced snapshot suffix layers into a fresh
+/// `runtime_dir/mem_overlaybd/memory-base-*` staging directory while keeping
+/// the unchanged prefix already owned by `base_layers`. Any error or async
+/// cancellation before `staging.keep()` drops the `TempDir`, leaving the prior
+/// baseline intact.
+#[allow(clippy::too_many_arguments)]
+async fn advance_runtime_memory_baseline(
+    runtime_dir: &Path,
+    live_config_path: Option<&Path>,
+    snapshot_dir: &Path,
+    snapshot_layers: &LayerChain,
+    kept_prefix_len: usize,
+    base_layers: &mut LayerChain,
+    virtual_size: Option<u64>,
+    deferred_reclaims: Option<&mut Vec<DeferredMemoryLayerReclaim>>,
+) -> Result<()> {
+    let kept = kept_prefix_len.min(base_layers.layers.len());
+    let snapshot_root = canonical_or_owned(snapshot_dir);
+    let mut next = LayerChain {
+        layers: Vec::with_capacity(snapshot_layers.layers.len()),
+        managed_repo_blob_url: snapshot_layers.managed_repo_blob_url.clone(),
+    };
+    next.layers
+        .extend(base_layers.layers[..kept].iter().cloned());
+    next.layers
+        .extend(snapshot_layers.layers[kept..].iter().cloned());
+
+    let mut pending = Vec::new();
+    for (index, layer) in next.layers.iter().enumerate().skip(kept) {
+        let Some(path) = layer.path() else {
+            continue;
+        };
+        let resolved = canonical_or_owned(path);
+        if !resolved.starts_with(&snapshot_root) {
+            continue;
+        }
+        let file_name = match layer {
+            LayerSource::File(file) => format!("layer-{index}-{}.commit", file.uuid),
+            LayerSource::Referenced { .. } => {
+                format!("ref-{index}-{}.commit", uuid::Uuid::new_v4())
+            }
+        };
+        pending.push((index, resolved, file_name));
+    }
+
+    let staging = if pending.is_empty() {
+        None
+    } else {
+        let mem_dir = runtime_dir.join("mem_overlaybd");
+        tokio::fs::create_dir_all(&mem_dir).await?;
+        let staging = tempfile::Builder::new()
+            .prefix("memory-base-")
+            .tempdir_in(&mem_dir)
+            .context("prepare memory baseline directory")?;
+        let mut copies = Vec::with_capacity(pending.len());
+        for (index, source, file_name) in pending {
+            let dest = staging.path().join(file_name);
+            next.layers[index].relocate_file(dest.clone());
+            copies.push((source, dest));
+        }
+        let staging = tokio::task::spawn_blocking(move || -> Result<tempfile::TempDir> {
+            for (source, dest) in copies {
+                crate::layer::retain_layer_file_blocking(&source, &dest)?;
+            }
+            Ok(staging)
+        })
+        .await
+        .context("join runtime memory baseline retain task")??;
+        Some(staging)
+    };
+
+    let replaced_upper =
+        sync_runtime_memory_config(runtime_dir, live_config_path, &next, virtual_size)?;
+    if let Some(staging) = staging {
+        let _ = staging.keep();
+    }
+
+    let mut previous: Vec<_> = base_layers.layers[kept..]
+        .iter()
+        .filter_map(|layer| layer.path().map(Path::to_path_buf))
+        .collect();
+    previous.extend(replaced_upper);
+    *base_layers = next;
+    reclaim_or_defer_memory_layers(
+        runtime_dir.join("mem_image.json"),
+        previous,
+        base_layers,
+        deferred_reclaims,
+    )
+    .await;
+    Ok(())
+}
+
+/// Capture an independent memory snapshot.
+///
+/// An already-resumed paused upper is sealed once. When `baseline.advance` is
+/// set on a Local snapshot, newly sealed layers are retained under
+/// `baseline.runtime_dir/mem_overlaybd` and `base_layers` advances only after
+/// export succeeds so the caller can safely CLEAR Firecracker's dirty bitmap.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn capture_memory_snapshot(
     pid: Pid,
@@ -128,6 +364,7 @@ pub(super) async fn capture_memory_snapshot(
     mode: MemoryCaptureMode,
     owned_roots: &[PathBuf],
     base_layers: &mut LayerChain,
+    baseline: RuntimeMemoryBaseline<'_>,
 ) -> Result<SnapshotImageArtifacts> {
     let export_paused_lowers = mode == MemoryCaptureMode::Distributed;
     let prepare_for_publication = mode != MemoryCaptureMode::Sparse;
@@ -136,22 +373,36 @@ pub(super) async fn capture_memory_snapshot(
     } else {
         OverlaybdCompactOutput::Raw
     };
-    let mut image = base_image_config_path
-        .filter(|_| *upper_needs_sealing || export_paused_lowers)
-        .map(load_image_config)
-        .transpose()?
-        .unwrap_or_default();
-    let roots = base_image_config_path
+    let sealed_paused_upper = *upper_needs_sealing;
+    let mut image = if sealed_paused_upper {
+        let config_path = base_image_config_path.context("paused memory config path missing")?;
+        let image = load_image_config(config_path)?;
+        write_dirty_memory_to_sparse_upper(pid, dirty, Path::new(&image.upper.data)).await?;
+        image
+    } else if export_paused_lowers {
+        base_image_config_path
+            .map(load_image_config)
+            .transpose()?
+            .unwrap_or_default()
+    } else {
+        Default::default()
+    };
+
+    let mut roots = base_image_config_path
         .map(|path| runtime_owned_roots_for_live_config(owned_roots, path))
-        .unwrap_or_default();
-    let seal_upper = *upper_needs_sealing;
-    if seal_upper {
-        let upper = PathBuf::from(&image.upper.data);
-        write_dirty_memory_to_sparse_upper(pid, dirty, &upper).await?;
+        .unwrap_or_else(|| owned_roots.to_vec());
+    let runtime_mem_dir = baseline.runtime_dir.join("mem_overlaybd");
+    let runtime_mem_root = canonical_or_owned(&runtime_mem_dir);
+    if !roots.contains(&runtime_mem_root) {
+        roots.push(runtime_mem_root);
+    }
+
+    if sealed_paused_upper {
+        let config_path = base_image_config_path.context("paused memory config path missing")?;
         commit_memory_upper(
             &mut image,
             base_layers,
-            base_image_config_path.unwrap(),
+            config_path,
             overlaybd_global_config_path,
             &roots,
             compaction_output,
@@ -167,7 +418,7 @@ pub(super) async fn capture_memory_snapshot(
             .filter_map(|layer| layer.path().map(Path::to_path_buf))
             .collect();
         let mut converted = base_layers.clone();
-        let mut changed = false;
+        let mut staged_exports: Vec<(NamedTempFile, PathBuf)> = Vec::new();
         for layer in &mut converted.layers {
             let LayerSource::File(source) = layer else {
                 continue;
@@ -188,29 +439,42 @@ pub(super) async fn capture_memory_snapshot(
             else {
                 continue;
             };
-            temporary
-                .expect("export created a staging file")
-                .persist(&destination)
-                .map_err(|error| error.error)?;
-            prepared.path = destination;
+            prepared.path = destination.clone();
             *source = prepared;
-            changed = true;
+            staged_exports.push((
+                temporary.expect("export created a staging file"),
+                destination,
+            ));
         }
-        if changed {
-            let projected = converted.to_runtime_config();
-            image.lowers = projected.lowers;
-            image.repo_blob_url = projected.repo_blob_url;
-            write_image_config(
-                base_image_config_path.unwrap(),
-                &image,
-                "published memory base",
-            )?;
+        if !staged_exports.is_empty() {
+            let mut persisted = Vec::with_capacity(staged_exports.len());
+            let publish_result = (|| -> Result<()> {
+                for (temp, dest) in staged_exports {
+                    temp.persist(&dest).map_err(|error| error.error)?;
+                    persisted.push(dest);
+                }
+                let projected = converted.to_runtime_config();
+                image.lowers = projected.lowers;
+                image.repo_blob_url = projected.repo_blob_url;
+                write_image_config(
+                    base_image_config_path.unwrap(),
+                    &image,
+                    "published memory base",
+                )?;
+                Ok(())
+            })();
+            if let Err(err) = publish_result {
+                for path in persisted {
+                    let _ = std::fs::remove_file(path);
+                }
+                return Err(err);
+            }
             *base_layers = converted;
             remove_replaced_memory_layers(base_image_config_path.unwrap(), &previous, base_layers)
                 .await;
         }
     }
-    let delta = if seal_upper {
+    let delta = if sealed_paused_upper {
         None
     } else if mode == MemoryCaptureMode::Sparse && !dirty.ranges.is_empty() {
         let directory = snapshot_dir.join("mem_overlaybd");
@@ -240,8 +504,9 @@ pub(super) async fn capture_memory_snapshot(
         .await?
     };
     let delta_path = delta.as_ref().map(|layer| layer.path.clone());
+    let has_new_delta = delta.is_some();
     tokio::fs::create_dir_all(snapshot_dir).await?;
-    let (layers, compacted) = rewrite_lowers_with_runtime_roots(
+    let (layers, compacted, kept_prefix_len) = rewrite_lowers_with_prefix(
         base_layers,
         overlaybd_global_config_path,
         snapshot_dir,
@@ -252,13 +517,27 @@ pub(super) async fn capture_memory_snapshot(
         prepare_for_publication,
     )
     .await?;
+    let virtual_size = checked_i64_to_u64(dirty.memory_size, "memory_size")?;
+    if baseline.advance && has_new_delta {
+        advance_runtime_memory_baseline(
+            baseline.runtime_dir,
+            base_image_config_path,
+            snapshot_dir,
+            &layers,
+            kept_prefix_len,
+            base_layers,
+            Some(virtual_size),
+            baseline.deferred_reclaims,
+        )
+        .await?;
+    }
     if let Some(delta) = delta_path {
         record_sealed_upper_size("memory", &delta, compacted).await;
     }
     Ok(SnapshotImageArtifacts {
         image_config_path: snapshot_dir.join("mem_image.json"),
         layers,
-        virtual_size: checked_i64_to_u64(dirty.memory_size, "memory_size")?,
+        virtual_size,
     })
 }
 
@@ -595,6 +874,7 @@ mod tests {
             MemoryCaptureMode::Sparse,
             &[],
             &mut layers,
+            RuntimeMemoryBaseline::disabled(temp.path()),
         )
         .await?;
         assert!(!snapshot.image_config_path.exists());
@@ -874,6 +1154,7 @@ mod tests {
             MemoryCaptureMode::Sparse,
             &[],
             &mut layers,
+            RuntimeMemoryBaseline::disabled(&runtime),
         )
         .await?
         .layers
@@ -891,6 +1172,7 @@ mod tests {
             MemoryCaptureMode::Sparse,
             &[],
             &mut layers,
+            RuntimeMemoryBaseline::disabled(&runtime),
         )
         .await?
         .layers
@@ -933,6 +1215,7 @@ mod tests {
                 mode,
                 &[],
                 &mut layers,
+                RuntimeMemoryBaseline::disabled(&runtime),
             )
             .await?;
             let Some(LayerSource::File(base)) = captured.layers.layers.first() else {
@@ -1009,6 +1292,7 @@ mod tests {
                 },
                 &[],
                 &mut layers,
+                RuntimeMemoryBaseline::disabled(&runtime),
             )
             .await?;
             fs::remove_dir_all(output)?;
@@ -1110,6 +1394,7 @@ mod tests {
                 MemoryCaptureMode::for_snapshot(placement, &posix_compression),
                 &[],
                 &mut posix_layers,
+                RuntimeMemoryBaseline::disabled(dir.path()),
             )
             .await?;
             let id = crate::snapshot::SnapshotId::generate();
@@ -1181,5 +1466,361 @@ mod tests {
             tokio::fs::read(&output).await.expect("read final"),
             existing
         );
+    }
+
+    struct AlignedPage {
+        buf: Vec<u8>,
+        offset: usize,
+    }
+
+    impl AlignedPage {
+        fn new(byte: u8) -> Self {
+            let mut buf = vec![0u8; 4096 * 2];
+            let offset = buf.as_ptr().align_offset(4096);
+            buf[offset..offset + 4096].fill(byte);
+            Self { buf, offset }
+        }
+
+        fn fill(&mut self, byte: u8) {
+            self.buf[self.offset..self.offset + 4096].fill(byte);
+        }
+
+        fn ptr(&self) -> i64 {
+            self.buf[self.offset..].as_ptr() as i64
+        }
+    }
+
+    fn dirty_ranges(memory_size: i64, ranges: &[(i64, i64, i64)]) -> DirtyMemoryRanges {
+        DirtyMemoryRanges {
+            page_size: 4096,
+            memory_size,
+            ranges: ranges
+                .iter()
+                .map(|&(hva, off, len)| DirtyMemoryRange {
+                    base_host_virt_addr: hva,
+                    image_offset: off,
+                    length: len,
+                })
+                .collect(),
+        }
+    }
+
+    async fn seal_sparse_test_layer(path: &Path, memory_size: u64, byte: u8) -> Result<uuid::Uuid> {
+        prepare_sparse_memory_upper(path, memory_size)?;
+        let file = LocalFile::open_rw(path, false)?;
+        overlaybd::index_file::write_sparse_upper(&file, 0, &[byte; 4096]).await?;
+        let index_path = path.with_extension("index");
+        checkpoint_sparse_index(
+            &index_path,
+            vec![Segment::new(0, (4096 / OVERLAYBD_ALIGNMENT) as u32)],
+        )
+        .await?;
+        let rw = open_file_rw(
+            Arc::new(file),
+            Some(Arc::new(LocalFile::open_rw(&index_path, false)?)),
+        )
+        .await?;
+        let uuid = rw.get_uuid(0)?;
+        rw.close_seal().await?;
+        fs::remove_file(index_path)?;
+        Ok(uuid)
+    }
+
+    async fn open_chain_ro(chain: &LayerChain) -> Result<overlaybd::index_file::LSMTReadOnlyFile> {
+        let files: Vec<Arc<dyn VirtualFile>> = chain
+            .layers
+            .iter()
+            .map(|l| {
+                Arc::new(LocalFile::open_ro(l.path().unwrap()).unwrap()) as Arc<dyn VirtualFile>
+            })
+            .collect();
+        overlaybd::index_file::open_files_ro(&files).await
+    }
+
+    async fn capture_test_memory(
+        dirty: &DirtyMemoryRanges,
+        base_config: Option<&Path>,
+        snap_dir: &Path,
+        placement: SnapshotPlacement,
+        layers: &mut LayerChain,
+        baseline: RuntimeMemoryBaseline<'_>,
+    ) -> Result<SnapshotImageArtifacts> {
+        let global_cfg = crate::cfg::ConfigManager::global_config()
+            .memory_snapshot
+            .overlaybd_global_config_path
+            .clone();
+        let mut upper_needs_sealing = false;
+        let mode = match placement {
+            SnapshotPlacement::Local => MemoryCaptureMode::Sparse,
+            SnapshotPlacement::Distributed => MemoryCaptureMode::Distributed,
+        };
+        capture_memory_snapshot(
+            Pid::this(),
+            dirty,
+            base_config,
+            snap_dir,
+            &global_cfg,
+            OverlaybdCompactOutput::Raw,
+            &mut upper_needs_sealing,
+            mode,
+            &[],
+            layers,
+            baseline,
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn advancing_local_snapshots_chain_deltas_survive_deletion_and_reclaim_on_publish(
+    ) -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let runtime = temp.path().join("runtime");
+        let runtime_mem = runtime.join("mem_overlaybd");
+        fs::create_dir_all(&runtime_mem)?;
+
+        let ref_layer_path = runtime_mem.join("referenced-base.commit");
+        seal_sparse_test_layer(&ref_layer_path, 4096 * 4, 0x77).await?;
+        let mut layers = LayerChain::from(vec![LayerSource::Referenced {
+            reference: crate::layer::LayerRef::Managed(crate::layer::ManagedLayerRef {
+                digest: "sha256:0000000000000000000000000000000000000000000000000000000000000001"
+                    .to_string(),
+                size: fs::metadata(&ref_layer_path)?.len(),
+                uuid: None,
+            }),
+            local_file: Some(ref_layer_path),
+        }]);
+        let mut page = AlignedPage::new(0x11);
+
+        // Snap 1 advances runtime baseline; deleting snap1 dir must not break runtime baseline.
+        let snap1_dir = temp.path().join("snap1");
+        capture_test_memory(
+            &dirty_ranges(4096 * 4, &[(page.ptr(), 4096, 4096)]),
+            None,
+            &snap1_dir,
+            SnapshotPlacement::Local,
+            &mut layers,
+            RuntimeMemoryBaseline::advancing(&runtime),
+        )
+        .await?;
+        fs::remove_dir_all(&snap1_dir)?;
+        assert_eq!(layers.layers.len(), 2);
+
+        // Stale non-live `runtime/mem_image.json` must be dropped when advancing snap2.
+        let stale_pause_cfg = runtime.join("mem_image.json");
+        fs::write(
+            &stale_pause_cfg,
+            r#"{"lowers":[],"upper":{"data":"stale"}}"#,
+        )?;
+        page.fill(0x22);
+        let snap2 = capture_test_memory(
+            &dirty_ranges(4096 * 4, &[(page.ptr(), 8192, 4096)]),
+            None,
+            &temp.path().join("snap2"),
+            SnapshotPlacement::Local,
+            &mut layers,
+            RuntimeMemoryBaseline::advancing(&runtime),
+        )
+        .await?;
+        assert!(!stale_pause_cfg.exists());
+        assert_eq!((snap2.layers.layers.len(), layers.layers.len()), (3, 3));
+        let sparse_delta1 = layers.layers[1].path().expect("delta1 path").to_path_buf();
+        assert!(sparse_delta1.starts_with(&runtime_mem) && sparse_delta1.exists());
+
+        // Cumulative fallback (advance = false) must not advance runtime baseline.
+        page.fill(0x33);
+        let snap3 = capture_test_memory(
+            &dirty_ranges(4096 * 4, &[(page.ptr(), 12288, 4096)]),
+            None,
+            &temp.path().join("snap3"),
+            SnapshotPlacement::Local,
+            &mut layers,
+            RuntimeMemoryBaseline::disabled(&runtime),
+        )
+        .await?;
+        assert_eq!((snap3.layers.layers.len(), layers.layers.len()), (4, 3));
+
+        // Distributed capture retains runtime sparse layers in the snapshot
+        // without mutating the parent runtime baseline (upload converts sparse layers).
+        let external_config = temp.path().join("source-snap/mem_image.json");
+        fs::create_dir(external_config.parent().unwrap())?;
+        fs::write(
+            &external_config,
+            r#"{"lowers":[{"file":"./base.commit"}],"upper":{}}"#,
+        )?;
+        let snap4 = capture_test_memory(
+            &dirty_ranges(4096 * 4, &[]),
+            Some(&external_config),
+            &temp.path().join("snap4-dist"),
+            SnapshotPlacement::Distributed,
+            &mut layers,
+            RuntimeMemoryBaseline::disabled(&runtime),
+        )
+        .await?;
+        assert!(sparse_delta1.exists());
+
+        // Exported snapshots remain readable after runtime removal.
+        fs::remove_dir_all(&runtime)?;
+        let ro2 = open_chain_ro(&snap2.layers).await?;
+        assert_eq!(ro2.read_at(0, 4096).await?.as_ref(), &[0x77; 4096]);
+        assert_eq!(ro2.read_at(4096, 4096).await?.as_ref(), &[0x11; 4096]);
+        assert_eq!(ro2.read_at(8192, 4096).await?.as_ref(), &[0x22; 4096]);
+        let ro3 = open_chain_ro(&snap3.layers).await?;
+        assert_eq!(ro3.read_at(12288, 4096).await?.as_ref(), &[0x33; 4096]);
+        let ro4 = open_chain_ro(&snap4.layers).await?;
+        assert_eq!(ro4.read_at(0, 4096).await?.as_ref(), &[0x77; 4096]);
+        assert_eq!(ro4.read_at(4096, 4096).await?.as_ref(), &[0x11; 4096]);
+        assert_eq!(ro4.read_at(8192, 4096).await?.as_ref(), &[0x22; 4096]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn capture_memory_snapshot_disabled_clear_preserves_rc1_behavior() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let external_dir = temp.path().join("external");
+        fs::create_dir_all(&external_dir)?;
+        let base_path = external_dir.join("base.commit");
+        let base_uuid = seal_sparse_test_layer(&base_path, 4096 * 2, 0x44).await?;
+
+        let mut layers = LayerChain::from(vec![LayerSource::File(LayerFile::sealed_sparse(
+            base_path.clone(),
+            base_uuid,
+        ))]);
+        let page = AlignedPage::new(0x99);
+        let dirty = dirty_ranges(4096 * 2, &[(page.ptr(), 4096, 4096)]);
+
+        for (name, placement) in [
+            ("local-snap", SnapshotPlacement::Local),
+            ("dist-snap", SnapshotPlacement::Distributed),
+        ] {
+            let snap = capture_test_memory(
+                &dirty,
+                None,
+                &temp.path().join(name),
+                placement,
+                &mut layers,
+                RuntimeMemoryBaseline::disabled(temp.path()),
+            )
+            .await?;
+            assert_eq!((snap.layers.layers.len(), layers.layers.len()), (2, 1));
+            assert_eq!(layers.layers[0].path(), Some(base_path.as_path()));
+            assert!(!temp.path().join("mem_overlaybd").exists());
+        }
+        Ok(())
+    }
+
+    async fn read_paused_image_page(config_path: &Path, offset: u64) -> Result<Vec<u8>> {
+        let image = load_image_config(config_path)?;
+        let lower_files: Vec<Arc<dyn VirtualFile>> = image
+            .lowers
+            .iter()
+            .map(|lower| {
+                let path = resolve_local_layer_path(lower).expect("local lower path");
+                Arc::new(LocalFile::open_ro(path).expect("open lower")) as Arc<dyn VirtualFile>
+            })
+            .collect();
+        let lowers = overlaybd::index_file::open_files_ro(&lower_files).await?;
+        let upper_data: Arc<dyn VirtualFile> =
+            Arc::new(LocalFile::open_rw(&image.upper.data, false)?);
+        let upper_index: Arc<dyn VirtualFile> =
+            Arc::new(LocalFile::open_rw(&image.upper.index, false)?);
+        let upper = open_file_rw(upper_data, Some(upper_index)).await?;
+        let stacked = overlaybd::index_file::stack_files(&upper, &lowers, false).await?;
+        Ok(stacked.read_at(offset, 4096).await?.to_vec())
+    }
+
+    #[tokio::test]
+    async fn live_paused_upper_does_not_shadow_advanced_local_clear_lower() -> Result<()> {
+        let global_cfg = &crate::cfg::ConfigManager::global_config()
+            .memory_snapshot
+            .overlaybd_global_config_path;
+
+        for mark_upper_for_sealing in [true, false] {
+            let temp = tempfile::tempdir()?;
+            let runtime = temp.path().join("runtime");
+            fs::create_dir(&runtime)?;
+            let mut layers = LayerChain::default();
+            let mut page = AlignedPage::new(0x11);
+            let page0_dirty = dirty_ranges(8192, &[(page.ptr(), 0, 4096)]);
+            let empty_dirty = dirty_ranges(8192, &[]);
+
+            let paused = save_paused_memory(
+                Pid::this(),
+                &page0_dirty,
+                None,
+                &runtime,
+                global_cfg,
+                &[],
+                &mut layers,
+            )
+            .await?;
+            let live_config = paused.image_config_path;
+            let mut upper_needs_sealing = true;
+
+            capture_memory_snapshot(
+                Pid::this(),
+                &empty_dirty,
+                Some(&live_config),
+                &temp.path().join("snap-init"),
+                global_cfg,
+                OverlaybdCompactOutput::Raw,
+                &mut upper_needs_sealing,
+                MemoryCaptureMode::Sparse,
+                &[],
+                &mut layers,
+                RuntimeMemoryBaseline::advancing(&runtime),
+            )
+            .await?;
+
+            // Pause writes 0x22 to live upper, then VM resumes in-place on persistence failure.
+            page.fill(0x22);
+            save_paused_memory(
+                Pid::this(),
+                &page0_dirty,
+                Some(&live_config),
+                &runtime,
+                global_cfg,
+                &[],
+                &mut layers,
+            )
+            .await?;
+            upper_needs_sealing = mark_upper_for_sealing;
+
+            // Guest writes 0x33 and captures an advancing Local CLEAR snapshot.
+            page.fill(0x33);
+            let local_snap = capture_memory_snapshot(
+                Pid::this(),
+                &page0_dirty,
+                Some(&live_config),
+                &temp.path().join("snap-clear"),
+                global_cfg,
+                OverlaybdCompactOutput::Raw,
+                &mut upper_needs_sealing,
+                MemoryCaptureMode::Sparse,
+                &[],
+                &mut layers,
+                RuntimeMemoryBaseline::advancing(&runtime),
+            )
+            .await?;
+            let snap_ro = open_chain_ro(&local_snap.layers).await?;
+            assert_eq!(snap_ro.read_at(0, 4096).await?.as_ref(), &[0x33; 4096]);
+
+            // Subsequent clean pause must read back 0x33, not stale 0x22 from upper.
+            save_paused_memory(
+                Pid::this(),
+                &empty_dirty,
+                Some(&live_config),
+                &runtime,
+                global_cfg,
+                &[],
+                &mut layers,
+            )
+            .await?;
+            assert_eq!(
+                read_paused_image_page(&live_config, 0).await?,
+                vec![0x33; 4096],
+                "mark_upper_for_sealing={mark_upper_for_sealing}"
+            );
+        }
+        Ok(())
     }
 }

@@ -429,6 +429,22 @@ fill_concurrency = 4
 # snapshot copies dirty memory into a new layer. At most 16 run at once.
 capture_concurrency = 4
 
+# Opt-in: clear Firecracker KVM dirty-page tracking after committing Local
+# snapshot baselines so subsequent Local snapshots export only incremental
+# deltas. Enable with AGENTENV_MEMORY_SNAPSHOT_INCREMENTAL_LOCAL_CLEAR=true.
+# incremental_local_clear = false
+
+# Upper bound on the 8-capture segmented-window export ratio (I / C) in
+# (0.0, 1.0]. When a completed 8-capture observation window meets or exceeds
+# this ratio, incremental CLEAR pauses for
+# incremental_local_clear_fallback_captures cumulative captures before
+# re-establishing a clean baseline.
+# incremental_local_clear_max_ratio = 0.65
+
+# Number of cumulative fallback captures (>= 1) before re-probing incremental
+# CLEAR after a high-overwrite observation window.
+# incremental_local_clear_fallback_captures = 8
+
 [memory_snapshot.background_download]
 # Download missing blocks from remote memory layers; never start before envd
 # becomes ready.
