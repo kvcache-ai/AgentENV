@@ -23,26 +23,22 @@ impl UnixSocketClient {
         Self { client }
     }
 
-    pub async fn request<B, R>(
+    async fn send<B>(
         &self,
         method: hyper::Method,
         path: &str,
         body: Option<&B>,
-    ) -> Result<R>
+    ) -> Result<(hyper::StatusCode, Bytes)>
     where
         B: Serialize + ?Sized,
-        R: DeserializeOwned,
     {
         let uri: Uri = format!("http://localhost{}", path)
             .parse()
             .context("Failed to parse URI")?;
-
-        let body_bytes = if let Some(b) = body {
-            serde_json::to_vec(b).context("Failed to serialize body")?
-        } else {
-            vec![]
+        let body_bytes = match body {
+            Some(b) => serde_json::to_vec(b).context("Failed to serialize body")?,
+            None => Vec::new(),
         };
-
         let req = hyper::Request::builder()
             .method(method)
             .uri(uri)
@@ -53,32 +49,37 @@ impl UnixSocketClient {
 
         let res = self.client.request(req).await.context("Request failed")?;
         let status = res.status();
-
-        if !status.is_success() {
-            let bytes = res
-                .collect()
-                .await
-                .context("Failed to read error body")?
-                .to_bytes();
-            let error_msg = String::from_utf8_lossy(&bytes);
-            return Err(anyhow!("Request failed: {} - {}", status, error_msg));
-        }
-
         let bytes = res
             .collect()
             .await
             .context("Failed to read response body")?
             .to_bytes();
+        Ok((status, bytes))
+    }
 
-        // Handle empty response
+    pub async fn request<B, R>(
+        &self,
+        method: hyper::Method,
+        path: &str,
+        body: Option<&B>,
+    ) -> Result<R>
+    where
+        B: Serialize + ?Sized,
+        R: DeserializeOwned,
+    {
+        let (status, bytes) = self.send(method, path, body).await?;
+        if !status.is_success() {
+            return Err(anyhow!(
+                "Request failed: {} - {}",
+                status,
+                String::from_utf8_lossy(&bytes)
+            ));
+        }
         if bytes.is_empty() {
             return serde_json::from_str("null")
                 .context("Failed to deserialize null for empty response");
         }
-
-        let response_body: R =
-            serde_json::from_slice(&bytes).context("Failed to deserialize response body")?;
-        Ok(response_body)
+        serde_json::from_slice(&bytes).context("Failed to deserialize response body")
     }
 
     // Helper for requests without response body
@@ -94,6 +95,21 @@ impl UnixSocketClient {
         self.request::<B, serde::de::IgnoredAny>(method, path, body)
             .await?;
         Ok(())
+    }
+
+    /// Sends a request and returns `(status, response_text)` without failing on
+    /// non-2xx HTTP status codes so callers can distinguish unsupported routes.
+    pub async fn request_no_content_status<B>(
+        &self,
+        method: hyper::Method,
+        path: &str,
+        body: Option<&B>,
+    ) -> Result<(hyper::StatusCode, String)>
+    where
+        B: Serialize + ?Sized,
+    {
+        let (status, bytes) = self.send(method, path, body).await?;
+        Ok((status, String::from_utf8_lossy(&bytes).into_owned()))
     }
 }
 
