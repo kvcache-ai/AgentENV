@@ -451,7 +451,7 @@ pub struct SnapshotPublishCompressionConfig {
     pub algorithm: OverlaybdCompressionAlgorithm,
     /// Number of blocking threads used to compress 4KiB blocks within a
     /// layer. 1 = sequential (identical output layout at any value).
-    #[config(default = 1)]
+    #[config(default = 4)]
     pub workers: usize,
     /// Precompress reusable Local snapshot memory layers with digests at
     /// capture time so promotion skips re-encoding and staging writes.
@@ -2901,6 +2901,7 @@ mod tests {
     #[test]
     fn validate_checks_qpl_publish_compression_against_build() {
         let mut config = AppConfig::default();
+        assert_eq!(config.snapshot.publish_compression.workers, 4);
         config.snapshot.publish_compression.algorithm = OverlaybdCompressionAlgorithm::Qpl;
         let result = config.validate();
         if cfg!(all(feature = "qpl", target_arch = "x86_64")) {

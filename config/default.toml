@@ -274,7 +274,7 @@ enabled = true
 algorithm = "lz4"
 # Workers compressing 4 KiB blocks. One is sequential; higher values run in
 # parallel without changing the output layout.
-workers = 1
+workers = 4
 # Write reusable Local snapshot memory layers in the configured compressed
 # format with digests at capture time so promotion avoids re-encoding and
 # staging writes. Ephemeral forks still write uncompressed sparse layers.

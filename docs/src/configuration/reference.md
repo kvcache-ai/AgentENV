@@ -481,7 +481,7 @@ schema.
 |-----|------|---------|-------------|
 | `enabled` | boolean | `true` | Compress memory layers and incremental read-write layers for OSS/ACR publication. |
 | `algorithm` | string | `"lz4"` | Compression algorithm: `lz4`, `zstd`, or `qpl`. `qpl` (Intel QPL / IAA) requires a build with the `qpl` feature on x86_64; startup fails otherwise. |
-| `workers` | integer | `1` | Number of blocking threads used to compress 4 KiB blocks within a layer. `1` is sequential; higher values run in parallel without changing the output layout. Clamped to 64. |
+| `workers` | integer | `4` | Number of blocking threads used to compress 4 KiB blocks within a layer. `1` is sequential; higher values run in parallel without changing the output layout. Clamped to 64. |
 | `precompress_local` | boolean | `false` | When `true` (and `enabled = true`), write reusable `Local` snapshot memory layers in the configured compressed format with digests at capture time so `promote` uploads them directly without re-encoding or staging writes. Ephemeral `fork` captures always remain uncompressed sparse. |
 
 Known impact: compressed layers preserve any non-nil LSMT layer UUID (while
