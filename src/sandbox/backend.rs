@@ -15,16 +15,11 @@ use futures::future::BoxFuture;
 use serde_json::Value;
 
 use super::{
-    record_startup_pack, EnvdAccessToken, EnvdApi, Executor, FirecrackerCaptureArtifacts,
-    FreshSandboxBuildSpec, ProcessHandle, ProcessOpts, ProcessOutput, SandboxLaunchConfig,
-    SandboxNetworkPolicy,
+    EnvdAccessToken, EnvdApi, Executor, FreshSandboxBuildSpec, ProcessHandle, ProcessOpts,
+    ProcessOutput, SandboxLaunchConfig, SandboxNetworkPolicy,
 };
-use crate::repository::RepositoryResult;
 use crate::sandbox::CustomExtensionParams;
-use crate::snapshot::{
-    RunnableSnapshot, SandboxSnapshotManifest, SnapshotManager, SnapshotPublishMetadata,
-    SnapshotRecord, StartupRecording,
-};
+use crate::snapshot::{SnapshotHandle, SnapshotRecord};
 use crate::types::{RuntimeArtifactSet, SandboxId};
 
 /// A concrete sandbox backend's paused state.
@@ -32,7 +27,8 @@ use crate::types::{RuntimeArtifactSet, SandboxId};
 /// The Orchestrator treats this value as completely opaque: it stores it in
 /// its `SandboxMetadata` after a `pause` call and passes it back to
 /// [`SandboxBackendFactory::build_from_paused_state`] when a resume is requested.
-/// Concrete implementations own their serialized form.
+/// Concrete implementations own their serialized form. A paused state can be retried
+/// only before backend startup begins; a failed startup invalidates that state.
 pub trait PausedSandboxState: Any + fmt::Debug + Send + Sync + 'static {
     fn encode(&self) -> Result<Value>;
 
@@ -93,6 +89,7 @@ pub type SandboxForkSpecs<'a> = BoxFuture<'a, anyhow::Result<Vec<SandboxForkSpec
 
 #[derive(Clone, Debug)]
 pub struct SandboxForkSpec {
+    pub storage_root: PathBuf,
     pub sandbox_id: SandboxId,
     pub envd_access_token: Option<EnvdAccessToken>,
     pub extra_drives: Vec<super::ExtraDrive>,
@@ -104,87 +101,6 @@ pub struct SandboxForkSpec {
 pub struct SandboxRuntimeInfo {
     pub rootfs_virtual_size: Option<u64>,
     pub runtime_artifacts: RuntimeArtifactSet,
-}
-
-/// Opaque captured snapshot artifacts produced from a running sandbox.
-///
-/// Unlike [`PausedSandboxState`], this value is intended for one-shot
-/// consumption by snapshot publication code. Concrete backends may use it to
-/// keep temporary artifact directories alive until publication finishes.
-pub struct CapturedSandboxSnapshot {
-    manifest: SandboxSnapshotManifest,
-    artifacts: Box<dyn Any + Send>,
-}
-
-impl CapturedSandboxSnapshot {
-    /// Take a capture, with whatever the backend has to hold on to until
-    /// publication is over. A backend which writes its artifacts under a
-    /// temporary root passes the guard of that root as `artifacts`, and one
-    /// which writes them somewhere durable passes `()`.
-    pub fn new<T>(manifest: SandboxSnapshotManifest, artifacts: T) -> Self
-    where
-        T: Send + 'static,
-    {
-        Self {
-            manifest,
-            artifacts: Box::new(artifacts),
-        }
-    }
-
-    /// What was captured, in the form the snapshot layer publishes.
-    pub fn manifest(&self) -> &SandboxSnapshotManifest {
-        &self.manifest
-    }
-
-    /// The backend which took the capture.
-    pub fn backend(&self) -> &str {
-        &self.manifest.backend
-    }
-
-    pub fn downcast_artifacts_ref<T>(&self) -> Option<&T>
-    where
-        T: Send + 'static,
-    {
-        self.artifacts.downcast_ref::<T>()
-    }
-}
-
-impl fmt::Debug for CapturedSandboxSnapshot {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("CapturedSandboxSnapshot")
-            .field("backend", &self.manifest.backend)
-            .finish_non_exhaustive()
-    }
-}
-
-/// Publishes `captured_snapshot` through `snapshots`. Its artifacts stay
-/// alive until publication is over.
-#[tracing::instrument(skip(snapshots, metadata), fields(snapshot_id = %metadata.id))]
-pub async fn publish_captured(
-    snapshots: &SnapshotManager,
-    metadata: SnapshotPublishMetadata,
-    captured_snapshot: CapturedSandboxSnapshot,
-) -> RepositoryResult<SnapshotRecord> {
-    let manifest = captured_snapshot.manifest().clone();
-
-    // Spawn the startup-manifest recording up front (a no-op task when
-    // the feature is disabled): the throwaway recording VM overlaps the
-    // backend's layer uploads, and a detached continuation uploads the
-    // manifest once the trace lands — publish never waits on it. The
-    // capture root guard travels with the task so the artifacts outlive
-    // the whole continuation.
-    let recording = captured_snapshot
-        .downcast_artifacts_ref::<FirecrackerCaptureArtifacts>()
-        .map(|artifacts| {
-            let snapshot_config = artifacts.snapshot_config().clone();
-            let snapshot_dir = artifacts.snapshot_dir().to_path_buf();
-            StartupRecording::spawn_with_capture_lease(
-                record_startup_pack(snapshot_config, snapshot_dir),
-                artifacts.snapshot_root_guard(),
-            )
-        });
-
-    snapshots.publish(metadata, manifest, recording).await
 }
 
 /// Lifecycle interface for a single sandbox instance.
@@ -210,6 +126,13 @@ pub trait SandboxBackend: Send + 'static {
     /// workload is submitted.
     async fn wait_for_ready(&self) -> Result<()>;
 
+    /// Whether [`start_nowait`][Self::start_nowait] has opened or mutated
+    /// writable persisted state, so a failed resume must discard the paused
+    /// record instead of rolling it back to `Paused`.
+    fn consumed_paused_state(&self) -> bool {
+        true
+    }
+
     /// Pause the sandbox and capture its state for later resume.
     ///
     /// After this call the caller is expected to invoke [`stop`][Self::stop]
@@ -223,10 +146,7 @@ pub trait SandboxBackend: Send + 'static {
     ///
     /// For simplicity, [`SandboxCaptureError::Recoverable`] must guarantee the sandbox
     /// has already been restored to a running state before the error is returned.
-    async fn pause(
-        &mut self,
-        artifact_root: Option<&Path>,
-    ) -> SandboxCaptureResult<Arc<dyn PausedSandboxState>>;
+    async fn pause(&mut self) -> SandboxCaptureResult<Arc<dyn PausedSandboxState>>;
 
     /// Resume a paused but not-yet-stopped sandbox from its snapshot.
     ///
@@ -236,11 +156,14 @@ pub trait SandboxBackend: Send + 'static {
     /// Capture a persistent snapshot from a running sandbox.
     ///
     /// After this call the sandbox is expected to continue running.
-    ///
     /// [`SandboxCaptureError::Terminal`] indicates snapshot capture mutated the live
     /// runtime before failing, so callers must not keep treating the sandbox
     /// as safely runnable.
-    async fn snapshot(&mut self) -> SandboxCaptureResult<CapturedSandboxSnapshot>;
+    async fn snapshot(
+        &mut self,
+        snapshot_id: crate::snapshot::SnapshotId,
+        placement: crate::snapshot::SnapshotPlacement,
+    ) -> SandboxCaptureResult<Arc<crate::snapshot::SnapshotHandle>>;
 
     /// Fork this running sandbox into ready child backends.
     ///
@@ -262,20 +185,6 @@ pub trait SandboxBackend: Send + 'static {
         &mut self,
         specs: SandboxForkSpecs<'_>,
     ) -> SandboxCaptureResult<Vec<SandboxForkResult>>;
-
-    /// Capture the guest into `at` and describe what was written.
-    ///
-    /// The guest is left held. A template build takes its snapshot this way
-    /// and stops the sandbox afterwards, so unlike [`snapshot`][Self::snapshot]
-    /// nothing is resumed and the directory is the caller's to keep. The
-    /// optional second tuple element carries the backend's opaque capture
-    /// payload for consumers that need backend-specific capture state (e.g.
-    /// startup-manifest recording re-booting from the capture); `None` for
-    /// backends without one.
-    async fn capture_to_dir(
-        &mut self,
-        at: &Path,
-    ) -> SandboxCaptureResult<(SandboxSnapshotManifest, Option<Box<dyn Any + Send>>)>;
 
     /// Stop the sandbox and release all associated system resources.
     ///
@@ -317,28 +226,27 @@ pub trait SandboxBackend: Send + 'static {
 /// Factory interface for creating and restoring sandbox backend instances.
 ///
 /// A single factory instance is stored inside the `Orchestrator` and is
-/// used for every `create_sandbox` and `resume_sandbox` request.
+/// used for every `create_sandbox` and `resume_sandbox` request. Runtime directories
+/// are owned by the service; backends borrow their paths and never reclaim them on drop.
 pub trait SandboxBackendFactory: Send + Sync + 'static {
     /// Build a brand-new sandbox backend from a high-level launch request.
     fn build(
         &self,
         build_spec: FreshSandboxBuildSpec,
         launch_config: SandboxLaunchConfig,
+        storage_root: &Path,
     ) -> Result<Box<dyn SandboxBackend>>;
 
     /// Build a sandbox backend from a runnable committed snapshot plus launch request.
     fn build_from_snapshot(
         &self,
-        snapshot: &RunnableSnapshot,
+        snapshot: &SnapshotRecord<Arc<SnapshotHandle>>,
         launch_config: SandboxLaunchConfig,
+        storage_root: &Path,
     ) -> Result<Box<dyn SandboxBackend>>;
 
     /// Decode backend-specific paused state loaded from persistence.
-    fn decode_paused_state(
-        &self,
-        artifact_root: PathBuf,
-        state: Value,
-    ) -> Result<Arc<dyn PausedSandboxState>>;
+    fn decode_paused_state(&self, state: Value) -> Result<Arc<dyn PausedSandboxState>>;
 
     /// Build a sandbox backend from backend-specific paused state captured by `pause`.
     fn build_from_paused_state(
@@ -346,6 +254,7 @@ pub trait SandboxBackendFactory: Send + Sync + 'static {
         sandbox_id: crate::types::SandboxId,
         state: &dyn PausedSandboxState,
         envd_access_token: Option<EnvdAccessToken>,
+        storage_root: &Path,
     ) -> Result<Box<dyn SandboxBackend>>;
 }
 

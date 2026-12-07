@@ -1,6 +1,6 @@
 //! Host resources a running Firecracker sandbox owns.
 
-use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
@@ -21,15 +21,8 @@ use crate::sandbox::ublk::{
 pub(super) struct SandboxResources {
     pub(super) network_slot: Option<SlotLease>,
     pub(super) rootfs_runtime: Option<OverlaybdRuntimeHandle>,
-    /// image.json path the rootfs device was opened with. Also released at
-    /// envd ready so a rootfs background download (when enabled) never
-    /// waits out the fallback with no notification.
-    pub(super) rootfs_image_config_path: Option<PathBuf>,
     pub(super) tools_ublk_device: Option<SharedReadOnlyDevice>,
     pub(super) mem_ublk_device: Option<SharedReadOnlyDevice>,
-    /// image.json path the memory device was opened with. Used as the device
-    /// key to release held background downloads once envd is ready.
-    pub(super) mem_snapshot_image_config_path: Option<PathBuf>,
     /// Dedicated, non-shared memory device used only by startup-pack
     /// recording VMs (`pack_recording = true`). Released with
     /// `UblkDeviceManager::delete_device`, never returned to the warm pool.
@@ -41,6 +34,8 @@ pub(super) struct SandboxResources {
     /// best-effort notification. `None` when no start hook was delivered (or
     /// no extension is configured).
     pub(super) custom_extension_hook_guard: Option<CustomExtensionHookGuard>,
+    /// Declared last so resource handles drop before source files are unpinned.
+    pub(super) source_snapshot: Option<Arc<crate::snapshot::SnapshotHandle>>,
 }
 
 impl SandboxResources {
@@ -61,17 +56,15 @@ impl SandboxResources {
 
     /// Release everything after the Firecracker process has stopped.
     ///
-    /// Device release failures are logged; only a network release failure is
-    /// returned, after every other resource has been released.
+    /// Keep each owned device and source snapshot until its release succeeds.
+    /// A failure leaves the remaining handles available to the teardown owner.
     pub(super) async fn release(&mut self, prefetch_timeout: Duration) -> Result<()> {
         // ublk devices go after FC stop and before network cleanup.
-        if let Some(runtime) = self.rootfs_runtime.take() {
-            if let Err(e) = UblkDeviceManager::global()
+        if let Some(runtime) = self.rootfs_runtime.as_ref() {
+            UblkDeviceManager::global()
                 .release_device(&runtime.device)
-                .await
-            {
-                warn!(error = %e, "failed to release ublk device during stop");
-            }
+                .await?;
+            self.rootfs_runtime.take();
         }
 
         // Release shared devices explicitly so a following resume for the same
@@ -82,19 +75,16 @@ impl SandboxResources {
             }
         }
         // Dedicated pack-recording memory device: delete, never pool-release.
-        if let Some(device) = self.mem_dedicated_device.take() {
-            if let Err(e) = UblkDeviceManager::global().delete_device(&device).await {
-                warn!(error = %e, "failed to delete dedicated memory ublk device during stop");
-            }
+        if let Some(device) = self.mem_dedicated_device.as_ref() {
+            UblkDeviceManager::global().delete_device(device).await?;
+            self.mem_dedicated_device.take();
         }
 
-        for runtime in self.extra_drive_runtimes.drain(..) {
-            if let Err(e) = UblkDeviceManager::global()
+        while let Some(runtime) = self.extra_drive_runtimes.last() {
+            UblkDeviceManager::global()
                 .release_device(&runtime.device)
-                .await
-            {
-                warn!(error = %e, "failed to release extra drive device during stop");
-            }
+                .await?;
+            self.extra_drive_runtimes.pop();
         }
 
         // Invoke the stop hook before releasing network resources. Delivery
@@ -120,10 +110,11 @@ impl SandboxResources {
                 warn!(%error, "failed to release shared memory ublk device during stop");
             }
         }
-        match network_error {
-            Some(error) => Err(error),
-            None => Ok(()),
+        self.source_snapshot.take();
+        if let Some(error) = network_error {
+            warn!(%error, "failed to release network slot after stopping sandbox");
         }
+        Ok(())
     }
 }
 

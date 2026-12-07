@@ -12,6 +12,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"k8s.io/apimachinery/pkg/util/validation"
 )
 
 const defaultSchedulerArtifactStoreCapacity = 1_000_000
@@ -30,8 +32,9 @@ const (
 )
 
 type Node struct {
-	ID       string `json:"id"`
-	Endpoint string `json:"endpoint"`
+	ID       string            `json:"id"`
+	Endpoint string            `json:"endpoint"`
+	Labels   map[string]string `json:"labels,omitempty"`
 }
 
 type SchedulerDiscoveryKubernetesConfig struct {
@@ -98,7 +101,7 @@ type SchedulerConfig struct {
 	BindingTTL        time.Duration `json:"binding_ttl"`
 	RedisAddr         string        `json:"redis_addr"`
 	// NodeAdminAPIKey authenticates the scheduler against each node's admin
-	// API (X-Admin-Token header, OpenAPI AdminApiKeyAuth) for
+	// API (X-API-Key header, OpenAPI ApiKeyAuth) for
 	// sync-node-snapshots pulls (#259). It is a credential: prefer the
 	// SCHEDULER_NODE_ADMIN_API_KEY env (mounted from the agentenv-auth
 	// Secret) over this JSON field. Optional; without it, pulls fail auth
@@ -107,6 +110,7 @@ type SchedulerConfig struct {
 	ArtifactStoreCapacity   int                           `json:"artifact_store_capacity"`
 	ArtifactLookupNodeLimit int                           `json:"artifact_lookup_node_limit"`
 	Nodes                   []Node                        `json:"nodes"`
+	AffinityLabelKeys       []string                      `json:"affinity_label_keys,omitempty"`
 	Discovery               SchedulerDiscoveryConfig      `json:"discovery"`
 	NodeResourceLimit       *NodeResourceLimit            `json:"node_resource_limit"`
 	LeaderElection          SchedulerLeaderElectionConfig `json:"leader_election"`
@@ -140,6 +144,7 @@ func (s *SchedulerConfig) UnmarshalJSON(data []byte) error {
 		ArtifactStoreCapacity   *int                      `json:"artifact_store_capacity"`
 		ArtifactLookupNodeLimit *int                      `json:"artifact_lookup_node_limit"`
 		Nodes                   *[]Node                   `json:"nodes"`
+		AffinityLabelKeys       *[]string                 `json:"affinity_label_keys"`
 		Discovery               *SchedulerDiscoveryConfig `json:"discovery"`
 		NodeResourceLimit       *NodeResourceLimit        `json:"node_resource_limit"`
 		LeaderElection          *leaderElectionWire       `json:"leader_election"`
@@ -161,6 +166,9 @@ func (s *SchedulerConfig) UnmarshalJSON(data []byte) error {
 	}
 	if parsed.Nodes != nil {
 		s.Nodes = *parsed.Nodes
+	}
+	if parsed.AffinityLabelKeys != nil {
+		s.AffinityLabelKeys = *parsed.AffinityLabelKeys
 	}
 	if parsed.Discovery != nil {
 		s.Discovery = *parsed.Discovery
@@ -686,6 +694,11 @@ func (c Config) validate(schedulerQueryOnly bool) error {
 		if c.Scheduler.ArtifactStoreCapacity <= 0 {
 			return errors.New("scheduler.artifact_store_capacity must be greater than zero")
 		}
+		for _, key := range c.Scheduler.AffinityLabelKeys {
+			if problems := validation.IsQualifiedName(key); len(problems) != 0 {
+				return fmt.Errorf("scheduler.affinity_label_keys contains invalid label key %q: %s", key, strings.Join(problems, ", "))
+			}
+		}
 		switch strings.ToLower(strings.TrimSpace(c.Scheduler.Discovery.Mode)) {
 		case "static":
 			if len(c.Scheduler.Nodes) == 0 {
@@ -749,6 +762,9 @@ func (c Config) validate(schedulerQueryOnly bool) error {
 		}
 		if c.Gateway.SchedulerAddr == "" {
 			return errors.New("gateway.scheduler_addr is required")
+		}
+		if c.Gateway.RequestTimeout <= 0 {
+			return errors.New("gateway.request_timeout must be greater than zero")
 		}
 		// Zero disables the limit in net/http, so it is rejected rather than
 		// silently reopening slow-client connection exhaustion.

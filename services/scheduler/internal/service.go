@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math/rand"
 	"strings"
 	"time"
 
@@ -27,6 +28,7 @@ type Service struct {
 	store         BindingStore
 	artifacts     ArtifactStore
 	resourceLimit *config.NodeResourceLimit
+	affinity      *labelAffinity
 	leadership    leadershipView
 	// for test cases, inject for time-related function checking on `inRecoveryWindow`
 	now func() time.Time
@@ -108,20 +110,30 @@ func (s *Service) Schedule(_ context.Context, req *schedulerv1.ScheduleRequest) 
 		recordSchedulerSchedule(s.strategy.Name(), start, err)
 	}()
 
-	discovered := s.nodes.Snapshot( /* allowLingering */ false)
-	rich := make([]RichNode, 0, len(discovered))
-	for _, n := range discovered {
-		rich = append(rich, RichNode{
-			Node:     n,
-			Snapshot: s.nodes.SchedulingSnapshot(n.ID),
-		})
+	// Sandbox-agnostic requests (e.g. /snapshots/... operations against the
+	// shared snapshot repository) carry no placement signal: pick a random
+	// active node directly, skipping placement filters.
+	if req.GetSandboxAgnostic() {
+		return s.scheduleSandboxAgnostic()
 	}
 
-	rich = s.filterFreshObservations(rich)
+	hint := req.GetHint()
+	var preferredLabels map[string]string
+	if s.affinity != nil {
+		preferredLabels = s.affinity.preferredLabels(hint)
+	}
 
-	eligible := FilterByResourceLimit(rich, s.resourceLimit)
-
-	node, selectErr := s.strategy.Select(eligible, req.GetHint())
+	rich, eligible := s.eligibleSchedulingNodes(preferredLabels)
+	strategy := s.strategy
+	if len(preferredLabels) != 0 {
+		if len(eligible) != 0 {
+			strategy = s.affinity.strategyForLabels(strategy, preferredLabels)
+		} else {
+			// Try all nodes with the same eligibility checks when the preferred group is unavailable.
+			rich, eligible = s.eligibleSchedulingNodes(nil)
+		}
+	}
+	node, selectErr := strategy.Select(eligible, hint)
 	if selectErr != nil {
 		s.logger.Debug("scheduler selection failed",
 			zap.String("strategy", s.strategy.Name()),
@@ -148,6 +160,19 @@ func (s *Service) Schedule(_ context.Context, req *schedulerv1.ScheduleRequest) 
 	return &schedulerv1.ScheduleResponse{Node: node.Node.ToProto()}, nil
 }
 
+func (s *Service) eligibleSchedulingNodes(labels map[string]string) (candidates, eligible []RichNode) {
+	discovered := s.nodes.SchedulingCandidates(labels)
+	candidates = make([]RichNode, 0, len(discovered))
+	for _, node := range discovered {
+		candidates = append(candidates, RichNode{
+			Node:     node,
+			Snapshot: s.nodes.SchedulingSnapshot(node.ID),
+		})
+	}
+	candidates = s.filterFreshObservations(candidates)
+	return candidates, FilterByResourceLimit(candidates, s.resourceLimit)
+}
+
 // filterFreshObservations applies the fresh-observations-only rule (#259):
 // a node that was known at leadership acquisition is a scheduling candidate
 // only once it has reported — a timer alone must not readmit a node whose
@@ -164,17 +189,47 @@ func (s *Service) filterFreshObservations(rich []RichNode) []RichNode {
 	}
 	fresh := make([]RichNode, 0, len(rich))
 	for _, n := range rich {
-		if n.Snapshot != nil || !s.leadership.RecoveryPending(n.Node.ID) {
+		if n.Snapshot != nil || !s.awaitingObservation(n.Node.ID) {
 			fresh = append(fresh, n)
 		}
 	}
 	return fresh
 }
 
+func (s *Service) awaitingObservation(nodeID string) bool {
+	return s.leadership != nil && s.leadership.RecoveryPending(nodeID)
+}
+
 // inRecoveryWindow reports whether the recovery window following leadership
 // acquisition is open right now. Without leader election it is always closed.
 func (s *Service) inRecoveryWindow() bool {
 	return s.leadership != nil && s.leadership.InRecoveryWindow(s.now())
+}
+
+// scheduleSandboxAgnostic handles Schedule requests flagged as
+// sandbox-agnostic: it returns a random active (non-lingering) node without
+// applying placement filters.
+func (s *Service) scheduleSandboxAgnostic() (*schedulerv1.ScheduleResponse, error) {
+	nodes := s.nodes.Snapshot( /* allowLingering */ false)
+	if s.leadership != nil {
+		ready := nodes[:0]
+		for _, node := range nodes {
+			if !s.awaitingObservation(node.ID) || s.nodes.SchedulingSnapshot(node.ID) != nil {
+				ready = append(ready, node)
+			}
+		}
+		nodes = ready
+	}
+	if len(nodes) == 0 {
+		return nil, status.Error(codes.Unavailable, "no nodes available")
+	}
+	node := nodes[rand.Intn(len(nodes))]
+	s.logger.Debug("scheduler selected random active node for sandbox-agnostic request",
+		zap.String("node_id", node.ID),
+		zap.String("endpoint", node.Endpoint),
+		zap.Int("active_nodes", len(nodes)),
+	)
+	return &schedulerv1.ScheduleResponse{Node: node.ToProto()}, nil
 }
 
 // summarizeScheduleHint renders a compact, log-friendly description of a

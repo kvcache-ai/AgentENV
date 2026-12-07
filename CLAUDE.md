@@ -88,6 +88,17 @@ implementation rather than after mistakes.
 
 ## Core Concepts
 
+- **Snapshot model:** `SnapshotConfig` owns captured settings and durable volume references;
+  `SnapshotManifest` owns published layers and the startup descriptor. `SnapshotRecord<M>`
+  carries either that inventory or an `Arc<SnapshotHandle>` after local resolution.
+  `SnapshotRuntimeManifest` retains the VMM artifact format and node-local paths.
+- **Snapshot directory:** `SnapshotManager` coordinates durable metadata through
+  `agentenv-metadata` (`MetaClient`) and immutable blobs through `Repository`
+  and `RepositoryRuntimeResolver`. All snapshots, ready templates, build jobs,
+  volumes, published images, image tags, shared managed layers, and GC pins live
+  exclusively in SQL; runtime nodes never read pre-0.3.0 file-catalog documents. Legacy repositories are migrated offline via
+  `server snapshot import --all`, and node-local `pins.db` + SQL `gc_pins`
+  protect Distributed snapshots during restore and export.
 - **Snapshot/template:** A committed checkpoint contains VM state and references
   to memory, rootfs, attached-drive, and volume layers. Capture leaves the source
   running; launching it creates a new sandbox. Pause/resume retains the existing
@@ -166,6 +177,8 @@ never a live server's state. Set `AENV_CONFIG_PATH` for non-default test configs
 | --- | --- |
 | API and lifecycle | `src/api/impls/`, `src/orchestrator/service.rs`, `src/sandbox/backend.rs` |
 | Firecracker and drives | `src/sandbox/firecracker/`, `src/sandbox/ublk/`, `src/sandbox/extra_drive.rs` |
+| Metadata database and administration | `crates/metadata/` |
+| Shared snapshot records and values | `crates/domain/` |
 | Snapshots and templates | `src/snapshot/`, `src/template/` |
 | Durable repository (OSS/POSIX) | `src/repository/` |
 | Volumes | `src/volume/`, `src/api/impls/volumes.rs`, `src/api/impls/sandbox.rs` |
@@ -186,9 +199,9 @@ Reuse shared helpers: `src/local_store.rs` (`LocalKvStore`, explicit
   cycle (`src/module_cycles.rs` tests this). Move shared data down rather than
   importing upward.
 - **Lifecycle:** Recoverable capture/fork errors restore `Running`; terminal
-  errors require teardown. Graceful shutdown persists sandboxes as `Paused`.
-  Keep `CapturedSandboxSnapshot` alive until repository publication completes.
-- **Storage:** Commit logical layer references, not node-local paths. Cache GC
+  errors require teardown. Graceful shutdown persists sandboxes as `Paused`. Node-local state uses one directory per sandbox; startup recovery requires the previous runtime to have stopped.
+  Keep the captured `Arc<Snapshot>` alive until repository publication completes.
+- **Storage:** State-changing ublk RPCs wait for confirmation without a fatal wall-clock timeout; slow operations are logged. Interrupted control connections and unconfirmed teardown remain instance-fatal. Commit logical layer references, not node-local paths. Cache GC
   must not delete durable artifacts or live writable uppers. Use
   `UblkDeviceManager`; preserve shared-memory device reference counts and COW.
 - **Capture:** Preserve sealing/restacking and attached-drive state. Template-build
@@ -204,7 +217,7 @@ Reuse shared helpers: `src/local_store.rs` (`LocalKvStore`, explicit
 - **Registries:** Use configured `regctl` and `ImageResolver`. Preserve lazy reads
   for OverlayBD-native images. Private registries use the runtime user's Docker
   credentials. Preserve OSS object-storage/source-registry publication policies;
-  `aenv-snapshot-image` exports rootfs only and must verify registry conflicts.
+  `aenv-snapshot-image` exports a snapshot disk (rootfs by default, or `--image-idx`) and must verify registry conflicts.
 - **P2P:** Depend on `P2pTransport`. Reuse layer identity from
   `src/overlaybd/p2p/artifact.rs`. Publish snapshot artifacts after repository commit,
   best-effort.
@@ -240,8 +253,8 @@ packaging, `config/deps_manifest.toml`, and the
 ## Details by Topic
 
 - [Architecture](docs/src/internals/architecture.md) and [persistence ownership](docs/src/internals/persistence-artifact-inventory.md).
-- [Snapshots](docs/src/concepts/snapshots.md), [volumes](docs/src/concepts/volumes.md), and [template testing](docs/src/internals/template-builder-testing.md).
-- [P2P](docs/src/internals/p2p-design.md), [control plane](services/README.md), and [custom extensions](docs/src/concepts/custom-extension.md).
+- [Snapshots](docs/src/concepts/snapshots/index.md), [volumes](docs/src/concepts/volumes/index.md), and [template testing](docs/src/internals/template-builder-testing.md).
+- [P2P](docs/src/internals/p2p-design.md), [control plane](services/README.md), and [custom extensions](docs/src/concepts/custom-extension/index.md).
 - [Configuration](docs/src/configuration/reference.md) and [environment variables](docs/src/configuration/env-vars.md).
 
 Keep this guide concise; put implementation details in the linked docs or code.

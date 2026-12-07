@@ -110,6 +110,9 @@ async fn create_probed_hybrid(
 struct CountingSizeFile {
     inner: Arc<dyn VirtualFile>,
     size_calls: std::sync::atomic::AtomicUsize,
+    sync_calls: std::sync::atomic::AtomicUsize,
+    seek_calls: AtomicUsize,
+    write_limit: AtomicUsize,
 }
 
 impl CountingSizeFile {
@@ -117,6 +120,9 @@ impl CountingSizeFile {
         Arc::new(Self {
             inner,
             size_calls: std::sync::atomic::AtomicUsize::new(0),
+            sync_calls: std::sync::atomic::AtomicUsize::new(0),
+            seek_calls: AtomicUsize::new(0),
+            write_limit: AtomicUsize::new(usize::MAX),
         })
     }
 
@@ -141,7 +147,10 @@ impl VirtualFile for CountingSizeFile {
     }
 
     async fn write_at(&self, offset: u64, data: &[u8]) -> Result<usize> {
-        self.inner.write_at(offset, data).await
+        let len = data
+            .len()
+            .min(self.write_limit.load(AtomicOrdering::Relaxed));
+        self.inner.write_at(offset, &data[..len]).await
     }
 
     async fn write_bytes_at(&self, offset: u64, data: Bytes) -> Result<usize> {
@@ -199,6 +208,8 @@ impl VirtualFile for CountingSizeFile {
     }
 
     async fn sync(&self) -> Result<()> {
+        self.sync_calls
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.inner.sync().await
     }
 
@@ -207,10 +218,12 @@ impl VirtualFile for CountingSizeFile {
     }
 
     async fn seek_data(&self, offset: u64) -> Result<Option<u64>> {
+        self.seek_calls.fetch_add(1, AtomicOrdering::Relaxed);
         self.inner.seek_data(offset).await
     }
 
     async fn seek_hole(&self, offset: u64) -> Result<Option<u64>> {
+        self.seek_calls.fetch_add(1, AtomicOrdering::Relaxed);
         self.inner.seek_hole(offset).await
     }
 }
@@ -273,6 +286,107 @@ async fn prepared_log_and_hybrid_uppers_use_compatible_index_offset() {
         let index_file = Arc::new(LocalFile::open_rw(index_path, false).unwrap());
         assert_unsealed_upper_headers_and_reopen(data_file, index_file).await;
     }
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn indexed_sparse_checkpoint_reopens_without_extent_discovery() -> Result<()> {
+    let dir = TempDir::new()?;
+    let data_path = dir.path().join("upper.data");
+    let index_path = dir.path().join("upper.index");
+    crate::helper::prepare_runtime_upper(
+        &data_path,
+        Some(&index_path),
+        16384,
+        crate::config::UpperMode::Sparse,
+    )?;
+    validate_rw_header_pair_paths(&data_path, Some(&index_path), 16384, RwLayout::Sparse)?;
+
+    let data: Arc<dyn VirtualFile> = Arc::new(LocalFile::open_rw(&data_path, false)?);
+    let index: Arc<dyn VirtualFile> = Arc::new(LocalFile::open_rw(&index_path, false)?);
+    let upper = open_file_rw(data.clone(), Some(index.clone())).await?;
+    data.write_at(HEADER_SIZE, &[0xA5; 4096]).await?;
+    checkpoint_sparse_index(&index_path, vec![Segment::new(0, 8)]).await?;
+    drop(upper);
+    let upper = open_file_rw(data.clone(), Some(index.clone())).await?;
+    data.write_at(HEADER_SIZE + 8192, &[0; 4096]).await?;
+    checkpoint_sparse_index(&index_path, vec![Segment::new(16, 8)]).await?;
+    drop(upper);
+    let counted = CountingSizeFile::new(data.clone());
+    let reopened = open_file_rw(counted.clone(), Some(index.clone())).await?;
+    assert_eq!(counted.seek_calls.load(AtomicOrdering::Relaxed), 0);
+    assert_eq!(reopened.read_at(0, 4096).await?.as_ref(), &[0xA5; 4096]);
+    let mappings = reopened.index().read().await.upper.dump();
+    assert_eq!(mappings.len(), 2);
+    assert!(mappings.iter().any(|m| m.offset() == 16 && !m.zeroed));
+    reopened.write_at(4096, &[0x5A; 4096]).await?;
+    drop(reopened);
+    let reopened = open_file_rw(data, Some(index)).await?;
+    assert_eq!(reopened.read_at(4096, 4096).await?.as_ref(), &[0x5A; 4096]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn temporal_checkpoint_bounds_index_history_and_preserves_discard() -> Result<()> {
+    use crate::config::UpperMode;
+    for (mode, trim) in [
+        (UpperMode::LogStructured, false),
+        (UpperMode::HybridLogStructured, false),
+        (UpperMode::HybridLogStructured, true),
+    ] {
+        let dir = TempDir::new()?;
+        let data_path = dir.path().join("upper.data");
+        let index_path = dir.path().join("upper.index");
+        crate::helper::prepare_runtime_upper(&data_path, Some(&index_path), 128 * 1024, mode)?;
+
+        let data = CountingSizeFile::new(Arc::new(LocalFile::open_rw(&data_path, false)?));
+        let index = CountingSizeFile::new(Arc::new(LocalFile::open_rw(&index_path, false)?));
+        let upper = open_file_rw(data.clone(), Some(index.clone())).await?;
+        upper.set_index_group_commit(1024)?;
+        for _ in 0..160 {
+            if trim {
+                upper.discard_range(0, 128 * 1024).await?;
+            }
+            for page in 0..32 {
+                upper.write_at(page * 4096, &[0xA5; 4096]).await?;
+            }
+        }
+        upper.discard_range(31 * 4096, 4096).await?;
+        let data_size = data.size().await?;
+        upper.flush_group_commit().await?;
+        index.write_limit.store(7, AtomicOrdering::Relaxed);
+        upper.flush_for_checkpoint().await?;
+        index.write_limit.store(usize::MAX, AtomicOrdering::Relaxed);
+        assert_eq!(
+            data.size().await?,
+            data_size,
+            "checkpoint must not rewrite data"
+        );
+        assert!(index.size().await? <= HEADER_SIZE + 33 * 16);
+        assert_eq!(data.sync_calls.load(AtomicOrdering::Relaxed), 0);
+        assert_eq!(index.sync_calls.load(AtomicOrdering::Relaxed), 0);
+        drop(upper);
+        let upper = open_file_rw(data.clone(), Some(index.clone())).await?;
+        assert!(upper
+            .index()
+            .read()
+            .await
+            .upper
+            .dump()
+            .iter()
+            .any(|m| m.offset() == 31 * 8 && m.zeroed));
+        assert_eq!(upper.read_at(0, 4096).await?.as_ref(), &[0xA5; 4096]);
+        assert_eq!(upper.read_at(31 * 4096, 4096).await?.as_ref(), &[0; 4096]);
+        upper.write_at(31 * 4096, &[0x5A; 4096]).await?;
+        upper.flush_for_checkpoint().await?;
+        drop(upper);
+        let reopened = open_file_rw(data, Some(index)).await?;
+        assert_eq!(
+            reopened.read_at(31 * 4096, 4096).await?.as_ref(),
+            &[0x5A; 4096]
+        );
+    }
+    Ok(())
 }
 
 // The two log-structured layouts are portable, so they are validated on every
@@ -1119,16 +1233,11 @@ async fn test_backed_zero_survives_rw_reopen_but_not_readonly_export() {
         &[0xAB; 512]
     );
 
-    let exported: Arc<dyn VirtualFile> =
-        Arc::new(LocalFile::new(temp_dir.path().join("zero-export.lsmt")).unwrap());
-    upper
-        .export_upper_as_sealed(CommitArgs::new(exported.clone()))
-        .await
-        .unwrap();
     assert_eq!(upper.index.read().await.upper.dump()[1], zero);
     upper.close_seal().await.unwrap();
 
-    for sealed in [exported, data as Arc<dyn VirtualFile>] {
+    let sealed: Arc<dyn VirtualFile> = data;
+    {
         let trailer = verify_ht(&sealed, true, sealed.size().await.unwrap())
             .await
             .unwrap();
@@ -1380,6 +1489,52 @@ async fn test_hybrid_reopen_preserves_in_place_update() {
         .unwrap();
     let got = reopened.read_at(4096, 4096).await.unwrap();
     assert_eq!(got.as_ref(), second.as_slice());
+}
+
+#[tokio::test]
+async fn test_upper_reopen_repairs_a_torn_index_tail_before_appending() {
+    for hybrid in [false, true] {
+        let temp_dir = TempDir::new().unwrap();
+        let (data, index, upper) = if hybrid {
+            create_hybrid_lsmt_env(&temp_dir, 1024 * 1024).await
+        } else {
+            create_lsmt_env(&temp_dir, 1024 * 1024).await
+        };
+        let first = [0x44; 4096];
+        let second = [0x55; 4096];
+        upper.write_at(0, &first).await.unwrap();
+        drop(upper);
+
+        let whole = index.size().await.unwrap();
+        index.write_at(whole, &[0xff]).await.unwrap();
+        let reopened = open_lsmt_env(data.clone(), index.clone(), vec![])
+            .await
+            .unwrap();
+        assert_eq!(index.size().await.unwrap(), whole);
+        assert_eq!(reopened.read_at(0, first.len()).await.unwrap(), &first[..]);
+        reopened.write_at(4096, &second).await.unwrap();
+        drop(reopened);
+
+        let reopened = open_lsmt_env(data, index, vec![]).await.unwrap();
+        assert_eq!(
+            reopened.read_at(4096, second.len()).await.unwrap(),
+            &second[..]
+        );
+    }
+}
+
+#[tokio::test]
+async fn test_upper_reopen_rejects_an_index_shorter_than_its_header() {
+    let temp_dir = TempDir::new().unwrap();
+    let (data, index, upper) = create_lsmt_env(&temp_dir, 1024 * 1024).await;
+    drop(upper);
+    index.truncate(HEADER_SIZE - 1).await.unwrap();
+
+    let Err(err) = open_lsmt_env(data, index.clone(), vec![]).await else {
+        panic!("an index shorter than its header was accepted");
+    };
+    assert_err_contains(&err, "index file is smaller than its header");
+    assert_eq!(index.size().await.unwrap(), HEADER_SIZE - 1);
 }
 
 #[tokio::test]
@@ -2271,6 +2426,36 @@ async fn test_close_seal_and_reopen_returns_readable_lower() {
 }
 
 #[tokio::test]
+async fn test_close_seal_onto_lowers_keeps_metadata_whole_or_empty() {
+    let vsize = 64 * 1024u64;
+    let lower_dir = TempDir::new().unwrap();
+    let lower: Arc<dyn VirtualFile> =
+        create_sealed_layer(&lower_dir, "lower", vsize, &[(0, 0x11)]).await;
+    let lower_stack = open_files_ro(std::slice::from_ref(&lower)).await.unwrap();
+
+    // Through stack_files the lowers carry their metadata, and so does every
+    // restacked stack: one entry per layer.
+    let stacked_dir = TempDir::new().unwrap();
+    let (_, _, upper) = create_lsmt_env(&stacked_dir, vsize).await;
+    let stacked = stack_files(&upper, &lower_stack, false).await.unwrap();
+    let (restacked, _) = stacked.close_seal_onto_lowers().await.unwrap();
+    assert_eq!(restacked.metadata.len(), restacked.layers.len());
+
+    // Lowers passed to open directly have none. The restacked stack must not
+    // carry the sealed layer's entry alone, or every later restack of it would
+    // keep a partial list.
+    let direct_dir = TempDir::new().unwrap();
+    let (data, index, upper) = create_lsmt_env(&direct_dir, vsize).await;
+    drop(upper);
+    let direct = LSMTFile::open(data, Some(index), lower_stack.index_view(), vec![lower])
+        .await
+        .unwrap();
+    let (restacked, _) = direct.close_seal_onto_lowers().await.unwrap();
+    assert_eq!(restacked.layers.len(), 2);
+    assert!(restacked.metadata.is_empty());
+}
+
+#[tokio::test]
 async fn test_update_vsize_after_write_preserves_close_seal_descriptor() {
     let temp_dir = TempDir::new().unwrap();
     let (f_data, _f_index, lsmt) = create_lsmt_env(&temp_dir, 8 * 1024).await;
@@ -2451,6 +2636,38 @@ async fn test_hybrid_discard_reuse_hot_path_avoids_size_calls() {
     upper.write_at(0, &[0xBB; 4096]).await.unwrap();
     upper.sync().await.unwrap();
     assert_no_size_calls(&data, &index);
+}
+
+#[tokio::test]
+async fn checkpoint_index_flush_allows_reopen_without_disk_sync() {
+    let temp_dir = TempDir::new().unwrap();
+    let (data, index, lsmt) = create_counting_log_lsmt_env(&temp_dir, 1024 * 1024).await;
+    lsmt.set_index_group_commit(size_of::<DiskSegmentMapping>() * 4)
+        .unwrap();
+    lsmt.write_at(0, &[0xE9; 4096]).await.unwrap();
+    lsmt.write_at(4096, &[0xEA; 4096]).await.unwrap();
+
+    lsmt.flush_group_commit().await.unwrap();
+    drop(lsmt);
+    let reopened = open_file_rw(data.clone(), Some(index.clone()))
+        .await
+        .unwrap();
+    assert_eq!(
+        reopened.read_at(0, 4096).await.unwrap().as_ref(),
+        &[0xE9; 4096]
+    );
+    assert_eq!(
+        reopened.read_at(4096, 4096).await.unwrap().as_ref(),
+        &[0xEA; 4096]
+    );
+    assert_eq!(
+        data.sync_calls.load(std::sync::atomic::Ordering::Relaxed),
+        0
+    );
+    assert_eq!(
+        index.sync_calls.load(std::sync::atomic::Ordering::Relaxed),
+        0
+    );
 }
 
 #[tokio::test]
@@ -3390,230 +3607,6 @@ async fn test_stack_files_check_order_detects_uuid_chain_mismatch() {
     assert!(stacked.is_err(), "check_order should reject UUID mismatch");
 }
 
-#[tokio::test]
-async fn test_export_upper_as_sealed() {
-    let temp_dir = TempDir::new().unwrap();
-    let vsize: u64 = 10 * 1024 * 1024;
-
-    // 1. Create and seal a base (lower) layer
-    let (base_data, _base_index, base_lsmt) = create_lsmt_env(&temp_dir, vsize).await;
-    let base_content = vec![0xAAu8; 4096];
-    base_lsmt.write_at(0, &base_content).await.unwrap();
-    base_lsmt.write_at(8192, &base_content).await.unwrap();
-    base_lsmt.close_seal().await.unwrap();
-    drop(base_lsmt);
-
-    // 2. Open base as RO, create upper RW layer, stack them
-    let base_ro = LSMTReadOnlyFile::open(base_data.clone()).await.unwrap();
-
-    let upper_data_path = temp_dir.path().join("upper_data.lsmt");
-    let upper_index_path = temp_dir.path().join("upper_index.lsmt");
-    let upper_data = Arc::new(LocalFile::new(&upper_data_path).unwrap());
-    let upper_index = Arc::new(LocalFile::new(&upper_index_path).unwrap());
-    let upper_rw = LSMTFile::create(upper_data.clone(), Some(upper_index.clone()), vsize, false)
-        .await
-        .unwrap();
-    let stacked = stack_files(&upper_rw, &base_ro, false).await.unwrap();
-
-    // 3. Write dirty blocks to the stacked file
-    let dirty1 = vec![0xBBu8; 4096];
-    stacked.write_at(0, &dirty1).await.unwrap(); // overwrite a base block
-    let dirty2 = vec![0xCCu8; 4096];
-    stacked.write_at(4096, &dirty2).await.unwrap(); // new block (not in base)
-
-    // 4. Call export_upper_as_sealed — writes only upper dirty blocks to a new file
-    let snap_path = temp_dir.path().join("snapshot.lsmt");
-    let snap_file: Arc<dyn VirtualFile> = Arc::new(LocalFile::new(&snap_path).unwrap());
-    let snap_uuid = Uuid::new_v4();
-    stacked
-        .export_upper_as_sealed(CommitArgs {
-            writer: Arc::new(VirtualFileWriter::new(snap_file.clone())),
-            uuid: Some(snap_uuid),
-            parent_uuid: None,
-            user_tag: None,
-            concurrency: 1,
-        })
-        .await
-        .unwrap();
-
-    // 5. Verify snapshot's parent_uuid was auto-set to the base layer's UUID
-    let base_size = base_data.size().await.unwrap();
-    let base_trailer = verify_ht(
-        &(base_data.clone() as Arc<dyn VirtualFile>),
-        true,
-        base_size,
-    )
-    .await
-    .unwrap();
-    let base_uuid = parse_uuid_field(&base_trailer.uuid).unwrap();
-
-    let snap_size = snap_file.size().await.unwrap();
-    let snap_header = verify_ht(
-        &(snap_file.clone() as Arc<dyn VirtualFile>),
-        false,
-        snap_size,
-    )
-    .await
-    .unwrap();
-    let snap_parent_uuid = parse_uuid_field(&snap_header.parent_uuid);
-    assert_eq!(
-        snap_parent_uuid,
-        Some(base_uuid),
-        "snapshot parent_uuid should be auto-set to the base layer's UUID"
-    );
-
-    // 6. Verify snapshot is a valid sealed LSMT
-    let snap_ro = LSMTReadOnlyFile::open(snap_file).await.unwrap();
-
-    // 7. Verify snapshot contains only upper dirty blocks
-    let read0 = snap_ro.read_at(0, 4096).await.unwrap();
-    assert_eq!(
-        &read0[..],
-        &dirty1[..],
-        "snapshot should have dirty1 at offset 0"
-    );
-
-    let read4k = snap_ro.read_at(4096, 4096).await.unwrap();
-    assert_eq!(
-        &read4k[..],
-        &dirty2[..],
-        "snapshot should have dirty2 at offset 4096"
-    );
-
-    // offset 8192 was written only in base, not in upper -> zeros in snapshot
-    let read8k = snap_ro.read_at(8192, 4096).await.unwrap();
-    assert!(
-        read8k.iter().all(|&b| b == 0),
-        "snapshot should have zeros at offset 8192 (base-only data not included)"
-    );
-
-    // 8. Verify the source LSMTFile is NOT sealed — further writes succeed
-    let dirty3 = vec![0xDDu8; 4096];
-    stacked
-        .write_at(12288, &dirty3)
-        .await
-        .expect("source should still accept writes after snapshot_to");
-
-    // 9. Verify source reads correctly (upper takes priority over lower)
-    let read0_src = stacked.read_at(0, 4096).await.unwrap();
-    assert_eq!(
-        &read0_src[..],
-        &dirty1[..],
-        "source should read upper dirty1 at 0"
-    );
-
-    let read8k_src = stacked.read_at(8192, 4096).await.unwrap();
-    assert_eq!(
-        &read8k_src[..],
-        &base_content[..],
-        "source should fall through to base at 8192"
-    );
-
-    // 10. Second snapshot includes ALL accumulated dirty blocks (dirty1 + dirty2 + dirty3)
-    let snap2_path = temp_dir.path().join("snapshot2.lsmt");
-    let snap2_file: Arc<dyn VirtualFile> = Arc::new(LocalFile::new(&snap2_path).unwrap());
-    stacked
-        .export_upper_as_sealed(CommitArgs {
-            writer: Arc::new(VirtualFileWriter::new(snap2_file.clone())),
-            uuid: Some(Uuid::new_v4()),
-            parent_uuid: None,
-            user_tag: None,
-            concurrency: 1,
-        })
-        .await
-        .unwrap();
-
-    let snap2_ro = LSMTReadOnlyFile::open(snap2_file).await.unwrap();
-
-    let read12k_snap2 = snap2_ro.read_at(12288, 4096).await.unwrap();
-    assert_eq!(
-        &read12k_snap2[..],
-        &dirty3[..],
-        "second snapshot must include dirty3"
-    );
-
-    let read0_snap2 = snap2_ro.read_at(0, 4096).await.unwrap();
-    assert_eq!(
-        &read0_snap2[..],
-        &dirty1[..],
-        "second snapshot must still have dirty1"
-    );
-
-    let read4k_snap2 = snap2_ro.read_at(4096, 4096).await.unwrap();
-    assert_eq!(
-        &read4k_snap2[..],
-        &dirty2[..],
-        "second snapshot must still have dirty2"
-    );
-}
-
-#[tokio::test]
-async fn test_export_upper_as_sealed_parent_uuid() {
-    let temp_dir = TempDir::new().unwrap();
-    let vsize: u64 = 10 * 1024 * 1024;
-
-    // 1. Create and seal a base (lower) layer
-    let (base_data, _base_index, base_lsmt) = create_lsmt_env(&temp_dir, vsize).await;
-    let base_content = vec![0xAAu8; 4096];
-    base_lsmt.write_at(0, &base_content).await.unwrap();
-    base_lsmt.write_at(8192, &base_content).await.unwrap();
-    base_lsmt.close_seal().await.unwrap();
-    drop(base_lsmt);
-
-    let mut lower_layers: Vec<Arc<dyn VirtualFile>> = vec![base_data];
-
-    for id in 1..=5 {
-        // 2. Open base as RO, create upper RW layer, stack them
-        let base_ro = open_files_ro(&lower_layers).await.unwrap();
-
-        let upper_data_path = temp_dir.path().join(format!("upper_data{id}.lsmt"));
-        let upper_index_path = temp_dir.path().join(format!("upper_index{id}.lsmt"));
-        let upper_data = Arc::new(LocalFile::new(&upper_data_path).unwrap());
-        let upper_index = Arc::new(LocalFile::new(&upper_index_path).unwrap());
-        let upper_rw =
-            LSMTFile::create(upper_data.clone(), Some(upper_index.clone()), vsize, false)
-                .await
-                .unwrap();
-        let stacked = stack_files(&upper_rw, &base_ro, false).await.unwrap();
-
-        // 3. Write dirty blocks to the stacked file
-        let dirty1 = vec![0xBBu8; 4096];
-        stacked.write_at(2 * id * 4096, &dirty1).await.unwrap(); // overwrite a base block
-        let dirty2 = vec![0xCCu8; 4096];
-        stacked
-            .write_at((2 * id + 1) * 4096, &dirty2)
-            .await
-            .unwrap(); // new block (not in base)
-
-        // 4. Call export_upper_as_sealed — writes only upper dirty blocks to a new file
-        let snap_path = temp_dir.path().join(format!("snapshot{id}.lsmt"));
-        let snap_file: Arc<dyn VirtualFile> = Arc::new(LocalFile::new(&snap_path).unwrap());
-        let snap_uuid = Uuid::new_v4();
-        stacked
-            .export_upper_as_sealed(CommitArgs {
-                writer: Arc::new(VirtualFileWriter::new(snap_file.clone())),
-                uuid: Some(snap_uuid),
-                parent_uuid: None,
-                user_tag: None,
-                concurrency: 1,
-            })
-            .await
-            .unwrap();
-        lower_layers.push(snap_file);
-    }
-
-    let mut headers = vec![];
-    for layer in lower_layers.iter() {
-        let header = verify_ht(layer, true, layer.size().await.unwrap())
-            .await
-            .unwrap();
-        headers.push(header);
-    }
-    for (curr, next) in headers.iter().zip(headers.iter().skip(1)) {
-        assert_eq!(curr.uuid, next.parent_uuid);
-    }
-}
-
 /// Helper: assert read_at and read_at_into return the same data.
 async fn assert_read_at_into_matches(file: &dyn VirtualFile, offset: u64, len: usize) {
     let bytes_result = file.read_at(offset, len).await.expect("read_at failed");
@@ -3786,6 +3779,7 @@ async fn open_mapped_read_stacks(
         merged_ro_index,
         vsize,
         vec![Uuid::nil()],
+        Vec::new(),
         LSMTFileType::ReadOnly,
     );
 
@@ -4086,7 +4080,7 @@ async fn test_direct_io_create_sparse() {
 #[tokio::test]
 async fn dense_export_rewrites_sparse_offsets_without_changing_logical_data() {
     use crate::io::virtual_file::{DigestCompactWriter, DIGEST_COMPACT_WRITER_BUFFER_SIZE};
-    use crate::layer::layer_metadata::should_dense_export_layer;
+    use crate::layer::LayerFile;
 
     let temp = tempfile::tempdir().unwrap();
     let sparse_path = temp.path().join("snapshot.commit");
@@ -4104,7 +4098,10 @@ async fn dense_export_rewrites_sparse_offsets_without_changing_logical_data() {
     sparse.close_seal().await.unwrap();
     drop(sparse);
 
-    assert!(should_dense_export_layer(&sparse_path));
+    assert!(LayerFile::from_path(sparse_path.clone(), None)
+        .await
+        .unwrap()
+        .is_sparse_rw());
 
     let dense_file: Arc<dyn VirtualFile> = Arc::new(LocalFile::new(&dense_path).unwrap());
     let source = LSMTReadOnlyFile::open(Arc::new(LocalFile::open_ro(&sparse_path).unwrap()))
@@ -4145,4 +4142,1020 @@ async fn dense_export_rewrites_sparse_offsets_without_changing_logical_data() {
         .unwrap()
         .iter()
         .all(|b| *b == 0));
+}
+
+#[tokio::test]
+async fn test_virtual_file_writer_uses_write_bytes_at_for_owned_vec_buffers() {
+    use storage_util::CompactWriter;
+
+    struct WriteBytesProbe {
+        write_bytes_calls: AtomicUsize,
+        write_at_calls: AtomicUsize,
+        recorded: TokioMutex<Vec<(u64, Vec<u8>)>>,
+    }
+
+    #[async_trait]
+    impl VirtualFile for WriteBytesProbe {
+        async fn read_at(&self, _offset: u64, _len: usize) -> Result<Bytes> {
+            bail!("write-only")
+        }
+
+        async fn write_at(&self, offset: u64, data: &[u8]) -> Result<usize> {
+            self.write_at_calls.fetch_add(1, AtomicOrdering::SeqCst);
+            self.recorded.lock().await.push((offset, data.to_vec()));
+            Ok(data.len())
+        }
+
+        async fn write_bytes_at(&self, offset: u64, data: Bytes) -> Result<usize> {
+            self.write_bytes_calls.fetch_add(1, AtomicOrdering::SeqCst);
+            self.recorded.lock().await.push((offset, data.to_vec()));
+            Ok(data.len())
+        }
+
+        async fn size(&self) -> Result<u64> {
+            Ok(0)
+        }
+    }
+
+    let probe = Arc::new(WriteBytesProbe {
+        write_bytes_calls: AtomicUsize::new(0),
+        write_at_calls: AtomicUsize::new(0),
+        recorded: TokioMutex::new(Vec::new()),
+    });
+    let writer = VirtualFileWriter::with_buffer_size(probe.clone(), 8192);
+    let mut buf = writer.alloc_buffer().await.unwrap();
+    buf.as_mut().as_mut()[..4096].fill(0xAB);
+    writer.write(buf, 4096, 4096).await.unwrap();
+
+    assert_eq!(probe.write_bytes_calls.load(AtomicOrdering::SeqCst), 1);
+    assert_eq!(probe.write_at_calls.load(AtomicOrdering::SeqCst), 0);
+    let recorded = probe.recorded.lock().await;
+    assert_eq!(recorded.len(), 1);
+    assert_eq!(recorded[0].0, 4096);
+    assert_eq!(recorded[0].1.as_slice(), &[0xAB; 4096]);
+}
+
+async fn create_sealed_test_layer(
+    dir: &std::path::Path,
+    name: &str,
+    vsize: u64,
+    chunk_size: usize,
+    expected: &mut [u8],
+    blocks: impl IntoIterator<Item = (usize, u8)>,
+) -> std::path::PathBuf {
+    let data_path = dir.join(format!("{name}.data"));
+    let idx_path = dir.join(format!("{name}.index"));
+    let rw = create_file_rw(LayerInfo::new(
+        Arc::new(LocalFile::new(&data_path).unwrap()),
+        Some(Arc::new(LocalFile::new(&idx_path).unwrap())),
+        vsize,
+    ))
+    .await
+    .unwrap();
+    for (blk, fill) in blocks {
+        let payload = vec![fill; chunk_size];
+        let off = blk * chunk_size;
+        rw.write_at(off as u64, &payload).await.unwrap();
+        expected[off..off + chunk_size].copy_from_slice(&payload);
+    }
+    rw.close_seal().await.unwrap();
+    data_path
+}
+
+async fn assert_compacted_file_matches(out_path: &std::path::Path, expected: &[u8], context: &str) {
+    let compacted = LSMTReadOnlyFile::open(Arc::new(LocalFile::open_ro(out_path).unwrap()))
+        .await
+        .unwrap();
+    let actual = compacted.read_at(0, expected.len()).await.unwrap();
+    assert_eq!(actual.as_ref(), expected, "mismatch for {context}");
+}
+
+#[tokio::test]
+async fn test_compact_to_local_files_parallel_preserves_multichunk_data() {
+    let temp = TempDir::new().unwrap();
+    let chunk_size = 64 * 1024usize;
+    let total_blocks = 40usize; // 2.5 MiB spanning multiple 1 MiB and 256 KiB chunks
+    let vsize = (total_blocks * chunk_size) as u64;
+    let mut expected = vec![0u8; vsize as usize];
+    let mut layer_files: Vec<Arc<dyn VirtualFile>> = Vec::new();
+
+    for layer_idx in 0..4usize {
+        let blocks = (0..total_blocks)
+            .filter(|blk| blk % 4 == layer_idx || (layer_idx == 3 && blk % 7 == 0))
+            .map(|blk| (blk, ((layer_idx * 37 + blk) & 0xff) as u8));
+        let data_path = create_sealed_test_layer(
+            temp.path(),
+            &format!("src-{layer_idx}"),
+            vsize,
+            chunk_size,
+            &mut expected,
+            blocks,
+        )
+        .await;
+        layer_files.push(Arc::new(LocalFile::open_ro(&data_path).unwrap()));
+    }
+
+    for (name, buf_size) in [
+        ("default-256k", None),
+        ("custom-1m", Some(1024 * 1024usize)),
+        ("small-64k", Some(64 * 1024usize)),
+    ] {
+        let out_path = temp.path().join(format!("compacted-{name}.commit"));
+        let out_file: Arc<dyn VirtualFile> = Arc::new(LocalFile::new(&out_path).unwrap());
+        let mut args = match buf_size {
+            None => CommitArgs::new(out_file),
+            Some(size) => CommitArgs::from_writer(Arc::new(VirtualFileWriter::with_buffer_size(
+                out_file, size,
+            ))),
+        };
+        args.uuid = Some(Uuid::new_v4());
+        args.concurrency = 32;
+
+        merge_files_ro(&layer_files, args).await.unwrap();
+        assert_compacted_file_matches(&out_path, &expected, name).await;
+    }
+}
+
+#[tokio::test]
+async fn test_virtual_file_writer_orders_small_buffered_local_writes() {
+    use storage_util::CompactWriter;
+
+    struct DummyRemoteFile;
+
+    #[async_trait]
+    impl VirtualFile for DummyRemoteFile {
+        async fn read_at(&self, _offset: u64, _len: usize) -> Result<Bytes> {
+            bail!("write-only")
+        }
+
+        async fn write_at(&self, _offset: u64, data: &[u8]) -> Result<usize> {
+            Ok(data.len())
+        }
+
+        async fn size(&self) -> Result<u64> {
+            Ok(0)
+        }
+    }
+
+    let temp = TempDir::new().unwrap();
+    let local: Arc<dyn VirtualFile> =
+        Arc::new(LocalFile::new(temp.path().join("out.commit")).unwrap());
+    let default_writer = VirtualFileWriter::new(local.clone());
+    assert_eq!(default_writer.buffer_size(), 32 * 1024);
+    assert!(default_writer.requires_ordered_writes());
+
+    let compact_args = CommitArgs::new(local.clone());
+    assert_eq!(compact_args.writer.buffer_size(), 256 * 1024);
+    assert!(compact_args.writer.requires_ordered_writes());
+
+    let large_writer = VirtualFileWriter::with_buffer_size(local, 1024 * 1024);
+    assert!(!large_writer.requires_ordered_writes());
+
+    let remote_writer = VirtualFileWriter::new(Arc::new(DummyRemoteFile));
+    assert_eq!(remote_writer.buffer_size(), 32 * 1024);
+    assert!(!remote_writer.requires_ordered_writes());
+
+    let remote_compact_args = CommitArgs::new(Arc::new(DummyRemoteFile));
+    assert_eq!(remote_compact_args.writer.buffer_size(), 32 * 1024);
+    assert!(!remote_compact_args.writer.requires_ordered_writes());
+}
+
+#[tokio::test]
+async fn test_compact_to_unwraps_tar_and_switch_local_layers() {
+    use crate::backend::switch::new_switch_file;
+    use crate::backend::tar::{new_tar_file_adaptor, new_tar_file_create};
+    use crate::lsmt::file::helper::resolve_local_compact_layer;
+
+    async fn wrap_tar(src: &std::path::Path, tar_path: &std::path::Path) -> Arc<dyn VirtualFile> {
+        let raw_bytes = std::fs::read(src).unwrap();
+        let tar_backing: Arc<dyn VirtualFile> = Arc::new(LocalFile::new(tar_path).unwrap());
+        let tar_writer = new_tar_file_create(tar_backing).await.unwrap();
+        tar_writer.write_at(0, &raw_bytes).await.unwrap();
+        tar_writer.close().await.unwrap();
+        new_tar_file_adaptor(Arc::new(LocalFile::open_ro(tar_path).unwrap()))
+            .await
+            .unwrap()
+    }
+
+    let temp = TempDir::new().unwrap();
+    let chunk_size = 64 * 1024usize;
+    let total_blocks = 24usize; // 1.5 MiB spanning multiple 256 KiB chunks
+    let vsize = (total_blocks * chunk_size) as u64;
+    let mut expected = vec![0u8; vsize as usize];
+    let mut wrapped_layers: Vec<Arc<dyn VirtualFile>> = Vec::new();
+
+    for layer_idx in 0..4usize {
+        let blocks = (0..total_blocks)
+            .filter(|blk| blk % 4 == layer_idx || (layer_idx == 3 && blk % 5 == 0))
+            .map(|blk| (blk, ((layer_idx * 53 + blk) & 0xff) as u8));
+        let data_path = create_sealed_test_layer(
+            temp.path(),
+            &format!("src-{layer_idx}"),
+            vsize,
+            chunk_size,
+            &mut expected,
+            blocks,
+        )
+        .await;
+
+        let wrapped: Arc<dyn VirtualFile> = match layer_idx {
+            0 => Arc::new(LocalFile::open_ro(&data_path).unwrap()),
+            1 => wrap_tar(&data_path, &temp.path().join("src-1.tar")).await,
+            2 => {
+                let local: Arc<dyn VirtualFile> = Arc::new(LocalFile::open_ro(&data_path).unwrap());
+                new_switch_file(local, true, None).await.unwrap()
+            }
+            // Exact ImageFile::open_ro_file stack: SwitchFile(TarFile(LocalFile))
+            _ => {
+                let tar = wrap_tar(&data_path, &temp.path().join("src-3.tar")).await;
+                new_switch_file(tar, true, None).await.unwrap()
+            }
+        };
+
+        assert!(
+            resolve_local_compact_layer(&wrapped).await.is_some(),
+            "layer {layer_idx} should unwrap to a LocalCompactLayer"
+        );
+        wrapped_layers.push(wrapped);
+    }
+
+    let out_path = temp.path().join("compacted-wrapped.commit");
+    let mut args = CommitArgs::new(Arc::new(LocalFile::new(&out_path).unwrap()));
+    args.uuid = Some(Uuid::new_v4());
+    args.concurrency = 32;
+
+    merge_files_ro(&wrapped_layers, args).await.unwrap();
+    assert_compacted_file_matches(&out_path, &expected, "wrapped-layers").await;
+}
+
+#[tokio::test]
+async fn test_compact_to_mixed_local_and_async_layers_caps_local_reads() {
+    use crate::lsmt::file::helper::{LOCAL_COMPACT_READ_HOOK, MAX_LOCAL_COMPACT_READ_CONCURRENCY};
+    use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+    use std::time::Duration;
+
+    struct OpaqueAsyncFile {
+        inner: Arc<dyn VirtualFile>,
+        read_calls: Arc<AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl VirtualFile for OpaqueAsyncFile {
+        async fn read_at(&self, offset: u64, len: usize) -> Result<Bytes> {
+            self.read_calls.fetch_add(1, AtomicOrdering::AcqRel);
+            self.inner.read_at(offset, len).await
+        }
+
+        async fn read_at_into(&self, offset: u64, dst: &mut [u8]) -> Result<usize> {
+            self.read_calls.fetch_add(1, AtomicOrdering::AcqRel);
+            self.inner.read_at_into(offset, dst).await
+        }
+
+        async fn write_at(&self, offset: u64, data: &[u8]) -> Result<usize> {
+            self.inner.write_at(offset, data).await
+        }
+
+        async fn size(&self) -> Result<u64> {
+            self.inner.size().await
+        }
+    }
+
+    struct ResetHook;
+    impl Drop for ResetHook {
+        fn drop(&mut self) {
+            if let Some(slot) = LOCAL_COMPACT_READ_HOOK.get() {
+                *slot.lock().unwrap() = None;
+            }
+        }
+    }
+
+    let temp = TempDir::new().unwrap();
+    let chunk_size = 256 * 1024usize;
+    let local_chunks = 24usize; // > MAX_LOCAL_COMPACT_READ_CONCURRENCY (16)
+    let async_chunks = 4usize;
+    let total_chunks = local_chunks + async_chunks;
+    let vsize = (total_chunks * chunk_size) as u64;
+    let mut expected = vec![0u8; vsize as usize];
+
+    let local_path = create_sealed_test_layer(
+        temp.path(),
+        "mixed-local",
+        vsize,
+        chunk_size,
+        &mut expected,
+        (0..local_chunks).map(|i| (i, ((i * 17 + 3) & 0xff) as u8)),
+    )
+    .await;
+    let async_path = create_sealed_test_layer(
+        temp.path(),
+        "mixed-async",
+        vsize,
+        chunk_size,
+        &mut expected,
+        (local_chunks..total_chunks).map(|i| (i, ((i * 29 + 11) & 0xff) as u8)),
+    )
+    .await;
+
+    let opaque_reads = Arc::new(AtomicUsize::new(0));
+    let layers: Vec<Arc<dyn VirtualFile>> = vec![
+        Arc::new(LocalFile::open_ro(&local_path).unwrap()),
+        Arc::new(OpaqueAsyncFile {
+            inner: Arc::new(LocalFile::open_ro(&async_path).unwrap()),
+            read_calls: Arc::clone(&opaque_reads),
+        }),
+    ];
+
+    let dir_prefix = temp.path().to_path_buf();
+    let (calls, active, peak) = (
+        Arc::new(AtomicUsize::new(0)),
+        Arc::new(AtomicUsize::new(0)),
+        Arc::new(AtomicUsize::new(0)),
+    );
+    let (c, a, p) = (Arc::clone(&calls), Arc::clone(&active), Arc::clone(&peak));
+    *LOCAL_COMPACT_READ_HOOK
+        .get_or_init(|| std::sync::Mutex::new(None))
+        .lock()
+        .unwrap() = Some(Arc::new(move |path, enter| {
+        if !path.starts_with(&dir_prefix) {
+            return;
+        }
+        if enter {
+            c.fetch_add(1, AtomicOrdering::AcqRel);
+            let cur = a.fetch_add(1, AtomicOrdering::AcqRel) + 1;
+            p.fetch_max(cur, AtomicOrdering::AcqRel);
+            std::thread::sleep(Duration::from_millis(20));
+        } else {
+            a.fetch_sub(1, AtomicOrdering::AcqRel);
+        }
+    }));
+    let _reset = ResetHook;
+
+    let out_path = temp.path().join("compacted-mixed.commit");
+    let mut args = CommitArgs::new(Arc::new(LocalFile::new(&out_path).unwrap()));
+    args.uuid = Some(Uuid::new_v4());
+    args.concurrency = 32;
+
+    merge_files_ro(&layers, args).await.unwrap();
+
+    assert_eq!(calls.load(AtomicOrdering::Acquire), local_chunks);
+    let observed_peak = peak.load(AtomicOrdering::Acquire);
+    assert!(
+        observed_peak > 1 && observed_peak <= MAX_LOCAL_COMPACT_READ_CONCURRENCY,
+        "mixed-stack local blocking reads must run in parallel and stay <= {MAX_LOCAL_COMPACT_READ_CONCURRENCY} (observed peak={observed_peak})"
+    );
+    assert!(opaque_reads.load(AtomicOrdering::Acquire) >= async_chunks);
+    assert_compacted_file_matches(&out_path, &expected, "mixed-layers").await;
+}
+
+#[tokio::test]
+async fn test_compact_to_reads_a_blocking_source_on_several_threads() {
+    use crate::io::virtual_file::BlockingRead;
+    use std::sync::{Condvar, Mutex as StdMutex};
+    use std::time::Duration;
+
+    const MIB: usize = 1024 * 1024;
+
+    /// A raw source that serves its bytes only through the blocking read.
+    struct BlockingOnlySource {
+        data: Vec<u8>,
+        reads_started: StdMutex<usize>,
+        read_started: Condvar,
+    }
+
+    impl BlockingRead for BlockingOnlySource {
+        fn read_at_into_sync(&self, offset: u64, dst: &mut [u8]) -> Result<usize> {
+            let mut reads_started = self.reads_started.lock().unwrap();
+            *reads_started += 1;
+            self.read_started.notify_all();
+            // The first read waits for a second one to start. Reads on one
+            // thread never overlap, so there the wait runs out.
+            let (reads_started, wait) = self
+                .read_started
+                .wait_timeout_while(reads_started, Duration::from_secs(30), |started| {
+                    *started < 2
+                })
+                .unwrap();
+            ensure!(!wait.timed_out(), "no second read started during the first");
+            drop(reads_started);
+
+            let start = offset as usize;
+            dst.copy_from_slice(&self.data[start..start + dst.len()]);
+            Ok(dst.len())
+        }
+    }
+
+    #[async_trait]
+    impl VirtualFile for BlockingOnlySource {
+        async fn read_at(&self, _offset: u64, _len: usize) -> Result<Bytes> {
+            bail!("compact_to must not use the async read of a blocking source")
+        }
+
+        async fn write_at(&self, _offset: u64, _data: &[u8]) -> Result<usize> {
+            bail!("BlockingOnlySource does not support write_at")
+        }
+
+        async fn size(&self) -> Result<u64> {
+            Ok(self.data.len() as u64)
+        }
+
+        fn into_blocking_read(self: Arc<Self>) -> Option<Arc<dyn BlockingRead>> {
+            Some(self)
+        }
+    }
+
+    // Each page holds its own byte, with a period of 251 pages, so the two
+    // halves of the source differ.
+    let data: Vec<u8> = (0..2 * MIB).map(|i| (i / 4096 % 251) as u8 + 1).collect();
+    // The two halves of the source land in the image in the other order, with
+    // a hole between them, as dirty memory ranges do.
+    let vsize = 3 * MIB;
+    let mut expected = vec![0u8; vsize];
+    expected[..MIB].copy_from_slice(&data[MIB..]);
+    expected[2 * MIB..].copy_from_slice(&data[..MIB]);
+    let sectors = |bytes: usize| (bytes / 512) as u64;
+    let mappings = [
+        SegmentMapping::new(0, sectors(MIB) as u32, sectors(MIB), false, 0),
+        SegmentMapping::new(sectors(2 * MIB), sectors(MIB) as u32, 0, false, 0),
+    ];
+
+    let source: Arc<dyn VirtualFile> = Arc::new(BlockingOnlySource {
+        data,
+        reads_started: StdMutex::new(0),
+        read_started: Condvar::new(),
+    });
+    let temp = TempDir::new().unwrap();
+    let out_path = temp.path().join("compacted-blocking-source.commit");
+    let mut args = CommitArgs::new(Arc::new(LocalFile::new(&out_path).unwrap()));
+    args.concurrency = 2;
+
+    compact_to(&[source], &mappings, vsize as u64, args)
+        .await
+        .unwrap();
+
+    assert_compacted_file_matches(&out_path, &expected, "blocking-source").await;
+}
+
+#[test]
+fn test_compact_to_ordered_local_writes_succeed_with_single_blocking_thread() {
+    use std::time::Duration;
+
+    tokio::runtime::Builder::new_current_thread()
+        .max_blocking_threads(1)
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(async {
+            let temp = TempDir::new().unwrap();
+            let (chunk_size, total_chunks) = (256 * 1024usize, 8usize);
+            let vsize = (total_chunks * chunk_size) as u64;
+            let mut expected = vec![0u8; vsize as usize];
+            let mut layers: Vec<Arc<dyn VirtualFile>> = Vec::new();
+            for layer_idx in 0..2usize {
+                let data_path = create_sealed_test_layer(
+                    temp.path(),
+                    &format!("single-pool-{layer_idx}"),
+                    vsize,
+                    chunk_size,
+                    &mut expected,
+                    (0..total_chunks)
+                        .filter(|i| i % 2 == layer_idx)
+                        .map(|i| (i, ((layer_idx * 41 + i * 7 + 5) & 0xff) as u8)),
+                )
+                .await;
+                layers.push(Arc::new(LocalFile::open_ro(&data_path).unwrap()));
+            }
+            let out_path = temp.path().join("compacted-single-pool.commit");
+            let mut args = CommitArgs::new(Arc::new(LocalFile::new(&out_path).unwrap()));
+            args.uuid = Some(Uuid::new_v4());
+            args.concurrency = 16;
+
+            tokio::time::timeout(Duration::from_secs(5), merge_files_ro(&layers, args))
+                .await
+                .expect("compaction deadlocked with max_blocking_threads(1)")
+                .unwrap();
+            assert_compacted_file_matches(&out_path, &expected, "single-blocking-thread").await;
+        });
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_compact_to_ordered_local_write_cancellation_stops_queued_chunks() {
+    use crate::lsmt::file::helper::{OrderedWriteEvent, ORDERED_LOCAL_WRITE_HOOK};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering as AtomicOrdering};
+    use std::time::Duration;
+
+    struct ResetWriteHook;
+    impl Drop for ResetWriteHook {
+        fn drop(&mut self) {
+            if let Some(slot) = ORDERED_LOCAL_WRITE_HOOK.get() {
+                *slot.lock().unwrap() = None;
+            }
+        }
+    }
+
+    let temp = TempDir::new().unwrap();
+    let (chunk_size, total_chunks) = (256 * 1024usize, 24usize);
+    let vsize = (total_chunks * chunk_size) as u64;
+    let mut expected = vec![0u8; vsize as usize];
+    let src_path = create_sealed_test_layer(
+        temp.path(),
+        "cancel-src",
+        vsize,
+        chunk_size,
+        &mut expected,
+        (0..total_chunks).map(|i| (i, ((i * 19 + 7) & 0xff) as u8)),
+    )
+    .await;
+    let layers: Vec<Arc<dyn VirtualFile>> = vec![Arc::new(LocalFile::open_ro(&src_path).unwrap())];
+    let out_path = temp.path().join("compacted-cancel.commit");
+    let expected_out = out_path.clone();
+
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let queued = Arc::new(tokio::sync::Notify::new());
+    let exited = Arc::new(tokio::sync::Notify::new());
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let release_rx = std::sync::Mutex::new(release_rx);
+    let (enqueued, paused, cancelled, after_cancel) = (
+        Arc::new(AtomicUsize::new(0)),
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(AtomicUsize::new(0)),
+    );
+    let (en, qu, ex, eq, pa, ca, ac) = (
+        Arc::clone(&entered),
+        Arc::clone(&queued),
+        Arc::clone(&exited),
+        Arc::clone(&enqueued),
+        Arc::clone(&paused),
+        Arc::clone(&cancelled),
+        Arc::clone(&after_cancel),
+    );
+    *ORDERED_LOCAL_WRITE_HOOK
+        .get_or_init(|| std::sync::Mutex::new(None))
+        .lock()
+        .unwrap() = Some(Arc::new(move |path, event| {
+        if path != expected_out {
+            return;
+        }
+        match event {
+            OrderedWriteEvent::Enqueued => {
+                if eq.fetch_add(1, AtomicOrdering::AcqRel) + 1 == 2 {
+                    qu.notify_one();
+                }
+            }
+            OrderedWriteEvent::Written => {
+                if ca.load(AtomicOrdering::Acquire) {
+                    ac.fetch_add(1, AtomicOrdering::AcqRel);
+                } else if !pa.swap(true, AtomicOrdering::AcqRel) {
+                    en.notify_one();
+                    let _ = release_rx.lock().unwrap().recv();
+                }
+            }
+            OrderedWriteEvent::Exited => ex.notify_one(),
+        }
+    }));
+    let _reset = ResetWriteHook;
+
+    let mut args = CommitArgs::new(Arc::new(LocalFile::new(&out_path).unwrap()));
+    args.uuid = Some(Uuid::new_v4());
+    args.concurrency = 16;
+
+    let compact_task = tokio::spawn(async move { merge_files_ro(&layers, args).await });
+    tokio::time::timeout(Duration::from_secs(5), entered.notified())
+        .await
+        .expect("timed out waiting for ordered write thread");
+    tokio::time::timeout(Duration::from_secs(5), queued.notified())
+        .await
+        .expect("timed out waiting for queued chunk before cancellation");
+
+    compact_task.abort();
+    assert!(
+        compact_task.await.unwrap_err().is_cancelled(),
+        "aborted compaction task must report cancellation"
+    );
+    cancelled.store(true, AtomicOrdering::Release);
+    let _ = release_tx.send(());
+
+    tokio::time::timeout(Duration::from_secs(5), exited.notified())
+        .await
+        .expect("timed out waiting for ordered write thread to exit");
+    assert!(paused.load(AtomicOrdering::Acquire));
+    assert!(enqueued.load(AtomicOrdering::Acquire) >= 2);
+    assert_eq!(after_cancel.load(AtomicOrdering::Acquire), 0);
+    assert!(std::fs::metadata(&out_path).unwrap().len() < vsize);
+}
+
+#[tokio::test]
+async fn test_readonly_read_coalesces_physically_contiguous_same_layer_segments() {
+    struct CountingMemFile {
+        data: Vec<u8>,
+        read_calls: std::sync::atomic::AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl VirtualFile for CountingMemFile {
+        async fn read_at(&self, offset: u64, len: usize) -> anyhow::Result<Bytes> {
+            let mut dst = vec![0u8; len];
+            let n = self.read_at_into(offset, &mut dst).await?;
+            dst.truncate(n);
+            Ok(Bytes::from(dst))
+        }
+
+        async fn read_at_into(&self, offset: u64, dst: &mut [u8]) -> anyhow::Result<usize> {
+            self.read_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let start = offset as usize;
+            let end = (start + dst.len()).min(self.data.len());
+            let n = end.saturating_sub(start);
+            dst[..n].copy_from_slice(&self.data[start..start + n]);
+            Ok(n)
+        }
+
+        async fn write_at(&self, _offset: u64, _data: &[u8]) -> anyhow::Result<usize> {
+            anyhow::bail!("read-only")
+        }
+
+        async fn size(&self) -> anyhow::Result<u64> {
+            Ok(self.data.len() as u64)
+        }
+    }
+
+    let mut backing = vec![0u8; 32 * 1024];
+    for (idx, chunk) in backing.chunks_mut(4096).enumerate() {
+        chunk.fill((idx as u8).wrapping_add(0x10));
+    }
+    let layer = Arc::new(CountingMemFile {
+        data: backing.clone(),
+        read_calls: std::sync::atomic::AtomicUsize::new(0),
+    });
+
+    // Four logically and physically contiguous 4 KiB segments on layer 0.
+    let mappings = vec![
+        SegmentMapping::new(0, 8, 8, false, 0),
+        SegmentMapping::new(8, 8, 16, false, 0),
+        SegmentMapping::new(16, 8, 24, false, 0),
+        SegmentMapping::new(24, 8, 32, false, 0),
+    ];
+    let ro = LSMTReadOnlyFile::from_merged_layers(
+        vec![layer.clone()],
+        Arc::new(ReadOnlyIndex::new(mappings)),
+        16 * 1024,
+        vec![Uuid::nil()],
+        Vec::new(),
+        LSMTFileType::ReadOnly,
+    );
+
+    let mut out = vec![0u8; 16 * 1024];
+    let n = ro.read_at_into(0, &mut out).await.unwrap();
+    assert_eq!(n, 16 * 1024);
+    assert_eq!(out, backing[4096..20480]);
+    assert_eq!(
+        layer.read_calls.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "physically contiguous same-layer segments should coalesce into a single read"
+    );
+}
+
+#[tokio::test]
+async fn test_readonly_read_executes_disjoint_segments_concurrently_with_holes_and_zeros() {
+    struct BarrierMemFile {
+        fill: u8,
+        barrier: Arc<tokio::sync::Barrier>,
+    }
+
+    #[async_trait::async_trait]
+    impl VirtualFile for BarrierMemFile {
+        async fn read_at(&self, offset: u64, len: usize) -> anyhow::Result<Bytes> {
+            let mut dst = vec![0u8; len];
+            let n = self.read_at_into(offset, &mut dst).await?;
+            dst.truncate(n);
+            Ok(Bytes::from(dst))
+        }
+
+        async fn read_at_into(&self, _offset: u64, dst: &mut [u8]) -> anyhow::Result<usize> {
+            // Sequential execution across layers would deadlock on this 2-party barrier.
+            tokio::time::timeout(std::time::Duration::from_secs(2), self.barrier.wait())
+                .await
+                .map_err(|_| anyhow::anyhow!("timed out waiting for concurrent segment read"))?;
+            dst.fill(self.fill);
+            Ok(dst.len())
+        }
+
+        async fn write_at(&self, _offset: u64, _data: &[u8]) -> anyhow::Result<usize> {
+            anyhow::bail!("read-only")
+        }
+
+        async fn size(&self) -> anyhow::Result<u64> {
+            Ok(64 * 1024)
+        }
+    }
+
+    let barrier = Arc::new(tokio::sync::Barrier::new(2));
+    let layer0: Arc<dyn VirtualFile> = Arc::new(BarrierMemFile {
+        fill: 0xAA,
+        barrier: barrier.clone(),
+    });
+    let layer1: Arc<dyn VirtualFile> = Arc::new(BarrierMemFile {
+        fill: 0xBB,
+        barrier,
+    });
+
+    // Layout across 20 KiB:
+    //   [0..4K)   layer 0 (0xAA)
+    //   [4K..8K)  logical hole (0x00)
+    //   [8K..12K) zeroed mapping (0x00)
+    //   [12K..16K) layer 1 (0xBB)
+    //   [16K..20K) trailing hole (0x00)
+    let mappings = vec![
+        SegmentMapping::new(0, 8, 0, false, 0),
+        SegmentMapping::new(16, 8, NO_PHYSICAL_OFFSET, true, 0),
+        SegmentMapping::new(24, 8, 8, false, 1),
+    ];
+    let ro = LSMTReadOnlyFile::from_merged_layers(
+        vec![layer0, layer1],
+        Arc::new(ReadOnlyIndex::new(mappings)),
+        20 * 1024,
+        vec![Uuid::nil(), Uuid::nil()],
+        Vec::new(),
+        LSMTFileType::ReadOnly,
+    );
+
+    let mut out = vec![0xFFu8; 20 * 1024];
+    let n = ro.read_at_into(0, &mut out).await.unwrap();
+    assert_eq!(n, 20 * 1024);
+    assert_eq!(&out[0..4096], &[0xAA; 4096]);
+    assert_eq!(&out[4096..8192], &[0x00; 4096]);
+    assert_eq!(&out[8192..12288], &[0x00; 4096]);
+    assert_eq!(&out[12288..16384], &[0xBB; 4096]);
+    assert_eq!(&out[16384..20480], &[0x00; 4096]);
+}
+
+#[tokio::test]
+async fn test_readonly_read_waits_for_all_inflight_segments_before_returning_error() {
+    struct ErrorAndDelayedFile {
+        fail: bool,
+        completed: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    #[async_trait::async_trait]
+    impl VirtualFile for ErrorAndDelayedFile {
+        async fn read_at(&self, offset: u64, len: usize) -> anyhow::Result<Bytes> {
+            let mut dst = vec![0u8; len];
+            let n = self.read_at_into(offset, &mut dst).await?;
+            dst.truncate(n);
+            Ok(Bytes::from(dst))
+        }
+
+        async fn read_at_into(&self, _offset: u64, dst: &mut [u8]) -> anyhow::Result<usize> {
+            if self.fail {
+                anyhow::bail!("injected segment read error");
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            dst.fill(0x5A);
+            self.completed
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            Ok(dst.len())
+        }
+
+        async fn write_at(&self, _offset: u64, _data: &[u8]) -> anyhow::Result<usize> {
+            anyhow::bail!("read-only")
+        }
+
+        async fn size(&self) -> anyhow::Result<u64> {
+            Ok(64 * 1024)
+        }
+    }
+
+    let sibling_completed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let failing_layer: Arc<dyn VirtualFile> = Arc::new(ErrorAndDelayedFile {
+        fail: true,
+        completed: sibling_completed.clone(),
+    });
+    let delayed_layer: Arc<dyn VirtualFile> = Arc::new(ErrorAndDelayedFile {
+        fail: false,
+        completed: sibling_completed.clone(),
+    });
+
+    let mappings = vec![
+        SegmentMapping::new(0, 8, 0, false, 0),
+        SegmentMapping::new(8, 8, 0, false, 1),
+    ];
+    let ro = LSMTReadOnlyFile::from_merged_layers(
+        vec![failing_layer, delayed_layer],
+        Arc::new(ReadOnlyIndex::new(mappings)),
+        8192,
+        vec![Uuid::nil(), Uuid::nil()],
+        Vec::new(),
+        LSMTFileType::ReadOnly,
+    );
+
+    let mut out = vec![0u8; 8192];
+    let err = ro.read_at_into(0, &mut out).await.unwrap_err();
+    assert!(
+        err.to_string().contains("injected segment read error"),
+        "unexpected error: {err:#}"
+    );
+    assert!(
+        sibling_completed.load(std::sync::atomic::Ordering::SeqCst),
+        "sibling read must finish before read_at_into returns an error"
+    );
+}
+
+#[tokio::test]
+async fn test_readonly_read_caps_in_flight_segment_concurrency() {
+    struct InflightTrackingFile {
+        current: Arc<std::sync::atomic::AtomicUsize>,
+        peak: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    #[async_trait::async_trait]
+    impl VirtualFile for InflightTrackingFile {
+        async fn read_at(&self, offset: u64, len: usize) -> anyhow::Result<Bytes> {
+            let mut dst = vec![0u8; len];
+            let n = self.read_at_into(offset, &mut dst).await?;
+            dst.truncate(n);
+            Ok(Bytes::from(dst))
+        }
+
+        async fn read_at_into(&self, offset: u64, dst: &mut [u8]) -> anyhow::Result<usize> {
+            let active = self
+                .current
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                + 1;
+            self.peak
+                .fetch_max(active, std::sync::atomic::Ordering::SeqCst);
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            dst.fill(((offset / 4096) & 0xff) as u8);
+            self.current
+                .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(dst.len())
+        }
+
+        async fn write_at(&self, _offset: u64, _data: &[u8]) -> anyhow::Result<usize> {
+            anyhow::bail!("read-only")
+        }
+
+        async fn size(&self) -> anyhow::Result<u64> {
+            Ok(4 * 1024 * 1024)
+        }
+    }
+
+    let current = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let peak = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let layer: Arc<dyn VirtualFile> = Arc::new(InflightTrackingFile {
+        current: current.clone(),
+        peak: peak.clone(),
+    });
+
+    // 69 non-contiguous 4 KiB segments (8 full batches of 8 + 5 remainder)
+    // using reversed physical offsets so they cannot coalesce.
+    let seg_count = 69usize;
+    let mappings: Vec<SegmentMapping> = (0..seg_count)
+        .map(|i| {
+            let logical_blk = (i * 8) as u64;
+            let phys_blk = ((seg_count - i) * 16) as u64;
+            SegmentMapping::new(logical_blk, 8, phys_blk, false, 0)
+        })
+        .collect();
+    let total_bytes = seg_count * 4096;
+    let ro = LSMTReadOnlyFile::from_merged_layers(
+        vec![layer],
+        Arc::new(ReadOnlyIndex::new(mappings)),
+        total_bytes as u64,
+        vec![Uuid::nil()],
+        Vec::new(),
+        LSMTFileType::ReadOnly,
+    );
+
+    let mut out = vec![0u8; total_bytes];
+    let n = ro.read_at_into(0, &mut out).await.unwrap();
+    assert_eq!(n, total_bytes);
+    for i in 0..seg_count {
+        let expected = (((seg_count - i) * 2) & 0xff) as u8;
+        assert_eq!(&out[i * 4096..(i + 1) * 4096], &[expected; 4096]);
+    }
+    let observed_peak = peak.load(std::sync::atomic::Ordering::SeqCst);
+    assert!(
+        observed_peak >= 2,
+        "expected concurrent reads within a batch, peak={observed_peak}"
+    );
+    assert!(
+        observed_peak <= 8,
+        "in-flight segment reads exceeded cap: peak={observed_peak}"
+    );
+    assert_eq!(current.load(std::sync::atomic::Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn test_hybrid_disjoint_writes_run_concurrently_without_index_lock() {
+    let temp_dir = TempDir::new().unwrap();
+    let (data_file, _index_file, lsmt) =
+        create_blocking_hybrid_lsmt_env(&temp_dir, 1024 * 1024, 2).await;
+    let lsmt = Arc::new(lsmt);
+
+    let first_writer = lsmt.clone();
+    let first_task = tokio::spawn(async move {
+        first_writer.write_at(0, &[0xA1; 4096]).await.unwrap();
+    });
+    data_file.wait_for_blocked_write().await;
+
+    let second_writer = lsmt.clone();
+    tokio::time::timeout(std::time::Duration::from_secs(2), async move {
+        second_writer.write_at(4096, &[0xB2; 4096]).await.unwrap();
+    })
+    .await
+    .expect("disjoint hybrid write should not wait for blocked sibling write");
+
+    data_file.release_blocked_write();
+    first_task.await.unwrap();
+
+    assert_eq!(lsmt.read_at(0, 4096).await.unwrap().as_ref(), &[0xA1; 4096]);
+    assert_eq!(
+        lsmt.read_at(4096, 4096).await.unwrap().as_ref(),
+        &[0xB2; 4096]
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn test_hybrid_direct_io_prealloc_reopen_and_close_seal() {
+    let temp_dir = TempDir::new().unwrap();
+    let data_path = temp_dir.path().join("prealloc-hybrid.data");
+    let index_path = temp_dir.path().join("prealloc-hybrid.index");
+    let prealloc_chunk = 1024 * 1024;
+
+    {
+        let data_file = Arc::new(
+            LocalFile::builder()
+                .direct_io(true)
+                .truncate(true)
+                .open(&data_path)
+                .unwrap(),
+        );
+        let index_file = Arc::new(LocalFile::new(&index_path).unwrap());
+        let mut args = LayerInfo::new(data_file.clone(), Some(index_file), 16 * 1024 * 1024);
+        args.rw_layout = RwLayout::HybridLogStructured;
+        let lsmt = create_file_rw(args).await.unwrap();
+        lsmt.set_prealloc_chunk_size(prealloc_chunk);
+
+        // Sub-4 KiB write followed by 4 KiB write verifies prealloc + 4 KiB re-alignment.
+        lsmt.write_at(0, &[0x11; 1024]).await.unwrap();
+        lsmt.write_at(4096, &[0x22; 4096]).await.unwrap();
+        assert!(data_file.size().await.unwrap() >= prealloc_chunk);
+        let seg_4k = lsmt
+            .index
+            .read()
+            .await
+            .upper
+            .dump()
+            .into_iter()
+            .find(|m| m.offset() * ALIGNMENT == 4096)
+            .expect("4 KiB mapping");
+        assert!((seg_4k.moffset * ALIGNMENT).is_multiple_of(4096));
+    }
+
+    // Reopen with preallocated tail still present, append, and seal-trim.
+    let reopened_data = Arc::new(
+        LocalFile::builder()
+            .create(false)
+            .direct_io(true)
+            .open(&data_path)
+            .unwrap(),
+    );
+    let reopened_index = Arc::new(LocalFile::open_rw(&index_path, false).unwrap());
+    let reopened = LSMTFile::open(reopened_data.clone(), Some(reopened_index), None, vec![])
+        .await
+        .unwrap();
+    reopened.set_prealloc_chunk_size(prealloc_chunk);
+    reopened.write_at(8192, &[0x33; 4096]).await.unwrap();
+    reopened.close_seal().await.unwrap();
+    assert!(reopened_data.size().await.unwrap() < 64 * 1024);
+    drop(reopened);
+
+    let ro = LSMTReadOnlyFile::open(reopened_data).await.unwrap();
+    assert_eq!(ro.read_at(0, 1024).await.unwrap().as_ref(), &[0x11; 1024]);
+    assert_eq!(
+        ro.read_at(4096, 4096).await.unwrap().as_ref(),
+        &[0x22; 4096]
+    );
+    assert_eq!(
+        ro.read_at(8192, 4096).await.unwrap().as_ref(),
+        &[0x33; 4096]
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn test_local_file_start_writeback_buffered_vs_direct() {
+    let temp_dir = TempDir::new().unwrap();
+    let path = temp_dir.path().join("wb.data");
+    let buffered = LocalFile::new(&path).unwrap();
+    buffered.write_at(0, &[0xAB; 8192]).await.unwrap();
+    assert!(buffered.start_writeback(0, 8192).await.unwrap());
+
+    let direct = LocalFile::builder()
+        .create(false)
+        .direct_io(true)
+        .open(&path)
+        .unwrap();
+    assert!(!direct.start_writeback(0, 8192).await.unwrap());
 }

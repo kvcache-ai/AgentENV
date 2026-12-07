@@ -1,36 +1,26 @@
-use std::collections::HashMap;
-use std::future::Future;
-use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::path::PathBuf;
+use std::sync::Arc;
 
 use anyhow::{anyhow, bail, Context, Result};
-use futures::future::BoxFuture;
 use serde::Deserialize;
-use serde_json::{json, Value};
-use tracing::{debug, info, trace, warn};
+use serde_json::Value;
+use tracing::{info, trace, warn};
 
-use super::cache::{local_image_services_from_app_config, CachedImageConfig, SourceImageStore};
+use crate::layer::{LayerChain, LayerRef, LayerSource};
+
+use super::cache::{local_image_services_from_app_config, ImageCacheService, OverlaybdLayerStore};
 use super::oci_image::{self, RegistryAuth, ResolvedImage};
+use super::published::{PublishedImageStore, PulledPublication};
 use super::reference::{image_ref_candidates, pulled_image_tag, registry_host_of};
-use super::{
-    ImageBaseContext, ImageCatalog, ImageError, ImageResolutionMetadata, ImageResult,
-    IMAGE_TAG_PREFIX,
-};
+use super::{ImageError, ImageResolutionMetadata, ImageResult, IMAGE_TAG_PREFIX};
 use crate::cfg::AppConfig;
 use crate::image::oci_image::ImageFormat;
+use crate::metadata::MetaClient;
 use crate::prometheus::MetricGuard;
-use crate::repository::{Repository, RepositoryResult};
-use crate::types::{ImageTag, OverlaybdLayerRef};
+use crate::repository::Repository;
+use crate::types::ImageTag;
 
 const IMAGE_RESOLVE_STAGE_DURATION: &str = "agentenv_image_resolve_stage_duration_seconds";
-
-/// Stores the node-local layers of an OverlayBD image config in a repository
-/// and returns their references. The snapshot module provides it as
-/// `snapshot::store_image_layers`, which this module cannot depend on.
-pub type StoreImageLayers = fn(
-    Arc<dyn Repository>,
-    PathBuf,
-) -> BoxFuture<'static, RepositoryResult<Vec<OverlaybdLayerRef>>>;
 
 /// artifactType published by accelerated-container-image (`obdconv`) for
 /// overlaybd-native images.
@@ -61,15 +51,17 @@ const OVERLAYBD_REFERRER_ARTIFACT_TYPES: &[&str] = &[
 pub struct ResolvedBlockImage {
     pub image_ref: String,
     pub overlaybd_config_path: PathBuf,
-    pub base_context: ImageBaseContext,
+    pub layers: LayerChain,
+    pub base_context: agentenv_domain::CommandContext,
     /// Raw source image config JSON, `None` when the image source has no config
     /// (e.g. bare overlaybd config path) or when loaded from a legacy cache entry.
     pub raw_config: Option<serde_json::Value>,
 }
 
 pub struct ImageResolver {
-    repository: Option<Arc<dyn crate::repository::Repository>>,
-    store: Arc<dyn SourceImageStore>,
+    published: Option<PublishedImageStore>,
+    cache: Arc<ImageCacheService>,
+    overlaybd_layers: Arc<dyn OverlaybdLayerStore>,
     overlaybd_install_root: PathBuf,
     overlaybd_convert_global_config: PathBuf,
     overlaybd_oci_converter_id: String,
@@ -81,13 +73,7 @@ pub struct ImageResolver {
     convert_standard_oci: bool,
     publish_pulled_images: bool,
     publish_pulled_registries: Vec<String>,
-    store_image_layers: Option<StoreImageLayers>,
-    /// The source manifest of each pulled-image tag this node is publishing
-    /// or has published, so repeated resolutions skip the repository.
-    pulled_publications: Arc<Mutex<HashMap<ImageTag, String>>>,
-    /// Orders this node's publications of each pulled-image tag, so an older
-    /// source cannot overwrite a newer one.
-    pulled_publication_locks: Arc<Mutex<HashMap<ImageTag, Arc<tokio::sync::Mutex<()>>>>>,
+    pulled_image_publication_enabled: bool,
 }
 
 impl std::fmt::Debug for ImageResolver {
@@ -98,10 +84,11 @@ impl std::fmt::Debug for ImageResolver {
 
 impl ImageResolver {
     pub fn new(config: &AppConfig) -> Self {
-        let store = local_image_services_from_app_config(config).source_images;
+        let services = local_image_services_from_app_config(config);
         Self {
-            repository: None,
-            store,
+            published: None,
+            cache: services.source_images,
+            overlaybd_layers: services.overlaybd_layers,
             overlaybd_install_root: config.deps_path.join("overlaybd"),
             overlaybd_convert_global_config: config.resolved_overlaybd_convert_global_config_path(),
             overlaybd_oci_converter_id: config.resolved_overlaybd_oci_converter_id(),
@@ -117,9 +104,7 @@ impl ImageResolver {
             convert_standard_oci: config.image.resolver.convert_standard_oci,
             publish_pulled_images: config.image.resolver.publish_pulled_images,
             publish_pulled_registries: config.image.resolver.publish_pulled_registries.clone(),
-            store_image_layers: None,
-            pulled_publications: Arc::default(),
-            pulled_publication_locks: Arc::default(),
+            pulled_image_publication_enabled: false,
         }
     }
 
@@ -136,20 +121,25 @@ impl ImageResolver {
             self.convert_standard_oci,
             "standard OCI conversion is disabled"
         );
-        let (fetched, metadata) =
+        let (fetched, mut metadata) =
             oci_image::fetch_content_manifest(content, digest, &detect_arch()?).await?;
-        let source = self.store.open(&fetched.manifest_digest, None).await?;
-        if let CachedImageConfig::Found {
-            image_config_path, ..
-        } = source.cached_config().await?
+        if let Some((image_config_path, cached)) = self
+            .cache
+            .lookup_image_config(&fetched.manifest_digest, None)
+            .await?
         {
-            return Ok(resolved_from_cached_config(
-                &fetched.manifest_digest,
-                image_config_path,
-                metadata,
-            ));
+            if cached.layers.is_some() {
+                return Ok(resolved_from_cached_config(
+                    &fetched.manifest_digest,
+                    image_config_path,
+                    cached,
+                ));
+            }
         }
-        let mut conversion = source.begin_conversion().await?;
+        let mut conversion = self
+            .cache
+            .begin_image_conversion(&fetched.manifest_digest, None)
+            .await?;
         let image = oci_image::convert_content_image(
             content,
             &fetched,
@@ -160,13 +150,18 @@ impl ImageResolver {
                 regctl_binary: &self.regctl_binary,
                 registry_config: None,
             },
-            &mut *conversion,
+            &mut conversion,
         )
         .await?;
-        let path = source
-            .publish_config(
-                &overlaybd_image_config_json(&image),
-                metadata.clone(),
+        let layers = resolved_layer_chain(&image);
+        metadata.layers = Some(layers.clone());
+        let path = self
+            .cache
+            .publish_image_config(
+                &fetched.manifest_digest,
+                None,
+                &overlaybd_image_config_json(&image, &layers),
+                Some(&metadata),
                 conversion,
             )
             .await?;
@@ -227,193 +222,64 @@ impl ImageResolver {
             .map(Some)
     }
 
-    pub fn with_repository(mut self, repository: Arc<dyn crate::repository::Repository>) -> Self {
-        self.repository = Some(repository);
+    pub fn with_repository(mut self, repository: Arc<dyn Repository>, meta: MetaClient) -> Self {
+        self.published = Some(PublishedImageStore::new(
+            repository,
+            meta,
+            Arc::clone(&self.cache),
+            Arc::clone(&self.overlaybd_layers),
+        ));
         self
     }
 
     /// Publishes pulled standard OCI images to the repository as
     /// `aenv/<host>/<path>:<tag>`: in the background when
     /// `publish_pulled_images` allows it, and on [`Self::pull_and_publish`].
-    pub fn with_pulled_image_publication(mut self, store_image_layers: StoreImageLayers) -> Self {
-        self.store_image_layers = Some(store_image_layers);
+    pub fn with_pulled_image_publication(mut self) -> Self {
+        self.pulled_image_publication_enabled = true;
         self
     }
 
-    pub(crate) async fn publish_image<'a, F, Fut>(
-        &'a self,
-        image: &'a ResolvedBlockImage,
-        store_layers: F,
-    ) -> Result<String>
-    where
-        F: FnOnce(&'a dyn crate::repository::Repository, &'a Path) -> Fut,
-        Fut: Future<Output = crate::repository::RepositoryResult<Vec<OverlaybdLayerRef>>>,
-    {
-        let repository = self
-            .repository
+    pub(crate) async fn publish_image_with_tags(
+        &self,
+        image: &ResolvedBlockImage,
+        tags: &[ImageTag],
+    ) -> Result<String> {
+        self.published
             .as_ref()
-            .context("image repository is not configured")?;
-        // Capacity eviction takes this same source-image lock. Keep the local
-        // converted layers rooted until the repository has committed them.
-        let source = self.store.open(&image.image_ref, None).await?;
-        let _source_lock = source.begin_conversion().await?;
-        let config = image
-            .raw_config
-            .clone()
-            .context("built image configuration is missing")?;
-        let layers =
-            store_layers(repository.as_ref(), image.overlaybd_config_path.as_path()).await?;
-        let description = super::PublishedImage::new(
-            oci_image::host_arch_to_oci(&detect_arch()?)?.into(),
-            layers,
-            config,
-        );
-        Ok(repository.put_image(&description).await?)
+            .context("image repository is not configured")?
+            .publish_image_with_tags(image, tags)
+            .await
     }
 
-    /// Publishes the copy of a pulled image in the background unless this
-    /// node already did for `source_manifest_digest`, after this node's
-    /// earlier publications of `tag`, and not once a newer source of `tag`
-    /// supersedes it. Returns the task, or `None` when there is nothing to
-    /// publish.
     fn spawn_pulled_publication(
         &self,
         tag: ImageTag,
         source_manifest_digest: String,
         image: &ResolvedBlockImage,
     ) -> Option<tokio::task::JoinHandle<()>> {
-        let publication = self.pulled_publication(&tag, &source_manifest_digest, image)?;
-        {
-            let mut publications = self
-                .pulled_publications
-                .lock()
-                .expect("pulled image publications lock poisoned");
-            if publications.get(&tag) == Some(&source_manifest_digest) {
-                return None;
-            }
-            publications.insert(tag.clone(), source_manifest_digest.clone());
+        if !self.pulled_image_publication_enabled {
+            return None;
         }
-        let lock = self.pulled_publication_lock(&tag);
-        let publications = Arc::clone(&self.pulled_publications);
-        Some(tokio::spawn(async move {
-            let _lock = lock.lock_owned().await;
-            let superseded = publications
-                .lock()
-                .expect("pulled image publications lock poisoned")
-                .get(&tag)
-                != Some(&source_manifest_digest);
-            if superseded {
-                return;
-            }
-            if publication.await.is_err() {
-                // Let a later resolution retry.
-                let mut publications = publications
-                    .lock()
-                    .expect("pulled image publications lock poisoned");
-                if publications.get(&tag) == Some(&source_manifest_digest) {
-                    publications.remove(&tag);
-                }
-            }
-        }))
+        self.published
+            .as_ref()?
+            .spawn_pulled_publication(tag, source_manifest_digest, image)
     }
 
-    /// Publishes `image` as `tag` and waits for it, in a task that finishes
-    /// even if the caller goes away.
     async fn publish_pulled_now(
         &self,
         tag: &ImageTag,
         source_manifest_digest: &str,
         image: &ResolvedBlockImage,
     ) -> ImageResult<PulledPublication> {
-        let publication = self
-            .pulled_publication(tag, source_manifest_digest, image)
+        let published = self
+            .published
+            .as_ref()
+            .filter(|_| self.pulled_image_publication_enabled)
             .context("pulled image publication is not configured")?;
-        let lock = self.pulled_publication_lock(tag);
-        let publication = tokio::spawn(async move {
-            let _lock = lock.lock_owned().await;
-            publication.await
-        })
-        .await
-        .context("pulled image publication task failed")??;
-        if !matches!(publication, PulledPublication::OtherArchitecture(_)) {
-            self.pulled_publications
-                .lock()
-                .expect("pulled image publications lock poisoned")
-                .insert(tag.clone(), source_manifest_digest.to_owned());
-        }
-        Ok(publication)
-    }
-
-    /// The lock that orders this node's publications of `tag`.
-    fn pulled_publication_lock(&self, tag: &ImageTag) -> Arc<tokio::sync::Mutex<()>> {
-        let mut locks = self
-            .pulled_publication_locks
-            .lock()
-            .expect("pulled image publication locks poisoned");
-        Arc::clone(locks.entry(tag.clone()).or_default())
-    }
-
-    /// The publication of `image` as `tag`, independent of `self` so it can
-    /// run in its own task. `None` without a repository, layer storage, or an
-    /// image config.
-    fn pulled_publication(
-        &self,
-        tag: &ImageTag,
-        source_manifest_digest: &str,
-        image: &ResolvedBlockImage,
-    ) -> Option<impl Future<Output = Result<PulledPublication>> + Send + 'static> {
-        let (Some(repository), Some(store_layers), Some(config)) = (
-            self.repository.clone(),
-            self.store_image_layers,
-            image.raw_config.clone(),
-        ) else {
-            return None;
-        };
-        let store = Arc::clone(&self.store);
-        let tag = tag.clone();
-        let source_manifest_digest = source_manifest_digest.to_owned();
-        let image_config_path = image.overlaybd_config_path.clone();
-        Some(async move {
-            let result = publish_pulled_image(
-                repository,
-                store.as_ref(),
-                store_layers,
-                &tag,
-                &source_manifest_digest,
-                image_config_path,
-                config,
-            )
-            .await;
-            let outcome = match &result {
-                Ok(PulledPublication::Published(digest)) => {
-                    info!(%tag, %digest, "published pulled image to the repository");
-                    "published"
-                }
-                Ok(PulledPublication::Unchanged(_)) => {
-                    debug!(%tag, "pulled image is already published");
-                    "unchanged"
-                }
-                Ok(PulledPublication::OtherArchitecture(architecture)) => {
-                    warn!(
-                        %tag,
-                        %architecture,
-                        "pulled image tag points to an image of another architecture; leaving it"
-                    );
-                    "skipped"
-                }
-                Err(error) => {
-                    warn!(
-                        %tag,
-                        error = %format_args!("{error:#}"),
-                        "failed to publish pulled image to the repository"
-                    );
-                    "failed"
-                }
-            };
-            metrics::counter!("agentenv_image_pulled_publication_total", "result" => outcome)
-                .increment(1);
-            result
-        })
+        published
+            .publish_pulled_now(tag, source_manifest_digest, image)
+            .await
     }
 
     /// Whether background publication covers the copy named `tag`.
@@ -428,82 +294,19 @@ impl ImageResolver {
     }
 
     async fn resolve_published(&self, digest: &str) -> ImageResult<ResolvedBlockImage> {
-        super::buildkit::validate_digest(digest).map_err(|error| ImageError::InvalidReference {
-            reason: error.to_string(),
-        })?;
-        let repository = self
-            .repository
+        self.published
             .as_ref()
-            .context("image repository is not configured")?;
-        let image = repository
-            .get_image(digest)
+            .context("image repository is not configured")?
+            .resolve_digest(digest)
             .await
-            .map_err(anyhow::Error::from)?
-            .ok_or_else(|| ImageError::NotFound {
-                reason: format!("published OverlayBD image '{digest}' was not found"),
-            })?;
-        if image.architecture != oci_image::host_arch_to_oci(&detect_arch()?)? {
-            return Err(ImageError::UnsupportedImage {
-                reason: format!("image requires {}", image.architecture),
-            });
-        }
-        let metadata = oci_image::parse_oci_image_config(
-            &serde_json::to_string(&json!({"config": image.config}))
-                .map_err(anyhow::Error::from)?,
-        )?;
-        let source = self
-            .store
-            .open(digest, Some("published-overlaybd-v1"))
-            .await?;
-        if let CachedImageConfig::Found {
-            image_config_path, ..
-        } = source.cached_config().await?
-        {
-            return Ok(resolved_from_cached_config(
-                digest,
-                image_config_path,
-                metadata,
-            ));
-        }
-        let conversion = source.begin_conversion().await?;
-        let work = tempfile::tempdir().context("materialize published image")?;
-        let path = crate::repository::materialize_volume_backing(
-            repository.as_ref(),
-            &image.layers,
-            &work.path().join("image.json"),
-        )
-        .await
-        .map_err(anyhow::Error::from)?;
-        let config: Value =
-            serde_json::from_slice(&tokio::fs::read(path).await.map_err(anyhow::Error::from)?)
-                .map_err(anyhow::Error::from)?;
-        let path = source
-            .publish_config(&config, metadata.clone(), conversion)
-            .await?;
-        Ok(resolved_from_cached_config(digest, path, metadata))
     }
 
-    /// Resolves a tag to the digest it points to now. The result carries only
-    /// the digest, so moving the tag later never changes this resolution.
     async fn resolve_tag(&self, reference: &str) -> ImageResult<ResolvedBlockImage> {
-        let tag = ImageTag::parse(reference).map_err(|error| ImageError::InvalidReference {
-            reason: error.to_string(),
-        })?;
-        let repository = self
-            .repository
+        self.published
             .as_ref()
-            .context("image repository is not configured")?;
-        let digest = repository
-            .get_image_tag(&tag)
+            .context("image repository is not configured")?
+            .resolve_tag(reference)
             .await
-            .map_err(anyhow::Error::from)?
-            .ok_or_else(|| ImageError::NotFound {
-                reason: format!("image tag '{tag}' was not found"),
-            })?;
-        debug!(%tag, %digest, "resolved image tag");
-        self.resolve_published(&digest)
-            .await
-            .map_err(|error| error.context(format_args!("image tag '{tag}'")))
     }
 
     pub async fn resolve(&self, image_ref: &str) -> ImageResult<ResolvedBlockImage> {
@@ -744,13 +547,13 @@ impl ImageResolver {
         let manifest_digest = fetched.manifest_digest.clone();
         let repository_scope = fetched.repository_scope.clone();
         let scope = repository_scope.as_deref();
-        let source = self.store.open(&manifest_digest, scope).await?;
 
-        match source.cached_config().await? {
-            CachedImageConfig::Found {
-                image_config_path,
-                metadata: Some(metadata),
-            } => {
+        if let Some((image_config_path, metadata)) = self
+            .cache
+            .lookup_image_config(&manifest_digest, scope)
+            .await?
+        {
+            if metadata.layers.is_some() {
                 metrics::counter!(
                     "agentenv_image_resolve_cache_total",
                     "result" => "hit",
@@ -758,39 +561,12 @@ impl ImageResolver {
                     "registry" => registry_label(&source_image_ref),
                 )
                 .increment(1);
-                return Ok(resolved_from_cached_config(
-                    &source_image_ref,
-                    image_config_path,
-                    *metadata,
-                ));
-            }
-            CachedImageConfig::Found {
-                image_config_path,
-                metadata: None,
-            } => {
-                metrics::counter!(
-                    "agentenv_image_resolve_cache_total",
-                    "result" => "hit",
-                    "image_format" => fetched.format().to_string(),
-                    "registry" => registry_label(&source_image_ref),
-                )
-                .increment(1);
-                let metadata = oci_image::fetch_oci_image_config_metadata(
-                    &self.regctl_binary,
-                    &source_image_ref,
-                    &source_config_digest,
-                    registry_config,
-                )
-                .await
-                .map_err(|e| e.context(format!("fetch image metadata for '{source_image_ref}'")))?;
-                source.write_metadata(metadata.clone()).await?;
                 return Ok(resolved_from_cached_config(
                     &source_image_ref,
                     image_config_path,
                     metadata,
                 ));
             }
-            CachedImageConfig::Missing => {}
         }
         metrics::counter!(
             "agentenv_image_resolve_cache_total",
@@ -800,7 +576,10 @@ impl ImageResolver {
         )
         .increment(1);
 
-        let mut conversion = source.begin_conversion().await?;
+        let mut conversion = self
+            .cache
+            .begin_image_conversion(&manifest_digest, scope)
+            .await?;
 
         let mut metric = MetricGuard::stage(IMAGE_RESOLVE_STAGE_DURATION, "config_fetch");
         let image_config_metadata = oci_image::fetch_oci_image_config_metadata(
@@ -812,7 +591,7 @@ impl ImageResolver {
         .await
         .map_err(|e| e.context(format!("fetch image metadata for '{source_image_ref}'")));
         metric.finish(&image_config_metadata);
-        let image_config_metadata = image_config_metadata?;
+        let mut image_config_metadata = image_config_metadata?;
 
         let mut metric = MetricGuard::stage(IMAGE_RESOLVE_STAGE_DURATION, "layer_convert");
         let resolved = oci_image::convert_fetched_oci_image_to_overlaybd(
@@ -825,16 +604,25 @@ impl ImageResolver {
                 regctl_binary: &self.regctl_binary,
                 registry_config,
             },
-            &mut *conversion,
+            &mut conversion,
             arch,
         )
         .await
         .map_err(|e| e.context(format!("resolve image '{image_ref}' to overlaybd")));
         metric.finish(&resolved);
         let resolved = resolved?;
-        let overlaybd_config = overlaybd_image_config_json(&resolved);
-        let image_config_path = source
-            .publish_config(&overlaybd_config, image_config_metadata.clone(), conversion)
+        let layers = resolved_layer_chain(&resolved);
+        let overlaybd_config = overlaybd_image_config_json(&resolved, &layers);
+        image_config_metadata.layers = Some(layers);
+        let image_config_path = self
+            .cache
+            .publish_image_config(
+                &manifest_digest,
+                scope,
+                &overlaybd_config,
+                Some(&image_config_metadata),
+                conversion,
+            )
             .await?;
 
         info!(
@@ -869,54 +657,7 @@ fn validate_registry_auth_for_format(
     Ok(())
 }
 
-/// The outcome of publishing a pulled image.
-#[derive(Debug, PartialEq, Eq)]
-pub(crate) enum PulledPublication {
-    /// The image was published with this digest.
-    Published(String),
-    /// The tag already points to this digest, published from the same source.
-    Unchanged(String),
-    /// The tag points to an image of this architecture and was left alone.
-    OtherArchitecture(String),
-}
-
-/// Publishes the image at `image_config_path`, converted from
-/// `source_manifest_digest`, and points `tag` at it. Skips an unchanged
-/// source, and leaves a tag that points to another architecture's image.
-async fn publish_pulled_image(
-    repository: Arc<dyn Repository>,
-    store: &dyn SourceImageStore,
-    store_layers: StoreImageLayers,
-    tag: &ImageTag,
-    source_manifest_digest: &str,
-    image_config_path: PathBuf,
-    config: Value,
-) -> Result<PulledPublication> {
-    let architecture = oci_image::host_arch_to_oci(&detect_arch()?)?;
-    if let Some(record) = repository.get_image_tag_record(tag).await? {
-        if record.source_manifest_digest.as_deref() == Some(source_manifest_digest) {
-            return Ok(PulledPublication::Unchanged(record.image_digest));
-        }
-        if let Some(current) = repository.get_image(&record.image_digest).await? {
-            if current.architecture != architecture {
-                return Ok(PulledPublication::OtherArchitecture(current.architecture));
-            }
-        }
-    }
-    // Capacity eviction takes this same source-image lock. Keep the local
-    // converted layers rooted until the repository has committed them.
-    let source = store.open(source_manifest_digest, None).await?;
-    let _source_lock = source.begin_conversion().await?;
-    let layers = store_layers(Arc::clone(&repository), image_config_path).await?;
-    let image = super::PublishedImage::new(architecture.into(), layers, config);
-    let digest = repository.put_image(&image).await?;
-    repository
-        .put_pulled_image_tag(tag, &digest, source_manifest_digest)
-        .await?;
-    Ok(PulledPublication::Published(digest))
-}
-
-fn resolved_from_cached_config(
+pub(super) fn resolved_from_cached_config(
     source_image_ref: &str,
     image_config_path: PathBuf,
     metadata: ImageResolutionMetadata,
@@ -924,6 +665,7 @@ fn resolved_from_cached_config(
     ResolvedBlockImage {
         image_ref: source_image_ref.to_string(),
         overlaybd_config_path: image_config_path,
+        layers: metadata.layers.expect("resolved image layer chain"),
         base_context: metadata.base_context,
         raw_config: metadata.raw_config,
     }
@@ -1029,7 +771,7 @@ struct ReferrerDescriptor {
     artifact_type: Option<String>,
 }
 
-fn detect_arch() -> Result<String> {
+pub(super) fn detect_arch() -> Result<String> {
     match std::env::consts::ARCH {
         "x86_64" => Ok("x86_64".into()),
         "aarch64" => Ok("aarch64".into()),
@@ -1043,44 +785,35 @@ fn registry_label(image_ref: &str) -> String {
     registry_host_of(image_ref).unwrap_or("unknown").to_string()
 }
 
-fn overlaybd_image_config_json(resolved: &ResolvedImage) -> Value {
-    let (repo_blob_url, lowers_json): (&str, Vec<serde_json::Value>) = match resolved {
-        ResolvedImage::Local(paths) => {
-            let lowers = paths
-                .iter()
-                .map(|layer| {
-                    json!({
-                        "file": layer.path.to_string_lossy().into_owned(),
-                        "digest": layer.digest.clone(),
-                        "size": layer.size
-                    })
-                })
-                .collect();
-            ("", lowers)
-        }
+fn resolved_layer_chain(resolved: &ResolvedImage) -> LayerChain {
+    let layers: Vec<LayerSource> = match resolved {
+        ResolvedImage::Local(files) => files.iter().cloned().map(LayerSource::File).collect(),
         ResolvedImage::Remote {
             repo_blob_url,
             layers,
-        } => {
-            let lowers = layers
-                .iter()
-                .map(|l| {
-                    json!({
-                        "digest": l.digest,
-                        "size": l.size,
-                        "dir": l.dir.to_string_lossy().into_owned()
-                    })
-                })
-                .collect();
-            (repo_blob_url.as_str(), lowers)
-        }
+        } => layers
+            .iter()
+            .map(|layer| LayerSource::Referenced {
+                reference: LayerRef::External(crate::layer::ExternalLayer {
+                    digest: layer.digest.clone(),
+                    size: layer.size,
+                    repo_blob_url: repo_blob_url.clone(),
+                }),
+                local_file: None,
+            })
+            .collect(),
     };
-    json!({
-        "repoBlobUrl": repo_blob_url,
-        "lowers": lowers_json,
-        "upper": {},
-        "resultFile": ""
-    })
+    LayerChain::from(layers)
+}
+
+fn overlaybd_image_config_json(resolved: &ResolvedImage, layers: &LayerChain) -> Value {
+    let mut config = layers.to_runtime_config();
+    if let ResolvedImage::Remote { layers, .. } = resolved {
+        for (lower, layer) in config.lowers.iter_mut().zip(layers) {
+            lower.dir = layer.dir.display().to_string();
+        }
+    }
+    serde_json::to_value(config).expect("serialize image config")
 }
 
 #[cfg(test)]
@@ -1088,6 +821,7 @@ mod tests {
     use super::*;
     use crate::cfg::{ImageConfig, ImageResolverConfig};
     use crate::image::cache::ImageCacheService;
+    use serde_json::json;
     use tempfile::TempDir;
 
     fn test_resolver_with_search(temp: &TempDir, search_registries: Vec<&str>) -> ImageResolver {
@@ -1719,13 +1453,17 @@ mod tests {
     fn overlaybd_image_config_json_preserves_local_layer_descriptor() {
         let temp = TempDir::new().expect("tempdir");
         let layer_path = temp.path().join("layer.commit");
-        let resolved = ResolvedImage::Local(vec![crate::image::local_layer::LocalLayer {
-            path: layer_path.clone(),
-            digest: "sha256:commit".to_string(),
-            size: 123,
-        }]);
+        let uuid = uuid::Uuid::new_v4();
+        let resolved = ResolvedImage::Local(vec![overlaybd::layer::LayerFile::dense(
+            layer_path.clone(),
+            uuid,
+            Some(overlaybd::LayerDescriptor {
+                digest: "sha256:commit".to_string(),
+                size: 123,
+            }),
+        )]);
 
-        let config = overlaybd_image_config_json(&resolved);
+        let config = overlaybd_image_config_json(&resolved, &resolved_layer_chain(&resolved));
         let expected_file = layer_path.display().to_string();
         assert_eq!(
             config["lowers"][0]["file"].as_str(),
@@ -1736,6 +1474,7 @@ mod tests {
             Some("sha256:commit")
         );
         assert_eq!(config["lowers"][0]["size"].as_u64(), Some(123));
+        assert_eq!(config["lowers"][0]["uuid"], uuid.to_string());
     }
 
     #[test]
@@ -1751,7 +1490,7 @@ mod tests {
             }],
         };
 
-        let config = overlaybd_image_config_json(&resolved);
+        let config = overlaybd_image_config_json(&resolved, &resolved_layer_chain(&resolved));
         let expected_layer_dir = layer_dir.display().to_string();
         assert_eq!(
             config["lowers"][0]["dir"].as_str(),
@@ -1769,7 +1508,8 @@ mod tests {
 
     #[tokio::test]
     async fn published_image_survives_source_removal_and_resolves_on_another_node() -> Result<()> {
-        use crate::image::test_support::{store_layers, write_built_image};
+        use crate::image::test_support::write_built_image;
+        use crate::metadata::test_meta;
         use crate::repository::backends::PosixFsRepository;
         let shared = TempDir::new()?;
         let source = TempDir::new()?;
@@ -1777,28 +1517,34 @@ mod tests {
         let node_b = TempDir::new()?;
         let repository: Arc<dyn crate::repository::Repository> =
             Arc::new(PosixFsRepository::new(shared.path().join("repository")));
+        let (_server, meta) = test_meta(shared.path()).await;
         let (publisher, _) = local_resolver(&node_a);
-        let publisher = publisher.with_repository(repository.clone());
+        let publisher = publisher.with_repository(repository.clone(), meta.clone());
         let raw = json!({"Env": ["A=B"], "Entrypoint": ["/app"], "Cmd": ["serve"], "Healthcheck": {"Test": ["CMD", "true"]}});
         let built = ResolvedBlockImage {
+            layers: Default::default(),
+
             image_ref: crate::digest::sha256_digest(b"original OCI manifest"),
-            overlaybd_config_path: write_built_image(source.path())?,
-            base_context: ImageBaseContext::default(),
+            overlaybd_config_path: write_built_image(source.path()).await?,
+            base_context: agentenv_domain::CommandContext::default(),
             raw_config: Some(raw.clone()),
         };
-        let digest = publisher.publish_image(&built, store_layers).await?;
+        let digest = publisher.publish_image_with_tags(&built, &[]).await?;
         assert_ne!(digest, built.image_ref);
-        assert_eq!(publisher.publish_image(&built, store_layers).await?, digest);
+        assert_eq!(
+            publisher.publish_image_with_tags(&built, &[]).await?,
+            digest
+        );
         let mut changed = built.clone();
         changed.raw_config = Some(json!({"Cmd": ["different"]}));
         assert_ne!(
-            publisher.publish_image(&changed, store_layers).await?,
+            publisher.publish_image_with_tags(&changed, &[]).await?,
             digest
         );
         drop(source);
         drop(node_a);
         let (reader, _) = local_resolver(&node_b);
-        let reader = reader.with_repository(repository);
+        let reader = reader.with_repository(repository, meta.clone());
         let resolved = reader.resolve(&digest).await?;
         assert_eq!(resolved.image_ref, digest);
         assert_eq!(resolved.raw_config, Some(raw));
@@ -1828,46 +1574,42 @@ mod tests {
             reader.resolve("sha256:invalid").await,
             Err(ImageError::InvalidReference { .. })
         ));
-        let key = crate::repository::DocumentKey::image(&digest)?.path();
-        let path = shared.path().join("repository").join(key);
-        let mut description: Value = serde_json::from_slice(&std::fs::read(&path)?)?;
-        description["config"]["Cmd"] = json!(["tampered"]);
-        std::fs::write(path, serde_json::to_vec(&description)?)?;
-        assert!(
-            format!("{:#}", reader.resolve(&digest).await.unwrap_err()).contains("digest mismatch")
-        );
         Ok(())
     }
 
     #[tokio::test]
     async fn image_tags_resolve_to_the_digest_they_point_to_now() -> Result<()> {
-        use crate::image::test_support::{store_layers, write_built_image};
-        use crate::image::ImageCatalog;
+        use crate::image::test_support::write_built_image;
+        use crate::metadata::test_meta;
         use crate::repository::backends::PosixFsRepository;
         let shared = TempDir::new()?;
         let node = TempDir::new()?;
         let repository: Arc<dyn crate::repository::Repository> =
             Arc::new(PosixFsRepository::new(shared.path().join("repository")));
+        let (_server, meta) = test_meta(shared.path()).await;
         let (resolver, _) = local_resolver(&node);
-        let mut resolver = resolver.with_repository(repository.clone());
+        let mut resolver = resolver.with_repository(repository.clone(), meta.clone());
         let mut built = ResolvedBlockImage {
+            layers: Default::default(),
+
             image_ref: crate::digest::sha256_digest(b"source manifest"),
-            overlaybd_config_path: write_built_image(&shared.path().join("build"))?,
-            base_context: ImageBaseContext::default(),
+            overlaybd_config_path: write_built_image(&shared.path().join("build")).await?,
+            base_context: agentenv_domain::CommandContext::default(),
             raw_config: Some(json!({"Cmd": ["v1"]})),
         };
-        let first = resolver.publish_image(&built, store_layers).await?;
+        let first = resolver.publish_image_with_tags(&built, &[]).await?;
         built.raw_config = Some(json!({"Cmd": ["v2"]}));
-        let second = resolver.publish_image(&built, store_layers).await?;
+        let second = resolver.publish_image_with_tags(&built, &[]).await?;
 
         let tag = ImageTag::parse("web:v1")?;
-        repository.put_image_tag(&tag, &first).await?;
+        meta.put_image_tag(tag.clone(), first.clone(), None).await?;
         let resolved = resolver.resolve(" aenv/web:v1 ").await?;
         assert_eq!(resolved.image_ref, first);
         assert_eq!(resolved.raw_config, Some(json!({"Cmd": ["v1"]})));
 
         // The node cache is keyed by digest, so a moved tag is never served stale.
-        repository.put_image_tag(&tag, &second).await?;
+        meta.put_image_tag(tag.clone(), second.clone(), None)
+            .await?;
         let resolved = resolver.resolve("aenv/web:v1").await?;
         assert_eq!(resolved.image_ref, second);
         assert_eq!(resolved.raw_config, Some(json!({"Cmd": ["v2"]})));
@@ -1877,12 +1619,10 @@ mod tests {
             Err(ImageError::NotFound { .. })
         ));
         let gone = ImageTag::parse("web:gone")?;
-        repository
-            .put_image_tag(&gone, &crate::digest::sha256_digest(b"deleted"))
-            .await?;
-        let error = resolver.resolve("aenv/web:gone").await.unwrap_err();
-        assert!(matches!(error, ImageError::NotFound { .. }));
-        assert!(error.to_string().contains("image tag 'web:gone'"));
+        assert!(meta
+            .put_image_tag(gone, crate::digest::sha256_digest(b"deleted"), None,)
+            .await
+            .is_err());
         for invalid in [
             "aenv/Web:v1",
             "aenv/",
@@ -1901,82 +1641,86 @@ mod tests {
             resolver.resolve("docker.io/aenv/web:v1").await,
             Err(ImageError::InvalidReference { reason }) if reason.contains("allowed registr")
         ));
-        assert!(repository
-            .put_image_tag(&tag, "sha256:short")
+        assert!(meta
+            .put_image_tag(tag, "sha256:short".to_owned(), None)
             .await
             .is_err());
-
-        let path = shared
-            .path()
-            .join("repository")
-            .join(crate::repository::DocumentKey::ImageTag(tag).path());
-        std::fs::write(path, b"\"not-a-digest\"")?;
-        assert!(matches!(
-            resolver.resolve("aenv/web:v1").await,
-            Err(ImageError::Other(_))
-        ));
         Ok(())
-    }
-
-    fn store_test_layers(
-        repository: Arc<dyn Repository>,
-        image_config_path: PathBuf,
-    ) -> BoxFuture<'static, RepositoryResult<Vec<OverlaybdLayerRef>>> {
-        Box::pin(async move {
-            crate::image::test_support::store_layers(repository.as_ref(), &image_config_path).await
-        })
-    }
-
-    /// Like `store_test_layers`, but slow for images written under `slow/`.
-    fn store_test_layers_slowly(
-        repository: Arc<dyn Repository>,
-        image_config_path: PathBuf,
-    ) -> BoxFuture<'static, RepositoryResult<Vec<OverlaybdLayerRef>>> {
-        Box::pin(async move {
-            if image_config_path.parent().and_then(Path::file_name)
-                == Some(std::ffi::OsStr::new("slow"))
-            {
-                tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-            }
-            crate::image::test_support::store_layers(repository.as_ref(), &image_config_path).await
-        })
     }
 
     #[tokio::test]
     async fn an_older_source_does_not_overwrite_a_newer_one() -> Result<()> {
         use crate::image::test_support::write_built_image;
+        use crate::metadata::test_meta;
         use crate::repository::backends::PosixFsRepository;
+        use crate::repository::{BlobBody, BlobKey, BlobLocation, RepositoryResult};
+
+        struct SlowFirstPutRepo {
+            inner: PosixFsRepository,
+            first_put: std::sync::atomic::AtomicBool,
+        }
+
+        #[async_trait::async_trait]
+        impl Repository for SlowFirstPutRepo {
+            fn locate_blob(&self, key: &BlobKey) -> RepositoryResult<BlobLocation> {
+                self.inner.locate_blob(key)
+            }
+            async fn has_blob(&self, key: &BlobKey) -> RepositoryResult<bool> {
+                self.inner.has_blob(key).await
+            }
+            async fn put_blob(&self, key: &BlobKey, body: BlobBody<'_>) -> RepositoryResult<()> {
+                if self
+                    .first_put
+                    .swap(false, std::sync::atomic::Ordering::SeqCst)
+                {
+                    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                }
+                self.inner.put_blob(key, body).await
+            }
+            fn staging_dir(&self) -> Option<PathBuf> {
+                self.inner.staging_dir()
+            }
+        }
+
         let shared = TempDir::new()?;
         let node = TempDir::new()?;
-        let repository: Arc<dyn Repository> =
-            Arc::new(PosixFsRepository::new(shared.path().join("repository")));
+        let repository: Arc<dyn Repository> = Arc::new(SlowFirstPutRepo {
+            inner: PosixFsRepository::new(shared.path().join("repository")),
+            first_put: std::sync::atomic::AtomicBool::new(true),
+        });
+        let (_server, meta) = test_meta(shared.path()).await;
         let resolver = local_resolver(&node)
             .0
-            .with_repository(repository.clone())
-            .with_pulled_image_publication(store_test_layers_slowly);
+            .with_repository(repository.clone(), meta.clone())
+            .with_pulled_image_publication();
         let tag = ImageTag::parse("docker.io/library/python:3.12")?;
-        let pulled = |dir: &str, cmd: &str| -> Result<ResolvedBlockImage> {
-            Ok(ResolvedBlockImage {
-                image_ref: "docker.io/library/python@sha256:source".into(),
-                overlaybd_config_path: write_built_image(&shared.path().join(dir))?,
-                base_context: ImageBaseContext::default(),
-                raw_config: Some(json!({"Cmd": [cmd]})),
-            })
+        let slow = ResolvedBlockImage {
+            image_ref: "docker.io/library/python@sha256:source".into(),
+            overlaybd_config_path: write_built_image(&shared.path().join("slow")).await?,
+            layers: Default::default(),
+            base_context: agentenv_domain::CommandContext::default(),
+            raw_config: Some(json!({"Cmd": ["python3"]})),
+        };
+        let fast = ResolvedBlockImage {
+            image_ref: "docker.io/library/python@sha256:source".into(),
+            overlaybd_config_path: write_built_image(&shared.path().join("fast")).await?,
+            layers: Default::default(),
+            base_context: agentenv_domain::CommandContext::default(),
+            raw_config: Some(json!({"Cmd": ["python3.12"]})),
         };
         let first = crate::digest::sha256_digest(b"first manifest");
         let second = crate::digest::sha256_digest(b"second manifest");
 
-        // The second source resolves while the first is still storing layers.
         let older = resolver
-            .spawn_pulled_publication(tag.clone(), first, &pulled("slow", "python3")?)
+            .spawn_pulled_publication(tag.clone(), first, &slow)
             .unwrap();
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         let newer = resolver
-            .spawn_pulled_publication(tag.clone(), second.clone(), &pulled("fast", "python3.12")?)
+            .spawn_pulled_publication(tag.clone(), second.clone(), &fast)
             .unwrap();
         newer.await?;
         older.await?;
-        let record = repository.get_image_tag_record(&tag).await?.unwrap();
+        let (record, _) = meta.get_image_tag(tag).await?.unwrap();
         assert_eq!(record.source_manifest_digest, Some(second));
         Ok(())
     }
@@ -1984,24 +1728,27 @@ mod tests {
     #[tokio::test]
     async fn pulled_images_are_published_once_per_source_manifest() -> Result<()> {
         use crate::image::test_support::write_built_image;
+        use crate::metadata::test_meta;
         use crate::repository::backends::PosixFsRepository;
         let shared = TempDir::new()?;
         let node_a = TempDir::new()?;
         let node_b = TempDir::new()?;
         let repository: Arc<dyn Repository> =
             Arc::new(PosixFsRepository::new(shared.path().join("repository")));
+        let (_server, meta) = test_meta(shared.path()).await;
         let publisher = |node: &TempDir| {
             local_resolver(node)
                 .0
-                .with_repository(repository.clone())
-                .with_pulled_image_publication(store_test_layers)
+                .with_repository(repository.clone(), meta.clone())
+                .with_pulled_image_publication()
         };
         let (resolver, other) = (publisher(&node_a), publisher(&node_b));
         let tag = ImageTag::parse("docker.io/library/python:3.12")?;
         let mut pulled = ResolvedBlockImage {
             image_ref: "docker.io/library/python@sha256:source".into(),
-            overlaybd_config_path: write_built_image(&shared.path().join("pull"))?,
-            base_context: ImageBaseContext::default(),
+            overlaybd_config_path: write_built_image(&shared.path().join("pull")).await?,
+            layers: Default::default(),
+            base_context: agentenv_domain::CommandContext::default(),
             raw_config: Some(json!({"Cmd": ["python3"]})),
         };
         let first = crate::digest::sha256_digest(b"first manifest");
@@ -2009,7 +1756,7 @@ mod tests {
             .spawn_pulled_publication(tag.clone(), first.clone(), &pulled)
             .unwrap()
             .await?;
-        let record = repository.get_image_tag_record(&tag).await?.unwrap();
+        let (record, _) = meta.get_image_tag(tag.clone()).await?.unwrap();
         assert_eq!(record.source_manifest_digest, Some(first.clone()));
         let resolved = other.resolve("aenv/docker.io/library/python:3.12").await?;
         assert_eq!(resolved.image_ref, record.image_digest);
@@ -2025,7 +1772,9 @@ mod tests {
             .unwrap()
             .await?;
         assert_eq!(
-            repository.get_image_tag_record(&tag).await?,
+            meta.get_image_tag(tag.clone())
+                .await?
+                .map(|(entry, _)| entry),
             Some(record.clone())
         );
 
@@ -2036,7 +1785,7 @@ mod tests {
             .spawn_pulled_publication(tag.clone(), second.clone(), &pulled)
             .unwrap()
             .await?;
-        let moved = repository.get_image_tag_record(&tag).await?.unwrap();
+        let (moved, _) = meta.get_image_tag(tag.clone()).await?.unwrap();
         assert_ne!(moved.image_digest, record.image_digest);
         assert_eq!(moved.source_manifest_digest, Some(second));
 
@@ -2047,15 +1796,12 @@ mod tests {
         };
         let foreign = crate::image::PublishedImage::new(
             foreign_architecture.into(),
-            repository
-                .get_image(&moved.image_digest)
-                .await?
-                .unwrap()
-                .layers,
+            meta.get_image(moved.image_digest).await?.unwrap().layers,
             json!({}),
         );
-        let foreign = repository.put_image(&foreign).await?;
-        repository.put_image_tag(&tag, &foreign).await?;
+        let foreign = meta.put_image(foreign, Vec::new()).await?;
+        meta.put_image_tag(tag.clone(), foreign.clone(), None)
+            .await?;
         resolver
             .spawn_pulled_publication(
                 tag.clone(),
@@ -2064,13 +1810,18 @@ mod tests {
             )
             .unwrap()
             .await?;
-        assert_eq!(repository.get_image_tag(&tag).await?, Some(foreign));
+        assert_eq!(
+            meta.get_image_tag(tag.clone())
+                .await?
+                .map(|(entry, _)| entry.image_digest),
+            Some(foreign)
+        );
 
         // Without an image config, or without layer storage, nothing is published.
         let fourth = crate::digest::sha256_digest(b"fourth manifest");
         let unwired = local_resolver(&node_b)
             .0
-            .with_repository(repository.clone());
+            .with_repository(repository.clone(), meta);
         assert!(unwired
             .spawn_pulled_publication(tag.clone(), fourth.clone(), &pulled)
             .is_none());
@@ -2084,22 +1835,25 @@ mod tests {
     #[tokio::test]
     async fn explicit_pulled_publication_reports_the_published_image() -> Result<()> {
         use crate::image::test_support::write_built_image;
+        use crate::metadata::test_meta;
         use crate::repository::backends::PosixFsRepository;
         let shared = TempDir::new()?;
         let node = TempDir::new()?;
         let repository: Arc<dyn Repository> =
             Arc::new(PosixFsRepository::new(shared.path().join("repository")));
+        let (_server, meta) = test_meta(shared.path()).await;
         let (resolver, _) = local_resolver(&node);
         let mut resolver = resolver
-            .with_repository(repository.clone())
-            .with_pulled_image_publication(store_test_layers);
+            .with_repository(repository.clone(), meta.clone())
+            .with_pulled_image_publication();
         // Background publication settings do not apply.
         resolver.publish_pulled_images = false;
         let tag = ImageTag::parse("ghcr.io/team/app:v1")?;
         let pulled = ResolvedBlockImage {
             image_ref: "ghcr.io/team/app@sha256:source".into(),
-            overlaybd_config_path: write_built_image(&shared.path().join("pull"))?,
-            base_context: ImageBaseContext::default(),
+            overlaybd_config_path: write_built_image(&shared.path().join("pull")).await?,
+            layers: Default::default(),
+            base_context: agentenv_domain::CommandContext::default(),
             raw_config: Some(json!({"Cmd": ["app"]})),
         };
         let first = crate::digest::sha256_digest(b"first manifest");
@@ -2108,7 +1862,12 @@ mod tests {
         else {
             panic!("expected a publication");
         };
-        assert_eq!(repository.get_image_tag(&tag).await?, Some(digest.clone()));
+        assert_eq!(
+            meta.get_image_tag(tag.clone())
+                .await?
+                .map(|(entry, _)| entry.image_digest),
+            Some(digest.clone())
+        );
         assert_eq!(
             resolver.publish_pulled_now(&tag, &first, &pulled).await?,
             PulledPublication::Unchanged(digest.clone())
@@ -2124,18 +1883,20 @@ mod tests {
         };
         let foreign = crate::image::PublishedImage::new(
             foreign_architecture.into(),
-            repository.get_image(&digest).await?.unwrap().layers,
+            meta.get_image(digest).await?.unwrap().layers,
             json!({}),
         );
-        let foreign = repository.put_image(&foreign).await?;
-        repository.put_image_tag(&tag, &foreign).await?;
+        let foreign = meta.put_image(foreign, Vec::new()).await?;
+        meta.put_image_tag(tag.clone(), foreign, None).await?;
         let second = crate::digest::sha256_digest(b"second manifest");
         assert_eq!(
             resolver.publish_pulled_now(&tag, &second, &pulled).await?,
             PulledPublication::OtherArchitecture(foreign_architecture.into())
         );
 
-        let unwired = local_resolver(&node).0.with_repository(repository.clone());
+        let unwired = local_resolver(&node)
+            .0
+            .with_repository(repository.clone(), meta);
         assert!(unwired
             .publish_pulled_now(&tag, &second, &pulled)
             .await

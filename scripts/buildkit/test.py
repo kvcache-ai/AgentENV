@@ -235,17 +235,18 @@ class BuildKitTests(unittest.TestCase):
             ]
             return (
                 all(
-                    volume["name"].startswith("aenv-buildkit-seed-")
+                    volume["name"] == "aenv-buildkit-cache"
                     and volume["status"] == "ready"
                     and volume["mode"] == "ro"
                     for volume in caches
                 )
-                and len(caches) == 1
+                and len(caches) <= 1
                 and self.node_counts() == self.baseline
             )
 
         self.wait_for(
-            released, "workers and writable/retired cache volumes to be released"
+            released,
+            "workers and temporary build cache volumes to be released",
         )
 
     def cleanup_sandboxes(self):

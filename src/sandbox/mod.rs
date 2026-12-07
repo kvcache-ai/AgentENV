@@ -6,10 +6,12 @@ mod extra_drive;
 mod firecracker;
 mod guest_volumes;
 pub(crate) mod logs;
+mod memory_snapshot;
 mod metrics;
 #[cfg(test)]
 pub(crate) mod mock;
 mod network;
+mod overlaybd_snapshot;
 mod process;
 mod runtime_versions;
 mod tools_image;
@@ -24,7 +26,7 @@ pub(crate) use custom_extension::{
 pub use crate::types::RuntimeArtifactSet;
 use crate::types::{ImageConfigs, SandboxId};
 
-pub use crate::snapshot::{SandboxSnapshotManifest, FIRECRACKER_BACKEND};
+pub use crate::snapshot::{SnapshotRuntimeManifest, FIRECRACKER_BACKEND};
 pub use crate::types::{
     normalize_mount_path, normalize_mount_path_for_drive, validate_drive_id, validate_mount_path,
     validate_sub_path, ExtraDrive, ExtraDriveKind,
@@ -32,16 +34,15 @@ pub use crate::types::{
 pub use ::envd::process::Signal;
 pub use access::{EnvdAccessToken, SandboxAccessTokenGenerator};
 pub use backend::{
-    publish_captured, CapturedSandboxSnapshot, PausedSandboxState, SandboxBackend,
-    SandboxBackendFactory, SandboxCaptureError, SandboxCaptureResult, SandboxExecutor,
-    SandboxForkResult, SandboxForkSpec, SandboxForkSpecs, SandboxRuntimeInfo,
+    PausedSandboxState, SandboxBackend, SandboxBackendFactory, SandboxCaptureError,
+    SandboxCaptureResult, SandboxExecutor, SandboxForkResult, SandboxForkSpec, SandboxForkSpecs,
+    SandboxRuntimeInfo,
 };
 pub use envd::EnvdApi;
-pub(crate) use firecracker::record_startup_pack;
 pub use firecracker::{
-    FirecrackerCaptureArtifacts, FirecrackerCommonConfig, FirecrackerPausedState, FirecrackerPool,
-    FirecrackerRuntimePolicy, FirecrackerSandbox, FirecrackerSandboxConfig,
-    FirecrackerSandboxFactory, FirecrackerSnapshotConfig,
+    FirecrackerCommonConfig, FirecrackerPausedState, FirecrackerPool, FirecrackerRuntimePolicy,
+    FirecrackerSandbox, FirecrackerSandboxConfig, FirecrackerSandboxFactory,
+    FirecrackerSnapshotConfig,
 };
 pub use logs::SandboxLogEntry;
 pub use metrics::SandboxMetric;
@@ -53,10 +54,11 @@ pub use network::{
 pub use process::{Executor, ProcessHandle, ProcessOpts, ProcessOutput};
 pub use runtime_versions::probe_runtime_versions;
 pub(crate) use tools_image::resolve_tools_image;
-pub use ublk::{OverlaybdConfig, UblkBackend, UblkConfig, UblkDaemonConfig, UblkDeviceManager};
+pub use ublk::{OverlaybdConfig, UblkDaemonConfig, UblkDeviceManager};
 
 #[derive(Clone, Debug)]
 pub struct FreshSandboxBuildSpec {
+    pub layers: Option<crate::layer::LayerChain>,
     pub image_config_path: PathBuf,
     pub context: crate::snapshot::CommandContext,
     pub resources: crate::types::SandboxResources,
@@ -90,6 +92,8 @@ pub struct SandboxLaunchConfig {
     /// Opaque user-provided JSON passed through to the custom extension hooks.
     /// Takes precedence over any value persisted in the source snapshot.
     pub custom_extension_params: Option<CustomExtensionParams>,
+    /// User-provided sandbox metadata from the create request.
+    pub user_metadata: Option<HashMap<String, String>>,
     /// Runtime-only credential used by envd. The token is never serialized and
     /// its Debug representation is redacted.
     pub envd_access_token: Option<EnvdAccessToken>,
@@ -106,6 +110,7 @@ impl SandboxLaunchConfig {
             extra_drives: Vec::new(),
             extra_drives_in_snapshot: false,
             custom_extension_params: None,
+            user_metadata: None,
             envd_access_token: None,
         }
     }

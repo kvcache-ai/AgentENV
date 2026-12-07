@@ -1,4 +1,3 @@
-use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -6,15 +5,16 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use overlaybd::config::{load_image_config, validate_upper_config, UpperConfig, UpperMode};
-use overlaybd::helper::{
-    prepare_runtime_upper, relative_path, resolve_config_path, rewrite_overlaybd_lower_paths,
+use overlaybd::config::{
+    load_image_config, resolve_image_config_local_paths, validate_image_config,
+    validate_upper_config, ImageConfig, UpperConfig, UpperMode,
 };
+use overlaybd::helper::{prepare_runtime_upper, relative_path, rewrite_overlaybd_lower_paths};
 use overlaybd::image_file::ImageFile;
 use overlaybd::index_file::{validate_rw_header_pair_paths, RwLayout};
+use overlaybd::layer::RestackResult;
 use overlaybd::layer_metadata::{read_overlaybd_layer_virtual_size, resolve_local_layer_path};
 use overlaybd::virtual_file::VirtualFile;
-use serde_json::{json, Value};
 use tokio::io::AsyncReadExt;
 
 use crate::protocol::ResizeToolSpec;
@@ -26,6 +26,7 @@ const RESIZE_OUTPUT_TRUNCATED_MARKER: &[u8] = b" ... (truncated)";
 const RUNTIME_IMAGE_CONFIG_FILE: &str = "image.json";
 const RUNTIME_UPPER_DATA_FILE: &str = "upper.data";
 const RUNTIME_UPPER_INDEX_FILE: &str = "upper.index";
+const RUNTIME_SOURCE_LOWERS_DIR: &str = "source-lowers";
 const RUNTIME_RESULT_FILE: &str = "result.txt";
 
 #[derive(Debug)]
@@ -39,33 +40,14 @@ impl std::fmt::Display for InvalidRequest {
 
 impl std::error::Error for InvalidRequest {}
 
-#[derive(Debug)]
-struct ClaimedRuntimeDir {
-    path: PathBuf,
-}
-
-impl ClaimedRuntimeDir {
-    fn claim(path: &Path) -> Result<Self> {
-        fs::create_dir(path).with_context(|| {
-            format!(
-                "claim overlaybd runtime dir {} (it must not already exist)",
-                path.display()
-            )
-        })?;
-        Ok(Self {
-            path: path.to_path_buf(),
-        })
-    }
-
-    fn cleanup(self) {
-        if let Err(err) = fs::remove_dir_all(&self.path) {
-            if err.kind() != std::io::ErrorKind::NotFound {
-                tracing::warn!(
-                    path = %self.path.display(),
-                    error = %err,
-                    "failed to remove daemon-owned overlaybd runtime dir during rollback"
-                );
-            }
+pub(crate) fn cleanup_runtime_dir(path: &Path) {
+    if let Err(err) = fs::remove_dir_all(path) {
+        if err.kind() != std::io::ErrorKind::NotFound {
+            tracing::warn!(
+                path = %path.display(),
+                error = %err,
+                "failed to remove daemon-owned overlaybd runtime dir during rollback"
+            );
         }
     }
 }
@@ -74,19 +56,14 @@ impl ClaimedRuntimeDir {
 pub(crate) struct MaterializedOverlaybdRuntime {
     pub runtime_image_config_path: PathBuf,
     pub actual_virtual_size: u64,
-    claimed_runtime_dir: ClaimedRuntimeDir,
-}
-
-impl MaterializedOverlaybdRuntime {
-    pub(crate) fn rollback(self) {
-        self.claimed_runtime_dir.cleanup();
-    }
+    pub image: ImageConfig,
 }
 
 #[derive(Clone)]
 pub(crate) struct MaterializeOverlaybdRuntimeRequest<'a> {
     pub(crate) image_service_cache: &'a ImageServiceCache,
-    pub(crate) source_image_config: &'a Path,
+    pub(crate) image: ImageConfig,
+    pub(crate) source_root: &'a Path,
     pub(crate) global_config: &'a Path,
     pub(crate) runtime_dir: &'a Path,
     pub(crate) read_only: bool,
@@ -106,44 +83,107 @@ pub(crate) struct MaterializeOverlaybdRuntimeRequest<'a> {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct ResolvedSourceUpper {
-    data_path: PathBuf,
-    index_path: Option<PathBuf>,
-    target_path: Option<PathBuf>,
-    gzip_index_path: Option<PathBuf>,
-    writable_mode: UpperMode,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
 enum ResolvedUpperMode {
-    Existing(ResolvedSourceUpper),
+    Existing(UpperConfig),
     Create(UpperMode),
     Absent,
+}
+
+/// Complete a live restack, including its reopen configuration, before reporting success.
+/// The caller holds the device's image lock throughout this operation.
+pub(crate) async fn restack_runtime(
+    image: &ImageFile,
+    config_path: &Path,
+    output_path: &Path,
+    compact_from: Option<usize>,
+    compute_compaction_digest: bool,
+) -> Result<(Option<RestackResult>, ImageConfig)> {
+    let previous_lowers = if compact_from.is_some() {
+        image.lower_configs().await
+    } else {
+        Vec::new()
+    };
+    let runtime_root = fs::canonicalize(config_path.parent().context("runtime config parent")?)?;
+    let temporary = tempfile::NamedTempFile::new_in(&runtime_root)?;
+    let (restack, config) = image
+        .create_snapshot_and_restack(output_path, compact_from, compute_compaction_digest)
+        .await?;
+    commit_runtime_config(temporary, config_path, &config).map_err(|error| {
+        if restack.is_some() {
+            anyhow::Error::from(overlaybd::RestackSnapshotTerminalFailure::new(format!(
+                "commit runtime image config after restack: {error:#}"
+            )))
+        } else {
+            error
+        }
+    })?;
+    let Some(result) = restack else {
+        return Ok((None, config));
+    };
+
+    if let Some((range, compacted)) = &result.compacted_lowers {
+        let retained: Vec<_> = previous_lowers[..range.start]
+            .iter()
+            .filter_map(resolve_local_layer_path)
+            .chain([compacted.path.clone(), result.sealed_upper.path.clone()])
+            .map(|path| fs::canonicalize(&path).unwrap_or(path))
+            .collect();
+        for lower in &previous_lowers[range.clone()] {
+            let Some(path) = resolve_local_layer_path(lower) else {
+                continue;
+            };
+            let Ok(path) = fs::canonicalize(path) else {
+                continue;
+            };
+            if !path.starts_with(&runtime_root) || retained.contains(&path) {
+                continue;
+            }
+            if let Err(error) = tokio::fs::remove_file(&path).await {
+                if error.kind() != std::io::ErrorKind::NotFound {
+                    tracing::warn!(%error, path = %path.display(), "failed to reclaim compacted runtime layer");
+                }
+            }
+            if let Some(parent) = path.parent().filter(|parent| *parent != runtime_root) {
+                let _ = tokio::fs::remove_dir(parent).await;
+            }
+        }
+    }
+    Ok((Some(result), config))
+}
+
+pub(crate) fn commit_runtime_config(
+    mut temporary: tempfile::NamedTempFile,
+    path: &Path,
+    config: &ImageConfig,
+) -> Result<()> {
+    use std::io::Write;
+    temporary.write_all(&serde_json::to_vec_pretty(config)?)?;
+    temporary.persist(path).map_err(|error| error.error)?;
+    Ok(())
 }
 
 pub(crate) async fn materialize_overlaybd_runtime(
     request: MaterializeOverlaybdRuntimeRequest<'_>,
 ) -> Result<MaterializedOverlaybdRuntime> {
-    let claimed_runtime_dir = ClaimedRuntimeDir::claim(request.runtime_dir)?;
-    match materialize_runtime_contents(request).await {
-        Ok((runtime_image_config_path, actual_virtual_size)) => Ok(MaterializedOverlaybdRuntime {
-            runtime_image_config_path,
-            actual_virtual_size,
-            claimed_runtime_dir,
-        }),
-        Err(err) => {
-            claimed_runtime_dir.cleanup();
-            Err(err)
-        }
-    }
+    let runtime_dir = request.runtime_dir;
+    fs::create_dir(runtime_dir).with_context(|| {
+        format!(
+            "claim overlaybd runtime dir {} (it must not already exist)",
+            runtime_dir.display()
+        )
+    })?;
+    materialize_runtime_contents(request)
+        .await
+        .inspect_err(|_| cleanup_runtime_dir(runtime_dir))
 }
 
 async fn materialize_runtime_contents(
     request: MaterializeOverlaybdRuntimeRequest<'_>,
-) -> Result<(PathBuf, u64)> {
+) -> Result<MaterializedOverlaybdRuntime> {
     let MaterializeOverlaybdRuntimeRequest {
         image_service_cache,
-        source_image_config,
+        image,
+        source_root,
         global_config,
         runtime_dir,
         read_only,
@@ -156,18 +196,31 @@ async fn materialize_runtime_contents(
         allow_shrink,
     } = request;
 
+    let source_root = if source_root.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        source_root
+    };
+    let source_root = std::path::absolute(source_root).context("resolve source image root")?;
+    let source_image_config = source_root.join(RUNTIME_IMAGE_CONFIG_FILE);
+    let source_image_config = source_image_config.as_path();
+    let mut image = image;
+    resolve_image_config_local_paths(source_image_config, &mut image);
     let base_virtual_size = match known_source_virtual_size {
         Some(size) => size,
-        None => {
-            resolve_overlaybd_virtual_size(image_service_cache, source_image_config, global_config)
-                .await
-                .with_context(|| {
-                    format!(
-                        "resolve overlaybd base virtual size from {}",
-                        source_image_config.display()
-                    )
-                })?
-        }
+        None => resolve_overlaybd_virtual_size(
+            image_service_cache,
+            source_image_config,
+            &image,
+            global_config,
+        )
+        .await
+        .with_context(|| {
+            format!(
+                "resolve overlaybd base virtual size from {}",
+                source_image_config.display()
+            )
+        })?,
     };
     anyhow::ensure!(
         base_virtual_size > 0,
@@ -177,7 +230,7 @@ async fn materialize_runtime_contents(
         validate_requested_virtual_size(requested_virtual_size, base_virtual_size, allow_shrink)
             .map_err(|err| InvalidRequest(format!("{err:#}")))?;
 
-    let upper_mode = resolve_upper_mode(source_image_config, read_only, runtime_upper_mode)?;
+    let upper_mode = resolve_upper_mode(&image, read_only, runtime_upper_mode)?;
     if actual_virtual_size != base_virtual_size
         && !matches!(upper_mode, ResolvedUpperMode::Create(_))
     {
@@ -186,6 +239,8 @@ async fn materialize_runtime_contents(
         )
         .into());
     }
+    let source_root = fs::canonicalize(&source_root)?;
+    adopt_source_owned_lowers(&mut image, &source_root, runtime_dir).await?;
     match &upper_mode {
         ResolvedUpperMode::Absent | ResolvedUpperMode::Existing(_) => {}
         ResolvedUpperMode::Create(mode) => {
@@ -206,7 +261,8 @@ async fn materialize_runtime_contents(
         }
     }
 
-    let image = materialize_overlaybd_image_config(source_image_config, runtime_dir, &upper_mode)?;
+    let mut image =
+        materialize_overlaybd_image_config(image, &source_root, runtime_dir, &upper_mode)?;
     let runtime_image_config_path = runtime_dir.join(RUNTIME_IMAGE_CONFIG_FILE);
     fs::write(
         &runtime_image_config_path,
@@ -218,6 +274,8 @@ async fn materialize_runtime_contents(
             runtime_image_config_path.display()
         )
     })?;
+
+    resolve_image_config_local_paths(&fs::canonicalize(&runtime_image_config_path)?, &mut image);
 
     if actual_virtual_size != base_virtual_size {
         let tool = resize_tool.ok_or_else(|| {
@@ -240,7 +298,7 @@ async fn materialize_runtime_contents(
         )
         .await?;
         drop(resize_guard);
-        verify_resized_runtime(
+        image = verify_resized_runtime(
             image_service_cache,
             &runtime_image_config_path,
             global_config,
@@ -251,17 +309,20 @@ async fn materialize_runtime_contents(
         .await?;
     }
 
-    Ok((runtime_image_config_path, actual_virtual_size))
+    Ok(MaterializedOverlaybdRuntime {
+        runtime_image_config_path,
+        actual_virtual_size,
+        image,
+    })
 }
 
-pub(crate) async fn resolve_overlaybd_virtual_size(
+async fn resolve_overlaybd_virtual_size(
     image_service_cache: &ImageServiceCache,
     image_config: &Path,
+    image_cfg: &ImageConfig,
     global_config: &Path,
 ) -> Result<u64> {
-    let image_cfg = load_image_config(image_config)
-        .with_context(|| format!("load overlaybd image config '{}'", image_config.display()))?;
-
+    validate_image_config(image_cfg)?;
     for layer in image_cfg.lowers.iter().rev() {
         let Some(local_path) = resolve_local_layer_path(layer) else {
             continue;
@@ -279,23 +340,7 @@ pub(crate) async fn resolve_overlaybd_virtual_size(
         }
     }
 
-    let image_service = image_service_cache
-        .get_or_create(global_config)
-        .await
-        .with_context(|| format!("load overlaybd global config '{}'", global_config.display()))?;
-    let image = ImageFile::open(
-        image_cfg,
-        image_service,
-        Some(std::fs::canonicalize(image_config).unwrap_or_else(|_| image_config.to_path_buf())),
-    )
-    .await
-    .with_context(|| format!("open overlaybd image config '{}'", image_config.display()))?;
-    image.size().await.with_context(|| {
-        format!(
-            "read overlaybd virtual size from '{}'",
-            image_config.display()
-        )
-    })
+    open_overlaybd_virtual_size(image_service_cache, image_config, image_cfg, global_config).await
 }
 
 fn validate_requested_virtual_size(
@@ -345,12 +390,6 @@ async fn run_resize_tool(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
-    if let Some(lib_dir) = &tool.lib_dir {
-        command.env(
-            "LD_LIBRARY_PATH",
-            overlaybd_library_path(lib_dir, std::env::var_os("LD_LIBRARY_PATH").as_deref())?,
-        );
-    }
 
     let mut child = command
         .spawn()
@@ -400,14 +439,6 @@ async fn run_resize_tool(
     Ok(())
 }
 
-fn overlaybd_library_path(lib_dir: &Path, inherited: Option<&OsStr>) -> Result<OsString> {
-    let mut paths = vec![lib_dir.to_path_buf()];
-    if let Some(inherited) = inherited.filter(|value| !value.is_empty()) {
-        paths.extend(std::env::split_paths(inherited));
-    }
-    std::env::join_paths(paths).context("construct overlaybd-resize LD_LIBRARY_PATH")
-}
-
 async fn read_bounded_output(mut reader: impl tokio::io::AsyncRead + Unpin) -> Result<Vec<u8>> {
     let retained_limit = RESIZE_OUTPUT_LIMIT - RESIZE_OUTPUT_TRUNCATED_MARKER.len();
     let mut retained = Vec::new();
@@ -438,19 +469,18 @@ fn runtime_upper_index_path(runtime_dir: &Path, mode: UpperMode) -> Option<PathB
     .then(|| runtime_dir.join(RUNTIME_UPPER_INDEX_FILE))
 }
 
-async fn reopen_overlaybd_virtual_size(
+async fn open_overlaybd_virtual_size(
     image_service_cache: &ImageServiceCache,
     image_config: &Path,
+    image_cfg: &ImageConfig,
     global_config: &Path,
 ) -> Result<u64> {
-    let image_cfg = load_image_config(image_config)
-        .with_context(|| format!("load overlaybd image config '{}'", image_config.display()))?;
     let image_service = image_service_cache
         .get_or_create(global_config)
         .await
         .with_context(|| format!("load overlaybd global config '{}'", global_config.display()))?;
     let image = ImageFile::open(
-        image_cfg,
+        image_cfg.clone(),
         image_service,
         Some(std::fs::canonicalize(image_config).unwrap_or_else(|_| image_config.to_path_buf())),
     )
@@ -471,7 +501,7 @@ async fn verify_resized_runtime(
     runtime_dir: &Path,
     upper_mode: &ResolvedUpperMode,
     expected_size: u64,
-) -> Result<()> {
+) -> Result<ImageConfig> {
     if let ResolvedUpperMode::Create(mode) = upper_mode {
         let index_path = runtime_upper_index_path(runtime_dir, *mode);
         validate_rw_header_pair_paths(
@@ -483,142 +513,144 @@ async fn verify_resized_runtime(
         .context("validate resized OverlayBD RW header pair")?;
     }
 
-    let reopened = reopen_overlaybd_virtual_size(image_service_cache, image_config, global_config)
-        .await
-        .context("reopen resized overlaybd runtime")?;
+    let image_cfg = load_image_config(fs::canonicalize(image_config)?)
+        .with_context(|| format!("load overlaybd image config '{}'", image_config.display()))?;
+    let reopened =
+        open_overlaybd_virtual_size(image_service_cache, image_config, &image_cfg, global_config)
+            .await
+            .context("reopen resized overlaybd runtime")?;
     anyhow::ensure!(
         reopened == expected_size,
         "resized overlaybd runtime size mismatch: expected {expected_size}, got {reopened}"
     );
-    Ok(())
+    Ok(image_cfg)
 }
 
 fn resolve_upper_mode(
-    image_config_path: &Path,
+    image: &ImageConfig,
     read_only: bool,
     runtime_upper_mode: UpperMode,
 ) -> Result<ResolvedUpperMode> {
     if read_only {
         return Ok(ResolvedUpperMode::Absent);
     }
-
-    let existing_upper = resolve_source_upper(image_config_path)?;
-    if let Some(existing_upper) = existing_upper {
-        return Ok(ResolvedUpperMode::Existing(existing_upper));
+    let mut upper = image.upper.clone();
+    if !validate_upper_config(&upper)? {
+        return Ok(ResolvedUpperMode::Create(runtime_upper_mode));
     }
-
-    Ok(ResolvedUpperMode::Create(runtime_upper_mode))
+    upper.mode = Some(upper.writable_mode());
+    Ok(ResolvedUpperMode::Existing(upper))
 }
 
-fn resolve_source_upper(image_config_path: &Path) -> Result<Option<ResolvedSourceUpper>> {
-    let raw = fs::read_to_string(image_config_path).with_context(|| {
-        format!(
-            "read overlaybd image config '{}'",
-            image_config_path.display()
-        )
-    })?;
-    let value: Value = serde_json::from_str(&raw).with_context(|| {
-        format!(
-            "parse overlaybd image config '{}'",
-            image_config_path.display()
-        )
-    })?;
-    let base = image_config_path.parent().unwrap_or_else(|| Path::new("."));
-    let upper_value = value
-        .as_object()
-        .and_then(|obj| obj.get("upper").cloned())
-        .unwrap_or_else(|| serde_json::json!({}));
-    let upper: UpperConfig = serde_json::from_value(upper_value)
-        .with_context(|| format!("parse overlaybd upper '{}'", image_config_path.display()))?;
-    if !validate_upper_config(&upper)? {
-        return Ok(None);
+async fn adopt_source_owned_lowers(
+    image: &mut ImageConfig,
+    source_root: &Path,
+    runtime_dir: &Path,
+) -> Result<()> {
+    let runtime_dir = std::path::absolute(runtime_dir)
+        .context("resolve OverlayBD runtime directory for lower adoption")?;
+    for (layer_index, layer) in image.lowers.iter_mut().enumerate() {
+        let Some(source) = resolve_local_layer_path(layer) else {
+            continue;
+        };
+        let Some(source) = fs::canonicalize(source).ok() else {
+            continue;
+        };
+        let source_owned = source.starts_with(source_root);
+        if !source_owned && layer.file.is_empty() {
+            // Cache-owned directory layers keep their existing open/download path.
+            layer.dir = source.parent().unwrap().to_string_lossy().into_owned();
+            continue;
+        }
+        let file = if source_owned {
+            let destination = runtime_dir
+                .join(RUNTIME_SOURCE_LOWERS_DIR)
+                .join(format!("{layer_index:04}"))
+                .join(source.file_name().context("local layer filename")?);
+            link_immutable_layer(&source, &destination).await?;
+            destination
+        } else {
+            source
+        };
+        layer.file = file.to_string_lossy().into_owned();
+        layer.dir.clear();
     }
+    Ok(())
+}
 
-    Ok(Some(ResolvedSourceUpper {
-        data_path: resolve_config_path(base, &upper.data)?,
-        index_path: (!upper.index.is_empty())
-            .then(|| resolve_config_path(base, &upper.index))
-            .transpose()?,
-        target_path: (!upper.target.is_empty())
-            .then(|| resolve_config_path(base, &upper.target))
-            .transpose()?,
-        gzip_index_path: (!upper.gzip_index.is_empty())
-            .then(|| resolve_config_path(base, &upper.gzip_index))
-            .transpose()?,
-        writable_mode: upper.writable_mode(),
-    }))
+async fn link_immutable_layer(source: &Path, destination: &Path) -> Result<()> {
+    if let Some(parent) = destination.parent() {
+        tokio::fs::create_dir_all(parent)
+            .await
+            .with_context(|| format!("create OverlayBD lower directory {}", parent.display()))?;
+    }
+    match tokio::fs::hard_link(source, destination).await {
+        Ok(()) => Ok(()),
+        Err(error) if error.raw_os_error() == Some(libc::EXDEV) => {
+            storage_util::copy_sparse_file(source, destination)
+                .await
+                .with_context(|| {
+                    format!(
+                        "copy OverlayBD artifact {} into {} across filesystems",
+                        source.display(),
+                        destination.display()
+                    )
+                })
+        }
+        Err(error) => Err(error).with_context(|| {
+            format!(
+                "link immutable OverlayBD lower {} into {}",
+                source.display(),
+                destination.display()
+            )
+        }),
+    }
 }
 
 fn materialize_overlaybd_image_config(
-    image_config_path: &Path,
+    mut image: ImageConfig,
+    source_root: &Path,
     runtime_dir: &Path,
     upper_mode: &ResolvedUpperMode,
-) -> Result<Value> {
-    let raw = fs::read_to_string(image_config_path).with_context(|| {
-        format!(
-            "read overlaybd image config failed: {}",
-            image_config_path.display()
-        )
-    })?;
-    let mut value: Value = serde_json::from_str(&raw).with_context(|| {
-        format!(
-            "parse overlaybd image config failed: {}",
-            image_config_path.display()
-        )
-    })?;
-    let base = image_config_path.parent().unwrap_or_else(|| Path::new("."));
-
-    rewrite_overlaybd_lower_paths(&mut value, base, runtime_dir)?;
-
-    let upper = match upper_mode {
-        ResolvedUpperMode::Absent => json!({}),
-        ResolvedUpperMode::Create(mode) => {
-            json!({
-                "mode": mode,
-                "index": match mode {
-                    UpperMode::Sparse => "",
-                    UpperMode::LogStructured | UpperMode::HybridLogStructured => "./upper.index",
-                },
-                "data": "./upper.data",
-                "target": "",
-                "gzipIndex": ""
-            })
-        }
-        ResolvedUpperMode::Existing(upper) => json!({
-            "mode": upper.writable_mode,
-            "index": match upper.index_path.as_ref() {
-                Some(path) => relative_path(runtime_dir, path)?.to_string_lossy().into_owned(),
-                None => String::new(),
+) -> Result<ImageConfig> {
+    rewrite_overlaybd_lower_paths(&mut image, source_root, runtime_dir)?;
+    image.upper = match upper_mode {
+        ResolvedUpperMode::Absent => UpperConfig::default(),
+        ResolvedUpperMode::Create(mode) => UpperConfig {
+            mode: Some(*mode),
+            data: "./upper.data".into(),
+            index: if *mode == UpperMode::Sparse {
+                String::new()
+            } else {
+                "./upper.index".into()
             },
-            "data": relative_path(runtime_dir, &upper.data_path)?
-                .to_string_lossy()
-                .into_owned(),
-            "target": match upper.target_path.as_ref() {
-                Some(path) => relative_path(runtime_dir, path)?.to_string_lossy().into_owned(),
-                None => String::new(),
-            },
-            "gzipIndex": match upper.gzip_index_path.as_ref() {
-                Some(path) => relative_path(runtime_dir, path)?.to_string_lossy().into_owned(),
-                None => String::new(),
+            ..Default::default()
+        },
+        ResolvedUpperMode::Existing(upper) => {
+            let mut upper = upper.clone();
+            for path in [
+                &mut upper.data,
+                &mut upper.index,
+                &mut upper.target,
+                &mut upper.gzip_index,
+            ] {
+                if !path.is_empty() {
+                    *path = relative_path(runtime_dir, Path::new(path))?
+                        .to_string_lossy()
+                        .into_owned();
+                }
             }
-        }),
+            upper
+        }
     };
-
-    let obj = value
-        .as_object_mut()
-        .context("overlaybd image config should be an object")?;
-    obj.insert("upper".to_string(), upper);
-    obj.insert(
-        "resultFile".to_string(),
-        Value::String(format!("./{RUNTIME_RESULT_FILE}")),
-    );
-
-    Ok(value)
+    image.result_file = format!("./{RUNTIME_RESULT_FILE}");
+    Ok(image)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::{json, Value};
     use std::os::unix::fs::PermissionsExt;
     use std::sync::Arc;
 
@@ -659,9 +691,11 @@ mod tests {
         global_config: &'a Path,
         runtime_dir: &'a Path,
     ) -> MaterializeOverlaybdRuntimeRequest<'a> {
+        let image = serde_json::from_slice(&std::fs::read(source_image_config).unwrap()).unwrap();
         MaterializeOverlaybdRuntimeRequest {
             image_service_cache,
-            source_image_config,
+            image,
+            source_root: source_image_config.parent().unwrap(),
             global_config,
             runtime_dir,
             read_only: false,
@@ -673,6 +707,172 @@ mod tests {
             resize_permit: Arc::new(tokio::sync::Mutex::new(())),
             allow_shrink: false,
         }
+    }
+
+    async fn open_restack_test_image(
+        dir: &Path,
+    ) -> (ImageFile, PathBuf, ImageServiceCache, PathBuf) {
+        let (cache, global) = test_cache(dir).await;
+        let base = dir.join("base.commit");
+        create_sealed_lower(&base, &dir.join("base.index"), &[0x11; 8192]).await;
+        prepare_runtime_upper(&dir.join("upper.data"), None, 8192, UpperMode::Sparse).unwrap();
+        let config = write_source(
+            dir,
+            json!({
+                "lowers": [{"file": "./base.commit"}],
+                "upper": {"data": "./upper.data", "mode": "sparse"},
+                "download": {"delay": 37, "maxMBps": 23},
+                "recordTracePath": "./missing-trace",
+            }),
+        );
+        let image = cache
+            .get_or_create(&global)
+            .await
+            .unwrap()
+            .create_image_file(&config)
+            .await
+            .unwrap();
+        (image, config, cache, global)
+    }
+
+    #[tokio::test]
+    async fn restack_success_commits_reopen_config_and_reclaims_only_replaced_runtime_layers() {
+        let temp = tempfile::tempdir().unwrap();
+        let (image, config, cache, global) = open_restack_test_image(temp.path()).await;
+        let original = load_image_config(&config).unwrap();
+        let first = temp.path().join("layers/first/snapshot.commit");
+        let second = temp.path().join("layers/second/snapshot.commit");
+        image.write_at(4096, &[0x22; 4096]).await.unwrap();
+        restack_runtime(&image, &config, &first, None, false)
+            .await
+            .unwrap();
+        image.write_at(4096, &[0x33; 4096]).await.unwrap();
+        restack_runtime(&image, &config, &second, None, false)
+            .await
+            .unwrap();
+        let before = fs::read(&config).unwrap();
+        let empty = temp.path().join("empty.commit");
+        restack_runtime(&image, &config, &empty, Some(1), false)
+            .await
+            .unwrap();
+        assert_eq!(fs::read(&config).unwrap(), before);
+        assert!(first.exists() && second.exists());
+        assert!(!empty.exists());
+        let exported = temp.path().join("exported.commit");
+        fs::hard_link(&first, &exported).unwrap();
+        let exported_bytes = fs::read(&exported).unwrap();
+        image.write_at(4096, &[0x44; 4096]).await.unwrap();
+        let final_layer = temp.path().join("layers/third/snapshot.commit");
+        let (result, current) = restack_runtime(&image, &config, &final_layer, Some(1), true)
+            .await
+            .unwrap();
+        let result = result.unwrap();
+        assert_eq!(result.compacted_lowers.as_ref().unwrap().0, 1..3);
+        assert!(result.compacted_lowers.unwrap().1.descriptor.is_some());
+        assert_eq!(load_image_config(&config).unwrap().lowers.len(), 3);
+        let committed = load_image_config(&config).unwrap();
+        assert_eq!(committed, current);
+        assert_eq!(committed.download_override, original.download_override);
+        assert_eq!(committed.record_trace_path, original.record_trace_path);
+        assert_eq!(committed.lowers[0], original.lowers[0]);
+        assert_eq!(committed.upper, original.upper);
+        assert!(!first.exists());
+        assert!(!second.exists());
+        assert!(temp.path().join("base.commit").exists());
+        assert!(final_layer.exists());
+        assert_eq!(fs::read(exported).unwrap(), exported_bytes);
+        drop(image);
+        let reopened = cache
+            .get_or_create(&global)
+            .await
+            .unwrap()
+            .create_image_file(&config)
+            .await
+            .unwrap();
+        assert_eq!(
+            reopened.read_at(0, 4096).await.unwrap().as_ref(),
+            &[0x11; 4096]
+        );
+        assert_eq!(
+            reopened.read_at(4096, 4096).await.unwrap().as_ref(),
+            &[0x44; 4096]
+        );
+        reopened.write_at(0, &[0x55; 4096]).await.unwrap();
+        assert_eq!(
+            reopened.read_at(0, 4096).await.unwrap().as_ref(),
+            &[0x55; 4096]
+        );
+    }
+
+    #[tokio::test]
+    async fn restack_uses_live_config_instead_of_stale_checkpoint() {
+        let temp = tempfile::tempdir().unwrap();
+        let (image, config, cache, global) = open_restack_test_image(temp.path()).await;
+        fs::write(&config, "{}").unwrap();
+        image.write_at(4096, &[0x22; 4096]).await.unwrap();
+        let (restack, current) = crate::server::snapshot_image(&image, &config, None, false)
+            .await
+            .unwrap();
+        let output = restack.unwrap().sealed_upper.path;
+        let layers_dir = temp.path().join("runtime-layers");
+        assert!(output.starts_with(&layers_dir));
+        assert!(output.exists());
+        assert_eq!(load_image_config(&config).unwrap(), current);
+        assert_eq!(current.lowers.len(), 2);
+        assert_eq!(
+            image.read_at(4096, 4096).await.unwrap().as_ref(),
+            &[0x22; 4096]
+        );
+
+        let (empty, unchanged) = crate::server::snapshot_image(&image, &config, Some(0), false)
+            .await
+            .unwrap();
+        assert!(empty.is_none());
+        assert_eq!(unchanged, current);
+        assert_eq!(fs::read_dir(&layers_dir).unwrap().count(), 1);
+        drop(image);
+
+        let missing_checkpoint = temp.path().join("missing/image.json");
+        let read_only = cache
+            .get_or_create(&global)
+            .await
+            .unwrap()
+            .create_image_file_from_config(current.clone(), missing_checkpoint.clone(), true)
+            .await
+            .unwrap();
+        let (restack, read_only_config) =
+            crate::server::snapshot_image(&read_only, &missing_checkpoint, Some(0), false)
+                .await
+                .unwrap();
+        assert!(restack.is_none());
+        assert_eq!(read_only_config, current);
+        assert!(!missing_checkpoint.parent().unwrap().exists());
+        assert_eq!(fs::read_dir(layers_dir).unwrap().count(), 1);
+    }
+
+    #[tokio::test]
+    async fn config_commit_failure_after_live_restack_is_terminal() {
+        let temp = tempfile::tempdir().unwrap();
+        let (image, config, _, _) = open_restack_test_image(temp.path()).await;
+        image.write_at(4096, &[0x22; 4096]).await.unwrap();
+        // Fail the atomic replacement after restack has changed the live image.
+        fs::remove_file(&config).unwrap();
+        fs::create_dir(&config).unwrap();
+        let error = crate::server::snapshot_image(&image, &config, None, false)
+            .await
+            .unwrap_err();
+        assert!(error.is::<overlaybd::RestackSnapshotTerminalFailure>());
+        let output_dir = fs::read_dir(temp.path().join("runtime-layers"))
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        assert!(output_dir.join("snapshot.commit").exists());
+        assert_eq!(
+            image.read_at(4096, 4096).await.unwrap().as_ref(),
+            &[0x22; 4096]
+        );
     }
 
     #[tokio::test]
@@ -707,31 +907,6 @@ mod tests {
         assert!(runtime_dir.join(RUNTIME_UPPER_INDEX_FILE).exists());
     }
 
-    #[tokio::test]
-    async fn resolve_overlaybd_virtual_size_falls_back_to_opening_image() {
-        let temp = tempfile::tempdir().unwrap();
-        let (cache, global_config) = test_cache(temp.path()).await;
-        let upper_path = temp.path().join("upper.data");
-        prepare_runtime_upper(&upper_path, None, 12288, UpperMode::Sparse).unwrap();
-        let source = write_source(
-            temp.path(),
-            json!({
-                "lowers": [],
-                "upper": {
-                    "mode": "sparse",
-                    "data": upper_path
-                },
-                "resultFile": ""
-            }),
-        );
-
-        let size = resolve_overlaybd_virtual_size(&cache, &source, &global_config)
-            .await
-            .unwrap();
-
-        assert_eq!(size, 12288);
-    }
-
     fn fake_resize_tool(dir: &Path, body: &str) -> PathBuf {
         let path = dir.join("fake-resize.sh");
         fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
@@ -739,20 +914,6 @@ mod tests {
         permissions.set_mode(0o755);
         fs::set_permissions(&path, permissions).unwrap();
         path
-    }
-
-    #[test]
-    fn overlaybd_library_path_prepends_tool_lib_and_ignores_empty_inherited_value() {
-        let lib_dir = Path::new("/overlaybd/lib");
-        let inherited = std::env::join_paths(["/first", "/second"]).unwrap();
-        assert_eq!(
-            overlaybd_library_path(lib_dir, Some(&inherited)).unwrap(),
-            std::env::join_paths(["/overlaybd/lib", "/first", "/second"]).unwrap()
-        );
-        assert_eq!(
-            overlaybd_library_path(lib_dir, Some(OsStr::new(""))).unwrap(),
-            OsString::from("/overlaybd/lib")
-        );
     }
 
     #[tokio::test]
@@ -799,7 +960,6 @@ mod tests {
         .unwrap();
         let runtime = temp.path().join("runtime");
         let observed = temp.path().join("observed");
-        let tool_lib = temp.path().join("tool-lib");
         let resize_global_config = temp.path().join("resize-overlaybd-global.json");
         fs::write(
             &resize_global_config,
@@ -809,7 +969,7 @@ mod tests {
         let script = fake_resize_tool(
             temp.path(),
             &format!(
-                "pwd > '{observed}'; printf '%s\\n' \"$@\" >> '{observed}'; printf '%s\\n' \"$LD_LIBRARY_PATH\" >> '{observed}'; cp '{template_data}' upper.data; cp '{template_index}' upper.index",
+                "pwd > '{observed}'; printf '%s\\n' \"$@\" >> '{observed}'; cp '{template_data}' upper.data; cp '{template_index}' upper.index",
                 observed = observed.display(),
                 template_data = template_data.display(),
                 template_index = template_index.display(),
@@ -817,7 +977,6 @@ mod tests {
         );
         let resize_tool = ResizeToolSpec {
             binary: script,
-            lib_dir: Some(tool_lib.clone()),
             timeout_secs: 60,
         };
         let resize_permit = Arc::new(tokio::sync::Mutex::new(()));
@@ -830,120 +989,84 @@ mod tests {
         let materialized = materialize_overlaybd_runtime(request).await.unwrap();
 
         assert_eq!(materialized.actual_virtual_size, 2 * GIB);
-        validate_rw_header_pair_paths(
-            &runtime.join(RUNTIME_UPPER_DATA_FILE),
-            Some(&runtime.join(RUNTIME_UPPER_INDEX_FILE)),
-            2 * GIB,
-            RwLayout::LogStructured,
-        )
-        .unwrap();
-        assert_eq!(
-            reopen_overlaybd_virtual_size(
-                &cache,
-                &materialized.runtime_image_config_path,
-                &global_config,
-            )
+        let image = cache
+            .get_or_create(&global_config)
             .await
-            .unwrap(),
-            2 * GIB
-        );
+            .unwrap()
+            .create_image_file(&materialized.runtime_image_config_path)
+            .await
+            .unwrap();
+        assert_eq!(image.size_bytes(), 2 * GIB);
+        drop(image);
         let observed = fs::read_to_string(observed).unwrap();
-        let expected_prefix = format!(
+        let expected = format!(
             "{}\n--config\n{}\n--size\n2\n--service_config_path\n{}\n",
             runtime.display(),
             materialized.runtime_image_config_path.display(),
             resize_global_config.display(),
         );
-        let library_path = observed.strip_prefix(&expected_prefix).unwrap().trim_end();
-        assert_eq!(
-            std::env::split_paths(OsStr::new(library_path)).next(),
-            Some(tool_lib)
-        );
+        assert_eq!(observed, expected);
 
-        let timeout_tool = ResizeToolSpec {
-            binary: fake_resize_tool(temp.path(), "sleep 30"),
-            lib_dir: None,
-            timeout_secs: 1,
-        };
-        let timed_out_runtime = temp.path().join("runtime-timed-out");
-        let mut timed_out_request =
-            materialize_test_request(&cache, &source, &global_config, &timed_out_runtime);
-        timed_out_request.requested_virtual_size = Some(2 * GIB);
-        timed_out_request.resize_tool = Some(&timeout_tool);
-        timed_out_request.resize_global_config = &resize_global_config;
-        timed_out_request.resize_permit = Arc::clone(&resize_permit);
-        let err = materialize_overlaybd_runtime(timed_out_request)
-            .await
-            .unwrap_err();
-        assert!(err.to_string().contains("timed out after 1 seconds"));
-
-        let second_tool = fake_resize_tool(temp.path(), "exit 0");
-        let second_tool = ResizeToolSpec {
-            binary: second_tool,
-            lib_dir: None,
-            timeout_secs: 2,
-        };
-        tokio::time::timeout(Duration::from_secs(10), async {
-            let _guard = resize_permit.lock().await;
-            run_resize_tool(
-                &second_tool,
-                &materialized.runtime_image_config_path,
-                &resize_global_config,
-                2 * GIB,
-            )
-            .await
-        })
-        .await
-        .expect("resize permit must be released after timeout")
-        .unwrap();
-    }
-
-    #[tokio::test]
-    async fn run_resize_tool_handles_failure_and_timeout() {
-        let temp = tempfile::tempdir().unwrap();
-        let image = temp.path().join("image.json");
-        let global = temp.path().join("global.json");
-        let failure = fake_resize_tool(temp.path(), "echo failed-out; echo failed-err >&2; exit 7");
-        let err = run_resize_tool(
-            &ResizeToolSpec {
-                binary: failure,
-                lib_dir: None,
-                timeout_secs: 2,
-            },
-            &image,
-            &global,
-            GIB,
-        )
-        .await
-        .unwrap_err();
-        let message = err.to_string();
-        assert!(message.contains("failed-out") && message.contains("failed-err"));
-
-        let timeout = fake_resize_tool(temp.path(), "sleep 5");
-        let err = run_resize_tool(
-            &ResizeToolSpec {
-                binary: timeout,
-                lib_dir: None,
+        for (name, script, expected) in [
+            (
+                "failed",
+                "echo failed-out; echo failed-err >&2; exit 7",
+                &["failed-out", "failed-err"][..],
+            ),
+            ("timed-out", "sleep 5", &["timed out after 1 seconds"][..]),
+        ] {
+            let tool = ResizeToolSpec {
+                binary: fake_resize_tool(temp.path(), script),
                 timeout_secs: 1,
-            },
-            &image,
-            &global,
-            GIB,
-        )
-        .await
-        .unwrap_err();
-        assert!(err.to_string().contains("timed out after 1 seconds"));
+            };
+            let failed_runtime = temp.path().join(name);
+            let mut request =
+                materialize_test_request(&cache, &source, &global_config, &failed_runtime);
+            request.requested_virtual_size = Some(2 * GIB);
+            request.resize_tool = Some(&tool);
+            request.resize_global_config = &resize_global_config;
+            request.resize_permit = Arc::clone(&resize_permit);
+            let error = materialize_overlaybd_runtime(request).await.unwrap_err();
+            let message = format!("{error:#}");
+            assert!(
+                expected.iter().all(|text| message.contains(*text)),
+                "{message}"
+            );
+            assert!(
+                !failed_runtime.exists(),
+                "failed materialization must clean its runtime"
+            );
+            assert!(
+                resize_permit.try_lock().is_ok(),
+                "failed resize must release its permit"
+            );
+        }
     }
 
     #[tokio::test]
-    async fn materialize_read_only_runtime_writes_empty_upper() {
+    async fn read_only_runtime_preserves_lowers_and_omits_upper() {
         let temp = tempfile::tempdir().unwrap();
+        let remote_cache = tempfile::tempdir().unwrap();
+        fs::write(
+            remote_cache.path().join("overlaybd.commit"),
+            b"cached layer",
+        )
+        .unwrap();
         let (cache, global_config) = test_cache(temp.path()).await;
+        fs::create_dir(temp.path().join("layers")).unwrap();
+        fs::write(temp.path().join("layers/base.commit"), b"immutable lower").unwrap();
         let source = write_source(
             temp.path(),
             json!({
-                "lowers": [{ "file": "layers/base.commit" }],
-                "upper": {},
+                "lowers": [
+                    { "file": "layers/base.commit" },
+                    {
+                        "dir": remote_cache.path(),
+                        "digest": "sha256:abc",
+                        "repoBlobUrl": "https://registry.example/v2/repo/blobs"
+                    }
+                ],
+                "upper": {"mode": "sparse", "data": "unused-upper.data"},
                 "resultFile": ""
             }),
         );
@@ -952,7 +1075,9 @@ mod tests {
         let mut request = materialize_test_request(&cache, &source, &global_config, &runtime_dir);
         request.read_only = true;
         request.known_source_virtual_size = Some(8192);
-        let runtime = materialize_overlaybd_runtime(request).await.unwrap();
+        let runtime = materialize_overlaybd_runtime(request.clone())
+            .await
+            .unwrap();
 
         assert_eq!(runtime.actual_virtual_size, 8192);
         assert!(runtime.runtime_image_config_path.exists());
@@ -960,9 +1085,34 @@ mod tests {
 
         let image: Value =
             serde_json::from_slice(&fs::read(&runtime.runtime_image_config_path).unwrap()).unwrap();
-        assert_eq!(image["upper"], json!({}));
+        assert_eq!(runtime.image.upper, UpperConfig::default());
+        assert!(runtime.image.lowers[1].file.is_empty());
+        assert_eq!(
+            Path::new(&runtime.image.lowers[1].dir),
+            fs::canonicalize(remote_cache.path()).unwrap()
+        );
         assert_eq!(image["resultFile"], json!("./result.txt"));
-        assert_eq!(image["lowers"][0]["file"], json!("../layers/base.commit"));
+        let layer = runtime_dir.join(image["lowers"][0]["file"].as_str().unwrap());
+        assert_eq!(fs::read(&layer).unwrap(), b"immutable lower");
+
+        let cwd = std::env::current_dir().unwrap();
+        let destination = tempfile::tempdir_in(&cwd).unwrap();
+        let relative_runtime = destination
+            .path()
+            .strip_prefix(&cwd)
+            .unwrap()
+            .join("runtime");
+        request.runtime_dir = &relative_runtime;
+        let reused = materialize_overlaybd_runtime(request).await.unwrap();
+        let config_path = fs::canonicalize(reused.runtime_image_config_path).unwrap();
+        let config = load_image_config(&config_path).unwrap();
+        let lower = Path::new(&config.lowers[0].file);
+        assert!(lower.starts_with(config_path.parent().unwrap()));
+        assert_eq!(fs::read(lower).unwrap(), b"immutable lower");
+        assert!(config.upper.data.is_empty());
+        fs::remove_dir_all(temp.path().join("layers")).unwrap();
+        assert_eq!(fs::read(layer).unwrap(), b"immutable lower");
+        assert_eq!(fs::read(lower).unwrap(), b"immutable lower");
     }
 
     #[tokio::test]
@@ -974,10 +1124,7 @@ mod tests {
         ] {
             let temp = tempfile::tempdir().unwrap();
             let (cache, global_config) = test_cache(temp.path()).await;
-            let source = write_source(
-                temp.path(),
-                json!({ "lowers": [], "upper": {}, "resultFile": "" }),
-            );
+            let source = write_source(temp.path(), json!({ "upper": {}, "resultFile": "" }));
             let runtime_dir = temp.path().join("runtime");
             let mut request =
                 materialize_test_request(&cache, &source, &global_config, &runtime_dir);
@@ -1001,69 +1148,73 @@ mod tests {
                 image["upper"]["index"],
                 json!(if has_index { "./upper.index" } else { "" })
             );
+            let service = cache.get_or_create(&global_config).await.unwrap();
+            let image = service
+                .create_image_file(&runtime.runtime_image_config_path)
+                .await
+                .unwrap();
+            image.write_at(0, &[0x42; 4096]).await.unwrap();
+            restack_runtime(
+                &image,
+                &runtime.runtime_image_config_path,
+                &runtime_dir.join("snapshot.commit"),
+                None,
+                false,
+            )
+            .await
+            .unwrap();
+            drop(image);
+            let reopened = service
+                .create_image_file(&runtime.runtime_image_config_path)
+                .await
+                .unwrap();
+            assert_eq!(
+                reopened.read_at(0, 4096).await.unwrap().as_ref(),
+                &[0x42; 4096]
+            );
         }
     }
 
     #[tokio::test]
-    async fn materialize_writable_existing_upper_reuses_source_upper() {
-        let temp = tempfile::tempdir().unwrap();
-        let (cache, global_config) = test_cache(temp.path()).await;
-        let source = write_source(
-            temp.path(),
-            json!({
-                "lowers": [],
-                "upper": {
-                    "mode": "logStructured",
-                    "data": "existing-upper.data",
-                    "index": "existing-upper.index"
-                },
-                "resultFile": ""
-            }),
-        );
-        let runtime_dir = temp.path().join("runtime");
-
-        let mut request = materialize_test_request(&cache, &source, &global_config, &runtime_dir);
-        request.runtime_upper_mode = UpperMode::Sparse;
-        request.known_source_virtual_size = Some(16384);
-        let runtime = materialize_overlaybd_runtime(request).await.unwrap();
-
-        assert_eq!(runtime.actual_virtual_size, 16384);
-        assert!(!runtime_dir.join(RUNTIME_UPPER_DATA_FILE).exists());
-        let image: Value =
-            serde_json::from_slice(&fs::read(&runtime.runtime_image_config_path).unwrap()).unwrap();
-        assert_eq!(image["upper"]["data"], json!("../existing-upper.data"));
-        assert_eq!(image["upper"]["index"], json!("../existing-upper.index"));
-    }
-
-    #[tokio::test]
-    async fn materialize_writable_existing_sparse_upper_reuses_source_upper() {
-        let temp = tempfile::tempdir().unwrap();
-        let (cache, global_config) = test_cache(temp.path()).await;
-        let source = write_source(
-            temp.path(),
-            json!({
-                "lowers": [],
-                "upper": {
-                    "mode": "sparse",
-                    "data": "existing-upper.data"
-                },
-                "resultFile": ""
-            }),
-        );
-        let runtime_dir = temp.path().join("runtime");
-
-        let mut request = materialize_test_request(&cache, &source, &global_config, &runtime_dir);
-        request.known_source_virtual_size = Some(8192);
-        let runtime = materialize_overlaybd_runtime(request).await.unwrap();
-
-        assert_eq!(runtime.actual_virtual_size, 8192);
-        assert!(!runtime_dir.join(RUNTIME_UPPER_DATA_FILE).exists());
-        assert!(!runtime_dir.join(RUNTIME_UPPER_INDEX_FILE).exists());
-        let image: Value =
-            serde_json::from_slice(&fs::read(&runtime.runtime_image_config_path).unwrap()).unwrap();
-        assert_eq!(image["upper"]["mode"], json!("sparse"));
-        assert_eq!(image["upper"]["data"], json!("../existing-upper.data"));
-        assert_eq!(image["upper"]["index"], json!(""));
+    async fn materialize_reuses_existing_upper_and_resolves_its_size() {
+        for mode in [UpperMode::LogStructured, UpperMode::Sparse] {
+            let temp = tempfile::tempdir().unwrap();
+            let (cache, global_config) = test_cache(temp.path()).await;
+            let data = temp.path().join("existing-upper.data");
+            let index =
+                (mode != UpperMode::Sparse).then(|| temp.path().join("existing-upper.index"));
+            prepare_runtime_upper(&data, index.as_deref(), 8192, mode).unwrap();
+            let source = write_source(
+                temp.path(),
+                json!({
+                    "lowers": [],
+                    "upper": {
+                        "mode": if mode == UpperMode::Sparse { Some(mode) } else { None },
+                        "data": "existing-upper.data",
+                        "index": if index.is_some() { "existing-upper.index" } else { "" }
+                    }
+                }),
+            );
+            let runtime_dir = temp.path().join("runtime");
+            let mut request =
+                materialize_test_request(&cache, &source, &global_config, &runtime_dir);
+            request.runtime_upper_mode = if mode == UpperMode::Sparse {
+                UpperMode::LogStructured
+            } else {
+                UpperMode::Sparse
+            };
+            let runtime = materialize_overlaybd_runtime(request).await.unwrap();
+            assert_eq!(runtime.actual_virtual_size, 8192);
+            assert!(!runtime_dir.join(RUNTIME_UPPER_DATA_FILE).exists());
+            assert!(!runtime_dir.join(RUNTIME_UPPER_INDEX_FILE).exists());
+            let image = load_image_config(&runtime.runtime_image_config_path).unwrap();
+            assert_eq!(image.upper.writable_mode(), mode);
+            assert_eq!(Path::new(&image.upper.data), data);
+            assert_eq!(
+                image.upper.index,
+                index.map(|p| p.display().to_string()).unwrap_or_default()
+            );
+        }
     }
 
     #[test]
@@ -1087,20 +1238,5 @@ mod tests {
         );
         assert!(validate_requested_virtual_size(Some(0), 2 * GIB, true).is_err());
         assert!(validate_requested_virtual_size(Some(GIB + 1), 2 * GIB, true).is_err());
-    }
-
-    #[test]
-    fn cleanup_runtime_dir_removes_all_daemon_owned_contents() {
-        let temp = tempfile::tempdir().unwrap();
-        let runtime_dir = temp.path().join("runtime");
-        let claimed = ClaimedRuntimeDir::claim(&runtime_dir).unwrap();
-        fs::write(runtime_dir.join(RUNTIME_IMAGE_CONFIG_FILE), b"runtime").unwrap();
-        let tool_temp_dir = runtime_dir.join("resize-tmp");
-        fs::create_dir(&tool_temp_dir).unwrap();
-        fs::write(tool_temp_dir.join("scratch"), b"temporary").unwrap();
-
-        claimed.cleanup();
-
-        assert!(!runtime_dir.exists());
     }
 }

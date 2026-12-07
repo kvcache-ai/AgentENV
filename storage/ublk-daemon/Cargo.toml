@@ -3,6 +3,9 @@ name = "uvm-ublk-daemon"
 version = "0.1.0"
 edition = "2021"
 
+[features]
+qpl = ["overlaybd/qpl"]
+
 [dependencies]
 uvm-ublk = { path = "../ublk" }
 overlaybd = { path = "../overlaybd", features = ["io-uring"] }
@@ -23,7 +26,7 @@ toml = "0.9.11"
 tokio = { version = "1.44.2", features = ["full"] }
 tracing = "0.1.41"
 tracing-log = "0.2.0"
-reqwest = { version = "0.13", default-features = false, features = ["rustls", "json"] }
+tempfile = "3"
 
 [dev-dependencies]
-tempfile = "3"
+tokio = { version = "1", features = ["test-util"] }

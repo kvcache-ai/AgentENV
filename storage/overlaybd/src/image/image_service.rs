@@ -8,7 +8,6 @@ use crate::backend::cache::{
     BkDownloadSubmitError, CacheFnTransFunc, CachedFile, FileCacheBackend, FileCacheBackendOptions,
     StartupPackHandle, StartupPackLayer, StartupPackSubmission,
 };
-use crate::backend::local::LocalFile;
 use crate::backend::oss::OssBackend;
 use crate::backend::registryfs_v2::RegistryFsV2;
 use crate::config::{
@@ -18,27 +17,10 @@ use crate::config::{
 use crate::image::image_file::ImageFile;
 use crate::io::dispatch_file::{build_remote_io_runtime, RuntimeDispatchFile};
 use crate::io::virtual_file::VirtualFile;
-use crate::lsmt::file::CommitArgs;
 use anyhow::{bail, Context, Result};
 use tokio::sync::OnceCell;
-use uuid::Uuid;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(1);
-
-/// Upload shape for [`ImageService::export_upper_as_oss_sealed`].
-///
-/// Sized for the ceiling rather than for memory, because this entry point is
-/// library surface: it can be handed an image of any size, and the part size is
-/// what bounds how large that may be. S3 allows 10,000 parts, so 64 MiB caps a
-/// single object at ~625 GiB, where 16 MiB would cap it at 156 GiB — and
-/// exceeding the cap is not caught up front, it fails partway through the upload.
-///
-/// Upload memory is bounded by the part size and concurrency rather than the
-/// image size. Concurrency stays at 4 because past the point where it covers
-/// the round-trip time, more parts in flight buy little. See
-/// `backend::oss::upload_file_streaming` for both trade-offs.
-const OSS_SEALED_UPLOAD_PART_SIZE: usize = 64 * 1024 * 1024;
-const OSS_SEALED_UPLOAD_CONCURRENCY: usize = 4;
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
 enum RemoteOpenMode {
@@ -126,6 +108,12 @@ impl ImageService {
         config_path: PathBuf,
         p2p_publish_url: Option<String>,
     ) -> Result<Self> {
+        if global_config.decompress_workers > 0 {
+            crate::compression::zfile::configure_decompress_workers(
+                global_config.decompress_workers,
+            );
+        }
+
         let (remote_io_runtime, remote_io_handle) = if global_config.remote_io_workers > 0 {
             // Production deployments: dedicated runtime sized by the config.
             let runtime = build_remote_io_runtime(global_config.remote_io_workers)?;
@@ -318,24 +306,53 @@ impl ImageService {
     }
 
     pub fn load_image_config(&self, path: impl AsRef<Path>) -> Result<ImageConfig> {
-        let path = path.as_ref();
-        let raw = std::fs::read_to_string(path)?;
+        let path = std::path::absolute(path)?;
+        let raw = std::fs::read_to_string(&path)?;
         let mut cfg: ImageConfig =
             serde_json::from_str(&raw).context("parse image config json failed")?;
-        resolve_image_config_local_paths(path, &mut cfg);
+        resolve_image_config_local_paths(&path, &mut cfg);
         validate_image_config(&cfg)?;
         Ok(cfg)
     }
 
     pub async fn create_image_file(&self, path: impl AsRef<Path>) -> Result<ImageFile> {
+        self.create_image_file_with_upper_access(path, false).await
+    }
+
+    /// Temporal memory sets `read_only_upper` to reserve sparse-upper writes
+    /// for the paused checkpoint path while exposing its contents for reads.
+    pub async fn create_image_file_with_upper_access(
+        &self,
+        path: impl AsRef<Path>,
+        read_only_upper: bool,
+    ) -> Result<ImageFile> {
         let device_key =
             std::fs::canonicalize(path.as_ref()).unwrap_or_else(|_| path.as_ref().to_path_buf());
         let image_config = self.load_image_config(path)?;
+        self.create_image_file_from_config(image_config, device_key, read_only_upper)
+            .await
+    }
+
+    /// Local paths must already be resolved; `device_key` identifies background downloads.
+    pub async fn create_image_file_from_config(
+        &self,
+        image_config: ImageConfig,
+        device_key: PathBuf,
+        read_only_upper: bool,
+    ) -> Result<ImageFile> {
+        validate_image_config(&image_config)?;
         let result_file = image_config.result_file.clone();
 
         let _ = self.enable_acceleration();
 
-        match ImageFile::open(image_config, self.clone(), Some(device_key)).await {
+        let opened = ImageFile::open_with_upper_access(
+            image_config,
+            self.clone(),
+            Some(device_key),
+            read_only_upper,
+        )
+        .await;
+        match opened {
             Ok(image) => {
                 self.set_result_file(&result_file, "success")?;
                 Ok(image)
@@ -382,18 +399,18 @@ impl ImageService {
                 let cache_file = Self::open_cached_blob(cache, url, source, source_size).await?;
                 return Ok(cache_file);
             }
-            return Ok(source);
+            return Ok(crate::download_gate::FgObservedFile::new(source));
         }
         let remote_mode = *self.inner.remote_mode.read();
         match remote_mode {
-            RemoteOpenMode::Direct => Ok(source),
+            RemoteOpenMode::Direct => Ok(crate::download_gate::FgObservedFile::new(source)),
             RemoteOpenMode::Cached => {
                 if let Some(cache) = remote_runtime.file_cache.as_ref() {
                     let cache_file =
                         Self::open_cached_blob(cache, url, source, source_size).await?;
                     Ok(cache_file)
                 } else {
-                    Ok(source)
+                    Ok(crate::download_gate::FgObservedFile::new(source))
                 }
             }
         }
@@ -487,7 +504,7 @@ impl ImageService {
         }
     }
 
-    /// Register a v2 startup memory pack prefetch for the memory image at
+    /// Register a v4 startup memory pack prefetch for the memory image at
     /// `image_config_path`: binds the pack's objects to the image's OSS
     /// lowers through the same cache entries the on-demand path uses, then
     /// hands the download to the cache scheduler. Returns `None` (no pack)
@@ -613,52 +630,6 @@ impl ImageService {
         let wrapped: Arc<dyn VirtualFile> =
             RuntimeDispatchFile::new(source, self.inner.remote_io_handle.clone());
         Ok(wrapped)
-    }
-
-    pub async fn export_upper_as_oss_sealed(
-        &self,
-        image: &ImageFile,
-        dest_url: &str,
-    ) -> Result<()> {
-        if !Self::is_oss_url(dest_url) {
-            bail!("destination url must use oss:// or s3://");
-        }
-        let remote_runtime = self.remote_runtime().await?;
-        let oss = remote_runtime
-            .oss_backend
-            .as_ref()
-            .ok_or_else(|| anyhow::anyhow!("OSS backend not enabled in config"))?;
-
-        let stage_dir =
-            Path::new(&self.inner.global_config.cache_config.cache_dir).join("oss-stage");
-        std::fs::create_dir_all(&stage_dir)
-            .with_context(|| format!("create oss stage dir {}", stage_dir.display()))?;
-        let stage_path = stage_dir.join(format!("{}.lsmt", Uuid::new_v4()));
-        let stage_file: Arc<dyn VirtualFile> = Arc::new(LocalFile::new(&stage_path)?);
-
-        let export_result = image
-            .export_upper_as_sealed(CommitArgs::new(stage_file.clone()))
-            .await;
-        if let Err(err) = export_result {
-            let _ = tokio::fs::remove_file(&stage_path).await;
-            return Err(err);
-        }
-
-        stage_file.sync().await?;
-        let upload_result = oss
-            .upload_path(
-                dest_url,
-                &stage_path,
-                OSS_SEALED_UPLOAD_PART_SIZE,
-                OSS_SEALED_UPLOAD_CONCURRENCY,
-                None,
-            )
-            .await;
-        // Always clean up the staging file regardless of upload outcome.
-        // The staging file is a full copy of the sealed upper layer and can
-        // be large; leaving it on disk across failures would accumulate waste.
-        let _ = tokio::fs::remove_file(&stage_path).await;
-        upload_result
     }
 
     fn set_result_file(&self, filename: &str, data: &str) -> Result<()> {
@@ -962,7 +933,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_load_image_config_keeps_download_override_absent() {
-        let tmp = TempDir::new().expect("tempdir");
+        let tmp = TempDir::new_in(".").expect("tempdir");
         let global_path = tmp.path().join("overlaybd.json");
         let image_path = tmp.path().join("image.json");
 
@@ -994,7 +965,7 @@ mod tests {
                 "repoBlobUrl": "https://registry.example/v2/ns/repo/blobs",
                 "lowers": [
                     {
-                        "file": "/tmp/lower.data"
+                        "file": "./lower.data"
                     }
                 ]
             }),
@@ -1012,6 +983,12 @@ mod tests {
         assert_eq!(download.delay_extra, 7);
         assert_eq!(download.try_cnt, 9);
         assert_eq!(download.block_size, 131072);
+        assert_eq!(
+            Path::new(&cfg.lowers[0].file),
+            std::path::absolute(tmp.path().join("lower.data")).unwrap(),
+        );
+        write_json(&image_path, &serde_json::to_value(&cfg).unwrap());
+        assert_eq!(service.load_image_config(&image_path).unwrap(), cfg);
     }
 
     #[tokio::test]

@@ -17,12 +17,12 @@ use async_trait::async_trait;
 use tokio::time::sleep;
 
 use super::backend::{
-    CapturedSandboxSnapshot, PausedSandboxState, SandboxBackend, SandboxBackendFactory,
-    SandboxCaptureResult, SandboxForkResult, SandboxForkSpecs, SandboxRuntimeInfo,
+    PausedSandboxState, SandboxBackend, SandboxBackendFactory, SandboxCaptureResult,
+    SandboxForkResult, SandboxForkSpecs, SandboxRuntimeInfo,
 };
 use super::{FreshSandboxBuildSpec, SandboxCaptureError, SandboxLaunchConfig};
 use crate::sandbox::CustomExtensionParams;
-use crate::snapshot::RunnableSnapshot;
+use crate::snapshot::{SnapshotHandle, SnapshotRecord};
 use crate::types::RuntimeArtifactSet;
 
 #[derive(Debug)]
@@ -38,9 +38,6 @@ impl PausedSandboxState for MockSnapshot {
     }
 }
 
-#[derive(Debug)]
-pub struct MockCapturedSnapshot;
-
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum MockOperation {
     Build,
@@ -51,7 +48,6 @@ pub enum MockOperation {
     Pause,
     Resume,
     Snapshot,
-    CaptureToDir,
     SnapshotVolumes,
     ThawVolumes,
     Fork,
@@ -290,10 +286,7 @@ impl SandboxBackend for MockSandboxBackend {
         self.behavior.apply_async(MockOperation::WaitForReady).await
     }
 
-    async fn pause(
-        &mut self,
-        _artifact_root: Option<&Path>,
-    ) -> SandboxCaptureResult<Arc<dyn PausedSandboxState>> {
+    async fn pause(&mut self) -> SandboxCaptureResult<Arc<dyn PausedSandboxState>> {
         let pause_result = self
             .behavior
             .apply_capture_result(MockOperation::Pause)
@@ -316,30 +309,19 @@ impl SandboxBackend for MockSandboxBackend {
         self.behavior.apply_async(MockOperation::Resume).await
     }
 
-    async fn snapshot(&mut self) -> SandboxCaptureResult<CapturedSandboxSnapshot> {
+    async fn snapshot(
+        &mut self,
+        snapshot_id: crate::snapshot::SnapshotId,
+        _placement: crate::snapshot::SnapshotPlacement,
+    ) -> SandboxCaptureResult<Arc<crate::snapshot::SnapshotHandle>> {
         self.behavior
             .apply_capture_result(MockOperation::Snapshot)
             .await?;
-        Ok(CapturedSandboxSnapshot::new(
-            crate::snapshot::SandboxSnapshotManifest::for_test(4096, &[]),
-            MockCapturedSnapshot,
-        ))
-    }
-
-    async fn capture_to_dir(
-        &mut self,
-        _at: &std::path::Path,
-    ) -> SandboxCaptureResult<(
-        crate::sandbox::SandboxSnapshotManifest,
-        Option<Box<dyn std::any::Any + Send>>,
-    )> {
-        self.behavior
-            .apply_capture_result(MockOperation::CaptureToDir)
-            .await?;
-        Ok((
-            crate::sandbox::SandboxSnapshotManifest::for_test(4096, &[]),
-            None,
-        ))
+        Ok(Arc::new(crate::snapshot::SnapshotHandle::new(
+            snapshot_id,
+            crate::snapshot::SnapshotRuntimeManifest::for_test(4096, &[]),
+            (),
+        )))
     }
 
     async fn fork(
@@ -456,6 +438,7 @@ impl SandboxBackendFactory for MockBackendFactory {
         &self,
         _build_spec: FreshSandboxBuildSpec,
         _launch_config: SandboxLaunchConfig,
+        _storage_root: &Path,
     ) -> Result<Box<dyn SandboxBackend>> {
         self.behavior.apply_sync(MockOperation::Build)?;
         Ok(Box::new(MockSandboxBackend::new_with_host_ip(
@@ -466,8 +449,9 @@ impl SandboxBackendFactory for MockBackendFactory {
 
     fn build_from_snapshot(
         &self,
-        _snapshot: &RunnableSnapshot,
+        _snapshot: &SnapshotRecord<Arc<SnapshotHandle>>,
         _launch_config: SandboxLaunchConfig,
+        _storage_root: &Path,
     ) -> Result<Box<dyn SandboxBackend>> {
         self.behavior.apply_sync(MockOperation::Build)?;
         Ok(Box::new(MockSandboxBackend::new_with_host_ip(
@@ -481,6 +465,7 @@ impl SandboxBackendFactory for MockBackendFactory {
         _sandbox_id: crate::types::SandboxId,
         _state: &dyn PausedSandboxState,
         _envd_access_token: Option<super::EnvdAccessToken>,
+        _storage_root: &Path,
     ) -> Result<Box<dyn SandboxBackend>> {
         self.behavior.apply_sync(MockOperation::BuildFromSnapshot)?;
         Ok(Box::new(MockSandboxBackend::new_with_host_ip(
@@ -491,7 +476,6 @@ impl SandboxBackendFactory for MockBackendFactory {
 
     fn decode_paused_state(
         &self,
-        _artifact_root: std::path::PathBuf,
         _state: serde_json::Value,
     ) -> Result<Arc<dyn PausedSandboxState>> {
         Ok(Arc::new(MockSnapshot))

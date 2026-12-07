@@ -159,83 +159,6 @@ pub(crate) fn accept_existing_commit_file(
     Ok(destination.to_path_buf())
 }
 
-pub(crate) fn seed_commit_file(
-    commit_store: &Path,
-    source: &Path,
-    digest: &str,
-    size: u64,
-) -> Result<PathBuf> {
-    let destination = commit_file(commit_store, digest);
-    if let Some(existing) = cached_commit_file_if_usable(commit_store, digest, size) {
-        return Ok(existing);
-    }
-
-    let parent = destination
-        .parent()
-        .with_context(|| format!("resolve commit cache parent for {}", destination.display()))?;
-    fs::create_dir_all(parent)
-        .with_context(|| format!("create commit cache dir {}", parent.display()))?;
-
-    let source_len = fs::metadata(source)
-        .with_context(|| format!("stat source commit {}", source.display()))?
-        .len();
-    if source_len != size {
-        bail!(
-            "commit cache seed size mismatch for {}: descriptor says {size}, file has {source_len}",
-            source.display()
-        );
-    }
-
-    let mut source_file = fs::File::open(source)
-        .with_context(|| format!("open source commit {}", source.display()))?;
-    let mut temp = tempfile::NamedTempFile::new_in(parent)
-        .with_context(|| format!("create temp commit cache file in {}", parent.display()))?;
-    let temp_path = temp.path().to_path_buf();
-    let copied;
-    let actual_digest;
-    {
-        let temp_file = temp.as_file_mut();
-        let (actual_digest_hex, copied_bytes) =
-            digest::copy_with_sha256_hex(&mut source_file, &mut *temp_file).with_context(|| {
-                format!(
-                    "copy source commit {} to temp commit cache file {}",
-                    source.display(),
-                    temp_path.display()
-                )
-            })?;
-        actual_digest = format!("sha256:{actual_digest_hex}");
-        copied = copied_bytes;
-        temp_file
-            .sync_all()
-            .with_context(|| format!("sync temp commit cache file {}", temp_path.display()))?;
-    }
-    if copied != size {
-        bail!(
-            "short commit cache seed copy for {}: expected {size} bytes, copied {copied}",
-            source.display()
-        );
-    }
-    if actual_digest != digest {
-        bail!(
-            "commit cache seed digest mismatch for {}: expected {digest}, got {actual_digest}",
-            source.display()
-        );
-    }
-    match temp.persist_noclobber(&destination) {
-        Ok(_) => Ok(destination),
-        Err(error) if error.error.kind() == std::io::ErrorKind::AlreadyExists => {
-            accept_existing_commit_file(&destination, digest, size)
-        }
-        Err(error) => Err(error.error).with_context(|| {
-            format!(
-                "persist temp commit cache file {} to {}",
-                error.file.path().display(),
-                destination.display()
-            )
-        }),
-    }
-}
-
 pub(crate) fn seed_commit_file_trusted_descriptor(
     commit_store: &Path,
     source: &Path,
@@ -375,38 +298,6 @@ mod tests {
     fn digest_slug_is_bounded() {
         let digest = format!("sha256:{}", "a".repeat(MAX_DIGEST_SLUG_LEN * 2));
         assert_eq!(digest_slug(&digest).len(), MAX_DIGEST_SLUG_LEN);
-    }
-
-    #[test]
-    fn seed_commit_file_copies_and_verifies_digest() {
-        let temp = tempfile::tempdir().expect("tempdir");
-        let source = temp.path().join("snapshot.commit");
-        std::fs::write(&source, b"sealed delta").expect("write source");
-        let digest = digest::sha256_digest(b"sealed delta");
-
-        let cached =
-            seed_commit_file(&temp.path().join("commits"), &source, &digest, 12).expect("seed");
-
-        assert_eq!(
-            cached,
-            temp.path()
-                .join("commits")
-                .join(digest_slug(&digest))
-                .join(OVERLAYBD_COMMIT_FILE)
-        );
-        assert_eq!(std::fs::read(cached).expect("read cached"), b"sealed delta");
-    }
-
-    #[test]
-    fn seed_commit_file_rejects_digest_mismatch() {
-        let temp = tempfile::tempdir().expect("tempdir");
-        let source = temp.path().join("snapshot.commit");
-        std::fs::write(&source, b"sealed delta").expect("write source");
-
-        let err = seed_commit_file(&temp.path().join("commits"), &source, "sha256:0000", 12)
-            .expect_err("digest mismatch should fail");
-
-        assert!(err.to_string().contains("digest mismatch"));
     }
 
     #[test]

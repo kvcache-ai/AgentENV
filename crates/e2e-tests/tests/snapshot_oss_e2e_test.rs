@@ -3,28 +3,29 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use agentenv::cfg::{
     AppConfig, ConfigManager, OssBackendConfig, OverlaybdCompressionAlgorithm,
-    SnapshotPublishCompressionConfig,
+    SnapshotPublishCompressionConfig, SnapshotRepositoryBackendKind,
 };
 use agentenv::identity::NodeIdentity;
+use agentenv::layer::LayerSource;
+use agentenv::metadata::MetaError;
 use agentenv::p2p::{transport_from_config, P2pArtifactProviderHint, P2pTransport};
-use agentenv::repository::{BuildCacheStore, RepositoryError};
-use agentenv::sandbox::{CapturedSandboxSnapshot, SandboxSnapshotManifest};
-use agentenv::snapshot::backends::OssBackend;
-use agentenv::snapshot::mock::write_mock_built_artifacts;
-use agentenv::snapshot::SnapshotCatalog;
+use agentenv::repository::{Repository, RepositoryError};
+use agentenv::sandbox::SnapshotRuntimeManifest;
+use agentenv::snapshot::mock::{test_metadata, write_mock_built_artifacts};
 use agentenv::snapshot::{
-    OverlaybdLayerRef, SnapshotAlias, SnapshotId, SnapshotListFilter, SnapshotManager,
-    SnapshotPublishMetadata, SnapshotPublishSource, SnapshotRuntimeVersions,
-    SNAPSHOT_ARTIFACT_LAYOUT,
+    build_snapshot_storage_from_config, LayerRef, RepositoryRuntimeResolver, SnapshotAlias,
+    SnapshotHandle, SnapshotId, SnapshotListFilter, SnapshotManager, SnapshotRuntimeVersions,
+    SnapshotSource,
 };
 use agentenv::types::SandboxResources;
-use agentenv::volume::{VolumeCatalog, VolumeRecord, VolumeStatus};
+use agentenv::volume::{VolumeLeaseOp, VolumeManager, VolumeMode, VolumeRecord, VolumeStatus};
 use agentenv_test_support::minio::{MinioFixture, MINIO_PASS, MINIO_USER};
 use anyhow::{Context, Result};
 use overlaybd::backend::local::LocalFile;
 use overlaybd::backend::switch::new_switch_file;
 use overlaybd::backend::tar::new_tar_file_adaptor;
 use overlaybd::index_file::{CommitArgs, LSMTFile, LSMTReadOnlyFile};
+use overlaybd::layer::LayerFile;
 use overlaybd::virtual_file::VirtualFile;
 use overlaybd::zfile::{is_zfile, CompressArgs, CompressOptions, ZFileCompactWriter};
 use sha2::{Digest, Sha256};
@@ -73,7 +74,9 @@ async fn write_raw_lsmt_lower(path: &Path, page_byte: u8) -> Result<()> {
     layer.write_at(0, &[page_byte; 4096]).await?;
     layer.write_at(4096, &[page_byte; 4096]).await?;
     let output = Arc::new(LocalFile::new(path)?);
-    layer.commit_with_args(CommitArgs::new(output)).await?;
+    let mut commit = CommitArgs::new(output);
+    commit.uuid = Some(layer.get_uuid(0)?);
+    layer.commit_with_args(commit).await?;
     Ok(())
 }
 
@@ -103,14 +106,18 @@ fn digest_for_bytes(bytes: &[u8]) -> String {
 /// (found in repositories published while capture-time compression existed).
 async fn write_built_artifacts(
     root: &Path,
-) -> Result<(String, String, PathBuf, SandboxSnapshotManifest)> {
-    let (rootfs_lower, _, manifest) = write_mock_built_artifacts(root)?;
+) -> Result<(String, String, PathBuf, SnapshotRuntimeManifest)> {
+    let (rootfs_lower, _, mut manifest) = write_mock_built_artifacts(root)?;
     let memory_lower = root.join("mem.zfile.commit");
     write_zfile_memory_lower(&memory_lower).await?;
     std::fs::write(
         &manifest.memory.image_config_path,
         format!(r#"{{"lowers":[{{"file":"{}"}}]}}"#, memory_lower.display()),
     )?;
+    manifest.memory.layers = vec![LayerSource::File(
+        LayerFile::from_path(memory_lower.clone(), None).await?,
+    )]
+    .into();
     Ok((
         digest_for_file(&rootfs_lower)?,
         digest_for_file(&memory_lower)?,
@@ -128,15 +135,15 @@ fn digest_for_file(path: &Path) -> Result<String> {
 /// compression has been removed. Returns the lower paths and the manifest.
 async fn write_raw_built_artifacts(
     root: &Path,
-) -> Result<(PathBuf, PathBuf, SandboxSnapshotManifest)> {
-    let (_, _, manifest) = write_mock_built_artifacts(root)?;
+) -> Result<(PathBuf, PathBuf, SnapshotRuntimeManifest)> {
+    let (_, _, mut manifest) = write_mock_built_artifacts(root)?;
     let rootfs_lower = root.join("base.raw.commit");
     let memory_lower = root.join("mem.raw.commit");
     write_raw_lsmt_lower(&rootfs_lower, 0x5A).await?;
     write_raw_lsmt_lower(&memory_lower, 0xA5).await?;
     let rootfs_size = std::fs::metadata(&rootfs_lower)?.len();
     std::fs::write(
-        root.join(SNAPSHOT_ARTIFACT_LAYOUT.rootfs_image_config),
+        &manifest.rootfs.image_config_path,
         format!(
             r#"{{"lowers":[{{"file":"{}","digest":"{}","size":{}}}]}}"#,
             rootfs_lower.display(),
@@ -148,6 +155,14 @@ async fn write_raw_built_artifacts(
         &manifest.memory.image_config_path,
         format!(r#"{{"lowers":[{{"file":"{}"}}]}}"#, memory_lower.display()),
     )?;
+    manifest.rootfs.layers = vec![LayerSource::File(
+        LayerFile::from_path(rootfs_lower.clone(), None).await?,
+    )]
+    .into();
+    manifest.memory.layers = vec![LayerSource::File(
+        LayerFile::from_path(memory_lower.clone(), None).await?,
+    )]
+    .into();
     Ok((rootfs_lower, memory_lower, manifest))
 }
 
@@ -164,13 +179,13 @@ fn ensure_test_config() -> Result<()> {
         .join("target")
         .join("snapshot-oss-e2e-config");
     let deps_path = config_root.join("env");
-    let local_cache = config_root.join("snapshot-local-cache");
+    let local_cache = config_root.join("snapshots");
     std::fs::create_dir_all(&config_root)?;
     let config_path = workspace_root.join("config").join("default.toml");
     std::env::set_var("AENV_CONFIG_PATH", &config_path);
     std::env::set_var("AENV_HOME_PATH", &config_root);
     std::env::set_var("AENV_DEPS_PATH", &deps_path);
-    std::env::set_var("AENV_SNAPSHOT_LOCAL_CACHE_PATH", &local_cache);
+    std::env::set_var("AENV_SNAPSHOT_LOCAL_ROOT", &local_cache);
 
     let manager = ConfigManager::init_global()?;
     let overlaybd_global = manager.config().ublk.overlaybd.global_config_path.clone();
@@ -196,7 +211,22 @@ fn test_oss_config(fixture: &MinioFixture, prefix: &str) -> OssBackendConfig {
         region: Some(fixture.region.clone()),
         addressing_style: None,
         cache_max_size_gb: Some(1),
+        upload_concurrency: None,
     }
+}
+
+fn test_oss_storage(
+    oss: &OssBackendConfig,
+    local_root: PathBuf,
+    publish_compression: SnapshotPublishCompressionConfig,
+) -> Result<(Arc<dyn Repository>, Arc<RepositoryRuntimeResolver>)> {
+    let mut config = ConfigManager::global_config().clone();
+    config.snapshot.repository_backend = SnapshotRepositoryBackendKind::Oss;
+    config.snapshot.local_root = local_root;
+    config.snapshot.image_publish.enabled = false;
+    config.snapshot.publish_compression = publish_compression;
+    config.backend.oss = Some(oss.clone());
+    build_snapshot_storage_from_config(&config, None)
 }
 
 async fn test_p2p_transport(root: &Path, node_id: &str) -> Result<Arc<dyn P2pTransport>> {
@@ -246,21 +276,23 @@ async fn snapshot_oss_publish_retains_dense_delta_for_p2p() -> Result<()> {
         let workspace = TempDir::new()?;
         let prefix = format!("snapshots/e2e-dense-{enabled}");
         let oss = test_oss_config(&fixture, &prefix);
-        let (repository, resolver) = OssBackend::new_with_publish_compression(
+        let (repository, resolver) = test_oss_storage(
             &oss,
             workspace.path().join("oss-cache"),
-            &SnapshotPublishCompressionConfig {
+            SnapshotPublishCompressionConfig {
                 enabled,
                 algorithm: OverlaybdCompressionAlgorithm::Lz4,
                 workers: 1,
+                precompress_local: false,
             },
-        )?
-        .into_parts();
+        )?;
+        let (_server, meta) = test_metadata(workspace.path(), Arc::clone(&repository)).await;
         let provider = test_p2p_transport(workspace.path(), "provider").await?;
         let consumer = test_p2p_transport(workspace.path(), "consumer").await?;
-        let manager = SnapshotManager::from_parts(repository, resolver, Some(provider.clone()));
+        let manager =
+            SnapshotManager::from_parts(meta, repository, resolver, Some(provider.clone()));
         let capture_root = TempDir::new_in(workspace.path())?;
-        let (_, _, manifest) = write_raw_built_artifacts(capture_root.path()).await?;
+        let (_, _, mut manifest) = write_raw_built_artifacts(capture_root.path()).await?;
         let delta_path = capture_root.path().join("snapshot.commit");
         let data: Arc<dyn VirtualFile> = Arc::new(LocalFile::new(&delta_path)?);
         let delta = LSMTFile::create(data, None, 2 * 4096, true).await?;
@@ -272,10 +304,12 @@ async fn snapshot_oss_publish_retains_dense_delta_for_p2p() -> Result<()> {
             &manifest.rootfs.image_config_path,
             serde_json::to_vec(&serde_json::json!({"lowers": [{"file": delta_path}]}))?,
         )?;
-        let metadata = SnapshotPublishMetadata {
-            id: SnapshotId::generate(),
-            alias: None,
-            source: SnapshotPublishSource::Sandbox {
+        let captured_delta = LayerFile::from_path(delta_path.clone(), None).await?;
+        let expected_uuid = captured_delta.uuid.to_string();
+        manifest.rootfs.layers = vec![LayerSource::File(captured_delta)].into();
+        let snapshot_id = SnapshotId::generate();
+        let config = agentenv::snapshot::SnapshotConfig {
+            source: SnapshotSource::Sandbox {
                 source_sandbox_id: "source".to_string(),
                 source_sandbox_metadata: None,
             },
@@ -288,25 +322,28 @@ async fn snapshot_oss_publish_retains_dense_delta_for_p2p() -> Result<()> {
             volume_snapshots: Vec::new(),
             custom_extension_params: None,
         };
-        let stored = agentenv::sandbox::publish_captured(
-            &manager,
-            metadata,
-            CapturedSandboxSnapshot::new(manifest, capture_root),
-        )
-        .await?;
-        assert!(
-            !delta_path.exists(),
-            "capture guard should be released after publication"
-        );
-        let committed = stored.committed.as_ref().context("committed snapshot")?;
+        let captured = Arc::new(SnapshotHandle::new(snapshot_id, manifest, capture_root));
+        let stored = manager
+            .publish_snapshot(
+                captured,
+                agentenv::snapshot::SnapshotPlacement::Distributed,
+                None,
+                config,
+            )
+            .await?;
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while delta_path.exists() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .context("capture guard should be released after publication")?;
+        let committed = stored.manifest.as_ref().context("committed snapshot")?;
         let rootfs = match committed.rootfs_layers.as_slice() {
-            [OverlaybdLayerRef::Managed(layer)] => layer,
+            [LayerRef::Managed(layer)] => layer,
             other => panic!("expected a managed dense delta, got {other:?}"),
         };
-        assert!(
-            rootfs.uuid.is_none(),
-            "dense exports rely on their committed digest"
-        );
+        assert_eq!(rootfs.uuid.as_deref(), Some(expected_uuid.as_str()));
         for managed in [rootfs, &committed.memory_layers[0]] {
             let object = fixture
                 .client
@@ -338,18 +375,19 @@ async fn snapshot_oss_publish_and_resolve_remote_managed_layers() -> Result<()> 
     ensure_test_config()?;
 
     let cache_root = workspace.path().join("oss-cache");
-    let (repository, resolver) = OssBackend::new_with_publish_compression(
+    let (repository, resolver) = test_oss_storage(
         &oss,
         cache_root,
-        &SnapshotPublishCompressionConfig {
+        SnapshotPublishCompressionConfig {
             enabled: false,
             ..Default::default()
         },
-    )?
-    .into_parts();
+    )?;
+    let (_server, meta) = test_metadata(workspace.path(), Arc::clone(&repository)).await;
     let provider = test_p2p_transport(workspace.path(), "provider").await?;
     let consumer = test_p2p_transport(workspace.path(), "consumer").await?;
-    let manager = SnapshotManager::from_parts(repository, resolver.clone(), Some(provider.clone()));
+    let manager =
+        SnapshotManager::from_parts(meta, repository, resolver.clone(), Some(provider.clone()));
     let artifacts_root = workspace.path().join("local-artifacts");
     let (rootfs_digest, memory_digest, memory_lower_path, manifest) =
         write_built_artifacts(&artifacts_root).await?;
@@ -357,10 +395,10 @@ async fn snapshot_oss_publish_and_resolve_remote_managed_layers() -> Result<()> 
 
     let stored = manager
         .publish(
-            SnapshotPublishMetadata {
-                id: snapshot_id.clone(),
-                alias: Some(SnapshotAlias::parse("oss-e2e").expect("alias should parse")),
-                source: SnapshotPublishSource::Template,
+            snapshot_id.clone(),
+            Some(SnapshotAlias::parse("oss-e2e").expect("alias should parse")),
+            agentenv::snapshot::SnapshotConfig {
+                source: SnapshotSource::Template,
                 context: agentenv::snapshot::CommandContext::default(),
                 startup: None,
                 resources: SandboxResources::default(),
@@ -376,12 +414,12 @@ async fn snapshot_oss_publish_and_resolve_remote_managed_layers() -> Result<()> 
         .await?;
 
     let committed = stored
-        .committed
+        .manifest
         .as_ref()
         .expect("published snapshot should be committed");
     assert!(matches!(
         committed.rootfs_layers.as_slice(),
-        [OverlaybdLayerRef::Managed(_)]
+        [LayerRef::Managed(_)]
     ));
     assert_eq!(committed.memory_layers.len(), 1);
     let source_zfile_bytes = std::fs::read(&memory_lower_path)?;
@@ -421,20 +459,24 @@ async fn snapshot_oss_publish_and_resolve_remote_managed_layers() -> Result<()> 
     );
     assert!(
         fixture
+            .object_exists(&format!("{prefix}/artifacts/{snapshot_id}/snapshot.json"))
+            .await?
+    );
+    assert!(
+        !fixture
             .object_exists(&format!(
-                "{prefix}/artifacts/{snapshot_id}/{}",
-                SNAPSHOT_ARTIFACT_LAYOUT.firecracker_manifest
+                "{prefix}/artifacts/{snapshot_id}/firecracker-manifest.json"
             ))
             .await?
     );
 
-    let runnable = resolver.resolve(Arc::new(stored)).await?;
-    assert!(runnable.manifest().vm_state.path.exists());
-    assert!(runnable.manifest().memory.image_config_path.exists());
-    assert!(runnable.manifest().rootfs.image_config_path.exists());
+    let handle = resolver.resolve(&stored).await?;
+    assert!(handle.runtime_manifest().vm_state_path.exists());
+    assert!(handle.runtime_manifest().memory.image_config_path.exists());
+    assert!(handle.runtime_manifest().rootfs.image_config_path.exists());
 
     let rootfs_config: serde_json::Value = serde_json::from_slice(&std::fs::read(
-        runnable.manifest().rootfs.image_config_path.as_path(),
+        handle.runtime_manifest().rootfs.image_config_path.as_path(),
     )?)?;
     assert_eq!(
         rootfs_config["repoBlobUrl"],
@@ -444,7 +486,7 @@ async fn snapshot_oss_publish_and_resolve_remote_managed_layers() -> Result<()> 
     assert_eq!(rootfs_config["lowers"][0]["file"], "");
 
     let mem_config: serde_json::Value = serde_json::from_slice(&std::fs::read(
-        runnable.manifest().memory.image_config_path.as_path(),
+        handle.runtime_manifest().memory.image_config_path.as_path(),
     )?)?;
     assert_eq!(
         mem_config["repoBlobUrl"],
@@ -476,21 +518,31 @@ async fn snapshot_oss_publish_compresses_raw_layers_when_enabled() -> Result<()>
     ensure_test_config()?;
 
     let cache_root = workspace.path().join("oss-cache");
-    let (repository, resolver) = OssBackend::new_with_publish_compression(
+    let (repository, resolver) = test_oss_storage(
         &oss,
         cache_root,
-        &SnapshotPublishCompressionConfig {
+        SnapshotPublishCompressionConfig {
             enabled: true,
             algorithm: OverlaybdCompressionAlgorithm::Lz4,
             workers: 1,
+            precompress_local: false,
         },
-    )?
-    .into_parts();
+    )?;
+    let (_server, meta) = test_metadata(workspace.path(), Arc::clone(&repository)).await;
     let provider = test_p2p_transport(workspace.path(), "provider").await?;
     let consumer = test_p2p_transport(workspace.path(), "consumer").await?;
-    let manager = SnapshotManager::from_parts(repository, resolver.clone(), Some(provider.clone()));
+    let manager =
+        SnapshotManager::from_parts(meta, repository, resolver.clone(), Some(provider.clone()));
     let artifacts_root = workspace.path().join("local-artifacts");
     let (rootfs_lower, memory_lower, manifest) = write_raw_built_artifacts(&artifacts_root).await?;
+    let rootfs_uuid = LayerFile::from_path(rootfs_lower.clone(), None)
+        .await?
+        .uuid
+        .to_string();
+    let memory_uuid = LayerFile::from_path(memory_lower.clone(), None)
+        .await?
+        .uuid
+        .to_string();
     let raw_rootfs_digest = digest_for_file(&rootfs_lower)?;
     let raw_memory_digest = digest_for_file(&memory_lower)?;
     let raw_memory_size = std::fs::metadata(&memory_lower)?.len();
@@ -498,10 +550,10 @@ async fn snapshot_oss_publish_compresses_raw_layers_when_enabled() -> Result<()>
 
     let stored = manager
         .publish(
-            SnapshotPublishMetadata {
-                id: snapshot_id,
-                alias: None,
-                source: SnapshotPublishSource::Template,
+            snapshot_id,
+            None,
+            agentenv::snapshot::SnapshotConfig {
+                source: SnapshotSource::Template,
                 context: agentenv::snapshot::CommandContext::default(),
                 startup: None,
                 resources: SandboxResources::default(),
@@ -517,22 +569,22 @@ async fn snapshot_oss_publish_compresses_raw_layers_when_enabled() -> Result<()>
         .await?;
 
     let committed = stored
-        .committed
+        .manifest
         .as_ref()
         .expect("published snapshot should be committed");
 
     // Every committed layer reference must describe the uploaded compressed
-    // bytes, not the raw local files. ZFile layers carry no LSMT uuid.
+    // bytes, not the raw local files. Recontainerization preserves the layer UUID.
     let managed_rootfs = match committed.rootfs_layers.as_slice() {
-        [OverlaybdLayerRef::Managed(layer)] => layer.clone(),
+        [LayerRef::Managed(layer)] => layer.clone(),
         other => panic!("expected one managed rootfs layer, got {other:?}"),
     };
     assert_ne!(managed_rootfs.digest, raw_rootfs_digest);
-    assert!(managed_rootfs.uuid.is_none());
+    assert_eq!(managed_rootfs.uuid.as_deref(), Some(rootfs_uuid.as_str()));
     assert_eq!(committed.memory_layers.len(), 1);
     let managed_memory = committed.memory_layers[0].clone();
     assert_ne!(managed_memory.digest, raw_memory_digest);
-    assert!(managed_memory.uuid.is_none());
+    assert_eq!(managed_memory.uuid.as_deref(), Some(memory_uuid.as_str()));
     assert!(
         managed_memory.size * 2 < raw_memory_size,
         "compressed memory layer ({} bytes) should be clearly smaller than the raw layer ({} bytes)",
@@ -580,86 +632,21 @@ async fn snapshot_oss_publish_compresses_raw_layers_when_enabled() -> Result<()>
     }
 
     // Resolution succeeds and references the compressed bytes remotely.
-    let runnable = resolver.resolve(Arc::new(stored)).await?;
+    let handle = resolver.resolve(&stored).await?;
     let mem_config: serde_json::Value = serde_json::from_slice(&std::fs::read(
-        runnable.manifest().memory.image_config_path.as_path(),
+        handle.runtime_manifest().memory.image_config_path.as_path(),
     )?)?;
     assert_eq!(mem_config["lowers"][0]["digest"], managed_memory.digest);
     assert_eq!(mem_config["lowers"][0]["size"], managed_memory.size);
     assert_eq!(mem_config["lowers"][0]["file"], "");
     let rootfs_config: serde_json::Value = serde_json::from_slice(&std::fs::read(
-        runnable.manifest().rootfs.image_config_path.as_path(),
+        handle.runtime_manifest().rootfs.image_config_path.as_path(),
     )?)?;
     assert_eq!(rootfs_config["lowers"][0]["digest"], managed_rootfs.digest);
     assert_eq!(rootfs_config["lowers"][0]["file"], "");
 
     consumer.shutdown().await?;
     provider.shutdown().await?;
-    Ok(())
-}
-
-#[tokio::test]
-#[ignore = "requires docker"]
-async fn snapshot_oss_resolve_alias_cleans_up_stale_binding() -> Result<()> {
-    let fixture = MinioFixture::start().await?;
-    let workspace = TempDir::new()?;
-    let prefix = "snapshots/stale-alias";
-    let oss = test_oss_config(&fixture, prefix);
-    ensure_test_config()?;
-
-    let (repository, _) = OssBackend::new_with_publish_compression(
-        &oss,
-        workspace.path().join("oss-cache"),
-        &SnapshotPublishCompressionConfig {
-            enabled: false,
-            ..Default::default()
-        },
-    )?
-    .into_parts();
-    let artifacts_root = workspace.path().join("local-artifacts");
-    let (_, _, _, manifest) = write_built_artifacts(&artifacts_root).await?;
-    let alias = SnapshotAlias::parse("stale-alias").expect("alias should parse");
-    let snapshot_id = SnapshotId::generate();
-
-    let stored = repository
-        .publish(
-            SnapshotPublishMetadata {
-                id: snapshot_id.clone(),
-                alias: Some(alias.clone()),
-                source: SnapshotPublishSource::Template,
-                context: agentenv::snapshot::CommandContext::default(),
-                startup: None,
-                resources: SandboxResources::default(),
-                runtime_versions: test_runtime_versions(),
-                virtualization_mode: ConfigManager::global_config().virtualization_mode,
-                image_configs: agentenv::types::ImageConfigs::new(),
-                volume_snapshots: Vec::new(),
-                custom_extension_params: None,
-            },
-            manifest,
-        )
-        .await?;
-
-    // Lose the record, as a crash between the two deletes would.
-    let record_key = prefixed_key(prefix, &format!("catalog/records/{}.json", stored.id));
-    fixture
-        .client
-        .delete_object()
-        .bucket(&fixture.bucket)
-        .key(&record_key)
-        .send()
-        .await?;
-
-    assert_eq!(repository.resolve_alias(alias.as_ref()).await?, None);
-    assert!(
-        !fixture
-            .object_exists(&prefixed_key(
-                prefix,
-                &format!("catalog/aliases/{}.json", alias.as_ref())
-            ))
-            .await?
-    );
-
     Ok(())
 }
 
@@ -672,25 +659,26 @@ async fn snapshot_oss_resolve_reports_missing_managed_layer() -> Result<()> {
     let oss = test_oss_config(&fixture, prefix);
     ensure_test_config()?;
 
-    let (repository, resolver) = OssBackend::new_with_publish_compression(
+    let (repository, resolver) = test_oss_storage(
         &oss,
         workspace.path().join("oss-cache"),
-        &SnapshotPublishCompressionConfig {
+        SnapshotPublishCompressionConfig {
             enabled: false,
             ..Default::default()
         },
-    )?
-    .into_parts();
+    )?;
+    let (_server, meta) = test_metadata(workspace.path(), Arc::clone(&repository)).await;
+    let manager = SnapshotManager::from_parts(meta, repository, resolver.clone(), None);
     let artifacts_root = workspace.path().join("local-artifacts");
     let (rootfs_digest, _, _, manifest) = write_built_artifacts(&artifacts_root).await?;
     let snapshot_id = SnapshotId::generate();
 
-    let stored = repository
+    let stored = manager
         .publish(
-            SnapshotPublishMetadata {
-                id: snapshot_id,
-                alias: None,
-                source: SnapshotPublishSource::Template,
+            snapshot_id.clone(),
+            None,
+            agentenv::snapshot::SnapshotConfig {
+                source: SnapshotSource::Template,
                 context: agentenv::snapshot::CommandContext::default(),
                 startup: None,
                 resources: SandboxResources::default(),
@@ -701,6 +689,7 @@ async fn snapshot_oss_resolve_reports_missing_managed_layer() -> Result<()> {
                 custom_extension_params: None,
             },
             manifest,
+            None,
         )
         .await?;
 
@@ -716,7 +705,7 @@ async fn snapshot_oss_resolve_reports_missing_managed_layer() -> Result<()> {
         .await?;
 
     let error = resolver
-        .resolve(Arc::new(stored))
+        .resolve(&stored)
         .await
         .expect_err("resolve should fail when a managed layer is missing");
     match error {
@@ -739,26 +728,27 @@ async fn snapshot_oss_delete_by_alias_removes_manifest_and_listing() -> Result<(
     let oss = test_oss_config(&fixture, prefix);
     ensure_test_config()?;
 
-    let (repository, _) = OssBackend::new_with_publish_compression(
+    let (repository, resolver) = test_oss_storage(
         &oss,
         workspace.path().join("oss-cache"),
-        &SnapshotPublishCompressionConfig {
+        SnapshotPublishCompressionConfig {
             enabled: false,
             ..Default::default()
         },
-    )?
-    .into_parts();
+    )?;
+    let (server, meta) = test_metadata(workspace.path(), Arc::clone(&repository)).await;
+    let manager = SnapshotManager::from_parts(meta, Arc::clone(&repository), resolver, None);
     let artifacts_root = workspace.path().join("local-artifacts");
     let (_, _, _, manifest) = write_built_artifacts(&artifacts_root).await?;
     let alias = SnapshotAlias::parse("delete-me").expect("alias should parse");
     let snapshot_id = SnapshotId::generate();
 
-    let stored = repository
+    let stored = manager
         .publish(
-            SnapshotPublishMetadata {
-                id: snapshot_id.clone(),
-                alias: Some(alias.clone()),
-                source: SnapshotPublishSource::Template,
+            snapshot_id.clone(),
+            Some(alias.clone()),
+            agentenv::snapshot::SnapshotConfig {
+                source: SnapshotSource::Template,
                 context: agentenv::snapshot::CommandContext::default(),
                 startup: None,
                 resources: SandboxResources::default(),
@@ -769,29 +759,29 @@ async fn snapshot_oss_delete_by_alias_removes_manifest_and_listing() -> Result<(
                 custom_extension_params: None,
             },
             manifest,
+            None,
         )
         .await?;
 
-    repository.delete(alias.as_ref()).await?;
+    manager.delete(alias.as_ref()).await?;
 
-    assert!(repository.get(alias.as_ref()).await?.is_none());
-    assert_eq!(repository.resolve_alias(alias.as_ref()).await?, None);
-    assert!(repository
-        .list(SnapshotListFilter::matches_all())
+    assert!(manager.get(alias.as_ref()).await?.is_none());
+    assert_eq!(manager.resolve_committed_alias(alias.as_ref()).await?, None);
+    assert!(manager
+        .list(SnapshotListFilter::default())
         .await?
         .is_empty());
+    let report = server.collect_garbage(64).await?;
+    assert_eq!(report.reaped_snapshots, 1);
     assert!(
         !fixture
             .object_exists(&prefixed_key(
                 prefix,
-                &format!(
-                    "artifacts/{}/{}",
-                    stored.id, SNAPSHOT_ARTIFACT_LAYOUT.vm_state
-                )
+                &format!("artifacts/{}/vm_state.bin", stored.id),
             ))
             .await?
     );
-
+    server.close().await;
     Ok(())
 }
 
@@ -810,143 +800,161 @@ fn volume_record(id: &str, name: &str) -> Result<VolumeRecord> {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires docker"]
-async fn volume_catalog_on_oss_follows_shared_rules() -> Result<()> {
+async fn volume_metadata_and_oss_layer_gc_follow_shared_rules() -> Result<()> {
     let fixture = MinioFixture::start().await?;
     ensure_test_config()?;
     let workspace = TempDir::new()?;
     let prefix = "snapshots/e2e-volumes";
     let oss = test_oss_config(&fixture, prefix);
-    let repository = || -> Result<_> {
-        Ok(OssBackend::new(&oss, workspace.path().join("oss-cache"))?
-            .into_parts()
-            .0)
-    };
+    let (repository, _) = test_oss_storage(
+        &oss,
+        workspace.path().join("oss-cache"),
+        SnapshotPublishCompressionConfig::default(),
+    )?;
+    let (server, meta) = test_metadata(workspace.path(), Arc::clone(&repository)).await;
 
     // Concurrent creates of one name leave exactly one volume behind.
     let mut creates = Vec::new();
     for index in 0..8 {
-        let repository = repository()?;
+        let meta = meta.clone();
         let record = volume_record(&format!("vol_race_{index}"), "shared")?;
         creates.push(tokio::spawn(async move {
             let id = record.id.clone();
-            repository.create_volume(record).await.map(|()| id)
+            meta.create_volume(record, None, Vec::new())
+                .await
+                .map(|_| id)
+                .map_err(anyhow::Error::from)
         }));
     }
     let mut created = Vec::new();
     for create in creates {
         match create.await? {
             Ok(id) => created.push(id),
-            Err(RepositoryError::VolumeNameConflict { .. }) => {}
-            Err(error) => return Err(error.into()),
+            Err(error)
+                if error
+                    .downcast_ref::<MetaError>()
+                    .is_some_and(|e| matches!(e, MetaError::VolumeNameConflict { .. })) => {}
+            Err(error) => return Err(error),
         }
     }
     assert_eq!(created.len(), 1);
-    let catalog = repository()?;
-    let winner = catalog
-        .get_volume("shared")
+    let winner = meta
+        .get_volume("shared".to_owned())
         .await?
         .context("shared volume")?;
     assert_eq!(winner.id, created[0]);
-    let listed = catalog.list_volumes_page(None, 100).await?;
-    assert_eq!(listed.records.len(), 1);
 
     // Reservations need a ready volume and report conflicting owners.
-    assert_eq!(catalog.reserve_volume(&winner.id, "sandbox-a").await?, None);
-    assert_eq!(
-        catalog.reserve_volume(&winner.id, "sandbox-b").await?,
-        Some("sandbox-a".to_owned())
-    );
-    assert!(catalog.delete_volume(&winner.id).await.is_err());
-    catalog
-        .replace_volume_owner_for(&winner.id, "sandbox-a", None)
-        .await?;
-    let mut uploading = volume_record("vol_uploading", "uploading")?;
-    catalog.create_volume(uploading.clone()).await?;
-    uploading.status = VolumeStatus::Uploading;
-    catalog.put_volume(uploading.clone()).await?;
-    assert!(catalog
-        .reserve_volume(&uploading.id, "sandbox-a")
-        .await
-        .is_err());
-    catalog
-        .replace_volume_owner_for("vol_missing", "sandbox-a", None)
-        .await?;
+    let leased = meta
+        .update_volume_lease(
+            winner.id.clone(),
+            VolumeLeaseOp::Acquire {
+                owner: "sandbox-a".to_owned(),
+            },
+        )
+        .await?
+        .context("acquired volume")?;
+    assert_eq!(leased.reserved_by_sandbox_id.as_deref(), Some("sandbox-a"));
+    assert!(matches!(
+        meta.update_volume_lease(
+            winner.id.clone(),
+            VolumeLeaseOp::Acquire {
+                owner: "sandbox-b".to_owned(),
+            },
+        )
+        .await,
+        Err(agentenv::metadata::MetaError::VolumeReserved { owner, .. }) if owner == "sandbox-a"
+    ));
+    assert!(meta.delete_volume(winner.id.clone()).await.is_err());
+    meta.update_volume_lease(
+        winner.id.clone(),
+        VolumeLeaseOp::Release {
+            owner: "sandbox-a".to_owned(),
+        },
+    )
+    .await?;
 
-    // Pages resume after the cursor in ID order.
-    let first = catalog.list_volumes_page(None, 1).await?;
-    let next = first.next_volume_id.clone().context("second page")?;
-    let second = catalog.list_volumes_page(Some(&next), 1).await?;
-    assert_eq!(first.records[0].id, winner.id);
-    assert_eq!(second.records[0].id, uploading.id);
-    assert_eq!(second.next_volume_id, None);
-
-    // Deleting removes both the record and its name.
-    catalog.delete_volume(&winner.id).await?;
-    assert!(catalog.get_volume("shared").await?.is_none());
-    for key in [
-        format!("{prefix}/volumes/records/{}.json", winner.id),
-        format!("{prefix}/volumes/aliases/shared.json"),
-    ] {
-        assert!(!fixture.object_exists(&key).await?, "{key}");
-    }
-    assert!(
-        fixture
-            .object_exists(&format!("{prefix}/volumes/aliases/uploading.json"))
-            .await?
-    );
-    Ok(())
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "requires docker"]
-async fn concurrent_document_updates_on_oss_lose_none() -> Result<()> {
-    let fixture = MinioFixture::start().await?;
-    ensure_test_config()?;
-    let workspace = TempDir::new()?;
-    let oss = test_oss_config(&fixture, "snapshots/e2e-documents");
-    let (catalog, _) = OssBackend::new(&oss, workspace.path().join("oss-cache"))?.into_parts();
-    let mut shared = volume_record("vol_shared", "shared")?;
-    shared.mode = agentenv::volume::VolumeMode::ReadOnly;
-    catalog.create_volume(shared).await?;
-
+    // Concurrent read-only mounts lose none.
+    let mut shared = volume_record("vol_shared", "shared-ro")?;
+    shared.mode = VolumeMode::ReadOnly;
+    meta.create_volume(shared, None, Vec::new()).await?;
     let mut mounts = Vec::new();
     for index in 0..16 {
-        let catalog = Arc::clone(&catalog);
+        let meta = meta.clone();
         mounts.push(tokio::spawn(async move {
-            catalog
-                .reserve_read_only_volume("vol_shared", &format!("sandbox-{index}"))
-                .await
+            meta.update_volume_lease(
+                "vol_shared".to_owned(),
+                VolumeLeaseOp::Acquire {
+                    owner: format!("sandbox-{index}"),
+                },
+            )
+            .await
+            .map_err(anyhow::Error::from)
         }));
     }
     for mount in mounts {
         mount.await??;
     }
-    let shared = catalog.get_volume("shared").await?.context("shared")?;
+    let shared = meta
+        .get_volume("shared-ro".to_owned())
+        .await?
+        .context("shared-ro")?;
     assert_eq!(shared.read_only_mounts.len(), 16);
-    Ok(())
-}
 
-#[tokio::test]
-#[ignore = "requires docker"]
-async fn build_cache_state_on_oss_retires_replaced_seeds() -> Result<()> {
-    let fixture = MinioFixture::start().await?;
-    ensure_test_config()?;
-    let workspace = TempDir::new()?;
-    let oss = test_oss_config(&fixture, "snapshots/e2e-build-cache");
-    let (repository, _) = OssBackend::new(&oss, workspace.path().join("oss-cache"))?.into_parts();
-    assert_eq!(repository.get_build_cache_head().await?, None);
-    assert_eq!(
-        repository.replace_build_cache_head("vol_seed_a").await?,
-        None
+    // Read-only volumes can be created and deleted cleanly.
+    let mut cache_vol = volume_record("vol_cache_ro", "cache-ro")?;
+    cache_vol.mode = VolumeMode::ReadOnly;
+    meta.create_volume(cache_vol.clone(), None, Vec::new())
+        .await?;
+    let (vols, _) = meta.list_volumes(None, 1000).await?;
+    assert!(vols.iter().any(|v| v.id == "vol_cache_ro"));
+    meta.delete_volume("vol_cache_ro".to_owned()).await?;
+
+    // Volume deletion releases its OSS managed layers for GC.
+    let volumes = VolumeManager::open_with_metadata(
+        workspace.path().join("volumes"),
+        Arc::clone(&repository),
+        meta.clone(),
     );
-    assert_eq!(
-        repository.replace_build_cache_head("vol_seed_b").await?,
-        Some("vol_seed_a".to_owned())
+    let layer_path = workspace.path().join("vol.commit");
+    write_zfile_memory_lower(&layer_path).await?;
+    let source_cfg = workspace.path().join("vol-source.json");
+    std::fs::write(
+        &source_cfg,
+        serde_json::to_vec(&serde_json::json!({
+            "repoBlobUrl": "",
+            "lowers": [{ "file": layer_path }],
+            "upper": {},
+            "resultFile": ""
+        }))?,
+    )?;
+    let uploaded = volumes
+        .create(
+            "gc-vol".to_owned(),
+            VolumeMode::Exclusive,
+            None,
+            Some(source_cfg),
+            1024,
+        )
+        .await?;
+    let digest = match &uploaded.backing_layers[0] {
+        LayerRef::Managed(layer) => layer.digest.clone(),
+        LayerRef::External(_) => anyhow::bail!("expected managed volume layer"),
+    };
+    assert_eq!(uploaded.status, VolumeStatus::Ready);
+    assert!(
+        fixture
+            .object_exists(&prefixed_key(prefix, &format!("managed-layers/{digest}")))
+            .await?
     );
-    let state = repository.get_build_cache_state().await?;
-    assert_eq!(state.current.as_deref(), Some("vol_seed_b"));
-    assert!(state.retired.contains("vol_seed_a"));
-    repository.forget_retired_build_cache("vol_seed_a").await?;
-    assert!(repository.get_build_cache_state().await?.retired.is_empty());
+    volumes.delete(&uploaded.id).await?;
+    let report = server.collect_garbage(64).await?;
+    assert_eq!(report.deleted_layers, 1);
+    assert!(
+        !fixture
+            .object_exists(&prefixed_key(prefix, &format!("managed-layers/{digest}")))
+            .await?
+    );
+    server.close().await;
     Ok(())
 }

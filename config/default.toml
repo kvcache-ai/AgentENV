@@ -105,6 +105,12 @@ capacity_gb = 100
 [image.cache.remote_blocks]
 # Maximum registry-backed remote block-cache size in GiB.
 max_size_gb = 100
+# Bytes fetched from the registry for each cache miss, and the cache's block
+# size: a power of two, at least 4096 (262144 = 256 KiB). A larger value reads
+# an image with fewer, larger requests, but each miss waits for more bytes and
+# the node fetches and stores data that a sandbox may never read. A change
+# empties this cache at the next start, because cached blocks keep the old size.
+# refill_size = 262144
 
 [image.cache.gc]
 # Reconcile cache metadata and delete unreferenced hard commits in the
@@ -225,11 +231,17 @@ default_sandbox_timeout_secs = 15
 # Minimum auto-resumed lifetime in seconds (300 = 5 minutes).
 auto_resume_min_sandbox_timeout_secs = 300
 # Durable paused-sandbox metadata restored after a server restart.
-# persisted_sandbox_store_path = "$AENV_HOME/persisted-sandboxes"
+# One state directory per sandbox, beside records.db.
+# persisted_sandbox_store_path = "$AENV_HOME/sandboxes"
 
 [snapshot]
-# Node-local cache for snapshot artifacts.
-# local_cache_path = "$AENV_HOME/snapshot-local-cache"
+# Reusable local snapshot artifacts live in local_root/<snapshot-id>; caches use cache/.
+# local_root = "$AENV_HOME/snapshots"
+# Optional node-wide soft admission limit, deduplicated by allocated inode bytes.
+# Capture requests scan before pausing the VM and reuse the result for 60 seconds.
+# In-flight captures and the reuse window can exceed the limit; failed scans are cached too.
+# Excludes cache; never evicts snapshots or blocks pause/resume. Unset = unlimited.
+# max_local_artifact_bytes = 53687091200
 
 # Durable repository backend:
 # - "posix_fs" stores snapshots on a local or shared filesystem.
@@ -243,24 +255,42 @@ p2p_enabled = true
 
 # OSS only: publish a compatible rootfs back to its source registry as
 # agentenv-snapshot-{snapshot_id}. Existing remote layers are reused by digest;
-# only new deltas are uploaded, and APIs return the tag as imageRef. Memory and
-# VM state remain in the snapshot repository. Requires an OverlayBD-capable
-# source registry and Docker push credentials. Locally converted images fall
-# back to object storage; incompatible remote layouts fail publication.
+# only new deltas are uploaded. Memory and VM state remain in the snapshot
+# repository. Requires an OverlayBD-capable source registry and Docker push
+# credentials. Locally converted images fall back to object storage;
+# incompatible remote layouts fail publication.
 # [snapshot.image_publish]
 # enabled = true
 
-# Compress memory layers and incremental read-write layers once, when they are
-# uploaded to OSS/ACR. Local layers always stay raw, so local resume pays no
-# decompression cost; enabled by default to cut network bytes for cross-node
-# resume. Disable when upload CPU matters more than transfer bytes.
+# Compress snapshot memory layers and incremental read-write disk layers for
+# OSS/ACR publication. Distributed memory layers are encoded at capture time and
+# disk deltas are compressed on upload; Local memory layers stay uncompressed
+# sparse unless `precompress_local = true`. Enabled by default to cut network
+# bytes for cross-node resume; disable when CPU matters more than transfer bytes.
 [snapshot.publish_compression]
 enabled = true
-# Supported algorithms are "lz4" and "zstd".
+# Supported algorithms are "lz4", "zstd", and "qpl" (Intel QPL/IAA; needs a
+# build with the `qpl` feature on x86_64).
 algorithm = "lz4"
 # Workers compressing 4 KiB blocks. One is sequential; higher values run in
 # parallel without changing the output layout.
 workers = 1
+# Write reusable Local snapshot memory layers in the configured compressed
+# format with digests at capture time so promotion avoids re-encoding and
+# staging writes. Ephemeral forks still write uncompressed sparse layers.
+precompress_local = false
+
+# Intel QPL (IAA) job pools, used only by builds with the `qpl` feature. Each
+# process creates its pool when it first uses QPL. A hardware job takes about
+# 192 KiB; without IAA the software path is used and holds at most 256 jobs.
+[qpl]
+# Server: compresses layers on publish.
+server_job_pool_size = 256
+# uvm-ublk-daemon: decompresses layers on reads.
+ublk_daemon_job_pool_size = 1024
+# Hardware decompression writes into the reader's buffer; false adds a copy
+# through a pre-faulted bounce buffer.
+direct_decompress = true
 
 # Optional for OSS and POSIX backends: record the guest's startup memory pages once per snapshot
 # at publish time (a short local re-resume on the capture node, ~10s budget),
@@ -278,6 +308,25 @@ workers = 1
 # max_pack_bytes = 1073741824
 # consume_enabled = false
 # consume_timeout_secs = 30
+
+[snapshot.gc]
+# Periodically reclaim retired snapshots and unreferenced shared layers in the
+# background on processes hosting an embedded metadata server (single-node
+# server, direct-PostgreSQL nodes, or standalone `server metadata serve`).
+# Multi-node PostgreSQL deployments coordinate via a PostgreSQL advisory lock.
+enabled = false
+# Seconds between background GC sweeps (300 = 5 minutes).
+interval_secs = 300
+# Maximum retired snapshots / released heads processed per sweep.
+batch_limit = 64
+
+[database]
+# Unified metadata catalog (snapshots, templates, build jobs, volumes,
+# published images, image tags, shared layers, and GC pins):
+# - sqlite://<path> (default): embedded SQLite for single-node deployments
+# - postgres://... or postgresql://...: direct PostgreSQL for multi-node deployments
+# - http://... or https://...: standalone `server metadata serve` endpoint
+url = "sqlite://$AENV_HOME/metadata.sqlite3"
 
 # POSIX storage defaults under AENV_HOME. Set this for a shared or independent
 # snapshot filesystem.
@@ -299,6 +348,7 @@ workers = 1
 # access_key_secret = "..."
 # security_token = "..."
 # cache_max_size_gb = 10              # 10 GiB node-local artifact cache
+# upload_concurrency = 8              # parts of one file upload in flight, 1 to 32
 
 [ublk]
 # Explicit daemon executable. The default is under $AENV_HOME/ublk.
@@ -314,6 +364,8 @@ daemon_metrics_listen_addr = "0.0.0.0:9103"
 # Devices a replacement daemon recovers at the same time. Unset or 0 uses one
 # per CPU.
 # recovery_concurrency = 0
+# Maximum concurrent requests per ublk queue (1..=1024).
+# queue_depth = 16
 
 [ublk.overlaybd]
 # Generated OverlayBD runtime config. The server rewrites it at every startup;
@@ -337,6 +389,12 @@ download_enable = false
 p2p_lookup_timeout_ms = 300
 # P2P range-fetch timeout in milliseconds before origin fallback (2000 = 2s).
 p2p_fetch_range_timeout_ms = 2000
+# Open writable OverlayBD upper.data files with O_DIRECT (with chunked
+# preallocation on hybrid uppers) to bypass host page-cache writeback stalls.
+# upper_direct_io = false
+# Shared worker threads for offloading ZFile decompression off ublk queue
+# threads (0 decodes inline).
+# decompress_workers = 0
 
 [pool]
 # Shared idle-resource targets. Pools start low and grow their refill target
@@ -368,9 +426,14 @@ fill_concurrency = 4
 # overlaybd_global_config_path = "$AENV_HOME/overlaybd/mem-overlaybd-global.json"
 
 # EXPERIMENTAL: use Firecracker KVM dirty-page tracking instead of mincore.
-# It is automatically disabled for PVM. Memory snapshot packaging always uses the direct
-# OverlayBD path. Disable with AGENTENV_MEMORY_SNAPSHOT_TRACK_DIRTY_PAGES=false.
-track_dirty_pages = true
+# Defaults to true for KVM and is automatically disabled for PVM. Memory
+# snapshot packaging always uses the direct OverlayBD path. Disable with
+# AGENTENV_MEMORY_SNAPSHOT_TRACK_DIRTY_PAGES=false.
+# track_dirty_pages = true
+
+# Chunk reads of guest memory in flight while the capture of a Distributed
+# snapshot copies dirty memory into a new layer. At most 16 run at once.
+capture_concurrency = 4
 
 [memory_snapshot.background_download]
 # Download missing blocks from remote memory layers; never start before envd
@@ -396,8 +459,8 @@ max_inflight_blocks = 16
 [template_build]
 # Per-node cap, including preparation, publication, and cleanup. Excess starts return 429.
 max_concurrent_builds = 4
-# The first Dockerfile build prepares a reusable internal builder template.
-# Each build mounts its own clone of the shared cache seed.
+# The first Dockerfile build prepares a reusable builder template (`aenv-builder-<hash>`).
+# Each build mounts its own clone of the shared cache volume (`aenv-buildkit-cache`).
 builder_image = "docker.io/moby/buildkit:v0.33.0"
 builder_cpu_count = 16
 builder_memory_mb = 32768

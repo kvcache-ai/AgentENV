@@ -1,4 +1,4 @@
-//! Startup manifest prefetch task: downloads one v3 startup manifest (a tiny
+//! Startup manifest prefetch task: downloads one v4 startup manifest (a tiny
 //! page list), translates its pages into final-object cache blocks with the
 //! same planner the publish side uses (tar unwrap, zfile jump-table extents,
 //! merged LSMT index — the raw container bytes are not LSMT), and refills
@@ -322,7 +322,7 @@ async fn execute_manifest_prefetch(
         let work = Arc::clone(&work);
         let cursor = Arc::clone(&cursor);
         let running = running.clone();
-        let block_slots = scheduler.block_slots().clone();
+        let admission = scheduler.admission().clone();
         workers.spawn(async move {
             loop {
                 if !running.load(Ordering::Acquire) {
@@ -339,18 +339,35 @@ async fn execute_manifest_prefetch(
                     return Ok(());
                 };
                 let layer = &task.layers[layer_idx];
-                let _slot = block_slots
-                    .acquire()
+                let domain = layer
+                    .source
+                    .remote_qos_domain()
+                    .unwrap_or(crate::download_gate::QosDomain::Default);
+                let Some(_permit) = admission
+                    .acquire(
+                        domain.clone(),
+                        crate::download_gate::QosTier::Startup,
+                        &running,
+                    )
                     .await
-                    .context("manifest prefetch block slots closed")?;
-                let Some(_gate) = crate::download_gate::gate_startup_block_read(&running).await
                 else {
                     anyhow::bail!("manifest prefetch canceled before chunk dispatch");
                 };
-                let bytes = layer
+                let result = layer
                     .file
                     .background_refill_range(&layer.source, layer.size, start_block, len_blocks)
-                    .await?;
+                    .await;
+                drop(_permit);
+                let bytes = match result {
+                    Ok(bytes) => bytes,
+                    Err(err) => {
+                        admission.report_remote_status(
+                            &domain,
+                            crate::metrics::RemoteReadStatus::from_error(&err),
+                        );
+                        return Err(err);
+                    }
+                };
                 task.stats.oss_gets.fetch_add(1, Ordering::Relaxed);
                 task.stats.oss_bytes.fetch_add(bytes, Ordering::Relaxed);
             }

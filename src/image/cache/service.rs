@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 use std::time::Duration;
 
-use anyhow::{Context, Result};
+use anyhow::{ensure, Context, Result};
 use async_trait::async_trait;
 use overlaybd::layer_metadata::read_overlaybd_layer_uuid;
 use serde_json::Value;
@@ -16,8 +16,7 @@ use tokio::sync::OnceCell;
 use tracing::{debug, info, warn};
 
 use super::gc::{
-    ImageCacheGcBlocked, ImageCacheGcBlockedReason, ImageCacheGcReport, ImageCacheGcSummary,
-    ImageCacheLiveRuntimeRefs,
+    ImageCacheGcBlocked, ImageCacheGcBlockedReason, ImageCacheGcReport, ImageCacheLiveRuntimeRefs,
 };
 use super::graph::{
     non_empty, path_is_inside, stable_path_identity, unix_now_secs, CapacityEvictionCandidate,
@@ -29,17 +28,17 @@ use super::source_config::{
     source_image_metadata_path_for_config_path, write_json_atomic, ImageCacheSourceImageKey,
     SourceImageCache, SourceImageLock,
 };
-use super::store::{CachedImageConfig, OverlaybdLayerLocation};
+use super::store::OverlaybdLayerLocation;
 use crate::cfg::{AppConfig, ResolvedImageCacheConfig};
 use crate::digest::FileDigest;
 use crate::image::commit_index::{self, CommitIndex};
-use crate::image::local_layer::LocalLayer;
 use crate::image::oci_image::{ConvertedLayerP2pMetadata, ImageConversion, LayerConversionKey};
-use crate::image::ImageResolutionMetadata;
+use crate::image::{ImageResolutionMetadata, ImageResult};
 use crate::local_store::LocalStoreDurability;
 use crate::p2p::{
     P2pArtifactKey, P2pFetchOptions, P2pPublishMode, P2pPublishRequest, P2pTransport,
 };
+use overlaybd::layer::LayerFile;
 
 const IMAGE_CACHE_CONFIG_DIR: &str = "configs";
 const IMAGE_CACHE_INDEX_DIR: &str = "indexes";
@@ -283,7 +282,7 @@ impl ImageCacheService {
     async fn publish_converted_layer(
         &self,
         key: &LayerConversionKey,
-        layer: &LocalLayer,
+        layer: &LayerFile,
     ) -> Result<bool> {
         let Some(transport) = self.p2p_transport.get().cloned() else {
             return Ok(false);
@@ -298,9 +297,16 @@ impl ImageCacheService {
         let p2p_metadata = ConvertedLayerP2pMetadata::from_local_layer(layer);
         let serialized_metadata = serde_json::to_value(&p2p_metadata)
             .context("serialize converted image layer P2P metadata")?;
-        self.add_hard_commit_p2p_key(&layer.digest, &p2p_key)
-            .await
-            .with_context(|| format!("record converted image layer P2P ownership '{p2p_key}'"))?;
+        self.add_hard_commit_p2p_key(
+            &layer
+                .descriptor
+                .as_ref()
+                .expect("converted layer descriptor")
+                .digest,
+            &p2p_key,
+        )
+        .await
+        .with_context(|| format!("record converted image layer P2P ownership '{p2p_key}'"))?;
 
         let request = P2pPublishRequest::file(p2p_key.clone(), layer.path.clone())
             .with_publish_mode(P2pPublishMode::Reference)
@@ -328,7 +334,7 @@ impl ImageCacheService {
         .await?;
 
         let result = self
-            .seed_and_record_hard_commit(source, digest, size, true, &[])
+            .seed_and_record_hard_commit(source, digest, size, &[])
             .await;
         hold.release_best_effort("hard_commit_import_release").await;
         result
@@ -342,23 +348,18 @@ impl ImageCacheService {
         source: &Path,
         digest: &str,
         size: u64,
-        trusted_descriptor: bool,
         p2p_keys: &[P2pArtifactKey],
     ) -> Result<PathBuf> {
         let commit_store = self.commit_store.clone();
         let source = source.to_path_buf();
         let digest_owned = digest.to_string();
         let cached_path = tokio::task::spawn_blocking(move || {
-            if trusted_descriptor {
-                commit_index::seed_commit_file_trusted_descriptor(
-                    &commit_store,
-                    &source,
-                    &digest_owned,
-                    size,
-                )
-            } else {
-                commit_index::seed_commit_file(&commit_store, &source, &digest_owned, size)
-            }
+            commit_index::seed_commit_file_trusted_descriptor(
+                &commit_store,
+                &source,
+                &digest_owned,
+                size,
+            )
         })
         .await
         .context("join hard commit seed task")??;
@@ -445,6 +446,7 @@ impl ImageCacheService {
             .await?;
         Ok(ImageCacheOperationHold {
             image_cache,
+            _lock: None,
             owner,
             digests,
             attempted_p2p_lookups: BTreeSet::new(),
@@ -457,9 +459,11 @@ impl ImageCacheService {
     fn begin_hard_commit_operation(
         self: &Arc<Self>,
         operation: &str,
+        lock: Option<SourceImageLock>,
     ) -> Result<ImageCacheOperationHold> {
         Ok(ImageCacheOperationHold {
             image_cache: Arc::clone(self),
+            _lock: lock,
             owner: Self::next_operation_hold_owner(operation)?,
             digests: BTreeSet::new(),
             attempted_p2p_lookups: BTreeSet::new(),
@@ -498,10 +502,11 @@ impl ImageCacheService {
         namespace: HoldNamespace,
         owner_id: &str,
         image_config_paths: Vec<PathBuf>,
-    ) -> Result<()> {
+    ) -> ImageResult<()> {
         let owner = ImageCacheHoldOwner::new(namespace.as_str(), owner_id.to_string())?;
-        self.acquire_hold_for_config_paths(owner, image_config_paths)
-            .await
+        Ok(self
+            .acquire_hold_for_config_paths(owner, image_config_paths)
+            .await?)
     }
 
     pub(crate) async fn release_protection_best_effort(
@@ -521,7 +526,7 @@ impl ImageCacheService {
         &self,
         namespace: HoldNamespace,
         live_owner_ids: &[String],
-    ) -> Result<()> {
+    ) -> ImageResult<()> {
         self.cleanup_stale_runtime_holds().await?;
         let live: BTreeSet<&str> = live_owner_ids.iter().map(String::as_str).collect();
         for key in self.list_hold_keys_in_namespace(namespace.as_str()).await? {
@@ -543,7 +548,7 @@ impl ImageCacheService {
         running: Vec<(String, Vec<PathBuf>)>,
         watermark: Option<(u64, u64)>,
         min_age: Duration,
-    ) -> Result<ImageCacheGcSummary> {
+    ) -> Result<ImageCacheGcReport> {
         let reconciled = if let Some((high, low)) = watermark {
             self.evict_source_configs_over_capacity(high, low, min_age)
                 .await?;
@@ -552,8 +557,7 @@ impl ImageCacheService {
             false
         };
         let live_refs = self.live_refs_from_running(running).await?;
-        let report = self.run_gc(live_refs, !reconciled).await?;
-        Ok(ImageCacheGcSummary::from_report(&report))
+        self.run_gc(live_refs, !reconciled).await
     }
 
     async fn live_refs_from_running(
@@ -996,45 +1000,23 @@ pub(crate) struct SourceImageSession {
 }
 
 impl SourceImageSession {
-    pub(crate) async fn lookup_cached_config(&self) -> Result<CachedImageConfig> {
+    async fn lookup_cached_config(&self) -> Result<Option<(PathBuf, ImageResolutionMetadata)>> {
         if !source_image_config_is_usable(&self.image_config_path) {
-            return Ok(CachedImageConfig::Missing);
+            return Ok(None);
         }
-        match read_source_image_metadata(&self.metadata_path).await? {
-            Some(metadata) => {
-                self.touch_root_best_effort("resolve_cache_hit").await;
-                Ok(CachedImageConfig::Found {
-                    image_config_path: self.image_config_path.clone(),
-                    metadata: Some(Box::new(metadata)),
-                })
-            }
-            None => {
-                self.touch_root_best_effort("resolve_rebuild_metadata")
-                    .await;
-                Ok(CachedImageConfig::Found {
-                    image_config_path: self.image_config_path.clone(),
-                    metadata: None,
-                })
-            }
-        }
+        let Some(metadata) = read_source_image_metadata(&self.metadata_path).await? else {
+            return Ok(None);
+        };
+        self.touch_root_best_effort("resolve_cache_hit").await;
+        Ok(Some((self.image_config_path.clone(), metadata)))
     }
 
-    /// Begin a resolve-scoped conversion: ensure the cache layout exists and take
-    /// the operation hold that protects every commit the conversion persists
-    /// until `publish_config` roots them.
-    pub(crate) async fn begin_conversion(&self) -> Result<ImageCacheOperationHold> {
-        self.image_cache.ensure_layout().await?;
-        self.image_cache
-            .begin_hard_commit_operation("oci-conversion")
-    }
-
-    pub(crate) async fn complete_cached_metadata(
-        &self,
-        metadata: ImageResolutionMetadata,
-    ) -> Result<PathBuf> {
-        self.image_cache.ensure_layout().await?;
-        write_json_atomic(&self.metadata_path, &metadata, "image metadata").await?;
-        Ok(self.image_config_path.clone())
+    async fn lookup_cached_config_path(&self) -> Option<PathBuf> {
+        if !source_image_config_is_usable(&self.image_config_path) {
+            return None;
+        }
+        self.touch_root_best_effort("resolve_cache_hit").await;
+        Some(self.image_config_path.clone())
     }
 
     async fn touch_root_best_effort(&self, reason: &str) {
@@ -1044,53 +1026,30 @@ impl SourceImageSession {
     }
 }
 
-/// A resolve-scoped conversion session: holds the per-image lock and the
-/// operation hold that protects converted/reused commits, forwarding conversion
-/// calls to the hold. `publish_image_config` drops it AFTER recording the config
-/// root (and any earlier failure drops it too), so the commits are already
-/// protected by the durable root before lock and operation hold are released.
-struct ConversionSession {
-    _session: SourceImageSession,
-    hold: ImageCacheOperationHold,
-}
-
-#[async_trait]
-impl ImageConversion for ConversionSession {
-    fn remote_layer_dir_hint(&self, layer_digest: &str) -> PathBuf {
-        self.hold.remote_layer_dir_hint(layer_digest)
-    }
-
-    fn create_temp_staging_dir(&self) -> Result<tempfile::TempDir> {
-        self.hold.create_temp_staging_dir()
-    }
-
-    async fn lookup_converted_layer(
-        &mut self,
-        key: &LayerConversionKey,
-    ) -> Result<Option<LocalLayer>> {
-        self.hold.lookup_converted_layer(key).await
-    }
-
-    async fn store_converted_layer(
-        &mut self,
-        key: &LayerConversionKey,
-        temp_commit: &Path,
-    ) -> Result<LocalLayer> {
-        self.hold.store_converted_layer(key, temp_commit).await
-    }
-}
-
 impl ImageCacheService {
-    /// Look up a cached resolved config by source identity (short-lived lock).
+    /// Look up a cached resolved config and its metadata by source identity (short-lived lock).
     pub(crate) async fn lookup_image_config(
         self: &Arc<Self>,
         manifest_digest: &str,
         repository_scope: Option<&str>,
-    ) -> Result<CachedImageConfig> {
+    ) -> Result<Option<(PathBuf, ImageResolutionMetadata)>> {
         self.open_source_image(manifest_digest, repository_scope)
             .await?
             .lookup_cached_config()
             .await
+    }
+
+    /// Look up a cached config path without reading the metadata sidecar (for SQL-backed images).
+    pub(crate) async fn lookup_image_config_path(
+        self: &Arc<Self>,
+        manifest_digest: &str,
+        repository_scope: Option<&str>,
+    ) -> Result<Option<PathBuf>> {
+        Ok(self
+            .open_source_image(manifest_digest, repository_scope)
+            .await?
+            .lookup_cached_config_path()
+            .await)
     }
 
     /// Begin a resolve-scoped conversion, taking the per-image lock + operation
@@ -1099,19 +1058,16 @@ impl ImageCacheService {
         self: &Arc<Self>,
         manifest_digest: &str,
         repository_scope: Option<&str>,
-    ) -> Result<Box<dyn ImageConversion>> {
+    ) -> Result<ImageCacheOperationHold> {
         let session = self
             .open_source_image(manifest_digest, repository_scope)
             .await?;
-        let hold = session.begin_conversion().await?;
-        Ok(Box::new(ConversionSession {
-            _session: session,
-            hold,
-        }))
+        self.ensure_layout().await?;
+        self.begin_hard_commit_operation("oci-conversion", Some(session._lock))
     }
 
-    /// Publish the resolved config (the durable root for its commits) and its
-    /// metadata, then finish the conversion session. The config root is recorded
+    /// Publish the resolved config (the durable root for its commits) and optional
+    /// metadata sidecar, then finish the conversion session. The config root is recorded
     /// BEFORE the conversion handle is dropped, so commits stay protected across
     /// the whole publish; the drop then releases the per-image lock + hold.
     pub(crate) async fn publish_image_config(
@@ -1119,8 +1075,8 @@ impl ImageCacheService {
         manifest_digest: &str,
         repository_scope: Option<&str>,
         overlaybd_config: &Value,
-        metadata: ImageResolutionMetadata,
-        conversion: Box<dyn ImageConversion>,
+        metadata: Option<&ImageResolutionMetadata>,
+        conversion: ImageCacheOperationHold,
     ) -> Result<PathBuf> {
         self.ensure_layout().await?;
         let (image_config_path, metadata_path) =
@@ -1131,22 +1087,11 @@ impl ImageCacheService {
             "publish_source_image_config",
         )
         .await;
-        write_json_atomic(&metadata_path, &metadata, "image metadata").await?;
+        if let Some(metadata) = metadata {
+            write_json_atomic(&metadata_path, metadata, "image metadata").await?;
+        }
         drop(conversion);
         Ok(image_config_path)
-    }
-
-    /// Write only the resolution metadata sidecar for an already-cached config.
-    pub(crate) async fn write_image_metadata(
-        self: &Arc<Self>,
-        manifest_digest: &str,
-        repository_scope: Option<&str>,
-        metadata: ImageResolutionMetadata,
-    ) -> Result<PathBuf> {
-        self.open_source_image(manifest_digest, repository_scope)
-            .await?
-            .complete_cached_metadata(metadata)
-            .await
     }
 
     /// Decide where a runnable snapshot lower should point for `digest`: bind to
@@ -1176,6 +1121,7 @@ impl ImageCacheService {
 
 pub(crate) struct ImageCacheOperationHold {
     image_cache: Arc<ImageCacheService>,
+    _lock: Option<SourceImageLock>,
     owner: ImageCacheHoldOwner,
     digests: BTreeSet<HardCommitId>,
     attempted_p2p_lookups: BTreeSet<P2pArtifactKey>,
@@ -1244,19 +1190,28 @@ impl ImageCacheOperationHold {
     ) -> Result<PathBuf> {
         self.protect_hard_commit(digest).await?;
         self.image_cache
-            .seed_and_record_hard_commit(temp_commit, digest, size, true, p2p_keys)
+            .seed_and_record_hard_commit(temp_commit, digest, size, p2p_keys)
             .await
     }
 
     async fn write_conversion_index(
         &self,
         key: &LayerConversionKey,
-        layer: &LocalLayer,
+        layer: &LayerFile,
     ) -> Result<()> {
         let index = CommitIndex::oci_layer(
             key.source_layer_digest.clone(),
-            layer.digest.clone(),
-            layer.size,
+            layer
+                .descriptor
+                .as_ref()
+                .expect("converted layer descriptor")
+                .digest
+                .clone(),
+            layer
+                .descriptor
+                .as_ref()
+                .expect("converted layer descriptor")
+                .size,
             key.converter_id.clone(),
             key.virtual_size_gib,
             key.mkfs,
@@ -1276,7 +1231,7 @@ impl ImageCacheOperationHold {
     async fn lookup_remote_converted_layer(
         &mut self,
         key: &LayerConversionKey,
-    ) -> Result<Option<LocalLayer>> {
+    ) -> Result<Option<LayerFile>> {
         let Some(transport) = self.image_cache.p2p_transport.get().cloned() else {
             return Ok(None);
         };
@@ -1332,31 +1287,35 @@ impl ImageCacheOperationHold {
             );
             return Ok(None);
         }
-        match read_overlaybd_layer_uuid(&destination) {
-            Ok(uuid) if uuid == key.expected_layer_uuid => {}
+        let expected_uuid = key.layer_uuid();
+        let uuid = match read_overlaybd_layer_uuid(&destination) {
+            Ok(uuid) if uuid == expected_uuid => uuid,
             Ok(uuid) => {
-                debug!(key = %p2p_key, found_uuid = %uuid, expected_uuid = %key.expected_layer_uuid, "P2P converted image layer UUID mismatch");
+                debug!(key = %p2p_key, found_uuid = %uuid, %expected_uuid, "P2P converted image layer UUID mismatch");
                 return Ok(None);
             }
             Err(error) => {
                 debug!(key = %p2p_key, error = %error, "P2P converted image layer is not a sealed OverlayBD layer");
                 return Ok(None);
             }
-        }
+        };
 
         let stored = self
             .persist_overlaybd_commit(&destination, &metadata.commit_digest, metadata.size, &[])
             .await?;
-        let layer = LocalLayer {
-            path: stored,
-            digest: metadata.commit_digest,
-            size: metadata.size,
-        };
+        let layer = LayerFile::dense(
+            stored,
+            uuid,
+            Some(overlaybd::LayerDescriptor {
+                digest: metadata.commit_digest,
+                size: metadata.size,
+            }),
+        );
         if let Err(error) = self.image_cache.publish_converted_layer(key, &layer).await {
             debug!(key = %p2p_key, error = %error, "failed to publish reused converted image layer to P2P");
         }
         self.write_conversion_index(key, &layer).await?;
-        info!(key = %p2p_key, digest = %layer.digest, "reused converted user image layer from P2P");
+        info!(key = %p2p_key, digest = %layer.descriptor.as_ref().expect("converted layer descriptor").digest, "reused converted user image layer from P2P");
         Ok(Some(layer))
     }
 }
@@ -1380,7 +1339,7 @@ impl ImageConversion for ImageCacheOperationHold {
     async fn lookup_converted_layer(
         &mut self,
         key: &LayerConversionKey,
-    ) -> Result<Option<LocalLayer>> {
+    ) -> Result<Option<LayerFile>> {
         let index_path = self.conversion_index_path(
             &key.source_layer_digest,
             &key.converter_id,
@@ -1433,15 +1392,16 @@ impl ImageConversion for ImageCacheOperationHold {
             return self.lookup_remote_converted_layer(key).await;
         }
 
-        match read_overlaybd_layer_uuid(&cached) {
-            Ok(uuid) if uuid == key.expected_layer_uuid => {}
+        let expected_uuid = key.layer_uuid();
+        let uuid = match read_overlaybd_layer_uuid(&cached) {
+            Ok(uuid) if uuid == expected_uuid => uuid,
             Ok(uuid) => {
                 info!(
                     digest = %key.source_layer_digest,
                     commit_digest = %index.commit_digest,
                     path = %cached.display(),
                     found_uuid = %uuid,
-                    expected_uuid = %key.expected_layer_uuid,
+                    %expected_uuid,
                     "converted user image layer cache has stale UUID"
                 );
                 return self.lookup_remote_converted_layer(key).await;
@@ -1456,7 +1416,7 @@ impl ImageConversion for ImageCacheOperationHold {
                 );
                 return self.lookup_remote_converted_layer(key).await;
             }
-        }
+        };
 
         info!(
             digest = %key.source_layer_digest,
@@ -1464,18 +1424,33 @@ impl ImageConversion for ImageCacheOperationHold {
             path = %cached.display(),
             "user image layer already converted, reusing content-addressed cache"
         );
-        Ok(Some(LocalLayer {
-            path: cached,
-            digest: index.commit_digest,
-            size: index.size,
-        }))
+        Ok(Some(LayerFile::dense(
+            cached,
+            uuid,
+            Some(overlaybd::LayerDescriptor {
+                digest: index.commit_digest,
+                size: index.size,
+            }),
+        )))
     }
 
     async fn store_converted_layer(
         &mut self,
         key: &LayerConversionKey,
         temp_commit: &Path,
-    ) -> Result<LocalLayer> {
+    ) -> Result<LayerFile> {
+        let uuid = read_overlaybd_layer_uuid(temp_commit).with_context(|| {
+            format!(
+                "read converted user image layer UUID {}",
+                temp_commit.display()
+            )
+        })?;
+        let expected_uuid = key.layer_uuid();
+        ensure!(
+            uuid == expected_uuid,
+            "converted user image layer {} has UUID {uuid}, expected {expected_uuid}",
+            temp_commit.display()
+        );
         let described = FileDigest::describe(temp_commit).await.with_context(|| {
             format!(
                 "describe converted user image layer {}",
@@ -1485,11 +1460,14 @@ impl ImageConversion for ImageCacheOperationHold {
         let stored = self
             .persist_overlaybd_commit(temp_commit, &described.sha256, described.size, &[])
             .await?;
-        let layer = LocalLayer {
-            path: stored,
-            digest: described.sha256,
-            size: described.size,
-        };
+        let layer = LayerFile::dense(
+            stored,
+            uuid,
+            Some(overlaybd::LayerDescriptor {
+                digest: described.sha256,
+                size: described.size,
+            }),
+        );
         if let Err(error) = self.image_cache.publish_converted_layer(key, &layer).await {
             debug!(
                 key = %key.p2p_key(),
@@ -1563,9 +1541,9 @@ mod tests {
     use super::*;
     use crate::cfg::ResolvedImageCacheConfig;
     use crate::image::commit_index;
-    use crate::image::ImageBaseContext;
     use crate::p2p::mock::MockTransport;
     use crate::p2p::{DisabledP2pTransport, P2pArtifactDescriptor, P2pArtifactProvider};
+    use agentenv_domain::CommandContext;
 
     fn test_service(temp: &TempDir) -> ImageCacheService {
         let root_dir = temp.path().join("image-cache");
@@ -1576,6 +1554,7 @@ mod tests {
             remote_blocks_size_gb: 10,
             capacity_bytes: None,
             open_evict_idle_secs: 600,
+            remote_blocks_refill_size: 262144,
         })
     }
 
@@ -1686,14 +1665,13 @@ mod tests {
 
     /// Conversion key matching `write_test_index`'s context (converter
     /// `test-converter`, virtual size 1, no parent, mkfs false).
-    fn test_conversion_key(source_digest: &str, expected_uuid: uuid::Uuid) -> LayerConversionKey {
+    fn test_conversion_key(source_digest: &str) -> LayerConversionKey {
         LayerConversionKey {
             source_layer_digest: source_digest.to_string(),
             converter_id: "test-converter".to_string(),
             virtual_size_gib: 1,
             mkfs: false,
             parent_commit_digest: None,
-            expected_layer_uuid: expected_uuid,
         }
     }
 
@@ -1708,18 +1686,36 @@ mod tests {
         // is rejected purely because the bytes are not a sealed overlaybd layer.
         write_commit_file(&service, "sha256:commit-bad", b"junk");
 
-        let mut hold = service.begin_hard_commit_operation("test").expect("hold");
-        let key = test_conversion_key("sha256:src", uuid::Uuid::nil());
+        let mut hold = service
+            .begin_hard_commit_operation("test", None)
+            .expect("hold");
+        let key = test_conversion_key("sha256:src");
         assert!(hold
             .lookup_converted_layer(&key)
             .await
             .expect("lookup")
             .is_none());
-        let key = test_conversion_key("sha256:bad-src", uuid::Uuid::nil());
+        let key = test_conversion_key("sha256:bad-src");
         assert!(hold
             .lookup_converted_layer(&key)
             .await
             .expect("lookup")
+            .is_none());
+
+        let key = test_conversion_key("sha256:source");
+        let invalid = temp.path().join("wrong-identity.commit");
+        let other_key = test_conversion_key("sha256:other-source");
+        write_sealed_layer(&invalid, other_key.layer_uuid()).await;
+
+        let error = hold
+            .store_converted_layer(&key, &invalid)
+            .await
+            .expect_err("reject unexpected conversion identity");
+        assert!(error.to_string().contains("has UUID"));
+        assert!(hold
+            .lookup_converted_layer(&key)
+            .await
+            .expect("lookup rejected layer")
             .is_none());
     }
 
@@ -1737,12 +1733,15 @@ mod tests {
             .record_hard_commit_object(digest, Some(file.clone()), Some(9), &[])
             .await
             .expect("record converted commit");
-        let key = test_conversion_key("sha256:source", uuid::Uuid::new_v4());
-        let layer = LocalLayer {
-            path: file,
-            digest: digest.to_string(),
-            size: 9,
-        };
+        let key = test_conversion_key("sha256:source");
+        let layer = LayerFile::dense(
+            file,
+            key.layer_uuid(),
+            Some(overlaybd::LayerDescriptor {
+                digest: digest.to_string(),
+                size: 9,
+            }),
+        );
 
         assert!(service
             .publish_converted_layer(&key, &layer)
@@ -1786,12 +1785,15 @@ mod tests {
             .record_hard_commit_object(digest, Some(file.clone()), Some(9), &[])
             .await
             .expect("record converted commit");
-        let key = test_conversion_key("sha256:disabled-source", uuid::Uuid::new_v4());
-        let layer = LocalLayer {
-            path: file,
-            digest: digest.to_string(),
-            size: 9,
-        };
+        let key = test_conversion_key("sha256:disabled-source");
+        let layer = LayerFile::dense(
+            file,
+            key.layer_uuid(),
+            Some(overlaybd::LayerDescriptor {
+                digest: digest.to_string(),
+                size: 9,
+            }),
+        );
 
         assert!(!service
             .publish_converted_layer(&key, &layer)
@@ -1825,12 +1827,15 @@ mod tests {
             .record_hard_commit_object(digest, Some(file.clone()), Some(7), &[])
             .await
             .expect("record converted commit");
-        let key = test_conversion_key("sha256:source-failure", uuid::Uuid::new_v4());
-        let layer = LocalLayer {
-            path: file,
-            digest: digest.to_string(),
-            size: 7,
-        };
+        let key = test_conversion_key("sha256:source-failure");
+        let layer = LayerFile::dense(
+            file,
+            key.layer_uuid(),
+            Some(overlaybd::LayerDescriptor {
+                digest: digest.to_string(),
+                size: 7,
+            }),
+        );
 
         assert!(service.publish_converted_layer(&key, &layer).await.is_err());
         let record = service
@@ -1856,45 +1861,44 @@ mod tests {
         provider.initialize_p2p_transport(transport.clone());
         consumer.initialize_p2p_transport(transport.clone());
 
-        let key = test_conversion_key("sha256:source-p2p", uuid::Uuid::new_v4());
+        let key = test_conversion_key("sha256:source-p2p");
         let provider_path = provider_temp.path().join("provider.commit");
-        write_sealed_layer(&provider_path, key.expected_layer_uuid).await;
+        write_sealed_layer(&provider_path, key.layer_uuid()).await;
         let described = FileDigest::describe(&provider_path)
             .await
             .expect("describe provider layer");
         let provider_digest = HardCommitId::new(&described.sha256).expect("provider digest");
-        provider
-            .record_hard_commit_object(
-                &described.sha256,
-                Some(provider_path.clone()),
-                Some(described.size),
-                &[],
-            )
+        let mut provider_hold = provider
+            .begin_hard_commit_operation("p2p-provider", None)
+            .expect("provider hold");
+        let stored = provider_hold
+            .store_converted_layer(&key, &provider_path)
             .await
-            .expect("record provider layer");
-        provider
-            .publish_converted_layer(
-                &key,
-                &LocalLayer {
-                    path: provider_path,
-                    digest: described.sha256.clone(),
-                    size: described.size,
-                },
-            )
-            .await
-            .expect("publish provider layer");
+            .expect("store provider layer");
+        assert_eq!(stored.uuid, key.layer_uuid());
 
         let mut hold = consumer
-            .begin_hard_commit_operation("p2p-rehydrate")
+            .begin_hard_commit_operation("p2p-rehydrate", None)
             .expect("hold");
         let layer = hold
             .lookup_converted_layer(&key)
             .await
             .expect("lookup remote layer")
             .expect("remote layer");
-        assert_eq!(layer.digest, described.sha256);
-        assert_eq!(layer.size, described.size);
+        let descriptor = layer
+            .descriptor
+            .as_ref()
+            .expect("converted layer descriptor");
+        assert_eq!(descriptor.digest, described.sha256);
+        assert_eq!(descriptor.size, described.size);
+        assert_eq!(layer.uuid, key.layer_uuid());
         assert!(layer.path.exists());
+        assert_eq!(
+            hold.lookup_converted_layer(&key)
+                .await
+                .expect("lookup rehydrated local layer"),
+            Some(layer)
+        );
         let record = consumer
             .metadata_store()
             .await
@@ -1914,13 +1918,16 @@ mod tests {
         let transport = Arc::new(MockTransport::default());
         service.initialize_p2p_transport(transport.clone());
 
-        let key = test_conversion_key("sha256:stale-p2p", uuid::Uuid::new_v4());
+        let key = test_conversion_key("sha256:stale-p2p");
         let p2p_key = key.p2p_key();
-        let advertised_layer = LocalLayer {
-            path: temp.path().join("missing.commit"),
-            digest: "sha256:missing-p2p-blob".to_string(),
-            size: 123,
-        };
+        let advertised_layer = LayerFile::dense(
+            temp.path().join("missing.commit"),
+            key.layer_uuid(),
+            Some(overlaybd::LayerDescriptor {
+                digest: "sha256:missing-p2p-blob".to_string(),
+                size: 123,
+            }),
+        );
         transport.descriptors.write().await.insert(
             p2p_key.clone(),
             P2pArtifactDescriptor {
@@ -1935,7 +1942,7 @@ mod tests {
         );
 
         let mut first_hold = service
-            .begin_hard_commit_operation("first-p2p-fetch")
+            .begin_hard_commit_operation("first-p2p-fetch", None)
             .expect("first hold");
         for _ in 0..2 {
             assert!(first_hold
@@ -1959,7 +1966,7 @@ mod tests {
         drop(first_hold);
 
         let mut second_hold = service
-            .begin_hard_commit_operation("second-p2p-fetch")
+            .begin_hard_commit_operation("second-p2p-fetch", None)
             .expect("second hold");
         assert!(second_hold
             .lookup_converted_layer(&key)
@@ -2013,8 +2020,9 @@ mod tests {
             }]),
         );
         let metadata = ImageResolutionMetadata {
-            base_context: ImageBaseContext {
-                workdir: Some("/work".to_string()),
+            layers: None,
+            base_context: CommandContext {
+                workdir: "/work".to_string(),
                 ..Default::default()
             },
             raw_config: Some(json!({ "architecture": "x86_64" })),
@@ -2029,27 +2037,19 @@ mod tests {
                 manifest_digest,
                 repository_scope,
                 &config,
-                metadata.clone(),
+                Some(&metadata),
                 conversion,
             )
             .await
             .expect("publish source image config");
 
         assert!(published_path.exists());
-        match service
+        let (_, cached_metadata) = service
             .lookup_image_config(manifest_digest, repository_scope)
             .await
             .expect("lookup cached config")
-        {
-            CachedImageConfig::Found {
-                metadata: Some(cached_metadata),
-                ..
-            } => assert_eq!(*cached_metadata, metadata),
-            CachedImageConfig::Found { metadata: None, .. } => {
-                panic!("metadata should be cached")
-            }
-            CachedImageConfig::Missing => panic!("source config should be cached"),
-        }
+            .expect("source config and metadata should be cached");
+        assert_eq!(cached_metadata, metadata);
         let mut config_referrers = service
             .metadata_store()
             .await
@@ -2068,7 +2068,7 @@ mod tests {
     #[tokio::test]
     async fn published_posix_image_does_not_own_or_charge_local_commits() -> Result<()> {
         use crate::cfg::ImageConfig;
-        use crate::image::test_support::{store_layers, write_built_image};
+        use crate::image::test_support::write_built_image;
         use crate::image::{ImageResolver, ResolvedBlockImage};
         use crate::repository::backends::PosixFsRepository;
 
@@ -2078,16 +2078,19 @@ mod tests {
         ImageConfig::normalize(&mut config.image, &node, &node);
         let service = ImageCacheService::shared_from_app_config(&config);
         let repository = Arc::new(PosixFsRepository::new(temp.path().join("repository")));
-        let resolver = ImageResolver::new(&config).with_repository(repository);
+        let (_server, meta) = crate::metadata::test_meta(temp.path()).await;
+        let resolver = ImageResolver::new(&config).with_repository(repository, meta);
         let digest = resolver
-            .publish_image(
+            .publish_image_with_tags(
                 &ResolvedBlockImage {
+                    layers: Default::default(),
+
                     image_ref: crate::digest::sha256_digest(b"source manifest"),
-                    overlaybd_config_path: write_built_image(&temp.path().join("build"))?,
-                    base_context: ImageBaseContext::default(),
+                    overlaybd_config_path: write_built_image(&temp.path().join("build")).await?,
+                    base_context: CommandContext::default(),
                     raw_config: Some(json!({"Cmd": ["/bin/true"]})),
                 },
-                store_layers,
+                &[],
             )
             .await?;
 
@@ -2498,13 +2501,6 @@ mod tests {
                 .await
                 .expect("hold referrers"),
             vec![paused_owner]
-        );
-        assert_eq!(
-            service
-                .list_hold_keys_in_namespace("paused")
-                .await
-                .expect("list paused holds"),
-            vec!["sandbox-paused".to_string()]
         );
 
         let report = service

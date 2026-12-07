@@ -65,6 +65,11 @@ pub trait CompactWriter: Send + Sync {
     /// The buffer size should align at ALIGNMENT (currently this is 512 B)
     fn buffer_size(&self) -> usize;
 
+    /// Optional downcast hook for backend-specific compaction optimizations.
+    fn as_any(&self) -> Option<&dyn Any> {
+        None
+    }
+
     /// Whether writes must use strictly increasing, contiguous logical offsets.
     ///
     /// When this returns `true`, each write must start at the logical end of the

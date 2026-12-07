@@ -159,6 +159,12 @@ outputs a table on TTY and JSON when piped; override with `--output table|json`.
 
 ---
 
+## 🔄 Upgrading from v0.2.x
+
+`v0.3.0` moves catalog metadata to SQL and requires a one-time offline migration before upgrading existing `v0.2.x` deployments — see 📖 [Snapshot Metadata & Upgrade Guide](docs/src/deployment/snapshot-metadata.md#schema-migrations-vs-legacy-repository-import). Default installs and `:latest` image tags stay on the latest stable release; pass `AENV_VERSION=<tag>` or pull `:<tag>` to install a prerelease.
+
+---
+
 ## 🤝 Contributing
 
 Bug reports, feature proposals, documentation fixes, and pull requests are welcome. Please read [CONTRIBUTING.md](CONTRIBUTING.md) before opening an issue or submitting a change.

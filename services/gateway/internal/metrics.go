@@ -112,6 +112,18 @@ func setGatewayRouteSource(w http.ResponseWriter, source routeSource) {
 	}
 }
 
+func (r *statusRecorder) setStatusCode(status int) {
+	r.status = status
+}
+
+// overrideGatewayResponseStatus records the response sent on a hijacked
+// connection, where the ResponseWriter otherwise records a 101 upgrade.
+func overrideGatewayResponseStatus(w http.ResponseWriter, status int) {
+	if recorder, ok := w.(interface{ setStatusCode(int) }); ok {
+		recorder.setStatusCode(status)
+	}
+}
+
 func (s *Server) instrumentGatewayHTTP(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if s.isLocalGatewayEndpointRequest(r) {
@@ -136,7 +148,7 @@ func (s *Server) isLocalGatewayEndpointRequest(r *http.Request) bool {
 	if (r.URL.Path != "/health" && r.URL.Path != "/metrics") || hasProxyRoutingHeaders(r.Header) {
 		return false
 	}
-	hostRoute, hostRouteErr := parseHostRoute(r.Host, s.sandboxProxyDomains)
+	hostRoute, hostRouteErr := s.hostRouteForRequest(r)
 	return hostRoute == nil && hostRouteErr == nil
 }
 
@@ -208,7 +220,7 @@ func gatewayRouteLabel(path string) string {
 	}
 
 	switch trimmed {
-	case "/sandboxes", "/sandboxes-cold", "/v2/sandboxes", "/nodes":
+	case "/sandboxes", "/sandboxes-cold", "/v2/sandboxes", "/nodes", "/snapshots":
 		return trimmed
 	}
 
@@ -230,6 +242,13 @@ func gatewayRouteLabel(path string) string {
 	case "nodes":
 		if len(parts) == 2 {
 			return "/nodes/{node_id}"
+		}
+	case "snapshots":
+		if len(parts) == 2 {
+			return "/snapshots/{snapshot_id}"
+		}
+		if len(parts) == 3 && parts[2] == "promote" {
+			return "/snapshots/{snapshot_id}/promote"
 		}
 	case "proxy":
 		return "/proxy/*"

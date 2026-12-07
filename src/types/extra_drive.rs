@@ -13,6 +13,8 @@ pub enum ExtraDrive {
     Overlaybd {
         drive_id: String,
         image_config_path: PathBuf,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        layers: Option<crate::layer::LayerChain>,
         read_only: bool,
         #[serde(default)]
         mount_path: PathBuf,
@@ -33,13 +35,14 @@ pub enum ExtraDrive {
         /// Optional persistent destination for a volume snapshot.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         snapshot_output_dir: Option<PathBuf>,
-        #[serde(default, rename = "volume", with = "extra_drive_kind_serde")]
+        #[serde(default)]
         kind: ExtraDriveKind,
     },
 }
 
 /// How a drive is attached to Firecracker and whether captures commit it.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum ExtraDriveKind {
     /// Attached under its own drive ID and committed to snapshot manifests.
     #[default]
@@ -52,50 +55,18 @@ pub enum ExtraDriveKind {
     Volume,
 }
 
-/// Physical drives and volumes keep the legacy boolean `volume` field, so
-/// persisted configs stay readable in both directions.
-mod extra_drive_kind_serde {
-    use serde::{Deserialize, Deserializer, Serialize, Serializer};
-
-    use super::ExtraDriveKind;
-
-    #[derive(Serialize, Deserialize)]
-    #[serde(untagged)]
-    enum Repr {
-        Legacy(bool),
-        Named(Named),
-    }
-
-    #[derive(Serialize, Deserialize)]
-    #[serde(rename_all = "snake_case")]
-    enum Named {
-        LaunchSlot,
-    }
-
-    pub(super) fn serialize<S: Serializer>(
-        kind: &ExtraDriveKind,
-        serializer: S,
-    ) -> Result<S::Ok, S::Error> {
-        match kind {
-            ExtraDriveKind::Physical => Repr::Legacy(false),
-            ExtraDriveKind::LaunchSlot => Repr::Named(Named::LaunchSlot),
-            ExtraDriveKind::Volume => Repr::Legacy(true),
-        }
-        .serialize(serializer)
-    }
-
-    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
-        deserializer: D,
-    ) -> Result<ExtraDriveKind, D::Error> {
-        Ok(match Repr::deserialize(deserializer)? {
-            Repr::Legacy(false) => ExtraDriveKind::Physical,
-            Repr::Named(Named::LaunchSlot) => ExtraDriveKind::LaunchSlot,
-            Repr::Legacy(true) => ExtraDriveKind::Volume,
-        })
-    }
-}
-
 impl ExtraDrive {
+    pub fn with_layers(mut self, layers: crate::layer::LayerChain) -> Self {
+        let Self::Overlaybd { layers: stored, .. } = &mut self;
+        *stored = Some(layers);
+        self
+    }
+
+    pub fn layers(&self) -> Option<&crate::layer::LayerChain> {
+        let Self::Overlaybd { layers, .. } = self;
+        layers.as_ref()
+    }
+
     pub fn try_new_overlaybd(
         drive_id: impl Into<String>,
         image_config_path: impl Into<PathBuf>,
@@ -124,6 +95,8 @@ impl ExtraDrive {
         let mount_path = normalize_mount_path_for_drive(&drive_id, mount_path.into())?;
         let sub_path = sub_path.map(validate_sub_path).transpose()?;
         Ok(Self::Overlaybd {
+            layers: None,
+
             drive_id,
             image_config_path: image_config_path.into(),
             read_only,
@@ -221,6 +194,7 @@ impl ExtraDrive {
         match self {
             Self::Overlaybd {
                 drive_id,
+                layers,
                 image_config_path,
                 read_only,
                 mount_path,
@@ -228,6 +202,8 @@ impl ExtraDrive {
                 sub_path,
                 ..
             } => Self::Overlaybd {
+                layers: layers.clone(),
+
                 drive_id: drive_id.clone(),
                 image_config_path: image_config_path.clone(),
                 read_only: *read_only,
@@ -240,56 +216,25 @@ impl ExtraDrive {
         }
     }
 
-    pub(crate) fn with_image_config_path(&self, image_config_path: PathBuf) -> Self {
-        match self {
-            Self::Overlaybd {
-                drive_id,
-                read_only,
-                mount_path,
-                virtual_size,
-                sub_path,
-                snapshot_output_dir,
-                kind,
-                ..
-            } => Self::Overlaybd {
-                drive_id: drive_id.clone(),
-                image_config_path,
-                read_only: *read_only,
-                mount_path: mount_path.clone(),
-                virtual_size: *virtual_size,
-                sub_path: sub_path.clone(),
-                snapshot_output_dir: snapshot_output_dir.clone(),
-                kind: *kind,
-            },
-        }
+    pub(crate) fn with_image_config_path(mut self, image_config_path: PathBuf) -> Self {
+        let Self::Overlaybd {
+            image_config_path: path,
+            ..
+        } = &mut self;
+        *path = image_config_path;
+        self
     }
 
-    pub(crate) fn try_with_virtual_size(&self, virtual_size: u64) -> Result<Self> {
+    pub(crate) fn try_with_virtual_size(mut self, virtual_size: u64) -> Result<Self> {
         anyhow::ensure!(
             virtual_size > 0,
             "extra drive virtual size must be non-zero"
         );
-        match self {
-            Self::Overlaybd {
-                drive_id,
-                image_config_path,
-                read_only,
-                mount_path,
-                snapshot_output_dir,
-                kind,
-                sub_path,
-                ..
-            } => Ok(Self::Overlaybd {
-                drive_id: drive_id.clone(),
-                image_config_path: image_config_path.clone(),
-                read_only: *read_only,
-                mount_path: mount_path.clone(),
-                virtual_size: Some(virtual_size),
-                sub_path: sub_path.clone(),
-                snapshot_output_dir: snapshot_output_dir.clone(),
-                kind: *kind,
-            }),
-        }
+        let Self::Overlaybd {
+            virtual_size: size, ..
+        } = &mut self;
+        *size = Some(virtual_size);
+        Ok(self)
     }
 }
 
@@ -459,30 +404,21 @@ mod tests {
     }
 
     #[test]
-    fn drive_kind_keeps_legacy_volume_field() {
+    fn drive_kind_round_trips_snake_case() {
         let drive = ExtraDrive::try_new_overlaybd("data", "/tmp/image.json", false)
             .expect("drive should parse");
         for (kind, encoded) in [
-            (ExtraDriveKind::Physical, serde_json::json!(false)),
+            (ExtraDriveKind::Physical, serde_json::json!("physical")),
             (ExtraDriveKind::LaunchSlot, serde_json::json!("launch_slot")),
-            (ExtraDriveKind::Volume, serde_json::json!(true)),
+            (ExtraDriveKind::Volume, serde_json::json!("volume")),
         ] {
-            let drive = drive.with_kind(kind);
+            let drive = drive.clone().with_kind(kind);
             let value = serde_json::to_value(&drive).expect("drive should serialize");
-            assert_eq!(value["Overlaybd"]["volume"], encoded);
+            assert_eq!(value["Overlaybd"]["kind"], encoded);
             let decoded: ExtraDrive =
                 serde_json::from_value(value).expect("drive should deserialize");
             assert_eq!(decoded, drive);
         }
-
-        let mut legacy = serde_json::to_value(&drive).expect("drive should serialize");
-        legacy["Overlaybd"]
-            .as_object_mut()
-            .expect("drive fields")
-            .remove("volume");
-        let decoded: ExtraDrive =
-            serde_json::from_value(legacy).expect("drive without kind should deserialize");
-        assert_eq!(decoded.kind(), ExtraDriveKind::Physical);
     }
 
     #[test]

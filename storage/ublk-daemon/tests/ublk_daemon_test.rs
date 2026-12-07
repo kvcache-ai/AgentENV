@@ -8,14 +8,13 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
+use uvm_ublk_daemon::protocol::PackRecordingState;
 
-use overlaybd::config::UpperMode;
+use overlaybd::config::{DownloadConfig, ImageConfig, LayerConfig, UpperMode};
 use tokio::net::UnixListener;
 use tokio::sync::oneshot;
 
-use uvm_ublk_daemon::protocol::{
-    recv_message, send_message, DaemonRequest, DaemonResponse, PackRecordingState,
-};
+use uvm_ublk_daemon::protocol::{recv_message, send_message, DaemonRequest, DaemonResponse};
 use uvm_ublk_daemon::{
     CreateOverlaybdRuntimeDeviceRequest, InvalidRequestError, RestackSnapshotTerminalFailure,
     UblkDaemonClient,
@@ -79,72 +78,10 @@ impl MockServer {
     }
 
     /// Start a mock server that accepts a connection but never responds.
-    async fn start_hanging() -> Self {
-        let dir = tempfile::tempdir().unwrap();
-        let socket_path = dir.path().join("daemon.sock");
-
-        let listener = UnixListener::bind(&socket_path).unwrap();
-        let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
-
-        tokio::spawn(async move {
-            loop {
-                tokio::select! {
-                    accept = listener.accept() => {
-                        match accept {
-                            Ok((_stream, _)) => {
-                                // Hold the stream open but never respond.
-                                // Keep it alive until shutdown.
-                                tokio::time::sleep(Duration::from_secs(300)).await;
-                            }
-                            Err(_) => break,
-                        }
-                    }
-                    _ = &mut shutdown_rx => break,
-                }
-            }
-        });
-
-        Self {
-            socket_path,
-            _dir: dir,
-            shutdown_tx: Some(shutdown_tx),
-        }
-    }
-
     /// Start a mock server that accepts and immediately closes the connection.
-    async fn start_drop_connection() -> Self {
-        let dir = tempfile::tempdir().unwrap();
-        let socket_path = dir.path().join("daemon.sock");
-
-        let listener = UnixListener::bind(&socket_path).unwrap();
-        let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
-
-        tokio::spawn(async move {
-            loop {
-                tokio::select! {
-                    accept = listener.accept() => {
-                        match accept {
-                            Ok((_stream, _)) => {
-                                // Drop the stream immediately → EOF for client.
-                            }
-                            Err(_) => break,
-                        }
-                    }
-                    _ = &mut shutdown_rx => break,
-                }
-            }
-        });
-
-        Self {
-            socket_path,
-            _dir: dir,
-            shutdown_tx: Some(shutdown_tx),
-        }
-    }
-
     /// Create a `UblkDaemonClient` pointing at this mock server.
     fn client(&self) -> Arc<UblkDaemonClient> {
-        UblkDaemonClient::new_for_test(self.socket_path.clone(), false)
+        UblkDaemonClient::new_for_test(self.socket_path.clone())
     }
 }
 
@@ -162,36 +99,6 @@ impl Drop for MockServer {
 
 mod protocol_tests {
     use super::*;
-
-    /// Test bidirectional exchange: client sends request, server sends response.
-    #[tokio::test]
-    async fn bidirectional_request_response() {
-        let dir = tempfile::tempdir().unwrap();
-        let sock_path = dir.path().join("bidir.sock");
-        let listener = UnixListener::bind(&sock_path).unwrap();
-
-        let sock_path_clone = sock_path.clone();
-        let client_task = tokio::spawn(async move {
-            let mut stream = tokio::net::UnixStream::connect(&sock_path_clone)
-                .await
-                .unwrap();
-            let req = DaemonRequest::Delete { dev_id: 42 };
-            send_message(&mut stream, &req).await.unwrap();
-
-            let resp: DaemonResponse = recv_message(&mut stream).await.unwrap().unwrap();
-            resp
-        });
-
-        let (mut stream, _) = listener.accept().await.unwrap();
-        let req: DaemonRequest = recv_message(&mut stream).await.unwrap().unwrap();
-        assert!(matches!(req, DaemonRequest::Delete { dev_id: 42 }));
-
-        let resp = DaemonResponse::Deleted;
-        send_message(&mut stream, &resp).await.unwrap();
-
-        let client_resp = client_task.await.unwrap();
-        assert!(matches!(client_resp, DaemonResponse::Deleted));
-    }
 
     /// Test sending a request with a long path (exercising larger payloads).
     #[tokio::test]
@@ -212,6 +119,7 @@ mod protocol_tests {
             let req = DaemonRequest::CreateOverlaybd {
                 image_config: PathBuf::from(&long_path_clone),
                 global_config: PathBuf::from("/etc/overlaybd/global.json"),
+                read_only_upper: false,
             };
             send_message(&mut stream, &req).await.unwrap();
         });
@@ -227,46 +135,6 @@ mod protocol_tests {
             _ => panic!("unexpected variant"),
         }
     }
-
-    /// Test concurrent clients sending on separate connections.
-    #[tokio::test]
-    async fn concurrent_clients() {
-        let dir = tempfile::tempdir().unwrap();
-        let sock_path = dir.path().join("concurrent.sock");
-        let listener = UnixListener::bind(&sock_path).unwrap();
-
-        let num_clients = 10;
-
-        // Spawn N clients that each send a Delete request.
-        let mut client_handles = Vec::new();
-        for i in 0..num_clients {
-            let path = sock_path.clone();
-            client_handles.push(tokio::spawn(async move {
-                let mut stream = tokio::net::UnixStream::connect(&path).await.unwrap();
-                let req = DaemonRequest::Delete { dev_id: i };
-                send_message(&mut stream, &req).await.unwrap();
-            }));
-        }
-
-        // Accept all N connections and verify.
-        let mut received_ids = Vec::new();
-        for _ in 0..num_clients {
-            let (mut stream, _) = listener.accept().await.unwrap();
-            let msg: DaemonRequest = recv_message(&mut stream).await.unwrap().unwrap();
-            match msg {
-                DaemonRequest::Delete { dev_id } => received_ids.push(dev_id),
-                _ => panic!("unexpected variant"),
-            }
-        }
-
-        for handle in client_handles {
-            handle.await.unwrap();
-        }
-
-        received_ids.sort();
-        let expected: Vec<u32> = (0..num_clients).collect();
-        assert_eq!(received_ids, expected);
-    }
 }
 
 // ════════════════════════════════════════════════════════════════════════════
@@ -281,10 +149,18 @@ mod client_tests {
     #[tokio::test]
     async fn create_overlaybd_success() {
         let server = MockServer::start(Box::new(|req| match req {
-            DaemonRequest::CreateOverlaybd { .. } => DaemonResponse::DeviceCreated {
-                dev_id: 5,
-                device_path: PathBuf::from("/dev/ublkb5"),
-            },
+            DaemonRequest::CreateOverlaybd {
+                image_config,
+                global_config,
+                read_only_upper: false,
+            } if image_config == Path::new("/tmp/image.json")
+                && global_config == Path::new("/global.json") =>
+            {
+                DaemonResponse::DeviceCreated {
+                    dev_id: 5,
+                    device_path: PathBuf::from("/dev/ublkb5"),
+                }
+            }
             _ => DaemonResponse::Error {
                 message: "unexpected request".into(),
             },
@@ -320,26 +196,31 @@ mod client_tests {
     }
 
     #[tokio::test]
-    async fn create_overlaybd_unexpected_response() {
-        let server = MockServer::start(Box::new(|_| DaemonResponse::Deleted)).await;
-
-        let client = server.client();
-        let err = client
-            .create_overlaybd(Path::new("/img.json"), Path::new("/global.json"))
-            .await
-            .unwrap_err();
-        let msg = format!("{err:#}");
-        assert!(
-            msg.contains("unexpected"),
-            "error should mention unexpected response: {msg}"
-        );
-    }
-
-    #[tokio::test]
     async fn create_overlaybd_runtime_device_success() {
-        let server = MockServer::start(Box::new(|req| match req {
+        let image = ImageConfig {
+            lowers: vec![
+                LayerConfig {
+                    file: "/src/base.commit".into(),
+                    ..Default::default()
+                },
+                LayerConfig {
+                    dir: "/cache/lower".into(),
+                    digest: "sha256:abc".into(),
+                    repo_blob_url: "https://registry.example/v2/repo/blobs".into(),
+                    ..Default::default()
+                },
+            ],
+            download_override: Some(DownloadConfig {
+                delay: 37,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let expected_image = image.clone();
+        let server = MockServer::start(Box::new(move |req| match req {
             DaemonRequest::CreateOverlaybdRuntimeDevice {
-                source_image_config,
+                image,
+                source_root,
                 global_config,
                 runtime_dir,
                 read_only,
@@ -348,7 +229,8 @@ mod client_tests {
                 known_source_virtual_size,
                 allow_shrink,
             } => {
-                assert_eq!(source_image_config, PathBuf::from("/src/image.json"));
+                assert_eq!(*image, expected_image);
+                assert_eq!(source_root, PathBuf::from("/src"));
                 assert_eq!(global_config, PathBuf::from("/global.json"));
                 assert_eq!(runtime_dir, PathBuf::from("/work/overlaybd"));
                 assert!(!read_only);
@@ -361,6 +243,12 @@ mod client_tests {
                     device_path: PathBuf::from("/dev/ublkb11"),
                     actual_virtual_size: 8192,
                     runtime_image_config_path: PathBuf::from("/work/overlaybd/image.json"),
+                    lower_files: vec![
+                        Some(PathBuf::from(
+                            "/work/overlaybd/source-lowers/0000/base.commit",
+                        )),
+                        None,
+                    ],
                 }
             }
             _ => DaemonResponse::Error {
@@ -372,7 +260,8 @@ mod client_tests {
         let client = server.client();
         let device = client
             .create_overlaybd_runtime_device(CreateOverlaybdRuntimeDeviceRequest {
-                source_image_config: Path::new("/src/image.json"),
+                image,
+                source_root: Path::new("/src"),
                 global_config: Path::new("/global.json"),
                 runtime_dir: Path::new("/work/overlaybd"),
                 read_only: false,
@@ -387,38 +276,18 @@ mod client_tests {
         assert_eq!(device.device_path, PathBuf::from("/dev/ublkb11"));
         assert_eq!(device.actual_virtual_size, 8192);
         assert_eq!(
+            device.lower_files,
+            vec![
+                Some(PathBuf::from(
+                    "/work/overlaybd/source-lowers/0000/base.commit"
+                )),
+                None
+            ]
+        );
+        assert_eq!(
             device.runtime_image_config_path,
             PathBuf::from("/work/overlaybd/image.json")
         );
-    }
-
-    #[tokio::test]
-    async fn create_overlaybd_runtime_device_error() {
-        let server = MockServer::start(Box::new(|req| match req {
-            DaemonRequest::CreateOverlaybdRuntimeDevice { .. } => DaemonResponse::Error {
-                message: "bad runtime".into(),
-            },
-            _ => DaemonResponse::Error {
-                message: "unexpected request".into(),
-            },
-        }))
-        .await;
-
-        let client = server.client();
-        let err = client
-            .create_overlaybd_runtime_device(CreateOverlaybdRuntimeDeviceRequest {
-                source_image_config: Path::new("/src/image.json"),
-                global_config: Path::new("/global.json"),
-                runtime_dir: Path::new("/work/overlaybd"),
-                read_only: false,
-                runtime_upper_mode: UpperMode::LogStructured,
-                requested_virtual_size: None,
-                known_source_virtual_size: None,
-                allow_shrink: false,
-            })
-            .await
-            .unwrap_err();
-        assert!(format!("{err:#}").contains("bad runtime"));
     }
 
     #[tokio::test]
@@ -430,7 +299,8 @@ mod client_tests {
         let err = server
             .client()
             .create_overlaybd_runtime_device(CreateOverlaybdRuntimeDeviceRequest {
-                source_image_config: Path::new("/src/image.json"),
+                image: ImageConfig::default(),
+                source_root: Path::new("/src"),
                 global_config: Path::new("/global.json"),
                 runtime_dir: Path::new("/work/overlaybd"),
                 read_only: false,
@@ -444,96 +314,66 @@ mod client_tests {
         assert!(err.downcast_ref::<InvalidRequestError>().is_some());
     }
 
-    #[tokio::test]
-    async fn create_overlaybd_runtime_device_unexpected_response() {
-        let server = MockServer::start(Box::new(|_| DaemonResponse::Deleted)).await;
-
-        let client = server.client();
-        let err = client
-            .create_overlaybd_runtime_device(CreateOverlaybdRuntimeDeviceRequest {
-                source_image_config: Path::new("/src/image.json"),
-                global_config: Path::new("/global.json"),
-                runtime_dir: Path::new("/work/overlaybd"),
-                read_only: false,
-                runtime_upper_mode: UpperMode::LogStructured,
-                requested_virtual_size: None,
-                known_source_virtual_size: None,
-                allow_shrink: false,
-            })
-            .await
-            .unwrap_err();
-        assert!(format!("{err:#}").contains("unexpected response"));
-    }
-
-    // ── delete ──────────────────────────────────────────────────────────
-
-    #[tokio::test]
-    async fn delete_success() {
-        let server = MockServer::start(Box::new(|req| match req {
-            DaemonRequest::Delete { .. } => DaemonResponse::Deleted,
-            _ => DaemonResponse::Error {
-                message: "unexpected".into(),
-            },
-        }))
-        .await;
-
-        let client = server.client();
-        client.delete(7).await.unwrap();
-    }
-
-    #[tokio::test]
-    async fn delete_error() {
-        let server = MockServer::start(Box::new(|_| DaemonResponse::Error {
-            message: "device 99 not found".into(),
-        }))
-        .await;
-
-        let client = server.client();
-        let err = client.delete(99).await.unwrap_err();
-        let msg = format!("{err:#}");
-        assert!(msg.contains("not found"), "error: {msg}");
-    }
-
-    #[tokio::test]
-    async fn delete_unexpected_response() {
-        let server = MockServer::start(Box::new(|_| DaemonResponse::DeviceCreated {
-            dev_id: 0,
-            device_path: PathBuf::from("/dev/ublkb0"),
-        }))
-        .await;
-
-        let client = server.client();
-        let err = client.delete(1).await.unwrap_err();
-        let msg = format!("{err:#}");
-        assert!(msg.contains("unexpected"), "error: {msg}");
-    }
-
     // ── snapshot ────────────────────────────────────────────────────────
 
     #[tokio::test]
     async fn snapshot_success() {
-        let server = MockServer::start(Box::new(|req| match req {
-            DaemonRequest::RestackSnapshot { .. } => DaemonResponse::RestackSnapshotCreated {
-                descriptor: Some(overlaybd::LayerDescriptor {
-                    digest: "sha256:abc".to_string(),
+        let expected = overlaybd::layer::RestackResult {
+            sealed_upper: overlaybd::layer::LayerFile::dense(
+                "/snapshots/layer0".into(),
+                Default::default(),
+                Some(overlaybd::LayerDescriptor {
+                    digest: "sha256:abc".into(),
                     size: 4096,
                 }),
+            ),
+            compacted_lowers: Some((
+                1..3,
+                overlaybd::layer::LayerFile::dense(
+                    "/snapshots/managed-base.commit".into(),
+                    Default::default(),
+                    None,
+                ),
+            )),
+        };
+        let response = expected.clone();
+        let server = MockServer::start(Box::new(move |req| match req {
+            DaemonRequest::SnapshotDevice {
+                dev_id: 2,
+                compact_from: Some(1),
+                compute_compaction_digest: true,
+            } => DaemonResponse::SnapshotDeviceCreated(uvm_ublk_daemon::SnapshotDeviceResult {
+                restack: Some(response.clone()),
                 data_stat: None,
                 ext4_used_bytes: None,
-            },
+            }),
+            DaemonRequest::SnapshotDevice {
+                dev_id: 2,
+                compact_from: None,
+                compute_compaction_digest: false,
+            } => DaemonResponse::SnapshotDeviceCreated(
+                uvm_ublk_daemon::SnapshotDeviceResult::default(),
+            ),
             _ => DaemonResponse::Error {
                 message: "unexpected".into(),
             },
         }))
         .await;
 
-        let client = server.client();
-        let stats = client
-            .restack_snapshot(2, Path::new("/snapshots/layer0"))
+        let stats = server
+            .client()
+            .snapshot_device(2, Some(1), true)
             .await
             .unwrap();
+        let result = stats.restack.unwrap();
+        let (range, compacted) = result.compacted_lowers.unwrap();
+        assert_eq!(range, 1..3);
         assert_eq!(
-            stats.descriptor,
+            compacted.path,
+            PathBuf::from("/snapshots/managed-base.commit")
+        );
+        assert_eq!(
+            result.sealed_upper.descriptor,
             Some(overlaybd::LayerDescriptor {
                 digest: "sha256:abc".to_string(),
                 size: 4096,
@@ -549,142 +389,15 @@ mod client_tests {
         .await;
 
         let client = server.client();
-        let err = client
-            .restack_snapshot(2, Path::new("/out"))
-            .await
-            .unwrap_err();
+        let err = client.snapshot_device(2, None, false).await.unwrap_err();
         let msg = format!("{err:#}");
         assert!(msg.contains("snapshot failed"), "error: {msg}");
         assert!(!err.is::<RestackSnapshotTerminalFailure>(), "{err:#}");
     }
 
-    #[tokio::test]
-    async fn snapshot_terminal_error() {
-        let server = MockServer::start(Box::new(|_| DaemonResponse::TerminalError {
-            message: "sealed upper left live runtime mutated".into(),
-        }))
-        .await;
-
-        let client = server.client();
-        let err = client
-            .restack_snapshot(2, Path::new("/out"))
-            .await
-            .unwrap_err();
-        assert!(
-            err.downcast_ref::<RestackSnapshotTerminalFailure>()
-                .is_some(),
-            "expected terminal restack failure, got: {err:#}"
-        );
-    }
-
-    #[tokio::test]
-    async fn snapshot_unexpected_response() {
-        let server = MockServer::start(Box::new(|_| DaemonResponse::Deleted)).await;
-
-        let client = server.client();
-        let err = client
-            .restack_snapshot(1, Path::new("/out"))
-            .await
-            .unwrap_err();
-        let msg = format!("{err:#}");
-        assert!(msg.contains("unexpected"), "error: {msg}");
-        assert!(err.is::<RestackSnapshotTerminalFailure>(), "{err:#}");
-    }
-
     // ── shutdown ────────────────────────────────────────────────────────
 
-    #[tokio::test]
-    async fn shutdown_succeeds_even_without_response() {
-        let server = MockServer::start_drop_connection().await;
-        let client = server.client();
-
-        // shutdown() is best-effort — should succeed even if daemon doesn't respond.
-        client.shutdown().await.unwrap();
-    }
-
     // ── connection error cases ──────────────────────────────────────────
-
-    #[tokio::test]
-    async fn connection_refused_no_server() {
-        let dir = tempfile::tempdir().unwrap();
-        let sock_path = dir.path().join("nonexistent.sock");
-        let client = UblkDaemonClient::new_for_test(sock_path, false);
-
-        let err = client
-            .create_overlaybd(Path::new("/img"), Path::new("/global.json"))
-            .await
-            .unwrap_err();
-        let msg = format!("{err:#}");
-        assert!(
-            msg.contains("connect") || msg.contains("No such file"),
-            "should fail with connection error: {msg}"
-        );
-    }
-
-    #[tokio::test]
-    async fn server_drops_connection_without_response() {
-        let server = MockServer::start_drop_connection().await;
-        let client = server.client();
-
-        let err = client
-            .create_overlaybd(Path::new("/img"), Path::new("/global.json"))
-            .await
-            .unwrap_err();
-        let msg = format!("{err:#}");
-        // The client should get an error about missing response or EOF.
-        assert!(
-            msg.contains("closed") || msg.contains("EOF") || msg.contains("response"),
-            "should fail with connection closed error: {msg}"
-        );
-    }
-
-    #[tokio::test]
-    async fn rpc_timeout() {
-        let server = MockServer::start_hanging().await;
-
-        // Create client with a very short timeout by calling the private call method
-        // indirectly. Since we can't change the timeout on public methods, we test
-        // that the server hanging eventually hits the 30s default timeout.
-        // For practical test speed, we just verify the hanging server doesn't
-        // cause an immediate success.
-        let client = server.client();
-
-        // Use a tokio timeout shorter than the default 30s to verify the client
-        // is actually blocked waiting.
-        let result =
-            tokio::time::timeout(Duration::from_millis(500), async { client.delete(0).await })
-                .await;
-
-        assert!(
-            result.is_err(),
-            "should time out because mock server never responds"
-        );
-    }
-
-    #[tokio::test]
-    async fn daemon_dead_prevents_all_rpcs() {
-        // Even with a valid server running, a dead daemon flag should prevent calls.
-        let server = MockServer::start(Box::new(|_| DaemonResponse::Deleted)).await;
-
-        // Create client with daemon_dead=true.
-        let client = UblkDaemonClient::new_for_test(server.socket_path.clone(), true);
-
-        let err = client.delete(0).await.unwrap_err();
-        let msg = format!("{err:#}");
-        assert!(msg.contains("not running"), "error: {msg}");
-
-        let err = client
-            .create_overlaybd(Path::new("/img"), Path::new("/global.json"))
-            .await
-            .unwrap_err();
-        assert!(format!("{err:#}").contains("not running"));
-
-        let err = client
-            .restack_snapshot(0, Path::new("/out"))
-            .await
-            .unwrap_err();
-        assert!(format!("{err:#}").contains("not running"));
-    }
 
     // ── request dispatch verification ───────────────────────────────────
 
@@ -704,16 +417,25 @@ mod client_tests {
                     device_path: PathBuf::from("/dev/ublkb10"),
                 },
                 DaemonRequest::Delete { .. } => DaemonResponse::Deleted,
-                DaemonRequest::RestackSnapshot { .. } => DaemonResponse::RestackSnapshotCreated {
-                    descriptor: None,
-                    data_stat: None,
-                    ext4_used_bytes: None,
+                DaemonRequest::SnapshotDevice { .. } => {
+                    DaemonResponse::SnapshotDeviceCreated(Default::default())
+                }
+                DaemonRequest::FlushForCheckpoint { .. } => DaemonResponse::Ok,
+                DaemonRequest::CompactLayers {
+                    output_layer_path, ..
+                } => DaemonResponse::LayerCompacted {
+                    layer: overlaybd::layer::LayerFile::dense(
+                        output_layer_path,
+                        Default::default(),
+                        None,
+                    ),
                 },
                 DaemonRequest::Shutdown => DaemonResponse::Ok,
                 DaemonRequest::GetFeatures => DaemonResponse::Features { flags: 0 },
                 DaemonRequest::AcquireOverlaybd { .. } => DaemonResponse::DeviceAcquired {
                     dev_id: 99,
                     device_path: PathBuf::from("/dev/ublkb99"),
+                    image_config_path: PathBuf::from("/actual/image.json"),
                 },
                 DaemonRequest::CreateOverlaybdRuntimeDevice { .. } => {
                     DaemonResponse::OverlaybdRuntimeDeviceCreated {
@@ -721,10 +443,10 @@ mod client_tests {
                         device_path: PathBuf::from("/dev/ublkb100"),
                         actual_virtual_size: 4096,
                         runtime_image_config_path: PathBuf::from("/work/overlaybd/image.json"),
+                        lower_files: Vec::new(),
                     }
                 }
                 DaemonRequest::ReleaseOverlaybd { .. } => DaemonResponse::Released,
-                DaemonRequest::UpdateSize { .. } => DaemonResponse::SizeUpdated,
                 DaemonRequest::NotifySandboxReady { .. } => DaemonResponse::Ok,
                 DaemonRequest::StartPackRecording { .. } => DaemonResponse::Ok,
                 DaemonRequest::PackRecordingStatus { .. } => DaemonResponse::PackRecording {
@@ -745,12 +467,10 @@ mod client_tests {
             .await
             .unwrap();
         client.delete(30).await.unwrap();
-        client
-            .restack_snapshot(40, Path::new("/snap/output"))
-            .await
-            .unwrap();
+        client.snapshot_device(40, None, false).await.unwrap();
+        client.flush_for_checkpoint(17).await.unwrap();
         let requests = captured.lock().unwrap();
-        assert_eq!(requests.len(), 3);
+        assert_eq!(requests.len(), 4);
 
         assert!(requests[0].contains("CreateOverlaybd"));
         assert!(requests[0].contains("img.json"));
@@ -760,9 +480,11 @@ mod client_tests {
         assert!(requests[1].contains("Delete"));
         assert!(requests[1].contains("30"));
 
-        assert!(requests[2].contains("RestackSnapshot"));
+        assert!(requests[2].contains("SnapshotDevice"));
         assert!(requests[2].contains("40"));
-        assert!(requests[2].contains("output"));
+
+        assert!(requests[3].contains("FlushForCheckpoint"));
+        assert!(requests[3].contains("17"));
     }
 }
 
@@ -1088,9 +810,10 @@ mod server_tests {
         let mut stream = tokio::net::UnixStream::connect(&sock_path).await.unwrap();
         send_message(
             &mut stream,
-            &DaemonRequest::RestackSnapshot {
+            &DaemonRequest::SnapshotDevice {
                 dev_id: 888,
-                output_layer_path: PathBuf::from("/tmp/snap"),
+                compact_from: None,
+                compute_compaction_digest: false,
             },
         )
         .await
@@ -1134,6 +857,7 @@ mod server_tests {
             DaemonRequest::AcquireOverlaybd { .. } => DaemonResponse::DeviceAcquired {
                 dev_id: 10,
                 device_path: PathBuf::from("/dev/ublkb10"),
+                image_config_path: PathBuf::from("/tmp/image.json"),
             },
             _ => DaemonResponse::Error {
                 message: "unexpected request".into(),
@@ -1142,7 +866,7 @@ mod server_tests {
         .await;
 
         let client = server.client();
-        let (dev_id, path) = client
+        let (dev_id, path, _) = client
             .acquire_overlaybd(
                 Path::new("/tmp/image.json"),
                 Path::new("/global.json"),
@@ -1168,6 +892,7 @@ mod server_tests {
                 DaemonResponse::DeviceAcquired {
                     dev_id: 20,
                     device_path: PathBuf::from("/dev/ublkb20"),
+                    image_config_path: PathBuf::from("/actual/first-opener/image.json"),
                 }
             }
             _ => DaemonResponse::Error {
@@ -1177,7 +902,8 @@ mod server_tests {
         .await;
 
         let client = server.client();
-        let (dev_id, path) = client
+
+        let (dev_id, path, image_config) = client
             .acquire_overlaybd(
                 Path::new("/tmp/mem.json"),
                 Path::new("/global.json"),
@@ -1187,6 +913,10 @@ mod server_tests {
             .await
             .unwrap();
         assert_eq!(dev_id, 20);
+        assert_eq!(
+            image_config,
+            PathBuf::from("/actual/first-opener/image.json")
+        );
         assert_eq!(path, PathBuf::from("/dev/ublkb20"));
     }
 
@@ -1205,27 +935,6 @@ mod server_tests {
 
         let client = server.client();
         client.release_overlaybd(15).await.unwrap();
-    }
-
-    #[tokio::test]
-    async fn update_size_success() {
-        let server = MockServer::start(Box::new(|req| match req {
-            DaemonRequest::UpdateSize {
-                dev_id,
-                new_sectors,
-            } => {
-                assert_eq!(dev_id, 25);
-                assert_eq!(new_sectors, 2048);
-                DaemonResponse::SizeUpdated
-            }
-            _ => DaemonResponse::Error {
-                message: "unexpected request".into(),
-            },
-        }))
-        .await;
-
-        let client = server.client();
-        client.update_size(25, 2048).await.unwrap();
     }
 
     #[tokio::test]

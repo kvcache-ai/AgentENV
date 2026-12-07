@@ -6,6 +6,9 @@
 # Usage:
 #   curl -fsSL https://github.com/kvcache-ai/AgentENV/releases/latest/download/install-cli.sh | bash
 #
+# Install a specific release or prerelease (defaults to latest stable):
+#   curl -fsSL https://raw.githubusercontent.com/kvcache-ai/AgentENV/main/scripts/install-cli.sh | AENV_VERSION=<tag> bash
+#
 # Override install location (no sudo needed for user-local):
 #   INSTALL_DIR=~/.local/bin bash install-cli.sh
 
@@ -42,7 +45,16 @@ if [[ -z "$INSTALL_DIR" ]]; then
 fi
 
 ASSET="aenv-${OS}-${ARCH_TAG}.tar.gz"
-RELEASE_API="https://api.github.com/repos/${REPO}/releases/latest"
+VERSION="${AENV_VERSION:-latest}"
+if [[ "$VERSION" == "latest" ]]; then
+    RELEASE_API="https://api.github.com/repos/${REPO}/releases/latest"
+else
+    if [[ ! "$VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.]+)?$ ]]; then
+        echo "error: invalid AENV_VERSION='${VERSION}'; expected 'latest' or a SemVer tag such as vX.Y.Z or vX.Y.Z-beta.1" >&2
+        exit 1
+    fi
+    RELEASE_API="https://api.github.com/repos/${REPO}/releases/tags/${VERSION}"
+fi
 DEST="${INSTALL_DIR}/aenv"
 TMP_DIR="$(mktemp -d)"
 TMP="${TMP_DIR}/bundle.tar.gz"
