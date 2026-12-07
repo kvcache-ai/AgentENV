@@ -118,6 +118,7 @@ pub struct Orchestrator<
     access_tokens: SandboxAccessTokenGenerator,
     volume_manager: Option<Arc<VolumeManager>>,
     snapshot_pinner: Option<Arc<dyn SnapshotPinner>>,
+    background_teardowns: Mutex<Vec<tokio::task::JoinHandle<()>>>,
 }
 
 impl Orchestrator<InMemoryMetadataStore, FirecrackerSandboxFactory, DisabledSandboxPersister> {
@@ -272,6 +273,7 @@ where
             access_tokens,
             volume_manager,
             snapshot_pinner,
+            background_teardowns: Mutex::new(Vec::new()),
         });
 
         Self::start_metrics_task(&orchestrator);
@@ -1477,7 +1479,9 @@ where
         let cleanup: anyhow::Result<()> = async {
             if let DeleteProgress::Stop { capture_failed } = *progress {
                 if let Some(handle) = handle.as_ref() {
-                    handle.lock().await.stop().await?;
+                    let (stop_result, teardown_task) = handle.lock().await.stop_detached().await;
+                    self.track_teardown_task(teardown_task).await;
+                    stop_result?;
                     self.image_cache.unpin(Self::running_image_owner(handle));
                 }
                 *progress = DeleteProgress::Release { capture_failed };
@@ -2874,10 +2878,38 @@ where
 
     async fn stop_detached_sandbox(&self, sandbox_id: SandboxId, handle: SandboxHandle) {
         let owner = Self::running_image_owner(&handle);
-        handle.lock().await.stop().await.unwrap_or_else(|error| {
+        let (stop_result, teardown_task) = handle.lock().await.stop_detached().await;
+        self.track_teardown_task(teardown_task).await;
+        stop_result.unwrap_or_else(|error| {
             storage_util::fatal_exit(&format!("sandbox {sandbox_id} stop failed: {error:#}"))
         });
         self.image_cache.unpin(owner);
+    }
+
+    async fn track_teardown_task(&self, task: Option<tokio::task::JoinHandle<()>>) {
+        let Some(task) = task else {
+            return;
+        };
+        let mut teardowns = self.background_teardowns.lock().await;
+        teardowns.retain(|handle| !handle.is_finished());
+        teardowns.push(task);
+    }
+
+    async fn drain_background_teardowns(&self) {
+        loop {
+            let batch = std::mem::take(&mut *self.background_teardowns.lock().await);
+            if batch.is_empty() {
+                break;
+            }
+            for handle in batch {
+                if let Err(error) = handle.await {
+                    warn!(
+                        ?error,
+                        "background sandbox teardown task failed during shutdown"
+                    );
+                }
+            }
+        }
     }
 
     async fn finalize_failed_launch_metadata(
@@ -3073,13 +3105,20 @@ where
 
         // Preserve recoverable sandboxes by pausing running VMs before process exit.
         for pass in 1..=MAX_SHUTDOWN_PASSES {
-            let sandboxes = self
+            let sandboxes = match self
                 .store
                 .list_filtered(SandboxListFilter {
                     excluded_states: Some(vec![SandboxState::Paused]),
                     ..SandboxListFilter::matches_all()
                 })
-                .await?;
+                .await
+            {
+                Ok(sandboxes) => sandboxes,
+                Err(error) => {
+                    self.drain_background_teardowns().await;
+                    return Err(error.into());
+                }
+            };
             if sandboxes.is_empty() {
                 break;
             }
@@ -3140,6 +3179,11 @@ where
                 "shutdown preservation pass completed with failures"
             );
         }
+
+        // Wait for any detached paused-VM reapers before tearing down host
+        // network slots or returning from shutdown (avoiding runtime-exit
+        // cancellation of `abort_on_drop` teardown guards).
+        self.drain_background_teardowns().await;
 
         // Clean up remaining network resources.
         if let Some(manager) = crate::sandbox::NetworkManager::global_if_initialized() {

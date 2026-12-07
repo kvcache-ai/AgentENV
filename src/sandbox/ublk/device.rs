@@ -615,6 +615,9 @@ impl UblkDeviceManager {
                     return Ok(SharedReadOnlyDevice { inner: strong });
                 }
             }
+            if self.shared_readonly_releases.contains_key(&key) {
+                continue;
+            }
             break;
         }
 
@@ -676,6 +679,7 @@ impl UblkDeviceManager {
             opened_image_config_path,
             source_snapshot: std::sync::Mutex::new(source_snapshot),
             released: AtomicBool::new(false),
+            pending_release_notify: std::sync::Mutex::new(None),
             cache_fd: std::sync::Mutex::new(Some(cache_fd)),
         });
 
@@ -723,6 +727,7 @@ struct SharedReadOnlyDeviceInner {
     opened_image_config_path: PathBuf,
     source_snapshot: std::sync::Mutex<Option<Arc<SnapshotHandle>>>,
     released: AtomicBool,
+    pending_release_notify: std::sync::Mutex<Option<Arc<Notify>>>,
     // Linux clears a block device's page cache when its last opener closes
     // (blkdev_put_whole -> kill_bdev). Keep an opener between sandbox launches;
     // the daemon's /dev/ublkcN handle does not keep /dev/ublkbN open. This does
@@ -732,9 +737,17 @@ struct SharedReadOnlyDeviceInner {
 
 impl Drop for SharedReadOnlyDeviceInner {
     fn drop(&mut self) {
-        if self.released.swap(true, Ordering::AcqRel) {
+        let notify = if let Some(notify) = self.pending_release_notify.get_mut().unwrap().take() {
+            notify
+        } else if self.released.swap(true, Ordering::AcqRel) {
             return;
-        }
+        } else {
+            let notify = Arc::new(Notify::new());
+            UblkDeviceManager::global()
+                .shared_readonly_releases
+                .insert(self.image_config_key.clone(), Arc::clone(&notify));
+            notify
+        };
 
         drop(self.cache_fd.get_mut().unwrap().take());
         let dev_id = self.device.dev_id;
@@ -744,10 +757,6 @@ impl Drop for SharedReadOnlyDeviceInner {
             dev_id,
             device_path,
         };
-        let notify = Arc::new(Notify::new());
-        UblkDeviceManager::global()
-            .shared_readonly_releases
-            .insert(key.clone(), Arc::clone(&notify));
         info!(
             dev_id,
             key = %key.0.display(),
@@ -756,6 +765,7 @@ impl Drop for SharedReadOnlyDeviceInner {
         let runtime = tokio::runtime::Handle::try_current()
             .unwrap_or_else(|_| fatal_exit("runtime unavailable for shared memory release"));
         let release = release_shared_readonly_device(
+            UblkDeviceManager::global(),
             key,
             device,
             notify,
@@ -768,6 +778,7 @@ impl Drop for SharedReadOnlyDeviceInner {
 }
 
 fn release_shared_readonly_device(
+    manager: &'static UblkDeviceManager,
     key: (PathBuf, bool),
     device: UblkDevice,
     notify: Arc<Notify>,
@@ -775,19 +786,17 @@ fn release_shared_readonly_device(
 ) -> impl std::future::Future<Output = Result<()>> + Send + 'static {
     let source = abort_on_drop(source_snapshot, "shared memory release was cancelled");
     async move {
-        UblkDeviceManager::global()
-            .shared_readonly_devices
-            .remove_if(&key, |_, weak| {
-                weak.strong_count() == 0
-                    || weak
-                        .upgrade()
-                        .is_some_and(|inner| inner.released.load(Ordering::Acquire))
-            });
-        UblkDeviceManager::global()
+        manager.shared_readonly_devices.remove_if(&key, |_, weak| {
+            weak.strong_count() == 0
+                || weak
+                    .upgrade()
+                    .is_some_and(|inner| inner.released.load(Ordering::Acquire))
+        });
+        manager
             .release_device(&device)
             .await
             .unwrap_or_else(|error| fatal_exit(&format!("release shared memory: {error:#}")));
-        UblkDeviceManager::global()
+        manager
             .shared_readonly_releases
             .remove_if(&key, |_, existing| Arc::ptr_eq(existing, &notify));
         notify.notify_waiters();
@@ -825,11 +834,47 @@ impl SharedReadOnlyDevice {
         self.inner.device.device_path()
     }
 
-    pub async fn release(self) -> Result<()> {
+    /// Fence new lookups for this shared memory key when `self` is the sole
+    /// live handle (`strong_count == 1`), while deferring `cache_fd` closure
+    /// and daemon pool release until [`release`](Self::release) runs after the
+    /// dying VM process has unmapped its `MAP_PRIVATE` memory VMA.
+    pub(crate) fn fence_if_sole_owner(&self) {
+        self.fence_if_sole_owner_in(UblkDeviceManager::global());
+    }
+
+    fn fence_if_sole_owner_in(&self, manager: &UblkDeviceManager) {
         let key = self.inner.image_config_key.clone();
-        let entry = UblkDeviceManager::global()
-            .shared_readonly_devices
-            .get_mut(&key);
+        let entry = manager.shared_readonly_devices.get_mut(&key);
+        if Arc::strong_count(&self.inner) != 1 {
+            return;
+        }
+        if self.inner.released.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let notify = Arc::new(Notify::new());
+        manager
+            .shared_readonly_releases
+            .insert(key, Arc::clone(&notify));
+        *self.inner.pending_release_notify.lock().unwrap() = Some(notify);
+        drop(entry);
+    }
+
+    pub async fn release(self) -> Result<()> {
+        self.release_in(UblkDeviceManager::global()).await
+    }
+
+    async fn release_in(self, manager: &'static UblkDeviceManager) -> Result<()> {
+        let pending_notify = self.inner.pending_release_notify.lock().unwrap().take();
+        if let Some(notify) = pending_notify {
+            let key = self.inner.image_config_key.clone();
+            let device = self.inner.device.clone();
+            drop(self.inner.cache_fd.lock().unwrap().take());
+            let source = self.inner.source_snapshot.lock().unwrap().take();
+            return release_shared_readonly_device(manager, key, device, notify, source).await;
+        }
+
+        let key = self.inner.image_config_key.clone();
+        let entry = manager.shared_readonly_devices.get_mut(&key);
         if Arc::strong_count(&self.inner) != 1 {
             return Ok(());
         }
@@ -840,13 +885,13 @@ impl SharedReadOnlyDevice {
         let key = self.inner.image_config_key.clone();
         let device = self.inner.device.clone();
         let notify = Arc::new(Notify::new());
-        UblkDeviceManager::global()
+        manager
             .shared_readonly_releases
             .insert(key.clone(), Arc::clone(&notify));
         drop(entry);
         drop(self.inner.cache_fd.lock().unwrap().take());
         let source = self.inner.source_snapshot.lock().unwrap().take();
-        release_shared_readonly_device(key, device, notify, source).await
+        release_shared_readonly_device(manager, key, device, notify, source).await
     }
 }
 /// A handle to a single `/dev/ublkb<N>` device.
@@ -1030,5 +1075,110 @@ mod tests {
                     .into_owned(),
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn fenced_shared_memory_defers_daemon_release_until_process_reap() {
+        use std::sync::atomic::AtomicUsize;
+        use uvm_ublk_daemon::protocol::{
+            recv_message, send_message, DaemonRequest, DaemonResponse,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("mem_image.json");
+        std::fs::write(&config, "{}").unwrap();
+        let device_path = dir.path().join("mock-mem-device");
+        std::fs::write(&device_path, []).unwrap();
+        let socket = dir.path().join("daemon.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+
+        let release_calls = Arc::new(AtomicUsize::new(0));
+        let release_calls_server = Arc::clone(&release_calls);
+        let server_config = config.clone();
+        let server_device = device_path.clone();
+        let server = tokio::spawn(async move {
+            // 1. Initial acquire
+            let (mut stream, _) = listener.accept().await.unwrap();
+            assert!(matches!(
+                recv_message::<DaemonRequest>(&mut stream).await.unwrap(),
+                Some(DaemonRequest::AcquireOverlaybd { .. })
+            ));
+            send_message(
+                &mut stream,
+                &DaemonResponse::DeviceAcquired {
+                    dev_id: 77,
+                    device_path: server_device.clone(),
+                    image_config_path: server_config.clone(),
+                },
+            )
+            .await
+            .unwrap();
+
+            // 2. Release must only arrive once `release_in` runs after reap.
+            let (mut stream, _) = listener.accept().await.unwrap();
+            match recv_message::<DaemonRequest>(&mut stream).await.unwrap() {
+                Some(DaemonRequest::ReleaseOverlaybd { dev_id: 77 }) => {
+                    release_calls_server.fetch_add(1, Ordering::AcqRel);
+                    send_message(&mut stream, &DaemonResponse::Released)
+                        .await
+                        .unwrap();
+                }
+                other => panic!("expected ReleaseOverlaybd(77) before re-acquire, got {other:?}"),
+            }
+
+            // 3. Re-acquire unblocks after release finishes.
+            let (mut stream, _) = listener.accept().await.unwrap();
+            assert!(matches!(
+                recv_message::<DaemonRequest>(&mut stream).await.unwrap(),
+                Some(DaemonRequest::AcquireOverlaybd { .. })
+            ));
+            send_message(
+                &mut stream,
+                &DaemonResponse::DeviceAcquired {
+                    dev_id: 78,
+                    device_path: server_device,
+                    image_config_path: server_config,
+                },
+            )
+            .await
+            .unwrap();
+        });
+
+        let manager: &'static UblkDeviceManager = Box::leak(Box::new(UblkDeviceManager::new(
+            Some(UblkDaemonClient::new_for_test(socket)),
+            true,
+        )));
+        let spec = UblkCreateSpec {
+            image_config: config,
+            global_config: dir.path().join("global.json"),
+            read_only_upper: true,
+        };
+        let first = manager
+            .get_or_create_shared_mem(&spec, 4096, None)
+            .await
+            .unwrap();
+        assert_eq!(first.inner.device.dev_id, 77);
+
+        // Fencing blocks stale reuse immediately, while keeping the ublk device
+        // out of the daemon idle pool until `release_in` runs after `child.wait()`.
+        first.fence_if_sole_owner_in(manager);
+        let spec_reacquire = spec.clone();
+        let reacquire = tokio::spawn(async move {
+            manager
+                .get_or_create_shared_mem(&spec_reacquire, 4096, None)
+                .await
+        });
+        tokio::task::yield_now().await;
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        assert_eq!(release_calls.load(Ordering::Acquire), 0);
+        assert!(!reacquire.is_finished());
+
+        first.release_in(manager).await.unwrap();
+        assert_eq!(release_calls.load(Ordering::Acquire), 1);
+
+        let second = reacquire.await.unwrap().unwrap();
+        assert_eq!(second.inner.device.dev_id, 78);
+        second.inner.released.store(true, Ordering::Release);
+        server.await.unwrap();
     }
 }

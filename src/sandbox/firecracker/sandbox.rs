@@ -240,6 +240,7 @@ pub struct FirecrackerSandbox {
     pending_memory_layer_reclaims: Vec<DeferredMemoryLayerReclaim>,
     memory_layer_reclaim_task: Option<tokio::task::JoinHandle<()>>,
     current_rootfs_virtual_size: Option<u64>,
+    teardown_task: Option<tokio::task::JoinHandle<()>>,
 }
 
 // ── SandboxBackend impl ──────────────────────────────────────────────────────
@@ -463,6 +464,11 @@ impl SandboxBackend for FirecrackerSandbox {
 
     async fn stop(&mut self) -> Result<()> {
         FirecrackerSandbox::stop(self).await
+    }
+
+    async fn stop_detached(&mut self) -> (Result<()>, Option<tokio::task::JoinHandle<()>>) {
+        let result = self.stop_detaching_teardown().await;
+        (result, self.teardown_task.take())
     }
 
     async fn freeze_and_snapshot_volumes(&mut self) -> SandboxCaptureResult<()> {
@@ -1440,12 +1446,41 @@ impl FirecrackerSandbox {
     /// Stop the Firecracker process and release network resources.
     ///
     /// Sends SIGTERM and waits for exit; if it times out, sends SIGKILL.
-    #[tracing::instrument(skip(self))]
     pub async fn stop(&mut self) -> Result<()> {
+        let result = self.stop_detaching_teardown().await;
+        match self.teardown_task.take() {
+            Some(teardown) => result.and(teardown.await.context("join sandbox teardown")),
+            None => result,
+        }
+    }
+
+    /// Like `stop`, but a VM paused after a state snapshot is killed and reaped
+    /// by a background task left in `teardown_task`.
+    #[tracing::instrument(skip(self))]
+    async fn stop_detaching_teardown(&mut self) -> Result<()> {
         debug!("stopping firecracker sandbox");
 
         let timeout = self.runtime_policy.socket_timeout;
         self.resources.cancel_startup_prefetch();
+        if self.fc_instance.is_paused() {
+            // The VM is frozen and a state snapshot drained its I/O: send SIGKILL
+            // immediately, synchronously detach non-mmap block devices so callers
+            // can reopen or delete storage right away, and reap kernel `exit_mm`,
+            // memory-device VMA unmap, and TAP teardown in the background.
+            self.fc_instance.start_kill_paused()?;
+            if let Some(envd) = self.envd_instance.take() {
+                envd.invalidate();
+            }
+            self.frozen_volume_mounts.clear();
+            self.memory_upper_needs_sealing = false;
+            self.reset_memory_clear_state();
+            // On failure keep the killed process and devices here, so a retried
+            // stop waits for exit and releases them through the normal path.
+            self.resources.release_before_process_reap(timeout).await?;
+            self.teardown_task = self.spawn_teardown();
+            debug!("paused firecracker sandbox stopped");
+            return Ok(());
+        }
         self.fc_instance.stop(timeout).await;
 
         // Clear envd instance
@@ -1467,7 +1502,7 @@ impl FirecrackerSandbox {
     /// an error with device handles still retained for teardown.
     pub async fn stop_and_wait(mut self) -> Result<()> {
         let result = self.stop().await;
-        if let Some(cleanup) = self.spawn_teardown() {
+        if let Some(cleanup) = self.teardown_task.take().or_else(|| self.spawn_teardown()) {
             return result.and(cleanup.await.context("join sandbox teardown"));
         }
         result
@@ -1724,15 +1759,15 @@ impl FirecrackerSandbox {
                     fatal_exit(&format!("wait for Firecracker during sandbox teardown: {error}"))
                 });
             }
-            retained.1.release(timeout).await.unwrap_or_else(|error| {
-                fatal_exit(&format!("sandbox device teardown failed: {error:#}"))
-            });
             if let Some(task) = reclaim_task {
                 let _ = task.await;
             }
             for reclaim in pending_reclaims {
                 reclaim.execute().await;
             }
+            retained.1.release(timeout).await.unwrap_or_else(|error| {
+                fatal_exit(&format!("sandbox device teardown failed: {error:#}"))
+            });
             drop(retained.complete());
         }))
     }
@@ -1794,6 +1829,7 @@ impl FirecrackerSandbox {
             memory_layers: LayerChain::default(),
             pending_memory_layer_reclaims: Vec::new(),
             memory_layer_reclaim_task: None,
+            teardown_task: None,
         })
     }
 
@@ -3574,6 +3610,31 @@ mod tests {
         sandbox.stop().await?;
 
         assert!(sandbox.envd_instance.is_none());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn stop_paused_sandbox_reaps_process_and_network_slot() -> Result<()> {
+        let mut sandbox = FirecrackerSandbox::new(fresh_config(), SandboxId::new(), None)?;
+        let manager: &'static NetworkManager =
+            Box::leak(Box::new(NetworkManager::new(false, 0, 0)));
+        let lease = manager.allocate_test_lease()?;
+        let expected_idx = lease.idx;
+        sandbox.resources.network_slot = Some(lease);
+        let child = tokio::process::Command::new("sleep")
+            .arg("60")
+            .spawn()
+            .context("spawn dummy paused process")?;
+        sandbox.fc_instance.set_paused_process_for_test(child);
+
+        // The public `stop` returns only after the background reaper finishes.
+        sandbox.stop().await?;
+        assert!(sandbox.teardown_task.is_none());
+
+        // Re-allocating must reuse the same slot right after `stop` returns.
+        let reused = manager.allocate_test_lease()?;
+        assert_eq!(reused.idx, expected_idx);
+        reused.release()?;
         Ok(())
     }
 

@@ -54,11 +54,14 @@ impl SandboxResources {
         }
     }
 
-    /// Release everything after the Firecracker process has stopped.
-    ///
-    /// Keep each owned device and source snapshot until its release succeeds.
-    /// A failure leaves the remaining handles available to the teardown owner.
-    pub(super) async fn release(&mut self, prefetch_timeout: Duration) -> Result<()> {
+    /// Detach block devices and extension hooks that do not hold `mmap` VMAs or
+    /// open file descriptors in the dying Firecracker process, while keeping
+    /// `mem_ublk_device`, `mem_dedicated_device`, `network_slot`, and
+    /// `source_snapshot` retained until `child.wait()` completes.
+    pub(super) async fn release_before_process_reap(
+        &mut self,
+        prefetch_timeout: Duration,
+    ) -> Result<()> {
         // ublk devices go after FC stop and before network cleanup.
         if let Some(runtime) = self.rootfs_runtime.as_ref() {
             UblkDeviceManager::global()
@@ -74,11 +77,6 @@ impl SandboxResources {
                 warn!(error = %error, "failed to release shared tools device during stop");
             }
         }
-        // Dedicated pack-recording memory device: delete, never pool-release.
-        if let Some(device) = self.mem_dedicated_device.as_ref() {
-            UblkDeviceManager::global().delete_device(device).await?;
-            self.mem_dedicated_device.take();
-        }
 
         while let Some(runtime) = self.extra_drive_runtimes.last() {
             UblkDeviceManager::global()
@@ -93,6 +91,29 @@ impl SandboxResources {
             guard.stop().await;
         }
 
+        // Stop the startup prefetch reader before inspecting `mem_ublk_device`
+        // ownership so its cloned lease does not mask sole ownership.
+        self.stop_startup_prefetch(prefetch_timeout).await;
+        if let Some(mem_device) = self.mem_ublk_device.as_ref() {
+            mem_device.fence_if_sole_owner();
+        }
+        Ok(())
+    }
+
+    /// Release everything after the Firecracker process has stopped.
+    ///
+    /// Keep each owned device and source snapshot until its release succeeds.
+    /// A failure leaves the remaining handles available to the teardown owner.
+    pub(super) async fn release(&mut self, prefetch_timeout: Duration) -> Result<()> {
+        // Dedicated pack-recording memory device: delete, never pool-release.
+        // Do it before the shared memory device is fenced, so a failure here
+        // does not leave that device key fenced.
+        if let Some(device) = self.mem_dedicated_device.as_ref() {
+            UblkDeviceManager::global().delete_device(device).await?;
+            self.mem_dedicated_device.take();
+        }
+        self.release_before_process_reap(prefetch_timeout).await?;
+
         let mut network_error = None;
         if let Some(lease) = self.network_slot.take() {
             let idx = lease.idx;
@@ -102,9 +123,6 @@ impl SandboxResources {
             }
         }
 
-        // The reader retains its own shared-device lease. Stop the VM and
-        // release unrelated resources first.
-        self.stop_startup_prefetch(prefetch_timeout).await;
         if let Some(mem_device) = self.mem_ublk_device.take() {
             if let Err(error) = mem_device.release().await {
                 warn!(%error, "failed to release shared memory ublk device during stop");

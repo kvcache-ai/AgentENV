@@ -191,6 +191,13 @@ pub trait SandboxBackend: Send + 'static {
     /// Idempotent: calling `stop` more than once must not return an error.
     async fn stop(&mut self) -> Result<()>;
 
+    /// Like [`stop`][Self::stop], but may return before the stopped process is
+    /// reaped, handing back a task that finishes the teardown. The caller must
+    /// await that task, e.g. before process or network-manager shutdown.
+    async fn stop_detached(&mut self) -> (Result<()>, Option<tokio::task::JoinHandle<()>>) {
+        (self.stop().await, None)
+    }
+
     /// Freeze writable persistent filesystems and seal their volume layers,
     /// without capturing memory, rootfs, or VM state. On success, writes remain
     /// frozen until `stop` or `thaw_volumes`. Recoverable errors guarantee that

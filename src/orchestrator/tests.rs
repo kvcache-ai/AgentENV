@@ -122,6 +122,7 @@ fn make_orchestrator_without_background_with_factory_and_persister<
         access_tokens: SandboxAccessTokenGenerator::new("orchestrator-test-seed").unwrap(),
         volume_manager: None,
         snapshot_pinner: None,
+        background_teardowns: tokio::sync::Mutex::new(Vec::new()),
     })
 }
 
@@ -6828,5 +6829,45 @@ async fn restore_paused_sandbox_fails_on_backend_pin_error_but_allows_unavailabl
             .state,
         SandboxState::Paused
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn shutdown_drains_detached_pause_teardown_tasks() -> Result<()> {
+    setup();
+    let behavior = Arc::new(MockBehavior::new());
+    let orchestrator =
+        make_orchestrator_with_factory(MockBackendFactory::with_behavior(Arc::clone(&behavior)))
+            .await;
+    let sandbox = orchestrator
+        .create_sandbox(create_request(Some(60), &[("team", "pause-shutdown")]))
+        .await?;
+
+    let (allow_exit_tx, allow_exit_rx) = tokio::sync::oneshot::channel();
+    let reaped = Arc::new(AtomicBool::new(false));
+    let reaped_in_task = Arc::clone(&reaped);
+    behavior.push_teardown_task(tokio::spawn(async move {
+        let _ = allow_exit_rx.await;
+        reaped_in_task.store(true, Ordering::Release);
+    }));
+
+    orchestrator.pause_sandbox(sandbox.id).await?;
+    assert!(
+        !reaped.load(Ordering::Acquire),
+        "pause must return while background teardown is still in flight"
+    );
+
+    let orchestrator_for_shutdown = Arc::clone(&orchestrator);
+    let shutdown_fut = tokio::spawn(async move { orchestrator_for_shutdown.shutdown().await });
+    tokio::task::yield_now().await;
+    sleep(Duration::from_millis(20)).await;
+    assert!(
+        !shutdown_fut.is_finished(),
+        "orchestrator shutdown must wait for detached pause teardown tasks"
+    );
+
+    let _ = allow_exit_tx.send(());
+    shutdown_fut.await.expect("join shutdown")?;
+    assert!(reaped.load(Ordering::Acquire));
     Ok(())
 }
