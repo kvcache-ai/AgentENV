@@ -5,9 +5,12 @@ mod deps;
 mod digest;
 pub mod identity;
 pub mod image;
+pub mod layer;
 mod local_store;
 pub mod logging;
 mod managed_secret;
+pub mod metadata;
+pub mod migration;
 #[cfg(test)]
 mod module_cycles;
 pub mod observability;

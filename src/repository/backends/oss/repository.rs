@@ -1,25 +1,18 @@
 use std::path::Path;
 use std::sync::Arc;
 
+use anyhow::Result;
 use async_trait::async_trait;
 
-use anyhow::Result;
-
-use super::client::{OssClient, OssUploadArtifact};
-use super::config::NormalizedOssConfig;
-use super::documents;
+use super::client::OssClient;
 use crate::cfg::{OssBackendConfig, SnapshotImageStoragePolicy, SnapshotPublishCompressionConfig};
 use crate::repository::interfaces::{LayerRole, PublishPolicy, Repository};
-use crate::repository::{
-    BlobBody, BlobKey, BlobLocation, DocumentCollection, DocumentKey, DocumentUpdate,
-    RepositoryError, RepositoryResult, SnapshotFile,
-};
+use crate::repository::{BlobBody, BlobKey, BlobLocation, RepositoryError, RepositoryResult};
 use crate::types::SnapshotId;
 
-/// Manages the committed‐state layer of the OSS snapshot repository.
+/// Manages the durable artifact layer of the OSS repository.
 ///
-/// Objects sit under the configured prefix at the paths
-/// [`DocumentKey::path`] and [`BlobKey::path`] name.
+/// Objects sit under the configured prefix at the paths named in `layout`.
 pub(crate) struct OssRepository {
     client: Arc<OssClient>,
     policy: PublishPolicy,
@@ -32,18 +25,10 @@ impl OssRepository {
         snapshot_image_storage: SnapshotImageStoragePolicy,
         publish_compression: &SnapshotPublishCompressionConfig,
     ) -> Result<Self> {
-        let config = NormalizedOssConfig::new(config, snapshot_image_storage)?;
-        let client = Arc::new(OssClient::new(
-            config.bucket().to_string(),
-            config.endpoint().to_string(),
-            config.region().to_string(),
-            config.prefix().to_string(),
-            config.credential_source(),
-            config.addressing_style(),
-        )?);
+        let client = Arc::new(OssClient::from_config(config)?);
         Ok(Self::new(
             client,
-            config.snapshot_image_storage(),
+            snapshot_image_storage,
             publish_compression,
         ))
     }
@@ -61,20 +46,27 @@ impl OssRepository {
             },
         }
     }
-}
 
-fn upload_artifact(key: &BlobKey) -> OssUploadArtifact {
-    match key {
-        BlobKey::Layer { role, .. } => match role {
-            LayerRole::Rootfs => OssUploadArtifact::RootfsLayer,
-            LayerRole::AttachedDrive => OssUploadArtifact::AttachedDriveLayer,
-            LayerRole::Memory => OssUploadArtifact::MemoryLayer,
-        },
-        BlobKey::Snapshot(_, SnapshotFile::VmState) => OssUploadArtifact::VmState,
-        BlobKey::Snapshot(_, SnapshotFile::FirecrackerManifest) => {
-            OssUploadArtifact::FirecrackerManifest
+    async fn put_object(
+        &self,
+        object_key: &str,
+        body: BlobBody<'_>,
+        artifact: &'static str,
+        skip_if_exists: bool,
+    ) -> RepositoryResult<()> {
+        if skip_if_exists {
+            let exists = self.client.exists(object_key).await.map_err(|error| {
+                RepositoryError::backend("check managed layer existence", error)
+            })?;
+            if exists {
+                return Ok(());
+            }
         }
-        BlobKey::Snapshot(_, SnapshotFile::StartupManifest) => OssUploadArtifact::StartupPack,
+        match body {
+            BlobBody::File(source) => self.client.put_file(object_key, source, artifact).await,
+            BlobBody::Bytes(bytes) => self.client.put_bytes(object_key, bytes, artifact).await,
+        }
+        .map_err(|error| RepositoryError::backend(format!("upload '{object_key}'"), error))
     }
 }
 
@@ -87,7 +79,34 @@ impl Repository for OssRepository {
     }
 
     fn managed_layers_repo_blob_url(&self) -> Option<String> {
-        Some(self.client.object_url(BlobKey::LAYERS_DIR))
+        Some(self.client.object_url(agentenv_domain::LAYERS_DIR))
+    }
+
+    async fn delete_managed_layers(&self, digests: &[String]) -> Vec<RepositoryResult<()>> {
+        let keys: Vec<String> = digests
+            .iter()
+            .map(|digest| BlobKey::Layer(digest.clone()).path())
+            .collect();
+        self.client
+            .delete_batch_once(&keys)
+            .await
+            .into_iter()
+            .zip(keys)
+            .map(|(result, key)| {
+                result.map_err(|error| RepositoryError::backend(format!("delete '{key}'"), error))
+            })
+            .collect()
+    }
+
+    async fn put_layer(
+        &self,
+        digest: &str,
+        body: BlobBody<'_>,
+        role: LayerRole,
+    ) -> RepositoryResult<()> {
+        let object_key = BlobKey::Layer(digest.to_owned()).path();
+        self.put_object(&object_key, body, role.metric_label(), true)
+            .await
     }
 
     /// Layers are keyed by digest, so concurrent writers of one layer write
@@ -98,20 +117,13 @@ impl Repository for OssRepository {
     /// large files.
     async fn put_blob(&self, key: &BlobKey, body: BlobBody<'_>) -> RepositoryResult<()> {
         let object_key = key.path();
-        if matches!(key, BlobKey::Layer { .. }) {
-            let exists = self.client.exists(&object_key).await.map_err(|error| {
-                RepositoryError::backend("check managed layer existence", error)
-            })?;
-            if exists {
-                return Ok(());
-            }
-        }
-        let artifact = upload_artifact(key);
-        match body {
-            BlobBody::File(source) => self.client.put_file(&object_key, source, artifact).await,
-            BlobBody::Bytes(bytes) => self.client.put_bytes(&object_key, bytes, artifact).await,
-        }
-        .map_err(|error| RepositoryError::backend(format!("upload '{object_key}'"), error))
+        self.put_object(
+            &object_key,
+            body,
+            key.metric_label(),
+            matches!(key, BlobKey::Layer(_)),
+        )
+        .await
     }
 
     fn locate_blob(&self, key: &BlobKey) -> RepositoryResult<BlobLocation> {
@@ -126,12 +138,28 @@ impl Repository for OssRepository {
             .map_err(|error| RepositoryError::backend(format!("check '{object_key}'"), error))
     }
 
-    async fn fetch_blob(&self, key: &BlobKey, destination: &Path) -> RepositoryResult<u64> {
+    async fn stat_blob(&self, key: &BlobKey) -> RepositoryResult<Option<u64>> {
         let object_key = key.path();
         self.client
-            .get_to_file(&object_key, destination)
+            .stat_size(&object_key)
             .await
-            .map_err(|error| RepositoryError::backend(format!("download '{object_key}'"), error))
+            .map_err(|error| RepositoryError::backend(format!("stat '{object_key}'"), error))
+    }
+
+    async fn fetch_blob(&self, key: &BlobKey, destination: &Path) -> RepositoryResult<u64> {
+        let object_key = key.path();
+        match self.client.get_to_file(&object_key, destination).await {
+            Ok(size) => Ok(size),
+            Err(error) if OssClient::is_not_found_error(&error) => {
+                Err(RepositoryError::ArtifactNotFound {
+                    artifact: format!("'{object_key}'"),
+                })
+            }
+            Err(error) => Err(RepositoryError::backend(
+                format!("download '{object_key}'"),
+                error,
+            )),
+        }
     }
 
     async fn read_blob(&self, key: &BlobKey) -> RepositoryResult<Vec<u8>> {
@@ -150,48 +178,20 @@ impl Repository for OssRepository {
         }
     }
 
+    async fn delete_blob(&self, key: &BlobKey) -> RepositoryResult<()> {
+        let object_key = key.path();
+        self.client
+            .delete(&object_key)
+            .await
+            .map_err(|error| RepositoryError::backend(format!("delete '{object_key}'"), error))
+    }
+
     async fn delete_snapshot_blobs(&self, id: &SnapshotId) -> RepositoryResult<()> {
-        let prefix = format!("{}/", BlobKey::snapshot_dir(id));
+        let prefix = format!("{}/", agentenv_domain::snapshot_dir(id));
         self.client
             .delete_prefix(&prefix)
             .await
             .map_err(|error| RepositoryError::backend(format!("delete '{prefix}'"), error))
-    }
-
-    async fn get_document(&self, key: DocumentKey) -> RepositoryResult<Option<Vec<u8>>> {
-        documents::get(&self.client, &key).await
-    }
-
-    async fn put_document(&self, key: DocumentKey, bytes: Vec<u8>) -> RepositoryResult<()> {
-        documents::put(&self.client, &key, bytes).await
-    }
-
-    async fn update_document(
-        &self,
-        key: DocumentKey,
-        update: DocumentUpdate,
-    ) -> RepositoryResult<Option<Vec<u8>>> {
-        documents::update(&self.client, &key, update).await
-    }
-
-    async fn delete_document(&self, key: DocumentKey) -> RepositoryResult<()> {
-        documents::delete(&self.client, &key).await
-    }
-
-    async fn list_documents(
-        &self,
-        collection: DocumentCollection,
-        after: Option<&str>,
-        limit: usize,
-    ) -> RepositoryResult<Vec<String>> {
-        documents::list(&self.client, collection, after, limit).await
-    }
-
-    async fn read_documents(
-        &self,
-        collection: DocumentCollection,
-    ) -> RepositoryResult<Vec<(String, Vec<u8>)>> {
-        documents::read_all(&self.client, collection).await
     }
 }
 
@@ -218,6 +218,7 @@ mod tests {
                 enabled: true,
                 algorithm: crate::cfg::OverlaybdCompressionAlgorithm::Zstd,
                 workers: 4,
+                precompress_local: false,
             },
         );
         let policy = repository.publish_policy();
@@ -231,5 +232,29 @@ mod tests {
             repository.managed_layers_repo_blob_url().as_deref(),
             Some("s3://bucket/prefix/managed-layers")
         );
+    }
+
+    #[test]
+    fn from_config_gives_the_client_the_configured_upload_concurrency() {
+        let config = OssBackendConfig {
+            endpoint: "https://oss.example.com".to_string(),
+            bucket: "bucket".to_string(),
+            prefix: None,
+            credential_process: None,
+            access_key_id: Some("ak".to_string()),
+            access_key_secret: Some("sk".to_string()),
+            security_token: None,
+            region: Some("region".to_string()),
+            addressing_style: None,
+            cache_max_size_gb: None,
+            upload_concurrency: Some(16),
+        };
+        let repository = OssRepository::from_config(
+            &config,
+            SnapshotImageStoragePolicy::ObjectStorage,
+            &SnapshotPublishCompressionConfig::default(),
+        )
+        .expect("oss repository");
+        assert_eq!(repository.client.upload_concurrency(), 16);
     }
 }

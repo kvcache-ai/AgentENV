@@ -102,7 +102,7 @@ impl MetadataStore for InMemoryMetadataStore {
         }
 
         let (tx, _) = watch::channel(Some(metadata.state));
-        inner.index_expiry(&metadata.id, metadata.expires_at);
+        inner.index_expiry(&metadata.id, metadata.eviction_deadline());
         inner.records.insert(
             metadata.id,
             SandboxRecord {
@@ -116,7 +116,7 @@ impl MetadataStore for InMemoryMetadataStore {
     async fn update(&self, metadata: SandboxMetadata) -> Result<()> {
         let new_state = metadata.state;
         let sandbox_id = metadata.id;
-        let new_expires_at = metadata.expires_at;
+        let new_deadline = metadata.eviction_deadline();
         let tx = {
             let mut inner = self.inner.write().await;
             let (previous, tx) = {
@@ -127,8 +127,8 @@ impl MetadataStore for InMemoryMetadataStore {
                 let previous = std::mem::replace(&mut record.metadata, metadata);
                 (previous, record.state_tx.clone())
             };
-            inner.deindex_expiry(&sandbox_id, previous.expires_at);
-            inner.index_expiry(&sandbox_id, new_expires_at);
+            inner.deindex_expiry(&sandbox_id, previous.eviction_deadline());
+            inner.index_expiry(&sandbox_id, new_deadline);
             tx
         };
         // Notify *after* releasing the write lock so watchers that immediately
@@ -160,8 +160,15 @@ impl MetadataStore for InMemoryMetadataStore {
                 });
             }
 
+            // The eviction deadline depends on the state.
+            let previous_deadline = record.metadata.eviction_deadline();
             record.metadata.state = new_state;
+            let current_deadline = record.metadata.eviction_deadline();
             let tx = record.state_tx.clone();
+            if previous_deadline != current_deadline {
+                inner.deindex_expiry(sandbox_id, previous_deadline);
+                inner.index_expiry(sandbox_id, current_deadline);
+            }
             (previous_state, tx)
         };
 
@@ -201,9 +208,11 @@ impl MetadataStore for InMemoryMetadataStore {
                 (previous, current, record.state_tx.clone())
             };
 
-            if previous.expires_at != current.expires_at {
-                inner.deindex_expiry(sandbox_id, previous.expires_at);
-                inner.index_expiry(sandbox_id, current.expires_at);
+            let (previous_deadline, current_deadline) =
+                (previous.eviction_deadline(), current.eviction_deadline());
+            if previous_deadline != current_deadline {
+                inner.deindex_expiry(sandbox_id, previous_deadline);
+                inner.index_expiry(sandbox_id, current_deadline);
             }
 
             let notification = (previous.state != current.state).then_some((tx, current.state));
@@ -232,7 +241,7 @@ impl MetadataStore for InMemoryMetadataStore {
             let mut inner = self.inner.write().await;
             let removed = inner.records.remove(sandbox_id);
             if let Some(record) = &removed {
-                inner.deindex_expiry(&record.metadata.id, record.metadata.expires_at);
+                inner.deindex_expiry(&record.metadata.id, record.metadata.eviction_deadline());
             }
             removed
         };

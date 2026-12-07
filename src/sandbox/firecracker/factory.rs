@@ -4,7 +4,7 @@
 //! reading configuration from the global [`ConfigManager`]. It also handles
 //! launches from committed snapshots and resumes from snapshot configs.
 
-use std::path::PathBuf;
+use std::path::Path;
 use std::sync::{Arc, RwLock};
 
 use anyhow::{Context, Result};
@@ -15,9 +15,9 @@ use super::sandbox::{FirecrackerPausedState, FirecrackerSandbox};
 use crate::cfg::ConfigManager;
 use crate::sandbox::backend::{PausedSandboxState, SandboxBackend, SandboxBackendFactory};
 use crate::sandbox::{
-    EnvdAccessToken, FreshSandboxBuildSpec, OverlaybdConfig, SandboxLaunchConfig, UblkConfig,
+    EnvdAccessToken, FreshSandboxBuildSpec, OverlaybdConfig, SandboxLaunchConfig,
 };
-use crate::snapshot::RunnableSnapshot;
+use crate::snapshot::{SnapshotHandle, SnapshotRecord};
 use crate::types::SandboxId;
 
 pub struct FirecrackerSandboxFactory {
@@ -79,31 +79,16 @@ impl SandboxBackendFactory for FirecrackerSandboxFactory {
         &self,
         build_spec: FreshSandboxBuildSpec,
         launch_config: SandboxLaunchConfig,
+        storage_root: &Path,
     ) -> Result<Box<dyn SandboxBackend>> {
         let user_image_config = OverlaybdConfig {
+            layers: build_spec.layers,
             image_config_path: build_spec.image_config_path,
             read_only: false,
             runtime_upper_mode: overlaybd::config::UpperMode::LogStructured,
         };
         let mut config =
             FirecrackerSandboxConfig::from_global_config_with_user_image(user_image_config)?;
-        let (rootfs_image_config_path, rootfs_read_only, runtime_upper_mode) = {
-            let rootfs_image_config = config
-                .common
-                .rootfs_image_config
-                .as_ref()
-                .context("fresh sandbox rootfs image config is missing")?;
-            (
-                rootfs_image_config.image_config_path.clone(),
-                rootfs_image_config.read_only,
-                rootfs_image_config.runtime_upper_mode,
-            )
-        };
-        config.common.ublk_config = Some(UblkConfig::overlaybd_with_runtime_upper_mode(
-            rootfs_image_config_path,
-            rootfs_read_only,
-            runtime_upper_mode,
-        ));
         config.vcpu_count = build_spec.resources.cpu_count;
         config.mem_size_mib = build_spec.resources.memory_mib;
         config.common.rootfs_virtual_size = if build_spec.resources.disk_size_mib == 0 {
@@ -139,28 +124,24 @@ impl SandboxBackendFactory for FirecrackerSandboxFactory {
         config.common.default_workdir = Some(build_spec.context.workdir.clone());
         config.common.default_user = build_spec.context.user.clone();
         let config = config.apply_launch_config(&launch_config);
-        let sandbox = FirecrackerSandbox::new_with_id(config, launch_config.sandbox_id)?;
+        let sandbox =
+            FirecrackerSandbox::new(config, launch_config.sandbox_id, Some(storage_root))?;
         Ok(Box::new(sandbox))
     }
 
     fn build_from_snapshot(
         &self,
-        snapshot: &RunnableSnapshot,
+        snapshot: &SnapshotRecord<Arc<SnapshotHandle>>,
         launch_config: SandboxLaunchConfig,
+        storage_root: &Path,
     ) -> Result<Box<dyn SandboxBackend>> {
-        let sandbox = FirecrackerSandbox::from_snapshot(snapshot, &launch_config)?;
+        let sandbox =
+            FirecrackerSandbox::from_snapshot(snapshot, &launch_config, Some(storage_root))?;
         Ok(Box::new(sandbox))
     }
 
-    fn decode_paused_state(
-        &self,
-        artifact_root: PathBuf,
-        state: Value,
-    ) -> Result<Arc<dyn PausedSandboxState>> {
-        Ok(Arc::new(FirecrackerPausedState::decode(
-            artifact_root,
-            state,
-        )?))
+    fn decode_paused_state(&self, state: Value) -> Result<Arc<dyn PausedSandboxState>> {
+        Ok(Arc::new(FirecrackerPausedState::decode(state)?))
     }
 
     fn build_from_paused_state(
@@ -168,14 +149,16 @@ impl SandboxBackendFactory for FirecrackerSandboxFactory {
         sandbox_id: SandboxId,
         state: &dyn PausedSandboxState,
         envd_access_token: Option<EnvdAccessToken>,
+        storage_root: &Path,
     ) -> Result<Box<dyn SandboxBackend>> {
         let paused_state = state
             .downcast_ref::<FirecrackerPausedState>()
             .context("The provided PausedSandboxState is not a Firecracker paused state")?;
-        let sandbox = FirecrackerSandbox::from_snapshot_config_with_override(
-            paused_state.snapshot_config().clone(),
+        let sandbox = FirecrackerSandbox::from_paused_state(
+            paused_state,
             sandbox_id,
             envd_access_token,
+            storage_root,
         )?;
         Ok(Box::new(sandbox))
     }
@@ -251,7 +234,12 @@ mod tests {
         let factory = FirecrackerSandboxFactory::new();
         let state: Arc<dyn PausedSandboxState> = Arc::new(WrongPausedState);
 
-        match factory.build_from_paused_state(SandboxId::new(), state.as_ref(), None) {
+        match factory.build_from_paused_state(
+            SandboxId::new(),
+            state.as_ref(),
+            None,
+            Path::new("/tmp/test-runtime"),
+        ) {
             Ok(_) => panic!("wrong snapshot type should fail"),
             Err(err) => assert!(err.to_string().contains("not a Firecracker paused state")),
         }

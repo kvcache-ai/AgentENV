@@ -10,12 +10,13 @@ use crate::io::virtual_file::{IoCtx, LocalBoxFuture};
 use anyhow::{bail, ensure, Context, Result};
 use async_trait::async_trait;
 use bytes::Bytes;
+use parking_lot::RwLock;
 use std::fmt;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::{Mutex, RwLock};
+use tokio::sync::Mutex;
 use tokio::time::{timeout_at, Instant};
 
 const REOPEN_TIMEOUT: Duration = Duration::from_secs(60);
@@ -135,8 +136,8 @@ impl SwitchFile {
         open_zfile(file, false, Some(&display), zfile_retries).await
     }
 
-    async fn current_file(&self) -> Result<Arc<dyn VirtualFile>> {
-        if let Some(file) = self.state.read().await.local_file.clone() {
+    fn current_file(&self) -> Result<Arc<dyn VirtualFile>> {
+        if let Some(file) = self.state.read().local_file.clone() {
             return Ok(file);
         }
         if let Some(file) = self.m_file.clone() {
@@ -145,17 +146,20 @@ impl SwitchFile {
         bail!("switch file has no active backing file")
     }
 
-    async fn is_current_file(&self, file: &Arc<dyn VirtualFile>) -> Result<bool> {
-        Ok(Arc::ptr_eq(&self.current_file().await?, file))
+    fn is_current_file(&self, file: &Arc<dyn VirtualFile>) -> Result<bool> {
+        Ok(Arc::ptr_eq(&self.current_file()?, file))
     }
 
     pub async fn filepath(&self) -> Option<String> {
         self.state
             .read()
-            .await
             .filepath
             .as_ref()
             .map(|path| path.to_string_lossy().into_owned())
+    }
+
+    pub(crate) async fn local_file(&self) -> Option<Arc<dyn VirtualFile>> {
+        self.state.read().local_file.clone()
     }
 
     /// Mark this switch file as a local file, all later IO will goto local.
@@ -168,7 +172,7 @@ impl SwitchFile {
         let local_size = Some(file.size().await?);
         // Publish the file and its successful pathname together. A failed
         // switch must not redirect a later reopen to the failed candidate.
-        *self.state.write().await = SwitchState {
+        *self.state.write() = SwitchState {
             local_file: Some(file),
             filepath: Some(path.to_path_buf()),
             direct_io,
@@ -177,7 +181,10 @@ impl SwitchFile {
         Ok(())
     }
 
-    async fn reopen_after_error(
+    /// Recover a read made through a backing-file snapshot from `local_file`.
+    /// The failed Arc identifies that snapshot even if another reader has
+    /// already published a replacement.
+    pub(crate) async fn reopen_after_error(
         &self,
         failed: &Arc<dyn VirtualFile>,
         error: anyhow::Error,
@@ -187,14 +194,14 @@ impl SwitchFile {
             return Err(error);
         }
         let (path, direct_io, expected_size) = {
-            let state = self.state.read().await;
+            let state = self.state.read();
             let (Some(_), Some(path)) = (&state.local_file, &state.filepath) else {
                 return Err(error);
             };
             (path.clone(), state.direct_io, state.local_size)
         };
         let deadline = *deadline.get_or_insert_with(|| Instant::now() + REOPEN_TIMEOUT);
-        if !self.is_current_file(failed).await? {
+        if !self.is_current_file(failed)? {
             return Ok(());
         }
         let mut next_attempt = match timeout_at(deadline, self.reopen_gate.clone().lock_owned())
@@ -206,7 +213,7 @@ impl SwitchFile {
         check_retry_deadline(Some(deadline))?;
         // Path/options only change with a new file generation under the gate.
         // Rechecking that generation validates the snapshot above as well.
-        if !self.is_current_file(failed).await? {
+        if !self.is_current_file(failed)? {
             return Ok(());
         }
         let mut last_error = error;
@@ -246,7 +253,7 @@ impl SwitchFile {
             next_attempt = gate;
             match opened {
                 Ok(file) => {
-                    self.state.write().await.local_file = Some(file);
+                    self.state.write().local_file = Some(file);
                     tracing::info!(path = %path.display(), "reopened disconnected lower");
                     return Ok(());
                 }
@@ -264,7 +271,7 @@ impl SwitchFile {
         let mut deadline = None;
         loop {
             check_retry_deadline(deadline)?;
-            let file = self.current_file().await?;
+            let file = self.current_file()?;
             match reader.read_bytes(file.as_ref(), offset, len).await {
                 Ok(bytes) => return Ok(bytes),
                 // Allocate the larger recovery future only on failure.
@@ -284,7 +291,7 @@ impl SwitchFile {
         let mut deadline = None;
         loop {
             check_retry_deadline(deadline)?;
-            let file = self.current_file().await?;
+            let file = self.current_file()?;
             match reader.read(file.as_ref(), offset, dst).await {
                 Ok(size) => return Ok(size),
                 Err(error) => {
@@ -307,7 +314,7 @@ fn not_found(error: &anyhow::Error) -> bool {
         .is_some_and(|error| error.kind() == io::ErrorKind::NotFound)
 }
 
-fn check_retry_deadline(deadline: Option<Instant>) -> Result<()> {
+pub(crate) fn check_retry_deadline(deadline: Option<Instant>) -> Result<()> {
     if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
         return Err(
             io::Error::new(io::ErrorKind::TimedOut, "lower read recovery timed out").into(),
@@ -336,6 +343,10 @@ pub async fn new_switch_file(
 
 #[async_trait]
 impl VirtualFile for SwitchFile {
+    fn as_any(&self) -> Option<&dyn std::any::Any> {
+        Some(self)
+    }
+
     async fn read_at(&self, offset: u64, len: usize) -> Result<Bytes> {
         self.read_bytes(DirectRead, offset, len).await
     }
@@ -345,66 +356,60 @@ impl VirtualFile for SwitchFile {
     }
 
     async fn write_at(&self, offset: u64, data: &[u8]) -> Result<usize> {
-        self.current_file().await?.write_at(offset, data).await
+        self.current_file()?.write_at(offset, data).await
     }
 
     async fn write_bytes_at(&self, offset: u64, data: Bytes) -> Result<usize> {
-        self.current_file()
-            .await?
-            .write_bytes_at(offset, data)
-            .await
+        self.current_file()?.write_bytes_at(offset, data).await
     }
 
     async fn size(&self) -> Result<u64> {
         // Local lowers are immutable. In particular, restack must not fstat
         // the disconnected handle before the first read can reopen it.
-        if let Some(size) = self.state.read().await.local_size {
+        if let Some(size) = self.state.read().local_size {
             return Ok(size);
         }
-        self.current_file().await?.size().await
+        self.current_file()?.size().await
     }
 
     async fn truncate(&self, size: u64) -> Result<()> {
-        self.current_file().await?.truncate(size).await
+        self.current_file()?.truncate(size).await
     }
 
     async fn sync(&self) -> Result<()> {
-        self.current_file().await?.sync().await
+        self.current_file()?.sync().await
     }
 
     async fn seek_data(&self, offset: u64) -> Result<Option<u64>> {
-        self.current_file().await?.seek_data(offset).await
+        self.current_file()?.seek_data(offset).await
     }
 
     async fn seek_hole(&self, offset: u64) -> Result<Option<u64>> {
-        self.current_file().await?.seek_hole(offset).await
+        self.current_file()?.seek_hole(offset).await
     }
 
     async fn evict_range(&self, offset: u64, len: u64) -> Result<()> {
-        self.current_file().await?.evict_range(offset, len).await
+        self.current_file()?.evict_range(offset, len).await
     }
 
     async fn evict_all(&self) -> Result<()> {
-        self.current_file().await?.evict_all().await
+        self.current_file()?.evict_all().await
     }
 
     async fn fgetxattr(&self, name: &str) -> Result<Vec<u8>> {
-        self.current_file().await?.fgetxattr(name).await
+        self.current_file()?.fgetxattr(name).await
     }
 
     async fn flistxattr(&self) -> Result<Vec<String>> {
-        self.current_file().await?.flistxattr().await
+        self.current_file()?.flistxattr().await
     }
 
     async fn fsetxattr(&self, name: &str, value: &[u8], flags: i32) -> Result<()> {
-        self.current_file()
-            .await?
-            .fsetxattr(name, value, flags)
-            .await
+        self.current_file()?.fsetxattr(name, value, flags).await
     }
 
     async fn fremovexattr(&self, name: &str) -> Result<()> {
-        self.current_file().await?.fremovexattr(name).await
+        self.current_file()?.fremovexattr(name).await
     }
 
     #[cfg(feature = "io-uring")]
@@ -435,7 +440,7 @@ impl VirtualFile for SwitchFile {
         data: &'a [u8],
     ) -> LocalBoxFuture<'a, Result<usize>> {
         Box::pin(async move {
-            let file = self.current_file().await?;
+            let file = self.current_file()?;
             file.write_at_with_ctx(ctx, offset, data).await
         })
     }
@@ -448,7 +453,7 @@ impl VirtualFile for SwitchFile {
         data: Bytes,
     ) -> LocalBoxFuture<'a, Result<usize>> {
         Box::pin(async move {
-            let file = self.current_file().await?;
+            let file = self.current_file()?;
             file.write_bytes_at_with_ctx(ctx, offset, data).await
         })
     }
@@ -832,10 +837,10 @@ pub(crate) mod tests {
             );
             // A second disconnection exercises the into-buffer entry point.
             let failed = Arc::new(SeverableFile {
-                inner: switch.current_file().await?,
+                inner: switch.current_file()?,
                 errno: AtomicI32::new(libc::ESTALE),
             });
-            switch.state.write().await.local_file = Some(failed);
+            switch.state.write().local_file = Some(failed);
             let mut dst = vec![0; 4096];
             assert_eq!(switch.read_at_into(24576, &mut dst).await?, dst.len());
             assert_eq!(dst, data[24576..28672]);
@@ -851,7 +856,7 @@ pub(crate) mod tests {
         let data = sample_bytes(0x55, 8192);
         std::fs::write(&path, &data)?;
         let (switch, old) = severable_local(&path).await?;
-        let before = switch.current_file().await?;
+        let before = switch.current_file()?;
         std::fs::rename(&path, &hidden)?;
         old.errno.store(libc::ENOTCONN, Ordering::SeqCst);
         let restore_path = async {
@@ -861,7 +866,7 @@ pub(crate) mod tests {
         let (read, restored) = tokio::join!(switch.read_at(4096, 4096), restore_path);
         restored?;
         assert_eq!(read?.as_ref(), &data[4096..]);
-        assert!(!Arc::ptr_eq(&before, &switch.current_file().await?));
+        assert!(!Arc::ptr_eq(&before, &switch.current_file()?));
         old.errno.store(0, Ordering::SeqCst);
         assert_eq!(before.read_at(0, 4096).await?.as_ref(), &data[..4096]);
         Ok(())
@@ -873,7 +878,7 @@ pub(crate) mod tests {
         let path = dir.path().join("lower");
         std::fs::write(&path, sample_bytes(0x44, 8192))?;
         let (switch, old) = severable_local(&path).await?;
-        let failed = switch.current_file().await?;
+        let failed = switch.current_file()?;
         old.errno.store(libc::ENOTCONN, Ordering::SeqCst);
         let generations = futures_util::future::join_all((0..8).map(|_| async {
             switch
@@ -883,10 +888,10 @@ pub(crate) mod tests {
                     &mut None,
                 )
                 .await?;
-            switch.current_file().await
+            switch.current_file()
         }))
         .await;
-        let current = switch.current_file().await?;
+        let current = switch.current_file()?;
         for generation in generations {
             assert!(Arc::ptr_eq(&current, &generation?));
         }
@@ -902,7 +907,7 @@ pub(crate) mod tests {
             deadline.is_some(),
             "late failures must start the same retry budget"
         );
-        assert!(Arc::ptr_eq(&current, &switch.current_file().await?));
+        assert!(Arc::ptr_eq(&current, &switch.current_file()?));
         let expired_at = Instant::now() - Duration::from_secs(1);
         let mut expired = Some(expired_at);
         switch
@@ -924,7 +929,7 @@ pub(crate) mod tests {
         let path = dir.path().join("lower");
         std::fs::write(&path, sample_bytes(0x22, 8192))?;
         let (switch, old) = severable_local(&path).await?;
-        let before = switch.current_file().await?;
+        let before = switch.current_file()?;
         for errno in [libc::EIO, libc::ENOENT, libc::EACCES] {
             old.errno.store(errno, Ordering::SeqCst);
             let error = switch.read_at(4096, 512).await.unwrap_err();
@@ -932,7 +937,7 @@ pub(crate) mod tests {
                 error.downcast_ref::<io::Error>().unwrap().raw_os_error(),
                 Some(errno)
             );
-            assert!(Arc::ptr_eq(&before, &switch.current_file().await?));
+            assert!(Arc::ptr_eq(&before, &switch.current_file()?));
         }
         let replacement = dir.path().join("other");
         std::fs::write(&replacement, sample_bytes(0x33, 16384))?;
@@ -944,7 +949,7 @@ pub(crate) mod tests {
             .unwrap_err()
             .to_string()
             .contains("changed size"));
-        assert!(Arc::ptr_eq(&before, &switch.current_file().await?));
+        assert!(Arc::ptr_eq(&before, &switch.current_file()?));
         Ok(())
     }
 
@@ -973,7 +978,7 @@ pub(crate) mod tests {
         let path = dir.path().join("lower");
         std::fs::write(&path, sample_bytes(0x77, 8192))?;
         let (switch, old) = severable_local(&path).await?;
-        let failed = switch.current_file().await?;
+        let failed = switch.current_file()?;
         old.errno.store(libc::ENOTCONN, Ordering::SeqCst);
         std::fs::rename(&path, dir.path().join("hidden"))?;
         let mut deadline = Some(Instant::now() + Duration::from_millis(30));
@@ -986,7 +991,7 @@ pub(crate) mod tests {
             .await
             .unwrap_err();
         assert!(error.to_string().contains("timed out"));
-        assert!(Arc::ptr_eq(&failed, &switch.current_file().await?));
+        assert!(Arc::ptr_eq(&failed, &switch.current_file()?));
         let _gate = switch.reopen_gate.lock().await;
         let mut deadline = Some(Instant::now() + Duration::from_millis(20));
         let error = switch
@@ -1008,7 +1013,7 @@ pub(crate) mod tests {
         let data = sample_bytes(0x38, 8192);
         std::fs::write(&path, &data)?;
         let (switch, old) = severable_local(&path).await?;
-        let failed = switch.current_file().await?;
+        let failed = switch.current_file()?;
         old.errno.store(libc::ENOTCONN, Ordering::SeqCst);
         let count_fds = || -> Result<usize> {
             Ok(std::fs::read_dir("/proc/self/fd")?
@@ -1063,7 +1068,7 @@ pub(crate) mod tests {
             assert!(error.to_string().contains("timed out"));
         }
         assert!(switch.reopen_gate.try_lock().is_err());
-        assert!(Arc::ptr_eq(&failed, &switch.current_file().await?));
+        assert!(Arc::ptr_eq(&failed, &switch.current_file()?));
 
         let followers = futures_util::future::join_all((0..4).map(|_| async {
             switch
@@ -1089,11 +1094,11 @@ pub(crate) mod tests {
         assert_eq!(count_fds()?, original_fds);
         // The real candidate completed successfully, but its abandoned caller
         // cannot publish it. A fresh read must still recover the old handle.
-        assert!(Arc::ptr_eq(&failed, &switch.current_file().await?));
+        assert!(Arc::ptr_eq(&failed, &switch.current_file()?));
         let bytes =
             tokio::time::timeout(Duration::from_secs(2), switch.read_at(4096, 4096)).await??;
         assert_eq!(bytes.as_ref(), &data[4096..]);
-        assert!(!Arc::ptr_eq(&failed, &switch.current_file().await?));
+        assert!(!Arc::ptr_eq(&failed, &switch.current_file()?));
         Ok(())
     }
 
@@ -1128,7 +1133,7 @@ pub(crate) mod tests {
             let path = dir.path().join("lower");
             std::fs::write(&path, sample_bytes(0x57, 8192))?;
             let (switch, old) = severable_local(&path).await?;
-            let failed = switch.current_file().await?;
+            let failed = switch.current_file()?;
             old.errno.store(libc::ENOTCONN, Ordering::SeqCst);
 
             let mut releases = Vec::new();
@@ -1162,7 +1167,7 @@ pub(crate) mod tests {
             // unnecessary open would block its tar probe and retain the gate.
             drop(releases.pop());
             drop(tokio::time::timeout(Duration::from_secs(2), switch.reopen_gate.lock()).await?);
-            assert!(Arc::ptr_eq(&failed, &switch.current_file().await?));
+            assert!(Arc::ptr_eq(&failed, &switch.current_file()?));
             Ok(())
         })
     }
@@ -1176,10 +1181,10 @@ pub(crate) mod tests {
         std::fs::write(&path, &data)?;
         let switch = SwitchFile::open_local(&path, true).await?;
         let failed = Arc::new(SeverableFile {
-            inner: switch.current_file().await?,
+            inner: switch.current_file()?,
             errno: AtomicI32::new(libc::ENOTCONN),
         });
-        switch.state.write().await.local_file = Some(failed.clone());
+        switch.state.write().local_file = Some(failed.clone());
         assert_eq!(switch.read_at(4096, 4096).await?.as_ref(), &data[4096..]);
         let mut descriptors = 0;
         for entry in std::fs::read_dir("/proc/self/fd")? {
@@ -1238,10 +1243,10 @@ pub(crate) mod tests {
                         &data[4096..8192]
                     );
                     let failed = Arc::new(SeverableFile {
-                        inner: switch.current_file().await?,
+                        inner: switch.current_file()?,
                         errno: AtomicI32::new(libc::ESTALE),
                     });
-                    switch.state.write().await.local_file = Some(failed);
+                    switch.state.write().local_file = Some(failed);
                     let mut dst = vec![0; 4096];
                     assert_eq!(
                         switch

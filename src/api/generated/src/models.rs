@@ -181,6 +181,12 @@ pub struct SandboxesSandboxIdPausePostPathParams {
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, validator::Validate)]
 #[cfg_attr(feature = "conversion", derive(frunk::LabelledGeneric))]
+pub struct SandboxesSandboxIdPausedRetentionPutPathParams {
+    pub sandbox_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, validator::Validate)]
+#[cfg_attr(feature = "conversion", derive(frunk::LabelledGeneric))]
 pub struct SandboxesSandboxIdRefreshesPostPathParams {
     pub sandbox_id: String,
 }
@@ -306,7 +312,22 @@ pub struct SnapshotsSnapshotIdDeletePathParams {
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, validator::Validate)]
 #[cfg_attr(feature = "conversion", derive(frunk::LabelledGeneric))]
+pub struct SnapshotsSnapshotIdDeleteQueryParams {
+    /// Optional hint declaring the snapshot's storage type, used only as an optimization. Behavior is undefined if the given type differs from the snapshot's actual type.
+    #[serde(rename = "type")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub r#type: Option<models::SnapshotType>,
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, validator::Validate)]
+#[cfg_attr(feature = "conversion", derive(frunk::LabelledGeneric))]
 pub struct SnapshotsSnapshotIdGetPathParams {
+    pub snapshot_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, validator::Validate)]
+#[cfg_attr(feature = "conversion", derive(frunk::LabelledGeneric))]
+pub struct SnapshotsSnapshotIdPromotePostPathParams {
     pub snapshot_id: String,
 }
 
@@ -397,6 +418,15 @@ pub struct TemplatesTemplateIdBuildsBuildIdStatusGetQueryParams {
 #[cfg_attr(feature = "conversion", derive(frunk::LabelledGeneric))]
 pub struct TemplatesTemplateIdDeletePathParams {
     pub template_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, validator::Validate)]
+#[cfg_attr(feature = "conversion", derive(frunk::LabelledGeneric))]
+pub struct TemplatesTemplateIdDeleteQueryParams {
+    /// Optional hint declaring the snapshot's storage type, used only as an optimization. Behavior is undefined if the given type differs from the snapshot's actual type.
+    #[serde(rename = "type")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub r#type: Option<models::SnapshotType>,
 }
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, validator::Validate)]
@@ -2930,6 +2960,14 @@ pub struct ListedSandbox {
     #[validate(custom(function = "check_xss_string"))]
     pub envd_version: String,
 
+    /// Seconds the sandbox may stay paused and unused before it is deleted. Null when no retention is set.
+    #[serde(rename = "pausedRetentionSeconds")]
+    pub paused_retention_seconds: Nullable<i64>,
+
+    /// When the paused sandbox will be deleted. Null while the sandbox is not paused. For a paused sandbox it is the earlier of the paused retention deadline and, when the timeout action is kill (autoPause false), the timeout deadline (endAt); null when neither applies.
+    #[serde(rename = "expiresAt")]
+    pub expires_at: Nullable<chrono::DateTime<chrono::Utc>>,
+
     #[serde(rename = "volumeMounts")]
     #[validate(nested)]
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -2949,6 +2987,8 @@ impl ListedSandbox {
         disk_size_mb: u32,
         state: models::SandboxState,
         envd_version: String,
+        paused_retention_seconds: Nullable<i64>,
+        expires_at: Nullable<chrono::DateTime<chrono::Utc>>,
     ) -> ListedSandbox {
         ListedSandbox {
             template_id,
@@ -2963,6 +3003,8 @@ impl ListedSandbox {
             metadata: None,
             state,
             envd_version,
+            paused_retention_seconds,
+            expires_at,
             volume_mounts: None,
         }
     }
@@ -2997,6 +3039,14 @@ impl std::fmt::Display for ListedSandbox {
             // Skipping state in query parameter serialization
             Some("envdVersion".to_string()),
             Some(self.envd_version.to_string()),
+            Some("pausedRetentionSeconds".to_string()),
+            Some(
+                self.paused_retention_seconds
+                    .as_ref()
+                    .map_or("null".to_string(), |x| x.to_string()),
+            ),
+            // Skipping expiresAt in query parameter serialization
+
             // Skipping volumeMounts in query parameter serialization
         ];
 
@@ -3031,6 +3081,8 @@ impl std::str::FromStr for ListedSandbox {
             pub metadata: Vec<std::collections::HashMap<String, String>>,
             pub state: Vec<models::SandboxState>,
             pub envd_version: Vec<String>,
+            pub paused_retention_seconds: Vec<i64>,
+            pub expires_at: Vec<chrono::DateTime<chrono::Utc>>,
             pub volume_mounts: Vec<Vec<models::SandboxVolumeMount>>,
         }
 
@@ -3106,6 +3158,14 @@ impl std::str::FromStr for ListedSandbox {
                     "envdVersion" => intermediate_rep.envd_version.push(
                         <String as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
                     ),
+                    "pausedRetentionSeconds" => return std::result::Result::Err(
+                        "Parsing a nullable type in this style is not supported in ListedSandbox"
+                            .to_string(),
+                    ),
+                    "expiresAt" => return std::result::Result::Err(
+                        "Parsing a nullable type in this style is not supported in ListedSandbox"
+                            .to_string(),
+                    ),
                     "volumeMounts" => {
                         return std::result::Result::Err(
                             "Parsing a container in this style is not supported in ListedSandbox"
@@ -3178,6 +3238,12 @@ impl std::str::FromStr for ListedSandbox {
                 .into_iter()
                 .next()
                 .ok_or_else(|| "envdVersion missing in ListedSandbox".to_string())?,
+            paused_retention_seconds: std::result::Result::Err(
+                "Nullable types not supported in ListedSandbox".to_string(),
+            )?,
+            expires_at: std::result::Result::Err(
+                "Nullable types not supported in ListedSandbox".to_string(),
+            )?,
             volume_mounts: intermediate_rep.volume_mounts.into_iter().next(),
         })
     }
@@ -3719,6 +3785,14 @@ pub struct NewColdSandbox {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub auto_resume: Option<models::SandboxAutoResumeConfig>,
 
+    /// Seconds a paused sandbox may stay unused before it is deleted, from 1 hour to 100 years. The clock restarts every time the sandbox is paused. Null means the sandbox is never deleted automatically for being paused.
+    #[serde(rename = "pausedRetentionSeconds")]
+    #[validate(range(min = 3600u64, max = 3153600000u64))]
+    #[serde(deserialize_with = "deserialize_optional_nullable")]
+    #[serde(default = "default_optional_nullable")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub paused_retention_seconds: Option<Nullable<u64>>,
+
     /// Secure all system communication with sandbox
     #[serde(rename = "secure")]
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -3794,6 +3868,7 @@ impl NewColdSandbox {
             timeout: Some(15),
             auto_pause: Some(true),
             auto_resume: None,
+            paused_retention_seconds: None,
             secure: None,
             allow_internet_access: None,
             network: None,
@@ -3825,6 +3900,17 @@ impl std::fmt::Display for NewColdSandbox {
                 .as_ref()
                 .map(|auto_pause| ["autoPause".to_string(), auto_pause.to_string()].join(",")),
             // Skipping autoResume in query parameter serialization
+            self.paused_retention_seconds
+                .as_ref()
+                .map(|paused_retention_seconds| {
+                    [
+                        "pausedRetentionSeconds".to_string(),
+                        paused_retention_seconds
+                            .as_ref()
+                            .map_or("null".to_string(), |x| x.to_string()),
+                    ]
+                    .join(",")
+                }),
             self.secure
                 .as_ref()
                 .map(|secure| ["secure".to_string(), secure.to_string()].join(",")),
@@ -3885,6 +3971,7 @@ impl std::str::FromStr for NewColdSandbox {
             pub timeout: Vec<u32>,
             pub auto_pause: Vec<bool>,
             pub auto_resume: Vec<models::SandboxAutoResumeConfig>,
+            pub paused_retention_seconds: Vec<u64>,
             pub secure: Vec<bool>,
             pub allow_internet_access: Vec<bool>,
             pub network: Vec<models::SandboxNetworkConfig>,
@@ -3935,6 +4022,10 @@ impl std::str::FromStr for NewColdSandbox {
                     "autoResume" => intermediate_rep.auto_resume.push(
                         <models::SandboxAutoResumeConfig as std::str::FromStr>::from_str(val)
                             .map_err(|x| x.to_string())?,
+                    ),
+                    "pausedRetentionSeconds" => return std::result::Result::Err(
+                        "Parsing a nullable type in this style is not supported in NewColdSandbox"
+                            .to_string(),
                     ),
                     #[allow(clippy::redundant_clone)]
                     "secure" => intermediate_rep.secure.push(
@@ -4017,6 +4108,9 @@ impl std::str::FromStr for NewColdSandbox {
             timeout: intermediate_rep.timeout.into_iter().next(),
             auto_pause: intermediate_rep.auto_pause.into_iter().next(),
             auto_resume: intermediate_rep.auto_resume.into_iter().next(),
+            paused_retention_seconds: std::result::Result::Err(
+                "Nullable types not supported in NewColdSandbox".to_string(),
+            )?,
             secure: intermediate_rep.secure.into_iter().next(),
             allow_internet_access: intermediate_rep.allow_internet_access.into_iter().next(),
             network: intermediate_rep.network.into_iter().next(),
@@ -4078,7 +4172,7 @@ impl std::convert::TryFrom<HeaderValue> for header::IntoHeaderValue<NewColdSandb
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, validator::Validate)]
 #[cfg_attr(feature = "conversion", derive(frunk::LabelledGeneric))]
 pub struct NewSandbox {
-    /// Identifier of the required template/snapshot. Use POST /sandboxes-cold to create a sandbox directly from an external OCI image.
+    /// Identifier of the required Distributed template/snapshot. Local snapshots must be promoted first. Use POST /sandboxes-cold to create a sandbox directly from an external OCI image.
     #[serde(rename = "templateID")]
     #[validate(custom(function = "check_xss_string"))]
     pub template_id: String,
@@ -4098,6 +4192,14 @@ pub struct NewSandbox {
     #[validate(nested)]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub auto_resume: Option<models::SandboxAutoResumeConfig>,
+
+    /// Seconds a paused sandbox may stay unused before it is deleted, from 1 hour to 100 years. The clock restarts every time the sandbox is paused. Null means the sandbox is never deleted automatically for being paused.
+    #[serde(rename = "pausedRetentionSeconds")]
+    #[validate(range(min = 3600u64, max = 3153600000u64))]
+    #[serde(deserialize_with = "deserialize_optional_nullable")]
+    #[serde(default = "default_optional_nullable")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub paused_retention_seconds: Option<Nullable<u64>>,
 
     /// Secure all system communication with sandbox
     #[serde(rename = "secure")]
@@ -4152,6 +4254,7 @@ impl NewSandbox {
             timeout: Some(15),
             auto_pause: Some(true),
             auto_resume: None,
+            paused_retention_seconds: None,
             secure: None,
             allow_internet_access: None,
             network: None,
@@ -4179,6 +4282,17 @@ impl std::fmt::Display for NewSandbox {
                 .as_ref()
                 .map(|auto_pause| ["autoPause".to_string(), auto_pause.to_string()].join(",")),
             // Skipping autoResume in query parameter serialization
+            self.paused_retention_seconds
+                .as_ref()
+                .map(|paused_retention_seconds| {
+                    [
+                        "pausedRetentionSeconds".to_string(),
+                        paused_retention_seconds
+                            .as_ref()
+                            .map_or("null".to_string(), |x| x.to_string()),
+                    ]
+                    .join(",")
+                }),
             self.secure
                 .as_ref()
                 .map(|secure| ["secure".to_string(), secure.to_string()].join(",")),
@@ -4229,6 +4343,7 @@ impl std::str::FromStr for NewSandbox {
             pub timeout: Vec<u32>,
             pub auto_pause: Vec<bool>,
             pub auto_resume: Vec<models::SandboxAutoResumeConfig>,
+            pub paused_retention_seconds: Vec<u64>,
             pub secure: Vec<bool>,
             pub allow_internet_access: Vec<bool>,
             pub network: Vec<models::SandboxNetworkConfig>,
@@ -4276,6 +4391,12 @@ impl std::str::FromStr for NewSandbox {
                         <models::SandboxAutoResumeConfig as std::str::FromStr>::from_str(val)
                             .map_err(|x| x.to_string())?,
                     ),
+                    "pausedRetentionSeconds" => {
+                        return std::result::Result::Err(
+                            "Parsing a nullable type in this style is not supported in NewSandbox"
+                                .to_string(),
+                        );
+                    }
                     #[allow(clippy::redundant_clone)]
                     "secure" => intermediate_rep.secure.push(
                         <bool as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
@@ -4341,6 +4462,9 @@ impl std::str::FromStr for NewSandbox {
             timeout: intermediate_rep.timeout.into_iter().next(),
             auto_pause: intermediate_rep.auto_pause.into_iter().next(),
             auto_resume: intermediate_rep.auto_resume.into_iter().next(),
+            paused_retention_seconds: std::result::Result::Err(
+                "Nullable types not supported in NewSandbox".to_string(),
+            )?,
             secure: intermediate_rep.secure.into_iter().next(),
             allow_internet_access: intermediate_rep.allow_internet_access.into_iter().next(),
             network: intermediate_rep.network.into_iter().next(),
@@ -4422,6 +4546,14 @@ pub struct NewSandboxV2 {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub auto_resume: Option<models::SandboxAutoResumeConfig>,
 
+    /// Seconds a paused sandbox may stay unused before it is deleted, from 1 hour to 100 years. The clock restarts every time the sandbox is paused. Null means the sandbox is never deleted automatically for being paused.
+    #[serde(rename = "pausedRetentionSeconds")]
+    #[validate(range(min = 3600u64, max = 3153600000u64))]
+    #[serde(deserialize_with = "deserialize_optional_nullable")]
+    #[serde(default = "default_optional_nullable")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub paused_retention_seconds: Option<Nullable<u64>>,
+
     /// Allow sandbox to access the internet. When set to false, it behaves the same as specifying denyOut to 0.0.0.0/0 in the network config.
     #[serde(rename = "allow_internet_access")]
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -4476,6 +4608,7 @@ impl NewSandboxV2 {
             timeout: Some(300),
             auto_pause: Some(true),
             auto_resume: None,
+            paused_retention_seconds: None,
             allow_internet_access: None,
             network: None,
             metadata: None,
@@ -4503,6 +4636,17 @@ impl std::fmt::Display for NewSandboxV2 {
                 .as_ref()
                 .map(|auto_pause| ["autoPause".to_string(), auto_pause.to_string()].join(",")),
             // Skipping autoResume in query parameter serialization
+            self.paused_retention_seconds
+                .as_ref()
+                .map(|paused_retention_seconds| {
+                    [
+                        "pausedRetentionSeconds".to_string(),
+                        paused_retention_seconds
+                            .as_ref()
+                            .map_or("null".to_string(), |x| x.to_string()),
+                    ]
+                    .join(",")
+                }),
             self.allow_internet_access
                 .as_ref()
                 .map(|allow_internet_access| {
@@ -4552,6 +4696,7 @@ impl std::str::FromStr for NewSandboxV2 {
             pub timeout: Vec<u32>,
             pub auto_pause: Vec<bool>,
             pub auto_resume: Vec<models::SandboxAutoResumeConfig>,
+            pub paused_retention_seconds: Vec<u64>,
             pub allow_internet_access: Vec<bool>,
             pub network: Vec<models::SandboxNetworkConfig>,
             pub metadata: Vec<std::collections::HashMap<String, String>>,
@@ -4598,6 +4743,10 @@ impl std::str::FromStr for NewSandboxV2 {
                     "autoResume" => intermediate_rep.auto_resume.push(
                         <models::SandboxAutoResumeConfig as std::str::FromStr>::from_str(val)
                             .map_err(|x| x.to_string())?,
+                    ),
+                    "pausedRetentionSeconds" => return std::result::Result::Err(
+                        "Parsing a nullable type in this style is not supported in NewSandboxV2"
+                            .to_string(),
                     ),
                     #[allow(clippy::redundant_clone)]
                     "allow_internet_access" => intermediate_rep.allow_internet_access.push(
@@ -4666,6 +4815,9 @@ impl std::str::FromStr for NewSandboxV2 {
             timeout: intermediate_rep.timeout.into_iter().next(),
             auto_pause: intermediate_rep.auto_pause.into_iter().next(),
             auto_resume: intermediate_rep.auto_resume.into_iter().next(),
+            paused_retention_seconds: std::result::Result::Err(
+                "Nullable types not supported in NewSandboxV2".to_string(),
+            )?,
             allow_internet_access: intermediate_rep.allow_internet_access.into_iter().next(),
             network: intermediate_rep.network.into_iter().next(),
             metadata: intermediate_rep.metadata.into_iter().next(),
@@ -7022,6 +7174,14 @@ pub struct SandboxDetail {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub lifecycle: Option<models::SandboxLifecycle>,
 
+    /// Seconds the sandbox may stay paused and unused before it is deleted. Null when no retention is set.
+    #[serde(rename = "pausedRetentionSeconds")]
+    pub paused_retention_seconds: Nullable<i64>,
+
+    /// When the paused sandbox will be deleted. Null while the sandbox is not paused. For a paused sandbox it is the earlier of the paused retention deadline and, when the timeout action is kill (autoPause false), the timeout deadline (endAt); null when neither applies.
+    #[serde(rename = "expiresAt")]
+    pub expires_at: Nullable<chrono::DateTime<chrono::Utc>>,
+
     #[serde(rename = "volumeMounts")]
     #[validate(nested)]
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -7041,6 +7201,8 @@ impl SandboxDetail {
         memory_mb: u32,
         disk_size_mb: u32,
         state: models::SandboxState,
+        paused_retention_seconds: Nullable<i64>,
+        expires_at: Nullable<chrono::DateTime<chrono::Utc>>,
     ) -> SandboxDetail {
         SandboxDetail {
             template_id,
@@ -7060,6 +7222,8 @@ impl SandboxDetail {
             state,
             network: None,
             lifecycle: None,
+            paused_retention_seconds,
+            expires_at,
             volume_mounts: None,
         }
     }
@@ -7121,6 +7285,13 @@ impl std::fmt::Display for SandboxDetail {
             // Skipping network in query parameter serialization
 
             // Skipping lifecycle in query parameter serialization
+            Some("pausedRetentionSeconds".to_string()),
+            Some(
+                self.paused_retention_seconds
+                    .as_ref()
+                    .map_or("null".to_string(), |x| x.to_string()),
+            ),
+            // Skipping expiresAt in query parameter serialization
 
             // Skipping volumeMounts in query parameter serialization
         ];
@@ -7161,6 +7332,8 @@ impl std::str::FromStr for SandboxDetail {
             pub state: Vec<models::SandboxState>,
             pub network: Vec<models::SandboxNetworkConfig>,
             pub lifecycle: Vec<models::SandboxLifecycle>,
+            pub paused_retention_seconds: Vec<i64>,
+            pub expires_at: Vec<chrono::DateTime<chrono::Utc>>,
             pub volume_mounts: Vec<Vec<models::SandboxVolumeMount>>,
         }
 
@@ -7258,6 +7431,14 @@ impl std::str::FromStr for SandboxDetail {
                         <models::SandboxLifecycle as std::str::FromStr>::from_str(val)
                             .map_err(|x| x.to_string())?,
                     ),
+                    "pausedRetentionSeconds" => return std::result::Result::Err(
+                        "Parsing a nullable type in this style is not supported in SandboxDetail"
+                            .to_string(),
+                    ),
+                    "expiresAt" => return std::result::Result::Err(
+                        "Parsing a nullable type in this style is not supported in SandboxDetail"
+                            .to_string(),
+                    ),
                     "volumeMounts" => {
                         return std::result::Result::Err(
                             "Parsing a container in this style is not supported in SandboxDetail"
@@ -7339,6 +7520,12 @@ impl std::str::FromStr for SandboxDetail {
                 .ok_or_else(|| "state missing in SandboxDetail".to_string())?,
             network: intermediate_rep.network.into_iter().next(),
             lifecycle: intermediate_rep.lifecycle.into_iter().next(),
+            paused_retention_seconds: std::result::Result::Err(
+                "Nullable types not supported in SandboxDetail".to_string(),
+            )?,
+            expires_at: std::result::Result::Err(
+                "Nullable types not supported in SandboxDetail".to_string(),
+            )?,
             volume_mounts: intermediate_rep.volume_mounts.into_iter().next(),
         })
     }
@@ -8868,6 +9055,257 @@ impl std::str::FromStr for SandboxOnTimeout {
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, validator::Validate)]
 #[cfg_attr(feature = "conversion", derive(frunk::LabelledGeneric))]
+pub struct SandboxPausedRetentionRequest {
+    /// Seconds a paused sandbox may stay unused before it is deleted, from 1 hour to 100 years. The clock restarts every time the sandbox is paused. Null means the sandbox is never deleted automatically for being paused.
+    #[serde(rename = "pausedRetentionSeconds")]
+    #[validate(range(min = 3600u64, max = 3153600000u64))]
+    pub paused_retention_seconds: Nullable<u64>,
+}
+
+impl SandboxPausedRetentionRequest {
+    #[allow(clippy::new_without_default, clippy::too_many_arguments)]
+    pub fn new(paused_retention_seconds: Nullable<u64>) -> SandboxPausedRetentionRequest {
+        SandboxPausedRetentionRequest {
+            paused_retention_seconds,
+        }
+    }
+}
+
+/// Converts the SandboxPausedRetentionRequest value to the Query Parameters representation (style=form, explode=false)
+/// specified in https://swagger.io/docs/specification/serialization/
+/// Should be implemented in a serde serializer
+impl std::fmt::Display for SandboxPausedRetentionRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let params: Vec<Option<String>> = vec![
+            Some("pausedRetentionSeconds".to_string()),
+            Some(
+                self.paused_retention_seconds
+                    .as_ref()
+                    .map_or("null".to_string(), |x| x.to_string()),
+            ),
+        ];
+
+        write!(
+            f,
+            "{}",
+            params.into_iter().flatten().collect::<Vec<_>>().join(",")
+        )
+    }
+}
+
+/// Converts Query Parameters representation (style=form, explode=false) to a SandboxPausedRetentionRequest value
+/// as specified in https://swagger.io/docs/specification/serialization/
+/// Should be implemented in a serde deserializer
+impl std::str::FromStr for SandboxPausedRetentionRequest {
+    type Err = String;
+
+    fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
+        /// An intermediate representation of the struct to use for parsing.
+        #[derive(Default)]
+        #[allow(dead_code)]
+        struct IntermediateRep {
+            pub paused_retention_seconds: Vec<u64>,
+        }
+
+        let mut intermediate_rep = IntermediateRep::default();
+
+        // Parse into intermediate representation
+        let mut string_iter = s.split(',');
+        let mut key_result = string_iter.next();
+
+        while key_result.is_some() {
+            let val = match string_iter.next() {
+                Some(x) => x,
+                None => {
+                    return std::result::Result::Err(
+                        "Missing value while parsing SandboxPausedRetentionRequest".to_string(),
+                    );
+                }
+            };
+
+            if let Some(key) = key_result {
+                #[allow(clippy::match_single_binding)]
+                match key {
+                    "pausedRetentionSeconds" => return std::result::Result::Err("Parsing a nullable type in this style is not supported in SandboxPausedRetentionRequest".to_string()),
+                    _ => return std::result::Result::Err("Unexpected key while parsing SandboxPausedRetentionRequest".to_string())
+                }
+            }
+
+            // Get the next key
+            key_result = string_iter.next();
+        }
+
+        // Use the intermediate representation to return the struct
+        std::result::Result::Ok(SandboxPausedRetentionRequest {
+            paused_retention_seconds: std::result::Result::Err(
+                "Nullable types not supported in SandboxPausedRetentionRequest".to_string(),
+            )?,
+        })
+    }
+}
+
+// Methods for converting between header::IntoHeaderValue<SandboxPausedRetentionRequest> and HeaderValue
+
+#[cfg(feature = "server")]
+impl std::convert::TryFrom<header::IntoHeaderValue<SandboxPausedRetentionRequest>> for HeaderValue {
+    type Error = String;
+
+    fn try_from(
+        hdr_value: header::IntoHeaderValue<SandboxPausedRetentionRequest>,
+    ) -> std::result::Result<Self, Self::Error> {
+        let hdr_value = hdr_value.to_string();
+        match HeaderValue::from_str(&hdr_value) {
+            std::result::Result::Ok(value) => std::result::Result::Ok(value),
+            std::result::Result::Err(e) => std::result::Result::Err(format!(
+                r#"Invalid header value for SandboxPausedRetentionRequest - value: {hdr_value} is invalid {e}"#
+            )),
+        }
+    }
+}
+
+#[cfg(feature = "server")]
+impl std::convert::TryFrom<HeaderValue> for header::IntoHeaderValue<SandboxPausedRetentionRequest> {
+    type Error = String;
+
+    fn try_from(hdr_value: HeaderValue) -> std::result::Result<Self, Self::Error> {
+        match hdr_value.to_str() {
+            std::result::Result::Ok(value) => {
+                match <SandboxPausedRetentionRequest as std::str::FromStr>::from_str(value) {
+                    std::result::Result::Ok(value) => {
+                        std::result::Result::Ok(header::IntoHeaderValue(value))
+                    }
+                    std::result::Result::Err(err) => std::result::Result::Err(format!(
+                        r#"Unable to convert header value '{value}' into SandboxPausedRetentionRequest - {err}"#
+                    )),
+                }
+            }
+            std::result::Result::Err(e) => std::result::Result::Err(format!(
+                r#"Unable to convert header: {hdr_value:?} to string: {e}"#
+            )),
+        }
+    }
+}
+
+/// Seconds a paused sandbox may stay unused before it is deleted, from 1 hour to 100 years. The clock restarts every time the sandbox is paused. Null means the sandbox is never deleted automatically for being paused.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, validator::Validate)]
+#[cfg_attr(feature = "conversion", derive(frunk::LabelledGeneric))]
+pub struct SandboxPausedRetentionSeconds {}
+
+impl SandboxPausedRetentionSeconds {
+    #[allow(clippy::new_without_default, clippy::too_many_arguments)]
+    pub fn new() -> SandboxPausedRetentionSeconds {
+        SandboxPausedRetentionSeconds {}
+    }
+}
+
+/// Converts the SandboxPausedRetentionSeconds value to the Query Parameters representation (style=form, explode=false)
+/// specified in https://swagger.io/docs/specification/serialization/
+/// Should be implemented in a serde serializer
+impl std::fmt::Display for SandboxPausedRetentionSeconds {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let params: Vec<Option<String>> = vec![];
+
+        write!(
+            f,
+            "{}",
+            params.into_iter().flatten().collect::<Vec<_>>().join(",")
+        )
+    }
+}
+
+/// Converts Query Parameters representation (style=form, explode=false) to a SandboxPausedRetentionSeconds value
+/// as specified in https://swagger.io/docs/specification/serialization/
+/// Should be implemented in a serde deserializer
+impl std::str::FromStr for SandboxPausedRetentionSeconds {
+    type Err = String;
+
+    fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
+        /// An intermediate representation of the struct to use for parsing.
+        #[derive(Default)]
+        #[allow(dead_code)]
+        struct IntermediateRep {}
+
+        let mut intermediate_rep = IntermediateRep::default();
+
+        // Parse into intermediate representation
+        let mut string_iter = s.split(',');
+        let mut key_result = string_iter.next();
+
+        while key_result.is_some() {
+            let val = match string_iter.next() {
+                Some(x) => x,
+                None => {
+                    return std::result::Result::Err(
+                        "Missing value while parsing SandboxPausedRetentionSeconds".to_string(),
+                    );
+                }
+            };
+
+            if let Some(key) = key_result {
+                #[allow(clippy::match_single_binding)]
+                match key {
+                    _ => {
+                        return std::result::Result::Err(
+                            "Unexpected key while parsing SandboxPausedRetentionSeconds"
+                                .to_string(),
+                        );
+                    }
+                }
+            }
+
+            // Get the next key
+            key_result = string_iter.next();
+        }
+
+        // Use the intermediate representation to return the struct
+        std::result::Result::Ok(SandboxPausedRetentionSeconds {})
+    }
+}
+
+// Methods for converting between header::IntoHeaderValue<SandboxPausedRetentionSeconds> and HeaderValue
+
+#[cfg(feature = "server")]
+impl std::convert::TryFrom<header::IntoHeaderValue<SandboxPausedRetentionSeconds>> for HeaderValue {
+    type Error = String;
+
+    fn try_from(
+        hdr_value: header::IntoHeaderValue<SandboxPausedRetentionSeconds>,
+    ) -> std::result::Result<Self, Self::Error> {
+        let hdr_value = hdr_value.to_string();
+        match HeaderValue::from_str(&hdr_value) {
+            std::result::Result::Ok(value) => std::result::Result::Ok(value),
+            std::result::Result::Err(e) => std::result::Result::Err(format!(
+                r#"Invalid header value for SandboxPausedRetentionSeconds - value: {hdr_value} is invalid {e}"#
+            )),
+        }
+    }
+}
+
+#[cfg(feature = "server")]
+impl std::convert::TryFrom<HeaderValue> for header::IntoHeaderValue<SandboxPausedRetentionSeconds> {
+    type Error = String;
+
+    fn try_from(hdr_value: HeaderValue) -> std::result::Result<Self, Self::Error> {
+        match hdr_value.to_str() {
+            std::result::Result::Ok(value) => {
+                match <SandboxPausedRetentionSeconds as std::str::FromStr>::from_str(value) {
+                    std::result::Result::Ok(value) => {
+                        std::result::Result::Ok(header::IntoHeaderValue(value))
+                    }
+                    std::result::Result::Err(err) => std::result::Result::Err(format!(
+                        r#"Unable to convert header value '{value}' into SandboxPausedRetentionSeconds - {err}"#
+                    )),
+                }
+            }
+            std::result::Result::Err(e) => std::result::Result::Err(format!(
+                r#"Unable to convert header: {hdr_value:?} to string: {e}"#
+            )),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, validator::Validate)]
+#[cfg_attr(feature = "conversion", derive(frunk::LabelledGeneric))]
 pub struct SandboxRefreshRequest {
     /// Duration for which the sandbox should be kept alive in seconds
     #[serde(rename = "duration")]
@@ -9003,6 +9441,11 @@ impl std::convert::TryFrom<HeaderValue> for header::IntoHeaderValue<SandboxRefre
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, validator::Validate)]
 #[cfg_attr(feature = "conversion", derive(frunk::LabelledGeneric))]
 pub struct SandboxSnapshotRequest {
+    #[serde(rename = "snapshotType")]
+    #[validate(nested)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub snapshot_type: Option<models::SnapshotType>,
+
     /// Optional name for the snapshot template. If a snapshot template with this name already exists, a new build will be assigned to the existing template instead of creating a new one.
     #[serde(rename = "name")]
     #[validate(custom(function = "check_xss_string"))]
@@ -9013,7 +9456,10 @@ pub struct SandboxSnapshotRequest {
 impl SandboxSnapshotRequest {
     #[allow(clippy::new_without_default, clippy::too_many_arguments)]
     pub fn new() -> SandboxSnapshotRequest {
-        SandboxSnapshotRequest { name: None }
+        SandboxSnapshotRequest {
+            snapshot_type: None,
+            name: None,
+        }
     }
 }
 
@@ -9023,6 +9469,7 @@ impl SandboxSnapshotRequest {
 impl std::fmt::Display for SandboxSnapshotRequest {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let params: Vec<Option<String>> = vec![
+            // Skipping snapshotType in query parameter serialization
             self.name
                 .as_ref()
                 .map(|name| ["name".to_string(), name.to_string()].join(",")),
@@ -9047,6 +9494,7 @@ impl std::str::FromStr for SandboxSnapshotRequest {
         #[derive(Default)]
         #[allow(dead_code)]
         struct IntermediateRep {
+            pub snapshot_type: Vec<models::SnapshotType>,
             pub name: Vec<String>,
         }
 
@@ -9070,6 +9518,11 @@ impl std::str::FromStr for SandboxSnapshotRequest {
                 #[allow(clippy::match_single_binding)]
                 match key {
                     #[allow(clippy::redundant_clone)]
+                    "snapshotType" => intermediate_rep.snapshot_type.push(
+                        <models::SnapshotType as std::str::FromStr>::from_str(val)
+                            .map_err(|x| x.to_string())?,
+                    ),
+                    #[allow(clippy::redundant_clone)]
                     "name" => intermediate_rep.name.push(
                         <String as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
                     ),
@@ -9087,6 +9540,7 @@ impl std::str::FromStr for SandboxSnapshotRequest {
 
         // Use the intermediate representation to return the struct
         std::result::Result::Ok(SandboxSnapshotRequest {
+            snapshot_type: intermediate_rep.snapshot_type.into_iter().next(),
             name: intermediate_rep.name.into_iter().next(),
         })
     }
@@ -9609,21 +10063,6 @@ pub struct SnapshotInfo {
     #[validate(custom(function = "check_xss_vec_string"))]
     pub names: Vec<String>,
 
-    /// CPU cores for the sandbox
-    #[serde(rename = "cpuCount")]
-    #[validate(range(min = 1u32))]
-    pub cpu_count: u32,
-
-    /// Memory for the sandbox in MiB
-    #[serde(rename = "memoryMB")]
-    #[validate(range(min = 128u32))]
-    pub memory_mb: u32,
-
-    /// Disk size for the sandbox in MiB
-    #[serde(rename = "diskSizeMB")]
-    #[validate(range(min = 0u32))]
-    pub disk_size_mb: u32,
-
     /// Time when the snapshot was created
     #[serde(rename = "createdAt")]
     pub created_at: chrono::DateTime<chrono::Utc>,
@@ -9632,11 +10071,10 @@ pub struct SnapshotInfo {
     #[serde(rename = "updatedAt")]
     pub updated_at: chrono::DateTime<chrono::Utc>,
 
-    /// OverlayBD-native OCI image reference for the snapshot rootfs when source-registry image publication was enabled and succeeded. Omitted when no rootfs image was published.
-    #[serde(rename = "imageRef")]
-    #[validate(custom(function = "check_xss_string"))]
+    #[serde(rename = "snapshotType")]
+    #[validate(nested)]
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub image_ref: Option<String>,
+    pub snapshot_type: Option<models::SnapshotType>,
 }
 
 impl SnapshotInfo {
@@ -9644,21 +10082,15 @@ impl SnapshotInfo {
     pub fn new(
         snapshot_id: String,
         names: Vec<String>,
-        cpu_count: u32,
-        memory_mb: u32,
-        disk_size_mb: u32,
         created_at: chrono::DateTime<chrono::Utc>,
         updated_at: chrono::DateTime<chrono::Utc>,
     ) -> SnapshotInfo {
         SnapshotInfo {
             snapshot_id,
             names,
-            cpu_count,
-            memory_mb,
-            disk_size_mb,
             created_at,
             updated_at,
-            image_ref: None,
+            snapshot_type: None,
         }
     }
 }
@@ -9679,18 +10111,11 @@ impl std::fmt::Display for SnapshotInfo {
                     .collect::<Vec<_>>()
                     .join(","),
             ),
-            Some("cpuCount".to_string()),
-            Some(self.cpu_count.to_string()),
-            Some("memoryMB".to_string()),
-            Some(self.memory_mb.to_string()),
-            Some("diskSizeMB".to_string()),
-            Some(self.disk_size_mb.to_string()),
             // Skipping createdAt in query parameter serialization
 
             // Skipping updatedAt in query parameter serialization
-            self.image_ref
-                .as_ref()
-                .map(|image_ref| ["imageRef".to_string(), image_ref.to_string()].join(",")),
+
+            // Skipping snapshotType in query parameter serialization
         ];
 
         write!(
@@ -9714,12 +10139,9 @@ impl std::str::FromStr for SnapshotInfo {
         struct IntermediateRep {
             pub snapshot_id: Vec<String>,
             pub names: Vec<Vec<String>>,
-            pub cpu_count: Vec<u32>,
-            pub memory_mb: Vec<u32>,
-            pub disk_size_mb: Vec<u32>,
             pub created_at: Vec<chrono::DateTime<chrono::Utc>>,
             pub updated_at: Vec<chrono::DateTime<chrono::Utc>>,
-            pub image_ref: Vec<String>,
+            pub snapshot_type: Vec<models::SnapshotType>,
         }
 
         let mut intermediate_rep = IntermediateRep::default();
@@ -9752,18 +10174,6 @@ impl std::str::FromStr for SnapshotInfo {
                         );
                     }
                     #[allow(clippy::redundant_clone)]
-                    "cpuCount" => intermediate_rep.cpu_count.push(
-                        <u32 as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
-                    ),
-                    #[allow(clippy::redundant_clone)]
-                    "memoryMB" => intermediate_rep.memory_mb.push(
-                        <u32 as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
-                    ),
-                    #[allow(clippy::redundant_clone)]
-                    "diskSizeMB" => intermediate_rep.disk_size_mb.push(
-                        <u32 as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
-                    ),
-                    #[allow(clippy::redundant_clone)]
                     "createdAt" => intermediate_rep.created_at.push(
                         <chrono::DateTime<chrono::Utc> as std::str::FromStr>::from_str(val)
                             .map_err(|x| x.to_string())?,
@@ -9774,8 +10184,9 @@ impl std::str::FromStr for SnapshotInfo {
                             .map_err(|x| x.to_string())?,
                     ),
                     #[allow(clippy::redundant_clone)]
-                    "imageRef" => intermediate_rep.image_ref.push(
-                        <String as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
+                    "snapshotType" => intermediate_rep.snapshot_type.push(
+                        <models::SnapshotType as std::str::FromStr>::from_str(val)
+                            .map_err(|x| x.to_string())?,
                     ),
                     _ => {
                         return std::result::Result::Err(
@@ -9801,21 +10212,6 @@ impl std::str::FromStr for SnapshotInfo {
                 .into_iter()
                 .next()
                 .ok_or_else(|| "names missing in SnapshotInfo".to_string())?,
-            cpu_count: intermediate_rep
-                .cpu_count
-                .into_iter()
-                .next()
-                .ok_or_else(|| "cpuCount missing in SnapshotInfo".to_string())?,
-            memory_mb: intermediate_rep
-                .memory_mb
-                .into_iter()
-                .next()
-                .ok_or_else(|| "memoryMB missing in SnapshotInfo".to_string())?,
-            disk_size_mb: intermediate_rep
-                .disk_size_mb
-                .into_iter()
-                .next()
-                .ok_or_else(|| "diskSizeMB missing in SnapshotInfo".to_string())?,
             created_at: intermediate_rep
                 .created_at
                 .into_iter()
@@ -9826,7 +10222,7 @@ impl std::str::FromStr for SnapshotInfo {
                 .into_iter()
                 .next()
                 .ok_or_else(|| "updatedAt missing in SnapshotInfo".to_string())?,
-            image_ref: intermediate_rep.image_ref.into_iter().next(),
+            snapshot_type: intermediate_rep.snapshot_type.into_iter().next(),
         })
     }
 }
@@ -9869,6 +10265,50 @@ impl std::convert::TryFrom<HeaderValue> for header::IntoHeaderValue<SnapshotInfo
             std::result::Result::Err(e) => std::result::Result::Err(format!(
                 r#"Unable to convert header: {hdr_value:?} to string: {e}"#
             )),
+        }
+    }
+}
+
+/// Storage availability of a reusable snapshot. Local snapshots are retained only by the publishing owner process and must be promoted before starting a sandbox; distributed snapshots are published to the primary repository.
+/// Enumeration of values.
+/// Since this enum's variants do not hold data, we can easily define them as `#[repr(C)]`
+/// which helps with FFI.
+#[allow(non_camel_case_types, clippy::large_enum_variant)]
+#[repr(C)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
+#[cfg_attr(feature = "conversion", derive(frunk_enum_derive::LabelledGenericEnum))]
+pub enum SnapshotType {
+    #[serde(rename = "local")]
+    Local,
+    #[serde(rename = "distributed")]
+    Distributed,
+}
+
+impl validator::Validate for SnapshotType {
+    fn validate(&self) -> std::result::Result<(), validator::ValidationErrors> {
+        std::result::Result::Ok(())
+    }
+}
+
+impl std::fmt::Display for SnapshotType {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match *self {
+            SnapshotType::Local => write!(f, "local"),
+            SnapshotType::Distributed => write!(f, "distributed"),
+        }
+    }
+}
+
+impl std::str::FromStr for SnapshotType {
+    type Err = String;
+
+    fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
+        match s {
+            "local" => std::result::Result::Ok(SnapshotType::Local),
+            "distributed" => std::result::Result::Ok(SnapshotType::Distributed),
+            _ => std::result::Result::Err(format!(r#"Value not valid: {s}"#)),
         }
     }
 }

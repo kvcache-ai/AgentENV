@@ -54,14 +54,17 @@ pub(crate) enum RemoteReadStatus {
 }
 
 impl RemoteReadStatus {
-    fn from_result<T>(result: &Result<T>) -> Self {
+    pub(crate) fn from_result<T>(result: &Result<T>) -> Self {
         match result {
             Ok(_) => Self::Ok,
-            Err(err) => err
-                .chain()
-                .find_map(classify_remote_read_error)
-                .unwrap_or(Self::Error),
+            Err(err) => Self::from_error(err),
         }
+    }
+
+    pub(crate) fn from_error(err: &anyhow::Error) -> Self {
+        err.chain()
+            .find_map(classify_remote_read_error)
+            .unwrap_or(Self::Error)
     }
 
     fn from_http_status(status: u16) -> Self {
@@ -72,7 +75,7 @@ impl RemoteReadStatus {
         }
     }
 
-    fn as_label(self) -> &'static str {
+    pub(crate) fn as_label(self) -> &'static str {
         match self {
             Self::Ok => "ok",
             Self::RateLimited => "rate_limited",
@@ -95,7 +98,7 @@ pub(crate) fn registry_source(accelerate_address: &str, url: &str) -> RemoteSour
 /// Extract a low-cardinality host/domain label from a URL. Strips any scheme,
 /// path, query, fragment and userinfo, keeping `host[:port]`. Returns
 /// `"unknown"` when nothing usable remains.
-fn normalize_host(raw: &str) -> String {
+pub(crate) fn normalize_host(raw: &str) -> String {
     let without_scheme = raw.split_once("://").map(|(_, rest)| rest).unwrap_or(raw);
     let authority = without_scheme
         .split(['/', '?', '#'])
@@ -222,11 +225,12 @@ fn classify_remote_read_error_from_dependencies(
 // ---------------------------------------------------------------------------
 
 /// ZFile compression codec. This is the complete `codec` label value set
-/// for every ZFile metric: keep cardinality at exactly these two values.
+/// for every ZFile metric: keep cardinality at exactly these values.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ZFileCodec {
     Lz4,
     Zstd,
+    Qpl,
 }
 
 impl ZFileCodec {
@@ -234,6 +238,7 @@ impl ZFileCodec {
         match self {
             Self::Lz4 => "lz4",
             Self::Zstd => "zstd",
+            Self::Qpl => "qpl",
         }
     }
 }

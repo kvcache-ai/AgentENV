@@ -1,18 +1,22 @@
 use crate::backend::local::LocalFile;
 use crate::backend::switch::{new_switch_file, SwitchFile};
 use crate::backend::tar::new_tar_file_adaptor;
-use crate::config::{DownloadConfig, ImageConfig, LayerConfig, UpperConfig, UpperMode};
+use crate::config::{
+    DownloadConfig, ImageConfig, LayerConfig, OverlaybdCompactOutput, UpperConfig, UpperMode,
+};
 use crate::image::helper::prepare_runtime_upper;
 use crate::image::image_service::CacheDownloadRequest;
 use crate::image::image_service::ImageService;
 use crate::io::virtual_file::VirtualFile;
-use crate::layer::layer_metadata::{read_overlaybd_layer_uuid, COMMIT_FILE_NAME, SEALED_FILE_NAME};
+use crate::layer::layer_metadata::{COMMIT_FILE_NAME, SEALED_FILE_NAME};
+use crate::layer::{create_commit_args, LayerFile, RestackResult};
 use crate::lsmt::file::{
-    open_file_rw, open_files_ro_with_premerged_cache, stack_files, CommitArgs, DataStat, LSMTFile,
-    LSMTReadOnlyFile, LayerDescriptor, PremergedIndexCachePolicy, PARALLEL_LOAD_INDEX,
+    merge_files_ro, open_file_rw, open_files_ro_with_premerged_cache, stack_files,
+    warm_premerged_index_cache, DataStat, LSMTFile, LSMTFileType, LSMTReadOnlyFile,
+    LayerDescriptor, PremergedIndexCachePolicy, MAX_STACK_LAYERS, PARALLEL_LOAD_INDEX,
 };
 use crate::prefetch::{new_prefetcher, PrefetchMode, Prefetcher};
-use anyhow::{bail, Context, Result};
+use anyhow::{bail, ensure, Context, Result};
 use async_trait::async_trait;
 use bytes::Bytes;
 use futures_util::stream::{self, StreamExt};
@@ -28,6 +32,9 @@ use uuid::Uuid;
 
 const DEFAULT_BLOCK_SIZE: u32 = 512;
 const IO_ENGINE_LIBAIO: u32 = 2;
+/// Preallocation chunk size for `O_DIRECT` hybrid uppers so concurrent appends
+/// stay within `i_size` and remain 4 KiB-aligned.
+const HYBRID_DIRECT_IO_PREALLOC_CHUNK_BYTES: u64 = 64 * 1024 * 1024;
 
 struct OpenedLowerLayer {
     file: Arc<dyn VirtualFile>,
@@ -48,18 +55,33 @@ struct InitializedImageFile {
 
 enum ImageFileBase {
     ReadOnly(LSMTReadOnlyFile),
-    ReadWrite(LSMTFile),
+    /// Temporal memory keeps its sparse upper in writable format but opens
+    /// the backing file read-only. Access permission is independent of format.
+    Upper {
+        file: LSMTFile,
+        read_only_upper: bool,
+    },
 }
 
 impl ImageFileBase {
     fn is_read_only(&self) -> bool {
-        matches!(self, Self::ReadOnly(_))
+        self.writable().is_none()
     }
 
     fn writable(&self) -> Option<&LSMTFile> {
         match self {
-            Self::ReadOnly(_) => None,
-            Self::ReadWrite(file) => Some(file),
+            Self::Upper {
+                file,
+                read_only_upper: false,
+            } => Some(file),
+            _ => None,
+        }
+    }
+
+    async fn sync(&self) -> Result<()> {
+        match self {
+            Self::ReadOnly(file) => file.sync().await,
+            Self::Upper { file, .. } => file.sync().await,
         }
     }
 }
@@ -68,6 +90,7 @@ impl ImageFileBase {
 struct LiveImageState {
     config: ImageConfig,
     base: ImageFileBase,
+    lower_virtual_size: Option<u64>,
     premerged_index_cache_dir: PathBuf,
     premerged_index_cache_policy: PremergedIndexCachePolicy,
 }
@@ -94,7 +117,12 @@ impl fmt::Debug for ImageFileBase {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::ReadOnly(_) => f.write_str("ImageFileBase::ReadOnly(..)"),
-            Self::ReadWrite(_) => f.write_str("ImageFileBase::ReadWrite(..)"),
+            Self::Upper {
+                read_only_upper, ..
+            } => f
+                .debug_struct("ImageFileBase::Upper")
+                .field("read_only_upper", read_only_upper)
+                .finish_non_exhaustive(),
         }
     }
 }
@@ -123,6 +151,7 @@ pub struct ImageFile {
     num_lbas: AtomicU64,
     pub block_size: u32,
     prefetcher: Option<Prefetcher>,
+    upper_direct_io: bool,
 }
 
 impl ImageFile {
@@ -131,10 +160,25 @@ impl ImageFile {
         image_service: ImageService,
         device_key: Option<PathBuf>,
     ) -> Result<Self> {
+        Self::open_with_upper_access(config, image_service, device_key, false).await
+    }
+
+    pub(crate) async fn open_with_upper_access(
+        config: ImageConfig,
+        image_service: ImageService,
+        device_key: Option<PathBuf>,
+        read_only_upper: bool,
+    ) -> Result<Self> {
+        ensure!(
+            !read_only_upper || config.upper.writable_mode() == UpperMode::Sparse,
+            "read-only upper access requires a sparse OverlayBD upper"
+        );
         let download_cfg = config
             .effective_download(image_service.global_config())
             .clone();
-        let mut initialized = Self::init_image_file(&config, &image_service, &download_cfg).await?;
+        let upper_direct_io = image_service.global_config().upper_direct_io;
+        let mut initialized =
+            Self::init_image_file(&config, &image_service, &download_cfg, read_only_upper).await?;
         let size = Self::base_size(&initialized.state.base).await?;
         let block_size = DEFAULT_BLOCK_SIZE;
         let num_lbas = size / u64::from(block_size);
@@ -153,11 +197,20 @@ impl ImageFile {
             num_lbas: AtomicU64::new(num_lbas),
             block_size,
             prefetcher: initialized.prefetcher,
+            upper_direct_io,
         })
     }
 
     pub fn size_bytes(&self) -> u64 {
         self.size_bytes.load(Ordering::Relaxed)
+    }
+
+    pub async fn lower_configs(&self) -> Vec<LayerConfig> {
+        self.state.read().await.config.lowers.clone()
+    }
+
+    pub async fn image_config(&self) -> ImageConfig {
+        self.state.read().await.config.clone()
     }
 
     pub fn num_lbas(&self) -> u64 {
@@ -177,7 +230,7 @@ impl ImageFile {
         let state = self.state.read().await;
         match &state.base {
             ImageFileBase::ReadOnly(file) => Ok(file.data_stat()),
-            ImageFileBase::ReadWrite(file) => file.data_stat().await,
+            ImageFileBase::Upper { file, .. } => file.data_stat().await,
         }
     }
 
@@ -185,31 +238,26 @@ impl ImageFile {
         let state = self.state.blocking_read();
         match &state.base {
             ImageFileBase::ReadOnly(file) => file.get_uuid(layer_idx),
-            ImageFileBase::ReadWrite(file) => file.get_uuid(layer_idx),
+            ImageFileBase::Upper { file, .. } => file.get_uuid(layer_idx),
         }
     }
 
-    pub async fn compact(&self, as_file: Arc<dyn VirtualFile>) -> Result<()> {
-        let args = CommitArgs::new(as_file);
-        let state = self.state.read().await;
-        match &state.base {
-            ImageFileBase::ReadOnly(file) => file.flatten(args).await,
-            ImageFileBase::ReadWrite(file) => file.flatten_with_args(args).await,
-        }
-        .map(|_| ())
-    }
-
-    pub async fn export_upper_as_sealed(
+    pub async fn compact(
         &self,
-        args: CommitArgs,
-    ) -> Result<Option<LayerDescriptor>> {
+        destination: Arc<dyn VirtualFile>,
+        output: OverlaybdCompactOutput,
+        compute_digest: bool,
+    ) -> Result<(Uuid, Option<LayerDescriptor>)> {
+        let mut args = create_commit_args(destination, output, compute_digest).await?;
+        let uuid = Uuid::new_v4();
+        args.uuid = Some(uuid);
+        args.concurrency = 32;
         let state = self.state.read().await;
-        state
-            .base
-            .writable()
-            .context("export_upper_as_sealed requires a writable upper layer")?
-            .export_upper_as_sealed(args)
-            .await
+        let descriptor = match &state.base {
+            ImageFileBase::ReadOnly(file) => file.flatten(args).await,
+            ImageFileBase::Upper { file, .. } => file.flatten_with_args(args).await,
+        }?;
+        Ok((uuid, descriptor))
     }
 
     /// Seal the writable upper and move the finished layer to `output_layer_path`.
@@ -270,10 +318,27 @@ impl ImageFile {
         Ok(descriptor)
     }
 
+    /// Flush image state while excluding concurrent I/O through this image.
+    ///
+    /// The caller must first stop the owning VM from issuing new requests.
+    /// Taking the write lock then waits for already-dispatched requests before
+    /// flushing buffered index entries so the upper can be reopened. Temporal
+    /// continuations do not require data to survive a host power loss.
+    pub async fn flush_for_checkpoint(&self) -> Result<ImageConfig> {
+        let state = self.state.write().await;
+        if let Some(upper) = state.base.writable() {
+            upper.flush_for_checkpoint().await?;
+        }
+        Ok(state.config.clone())
+    }
+
+    /// Return the reopen config under the same state lock as the restack.
     pub async fn create_snapshot_and_restack(
         &self,
         output_layer_path: &Path,
-    ) -> Result<Option<LayerDescriptor>> {
+        compact_from: Option<usize>,
+        compute_compaction_digest: bool,
+    ) -> Result<(Option<RestackResult>, ImageConfig)> {
         let mut state = self.state.write().await;
         let upper_mode = state.config.upper.writable_mode();
         let upper_data_path = PathBuf::from(&state.config.upper.data);
@@ -297,15 +362,71 @@ impl ImageFile {
             .writable()
             .context("create_snapshot_and_restack requires a writable image")?;
 
+        // An empty upper can still carry a resize that the lowers do not contain.
+        if state.lower_virtual_size == Some(current.size().await?)
+            && current.index().read().await.upper_len() == 0
+        {
+            return Ok((None, state.config.clone()));
+        }
+
+        // Validate the final stack before sealing: a full stack must leave the
+        // current image writable when this capture is rejected.
+        let lower_count = current.lower_count();
+        let mut lowers = state.config.lowers.clone();
+        ensure!(
+            lower_count == lowers.len(),
+            "live lower/config count mismatch"
+        );
+        ensure!(
+            lower_count == 0 || current.index().read().await.lower.is_some(),
+            "{lower_count} lower layers have no merged index to restack onto"
+        );
+        let final_lower_count = match compact_from {
+            Some(start) => {
+                ensure!(
+                    start < lower_count && lower_count - start >= 2,
+                    "compaction requires at least two existing lower layers"
+                );
+                start + 2
+            }
+            None => lower_count + 1,
+        };
+        ensure!(
+            final_lower_count <= MAX_STACK_LAYERS,
+            "snapshot would exceed lower layer limit: {final_lower_count} > {MAX_STACK_LAYERS}"
+        );
+        let (compacted_stack, compacted_lowers) = if let Some(start) = compact_from {
+            let mut lower_files = current.lower_layer_files_bottom_to_top();
+            let range = start..lowers.len();
+            let compacted_path = output_dir.join("managed-base.commit");
+            let (file, layer) = Self::compact_lowers(
+                &lower_files[start..],
+                &compacted_path,
+                compute_compaction_digest,
+            )
+            .await?;
+            lower_files.truncate(start);
+            lower_files.push(file);
+            lowers.truncate(start);
+            lowers.push(LayerConfig::from(&layer));
+            let stack = open_files_ro_with_premerged_cache(
+                &lower_files,
+                &premerged_index_cache_dir,
+                premerged_index_cache_policy,
+            )
+            .await?;
+            (Some(stack), Some((range, layer)))
+        } else {
+            (None, None)
+        };
+
         let virtual_size = self.size_bytes();
+        let sparse = current.file_type() == LSMTFileType::SparseReadWrite;
         let max_io_size = current.get_max_io_size();
         let group_commit_size = current.get_index_group_commit_size();
-        let (restacked, descriptor) = async {
-            // `open_files_ro` consumes layers in bottom-to-top order and flips
-            // them into its internal top-to-bottom representation.
-            let mut lower_files = current.lower_layer_files_bottom_to_top();
-            let (reopened, descriptor) = current.close_seal_and_reopen().await?;
-            lower_files.extend(reopened.get_lower_files());
+        let (restacked, descriptor, uuid) = async {
+            let (lower, descriptor) = current.close_seal_onto(compacted_stack.as_ref()).await?;
+            let uuid = lower.get_uuid(0)?;
 
             tokio::fs::rename(&upper_data_path, output_layer_path)
                 .await
@@ -325,74 +446,84 @@ impl ImageFile {
             )
             .context("prepare fresh upper after restack")?;
 
-            let new_upper_data: Arc<dyn VirtualFile> = Arc::new(
-                LocalFile::open_rw(&upper_data_path, false).with_context(|| {
-                    format!("open fresh upper data {}", upper_data_path.display())
-                })?,
-            );
-            let new_upper_index = match upper_mode {
-                UpperMode::Sparse => None,
-                UpperMode::LogStructured | UpperMode::HybridLogStructured => {
-                    let upper_index_path = upper_index_path
-                        .as_ref()
-                        .context("log-structured upper lost its index path during restack")?;
-                    Some(
-                        Arc::new(LocalFile::open_rw(upper_index_path, false).with_context(
-                            || format!("open fresh upper index {}", upper_index_path.display()),
-                        )?) as Arc<dyn VirtualFile>,
-                    )
-                }
-            };
-            let new_upper = open_file_rw(new_upper_data, new_upper_index)
+            let new_upper = Self::open_upper(&state.config.upper, self.upper_direct_io, false)
                 .await
-                .context("open fresh upper after restack")?;
+                .context("open fresh upper after restack")?
+                .expect("writable upper was validated before restack");
             new_upper.set_max_io_size(max_io_size)?;
             new_upper.set_index_group_commit(group_commit_size)?;
 
-            let lower = open_files_ro_with_premerged_cache(
-                &lower_files,
-                &premerged_index_cache_dir,
-                premerged_index_cache_policy,
-            )
-            .await
-            .context("reopen lower stack after restack")?;
             let restacked = stack_files(&new_upper, &lower, false)
                 .await
                 .context("restack fresh upper onto sealed snapshot lower")?;
-            Ok::<_, anyhow::Error>((restacked, descriptor))
+            warm_premerged_index_cache(
+                &lower,
+                &premerged_index_cache_dir,
+                premerged_index_cache_policy,
+            )
+            .await;
+            Ok::<_, anyhow::Error>((restacked, descriptor, uuid))
         }
         .await
         .map_err(into_restack_terminal_failure)?;
 
-        let output_metadata = tokio::fs::metadata(output_layer_path).await.ok();
-        let uuid = read_overlaybd_layer_uuid(output_layer_path)
-            .ok()
-            .filter(|uuid| !uuid.is_nil())
-            .map(|uuid| uuid.to_string())
-            .unwrap_or_default();
-        state.config.lowers.push(LayerConfig {
-            file: output_layer_path.display().to_string(),
-            digest: descriptor
-                .as_ref()
-                .map(|descriptor| descriptor.digest.clone())
-                .unwrap_or_default(),
-            size: descriptor
-                .as_ref()
-                .map(|descriptor| descriptor.size)
-                .or_else(|| output_metadata.as_ref().map(|metadata| metadata.len()))
-                .unwrap_or(0),
-            uuid,
-            ..LayerConfig::default()
-        });
-        state.base = ImageFileBase::ReadWrite(restacked);
+        let sealed_upper = if sparse {
+            LayerFile::sealed_sparse(output_layer_path.to_path_buf(), uuid)
+        } else {
+            LayerFile::dense(output_layer_path.to_path_buf(), uuid, descriptor)
+        };
+        lowers.push(LayerConfig::from(&sealed_upper));
+        state.config.lowers = lowers;
+        state.lower_virtual_size = Some(virtual_size);
+        state.base = ImageFileBase::Upper {
+            file: restacked,
+            read_only_upper: false,
+        };
         self.update_size_metadata(virtual_size);
-        Ok(descriptor)
+        Ok((
+            Some(RestackResult {
+                sealed_upper,
+                compacted_lowers,
+            }),
+            state.config.clone(),
+        ))
+    }
+
+    async fn compact_lowers(
+        files: &[Arc<dyn VirtualFile>],
+        path: &Path,
+        compute_digest: bool,
+    ) -> Result<(Arc<dyn VirtualFile>, LayerFile)> {
+        let temporary = path.with_extension(format!("{}.tmp", Uuid::new_v4()));
+        let result = async {
+            let output: Arc<dyn VirtualFile> = Arc::new(LocalFile::new(&temporary)?);
+            let mut args =
+                create_commit_args(output.clone(), OverlaybdCompactOutput::Raw, compute_digest)
+                    .await?;
+            let uuid = Uuid::new_v4();
+            args.uuid = Some(uuid);
+            args.concurrency = 32;
+            let descriptor = merge_files_ro(files, args).await?;
+            // Validate the generated layer before changing the live upper.
+            LSMTReadOnlyFile::open(output.clone()).await?;
+            tokio::fs::rename(&temporary, path).await?;
+            Ok((
+                output,
+                LayerFile::dense(path.to_path_buf(), uuid, descriptor),
+            ))
+        }
+        .await;
+        if result.is_err() {
+            let _ = tokio::fs::remove_file(&temporary).await;
+        }
+        result
     }
 
     async fn init_image_file(
         config: &ImageConfig,
         image_service: &ImageService,
         download_cfg: &DownloadConfig,
+        read_only_upper: bool,
     ) -> Result<InitializedImageFile> {
         let mut lowers_config = config.lowers.clone();
         let mut prefetcher = None;
@@ -426,7 +557,12 @@ impl ImageFile {
             prefetcher.as_ref(),
         )
         .await?;
-        let upper_file = Self::open_upper(&config.upper).await?;
+        let upper_file = Self::open_upper(
+            &config.upper,
+            image_service.global_config().upper_direct_io,
+            read_only_upper,
+        )
+        .await?;
         let replay_prefetch = prefetcher
             .as_ref()
             .map(|prefetcher| prefetcher.mode() == PrefetchMode::Replay)
@@ -438,44 +574,39 @@ impl ImageFile {
             image_service.global_config().cache_config.cache_size_gb,
         );
 
+        let lower_virtual_size = match lowers.file.as_ref() {
+            Some(lower) => Some(lower.size().await?),
+            None => None,
+        };
+        let downloads = lowers.downloads;
         let base = match (lowers.file, upper_file) {
-            (Some(lower), Some(upper)) => InitializedImageFile {
-                state: LiveImageState {
-                    config: config.clone(),
-                    base: ImageFileBase::ReadWrite(stack_files(&upper, &lower, false).await?),
-                    premerged_index_cache_dir: premerged_index_cache_dir.clone(),
-                    premerged_index_cache_policy,
-                },
-                downloads: lowers.downloads,
-                prefetcher,
-                replay_prefetch,
-            },
-            (Some(lower), None) => InitializedImageFile {
-                state: LiveImageState {
-                    config: config.clone(),
-                    base: ImageFileBase::ReadOnly(lower),
-                    premerged_index_cache_dir: premerged_index_cache_dir.clone(),
-                    premerged_index_cache_policy,
-                },
-                downloads: lowers.downloads,
-                prefetcher,
-                replay_prefetch,
-            },
-            (None, Some(upper)) => InitializedImageFile {
-                state: LiveImageState {
-                    config: config.clone(),
-                    base: ImageFileBase::ReadWrite(upper),
-                    premerged_index_cache_dir,
-                    premerged_index_cache_policy,
-                },
-                downloads: Vec::new(),
-                prefetcher,
-                replay_prefetch: false,
+            (Some(lower), Some(upper)) => {
+                let upper = stack_files(&upper, &lower, false).await?;
+                ImageFileBase::Upper {
+                    file: upper,
+                    read_only_upper,
+                }
+            }
+            (Some(lower), None) => ImageFileBase::ReadOnly(lower),
+            (None, Some(upper)) => ImageFileBase::Upper {
+                file: upper,
+                read_only_upper,
             },
             (None, None) => bail!("image config has no lower and no upper layer"),
         };
 
-        Ok(base)
+        Ok(InitializedImageFile {
+            state: LiveImageState {
+                config: config.clone(),
+                base,
+                lower_virtual_size,
+                premerged_index_cache_dir,
+                premerged_index_cache_policy,
+            },
+            downloads,
+            prefetcher,
+            replay_prefetch,
+        })
     }
 
     async fn open_lowers(
@@ -521,18 +652,9 @@ impl ImageFile {
                 Some(result.with_context(|| format!("failed to open lower layer {index}"))?);
         }
 
-        let opened = ordered
-            .into_iter()
-            .map(|entry| {
-                entry.ok_or_else(|| {
-                    anyhow::anyhow!("parallel lower open returned missing layer slot")
-                })
-            })
-            .collect::<Result<Vec<_>>>()?;
-
-        let mut files = Vec::with_capacity(opened.len());
+        let mut files = Vec::with_capacity(ordered.len());
         let mut downloads = Vec::new();
-        for entry in opened {
+        for entry in ordered.into_iter().flatten() {
             files.push(entry.file);
             if let Some(download) = entry.download {
                 downloads.push(download);
@@ -601,7 +723,11 @@ impl ImageFile {
         Ok(opened)
     }
 
-    async fn open_upper(upper: &UpperConfig) -> Result<Option<LSMTFile>> {
+    async fn open_upper(
+        upper: &UpperConfig,
+        upper_direct_io: bool,
+        read_only_upper: bool,
+    ) -> Result<Option<LSMTFile>> {
         if upper.data.is_empty() {
             return Ok(None);
         }
@@ -611,17 +737,36 @@ impl ImageFile {
             ));
         }
 
-        let data_file: Arc<dyn VirtualFile> = Arc::new(LocalFile::open_rw(&upper.data, false)?);
-        let idx_file = match upper.writable_mode() {
-            UpperMode::Sparse => None,
-            UpperMode::LogStructured | UpperMode::HybridLogStructured => {
-                if upper.index.is_empty() {
-                    bail!("log-structured upper requires upper.index");
-                }
-                Some(Arc::new(LocalFile::open_rw(&upper.index, false)?) as Arc<dyn VirtualFile>)
-            }
+        let data_file: Arc<dyn VirtualFile> = if read_only_upper {
+            Arc::new(LocalFile::open_ro(&upper.data)?)
+        } else {
+            Arc::new(
+                LocalFile::builder()
+                    .create(false)
+                    .direct_io(upper_direct_io)
+                    .open(&upper.data)?,
+            )
         };
-        Ok(Some(open_file_rw(data_file, idx_file).await?))
+        let idx_file = if upper.index.is_empty() {
+            ensure!(
+                upper.writable_mode() == UpperMode::Sparse,
+                "log-structured upper requires upper.index"
+            );
+            None
+        } else {
+            let file = if read_only_upper {
+                LocalFile::open_ro(&upper.index)?
+            } else {
+                LocalFile::open_rw(&upper.index, false)?
+            };
+            Some(Arc::new(file) as Arc<dyn VirtualFile>)
+        };
+        let lsmt = open_file_rw(data_file, idx_file).await?;
+        if !read_only_upper && upper_direct_io && lsmt.file_type() == LSMTFileType::HybridReadWrite
+        {
+            lsmt.set_prealloc_chunk_size(HYBRID_DIRECT_IO_PREALLOC_CHUNK_BYTES);
+        }
+        Ok(Some(lsmt))
     }
 
     async fn open_localfile_path(layer: &LayerConfig) -> Result<Option<PathBuf>> {
@@ -677,7 +822,7 @@ impl ImageFile {
     async fn base_size(base: &ImageFileBase) -> Result<u64> {
         match base {
             ImageFileBase::ReadOnly(file) => file.size().await,
-            ImageFileBase::ReadWrite(file) => file.size().await,
+            ImageFileBase::Upper { file, .. } => file.size().await,
         }
     }
 
@@ -774,37 +919,29 @@ impl Drop for ImageFile {
 #[async_trait]
 impl VirtualFile for ImageFile {
     async fn read_at(&self, offset: u64, len: usize) -> Result<Bytes> {
-        // Foreground reads all pass through ImageFile (background downloads
-        // read their own source file directly and never get here), so this
-        // entry is the single place to count foreground in-flight reads for
-        // the background-download admission gate.
-        let _fg_guard = crate::download_gate::FgReadGuard::new();
         let state = self.state.read().await;
         match &state.base {
             ImageFileBase::ReadOnly(file) => file.read_at(offset, len).await,
-            ImageFileBase::ReadWrite(file) => file.read_at(offset, len).await,
+            ImageFileBase::Upper { file, .. } => file.read_at(offset, len).await,
         }
     }
 
     async fn read_at_into(&self, offset: u64, dst: &mut [u8]) -> Result<usize> {
-        let _fg_guard = crate::download_gate::FgReadGuard::new();
         let state = self.state.read().await;
         match &state.base {
             ImageFileBase::ReadOnly(file) => file.read_at_into(offset, dst).await,
-            ImageFileBase::ReadWrite(file) => file.read_at_into(offset, dst).await,
+            ImageFileBase::Upper { file, .. } => file.read_at_into(offset, dst).await,
         }
     }
 
     async fn write_at(&self, offset: u64, data: &[u8]) -> Result<usize> {
         let state = self.state.read().await;
-        let written = state
+        state
             .base
             .writable()
             .context("writing read-only image file")?
             .write_at(offset, data)
-            .await?;
-        self.update_size_metadata(Self::base_size(&state.base).await?);
-        Ok(written)
+            .await
     }
 
     #[cfg(feature = "io-uring")]
@@ -815,14 +952,10 @@ impl VirtualFile for ImageFile {
         len: usize,
     ) -> crate::io::virtual_file::LocalBoxFuture<'a, Result<Bytes>> {
         Box::pin(async move {
-            // Same foreground accounting as `read_at`: ublk queue threads
-            // enter through the ctx variants, so the guard must live inside
-            // this async body (created on first poll, dropped on completion).
-            let _fg_guard = crate::download_gate::FgReadGuard::new();
             let state = self.state.read().await;
             match &state.base {
                 ImageFileBase::ReadOnly(file) => file.read_at_with_ctx(ctx, offset, len).await,
-                ImageFileBase::ReadWrite(file) => file.read_at_with_ctx(ctx, offset, len).await,
+                ImageFileBase::Upper { file, .. } => file.read_at_with_ctx(ctx, offset, len).await,
             }
         })
     }
@@ -835,13 +968,10 @@ impl VirtualFile for ImageFile {
         dst: &'a mut [u8],
     ) -> crate::io::virtual_file::LocalBoxFuture<'a, Result<usize>> {
         Box::pin(async move {
-            // See `read_at_with_ctx`: one guard per ImageFile read request,
-            // including the ublk `read_at_into_with_ctx` entry.
-            let _fg_guard = crate::download_gate::FgReadGuard::new();
             let state = self.state.read().await;
             match &state.base {
                 ImageFileBase::ReadOnly(file) => file.read_at_into_with_ctx(ctx, offset, dst).await,
-                ImageFileBase::ReadWrite(file) => {
+                ImageFileBase::Upper { file, .. } => {
                     file.read_at_into_with_ctx(ctx, offset, dst).await
                 }
             }
@@ -857,14 +987,12 @@ impl VirtualFile for ImageFile {
     ) -> crate::io::virtual_file::LocalBoxFuture<'a, Result<usize>> {
         Box::pin(async move {
             let state = self.state.read().await;
-            let written = state
+            state
                 .base
                 .writable()
                 .context("writing read-only image file")?
                 .write_at_with_ctx(ctx, offset, data)
-                .await?;
-            self.update_size_metadata(Self::base_size(&state.base).await?);
-            Ok(written)
+                .await
         })
     }
 
@@ -877,14 +1005,12 @@ impl VirtualFile for ImageFile {
     ) -> crate::io::virtual_file::LocalBoxFuture<'a, Result<usize>> {
         Box::pin(async move {
             let state = self.state.read().await;
-            let written = state
+            state
                 .base
                 .writable()
                 .context("writing read-only image file")?
                 .write_bytes_at_with_ctx(ctx, offset, data)
-                .await?;
-            self.update_size_metadata(Self::base_size(&state.base).await?);
-            Ok(written)
+                .await
         })
     }
 
@@ -921,10 +1047,7 @@ impl VirtualFile for ImageFile {
 
     async fn sync(&self) -> Result<()> {
         let state = self.state.read().await;
-        match &state.base {
-            ImageFileBase::ReadOnly(file) => file.sync().await,
-            ImageFileBase::ReadWrite(file) => file.sync().await,
-        }
+        state.base.sync().await
     }
 
     async fn seek_data(&self, offset: u64) -> Result<Option<u64>> {
@@ -933,7 +1056,7 @@ impl VirtualFile for ImageFile {
             ImageFileBase::ReadOnly(file) => {
                 <LSMTReadOnlyFile as VirtualFile>::seek_data(file, offset).await
             }
-            ImageFileBase::ReadWrite(file) => {
+            ImageFileBase::Upper { file, .. } => {
                 <LSMTFile as VirtualFile>::seek_data(file, offset).await
             }
         }
@@ -945,7 +1068,7 @@ impl VirtualFile for ImageFile {
             ImageFileBase::ReadOnly(file) => {
                 <LSMTReadOnlyFile as VirtualFile>::seek_hole(file, offset).await
             }
-            ImageFileBase::ReadWrite(file) => {
+            ImageFileBase::Upper { file, .. } => {
                 <LSMTFile as VirtualFile>::seek_hole(file, offset).await
             }
         }
@@ -955,7 +1078,7 @@ impl VirtualFile for ImageFile {
         let state = self.state.read().await;
         match &state.base {
             ImageFileBase::ReadOnly(file) => file.evict_range(offset, len).await,
-            ImageFileBase::ReadWrite(file) => file.evict_range(offset, len).await,
+            ImageFileBase::Upper { file, .. } => file.evict_range(offset, len).await,
         }
     }
 
@@ -963,7 +1086,7 @@ impl VirtualFile for ImageFile {
         let state = self.state.read().await;
         match &state.base {
             ImageFileBase::ReadOnly(file) => file.evict_all().await,
-            ImageFileBase::ReadWrite(file) => file.evict_all().await,
+            ImageFileBase::Upper { file, .. } => file.evict_all().await,
         }
     }
 }
@@ -972,8 +1095,9 @@ impl VirtualFile for ImageFile {
 mod tests {
     use super::*;
     use crate::config::DownloadConfig;
+    use crate::layer::layer_metadata::read_overlaybd_layer_uuid;
     use crate::layer::layer_metadata::read_overlaybd_layer_virtual_size;
-    use crate::lsmt::file::{create_file_rw, open_file_ro, LayerInfo, RwLayout};
+    use crate::lsmt::file::{create_file_rw, open_file_ro, open_files_ro, LayerInfo, RwLayout};
     use crate::prefetch::new_prefetcher;
     use axum::body::Body;
     use axum::extract::{Request, State};
@@ -985,9 +1109,8 @@ mod tests {
     use sha2::{Digest, Sha256};
     use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
     use std::sync::Arc;
-    use tempfile::{NamedTempFile, TempDir};
+    use tempfile::TempDir;
     use tokio::net::TcpListener;
-    use tokio::sync::Mutex as AsyncMutex;
     use tokio::time::{sleep, Duration};
 
     async fn create_sealed_lower(path: &Path, index_path: &Path, payload: &[u8]) -> Result<()> {
@@ -1191,35 +1314,6 @@ mod tests {
             .expect("service")
     }
 
-    async fn build_oss_service(tmp: &TempDir, endpoint: &str, region: &str) -> ImageService {
-        let global_path = tmp.path().join("overlaybd.json");
-        write_json(
-            &global_path,
-            &json!({
-                "registryFsVersion": "v2",
-                "ioEngine": 0,
-                "cacheConfig": {
-                    "cacheType": "file",
-                    "cacheDir": tmp.path().join("cache"),
-                    "cacheSizeGB": 1,
-                    "refillSize": 262144,
-                    "blockSize": 65536
-                },
-                "download": serde_json::to_value(DownloadConfig::default()).expect("download"),
-                "ossConfig": {
-                    "enable": true,
-                    "accessKeyId": "minioadmin",
-                    "secretAccessKey": "minioadmin",
-                    "defaultRegion": region,
-                    "defaultEndpoint": endpoint
-                }
-            }),
-        );
-        ImageService::from_config_path(global_path)
-            .await
-            .expect("service")
-    }
-
     #[derive(Clone, Debug)]
     struct P2pUuidLayerState {
         blob: Arc<Vec<u8>>,
@@ -1272,86 +1366,6 @@ mod tests {
             .expect("206 response")
     }
 
-    #[derive(Clone, Debug, Default)]
-    struct UploadedObjectState {
-        blob: Arc<AsyncMutex<Option<Vec<u8>>>>,
-    }
-
-    async fn handle_uploaded_object(
-        State(state): State<UploadedObjectState>,
-        request: Request,
-    ) -> Response<Body> {
-        match *request.method() {
-            axum::http::Method::PUT => {
-                let headers = request.headers();
-                let auth = headers
-                    .get(reqwest::header::AUTHORIZATION)
-                    .and_then(|v| v.to_str().ok())
-                    .unwrap_or_default();
-                if !auth.starts_with("AWS4-HMAC-SHA256 ") {
-                    return Response::builder()
-                        .status(HttpStatusCode::FORBIDDEN)
-                        .body(Body::from("missing auth"))
-                        .expect("403 response");
-                }
-                let body = axum::body::to_bytes(request.into_body(), usize::MAX)
-                    .await
-                    .expect("read put body");
-                *state.blob.lock().await = Some(body.to_vec());
-                Response::builder()
-                    .status(HttpStatusCode::OK)
-                    .body(Body::empty())
-                    .expect("200 response")
-            }
-            axum::http::Method::HEAD => {
-                let guard = state.blob.lock().await;
-                match guard.as_ref() {
-                    Some(blob) => Response::builder()
-                        .status(HttpStatusCode::OK)
-                        .header(reqwest::header::CONTENT_LENGTH, blob.len().to_string())
-                        .body(Body::empty())
-                        .expect("head response"),
-                    None => Response::builder()
-                        .status(HttpStatusCode::NOT_FOUND)
-                        .body(Body::empty())
-                        .expect("404 response"),
-                }
-            }
-            axum::http::Method::GET => {
-                let guard = state.blob.lock().await;
-                let Some(blob) = guard.as_ref() else {
-                    return Response::builder()
-                        .status(HttpStatusCode::NOT_FOUND)
-                        .body(Body::empty())
-                        .expect("404 response");
-                };
-                let len = blob.len() as u64;
-                let headers = request.headers().clone();
-                if let Some((start, end)) = parse_request_range(&headers) {
-                    let start = start.min(len.saturating_sub(1));
-                    let end = end.min(len.saturating_sub(1));
-                    let body = blob[start as usize..=end as usize].to_vec();
-                    Response::builder()
-                        .status(HttpStatusCode::PARTIAL_CONTENT)
-                        .header(CONTENT_RANGE_RAW, format!("bytes {start}-{end}/{len}"))
-                        .header(reqwest::header::CONTENT_LENGTH, body.len().to_string())
-                        .body(Body::from(body))
-                        .expect("206 response")
-                } else {
-                    Response::builder()
-                        .status(HttpStatusCode::OK)
-                        .header(reqwest::header::CONTENT_LENGTH, blob.len().to_string())
-                        .body(Body::from(blob.clone()))
-                        .expect("200 response")
-                }
-            }
-            _ => Response::builder()
-                .status(HttpStatusCode::METHOD_NOT_ALLOWED)
-                .body(Body::empty())
-                .expect("405 response"),
-        }
-    }
-
     #[tokio::test]
     async fn test_image_file_open_local_lower_only() {
         let tmp = TempDir::new().expect("tempdir");
@@ -1363,16 +1377,12 @@ mod tests {
             .expect("build sealed lower");
 
         let image_cfg = ImageConfig {
-            repo_blob_url: String::new(),
             lowers: vec![LayerConfig {
                 file: lower_path.to_string_lossy().into_owned(),
                 ..LayerConfig::default()
             }],
-            upper: UpperConfig::default(),
-            result_file: String::new(),
             download_override: Some(DownloadConfig::default()),
-            acceleration_layer: false,
-            record_trace_path: String::new(),
+            ..Default::default()
         };
 
         let service = build_service(&tmp).await;
@@ -1400,22 +1410,17 @@ mod tests {
             .await
             .expect("build initialized upper");
         let image_cfg = ImageConfig {
-            repo_blob_url: String::new(),
             lowers: vec![LayerConfig {
                 file: lower_path.to_string_lossy().into_owned(),
                 ..LayerConfig::default()
             }],
             upper: UpperConfig {
-                mode: None,
                 index: upper_index.to_string_lossy().into_owned(),
                 data: upper_data.to_string_lossy().into_owned(),
-                target: String::new(),
-                gzip_index: String::new(),
+                ..Default::default()
             },
-            result_file: String::new(),
             download_override: Some(DownloadConfig::default()),
-            acceleration_layer: false,
-            record_trace_path: String::new(),
+            ..Default::default()
         };
 
         let service = build_service(&tmp).await;
@@ -1459,26 +1464,22 @@ mod tests {
         .await
         .expect("build initialized sparse upper");
         let image_cfg = ImageConfig {
-            repo_blob_url: String::new(),
             lowers: vec![LayerConfig {
                 file: lower_path.to_string_lossy().into_owned(),
                 ..LayerConfig::default()
             }],
             upper: UpperConfig {
                 mode: Some(UpperMode::Sparse),
-                index: String::new(),
                 data: upper_data.to_string_lossy().into_owned(),
-                target: String::new(),
-                gzip_index: String::new(),
+                ..Default::default()
             },
-            result_file: String::new(),
             download_override: Some(DownloadConfig::default()),
-            acceleration_layer: false,
-            record_trace_path: String::new(),
+            ..Default::default()
         };
 
         let service = build_service(&tmp).await;
-        let image = ImageFile::open(image_cfg, service, None)
+        let read_only_cfg = image_cfg.clone();
+        let image = ImageFile::open(image_cfg, service.clone(), None)
             .await
             .expect("open image");
 
@@ -1495,17 +1496,27 @@ mod tests {
             "sparse upper should not create an index file"
         );
         assert!(!image.is_read_only().await);
+
+        drop(image);
+        let read_only = ImageFile::open_with_upper_access(read_only_cfg, service, None, true)
+            .await
+            .expect("open sparse upper read-only");
+        assert!(read_only.is_read_only().await);
+        assert_eq!(
+            read_only
+                .read_at(0, overlay.len())
+                .await
+                .expect("read overlay"),
+            overlay
+        );
+        assert!(read_only.write_at(0, &[0x33; 4096]).await.is_err());
     }
 
-    // Sparse LSMT files are rejected where the filesystem does not guarantee
-    // that unwritten regions read back as holes; see
-    // `sys::sparse_extents_are_reliable`. Lift this together with that gate.
     #[cfg(target_os = "linux")]
     #[tokio::test]
-    async fn test_image_file_sparse_discard_passthrough() {
+    async fn test_read_only_sparse_upper_survives_external_seal_and_rename() {
         let tmp = TempDir::new().expect("tempdir");
         let upper_data = tmp.path().join("upper.data");
-        let upper_index = tmp.path().join("upper.index");
         create_initialized_upper_with_mode(&upper_data, None, 8192, UpperMode::Sparse)
             .await
             .expect("build initialized sparse upper");
@@ -1523,6 +1534,96 @@ mod tests {
             download_override: Some(DownloadConfig::default()),
             acceleration_layer: false,
             record_trace_path: String::new(),
+        };
+        let service = build_service(&tmp).await;
+        let image = ImageFile::open(image_cfg.clone(), service.clone(), None)
+            .await
+            .expect("open writable image");
+        image
+            .write_at(0, &[0x22; 4096])
+            .await
+            .expect("write source upper");
+        image.sync().await.expect("sync source upper");
+        drop(image);
+
+        let read_only = ImageFile::open_with_upper_access(image_cfg, service.clone(), None, true)
+            .await
+            .expect("open read-only upper");
+
+        let sealed_path = tmp.path().join("sealed.commit");
+        let data_file: Arc<dyn VirtualFile> =
+            Arc::new(LocalFile::open_rw(&upper_data, false).expect("reopen upper data"));
+        let upper = open_file_rw(data_file.clone(), None)
+            .await
+            .expect("open upper for sealing");
+        upper.close_seal().await.expect("seal upper");
+        data_file.sync().await.expect("sync sealed upper");
+        tokio::fs::rename(&upper_data, &sealed_path)
+            .await
+            .expect("move sealed upper");
+
+        assert_eq!(
+            read_only
+                .read_at(0, 4096)
+                .await
+                .expect("read sealed inode through existing image"),
+            vec![0x22; 4096]
+        );
+        assert!(read_only.write_at(0, &[0x33; 4096]).await.is_err());
+
+        let next_upper = tmp.path().join("upper.data");
+        prepare_runtime_upper(&next_upper, None, 8192, UpperMode::Sparse)
+            .expect("create next sparse upper");
+        let next_config = ImageConfig {
+            repo_blob_url: String::new(),
+            lowers: vec![LayerConfig {
+                file: sealed_path.to_string_lossy().into_owned(),
+                ..LayerConfig::default()
+            }],
+            upper: UpperConfig {
+                mode: Some(UpperMode::Sparse),
+                index: String::new(),
+                data: next_upper.to_string_lossy().into_owned(),
+                target: String::new(),
+                gzip_index: String::new(),
+            },
+            result_file: String::new(),
+            download_override: Some(DownloadConfig::default()),
+            acceleration_layer: false,
+            record_trace_path: String::new(),
+        };
+        let next = ImageFile::open(next_config, service, None)
+            .await
+            .expect("open next upper");
+        next.write_at(0, &[0x44; 4096])
+            .await
+            .expect("write next upper");
+        assert_eq!(
+            next.read_at(0, 4096).await.expect("read next upper"),
+            vec![0x44; 4096]
+        );
+    }
+
+    // Sparse LSMT files are rejected where the filesystem does not guarantee
+    // that unwritten regions read back as holes; see
+    // `sys::sparse_extents_are_reliable`. Lift this together with that gate.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn test_image_file_sparse_discard_passthrough() {
+        let tmp = TempDir::new().expect("tempdir");
+        let upper_data = tmp.path().join("upper.data");
+        let upper_index = tmp.path().join("upper.index");
+        create_initialized_upper_with_mode(&upper_data, None, 8192, UpperMode::Sparse)
+            .await
+            .expect("build initialized sparse upper");
+        let image_cfg = ImageConfig {
+            upper: UpperConfig {
+                mode: Some(UpperMode::Sparse),
+                data: upper_data.to_string_lossy().into_owned(),
+                ..Default::default()
+            },
+            download_override: Some(DownloadConfig::default()),
+            ..Default::default()
         };
 
         let service = build_service(&tmp).await;
@@ -1562,7 +1663,7 @@ mod tests {
         let tmp = TempDir::new().expect("tempdir");
         let lower_path = tmp.path().join("lower.data");
         let lower_index = tmp.path().join("lower.index");
-        create_sealed_lower(&lower_path, &lower_index, &vec![0x11; 8192])
+        create_sealed_lower(&lower_path, &lower_index, &[0x11; 8192])
             .await
             .expect("build sealed lower");
         let upper_data = tmp.path().join("upper.data");
@@ -1571,22 +1672,17 @@ mod tests {
             .await
             .expect("build initialized upper");
         let image_cfg = ImageConfig {
-            repo_blob_url: String::new(),
             lowers: vec![LayerConfig {
                 file: lower_path.to_string_lossy().into_owned(),
                 ..LayerConfig::default()
             }],
             upper: UpperConfig {
-                mode: None,
                 index: upper_index.to_string_lossy().into_owned(),
                 data: upper_data.to_string_lossy().into_owned(),
-                target: String::new(),
-                gzip_index: String::new(),
+                ..Default::default()
             },
-            result_file: String::new(),
             download_override: Some(DownloadConfig::default()),
-            acceleration_layer: false,
-            record_trace_path: String::new(),
+            ..Default::default()
         };
 
         let service = build_service(&tmp).await;
@@ -1595,13 +1691,191 @@ mod tests {
             .expect("open image");
         // Overlay the first half of the lower: merged view must count it once.
         image
-            .write_at(0, &vec![0x22; 4096])
+            .write_at(0, &[0x22; 4096])
             .await
             .expect("write overlay");
 
         let stat = image.data_stat().await.expect("data stat");
         assert_eq!(stat.valid_data_size, 8192);
         assert!(stat.total_data_size >= 4096);
+    }
+
+    #[tokio::test]
+    async fn snapshot_compaction_bounds_layers_and_preserves_old_snapshots() -> Result<()> {
+        for mode in [
+            UpperMode::LogStructured,
+            UpperMode::Sparse,
+            UpperMode::HybridLogStructured,
+        ] {
+            let tmp = TempDir::new()?;
+            let base = tmp.path().join("base.commit");
+            create_sealed_lower(&base, &tmp.path().join("base.index"), &[0x11; 8192]).await?;
+            let data = tmp.path().join("upper.data");
+            let index = (mode != UpperMode::Sparse).then(|| tmp.path().join("upper.index"));
+            create_initialized_upper_with_mode(&data, index.as_deref(), 8192, mode).await?;
+            let mut config = ImageConfig {
+                lowers: vec![LayerConfig {
+                    file: base.display().to_string(),
+                    ..Default::default()
+                }],
+                upper: UpperConfig {
+                    data: data.display().to_string(),
+                    index: index
+                        .map(|path| path.display().to_string())
+                        .unwrap_or_default(),
+                    mode: Some(mode),
+                    ..Default::default()
+                },
+                download_override: Some(DownloadConfig::default()),
+                ..Default::default()
+            };
+            let service = build_service(&tmp).await;
+            let mut image = ImageFile::open(config.clone(), service.clone(), None).await?;
+            let mut saved = Vec::new();
+            for capture in 1..=70 {
+                let value = (capture % 251) as u8;
+                image.write_at(4096, &[value; 4096]).await?;
+                let output = tmp.path().join(capture.to_string()).join("snapshot.commit");
+                let compact_from = (config.lowers.len() >= 32).then_some(1);
+                (_, config) = image
+                    .create_snapshot_and_restack(&output, compact_from, false)
+                    .await?;
+                assert!(config.lowers.len() <= 32);
+                if capture == 1 || capture == 33 {
+                    let mut snapshot = config.clone();
+                    snapshot.upper = UpperConfig::default();
+                    saved.push((snapshot, value));
+                }
+                image.flush_for_checkpoint().await?;
+                drop(image);
+                image = ImageFile::open(config.clone(), service.clone(), None).await?;
+                assert_eq!(image.read_at(0, 4096).await?.as_ref(), &[0x11; 4096]);
+                assert_eq!(image.read_at(4096, 4096).await?.as_ref(), &[value; 4096]);
+            }
+            drop(image);
+            for (snapshot, value) in saved {
+                let snapshot = ImageFile::open(snapshot, service.clone(), None).await?;
+                assert_eq!(snapshot.read_at(4096, 4096).await?.as_ref(), &[value; 4096]);
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn snapshot_layer_limit_requires_compaction_only_for_nonempty_upper() -> Result<()> {
+        let tmp = TempDir::new()?;
+        let base = tmp.path().join("base.commit");
+        create_sealed_lower(&base, &tmp.path().join("base.index"), &[0x11; 8192]).await?;
+        let data = tmp.path().join("upper.data");
+        let index = tmp.path().join("upper.index");
+        create_initialized_upper(&data, &index, 8192).await?;
+        let config = ImageConfig {
+            lowers: vec![
+                LayerConfig {
+                    file: base.display().to_string(),
+                    ..Default::default()
+                };
+                MAX_STACK_LAYERS
+            ],
+            upper: UpperConfig {
+                data: data.display().to_string(),
+                index: index.display().to_string(),
+                ..Default::default()
+            },
+            download_override: Some(DownloadConfig::default()),
+            ..Default::default()
+        };
+        let service = build_service(&tmp).await;
+        let image = ImageFile::open(config.clone(), service.clone(), None).await?;
+        let path = tmp.path().join("snapshot.commit");
+        assert!(image
+            .create_snapshot_and_restack(&path, None, false)
+            .await?
+            .0
+            .is_none());
+        assert_eq!(image.state.read().await.config.lowers, config.lowers);
+        assert!(!path.exists());
+        image.write_at(0, &[0x33; 4096]).await?;
+        let error = image
+            .create_snapshot_and_restack(&path, None, false)
+            .await
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("layer limit"));
+        assert!(!error.is::<RestackSnapshotTerminalFailure>());
+        assert!(!path.exists());
+        image.write_at(4096, &[0x22; 4096]).await?;
+        image.flush_for_checkpoint().await?;
+        drop(image);
+        let image = ImageFile::open(config, service, None).await?;
+        assert_eq!(image.read_at(4096, 4096).await?.as_ref(), &[0x22; 4096]);
+        let result = image
+            .create_snapshot_and_restack(&path, Some(0), true)
+            .await?
+            .0
+            .unwrap();
+        assert_eq!(
+            result.compacted_lowers.as_ref().unwrap().0,
+            0..MAX_STACK_LAYERS
+        );
+        assert!(result.compacted_lowers.unwrap().1.descriptor.is_some());
+        assert_eq!(image.state.read().await.config.lowers.len(), 2);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn snapshot_compaction_failure_keeps_the_upper_writable_and_retryable() -> Result<()> {
+        let tmp = TempDir::new()?;
+        let base = tmp.path().join("base.commit");
+        create_sealed_lower(&base, &tmp.path().join("base.index"), &[0x11; 8192]).await?;
+        let data = tmp.path().join("upper.data");
+        let index = tmp.path().join("upper.index");
+        create_initialized_upper(&data, &index, 8192).await?;
+        let config = ImageConfig {
+            lowers: vec![
+                LayerConfig {
+                    file: base.display().to_string(),
+                    ..Default::default()
+                };
+                3
+            ],
+            upper: UpperConfig {
+                data: data.display().to_string(),
+                index: index.display().to_string(),
+                ..Default::default()
+            },
+            download_override: Some(DownloadConfig::default()),
+            ..Default::default()
+        };
+        let service = build_service(&tmp).await;
+        let image = ImageFile::open(config, service, None).await?;
+        image.discard(4096, 4096).await?;
+        let path = tmp.path().join("snapshot.commit");
+        let blocked = tmp.path().join("managed-base.commit");
+        std::fs::create_dir(&blocked)?;
+        let error = image
+            .create_snapshot_and_restack(&path, Some(1), false)
+            .await
+            .unwrap_err();
+        assert!(!error.is::<RestackSnapshotTerminalFailure>());
+        assert!(!path.exists());
+        assert!(!std::fs::read_dir(tmp.path())?.any(|entry| entry
+            .unwrap()
+            .path()
+            .extension()
+            .is_some_and(|ext| ext == "tmp")));
+        image.write_at(4096, &[0x22; 4096]).await?;
+        assert_eq!(image.read_at(4096, 4096).await?.as_ref(), &[0x22; 4096]);
+        std::fs::remove_dir(&blocked)?;
+        let result = image
+            .create_snapshot_and_restack(&path, Some(1), false)
+            .await?
+            .0
+            .unwrap();
+        assert_eq!(result.compacted_lowers.as_ref().unwrap().0, 1..3);
+        assert_eq!(image.state.read().await.config.lowers.len(), 3);
+        assert_eq!(image.read_at(0, 4096).await?.as_ref(), &[0x11; 4096]);
+        assert_eq!(image.read_at(4096, 4096).await?.as_ref(), &[0x22; 4096]);
+        Ok(())
     }
 
     #[tokio::test]
@@ -1620,22 +1894,17 @@ mod tests {
             .await
             .expect("build initialized upper");
         let image_cfg = ImageConfig {
-            repo_blob_url: String::new(),
             lowers: vec![LayerConfig {
                 file: lower_path.to_string_lossy().into_owned(),
                 ..LayerConfig::default()
             }],
             upper: UpperConfig {
-                mode: None,
                 index: upper_index.to_string_lossy().into_owned(),
                 data: upper_data.to_string_lossy().into_owned(),
-                target: String::new(),
-                gzip_index: String::new(),
+                ..Default::default()
             },
-            result_file: String::new(),
             download_override: Some(DownloadConfig::default()),
-            acceleration_layer: false,
-            record_trace_path: String::new(),
+            ..Default::default()
         };
 
         let service = build_service(&tmp).await;
@@ -1643,7 +1912,7 @@ mod tests {
             .await
             .expect("open image");
 
-        // Exercise the old restack path with a lower whose read AND fstat
+        // Exercise restack and later reads with a lower whose read AND fstat
         // fail after a FUSE disconnection. The stable path can open it again.
         let (lower, severed) = crate::backend::switch::tests::severable_local(&lower_path)
             .await
@@ -1662,11 +1931,21 @@ mod tests {
             )
             .await
             .unwrap();
-            image.state.write().await.base =
-                ImageFileBase::ReadWrite(stack_files(&upper, &lowers, false).await.unwrap());
+            image.state.write().await.base = ImageFileBase::Upper {
+                file: stack_files(&upper, &lowers, false).await.unwrap(),
+                read_only_upper: false,
+            };
         }
 
-        let first_overlay = vec![0x22; 4096];
+        image.truncate(16384).await.expect("grow image");
+        let resized = tmp.path().join("resized.commit");
+        image
+            .create_snapshot_and_restack(&resized, None, false)
+            .await
+            .expect("capture empty upper with a resize");
+        assert_eq!(read_overlaybd_layer_virtual_size(&resized).unwrap(), 16384);
+
+        let first_overlay = vec![0; 4096];
         image
             .write_at(0, &first_overlay)
             .await
@@ -1676,15 +1955,17 @@ mod tests {
         severed.errno.store(libc::ENOTCONN, AtomicOrdering::SeqCst);
 
         let snapshot_path = tmp.path().join("snapshot.commit");
-        let descriptor = image
-            .create_snapshot_and_restack(&snapshot_path)
+        let restack = image
+            .create_snapshot_and_restack(&snapshot_path, None, false)
             .await
-            .expect("restack snapshot");
+            .expect("restack snapshot")
+            .0
+            .expect("sealed upper");
         let snapshot_bytes = tokio::fs::read(&snapshot_path)
             .await
             .expect("read snapshot commit");
         assert_eq!(
-            descriptor,
+            restack.sealed_upper.descriptor,
             Some(LayerDescriptor {
                 digest: digest_of(&snapshot_bytes),
                 size: snapshot_bytes.len() as u64,
@@ -1735,22 +2016,17 @@ mod tests {
             .await
             .expect("build initialized sparse upper");
         let image_cfg = ImageConfig {
-            repo_blob_url: String::new(),
             lowers: vec![LayerConfig {
                 file: lower_path.to_string_lossy().into_owned(),
                 ..LayerConfig::default()
             }],
             upper: UpperConfig {
                 mode: Some(UpperMode::Sparse),
-                index: String::new(),
                 data: upper_data.to_string_lossy().into_owned(),
-                target: String::new(),
-                gzip_index: String::new(),
+                ..Default::default()
             },
-            result_file: String::new(),
             download_override: Some(DownloadConfig::default()),
-            acceleration_layer: false,
-            record_trace_path: String::new(),
+            ..Default::default()
         };
 
         let service = build_service(&tmp).await;
@@ -1766,11 +2042,13 @@ mod tests {
         image.sync().await.expect("sync first overlay");
 
         let snapshot_path = tmp.path().join("snapshot.commit");
-        let descriptor = image
-            .create_snapshot_and_restack(&snapshot_path)
+        let restack = image
+            .create_snapshot_and_restack(&snapshot_path, None, false)
             .await
-            .expect("restack sparse snapshot");
-        assert_eq!(descriptor, None);
+            .expect("restack sparse snapshot")
+            .0
+            .expect("sealed upper");
+        assert_eq!(restack.sealed_upper.descriptor, None);
 
         let got_after_snapshot = image.read_at(0, 8192).await.expect("read after snapshot");
         assert_eq!(&got_after_snapshot[..4096], first_overlay.as_slice());
@@ -1821,7 +2099,6 @@ mod tests {
         .await
         .expect("build initialized hybrid upper");
         let image_cfg = ImageConfig {
-            repo_blob_url: String::new(),
             lowers: vec![LayerConfig {
                 file: lower_path.to_string_lossy().into_owned(),
                 ..LayerConfig::default()
@@ -1830,13 +2107,10 @@ mod tests {
                 mode: Some(UpperMode::HybridLogStructured),
                 index: upper_index.to_string_lossy().into_owned(),
                 data: upper_data.to_string_lossy().into_owned(),
-                target: String::new(),
-                gzip_index: String::new(),
+                ..Default::default()
             },
-            result_file: String::new(),
             download_override: Some(DownloadConfig::default()),
-            acceleration_layer: false,
-            record_trace_path: String::new(),
+            ..Default::default()
         };
 
         let service = build_service(&tmp).await;
@@ -1856,11 +2130,13 @@ mod tests {
         image.sync().await.expect("sync first overlay");
 
         let snapshot_path = tmp.path().join("snapshot.commit");
-        let descriptor = image
-            .create_snapshot_and_restack(&snapshot_path)
+        let restack = image
+            .create_snapshot_and_restack(&snapshot_path, None, false)
             .await
-            .expect("restack hybrid snapshot");
-        assert_eq!(descriptor, None);
+            .expect("restack hybrid snapshot")
+            .0
+            .expect("sealed upper");
+        assert_eq!(restack.sealed_upper.descriptor, None);
 
         let got_after_snapshot = image.read_at(0, 8192).await.expect("read after snapshot");
         assert_eq!(&got_after_snapshot[..4096], &[0x23; 4096]);
@@ -1910,6 +2186,105 @@ mod tests {
             .await
             .expect("build initialized upper");
         let image_cfg = ImageConfig {
+            lowers: vec![LayerConfig {
+                file: lower_path.to_string_lossy().into_owned(),
+                ..LayerConfig::default()
+            }],
+            upper: UpperConfig {
+                index: upper_index.to_string_lossy().into_owned(),
+                data: upper_data.to_string_lossy().into_owned(),
+                ..Default::default()
+            },
+            download_override: Some(DownloadConfig::default()),
+            ..Default::default()
+        };
+
+        let service = build_service(&tmp).await;
+        let image = ImageFile::open(image_cfg, service, None)
+            .await
+            .expect("open image");
+        image
+            .write_at(0, &[0x44; 4096])
+            .await
+            .expect("write overlay");
+        image.sync().await.expect("sync overlay");
+
+        let snapshot_path = tmp.path().join("snapshot.commit");
+        std::fs::create_dir(&snapshot_path).expect("create conflicting directory");
+        let err = image
+            .create_snapshot_and_restack(&snapshot_path, None, false)
+            .await
+            .expect_err("rename conflict should fail");
+        assert!(
+            err.downcast_ref::<RestackSnapshotTerminalFailure>()
+                .is_some(),
+            "expected terminal restack failure, got: {err:#}"
+        );
+
+        let write_err = image
+            .write_at(0, &[0x55; 4096])
+            .await
+            .expect_err("sealed runtime should reject further writes");
+        assert!(
+            write_err.to_string().contains("File is sealed"),
+            "expected sealed write failure, got: {write_err:#}"
+        );
+    }
+
+    /// A lower whose handle fails like a FUSE file after its mount is replaced:
+    /// every access returns ENOTCONN while `severed` is set.
+    struct SeverableFile {
+        inner: LocalFile,
+        severed: std::sync::atomic::AtomicBool,
+    }
+
+    impl SeverableFile {
+        fn check(&self) -> Result<()> {
+            if self.severed.load(AtomicOrdering::SeqCst) {
+                return Err(std::io::Error::from(ErrorKind::NotConnected).into());
+            }
+            Ok(())
+        }
+    }
+
+    #[async_trait]
+    impl VirtualFile for SeverableFile {
+        async fn read_at(&self, offset: u64, len: usize) -> Result<Bytes> {
+            self.check()?;
+            self.inner.read_at(offset, len).await
+        }
+
+        async fn write_at(&self, offset: u64, data: &[u8]) -> Result<usize> {
+            self.check()?;
+            self.inner.write_at(offset, data).await
+        }
+
+        async fn size(&self) -> Result<u64> {
+            self.check()?;
+            self.inner.size().await
+        }
+
+        async fn sync(&self) -> Result<()> {
+            self.check()?;
+            self.inner.sync().await
+        }
+    }
+
+    #[tokio::test]
+    async fn test_create_snapshot_and_restack_does_not_read_lowers() {
+        let tmp = TempDir::new().expect("tempdir");
+        let lower_path = tmp.path().join("lower.data");
+        let lower_index = tmp.path().join("lower.index");
+        create_sealed_lower(&lower_path, &lower_index, &[0x11; 12288])
+            .await
+            .expect("build sealed lower");
+
+        let upper_data = tmp.path().join("upper.data");
+        let upper_index = tmp.path().join("upper.index");
+        create_initialized_upper(&upper_data, &upper_index, 12288)
+            .await
+            .expect("build initialized upper");
+        let image_cfg = ImageConfig {
             repo_blob_url: String::new(),
             lowers: vec![LayerConfig {
                 file: lower_path.to_string_lossy().into_owned(),
@@ -1927,37 +2302,161 @@ mod tests {
             acceleration_layer: false,
             record_trace_path: String::new(),
         };
-
-        let service = build_service(&tmp).await;
-        let image = ImageFile::open(image_cfg, service, None)
+        let image = ImageFile::open(image_cfg, build_service(&tmp).await, None)
             .await
             .expect("open image");
-        image
-            .write_at(0, &[0x44; 4096])
-            .await
-            .expect("write overlay");
-        image.sync().await.expect("sync overlay");
 
-        let snapshot_path = tmp.path().join("snapshot.commit");
-        std::fs::create_dir(&snapshot_path).expect("create conflicting directory");
-        let err = image
-            .create_snapshot_and_restack(&snapshot_path)
+        let lower = Arc::new(SeverableFile {
+            inner: LocalFile::open_ro(&lower_path).expect("open lower"),
+            severed: std::sync::atomic::AtomicBool::new(false),
+        });
+        {
+            let mut state = image.state.write().await;
+            let data: Arc<dyn VirtualFile> =
+                Arc::new(LocalFile::open_rw(&upper_data, false).expect("open upper data"));
+            let index: Arc<dyn VirtualFile> =
+                Arc::new(LocalFile::open_rw(&upper_index, false).expect("open upper index"));
+            let upper = open_file_rw(data, Some(index)).await.expect("open upper");
+            let lowers = open_files_ro(&[lower.clone() as Arc<dyn VirtualFile>])
+                .await
+                .expect("open lower stack");
+            state.base = ImageFileBase::Upper {
+                file: stack_files(&upper, &lowers, false)
+                    .await
+                    .expect("stack severable lower"),
+                read_only_upper: false,
+            };
+        }
+        image
+            .write_at(0, &[0x22; 4096])
             .await
-            .expect_err("rename conflict should fail");
+            .expect("write first overlay");
+        image.sync().await.expect("sync first overlay");
+
+        lower.severed.store(true, AtomicOrdering::SeqCst);
+        let snapshot_path = tmp.path().join("snapshot.commit");
+        image
+            .create_snapshot_and_restack(&snapshot_path, None, false)
+            .await
+            .expect("restack without reading the lower");
+        image
+            .write_at(4096, &[0x33; 4096])
+            .await
+            .expect("write to the fresh upper");
+        image.sync().await.expect("sync second overlay");
+
+        lower.severed.store(false, AtomicOrdering::SeqCst);
+        let restacked_index = {
+            let state = image.state.read().await;
+            let current = state.base.writable().expect("restacked image is writable");
+            let index = current.index();
+            let lower_index = index.read().await.lower.clone();
+            lower_index.expect("restacked lower index")
+        };
+        let snapshot_file: Arc<dyn VirtualFile> =
+            Arc::new(LocalFile::open_ro(&snapshot_path).expect("open snapshot file"));
+        let reopened = open_files_ro(&[lower.clone() as Arc<dyn VirtualFile>, snapshot_file])
+            .await
+            .expect("open the restacked layers from their files");
+        assert_eq!(
+            restacked_index.mappings(),
+            reopened.index_view().expect("merged index").mappings(),
+            "the restacked index must match merging the layers again"
+        );
+
+        let got = image.read_at(0, 12288).await.expect("read restacked image");
+        assert_eq!(&got[..4096], &[0x22; 4096], "sealed layer");
+        assert_eq!(&got[4096..8192], &[0x33; 4096], "fresh upper");
+        assert_eq!(&got[8192..], &[0x11; 4096], "original lower");
+    }
+
+    async fn assert_restack_rejected_before_seal(lower_count: usize, with_lower_index: bool) {
+        let tmp = TempDir::new().expect("tempdir");
+        let lower_path = tmp.path().join("lower.data");
+        let lower_index = tmp.path().join("lower.index");
+        create_sealed_lower(&lower_path, &lower_index, &[0x11; 4096])
+            .await
+            .expect("build sealed lower");
+        let upper_data = tmp.path().join("upper.data");
+        let upper_index = tmp.path().join("upper.index");
+        create_initialized_upper(&upper_data, &upper_index, 4096)
+            .await
+            .expect("build initialized upper");
+        let image_cfg = ImageConfig {
+            repo_blob_url: String::new(),
+            lowers: vec![
+                LayerConfig {
+                    file: lower_path.to_string_lossy().into_owned(),
+                    ..LayerConfig::default()
+                };
+                lower_count
+            ],
+            upper: UpperConfig {
+                mode: None,
+                index: upper_index.to_string_lossy().into_owned(),
+                data: upper_data.to_string_lossy().into_owned(),
+                target: String::new(),
+                gzip_index: String::new(),
+            },
+            result_file: String::new(),
+            download_override: Some(DownloadConfig::default()),
+            acceleration_layer: false,
+            record_trace_path: String::new(),
+        };
+        let image = ImageFile::open(image_cfg, build_service(&tmp).await, None)
+            .await
+            .expect("open image");
+        {
+            let mut state = image.state.write().await;
+            let lower: Arc<dyn VirtualFile> =
+                Arc::new(LocalFile::open_ro(&lower_path).expect("open lower"));
+            let merged = open_file_ro(lower.clone())
+                .await
+                .expect("open lower stack")
+                .index_view();
+            let data: Arc<dyn VirtualFile> =
+                Arc::new(LocalFile::open_rw(&upper_data, false).expect("open upper data"));
+            let index: Arc<dyn VirtualFile> =
+                Arc::new(LocalFile::open_rw(&upper_index, false).expect("open upper index"));
+            state.base = ImageFileBase::Upper {
+                file: LSMTFile::open(
+                    data,
+                    Some(index),
+                    merged.filter(|_| with_lower_index),
+                    vec![lower; lower_count],
+                )
+                .await
+                .expect("open writable stack"),
+                read_only_upper: false,
+            };
+        }
+
+        image.write_at(0, &[0x33; 4096]).await.expect("dirty upper");
+        let snapshot_path = tmp.path().join("snapshot.commit");
+        let err = image
+            .create_snapshot_and_restack(&snapshot_path, None, false)
+            .await
+            .expect_err("the restack should be rejected");
         assert!(
             err.downcast_ref::<RestackSnapshotTerminalFailure>()
-                .is_some(),
-            "expected terminal restack failure, got: {err:#}"
+                .is_none(),
+            "a restack rejected before the seal must not be terminal, got: {err:#}"
         );
-
-        let write_err = image
-            .write_at(0, &[0x55; 4096])
+        assert!(!snapshot_path.exists(), "the upper must stay in place");
+        image
+            .write_at(0, &[0x22; 4096])
             .await
-            .expect_err("sealed runtime should reject further writes");
-        assert!(
-            write_err.to_string().contains("File is sealed"),
-            "expected sealed write failure, got: {write_err:#}"
-        );
+            .expect("the upper stays writable");
+    }
+
+    #[tokio::test]
+    async fn test_create_snapshot_and_restack_rejects_a_full_stack_before_sealing() {
+        assert_restack_rejected_before_seal(MAX_STACK_LAYERS, true).await;
+    }
+
+    #[tokio::test]
+    async fn test_create_snapshot_and_restack_rejects_lowers_without_an_index() {
+        assert_restack_rejected_before_seal(1, false).await;
     }
 
     /// An image with a hybrid upper and nothing under it, so a layer sealed out of it
@@ -2041,11 +2540,12 @@ mod tests {
             let index: Arc<dyn VirtualFile> = Arc::new(
                 LocalFile::open_rw(&state.config.upper.index, false).expect("open upper index"),
             );
-            state.base = ImageFileBase::ReadWrite(
-                open_file_rw(data.clone(), Some(index))
+            state.base = ImageFileBase::Upper {
+                file: open_file_rw(data.clone(), Some(index))
                     .await
                     .expect("reopen upper with paused writes"),
-            );
+                read_only_upper: false,
+            };
         }
         data.pause_next.store(true, AtomicOrdering::SeqCst);
 
@@ -2062,7 +2562,7 @@ mod tests {
         .expect("write must reach the bottom file while holding the state read lock");
 
         let output = tmp.path().join("snapshot.commit");
-        let snapshot = image.create_snapshot_and_restack(&output);
+        let snapshot = image.create_snapshot_and_restack(&output, None, false);
         tokio::pin!(snapshot);
         // Polling, rather than spawning and sleeping, guarantees that the writer
         // is queued before the blocked I/O is released.
@@ -2179,79 +2679,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_export_upper_as_oss_sealed_roundtrip() {
-        let tmp = TempDir::new().expect("tempdir");
-        let lower_path = tmp.path().join("lower.data");
-        let lower_index = tmp.path().join("lower.index");
-        let lower_payload = vec![0x11; 4096];
-        create_sealed_lower(&lower_path, &lower_index, &lower_payload)
-            .await
-            .expect("build sealed lower");
-
-        let upper_data = tmp.path().join("upper.data");
-        let upper_index = tmp.path().join("upper.index");
-        create_initialized_upper(&upper_data, &upper_index, lower_payload.len() as u64)
-            .await
-            .expect("build initialized upper");
-
-        let app = Router::new()
-            .route(
-                "/export-bucket/snapshots/upper.lsmt",
-                any(handle_uploaded_object),
-            )
-            .with_state(UploadedObjectState::default());
-        let (endpoint, server_handle) = spawn_server(app).await;
-
-        let image_cfg = ImageConfig {
-            repo_blob_url: String::new(),
-            lowers: vec![LayerConfig {
-                file: lower_path.to_string_lossy().into_owned(),
-                ..LayerConfig::default()
-            }],
-            upper: UpperConfig {
-                mode: None,
-                index: upper_index.to_string_lossy().into_owned(),
-                data: upper_data.to_string_lossy().into_owned(),
-                target: String::new(),
-                gzip_index: String::new(),
-            },
-            result_file: String::new(),
-            download_override: Some(DownloadConfig::default()),
-            acceleration_layer: false,
-            record_trace_path: String::new(),
-        };
-
-        let service = build_oss_service(&tmp, &endpoint, "us-east-1").await;
-        let image = ImageFile::open(image_cfg, service.clone(), None)
-            .await
-            .expect("open image");
-        let overlay = vec![0x22; 4096];
-        image.write_at(0, &overlay).await.expect("write overlay");
-
-        let dest_url =
-            format!("s3://export-bucket/snapshots/upper.lsmt?endpoint={endpoint}&region=us-east-1");
-        service
-            .export_upper_as_oss_sealed(&image, &dest_url)
-            .await
-            .expect("export upper to oss");
-
-        let exported = service
-            .open_remote_blob(&dest_url)
-            .await
-            .expect("open exported object");
-        let exported_ro = LSMTReadOnlyFile::open(exported)
-            .await
-            .expect("open exported lsmt");
-        let got = exported_ro
-            .read_at(0, overlay.len())
-            .await
-            .expect("read overlay");
-        assert_eq!(got.as_ref(), overlay.as_slice());
-
-        server_handle.abort();
-    }
-
-    #[tokio::test]
     async fn test_image_file_requires_prepared_upper_files() {
         let tmp = TempDir::new().expect("tempdir");
         let lower_path = tmp.path().join("lower.data");
@@ -2261,13 +2688,11 @@ mod tests {
             .expect("build sealed lower");
 
         let image_cfg = ImageConfig {
-            repo_blob_url: String::new(),
             lowers: vec![LayerConfig {
                 file: lower_path.to_string_lossy().into_owned(),
                 ..LayerConfig::default()
             }],
             upper: UpperConfig {
-                mode: None,
                 index: tmp
                     .path()
                     .join("missing-upper.index")
@@ -2278,63 +2703,23 @@ mod tests {
                     .join("missing-upper.data")
                     .to_string_lossy()
                     .into_owned(),
-                target: String::new(),
-                gzip_index: String::new(),
+                ..Default::default()
             },
-            result_file: String::new(),
             download_override: Some(DownloadConfig::default()),
-            acceleration_layer: false,
-            record_trace_path: String::new(),
+            ..Default::default()
         };
 
         let service = build_service(&tmp).await;
         let err = ImageFile::open(image_cfg, service, None)
             .await
             .expect_err("missing upper should not be auto-created");
+        let message = format!("{err:?}");
         assert!(
-            format!("{err:?}").contains("No such file")
-                || format!("{err:?}").contains("not found")
-                || format!("{err:?}").contains("NotFound"),
+            message.contains("No such file")
+                || message.contains("not found")
+                || message.contains("NotFound"),
             "expected not-found error, got: {err:?}"
         );
-    }
-
-    #[tokio::test]
-    async fn test_image_service_create_image_file_writes_result() {
-        let tmp = TempDir::new().expect("tempdir");
-        let lower_path = tmp.path().join("lower.data");
-        let lower_index = tmp.path().join("lower.index");
-        let payload = vec![0x7b; 4096];
-        create_sealed_lower(&lower_path, &lower_index, &payload)
-            .await
-            .expect("build sealed lower");
-
-        let service = build_service(&tmp).await;
-        let image_path = tmp.path().join("image.json");
-        let result_path = tmp.path().join("result.txt");
-        write_json(
-            &image_path,
-            &json!({
-                "lowers": [
-                    {
-                        "file": lower_path
-                    }
-                ],
-                "resultFile": result_path
-            }),
-        );
-
-        let image: ImageFile = service
-            .create_image_file(image_path.as_path())
-            .await
-            .expect("create image file");
-        assert_eq!(
-            image.size().await.expect("image size"),
-            payload.len() as u64
-        );
-
-        let result = std::fs::read_to_string(result_path).expect("read result file");
-        assert_eq!(result, "success");
     }
 
     #[tokio::test]
@@ -2361,7 +2746,6 @@ mod tests {
         let (base, handle) = spawn_server(app).await;
         let service = build_service_with_p2p_address(&tmp, &format!("{base}/p2p-http")).await;
         let image_cfg = ImageConfig {
-            repo_blob_url: String::new(),
             lowers: vec![LayerConfig {
                 file: tmp
                     .path()
@@ -2373,11 +2757,8 @@ mod tests {
                 size: lower_path.metadata().expect("lower metadata").len(),
                 ..LayerConfig::default()
             }],
-            upper: UpperConfig::default(),
-            result_file: String::new(),
             download_override: Some(DownloadConfig::default()),
-            acceleration_layer: false,
-            record_trace_path: String::new(),
+            ..Default::default()
         };
 
         let image = ImageFile::open(image_cfg, service, None)
@@ -2395,7 +2776,6 @@ mod tests {
         let tmp = TempDir::new().expect("tempdir");
         let service = build_service(&tmp).await;
         let image_cfg = ImageConfig {
-            repo_blob_url: String::new(),
             lowers: vec![LayerConfig {
                 file: tmp
                     .path()
@@ -2405,21 +2785,19 @@ mod tests {
                     .into_owned(),
                 ..LayerConfig::default()
             }],
-            upper: UpperConfig::default(),
-            result_file: String::new(),
             download_override: Some(DownloadConfig::default()),
-            acceleration_layer: false,
-            record_trace_path: String::new(),
+            ..Default::default()
         };
 
         let err = ImageFile::open(image_cfg, service, None)
             .await
             .expect_err("missing file without uuid should fail");
 
+        let message = format!("{err:?}");
         assert!(
-            format!("{err:?}").contains("No such file")
-                || format!("{err:?}").contains("not found")
-                || format!("{err:?}").contains("NotFound"),
+            message.contains("No such file")
+                || message.contains("not found")
+                || message.contains("NotFound"),
             "expected not-found error, got: {err:?}"
         );
     }
@@ -2456,11 +2834,8 @@ mod tests {
                 size: lower_path.metadata().expect("lower metadata").len(),
                 ..LayerConfig::default()
             }],
-            upper: UpperConfig::default(),
-            result_file: String::new(),
             download_override: Some(DownloadConfig::default()),
-            acceleration_layer: false,
-            record_trace_path: String::new(),
+            ..Default::default()
         };
 
         let image = ImageFile::open(image_cfg, service, None)
@@ -2928,7 +3303,6 @@ mod tests {
         drop(prefetcher);
 
         let image_cfg = ImageConfig {
-            repo_blob_url: String::new(),
             lowers: vec![
                 LayerConfig {
                     file: lower_path.to_string_lossy().into_owned(),
@@ -2939,11 +3313,9 @@ mod tests {
                     ..LayerConfig::default()
                 },
             ],
-            upper: UpperConfig::default(),
-            result_file: String::new(),
             download_override: Some(DownloadConfig::default()),
             acceleration_layer: true,
-            record_trace_path: String::new(),
+            ..Default::default()
         };
 
         let service = build_service(&tmp).await;
@@ -2965,19 +3337,13 @@ mod tests {
             .expect("build initialized upper");
 
         let image_cfg = ImageConfig {
-            repo_blob_url: String::new(),
-            lowers: Vec::new(),
             upper: UpperConfig {
-                mode: None,
                 index: upper_index.to_string_lossy().into_owned(),
                 data: upper_data.to_string_lossy().into_owned(),
-                target: String::new(),
-                gzip_index: String::new(),
+                ..Default::default()
             },
-            result_file: String::new(),
             download_override: Some(DownloadConfig::default()),
-            acceleration_layer: false,
-            record_trace_path: String::new(),
+            ..Default::default()
         };
 
         let service = build_service(&tmp).await;
@@ -2988,12 +3354,20 @@ mod tests {
         assert_eq!(image.num_lbas(), 8);
 
         image.update_size_metadata(0);
-        assert_eq!(image.size_bytes(), 0);
-        assert_eq!(image.num_lbas(), 0);
 
         assert_eq!(image.size().await.expect("refresh size"), 4096);
         assert_eq!(image.size_bytes(), 4096);
         assert_eq!(image.num_lbas(), 8);
+        let output = tmp.path().join("base.commit");
+        let result = image
+            .create_snapshot_and_restack(&output, None, false)
+            .await
+            .expect("capture an empty image without lowers")
+            .0
+            .unwrap();
+        assert_eq!(result.sealed_upper.path, output);
+        assert_eq!(image.state.read().await.config.lowers.len(), 1);
+        assert_eq!(read_overlaybd_layer_virtual_size(&output).unwrap(), 4096);
     }
 
     /// Mocked remote-path test: ImageService::create_image_file -> mocked registry ->
@@ -3006,7 +3380,9 @@ mod tests {
         // --- build a sealed LSMT lower layer blob ---
         let lower_path = tmp.path().join("e2e-lower.data");
         let lower_index = tmp.path().join("e2e-lower.index");
-        let payload: Vec<u8> = (0..32768).map(|i| ((i * 13 + 7) % 251) as u8).collect();
+        let payload: Vec<u8> = (0..1024 * 1024)
+            .map(|i| ((i * 13 + 7) % 251) as u8)
+            .collect();
         create_sealed_lower(&lower_path, &lower_index, &payload)
             .await
             .expect("build sealed lower");
@@ -3075,6 +3451,16 @@ mod tests {
             "no remote data reads occurred"
         );
 
+        let bytes_before = state.data_bytes.load(AtomicOrdering::Relaxed);
+        let compacted = Arc::new(LocalFile::new(tmp.path().join("compacted.commit")).unwrap());
+        image
+            .compact(compacted.clone(), OverlaybdCompactOutput::Raw, false)
+            .await
+            .expect("compact remote data before reading the full image");
+        assert!(state.data_bytes.load(AtomicOrdering::Relaxed) > bytes_before);
+        let snapshot = LSMTReadOnlyFile::open(compacted).await.unwrap();
+        assert_eq!(snapshot.read_at(0, payload.len()).await.unwrap(), payload);
+
         // --- verify LSMT read path: data matches original payload ---
         let got = image.read_at(0, payload.len()).await.expect("read lower");
         assert_eq!(got.as_ref(), &payload[..]);
@@ -3125,17 +3511,13 @@ mod tests {
             .expect("build sealed lower");
 
         let image_cfg = ImageConfig {
-            repo_blob_url: String::new(),
             lowers: vec![LayerConfig {
                 file: lower_path.to_string_lossy().into_owned(),
                 target_file: "/tmp/target".to_string(),
                 ..LayerConfig::default()
             }],
-            upper: UpperConfig::default(),
-            result_file: String::new(),
             download_override: Some(DownloadConfig::default()),
-            acceleration_layer: false,
-            record_trace_path: String::new(),
+            ..Default::default()
         };
 
         let service = build_service(&tmp).await;
@@ -3149,25 +3531,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_open_localfile_prefers_commit_and_sealed() {
-        let tmp = TempDir::new().expect("tempdir");
-        let dir = TempDir::new_in(tmp.path()).expect("layer dir");
-        let commit = dir.path().join(COMMIT_FILE_NAME);
-        let _ = NamedTempFile::new_in(dir.path()).expect("noise file");
-        std::fs::write(&commit, b"").expect("write commit");
-
-        let layer = LayerConfig {
-            dir: dir.path().to_string_lossy().into_owned(),
-            ..LayerConfig::default()
-        };
-        let opened = ImageFile::open_localfile_path(&layer)
-            .await
-            .expect("open localfile path")
-            .expect("commit file");
-        assert_eq!(opened, commit);
-    }
-
-    #[tokio::test]
     async fn test_image_file_open_local_lower_with_libaio_io_engine() {
         let tmp = TempDir::new().expect("tempdir");
         let lower_path = tmp.path().join("lower.data");
@@ -3178,16 +3541,12 @@ mod tests {
             .expect("build sealed lower");
 
         let image_cfg = ImageConfig {
-            repo_blob_url: String::new(),
             lowers: vec![LayerConfig {
                 file: lower_path.to_string_lossy().into_owned(),
                 ..LayerConfig::default()
             }],
-            upper: UpperConfig::default(),
-            result_file: String::new(),
             download_override: Some(DownloadConfig::default()),
-            acceleration_layer: false,
-            record_trace_path: String::new(),
+            ..Default::default()
         };
 
         let service = build_service_with_io_engine(&tmp, IO_ENGINE_LIBAIO).await;

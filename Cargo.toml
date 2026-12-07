@@ -11,9 +11,12 @@ members = [
     "crates/aenv",
     "crates/benchmarks",
     "crates/e2e-tests",
+    "crates/domain",
+    "crates/metadata",
     "crates/linux-cap",
     "crates/observability",
     "crates/object-store-operator",
+    "crates/qpl-sys",
     "crates/test-support",
     "crates/shell-util",
     "crates/warm-pool",
@@ -28,24 +31,30 @@ members = [
 ]
 
 [workspace.package]
-version = "0.2.5"
+version = "0.3.0-beta"
 
 [lib]
 path = "src/lib.rs"
 
+[features]
+qpl = ["overlaybd/qpl"]
+
 [dev-dependencies]
+agentenv-domain = { path = "crates/domain", features = ["test-support"] }
 tokio = { version = "1", features = ["test-util"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 
 [dependencies]
+agentenv-domain = { path = "crates/domain" }
+agentenv-metadata = { path = "crates/metadata" }
 firecracker_client = { version = "1.15.1", path = "thirdparty/firecracker-client", default-features = false }
 envd = { version = "0.1.0", path = "thirdparty/envd" }
 custom_extension_client = { version = "0.1.0", path = "src/custom_extension_api/generated", default-features = false }
 tokio = { version = "1", features = ["full"] }
 reqsign = { version = "0.16.5", default-features = false, features = ["services-aws"] }
 reqwest = { version = "0.13", features = ["json", "stream"] }
-opendal = { version = "0.59.5", features = ["services-oss", "services-s3"] }
+opendal = { version = "0.59.5", features = ["services-s3"] }
 object-store-operator = { path = "crates/object-store-operator" }
 hyper = { version = "1", features = ["full"] }
 hyper-util = { version = "0.1", features = ["client-legacy", "http1", "tokio"] }
@@ -80,7 +89,6 @@ tracing-subscriber = { version = "0.3.20", features = ["env-filter", "fmt", "jso
 metrics = "0.24"
 metrics-exporter-prometheus = { version = "0.18.3", default-features = false }
 agentenv-observability = { path = "crates/observability" }
-time = { version = "0.3", features = ["serde-well-known", "macros"] }
 agentenv_http_server = { path = "src/api/generated" }
 async-trait = "0.1"
 axum = { version = "0.8", features = ["multipart", "ws"] }
@@ -95,18 +103,16 @@ http = "1"
 chrono = { version = "0.4", features = ["serde"] }
 base64 = "0.22"
 url = "2.5"
-clap = { version = "4", features = ["derive"] }
+clap = { version = "4", features = ["derive", "env"] }
 tikv-jemallocator = { version = "0.6", features = ["background_threads"] }
 uvm-ublk = { path = "storage/ublk" }
 uvm-ublk-daemon = { path = "storage/ublk-daemon" }
 shell-util = { path = "crates/shell-util" }
 linux-cap = { path = "crates/linux-cap" }
 warm-pool = { path = "crates/warm-pool" }
-ublk-sys = { package = "libublk-rs-sys", git = "https://github.com/ublk-org/libublk-rs.git", rev = "c6a3e06" }
 overlaybd = { path = "storage/overlaybd" }
 storage-util = { path = "storage/util" }
 dashmap = "6.1.0"
-io-uring = "0.7.9"
 tokio-tungstenite = "0.28"
 sha2 = { version = "0.10", features = ["asm"] }
 openssl = "0.10"

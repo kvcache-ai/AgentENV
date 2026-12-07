@@ -92,7 +92,11 @@ async fn boot_and_wait(
     budget_secs: u64,
 ) -> Option<PathBuf> {
     let phase_t0 = std::time::Instant::now();
-    let mut recording_vm = match FirecrackerSandbox::from_snapshot_config(&config) {
+    let mut recording_vm = match FirecrackerSandbox::from_snapshot_config(
+        &config,
+        crate::types::SandboxId::new(),
+        None,
+    ) {
         Ok(vm) => vm,
         Err(error) => {
             warn!(%error, "startup pack: build recording VM failed");
@@ -102,14 +106,14 @@ async fn boot_and_wait(
     if let Err(error) = recording_vm.start_nowait().await {
         warn!(%error, "startup pack: recording VM start failed");
         // Best-effort teardown of whatever start_nowait managed to create.
-        if let Err(stop_error) = recording_vm.stop().await {
+        if let Err(stop_error) = recording_vm.stop_and_wait().await {
             warn!(%stop_error, "startup pack: recording VM stop after start failure failed");
         }
         return None;
     }
     let Some(dev_id) = recording_vm.dedicated_mem_device_id() else {
         warn!("startup pack: recording VM has no dedicated memory device");
-        if let Err(stop_error) = recording_vm.stop().await {
+        if let Err(stop_error) = recording_vm.stop_and_wait().await {
             warn!(%stop_error, "startup pack: recording VM stop failed");
         }
         return None;
@@ -174,15 +178,8 @@ async fn boot_and_wait(
         };
         let _ = tokio::time::timeout(Duration::from_secs(3), abort).await;
     }
-    let stop = async {
-        if let Err(error) = recording_vm.stop().await {
-            warn!(%error, "startup pack: recording VM stop failed");
-        }
-    };
-    if matches!(outcome, WaitOutcome::Shutdown) {
-        let _ = tokio::time::timeout(Duration::from_secs(5), stop).await;
-    } else {
-        stop.await;
+    if let Err(error) = recording_vm.stop_and_wait().await {
+        warn!(%error, "startup pack: recording VM stop failed");
     }
     info!(
         elapsed_ms = phase_t0.elapsed().as_millis() as u64,
@@ -569,7 +566,7 @@ async fn prepare_local_prefetch(
         "startup manifest size changed"
     );
     anyhow::ensure!(
-        crate::snapshot::startup_pack::hex_sha256(&bytes) == pack.index_sha256,
+        crate::digest::sha256_hex(&bytes) == pack.index_sha256,
         "startup manifest sha256 mismatch"
     );
     let manifest = overlaybd::startup_manifest::decode_manifest(&bytes)?;
@@ -1184,7 +1181,7 @@ mod tests {
             source: crate::snapshot::startup_pack::ResolvedStartupPackSource::LocalPath(manifest),
             pack_size: bytes.len() as u64,
             mem_virtual_size: 4096,
-            index_sha256: crate::snapshot::startup_pack::hex_sha256(bytes),
+            index_sha256: crate::digest::sha256_hex(bytes),
         };
         assert!(
             prepare_local_prefetch(global, pack, &tokio::sync::watch::channel(false).1)

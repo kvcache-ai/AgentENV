@@ -135,19 +135,17 @@ Snapshot publication advertises:
 
 - Fixed Firecracker artifacts under `snapshot/v1/artifacts/{snapshot_id}/{relative_path}`:
   - `vm_state.bin` is published from its local file path.
-  - `firecracker-manifest.json` is serialized from the committed manifest and published as bytes.
 - Overlaybd layers referenced by the snapshot's rootfs, memory, and attached-drive image configs. These are not published under a snapshot-specific key. They reuse the overlaybd layer artifact protocol owned by `src/overlaybd/p2p/artifact.rs`, with keys like `overlaybd-layer/v1/sha256:<digest>` and `LayerMetadata` understood by the overlaybd HTTP facade.
 
 The OSS repository returns the committed record together with the prepared local layer uploads. The manager publishes their existing digest/size descriptors without computing SHA256 again, and keeps compressed or dense-exported temporary files alive until the post-commit P2P copies finish. These local paths never enter the durable record. UUID publication from the runtime image configs remains available; duplicate digest keys are published once.
 
-Digest-keyed publication from runtime image configs is still guarded against the committed record: a local layer is only advertised under `overlaybd-layer/v1/sha256:<digest>` when that digest is one the record references for the same subject (memory, rootfs, or the matching attached drive). When `[snapshot.publish_compression]` recontainerizes a raw local layer as ZFile, the prepared upload supplies the compressed bytes and their descriptor; the original raw digest is skipped. ZFile layers carry no LSMT uuid (`uuid = None` in the committed record). Publishing these digest keys does not add a digest-only OSS read route; that consumer path is a separate change.
+Digest-keyed publication from runtime image configs is still guarded against the committed record: a local layer is only advertised under `overlaybd-layer/v1/sha256:<digest>` when that digest is one the record references for the same subject (memory, rootfs, or the matching attached drive). When `[snapshot.publish_compression]` recontainerizes a raw local layer as ZFile, the prepared upload supplies the compressed bytes and their descriptor; the original raw digest is skipped, while any non-nil LSMT layer UUID is preserved in the committed record (`uuid = None` only for layers with a nil source UUID). Publishing these digest keys does not add a digest-only OSS read route; that consumer path is a separate change.
 
 That split is important. Snapshot fixed artifacts are scoped to one snapshot ID and are only consumed by snapshot runtime resolvers. Overlaybd commit layers are content-addressed and may be consumed by any overlaybd runtime path, including foreground range reads through `/p2p-http/{origin}`. Do not add a second snapshot-specific key format for overlaybd layers; doing so publishes bytes that overlaybd cannot discover.
 
 OSS snapshot resolution consumes fixed artifacts through P2P first:
 
 - `vm_state.bin` is fetched into the node-local `LocalArtifactCache` from P2P, falling back to OSS on miss or fetch failure.
-- `firecracker-manifest.json` is fetched with `fetch_bytes` from P2P, parsed in memory, and falls back to OSS on miss, fetch failure, or parse failure.
 
 POSIX snapshot resolution does not consume P2P. A POSIX repository is already a directly accessible committed artifact store; if a required file is missing, the resolver returns `ArtifactNotFound` instead of repairing the repository from peers. Overlaybd layer acceleration for runtime block reads remains the responsibility of the overlaybd P2P facade, not the POSIX snapshot resolver.
 

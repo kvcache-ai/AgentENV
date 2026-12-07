@@ -14,33 +14,18 @@ use tempfile::TempDir;
 
 use crate::digest::FileDigest;
 use crate::repository::backends::PosixFsRepository;
-use crate::repository::{BlobKey, LayerRole};
+use crate::repository::{BlobKey, SnapshotFile};
 use crate::snapshot::mock::write_mock_built_artifacts;
 use crate::snapshot::store::store_snapshot;
-use crate::snapshot::{
-    CommittedAttachedDrive, SnapshotId, SnapshotPublishMetadata, SNAPSHOT_ARTIFACT_LAYOUT,
-};
+use crate::snapshot::{CommittedAttachedDrive, SnapshotConfig, SnapshotId};
 
 fn test_repository(root: &std::path::Path) -> PosixFsRepository {
     PosixFsRepository::new(root.to_path_buf())
 }
 
-fn metadata(id: &SnapshotId) -> SnapshotPublishMetadata {
-    SnapshotPublishMetadata {
-        id: id.clone(),
-        ..SnapshotPublishMetadata::mock()
-    }
-}
-
 /// Where a POSIX repository stores a layer, relative to its root.
 fn layer_file(digest: &str) -> PathBuf {
-    PathBuf::from(
-        BlobKey::Layer {
-            digest: digest.to_owned(),
-            role: LayerRole::Rootfs,
-        }
-        .posix_path(),
-    )
+    PathBuf::from(BlobKey::Layer(digest.to_owned()).posix_path())
 }
 
 fn assert_same_inode(left: &std::path::Path, right: &std::path::Path) {
@@ -51,7 +36,7 @@ fn assert_same_inode(left: &std::path::Path, right: &std::path::Path) {
 }
 
 #[tokio::test]
-async fn attached_drive_rootfs_layers_are_derived_from_resolved_lower_paths() {
+async fn attached_drive_layers_publish_from_the_capture_chain() {
     let tempdir = TempDir::new().expect("tempdir");
     let repository = test_repository(tempdir.path());
     let snapshot_id = SnapshotId::generate();
@@ -63,8 +48,8 @@ async fn attached_drive_rootfs_layers_are_derived_from_resolved_lower_paths() {
     let drive_dir = local_dir.join("drives").join("data");
     fs::create_dir_all(&drive_dir).expect("create drive dir");
 
-    // Create layers dir through the layout API used by drive image configs.
-    let layers_dir = local_dir.join(SNAPSHOT_ARTIFACT_LAYOUT.drive_layers_dir);
+    // Create layers dir used by drive image configs.
+    let layers_dir = local_dir.join("drives/layers");
     fs::create_dir_all(&layers_dir).expect("create layers dir");
     let drive_layer = layers_dir.join("drive.commit");
     fs::write(&drive_layer, b"drive-layer").expect("drive lower");
@@ -73,7 +58,7 @@ async fn attached_drive_rootfs_layers_are_derived_from_resolved_lower_paths() {
 
     // Write drive image.json with relative path to layers
     fs::write(
-        drive_dir.join(SNAPSHOT_ARTIFACT_LAYOUT.overlaybd_image_config_file),
+        drive_dir.join("image.json"),
         format!(
             r#"{{
   "repoBlobUrl": "",
@@ -88,11 +73,22 @@ async fn attached_drive_rootfs_layers_are_derived_from_resolved_lower_paths() {
 
     manifest = manifest
         .with_extra_drives(&[crate::types::ExtraDrive::Overlaybd {
+            layers: Some(
+                vec![crate::layer::LayerSource::File(
+                    overlaybd::layer::LayerFile::dense(
+                        drive_layer.clone(),
+                        uuid::Uuid::nil(),
+                        Some(overlaybd::LayerDescriptor {
+                            digest: drive_descriptor.sha256.clone(),
+                            size: drive_descriptor.size,
+                        }),
+                    ),
+                )]
+                .into(),
+            ),
+
             drive_id: "data".to_string(),
-            image_config_path: local_dir
-                .join(SNAPSHOT_ARTIFACT_LAYOUT.drives_dir)
-                .join("data")
-                .join(SNAPSHOT_ARTIFACT_LAYOUT.overlaybd_image_config_file),
+            image_config_path: local_dir.join("drives/data/image.json"),
             read_only: true,
             mount_path: crate::types::ExtraDrive::default_mount_path("data"),
             virtual_size: Some(4096),
@@ -102,18 +98,23 @@ async fn attached_drive_rootfs_layers_are_derived_from_resolved_lower_paths() {
         }])
         .expect("attached drive manifest should include virtual size");
 
-    let built = store_snapshot(&repository, &metadata(&snapshot_id), &manifest)
-        .await
-        .expect("import built artifacts");
+    let (built, _) = store_snapshot(
+        &repository,
+        &snapshot_id,
+        &SnapshotConfig::mock(),
+        &manifest,
+    )
+    .await
+    .expect("import built artifacts");
 
     let path = match &built.attached_drives[0] {
         CommittedAttachedDrive::Overlaybd { layers, .. } => {
             assert_eq!(layers.len(), 1);
             match &layers[0] {
-                crate::snapshot::OverlaybdLayerRef::Managed(layer) => {
+                crate::snapshot::LayerRef::Managed(layer) => {
                     layer_file(&layer.digest).display().to_string()
                 }
-                crate::snapshot::OverlaybdLayerRef::External(_) => {
+                crate::snapshot::LayerRef::External(_) => {
                     panic!("expected managed rootfs layer")
                 }
             }
@@ -124,25 +125,30 @@ async fn attached_drive_rootfs_layers_are_derived_from_resolved_lower_paths() {
 }
 
 #[tokio::test]
-async fn store_snapshot_extracts_rootfs_layers_from_image_config() {
+async fn store_snapshot_publishes_captured_rootfs_layers() {
     let tempdir = TempDir::new().expect("tempdir");
     let repository = test_repository(tempdir.path());
     let snapshot_id = SnapshotId::generate();
     let local_dir = tempdir.path().join("local");
     let (_, _, manifest) =
         write_mock_built_artifacts(local_dir.as_path()).expect("mock built artifacts should write");
-    let built = store_snapshot(&repository, &metadata(&snapshot_id), &manifest)
-        .await
-        .expect("collect built artifacts");
+    let (built, _) = store_snapshot(
+        &repository,
+        &snapshot_id,
+        &SnapshotConfig::mock(),
+        &manifest,
+    )
+    .await
+    .expect("collect built artifacts");
 
     assert_eq!(built.rootfs_layers.len(), 1);
     match &built.rootfs_layers[0] {
-        crate::snapshot::OverlaybdLayerRef::Managed(layer) => {
+        crate::snapshot::LayerRef::Managed(layer) => {
             let path = layer_file(&layer.digest);
             assert!(path.display().to_string().contains("managed-layers"));
             assert!(tempdir.path().join(path).exists());
         }
-        crate::snapshot::OverlaybdLayerRef::External(_) => {
+        crate::snapshot::LayerRef::External(_) => {
             panic!("expected managed rootfs layer")
         }
     }
@@ -157,26 +163,31 @@ async fn store_snapshot_hard_links_local_publish_artifacts_when_possible() {
     let (rootfs_lower, memory_lower, manifest) =
         write_mock_built_artifacts(local_dir.as_path()).expect("mock built artifacts should write");
 
-    let built = store_snapshot(&repository, &metadata(&snapshot_id), &manifest)
-        .await
-        .expect("collect built artifacts");
+    let (built, _) = store_snapshot(
+        &repository,
+        &snapshot_id,
+        &SnapshotConfig::mock(),
+        &manifest,
+    )
+    .await
+    .expect("collect built artifacts");
 
     let snapshot_dir = tempdir
         .path()
-        .join(BlobKey::posix_snapshot_dir(&snapshot_id));
+        .join(agentenv_domain::posix_snapshot_dir(&snapshot_id));
     assert_same_inode(
-        &manifest.vm_state.path,
-        &snapshot_dir.join(SNAPSHOT_ARTIFACT_LAYOUT.vm_state),
+        &manifest.vm_state_path,
+        &snapshot_dir.join(SnapshotFile::VmState.name()),
     );
 
     match &built.rootfs_layers[0] {
-        crate::snapshot::OverlaybdLayerRef::Managed(layer) => {
+        crate::snapshot::LayerRef::Managed(layer) => {
             assert_same_inode(
                 &rootfs_lower,
                 &tempdir.path().join(layer_file(&layer.digest)),
             );
         }
-        crate::snapshot::OverlaybdLayerRef::External(_) => {
+        crate::snapshot::LayerRef::External(_) => {
             panic!("expected managed rootfs layer")
         }
     }
@@ -194,7 +205,7 @@ async fn store_snapshot_uses_declared_local_layer_descriptor() {
     let repository = test_repository(tempdir.path());
     let snapshot_id = SnapshotId::generate();
     let local_dir = tempdir.path().join("local");
-    let (rootfs_lower, _, manifest) =
+    let (rootfs_lower, _, mut manifest) =
         write_mock_built_artifacts(local_dir.as_path()).expect("mock built artifacts should write");
     // Deliberately not the content digest: this verifies that descriptor
     // backed import trusts the descriptor instead of re-hashing the file.
@@ -214,18 +225,35 @@ async fn store_snapshot_uses_declared_local_layer_descriptor() {
     )
     .expect("write descriptor rootfs image config");
 
-    let built = store_snapshot(&repository, &metadata(&snapshot_id), &manifest)
-        .await
-        .expect("collect built artifacts");
+    manifest.rootfs.layers = vec![crate::layer::LayerSource::File(
+        overlaybd::layer::LayerFile::dense(
+            rootfs_lower.clone(),
+            uuid::Uuid::nil(),
+            Some(overlaybd::LayerDescriptor {
+                digest: declared_digest.into(),
+                size: 10,
+            }),
+        ),
+    )]
+    .into();
+
+    let (built, _) = store_snapshot(
+        &repository,
+        &snapshot_id,
+        &SnapshotConfig::mock(),
+        &manifest,
+    )
+    .await
+    .expect("collect built artifacts");
 
     match &built.rootfs_layers[0] {
-        crate::snapshot::OverlaybdLayerRef::Managed(layer) => {
+        crate::snapshot::LayerRef::Managed(layer) => {
             assert_eq!(layer.digest, declared_digest);
             assert_eq!(layer.size, 10);
             let path = layer_file(&layer.digest);
             assert!(tempdir.path().join(path).exists());
         }
-        crate::snapshot::OverlaybdLayerRef::External(_) => {
+        crate::snapshot::LayerRef::External(_) => {
             panic!("expected managed rootfs layer")
         }
     }
@@ -239,30 +267,28 @@ async fn store_snapshot_keeps_mem_image_config_local_only() {
     let local_dir = tempdir.path().join("local");
     let (_, _, manifest) =
         write_mock_built_artifacts(local_dir.as_path()).expect("mock built artifacts should write");
-    let built = store_snapshot(&repository, &metadata(&snapshot_id), &manifest)
-        .await
-        .expect("collect built artifacts");
+    let (built, _) = store_snapshot(
+        &repository,
+        &snapshot_id,
+        &SnapshotConfig::mock(),
+        &manifest,
+    )
+    .await
+    .expect("collect built artifacts");
 
     assert_eq!(built.memory_layers.len(), 1);
+    assert_eq!(built.backend, manifest.backend);
+    assert_eq!(built.memory_virtual_size, manifest.memory.virtual_size);
+    assert_eq!(built.rootfs_virtual_size, manifest.rootfs.virtual_size);
     let snapshot_dir = tempdir
         .path()
-        .join(BlobKey::posix_snapshot_dir(&snapshot_id));
-    let persisted_manifest: serde_json::Value = serde_json::from_slice(
-        &fs::read(snapshot_dir.join(SNAPSHOT_ARTIFACT_LAYOUT.firecracker_manifest))
-            .expect("read committed firecracker manifest"),
-    )
-    .expect("parse committed firecracker manifest");
-    assert!(persisted_manifest["vmState"].get("path").is_none());
-    assert!(persisted_manifest["memory"]
-        .get("imageConfigPath")
-        .is_none());
-    assert!(persisted_manifest["rootfs"]
-        .get("imageConfigPath")
-        .is_none());
+        .join(agentenv_domain::posix_snapshot_dir(&snapshot_id));
     assert!(
-        !snapshot_dir
-            .join(SNAPSHOT_ARTIFACT_LAYOUT.memory_image_config)
-            .exists(),
+        !snapshot_dir.join("firecracker-manifest.json").exists(),
+        "committed snapshot dir should not persist separate firecracker-manifest.json"
+    );
+    assert!(
+        !snapshot_dir.join("mem_image.json").exists(),
         "committed snapshot dir should not persist mem_image.json"
     );
 }
@@ -273,7 +299,7 @@ async fn store_snapshot_links_dense_exports_in_from_staging() {
     let repository = test_repository(tempdir.path());
     let snapshot_id = SnapshotId::generate();
     let local_dir = tempdir.path().join("local");
-    let (_, _, manifest) =
+    let (_, _, mut manifest) =
         write_mock_built_artifacts(local_dir.as_path()).expect("mock built artifacts should write");
     // A captured sparse rootfs delta, which is dense-exported to be stored.
     let delta_path = local_dir.join("snapshot.commit");
@@ -290,15 +316,26 @@ async fn store_snapshot_links_dense_exports_in_from_staging() {
     )
     .expect("write rootfs image config");
 
-    let built = store_snapshot(&repository, &metadata(&snapshot_id), &manifest)
-        .await
-        .expect("store snapshot");
+    manifest.rootfs.layers = vec![crate::layer::LayerSource::File(
+        overlaybd::layer::LayerFile::from_path(delta_path.clone(), None)
+            .await
+            .unwrap(),
+    )]
+    .into();
 
-    let crate::snapshot::OverlaybdLayerRef::Managed(layer) = &built.rootfs_layers[0] else {
+    let (built, local_layers) = store_snapshot(
+        &repository,
+        &snapshot_id,
+        &SnapshotConfig::mock(),
+        &manifest,
+    )
+    .await
+    .expect("store snapshot");
+
+    let crate::snapshot::LayerRef::Managed(layer) = &built.rootfs_layers[0] else {
         panic!("expected managed rootfs layer");
     };
-    let staged = built
-        .local_layers
+    let staged = local_layers
         .iter()
         .find(|upload| upload.digest() == layer.digest)
         .expect("dense export kept for publication");
@@ -308,7 +345,7 @@ async fn store_snapshot_links_dense_exports_in_from_staging() {
         staged.path(),
         &tempdir.path().join(layer_file(&layer.digest)),
     );
-    drop(built);
+    drop(local_layers);
     assert_eq!(fs::read_dir(&staging_dir).expect("staging dir").count(), 0);
 }
 
@@ -354,7 +391,7 @@ async fn store_snapshot_preserves_zfile_memory_lower_bytes() {
     let repository = test_repository(tempdir.path());
     let snapshot_id = SnapshotId::generate();
     let local_dir = tempdir.path().join("local");
-    let (_, _, manifest) =
+    let (_, _, mut manifest) =
         write_mock_built_artifacts(local_dir.as_path()).expect("mock built artifacts should write");
 
     // Replace the mock memory lower with a real ZFile layer. Production
@@ -370,16 +407,26 @@ async fn store_snapshot_preserves_zfile_memory_lower_bytes() {
     )
     .expect("write zfile memory image config");
 
-    let built = store_snapshot(&repository, &metadata(&snapshot_id), &manifest)
+    let captured = overlaybd::layer::LayerFile::from_path(zfile_lower.clone(), None)
         .await
-        .expect("import built artifacts");
+        .unwrap();
+    let expected_uuid = (!captured.uuid.is_nil()).then(|| captured.uuid.to_string());
+    manifest.memory.layers = vec![crate::layer::LayerSource::File(captured)].into();
+
+    let (built, _) = store_snapshot(
+        &repository,
+        &snapshot_id,
+        &SnapshotConfig::mock(),
+        &manifest,
+    )
+    .await
+    .expect("import built artifacts");
 
     assert_eq!(built.memory_layers.len(), 1);
     let managed = &built.memory_layers[0];
     assert_eq!(managed.digest, zfile_descriptor.sha256);
     assert_eq!(managed.size, zfile_descriptor.size);
-    // ZFile wraps the raw LSMT header, so no layer UUID is exposed.
-    assert!(managed.uuid.is_none());
+    assert_eq!(managed.uuid, expected_uuid);
 
     let managed_path = tempdir.path().join(layer_file(&managed.digest));
     assert_eq!(

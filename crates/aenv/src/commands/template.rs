@@ -97,14 +97,13 @@ fn watch(client: &Client, arg: &str) -> Result<()> {
     let id = crate::commands::resolve_template(client, arg)?;
     let progress = BuildProgress::with_steps(true, 6)?;
     progress.stage(1, "Resolving base image");
-    wait_for_build(client, &id, &id, arg, None, &progress, None)
+    wait_for_build(client, &id, &id, None, &progress, None)
 }
 
 pub(crate) fn wait_for_build(
     client: &Client,
     template_id: &str,
     build_id: &str,
-    name: &str,
     deadline: Option<Instant>,
     progress: &BuildProgress,
     overall_started: Option<Instant>,
@@ -184,7 +183,7 @@ pub(crate) fn wait_for_build(
             progress.finish();
             bail!(
                 "Timed out waiting for build. Resume with: aenv template watch {}",
-                name
+                template_id
             );
         }
         thread::sleep(BUILD_STATUS_POLL_INTERVAL);

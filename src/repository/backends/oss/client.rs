@@ -6,17 +6,18 @@ use anyhow::{Context, Result};
 use bytes::Bytes;
 use futures::{stream, TryStreamExt};
 use object_store_operator::{
-    build_object_store_operator, run_with_refresh, AddressingStyle, CachedCredentialSource,
-    CredentialSource, ObjectStoreOperatorConfig, ObjectStoreOperatorError, ObjectStoreService,
-    OperatorWithCredential,
+    build_object_store_operator, credential_source_from_fields, detect_addressing_style,
+    normalized_credential, run_with_refresh, AddressingStyle, CachedCredentialSource,
+    CredentialFields, CredentialSource, CredentialSourceOptions, ObjectStoreOperatorConfig,
+    ObjectStoreOperatorError, OperatorWithCredential,
 };
 use opendal::{Error as OpenDalError, ErrorKind as OpenDalErrorKind, Operator};
 use overlaybd::backend::oss::upload_file_streaming;
 use tokio::io::AsyncWriteExt;
 use tokio::sync::RwLock;
 use tracing::info;
-use url::Url;
 
+use crate::cfg::{OssAddressingStyle, OssBackendConfig};
 use crate::prometheus::MetricGuard;
 
 /// Multipart part size for streaming file uploads. S3/OSS caps a multipart
@@ -25,51 +26,18 @@ use crate::prometheus::MetricGuard;
 /// `writer_with().chunk()`: without it opendal falls back to the service's
 /// minimum multipart part size (5 MiB), capping uploads at ~50 GiB.
 ///
-/// Upload memory is bounded by `CHUNK_SIZE` and `UPLOAD_CONCURRENCY`, not by
+/// Upload memory is bounded by `CHUNK_SIZE` and the upload concurrency, not by
 /// the layer size. See `overlaybd::backend::oss::upload_file_streaming` for why.
 /// Deliberately left as it was when the upload loop moved there: shrinking it
 /// would also shrink the largest uploadable object.
 const CHUNK_SIZE: usize = 64 * 1024 * 1024;
-/// Number of multipart parts uploaded concurrently per file. A single
+/// Default number of multipart parts uploaded concurrently per file. A single
 /// sequential stream tops out at roughly 100 MB/s to the OSS internal
 /// endpoint; concurrent parts multiply effective throughput.
-const UPLOAD_CONCURRENCY: usize = 8;
+pub(super) const UPLOAD_CONCURRENCY: usize = 8;
 const OSS_OPERATION_DURATION: &str = "agentenv_snapshot_oss_operation_duration_seconds";
-/// The longest one attempt of [`OssClient::put_bytes_before`] or
-/// [`OssClient::delete_before`] takes.
-pub(super) const WRITE_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(4);
-
-/// Snapshot artifacts uploaded to OSS. Used as the `artifact` label on upload
-/// metrics and in upload completion logs so memory layers can be told apart
-/// from rootfs/attached-drive layers.
-#[derive(Clone, Copy, Debug)]
-pub(crate) enum OssUploadArtifact {
-    RootfsLayer,
-    AttachedDriveLayer,
-    MemoryLayer,
-    VmState,
-    FirecrackerManifest,
-    StartupPack,
-    CatalogRecord,
-    BuildLog,
-    Alias,
-}
-
-impl OssUploadArtifact {
-    pub(crate) fn as_str(self) -> &'static str {
-        match self {
-            Self::RootfsLayer => "rootfs_layer",
-            Self::AttachedDriveLayer => "attached_drive_layer",
-            Self::MemoryLayer => "memory_layer",
-            Self::VmState => "vm_state",
-            Self::FirecrackerManifest => "manifest",
-            Self::StartupPack => "startup_pack",
-            Self::CatalogRecord => "record",
-            Self::BuildLog => "build_log",
-            Self::Alias => "alias",
-        }
-    }
-}
+/// Maximum duration of a single non-retried delete attempt (GC sweeps).
+const SINGLE_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(4);
 
 /// An operator configuration and the operator last built from it.
 #[derive(Clone, Debug)]
@@ -90,18 +58,72 @@ impl CachedOperator {
 /// Thin wrapper around the OSS client used by the repository and resolver.
 #[derive(Clone, Debug)]
 pub(crate) struct OssClient {
-    operator_config: ObjectStoreOperatorConfig,
+    default_operator: CachedOperator,
     prefix: String,
     credentials: Arc<CachedCredentialSource>,
-    cached_operator: Arc<RwLock<Option<OperatorWithCredential>>>,
-    /// Writes in one attempt of at most [`WRITE_ATTEMPT_TIMEOUT`].
+    /// Non-retried operator for GC deletion calls bounded by [`SINGLE_ATTEMPT_TIMEOUT`].
     single_attempt: CachedOperator,
-    /// Alibaba OSS's native API, which appends to objects. `None` on other
-    /// stores.
-    native_oss: Option<CachedOperator>,
+    /// Multipart parts of one file upload in flight at once.
+    upload_concurrency: usize,
 }
 
 impl OssClient {
+    pub(crate) fn from_config(config: &OssBackendConfig) -> Result<Self> {
+        let bucket = normalized_credential(Some(config.bucket.as_str()))
+            .context("backend.oss.bucket cannot be empty")?
+            .to_string();
+        let endpoint = normalized_credential(Some(config.endpoint.as_str()))
+            .context("backend.oss.endpoint cannot be empty")?
+            .to_string();
+        // Region is only consumed later by overlaybd global-config generation.
+        // The runtime backend keeps the validation here so incomplete OSS config
+        // still fails fast during backend construction.
+        let region = normalized_credential(config.region.as_deref())
+            .context("backend.oss.region is required")?
+            .to_string();
+        let prefix = config
+            .prefix
+            .as_deref()
+            .map(str::trim)
+            .unwrap_or("")
+            .trim_matches('/')
+            .to_string();
+        let credential_source = credential_source_from_fields(
+            CredentialFields {
+                access_key_id: config.access_key_id.as_deref(),
+                secret_access_key: config.access_key_secret.as_deref(),
+                security_token: config.security_token.as_deref(),
+                credential_process: config.credential_process.as_deref(),
+            },
+            CredentialSourceOptions {
+                scope: "backend.oss",
+                allow_anonymous: false,
+                required_access_key_id_label: "backend.oss.access_key_id",
+                required_secret_access_key_label: "backend.oss.access_key_secret",
+            },
+        )?;
+        let addressing_style = config.addressing_style.map(|style| match style {
+            OssAddressingStyle::Path => AddressingStyle::Path,
+            OssAddressingStyle::Virtual => AddressingStyle::Virtual,
+        });
+        let upload_concurrency = config.upload_concurrency.unwrap_or(UPLOAD_CONCURRENCY);
+        // Each part in flight holds a 64 MiB buffer and a connection to the
+        // store, so 32 parts are about 2 GiB for one upload.
+        anyhow::ensure!(
+            (1..=32).contains(&upload_concurrency),
+            "backend.oss.upload_concurrency must be from 1 to 32, got {upload_concurrency}"
+        );
+        Self::new(
+            bucket,
+            endpoint,
+            region,
+            prefix,
+            credential_source,
+            addressing_style,
+        )
+        .map(|client| client.with_upload_concurrency(upload_concurrency))
+    }
+
     pub(crate) fn new(
         bucket: String,
         endpoint: String,
@@ -114,19 +136,7 @@ impl OssClient {
         // explicit config override then wins over the detected style.
         let detected_style = detect_addressing_style(&endpoint, &bucket)?;
         let addressing_style = addressing_override.unwrap_or(detected_style);
-        let native_oss = aliyun_service_endpoint(&endpoint, &bucket)?.map(|endpoint| {
-            CachedOperator::new(ObjectStoreOperatorConfig {
-                service: ObjectStoreService::AliyunOss,
-                addressing_style: AddressingStyle::Virtual,
-                bucket: bucket.clone(),
-                endpoint,
-                region: region.clone(),
-                timeout: None,
-                max_retries: None,
-            })
-        });
         let operator_config = ObjectStoreOperatorConfig {
-            service: ObjectStoreService::S3,
             addressing_style,
             bucket,
             endpoint,
@@ -135,25 +145,28 @@ impl OssClient {
             max_retries: None,
         };
         let single_attempt = CachedOperator::new(ObjectStoreOperatorConfig {
-            timeout: Some(WRITE_ATTEMPT_TIMEOUT),
+            timeout: Some(SINGLE_ATTEMPT_TIMEOUT),
             max_retries: Some(0),
             ..operator_config.clone()
         });
         Ok(Self {
-            operator_config,
+            default_operator: CachedOperator::new(operator_config),
             prefix,
             credentials: Arc::new(CachedCredentialSource::new(credential_source)),
-            cached_operator: Arc::new(RwLock::new(None)),
             single_attempt,
-            native_oss,
+            upload_concurrency: UPLOAD_CONCURRENCY,
         })
     }
 
-    /// Whether [`Self::append`] works: only Alibaba OSS appends to objects.
-    pub(crate) fn can_append(&self) -> bool {
-        self.native_oss.is_some()
+    pub(crate) fn with_upload_concurrency(mut self, upload_concurrency: usize) -> Self {
+        self.upload_concurrency = upload_concurrency;
+        self
     }
 
+    #[cfg(test)]
+    pub(super) fn upload_concurrency(&self) -> usize {
+        self.upload_concurrency
+    }
     fn full_key(&self, key: &str) -> String {
         if self.prefix.is_empty() {
             key.to_string()
@@ -162,12 +175,22 @@ impl OssClient {
         }
     }
 
+    fn strip_prefix_keys(&self, keys: Vec<String>) -> Vec<String> {
+        if self.prefix.is_empty() {
+            return keys;
+        }
+        let strip = format!("{}/", self.prefix);
+        keys.into_iter()
+            .map(|key| key.strip_prefix(&strip).unwrap_or(&key).to_string())
+            .collect()
+    }
+
     /// The `s3://` URL overlaybd reads an object or prefix from. overlaybd
     /// expects S3-compatible URLs, including for Alibaba OSS.
     pub(crate) fn object_url(&self, key: &str) -> String {
         format!(
             "s3://{}/{}",
-            self.operator_config.bucket,
+            self.default_operator.config.bucket,
             self.full_key(key)
         )
     }
@@ -183,30 +206,6 @@ impl OssClient {
             .with_context(|| format!("oss get '{key}'"));
         metric.finish(&result);
         result
-    }
-
-    /// Reads a small object together with its backend version token for a
-    /// conditional update. Returns `None` when the object changed between
-    /// reading its version and its bytes; the caller backs off and retries.
-    pub(crate) async fn get_bytes_with_etag(
-        &self,
-        key: &str,
-    ) -> Result<Option<(Bytes, Option<String>)>> {
-        self.run_with_key(key, |operator, key| async move {
-            let metadata = operator.stat(&key).await?;
-            let etag = metadata.etag().map(str::to_owned);
-            let read = match etag.as_deref() {
-                Some(etag) => operator.read_with(&key).if_match(etag).await,
-                None => operator.read(&key).await,
-            };
-            match read {
-                Ok(bytes) => Ok(Some((bytes.to_bytes(), etag))),
-                Err(error) if error.kind() == OpenDalErrorKind::ConditionNotMatch => Ok(None),
-                Err(error) => Err(error),
-            }
-        })
-        .await
-        .with_context(|| format!("oss get versioned object '{key}'"))
     }
 
     /// Download an object directly to a local file (atomic: temp + rename).
@@ -246,8 +245,25 @@ impl OssClient {
         result
     }
 
+    /// Return the byte size of an object, or `None` when absent.
+    pub(crate) async fn stat_size(&self, key: &str) -> Result<Option<u64>> {
+        let mut metric = MetricGuard::operation(OSS_OPERATION_DURATION, "stat");
+        let result = self
+            .run_with_key(key, |operator, key| async move {
+                match operator.stat(&key).await {
+                    Ok(metadata) => Ok(Some(metadata.content_length())),
+                    Err(error) if error.kind() == OpenDalErrorKind::NotFound => Ok(None),
+                    Err(error) => Err(error),
+                }
+            })
+            .await
+            .with_context(|| format!("oss stat '{key}'"));
+        metric.finish(&result);
+        result
+    }
+
     /// List all files recursively under a prefix.
-    pub(crate) async fn list_keys_recursive(&self, prefix: &str) -> Result<Vec<String>> {
+    async fn list_keys_recursive(&self, prefix: &str) -> Result<Vec<String>> {
         let keys = self
             .run_with_key(prefix, |operator, prefix| async move {
                 let entries = operator.list_with(&prefix).recursive(true).await?;
@@ -261,14 +277,7 @@ impl OssClient {
             .await
             .with_context(|| format!("oss list '{prefix}'"))?;
 
-        if self.prefix.is_empty() {
-            return Ok(keys);
-        }
-        let strip = format!("{}/", self.prefix);
-        Ok(keys
-            .into_iter()
-            .map(|p| p.strip_prefix(&strip).unwrap_or(&p).to_string())
-            .collect())
+        Ok(self.strip_prefix_keys(keys))
     }
 
     /// Lists at most `limit` files after a repository-relative key.
@@ -308,14 +317,7 @@ impl OssClient {
             .await
             .with_context(|| format!("oss list page '{prefix}'"))?;
 
-        if self.prefix.is_empty() {
-            return Ok(keys);
-        }
-        let strip = format!("{}/", self.prefix);
-        Ok(keys
-            .into_iter()
-            .map(|key| key.strip_prefix(&strip).unwrap_or(&key).to_string())
-            .collect())
+        Ok(self.strip_prefix_keys(keys))
     }
 
     /// Write small data (catalog JSON, alias JSON, etc.).
@@ -323,18 +325,18 @@ impl OssClient {
         &self,
         key: &str,
         data: impl Into<Bytes>,
-        artifact: OssUploadArtifact,
+        artifact: &'static str,
     ) -> Result<()> {
         let data = data.into();
         let size = data.len() as u64;
         let oss_key = self.full_key(key);
         let mut metric =
-            MetricGuard::operation_artifact(OSS_OPERATION_DURATION, "put_bytes", artifact.as_str());
+            MetricGuard::operation_artifact(OSS_OPERATION_DURATION, "put_bytes", artifact);
         let result = self
             .run_with_operator(|operator| {
                 let data = data.clone();
                 let oss_key = oss_key.clone();
-                async move { write_bytes_to_operator(&operator, &oss_key, data).await }
+                async move { operator.write(&oss_key, data).await.map(|_| ()) }
             })
             .await
             .with_context(|| format!("oss put '{key}'"));
@@ -343,7 +345,7 @@ impl OssClient {
             metrics::counter!(
                 "agentenv_snapshot_oss_upload_bytes_total",
                 "operation" => "put_bytes",
-                "artifact" => artifact.as_str(),
+                "artifact" => artifact,
             )
             .increment(size);
         }
@@ -351,155 +353,18 @@ impl OssClient {
         Ok(())
     }
 
-    /// Conditionally writes a small object. `etag = None` means the object
-    /// must not already exist. A failed condition returns `Ok(false)`.
-    pub(crate) async fn put_bytes_conditionally(
-        &self,
-        key: &str,
-        data: impl Into<Bytes>,
-        etag: Option<&str>,
-    ) -> Result<bool> {
-        let data = data.into();
-        let oss_key = self.full_key(key);
-        self.run_with_operator(|operator| {
-            let data = data.clone();
-            let oss_key = oss_key.clone();
-            let etag = etag.map(str::to_owned);
-            async move {
-                let write = operator.write_with(&oss_key, data);
-                let result = match etag.as_deref() {
-                    Some(etag) => write.if_match(etag).await,
-                    // S3 rejects `If-None-Match: *` through opendal; this is its
-                    // create-only-if-absent form.
-                    None => write.if_not_exists(true).await,
-                };
-                match result {
-                    Ok(_) => Ok(true),
-                    Err(error) if error.kind() == OpenDalErrorKind::ConditionNotMatch => Ok(false),
-                    Err(error) => Err(error),
-                }
-            }
-        })
-        .await
-        .with_context(|| format!("oss conditional put '{key}'"))
-    }
-
-    /// Writes a small object in attempts that each start before `deadline`
-    /// and take at most [`WRITE_ATTEMPT_TIMEOUT`]. There is one attempt, or a
-    /// second when credentials need a refresh.
-    pub(crate) async fn put_bytes_before(
-        &self,
-        key: &str,
-        data: impl Into<Bytes>,
-        artifact: OssUploadArtifact,
-        deadline: tokio::time::Instant,
-    ) -> Result<()> {
-        let data = data.into();
-        let size = data.len() as u64;
-        let oss_key = self.full_key(key);
-        let mut metric = MetricGuard::operation_artifact(
-            OSS_OPERATION_DURATION,
-            "put_bytes_before",
-            artifact.as_str(),
-        );
-        let result = self
-            .run_with_cached(&self.single_attempt, |operator| {
-                let data = data.clone();
-                let oss_key = oss_key.clone();
-                async move {
-                    check_deadline(deadline)?;
-                    write_bytes_to_operator(&operator, &oss_key, data).await
-                }
-            })
-            .await
-            .with_context(|| format!("oss put '{key}'"));
-        metric.finish(&result);
-        if result.is_ok() {
-            metrics::counter!(
-                "agentenv_snapshot_oss_upload_bytes_total",
-                "operation" => "put_bytes_before",
-                "artifact" => artifact.as_str(),
-            )
-            .increment(size);
-        }
-        result
-    }
-
-    /// Deletes a single object like [`Self::delete`], in attempts like those
-    /// of [`Self::put_bytes_before`].
-    pub(crate) async fn delete_before(
-        &self,
-        key: &str,
-        deadline: tokio::time::Instant,
-    ) -> Result<()> {
-        let oss_key = self.full_key(key);
-        self.run_with_cached(&self.single_attempt, |operator| {
-            let oss_key = oss_key.clone();
-            async move {
-                check_deadline(deadline)?;
-                match operator.delete(&oss_key).await {
-                    Err(err) if err.kind() == OpenDalErrorKind::NotFound => Ok(()),
-                    result => result,
-                }
-            }
-        })
-        .await
-        .with_context(|| format!("oss delete '{key}'"))
-    }
-
-    /// Appends `data` to the object at `key`, creating it if absent. Returns
-    /// the offset `data` landed at, or `None` when the object grew while the
-    /// append was in flight. Only Alibaba OSS appends; see [`Self::can_append`].
-    pub(crate) async fn append(&self, key: &str, data: impl Into<Bytes>) -> Result<Option<u64>> {
-        let native_oss = self
-            .native_oss
-            .as_ref()
-            .context("only Alibaba OSS appends to objects")?;
-        let data = data.into();
-        let size = data.len() as u64;
-        let oss_key = self.full_key(key);
-        let mut metric = MetricGuard::operation(OSS_OPERATION_DURATION, "append");
-        let result = self
-            .run_with_cached(native_oss, |operator| {
-                let data = data.clone();
-                let oss_key = oss_key.clone();
-                async move {
-                    // opendal appends at the length it reads first; Alibaba
-                    // OSS rejects the append if the object grew since.
-                    match operator.write_with(&oss_key, data).append(true).await {
-                        Ok(metadata) => {
-                            let landed = metadata.content_length().checked_sub(size);
-                            landed.map(Some).ok_or_else(|| {
-                                OpenDalError::new(
-                                    OpenDalErrorKind::Unexpected,
-                                    "append reported a length shorter than its data",
-                                )
-                            })
-                        }
-                        Err(error) if error.kind() == OpenDalErrorKind::ConditionNotMatch => {
-                            Ok(None)
-                        }
-                        Err(error) => Err(error),
-                    }
-                }
-            })
-            .await
-            .with_context(|| format!("oss append '{key}'"));
-        metric.finish(&result);
-        result
-    }
-
     /// Upload a local file to OSS.
     pub(crate) async fn put_file(
         &self,
         key: &str,
         path: &Path,
-        artifact: OssUploadArtifact,
+        artifact: &'static str,
     ) -> Result<()> {
         let oss_key = self.full_key(key);
         let path = path.to_path_buf();
+        let upload_concurrency = self.upload_concurrency;
         let mut metric =
-            MetricGuard::operation_artifact(OSS_OPERATION_DURATION, "put_file", artifact.as_str());
+            MetricGuard::operation_artifact(OSS_OPERATION_DURATION, "put_file", artifact);
         let start = Instant::now();
         let result: Result<u64> = async {
             let size = tokio::fs::metadata(&path)
@@ -515,7 +380,7 @@ impl OssClient {
                         &oss_key,
                         &path,
                         CHUNK_SIZE,
-                        UPLOAD_CONCURRENCY,
+                        upload_concurrency,
                         None,
                     )
                     .await
@@ -532,12 +397,12 @@ impl OssClient {
                 metrics::counter!(
                     "agentenv_snapshot_oss_upload_bytes_total",
                     "operation" => "put_file",
-                    "artifact" => artifact.as_str(),
+                    "artifact" => artifact,
                 )
                 .increment(size);
                 info!(
                     key = %oss_key,
-                    artifact = artifact.as_str(),
+                    artifact,
                     size_bytes = size,
                     // A u64, because the JSON log format writes a u128 as
                     // text, and text cannot be summed or averaged.
@@ -561,6 +426,34 @@ impl OssClient {
         })
         .await
         .with_context(|| format!("oss delete '{key}'"))
+    }
+
+    async fn delete_once(&self, key: &str) -> Result<()> {
+        let operator = self.ensure_fresh_operator(&self.single_attempt).await?;
+        match operator.operator().delete(&self.full_key(key)).await {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == OpenDalErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error).with_context(|| format!("oss delete '{key}'")),
+        }
+    }
+
+    /// Batch-delete keys without retries (so delayed retries cannot outlive the call),
+    /// falling back to per-key `delete_once` on batch error so healthy keys still succeed.
+    pub(crate) async fn delete_batch_once(&self, keys: &[String]) -> Vec<Result<()>> {
+        if keys.is_empty() {
+            return Vec::new();
+        }
+        if let Ok(operator) = self.ensure_fresh_operator(&self.single_attempt).await {
+            let full_keys: Vec<String> = keys.iter().map(|key| self.full_key(key)).collect();
+            if operator.operator().delete_iter(full_keys).await.is_ok() {
+                return (0..keys.len()).map(|_| Ok(())).collect();
+            }
+        }
+        let mut results = Vec::with_capacity(keys.len());
+        for key in keys {
+            results.push(self.delete_once(key).await);
+        }
+        results
     }
 
     /// Delete all objects under a prefix.
@@ -606,54 +499,34 @@ impl OssClient {
         F: Fn(Operator) -> Fut,
         Fut: std::future::Future<Output = opendal::Result<T>>,
     {
-        self.run_with(&self.operator_config, &self.cached_operator, operation)
-            .await
-    }
-
-    async fn run_with_cached<T, F, Fut>(&self, cached: &CachedOperator, operation: F) -> Result<T>
-    where
-        F: Fn(Operator) -> Fut,
-        Fut: std::future::Future<Output = opendal::Result<T>>,
-    {
-        self.run_with(&cached.config, &cached.operator, operation)
-            .await
-    }
-
-    async fn run_with<T, F, Fut>(
-        &self,
-        config: &ObjectStoreOperatorConfig,
-        cached_operator: &RwLock<Option<OperatorWithCredential>>,
-        operation: F,
-    ) -> Result<T>
-    where
-        F: Fn(Operator) -> Fut,
-        Fut: std::future::Future<Output = opendal::Result<T>>,
-    {
         // Centralizes one-shot operator construction plus credential-refresh
         // retry semantics so individual OSS operations don't each have to
         // reason about cached credentials and operator replacement.
-        let current = self.ensure_fresh_operator(config, cached_operator).await?;
-        let (value, refreshed) =
-            run_with_refresh(&current, Some(self.credentials.as_ref()), config, operation)
-                .await
-                .map_err(anyhow::Error::from)?;
+        let current = self.ensure_fresh_operator(&self.default_operator).await?;
+        let (value, refreshed) = run_with_refresh(
+            &current,
+            Some(self.credentials.as_ref()),
+            &self.default_operator.config,
+            operation,
+        )
+        .await
+        .map_err(anyhow::Error::from)?;
         if let Some(refreshed) = refreshed {
-            *cached_operator.write().await = Some(refreshed);
+            *self.default_operator.operator.write().await = Some(refreshed);
         }
         Ok(value)
     }
 
     async fn ensure_fresh_operator(
         &self,
-        config: &ObjectStoreOperatorConfig,
-        cached_operator: &RwLock<Option<OperatorWithCredential>>,
+        target: &CachedOperator,
     ) -> Result<OperatorWithCredential> {
         let credential = self.credentials.current().await?.ok_or_else(|| {
             anyhow::anyhow!("snapshot OSS client requires non-anonymous credentials")
         })?;
 
         {
-            let cached = cached_operator.read().await;
+            let cached = target.operator.read().await;
             if let Some(state) = cached.as_ref() {
                 if state.credential() == Some(&credential) {
                     return Ok(state.clone());
@@ -662,61 +535,12 @@ impl OssClient {
         }
 
         let entry = OperatorWithCredential::new(
-            build_object_store_operator(config, Some(&credential))?,
+            build_object_store_operator(&target.config, Some(&credential))?,
             Some(credential),
         );
-        *cached_operator.write().await = Some(entry.clone());
+        *target.operator.write().await = Some(entry.clone());
         Ok(entry)
     }
-}
-
-fn detect_addressing_style(endpoint: &str, bucket: &str) -> Result<AddressingStyle> {
-    let url = Url::parse(endpoint).context("parse snapshot OSS endpoint for addressing style")?;
-    let host = url
-        .host_str()
-        .ok_or_else(|| anyhow::anyhow!("snapshot OSS endpoint host is missing"))?;
-    let bucket_host = format!("{bucket}.");
-    let is_bucket_virtual_host = host.starts_with(&bucket_host);
-
-    if is_bucket_virtual_host {
-        return Ok(AddressingStyle::Virtual);
-    }
-    if is_aliyun_host(host) {
-        return Ok(AddressingStyle::Virtual);
-    }
-    Ok(AddressingStyle::Path)
-}
-
-fn check_deadline(deadline: tokio::time::Instant) -> opendal::Result<()> {
-    if tokio::time::Instant::now() < deadline {
-        return Ok(());
-    }
-    Err(OpenDalError::new(
-        OpenDalErrorKind::Unexpected,
-        "deadline passed before the write started",
-    ))
-}
-
-fn is_aliyun_host(host: &str) -> bool {
-    host.ends_with(".aliyuncs.com") || host.ends_with(".aliyun-inc.com")
-}
-
-/// The region endpoint for Alibaba OSS's native API, or `None` for other
-/// stores. The native client adds the bucket to the host itself.
-fn aliyun_service_endpoint(endpoint: &str, bucket: &str) -> Result<Option<String>> {
-    let mut url = Url::parse(endpoint).context("parse snapshot OSS endpoint")?;
-    let Some(host) = url.host_str() else {
-        return Ok(None);
-    };
-    if !is_aliyun_host(host) {
-        return Ok(None);
-    }
-    if let Some(region_host) = host.strip_prefix(&format!("{bucket}.")) {
-        let region_host = region_host.to_owned();
-        url.set_host(Some(&region_host))
-            .context("strip bucket from snapshot OSS endpoint")?;
-    }
-    Ok(Some(url.as_str().trim_end_matches('/').to_owned()))
 }
 
 async fn download_object_to_file(
@@ -758,14 +582,6 @@ async fn download_object_to_file(
     Ok(size)
 }
 
-async fn write_bytes_to_operator(
-    operator: &Operator,
-    key: &str,
-    data: Bytes,
-) -> opendal::Result<()> {
-    operator.write(key, data).await.map(|_| ())
-}
-
 fn io_error_to_opendal(error: std::io::Error, message: &'static str) -> OpenDalError {
     OpenDalError::new(OpenDalErrorKind::Unexpected, message).set_source(error)
 }
@@ -773,10 +589,69 @@ fn io_error_to_opendal(error: std::io::Error, message: &'static str) -> OpenDalE
 #[cfg(test)]
 mod tests {
     use super::OssClient;
+    use crate::cfg::OssBackendConfig;
     use object_store_operator::{AddressingStyle, CredentialSource};
 
+    fn sample_config() -> OssBackendConfig {
+        OssBackendConfig {
+            endpoint: " https://oss-cn-hangzhou.aliyuncs.com ".to_string(),
+            bucket: " demo-bucket ".to_string(),
+            prefix: Some(" /snapshots/managed/ ".to_string()),
+            credential_process: None,
+            access_key_id: Some(" ak ".to_string()),
+            access_key_secret: Some(" sk ".to_string()),
+            security_token: Some(" token ".to_string()),
+            region: Some(" cn-hangzhou ".to_string()),
+            addressing_style: None,
+            cache_max_size_gb: Some(8),
+            upload_concurrency: None,
+        }
+    }
+
     #[test]
-    fn explicit_override_takes_precedence_over_detection() {
+    fn from_config_reads_upload_concurrency_from_1_to_32() {
+        let from_config = |upload_concurrency| {
+            let config = OssBackendConfig {
+                upload_concurrency,
+                ..sample_config()
+            };
+            OssClient::from_config(&config)
+        };
+        assert_eq!(from_config(None).expect("default").upload_concurrency(), 8);
+        assert_eq!(from_config(Some(1)).expect("1").upload_concurrency(), 1);
+        assert_eq!(from_config(Some(32)).expect("32").upload_concurrency(), 32);
+        for out_of_range in [0, 33] {
+            let error = from_config(Some(out_of_range)).expect_err("out of range");
+            let expected = format!("upload_concurrency must be from 1 to 32, got {out_of_range}");
+            assert!(error.to_string().contains(&expected), "{error}");
+        }
+    }
+
+    #[test]
+    fn from_config_and_addressing_validation() {
+        let client = OssClient::from_config(&sample_config()).expect("build client from config");
+        assert_eq!(client.default_operator.config.bucket, "demo-bucket");
+        assert_eq!(
+            client.default_operator.config.endpoint,
+            "https://oss-cn-hangzhou.aliyuncs.com"
+        );
+        assert_eq!(client.default_operator.config.region, "cn-hangzhou");
+        assert_eq!(client.prefix, "snapshots/managed");
+
+        let mut mixed = sample_config();
+        mixed.credential_process = Some("echo creds".to_string());
+        assert!(OssClient::from_config(&mixed)
+            .unwrap_err()
+            .to_string()
+            .contains("credential_process cannot be combined"));
+
+        let mut blank_region = sample_config();
+        blank_region.region = Some(" ".to_string());
+        assert!(OssClient::from_config(&blank_region)
+            .unwrap_err()
+            .to_string()
+            .contains("backend.oss.region is required"));
+
         let detected = OssClient::new(
             "snapshots".to_string(),
             "https://t3.storage.dev".to_string(),
@@ -785,12 +660,11 @@ mod tests {
             CredentialSource::Anonymous,
             None,
         )
-        .expect("build client with detected style");
+        .expect("detected style");
         assert_eq!(
-            detected.operator_config.addressing_style,
+            detected.default_operator.config.addressing_style,
             AddressingStyle::Path
         );
-
         let overridden = OssClient::new(
             "snapshots".to_string(),
             "https://t3.storage.dev".to_string(),
@@ -799,39 +673,12 @@ mod tests {
             CredentialSource::Anonymous,
             Some(AddressingStyle::Virtual),
         )
-        .expect("build client with override");
+        .expect("override style");
         assert_eq!(
-            overridden.operator_config.addressing_style,
+            overridden.default_operator.config.addressing_style,
             AddressingStyle::Virtual
         );
-    }
-
-    #[test]
-    fn only_alibaba_oss_endpoints_get_the_native_api() {
-        assert_eq!(
-            super::aliyun_service_endpoint("https://oss-cn-hangzhou.aliyuncs.com", "snaps")
-                .unwrap()
-                .as_deref(),
-            Some("https://oss-cn-hangzhou.aliyuncs.com")
-        );
-        assert_eq!(
-            super::aliyun_service_endpoint(
-                "https://snaps.oss-cn-hangzhou-internal.aliyuncs.com/",
-                "snaps"
-            )
-            .unwrap()
-            .as_deref(),
-            Some("https://oss-cn-hangzhou-internal.aliyuncs.com")
-        );
-        assert_eq!(
-            super::aliyun_service_endpoint("http://127.0.0.1:9000", "snaps").unwrap(),
-            None
-        );
-    }
-
-    #[test]
-    fn explicit_override_still_validates_endpoint() {
-        OssClient::new(
+        assert!(OssClient::new(
             "snapshots".to_string(),
             "not a valid endpoint".to_string(),
             "auto".to_string(),
@@ -839,6 +686,6 @@ mod tests {
             CredentialSource::Anonymous,
             Some(AddressingStyle::Virtual),
         )
-        .expect_err("malformed endpoint must fail even with an explicit override");
+        .is_err());
     }
 }

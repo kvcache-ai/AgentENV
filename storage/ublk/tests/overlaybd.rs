@@ -1,6 +1,7 @@
 use anyhow::{bail, Context, Result};
 use overlaybd::backend::local::LocalFile;
 use overlaybd::backend::tar::new_tar_file_adaptor;
+use overlaybd::config::OverlaybdCompactOutput;
 use overlaybd::config::{
     CredentialConfig, DownloadConfig, GlobalConfig, ImageConfig, LayerConfig, UpperConfig,
 };
@@ -787,7 +788,7 @@ async fn test_registry_e2e_upper_compact_to_local_lower() -> Result<()> {
             .with_context(|| format!("create compact dest failed: {}", compact_path.display()))?,
     );
     image
-        .compact(compact_dest.clone())
+        .compact(compact_dest.clone(), OverlaybdCompactOutput::Raw, false)
         .await
         .with_context(|| format!("compact image to {} failed", compact_path.display()))?;
     compact_dest
@@ -872,21 +873,5 @@ async fn test_registry_e2e_upper_compact_to_local_lower() -> Result<()> {
         .with_context(|| format!("read result file failed: {}", compact_cfg.result_file))?;
     assert_eq!(result, "success");
 
-    Ok(())
-}
-
-#[test]
-fn test_sample_config_valid() -> Result<()> {
-    let cfg = sample_image_config();
-    assert_eq!(
-        cfg.repo_blob_url,
-        "https://registry-1.docker.io/v2/overlaybd/redis/blobs"
-    );
-    assert!(cfg.lowers.len() >= 2, "sample config should be multi-layer");
-    assert!(cfg
-        .lowers
-        .iter()
-        .all(|lower| lower.digest.starts_with("sha256:")));
-    assert!(cfg.lowers.iter().all(|lower| lower.size > 0));
     Ok(())
 }

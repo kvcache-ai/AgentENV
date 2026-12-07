@@ -1,10 +1,7 @@
 use std::time::Duration;
 
 use agentenv::sandbox::{FirecrackerSandbox, SandboxBackend, SandboxLaunchConfig};
-use agentenv::snapshot::{
-    ResolvedStartupPackSource, SnapshotAlias, SnapshotId, SnapshotPublishMetadata,
-    SnapshotPublishSource,
-};
+use agentenv::snapshot::{ResolvedStartupPackSource, SnapshotAlias, SnapshotSource};
 use agentenv::types::{SandboxId, SandboxResources};
 use anyhow::{bail, Context, Result};
 
@@ -24,13 +21,14 @@ async fn posix_startup_pack_publish_resolve_and_resume() -> Result<()> {
     }
 
     let root = tempfile::tempdir()?;
-    let (_, manager, _) = common::snapshot_test_parts(root.path());
+    let (_, manager, _) = common::snapshot_test_parts(root.path()).await;
     let sandbox_config = common::default_sandbox_config()?;
     let cpu_count = sandbox_config.vcpu_count;
     let memory_mib = sandbox_config.mem_size_mib;
     let vmm_binary = sandbox_config.common.firecracker_binary.clone();
     let tools_drive_version = sandbox_config.common.tools_drive_version.clone();
-    let mut original = FirecrackerSandbox::new(sandbox_config)?;
+    let mut original =
+        FirecrackerSandbox::new(sandbox_config, agentenv::types::SandboxId::new(), None)?;
     let source_id = original.sandbox_id();
     let result = async {
         original.start().await?;
@@ -40,35 +38,40 @@ async fn posix_startup_pack_publish_resolve_and_resume() -> Result<()> {
         let rootfs_bytes = SandboxBackend::runtime_info(&original)
             .rootfs_virtual_size
             .context("source sandbox has no rootfs virtual size")?;
-        let captured = SandboxBackend::snapshot(&mut original).await?;
-        let record = agentenv::sandbox::publish_captured(
-            &manager,
-            SnapshotPublishMetadata {
-                id: SnapshotId::generate(),
-                alias: Some(SnapshotAlias::parse(&format!(
+        let captured = SandboxBackend::snapshot(
+            &mut original,
+            agentenv::snapshot::SnapshotId::generate(),
+            agentenv::snapshot::SnapshotPlacement::Distributed,
+        )
+        .await?;
+        let record = manager
+            .publish_snapshot(
+                captured,
+                agentenv::snapshot::SnapshotPlacement::Distributed,
+                Some(SnapshotAlias::parse(&format!(
                     "posix-startup-pack-{}",
                     std::process::id()
                 ))?),
-                source: SnapshotPublishSource::Sandbox {
-                    source_sandbox_id: source_id.to_string(),
-                    source_sandbox_metadata: None,
+                agentenv::snapshot::SnapshotConfig {
+                    source: SnapshotSource::Sandbox {
+                        source_sandbox_id: source_id.to_string(),
+                        source_sandbox_metadata: None,
+                    },
+                    context: agentenv::snapshot::CommandContext::default(),
+                    startup: None,
+                    resources: SandboxResources {
+                        cpu_count,
+                        memory_mib,
+                        disk_size_mib: rootfs_bytes.div_ceil(1 << 20).try_into()?,
+                    },
+                    runtime_versions,
+                    virtualization_mode: config.virtualization_mode,
+                    image_configs: agentenv::types::ImageConfigs::new(),
+                    volume_snapshots: Vec::new(),
+                    custom_extension_params: None,
                 },
-                context: agentenv::snapshot::CommandContext::default(),
-                startup: None,
-                resources: SandboxResources {
-                    cpu_count,
-                    memory_mib,
-                    disk_size_mib: rootfs_bytes.div_ceil(1 << 20).try_into()?,
-                },
-                runtime_versions,
-                virtualization_mode: config.virtualization_mode,
-                image_configs: agentenv::types::ImageConfigs::new(),
-                volume_snapshots: Vec::new(),
-                custom_extension_params: None,
-            },
-            captured,
-        )
-        .await?;
+            )
+            .await?;
 
         let attached = tokio::time::timeout(Duration::from_secs(15), async {
             loop {
@@ -77,7 +80,7 @@ async fn posix_startup_pack_publish_resolve_and_resume() -> Result<()> {
                     .await?
                     .context("published POSIX snapshot disappeared before descriptor attach")?;
                 if current
-                    .committed
+                    .manifest
                     .as_ref()
                     .and_then(|committed| committed.memory_startup.as_ref())
                     .is_some()
@@ -92,7 +95,8 @@ async fn posix_startup_pack_publish_resolve_and_resume() -> Result<()> {
 
         let runnable = manager.resolve_runnable(attached).await?;
         let pack = runnable
-            .manifest()
+            .manifest
+            .runtime_manifest()
             .memory_startup_pack
             .as_ref()
             .context("POSIX resolver did not enable startup-pack consumption")?;
@@ -115,16 +119,17 @@ async fn posix_startup_pack_publish_resolve_and_resume() -> Result<()> {
 
         let launch = SandboxLaunchConfig {
             sandbox_id: SandboxId::new(),
-            snapshot_id: runnable.record().id.to_string(),
+            snapshot_id: runnable.id.to_string(),
             env_vars: None,
             network: None,
             extra_mmds: serde_json::Map::new(),
             extra_drives: Vec::new(),
             extra_drives_in_snapshot: false,
             custom_extension_params: None,
+            user_metadata: None,
             envd_access_token: None,
         };
-        let mut restored = FirecrackerSandbox::from_snapshot(&runnable, &launch)?;
+        let mut restored = FirecrackerSandbox::from_snapshot(&runnable, &launch, None)?;
         let resumed = restored.start().await;
         let stopped = restored.stop().await;
         resumed?;

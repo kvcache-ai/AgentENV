@@ -11,7 +11,7 @@ use std::os::unix::fs::{FileExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use crate::io::virtual_file::VirtualFile;
+use crate::io::virtual_file::{BlockingRead, VirtualFile};
 #[cfg(feature = "io-uring")]
 use crate::io::virtual_file::{IoCtx, LocalBoxFuture};
 use crate::sys;
@@ -132,6 +132,8 @@ impl LocalFileBuilder {
                 direct_io: self.direct_io,
                 #[cfg(test)]
                 write_calls: std::sync::atomic::AtomicU64::new(0),
+                #[cfg(test)]
+                read_errno: std::sync::atomic::AtomicI32::new(0),
             }),
         })
     }
@@ -151,6 +153,10 @@ struct LocalFileInner {
     /// buffered small-write fast path plus explicit sync-pwrite calls).
     #[cfg(test)]
     write_calls: std::sync::atomic::AtomicU64,
+    // Descriptor-scoped fault injection: cloned handles fail together, while
+    // a fresh open at the same path remains readable.
+    #[cfg(test)]
+    read_errno: std::sync::atomic::AtomicI32,
 }
 
 pub struct LocalFile {
@@ -207,6 +213,13 @@ impl LocalFile {
         self.inner.write_calls()
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_read_errno(&self, errno: i32) {
+        self.inner
+            .read_errno
+            .store(errno, std::sync::atomic::Ordering::SeqCst);
+    }
+
     /// Write the whole buffer with one synchronous positional write, bypassing
     /// io_uring.
     ///
@@ -225,6 +238,13 @@ impl LocalFile {
     /// the async `write_at` path.
     pub fn write_at_sync_pwrite(&self, offset: u64, buf: &[u8]) -> Result<usize> {
         self.inner.write_at_sync_pwrite(offset, buf)
+    }
+
+    /// Cheap handle clone sharing the underlying file descriptor and state.
+    pub(crate) fn clone_handle(&self) -> Self {
+        Self {
+            inner: self.inner.clone(),
+        }
     }
 
     /// Run one blocking file operation on the Tokio blocking pool.
@@ -337,6 +357,8 @@ impl LocalFileInner {
     }
 
     fn read_at_sync(&self, offset: u64, len: usize) -> Result<Bytes> {
+        #[cfg(test)]
+        self.check_read_errno()?;
         if len == 0 {
             return Ok(Bytes::new());
         }
@@ -347,6 +369,8 @@ impl LocalFileInner {
     }
 
     fn read_at_into_sync(&self, offset: u64, dst: &mut [u8]) -> Result<usize> {
+        #[cfg(test)]
+        self.check_read_errno()?;
         if dst.is_empty() {
             return Ok(0);
         }
@@ -357,6 +381,15 @@ impl LocalFileInner {
             return Ok(n);
         }
         Self::read_into_at(&self.file, offset, dst)
+    }
+
+    #[cfg(test)]
+    fn check_read_errno(&self) -> Result<()> {
+        let errno = self.read_errno.load(std::sync::atomic::Ordering::SeqCst);
+        if errno != 0 {
+            return Err(std::io::Error::from_raw_os_error(errno).into());
+        }
+        Ok(())
     }
 
     fn write_at_sync(&self, offset: u64, buf: &[u8]) -> Result<usize> {
@@ -576,6 +609,14 @@ impl LocalFileInner {
     }
 }
 
+impl BlockingRead for LocalFile {
+    /// Synchronous positional read into `dst` for callers already executing on
+    /// a dedicated blocking pool thread.
+    fn read_at_into_sync(&self, offset: u64, dst: &mut [u8]) -> Result<usize> {
+        self.inner.read_at_into_sync(offset, dst)
+    }
+}
+
 #[async_trait]
 impl VirtualFile for LocalFile {
     async fn read_at(&self, offset: u64, len: usize) -> Result<Bytes> {
@@ -587,6 +628,10 @@ impl VirtualFile for LocalFile {
     }
 
     fn as_any(&self) -> Option<&dyn std::any::Any> {
+        Some(self)
+    }
+
+    fn into_blocking_read(self: Arc<Self>) -> Option<Arc<dyn BlockingRead>> {
         Some(self)
     }
 
@@ -751,6 +796,41 @@ impl VirtualFile for LocalFile {
         self.offload("discard", move |inner| {
             sys::release_space_hint(inner.file.as_fd(), offset, len)
                 .with_context(|| format!("discard {len} bytes at offset {offset}"))
+        })
+        .await
+    }
+
+    async fn preallocate(&self, offset: u64, len: u64) -> Result<bool> {
+        if len == 0 {
+            return Ok(true);
+        }
+        self.offload(
+            "preallocate",
+            move |inner| match sys::preallocate_extending(inner.file.as_fd(), offset, len) {
+                Ok(()) => Ok(true),
+                Err(err) if err.is_unsupported() => Ok(false),
+                Err(err) => {
+                    Err(err).with_context(|| format!("preallocate {len} bytes at offset {offset}"))
+                }
+            },
+        )
+        .await
+    }
+
+    async fn start_writeback(&self, offset: u64, len: u64) -> Result<bool> {
+        if len == 0 {
+            return Ok(true);
+        }
+        if self.inner.direct_io {
+            return Ok(false);
+        }
+        self.offload("start_writeback", move |inner| {
+            match sys::start_writeback(inner.file.as_fd(), offset, len) {
+                Ok(()) => Ok(true),
+                Err(err) if err.is_unsupported() => Ok(false),
+                Err(err) => Err(err)
+                    .with_context(|| format!("start_writeback {len} bytes at offset {offset}")),
+            }
         })
         .await
     }

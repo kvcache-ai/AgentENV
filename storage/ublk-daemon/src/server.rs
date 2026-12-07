@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet};
+use std::ops::Deref;
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -8,10 +9,14 @@ use std::time::Duration;
 use anyhow::{bail, Context, Result};
 use dashmap::mapref::entry::Entry;
 use dashmap::DashMap;
-use overlaybd::config::{ImageConfig, UpperConfig, UpperMode};
+use overlaybd::backend::local::LocalFile;
+use overlaybd::config::{
+    DownloadConfig, ImageConfig, LayerConfig, OverlaybdCompactOutput, UpperConfig, UpperMode,
+};
 use overlaybd::helper::prepare_runtime_upper;
 use overlaybd::image_file::ImageFile;
 use overlaybd::image_service::ImageService;
+use overlaybd::layer::RestackResult;
 use overlaybd::virtual_file::VirtualFile;
 use overlaybd::RestackSnapshotTerminalFailure;
 use tokio::io::AsyncReadExt;
@@ -20,6 +25,7 @@ use tokio::sync::{Mutex, Notify, RwLock, Semaphore};
 use tokio::task::JoinSet;
 use warm_pool::{PoolConfig, PoolMaintenanceAction, WarmPool};
 
+use storage_util::fatal_exit;
 use storage_util::io_ring::IoRingHandle;
 use uvm_ublk::{
     delete_dev, tmp_pack_path, ublk_caps, wait_for_ublk_dev, OverlaybdTarget, StartupPackRecorder,
@@ -28,14 +34,15 @@ use uvm_ublk::{
 
 use crate::protocol::{
     recv_message, send_message, AccessMode, DaemonRequest, DaemonResponse, DeviceRole, DeviceSpec,
-    FailedRecovery, PackRecordingState, ResizeToolSpec,
+    FailedRecovery, PackRecordingState, ResizeToolSpec, SnapshotDeviceResult,
 };
-use crate::runtime;
+use crate::runtime::{self, MaterializeOverlaybdRuntimeRequest};
 
 // ── Managed device wrapper ──────────────────────────────────────────────────
 
 struct ManagedDevice {
     dev: UVMUblkDev<OverlaybdTarget>,
+    image_config: PathBuf,
     image: Arc<ImageFile>,
 }
 
@@ -79,11 +86,8 @@ struct ActiveShared {
     refcount: usize,
 }
 
-/// Canonical key for shared-mode devices: (image_config, global_config).
-type SharedKey = (PathBuf, PathBuf);
-
-/// Canonical key used to coordinate image opens with restack mutation.
-type ImageLockKey = PathBuf;
+/// Canonical key for shared-mode devices: (image_config, global_config, upper access).
+type SharedKey = (PathBuf, PathBuf, bool);
 
 // ── Lazy ImageService cache ─────────────────────────────────────────────────
 
@@ -94,14 +98,58 @@ type ImageLockKey = PathBuf;
 /// on the first request that opens an overlaybd image with a given config path.
 pub(crate) struct ImageServiceCache {
     services: Mutex<HashMap<PathBuf, ImageService>>,
+    /// Coordinate source consumption and image opens even without a warm pool.
+    image_locks: DashMap<PathBuf, Arc<RwLock<()>>>,
     p2p_publish_url: Option<String>,
+}
+
+struct ImageLock<'a> {
+    cache: &'a ImageServiceCache,
+    key: PathBuf,
+    lock: Option<Arc<RwLock<()>>>,
+}
+
+impl Deref for ImageLock<'_> {
+    type Target = RwLock<()>;
+
+    fn deref(&self) -> &Self::Target {
+        self.lock.as_deref().expect("image lock released")
+    }
+}
+
+impl Drop for ImageLock<'_> {
+    fn drop(&mut self) {
+        drop(self.lock.take());
+        self.cache.image_locks.remove_if(&self.key, |_, lock| {
+            // Release this caller before checking, so concurrent final drops
+            // cannot both leave the last map-owned reference behind.
+            Arc::strong_count(lock) == 1
+        });
+    }
 }
 
 impl ImageServiceCache {
     pub(crate) fn new(p2p_publish_url: Option<String>) -> Self {
         Self {
             services: Mutex::new(HashMap::new()),
+            image_locks: DashMap::new(),
             p2p_publish_url,
+        }
+    }
+
+    fn image_lock(&self, image_config: &Path) -> ImageLock<'_> {
+        let key =
+            std::fs::canonicalize(image_config).unwrap_or_else(|_| image_config.to_path_buf());
+        let lock = Arc::clone(
+            self.image_locks
+                .entry(key.clone())
+                .or_insert_with(|| Arc::new(RwLock::new(())))
+                .value(),
+        );
+        ImageLock {
+            cache: self,
+            key,
+            lock: Some(lock),
         }
     }
 
@@ -147,9 +195,6 @@ struct PoolState {
     /// `active_shared` with `iter_mut`, which can deadlock under concurrent
     /// release requests.
     shared_by_dev_id: DashMap<u32, SharedKey>,
-    /// Per-image locks keep restack mutation exclusive with image opens for
-    /// the same image config without serializing unrelated sandbox resumes.
-    image_locks: DashMap<ImageLockKey, Arc<RwLock<()>>>,
     /// Coalesces asynchronous pool refill work so concurrent acquire/release
     /// requests do not all synchronously create replacement ublk devices.
     refill_inflight: AtomicBool,
@@ -181,7 +226,6 @@ impl PoolState {
             active_exclusive: DashMap::new(),
             active_shared: DashMap::new(),
             shared_by_dev_id: DashMap::new(),
-            image_locks: DashMap::new(),
             refill_inflight: AtomicBool::new(false),
             config,
             features,
@@ -248,24 +292,6 @@ impl PoolState {
 
     fn supports_update_size(&self) -> bool {
         self.features & ublk_caps::UBLK_F_UPDATE_SIZE != 0
-    }
-
-    fn image_lock_key(image_config: &Path) -> ImageLockKey {
-        // Matches ImageServiceCache behavior: canonicalize when possible, but
-        // tolerate paths that do not exist yet by falling back to the raw path.
-        // Non-canonical aliases to the same missing file are therefore not
-        // serialized with each other until the path exists.
-        std::fs::canonicalize(image_config).unwrap_or_else(|_| image_config.to_path_buf())
-    }
-
-    fn image_lock(&self, image_config: &Path) -> Arc<RwLock<()>> {
-        let key = Self::image_lock_key(image_config);
-        Arc::clone(
-            self.image_locks
-                .entry(key)
-                .or_insert_with(|| Arc::new(RwLock::new(())))
-                .value(),
-        )
     }
 }
 
@@ -366,6 +392,7 @@ impl UblkDaemonServer {
             new_device: NewDeviceOptions {
                 user_recovery: false,
                 owner_tag,
+                ..NewDeviceOptions::default()
             },
             detach: Arc::new(AtomicBool::new(false)),
             recovery: Arc::new(Recovery {
@@ -392,6 +419,12 @@ impl UblkDaemonServer {
     /// Must be called before `enable_pool()` and `run()`.
     pub fn set_user_recovery(&mut self, enabled: bool) {
         self.new_device.user_recovery = enabled;
+    }
+
+    /// Configure queue depth for newly created ublk devices.
+    /// Must be called before `enable_pool()` and `run()`.
+    pub fn set_queue_depth(&mut self, queue_depth: u16) {
+        self.new_device.queue_depth = queue_depth;
     }
 
     /// Set how many devices `Recover` reattaches at the same time.
@@ -684,6 +717,7 @@ async fn handle_connection(
         DaemonRequest::CreateOverlaybd {
             image_config,
             global_config,
+            read_only_upper,
         } => {
             handle_create_raw_overlaybd(
                 &devices,
@@ -691,12 +725,14 @@ async fn handle_connection(
                 &image_service_cache,
                 &image_config,
                 &global_config,
+                read_only_upper,
                 new_device,
             )
             .await
         }
         DaemonRequest::CreateOverlaybdRuntimeDevice {
-            source_image_config,
+            image,
+            source_root,
             global_config,
             runtime_dir,
             read_only,
@@ -705,8 +741,10 @@ async fn handle_connection(
             known_source_virtual_size,
             allow_shrink,
         } => {
-            let request = OverlaybdRuntimeDeviceRequest {
-                source_image_config: &source_image_config,
+            let request = MaterializeOverlaybdRuntimeRequest {
+                image_service_cache: &image_service_cache,
+                image: *image,
+                source_root: &source_root,
                 global_config: &global_config,
                 runtime_dir: &runtime_dir,
                 read_only,
@@ -722,7 +760,6 @@ async fn handle_connection(
                 request,
                 ctrl_ring,
                 &devices,
-                &image_service_cache,
                 &pool_state,
                 new_device,
             )
@@ -731,10 +768,69 @@ async fn handle_connection(
         DaemonRequest::Delete { dev_id } => {
             handle_delete(&devices, ctrl_ring, &pack_recordings, dev_id).await
         }
-        DaemonRequest::RestackSnapshot {
+        DaemonRequest::SnapshotDevice {
             dev_id,
+            compact_from,
+            compute_compaction_digest,
+        } => {
+            handle_snapshot_device(
+                &devices,
+                &pool_state,
+                &image_service_cache,
+                dev_id,
+                compact_from,
+                compute_compaction_digest,
+            )
+            .await
+        }
+        DaemonRequest::CompactLayers {
+            lowers,
+            repo_blob_url,
+            global_config,
             output_layer_path,
-        } => handle_restack_snapshot(&devices, &pool_state, dev_id, &output_layer_path).await,
+            output,
+            compute_digest,
+        } => {
+            let input_layers = lowers.len();
+            let started = std::time::Instant::now();
+            tracing::info!(
+                input_layers,
+                output_path = %output_layer_path.display(),
+                encoding = ?output,
+                "starting overlaybd layer compaction"
+            );
+            let result = handle_compact_layers(
+                &image_service_cache,
+                lowers,
+                repo_blob_url,
+                &global_config,
+                &output_layer_path,
+                output,
+                compute_digest,
+            )
+            .await;
+            match &result {
+                Ok(_) => tracing::info!(
+                    input_layers,
+                    output_path = %output_layer_path.display(),
+                    encoding = ?output,
+                    elapsed = ?started.elapsed(),
+                    "compacted overlaybd layers"
+                ),
+                Err(error) => tracing::warn!(
+                    input_layers,
+                    output_path = %output_layer_path.display(),
+                    encoding = ?output,
+                    elapsed = ?started.elapsed(),
+                    ?error,
+                    "failed to compact overlaybd layers"
+                ),
+            }
+            result
+        }
+        DaemonRequest::FlushForCheckpoint { dev_id } => {
+            handle_flush_for_checkpoint(&devices, &pool_state, &image_service_cache, dev_id).await
+        }
         DaemonRequest::GetFeatures => handle_get_features(&pool_state),
         DaemonRequest::NotifySandboxReady { device_key } => {
             tracing::info!(
@@ -801,25 +897,28 @@ async fn handle_connection(
             global_config,
             virtual_size,
             access_mode,
-        } => {
-            handle_acquire_overlaybd(
-                &pool_state,
-                ctrl_ring.clone(),
-                &image_service_cache,
-                &image_config,
-                &global_config,
-                virtual_size,
-                access_mode,
-            )
-            .await
-        }
+            read_only_upper,
+        } => acquire_overlaybd(
+            &pool_state,
+            ctrl_ring.clone(),
+            &image_service_cache,
+            &image_config,
+            &global_config,
+            virtual_size,
+            access_mode,
+            read_only_upper,
+        )
+        .await
+        .map(
+            |(dev_id, device_path, image_config_path)| DaemonResponse::DeviceAcquired {
+                dev_id,
+                device_path,
+                image_config_path,
+            },
+        ),
         DaemonRequest::ReleaseOverlaybd { dev_id } => {
             handle_release_overlaybd(&pool_state, ctrl_ring.clone(), dev_id).await
         }
-        DaemonRequest::UpdateSize {
-            dev_id,
-            new_sectors,
-        } => handle_update_size(&pool_state, dev_id, new_sectors).await,
         DaemonRequest::Shutdown => {
             shutdown.notify_one();
             Ok(DaemonResponse::Ok)
@@ -930,86 +1029,69 @@ async fn deliver_device_handoff(
 
 // ── Request handlers ────────────────────────────────────────────────────────
 
-struct OverlaybdRuntimeDeviceRequest<'a> {
-    source_image_config: &'a Path,
-    global_config: &'a Path,
-    runtime_dir: &'a Path,
-    read_only: bool,
-    runtime_upper_mode: overlaybd::config::UpperMode,
-    requested_virtual_size: Option<u64>,
-    known_source_virtual_size: Option<u64>,
-    resize_tool: Option<&'a crate::protocol::ResizeToolSpec>,
-    resize_global_config: &'a Path,
-    resize_permit: Arc<Mutex<()>>,
-    allow_shrink: bool,
-}
-
 async fn handle_create_overlaybd_runtime_device(
-    request: OverlaybdRuntimeDeviceRequest<'_>,
+    request: MaterializeOverlaybdRuntimeRequest<'_>,
     ctrl_ring: IoRingHandle<io_uring::squeue::Entry128>,
     devices: &DashMap<u32, ManagedDevice>,
-    image_service_cache: &ImageServiceCache,
     pool_state: &Option<Arc<PoolState>>,
     new_device: NewDeviceOptions,
 ) -> Result<DaemonResponse> {
-    let runtime =
-        match runtime::materialize_overlaybd_runtime(runtime::MaterializeOverlaybdRuntimeRequest {
-            image_service_cache,
-            source_image_config: request.source_image_config,
-            global_config: request.global_config,
-            runtime_dir: request.runtime_dir,
-            read_only: request.read_only,
-            runtime_upper_mode: request.runtime_upper_mode,
-            requested_virtual_size: request.requested_virtual_size,
-            known_source_virtual_size: request.known_source_virtual_size,
-            resize_tool: request.resize_tool,
-            resize_global_config: request.resize_global_config,
-            resize_permit: request.resize_permit,
-            allow_shrink: request.allow_shrink,
+    let image_service_cache = request.image_service_cache;
+    let global_config = request.global_config;
+    let runtime_dir = request.runtime_dir;
+    let runtime = runtime::materialize_overlaybd_runtime(request)
+        .await
+        .with_context(|| format!("materialize overlaybd runtime in {}", runtime_dir.display()))?;
+    let lower_files = runtime
+        .image
+        .lowers
+        .iter()
+        .map(|lower| {
+            (!lower.file.is_empty() && !lower.file.contains("://"))
+                .then(|| PathBuf::from(&lower.file))
         })
-        .await
-        {
-            Ok(runtime) => runtime,
-            Err(err) => {
-                return Err(err).with_context(|| {
-                    format!(
-                        "materialize overlaybd runtime in {}",
-                        request.runtime_dir.display()
-                    )
-                });
-            }
-        };
+        .collect();
 
-    let created = if pool_state.is_some() {
-        match handle_acquire_overlaybd(
-            pool_state,
-            ctrl_ring,
-            image_service_cache,
-            &runtime.runtime_image_config_path,
-            request.global_config,
-            Some(runtime.actual_virtual_size),
-            AccessMode::Exclusive,
-        )
-        .await
-        {
-            Ok(DaemonResponse::DeviceAcquired {
-                dev_id,
-                device_path,
-            }) => Ok((dev_id, device_path)),
-            Ok(other) => bail!("unexpected acquire response for runtime device: {other:?}"),
-            Err(err) => Err(err),
+    let created = async {
+        let image = {
+            let image_lock = image_service_cache.image_lock(&runtime.runtime_image_config_path);
+            let _image_guard = image_lock.read().await;
+            let image_service = image_service_cache.get_or_create(global_config).await?;
+            let device_key = std::fs::canonicalize(&runtime.runtime_image_config_path)?;
+            Arc::new(
+                image_service
+                    .create_image_file_from_config(runtime.image, device_key, false)
+                    .await?,
+            )
+        };
+        if let Some(pool) = pool_state {
+            let actual_virtual_size = image.size_bytes();
+            anyhow::ensure!(
+                runtime.actual_virtual_size == actual_virtual_size,
+                "requested overlaybd acquire virtual size {} does not match image virtual size {actual_virtual_size}: {}",
+                runtime.actual_virtual_size,
+                runtime.runtime_image_config_path.display()
+            );
+            acquire_exclusive(
+                Arc::clone(pool),
+                ctrl_ring,
+                &runtime.runtime_image_config_path,
+                image,
+            )
+            .await
+            .map(|(id, path, _)| (id, path))
+        } else {
+            create_overlaybd_device(
+                devices,
+                ctrl_ring,
+                &runtime.runtime_image_config_path,
+                image,
+                new_device,
+            )
+            .await
         }
-    } else {
-        create_overlaybd_device(
-            devices,
-            ctrl_ring,
-            image_service_cache,
-            &runtime.runtime_image_config_path,
-            request.global_config,
-            new_device,
-        )
-        .await
-    };
+    }
+    .await;
 
     let (dev_id, device_path) = match created {
         Ok(created) => created,
@@ -1017,12 +1099,11 @@ async fn handle_create_overlaybd_runtime_device(
             // The failed create/acquire path has returned, so any transient
             // ImageFile/target locals have been dropped before we remove the
             // daemon-owned runtime directory.
-            let runtime_image_config_path = runtime.runtime_image_config_path.clone();
-            runtime.rollback();
+            runtime::cleanup_runtime_dir(runtime_dir);
             return Err(err).with_context(|| {
                 format!(
                     "create overlaybd runtime device from {}",
-                    runtime_image_config_path.display()
+                    runtime.runtime_image_config_path.display()
                 )
             });
         }
@@ -1033,6 +1114,7 @@ async fn handle_create_overlaybd_runtime_device(
         device_path,
         actual_virtual_size: runtime.actual_virtual_size,
         runtime_image_config_path: runtime.runtime_image_config_path,
+        lower_files,
     })
 }
 
@@ -1042,6 +1124,7 @@ async fn handle_create_raw_overlaybd(
     image_service_cache: &ImageServiceCache,
     image_config: &Path,
     global_config: &Path,
+    read_only_upper: bool,
     new_device: NewDeviceOptions,
 ) -> Result<DaemonResponse> {
     tracing::info!(
@@ -1050,15 +1133,16 @@ async fn handle_create_raw_overlaybd(
         "creating raw overlaybd device"
     );
 
-    let (dev_id, device_path) = create_overlaybd_device(
-        devices,
-        ctrl_ring,
+    let image = open_overlaybd_image(
         image_service_cache,
         image_config,
         global_config,
-        new_device,
+        read_only_upper,
     )
-    .await?;
+    .await
+    .with_context(|| format!("open overlaybd image: {}", image_config.display()))?;
+    let (dev_id, device_path) =
+        create_overlaybd_device(devices, ctrl_ring, image_config, image, new_device).await?;
 
     Ok(DaemonResponse::DeviceCreated {
         dev_id,
@@ -1066,24 +1150,28 @@ async fn handle_create_raw_overlaybd(
     })
 }
 
-async fn create_overlaybd_device(
-    devices: &DashMap<u32, ManagedDevice>,
-    ctrl_ring: IoRingHandle<io_uring::squeue::Entry128>,
+async fn open_overlaybd_image(
     image_service_cache: &ImageServiceCache,
     image_config: &Path,
     global_config: &Path,
+    read_only_upper: bool,
+) -> Result<Arc<ImageFile>> {
+    let image_lock = image_service_cache.image_lock(image_config);
+    let _image_guard = image_lock.read().await;
+    let image_service = image_service_cache.get_or_create(global_config).await?;
+    let image = image_service
+        .create_image_file_with_upper_access(image_config, read_only_upper)
+        .await?;
+    Ok(Arc::new(image))
+}
+
+async fn create_overlaybd_device(
+    devices: &DashMap<u32, ManagedDevice>,
+    ctrl_ring: IoRingHandle<io_uring::squeue::Entry128>,
+    image_config: &Path,
+    image: Arc<ImageFile>,
     new_device: NewDeviceOptions,
 ) -> Result<(u32, PathBuf)> {
-    let image_service = image_service_cache
-        .get_or_create(global_config)
-        .await
-        .context("resolve image service for raw overlaybd device")?;
-    let image = Arc::new(
-        image_service
-            .create_image_file(image_config)
-            .await
-            .with_context(|| format!("open overlaybd image: {}", image_config.display()))?,
-    );
     let image_config_path = image_config.to_path_buf();
     let discard_supported = !image.is_read_only().await;
 
@@ -1121,6 +1209,7 @@ async fn create_overlaybd_device(
         dev_id,
         ManagedDevice {
             dev,
+            image_config: image_config.to_path_buf(),
             image: Arc::clone(&image),
         },
     );
@@ -1462,17 +1551,10 @@ async fn quiesce_ublk_device<T: UVMUblkTarget>(dev: &mut UVMUblkDev<T>) {
     let dev_id = dev.dev_id();
 
     if let Err(err) = dev.ctrl.stop_dev().await {
-        tracing::warn!(dev_id, ?err, "failed to stop ublk device before delete");
-        return;
+        fatal_exit(&format!("stop ublk device {dev_id}: {err:#}"));
     }
 
-    if let Err(err) = tokio::time::timeout(Duration::from_secs(5), dev.wait_for_bg_tasks()).await {
-        tracing::warn!(
-            dev_id,
-            ?err,
-            "timed out waiting for ublk queue workers to exit after stop_dev"
-        );
-    }
+    dev.wait_for_bg_tasks().await;
 }
 
 async fn cleanup_failed_ublk_start<T: UVMUblkTarget>(
@@ -1496,33 +1578,22 @@ async fn cleanup_failed_ublk_start<T: UVMUblkTarget>(
             return;
         }
         Err(err) => {
-            tracing::warn!(
-                dev_id,
-                ?err,
-                "failed to stop ublk device after startup failure"
-            );
+            fatal_exit(&format!(
+                "stop ublk {dev_id} after startup failure: {err:#}"
+            ));
         }
     }
 
-    if let Err(err) = tokio::time::timeout(Duration::from_secs(5), dev.wait_for_bg_tasks()).await {
-        tracing::warn!(
-            dev_id,
-            ?err,
-            "timed out waiting for ublk queue workers after startup failure"
-        );
-    }
+    dev.wait_for_bg_tasks().await;
 
     drop(dev);
 
     let mut ctrl = match UVMUblkCtrlBuilder::new().dev_id(dev_id).build(ctrl_ring) {
         Ok(ctrl) => ctrl,
         Err(err) => {
-            tracing::warn!(
-                dev_id,
-                ?err,
-                "failed to build ublk ctrl for startup cleanup; kernel device may remain active"
-            );
-            return;
+            fatal_exit(&format!(
+                "open ublk {dev_id} control for startup rollback: {err:#}"
+            ));
         }
     };
 
@@ -1541,11 +1612,9 @@ async fn cleanup_failed_ublk_start<T: UVMUblkTarget>(
             tracing::info!(dev_id, "ublk device already deleted after startup failure");
         }
         Err(err) => {
-            tracing::warn!(
-                dev_id,
-                ?err,
-                "failed to delete ublk device after startup failure; kernel device may remain active"
-            );
+            fatal_exit(&format!(
+                "delete ublk {dev_id} after startup failure: {err:#}"
+            ));
         }
     }
 }
@@ -1567,70 +1636,77 @@ async fn stop_overlaybd_device(
     }
 }
 
-async fn handle_restack_snapshot(
+async fn handle_snapshot_device(
     devices: &DashMap<u32, ManagedDevice>,
     pool_state: &Option<Arc<PoolState>>,
+    image_service_cache: &ImageServiceCache,
     dev_id: u32,
-    output_layer_path: &Path,
+    compact_from: Option<usize>,
+    compute_compaction_digest: bool,
 ) -> Result<DaemonResponse> {
-    let (image, image_config) = if let Some(device_ref) = devices.get(&dev_id) {
-        let image = Arc::clone(&device_ref.image);
-        drop(device_ref);
-        (image, None)
-    } else if let Some(pool) = pool_state {
-        if let Some(active) = pool.active_exclusive.get(&dev_id) {
-            (Arc::clone(&active.image), Some(active.image_config.clone()))
-        } else if let Some(shared_key) = pool.shared_by_dev_id.get(&dev_id) {
-            let key = shared_key.clone();
-            drop(shared_key);
-            let active = pool
-                .active_shared
-                .get(&key)
-                .with_context(|| format!("device {dev_id} not found for snapshot"))?;
-            (Arc::clone(&active.image), Some(active.image_config.clone()))
-        } else {
-            bail!("device {dev_id} not found for snapshot");
-        }
-    } else {
-        bail!("device {dev_id} not found for snapshot");
-    };
+    let (image, image_config) = find_overlaybd_image(devices, pool_state, dev_id, "snapshot")?;
 
-    tracing::info!(
-        dev_id,
-        output = %output_layer_path.display(),
-        "creating restack snapshot"
-    );
+    tracing::info!(dev_id, "creating overlaybd device snapshot");
 
-    let descriptor =
-        if let (Some(pool), Some(image_config)) = (pool_state.as_ref(), image_config.as_deref()) {
-            let image_lock = pool.image_lock(image_config);
-            let _image_guard = image_lock.write().await;
-            image.create_snapshot_and_restack(output_layer_path).await
-        } else {
-            image.create_snapshot_and_restack(output_layer_path).await
-        };
-    let descriptor = descriptor.with_context(|| {
-        format!(
-            "restack overlaybd snapshot for dev_id={dev_id} to {}",
-            output_layer_path.display()
+    let result = {
+        let image_lock = image_service_cache.image_lock(&image_config);
+        let _image_guard = image_lock.write().await;
+        snapshot_image(
+            &image,
+            &image_config,
+            compact_from,
+            compute_compaction_digest,
         )
-    })?;
+        .await
+    };
+    let (restack, _) =
+        result.with_context(|| format!("snapshot overlaybd device dev_id={dev_id}"))?;
 
     // Best-effort usage observability; never fails the restack itself.
     let data_stat = image.data_stat().await.ok();
     let image_vf: Arc<dyn overlaybd::virtual_file::VirtualFile> = image.clone();
     let ext4_used_bytes = overlaybd::ext4_stat::ext4_used_bytes(&image_vf).await.ok();
 
-    tracing::info!(
-        dev_id,
-        output = %output_layer_path.display(),
-        "ublk daemon restack snapshot completed"
-    );
-    Ok(DaemonResponse::RestackSnapshotCreated {
-        descriptor,
-        data_stat,
-        ext4_used_bytes,
-    })
+    tracing::info!(dev_id, "ublk daemon device snapshot completed");
+    Ok(DaemonResponse::SnapshotDeviceCreated(
+        SnapshotDeviceResult {
+            restack,
+            data_stat,
+            ext4_used_bytes,
+        },
+    ))
+}
+
+/// The caller holds the device's image lock across capture and checkpoint commit.
+pub(crate) async fn snapshot_image(
+    image: &ImageFile,
+    config_path: &Path,
+    compact_from: Option<usize>,
+    compute_compaction_digest: bool,
+) -> Result<(Option<RestackResult>, ImageConfig)> {
+    let config = image.image_config().await;
+    if image.is_read_only().await {
+        return Ok((None, config));
+    }
+    let layers_dir = Path::new(&config.upper.data)
+        .parent()
+        .context("runtime upper has no parent directory")?
+        .join("runtime-layers");
+    tokio::fs::create_dir_all(&layers_dir).await?;
+    let directory = tempfile::tempdir_in(layers_dir)?.keep();
+    let result = runtime::restack_runtime(
+        image,
+        config_path,
+        &directory.join("snapshot.commit"),
+        compact_from,
+        compute_compaction_digest,
+    )
+    .await;
+    if !matches!(&result, Ok((Some(_), _))) {
+        // An irreversible restack may own files here even when it fails.
+        let _ = tokio::fs::remove_dir(directory).await;
+    }
+    result
 }
 
 // ── Recovery ────────────────────────────────────────────────────────────────
@@ -1774,6 +1850,7 @@ async fn recover_device(
     let DeviceSpec {
         image_config,
         global_config,
+        read_only_upper,
         role,
         ..
     } = spec;
@@ -1789,7 +1866,7 @@ async fn recover_device(
             );
         }
         (DeviceRole::Shared { refcount }, Some(pool)) => {
-            let key = (image_config.clone(), global_config);
+            let key = (image_config.clone(), global_config, read_only_upper);
             pool.shared_by_dev_id.insert(dev_id, key.clone());
             pool.active_shared.insert(
                 key,
@@ -1804,7 +1881,14 @@ async fn recover_device(
         // Without a pool, runtime devices live in `devices` too; shared specs
         // were rejected above.
         (DeviceRole::Raw | DeviceRole::Exclusive | DeviceRole::Shared { .. }, _) => {
-            devices.insert(dev_id, ManagedDevice { dev, image });
+            devices.insert(
+                dev_id,
+                ManagedDevice {
+                    dev,
+                    image_config,
+                    image,
+                },
+            );
         }
     }
     Ok(())
@@ -1843,16 +1927,19 @@ async fn open_recovered_device(
     image_service_cache: &ImageServiceCache,
     spec: &DeviceSpec,
 ) -> Result<(UVMUblkDev<OverlaybdTarget>, Arc<ImageFile>)> {
-    let image_service = image_service_cache
-        .get_or_create(&spec.global_config)
-        .await
-        .context("resolve image service for recovered device")?;
-    let image = Arc::new(
-        image_service
-            .create_image_file(&spec.image_config)
-            .await
-            .with_context(|| format!("open overlaybd image: {}", spec.image_config.display()))?,
-    );
+    let image = open_overlaybd_image(
+        image_service_cache,
+        &spec.image_config,
+        &spec.global_config,
+        spec.read_only_upper,
+    )
+    .await
+    .with_context(|| {
+        format!(
+            "open recovered overlaybd image: {}",
+            spec.image_config.display()
+        )
+    })?;
     let discard_supported = !image.is_read_only().await;
     let target = OverlaybdTarget::from_opened_image(
         spec.image_config.clone(),
@@ -1954,21 +2041,130 @@ fn owner_tag_for(socket_path: &Path) -> u64 {
 }
 
 /// How the daemon creates new ublk devices.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy)]
 struct NewDeviceOptions {
     /// Create devices with ublk user recovery so they survive daemon restarts.
     user_recovery: bool,
     /// See [`owner_tag_for`].
     owner_tag: u64,
+    /// Queue depth per ublk queue.
+    queue_depth: u16,
+}
+
+impl Default for NewDeviceOptions {
+    fn default() -> Self {
+        Self {
+            user_recovery: false,
+            owner_tag: 0,
+            queue_depth: 16,
+        }
+    }
 }
 
 impl NewDeviceOptions {
     fn ctrl_builder(self) -> UVMUblkCtrlBuilder<'static> {
         UVMUblkCtrlBuilder::new()
             .name("overlaybd-blk")
+            .depth(self.queue_depth)
             .user_recovery(self.user_recovery)
             .owner_tag(self.owner_tag)
     }
+}
+
+async fn handle_compact_layers(
+    image_service_cache: &ImageServiceCache,
+    lowers: Vec<LayerConfig>,
+    repo_blob_url: String,
+    global_config: &Path,
+    output_layer_path: &Path,
+    output: OverlaybdCompactOutput,
+    compute_digest: bool,
+) -> Result<DaemonResponse> {
+    let service = image_service_cache.get_or_create(global_config).await?;
+    let image = ImageFile::open(
+        ImageConfig {
+            repo_blob_url,
+            lowers,
+            download_override: Some(DownloadConfig {
+                enable: false,
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+        service,
+        None,
+    )
+    .await?;
+    let parent = output_layer_path
+        .parent()
+        .context("compacted layer output has no parent directory")?;
+    let temporary = tempfile::NamedTempFile::new_in(parent)?;
+    let output_file: Arc<dyn VirtualFile> = Arc::new(LocalFile::open_rw(temporary.path(), false)?);
+    let (uuid, descriptor) = image
+        .compact(output_file, output, compute_digest)
+        .await
+        .context("merge overlaybd layers")?;
+    temporary
+        .persist(output_layer_path)
+        .map_err(|error| error.error)
+        .with_context(|| format!("publish compacted layer to {}", output_layer_path.display()))?;
+    Ok(DaemonResponse::LayerCompacted {
+        layer: overlaybd::layer::LayerFile::dense(
+            output_layer_path.to_path_buf(),
+            uuid,
+            descriptor,
+        ),
+    })
+}
+
+async fn handle_flush_for_checkpoint(
+    devices: &DashMap<u32, ManagedDevice>,
+    pool_state: &Option<Arc<PoolState>>,
+    image_service_cache: &ImageServiceCache,
+    dev_id: u32,
+) -> Result<DaemonResponse> {
+    let (image, config_path) =
+        find_overlaybd_image(devices, pool_state, dev_id, "checkpoint flush")?;
+    let image_lock = image_service_cache.image_lock(&config_path);
+    let _image_guard = image_lock.write().await;
+    let temporary =
+        tempfile::NamedTempFile::new_in(config_path.parent().context("checkpoint config parent")?)?;
+    let config = image
+        .flush_for_checkpoint()
+        .await
+        .with_context(|| format!("flush overlaybd image for dev_id={dev_id}"))?;
+    runtime::commit_runtime_config(temporary, &config_path, &config)
+        .with_context(|| format!("persist overlaybd checkpoint for dev_id={dev_id}"))?;
+    Ok(DaemonResponse::Ok)
+}
+
+fn find_overlaybd_image(
+    devices: &DashMap<u32, ManagedDevice>,
+    pool_state: &Option<Arc<PoolState>>,
+    dev_id: u32,
+    operation: &str,
+) -> Result<(Arc<ImageFile>, PathBuf)> {
+    if let Some(device) = devices.get(&dev_id) {
+        return Ok((Arc::clone(&device.image), device.image_config.clone()));
+    }
+
+    let Some(pool) = pool_state else {
+        bail!("device {dev_id} not found for {operation}");
+    };
+    if let Some(active) = pool.active_exclusive.get(&dev_id) {
+        return Ok((Arc::clone(&active.image), active.image_config.clone()));
+    }
+    if let Some(shared_key) = pool.shared_by_dev_id.get(&dev_id) {
+        let key = shared_key.clone();
+        drop(shared_key);
+        let active = pool
+            .active_shared
+            .get(&key)
+            .with_context(|| format!("device {dev_id} not found for {operation}"))?;
+        return Ok((Arc::clone(&active.image), active.image_config.clone()));
+    }
+
+    bail!("device {dev_id} not found for {operation}")
 }
 
 // ── Pool handlers ───────────────────────────────────────────────────────────
@@ -1978,7 +2174,8 @@ fn handle_get_features(pool_state: &Option<Arc<PoolState>>) -> Result<DaemonResp
     Ok(DaemonResponse::Features { flags })
 }
 
-async fn handle_acquire_overlaybd(
+#[allow(clippy::too_many_arguments)]
+async fn acquire_overlaybd(
     pool_state: &Option<Arc<PoolState>>,
     ctrl_ring: IoRingHandle<io_uring::squeue::Entry128>,
     image_service_cache: &ImageServiceCache,
@@ -1986,26 +2183,20 @@ async fn handle_acquire_overlaybd(
     global_config: &Path,
     virtual_size: Option<u64>,
     access_mode: AccessMode,
-) -> Result<DaemonResponse> {
+    read_only_upper: bool,
+) -> Result<(u32, PathBuf, PathBuf)> {
     let pool = pool_state
         .as_ref()
         .ok_or_else(|| anyhow::anyhow!("warm pool not enabled"))?;
 
-    let image_lock = pool.image_lock(image_config);
-    let image = {
-        let _image_guard = image_lock.read().await;
-        let image_service = image_service_cache
-            .get_or_create(global_config)
-            .await
-            .context("resolve image service for acquire")?;
-
-        Arc::new(
-            image_service
-                .create_image_file(image_config)
-                .await
-                .with_context(|| format!("open overlaybd image: {}", image_config.display()))?,
-        )
-    };
+    let image = open_overlaybd_image(
+        image_service_cache,
+        image_config,
+        global_config,
+        read_only_upper,
+    )
+    .await
+    .with_context(|| format!("open overlaybd image: {}", image_config.display()))?;
     let actual_virtual_size = image.size_bytes();
     if let Some(virtual_size) = virtual_size {
         anyhow::ensure!(
@@ -2025,6 +2216,7 @@ async fn handle_acquire_overlaybd(
                 ctrl_ring,
                 image_config,
                 global_config,
+                read_only_upper,
                 image,
             )
             .await
@@ -2044,20 +2236,28 @@ async fn prepare_overlaybd_device(
         let dev_id = p.dev.dev_id();
         tracing::debug!(dev_id, mode, "reusing warm device from pool");
 
-        let discard_supported = !image.is_read_only().await;
-        p.dev
-            .target()
-            .swap_state(
-                image_config.to_path_buf(),
-                Arc::clone(image),
-                discard_supported,
-            )
-            .with_context(|| format!("swap {mode} target state"))?;
+        let prepared = async {
+            let discard_supported = !image.is_read_only().await;
+            p.dev
+                .target()
+                .swap_state(
+                    image_config.to_path_buf(),
+                    Arc::clone(image),
+                    discard_supported,
+                )
+                .with_context(|| format!("swap {mode} target state"))?;
 
-        if pool.supports_update_size() && p.dev_sectors != new_sectors {
-            update_device_size(&p.dev, new_sectors)
-                .await
-                .with_context(|| format!("update {mode} device size for dev_id={dev_id}"))?;
+            if pool.supports_update_size() && p.dev_sectors != new_sectors {
+                update_device_size(&p.dev, new_sectors)
+                    .await
+                    .with_context(|| format!("update {mode} device size for dev_id={dev_id}"))?;
+            }
+            Ok::<_, anyhow::Error>(())
+        }
+        .await;
+        if let Err(err) = prepared {
+            cleanup_failed_ublk_start(ctrl_ring.clone(), p.dev).await;
+            return Err(err);
         }
 
         Ok((p.dev, true))
@@ -2075,7 +2275,7 @@ async fn acquire_exclusive(
     ctrl_ring: IoRingHandle<io_uring::squeue::Entry128>,
     image_config: &Path,
     image: Arc<ImageFile>,
-) -> Result<DaemonResponse> {
+) -> Result<(u32, PathBuf, PathBuf)> {
     let (dev, is_reused) =
         prepare_overlaybd_device(&pool, &ctrl_ring, image_config, &image, "exclusive").await?;
 
@@ -2102,10 +2302,7 @@ async fn acquire_exclusive(
         },
     );
 
-    Ok(DaemonResponse::DeviceAcquired {
-        dev_id,
-        device_path,
-    })
+    Ok((dev_id, device_path, image_config.to_path_buf()))
 }
 
 async fn acquire_shared(
@@ -2113,9 +2310,14 @@ async fn acquire_shared(
     ctrl_ring: IoRingHandle<io_uring::squeue::Entry128>,
     image_config: &Path,
     global_config: &Path,
+    read_only_upper: bool,
     image: Arc<ImageFile>,
-) -> Result<DaemonResponse> {
-    let key = (image_config.to_path_buf(), global_config.to_path_buf());
+) -> Result<(u32, PathBuf, PathBuf)> {
+    let key = (
+        std::fs::canonicalize(image_config).unwrap_or_else(|_| image_config.to_path_buf()),
+        std::fs::canonicalize(global_config).unwrap_or_else(|_| global_config.to_path_buf()),
+        read_only_upper,
+    );
 
     // Check if already active.
     if let Some(mut entry) = pool.active_shared.get_mut(&key) {
@@ -2127,10 +2329,7 @@ async fn acquire_shared(
             refcount = entry.refcount,
             "reusing shared overlaybd device"
         );
-        return Ok(DaemonResponse::DeviceAcquired {
-            dev_id,
-            device_path,
-        });
+        return Ok((dev_id, device_path, entry.image_config.clone()));
     }
 
     let (dev, is_reused) =
@@ -2155,6 +2354,7 @@ async fn acquire_shared(
             active.refcount += 1;
             let existing_dev_id = active.dev.dev_id();
             let existing_path = active.dev.device_path().to_path_buf();
+            let existing_config = active.image_config.clone();
             let refcount = active.refcount;
             drop(entry);
 
@@ -2166,10 +2366,7 @@ async fn acquire_shared(
                 refcount,
                 "concurrent shared overlaybd acquire reused existing device"
             );
-            return Ok(DaemonResponse::DeviceAcquired {
-                dev_id: existing_dev_id,
-                device_path: existing_path,
-            });
+            return Ok((existing_dev_id, existing_path, existing_config));
         }
         Entry::Vacant(entry) => {
             pool.shared_by_dev_id.insert(dev_id, key);
@@ -2186,10 +2383,7 @@ async fn acquire_shared(
         schedule_idle_pool_refill(Arc::clone(&pool), ctrl_ring, refill_virtual_size);
     }
 
-    Ok(DaemonResponse::DeviceAcquired {
-        dev_id,
-        device_path,
-    })
+    Ok((dev_id, device_path, image_config.to_path_buf()))
 }
 
 async fn handle_release_overlaybd(
@@ -2203,7 +2397,9 @@ async fn handle_release_overlaybd(
 
     // Try exclusive first.
     if let Some((_, active)) = pool.active_exclusive.remove(&dev_id) {
-        return release_exclusive_device(pool, ctrl_ring, dev_id, active).await;
+        tracing::info!(dev_id, "releasing exclusive device");
+        idle_released_device(pool, ctrl_ring, dev_id, active.dev, active.image).await;
+        return Ok(DaemonResponse::Released);
     }
 
     // Try shared.
@@ -2228,34 +2424,14 @@ async fn handle_release_overlaybd(
         if remove_shared {
             pool.shared_by_dev_id.remove(&dev_id);
             if let Some((_, active)) = pool.active_shared.remove(&key) {
-                return release_shared_device(pool, ctrl_ring, dev_id, active).await;
+                tracing::info!(dev_id, "releasing shared device (refcount reached 0)");
+                idle_released_device(pool, ctrl_ring, dev_id, active.dev, active.image).await;
+                return Ok(DaemonResponse::Released);
             }
         }
     }
 
     bail!("device {dev_id} not found in active pool");
-}
-
-async fn release_exclusive_device(
-    pool: &Arc<PoolState>,
-    ctrl_ring: IoRingHandle<io_uring::squeue::Entry128>,
-    dev_id: u32,
-    active: ActiveExclusive,
-) -> Result<DaemonResponse> {
-    tracing::info!(dev_id, "releasing exclusive device");
-    idle_released_device(pool, ctrl_ring, dev_id, active.dev, active.image).await;
-    Ok(DaemonResponse::Released)
-}
-
-async fn release_shared_device(
-    pool: &Arc<PoolState>,
-    ctrl_ring: IoRingHandle<io_uring::squeue::Entry128>,
-    dev_id: u32,
-    active: ActiveShared,
-) -> Result<DaemonResponse> {
-    tracing::info!(dev_id, "releasing shared device (refcount reached 0)");
-    idle_released_device(pool, ctrl_ring, dev_id, active.dev, active.image).await;
-    Ok(DaemonResponse::Released)
 }
 
 /// Idle devices must bind daemon-owned placeholders, never business images.
@@ -2313,47 +2489,6 @@ async fn idle_released_device(
         schedule_idle_pool_refill(Arc::clone(pool), ctrl_ring, virtual_size);
     }
     tracing::info!(dev_id, "device returned to idle pool on placeholder");
-}
-
-async fn handle_update_size(
-    pool_state: &Option<Arc<PoolState>>,
-    dev_id: u32,
-    new_sectors: u64,
-) -> Result<DaemonResponse> {
-    let pool = pool_state
-        .as_ref()
-        .ok_or_else(|| anyhow::anyhow!("warm pool not enabled"))?;
-
-    if !pool.supports_update_size() {
-        bail!("UBLK_F_UPDATE_SIZE not supported by kernel");
-    }
-
-    // Find the device in active exclusive or shared.
-    if let Some(entry) = pool.active_exclusive.get(&dev_id) {
-        let update = update_device_size(&entry.dev, new_sectors);
-        drop(entry);
-        update
-            .await
-            .with_context(|| format!("update size for exclusive dev_id={dev_id}"))?;
-        tracing::info!(dev_id, new_sectors, "updated exclusive device size");
-        return Ok(DaemonResponse::SizeUpdated);
-    }
-
-    if let Some(shared_key) = pool.shared_by_dev_id.get(&dev_id) {
-        let key = shared_key.clone();
-        drop(shared_key);
-        if let Some(entry) = pool.active_shared.get(&key) {
-            let update = update_device_size(&entry.dev, new_sectors);
-            drop(entry);
-            update
-                .await
-                .with_context(|| format!("update size for shared dev_id={dev_id}"))?;
-            tracing::info!(dev_id, new_sectors, "updated shared device size");
-            return Ok(DaemonResponse::SizeUpdated);
-        }
-    }
-
-    bail!("device {dev_id} not found in active pool");
 }
 
 // ── Helper functions ────────────────────────────────────────────────────────
@@ -2600,7 +2735,49 @@ fn clear_page_cache(device_path: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
     use tempfile::TempDir;
+
+    #[tokio::test]
+    async fn cancelled_image_lock_waiter_keeps_active_source_protected() {
+        use std::future::{poll_fn, Future};
+        use std::task::Poll;
+
+        let dir = TempDir::new().unwrap();
+        let source = dir.path().join("source.json");
+        std::fs::write(&source, b"{}").unwrap();
+        let alias = dir.path().join("alias.json");
+        std::os::unix::fs::symlink(&source, &alias).unwrap();
+        let cache = ImageServiceCache::new(None);
+        let reader = cache.image_lock(&source);
+        let read_guard = reader.read().await;
+
+        let mut cancelled = Box::pin(async {
+            let lock = cache.image_lock(&alias);
+            let _guard = lock.write().await;
+        });
+        poll_fn(|cx| {
+            assert!(cancelled.as_mut().poll(cx).is_pending());
+            Poll::Ready(())
+        })
+        .await;
+        drop(cancelled);
+
+        let mut next = Box::pin(async {
+            let lock = cache.image_lock(&alias);
+            let _guard = lock.write().await;
+        });
+        poll_fn(|cx| {
+            assert!(next.as_mut().poll(cx).is_pending());
+            Poll::Ready(())
+        })
+        .await;
+        drop(read_guard);
+        drop(reader);
+        next.as_mut().await;
+        drop(next);
+        assert!(cache.image_locks.is_empty());
+    }
 
     /// Minimal local `ImageService`; placeholder images have no lowers, so this
     /// is never used for registry access.
@@ -2665,6 +2842,72 @@ mod tests {
             .expect("failed refill should eventually allow another attempt");
             assert!(started.elapsed() >= Duration::from_secs(1));
         }
+    }
+
+    #[tokio::test]
+    #[ignore = "requires root and the Linux ublk driver"]
+    async fn rejected_pool_acquire_waits_for_workers_before_removing_device() -> Result<()> {
+        let dir = TempDir::new()?;
+        let pool = PoolState::new(
+            test_pool_config(),
+            0,
+            test_image_service(dir.path()).await,
+            dir.path().join("placeholders"),
+        );
+        let (config, image) = pool.placeholder_for(8 * 1024 * 1024).await?;
+        let (ctrl_ring, _worker) = storage_util::io_ring::spawn_io_ring_worker(0);
+        let dev = create_new_device(ctrl_ring.clone(), &config, &image, pool.new_device).await?;
+        let dev_id = dev.dev_id();
+        let (finished, pending) = tokio::sync::oneshot::channel();
+        dev.inner.queue_threads.lock().unwrap().push(pending);
+        assert!(
+            return_or_stop_idle_device(&pool, ctrl_ring.clone(), dev, Arc::clone(&image)).await
+        );
+
+        let mut invalid = ImageFile::open(
+            serde_json::from_slice(&std::fs::read(&config)?)?,
+            pool.image_service.clone(),
+            Some(config.clone()),
+        )
+        .await?;
+        invalid.block_size = 3;
+        let invalid = Arc::new(invalid);
+        let slow_worker = async {
+            tokio::time::sleep(Duration::from_secs(6)).await;
+            let mut ctrl = UVMUblkCtrlBuilder::new()
+                .dev_id(dev_id)
+                .build(ctrl_ring.clone())?;
+            let retained = ctrl.get_dev_info().await.is_ok();
+            let _ = finished.send(Ok(()));
+            Ok::<_, anyhow::Error>(retained)
+        };
+        let (result, retained_while_stopping) = tokio::join!(
+            prepare_overlaybd_device(&pool, &ctrl_ring, &config, &invalid, "exclusive"),
+            slow_worker
+        );
+        let rejected = result.is_err();
+        drop(result);
+        let mut ctrl = UVMUblkCtrlBuilder::new()
+            .dev_id(dev_id)
+            .build(ctrl_ring.clone())?;
+        let retained = ctrl.get_dev_info().await.is_ok();
+        if retained {
+            // Leave no device behind when this regression check fails.
+            ctrl.stop_dev().await?;
+            delete_dev(ctrl_ring.clone(), dev_id).await?;
+        }
+        assert!(rejected);
+        assert!(
+            retained_while_stopping?,
+            "device removed before workers stopped"
+        );
+        assert!(!retained, "rejected acquire left an unmanaged ublk device");
+        assert_eq!(pool.idle.len(), 0);
+
+        let (dev, _) =
+            prepare_overlaybd_device(&pool, &ctrl_ring, &config, &image, "exclusive").await?;
+        stop_overlaybd_device(ctrl_ring, dev).await;
+        Ok(())
     }
 
     #[tokio::test]
@@ -2739,6 +2982,7 @@ mod tests {
     fn test_handoff() -> DaemonResponse {
         DaemonResponse::DeviceAcquired {
             dev_id: 7,
+            image_config_path: PathBuf::from("/tmp/image.json"),
             device_path: PathBuf::from("/dev/ublkb7"),
         }
     }

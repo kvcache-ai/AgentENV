@@ -1,6 +1,8 @@
 use super::local::LocalFile;
 use crate::config::{AuthConfig, CredentialConfig, GlobalConfig, ImageAuthResponse};
+use crate::download_gate::QosDomain;
 use crate::io::virtual_file::VirtualFile;
+use crate::metrics::RemoteReadStatus;
 use anyhow::{bail, Context, Result};
 use async_trait::async_trait;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
@@ -245,6 +247,42 @@ impl RegistryFSImplV2 {
             .read()
             .map(|x| x.clone())
             .unwrap_or_default()
+    }
+
+    /// The download QoS domain of the reads of `url`.
+    fn qos_domain(&self, url: &str) -> QosDomain {
+        if self.accelerate_address().trim().is_empty() {
+            QosDomain::RegistryDirect(crate::metrics::normalize_host(url))
+        } else {
+            QosDomain::RegistryP2p
+        }
+    }
+
+    /// Reports a rate limit or a timeout to the download QoS controller at the
+    /// attempt of a read that gets it. These two are the hard congestion
+    /// signals of the controller.
+    ///
+    /// The callers of a read report only its final result. Without this
+    /// report, a refused attempt whose retry passes never reaches the
+    /// controller, and background downloads keep their concurrency against a
+    /// registry that has started to refuse requests.
+    ///
+    /// A read reports only its first such attempt, which `reported` records.
+    /// The controller merges hard signals only when they are less than
+    /// `EVAL_INTERVAL` apart, and the attempts of one read can be further
+    /// apart. A report for each attempt would then halve the background limit
+    /// each time, so one read that stays refused would take the limit to its
+    /// floor.
+    fn report_hard_congestion(&self, url: &str, err: &anyhow::Error, reported: &mut bool) {
+        if *reported {
+            return;
+        }
+        let status = RemoteReadStatus::from_error(err);
+        if !crate::download_gate::is_hard_congestion(status) {
+            return;
+        }
+        *reported = true;
+        crate::download_gate::global_qos().report_remote_status(&self.qos_domain(url), status);
     }
 
     fn invalidate_url_info(&self, url: &str) {
@@ -799,6 +837,7 @@ impl RegistryFSImplV2 {
 
     async fn read_range_inner(&self, url: &str, offset: u64, count: usize) -> Result<Bytes> {
         let deadline = Instant::now() + self.timeout;
+        let mut congestion_reported = false;
         for attempt in 0..=self.retry_count {
             let remaining = remaining_timeout(deadline)?;
             let result =
@@ -816,6 +855,7 @@ impl RegistryFSImplV2 {
                     return Ok(body);
                 }
                 Err(err) => {
+                    self.report_hard_congestion(url, &err, &mut congestion_reported);
                     if attempt == self.retry_count {
                         return Err(err);
                     }
@@ -842,6 +882,7 @@ impl RegistryFSImplV2 {
 
     async fn read_range_into_inner(&self, url: &str, offset: u64, dst: &mut [u8]) -> Result<usize> {
         let deadline = Instant::now() + self.timeout;
+        let mut congestion_reported = false;
         for attempt in 0..=self.retry_count {
             let remaining = remaining_timeout(deadline)?;
             let result =
@@ -870,6 +911,7 @@ impl RegistryFSImplV2 {
                     return Ok(filled);
                 }
                 Err(err) => {
+                    self.report_hard_congestion(url, &err, &mut congestion_reported);
                     if attempt == self.retry_count {
                         return Err(err);
                     }
@@ -896,6 +938,7 @@ impl RegistryFSImplV2 {
         }
 
         let deadline = Instant::now() + self.timeout;
+        let mut congestion_reported = false;
         for attempt in 0..=self.retry_count {
             let remaining = remaining_timeout(deadline)?;
             let result = tokio::time::timeout(remaining, self.fetch_range_response(url, 0, 1))
@@ -946,6 +989,7 @@ impl RegistryFSImplV2 {
                     return Ok(size);
                 }
                 Err(err) => {
+                    self.report_hard_congestion(url, &err, &mut congestion_reported);
                     if attempt == self.retry_count {
                         self.invalidate_meta_size(url);
                         return Err(err);
@@ -1601,6 +1645,10 @@ impl VirtualFile for RegistryFileImplV2 {
         *guard = Some(size);
         Ok(size)
     }
+
+    fn remote_qos_domain(&self) -> Option<QosDomain> {
+        Some(self.backend.qos_domain(&self.url))
+    }
 }
 
 fn build_http_client(options: &RegistryFsV2Options) -> Result<Client> {
@@ -1893,6 +1941,7 @@ fn address_matches(addr: &str, seg: &[String]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::download_gate::{QosTier, EVAL_INTERVAL};
     use crate::io::virtual_file::VirtualFile;
     use axum::body::Body;
     use axum::extract::{Query, State};
@@ -2412,6 +2461,177 @@ mod tests {
         assert!(accel_state.hits.load(Ordering::Relaxed) > 0);
         assert_eq!(read_state.data_hits.load(Ordering::Relaxed), 0);
         assert!(read_state.token_hits.load(Ordering::Relaxed) > 0);
+    }
+
+    /// The cap that the tests give to the download QoS controller.
+    const BACKGROUND_CAP: usize = 16;
+
+    /// How many background downloads the download QoS controller admits for
+    /// `domain` now. A rate limit or a timeout that is reported to it halves
+    /// the number, but only once in each `EVAL_INTERVAL`.
+    fn background_limit(domain: &QosDomain) -> usize {
+        let qos = crate::download_gate::global_qos();
+        let admit = || qos.try_admit(domain, QosTier::Background, BACKGROUND_CAP);
+        // All permits are held until the count is done.
+        std::iter::from_fn(admit).collect::<Vec<_>>().len()
+    }
+
+    async fn handle_redirect_to_data(headers: HttpHeaderMap) -> Response<Body> {
+        let host = headers
+            .get("host")
+            .and_then(|x| x.to_str().ok())
+            .unwrap_or_default();
+        Response::builder()
+            .status(HttpStatusCode::FOUND)
+            .header(LOCATION, format!("http://{host}/data"))
+            .body(Body::empty())
+            .expect("302 response")
+    }
+
+    /// Opens a blob of a registry that redirects each read to `storage` on the
+    /// same server. The reader reaches the server by the name `registry`.
+    ///
+    /// The process has one download QoS controller, which keys its state by
+    /// the registry host. A test that reads that state gives its registry a
+    /// name that no other test uses. With the address of the test server as
+    /// the host, a port that the system gives out a second time would bring
+    /// the state that an earlier server left.
+    async fn open_blob_of(
+        registry: &str,
+        storage: axum::routing::MethodRouter,
+        size_hint: Option<u64>,
+    ) -> (Arc<RegistryFileImplV2>, tokio::task::JoinHandle<()>) {
+        let app = Router::new()
+            .route("/blob", get(handle_redirect_to_data))
+            .route("/data", storage);
+        let (base, server) = spawn_server(app).await;
+        let port = Url::parse(&base).expect("server url").port().expect("port");
+        let client = Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .no_proxy()
+            .resolve(registry, ([127, 0, 0, 1], port).into())
+            .build()
+            .expect("client");
+        let mut fs = RegistryFsV2::with_options(registry_test_options()).expect("backend");
+        Arc::get_mut(&mut fs.inner).expect("one owner").client = client;
+        let url = format!("http://{registry}:{port}/blob");
+        let file = fs.open_file_with_size_hint(url, size_hint);
+        let own = QosDomain::RegistryDirect(format!("{registry}:{port}"));
+        assert_eq!(file.remote_qos_domain(), Some(own));
+        (file, server)
+    }
+
+    /// What a test asks of the blob. Each one has a retry loop of its own.
+    #[derive(Clone, Copy, Debug)]
+    enum BlobRead {
+        Bytes,
+        IntoBuffer,
+        Size,
+    }
+
+    #[tokio::test]
+    async fn test_registry_refused_attempt_is_reported_to_download_qos() {
+        use axum::response::IntoResponse;
+        use std::sync::OnceLock;
+
+        const BUSY: StatusCode = StatusCode::TOO_MANY_REQUESTS;
+        const UNAVAILABLE: StatusCode = StatusCode::SERVICE_UNAVAILABLE;
+        // Storage gives the statuses to the first range requests, in order,
+        // and the retry after them passes. The last number is the background
+        // limit that follows.
+        let half = BACKGROUND_CAP / 2;
+        let cases: [(&[StatusCode], BlobRead, usize); 7] = [
+            (&[BUSY], BlobRead::Bytes, half),
+            (&[BUSY], BlobRead::IntoBuffer, half),
+            (&[BUSY], BlobRead::Size, half),
+            // The controller takes a 504 as a timeout.
+            (&[StatusCode::GATEWAY_TIMEOUT], BlobRead::Bytes, half),
+            // Busy, but not a signal that the controller acts on.
+            (&[UNAVAILABLE], BlobRead::Bytes, BACKGROUND_CAP),
+            // An attempt that is not such a signal leaves the report unused.
+            (&[UNAVAILABLE, BUSY], BlobRead::Bytes, half),
+            // No request is refused.
+            (&[], BlobRead::Bytes, BACKGROUND_CAP),
+        ];
+        for (number, (refusals, read, expected_limit)) in cases.into_iter().enumerate() {
+            let requests = Arc::new(AtomicUsize::new(0));
+            let domain = Arc::new(OnceLock::new());
+            let limit_at_request = Arc::new(AtomicUsize::new(0));
+            let (hits, read_domain, seen_limit) =
+                (requests.clone(), domain.clone(), limit_at_request.clone());
+            let storage = get(move || {
+                let refusal = refusals.get(hits.fetch_add(1, Ordering::Relaxed));
+                let limit = background_limit(read_domain.get().expect("domain"));
+                seen_limit.store(limit, Ordering::Relaxed);
+                async move {
+                    match refusal {
+                        Some(status) => status.into_response(),
+                        None => (StatusCode::PARTIAL_CONTENT, "xyz").into_response(),
+                    }
+                }
+            });
+            let registry = format!("refused-attempt-{number}.test");
+            // With a size hint, a read sends no size request before its own.
+            let size_hint = (!matches!(read, BlobRead::Size)).then_some(7);
+            let (file, server) = open_blob_of(&registry, storage, size_hint).await;
+            let case = format!("{refusals:?}, {read:?}");
+            let qos_domain = file.remote_qos_domain().expect("domain");
+            assert_eq!(background_limit(&qos_domain), BACKGROUND_CAP, "{case}");
+            domain.set(qos_domain.clone()).unwrap();
+            match read {
+                BlobRead::Bytes => {
+                    let bytes = file.read_at(4, 3).await.unwrap();
+                    assert_eq!(bytes.as_ref(), b"xyz", "{case}");
+                }
+                BlobRead::IntoBuffer => {
+                    let mut buffer = [0u8; 3];
+                    assert_eq!(file.read_at_into(4, &mut buffer).await.unwrap(), 3);
+                    assert_eq!(&buffer, b"xyz", "{case}");
+                }
+                // The answer names no total, so the size is that of its body.
+                BlobRead::Size => assert_eq!(file.size().await.unwrap(), 3, "{case}"),
+            }
+            let seen_requests = requests.load(Ordering::Relaxed);
+            assert_eq!(seen_requests, refusals.len() + 1, "{case}");
+            // The last request is the attempt that passes. The refusal was
+            // reported by then, so before the read ended.
+            let at_last_request = limit_at_request.load(Ordering::Relaxed);
+            assert_eq!(at_last_request, expected_limit, "{case}");
+            assert_eq!(background_limit(&qos_domain), expected_limit, "{case}");
+            server.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn test_registry_read_reports_hard_congestion_once() {
+        // Storage refuses each range request. After the first one it answers
+        // late, so the refusals are `EVAL_INTERVAL` apart and the controller
+        // does not merge them. A report for each refusal would then halve the
+        // limit each time.
+        let requests = Arc::new(AtomicUsize::new(0));
+        let hits = requests.clone();
+        let storage = get(move || {
+            let first = hits.fetch_add(1, Ordering::Relaxed) == 0;
+            async move {
+                if !first {
+                    tokio::time::sleep(EVAL_INTERVAL).await;
+                }
+                StatusCode::TOO_MANY_REQUESTS
+            }
+        });
+        let (file, server) = open_blob_of("reports-once.test", storage, Some(7)).await;
+        let domain = file.remote_qos_domain().expect("domain");
+        assert_eq!(background_limit(&domain), BACKGROUND_CAP);
+        let err = file.read_at(4, 3).await.unwrap_err();
+        let status = err.chain().find_map(|cause| {
+            let cause = cause.downcast_ref::<reqwest::Error>()?;
+            cause.status()
+        });
+        assert_eq!(status, Some(StatusCode::TOO_MANY_REQUESTS), "{err:#}");
+        // `retry_count` is 2: one attempt and two retries.
+        assert_eq!(requests.load(Ordering::Relaxed), 3);
+        assert_eq!(background_limit(&domain), BACKGROUND_CAP / 2);
+        server.abort();
     }
 
     #[derive(Clone, Debug)]
