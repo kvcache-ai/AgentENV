@@ -36,7 +36,7 @@
             const path_to_root = "../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../searchindex-2562f540.js";
+            window.path_to_searchindex_js = "../searchindex-e3b09986.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../toc-df37d106.js"></script>
@@ -418,6 +418,7 @@ eviction.</p>
 <tbody>
 <tr><td><code>max_size_gb</code></td><td>integer</td><td><code>100</code></td><td>Maximum size of the overlaybd remote block cache in GiB. This value is written to generated overlaybd <code>cacheConfig.cacheSizeGB</code></td></tr>
 <tr><td><code>open_evict_idle_secs</code></td><td>integer</td><td><code>600</code></td><td>Idle age in seconds after which a cache entry held open by a running sandbox may have its cached blocks reclaimed under capacity pressure. The entry is kept and refills on demand; <code>0</code> disables open-entry eviction. Written to generated overlaybd <code>cacheConfig.openEvictIdleSecs</code> and applies to both <code>remote-blocks</code> and <code>memory-blocks</code> caches</td></tr>
+<tr><td><code>refill_size</code></td><td>integer</td><td><code>262144</code></td><td>Bytes fetched from the registry for each cache miss, which is also the cache’s block size. Must be a power of two of at least <code>4096</code>. A larger value reads an image with fewer, larger requests, but each miss waits for more bytes and the node fetches and stores data that a sandbox may never read. A change empties the <code>remote-blocks</code> cache at the next start, because cached blocks keep the size they were written with. Written to generated overlaybd <code>cacheConfig.refillSize</code> for the <code>remote-blocks</code> cache only; the <code>memory-blocks</code> cache keeps <code>262144</code></td></tr>
 </tbody>
 </table>
 </div>
