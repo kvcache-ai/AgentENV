@@ -8459,12 +8459,12 @@ impl std::fmt::Display for SandboxMetric {
             Some(self.disk_used.to_string()),
             Some("diskTotal".to_string()),
             Some(self.disk_total.to_string()),
-            self.net_rx_bytes.as_ref().map(|net_rx_bytes| {
-                ["netRxBytes".to_string(), net_rx_bytes.to_string()].join(",")
-            }),
-            self.net_tx_bytes.as_ref().map(|net_tx_bytes| {
-                ["netTxBytes".to_string(), net_tx_bytes.to_string()].join(",")
-            }),
+            self.net_rx_bytes
+                .as_ref()
+                .map(|net_rx_bytes| ["netRxBytes".to_string(), net_rx_bytes.to_string()].join(",")),
+            self.net_tx_bytes
+                .as_ref()
+                .map(|net_tx_bytes| ["netTxBytes".to_string(), net_tx_bytes.to_string()].join(",")),
         ];
 
         write!(

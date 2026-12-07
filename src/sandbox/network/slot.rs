@@ -87,8 +87,7 @@ pub(crate) fn read_host_veth_counters(
 ) -> Result<SandboxNetworkCounters> {
     let stat = |name: &str| -> Result<u64> {
         let path = sys_class_net.join(veth).join("statistics").join(name);
-        let text = fs::read_to_string(&path)
-            .with_context(|| format!("read {}", path.display()))?;
+        let text = fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))?;
         text.trim()
             .parse::<u64>()
             .with_context(|| format!("parse {} ({text:?})", path.display()))
