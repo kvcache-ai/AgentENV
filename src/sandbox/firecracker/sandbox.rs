@@ -361,6 +361,7 @@ impl SandboxBackend for FirecrackerSandbox {
             guest_volumes::sync_writable_volume_filesystems(envd).await?;
         }
         self.fc_instance.pause().await?;
+        self.resources.cancel_startup_prefetch();
         let snapshot_config = match self.save_paused_state().await {
             Ok(config) => config,
             Err(error) => return Err(self.recover_capture_error(error).await),
@@ -1135,38 +1136,52 @@ impl FirecrackerSandbox {
     }
 
     async fn save_paused_state(&mut self) -> Result<FirecrackerSnapshotConfig> {
-        let root = &self.storage_root;
-        let vm_state_path = root.join(VM_STATE_FILE_NAME);
+        let has_writable_volumes = self.has_writable_persistent_volumes();
+        let size = self
+            .current_rootfs_virtual_size
+            .context("running rootfs size")?;
+        let vm_state_path = self.storage_root.join(VM_STATE_FILE_NAME);
         // Its pause record was consumed before this VM could run again.
         match tokio::fs::remove_file(&vm_state_path).await {
             Ok(()) => {}
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => return Err(error.into()),
         }
-        let (pid, dirty, mem_virtual_size) =
-            self.capture_state_and_dirty_memory(&vm_state_path).await?;
+        let pre_captured = if has_writable_volumes {
+            Some(Self::capture_state_and_dirty_memory(&self.fc_instance, &vm_state_path).await?)
+        } else {
+            None
+        };
+        let root = &self.storage_root;
+        let fc_instance = &self.fc_instance;
         let common = self.launch.common();
         let rootfs = self.resources.rootfs_runtime.as_ref();
-        let size = self
-            .current_rootfs_virtual_size
-            .context("running rootfs size")?;
         let extra_runtimes = &mut self.resources.extra_drive_runtimes;
         let source = self
             .resources
             .mem_ublk_device
             .as_ref()
             .map(crate::sandbox::ublk::SharedReadOnlyDevice::opened_image_config_path);
-        let memory = save_paused_memory(
-            pid,
-            &dirty,
-            source,
-            root,
-            &ConfigManager::global_config()
-                .memory_snapshot
-                .overlaybd_global_config_path,
-            canonicalized_runtime_owned_roots(),
-            &mut self.memory_layers,
-        );
+        let memory_layers = &mut self.memory_layers;
+        let memory = async {
+            let (pid, dirty, mem_virtual_size) = match pre_captured {
+                Some(captured) => captured,
+                None => Self::capture_state_and_dirty_memory(fc_instance, &vm_state_path).await?,
+            };
+            let mem_config = save_paused_memory(
+                pid,
+                &dirty,
+                source,
+                root,
+                &ConfigManager::global_config()
+                    .memory_snapshot
+                    .overlaybd_global_config_path,
+                canonicalized_runtime_owned_roots(),
+                memory_layers,
+            )
+            .await?;
+            Ok::<_, SandboxCaptureError>((mem_config, mem_virtual_size))
+        };
         let disks = async {
             let source = common
                 .rootfs_image_config
@@ -1244,7 +1259,7 @@ impl FirecrackerSandbox {
         };
         // Both branches finish before an error can release storage or restart the VM.
         let (memory, disks) = tokio::join!(memory, disks);
-        let memory = memory?;
+        let (memory, mem_virtual_size) = memory?;
         let (path, extra_drives) = disks?;
         Ok(FirecrackerSnapshotConfig {
             common: self.snapshot_common_with_storage(path, size, extra_drives),
@@ -1273,7 +1288,8 @@ impl FirecrackerSandbox {
     )> {
         let captured = async {
             let vm_state_path = snapshot_dir.join(VM_STATE_FILE_NAME);
-            let (pid, dirty, _) = self.capture_state_and_dirty_memory(&vm_state_path).await?;
+            let (pid, dirty, _) =
+                Self::capture_state_and_dirty_memory(&self.fc_instance, &vm_state_path).await?;
             let source = self
                 .resources
                 .mem_ublk_device
@@ -1346,14 +1362,14 @@ impl FirecrackerSandbox {
     }
 
     async fn capture_state_and_dirty_memory(
-        &self,
+        fc_instance: &FirecrackerInstance,
         vm_state_path: &Path,
     ) -> Result<(Pid, DirtyMemoryRanges, u64)> {
-        let firecracker_pid = self.fc_instance.pid()?;
-        self.fc_instance
+        let firecracker_pid = fc_instance.pid()?;
+        fc_instance
             .create_state_only_snapshot(vm_state_path)
             .await?;
-        let dirty_ranges = self.fc_instance.get_dirty_memory_ranges().await?;
+        let dirty_ranges = fc_instance.get_dirty_memory_ranges().await?;
         let memory_size = u64::try_from(dirty_ranges.memory_size)
             .context("dirty memory size must be non-negative")?;
         Ok((firecracker_pid, dirty_ranges, memory_size))
