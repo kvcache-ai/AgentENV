@@ -315,6 +315,17 @@ impl SandboxBackend for FirecrackerSandbox {
         Some(Arc::new(envd))
     }
 
+    fn network_counters(&self) -> Option<crate::sandbox::SandboxNetworkCounters> {
+        let slot = self.resources.network_slot.as_ref()?;
+        match slot.host_veth_counters() {
+            Ok(counters) => Some(counters),
+            Err(error) => {
+                debug!(slot = slot.idx, %error, "host veth counters unavailable");
+                None
+            }
+        }
+    }
+
     async fn start(&mut self) -> Result<()> {
         FirecrackerSandbox::start(self).await
     }

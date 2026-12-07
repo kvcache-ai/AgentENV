@@ -1,7 +1,7 @@
 use std::fs::{self, File};
 use std::net::{IpAddr, Ipv4Addr};
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, OnceLock};
 use std::thread;
@@ -28,6 +28,7 @@ use super::policy::{
     initialize_namespace_egress_chain, set_namespace_egress_policy, SandboxNetworkPolicy,
 };
 use super::{NetworkAddressPlan, NetworkError, HOST_VETH_PREFIX, MAX_SLOTS, NETNS_PREFIX};
+use crate::sandbox::SandboxNetworkCounters;
 
 /// Process-wide baseline network namespace fd.
 ///
@@ -77,9 +78,37 @@ struct NamespaceSetup {
     netns_dir: PathBuf,
 }
 
+/// Byte counters of a host-side veth as the kernel keeps them under
+/// `<sys_class_net>/<veth>/statistics`, turned around to the guest's view: what
+/// the host interface received is what the guest sent, and the reverse.
+pub(crate) fn read_host_veth_counters(
+    sys_class_net: &Path,
+    veth: &str,
+) -> Result<SandboxNetworkCounters> {
+    let stat = |name: &str| -> Result<u64> {
+        let path = sys_class_net.join(veth).join("statistics").join(name);
+        let text = fs::read_to_string(&path)
+            .with_context(|| format!("read {}", path.display()))?;
+        text.trim()
+            .parse::<u64>()
+            .with_context(|| format!("parse {} ({text:?})", path.display()))
+    };
+    Ok(SandboxNetworkCounters {
+        rx_bytes: stat("tx_bytes")?,
+        tx_bytes: stat("rx_bytes")?,
+    })
+}
+
 impl Slot {
     fn host_veth_name(idx: u32) -> String {
         format!("{HOST_VETH_PREFIX}{idx}")
+    }
+
+    /// The guest's network counters, read from this slot's host-side veth.
+    /// The veth lives in the runtime's own network namespace (every slot
+    /// moves it back there), so the runtime's sysfs lists it.
+    pub(crate) fn host_veth_counters(&self) -> Result<SandboxNetworkCounters> {
+        read_host_veth_counters(Path::new("/sys/class/net"), &Self::host_veth_name(self.idx))
     }
 
     pub(super) fn new(
@@ -981,6 +1010,31 @@ fn parse_nameserver_ipv4(contents: &str) -> Option<Ipv4Addr> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn host_veth_counters_turn_around_to_the_guest_view() {
+        let root = std::env::temp_dir().join(format!(
+            "aenv-veth-counters-{}-{}",
+            std::process::id(),
+            uuid::Uuid::now_v7()
+        ));
+        let stats = root.join("veth-7").join("statistics");
+        fs::create_dir_all(&stats).unwrap();
+        fs::write(stats.join("rx_bytes"), "1500\n").unwrap();
+        fs::write(stats.join("tx_bytes"), "42\n").unwrap();
+        let counters = read_host_veth_counters(&root, "veth-7").unwrap();
+        assert_eq!(
+            counters,
+            SandboxNetworkCounters {
+                rx_bytes: 42,
+                tx_bytes: 1500
+            }
+        );
+        assert!(read_host_veth_counters(&root, "veth-8").is_err());
+        fs::write(stats.join("rx_bytes"), "not a number\n").unwrap();
+        assert!(read_host_veth_counters(&root, "veth-7").is_err());
+        let _ = fs::remove_dir_all(&root);
+    }
 
     fn test_slot(idx: u32, address_plan: NetworkAddressPlan) -> Result<Slot, NetworkError> {
         Slot::new(
