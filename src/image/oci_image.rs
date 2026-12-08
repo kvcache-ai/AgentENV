@@ -47,10 +47,10 @@ use tracing::{debug, info, warn};
 use uuid::{Builder, Uuid};
 
 use super::buildkit::{BuildkitContent, MAX_IMAGE_BYTES};
+use super::cache::ConversionHold;
 use super::commit_index::sanitize_filename_component;
 use super::{ImageError, ImageResult};
 use crate::digest;
-use crate::p2p::P2pArtifactKey;
 use overlaybd::layer::LayerFile;
 
 /// Intentionally does not implement Debug: variants contain secrets.
@@ -229,9 +229,6 @@ const OCI_INDEX_MEDIA_TYPES: &[&str] = &[
     "application/vnd.docker.distribution.manifest.list.v2+json",
 ];
 
-const CONVERTED_LAYER_P2P_PROTOCOL: &str = "agentenv-oci-layer-v1";
-const CONVERTED_LAYER_P2P_KEY_PREFIX: &str = "oci-layer/v1";
-
 /// Outcome of resolving an OCI image reference for overlaybd consumption.
 ///
 /// `Local` carries locally-cached `.commit` files produced from the
@@ -293,69 +290,6 @@ impl LayerConversionKey {
         bytes.copy_from_slice(&digest[..16]);
         Builder::from_custom_bytes(bytes).into_uuid()
     }
-
-    /// Stable key for the conversion context, excluding the output digest so
-    /// peers can discover a converted layer before knowing its local filename.
-    pub(crate) fn p2p_key(&self) -> P2pArtifactKey {
-        let context = serde_json::to_vec(self)
-            .expect("layer conversion context serialization should not fail");
-        format!(
-            "{CONVERTED_LAYER_P2P_KEY_PREFIX}/{}",
-            digest::sha256_hex(&context)
-        )
-    }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct ConvertedLayerP2pMetadata {
-    pub(crate) protocol: String,
-    pub(crate) commit_digest: String,
-    pub(crate) size: u64,
-}
-
-impl ConvertedLayerP2pMetadata {
-    pub(crate) fn from_local_layer(layer: &LayerFile) -> Self {
-        let descriptor = layer
-            .descriptor
-            .as_ref()
-            .expect("converted layer descriptor");
-        Self {
-            protocol: CONVERTED_LAYER_P2P_PROTOCOL.to_string(),
-            commit_digest: descriptor.digest.clone(),
-            size: descriptor.size,
-        }
-    }
-
-    pub(crate) fn parse(raw: &serde_json::Value) -> Result<Self> {
-        let metadata: ConvertedLayerP2pMetadata = serde_json::from_value(raw.clone())
-            .context("parse converted image layer P2P metadata")?;
-        if metadata.protocol != CONVERTED_LAYER_P2P_PROTOCOL {
-            bail!("unexpected converted image layer P2P metadata protocol");
-        }
-        Ok(metadata)
-    }
-}
-
-#[async_trait]
-pub(crate) trait ImageConversion: Send + Sync {
-    fn remote_layer_dir_hint(&self, layer_digest: &str) -> PathBuf;
-
-    /// Create a fresh temporary staging dir for OCI-pull intermediates,
-    /// placed on the same filesystem as the overlaybd commit cache so
-    /// `layer.commit` can be hard-linked into the cache (avoids EXDEV).
-    fn create_temp_staging_dir(&self) -> Result<tempfile::TempDir>;
-
-    async fn lookup_converted_layer(
-        &mut self,
-        key: &LayerConversionKey,
-    ) -> Result<Option<LayerFile>>;
-
-    async fn store_converted_layer(
-        &mut self,
-        key: &LayerConversionKey,
-        temp_commit: &Path,
-    ) -> Result<LayerFile>;
 }
 
 pub(crate) async fn fetch_oci_manifest(
@@ -424,7 +358,7 @@ pub(crate) async fn convert_fetched_oci_image_to_overlaybd(
     image_ref: &str,
     fetched: FetchedManifest,
     conversion: OverlaybdConversionEnv<'_>,
-    sink: &mut dyn ImageConversion,
+    sink: &mut ConversionHold,
     host_arch: &str,
 ) -> ImageResult<ResolvedImage> {
     // `fetch_oci_manifest` resolves the selected manifest for this host arch.
@@ -566,7 +500,7 @@ async fn convert_standard_oci_layers_pipeline(
     image_ref: &str,
     work_root: &Path,
     conversion: OverlaybdConversionEnv<'_>,
-    sink: &mut dyn ImageConversion,
+    sink: &mut ConversionHold,
     converter: &OverlaybdLayerConverter,
 ) -> Result<Vec<LayerFile>> {
     let layout_dir = work_root.join("oci");
@@ -614,7 +548,7 @@ async fn convert_standard_oci_layers_pipeline_inner(
     image_ref: &str,
     work_root: &Path,
     conversion: OverlaybdConversionEnv<'_>,
-    sink: &mut dyn ImageConversion,
+    sink: &mut ConversionHold,
     converter: &OverlaybdLayerConverter,
     producer: &mut dyn LayerBlobSource,
 ) -> Result<Vec<LayerFile>> {
@@ -786,7 +720,7 @@ pub(super) async fn convert_content_image(
     content: &BuildkitContent,
     fetched: &FetchedManifest,
     conversion: OverlaybdConversionEnv<'_>,
-    sink: &mut dyn ImageConversion,
+    sink: &mut ConversionHold,
 ) -> Result<ResolvedImage> {
     let work = sink.create_temp_staging_dir()?;
     let converter = OverlaybdLayerConverter {
@@ -1756,7 +1690,7 @@ fn layer_conversion_key(
 async fn cached_standard_oci_lowers(
     manifest: &OciManifest,
     conversion: OverlaybdConversionEnv<'_>,
-    sink: &mut dyn ImageConversion,
+    sink: &mut ConversionHold,
 ) -> Result<Option<Vec<LayerFile>>> {
     let mut lowers = Vec::with_capacity(manifest.layers.len());
     let mut parent_commit_digest: Option<String> = None;
@@ -1991,21 +1925,6 @@ mod tests {
             after_a.layer_uuid().to_string(),
             "f6dcd4dd-e533-8730-828a-1ffa46f84e42"
         );
-        assert_eq!(
-            after_a.p2p_key(),
-            "oci-layer/v1/f6dcd4dde533a730028a1ffa46f84e4208eb170b671a111eddb838a50f489ff7"
-        );
-    }
-
-    #[test]
-    fn converted_layer_p2p_metadata_rejects_protocol_mismatch() {
-        let metadata = ConvertedLayerP2pMetadata {
-            protocol: "other-protocal".to_string(),
-            commit_digest: "sha256:aaa".to_string(),
-            size: 1234,
-        };
-        let serialized = serde_json::to_value(&metadata).expect("serialize metadata");
-        assert!(ConvertedLayerP2pMetadata::parse(&serialized).is_err());
     }
 
     #[test]

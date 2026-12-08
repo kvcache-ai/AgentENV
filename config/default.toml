@@ -113,8 +113,9 @@ max_size_gb = 100
 # refill_size = 262144
 
 [image.cache.gc]
-# Reconcile cache metadata and delete unreferenced hard commits in the
-# background. Capacity eviction removes least-recently-used source configs.
+# Delete local commits no longer referenced by cached source configs or
+# sandboxes in the background. Capacity eviction removes least-recently-used
+# source configs.
 enabled = true
 
 # GC interval in seconds (1800 = 30 minutes).

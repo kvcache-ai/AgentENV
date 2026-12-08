@@ -1400,7 +1400,7 @@ mod tests {
             )
             .expect("local cache"),
             tempdir.path().join("other-runtime"),
-            crate::image::cache::local_image_services_from_global_config().overlaybd_layers,
+            crate::image::cache::ImageCacheService::shared_from_global_config(),
             Some(p2p),
         );
         let error = resolver
@@ -1428,7 +1428,7 @@ mod tests {
             )
             .expect("local cache"),
             workspace.path().join("runtime"),
-            crate::image::cache::local_image_services_from_global_config().overlaybd_layers,
+            crate::image::cache::ImageCacheService::shared_from_global_config(),
             None,
         ));
         let manager = SnapshotManager::from_parts(meta, repo, resolver, Some(p2p.clone()));

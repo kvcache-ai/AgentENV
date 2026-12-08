@@ -17,7 +17,7 @@ use super::{
     SnapshotRuntimeManifest,
 };
 use crate::cfg::{AppConfig, SnapshotRepositoryBackendKind};
-use crate::image::cache::{local_image_services_from_app_config, OverlaybdLayerStore};
+use crate::image::cache::{ImageCacheService, OverlaybdLayerStore};
 use crate::layer::{LayerChain, LayerRef, LayerSource, ManagedLayerRef};
 use crate::p2p::P2pTransport;
 use crate::repository::{
@@ -37,7 +37,8 @@ pub fn build_snapshot_storage_from_config(
     use anyhow::Context as _;
     let shared_cache_root = config.snapshot.local_root.join("cache");
     let runtime_root = shared_cache_root.join("runtime");
-    let overlaybd_layers = local_image_services_from_app_config(config).overlaybd_layers;
+    let overlaybd_layers: Arc<dyn OverlaybdLayerStore> =
+        ImageCacheService::shared_from_app_config(config);
     let repository = crate::repository::open_from_config(config)?;
     let (cache_max_size_gb, resolver_p2p) = match config.snapshot.repository_backend {
         SnapshotRepositoryBackendKind::PosixFs => (None, None),
@@ -440,10 +441,6 @@ mod tests {
             } else {
                 OverlaybdLayerLocation::LocalFile(format!("files/{name}.commit").into())
             }
-        }
-
-        fn publishable_roots(&self) -> Vec<PathBuf> {
-            Vec::new()
         }
     }
 
