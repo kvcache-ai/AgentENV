@@ -37,7 +37,7 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-e3b09986.js";
+            window.path_to_searchindex_js = "searchindex-f5e57527.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-df37d106.js"></script>
@@ -5223,7 +5223,7 @@ schema.</p>
 <tbody>
 <tr><td><code>enabled</code></td><td>boolean</td><td><code>true</code></td><td>Compress memory layers and incremental read-write layers for OSS/ACR publication.</td></tr>
 <tr><td><code>algorithm</code></td><td>string</td><td><code>"lz4"</code></td><td>Compression algorithm: <code>lz4</code>, <code>zstd</code>, or <code>qpl</code>. <code>qpl</code> (Intel QPL / IAA) requires a build with the <code>qpl</code> feature on x86_64; startup fails otherwise.</td></tr>
-<tr><td><code>workers</code></td><td>integer</td><td><code>1</code></td><td>Number of blocking threads used to compress 4 KiB blocks within a layer. <code>1</code> is sequential; higher values run in parallel without changing the output layout. Clamped to 64.</td></tr>
+<tr><td><code>workers</code></td><td>integer</td><td><code>4</code></td><td>Number of blocking threads used to compress 4 KiB blocks within a layer. <code>1</code> is sequential; higher values run in parallel without changing the output layout. Clamped to 64.</td></tr>
 <tr><td><code>precompress_local</code></td><td>boolean</td><td><code>false</code></td><td>When <code>true</code> (and <code>enabled = true</code>), write reusable <code>Local</code> snapshot memory layers in the configured compressed format with digests at capture time so <code>promote</code> uploads them directly without re-encoding or staging writes. Ephemeral <code>fork</code> captures always remain uncompressed sparse.</td></tr>
 </tbody>
 </table>
