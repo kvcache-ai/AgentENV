@@ -2,12 +2,14 @@
 
 use std::future::Future;
 use std::io;
+use std::sync::Arc;
 use std::time::Duration;
 
 use agentenv_domain::{
-    BuildJobRecord, BuildJobTransition, BuildTarget, ImageTag, ImageTagRecord, PublishedImage,
-    ResourceKind, Scope, SnapshotId, SnapshotListFilter, SnapshotRecord, TeamId, TeamRecord,
-    TeamSlug, TeamUpdate, VolumeLeaseOp, VolumeRecord,
+    ApiKeyHash, ApiKeyIdentity, ApiKeyRecord, BuildJobRecord, BuildJobTransition, BuildTarget,
+    ImageTag, ImageTagRecord, NewApiKey, PublishedImage, ResourceKind, Scope, SnapshotId,
+    SnapshotListFilter, SnapshotRecord, TeamId, TeamRecord, TeamSlug, TeamUpdate, VolumeLeaseOp,
+    VolumeRecord,
 };
 use axum::extract::{DefaultBodyLimit, State};
 use axum::routing::post;
@@ -275,11 +277,16 @@ define_meta_rpc! {
     write fn update_build_job(build_id: SnapshotId => &build_id, transition: BuildJobTransition => transition) -> Option<BuildJobRecord>;
     write fn delete_build_job(build_id: SnapshotId => &build_id) -> bool;
 
-    // Teams
+    // Teams and API keys
     write fn create_team(slug: TeamSlug => slug, name: String => name) -> TeamRecord;
     read fn get_team(id: TeamId => id) -> Option<TeamRecord>;
     read fn list_teams() -> Vec<TeamRecord>;
     write fn update_team(id: TeamId => id, update: TeamUpdate => update) -> Option<TeamRecord>;
+    write fn create_api_key(key: NewApiKey => key) -> ApiKeyRecord;
+    read fn list_api_keys(team: TeamId => team) -> Vec<ApiKeyRecord>;
+    write fn delete_api_key(team: TeamId => team, key_id: Uuid => key_id) -> bool;
+    read fn resolve_api_key(hash: ApiKeyHash => &hash) -> Option<ApiKeyIdentity>;
+    write fn touch_api_key(key_id: Uuid => key_id, used_at_unix_ms: i64 => used_at_unix_ms) -> ();
 }
 
 pub fn embedded(server: MetaServer) -> MetaClient {
@@ -288,9 +295,50 @@ pub fn embedded(server: MetaServer) -> MetaClient {
     }
 }
 
-pub async fn connect(address: &str) -> io::Result<MetaClient> {
+/// Header carrying the shared service token on every metadata RPC request. The
+/// token is the deployment's admin API key, which the service and its clients
+/// already share.
+const TOKEN_HEADER: &str = "x-api-key";
+
+fn token_matches(expected: &[u8], presented: &[u8]) -> bool {
+    expected.len() == presented.len()
+        && expected
+            .iter()
+            .zip(presented)
+            .fold(0u8, |diff, (a, b)| diff | (a ^ b))
+            == 0
+}
+
+async fn require_token(
+    State(token): State<Arc<str>>,
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    let mut values = request.headers().get_all(TOKEN_HEADER).iter();
+    let authorized = matches!(
+        (values.next(), values.next()),
+        (Some(value), None) if token_matches(token.as_bytes(), value.as_bytes())
+    );
+    if !authorized {
+        return axum::response::IntoResponse::into_response(axum::http::StatusCode::UNAUTHORIZED);
+    }
+    next.run(request).await
+}
+
+/// Connects to a metadata service that authenticates requests with `token`.
+pub async fn connect(address: &str, token: &str) -> io::Result<MetaClient> {
+    let mut token_value =
+        reqwest::header::HeaderValue::from_str(token).map_err(io::Error::other)?;
+    token_value.set_sensitive(true);
+    let headers = reqwest::header::HeaderMap::from_iter([(
+        reqwest::header::HeaderName::from_static(TOKEN_HEADER),
+        token_value,
+    )]);
     let client = reqwest::Client::builder()
         .no_proxy()
+        // A redirect would forward the token to another origin.
+        .redirect(reqwest::redirect::Policy::none())
+        .default_headers(headers)
         .build()
         .map_err(io::Error::other)?;
     let trimmed = address.trim_end_matches('/');
@@ -308,14 +356,26 @@ pub async fn connect(address: &str) -> io::Result<MetaClient> {
     Ok(meta)
 }
 
-/// Signal shutdown through `shutdown`, then await this function before closing the database.
+/// Serves `server` to clients presenting `token`. Signal shutdown through
+/// `shutdown`, then await this function before closing the database.
 pub async fn serve_tcp(
     listener: TcpListener,
     server: MetaServer,
+    token: &str,
     shutdown: impl Future<Output = io::Result<()>> + Send + 'static,
 ) -> io::Result<()> {
+    if token.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "metadata service token must not be empty",
+        ));
+    }
+    let router = build_router(server).layer(axum::middleware::from_fn_with_state(
+        Arc::<str>::from(token),
+        require_token,
+    ));
     let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
-    axum::serve(listener, build_router(server))
+    axum::serve(listener, router)
         .with_graceful_shutdown(async move {
             let _ = shutdown_tx.send(shutdown.await);
         })

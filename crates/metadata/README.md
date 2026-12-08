@@ -23,7 +23,8 @@ Configure `[database].url` (`AENV_DATABASE_URL`) as `sqlite://...` (default),
 for cluster topologies, `server db migrate|status|check`, `server snapshot gc`,
 and pre-0.3.0 offline `server snapshot import`.
 
-To run a standalone HTTP metadata service (loopback default, trusted networks only):
+To run a standalone HTTP metadata service (loopback default, no TLS; clients
+must send the deployment's admin API key, resolved like a node's `AENV_API_KEY`):
 
 ```sh
 server db migrate --database-url sqlite:///var/lib/aenv/metadata.sqlite3

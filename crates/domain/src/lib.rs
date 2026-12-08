@@ -45,8 +45,8 @@ pub use snapshot::{
     SnapshotSourceKind, SnapshotVolume, StartupCommand, FIRECRACKER_BACKEND, LAYERS_DIR,
 };
 pub use team::{
-    Scope, TeamBan, TeamId, TeamRecord, TeamRef, TeamSlug, TeamUpdate, ADMIN_TEAM_ID,
-    ADMIN_TEAM_SLUG,
+    ApiKeyHash, ApiKeyIdentity, ApiKeyRecord, NewApiKey, Scope, TeamBan, TeamId, TeamRecord,
+    TeamRef, TeamSlug, TeamUpdate, ADMIN_TEAM_ID, ADMIN_TEAM_SLUG,
 };
 pub use volume::{
     is_valid_volume_component, VolumeLeaseOp, VolumeMode, VolumeRecord, VolumeStatus,

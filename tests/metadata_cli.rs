@@ -3,6 +3,9 @@ use serde_json::{json, Value};
 use std::path::Path;
 use std::process::{Command, Output};
 
+/// Admin key shared by the metadata service and its clients in these tests.
+const API_KEY: &str = "metadata-test-token-0123456789abcdef";
+
 fn sqlite_url(path: &Path) -> String {
     format!("sqlite://{}", path.display())
 }
@@ -203,6 +206,7 @@ async fn remote_gc_uses_the_service_repository_and_respects_pins() -> Result<()>
             .arg("--config")
             .arg(&server_cfg)
             .env("AENV_HOME_PATH", root.path())
+            .env("AENV_API_KEY", API_KEY)
             .kill_on_drop(true)
             .spawn()?)
     };
@@ -216,7 +220,7 @@ async fn remote_gc_uses_the_service_repository_and_respects_pins() -> Result<()>
                 if let Some(status) = daemon.try_wait()? {
                     anyhow::bail!("metadata exited: {status}");
                 }
-                if let Ok(client) = agentenv_metadata::transport::connect(addr).await {
+                if let Ok(client) = agentenv_metadata::transport::connect(addr, API_KEY).await {
                     break Ok::<_, anyhow::Error>(client);
                 }
                 tokio::time::sleep(std::time::Duration::from_millis(20)).await;
@@ -259,6 +263,7 @@ async fn remote_gc_uses_the_service_repository_and_respects_pins() -> Result<()>
             .arg(&client_cfg)
             .args(["snapshot", "gc", "--limit", "1"])
             .env("AENV_HOME_PATH", root.path())
+            .env("AENV_API_KEY", API_KEY)
             .output()?;
         anyhow::ensure!(
             output.status.success(),

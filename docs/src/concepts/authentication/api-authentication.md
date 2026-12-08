@@ -63,6 +63,15 @@ E2B-compatible SDKs read the same AgentENV API key from `E2B_API_KEY`:
 export E2B_API_KEY="<paste-api-key-here>"
 ```
 
+## Team API Keys
+
+The key above is the deployment's admin key. It acts as the built-in `admin`
+team, also through `X-Admin-Token`. Team API keys authenticate as their own
+team. Keys of an admin team have the admin key's rights: both can call the
+operator routes `/nodes` and `/admin/*` and act as another team when the
+request names it in `X-Team-ID`. Other team keys cannot call the operator
+routes, and `X-Team-ID` is ignored for them.
+
 ## Unauthenticated Endpoints
 
 `GET /health` and node `GET /metrics` are outside API-key authentication. The
@@ -72,6 +81,8 @@ monitoring deployment.
 
 ## Rotate the API Key
 
-Changing `AENV_API_KEY` invalidates existing API clients but does not change
-the credentials of existing sandboxes.
+Changing `AENV_API_KEY` invalidates existing admin-key clients but does not
+change team API keys or the credentials of existing sandboxes. The gateway,
+every runtime node, and any standalone metadata service must change it
+together.
 
