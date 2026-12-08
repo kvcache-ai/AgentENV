@@ -72,7 +72,8 @@ server snapshot import <snapshot-id>...
 The import does not download or re-hash layer data. For each referenced managed
 layer it checks that the blob exists with the recorded size and reads only its
 sealed OverlayBD trailer to confirm the layer UUID, so corruption that keeps the
-size and trailer intact is not detected. Re-running the import is safe: already
+size and trailer intact is not detected. Progress is printed to stderr and the
+JSON report to stdout. Re-running the import is safe: already
 imported resources are reported as `reused`. `--concurrency` (default 32) sets how
 many resources each stage processes at once; raising it helps when object-storage
 latency dominates, while SQL work stays bounded by the database connection pool.

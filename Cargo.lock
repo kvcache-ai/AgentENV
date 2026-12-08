@@ -140,6 +140,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "index-set",
+ "indicatif",
  "ipnetwork",
  "iroh",
  "iroh-blobs",

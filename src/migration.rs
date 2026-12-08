@@ -4,9 +4,12 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::future::Future;
+use std::io::IsTerminal;
 use std::num::NonZeroUsize;
+use std::ops::Deref;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use agentenv_domain::{
     is_sha256_digest, is_valid_volume_component, BuildErrorReason, BuildJobTransition, BuildStatus,
@@ -17,6 +20,7 @@ use anyhow::{bail, ensure, Context, Result};
 use async_trait::async_trait;
 use bytes::Bytes;
 use futures::stream::{self, StreamExt};
+use indicatif::{ProgressBar, ProgressDrawTarget, ProgressStyle};
 use overlaybd::layer::{read_sealed_layer_uuids, read_sealed_layer_uuids_from_file};
 use overlaybd::virtual_file::VirtualFile;
 use serde::{Deserialize, Serialize};
@@ -43,6 +47,8 @@ pub struct ImportOptions {
     pub skip_local: bool,
     /// Resources processed at once in each stage.
     pub concurrency: NonZeroUsize,
+    /// Report progress on stderr.
+    pub show_progress: bool,
 }
 
 impl Default for ImportOptions {
@@ -52,6 +58,7 @@ impl Default for ImportOptions {
             dry_run: false,
             skip_local: false,
             concurrency: DEFAULT_IMPORT_CONCURRENCY,
+            show_progress: false,
         }
     }
 }
@@ -137,6 +144,116 @@ impl RepositoryImportReport {
             Err(error) => {
                 self.failed.insert(id, format!("{error:#}"));
             }
+        }
+    }
+
+    fn progress_summary(&self) -> String {
+        let sections = [
+            &self.volumes,
+            &self.images,
+            &self.image_tags,
+            &self.image_builds,
+        ];
+        let sum = |f: fn(&ResourceImportReport) -> usize| sections.map(f).iter().sum::<usize>();
+        format!(
+            "imported={} reused={} skipped={} failed={}",
+            self.imported.len() + sum(|r| r.imported.len()),
+            self.reused.len() + sum(|r| r.reused.len()),
+            self.skipped_local.len()
+                + self.skipped_uncommitted.len()
+                + self.skipped_deleting.len()
+                + sum(|r| r.skipped_deleting.len()),
+            self.failed.len() + sum(|r| r.failed.len()),
+        )
+    }
+}
+
+/// Progress bar that is cleared on drop. On non-terminal stderr the bar is
+/// hidden and a background heartbeat prints `prefix: done/total` instead.
+struct ProgressGuard {
+    bar: ProgressBar,
+    heartbeat: Option<(&'static str, task::JoinHandle<()>)>,
+}
+
+impl Deref for ProgressGuard {
+    type Target = ProgressBar;
+
+    fn deref(&self) -> &ProgressBar {
+        &self.bar
+    }
+}
+
+impl Drop for ProgressGuard {
+    fn drop(&mut self) {
+        if let Some((prefix, handle)) = self.heartbeat.take() {
+            handle.abort();
+            let (done, total) = (self.bar.position(), self.bar.length().unwrap_or(0));
+            eprintln!("{prefix}: {done}/{total} done");
+        }
+        self.bar.finish_and_clear();
+    }
+}
+
+struct ImportProgress {
+    enabled: bool,
+    tty: bool,
+}
+
+impl ImportProgress {
+    const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(5);
+
+    fn new(enabled: bool) -> Self {
+        let tty = enabled
+            && std::io::stderr().is_terminal()
+            && std::env::var_os("TERM").is_none_or(|term| term != "dumb");
+        Self { enabled, tty }
+    }
+
+    fn note(&self, line: impl AsRef<str>) {
+        if self.enabled {
+            eprintln!("{}", line.as_ref());
+        }
+    }
+
+    fn bar(&self, prefix: &'static str, total: usize) -> ProgressGuard {
+        let total = total as u64;
+        if !self.enabled || total == 0 {
+            return ProgressGuard {
+                bar: ProgressBar::hidden(),
+                heartbeat: None,
+            };
+        }
+        if !self.tty {
+            let bar = ProgressBar::hidden();
+            bar.set_length(total);
+            eprintln!("{prefix}: 0/{total}");
+            let ticker = bar.clone();
+            let handle = task::spawn(async move {
+                let mut interval = tokio::time::interval(Self::HEARTBEAT_INTERVAL);
+                interval.tick().await;
+                loop {
+                    interval.tick().await;
+                    eprintln!("{prefix}: {}/{total}", ticker.position());
+                }
+            });
+            return ProgressGuard {
+                bar,
+                heartbeat: Some((prefix, handle)),
+            };
+        }
+        let style = ProgressStyle::with_template(
+            "{prefix:>8.bold} [{wide_bar:.cyan/blue}] {pos}/{len} ({per_sec}) ETA {eta}",
+        )
+        .expect("valid progress template")
+        .progress_chars("=>-");
+        let bar =
+            ProgressBar::with_draw_target(Some(total), ProgressDrawTarget::stderr_with_hz(10))
+                .with_style(style)
+                .with_prefix(prefix);
+        bar.enable_steady_tick(Duration::from_millis(100));
+        ProgressGuard {
+            bar,
+            heartbeat: None,
         }
     }
 }
@@ -406,7 +523,12 @@ pub async fn import_from_config(
     import_repository(repo.as_ref(), &source, meta, ids, options).await
 }
 
-async fn map_buffered<'a, T, U, F, Fut>(items: &'a [T], concurrency: usize, f: F) -> Vec<(T, U)>
+async fn map_buffered<'a, T, U, F, Fut>(
+    items: &'a [T],
+    concurrency: usize,
+    bar: &'a ProgressBar,
+    f: F,
+) -> Vec<(T, U)>
 where
     T: Clone,
     F: Fn(&'a T) -> Fut,
@@ -415,7 +537,11 @@ where
     stream::iter(items)
         .map(|item| {
             let fut = f(item);
-            async move { (item.clone(), fut.await) }
+            async move {
+                let out = fut.await;
+                bar.inc(1);
+                (item.clone(), out)
+            }
         })
         .buffered(concurrency)
         .collect()
@@ -438,27 +564,43 @@ async fn import_repository(
         ensure!(!options.skip_local, "--skip-local requires --all");
     }
 
+    let started = Instant::now();
+    let progress = ImportProgress::new(options.show_progress);
     let concurrency = options.concurrency.get();
     let mut importer = Importer::new(repository, source, meta, options);
     let mut report = RepositoryImportReport {
         dry_run: options.dry_run,
         ..RepositoryImportReport::default()
     };
+    progress.note("Discovering legacy resources...");
     let catalog = discover_legacy_catalog(source, ids, options.all).await?;
+    progress.note(format!(
+        "Discovered {} snapshots, {} volumes, {} images, {} tags, {} builds",
+        catalog.snapshot_ids.len(),
+        catalog.volume_ids.len(),
+        catalog.image_digests.len(),
+        catalog.image_tags.len(),
+        catalog.image_builds.len(),
+    ));
 
     // Read legacy documents and SQL state concurrently.
-    let snapshots = map_buffered(&catalog.snapshot_ids, concurrency, |id| {
+    let bar = progress.bar(
+        "Metadata",
+        catalog.snapshot_ids.len() + catalog.volume_ids.len() + catalog.image_digests.len(),
+    );
+    let snapshots = map_buffered(&catalog.snapshot_ids, concurrency, &bar, |id| {
         importer.prepare_snapshot(id)
     })
     .await;
-    let volumes = map_buffered(&catalog.volume_ids, concurrency, |id| {
+    let volumes = map_buffered(&catalog.volume_ids, concurrency, &bar, |id| {
         importer.prepare_volume(id, &catalog.cache)
     })
     .await;
-    let images = map_buffered(&catalog.image_digests, concurrency, |digest| {
+    let images = map_buffered(&catalog.image_digests, concurrency, &bar, |digest| {
         importer.prepare_image(digest)
     })
     .await;
+    drop(bar);
 
     // Check every referenced managed layer once.
     let mut digests = BTreeSet::new();
@@ -480,14 +622,29 @@ async fn import_repository(
             collect_digests(managed_refs(&prepared.image.layers), &mut digests);
         }
     }
-    importer.audited_layers = audit_layers(repository, source, digests, concurrency).await;
+    let bar = progress.bar("Layers", digests.len());
+    importer.audited_layers = audit_layers(repository, source, digests, concurrency, &bar).await;
+    drop(bar);
 
     // Decide batch-internal conflicts in catalog order, then commit concurrently.
+    let label = if options.dry_run { "Dry-run" } else { "Import" };
+    let bar = progress.bar(
+        label,
+        snapshots.len()
+            + volumes.len()
+            + images.len()
+            + catalog.image_tags.len()
+            + catalog.image_builds.len(),
+    );
     let mut commits = Vec::new();
-    let mut stage = |target: Target, planned: Result<Step<Commit>>| match planned {
-        Ok(Step::Next(commit)) => commits.push(commit),
-        Ok(Step::Done(outcome)) => report.record(target, Ok(outcome)),
-        Err(error) => report.record(target, Err(error)),
+    let mut stage = |target: Target, planned: Result<Step<Commit>>| {
+        let outcome = match planned {
+            Ok(Step::Next(commit)) => return commits.push(commit),
+            Ok(Step::Done(outcome)) => Ok(outcome),
+            Err(error) => Err(error),
+        };
+        report.record(target, outcome);
+        bar.inc(1);
     };
     for (id, prepared) in snapshots {
         let planned =
@@ -507,6 +664,7 @@ async fn import_repository(
         .buffered(concurrency);
     while let Some((target, outcome)) = committed.next().await {
         report.record(target, outcome);
+        bar.inc(1);
     }
     drop(committed);
 
@@ -519,20 +677,26 @@ async fn import_repository(
             .chain(&report.images.reused)
             .cloned(),
     );
-    for (tag, outcome) in map_buffered(&catalog.image_tags, concurrency, |tag| {
+    for (tag, outcome) in map_buffered(&catalog.image_tags, concurrency, &bar, |tag| {
         importer.import_image_tag(tag)
     })
     .await
     {
         report.record(Target::Tag(tag), outcome);
     }
-    for (id, outcome) in map_buffered(&catalog.image_builds, concurrency, |id| {
+    for (id, outcome) in map_buffered(&catalog.image_builds, concurrency, &bar, |id| {
         importer.import_image_build(id)
     })
     .await
     {
         report.record(Target::Build(id), outcome);
     }
+    drop(bar);
+    progress.note(format!(
+        "{label} complete in {:.1}s: {}",
+        started.elapsed().as_secs_f64(),
+        report.progress_summary()
+    ));
     Ok(report)
 }
 
@@ -748,12 +912,14 @@ async fn audit_layers(
     source: &LegacySource,
     digests: BTreeSet<String>,
     concurrency: usize,
+    bar: &ProgressBar,
 ) -> HashMap<String, Result<(u64, Uuid), String>> {
     stream::iter(digests)
         .map(|digest| async move {
             let outcome = audit_layer(repo, source, &digest)
                 .await
                 .map_err(|error| format!("{error:#}"));
+            bar.inc(1);
             (digest, outcome)
         })
         .buffer_unordered(concurrency)
@@ -2064,6 +2230,7 @@ mod tests {
                     dry_run,
                     skip_local: true,
                     concurrency: NonZeroUsize::new(4).unwrap(),
+                    show_progress: false,
                 },
             )
         };
