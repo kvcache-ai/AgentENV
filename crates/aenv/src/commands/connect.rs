@@ -16,6 +16,7 @@ use des::{
     cipher::{generic_array::GenericArray, BlockEncrypt, KeyInit},
     Des,
 };
+use envd::filesystem::{StatRequest, StatResponse};
 use envd::process::{
     process_event, process_input, process_selector, stream_input_request, ConnectRequest,
     ConnectResponse, ProcessInput, ProcessSelector, Pty, SendInputRequest, StartResponse,
@@ -284,19 +285,45 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
+async fn has_windows_shell(transport: &Transport) -> bool {
+    // Probe the guest filesystem so shell selection also works for restored sandboxes.
+    let probe = transport.unary_service::<_, StatResponse>(
+        "filesystem.Filesystem",
+        "Stat",
+        StatRequest {
+            path: r"C:\Windows\System32\cmd.exe".to_owned(),
+        },
+        None,
+    );
+    matches!(
+        tokio::time::timeout(Duration::from_secs(2), probe).await,
+        Ok(Ok(response)) if response.entry.is_some()
+    )
+}
+
 pub(crate) async fn attach(client: &Client, sandbox_id: &str) -> Result<i32> {
     let sandbox = client.connect_sandbox(sandbox_id, DEFAULT_TIMEOUT_SECS)?;
 
     let (cols, rows) = terminal_size();
     let transport = Arc::new(client.transport(sandbox_id, sandbox.envd_access_token.as_deref())?);
+    let windows = has_windows_shell(&transport).await;
+    let (cmd, args, envs) = if windows {
+        ("cmd.exe", vec!["/d".to_owned()], Default::default())
+    } else {
+        (
+            "/agentenv/bin/busybox",
+            vec![
+                "sh".to_owned(),
+                "-c".to_owned(),
+                INTERACTIVE_SHELL_DISPATCHER.to_owned(),
+            ],
+            pty_envs(),
+        )
+    };
     let req = build_start_request(StartOpts {
-        cmd: "/agentenv/bin/busybox",
-        args: vec![
-            "sh".to_owned(),
-            "-c".to_owned(),
-            INTERACTIVE_SHELL_DISPATCHER.to_owned(),
-        ],
-        envs: pty_envs(),
+        cmd,
+        args,
+        envs,
         pty: Some((cols, rows)),
         stdin: true,
     });

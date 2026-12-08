@@ -3,19 +3,21 @@
 ## `aenv start <target>`
 
 Start a sandbox and attach an interactive shell. `<target>` accepts a template
-or snapshot ID or alias, or an OCI image reference with `--cold`.
+or snapshot ID or alias. With `--cold`, it accepts an image reference.
 
 ```bash
 aenv start my-ubuntu
-aenv start --cold ubuntu:24.04              # start directly from an OCI image
+aenv start --cold ubuntu:24.04
+aenv start --cold --backend qemu windows-test:win2022-pty --cpu 2 --mem 4096
 ```
 
-Sandboxes started by `aenv` always require token-authenticated envd access. The
-CLI obtains and manages the access token automatically.
+The server chooses the envd authentication mode for cold starts. The CLI
+uses the access token when the server returns one.
 
 | Flag | Description |
 |------|-------------|
-| `--cold` | Start directly from an external OCI image instead of a template or snapshot |
+| `--cold` | Start directly from an image |
+| `--backend <firecracker or qemu>` | Virtualization backend for cold starts. Defaults to `firecracker`. |
 | `--timeout <secs>` | Sandbox TTL in seconds (default: 300) |
 | `--cpu <count>` | CPU cores; only valid with `--cold`. Defaults to `[machine].vcpu_count` on the server. Alias: `--cpu-count`. |
 | `--memory <MiB>` | Memory in MiB; only valid with `--cold`. Defaults to `[machine].mem_size_mib` on the server. Aliases: `--memory-mb`, `--mem`. |
@@ -63,7 +65,7 @@ Attach an interactive shell to a running or paused sandbox. Alias: `aenv cn`.
 aenv connect <sandbox-id>
 ```
 
-Resumes the sandbox if paused before attaching.
+Resumes a paused sandbox before attaching. Windows sandboxes open `cmd.exe`.
 
 ## `aenv exec <sandbox-id> <command> [args...]`
 

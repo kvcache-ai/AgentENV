@@ -1,4 +1,4 @@
-use crate::client::sandboxes::{AttachedDrive, AttachedDriveSource};
+use crate::client::sandboxes::{AttachedDrive, AttachedDriveSource, ColdBackend};
 use crate::client::{volumes::validate_volume_reference, Client};
 use anyhow::{Context, Result};
 use clap::Args as ClapArgs;
@@ -15,6 +15,7 @@ const ENVD_READY_PROBE_INTERVAL: Duration = Duration::from_millis(100);
   aenv start --cold docker.io/library/ubuntu:24.04
   aenv start --cold docker.io/library/ubuntu:24.04 --cpu 2 --mem 2048 --disk-size-mb 8192
   aenv start --cold -d docker.io/library/ubuntu:24.04
+  aenv start --cold --backend qemu windows-test:win2022-pty --cpu 2 --mem 4096
   aenv start my-template --image-mount /workspace=aenv/repo:main
   aenv start my-template --image-mount-ro /mnt/models=aenv/models:v1
 
@@ -26,6 +27,9 @@ pub struct Args {
     /// Start directly from an external OCI image instead of a template/snapshot
     #[arg(long)]
     cold: bool,
+    /// Virtualization backend for cold starts (default: firecracker)
+    #[arg(long, value_enum, requires = "cold")]
+    backend: Option<ColdBackend>,
     /// Sandbox TTL in seconds
     #[arg(long, default_value_t = super::DEFAULT_TIMEOUT_SECS)]
     timeout: u32,
@@ -69,6 +73,7 @@ pub fn run(args: Args) -> Result<()> {
     let sandbox = if args.cold {
         client.create_cold_sandbox(
             &args.target,
+            args.backend.unwrap_or_default(),
             Some(args.timeout),
             args.resources.cpu_count,
             args.resources.memory_mb,

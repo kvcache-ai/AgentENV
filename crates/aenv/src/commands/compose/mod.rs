@@ -116,6 +116,7 @@ fn up(args: UpArgs) -> Result<()> {
         .unwrap_or_else(image::image_reference);
     let body = NewColdSandbox {
         image: &image,
+        backend: None,
         timeout: Some(args.startup_timeout.saturating_add(STARTUP_TTL_MARGIN_SECS)),
         cpu_count: args.resources.cpu_count,
         memory_mb: args.resources.memory_mb,

@@ -57,9 +57,19 @@ pub struct NewSandboxV2<'a> {
     pub attached_drives: Option<Vec<AttachedDrive>>,
 }
 
+#[derive(Clone, Copy, Debug, Default, Serialize, clap::ValueEnum)]
+#[serde(rename_all = "lowercase")]
+pub enum ColdBackend {
+    #[default]
+    Firecracker,
+    Qemu,
+}
+
 #[derive(Debug, Serialize)]
 pub struct NewColdSandbox<'a> {
     pub image: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub backend: Option<ColdBackend>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub timeout: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none", rename = "cpuCount")]
@@ -143,6 +153,7 @@ impl Client {
     pub fn create_cold_sandbox(
         &self,
         image: &str,
+        backend: ColdBackend,
         timeout: Option<u32>,
         cpu_count: Option<u32>,
         memory_mb: Option<u32>,
@@ -152,6 +163,7 @@ impl Client {
     ) -> Result<Sandbox> {
         let body = NewColdSandbox {
             image,
+            backend: Some(backend),
             timeout,
             cpu_count,
             memory_mb,
@@ -273,6 +285,7 @@ impl Client {
 
 #[cfg(test)]
 mod tests {
+    use super::ColdBackend;
     use super::{AttachedDrive, AttachedDriveSource, NewColdSandbox, NewSandboxV2, RefreshSandbox};
 
     #[test]
@@ -321,6 +334,7 @@ mod tests {
     fn new_cold_sandbox_serializes_resource_overrides() {
         let body = NewColdSandbox {
             image: "ubuntu:24.04",
+            backend: Some(ColdBackend::Qemu),
             timeout: Some(300),
             cpu_count: Some(2),
             memory_mb: Some(1024),
@@ -332,6 +346,7 @@ mod tests {
 
         let value = serde_json::to_value(body).unwrap();
         assert_eq!(value["image"], "ubuntu:24.04");
+        assert_eq!(value["backend"], "qemu");
         assert_eq!(value["timeout"], 300);
         assert_eq!(value["cpuCount"], 2);
         assert_eq!(value["memoryMB"], 1024);
