@@ -12,7 +12,6 @@ use firecracker_client::models::DirtyMemoryRanges;
 use nix::unistd::Pid;
 
 pub(super) const VM_STATE_FILE_NAME: &str = "vm-state.mig";
-pub(super) const UEFI_VARS_FILE_NAME: &str = "uefi-vars.fd";
 /// QEMU object id of the file-backed guest RAM on resume.
 const MEMORY_BACKEND_ID: &str = "mem";
 
@@ -118,10 +117,6 @@ impl QemuSandbox {
         let (pid, dirty, mem_virtual_size) = self.capture_state_and_dirty_memory(&vm_state).await?;
         let mem_overlaybd_config = self.save_memory(pid, &dirty).await?;
 
-        // QEMU wrote UEFI variables straight to this file; `stop` flushed it.
-        let uefi_vars_path =
-            (self.guest_os == GuestOs::Windows).then(|| root.join(UEFI_VARS_FILE_NAME));
-
         let runtime = self
             .resources
             .rootfs_runtime
@@ -148,7 +143,6 @@ impl QemuSandbox {
             kernel_image: self.launch.kernel_image().to_owned(),
             boot_args: self.launch.boot_args().map(str::to_owned),
             vcpu_count: self.launch.vcpu_count(),
-            uefi_vars_path,
             guest_os: self.guest_os,
         })
     }
@@ -349,8 +343,7 @@ mod tests {
             kernel_image: "/kernel".into(),
             boot_args: None,
             vcpu_count: 2,
-            uefi_vars_path: None,
-            guest_os: GuestOs::Linux,
+            guest_os: GuestOs::Windows,
         });
         let encoded = state.encode()?;
         assert!(QemuPausedState::is_qemu_state(&encoded));
@@ -359,7 +352,12 @@ mod tests {
         ));
         assert!(QemuPausedState::decode(encoded.clone()).is_err());
         fs::write(&vm_state, b"")?;
-        let decoded = QemuPausedState::decode(encoded)?;
+        assert!(encoded.get("uefi_vars_path").is_none());
+        let mut legacy = encoded;
+        let old_vars = dir.path().join("uefi-vars.fd");
+        legacy["uefi_vars_path"] = serde_json::to_value(old_vars)?;
+        let decoded = QemuPausedState::decode(legacy)?;
+        assert_eq!(decoded.snapshot_config().guest_os, GuestOs::Windows);
         assert_eq!(
             decoded.runtime_artifacts(),
             RuntimeArtifactSet::from_overlaybd_image_configs(vec![rootfs])

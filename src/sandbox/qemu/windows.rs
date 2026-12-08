@@ -1,6 +1,5 @@
 //! Windows test-disk boot path. The disk arrives as an OverlayBD rootfs
 //! converted at resolve time; QEMU boots it through UEFI firmware.
-use super::pause::UEFI_VARS_FILE_NAME;
 use super::*;
 
 /// OVMF firmware and its variable-store template, shipped in the QEMU
@@ -38,25 +37,11 @@ impl QemuSandbox {
         );
         self.attach_rootfs().await?;
         let memory = self.attach_memory().await?;
-        // UEFI variables are guest state: each sandbox writes its own copy
-        // under the storage root, and a resume reopens it in place. A
-        // snapshot launch starts from the template; the guest-visible flash
-        // contents travel in the migration stream.
-        let uefi_vars = match &self.launch {
-            LaunchMode::Paused(snapshot) => snapshot
-                .uefi_vars_path
-                .clone()
-                .context("paused Windows UEFI vars missing")?,
-            LaunchMode::Fresh(_) | LaunchMode::Snapshot(_) => {
-                let template = firmware.join(UEFI_VARS_TEMPLATE_FILE_NAME);
-                let vars = self.storage_root.join(UEFI_VARS_FILE_NAME);
-                fs::copy(&template, &vars).with_context(|| {
-                    format!("copy UEFI variable template {}", template.display())
-                })?;
-                vars
-            }
-        };
-        std::os::unix::fs::symlink(&uefi_vars, self.work_dir.path().join(UEFI_VARS_FILE_NAME))?;
+        // Each QEMU process gets a writable pflash file. On restore, the
+        // migration stream supplies the captured UEFI variables.
+        let template = firmware.join(UEFI_VARS_TEMPLATE_FILE_NAME);
+        fs::copy(&template, self.work_dir.path().join("uefi-vars.fd"))
+            .with_context(|| format!("copy UEFI variable template {}", template.display()))?;
         std::os::unix::fs::symlink(&uefi_code, self.work_dir.path().join("uefi-code.fd"))?;
         fs::write(self.work_dir.path().join("backend"), b"qemu-windows-test\n")?;
 

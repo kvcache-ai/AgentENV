@@ -179,7 +179,6 @@ mod tests {
             config.kernel_image,
             ConfigManager::global_config().resolved_qemu_kernel_image_path()
         );
-        assert_eq!(config.uefi_vars_path, None);
         assert_eq!(config.common.network_policy, launch.network);
         assert_eq!(
             config.common.mmds_metadata.as_ref().unwrap().sandbox_id,

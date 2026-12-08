@@ -21,8 +21,6 @@ pub(crate) struct QemuSnapshotConfig {
     pub(crate) kernel_image: PathBuf,
     pub(crate) boot_args: Option<String>,
     pub(crate) vcpu_count: u32,
-    /// UEFI variables of a Windows guest, reopened in place on resume.
-    pub(crate) uefi_vars_path: Option<PathBuf>,
     #[serde(default)]
     pub(crate) guest_os: GuestOs,
 }
@@ -64,7 +62,6 @@ impl QemuSnapshotConfig {
             kernel_image: ConfigManager::global_config().resolved_qemu_kernel_image_path(),
             boot_args: machine.boot_args,
             vcpu_count,
-            uefi_vars_path: None,
             guest_os: machine.guest_os,
         }
     }
@@ -87,10 +84,7 @@ impl QemuSnapshotConfig {
             &self.vm_state_path,
             &self.mem_overlaybd_config.image_config_path,
             &rootfs.image_config_path,
-        ]
-        .into_iter()
-        .chain(self.uefi_vars_path.as_ref())
-        {
+        ] {
             ensure!(
                 path.is_file(),
                 "QEMU snapshot artifact missing: {}",
