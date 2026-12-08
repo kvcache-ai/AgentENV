@@ -9,7 +9,8 @@ use sqlx::{PgPool, SqlitePool};
 
 use self::migrations::MigrationStatus;
 pub(crate) use self::sql::{
-    is_check_violation, is_unique_violation, DbConn, DbRow, DbTx, MetaSqlExt, Sql,
+    is_check_violation, is_foreign_key_violation, is_unique_violation, DbConn, DbRow, DbTx,
+    MetaSqlExt, Sql,
 };
 
 /// Connection settings shared by embedded startup and metadata administration.

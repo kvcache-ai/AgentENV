@@ -71,10 +71,11 @@ Proxy authentication is independent from AgentENV API authentication:
 | Secure envd traffic | The sandbox was created with secure communication enabled. | `X-Access-Token: <envdAccessToken>` |
 
 `X-API-Key` authenticates AgentENV control-plane APIs only. It does not grant
-access to private application ingress or secure envd. A matching platform key
-is stripped on proxy requests; other `X-API-Key` values remain available to
-sandbox applications. AgentENV also strips the traffic token, and forwards
-`X-Access-Token` only to the matching secure envd port.
+access to private application ingress or secure envd. An `X-API-Key` or
+`X-Admin-Token` header that carries the admin key or a team API key is stripped
+on proxy requests; other values remain available to sandbox applications.
+AgentENV also strips the traffic token, and forwards `X-Access-Token` only to
+the matching secure envd port.
 
 Host-based proxy requests derive the sandbox ID and port from `Host`. For example,
 `http://8080-<sandbox-uuid>.sandbox.example.com/health` targets port `8080`.
