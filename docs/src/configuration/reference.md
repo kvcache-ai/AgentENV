@@ -174,13 +174,15 @@ Node-local cache root for resolved and converted user images.
 
 ## `[image.cache.gc]`
 
-Background hard-commit garbage collection for the image cache. When enabled,
-each pass reconciles metadata from the on-disk source configs and then deletes
-hard-commit objects that are no longer rooted by source configs, held by
-image-cache leases, or referenced by the in-process running set. Committed
-snapshots are durable repository state and do not pin ImageCache
-commits. With `capacity_gb` set, GC first evicts least-recently-used source
-configs over the high watermark so hard-commit GC can reclaim what they unrooted.
+Background garbage collection for the image cache. References are tracked in
+memory: at startup the cache rebuilds them from the commits and source configs
+on disk, and runtime pins come from starting, running, and paused sandboxes.
+When enabled, each pass first evicts least-recently-used source configs over the
+high watermark (when `capacity_gb` is set) and then deletes local commit files
+that are no longer rooted by a cached source config or pinned by a sandbox.
+Committed snapshots are durable repository state and do not pin image-cache
+commits. Repository-owned layer files of published images are never reclaimed
+by the image cache.
 
 | Key | Type | Default | Description |
 |-----|------|---------|-------------|
@@ -215,8 +217,10 @@ Resolved image data is cached under:
                   # full overlaybd commit store shared by OCI conversion and download
   indexes/        # OCI layer + conversion context -> overlaybd commit descriptor
   remote-blocks/  # overlaybd-native remote block cache
-  configs/         # resolved image configs
-    <slug>-<hash>-image.json
+  staging/        # temporary OCI pull and conversion workspaces
+  configs/        # resolved image configs and their launch metadata sidecars
+    <slug>-image.json
+    <slug>-image.metadata.json
 ```
 
 ## `[sandbox_proxy]`

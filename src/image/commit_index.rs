@@ -5,6 +5,7 @@ use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use tracing::debug;
 
+use super::oci_image::LayerConversionKey;
 use crate::digest;
 
 const INDEX_SCHEMA_VERSION: u32 = 1;
@@ -28,43 +29,28 @@ pub(crate) struct CommitIndex {
 }
 
 impl CommitIndex {
-    pub(crate) fn oci_layer(
-        source_digest: String,
-        commit_digest: String,
-        size: u64,
-        converter: String,
-        virtual_size_gib: u64,
-        mkfs: bool,
-        parent_commit_digest: Option<String>,
-    ) -> Self {
+    pub(crate) fn oci_layer(key: &LayerConversionKey, commit_digest: String, size: u64) -> Self {
         Self {
             schema: INDEX_SCHEMA_VERSION,
             source_kind: OCI_SOURCE_KIND.to_string(),
-            source_digest,
+            source_digest: key.source_layer_digest.clone(),
             commit_digest,
             size,
-            converter,
-            virtual_size_gib,
-            mkfs,
-            parent_commit_digest,
+            converter: key.converter_id.clone(),
+            virtual_size_gib: key.virtual_size_gib,
+            mkfs: key.mkfs,
+            parent_commit_digest: key.parent_commit_digest.clone(),
         }
     }
 
-    pub(crate) fn matches_oci_context(
-        &self,
-        source_digest: &str,
-        converter: &str,
-        virtual_size_gib: u64,
-        mkfs: bool,
-        parent_commit_digest: Option<&str>,
-    ) -> bool {
+    pub(crate) fn matches_oci_context(&self, key: &LayerConversionKey) -> bool {
         self.schema == INDEX_SCHEMA_VERSION
             && self.source_kind == OCI_SOURCE_KIND
-            && self.source_digest == source_digest
-            && self.converter == converter
-            && self.virtual_size_gib == virtual_size_gib
-            && self.mkfs == mkfs
-            && self.parent_commit_digest.as_deref() == parent_commit_digest
+            && self.source_digest == key.source_layer_digest
+            && self.converter == key.converter_id
+            && self.virtual_size_gib == key.virtual_size_gib
+            && self.mkfs == key.mkfs
+            && self.parent_commit_digest == key.parent_commit_digest
     }
 
     pub(crate) async fn read(path: &Path) -> Result<Option<Self>> {
@@ -127,23 +113,23 @@ pub(crate) fn cached_commit_file_if_usable(
     digest: &str,
     size: u64,
 ) -> Option<PathBuf> {
-    let path = commit_file(commit_store, digest);
-    let metadata = fs::metadata(&path).ok()?;
-    if metadata.is_file() && metadata.len() == size {
+    let dir = commit_dir(commit_store, digest);
+    if !fs::symlink_metadata(&dir).is_ok_and(|m| m.file_type().is_dir()) {
+        return None;
+    }
+    let path = dir.join(OVERLAYBD_COMMIT_FILE);
+    let metadata = fs::symlink_metadata(&path).ok()?;
+    if metadata.file_type().is_file() && metadata.len() == size {
         Some(path)
     } else {
         None
     }
 }
 
-pub(crate) fn accept_existing_commit_file(
-    destination: &Path,
-    digest: &str,
-    size: u64,
-) -> Result<PathBuf> {
-    let metadata = fs::metadata(destination)
+fn accept_existing_commit_file(destination: &Path, digest: &str, size: u64) -> Result<PathBuf> {
+    let metadata = fs::symlink_metadata(destination)
         .with_context(|| format!("stat existing commit cache file {}", destination.display()))?;
-    if !metadata.is_file() {
+    if !metadata.file_type().is_file() {
         bail!(
             "commit cache file {} for {digest} is not a regular file",
             destination.display()
@@ -173,8 +159,18 @@ pub(crate) fn seed_commit_file_trusted_descriptor(
     let parent = destination
         .parent()
         .with_context(|| format!("resolve commit cache parent for {}", destination.display()))?;
-    fs::create_dir_all(parent)
-        .with_context(|| format!("create commit cache dir {}", parent.display()))?;
+    match fs::symlink_metadata(parent) {
+        Ok(meta) if meta.file_type().is_dir() => {}
+        Ok(_) => bail!(
+            "commit cache dir {} is not a real directory",
+            parent.display()
+        ),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => fs::create_dir_all(parent)
+            .with_context(|| format!("create commit cache dir {}", parent.display()))?,
+        Err(err) => {
+            return Err(err).with_context(|| format!("stat commit cache dir {}", parent.display()));
+        }
+    }
 
     let source_len = fs::metadata(source)
         .with_context(|| format!("stat source commit {}", source.display()))?
@@ -241,14 +237,7 @@ pub(crate) fn seed_commit_file_trusted_descriptor(
     }
 }
 
-pub(crate) fn index_path(
-    index_dir: &Path,
-    source_digest: &str,
-    converter: &str,
-    virtual_size_gib: u64,
-    mkfs: bool,
-    parent_commit_digest: Option<&str>,
-) -> PathBuf {
+pub(crate) fn index_path(index_dir: &Path, key: &LayerConversionKey) -> PathBuf {
     #[derive(Serialize)]
     #[serde(rename_all = "camelCase")]
     struct IndexPathContext<'a> {
@@ -259,14 +248,14 @@ pub(crate) fn index_path(
     }
 
     let context = serde_json::to_vec(&IndexPathContext {
-        converter,
-        virtual_size_gib,
-        mkfs,
-        parent_commit_digest,
+        converter: &key.converter_id,
+        virtual_size_gib: key.virtual_size_gib,
+        mkfs: key.mkfs,
+        parent_commit_digest: key.parent_commit_digest.as_deref(),
     })
     .expect("serialize commit index path context");
     index_dir
-        .join(digest_slug(source_digest))
+        .join(digest_slug(&key.source_layer_digest))
         .join(format!("sha256-{}.json", digest::sha256_hex(&context)))
 }
 
@@ -367,36 +356,25 @@ mod tests {
 
     #[test]
     fn oci_index_context_checks_parent_commit() {
-        let index = CommitIndex::oci_layer(
-            "sha256:oci".to_string(),
-            "sha256:commit".to_string(),
-            123,
-            "converter".to_string(),
-            64,
-            false,
-            Some("sha256:parent".to_string()),
-        );
+        let with_parent = LayerConversionKey {
+            source_layer_digest: "sha256:oci".into(),
+            converter_id: "converter".into(),
+            virtual_size_gib: 64,
+            mkfs: false,
+            parent_commit_digest: Some("sha256:parent".into()),
+        };
+        let without_parent = LayerConversionKey {
+            parent_commit_digest: None,
+            ..with_parent.clone()
+        };
+        let index = CommitIndex::oci_layer(&with_parent, "sha256:commit".into(), 123);
 
-        assert!(index.matches_oci_context(
-            "sha256:oci",
-            "converter",
-            64,
-            false,
-            Some("sha256:parent")
-        ));
-        assert!(!index.matches_oci_context("sha256:oci", "converter", 64, false, None));
+        assert!(index.matches_oci_context(&with_parent));
+        assert!(!index.matches_oci_context(&without_parent));
 
         let root = Path::new("/cache/indexes");
-        let without_parent = index_path(root, "sha256:oci", "converter", 64, false, None);
-        let with_parent = index_path(
-            root,
-            "sha256:oci",
-            "converter",
-            64,
-            false,
-            Some("sha256:parent"),
-        );
-        assert_eq!(with_parent.parent().unwrap(), root.join("sha256-oci"));
-        assert_ne!(without_parent, with_parent);
+        let path_with = index_path(root, &with_parent);
+        assert_eq!(path_with.parent().unwrap(), root.join("sha256-oci"));
+        assert_ne!(index_path(root, &without_parent), path_with);
     }
 }

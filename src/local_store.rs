@@ -2,7 +2,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use anyhow::Context;
-use rocksdb::{Direction, IteratorMode, Options, WriteBatch, WriteOptions, DB};
+use rocksdb::{IteratorMode, Options, WriteOptions, DB};
 
 /// Durability policy for writes made through [`LocalKvStore`].
 ///
@@ -46,25 +46,6 @@ impl LocalStoreDurability {
 pub struct LocalKvStore {
     db: Arc<DB>,
     durability: LocalStoreDurability,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub enum LocalKvBatchOp {
-    Put { key: Vec<u8>, value: Vec<u8> },
-    Delete { key: Vec<u8> },
-}
-
-impl LocalKvBatchOp {
-    pub fn put(key: impl Into<Vec<u8>>, value: impl Into<Vec<u8>>) -> Self {
-        Self::Put {
-            key: key.into(),
-            value: value.into(),
-        }
-    }
-
-    pub fn delete(key: impl Into<Vec<u8>>) -> Self {
-        Self::Delete { key: key.into() }
-    }
 }
 
 impl std::fmt::Debug for LocalKvStore {
@@ -148,33 +129,6 @@ impl LocalKvStore {
         .context("join RocksDB delete task")?
     }
 
-    /// Apply multiple key mutations atomically using the store's durability policy.
-    pub async fn write_batch(
-        &self,
-        ops: impl IntoIterator<Item = LocalKvBatchOp>,
-    ) -> anyhow::Result<()> {
-        let ops = ops.into_iter().collect::<Vec<_>>();
-        if ops.is_empty() {
-            return Ok(());
-        }
-
-        let db = Arc::clone(&self.db);
-        let write_options = self.durability.write_options();
-        tokio::task::spawn_blocking(move || {
-            let mut batch = WriteBatch::default();
-            for op in ops {
-                match op {
-                    LocalKvBatchOp::Put { key, value } => batch.put(key, value),
-                    LocalKvBatchOp::Delete { key } => batch.delete(key),
-                }
-            }
-            db.write_opt(batch, &write_options)
-                .context("write RocksDB batch")
-        })
-        .await
-        .context("join RocksDB batch task")?
-    }
-
     /// Iterate over all entries in key order and accumulate a result.
     ///
     /// The callback runs on a blocking thread and must remain synchronous. Use
@@ -208,31 +162,5 @@ impl LocalKvStore {
             Ok(())
         })
         .await
-    }
-
-    /// Load all entries whose key starts with `prefix`, in key order.
-    ///
-    /// Seeks to `prefix` and stops at the first key that no longer matches, so
-    /// prefix-scoped lookups don't load the whole database the way
-    /// [`Self::entries`] does.
-    pub async fn scan_prefix(
-        &self,
-        prefix: impl Into<Vec<u8>>,
-    ) -> anyhow::Result<Vec<(Vec<u8>, Vec<u8>)>> {
-        let db = Arc::clone(&self.db);
-        let prefix = prefix.into();
-        tokio::task::spawn_blocking(move || {
-            let mut entries = Vec::new();
-            for item in db.iterator(IteratorMode::From(&prefix, Direction::Forward)) {
-                let (key, value) = item.context("iterate RocksDB prefix")?;
-                if !key.starts_with(&prefix) {
-                    break;
-                }
-                entries.push((key.into_vec(), value.into_vec()));
-            }
-            Ok(entries)
-        })
-        .await
-        .context("join RocksDB prefix scan task")?
     }
 }

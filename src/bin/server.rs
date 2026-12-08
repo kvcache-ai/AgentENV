@@ -126,7 +126,6 @@ async fn run_node(config: &AppConfig, meta: agentenv_metadata::MetaClient) -> an
     let addr = std::env::var("API_ADDR").unwrap_or_else(|_| "0.0.0.0:8000".to_string());
     let p2p_transport = agentenv::p2p::transport_from_config(config, &identity).await?;
     let p2p_local_endpoint = p2p_transport.local_endpoint();
-    agentenv::image::initialize_image_cache_p2p_transport(Arc::clone(&p2p_transport));
     let overlaybd_p2p =
         OverlaybdP2pRuntime::start_from_app_config(config, Arc::clone(&p2p_transport)).await;
 
