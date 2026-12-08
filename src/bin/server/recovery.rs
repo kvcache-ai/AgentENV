@@ -24,13 +24,13 @@ pub(super) async fn cleanup_previous_runtime(
     if let Some(meta) = meta {
         for id in &stale_snapshots {
             if let Some(entry) = meta
-                .get_snapshot(id.to_string())
+                .get_snapshot_by_id(id.to_string())
                 .await
                 .context("lookup stale local snapshot metadata")?
                 .filter(SnapshotEntry::is_visible)
             {
                 if &entry.id == id && entry.placement == Some(SnapshotPlacement::Local) {
-                    meta.retire_snapshot(id.clone())
+                    meta.retire_snapshot(entry.team.scope(), id.clone())
                         .await
                         .context("retire stale host-local snapshot")?;
                 }

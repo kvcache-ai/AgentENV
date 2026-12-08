@@ -6,6 +6,7 @@ use std::future::Future;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
+use agentenv_domain::DEFAULT_TEAM_ID;
 use anyhow::{Context, Result};
 use serde_json::Value;
 use tracing::{debug, info, warn};
@@ -121,7 +122,7 @@ impl PublishedImageStore {
                 .await?;
         for tag in tags {
             self.meta
-                .put_image_tag(tag.clone(), digest.clone(), None)
+                .put_image_tag(DEFAULT_TEAM_ID, tag.clone(), digest.clone(), None)
                 .await
                 .map_err(|error| anyhow::Error::from(map_meta_error(error)))
                 .context("put image tag in metadata service")?;
@@ -137,7 +138,7 @@ impl PublishedImageStore {
         }
         let image = self
             .meta
-            .get_image(digest.to_owned())
+            .get_image(DEFAULT_TEAM_ID, digest.to_owned())
             .await
             .map_err(|error| match error {
                 MetaError::InvalidRequest { reason } => ImageError::InvalidReference { reason },
@@ -157,7 +158,7 @@ impl PublishedImageStore {
         })?;
         let (tag_entry, image) = self
             .meta
-            .get_image_tag(tag.clone())
+            .get_image_tag(DEFAULT_TEAM_ID, tag.clone())
             .await
             .map_err(|error| ImageError::Other(anyhow::Error::from(map_meta_error(error))))?
             .ok_or_else(|| ImageError::NotFound {
@@ -409,7 +410,7 @@ impl PublishedImageStore {
         let architecture = oci_image::host_arch_to_oci(&detect_arch()?)?;
         if let Some((tag_entry, current)) = self
             .meta
-            .get_image_tag(tag.clone())
+            .get_image_tag(DEFAULT_TEAM_ID, tag.clone())
             .await
             .map_err(map_meta_error)?
         {
@@ -436,6 +437,7 @@ impl PublishedImageStore {
             put_image_with_restore(&self.meta, self.repository.as_ref(), &image, &uploads).await?;
         self.meta
             .put_image_tag(
+                DEFAULT_TEAM_ID,
                 tag.clone(),
                 digest.clone(),
                 Some(source_manifest_digest.to_owned()),
@@ -468,7 +470,7 @@ async fn put_image_with_restore(
         anyhow::Error::from,
         |restored| {
             let description = description.clone();
-            async move { meta.put_image(description, restored).await }
+            async move { meta.put_image(DEFAULT_TEAM_ID, description, restored).await }
         },
     )
     .await

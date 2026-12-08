@@ -1,6 +1,8 @@
 use std::{sync::Arc, time::Duration};
 
-use agentenv_domain::{BuildErrorReason, BuildJobTransition, BuildStatus, BuildTarget};
+use agentenv_domain::{
+    BuildErrorReason, BuildJobTransition, BuildStatus, BuildTarget, DEFAULT_TEAM_ID,
+};
 use anyhow::{Context, Result};
 use axum::body::{to_bytes, Body};
 use http::{Method, Request, StatusCode};
@@ -148,6 +150,7 @@ async fn create_work_volume(api: &ApiImpl, build_id: &SnapshotId) -> Result<Stri
         .create_volume(
             VolumeRecord {
                 id: id.clone(),
+                team_id: DEFAULT_TEAM_ID,
                 name: work_cache_name(build_id),
                 mode: VolumeMode::Exclusive,
                 size_mb: 1024,
@@ -165,7 +168,9 @@ async fn create_work_volume(api: &ApiImpl, build_id: &SnapshotId) -> Result<Stri
 
 async fn create_job(api: &ApiImpl, target: BuildTarget) -> Result<SnapshotId> {
     let id = SnapshotId::generate();
-    api.meta().create_build_job(id.clone(), target).await?;
+    api.meta()
+        .create_build_job(DEFAULT_TEAM_ID, id.clone(), target)
+        .await?;
     Ok(id)
 }
 
@@ -521,7 +526,11 @@ async fn image_and_template_build_creation_alias_resolution_and_tombstone() -> R
         .0,
         StatusCode::NOT_FOUND
     );
-    assert!(api.meta().get_snapshot(id3.to_string()).await?.is_none());
+    assert!(api
+        .meta()
+        .get_snapshot_by_id(id3.to_string())
+        .await?
+        .is_none());
     Ok(())
 }
 
@@ -638,7 +647,11 @@ async fn builder_allocation_guards_and_concurrency_cap() -> Result<()> {
         StatusCode::CONFLICT
     );
     assert_eq!(
-        api.meta().get_build_job(waiting_tpl).await?.unwrap().status,
+        api.meta()
+            .get_build_job_by_id(waiting_tpl)
+            .await?
+            .unwrap()
+            .status,
         BuildStatus::Waiting
     );
     Ok(())
@@ -722,6 +735,7 @@ async fn build_status_projection_active_delete_protection_and_route_disambiguati
     let digest = api
         .meta()
         .put_image(
+            DEFAULT_TEAM_ID,
             PublishedImage::new(
                 "amd64".into(),
                 vec![LayerRef::Managed(ManagedLayerRef {
@@ -735,7 +749,12 @@ async fn build_status_projection_active_delete_protection_and_route_disambiguati
         )
         .await?;
     api.meta()
-        .put_image_tag(ImageTag::parse("web:v1")?, digest.clone(), None)
+        .put_image_tag(
+            DEFAULT_TEAM_ID,
+            ImageTag::parse("web:v1")?,
+            digest.clone(),
+            None,
+        )
         .await?;
     let img_id = create_job(
         &api,
@@ -782,7 +801,11 @@ async fn build_status_projection_active_delete_protection_and_route_disambiguati
         StatusCode::NO_CONTENT
     );
     api.builds.remove(&img_id);
-    assert!(api.meta().get_image(digest).await?.is_some());
+    assert!(api
+        .meta()
+        .get_image(DEFAULT_TEAM_ID, digest)
+        .await?
+        .is_some());
 
     // 4. Template aliased "builds" resolves on /templates/builds, and repeated DELETE is idempotent & cleans logs.
     let (_, _, builds_manifest) = write_mock_built_artifacts(&root.path().join("builds-tpl"))?;
@@ -876,13 +899,17 @@ async fn supervision_cleanup_retries_and_sql_restart_recovery() -> Result<()> {
         panic!("injected worker panic");
     })
     .await;
-    let panic_job = api.meta().get_build_job(panic_id.clone()).await?.unwrap();
+    let panic_job = api
+        .meta()
+        .get_build_job_by_id(panic_id.clone())
+        .await?
+        .unwrap();
     assert_eq!(panic_job.status, BuildStatus::Error);
     assert_eq!(
         panic_job.error_reason.unwrap().message,
         "build worker panicked"
     );
-    assert!(api.meta().get_volume(panic_vol).await?.is_none());
+    assert!(api.meta().get_volume_by_id(panic_vol).await?.is_none());
     assert!(api.orchestrator.list_sandbox_ids().await?.is_empty());
     assert_eq!(
         read_build_logs(api.snapshot_manager.repository().as_ref(), &panic_id)
@@ -979,10 +1006,10 @@ async fn supervision_cleanup_retries_and_sql_restart_recovery() -> Result<()> {
 
     api.recover_builds().await?;
     assert!(!api.builds.contains(&retry_id));
-    assert!(api.meta().get_volume(retry_vol).await?.is_none());
+    assert!(api.meta().get_volume_by_id(retry_vol).await?.is_none());
     assert_eq!(
         api.meta()
-            .get_build_job(retry_id)
+            .get_build_job_by_id(retry_id)
             .await?
             .unwrap()
             .error_reason
@@ -1041,24 +1068,32 @@ async fn supervision_cleanup_retries_and_sql_restart_recovery() -> Result<()> {
     api.recover_builds().await?;
 
     for id in [&interrupted_bk, &interrupted_steps] {
-        let job = api.meta().get_build_job(id.clone()).await?.unwrap();
+        let job = api.meta().get_build_job_by_id(id.clone()).await?.unwrap();
         assert_eq!(job.status, BuildStatus::Error);
         assert_eq!(
             job.error_reason.unwrap().message,
             "build interrupted by server restart"
         );
     }
-    assert!(api.meta().get_volume(interrupted_vol).await?.is_none());
+    assert!(api
+        .meta()
+        .get_volume_by_id(interrupted_vol)
+        .await?
+        .is_none());
     assert_eq!(
         api.meta()
-            .get_build_job(remote_running)
+            .get_build_job_by_id(remote_running)
             .await?
             .unwrap()
             .status,
         BuildStatus::Building
     );
     assert_eq!(
-        api.meta().get_build_job(live_id).await?.unwrap().status,
+        api.meta()
+            .get_build_job_by_id(live_id)
+            .await?
+            .unwrap()
+            .status,
         BuildStatus::Building
     );
     let _ = stop_tx2.send(());

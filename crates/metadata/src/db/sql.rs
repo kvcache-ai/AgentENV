@@ -2,7 +2,7 @@
 
 use std::fmt::Write;
 
-use agentenv_domain::SnapshotId;
+use agentenv_domain::{SnapshotId, TeamId};
 use sqlx::pool::PoolConnection;
 use sqlx::postgres::{PgArguments, PgQueryResult, PgRow};
 use sqlx::sqlite::{SqliteArguments, SqliteQueryResult, SqliteRow};
@@ -22,6 +22,8 @@ pub(crate) enum DbVal {
     Uuid(Uuid),
     OptUuid(Option<Uuid>),
     I64(i64),
+    OptI64(Option<i64>),
+    Bool(bool),
 }
 
 macro_rules! impl_db_val {
@@ -43,7 +45,11 @@ impl_db_val! {
     Option<Uuid> => |v| Self::OptUuid(v),
     &SnapshotId => |v| Self::Uuid(*v.as_uuid()),
     SnapshotId => |v| Self::Uuid(*v.as_uuid()),
+    TeamId => |v| Self::I64(v.get()),
+    &TeamId => |v| Self::I64(v.get()),
     i64 => |v| Self::I64(v),
+    Option<i64> => |v| Self::OptI64(v),
+    bool => |v| Self::Bool(v),
 }
 
 #[derive(Clone, Copy)]
@@ -192,6 +198,10 @@ impl DbRow {
         .meta_err("decode named uuid column")
         .map(SnapshotId::from_uuid)
     }
+
+    pub(crate) fn team_id(&self, idx: usize) -> MetaResult<TeamId> {
+        TeamId::new(self.get::<i64>(idx)?).map_err(|e| MetaError::backend("decode team id", e))
+    }
 }
 
 pub(crate) trait MetaSqlExt<T> {
@@ -210,10 +220,10 @@ pub(crate) fn is_unique_violation(error: &sqlx::Error) -> bool {
         .is_some_and(sqlx::error::DatabaseError::is_unique_violation)
 }
 
-pub(crate) fn is_foreign_key_violation(error: &sqlx::Error) -> bool {
+pub(crate) fn is_check_violation(error: &sqlx::Error) -> bool {
     error
         .as_database_error()
-        .is_some_and(sqlx::error::DatabaseError::is_foreign_key_violation)
+        .is_some_and(sqlx::error::DatabaseError::is_check_violation)
 }
 
 fn bind_pg<'q>(sql: &'q str, params: &'q [DbVal]) -> sqlx::query::Query<'q, Postgres, PgArguments> {
@@ -225,6 +235,8 @@ fn bind_pg<'q>(sql: &'q str, params: &'q [DbVal]) -> sqlx::query::Query<'q, Post
             DbVal::Uuid(v) => q.bind(*v),
             DbVal::OptUuid(v) => q.bind(*v),
             DbVal::I64(v) => q.bind(*v),
+            DbVal::OptI64(v) => q.bind(*v),
+            DbVal::Bool(v) => q.bind(*v),
         })
 }
 
@@ -240,6 +252,8 @@ fn bind_sqlite<'q>(
             DbVal::Uuid(v) => q.bind(v.hyphenated()),
             DbVal::OptUuid(v) => q.bind(v.map(Uuid::hyphenated)),
             DbVal::I64(v) => q.bind(*v),
+            DbVal::OptI64(v) => q.bind(*v),
+            DbVal::Bool(v) => q.bind(*v),
         })
 }
 
