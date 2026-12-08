@@ -208,6 +208,26 @@ impl OssClient {
         result
     }
 
+    /// Read a byte range `[start, end)` from an object into memory.
+    pub(crate) async fn get_range(&self, key: &str, range: std::ops::Range<u64>) -> Result<Bytes> {
+        let mut metric = MetricGuard::operation(OSS_OPERATION_DURATION, "get_range");
+        let result = self
+            .run_with_key(key, move |operator, key| {
+                let range = range.clone();
+                async move {
+                    operator
+                        .read_with(&key)
+                        .range(range)
+                        .await
+                        .map(|buffer| buffer.to_bytes())
+                }
+            })
+            .await
+            .with_context(|| format!("oss get range '{key}'"));
+        metric.finish(&result);
+        result
+    }
+
     /// Download an object directly to a local file (atomic: temp + rename).
     pub(crate) async fn get_to_file(&self, key: &str, dest: &Path) -> Result<u64> {
         let mut metric = MetricGuard::operation(OSS_OPERATION_DURATION, "get_to_file");

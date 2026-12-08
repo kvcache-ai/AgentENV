@@ -59,7 +59,7 @@ v0.3.0 nodes do not read pre-0.3.0 file-catalog documents or legacy
 3. **Import legacy repository data offline** before starting upgraded nodes:
 
 ```bash
-# Validate legacy documents, layer digests, and SQL state without writing
+# Validate legacy documents, managed layers, and SQL state without writing
 server snapshot import --all --dry-run
 
 # Import snapshots, ready templates, volumes, published images, tags, and imageOnly builds
@@ -68,6 +68,12 @@ server snapshot import --all --skip-local
 # Or import specific Distributed snapshot IDs (positional args or stdin)
 server snapshot import <snapshot-id>...
 ```
+
+The import does not download or re-hash layer data. For each referenced managed
+layer it checks that the blob exists with the recorded size and reads only its
+sealed OverlayBD trailer to confirm the layer UUID, so corruption that keeps the
+size and trailer intact is not detected. Re-running the import is safe: already
+imported resources are reported as `reused`.
 
 Imported resources keep `managed-layers/` deduplication and register `layer_heads`
 so GC protects shared layers across all resource types.

@@ -12,14 +12,16 @@ use agentenv_domain::{
 };
 use agentenv_metadata::{MetaClient, SnapshotEntry};
 use anyhow::{bail, ensure, Context, Result};
-use overlaybd::layer::LayerFile;
+use async_trait::async_trait;
+use bytes::Bytes;
+use overlaybd::layer::{read_sealed_layer_uuids, read_sealed_layer_uuids_from_file};
+use overlaybd::virtual_file::VirtualFile;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio::task;
 use uuid::Uuid;
 
 use crate::cfg::{AppConfig, SnapshotRepositoryBackendKind};
-use crate::digest::FileDigest;
 use crate::repository::backends::{oss::OssClient, OssRepository, PosixFsRepository};
 use crate::repository::{
     BlobBody, BlobKey, BlobLocation, Repository, RepositoryError, RepositoryResult, SnapshotFile,
@@ -105,6 +107,96 @@ pub fn parse_snapshot_ids<'a>(
     }
     ensure!(!ids.is_empty(), "at least one snapshot ID is required");
     Ok(ids)
+}
+
+const LAYER_EDGE_HEAD_BYTES: usize = 1024;
+const LAYER_EDGE_TAIL_BYTES: usize = 4096;
+
+/// Read-only view of an OSS object that serves the leading and trailing bytes
+/// (where OverlayBD keeps its headers and trailer) from one parallel prefetch
+/// and falls back to range GETs for anything else.
+struct OssRangeFile {
+    client: Arc<OssClient>,
+    key: String,
+    size: u64,
+    head: Bytes,
+    tail: Bytes,
+    tail_offset: u64,
+}
+
+impl OssRangeFile {
+    async fn open(client: Arc<OssClient>, key: String, size: u64) -> Result<Self> {
+        let head_len = size.min(LAYER_EDGE_HEAD_BYTES as u64);
+        let tail_offset = size.saturating_sub(LAYER_EDGE_TAIL_BYTES as u64);
+        let (head, tail, tail_offset) = if tail_offset <= head_len {
+            let all = client.get_range(&key, 0..size).await?;
+            (all, Bytes::new(), size)
+        } else {
+            let (head, tail) = tokio::try_join!(
+                client.get_range(&key, 0..head_len),
+                client.get_range(&key, tail_offset..size),
+            )?;
+            (head, tail, tail_offset)
+        };
+        Ok(Self {
+            client,
+            key,
+            size,
+            head,
+            tail,
+            tail_offset,
+        })
+    }
+}
+
+#[async_trait]
+impl VirtualFile for OssRangeFile {
+    async fn read_at(&self, offset: u64, len: usize) -> Result<Bytes> {
+        if len == 0 || offset >= self.size {
+            return Ok(Bytes::new());
+        }
+        let end = offset.saturating_add(len as u64).min(self.size);
+        if end <= self.head.len() as u64 {
+            return Ok(self.head.slice(offset as usize..end as usize));
+        }
+        if offset >= self.tail_offset && end <= self.tail_offset + self.tail.len() as u64 {
+            let start = (offset - self.tail_offset) as usize;
+            let stop = (end - self.tail_offset) as usize;
+            return Ok(self.tail.slice(start..stop));
+        }
+        self.client.get_range(&self.key, offset..end).await
+    }
+
+    async fn write_at(&self, _offset: u64, _data: &[u8]) -> Result<usize> {
+        bail!("OSS range file is read-only")
+    }
+
+    async fn size(&self) -> Result<u64> {
+        Ok(self.size)
+    }
+}
+
+/// Reads a layer's UUID from its sealed OverlayBD trailer without downloading
+/// the whole blob: local files are opened in place, OSS objects are read via
+/// one parallel head/tail prefetch plus range GETs only when needed.
+async fn probe_layer_uuid(
+    repo: &dyn Repository,
+    source: &LegacySource,
+    key: &BlobKey,
+    size: u64,
+) -> Result<Uuid> {
+    match (repo.locate_blob(key)?, source) {
+        (BlobLocation::Local(path), _) => Ok(read_sealed_layer_uuids(&path).await?.0),
+        (BlobLocation::Remote(_), LegacySource::Oss(client)) => {
+            let object_key = key.path();
+            let label = object_key.clone();
+            let file = Arc::new(OssRangeFile::open(Arc::clone(client), object_key, size).await?);
+            Ok(read_sealed_layer_uuids_from_file(file, &label).await?.0)
+        }
+        (BlobLocation::Remote(url), LegacySource::Posix(_)) => {
+            bail!("unexpected remote layer location '{url}' for a POSIX repository")
+        }
+    }
 }
 
 enum LegacySource {
@@ -481,6 +573,8 @@ impl<'a> Importer<'a> {
         let (size, uuid) = match self.audited_layers.get(&layer.digest).copied() {
             Some(cached) => cached,
             None => {
+                // Layer data is not downloaded or hashed: check that the blob
+                // exists and read the UUID from its sealed trailer.
                 let key = BlobKey::Layer(layer.digest.clone());
                 let stat_size = self
                     .repo
@@ -488,34 +582,9 @@ impl<'a> Importer<'a> {
                     .await?
                     .with_context(|| format!("missing managed layer '{}'", layer.digest))?;
                 ensure!(stat_size > 0, "managed layer '{}' is empty", layer.digest);
-
-                let (path, _staging) = match self.repo.locate_blob(&key)? {
-                    BlobLocation::Local(path) => (path, None),
-                    BlobLocation::Remote(_) => {
-                        let file = self.repo.staging_file()?;
-                        let downloaded = self.repo.fetch_blob(&key, file.path()).await?;
-                        ensure!(
-                            downloaded == stat_size,
-                            "managed layer '{}' size changed during download",
-                            layer.digest
-                        );
-                        (file.path().to_path_buf(), Some(file))
-                    }
-                };
-                let actual = FileDigest::describe(&path)
+                let uuid = probe_layer_uuid(self.repo, self.source, &key, stat_size)
                     .await
-                    .with_context(|| format!("hash managed layer '{}'", layer.digest))?;
-                ensure!(
-                    actual.size == stat_size && actual.sha256 == layer.digest,
-                    "managed layer '{}' digest mismatch: actual {} ({} bytes)",
-                    layer.digest,
-                    actual.sha256,
-                    actual.size
-                );
-                let uuid = LayerFile::from_path(path, None)
-                    .await
-                    .with_context(|| format!("read UUID of managed layer '{}'", layer.digest))?
-                    .uuid;
+                    .with_context(|| format!("read UUID of managed layer '{}'", layer.digest))?;
                 self.audited_layers
                     .insert(layer.digest.clone(), (stat_size, uuid));
                 (stat_size, uuid)
@@ -1995,7 +2064,8 @@ mod tests {
         let rerun = import_all(false).await?;
         assert!(!rerun.has_failures() && rerun.imported.is_empty() && rerun.reused.len() == 4);
 
-        // 5. Dangling image tag & corrupted layer bytes fail digest verification; unrelated pin intact.
+        // 5. Dangling image tag fails. Layer data is not hashed, but a declared UUID
+        //    must match the sealed trailer, and a resized or missing blob fails.
         write_doc(
             &repo_root,
             "images/tags/orphan/v1.json",
@@ -2012,10 +2082,27 @@ mod tests {
         let mut raw_layer = fs::read(&layer_path)?;
         raw_layer[0] ^= 0xFF;
         fs::remove_file(&layer_path)?;
-        fs::write(&layer_path, raw_layer)?;
+        fs::write(&layer_path, &raw_layer)?;
         let corrupted = import_all(true).await?;
         assert!(corrupted.image_tags.failed["orphan:v1"].contains("missing published image"));
-        assert!(corrupted.failed[&template_id].contains("digest mismatch"));
+        assert!(!corrupted.failed.contains_key(&template_id));
+        assert!(corrupted.reused.contains(&template_id));
+        let tpl_rel = format!("catalog/records/{template_id}.json");
+        let tpl_bytes = source.read(&tpl_rel).await?.unwrap();
+        let mut tpl_raw: Value = serde_json::from_slice(&tpl_bytes)?;
+        tpl_raw["committed"]["rootfs_layers"][0]["Managed"]["uuid"] = json!(Uuid::now_v7());
+        write_doc(&repo_root, &tpl_rel, &serde_json::to_vec(&tpl_raw)?)?;
+        let wrong_uuid = import_all(true).await?;
+        assert!(wrong_uuid.failed[&template_id].contains("declares UUID"));
+        write_doc(&repo_root, &tpl_rel, &tpl_bytes)?;
+        raw_layer.push(0);
+        fs::remove_file(&layer_path)?;
+        fs::write(&layer_path, &raw_layer)?;
+        let resized = import_all(true).await?;
+        assert!(resized.failed[&template_id].contains("read UUID of managed layer"));
+        fs::remove_file(&layer_path)?;
+        let missing_layer = import_all(true).await?;
+        assert!(missing_layer.failed[&template_id].contains("missing managed layer"));
 
         server.retire_snapshot(unrelated.id.clone()).await?;
         server
