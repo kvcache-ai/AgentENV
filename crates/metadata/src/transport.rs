@@ -6,7 +6,8 @@ use std::time::Duration;
 
 use agentenv_domain::{
     BuildJobRecord, BuildJobTransition, BuildTarget, ImageTag, ImageTagRecord, PublishedImage,
-    ResourceKind, SnapshotId, SnapshotListFilter, SnapshotRecord, VolumeLeaseOp, VolumeRecord,
+    ResourceKind, Scope, SnapshotId, SnapshotListFilter, SnapshotRecord, TeamId, TeamRecord,
+    TeamSlug, TeamUpdate, VolumeLeaseOp, VolumeRecord,
 };
 use axum::extract::{DefaultBodyLimit, State};
 use axum::routing::post;
@@ -219,12 +220,13 @@ define_meta_rpc! {
     read fn health() -> ();
 
     // Snapshots
-    read fn get_snapshot(reference: String => &reference) -> Option<SnapshotEntry>;
-    read fn list_snapshots(filter: SnapshotListFilter => filter) -> Vec<SnapshotEntry>;
-    write fn register_snapshot(record: SnapshotRecord => record, restored_layers: Vec<String> => &restored_layers) -> SnapshotEntry;
-    write fn promote_snapshot(record: SnapshotRecord => record, restored_layers: Vec<String> => &restored_layers) -> Option<SnapshotEntry>;
-    write fn retire_snapshot(id: SnapshotId => id) -> ();
+    read fn get_snapshot(scope: Scope => scope, reference: String => &reference) -> Option<SnapshotEntry>;
+    read fn list_snapshots(scope: Scope => scope, filter: SnapshotListFilter => filter) -> Vec<SnapshotEntry>;
+    write fn register_snapshot(owner: TeamId => owner, record: SnapshotRecord => record, restored_layers: Vec<String> => &restored_layers) -> SnapshotEntry;
+    write fn promote_snapshot(scope: Scope => scope, record: SnapshotRecord => record, restored_layers: Vec<String> => &restored_layers) -> Option<SnapshotEntry>;
+    write fn retire_snapshot(scope: Scope => scope, id: SnapshotId => id) -> ();
     write fn retire_local_snapshots(owner_node_id: String => &owner_node_id) -> u64;
+    write fn set_snapshot_public(owner: TeamId => owner, id: SnapshotId => id, public: bool => public) -> Option<SnapshotEntry>;
 
     // GC pins (collect_garbage above)
     write fn register_pin(
@@ -240,8 +242,9 @@ define_meta_rpc! {
     ) -> ();
 
     // Volumes
-    read fn get_volume(reference: String => &reference) -> Option<VolumeRecord>;
+    read fn get_volume(scope: Scope => scope, reference: String => &reference) -> Option<VolumeRecord>;
     read fn list_volumes(
+        scope: Scope => scope,
         after_volume_id: Option<String> => after_volume_id.as_deref(),
         limit: u32 => limit,
     ) -> (Vec<VolumeRecord>, Option<String>);
@@ -251,25 +254,32 @@ define_meta_rpc! {
         restored_layers: Vec<String> => &restored_layers,
     ) -> VolumeRecord;
     write fn update_volume(record: VolumeRecord => record, restored_layers: Vec<String> => &restored_layers) -> VolumeRecord;
-    write fn delete_volume(reference: String => &reference) -> Option<String>;
-    write fn update_volume_lease(reference: String => &reference, op: VolumeLeaseOp => op) -> Option<VolumeRecord>;
+    write fn delete_volume(scope: Scope => scope, reference: String => &reference) -> Option<String>;
+    write fn update_volume_lease(scope: Scope => scope, reference: String => &reference, op: VolumeLeaseOp => op) -> Option<VolumeRecord>;
 
     // Images & Tags
     read fn get_image(digest: String => &digest) -> Option<PublishedImage>;
-    read fn get_image_tag(tag: ImageTag => &tag) -> Option<(ImageTagRecord, PublishedImage)>;
+    read fn get_image_tag(team: TeamId => team, tag: ImageTag => &tag) -> Option<(ImageTagRecord, PublishedImage)>;
     write fn put_image(image: PublishedImage => &image, restored_layers: Vec<String> => &restored_layers) -> String;
     write fn put_image_tag(
+        owner: TeamId => owner,
         tag: ImageTag => &tag,
         digest: String => &digest,
         source_manifest_digest: Option<String> => source_manifest_digest.as_deref(),
     ) -> ();
 
     // Build Jobs
-    read fn get_build_job(build_id: SnapshotId => &build_id) -> Option<BuildJobRecord>;
+    read fn get_build_job(scope: Scope => scope, build_id: SnapshotId => &build_id) -> Option<BuildJobRecord>;
     read fn list_building_jobs(owner_node_id: String => &owner_node_id) -> Vec<BuildJobRecord>;
-    write fn create_build_job(build_id: SnapshotId => &build_id, target: BuildTarget => &target) -> BuildJobRecord;
+    write fn create_build_job(owner: TeamId => owner, build_id: SnapshotId => &build_id, target: BuildTarget => &target) -> BuildJobRecord;
     write fn update_build_job(build_id: SnapshotId => &build_id, transition: BuildJobTransition => transition) -> Option<BuildJobRecord>;
     write fn delete_build_job(build_id: SnapshotId => &build_id) -> bool;
+
+    // Teams
+    write fn create_team(slug: TeamSlug => slug, name: String => name) -> TeamRecord;
+    read fn get_team(id: TeamId => id) -> Option<TeamRecord>;
+    read fn list_teams() -> Vec<TeamRecord>;
+    write fn update_team(id: TeamId => id, update: TeamUpdate => update) -> Option<TeamRecord>;
 }
 
 pub fn embedded(server: MetaServer) -> MetaClient {
