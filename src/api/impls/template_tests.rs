@@ -735,12 +735,13 @@ async fn supervision_cleanup_retries_and_sql_restart_recovery() -> Result<()> {
     let rpc1 = tokio::spawn(transport::serve_tcp(
         listener1,
         server1.clone(),
+        "metadata-test-token",
         async move {
             let _ = stop_rx1.await;
             Ok(())
         },
     ));
-    let tcp_meta = transport::connect(&addr.to_string()).await?;
+    let tcp_meta = transport::connect(&addr.to_string(), "metadata-test-token").await?;
     let (_, resolver) =
         crate::snapshot::mock::test_posix_storage(root.path(), root.path().join("retry-local"))?;
     api.snapshot_manager = Arc::new(
@@ -802,6 +803,7 @@ async fn supervision_cleanup_retries_and_sql_restart_recovery() -> Result<()> {
     let rpc2 = tokio::spawn(transport::serve_tcp(
         listener2,
         server2.clone(),
+        "metadata-test-token",
         async move {
             let _ = stop_rx2.await;
             Ok(())

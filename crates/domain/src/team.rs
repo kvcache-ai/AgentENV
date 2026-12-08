@@ -1,10 +1,13 @@
-//! Tenant identity: teams and the visibility scope of catalog reads.
+//! Tenant identity: teams, their API keys, and the visibility scope of catalog reads.
 
 use std::fmt;
 use std::num::NonZeroI64;
 
 use anyhow::{bail, Result};
+use base64::Engine as _;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use uuid::Uuid;
 
 /// Auto-incremented positive identifier of a team that owns sandboxes and catalog resources.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
@@ -183,6 +186,61 @@ pub enum TeamBan {
     Active,
 }
 
+/// Stored digest of a raw API key in E2B's `$sha256$<base64>` form.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct ApiKeyHash(String);
+
+impl ApiKeyHash {
+    pub fn of(raw_key: &str) -> Self {
+        let digest = Sha256::digest(raw_key.as_bytes());
+        Self(format!(
+            "$sha256${}",
+            base64::engine::general_purpose::STANDARD_NO_PAD.encode(digest)
+        ))
+    }
+
+    pub fn from_stored(value: String) -> Self {
+        Self(value)
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+/// Key material persisted when an API key is issued. The raw key is never stored.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NewApiKey {
+    pub id: Uuid,
+    pub team_id: TeamId,
+    pub name: String,
+    pub hash: ApiKeyHash,
+    pub mask_prefix: String,
+    pub mask_suffix: String,
+    pub value_length: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApiKeyRecord {
+    pub id: Uuid,
+    pub team_id: TeamId,
+    pub name: String,
+    pub mask_prefix: String,
+    pub mask_suffix: String,
+    pub value_length: u32,
+    pub created_at_unix_ms: i64,
+    pub last_used_at_unix_ms: Option<i64>,
+}
+
+/// The team an API key authenticates as.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApiKeyIdentity {
+    pub key_id: Uuid,
+    pub team: TeamRef,
+    pub team_banned: bool,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -227,5 +285,14 @@ mod tests {
             );
         }
         assert!(serde_json::from_str::<TeamSlug>(r#""Bad""#).is_err());
+    }
+
+    #[test]
+    fn api_key_hash_matches_e2b_format() {
+        // sha256("abc") = ba7816bf..., base64 without padding.
+        assert_eq!(
+            ApiKeyHash::of("abc").as_str(),
+            "$sha256$ungWv48Bz+pBQUDeXa4iI7ADYaOWF3qctBD/YfIAFa0"
+        );
     }
 }

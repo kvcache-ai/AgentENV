@@ -2218,11 +2218,16 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let addr = listener.local_addr()?;
         let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
-        let rpc = tokio::spawn(transport::serve_tcp(listener, server.clone(), async move {
-            let _ = stop_rx.await;
-            Ok(())
-        }));
-        let meta = transport::connect(&addr.to_string()).await?;
+        let rpc = tokio::spawn(transport::serve_tcp(
+            listener,
+            server.clone(),
+            "metadata-test-token",
+            async move {
+                let _ = stop_rx.await;
+                Ok(())
+            },
+        ));
+        let meta = transport::connect(&addr.to_string(), "metadata-test-token").await?;
         let sbx_src = || json!({"Sandbox": {"source_sandbox_id": "original"}});
         let import_one = |id: &SnapshotId| {
             let id = id.clone();

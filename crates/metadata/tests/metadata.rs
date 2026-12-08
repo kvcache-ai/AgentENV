@@ -2,12 +2,12 @@ use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex};
 
 use agentenv_domain::{
-    BuildErrorReason, BuildJobTransition, BuildStatus, BuildTarget, ExternalLayer, ImageTag,
-    LayerRef, ManagedLayerRef, PublishedImage, ResourceKind, SandboxResources, Scope,
-    SnapshotAlias, SnapshotConfig, SnapshotId, SnapshotListCursor, SnapshotListFilter,
-    SnapshotManifest, SnapshotPlacement, SnapshotRecord, SnapshotSource, SnapshotVolume, TeamBan,
-    TeamId, TeamRecord, TeamRef, TeamSlug, TeamUpdate, VolumeLeaseOp, VolumeMode, VolumeRecord,
-    VolumeStatus, ADMIN_TEAM_ID,
+    ApiKeyHash, ApiKeyIdentity, BuildErrorReason, BuildJobTransition, BuildStatus, BuildTarget,
+    ExternalLayer, ImageTag, LayerRef, ManagedLayerRef, NewApiKey, PublishedImage, ResourceKind,
+    SandboxResources, Scope, SnapshotAlias, SnapshotConfig, SnapshotId, SnapshotListCursor,
+    SnapshotListFilter, SnapshotManifest, SnapshotPlacement, SnapshotRecord, SnapshotSource,
+    SnapshotVolume, TeamBan, TeamId, TeamRecord, TeamRef, TeamSlug, TeamUpdate, VolumeLeaseOp,
+    VolumeMode, VolumeRecord, VolumeStatus, ADMIN_TEAM_ID,
 };
 use agentenv_metadata::{
     transport, DatabaseConfig, GcStorage, MetaClient, MetaError, MetaServer, SnapshotEntry,
@@ -20,6 +20,7 @@ use sqlx::{ConnectOptions, Connection};
 use uuid::Uuid;
 
 const ADMIN: Scope = Scope::Team(ADMIN_TEAM_ID);
+const RPC_TOKEN: &str = "metadata-test-token-0123456789abcdef";
 
 #[derive(Default)]
 struct RecordingGcStorage {
@@ -253,11 +254,17 @@ async fn exercise_directory(database: &DatabaseConfig) -> Result<()> {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let address = listener.local_addr()?.to_string();
     let (stop, stopped) = tokio::sync::oneshot::channel();
-    let serving = tokio::spawn(transport::serve_tcp(listener, server.clone(), async move {
-        let _ = stopped.await;
-        Ok(())
-    }));
-    let client = transport::connect(&address).await?;
+    let serving = tokio::spawn(transport::serve_tcp(
+        listener,
+        server.clone(),
+        RPC_TOKEN,
+        async move {
+            let _ = stopped.await;
+            Ok(())
+        },
+    ));
+    let client = transport::connect(&address, RPC_TOKEN).await?;
+    assert!(transport::connect(&address, "wrong-token").await.is_err());
     let register = |record: SnapshotRecord| {
         Box::pin(client.register_snapshot(ADMIN_TEAM_ID, record, Vec::new()))
     };
@@ -1136,11 +1143,19 @@ async fn exercise_tenancy_transports(database: &DatabaseConfig) -> Result<()> {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let address = listener.local_addr()?.to_string();
     let (stop, stopped) = tokio::sync::oneshot::channel();
-    let serving = tokio::spawn(transport::serve_tcp(listener, server.clone(), async move {
-        let _ = stopped.await;
-        Ok(())
-    }));
-    Box::pin(exercise_tenancy(&transport::connect(&address).await?)).await?;
+    let serving = tokio::spawn(transport::serve_tcp(
+        listener,
+        server.clone(),
+        RPC_TOKEN,
+        async move {
+            let _ = stopped.await;
+            Ok(())
+        },
+    ));
+    Box::pin(exercise_tenancy(
+        &transport::connect(&address, RPC_TOKEN).await?,
+    ))
+    .await?;
     let _ = stop.send(());
     serving.await??;
     server.close().await;
@@ -1478,7 +1493,38 @@ async fn exercise_tenancy(client: &MetaClient) -> Result<()> {
     );
     assert!(client.get_build_job(Scope::System, job).await?.is_some());
 
-    // Bans are recorded on the team and can be lifted.
+    // API keys resolve to their team, follow bans, and are deleted by their team only.
+    let raw = format!("e2b_{suffix}{}", &suffix[..8]);
+    let key = NewApiKey {
+        id: Uuid::now_v7(),
+        team_id: team_a.id,
+        name: "ci".into(),
+        hash: ApiKeyHash::of(&raw),
+        mask_prefix: raw[4..6].into(),
+        mask_suffix: raw[raw.len() - 4..].into(),
+        value_length: 40,
+    };
+    let issued = client.create_api_key(key.clone()).await?;
+    assert_eq!(client.list_api_keys(team_a.id).await?, [issued]);
+    assert!(client.list_api_keys(team_b.id).await?.is_empty());
+    assert_eq!(
+        client.resolve_api_key(ApiKeyHash::of(&raw)).await?,
+        Some(ApiKeyIdentity {
+            key_id: key.id,
+            team: team_a.team_ref(),
+            team_banned: false,
+        })
+    );
+    assert!(client
+        .resolve_api_key(ApiKeyHash::of("e2b_unknown"))
+        .await?
+        .is_none());
+    client.touch_api_key(key.id, 2_000).await?;
+    client.touch_api_key(key.id, 1_000).await?;
+    assert_eq!(
+        client.list_api_keys(team_a.id).await?[0].last_used_at_unix_ms,
+        Some(2_000)
+    );
     let banned = client
         .update_team(
             team_a.id,
@@ -1493,6 +1539,13 @@ async fn exercise_tenancy(client: &MetaClient) -> Result<()> {
         .context("banned team")?;
     assert!(banned.is_banned);
     assert_eq!(banned.blocked_reason.as_deref(), Some("abuse"));
+    assert!(
+        client
+            .resolve_api_key(ApiKeyHash::of(&raw))
+            .await?
+            .context("banned key")?
+            .team_banned
+    );
     let restored = client
         .update_team(
             team_a.id,
@@ -1507,6 +1560,24 @@ async fn exercise_tenancy(client: &MetaClient) -> Result<()> {
     assert_eq!(restored.blocked_reason, None);
     assert_eq!(restored.name, "Team A2");
     assert_eq!(restored.slug, team_a.slug);
+    assert!(!client.delete_api_key(team_b.id, key.id).await?);
+    assert!(client.delete_api_key(team_a.id, key.id).await?);
+    assert!(client
+        .resolve_api_key(ApiKeyHash::of(&raw))
+        .await?
+        .is_none());
+    assert!(matches!(
+        client
+            .create_api_key(NewApiKey {
+                id: Uuid::now_v7(),
+                team_id: TeamId::new(i64::MAX)?,
+                hash: ApiKeyHash::of(&format!("{raw}-orphan")),
+                ..key
+            })
+            .await,
+        Err(MetaError::InvalidRequest { .. })
+    ));
+
     Ok(())
 }
 

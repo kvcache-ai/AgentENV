@@ -750,17 +750,22 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let server_addr = listener.local_addr()?;
         let (stop, stopped) = tokio::sync::oneshot::channel();
-        let serving = tokio::spawn(transport::serve_tcp(listener, server.clone(), async move {
-            let _ = stopped.await;
-            Ok(())
-        }));
+        let serving = tokio::spawn(transport::serve_tcp(
+            listener,
+            server.clone(),
+            "metadata-test-token",
+            async move {
+                let _ = stopped.await;
+                Ok(())
+            },
+        ));
 
         let drop_promote = Arc::new(AtomicBool::new(false));
         let proxy_addr = spawn_drop_response_proxy(server_addr, Arc::clone(&drop_promote)).await;
         let tcp_node_a = node_manager(
             root.path(),
             "node-a",
-            transport::connect(&proxy_addr.to_string()).await?,
+            transport::connect(&proxy_addr.to_string(), "metadata-test-token").await?,
         );
 
         let local_id = SnapshotId::generate();

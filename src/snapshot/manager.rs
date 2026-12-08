@@ -849,6 +849,7 @@ mod tests {
         let serving = tokio::spawn(transport::serve_tcp(
             server_listener,
             server.clone(),
+            "metadata-test-token",
             async move {
                 let _ = stopped.await;
                 Ok(())
@@ -898,7 +899,7 @@ mod tests {
         });
 
         let manager = SnapshotManager::from_parts(
-            transport::connect(&proxy_addr.to_string()).await?,
+            transport::connect(&proxy_addr.to_string(), "metadata-test-token").await?,
             base_manager.repository(),
             Arc::clone(&base_manager.runtime_resolver),
             None,

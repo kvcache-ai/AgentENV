@@ -2685,12 +2685,13 @@ async fn volume_deletion_publication_and_terminal_cleanup_failures_are_retryable
     let rpc1 = tokio::spawn(transport::serve_tcp(
         listener1,
         server1.clone(),
+        "metadata-test-token",
         async move {
             let _ = stop_rx1.await;
             Ok(())
         },
     ));
-    let meta = transport::connect(&addr.to_string()).await?;
+    let meta = transport::connect(&addr.to_string(), "metadata-test-token").await?;
     let volumes = Arc::new(VolumeManager::open_with_metadata(
         temp.path().join("volumes"),
         repository.clone(),
@@ -2808,6 +2809,7 @@ async fn volume_deletion_publication_and_terminal_cleanup_failures_are_retryable
     let rpc2 = tokio::spawn(transport::serve_tcp(
         listener2,
         server2.clone(),
+        "metadata-test-token",
         async move {
             let _ = stop_rx2.await;
             Ok(())
