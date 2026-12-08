@@ -21,6 +21,7 @@ func TestDiscoveryRetryMarksUnhealthyBeforeConstruction(t *testing.T) {
 		ctx,
 		zap.NewNop(),
 		config.SchedulerDiscoveryKubernetesConfig{},
+		nil,
 		scheduler.NewAtomicNodeRegistry(nil, time.Second),
 		nil,
 		func(serving bool) {
