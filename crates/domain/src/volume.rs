@@ -2,7 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::{impl_str_enum, LayerRef};
+use crate::{impl_str_enum, LayerRef, TeamId};
 
 /// Whether `value` is a valid volume ID, name, or owner component.
 pub fn is_valid_volume_component(value: &str) -> bool {
@@ -44,6 +44,7 @@ impl_str_enum!(VolumeStatus, "volume status" {
 #[serde(rename_all = "camelCase")]
 pub struct VolumeRecord {
     pub id: String,
+    pub team_id: TeamId,
     pub name: String,
     pub mode: VolumeMode,
     pub size_mb: u64,

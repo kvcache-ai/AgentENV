@@ -7,7 +7,7 @@ use std::{
 };
 
 use agentenv_domain::{
-    BuildErrorReason, BuildJobRecord, BuildJobTransition, BuildStatus, BuildTarget,
+    BuildErrorReason, BuildJobRecord, BuildJobTransition, BuildStatus, BuildTarget, Scope,
 };
 use agentenv_http_server::models;
 use anyhow::{ensure, Context, Result};
@@ -460,7 +460,11 @@ impl ApiImpl {
             .await?
             .is_some();
         if !started {
-            let exists = self.meta().get_build_job(id.clone()).await?.is_some();
+            let exists = self
+                .meta()
+                .get_build_job(Scope::DEFAULT_TEAM, id.clone())
+                .await?
+                .is_some();
             return Err(if exists {
                 ApiError::conflict("build has already started")
             } else {

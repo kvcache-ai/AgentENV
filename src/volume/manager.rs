@@ -3,7 +3,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use agentenv_domain::{
-    is_valid_volume_component, VolumeLeaseOp, VolumeMode, VolumeRecord, VolumeStatus,
+    is_valid_volume_component, Scope, VolumeLeaseOp, VolumeMode, VolumeRecord, VolumeStatus,
+    DEFAULT_TEAM_ID,
 };
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use tracing::{debug, info, warn};
@@ -116,7 +117,7 @@ impl VolumeManager {
             if self.backings.is_creating(&volume_id) {
                 continue;
             }
-            match self.meta.get_volume(volume_id.clone()).await {
+            match self.meta.get_volume_by_id(volume_id.clone()).await {
                 Ok(Some(_)) => continue,
                 Err(error) => {
                     warn!(
@@ -186,7 +187,7 @@ impl VolumeManager {
     pub async fn get(&self, reference: &str) -> Result<VolumeRecord, VolumeError> {
         let record = self
             .meta
-            .get_volume(reference.to_owned())
+            .get_volume(Scope::DEFAULT_TEAM, reference.to_owned())
             .await
             .map_err(meta_error)?
             .ok_or_else(|| VolumeError::NotFound(reference.to_owned()))?;
@@ -206,7 +207,7 @@ impl VolumeManager {
         let limit = u32::try_from(limit).unwrap_or(u32::MAX);
         let (records, next_volume_id) = self
             .meta
-            .list_volumes(after_volume_id, limit)
+            .list_volumes(Scope::DEFAULT_TEAM, after_volume_id, limit)
             .await
             .map_err(meta_error)?;
         for record in &records {
@@ -300,6 +301,7 @@ impl VolumeManager {
     ) -> Result<VolumeRecord, VolumeError> {
         let record = VolumeRecord {
             id: id.to_owned(),
+            team_id: source.team_id,
             name,
             mode: VolumeMode::ReadOnly,
             size_mb: source.size_mb,
@@ -422,6 +424,7 @@ impl VolumeManager {
 
         let mut record = VolumeRecord {
             id,
+            team_id: DEFAULT_TEAM_ID,
             name,
             mode,
             size_mb,
@@ -510,7 +513,7 @@ impl VolumeManager {
         debug!(%reference, "deleting volume");
         let Some(volume_id) = self
             .meta
-            .delete_volume(reference.to_owned())
+            .delete_volume(Scope::DEFAULT_TEAM, reference.to_owned())
             .await
             .map_err(meta_error)?
         else {
@@ -563,6 +566,7 @@ impl VolumeManager {
         };
         let record = VolumeRecord {
             id: format!("vol_{}", Uuid::now_v7().simple()),
+            team_id: DEFAULT_TEAM_ID,
             name,
             mode,
             size_mb,
@@ -627,6 +631,7 @@ impl VolumeManager {
         let record = self
             .meta
             .update_volume_lease(
+                Scope::DEFAULT_TEAM,
                 reference.to_owned(),
                 VolumeLeaseOp::Acquire {
                     owner: owner.to_owned(),
@@ -642,12 +647,7 @@ impl VolumeManager {
     pub async fn release_for(&self, owner: &str, volume_ids: &[String]) -> Result<(), VolumeError> {
         for volume_id in volume_ids {
             self.meta
-                .update_volume_lease(
-                    volume_id.clone(),
-                    VolumeLeaseOp::Release {
-                        owner: owner.to_owned(),
-                    },
-                )
+                .release_volume_lease(volume_id.clone(), owner.to_owned())
                 .await
                 .map_err(meta_error)?;
             debug!(volume_id = %volume_id, %owner, "volume reservation released");
