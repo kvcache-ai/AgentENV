@@ -17,8 +17,8 @@ pub use persistence::{
 pub use proxy::{ProxyLookupResult, ProxyTarget};
 pub use service::Orchestrator;
 pub use store::{
-    InMemoryMetadataStore, MetadataStore, NewTimeout, SandboxEvictionAction, SandboxListFilter,
-    SandboxMetadata, SandboxTimeoutAction,
+    InMemoryMetadataStore, MetadataStore, NewTimeout, SandboxListFilter, SandboxMetadata,
+    SandboxTimeoutAction,
 };
 pub use types::{
     CreateSandboxRequest, SandboxForkChildSpec, SandboxLaunchSource, SandboxLifecycleEvent,

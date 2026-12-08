@@ -119,7 +119,6 @@ fn make_orchestrator_without_background_with_factory_and_persister<
         sandbox_metrics: Mutex::new(SandboxMetrics::default()),
         sandbox_event_tx,
         default_sandbox_timeout: Duration::from_secs(15),
-        idle_auto_pause_timeout: None,
         is_shutting_down: std::sync::atomic::AtomicBool::new(false),
         shutdown_tx: tokio::sync::watch::channel(false).0,
         shutdown_outcome: tokio::sync::OnceCell::new(),
@@ -6904,88 +6903,19 @@ async fn restore_paused_sandbox_fails_on_backend_pin_error_but_allows_unavailabl
     Ok(())
 }
 
-fn make_orchestrator_without_background_with_idle_timeout(
-    idle_auto_pause_timeout: Option<Duration>,
-) -> Arc<TestOrchestrator> {
-    let (sandbox_event_tx, _sandbox_event_rx) =
-        tokio::sync::broadcast::channel(SANDBOX_EVENT_CHANNEL_CAPACITY);
-    Arc::new(Orchestrator {
-        store: InMemoryMetadataStore::new(),
-        factory: MockBackendFactory::new(),
-        persister: DisabledSandboxPersister::default(),
-        sandboxes: RwLock::new(HashMap::new()),
-        template_build_ids: RwLock::new(HashSet::new()),
-        deletions: tokio::sync::Mutex::new(HashMap::new()),
-        proxy_routes: RwLock::new(ProxyRouteTable::default()),
-        next_proxy_route_version: AtomicU64::new(1),
-        counters: Default::default(),
-        sandbox_metrics: Mutex::new(SandboxMetrics::default()),
-        sandbox_event_tx,
-        default_sandbox_timeout: Duration::from_secs(15),
-        idle_auto_pause_timeout,
-        is_shutting_down: std::sync::atomic::AtomicBool::new(false),
-        shutdown_tx: tokio::sync::watch::channel(false).0,
-        shutdown_outcome: tokio::sync::OnceCell::new(),
-        image_refs: test_runtime_image_refs(),
-        access_tokens: SandboxAccessTokenGenerator::new("orchestrator-test-seed").unwrap(),
-        volume_manager: None,
-        snapshot_pinner: None,
-    })
-}
-
 #[tokio::test]
-async fn idle_auto_pause_pauses_running_sandbox_even_with_delete_ttl() -> Result<()> {
+async fn command_activity_refreshes_running_sandbox_ttl_and_prevents_eviction() -> Result<()> {
     setup();
-    let orchestrator =
-        make_orchestrator_without_background_with_idle_timeout(Some(Duration::from_secs(50)));
-    let mut request = create_request(Some(600), &[]);
-    request.timeout_action = SandboxTimeoutAction::Delete;
-    let created = orchestrator.create_sandbox(request).await?;
-    assert!(created.idle_auto_pause_deadline.is_some());
-
-    // Simulate 50s elapsing without any new command while the 600s delete TTL is still active.
-    orchestrator
-        .store
-        .update_if_state(&created.id, &[SandboxState::Running], |metadata| {
-            metadata.idle_auto_pause_deadline =
-                SystemTime::now().checked_sub(Duration::from_secs(1));
-        })
-        .await?;
-
-    let evicted = orchestrator.evict_expired_sandboxes().await?;
-    assert_eq!(evicted, vec![created.id]);
-
-    let paused = orchestrator
-        .get_sandbox(&created.id)
-        .await?
-        .expect("idle-paused sandbox should remain paused instead of deleted");
-    assert_eq!(paused.state, SandboxState::Paused);
-    assert_eq!(paused.idle_auto_pause_deadline, None);
-
-    // Resuming restarts the idle auto-pause deadline.
-    let resumed = orchestrator
-        .resume_sandbox(created.id, NewTimeout::Set(Duration::from_secs(600)))
-        .await?;
-    assert_eq!(resumed.state, SandboxState::Running);
-    assert!(resumed.idle_auto_pause_deadline.is_some());
-    Ok(())
-}
-
-#[tokio::test]
-async fn command_activity_resets_idle_auto_pause_deadline() -> Result<()> {
-    setup();
-    let orchestrator =
-        make_orchestrator_without_background_with_idle_timeout(Some(Duration::from_secs(50)));
+    let orchestrator = make_orchestrator_without_background(InMemoryMetadataStore::new());
     let created = orchestrator
-        .create_sandbox(create_request(Some(600), &[]))
+        .create_sandbox(create_request(Some(50), &[]))
         .await?;
 
-    // Move the idle deadline into the past, then dispatch a new command.
+    // Move expires_at into the past, then dispatch a new command.
     orchestrator
         .store
         .update_if_state(&created.id, &[SandboxState::Running], |metadata| {
-            metadata.idle_auto_pause_deadline =
-                SystemTime::now().checked_sub(Duration::from_secs(1));
+            metadata.expires_at = SystemTime::now().checked_sub(Duration::from_secs(1));
         })
         .await?;
 
@@ -6996,30 +6926,109 @@ async fn command_activity_resets_idle_auto_pause_deadline() -> Result<()> {
         .await?
         .expect("sandbox should still exist");
     let remaining = refreshed
-        .idle_auto_pause_deadline
-        .expect("idle deadline should be set")
+        .expires_at
+        .expect("expires_at should remain set")
         .duration_since(SystemTime::now())
         .unwrap_or_default();
     assert!(
         remaining >= Duration::from_secs(45),
-        "new command should reset idle deadline close to 50s, got {remaining:?}"
+        "new command should reset expires_at close to 50s, got {remaining:?}"
     );
+    assert!(orchestrator.evict_expired_sandboxes().await?.is_empty());
 
-    let evicted = orchestrator.evict_expired_sandboxes().await?;
-    assert!(evicted.is_empty());
+    // Without further command activity, expiring the TTL pauses the sandbox.
+    orchestrator
+        .store
+        .update_if_state(&created.id, &[SandboxState::Running], |metadata| {
+            metadata.expires_at = SystemTime::now().checked_sub(Duration::from_secs(1));
+        })
+        .await?;
+    assert_eq!(
+        orchestrator.evict_expired_sandboxes().await?,
+        vec![created.id]
+    );
+    let paused = orchestrator
+        .get_sandbox(&created.id)
+        .await?
+        .expect("expired sandbox with default Pause action should remain paused");
+    assert_eq!(paused.state, SandboxState::Paused);
     Ok(())
 }
 
 #[tokio::test]
-async fn idle_auto_pause_does_not_apply_to_template_builder() -> Result<()> {
+async fn command_activity_does_not_shorten_longer_deadline() -> Result<()> {
     setup();
-    let orchestrator =
-        make_orchestrator_without_background_with_idle_timeout(Some(Duration::from_secs(50)));
+    let orchestrator = make_orchestrator_without_background(InMemoryMetadataStore::new());
+    let created = orchestrator
+        .create_sandbox(create_request(Some(50), &[]))
+        .await?;
+
+    orchestrator
+        .store
+        .update_if_state(&created.id, &[SandboxState::Running], |metadata| {
+            metadata.expires_at = SystemTime::now().checked_add(Duration::from_secs(300));
+        })
+        .await?;
+
+    orchestrator.record_command_activity(&created.id).await;
+
+    let refreshed = orchestrator
+        .get_sandbox(&created.id)
+        .await?
+        .expect("sandbox should still exist");
+    let remaining = refreshed
+        .expires_at
+        .expect("expires_at should remain set")
+        .duration_since(SystemTime::now())
+        .unwrap_or_default();
+    assert!(
+        remaining >= Duration::from_secs(290),
+        "command activity should not shorten an existing longer deadline, got {remaining:?}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn command_activity_skips_template_builder_and_non_expiring_sandboxes() -> Result<()> {
+    setup();
+    let orchestrator = make_orchestrator_without_background(InMemoryMetadataStore::new());
+
     let builder_id = SandboxId::new();
     let builder = orchestrator
-        .create_template_builder(builder_id, create_request(Some(600), &[]))
+        .create_template_builder(builder_id, create_request(Some(50), &[]))
         .await?;
-    assert_eq!(builder.idle_auto_pause_timeout, None);
-    assert_eq!(builder.idle_auto_pause_deadline, None);
+    let past_deadline = SystemTime::now().checked_sub(Duration::from_secs(1));
+    orchestrator
+        .store
+        .update_if_state(&builder.id, &[SandboxState::Running], |metadata| {
+            metadata.expires_at = past_deadline;
+        })
+        .await?;
+
+    orchestrator.record_command_activity(&builder.id).await;
+    let builder_after = orchestrator
+        .get_sandbox(&builder.id)
+        .await?
+        .expect("template builder should still exist");
+    assert_eq!(builder_after.expires_at, past_deadline);
+
+    let non_expiring = orchestrator
+        .create_sandbox(create_request(Some(50), &[]))
+        .await?;
+    orchestrator
+        .store
+        .update_if_state(&non_expiring.id, &[SandboxState::Running], |metadata| {
+            metadata.timeout = None;
+            metadata.expires_at = None;
+        })
+        .await?;
+
+    orchestrator.record_command_activity(&non_expiring.id).await;
+    let non_expiring_after = orchestrator
+        .get_sandbox(&non_expiring.id)
+        .await?
+        .expect("sandbox should still exist");
+    assert_eq!(non_expiring_after.timeout, None);
+    assert_eq!(non_expiring_after.expires_at, None);
     Ok(())
 }
