@@ -23,7 +23,7 @@ AgentENV (AENV) is a platform for running agent environments at scale, powering 
 
 ---
 
-## 🚀 Why AgentENV
+## Why AgentENV
 
 - **Scale across diverse environments**: AENV runs massive numbers of Firecracker environments across machines, loading diverse OCI-compatible images on demand via [overlaybd](https://containerd.github.io/overlaybd/#/) and scaling to [1.5 million images in production](https://github.com/MoonshotAI/Kimi-K3/blob/main/k3_tech_report.pdf). Local disk acts as a bounded cache, retaining hot data and evicting cold, so the aggregate image and snapshot footprint can exceed local disk capacity by several orders of magnitude while startup stays fast cluster-wide, without pre-warming every host.
 - **Make idle environments inexpensive**: Snapshot-backed environments boot or resume in under 50 ms and pause in under 100 ms. Idle environments can quickly release CPU and memory, then return when new work arrives.
@@ -32,7 +32,7 @@ AgentENV (AENV) is a platform for running agent environments at scale, powering 
 
 ---
 
-## 📋 Prerequisites
+## Prerequisites
 
 - **Linux kernel 6.8+** 
 - `/dev/kvm` access for Firecracker microVM execution
@@ -41,7 +41,7 @@ If your server does not support standard KVM, see the [PVM deployment guide](htt
 
 ---
 
-## ⚡ Quick Start (Single Node)
+## Quick Start (Single Node)
 
 > [!WARNING]
 > AgentENV authenticates API requests but does not encrypt traffic. Do not send
@@ -111,14 +111,14 @@ aenv start ubuntu            # starts a sandbox and attaches an interactive shel
 
 ---
 
-## 🗂 Deployment
+## Deployment
 
 For Docker Compose / Kubernetes cluster deployment and build-from-source instructions,
 see 📖 [Deployment](https://kvcache-ai.github.io/AgentENV/latest/deployment/manual-compile.html).
 
 ---
 
-## 🔌 E2B compatibility
+## E2B compatibility
 
 AgentENV exposes an E2B-compatible HTTP API. Point `E2B_API_URL` at your
 server and use the standard E2B Python / TypeScript SDK without any code
@@ -127,7 +127,7 @@ for setup details.
 
 ---
 
-## 🛠 aenv CLI reference
+## aenv CLI reference
 
 ```bash
 # Templates
@@ -159,7 +159,7 @@ outputs a table on TTY and JSON when piped; override with `--output table|json`.
 
 ---
 
-## 🔄 Upgrading from v0.2.x
+## Upgrading from v0.2.x
 
 `v0.3.0` moves catalog metadata to SQL and requires a one-time offline migration before upgrading existing `v0.2.x` deployments — see 📖 [Snapshot Metadata & Upgrade Guide](docs/src/deployment/snapshot-metadata.md#schema-migrations-vs-legacy-repository-import). Default installs and `:latest` image tags stay on the latest stable release; pass `AENV_VERSION=<tag>` or pull `:<tag>` to install a prerelease.
 
