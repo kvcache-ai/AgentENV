@@ -45,6 +45,7 @@ These variables are consumed by the repository's Docker Compose and Kubernetes h
 | `AENV_FIRECRACKER_WORK_DIR` | `$AENV_HOME/firecracker-work` | Override the parent directory for per-sandbox Firecracker work directories. |
 | `AENV_FIRECRACKER_SERIAL_DIR` | `$AENV_HOME/logs/serial` | Override the directory for persistent Firecracker serial output. Files are grouped under `{serial_dir}/{sandbox_id}/`. |
 | `AENV_PERSISTED_SANDBOX_STORE_PATH` | `$AENV_HOME/sandboxes` | Override the directory where paused sandbox state is persisted across server restarts. |
+| `AENV_IDLE_AUTO_PAUSE_SECS` | `50` | Override `[orchestrator].idle_auto_pause_secs`: seconds without a new command before a running sandbox is automatically paused (`0` disables). |
 
 ## E2B SDK / CLI
 

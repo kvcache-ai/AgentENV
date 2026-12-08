@@ -822,6 +822,10 @@ pub struct OrchestratorConfig {
     pub default_sandbox_timeout_secs: u64,
     #[config(default = 300u64)]
     pub auto_resume_min_sandbox_timeout_secs: u64,
+    /// Seconds without a new command before a running sandbox is automatically
+    /// paused. Set to 0 to disable idle auto-pause.
+    #[config(default = 50u64, env = "AENV_IDLE_AUTO_PAUSE_SECS")]
+    pub idle_auto_pause_secs: u64,
     #[config(
         default = "$AENV_HOME/sandboxes",
         env = "AENV_PERSISTED_SANDBOX_STORE_PATH",

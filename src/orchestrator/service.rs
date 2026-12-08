@@ -113,6 +113,7 @@ pub struct Orchestrator<
     sandbox_metrics: Mutex<SandboxMetrics>,
     sandbox_event_tx: broadcast::Sender<SandboxLifecycleEvent>,
     default_sandbox_timeout: Duration,
+    idle_auto_pause_timeout: Option<Duration>,
     is_shutting_down: std::sync::atomic::AtomicBool,
     shutdown_tx: watch::Sender<bool>,
     shutdown_outcome: OnceCell<ShutdownOutcome>,
@@ -263,6 +264,8 @@ where
             sandbox_metrics: Mutex::new(SandboxMetrics::default()),
             sandbox_event_tx,
             default_sandbox_timeout: Duration::from_secs(config.default_sandbox_timeout_secs),
+            idle_auto_pause_timeout: (config.idle_auto_pause_secs > 0)
+                .then(|| Duration::from_secs(config.idle_auto_pause_secs)),
             is_shutting_down: std::sync::atomic::AtomicBool::new(false),
             shutdown_tx,
             shutdown_outcome: OnceCell::new(),
@@ -872,6 +875,7 @@ where
             metadata.paused_state = None;
             metadata.volume_mounts = child.volume_mounts;
             metadata.update_timeout(new_timeout);
+            metadata.set_idle_auto_pause(self.idle_auto_pause_timeout, now);
 
             let proxy_target = match Self::proxy_target_from_sandbox(backend.as_ref()) {
                 Ok(proxy_target) => proxy_target,
@@ -1371,12 +1375,13 @@ where
         sandbox_id: SandboxId,
         cutoff: SystemTime,
         expected_state: SandboxState,
+        expected_action: SandboxEvictionAction,
         claimed_state: SandboxState,
     ) -> Result<bool> {
         match self
             .store
             .update_if_state(&sandbox_id, &[expected_state], |metadata| {
-                if metadata.is_expired(cutoff) {
+                if metadata.eviction_action(cutoff) == Some(expected_action) {
                     metadata.state = claimed_state;
                 }
             })
@@ -1386,6 +1391,7 @@ where
             Ok(update) => {
                 debug!(
                     expires_at = ?update.current.expires_at,
+                    idle_auto_pause_deadline = ?update.current.idle_auto_pause_deadline,
                     ?cutoff,
                     "skipping auto-eviction because sandbox expiry was updated"
                 );
@@ -1782,6 +1788,7 @@ where
                 .ok_or(OrchestratorError::SandboxNotFound(sandbox_id))?;
             metadata.state = SandboxState::Paused;
             metadata.paused_state = Some(paused_state.clone());
+            metadata.clear_idle_auto_pause_deadline();
             metadata.start_paused_retention(SystemTime::now());
             metadata
         };
@@ -2467,7 +2474,39 @@ where
         }
     }
 
-    /// Automatically pauses or stops sandboxes whose timeout has expired.
+    /// Resets the idle auto-pause deadline for a running sandbox when a new
+    /// command is dispatched to it.
+    pub async fn record_command_activity(&self, sandbox_id: &SandboxId) {
+        if self.idle_auto_pause_timeout.is_none() {
+            return;
+        }
+        let now = SystemTime::now();
+        match self
+            .store
+            .update_if_state(sandbox_id, &[SandboxState::Running], |metadata| {
+                metadata.reset_idle_auto_pause_deadline(now);
+            })
+            .await
+        {
+            Ok(update) => {
+                debug!(
+                    sandbox_id = %sandbox_id,
+                    idle_auto_pause_deadline = ?update.current.idle_auto_pause_deadline,
+                    "reset sandbox idle auto-pause deadline on new command"
+                );
+            }
+            Err(StoreError::StateConflict { .. } | StoreError::SandboxNotFound { .. }) => {}
+            Err(err) => {
+                warn!(
+                    sandbox_id = %sandbox_id,
+                    error = %err,
+                    "failed to update sandbox idle auto-pause deadline"
+                );
+            }
+        }
+    }
+
+    /// Automatically pauses or stops sandboxes whose timeout or idle deadline has expired.
     async fn evict_expired_sandboxes(self: &Arc<Self>) -> Result<Vec<SandboxId>> {
         if self.is_shutting_down() {
             debug!("skipping auto-evict because orchestrator is shutting down");
@@ -2479,28 +2518,35 @@ where
         let mut evicted_ids = Vec::new();
 
         for metadata in expired {
-            let claimed_state = match (metadata.state, metadata.timeout_action) {
-                (SandboxState::Running, SandboxTimeoutAction::Pause) => SandboxState::Pausing,
-                (SandboxState::Running, SandboxTimeoutAction::Delete)
-                | (SandboxState::Paused, _) => SandboxState::Killing,
-                _ => continue,
+            let Some(eviction_action) = metadata.eviction_action(eviction_cutoff) else {
+                continue;
+            };
+            let claimed_state = match eviction_action {
+                SandboxEvictionAction::Pause => SandboxState::Pausing,
+                SandboxEvictionAction::Delete => SandboxState::Killing,
             };
             // Use the same operation lock as explicit deletion before claiming Killing.
             let deletion = self.deletion_progress(metadata.id).await;
             let mut progress = deletion.lock_owned().await;
             let result = match self
-                .claim_expired_sandbox(metadata.id, eviction_cutoff, metadata.state, claimed_state)
+                .claim_expired_sandbox(
+                    metadata.id,
+                    eviction_cutoff,
+                    metadata.state,
+                    eviction_action,
+                    claimed_state,
+                )
                 .await
             {
                 Ok(true) => {
                     let this = Arc::clone(self);
                     let sandbox_id = metadata.id;
-                    let action = metadata.timeout_action;
+                    let action = eviction_action;
                     let previous_state = metadata.state;
                     let eviction = self.run_cancellation_safe("auto_evict", sandbox_id, async move {
-                        let result = match claimed_state {
-                            SandboxState::Pausing => this.pause_sandbox_impl(sandbox_id).await,
-                            _ => {
+                        let result = match action {
+                            SandboxEvictionAction::Pause => this.pause_sandbox_impl(sandbox_id).await,
+                            SandboxEvictionAction::Delete => {
                                 this.delete_sandbox_impl(sandbox_id, previous_state, &mut progress)
                                     .await
                             }
@@ -2527,7 +2573,7 @@ where
                 Ok(false) => continue,
                 Err(err) => warn!(
                     sandbox_id = %metadata.id,
-                    action = ?metadata.timeout_action,
+                    action = ?eviction_action,
                     error = ?err,
                     "failed to auto-evict expired sandbox"
                 ),
@@ -2781,6 +2827,8 @@ where
                 warn!(error = %format_args!("{err:#}"), "failed to delete persisted sandbox paused state after resume");
             }
         }
+        let idle_auto_pause_timeout = self.idle_auto_pause_timeout;
+        let now = SystemTime::now();
         let final_metadata = match self
             .store
             .update_if_state(
@@ -2794,6 +2842,7 @@ where
                         metadata.paused_state = None;
                     }
                     metadata.update_timeout(launch_timeout);
+                    metadata.set_idle_auto_pause(idle_auto_pause_timeout, now);
                 },
             )
             .await

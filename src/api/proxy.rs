@@ -54,6 +54,7 @@ type UpstreamWebSocket = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
 
 struct ResolvedProxyRequest {
     sandbox_id: SandboxId,
+    target_port: u16,
     upstream_uri: Uri,
     original_host: Option<HeaderValue>,
 }
@@ -81,6 +82,7 @@ enum ProxyRequestError {
 }
 
 const PROXY_ROUTE: &str = "/proxy";
+const ENVD_PROCESS_START_PATH: &str = "/process.Process/Start";
 const ENVD_STREAM_INPUT_PATH: &str = "/process.Process/StreamInput";
 /// Header carrying the target sandbox chosen by the client.
 const SANDBOX_ID_HEADER: &str = "x-agentenv-sandbox-id";
@@ -435,6 +437,7 @@ async fn proxy_http_request(
 ) -> Response<Body> {
     let ResolvedProxyRequest {
         sandbox_id,
+        target_port,
         upstream_uri,
         original_host,
     } = resolved;
@@ -463,6 +466,12 @@ async fn proxy_http_request(
 
     let upstream_method = parts.method.clone();
     let upstream_uri_for_log = upstream_uri.clone();
+    if is_envd_process_start_request(&upstream_method, upstream_uri_for_log.path(), target_port) {
+        api_impl
+            .orchestrator()
+            .record_command_activity(&sandbox_id)
+            .await;
+    }
     let is_stream_input =
         is_envd_stream_input_request(&upstream_method, upstream_uri_for_log.path());
     if is_stream_input {
@@ -662,6 +671,24 @@ where
     }
 }
 
+fn is_envd_process_start_request(method: &Method, path: &str, target_port: u16) -> bool {
+    is_envd_process_start_request_for_port(
+        method,
+        path,
+        target_port,
+        ConfigManager::global_config().tools.control_plane_port,
+    )
+}
+
+fn is_envd_process_start_request_for_port(
+    method: &Method,
+    path: &str,
+    target_port: u16,
+    envd_port: u16,
+) -> bool {
+    *method == Method::POST && path == ENVD_PROCESS_START_PATH && target_port == envd_port
+}
+
 fn is_envd_stream_input_request(method: &Method, path: &str) -> bool {
     *method == Method::POST && path == ENVD_STREAM_INPUT_PATH
 }
@@ -708,6 +735,7 @@ async fn proxy_websocket_request(
 
     let ResolvedProxyRequest {
         sandbox_id,
+        target_port: _,
         upstream_uri,
         original_host,
     } = resolved;
@@ -880,6 +908,7 @@ async fn resolve_proxy_request(
 
     Ok(ResolvedProxyRequest {
         sandbox_id,
+        target_port,
         upstream_uri,
         original_host: parts.headers.get(header::HOST).cloned(),
     })
@@ -3617,5 +3646,52 @@ mod tests {
             response.body().as_deref(),
             Some(b"upstream denied websocket".as_slice())
         );
+    }
+
+    #[test]
+    fn envd_process_start_detection_only_matches_new_commands_on_envd_port() {
+        let envd_port = 49983;
+        assert!(is_envd_process_start_request_for_port(
+            &Method::POST,
+            "/process.Process/Start",
+            envd_port,
+            envd_port,
+        ));
+        assert!(!is_envd_process_start_request_for_port(
+            &Method::GET,
+            "/process.Process/Start",
+            envd_port,
+            envd_port,
+        ));
+        assert!(!is_envd_process_start_request_for_port(
+            &Method::POST,
+            "/process.Process/Start",
+            8080,
+            envd_port,
+        ));
+        assert!(!is_envd_process_start_request_for_port(
+            &Method::POST,
+            "/process.Process/List",
+            envd_port,
+            envd_port,
+        ));
+        assert!(!is_envd_process_start_request_for_port(
+            &Method::POST,
+            "/process.Process/StreamInput",
+            envd_port,
+            envd_port,
+        ));
+        assert!(!is_envd_process_start_request_for_port(
+            &Method::POST,
+            "/process.Process/SendInput",
+            envd_port,
+            envd_port,
+        ));
+        assert!(!is_envd_process_start_request_for_port(
+            &Method::POST,
+            "/filesystem.Filesystem/Stat",
+            envd_port,
+            envd_port,
+        ));
     }
 }
