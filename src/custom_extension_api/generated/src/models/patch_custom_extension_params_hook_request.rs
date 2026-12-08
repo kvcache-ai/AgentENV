@@ -15,6 +15,9 @@ use serde::{Deserialize, Serialize};
 pub struct PatchCustomExtensionParamsHookRequest {
     #[serde(rename = "sandboxId")]
     pub sandbox_id: String,
+    /// ID of the team that owns the sandbox.
+    #[serde(rename = "teamId")]
+    pub team_id: String,
     /// Opaque JSON patch document passed through verbatim from the user's PATCH request. Its semantics are defined entirely by the extension.
     #[serde(rename = "patch", deserialize_with = "Option::deserialize")]
     pub patch: Option<serde_json::Value>,
@@ -26,10 +29,12 @@ pub struct PatchCustomExtensionParamsHookRequest {
 impl PatchCustomExtensionParamsHookRequest {
     pub fn new(
         sandbox_id: String,
+        team_id: String,
         patch: Option<serde_json::Value>,
     ) -> PatchCustomExtensionParamsHookRequest {
         PatchCustomExtensionParamsHookRequest {
             sandbox_id,
+            team_id,
             patch,
             metadata: None,
         }

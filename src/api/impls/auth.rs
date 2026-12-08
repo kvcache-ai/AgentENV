@@ -191,7 +191,10 @@ pub(in crate::api) async fn authorize_control_plane(
             .get_sandbox(&id)
             .await
             .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-        if metadata.is_some_and(|metadata| metadata.template_builder) {
+        // Another team's sandbox is indistinguishable from a missing one,
+        // so sandbox IDs cannot be enumerated across teams.
+        let team = claims.team.id;
+        if metadata.is_some_and(|found| found.template_builder || found.team_id != team) {
             return Err(StatusCode::NOT_FOUND);
         }
     }

@@ -21,7 +21,7 @@ use crate::repository::RepositoryError;
 use crate::sandbox::{normalize_mount_path, CustomExtensionParams, ExtraDrive, ExtraDriveKind};
 use crate::sandbox::{BaseSandboxNetworkPolicy, SandboxNetworkEgressPolicy, SandboxNetworkPolicy};
 use crate::snapshot::{SnapshotAlias, SnapshotId, SnapshotSource, SnapshotVolume};
-use crate::types::{ImageConfigs, SandboxId, SandboxResources};
+use crate::types::{ImageConfigs, SandboxId, SandboxResources, TeamId};
 use crate::volume::{VolumeManager, VolumeMode};
 use agentenv_http_server::apis::sandboxes::*;
 use agentenv_http_server::models;
@@ -795,6 +795,7 @@ impl ApiImpl {
     /// added at launch and are only accepted by the v2 endpoint.
     async fn create_sandbox_from_snapshot(
         &self,
+        team_id: TeamId,
         body: &models::NewSandbox,
         attached_drives: Option<&[models::AttachedDrive]>,
     ) -> Result<SandboxesPostResponse, ()> {
@@ -993,6 +994,7 @@ impl ApiImpl {
                 extra_drives.extend(volume_drives);
 
                 let request = CreateSandboxRequest {
+                    team_id,
                     source: SandboxLaunchSource::Snapshot(Box::new(snapshot)),
                     extra_drives,
                     extra_drives_in_snapshot,
@@ -1060,9 +1062,10 @@ impl Sandboxes<()> for ApiImpl {
         _method: &Method,
         _host: &Host,
         _cookies: &CookieJar,
-        _claims: &Self::Claims,
+        claims: &Self::Claims,
         body: &models::NewColdSandbox,
     ) -> Result<SandboxesColdPostResponse, ()> {
+        let team_id = claims.team.id;
         let image_resolver = self.image_resolver();
         let timer = SandboxStageTimer::new("create_cold");
         // TODO: Move cold-start image resolution into an async create operation
@@ -1204,6 +1207,7 @@ impl Sandboxes<()> for ApiImpl {
                 extra_drives.extend(volume_drives);
 
                 let request = CreateSandboxRequest {
+                    team_id,
                     source: SandboxLaunchSource::Image {
                         image_ref: resolved_rootfs.image_ref,
                         build_spec: Box::new(crate::sandbox::FreshSandboxBuildSpec {
@@ -1288,11 +1292,11 @@ impl Sandboxes<()> for ApiImpl {
         _method: &Method,
         _host: &Host,
         _cookies: &CookieJar,
-        _claims: &Self::Claims,
+        claims: &Self::Claims,
         query: &models::SandboxesMetricsGetQueryParams,
     ) -> Result<SandboxesMetricsGetResponse, ()> {
         use SandboxesMetricsGetResponse::*;
-        let ids = match parse_metrics_ids(&query.sandbox_ids) {
+        let mut ids = match parse_metrics_ids(&query.sandbox_ids) {
             Ok(ids) => ids,
             Err(message) => {
                 return Ok(Status400_BadRequest(
@@ -1300,6 +1304,24 @@ impl Sandboxes<()> for ApiImpl {
                 ));
             }
         };
+        // Report only the caller's own sandboxes among the requested IDs.
+        let mut owned = Vec::with_capacity(ids.len());
+        for id in ids.drain(..) {
+            match self.orchestrator.get_sandbox(&id).await {
+                Ok(Some(metadata))
+                    if metadata.team_id == claims.team.id && !metadata.template_builder =>
+                {
+                    owned.push(id);
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    return Ok(Status500_ServerError(
+                        ApiError::from(error).into_server_error_model(),
+                    ));
+                }
+            }
+        }
+        let ids = owned;
         match self.orchestrator.latest_sandbox_metrics(&ids).await {
             Ok(samples) => Ok(
                 Status200_SuccessfullyReturnedAllRunningSandboxesWithMetrics(
@@ -1415,12 +1437,13 @@ impl Sandboxes<()> for ApiImpl {
         _method: &Method,
         _host: &Host,
         _cookies: &CookieJar,
-        _claims: &Self::Claims,
+        claims: &Self::Claims,
         query_params: &models::SandboxesGetQueryParams,
     ) -> Result<SandboxesGetResponse, ()> {
         let filter = SandboxListFilter {
             states: Some(vec![SandboxState::Running]),
             user_metadata: parse_metadata_filter(&query_params.metadata),
+            team_id: Some(claims.team.id),
             ..SandboxListFilter::matches_all()
         };
 
@@ -1443,10 +1466,11 @@ impl Sandboxes<()> for ApiImpl {
         _method: &Method,
         _host: &Host,
         _cookies: &CookieJar,
-        _claims: &Self::Claims,
+        claims: &Self::Claims,
         body: &models::NewSandbox,
     ) -> Result<SandboxesPostResponse, ()> {
-        self.create_sandbox_from_snapshot(body, None).await
+        self.create_sandbox_from_snapshot(claims.team.id, body, None)
+            .await
     }
 
     async fn v2_sandboxes_post(
@@ -1454,7 +1478,7 @@ impl Sandboxes<()> for ApiImpl {
         _method: &Method,
         _host: &Host,
         _cookies: &CookieJar,
-        _claims: &Self::Claims,
+        claims: &Self::Claims,
         body: &models::NewSandboxV2,
     ) -> Result<V2SandboxesPostResponse, ()> {
         let attached_drives = body.attached_drives.as_deref();
@@ -1475,7 +1499,7 @@ impl Sandboxes<()> for ApiImpl {
         };
         Ok(
             match self
-                .create_sandbox_from_snapshot(&body, attached_drives)
+                .create_sandbox_from_snapshot(claims.team.id, &body, attached_drives)
                 .await?
             {
                 SandboxesPostResponse::Status201_TheSandboxWasCreatedSuccessfully {
@@ -2472,7 +2496,7 @@ impl Sandboxes<()> for ApiImpl {
         _method: &Method,
         _host: &Host,
         _cookies: &CookieJar,
-        _claims: &Self::Claims,
+        claims: &Self::Claims,
         query_params: &models::V2SandboxesGetQueryParams,
     ) -> Result<V2SandboxesGetResponse, ()> {
         let states = if query_params.state.len() == 1 {
@@ -2493,6 +2517,7 @@ impl Sandboxes<()> for ApiImpl {
             user_metadata: parse_metadata_filter(&query_params.metadata),
             started_after: query_params.started_after.map(SystemTime::from),
             template: query_params.template.clone(),
+            team_id: Some(claims.team.id),
         };
 
         let cursor = match query_params.next_token.as_deref() {

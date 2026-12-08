@@ -114,7 +114,9 @@ spec:
                   - |
                     echo "preStop: waiting for sandboxes to drain..."
                     while true; do
-                      count=$(curl -sf -H "X-API-Key: ${AENV_API_KEY}" http://localhost:8000/sandboxes | jq 'length') || count=""
+                      # /sandboxes lists only the admin team's sandboxes; the admin-only
+                      # /nodes route counts every team's running sandboxes on this node.
+                      count=$(curl -sf -H "X-API-Key: ${AENV_API_KEY}" http://localhost:8000/nodes | jq '[.[].sandboxCount] | add // 0') || count=""
                       if [ -z "$count" ]; then
                         echo "preStop: failed to query sandbox count, retrying..."
                         sleep 3
