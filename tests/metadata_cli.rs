@@ -85,6 +85,10 @@ fn database_cli_is_read_only_until_migrate() -> Result<()> {
         serde_json::from_slice::<Value>(&dry_run.stdout)?["dry_run"],
         true
     );
+    assert!(
+        String::from_utf8_lossy(&dry_run.stderr).contains("Discovered"),
+        "expected import progress on stderr"
+    );
     assert_eq!(std::fs::read(&path)?, before);
 
     // Invalid or remote database URLs must fail fast for direct `server db` operations.

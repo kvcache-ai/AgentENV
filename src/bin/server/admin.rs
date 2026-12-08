@@ -260,6 +260,7 @@ async fn run_snapshot_command(
                         dry_run,
                         skip_local,
                         concurrency,
+                        show_progress: true,
                     },
                 )
                 .await?;
