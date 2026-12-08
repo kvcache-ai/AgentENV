@@ -1144,6 +1144,7 @@ fn create_request(
     };
 
     CreateSandboxRequest {
+        team_id: crate::types::ADMIN_TEAM_ID,
         source: SandboxLaunchSource::Snapshot(Box::new(
             crate::snapshot::SnapshotHandle::mock_record(),
         )),
@@ -1203,6 +1204,7 @@ async fn create_sandbox_from_image_uses_fresh_launch_metadata() -> Result<()> {
     };
     let created = orchestrator
         .create_sandbox(CreateSandboxRequest {
+            team_id: crate::types::ADMIN_TEAM_ID,
             source: SandboxLaunchSource::Image {
                 image_ref: "ubuntu:24.04".to_string(),
                 build_spec: Box::new(crate::sandbox::FreshSandboxBuildSpec {

@@ -673,6 +673,7 @@ mod tests {
                 "network_policy": null,
                 "custom_extension_params": {"tenant": "a"},
                 "user_metadata": {"owner": "b"},
+                "team_id": 1,
                 "disk_rate_limit": {
                     "enabled": false,
                     "bandwidth_bytes_per_sec": 0,
@@ -723,6 +724,7 @@ mod tests {
             "volume_drive_slots",
             "custom_extension_params",
             "user_metadata",
+            "team_id",
             "disk_rate_limit",
         ] {
             common.remove(key);
@@ -732,6 +734,7 @@ mod tests {
         assert_eq!(snapshot.common.volume_drive_slots, 0);
         assert!(snapshot.common.sandbox.custom_extension_params.is_none());
         assert!(snapshot.common.sandbox.user_metadata.is_none());
+        assert_eq!(snapshot.common.sandbox.team_id, crate::types::ADMIN_TEAM_ID);
         assert!(!snapshot.common.sandbox.disk_rate_limit.enabled);
         Ok(())
     }

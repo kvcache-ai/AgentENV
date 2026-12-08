@@ -80,6 +80,8 @@ pub struct FreshSandboxBuildSpec {
 pub struct SandboxLaunchConfig {
     /// Stable sandbox identity
     pub sandbox_id: SandboxId,
+    /// Team that owns the sandbox, reported to custom extension hooks.
+    pub team_id: crate::types::TeamId,
     /// Snapshot/template identity
     pub snapshot_id: String,
     /// One-off environment variable overrides to apply on top of snapshot defaults.
@@ -109,6 +111,7 @@ impl SandboxLaunchConfig {
     pub(crate) fn new(sandbox_id: SandboxId, snapshot_id: impl Into<String>) -> Self {
         Self {
             sandbox_id,
+            team_id: crate::types::TeamId::default(),
             snapshot_id: snapshot_id.into(),
             env_vars: None,
             network: None,

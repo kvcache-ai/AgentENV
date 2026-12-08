@@ -1824,7 +1824,8 @@ impl FirecrackerSandbox {
 
         // ── Custom extension hook: start-fresh (may contribute extra boot args) ──
         if let Some(client) = CustomExtensionClient::global() {
-            let mut guard = CustomExtensionHookGuard::new(client, self.id);
+            let mut guard =
+                CustomExtensionHookGuard::new(client, self.id, config.common.sandbox.team_id);
             let extra_boot_args = guard
                 .start_fresh(
                     &netns.to_string_lossy(),
@@ -1941,7 +1942,8 @@ impl FirecrackerSandbox {
         // for them (the extension would see a phantom sandbox start/stop).
         if !config.pack_recording {
             if let Some(client) = CustomExtensionClient::global() {
-                let mut guard = CustomExtensionHookGuard::new(client, self.id);
+                let mut guard =
+                    CustomExtensionHookGuard::new(client, self.id, config.common.sandbox.team_id);
                 guard
                     .start_resume(
                         &netns.to_string_lossy(),
@@ -3772,6 +3774,7 @@ mod tests {
         };
         let snapshot = crate::snapshot::SnapshotHandle::record_from_test_manifest(record, &[]);
         let launch_config = SandboxLaunchConfig {
+            team_id: crate::types::ADMIN_TEAM_ID,
             env_vars: Some(HashMap::from([
                 ("FROM_LAUNCH".to_string(), "true".to_string()),
                 ("SHARED_KEY".to_string(), "launch".to_string()),

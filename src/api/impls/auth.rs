@@ -206,8 +206,12 @@ where
             .map(|(_, value)| value)
             .and_then(|id| SandboxId::parse_str(id).ok())
         {
+            // Another team's sandbox is indistinguishable from a missing one,
+            // so sandbox IDs cannot be enumerated across teams.
             match api_impl.orchestrator().get_sandbox(&id).await {
-                Ok(Some(metadata)) if metadata.template_builder => {
+                Ok(Some(metadata))
+                    if metadata.template_builder || metadata.team_id != claims.team.id =>
+                {
                     return StatusCode::NOT_FOUND.into_response();
                 }
                 Ok(_) => {}
