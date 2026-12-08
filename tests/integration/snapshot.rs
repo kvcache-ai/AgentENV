@@ -381,6 +381,7 @@ async fn persistent_snapshot_lifecycle_preserves_original_pause_resume_state() -
     {
         let launch_config = SandboxLaunchConfig {
             sandbox_id: SandboxId::new(),
+            team_id: agentenv::types::DEFAULT_TEAM_ID,
             snapshot_id: runnable.id.to_string(),
             env_vars: None,
             network: None,
@@ -784,6 +785,7 @@ async fn randomized_snapshot_lifecycle_operations_preserve_artifact_ownership() 
                     let sandbox_id = SandboxId::new();
                     let launch_config = SandboxLaunchConfig {
                         sandbox_id,
+                        team_id: agentenv::types::DEFAULT_TEAM_ID,
                         snapshot_id: runnable.id.to_string(),
                         env_vars: None,
                         network: None,

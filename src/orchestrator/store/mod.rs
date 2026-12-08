@@ -54,6 +54,8 @@ pub struct SandboxListFilter {
     pub started_after: Option<SystemTime>,
     /// Include only sandboxes whose snapshot ID or alias matches this value.
     pub template: Option<String>,
+    /// Include only sandboxes owned by this team.
+    pub team_id: Option<crate::types::TeamId>,
 }
 
 impl SandboxListFilter {

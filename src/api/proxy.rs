@@ -2387,6 +2387,22 @@ mod tests {
             StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN
         ));
 
+        // Another team's sandbox is indistinguishable from a missing one.
+        let sandbox_id = SandboxId::new();
+        api.orchestrator()
+            .set_metadata_state_for_test(sandbox_id, crate::orchestrator::SandboxState::Running)
+            .await
+            .unwrap();
+        let sandbox_path = format!("/sandboxes/{sandbox_id}");
+        assert_eq!(
+            get_status(&app, &sandbox_path, &[(API_KEY_HEADER, raw.as_str())]).await,
+            StatusCode::NOT_FOUND
+        );
+        assert_ne!(
+            get_status(&app, &sandbox_path, &[(API_KEY_HEADER, TEST_API_KEY)]).await,
+            StatusCode::NOT_FOUND
+        );
+
         // A banned team's keys are rejected once their cache entries expire;
         // a key first seen after the ban is rejected immediately.
         meta.update_team(

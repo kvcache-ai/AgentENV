@@ -23,6 +23,13 @@ pub const DEFAULT_TEAM_ID: TeamId = match NonZeroI64::new(1) {
 };
 pub const DEFAULT_TEAM_SLUG: &str = "admin";
 
+/// Records and launches that predate tenancy belong to the default team.
+impl Default for TeamId {
+    fn default() -> Self {
+        DEFAULT_TEAM_ID
+    }
+}
+
 impl<'de> Deserialize<'de> for TeamId {
     fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
     where

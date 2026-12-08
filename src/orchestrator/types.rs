@@ -6,7 +6,7 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 
 use crate::sandbox::{CustomExtensionParams, FreshSandboxBuildSpec};
-use crate::types::{ImageConfigs, SandboxId, SandboxResources};
+use crate::types::{ImageConfigs, SandboxId, SandboxResources, TeamId};
 
 #[derive(Clone)]
 pub enum SandboxLaunchSource {
@@ -21,6 +21,8 @@ pub enum SandboxLaunchSource {
 
 #[derive(Clone)]
 pub struct CreateSandboxRequest {
+    /// Team that will own the sandbox.
+    pub team_id: TeamId,
     pub source: SandboxLaunchSource,
     /// Launch-time drives that are not part of the source snapshot.
     pub extra_drives: Vec<crate::sandbox::ExtraDrive>,

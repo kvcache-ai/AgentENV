@@ -119,6 +119,7 @@ async fn posix_startup_pack_publish_resolve_and_resume() -> Result<()> {
 
         let launch = SandboxLaunchConfig {
             sandbox_id: SandboxId::new(),
+            team_id: agentenv::types::DEFAULT_TEAM_ID,
             snapshot_id: runnable.id.to_string(),
             env_vars: None,
             network: None,

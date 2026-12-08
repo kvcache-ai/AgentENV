@@ -8,6 +8,7 @@ use std::{
 
 use agentenv_domain::{
     BuildErrorReason, BuildJobRecord, BuildJobTransition, BuildStatus, BuildTarget, Scope,
+    DEFAULT_TEAM_ID,
 };
 use agentenv_http_server::models;
 use anyhow::{ensure, Context, Result};
@@ -963,6 +964,8 @@ impl ApiImpl {
         let metadata = Box::pin(self.orchestrator.create_template_builder(
             SandboxId::parse_str(id)?,
             CreateSandboxRequest {
+                // Builders are server-owned and hidden from every team.
+                team_id: DEFAULT_TEAM_ID,
                 source: SandboxLaunchSource::Snapshot(Box::new(snapshot)),
                 extra_drives: vec![drive],
                 extra_drives_in_snapshot: false,

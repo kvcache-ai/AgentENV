@@ -205,6 +205,7 @@ async fn orchestrator_lifecycle() -> Result<()> {
             let case_id = Uuid::now_v7().to_string();
 
             let request = CreateSandboxRequest {
+                team_id: agentenv::types::DEFAULT_TEAM_ID,
                 source: SandboxLaunchSource::Snapshot(Box::new(runnable)),
                 extra_drives: Vec::new(),
                 extra_drives_in_snapshot: false,
@@ -469,6 +470,7 @@ async fn orchestrator_capture_snapshot_can_be_published_and_relaunched() -> Resu
         let orchestrator = Orchestrator::with_in_memory_store().await;
         let created = orchestrator
             .create_sandbox(CreateSandboxRequest {
+                team_id: agentenv::types::DEFAULT_TEAM_ID,
                 source: SandboxLaunchSource::Snapshot(Box::new(runnable)),
                 extra_drives: Vec::new(),
                 extra_drives_in_snapshot: false,
@@ -587,6 +589,7 @@ async fn orchestrator_capture_snapshot_can_be_published_and_relaunched() -> Resu
         let captured_runnable = snapshot_manager.resolve_runnable(published).await?;
         let relaunched = orchestrator
             .create_sandbox(CreateSandboxRequest {
+                team_id: agentenv::types::DEFAULT_TEAM_ID,
                 source: SandboxLaunchSource::Snapshot(Box::new(captured_runnable)),
                 extra_drives: Vec::new(),
                 extra_drives_in_snapshot: false,
