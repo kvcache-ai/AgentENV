@@ -112,6 +112,7 @@ func TestDiscoveryHealthCallbackReportsCurrentFreshness(t *testing.T) {
 	discovery, err := newKubernetesDiscoveryWithClient(
 		zap.NewNop(),
 		defaultDiscoveryCfg,
+		nil,
 		NewAtomicNodeRegistry(nil, 30*time.Second),
 		fake.NewSimpleClientset(),
 		nil,
@@ -135,6 +136,7 @@ func TestDiscoveryRunReportsInitialAndSynchronizedHealth(t *testing.T) {
 	discovery, err := newKubernetesDiscoveryWithClient(
 		zap.NewNop(),
 		defaultDiscoveryCfg,
+		nil,
 		NewAtomicNodeRegistry(nil, 30*time.Second),
 		fake.NewSimpleClientset(discoveryReadyFixture()),
 		nil,
@@ -169,6 +171,7 @@ func TestDiscoveryHealthCallbackSkipsCanceledContext(t *testing.T) {
 	discovery, err := newKubernetesDiscoveryWithClient(
 		zap.NewNop(),
 		defaultDiscoveryCfg,
+		nil,
 		NewAtomicNodeRegistry(nil, 30*time.Second),
 		fake.NewSimpleClientset(),
 		nil,
@@ -183,5 +186,34 @@ func TestDiscoveryHealthCallbackSkipsCanceledContext(t *testing.T) {
 	discovery.reportHealth(ctx)
 	if called {
 		t.Fatal("health callback ran after shutdown cancellation")
+	}
+}
+
+func TestDiscoveryHealthIncludesAffinityPodInformer(t *testing.T) {
+	discovery, err := newKubernetesDiscoveryWithClient(
+		zap.NewNop(),
+		defaultDiscoveryCfg,
+		[]string{"pool"},
+		NewAtomicNodeRegistry(nil, 30*time.Second),
+		fake.NewSimpleClientset(),
+		nil,
+	)
+	if err != nil {
+		t.Fatalf("build discovery: %v", err)
+	}
+
+	discovery.health.mark("endpointslices")
+	if discovery.health.Healthy() {
+		t.Fatal("endpoint freshness hid the uninitialized affinity informer")
+	}
+	discovery.health.mark("affinity-pods")
+	if !discovery.health.Healthy() {
+		t.Fatal("fresh endpoint and affinity informers should be healthy")
+	}
+
+	discovery.health.mu.RLock()
+	defer discovery.health.mu.RUnlock()
+	if len(discovery.health.lastSuccess) != 2 {
+		t.Fatalf("tracked informers = %v, want endpoint and affinity only", discovery.health.lastSuccess)
 	}
 }

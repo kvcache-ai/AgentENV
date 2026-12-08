@@ -1,8 +1,9 @@
 // src/core/fs.rs
 
-use anyhow::{bail, Result};
+use anyhow::{bail, Context, Result};
 use async_trait::async_trait;
 use bytes::Bytes;
+use ring::digest::{Context as Sha256Context, SHA256};
 #[cfg(feature = "io-uring")]
 use std::future::Future;
 #[cfg(feature = "io-uring")]
@@ -11,7 +12,9 @@ use std::sync::Arc;
 
 #[cfg(feature = "io-uring")]
 use storage_util::io_ring::AsyncIoRing;
-use storage_util::{CompactBuffer, CompactWriter};
+use storage_util::{CompactBuffer, CompactWriter, LayerDescriptor};
+#[cfg(any(feature = "full", all(test, target_os = "linux")))]
+use tokio::sync::Mutex;
 
 /// Boxed non-`Send` future used by the `_with_ctx` variants on
 /// [`VirtualFile`]. The `IoCtx` borrows a `!Send` [`AsyncIoRing`] (it holds
@@ -45,6 +48,14 @@ impl<'a> IoCtx<'a> {
     }
 }
 
+/// A synchronous positional read that needs no async runtime. Calls may run
+/// on several threads at the same time.
+pub trait BlockingRead: Send + Sync {
+    /// Reads at `offset` into `dst` and returns the number of bytes read. A
+    /// count below `dst.len()` means that the source ends there.
+    fn read_at_into_sync(&self, offset: u64, dst: &mut [u8]) -> Result<usize>;
+}
+
 #[async_trait]
 pub trait VirtualFile: Send + Sync {
     async fn read_at(&self, offset: u64, len: usize) -> Result<Bytes>;
@@ -70,6 +81,17 @@ pub trait VirtualFile: Send + Sync {
     /// type (e.g. `LocalFile` for the zfile sync-pwrite fast path) override
     /// this to return `Some(self)`.
     fn as_any(&self) -> Option<&dyn std::any::Any> {
+        None
+    }
+
+    /// This file as a [`BlockingRead`], when it has a synchronous read.
+    fn into_blocking_read(self: Arc<Self>) -> Option<Arc<dyn BlockingRead>> {
+        None
+    }
+
+    /// QoS origin class for remote network sources; returns `None` for purely
+    /// local files so local reads never influence remote download QoS.
+    fn remote_qos_domain(&self) -> Option<crate::download_gate::QosDomain> {
         None
     }
 
@@ -162,6 +184,21 @@ pub trait VirtualFile: Send + Sync {
         bail!("discard is not supported")
     }
 
+    /// Preallocate storage for `[offset, offset + len)` and extend logical size
+    /// if needed so subsequent concurrent writes avoid extending-write
+    /// serialization. Returns `Ok(true)` if storage was preallocated and
+    /// `Ok(false)` when preallocation is unsupported by the backend or platform.
+    async fn preallocate(&self, _offset: u64, _len: u64) -> Result<bool> {
+        Ok(false)
+    }
+
+    /// Initiate non-blocking background writeback for `[offset, offset + len)`.
+    /// Returns `Ok(true)` if writeback was initiated and `Ok(false)` when
+    /// unsupported or unnecessary (e.g. `O_DIRECT`, non-Linux, in-memory).
+    async fn start_writeback(&self, _offset: u64, _len: u64) -> Result<bool> {
+        Ok(false)
+    }
+
     /// Hint that underlying cache/page-cache for a range can be evicted.
     /// Implementations may return Unsupported when not available.
     async fn evict_range(&self, _offset: u64, _len: u64) -> Result<()> {
@@ -192,30 +229,58 @@ pub trait VirtualFile: Send + Sync {
     }
 }
 
+const DEFAULT_VIRTUAL_FILE_WRITER_BUFFER_SIZE: usize = 32 * 1024;
+const LOCAL_COMPACTION_WRITER_BUFFER_SIZE: usize = 256 * 1024;
+const ORDERED_LOCAL_WRITE_MAX_BYTES: usize = 256 * 1024;
+
 /// [`CompactWriter`] backed by a [`VirtualFile`].
 ///
-/// Allocates plain `Vec<u8>` buffers and delegates writes to
-/// [`VirtualFile::write_at`]. This preserves the existing behaviour for
-/// local files, io_uring-backed files, and any other `VirtualFile`
-/// implementation.
+/// Allocates plain `Vec<u8>` buffers and delegates async writes through
+/// [`VirtualFile::write_bytes_at`] for owned `Vec<u8>` buffers (falling back
+/// to [`VirtualFile::write_at`] for custom buffer types). Small buffered local
+/// compaction writers (`<= 256 KiB`) request ordered writes so `compact_to`
+/// can stream source reads ahead in parallel into a dedicated ordered writer
+/// thread without single-file inode lock contention, blocking-pool starvation,
+/// or blocking async runtime threads.
 pub struct VirtualFileWriter {
     file: Arc<dyn VirtualFile>,
     buf_size: usize,
 }
 
 impl VirtualFileWriter {
-    /// Create a writer that uses 32 KB buffers (the historical default).
+    /// Create a writer that uses 32 KiB buffers (the historical default).
     pub fn new(file: Arc<dyn VirtualFile>) -> Self {
         Self {
             file,
-            // default buffer size is 32 KB
-            buf_size: 32 * 1024,
+            buf_size: DEFAULT_VIRTUAL_FILE_WRITER_BUFFER_SIZE,
         }
+    }
+
+    /// Create a writer sized for compaction: 256 KiB for buffered local files,
+    /// keeping the 32 KiB default for non-local or direct-IO files.
+    pub(crate) fn for_compaction(file: Arc<dyn VirtualFile>) -> Self {
+        let is_buffered_local = file
+            .as_any()
+            .and_then(|file| file.downcast_ref::<crate::backend::local::LocalFile>())
+            .is_some_and(crate::backend::local::LocalFile::is_buffered);
+        let buf_size = if is_buffered_local {
+            LOCAL_COMPACTION_WRITER_BUFFER_SIZE
+        } else {
+            DEFAULT_VIRTUAL_FILE_WRITER_BUFFER_SIZE
+        };
+        Self { file, buf_size }
     }
 
     /// Create a writer with a custom buffer size.
     pub fn with_buffer_size(file: Arc<dyn VirtualFile>, buf_size: usize) -> Self {
         Self { file, buf_size }
+    }
+
+    pub(crate) fn buffered_local_file(&self) -> Option<&crate::backend::local::LocalFile> {
+        self.file
+            .as_any()
+            .and_then(|file| file.downcast_ref::<crate::backend::local::LocalFile>())
+            .filter(|file| file.is_buffered())
     }
 }
 
@@ -229,12 +294,30 @@ impl CompactWriter for VirtualFileWriter {
         self.buf_size
     }
 
+    fn as_any(&self) -> Option<&dyn std::any::Any> {
+        Some(self)
+    }
+
+    fn requires_ordered_writes(&self) -> bool {
+        self.buf_size <= ORDERED_LOCAL_WRITE_MAX_BYTES && self.buffered_local_file().is_some()
+    }
+
     async fn write(&self, buf: Box<dyn CompactBuffer>, offset: u64, len: usize) -> Result<()> {
-        let data = buf.as_ref().as_ref();
-        if len > data.len() {
+        let data_len = AsRef::<[u8]>::as_ref(buf.as_ref()).len();
+        if len > data_len {
             bail!("VirtualFileWriter write len exceed buffer range");
         }
-        let written = self.file.write_at(offset, &data[..len]).await?;
+        let written = if buf.as_any().is::<Vec<u8>>() {
+            let mut vec = buf
+                .into_any()
+                .downcast::<Vec<u8>>()
+                .expect("checked Vec<u8> CompactBuffer");
+            vec.truncate(len);
+            self.file.write_bytes_at(offset, Bytes::from(*vec)).await?
+        } else {
+            let data = AsRef::<[u8]>::as_ref(buf.as_ref());
+            self.file.write_at(offset, &data[..len]).await?
+        };
         if written != len {
             bail!(
                 "VirtualFileWriter: short write at offset {offset}: expected {len}, got {written}"
@@ -253,5 +336,121 @@ impl CompactWriter for VirtualFileWriter {
             );
         }
         Ok(())
+    }
+}
+
+// Index coalescing depends on chunk boundaries; keep the existing raw output layout.
+#[cfg(any(feature = "full", all(test, target_os = "linux")))]
+pub(crate) const DIGEST_COMPACT_WRITER_BUFFER_SIZE: usize = 1024 * 1024;
+
+/// Tracks the digest and size of a contiguous output byte stream.
+///
+/// Callers must feed bytes in strictly increasing offset order. This mirrors
+/// how content digests are defined and lets streaming upload paths verify the
+/// exact bytes they emitted without buffering the whole output.
+pub(crate) struct OutputDigest {
+    hasher: Sha256Context,
+    offset: u64,
+}
+
+impl Default for OutputDigest {
+    fn default() -> Self {
+        Self {
+            hasher: Sha256Context::new(&SHA256),
+            offset: 0,
+        }
+    }
+}
+
+impl OutputDigest {
+    pub(crate) fn absorb(&mut self, offset: u64, data: &[u8]) -> Result<()> {
+        if offset != self.offset {
+            anyhow::bail!(
+                "dense overlaybd writer received out-of-order write: got offset {}, expected {}",
+                offset,
+                self.offset
+            );
+        }
+        self.hasher.update(data);
+        self.offset = self
+            .offset
+            .checked_add(data.len() as u64)
+            .context("dense overlaybd output size overflow")?;
+        Ok(())
+    }
+
+    pub(crate) fn descriptor(&self) -> LayerDescriptor {
+        LayerDescriptor {
+            digest: format!("sha256:{}", hex::encode(self.hasher.clone().finish())),
+            size: self.offset,
+        }
+    }
+}
+
+#[cfg(any(feature = "full", all(test, target_os = "linux")))]
+pub(crate) struct DigestCompactWriter {
+    buf_size: usize,
+    state: Mutex<OutputDigest>,
+    output: Arc<dyn VirtualFile>,
+    buffer: Mutex<Option<Box<dyn CompactBuffer>>>,
+}
+
+#[cfg(any(feature = "full", all(test, target_os = "linux")))]
+impl DigestCompactWriter {
+    pub(crate) fn new(buf_size: usize, output: Arc<dyn VirtualFile>) -> Arc<Self> {
+        Arc::new(Self {
+            buf_size,
+            state: Mutex::new(OutputDigest::default()),
+            output,
+            buffer: Mutex::new(None),
+        })
+    }
+
+    async fn write_and_digest(&self, offset: u64, data: &[u8]) -> Result<()> {
+        let written = self.output.write_at(offset, data).await?;
+        anyhow::ensure!(
+            written == data.len(),
+            "short dense layer write at offset {offset}"
+        );
+        self.state.lock().await.absorb(offset, data)
+    }
+}
+
+#[cfg(any(feature = "full", all(test, target_os = "linux")))]
+#[async_trait]
+impl CompactWriter for DigestCompactWriter {
+    async fn alloc_buffer(&self) -> Result<Box<dyn CompactBuffer>> {
+        Ok(self
+            .buffer
+            .lock()
+            .await
+            .take()
+            .unwrap_or_else(|| Box::new(vec![0u8; self.buf_size])))
+    }
+
+    fn buffer_size(&self) -> usize {
+        self.buf_size
+    }
+
+    fn requires_ordered_writes(&self) -> bool {
+        true
+    }
+
+    async fn write(&self, buf: Box<dyn CompactBuffer>, offset: u64, len: usize) -> Result<()> {
+        let data = AsRef::<[u8]>::as_ref(buf.as_ref());
+        if len > data.len() {
+            anyhow::bail!("dense overlaybd digest write len exceeds buffer range");
+        }
+        self.write_and_digest(offset, &data[..len]).await?;
+        *self.buffer.lock().await = Some(buf);
+        Ok(())
+    }
+
+    async fn write_all_at(&self, data: &[u8], offset: u64) -> Result<()> {
+        self.write_and_digest(offset, data).await
+    }
+
+    async fn finalize(&self) -> Result<Option<LayerDescriptor>> {
+        Ok(Some(self.state.lock().await.descriptor()))
     }
 }

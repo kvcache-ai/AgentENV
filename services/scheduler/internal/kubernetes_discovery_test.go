@@ -23,6 +23,10 @@ var defaultDiscoveryCfg = config.SchedulerDiscoveryKubernetesConfig{
 	Scheme:      "http",
 }
 
+func nodesFromEndpointSlices(slices []*discoveryv1.EndpointSlice, cfg config.SchedulerDiscoveryKubernetesConfig) ([]Node, []Node) {
+	return collectEndpointSliceNodes(slices, cfg, nil)
+}
+
 func TestNodesFromEndpointSlicesServingEndpointIsActive(t *testing.T) {
 	active, lingering := nodesFromEndpointSlices([]*discoveryv1.EndpointSlice{
 		newEndpointSlice(8000, servingEndpoint("agentenv-node-a", "10.0.0.1")),
@@ -108,13 +112,13 @@ func TestFilterNodesByPodLabelsIgnoreIsExcluded(t *testing.T) {
 }
 
 func TestValidateOptionalPodSelector(t *testing.T) {
-	if err := validateOptionalPodSelector("", "ignore_pod_selector"); err != nil {
+	if _, err := parseOptionalPodSelector("", "ignore_pod_selector"); err != nil {
 		t.Fatalf("expected empty selector to be valid, got %v", err)
 	}
-	if err := validateOptionalPodSelector("agentenv.io/scheduler-state in (draining,no-schedule)", "no_schedule_pod_selector"); err != nil {
+	if _, err := parseOptionalPodSelector("agentenv.io/scheduler-state in (draining,no-schedule)", "no_schedule_pod_selector"); err != nil {
 		t.Fatalf("expected selector to be valid, got %v", err)
 	}
-	if err := validateOptionalPodSelector("agentenv.io/scheduler-state in (", "no_schedule_pod_selector"); err == nil {
+	if _, err := parseOptionalPodSelector("agentenv.io/scheduler-state in (", "no_schedule_pod_selector"); err == nil {
 		t.Fatal("expected invalid selector to be rejected")
 	}
 }
@@ -241,6 +245,21 @@ func TestSnapshotFiltersLingeringNodes(t *testing.T) {
 	withLingering := registry.Snapshot( /* allowLingering */ true)
 	if len(withLingering) != 3 {
 		t.Fatalf("expected 3 nodes with lingering, got %v", nodeIDs(withLingering))
+	}
+}
+
+func TestSnapshotOrdersNodesByID(t *testing.T) {
+	registry := NewAtomicNodeRegistry(nil, 30*time.Second)
+	registry.Set(
+		[]Node{{ID: "node-e"}, {ID: "node-d"}, {ID: "node-b"}, {ID: "node-a"}},
+		[]Node{{ID: "node-c"}},
+	)
+
+	if got := strings.Join(nodeIDs(registry.Snapshot( /* allowLingering */ true)), ","); got != "node-a,node-b,node-c,node-d,node-e" {
+		t.Fatalf("nodes with lingering: got %s, want node-a to node-e in order", got)
+	}
+	if got := strings.Join(nodeIDs(registry.Snapshot( /* allowLingering */ false)), ","); got != "node-a,node-b,node-d,node-e" {
+		t.Fatalf("nodes without lingering: got %s, want node-a,node-b,node-d,node-e", got)
 	}
 }
 

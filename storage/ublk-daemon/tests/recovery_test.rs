@@ -134,6 +134,7 @@ impl Env {
             .call(DaemonRequest::CreateOverlaybd {
                 image_config: image_config.to_path_buf(),
                 global_config: self.global_config.clone(),
+                read_only_upper: false,
             })
             .await
         {
@@ -150,6 +151,7 @@ impl Env {
             dev_id,
             image_config: image_config.to_path_buf(),
             global_config: self.global_config.clone(),
+            read_only_upper: false,
             role: DeviceRole::Raw,
         }
     }
@@ -453,6 +455,7 @@ async fn recover_restores_pool_devices_and_shared_refcount() {
         global_config: env.global_config.clone(),
         virtual_size: None,
         access_mode,
+        read_only_upper: false,
     };
     let acquired = |response| match response {
         DaemonResponse::DeviceAcquired { dev_id, .. } => dev_id,
@@ -514,17 +517,18 @@ async fn recover_restores_pool_devices_and_shared_refcount() {
 impl Env {
     async fn client(&self, binary: &Path, pool: Option<&PoolConfig>) -> Arc<UblkDaemonClient> {
         UblkDaemonClient::new(UblkDaemonSpawnConfig {
-            binary_path: binary,
+            binary_path: binary.to_path_buf(),
             socket_path: self.socket(),
-            global_config: &self.global_config,
-            resize_global_config: &self.global_config,
+            global_config: self.global_config.clone(),
+            resize_global_config: self.global_config.clone(),
             app_config: None,
             log_file: None,
-            metrics_listen_addr: "",
-            pool_config: pool,
+            metrics_listen_addr: String::new(),
+            pool_config: pool.cloned(),
             p2p_publish_url: None,
-            runtime_device_timeout: Duration::from_secs(60),
             recovery_enabled: true,
+            qpl_job_pool_size: None,
+            qpl_direct_decompress: None,
         })
         .await
         .unwrap()
@@ -862,6 +866,7 @@ impl Chaotic {
             client
                 .acquire_overlaybd(image, global_config, None, AccessMode::Exclusive)
                 .await
+                .map(|(dev_id, device_path, _)| (dev_id, device_path))
         } else {
             client.create_overlaybd(image, global_config).await
         }
@@ -869,7 +874,7 @@ impl Chaotic {
 
     /// Start a sandbox on a device created by `create`.
     async fn attach(&mut self, dev_id: u32, path: PathBuf, pooled: bool) {
-        let (shared_dev, _) = self
+        let (shared_dev, _, _) = self
             .client
             .acquire_overlaybd(
                 &self.shared_image,
@@ -1062,7 +1067,7 @@ async fn random_crash_sequences_keep_every_device() {
     }
     drop(file);
     client.delete(fill_dev).await.unwrap();
-    let (shared_dev, shared_path) = client
+    let (shared_dev, shared_path, _) = client
         .acquire_overlaybd(&shared_image, &env.global_config, None, AccessMode::Shared)
         .await
         .unwrap();

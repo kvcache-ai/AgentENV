@@ -16,6 +16,7 @@ where
     I: AsRef<A> + AsRef<ApiImpl> + Clone + Send + Sync + 'static,
     A: apis::admin::Admin<E, Claims = C>
         + apis::default::Default<E>
+        + apis::images::Images<E, Claims = C>
         + apis::sandboxes::Sandboxes<E, Claims = C>
         + apis::snapshots::Snapshots<E, Claims = C>
         + apis::templates::Templates<E, Claims = C>
@@ -35,7 +36,8 @@ where
         .route_layer(middleware::from_fn(optional_connect_body))
         .route_layer(middleware::from_fn(sandbox_logs_cursor))
         .merge(proxy::router(api_impl.clone()))
-        .merge(super::impls::image_build::router(api_impl.clone()))
+        .merge(super::snapshot_placement::router(api_impl.clone()))
+        .merge(super::impls::buildkit::router(api_impl.clone()))
         .merge(super::metrics::router(api_impl.clone()))
         .layer(middleware::from_fn_with_state(
             api_impl.clone(),

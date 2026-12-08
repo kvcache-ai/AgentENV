@@ -28,42 +28,58 @@ type NodeSnapshotFetcher func(ctx context.Context, node Node) (req *schedulerv1.
 
 // pullNodeSnapshots drives the post-acquisition state rebuild
 // (sync-node-snapshots, #259): fan out a retrieval of every registry node's
-// snapshot with bounded concurrency and feed each response through the
-// shared ingest path (ingest — the same code a heartbeat takes). Every node
-// is fetched exactly once; a failed retrieval is logged and leaves the node
-// unobserved (the recovery window's fresh-observations-only rule keeps it
-// out of scheduling until its next report).
+// snapshot with a fixed number of workers and feed each response through the
+// shared ingest path. Each node is fetched once unless recovery is canceled.
+// Failed retrievals leave the node unobserved until its next report.
 func pullNodeSnapshots(ctx context.Context, logger *zap.Logger, nodes []Node, fetch NodeSnapshotFetcher, ingest func(req *schedulerv1.HeartbeatRequest, fetchedAt, now time.Time) error, concurrency int) {
+	if len(nodes) == 0 || ctx.Err() != nil {
+		return
+	}
 	if logger == nil {
 		logger = zap.NewNop()
 	}
 	if concurrency <= 0 {
 		concurrency = 4
 	}
-	sem := make(chan struct{}, concurrency)
+	jobs := make(chan Node)
 	var wg sync.WaitGroup
-	for _, node := range nodes {
-		node := node
+	for range min(concurrency, len(nodes)) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			sem <- struct{}{}
-			defer func() { <-sem }()
-			req, fetchedAt, err := fetch(ctx, node)
-			if err != nil {
-				logger.Warn("sync-node-snapshots: node snapshot pull failed",
-					zap.String("node_id", node.ID), zap.Error(err))
-				return
-			}
-			if req == nil {
-				return
-			}
-			if err := ingest(req, fetchedAt, time.Now()); err != nil {
-				logger.Warn("sync-node-snapshots: ingesting pulled snapshot failed",
-					zap.String("node_id", node.ID), zap.Error(err))
+			for node := range jobs {
+				if ctx.Err() != nil {
+					return
+				}
+				req, fetchedAt, err := fetch(ctx, node)
+				if ctx.Err() != nil {
+					return
+				}
+				if err != nil {
+					logger.Warn("sync-node-snapshots: node snapshot pull failed",
+						zap.String("node_id", node.ID), zap.Error(err))
+					continue
+				}
+				if req == nil {
+					continue
+				}
+				if err := ingest(req, fetchedAt, time.Now()); err != nil {
+					logger.Warn("sync-node-snapshots: ingesting pulled snapshot failed",
+						zap.String("node_id", node.ID), zap.Error(err))
+				}
 			}
 		}()
 	}
+
+send:
+	for _, node := range nodes {
+		select {
+		case <-ctx.Done():
+			break send
+		case jobs <- node:
+		}
+	}
+	close(jobs)
 	wg.Wait()
 }
 
@@ -134,15 +150,15 @@ func adminStatusToProto(status string) schedulerv1.NodeStatus {
 // NewAdminSnapshotFetcher builds the production NodeSnapshotFetcher (#259,
 // sync-node-snapshots): it pulls GET {endpoint}/nodes for observations and
 // shapes the response as a heartbeat-equivalent request for the shared
-// ingest path. The node's admin API requires the X-Admin-Token header
-// (OpenAPI AdminApiKeyAuth). The HTTP
+// ingest path. The node's admin API requires the X-API-Key header
+// (OpenAPI ApiKeyAuth). The HTTP
 // client is an implementation detail with a bounded per-request timeout;
 // tests inject through the NodeSnapshotFetcher seam, not this constructor.
 func NewAdminSnapshotFetcher(apiKey string) NodeSnapshotFetcher {
 	client := &http.Client{
 		Timeout: 5 * time.Second,
 		// Never follow redirects: Go re-sends headers (including
-		// X-Admin-Token) to the redirect target, which would leak the
+		// X-API-Key) to the redirect target, which would leak the
 		// admin key (#341 review). A redirect from a node admin API is an
 		// error, not a hint.
 		CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
@@ -184,7 +200,7 @@ func adminGetJSON(ctx context.Context, client *http.Client, apiKey, url string, 
 		return err
 	}
 	if strings.TrimSpace(apiKey) != "" {
-		req.Header.Set("X-Admin-Token", apiKey)
+		req.Header.Set("X-API-Key", apiKey)
 	}
 	resp, err := client.Do(req)
 	if err != nil {

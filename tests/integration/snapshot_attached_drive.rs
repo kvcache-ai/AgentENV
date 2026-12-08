@@ -1,3 +1,4 @@
+use agentenv::snapshot::SnapshotPlacement;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -10,16 +11,16 @@ use agentenv::sandbox::{
     SandboxBackend, SandboxExecutor, SandboxLaunchConfig,
 };
 use agentenv::snapshot::{
-    CommittedAttachedDrive, OverlaybdLayerRef, SnapshotAlias, SnapshotId, SnapshotManager,
-    SnapshotPublishMetadata, SnapshotRecord, SnapshotRuntimeVersions,
+    CommittedAttachedDrive, LayerRef, SnapshotAlias, SnapshotId, SnapshotManager, SnapshotRecord,
+    SnapshotRuntimeVersions,
 };
 use agentenv::template::{TemplateBuildSpec, TemplateBuilder};
-use agentenv::types::SandboxResources;
+use agentenv::types::{SandboxId, SandboxResources};
 use anyhow::{anyhow, Result};
 use tempfile::tempdir;
 
-fn test_parts(root: &Path) -> (TemplateBuilder, SnapshotManager) {
-    let (builder, snapshot_manager, _) = common::snapshot_test_parts(root);
+async fn test_parts(root: &Path) -> (TemplateBuilder, SnapshotManager) {
+    let (builder, snapshot_manager, _) = common::snapshot_test_parts(root).await;
     (builder, snapshot_manager)
 }
 
@@ -33,7 +34,7 @@ fn overlaybd_lower_count(image_config: &Path) -> Result<usize> {
 }
 
 fn assert_committed_attached_drive_metadata(
-    snapshot: &agentenv::snapshot::CommittedSnapshot,
+    snapshot: &agentenv::snapshot::SnapshotManifest,
     image_config: &Path,
     read_only: bool,
     expected_layer_count: usize,
@@ -57,7 +58,7 @@ fn assert_committed_attached_drive_metadata(
             let mut managed_layers = 0usize;
             for layer in layers {
                 match layer {
-                    OverlaybdLayerRef::Managed(layer) => {
+                    LayerRef::Managed(layer) => {
                         managed_layers += 1;
                         assert!(
                             layer.digest.starts_with("sha256:"),
@@ -69,7 +70,7 @@ fn assert_committed_attached_drive_metadata(
                             "committed metadata must not persist the build-time image config path"
                         );
                     }
-                    OverlaybdLayerRef::External(layer) => {
+                    LayerRef::External(layer) => {
                         assert!(
                             !layer.digest.is_empty(),
                             "external attached drive layer should keep its source digest"
@@ -133,6 +134,8 @@ async fn assert_snapshot_attached_drive_is_visible(
 
 fn small_sandbox_config(image_config: &Path) -> Result<FirecrackerSandboxConfig> {
     let user_image = OverlaybdConfig {
+        layers: None,
+
         image_config_path: image_config.to_path_buf(),
         read_only: false,
         runtime_upper_mode: overlaybd::config::UpperMode::LogStructured,
@@ -157,27 +160,31 @@ async fn publish_sandbox_snapshot_with_attached_drive(
         read_only,
     )?];
 
-    let mut sandbox = FirecrackerSandbox::new(config)?;
+    let mut sandbox = FirecrackerSandbox::new(config, SandboxId::new(), None)?;
     sandbox.start().await?;
     assert_snapshot_attached_drive_is_visible(&sandbox, "data", read_only).await?;
 
     let setup = sandbox.run_command("sh", &["-lc", setup_cmd]).await?;
     assert_eq!(setup.exit_code, 0);
 
-    let captured = SandboxBackend::snapshot(&mut sandbox).await?;
+    let captured = SandboxBackend::snapshot(
+        &mut sandbox,
+        agentenv::snapshot::SnapshotId::generate(),
+        SnapshotPlacement::Distributed,
+    )
+    .await?;
     sandbox.stop().await?;
+    drop(sandbox);
     publish_capture(snapshot_manager, alias, captured).await
 }
 
 async fn publish_capture(
     snapshot_manager: &SnapshotManager,
     alias: &str,
-    captured: agentenv::sandbox::CapturedSandboxSnapshot,
+    captured: std::sync::Arc<agentenv::snapshot::SnapshotHandle>,
 ) -> Result<SnapshotRecord> {
-    let metadata = SnapshotPublishMetadata {
-        id: SnapshotId::generate(),
-        alias: Some(SnapshotAlias::parse(alias)?),
-        source: agentenv::snapshot::SnapshotPublishSource::Sandbox {
+    let config = agentenv::snapshot::SnapshotConfig {
+        source: agentenv::snapshot::SnapshotSource::Sandbox {
             source_sandbox_id: "test-sandbox".to_string(),
             source_sandbox_metadata: None,
         },
@@ -202,7 +209,14 @@ async fn publish_capture(
         custom_extension_params: None,
     };
 
-    Ok(agentenv::sandbox::publish_captured(snapshot_manager, metadata, captured).await?)
+    Ok(snapshot_manager
+        .publish_snapshot(
+            captured,
+            agentenv::snapshot::SnapshotPlacement::Distributed,
+            Some(SnapshotAlias::parse(alias)?),
+            config,
+        )
+        .await?)
 }
 
 #[tokio::test]
@@ -211,9 +225,12 @@ async fn frozen_volumes_survive_deletion_without_vm_snapshot() -> Result<()> {
 
     common::setup().await;
     let root = tempdir()?;
-    let (_, _, repository) = common::snapshot_test_parts(root.path());
-    let volumes =
-        VolumeManager::open_with_repository(root.path().join("volumes"), repository).await?;
+    let (_, snapshot_manager, repository) = common::snapshot_test_parts(root.path()).await;
+    let volumes = VolumeManager::open_with_metadata(
+        root.path().join("volumes"),
+        repository,
+        snapshot_manager.meta().clone(),
+    );
     let mut config = common::default_sandbox_config()?;
     config.vcpu_count = 2;
     config.mem_size_mib = 512;
@@ -221,8 +238,13 @@ async fn frozen_volumes_survive_deletion_without_vm_snapshot() -> Result<()> {
         let volume = volumes
             .create(name.to_owned(), VolumeMode::Exclusive, None, None, 1024)
             .await?;
-        let image_config = volume.backing_image_config.expect("local volume config");
+        let image_config = volumes
+            .local_backing(&volume)
+            .await
+            .expect("local volume config");
         config.common.extra_drives.push(ExtraDrive::Overlaybd {
+            layers: None,
+
             drive_id: volume.id,
             image_config_path: image_config.clone(),
             read_only: false,
@@ -233,7 +255,8 @@ async fn frozen_volumes_survive_deletion_without_vm_snapshot() -> Result<()> {
             kind: ExtraDriveKind::Volume,
         });
     }
-    let mut worker = FirecrackerSandbox::new(config.clone())?;
+    let mut worker =
+        FirecrackerSandbox::new(config.clone(), agentenv::types::SandboxId::new(), None)?;
     worker.start().await?;
     let worker_result: Result<()> = async {
         let output = worker
@@ -322,7 +345,7 @@ async fn frozen_volumes_survive_deletion_without_vm_snapshot() -> Result<()> {
     config.common.default_user = Some("nobody".to_owned());
     config.common.default_workdir = Some("/".to_owned());
 
-    let mut replacement = FirecrackerSandbox::new(config)?;
+    let mut replacement = FirecrackerSandbox::new(config, agentenv::types::SandboxId::new(), None)?;
     replacement.start().await?;
     let replacement_result: Result<()> = async {
         let output = replacement
@@ -377,10 +400,253 @@ async fn frozen_volumes_survive_deletion_without_vm_snapshot() -> Result<()> {
 }
 
 #[tokio::test]
+async fn capture_export_failure_keeps_restacked_runtime_usable() -> Result<()> {
+    common::setup().await;
+    let mut config = common::default_sandbox_config()?;
+    config.vcpu_count = 1;
+    config.mem_size_mib = 128;
+    let image_config = config.common.rootfs_image_config.as_ref().unwrap();
+    config.common.extra_drives = vec![ExtraDrive::try_new_overlaybd(
+        "data",
+        image_config.image_config_path.clone(),
+        false,
+    )?];
+    let mut sandbox = FirecrackerSandbox::new(config, SandboxId::new(), None)?;
+    sandbox.start().await?;
+    let work_dir = sandbox.work_rootfs_path().parent().unwrap().to_path_buf();
+    let rootfs_config = work_dir.join("overlaybd/image.json");
+    let rootfs_output = work_dir.join("overlaybd/runtime-layers");
+    fs::write(&rootfs_output, b"blocked capture output")?;
+    let err = SandboxBackend::fork(
+        &mut sandbox,
+        Box::pin(async {
+            Ok(vec![agentenv::sandbox::SandboxForkSpec {
+                sandbox_id: SandboxId::new(),
+                storage_root: PathBuf::from("/unused"),
+                envd_access_token: None,
+                extra_drives: Vec::new(),
+                replace_drive_ids: Vec::new(),
+            }])
+        }),
+    )
+    .await
+    .err()
+    .expect("blocked output directory must fail before restack");
+    assert!(!err.is_terminal(), "{err:#}");
+    fs::remove_file(&rootfs_output)?;
+    let output = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        sandbox.run_command("echo", &["still-running"]),
+    )
+    .await??;
+    assert_eq!(output.exit_code, 0);
+    assert_eq!(output.stdout.trim(), "still-running");
+
+    let lower_count = overlaybd_lower_count(&rootfs_config)?;
+    let drive_output = work_dir.join("extra-drive-runtime-data/runtime-layers");
+    fs::write(&drive_output, b"blocked capture output")?;
+    let err = sandbox
+        .capture_snapshot(
+            agentenv::snapshot::SnapshotId::generate(),
+            SnapshotPlacement::Distributed,
+        )
+        .await
+        .expect_err("blocked drive output must fail after rootfs restack");
+    assert!(!err.is_terminal(), "{err:#}");
+    assert_eq!(overlaybd_lower_count(&rootfs_config)?, lower_count + 1);
+    fs::remove_file(drive_output)?;
+    assert_eq!(sandbox.run_command("true", &[]).await?.exit_code, 0);
+    drop(
+        SandboxBackend::snapshot(
+            &mut sandbox,
+            agentenv::snapshot::SnapshotId::generate(),
+            SnapshotPlacement::Distributed,
+        )
+        .await?,
+    );
+    sandbox.stop().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn parallel_drive_capture_failure_keeps_empty_drive_unchanged() -> Result<()> {
+    common::setup().await;
+    let default = common::default_sandbox_config()?;
+    let mut rootfs = default.common.rootfs_image_config.unwrap();
+    let image = rootfs.image_config_path.clone();
+    rootfs.read_only = true;
+    let mut config = FirecrackerSandboxConfig::from_global_config_with_user_image(rootfs)?;
+    config.vcpu_count = 1;
+    config.mem_size_mib = 128;
+    config.common.extra_drives = vec![
+        ExtraDrive::try_new_overlaybd("good", image.clone(), false)?,
+        ExtraDrive::try_new_overlaybd("broken", image, false)?,
+    ];
+    let mut sandbox = FirecrackerSandbox::new(config, SandboxId::new(), None)?;
+    sandbox.start_nowait().await?;
+    let work_dir = sandbox.work_rootfs_path().parent().unwrap().to_path_buf();
+    let good_config = work_dir.join("extra-drive-runtime-good/image.json");
+    let initial_lowers = overlaybd_lower_count(&good_config)?;
+    let broken_output = work_dir.join("extra-drive-runtime-broken/runtime-layers");
+    fs::write(&broken_output, b"blocked capture output")?;
+    let capture = SandboxBackend::snapshot(
+        &mut sandbox,
+        agentenv::snapshot::SnapshotId::generate(),
+        SnapshotPlacement::Distributed,
+    )
+    .await;
+    let good_lowers = overlaybd_lower_count(&good_config)?;
+    let error = capture.expect_err("one attached drive must fail capture");
+    assert_eq!(good_lowers, initial_lowers);
+    assert!(!error.is_terminal(), "{error:#}");
+    fs::remove_file(broken_output)?;
+    drop(
+        SandboxBackend::snapshot(
+            &mut sandbox,
+            agentenv::snapshot::SnapshotId::generate(),
+            SnapshotPlacement::Distributed,
+        )
+        .await?,
+    );
+    sandbox.stop().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn forked_drive_snapshots_survive_parent_and_child_backend_drop() -> Result<()> {
+    common::setup().await;
+    let mut config = common::default_sandbox_config()?;
+    config.vcpu_count = 1;
+    config.mem_size_mib = 128;
+    let image_path = config
+        .common
+        .rootfs_image_config
+        .as_ref()
+        .unwrap()
+        .image_config_path
+        .clone();
+    config.common.extra_drives = vec![
+        ExtraDrive::try_new_overlaybd("data", image_path.clone(), false)?,
+        ExtraDrive::try_new_overlaybd("readonly", image_path, true)?,
+    ];
+    let mut parent = FirecrackerSandbox::new(config, SandboxId::new(), None)?;
+    parent.start().await?;
+    let output = parent
+        .run_command(
+            "sh",
+            &[
+                "-c",
+                "echo base > /mnt/data/marker; echo base > /tmp/rootfs-marker",
+            ],
+        )
+        .await?;
+    assert_eq!(output.exit_code, 0);
+    drop(
+        SandboxBackend::snapshot(
+            &mut parent,
+            agentenv::snapshot::SnapshotId::generate(),
+            SnapshotPlacement::Distributed,
+        )
+        .await?,
+    );
+    let child_storage = tempdir()?;
+    let child_storage_root = child_storage.path().to_path_buf();
+    let mut children = SandboxBackend::fork(
+        &mut parent,
+        Box::pin(async move {
+            Ok(vec![agentenv::sandbox::SandboxForkSpec {
+                sandbox_id: SandboxId::new(),
+                storage_root: child_storage_root,
+                envd_access_token: None,
+                extra_drives: Vec::new(),
+                replace_drive_ids: Vec::new(),
+            }])
+        }),
+    )
+    .await?;
+    let mut child = children.pop().unwrap()?;
+
+    let output = parent
+        .run_command(
+            "sh",
+            &[
+                "-c",
+                "echo parent > /mnt/data/marker; echo parent > /tmp/rootfs-marker",
+            ],
+        )
+        .await?;
+    assert_eq!(output.exit_code, 0);
+    drop(
+        SandboxBackend::snapshot(
+            &mut parent,
+            agentenv::snapshot::SnapshotId::generate(),
+            SnapshotPlacement::Distributed,
+        )
+        .await?,
+    );
+    drop(
+        child
+            .snapshot(
+                agentenv::snapshot::SnapshotId::generate(),
+                SnapshotPlacement::Distributed,
+            )
+            .await?,
+    );
+    parent.stop().await?;
+    drop(parent);
+    drop(
+        child
+            .snapshot(
+                agentenv::snapshot::SnapshotId::generate(),
+                SnapshotPlacement::Distributed,
+            )
+            .await?,
+    );
+
+    let paused = child.pause().await?;
+    child.stop().await?;
+    drop(child);
+    let paused = paused
+        .downcast_ref::<agentenv::sandbox::FirecrackerPausedState>()
+        .unwrap();
+    let snapshot = paused.snapshot_config();
+    for drive in &snapshot.common.extra_drives {
+        let ExtraDrive::Overlaybd {
+            image_config_path, ..
+        } = drive;
+        let image = overlaybd::config::load_image_config(image_config_path)?;
+        assert!(image
+            .lowers
+            .iter()
+            .all(|layer| { layer.file.is_empty() || Path::new(&layer.file).is_file() }));
+    }
+    let mut resumed = FirecrackerSandbox::from_paused_state(
+        paused,
+        SandboxId::new(),
+        None,
+        paused.snapshot_config().vm_state_path.parent().unwrap(),
+    )?;
+    resumed.start().await?;
+    let output = resumed
+        .run_command(
+            "sh",
+            &[
+                "-c",
+                "cat /mnt/data/marker /tmp/rootfs-marker; cat /sys/block/vdd/ro",
+            ],
+        )
+        .await?;
+    assert_eq!(output.exit_code, 0);
+    assert_eq!(output.stdout, "base\nbase\n1\n");
+    resumed.stop().await?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn attached_overlaybd_drive_is_visible_on_snapshot_based_build() -> Result<()> {
     common::setup().await;
     let store = tempdir()?;
-    let (builder, snapshot_manager) = test_parts(store.path());
+    let (builder, snapshot_manager) = test_parts(store.path()).await;
     let alias = unique_alias_for_test("snapshot_attached_overlaybd_base");
     let derived_alias = unique_alias_for_test("snapshot_attached_overlaybd_derived");
     let (_, image_config) = common::default_rootfs_template_build_spec_with_image_config();
@@ -401,7 +667,7 @@ async fn attached_overlaybd_drive_is_visible_on_snapshot_based_build() -> Result
         .ok_or_else(|| anyhow!("snapshot should exist"))?;
     assert_committed_attached_drive_metadata(
         loaded_snapshot
-            .committed
+            .manifest
             .as_ref()
             .expect("snapshot should be committed"),
         image_config.as_path(),
@@ -413,7 +679,7 @@ async fn attached_overlaybd_drive_is_visible_on_snapshot_based_build() -> Result
         .resolve_runnable(loaded_snapshot.clone())
         .await?;
     let mut sandbox =
-        FirecrackerSandbox::from_snapshot(&runnable, &SandboxLaunchConfig::default())?;
+        FirecrackerSandbox::from_snapshot(&runnable, &SandboxLaunchConfig::default(), None)?;
     sandbox.start().await?;
     assert_snapshot_attached_drive_is_visible(&sandbox, "data", true).await?;
     sandbox.stop().await?;
@@ -441,7 +707,7 @@ async fn attached_overlaybd_drive_is_visible_on_snapshot_based_build() -> Result
         .ok_or_else(|| anyhow!("derived snapshot should exist"))?;
     assert_committed_attached_drive_metadata(
         derived
-            .committed
+            .manifest
             .as_ref()
             .expect("derived snapshot should be committed"),
         image_config.as_path(),
@@ -451,7 +717,7 @@ async fn attached_overlaybd_drive_is_visible_on_snapshot_based_build() -> Result
 
     let runnable = snapshot_manager.resolve_runnable(derived).await?;
     let mut sandbox =
-        FirecrackerSandbox::from_snapshot(&runnable, &SandboxLaunchConfig::default())?;
+        FirecrackerSandbox::from_snapshot(&runnable, &SandboxLaunchConfig::default(), None)?;
     sandbox.start().await?;
     assert_snapshot_attached_drive_is_visible(&sandbox, "data", true).await?;
 
@@ -473,7 +739,7 @@ async fn attached_overlaybd_drive_is_visible_on_snapshot_based_build() -> Result
 async fn writable_attached_overlaybd_drive_preserves_metadata_and_mount_mode() -> Result<()> {
     common::setup().await;
     let store = tempdir()?;
-    let (_, snapshot_manager) = test_parts(store.path());
+    let (_, snapshot_manager) = test_parts(store.path()).await;
     let alias = unique_alias_for_test("snapshot_attached_overlaybd_writable");
     let (_, image_config) = common::default_rootfs_template_build_spec_with_image_config();
     let source_lower_count = overlaybd_lower_count(image_config.as_path())?;
@@ -493,7 +759,7 @@ async fn writable_attached_overlaybd_drive_preserves_metadata_and_mount_mode() -
         .ok_or_else(|| anyhow!("snapshot should exist"))?;
     assert_committed_attached_drive_metadata(
         committed
-            .committed
+            .manifest
             .as_ref()
             .expect("snapshot should be committed"),
         image_config.as_path(),
@@ -503,7 +769,7 @@ async fn writable_attached_overlaybd_drive_preserves_metadata_and_mount_mode() -
 
     let runnable = snapshot_manager.resolve_runnable(committed).await?;
     let mut sandbox =
-        FirecrackerSandbox::from_snapshot(&runnable, &SandboxLaunchConfig::default())?;
+        FirecrackerSandbox::from_snapshot(&runnable, &SandboxLaunchConfig::default(), None)?;
     sandbox.start().await?;
     assert_snapshot_attached_drive_is_visible(&sandbox, "data", false).await?;
     sandbox.stop().await?;
@@ -541,12 +807,18 @@ async fn write_guest_file(sandbox: &FirecrackerSandbox, file: &str) -> Result<()
 async fn launch_time_attached_drive_keeps_its_slot_across_captures() -> Result<()> {
     common::setup().await;
     let store = tempdir()?;
-    let (_, snapshot_manager) = test_parts(store.path());
+    let (_, snapshot_manager) = test_parts(store.path()).await;
     let (_, image_config) = common::default_rootfs_template_build_spec_with_image_config();
 
-    let mut base = FirecrackerSandbox::new(small_sandbox_config(&image_config)?)?;
+    let mut base =
+        FirecrackerSandbox::new(small_sandbox_config(&image_config)?, SandboxId::new(), None)?;
     base.start().await?;
-    let captured = SandboxBackend::snapshot(&mut base).await?;
+    let captured = SandboxBackend::snapshot(
+        &mut base,
+        SnapshotId::generate(),
+        SnapshotPlacement::Distributed,
+    )
+    .await?;
     base.stop().await?;
     let base_alias = unique_alias_for_test("launch_drive_base");
     publish_capture(&snapshot_manager, &base_alias, captured).await?;
@@ -562,11 +834,16 @@ async fn launch_time_attached_drive_keeps_its_slot_across_captures() -> Result<(
         ],
         ..SandboxLaunchConfig::default()
     };
-    let mut first = FirecrackerSandbox::from_snapshot(&runnable, &launch_config)?;
+    let mut first = FirecrackerSandbox::from_snapshot(&runnable, &launch_config, None)?;
     first.start().await?;
     assert_snapshot_attached_drive_is_visible(&first, "data", false).await?;
     write_guest_file(&first, "first").await?;
-    let captured = SandboxBackend::snapshot(&mut first).await?;
+    let captured = SandboxBackend::snapshot(
+        &mut first,
+        SnapshotId::generate(),
+        SnapshotPlacement::Distributed,
+    )
+    .await?;
     first.stop().await?;
     let first_alias = unique_alias_for_test("launch_drive_first");
     publish_capture(&snapshot_manager, &first_alias, captured).await?;
@@ -575,27 +852,41 @@ async fn launch_time_attached_drive_keeps_its_slot_across_captures() -> Result<(
         .load_runnable(&first_alias)
         .await?
         .ok_or_else(|| anyhow!("first snapshot should exist"))?;
-    let manifest = runnable.manifest();
+    let manifest = runnable.manifest.runtime_manifest();
     assert_eq!(manifest.attached_drives.len(), 1);
     assert_eq!(manifest.effective_physical_extra_drive_count(), 0);
     assert_eq!(manifest.free_drive_slots() + 1, manifest.volume_drive_slots);
 
-    let mut second = FirecrackerSandbox::from_snapshot(&runnable, &SandboxLaunchConfig::default())?;
+    let mut second =
+        FirecrackerSandbox::from_snapshot(&runnable, &SandboxLaunchConfig::default(), None)?;
     second.start().await?;
     let second_result: Result<()> = async {
         assert_snapshot_attached_drive_is_visible(&second, "data", false).await?;
         assert_guest_files(&second, &["first"]).await?;
         write_guest_file(&second, "second").await?;
 
-        // A fork child resumes from the paused state while its parent runs on.
-        let paused = second.pause().await?;
+        // A fork child owns an immutable capture while its parent runs on.
+        let captured = second
+            .capture_snapshot(SnapshotId::generate(), SnapshotPlacement::Local)
+            .await?;
         second.resume().await?;
-        let mut child = FirecrackerSandbox::resume_from_snapshot_config(&paused).await?;
+        let mut child = FirecrackerSandbox::from_snapshot_files(
+            captured,
+            agentenv::sandbox::FirecrackerCommonConfig::from_global_config()?,
+            SandboxId::new(),
+            None,
+        )?;
+        child.start().await?;
         let child_result = assert_guest_files(&child, &["first", "second"]).await;
         child.stop().await?;
         child_result?;
 
-        let captured = SandboxBackend::snapshot(&mut second).await?;
+        let captured = SandboxBackend::snapshot(
+            &mut second,
+            SnapshotId::generate(),
+            SnapshotPlacement::Distributed,
+        )
+        .await?;
         let second_alias = unique_alias_for_test("launch_drive_second");
         publish_capture(&snapshot_manager, &second_alias, captured).await?;
         let runnable = snapshot_manager
@@ -603,11 +894,14 @@ async fn launch_time_attached_drive_keeps_its_slot_across_captures() -> Result<(
             .await?
             .ok_or_else(|| anyhow!("second snapshot should exist"))?;
         assert_eq!(
-            runnable.manifest().effective_physical_extra_drive_count(),
+            runnable
+                .manifest
+                .runtime_manifest()
+                .effective_physical_extra_drive_count(),
             0
         );
         let mut third =
-            FirecrackerSandbox::from_snapshot(&runnable, &SandboxLaunchConfig::default())?;
+            FirecrackerSandbox::from_snapshot(&runnable, &SandboxLaunchConfig::default(), None)?;
         third.start().await?;
         let third_result = assert_guest_files(&third, &["first", "second"]).await;
         third.stop().await?;

@@ -44,7 +44,7 @@ CARGO_HOST_TARGET_ENV = $(shell $(CARGO) -vV | sed -n 's/^host: //p' | tr '[:low
 CAPABILITY_RUNNER = CARGO_TARGET_$(CARGO_HOST_TARGET_ENV)_RUNNER="$(CURDIR)/scripts/run-with-capabilities.sh"
 AENV_TEST_STATE_ID ?= $(if $(GITHUB_RUN_ID),$(GITHUB_RUN_ID)-$(GITHUB_RUN_ATTEMPT),local-$$(id -u))
 AENV_TEST_STATE_DIR ?= /tmp/aenv-test-$(AENV_TEST_STATE_ID)
-AENV_TEST_DEPS_PATH ?= $(if $(AENV_DEPS_PATH),$(AENV_DEPS_PATH),/var/lib/aenv/deps)
+AENV_TEST_DEPS_PATH ?= $(if $(AENV_DEPS_PATH),$(AENV_DEPS_PATH),$(AENV_TEST_STATE_DIR)/deps)
 CAPABILITY_TEST_ENV := AENV_HOME_PATH="$(AENV_TEST_STATE_DIR)/home" AENV_RUNTIME_PATH="$(AENV_TEST_STATE_DIR)/run" AENV_DEPS_PATH="$(AENV_TEST_DEPS_PATH)"
 UVM_UBLK_DAEMON_INSTALL_PATH := $(AENV_HOME_PATH)/ublk/uvm-ublk-daemon
 DEBUG_PROFILE_DIR := $${CARGO_TARGET_DIR:-$$(pwd)/target}/debug
@@ -54,6 +54,11 @@ DEBUG_PROFILE_DIR := $${CARGO_TARGET_DIR:-$$(pwd)/target}/debug
 PROFILE ?= debug
 CARGO_PROFILE_FLAG = $(if $(filter release,$(PROFILE)),--release,)
 TARGET_PROFILE_DIR = $${CARGO_TARGET_DIR:-$$(pwd)/target}/$(PROFILE)
+
+# QPL=1 builds the server and uvm-ublk-daemon with the Intel QPL (IAA) zfile
+# codec. Requires x86_64 and system QPL 1.9.0 found by pkg-config.
+QPL ?= 0
+CARGO_QPL_FLAG = $(if $(filter 1,$(QPL)),--features qpl,)
 
 .PHONY: all build release \
 	build-server build-server-release \
@@ -77,16 +82,16 @@ TARGET_PROFILE_DIR = $${CARGO_TARGET_DIR:-$$(pwd)/target}/$(PROFILE)
 all: build
 
 build:
-	$(CARGO) build
+	$(CARGO) build $(CARGO_QPL_FLAG)
 
 release:
-	$(CARGO) build --release
+	$(CARGO) build --release $(CARGO_QPL_FLAG)
 
 build-server:
-	$(CARGO) build -p agentenv --bin server
+	$(CARGO) build -p agentenv --bin server $(CARGO_QPL_FLAG)
 
 build-server-release:
-	$(CARGO) build --release -p agentenv --bin server
+	$(CARGO) build --release -p agentenv --bin server $(CARGO_QPL_FLAG)
 
 build-snapshot-image:
 	$(CARGO) build -p agentenv --bin aenv-snapshot-image
@@ -123,8 +128,13 @@ coverage:
 test: test-agent test-envd test-ublk
 
 test-unit:
-	$(CARGO) test -p agentenv -p envd -p linux-cap --lib
-	$(CARGO) test -p aenv --bin aenv
+	$(CAPABILITY_TEST_ENV) $(CARGO) test -p agentenv -p envd -p linux-cap -p agentenv-domain -p agentenv-metadata --lib
+	$(CARGO) test -p agentenv-metadata --tests
+	$(CARGO) test -p agentenv --test metadata_cli
+	$(CAPABILITY_TEST_ENV) $(CARGO) test -p aenv --bin aenv
+	$(MAKE) prepare-agent-test-state build-ublk PROFILE=debug
+	PATH="$(DEBUG_PROFILE_DIR):$$PATH" \
+	AENV_UBLK_DAEMON_BINARY_PATH="$(DEBUG_PROFILE_DIR)/uvm-ublk-daemon" \
 	$(CAPABILITY_TEST_ENV) $(CAPABILITY_RUNNER) $(CARGO) test -p agentenv --lib -- --ignored
 	$(CAPABILITY_TEST_ENV) $(CAPABILITY_RUNNER) $(CARGO) test -p uvm-ublk -p uvm-ublk-daemon --lib
 	bash scripts/tests/verify-capability-runner.sh
@@ -150,13 +160,13 @@ test-agent-integration: prepare-agent-test-state
 	$(CAPABILITY_TEST_ENV) $(CAPABILITY_RUNNER) $(CARGO) test -p agentenv \
 		--test integration \
 		--test orchestrator_integration \
-		--test ublk_recovery_integration
+		--test ublk_recovery_integration -- --nocapture
 	PATH="$(DEBUG_PROFILE_DIR):$$PATH" \
 	AENV_UBLK_DAEMON_BINARY_PATH="$(DEBUG_PROFILE_DIR)/uvm-ublk-daemon" \
-	$(CAPABILITY_TEST_ENV) $(CAPABILITY_RUNNER) $(CARGO) test -p agentenv-e2e-tests --test snapshot_oss_e2e_test -- --ignored
+	$(CAPABILITY_TEST_ENV) $(CAPABILITY_RUNNER) $(CARGO) test -p agentenv-e2e-tests --test snapshot_oss_e2e_test -- --ignored --nocapture
 
 build-ublk:
-	$(CARGO) build $(CARGO_PROFILE_FLAG) -p uvm-ublk -p uvm-ublk-daemon
+	$(CARGO) build $(CARGO_PROFILE_FLAG) -p uvm-ublk-daemon $(CARGO_QPL_FLAG)
 
 install-ublk: build-ublk
 	$(AENV_INSTALL_SUDO) mkdir -p "$$(dirname "$(UVM_UBLK_DAEMON_INSTALL_PATH)")"
@@ -227,11 +237,11 @@ test-e2e-all: test-e2e test-e2e-compose test-e2e-k8s
 
 start-server:
 	$(MAKE) install-ublk PROFILE=debug
-	$(CAPABILITY_RUNNER) $(CARGO) run --bin server
+	$(CAPABILITY_RUNNER) $(CARGO) run --bin server $(CARGO_QPL_FLAG)
 
 start-server-release:
 	$(MAKE) install-ublk PROFILE=release
-	$(CAPABILITY_RUNNER) $(CARGO) run --release --bin server
+	$(CAPABILITY_RUNNER) $(CARGO) run --release --bin server $(CARGO_QPL_FLAG)
 
 deploy-up:
 	APT_MIRROR_BASE="$(APT_MIRROR_BASE)" $(DOCKER_COMPOSE) -f $(DEPLOY_COMPOSE_FILE) up --build -d
@@ -257,6 +267,10 @@ k8s-build:
 	$(DOCKER) build -f deploy/docker/Dockerfile.scheduler -t $(K8S_SCHEDULER_IMAGE) .
 
 k8s-redeploy:
+	if $(KUBECTL) get deploy/agentenv-metadata -n $(K8S_NAMESPACE) >/dev/null 2>&1; then \
+		$(KUBECTL) rollout restart deploy/agentenv-metadata -n $(K8S_NAMESPACE) && \
+		$(KUBECTL) rollout status deploy/agentenv-metadata -n $(K8S_NAMESPACE); \
+	fi
 	$(KUBECTL) rollout restart deploy/agentenv-gateway -n $(K8S_NAMESPACE)
 	$(KUBECTL) rollout restart deploy/agentenv-scheduler -n $(K8S_NAMESPACE)
 	$(KUBECTL) rollout restart ds/agentenv-node -n $(K8S_NAMESPACE)

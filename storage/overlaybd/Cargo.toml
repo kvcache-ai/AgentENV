@@ -11,6 +11,8 @@ full = [
     "dep:object-store-operator",
 ]
 io-uring = ["storage-util/io-uring"]
+# Intel QPL (IAA) zfile codec. x86_64 only; needs system QPL 1.9.0.
+qpl = ["dep:qpl-sys"]
 
 [dependencies]
 storage-util = { path = "../util" }
@@ -21,14 +23,15 @@ bytes = "1.11.0"
 parking_lot = "0.12.5"
 crossbeam-channel = "0.5"
 zerocopy = { version = "0.8.36", features = ["derive"] }
-uuid = { version = "1.0", features = ["v4", "fast-rng"] }
+uuid = { version = "1.0", features = ["v4", "fast-rng", "serde"] }
 crc32c = "0.6"
 lz4-sys = "1.11"
 zstd = "0.13.3"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = { version = "1.0", features = ["preserve_order"] }
-chrono = { version = "0.4", features = ["serde"] }
 sha2 = { version = "0.10.9", features = ["asm"] }
+ring = "0.17"
+hex = "0.4"
 tracing = "0.1.41"
 metrics = "0.24"
 dashmap = "6.1.0"
@@ -42,6 +45,9 @@ thiserror = "2.0"
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "json"], optional = true }
 base64 = { version = "0.22.1", optional = true }
 object-store-operator = { path = "../../crates/object-store-operator", optional = true }
+
+[target.'cfg(target_arch = "x86_64")'.dependencies]
+qpl-sys = { path = "../../crates/qpl-sys", optional = true }
 
 [dev-dependencies]
 rand = "0.10"

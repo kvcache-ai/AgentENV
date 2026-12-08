@@ -1,12 +1,13 @@
 use anyhow::{ensure, Context, Result};
+use ring::digest::{Context as Sha256Context, SHA256};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use std::mem::size_of;
 use std::sync::Arc;
 use uuid::Uuid;
 
 use crate::io::virtual_file::{VirtualFile, VirtualFileWriter};
 use storage_util::CompactWriter;
+pub use storage_util::LayerDescriptor;
 
 pub(super) const ALIGNMENT: u64 = 512;
 pub(super) const ALIGNMENT_USIZE: usize = 512;
@@ -187,15 +188,8 @@ pub(super) enum WriteFragment {
     },
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct LayerDescriptor {
-    pub digest: String,
-    pub size: u64,
-}
-
-#[derive(Debug)]
 pub(super) struct AppendDigestTracker {
-    hasher: Sha256,
+    hasher: Sha256Context,
     pub(super) offset: u64,
 }
 
@@ -207,7 +201,7 @@ impl AppendDigestTracker {
             read == HEADER_SIZE as usize,
             "short read while initializing append digest tracker: expected {HEADER_SIZE}, got {read}"
         );
-        let mut hasher = Sha256::new();
+        let mut hasher = Sha256Context::new(&SHA256);
         hasher.update(&raw);
         Ok(Self {
             hasher,
@@ -234,7 +228,7 @@ impl AppendDigestTracker {
 
     pub(super) fn descriptor(&self) -> LayerDescriptor {
         LayerDescriptor {
-            digest: format!("sha256:{:x}", self.hasher.clone().finalize()),
+            digest: format!("sha256:{}", hex::encode(self.hasher.clone().finish())),
             size: self.offset,
         }
     }
@@ -259,10 +253,10 @@ pub struct CommitArgs {
 
 impl CommitArgs {
     /// Backward-compatible constructor: wraps a [`VirtualFile`] in a
-    /// [`VirtualFileWriter`] with sequential (concurrency = 1) writes.
+    /// [`VirtualFileWriter`] sized for compaction with sequential (concurrency = 1) writes.
     pub fn new(as_file: Arc<dyn VirtualFile>) -> Self {
         Self {
-            writer: Arc::new(VirtualFileWriter::new(as_file)),
+            writer: Arc::new(VirtualFileWriter::for_compaction(as_file)),
             user_tag: None,
             uuid: None,
             parent_uuid: None,

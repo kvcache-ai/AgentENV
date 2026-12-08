@@ -4,22 +4,26 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use anyhow::{bail, Context, Result};
-use tokio::io::AsyncBufReadExt;
+use storage_util::{abort_on_drop, fatal_exit};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
 use tokio::net::UnixStream;
 use tokio::time::{Duration, Instant};
 use warm_pool::PoolConfig;
 
 use crate::protocol::{
-    recv_message, send_message, AccessMode, DaemonRequest, DaemonResponse, DeviceRole, DeviceSpec,
-    PackRecordingState, RestackSnapshotStats,
+    recv_message, AccessMode, DaemonRequest, DaemonResponse, DeviceRole, DeviceSpec,
+    PackRecordingState, SnapshotDeviceResult,
 };
-use overlaybd::config::UpperMode;
+use overlaybd::{
+    config::{ImageConfig, OverlaybdCompactOutput, UpperMode},
+    layer::LayerFile,
+    RestackSnapshotTerminalFailure,
+};
 
-/// Default timeout for daemon RPC calls.
-const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
+/// Timeout for best-effort daemon RPC calls.
+const DEFAULT_TIMEOUT: Duration = Duration::from_secs(300);
 
-/// Timeout for snapshot operations (may be slow for large images).
-const SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(360);
+const SLOW_REQUEST_WARNING_AFTER: Duration = Duration::from_secs(300);
 
 /// Timeout for waiting for the daemon to signal readiness.
 const READY_TIMEOUT: Duration = Duration::from_secs(30);
@@ -35,9 +39,6 @@ const RESPAWN_ATTEMPTS: u32 = 3;
 
 /// Base delay between replacement attempts; attempt `n` waits `n` times this.
 const RESPAWN_BACKOFF: Duration = Duration::from_secs(1);
-
-/// How long shutdown waits for in-flight RPCs and an in-progress restart.
-const SHUTDOWN_GATE_TIMEOUT: Duration = Duration::from_secs(30);
 
 fn configure_daemon_capabilities(command: &mut tokio::process::Command) -> Result<()> {
     let can_delegate = linux_cap::has_effective_capabilities(&[linux_cap::CAP_SYS_ADMIN])
@@ -57,22 +58,19 @@ fn configure_daemon_capabilities(command: &mut tokio::process::Command) -> Resul
     Ok(())
 }
 
-#[derive(Debug)]
-pub struct RestackSnapshotTerminalFailure {
-    message: String,
-}
-
 #[derive(Debug, Clone)]
 pub struct OverlaybdRuntimeDevice {
     pub dev_id: u32,
     pub device_path: PathBuf,
     pub actual_virtual_size: u64,
     pub runtime_image_config_path: PathBuf,
+    pub lower_files: Vec<Option<PathBuf>>,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct CreateOverlaybdRuntimeDeviceRequest<'a> {
-    pub source_image_config: &'a Path,
+    pub image: ImageConfig,
+    pub source_root: &'a Path,
     pub global_config: &'a Path,
     pub runtime_dir: &'a Path,
     pub read_only: bool,
@@ -103,22 +101,6 @@ impl std::fmt::Display for InvalidRequestError {
 
 impl std::error::Error for InvalidRequestError {}
 
-impl RestackSnapshotTerminalFailure {
-    pub fn new(message: impl Into<String>) -> Self {
-        Self {
-            message: message.into(),
-        }
-    }
-}
-
-impl std::fmt::Display for RestackSnapshotTerminalFailure {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.message)
-    }
-}
-
-impl std::error::Error for RestackSnapshotTerminalFailure {}
-
 /// Client for communicating with the `uvm-ublk-daemon` process.
 ///
 /// Owns the daemon child process. Spawns a background watchdog task that
@@ -129,47 +111,48 @@ pub struct UblkDaemonClient {
     inner: Arc<UblkDaemonClientInner>,
 }
 
-pub struct UblkDaemonSpawnConfig<'a> {
-    pub binary_path: &'a Path,
+pub struct UblkDaemonSpawnConfig {
+    pub binary_path: PathBuf,
     pub socket_path: PathBuf,
-    pub global_config: &'a Path,
-    pub resize_global_config: &'a Path,
-    pub app_config: Option<&'a Path>,
-    pub log_file: Option<&'a Path>,
-    pub metrics_listen_addr: &'a str,
-    pub pool_config: Option<&'a PoolConfig>,
-    pub p2p_publish_url: Option<&'a str>,
-    pub runtime_device_timeout: Duration,
+    pub global_config: PathBuf,
+    pub resize_global_config: PathBuf,
+    pub app_config: Option<PathBuf>,
+    pub log_file: Option<PathBuf>,
+    pub metrics_listen_addr: String,
+    pub pool_config: Option<PoolConfig>,
+    pub p2p_publish_url: Option<String>,
     /// Replace the daemon and recover its devices when it exits unexpectedly.
     pub recovery_enabled: bool,
+    /// QPL job pool size for the daemon; `None` keeps its default.
+    pub qpl_job_pool_size: Option<usize>,
+    /// Whether QPL hardware decompression skips bounce buffers; `None` keeps
+    /// the daemon's default.
+    pub qpl_direct_decompress: Option<bool>,
 }
 
-/// Owned copy of [`UblkDaemonSpawnConfig`], kept to start replacement daemons.
-struct DaemonCommand {
-    binary_path: PathBuf,
-    socket_path: PathBuf,
-    global_config: PathBuf,
-    resize_global_config: PathBuf,
-    app_config: Option<PathBuf>,
-    log_file: Option<PathBuf>,
-    metrics_listen_addr: String,
-    pool_config: Option<PoolConfig>,
-    p2p_publish_url: Option<String>,
-}
-
-impl DaemonCommand {
-    fn new(config: &UblkDaemonSpawnConfig<'_>) -> Self {
-        Self {
-            binary_path: config.binary_path.to_path_buf(),
-            socket_path: config.socket_path.clone(),
-            global_config: config.global_config.to_path_buf(),
-            resize_global_config: config.resize_global_config.to_path_buf(),
-            app_config: config.app_config.map(Path::to_path_buf),
-            log_file: config.log_file.map(Path::to_path_buf),
-            metrics_listen_addr: config.metrics_listen_addr.to_string(),
-            pool_config: config.pool_config.cloned(),
-            p2p_publish_url: config.p2p_publish_url.map(str::to_string),
+impl UblkDaemonSpawnConfig {
+    /// Pool flags for the daemon command line.
+    ///
+    /// `--enable-pool` is passed whenever the server resolved the pool as
+    /// enabled, because the daemon treats a config file without
+    /// `[pool.block]` as disabled. Pool tuning stays in the config file when
+    /// one is passed, so the daemon keeps its kernel-dependent prewarm default.
+    fn pool_args(&self) -> Vec<String> {
+        let Some(pool_config) = &self.pool_config else {
+            return Vec::new();
+        };
+        let mut args = vec!["--enable-pool".to_string()];
+        if self.app_config.is_none() {
+            args.extend([
+                "--pool-low-watermark".to_string(),
+                pool_config.low_watermark.to_string(),
+                "--pool-high-watermark".to_string(),
+                pool_config.high_watermark.to_string(),
+                "--pool-startup-prewarm".to_string(),
+                pool_config.startup_prewarm.to_string(),
+            ]);
         }
+        args
     }
 }
 
@@ -184,9 +167,8 @@ struct UblkDaemonClientInner {
     shutting_down: AtomicBool,
     /// Populated with the exit status description when the daemon dies.
     death_reason: Mutex<Option<String>>,
-    runtime_device_timeout: Duration,
     /// How to start a replacement daemon; `None` for test clients.
-    command: Option<DaemonCommand>,
+    command: Option<UblkDaemonSpawnConfig>,
     recovery_enabled: bool,
     /// Set while `restart()` replaces the daemon, so the old daemon's exit is
     /// logged as expected.
@@ -214,7 +196,7 @@ impl UblkDaemonClient {
     ///    and sets `daemon_dead` if it exits unexpectedly.
     ///
     /// Returns `Arc<Self>` because the watchdog task needs a reference.
-    pub async fn new(config: UblkDaemonSpawnConfig<'_>) -> Result<Arc<Self>> {
+    pub async fn new(config: UblkDaemonSpawnConfig) -> Result<Arc<Self>> {
         tracing::info!(
             binary = %config.binary_path.display(),
             socket = %config.socket_path.display(),
@@ -229,19 +211,19 @@ impl UblkDaemonClient {
             "spawning ublk daemon"
         );
 
-        let command = DaemonCommand::new(&config);
-        let child = Self::spawn_daemon(&command).await?;
+        let socket_path = config.socket_path.clone();
+        let recovery_enabled = config.recovery_enabled;
+        let child = Self::spawn_daemon(&config).await?;
 
         let client = Arc::new(Self {
             inner: Arc::new(UblkDaemonClientInner {
-                socket_path: config.socket_path,
+                socket_path,
                 daemon_dead: AtomicBool::new(false),
                 daemon_exited: tokio::sync::watch::channel(false).0,
                 shutting_down: AtomicBool::new(false),
                 death_reason: Mutex::new(None),
-                runtime_device_timeout: config.runtime_device_timeout,
-                command: Some(command),
-                recovery_enabled: config.recovery_enabled,
+                command: Some(config),
+                recovery_enabled,
                 restarting: AtomicBool::new(false),
                 child_pid: AtomicU32::new(0),
                 generation: AtomicU64::new(0),
@@ -258,7 +240,7 @@ impl UblkDaemonClient {
     }
 
     /// Start a daemon process and wait until it is ready.
-    async fn spawn_daemon(command: &DaemonCommand) -> Result<tokio::process::Child> {
+    async fn spawn_daemon(command: &UblkDaemonSpawnConfig) -> Result<tokio::process::Child> {
         Self::wait_for_socket_available(&command.socket_path).await?;
 
         let mut cmd = tokio::process::Command::new(&command.binary_path);
@@ -294,18 +276,14 @@ impl UblkDaemonClient {
         if let Some(url) = &command.p2p_publish_url {
             cmd.arg("--p2p-publish-url").arg(url);
         }
-
-        if let Some(pool_config) = &command.pool_config {
-            if command.app_config.is_none() {
-                cmd.arg("--enable-pool")
-                    .arg("--pool-low-watermark")
-                    .arg(pool_config.low_watermark.to_string())
-                    .arg("--pool-high-watermark")
-                    .arg(pool_config.high_watermark.to_string())
-                    .arg("--pool-startup-prewarm")
-                    .arg(pool_config.startup_prewarm.to_string());
-            }
+        if let Some(size) = command.qpl_job_pool_size {
+            cmd.arg("--qpl-job-pool-size").arg(size.to_string());
         }
+        if let Some(enabled) = command.qpl_direct_decompress {
+            cmd.arg("--qpl-direct-decompress").arg(enabled.to_string());
+        }
+
+        cmd.args(command.pool_args());
 
         let mut child = cmd
             .spawn()
@@ -413,6 +391,9 @@ impl UblkDaemonClient {
             };
 
             if inner.shutting_down.load(Ordering::Acquire) {
+                if !matches!(status, Ok(exit) if exit.success()) {
+                    fatal_exit(&reason);
+                }
                 tracing::info!(%reason, "ublk daemon stopped (expected shutdown)");
                 inner.mark_dead(reason);
                 return;
@@ -431,12 +412,12 @@ impl UblkDaemonClient {
                 // Already replaced, or given up on.
                 return;
             }
-            if inner.shutting_down.load(Ordering::Acquire)
-                || !inner.recovery_enabled
-                || inner.command.is_none()
-            {
+            if inner.shutting_down.load(Ordering::Acquire) {
                 inner.mark_dead(reason);
                 return;
+            }
+            if !inner.recovery_enabled || inner.command.is_none() {
+                fatal_exit(&reason);
             }
             let result = inner.respawn_and_recover().await;
             if let Err(err) = result {
@@ -472,7 +453,12 @@ impl UblkDaemonClient {
         tracing::info!("restarting ublk daemon");
         inner.restarting.store(true, Ordering::Release);
         let mut exited = inner.daemon_exited.subscribe();
-        match tokio::time::timeout(DETACH_TIMEOUT, inner.call_inner(DaemonRequest::Detach)).await {
+        match tokio::time::timeout(
+            DETACH_TIMEOUT,
+            inner.call_inner(&DaemonRequest::Detach, &mut false, false),
+        )
+        .await
+        {
             Ok(Ok(DaemonResponse::Ok)) => {}
             Ok(Ok(other)) => tracing::warn!(?other, "unexpected response to ublk daemon detach"),
             Ok(Err(err)) => {
@@ -524,22 +510,27 @@ impl UblkDaemonClient {
         image_config: &Path,
         global_config: &Path,
     ) -> Result<(u32, PathBuf)> {
+        self.create_overlaybd_with_upper_access(image_config, global_config, false)
+            .await
+    }
+
+    pub async fn create_overlaybd_with_upper_access(
+        &self,
+        image_config: &Path,
+        global_config: &Path,
+        read_only_upper: bool,
+    ) -> Result<(u32, PathBuf)> {
         let request = DaemonRequest::CreateOverlaybd {
             image_config: image_config.to_path_buf(),
             global_config: global_config.to_path_buf(),
+            read_only_upper,
         };
-        match self.call(request, DEFAULT_TIMEOUT).await? {
+        match self.call(request).await? {
             DaemonResponse::DeviceCreated {
                 dev_id,
                 device_path,
             } => Ok((dev_id, device_path)),
-            DaemonResponse::TerminalError { message } => {
-                bail!("daemon: create overlaybd failed terminally: {message}")
-            }
-            DaemonResponse::Error { message } => {
-                bail!("daemon: create overlaybd failed: {message}")
-            }
-            other => bail!("daemon: unexpected response for create overlaybd: {other:?}"),
+            response => fatal_exit(&format!("unexpected ublk response: {response:?}")),
         }
     }
 
@@ -551,20 +542,12 @@ impl UblkDaemonClient {
         let request = DaemonRequest::NotifySandboxReady {
             device_key: device_key.to_string(),
         };
-        match self.call(request, DEFAULT_TIMEOUT).await? {
+        match self.call(request).await? {
             DaemonResponse::Ok => Ok(()),
-            DaemonResponse::TerminalError { message } => {
-                bail!("daemon: notify sandbox ready failed terminally: {message}")
-            }
-            DaemonResponse::Error { message } => {
-                bail!("daemon: notify sandbox ready failed: {message}")
-            }
-            other => bail!("daemon: unexpected response for notify sandbox ready: {other:?}"),
+            response => bail!("unexpected ublk response: {response:?}"),
         }
     }
 
-    /// Arm a startup-pack first-touch recorder on `dev_id`. When the
-    /// recording window ends the daemon packages the recorded pages into
     /// `output` and reports the result through [`Self::pack_recording_status`].
     #[allow(clippy::too_many_arguments)]
     pub async fn start_pack_recording(
@@ -584,7 +567,7 @@ impl UblkDaemonClient {
             quiet_ms,
             max_window_ms,
         };
-        match self.call(request, DEFAULT_TIMEOUT).await? {
+        match self.call(request).await? {
             DaemonResponse::Ok => Ok(()),
             DaemonResponse::InvalidRequest { message } => {
                 bail!("daemon: start pack recording rejected: {message}")
@@ -599,7 +582,7 @@ impl UblkDaemonClient {
     /// Poll the state of the pack recording running on `dev_id`.
     pub async fn pack_recording_status(&self, dev_id: u32) -> Result<PackRecordingState> {
         let request = DaemonRequest::PackRecordingStatus { dev_id };
-        match self.call(request, DEFAULT_TIMEOUT).await? {
+        match self.call(request).await? {
             DaemonResponse::PackRecording { state } => Ok(state),
             DaemonResponse::InvalidRequest { message } => {
                 bail!("daemon: pack recording status rejected: {message}")
@@ -615,7 +598,7 @@ impl UblkDaemonClient {
     /// recorder, stop the window task, and remove any partial pack output.
     pub async fn abort_pack_recording(&self, dev_id: u32) -> Result<()> {
         let request = DaemonRequest::AbortPackRecording { dev_id };
-        match self.call(request, DEFAULT_TIMEOUT).await? {
+        match self.call(request).await? {
             DaemonResponse::Ok => Ok(()),
             DaemonResponse::Error { message } => {
                 bail!("daemon: abort pack recording failed: {message}")
@@ -647,7 +630,7 @@ impl UblkDaemonClient {
             mem_virtual_size,
             timeout_secs,
         };
-        match self.call(request, DEFAULT_TIMEOUT).await? {
+        match self.call(request).await? {
             DaemonResponse::Ok => Ok(()),
             DaemonResponse::Error { message } => {
                 bail!("daemon: prefetch startup pack failed: {message}")
@@ -657,15 +640,13 @@ impl UblkDaemonClient {
     }
 
     /// Create an OverlayBD runtime config and acquire a ublk device for it.
-    ///
-    /// This is the sandbox rootfs/extra-drive path. The daemon owns runtime
-    /// materialization and returns the generated runtime image config path.
     pub async fn create_overlaybd_runtime_device(
         &self,
         request: CreateOverlaybdRuntimeDeviceRequest<'_>,
     ) -> Result<OverlaybdRuntimeDevice> {
         let request = DaemonRequest::CreateOverlaybdRuntimeDevice {
-            source_image_config: request.source_image_config.to_path_buf(),
+            image: Box::new(request.image),
+            source_root: request.source_root.to_path_buf(),
             global_config: request.global_config.to_path_buf(),
             runtime_dir: request.runtime_dir.to_path_buf(),
             read_only: request.read_only,
@@ -674,117 +655,131 @@ impl UblkDaemonClient {
             known_source_virtual_size: request.known_source_virtual_size,
             allow_shrink: request.allow_shrink,
         };
-        match self
-            .call(request, self.inner.runtime_device_timeout)
-            .await?
-        {
+        match self.call(request).await? {
             DaemonResponse::OverlaybdRuntimeDeviceCreated {
                 dev_id,
                 device_path,
                 actual_virtual_size,
                 runtime_image_config_path,
+                lower_files,
             } => Ok(OverlaybdRuntimeDevice {
                 dev_id,
                 device_path,
                 actual_virtual_size,
                 runtime_image_config_path,
+                lower_files,
             }),
-            DaemonResponse::TerminalError { message } => {
-                bail!("daemon: create overlaybd runtime device failed terminally: {message}")
-            }
-            DaemonResponse::InvalidRequest { message } => {
-                Err(InvalidRequestError::new(message).into())
-            }
-            DaemonResponse::Error { message } => {
-                bail!("daemon: create overlaybd runtime device failed: {message}")
-            }
-            other => {
-                bail!("daemon: unexpected response for create overlaybd runtime device: {other:?}")
-            }
+            response => fatal_exit(&format!("unexpected ublk response: {response:?}")),
         }
     }
 
     /// Delete a ublk device.
     pub async fn delete(&self, dev_id: u32) -> Result<()> {
         let request = DaemonRequest::Delete { dev_id };
-        match self.call(request, DEFAULT_TIMEOUT).await? {
+        match self.call(request).await? {
             DaemonResponse::Deleted => Ok(()),
-            DaemonResponse::TerminalError { message } => {
-                bail!("daemon: delete dev_id={dev_id} failed terminally: {message}")
-            }
-            DaemonResponse::Error { message } => {
-                bail!("daemon: delete dev_id={dev_id} failed: {message}")
-            }
-            other => bail!("daemon: unexpected response for delete: {other:?}"),
+            response => fatal_exit(&format!("unexpected ublk response: {response:?}")),
         }
     }
 
-    /// Request a restack-style snapshot of an overlaybd device's upper layer.
-    pub async fn restack_snapshot(
+    /// Capture a live device beside its upper; read-only devices return their current config.
+    pub async fn snapshot_device(
         &self,
         dev_id: u32,
-        output_layer_path: &Path,
-    ) -> Result<RestackSnapshotStats> {
-        let request = DaemonRequest::RestackSnapshot {
+        compact_from: Option<usize>,
+        compute_compaction_digest: bool,
+    ) -> Result<SnapshotDeviceResult> {
+        let request = DaemonRequest::SnapshotDevice {
             dev_id,
-            output_layer_path: output_layer_path.to_path_buf(),
+            compact_from,
+            compute_compaction_digest,
         };
-        // A lost reply can follow a successful seal. Only an explicit Error
-        // response establishes that the runtime is still safe to resume.
-        let response = self.call(request, SNAPSHOT_TIMEOUT).await.context(
-            RestackSnapshotTerminalFailure::new(format!(
-                "daemon: restack snapshot dev_id={dev_id} outcome unknown"
-            )),
-        )?;
+        let response = self.call(request).await?;
         match response {
-            DaemonResponse::RestackSnapshotCreated {
-                descriptor,
-                data_stat,
-                ext4_used_bytes,
-            } => Ok(RestackSnapshotStats {
-                descriptor,
-                data_stat,
-                ext4_used_bytes,
-            }),
-            DaemonResponse::TerminalError { message } => Err(
-                RestackSnapshotTerminalFailure::new(format!(
-                    "daemon: restack snapshot dev_id={dev_id} failed after mutating live state: {message}"
-                ))
-                .into(),
-            ),
-            DaemonResponse::Error { message } => {
-                bail!("daemon: restack snapshot dev_id={dev_id} failed: {message}")
-            }
-            other => Err(RestackSnapshotTerminalFailure::new(format!(
-                "daemon: unexpected response for restack snapshot: {other:?}"
-            ))
-            .into()),
+            DaemonResponse::SnapshotDeviceCreated(result) => Ok(result),
+            response => fatal_exit(&format!("unexpected ublk response: {response:?}")),
         }
     }
 
-    /// Request graceful daemon shutdown.
-    ///
-    /// Signals the watchdog that this is an expected exit so it does not
-    /// log at error level.
+    /// Merge immutable layers and wait until the output file is complete.
+    pub async fn compact_layers(
+        &self,
+        image: &ImageConfig,
+        global_config: &Path,
+        output_layer_path: &Path,
+        output: OverlaybdCompactOutput,
+        compute_digest: bool,
+    ) -> Result<LayerFile> {
+        let request = DaemonRequest::CompactLayers {
+            lowers: image.lowers.clone(),
+            repo_blob_url: image.repo_blob_url.clone(),
+            global_config: global_config.to_path_buf(),
+            output_layer_path: output_layer_path.to_path_buf(),
+            output,
+            compute_digest,
+        };
+        match self.call(request).await? {
+            DaemonResponse::LayerCompacted { layer } => Ok(layer),
+            response => fatal_exit(&format!("unexpected ublk response: {response:?}")),
+        }
+    }
+
+    /// Flush a live image after its owning VM has stopped issuing I/O.
+    pub async fn flush_for_checkpoint(&self, dev_id: u32) -> Result<()> {
+        let request = DaemonRequest::FlushForCheckpoint { dev_id };
+        match self.call(request).await? {
+            DaemonResponse::Ok => Ok(()),
+            response => fatal_exit(&format!("unexpected ublk response: {response:?}")),
+        }
+    }
+
+    /// Stop the daemon after all normal device owners have released their resources.
     pub async fn shutdown(&self) -> Result<()> {
-        self.inner.shutting_down.store(true, Ordering::Release);
-        // Let an in-progress restart or recovery finish, so the daemon it
-        // leaves running is the one that shuts down.
-        let _gate = tokio::time::timeout(SHUTDOWN_GATE_TIMEOUT, self.inner.gate.write())
+        let shutdown = abort_on_drop((), "daemon shutdown was cancelled");
+        let mut stopped = std::pin::pin!(async {
+            // Let an in-progress restart or recovery finish before shutting down its replacement.
+            let _gate = self.inner.gate.write().await;
+            self.inner.shutting_down.store(true, Ordering::Release);
+            let request_shutdown = async {
+                loop {
+                    let response = tokio::time::timeout(
+                        Duration::from_secs(5),
+                        self.inner
+                            .call_inner(&DaemonRequest::Shutdown, &mut false, false),
+                    )
+                    .await;
+                    match response {
+                        Ok(Ok(DaemonResponse::Ok)) => return,
+                        Ok(Ok(response)) => {
+                            fatal_exit(&format!("unexpected ublk response: {response:?}"))
+                        }
+                        // The command may never have arrived. Repeating Shutdown is safe.
+                        Ok(Err(_)) | Err(_) => tokio::time::sleep(Duration::from_secs(1)).await,
+                    }
+                }
+            };
+            let mut exited = std::pin::pin!(async {
+                self.inner
+                    .daemon_exited
+                    .subscribe()
+                    .wait_for(|exited| *exited)
+                    .await
+                    .expect("client owns exit sender");
+            });
+            tokio::select! {
+                biased;
+                () = &mut exited => {}
+                () = request_shutdown => exited.await,
+            }
+        });
+        if tokio::time::timeout(Duration::from_secs(10), &mut stopped)
             .await
-            .ok();
-        // Best-effort: daemon may close connection before responding.
-        let _ = tokio::time::timeout(
-            Duration::from_secs(5),
-            self.inner.call_inner(DaemonRequest::Shutdown),
-        )
-        .await;
-        self.inner
-            .daemon_exited
-            .subscribe()
-            .wait_for(|exited| *exited)
-            .await
-            .context("wait for ublk daemon exit")?;
+            .is_err()
+        {
+            tracing::warn!("ublk daemon shutdown still pending; continuing to wait");
+            stopped.await;
+        }
+        shutdown.complete();
         Ok(())
     }
 
@@ -793,111 +788,187 @@ impl UblkDaemonClient {
     /// Returns a bitmask of feature flags (e.g., `UBLK_F_UPDATE_SIZE`).
     pub async fn get_features(&self) -> Result<u64> {
         let request = DaemonRequest::GetFeatures;
-        match self.call(request, DEFAULT_TIMEOUT).await? {
+        match self.call(request).await? {
             DaemonResponse::Features { flags } => Ok(flags),
-            DaemonResponse::Error { message } => {
-                bail!("daemon: get features failed: {message}")
-            }
-            other => bail!("daemon: unexpected response for get features: {other:?}"),
+            response => bail!("unexpected ublk response: {response:?}"),
         }
     }
 
     /// Acquire a warm overlaybd device from the pool.
     ///
-    /// Returns `(dev_id, device_path)`.
+    /// Returns `(dev_id, device_path, actual_image_config_path)`.
     pub async fn acquire_overlaybd(
         &self,
         image_config: &Path,
         global_config: &Path,
         virtual_size: Option<u64>,
         access_mode: AccessMode,
-    ) -> Result<(u32, PathBuf)> {
+    ) -> Result<(u32, PathBuf, PathBuf)> {
+        self.acquire_overlaybd_with_upper_access(
+            image_config,
+            global_config,
+            virtual_size,
+            access_mode,
+            false,
+        )
+        .await
+    }
+
+    pub async fn acquire_overlaybd_with_upper_access(
+        &self,
+        image_config: &Path,
+        global_config: &Path,
+        virtual_size: Option<u64>,
+        access_mode: AccessMode,
+        read_only_upper: bool,
+    ) -> Result<(u32, PathBuf, PathBuf)> {
         let request = DaemonRequest::AcquireOverlaybd {
             image_config: image_config.to_path_buf(),
             global_config: global_config.to_path_buf(),
             virtual_size,
             access_mode,
+            read_only_upper,
         };
-        match self.call(request, DEFAULT_TIMEOUT).await? {
+        match self.call(request).await? {
             DaemonResponse::DeviceAcquired {
                 dev_id,
                 device_path,
-            } => Ok((dev_id, device_path)),
-            DaemonResponse::TerminalError { message } => {
-                bail!("daemon: acquire overlaybd failed terminally: {message}")
-            }
-            DaemonResponse::Error { message } => {
-                bail!("daemon: acquire overlaybd failed: {message}")
-            }
-            other => bail!("daemon: unexpected response for acquire overlaybd: {other:?}"),
+                image_config_path,
+            } => Ok((dev_id, device_path, image_config_path)),
+            response => fatal_exit(&format!("unexpected ublk response: {response:?}")),
         }
     }
 
     /// Release an overlaybd device back to the pool.
     pub async fn release_overlaybd(&self, dev_id: u32) -> Result<()> {
         let request = DaemonRequest::ReleaseOverlaybd { dev_id };
-        match self.call(request, DEFAULT_TIMEOUT).await? {
+        match self.call(request).await? {
             DaemonResponse::Released => Ok(()),
-            DaemonResponse::TerminalError { message } => {
-                bail!("daemon: release overlaybd dev_id={dev_id} failed terminally: {message}")
-            }
-            DaemonResponse::Error { message } => {
-                bail!("daemon: release overlaybd dev_id={dev_id} failed: {message}")
-            }
-            other => bail!("daemon: unexpected response for release overlaybd: {other:?}"),
+            response => fatal_exit(&format!("unexpected ublk response: {response:?}")),
         }
     }
 
-    /// Update the virtual size of a ublk device.
-    ///
-    /// Requires `UBLK_F_UPDATE_SIZE` capability.
-    pub async fn update_size(&self, dev_id: u32, new_sectors: u64) -> Result<()> {
-        let request = DaemonRequest::UpdateSize {
-            dev_id,
-            new_sectors,
-        };
-        match self.call(request, DEFAULT_TIMEOUT).await? {
-            DaemonResponse::SizeUpdated => Ok(()),
-            DaemonResponse::TerminalError { message } => {
-                bail!("daemon: update size dev_id={dev_id} failed terminally: {message}")
-            }
-            DaemonResponse::Error { message } => {
-                bail!("daemon: update size dev_id={dev_id} failed: {message}")
-            }
-            other => bail!("daemon: unexpected response for update size: {other:?}"),
-        }
-    }
-
-    /// Check if the daemon is alive, then send a request and wait for a response.
-    async fn call(&self, request: DaemonRequest, timeout: Duration) -> Result<DaemonResponse> {
-        // Fail fast if daemon is dead.
-        self.inner.ensure_alive()?;
-
+    /// Fail stop when a live daemon may still own backing files after an uncertain request.
+    async fn call(&self, request: DaemonRequest) -> Result<DaemonResponse> {
         let inner = &self.inner;
-        let result = tokio::time::timeout(timeout, async {
-            let _gate = inner.gate.read().await;
-            // A failed restart may have given up on the daemon meanwhile.
-            inner.ensure_alive()?;
-            let update = RegistryUpdate::for_request(&request);
-            let response = inner.call_inner(request).await;
-            if let Some(update) = update {
-                update.apply(&inner.registry, response.as_ref().ok());
+        let best_effort = matches!(
+            request,
+            DaemonRequest::GetFeatures
+                | DaemonRequest::NotifySandboxReady { .. }
+                | DaemonRequest::StartPackRecording { .. }
+                | DaemonRequest::PackRecordingStatus { .. }
+                | DaemonRequest::AbortPackRecording { .. }
+                | DaemonRequest::PrefetchStartupPack { .. }
+        );
+        let creating = matches!(
+            request,
+            DaemonRequest::CreateOverlaybd { .. }
+                | DaemonRequest::CreateOverlaybdRuntimeDevice { .. }
+                | DaemonRequest::AcquireOverlaybd { .. }
+        );
+        let releasing = matches!(
+            request,
+            DaemonRequest::Delete { .. } | DaemonRequest::ReleaseOverlaybd { .. }
+        );
+        let is_restack = matches!(request, DaemonRequest::SnapshotDevice { .. });
+
+        let _gate = inner.gate.read().await;
+        if inner.shutting_down.load(Ordering::Acquire) {
+            if releasing {
+                fatal_exit("device release attempted after daemon shutdown began");
             }
-            response
-        })
-        .await;
-        match result {
-            Ok(inner) => inner,
-            Err(_) => bail!(
-                "daemon RPC timed out after {timeout:?} (socket={})",
-                self.inner.socket_path.display()
-            ),
+            bail!("ublk daemon is shutting down");
+        }
+        inner.ensure_alive()?;
+
+        let update = RegistryUpdate::for_request(&request);
+        let releasing_tracked_device = match &update {
+            Some(RegistryUpdate::Delete(dev_id) | RegistryUpdate::Release(dev_id)) => {
+                inner.registry.lock().unwrap().contains_key(dev_id)
+            }
+            _ => false,
+        };
+        let mut request_started = false;
+        let result = {
+            let exchange = inner.call_inner(&request, &mut request_started, !best_effort);
+            if best_effort {
+                tokio::time::timeout(DEFAULT_TIMEOUT, exchange)
+                    .await
+                    .context("ublk daemon request timed out")?
+            } else {
+                // A slow request can still be changing live backing files.
+                let started = std::time::Instant::now();
+                let mut exchange = std::pin::pin!(exchange);
+                match tokio::time::timeout(SLOW_REQUEST_WARNING_AFTER, &mut exchange).await {
+                    Ok(result) => result,
+                    Err(_) => {
+                        tracing::warn!(?request, elapsed = ?started.elapsed(), "ublk daemon request still pending");
+                        exchange.await
+                    }
+                }
+            }
+        };
+        let response = match result {
+            Ok(response) => response,
+            Err(error) if best_effort || (creating && !request_started) => return Err(error),
+            Err(error) => {
+                // The watchdog announces exit before it takes the write gate. Wait
+                // here so callers can only release files after the old daemon is gone.
+                let mut exited = inner.daemon_exited.subscribe();
+                if !inner.recovery_enabled
+                    || !matches!(
+                        tokio::time::timeout(DETACH_TIMEOUT, exited.wait_for(|exited| *exited))
+                            .await,
+                        Ok(Ok(_))
+                    )
+                {
+                    fatal_exit(&format!("ublk control connection failed: {error:#}"));
+                }
+                if let Some(update) = update {
+                    update.apply(&inner.registry, None);
+                }
+                if is_restack && request_started {
+                    return Err(RestackSnapshotTerminalFailure::new(format!(
+                        "daemon: restack snapshot outcome is unknown: {error:#}"
+                    ))
+                    .into());
+                }
+                return Err(error);
+            }
+        };
+        if let Some(update) = update {
+            update.apply(&inner.registry, Some(&response));
+        }
+        match response {
+            DaemonResponse::TerminalError { message } if is_restack => {
+                Err(RestackSnapshotTerminalFailure::new(message).into())
+            }
+            DaemonResponse::TerminalError { message } if !best_effort => fatal_exit(&message),
+            DaemonResponse::Error { message } | DaemonResponse::InvalidRequest { message }
+                if releasing_tracked_device =>
+            {
+                fatal_exit(&message)
+            }
+            DaemonResponse::Error { message } | DaemonResponse::TerminalError { message } => {
+                bail!("daemon: {message}")
+            }
+            DaemonResponse::InvalidRequest { message } => {
+                Err(InvalidRequestError::new(message).into())
+            }
+            response => Ok(response),
         }
     }
 }
 
 impl UblkDaemonClientInner {
-    async fn call_inner(&self, request: DaemonRequest) -> Result<DaemonResponse> {
+    async fn call_inner(
+        &self,
+        request: &DaemonRequest,
+        request_started: &mut bool,
+        protect: bool,
+    ) -> Result<DaemonResponse> {
+        // Encoding cannot have changed daemon state, so invalid input remains an error.
+        let payload = serde_json::to_vec(request).context("encode daemon request")?;
         let mut stream = UnixStream::connect(&self.socket_path)
             .await
             .with_context(|| {
@@ -906,14 +977,23 @@ impl UblkDaemonClientInner {
                     self.socket_path.display()
                 )
             })?;
-        send_message(&mut stream, &request)
-            .await
-            .context("send daemon request")?;
-        let response: DaemonResponse = recv_message(&mut stream)
-            .await
-            .context("receive daemon response")?
-            .context("daemon closed connection without response")?;
-        Ok(response)
+        *request_started = true;
+        let pending =
+            protect.then(|| abort_on_drop((), "device RPC was cancelled before confirmation"));
+        let response = async {
+            stream
+                .write_all(&(payload.len() as u32).to_be_bytes())
+                .await?;
+            stream.write_all(&payload).await?;
+            recv_message(&mut stream)
+                .await?
+                .context("daemon closed connection without response")
+        }
+        .await;
+        if let Some(pending) = pending {
+            pending.complete();
+        }
+        response
     }
 
     fn ensure_alive(&self) -> Result<()> {
@@ -984,7 +1064,7 @@ impl UblkDaemonClientInner {
         let count = devices.len();
         let response = tokio::time::timeout(
             RECOVER_TIMEOUT,
-            self.call_inner(DaemonRequest::Recover { devices }),
+            self.call_inner(&DaemonRequest::Recover { devices }, &mut false, false),
         )
         .await;
         let failed = match response {
@@ -1052,11 +1132,12 @@ impl UblkDaemonClientInner {
 
 /// How an RPC changes the devices a client holds.
 enum RegistryUpdate {
-    /// Recorded once the daemon hands the device over. Runtime devices take
-    /// their image config from the response.
+    /// Recorded once the daemon hands the device over. Acquired and runtime
+    /// devices take their actual image config from the response.
     Add {
         image_config: PathBuf,
         global_config: PathBuf,
+        read_only_upper: bool,
         role: DeviceRole,
     },
     /// Dropped whatever the outcome: the caller stops using the device. If
@@ -1072,24 +1153,29 @@ impl RegistryUpdate {
             DaemonRequest::CreateOverlaybd {
                 image_config,
                 global_config,
+                read_only_upper,
             } => Some(Self::Add {
                 image_config: image_config.clone(),
                 global_config: global_config.clone(),
+                read_only_upper: *read_only_upper,
                 role: DeviceRole::Raw,
             }),
             DaemonRequest::CreateOverlaybdRuntimeDevice { global_config, .. } => Some(Self::Add {
                 image_config: PathBuf::new(),
                 global_config: global_config.clone(),
+                read_only_upper: false,
                 role: DeviceRole::Exclusive,
             }),
             DaemonRequest::AcquireOverlaybd {
                 image_config,
                 global_config,
                 access_mode,
+                read_only_upper,
                 ..
             } => Some(Self::Add {
                 image_config: image_config.clone(),
                 global_config: global_config.clone(),
+                read_only_upper: *read_only_upper,
                 role: match access_mode {
                     AccessMode::Exclusive => DeviceRole::Exclusive,
                     AccessMode::Shared => DeviceRole::Shared { refcount: 1 },
@@ -1107,13 +1193,16 @@ impl RegistryUpdate {
             Self::Add {
                 image_config,
                 global_config,
+                read_only_upper,
                 role,
             } => {
                 let (dev_id, image_config) = match response {
-                    Some(
-                        DaemonResponse::DeviceCreated { dev_id, .. }
-                        | DaemonResponse::DeviceAcquired { dev_id, .. },
-                    ) => (*dev_id, image_config),
+                    Some(DaemonResponse::DeviceCreated { dev_id, .. }) => (*dev_id, image_config),
+                    Some(DaemonResponse::DeviceAcquired {
+                        dev_id,
+                        image_config_path,
+                        ..
+                    }) => (*dev_id, image_config_path.clone()),
                     Some(DaemonResponse::OverlaybdRuntimeDeviceCreated {
                         dev_id,
                         runtime_image_config_path,
@@ -1136,6 +1225,7 @@ impl RegistryUpdate {
                         dev_id,
                         image_config,
                         global_config,
+                        read_only_upper,
                         role,
                     },
                 );
@@ -1177,19 +1267,14 @@ impl UblkDaemonClient {
     /// path without spawning a real daemon process. Useful for testing RPC
     /// logic against a mock server or verifying dead-daemon fast-fail.
     #[doc(hidden)]
-    pub fn new_for_test(socket_path: PathBuf, daemon_dead: bool) -> Arc<Self> {
+    pub fn new_for_test(socket_path: PathBuf) -> Arc<Self> {
         Arc::new(Self {
             inner: Arc::new(UblkDaemonClientInner {
                 socket_path,
-                daemon_dead: AtomicBool::new(daemon_dead),
+                daemon_dead: AtomicBool::new(false),
                 daemon_exited: tokio::sync::watch::channel(true).0,
                 shutting_down: AtomicBool::new(false),
-                death_reason: Mutex::new(if daemon_dead {
-                    Some("test: daemon marked dead".into())
-                } else {
-                    None
-                }),
-                runtime_device_timeout: Duration::from_secs(360),
+                death_reason: Mutex::new(None),
                 command: None,
                 recovery_enabled: false,
                 restarting: AtomicBool::new(false),
@@ -1205,6 +1290,7 @@ impl UblkDaemonClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::protocol::send_message;
 
     #[tokio::test]
     async fn shutdown_waits_for_child_exit_after_rpc_ack() {
@@ -1213,7 +1299,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let sock_path = dir.path().join("shutdown.sock");
         let listener = tokio::net::UnixListener::bind(&sock_path).unwrap();
-        let client = UblkDaemonClient::new_for_test(sock_path, false);
+        let client = UblkDaemonClient::new_for_test(sock_path);
         // The child cannot exit until the test releases its stdin gate.
         client.inner.daemon_exited.send_replace(false);
         let mut child = tokio::process::Command::new("/bin/sh")
@@ -1237,9 +1323,11 @@ mod tests {
         let shutdown_client = client.clone();
         let mut shutdown = tokio::spawn(async move { shutdown_client.shutdown().await });
         ack_rx.await.unwrap();
-        let returned_early = tokio::time::timeout(Duration::from_millis(100), &mut shutdown)
+        tokio::time::pause();
+        let returned_early = tokio::time::timeout(Duration::from_secs(11), &mut shutdown)
             .await
             .is_ok();
+        tokio::time::resume();
         gate.write_all(b"exit\n").await.unwrap();
         if !returned_early {
             tokio::time::timeout(Duration::from_secs(3), shutdown)
@@ -1253,8 +1341,15 @@ mod tests {
             "shutdown returned before daemon cleanup/exit"
         );
         assert!(client.inner.daemon_dead.load(Ordering::Acquire));
-        // Repeated shutdown must also observe the already-completed exit.
+        // A new owner may already have reused the control socket.
+        std::fs::remove_file(client.socket_path()).unwrap();
+        let replacement = std::os::unix::net::UnixListener::bind(client.socket_path()).unwrap();
+        replacement.set_nonblocking(true).unwrap();
         client.shutdown().await.unwrap();
+        assert_eq!(
+            replacement.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
     }
 
     /// Serve each connection's single request with `handler`.
@@ -1295,9 +1390,10 @@ mod tests {
         serve(
             tokio::net::UnixListener::bind(&socket).unwrap(),
             |request| {
-                let acquired = |dev_id| DaemonResponse::DeviceAcquired {
+                let acquired = |dev_id, image_config_path: &str| DaemonResponse::DeviceAcquired {
                     dev_id,
                     device_path: PathBuf::from(format!("/dev/ublkb{dev_id}")),
+                    image_config_path: image_config_path.into(),
                 };
                 match request {
                     DaemonRequest::CreateOverlaybd { .. } => DaemonResponse::DeviceCreated {
@@ -1310,32 +1406,34 @@ mod tests {
                             device_path: PathBuf::from("/dev/ublkb2"),
                             actual_virtual_size: 4096,
                             runtime_image_config_path: PathBuf::from("/run/rootfs/image.json"),
+                            lower_files: Vec::new(),
                         }
                     }
                     DaemonRequest::AcquireOverlaybd {
                         access_mode: AccessMode::Exclusive,
                         ..
-                    } => acquired(3),
+                    } => acquired(3, "/reused/x.json"),
                     DaemonRequest::AcquireOverlaybd {
                         access_mode: AccessMode::Shared,
                         ..
-                    } => acquired(4),
+                    } => acquired(4, "/reused/mem.json"),
                     DaemonRequest::ReleaseOverlaybd { .. } => DaemonResponse::Released,
                     DaemonRequest::Delete { .. } => DaemonResponse::Deleted,
                     other => panic!("unexpected request {other:?}"),
                 }
             },
         );
-        let client = UblkDaemonClient::new_for_test(socket, false);
+        let client = UblkDaemonClient::new_for_test(socket);
         let global = Path::new("/global.json");
 
         client
-            .create_overlaybd(Path::new("/raw.json"), global)
+            .create_overlaybd_with_upper_access(Path::new("/raw.json"), global, true)
             .await
             .unwrap();
         client
             .create_overlaybd_runtime_device(CreateOverlaybdRuntimeDeviceRequest {
-                source_image_config: Path::new("/source.json"),
+                image: ImageConfig::default(),
+                source_root: Path::new("/"),
                 global_config: global,
                 runtime_dir: Path::new("/run/rootfs"),
                 read_only: false,
@@ -1352,24 +1450,36 @@ mod tests {
             .unwrap();
         for _ in 0..2 {
             client
-                .acquire_overlaybd(Path::new("/mem.json"), global, None, AccessMode::Shared)
+                .acquire_overlaybd_with_upper_access(
+                    Path::new("/mem.json"),
+                    global,
+                    None,
+                    AccessMode::Shared,
+                    true,
+                )
                 .await
                 .unwrap();
         }
 
-        let spec = |dev_id, image_config: &str, role| DeviceSpec {
+        let spec = |dev_id, image_config: &str, role, read_only_upper| DeviceSpec {
             dev_id,
             image_config: PathBuf::from(image_config),
             global_config: global.to_path_buf(),
+            read_only_upper,
             role,
         };
         assert_eq!(
             registry(&client),
             vec![
-                spec(1, "/raw.json", DeviceRole::Raw),
-                spec(2, "/run/rootfs/image.json", DeviceRole::Exclusive),
-                spec(3, "/x.json", DeviceRole::Exclusive),
-                spec(4, "/mem.json", DeviceRole::Shared { refcount: 2 }),
+                spec(1, "/raw.json", DeviceRole::Raw, true),
+                spec(2, "/run/rootfs/image.json", DeviceRole::Exclusive, false),
+                spec(3, "/reused/x.json", DeviceRole::Exclusive, false),
+                spec(
+                    4,
+                    "/reused/mem.json",
+                    DeviceRole::Shared { refcount: 2 },
+                    true
+                ),
             ]
         );
 
@@ -1383,12 +1493,17 @@ mod tests {
         client.delete(1).await.unwrap();
         assert_eq!(
             registry(&client),
-            vec![spec(2, "/run/rootfs/image.json", DeviceRole::Exclusive)]
+            vec![spec(
+                2,
+                "/run/rootfs/image.json",
+                DeviceRole::Exclusive,
+                false
+            )]
         );
     }
 
     #[tokio::test]
-    async fn registry_skips_failed_handoffs_and_drops_failed_deletes() {
+    async fn registry_skips_failed_handoffs() {
         let dir = tempfile::tempdir().unwrap();
         let socket = dir.path().join("registry.sock");
         serve(
@@ -1397,13 +1512,14 @@ mod tests {
                 DaemonRequest::AcquireOverlaybd { .. } => DaemonResponse::DeviceAcquired {
                     dev_id: 5,
                     device_path: PathBuf::from("/dev/ublkb5"),
+                    image_config_path: PathBuf::from("/image.json"),
                 },
                 _ => DaemonResponse::Error {
                     message: "boom".to_string(),
                 },
             },
         );
-        let client = UblkDaemonClient::new_for_test(socket, false);
+        let client = UblkDaemonClient::new_for_test(socket);
         let global = Path::new("/global.json");
 
         assert!(client
@@ -1411,30 +1527,19 @@ mod tests {
             .await
             .is_err());
         assert!(registry(&client).is_empty());
-
-        client
-            .acquire_overlaybd(Path::new("/x.json"), global, None, AccessMode::Exclusive)
-            .await
-            .unwrap();
-        // The caller stops using a device whose delete failed, so a restart
-        // must not recover it.
-        assert!(client.delete(5).await.is_err());
-        assert!(registry(&client).is_empty());
     }
 
     #[tokio::test]
     async fn restart_requires_a_spawned_daemon() {
-        let client = UblkDaemonClient::new_for_test(PathBuf::from("/tmp/none.sock"), false);
+        let client = UblkDaemonClient::new_for_test(PathBuf::from("/tmp/none.sock"));
         let err = client.restart().await.unwrap_err();
         assert!(format!("{err:#}").contains("did not spawn"), "{err:#}");
     }
 
     #[tokio::test]
     async fn daemon_dead_fails_immediately() {
-        let client = UblkDaemonClient::new_for_test(
-            PathBuf::from("/nonexistent/test.sock"),
-            true, // daemon marked dead
-        );
+        let client = UblkDaemonClient::new_for_test(PathBuf::from("/nonexistent/test.sock"));
+        client.inner.mark_dead("test daemon exit".into());
 
         let err = client
             .create_overlaybd(Path::new("/img.json"), Path::new("/global.json"))
@@ -1449,13 +1554,75 @@ mod tests {
         let err = client.delete(0).await;
         assert!(err.is_err());
 
-        let err = client.restack_snapshot(0, Path::new("/out")).await;
+        let err = client.snapshot_device(0, None, false).await;
         assert!(err.is_err());
+    }
+
+    fn daemon_command(
+        app_config: Option<&str>,
+        pool_config: Option<PoolConfig>,
+    ) -> UblkDaemonSpawnConfig {
+        UblkDaemonSpawnConfig {
+            binary_path: PathBuf::from("/bin/uvm-ublk-daemon"),
+            socket_path: PathBuf::from("/tmp/test.sock"),
+            global_config: PathBuf::from("/etc/overlaybd/global.json"),
+            resize_global_config: PathBuf::from("/etc/overlaybd/resize.json"),
+            app_config: app_config.map(PathBuf::from),
+            log_file: None,
+            metrics_listen_addr: String::new(),
+            pool_config,
+            p2p_publish_url: None,
+            qpl_job_pool_size: None,
+            qpl_direct_decompress: None,
+            recovery_enabled: true,
+        }
+    }
+
+    fn test_pool_config() -> PoolConfig {
+        PoolConfig {
+            low_watermark: 3,
+            high_watermark: 9,
+            maintenance_enabled: false,
+            startup_prewarm: false,
+        }
+    }
+
+    #[test]
+    fn pool_args_enable_pool_when_config_file_is_passed() {
+        // The daemon re-reads the config file and treats a missing
+        // `[pool.block]` as disabled, so the flag must still be passed.
+        let command = daemon_command(Some("/etc/aenv/config.toml"), Some(test_pool_config()));
+        assert_eq!(command.pool_args(), vec!["--enable-pool"]);
+    }
+
+    #[test]
+    fn pool_args_pass_tuning_without_config_file() {
+        let command = daemon_command(None, Some(test_pool_config()));
+        assert_eq!(
+            command.pool_args(),
+            vec![
+                "--enable-pool",
+                "--pool-low-watermark",
+                "3",
+                "--pool-high-watermark",
+                "9",
+                "--pool-startup-prewarm",
+                "false",
+            ]
+        );
+    }
+
+    #[test]
+    fn pool_args_are_empty_when_pool_is_disabled() {
+        assert!(daemon_command(Some("/etc/aenv/config.toml"), None)
+            .pool_args()
+            .is_empty());
+        assert!(daemon_command(None, None).pool_args().is_empty());
     }
 
     #[test]
     fn debug_format_shows_socket_and_status() {
-        let client = UblkDaemonClient::new_for_test(PathBuf::from("/tmp/test.sock"), false);
+        let client = UblkDaemonClient::new_for_test(PathBuf::from("/tmp/test.sock"));
         let debug = format!("{:?}", client);
         assert!(
             debug.contains("UblkDaemonClient"),
@@ -1475,7 +1642,7 @@ mod tests {
     async fn connection_refused_when_no_server() {
         let dir = tempfile::tempdir().unwrap();
         let sock_path = dir.path().join("nonexistent.sock");
-        let client = UblkDaemonClient::new_for_test(sock_path, false);
+        let client = UblkDaemonClient::new_for_test(sock_path);
 
         let err = client
             .create_overlaybd(Path::new("/img.json"), Path::new("/global.json"))
@@ -1484,50 +1651,242 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn restack_lost_reply_is_terminal() {
-        let dir = tempfile::tempdir().unwrap();
-        let socket = dir.path().join("restack.sock");
-        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
-        let client = UblkDaemonClient::new_for_test(socket, false);
-        let server = tokio::spawn(async move {
-            let (mut stream, _) = listener.accept().await.unwrap();
-            assert!(matches!(
-                recv_message::<DaemonRequest>(&mut stream).await.unwrap(),
-                Some(DaemonRequest::RestackSnapshot { .. })
-            ));
-            // Consume the request, then close without replying: the client
-            // cannot know whether the live upper was already sealed.
-        });
-
-        let error = client
-            .restack_snapshot(0, Path::new("/snapshot.commit"))
+    async fn request_failures_leave_the_client_healthy() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let socket = root.path().join("daemon.sock");
+        let client = UblkDaemonClient::new_for_test(socket.clone());
+        assert!(client
+            .create_overlaybd(Path::new("image"), Path::new("global"))
             .await
-            .unwrap_err();
-        server.await.unwrap();
-        assert!(error.is::<RestackSnapshotTerminalFailure>(), "{error:#}");
+            .is_err());
+        let listener = tokio::net::UnixListener::bind(&socket)?;
+        for response in [
+            DaemonResponse::InvalidRequest {
+                message: "invalid size".into(),
+            },
+            DaemonResponse::Error {
+                message: "invalid image".into(),
+            },
+        ] {
+            let invalid = matches!(response, DaemonResponse::InvalidRequest { .. });
+            let server = async {
+                let (mut stream, _) = listener.accept().await?;
+                recv_message::<DaemonRequest>(&mut stream).await?;
+                send_message(&mut stream, &response).await
+            };
+            let (result, served) = tokio::join!(
+                client.create_overlaybd(Path::new("image"), Path::new("global")),
+                server
+            );
+            served?;
+            assert_eq!(result.unwrap_err().is::<InvalidRequestError>(), invalid);
+        }
+        let server = async {
+            let (mut stream, _) = listener.accept().await?;
+            recv_message::<DaemonRequest>(&mut stream).await?;
+            send_message(
+                &mut stream,
+                &DaemonResponse::TerminalError {
+                    message: "upper already sealed".into(),
+                },
+            )
+            .await
+        };
+        let (result, served) = tokio::join!(client.snapshot_device(1, None, false), server);
+        assert!(result.unwrap_err().is::<RestackSnapshotTerminalFailure>());
+        served?;
+        let server = async {
+            let (mut stream, _) = listener.accept().await?;
+            assert!(matches!(
+                recv_message::<DaemonRequest>(&mut stream).await?,
+                Some(DaemonRequest::GetFeatures)
+            ));
+            send_message(&mut stream, &DaemonResponse::Features { flags: 0 }).await
+        };
+        let (health, served) = tokio::join!(client.get_features(), server);
+        assert_eq!(health?, 0);
+        served?;
+        Ok(())
     }
 
-    #[tokio::test]
-    async fn shutdown_sets_shutting_down_flag() {
-        // Create a mock server that accepts one connection and returns nothing,
-        // to simulate the daemon receiving shutdown and closing.
-        let dir = tempfile::tempdir().unwrap();
-        let sock_path = dir.path().join("shutdown.sock");
-        let listener = tokio::net::UnixListener::bind(&sock_path).unwrap();
+    #[tokio::test(start_paused = true)]
+    async fn shutdown_waits_for_slow_recovery_then_retries_a_lost_request() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let socket = root.path().join("daemon.sock");
+        let listener = tokio::net::UnixListener::bind(&socket)?;
+        let client = UblkDaemonClient::new_for_test(socket);
+        client.inner.daemon_exited.send_replace(false);
+        let mut child = tokio::process::Command::new("sh")
+            .args(["-c", "read line; exit 0"])
+            .stdin(std::process::Stdio::piped())
+            .spawn()?;
+        let input = child.stdin.take();
+        UblkDaemonClient::spawn_watchdog(Arc::clone(&client.inner), child);
+        let recovery = client.inner.gate.write().await;
+        let mut shutdown = std::pin::pin!(client.shutdown());
+        assert!(tokio::time::timeout(Duration::from_secs(31), &mut shutdown)
+            .await
+            .is_err());
+        assert!(!client.inner.shutting_down.load(Ordering::Acquire));
+        tokio::time::resume();
+        drop(recovery);
+        let server = async {
+            let (lost, _) = listener.accept().await?;
+            drop(lost);
+            let (mut stream, _) = tokio::time::timeout(Duration::from_secs(5), listener.accept())
+                .await
+                .context("shutdown request was not retried")??;
+            assert!(matches!(
+                recv_message::<DaemonRequest>(&mut stream).await?,
+                Some(DaemonRequest::Shutdown)
+            ));
+            drop(stream);
+            drop(input);
+            Ok::<_, anyhow::Error>(())
+        };
+        let (shutdown, served) = tokio::join!(shutdown, server);
+        shutdown?;
+        served?;
+        assert!(*client.inner.daemon_exited.borrow());
+        Ok(())
+    }
 
-        let client = UblkDaemonClient::new_for_test(sock_path, false);
-
-        // Accept connection in background (shutdown is best-effort).
-        tokio::spawn(async move {
-            let (mut stream, _) = listener.accept().await.unwrap();
-            // Read the request, don't send response — simulating daemon closing.
-            let _: Option<DaemonRequest> =
-                crate::protocol::recv_message(&mut stream).await.unwrap();
-        });
-
-        // shutdown() should not return an error even if the daemon doesn't respond.
-        let result = client.shutdown().await;
-        assert!(result.is_ok());
-        assert!(client.inner.shutting_down.load(Ordering::Acquire));
+    #[test]
+    fn control_faults_exit_before_backing_files_or_exit_hooks() -> Result<()> {
+        const CASE: &str = "AENV_TEST_FATAL_RPC";
+        const ROOT: &str = "AENV_TEST_FATAL_ROOT";
+        if let Ok(case) = std::env::var(CASE) {
+            extern "C" fn exit_hook() {
+                let _ = std::fs::write(
+                    PathBuf::from(std::env::var("AENV_TEST_FATAL_ROOT").unwrap()).join("exit-hook"),
+                    b"ran",
+                );
+            }
+            unsafe {
+                libc::atexit(exit_hook);
+            }
+            let root = PathBuf::from(std::env::var(ROOT)?);
+            let backing = tempfile::Builder::new()
+                .prefix("backing")
+                .rand_bytes(0)
+                .tempdir_in(&root)?;
+            std::fs::write(backing.path().join("data"), b"must survive")?;
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()?;
+            runtime.block_on(async move {
+                let socket = root.join("daemon.sock");
+                let client = UblkDaemonClient::new_for_test(socket.clone());
+                if case == "shutdown" {
+                    client.inner.daemon_exited.send_replace(false);
+                }
+                if case == "release" {
+                    client.inner.registry.lock().unwrap().insert(
+                        12,
+                        DeviceSpec {
+                            dev_id: 12,
+                            image_config: "image".into(),
+                            global_config: "global".into(),
+                            read_only_upper: false,
+                            role: DeviceRole::Shared { refcount: 1 },
+                        },
+                    );
+                }
+                if case == "watchdog" {
+                    let child = tokio::process::Command::new("sh")
+                        .args(["-c", "exit 23"])
+                        .spawn()?;
+                    UblkDaemonClient::spawn_watchdog(Arc::clone(&client.inner), child);
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                    panic!("watchdog did not terminate owner");
+                }
+                let listener = tokio::net::UnixListener::bind(&socket)?;
+                let operation = case.clone();
+                let request = tokio::spawn(async move {
+                    let _backing = backing;
+                    match operation.as_str() {
+                        "shutdown" => {
+                            client.shutdown().await?;
+                        }
+                        "release" => {
+                            client.release_overlaybd(12).await?;
+                        }
+                        "response" => {
+                            client
+                                .create_overlaybd(Path::new("image"), Path::new("global"))
+                                .await?;
+                        }
+                        _ => {
+                            client
+                                .call(DaemonRequest::CreateOverlaybd {
+                                    image_config: "image".into(),
+                                    global_config: "global".into(),
+                                    read_only_upper: false,
+                                })
+                                .await?;
+                        }
+                    }
+                    panic!("fatal operation returned to its owner");
+                    #[allow(unreachable_code)]
+                    Ok::<_, anyhow::Error>(())
+                });
+                let (mut stream, _) = listener.accept().await?;
+                recv_message::<DaemonRequest>(&mut stream).await?;
+                match case.as_str() {
+                    "disconnect" => drop(stream),
+                    "cancel" => {
+                        request.abort();
+                    }
+                    "release" => {
+                        send_message(
+                            &mut stream,
+                            &DaemonResponse::Error {
+                                message: "device still active".into(),
+                            },
+                        )
+                        .await?
+                    }
+                    "response" | "shutdown" => {
+                        send_message(&mut stream, &DaemonResponse::Deleted).await?
+                    }
+                    _ => unreachable!(),
+                }
+                request.await??;
+                Ok::<_, anyhow::Error>(())
+            })?;
+            panic!("fatal case returned");
+        }
+        for case in [
+            "disconnect",
+            "cancel",
+            "response",
+            "release",
+            "watchdog",
+            "shutdown",
+        ] {
+            let root = tempfile::tempdir()?;
+            let output = std::process::Command::new(std::env::current_exe()?)
+                .args([
+                    "--exact",
+                    "client::tests::control_faults_exit_before_backing_files_or_exit_hooks",
+                    "--nocapture",
+                ])
+                .env(CASE, case)
+                .env(ROOT, root.path())
+                .output()?;
+            assert_eq!(
+                output.status.code(),
+                Some(70),
+                "{case}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert_eq!(
+                std::fs::read(root.path().join("backing/data"))?,
+                b"must survive",
+                "{case}"
+            );
+            assert!(!root.path().join("exit-hook").exists(), "{case}");
+        }
+        Ok(())
     }
 }

@@ -23,11 +23,9 @@ use super::sandbox_metrics::metrics_concurrency;
 use super::*;
 use crate::cfg::ResolvedImageCacheConfig;
 use crate::image::cache::test_support::{
-    test_local_image_services_from_service, ImageCacheService, RecordingRuntimeImageRefs,
+    test_local_image_services_from_service, ImageCacheService,
 };
-use crate::image::cache::{
-    local_image_services_from_global_config, RuntimeImageOwner, RuntimeImageRefs,
-};
+use crate::image::cache::{local_image_services_from_global_config, RuntimeImageRefs};
 use crate::sandbox::mock::{
     MockAction, MockBackendFactory, MockBehavior, MockOperation, MockSandboxBackend, MockSnapshot,
 };
@@ -36,7 +34,7 @@ use crate::sandbox::{
     SandboxLogEntry, SandboxMetric, SandboxNetworkEgressPolicy, SandboxNetworkPolicy,
     SandboxRuntimeInfo,
 };
-use crate::snapshot::RunnableSnapshot;
+use crate::snapshot::{SnapshotHandle, SnapshotRecord};
 use crate::types::{ImageConfigs, SandboxId, SandboxResources};
 
 const STATE_POLL_INTERVAL: Duration = Duration::from_millis(50);
@@ -59,7 +57,7 @@ async fn make_orchestrator() -> Arc<TestOrchestrator> {
     Orchestrator::new_inner(
         InMemoryMetadataStore::new(),
         MockBackendFactory::new(),
-        DisabledSandboxPersister,
+        DisabledSandboxPersister::default(),
         test_runtime_image_refs(),
     )
     .await
@@ -70,7 +68,7 @@ async fn make_orchestrator_with_factory(factory: MockBackendFactory) -> Arc<Test
     Orchestrator::new_inner(
         InMemoryMetadataStore::new(),
         factory,
-        DisabledSandboxPersister,
+        DisabledSandboxPersister::default(),
         test_runtime_image_refs(),
     )
     .await
@@ -93,7 +91,7 @@ fn make_orchestrator_without_background_with_factory<
     make_orchestrator_without_background_with_factory_and_persister(
         store,
         factory,
-        DisabledSandboxPersister,
+        DisabledSandboxPersister::default(),
     )
 }
 
@@ -127,6 +125,7 @@ fn make_orchestrator_without_background_with_factory_and_persister<
         image_refs: test_runtime_image_refs(),
         access_tokens: SandboxAccessTokenGenerator::new("orchestrator-test-seed").unwrap(),
         volume_manager: None,
+        snapshot_pinner: None,
     })
 }
 
@@ -175,6 +174,7 @@ struct ScriptedStoreControl {
     on_add: StoreHookSlot,
     claim_gate: StdMutex<Option<StoreClaimGate>>,
     list_gate: StdMutex<Option<StoreListGate>>,
+    on_update: StoreHookSlot,
 }
 
 impl ScriptedStoreControl {
@@ -289,9 +289,12 @@ impl MetadataStore for ScriptedStore {
         let result = match ScriptedStoreControl::take_action(&self.control.update_if_state_actions)
         {
             StoreAction::Delegate => {
-                self.inner
+                let result = self
+                    .inner
                     .update_if_state(sandbox_id, expected_states, update)
-                    .await
+                    .await?;
+                ScriptedStoreControl::run_hook(&self.control.on_update, &result.current);
+                Ok(result)
             }
             StoreAction::Fail(err) => Err(err),
         };
@@ -726,13 +729,6 @@ impl MetadataStore for ScriptedWaitStore {
 }
 
 #[tokio::test]
-async fn with_in_memory_store_constructs_without_panic() {
-    setup();
-    let orchestrator = Orchestrator::with_in_memory_store().await;
-    drop(orchestrator);
-}
-
-#[tokio::test]
 async fn new_loads_persisted_sandboxes_into_store() -> Result<()> {
     setup();
     let sandbox_id = SandboxId::new();
@@ -807,9 +803,9 @@ fn test_paused_state() -> &'static Arc<dyn PausedSandboxState> {
     STATE.get_or_init(|| Arc::new(MockSnapshot))
 }
 
-fn test_runnable_snapshot() -> &'static RunnableSnapshot {
-    static SNAPSHOT: OnceLock<RunnableSnapshot> = OnceLock::new();
-    SNAPSHOT.get_or_init(RunnableSnapshot::mock)
+fn test_runnable_snapshot() -> &'static SnapshotRecord<Arc<SnapshotHandle>> {
+    static SNAPSHOT: OnceLock<SnapshotRecord<Arc<SnapshotHandle>>> = OnceLock::new();
+    SNAPSHOT.get_or_init(crate::snapshot::SnapshotHandle::mock_record)
 }
 
 fn create_launch_plan_with_resources(sandbox_id: SandboxId) -> LaunchPlan {
@@ -843,20 +839,6 @@ fn paused_resume_metadata(sandbox_id: SandboxId) -> SandboxMetadata {
         state: SandboxState::Paused,
         paused_state: Some(test_paused_state().clone()),
         ..Default::default()
-    }
-}
-
-/// The expected `OrchestratorMetrics` snapshot for a state in which a single
-/// `SandboxMetadata::default()`-shaped paused sandbox is the only entry in the
-/// store: no active running / starting contributions, and one Paused sandbox
-/// contributing its CPU / memory to the `paused_*` fields.
-fn expected_metrics_with_one_paused_default() -> OrchestratorMetrics {
-    let resources = SandboxResources::default();
-    OrchestratorMetrics {
-        paused_sandbox_count: 1,
-        paused_allocated_cpu: resources.cpu_count,
-        paused_allocated_memory_bytes: u64::from(resources.memory_mib) * 1024 * 1024,
-        ..OrchestratorMetrics::default()
     }
 }
 
@@ -1007,7 +989,7 @@ async fn proxy_lookup_reports_paused_for_paused_sandbox() {
 }
 
 #[tokio::test]
-async fn cleanup_failed_launch_removes_created_running_metadata() {
+async fn cleanup_failed_launch_removes_created_metadata() {
     let orchestrator = make_orchestrator().await;
     let sandbox_id = SandboxId::new();
     let plan = create_launch_plan_with_resources(sandbox_id);
@@ -1019,47 +1001,38 @@ async fn cleanup_failed_launch_removes_created_running_metadata() {
         .store
         .add(SandboxMetadata {
             id: sandbox_id,
-            state: SandboxState::Running,
+            state: SandboxState::Creating,
             ..Default::default()
         })
         .await
         .unwrap();
 
     orchestrator
-        .cleanup_failed_launch(&plan, handle, FailedLaunchStage::RunningPersisted)
+        .cleanup_failed_launch(&plan, handle, FailedLaunchStage::TransitionalPersisted)
         .await;
 
     assert!(orchestrator.store.get(&sandbox_id).await.unwrap().is_none());
 }
 
 #[tokio::test]
-async fn cleanup_failed_launch_restores_resume_metadata() {
+async fn cleanup_failed_launch_invalidates_resumed_state() {
     let orchestrator = make_orchestrator().await;
     let sandbox_id = SandboxId::new();
     let rollback_metadata = paused_resume_metadata(sandbox_id);
-    let mut running_metadata = rollback_metadata.clone();
-    running_metadata.state = SandboxState::Running;
+    let mut resuming_metadata = rollback_metadata.clone();
+    resuming_metadata.state = SandboxState::Resuming;
     let plan = resume_launch_plan(sandbox_id);
     let handle: SandboxHandle = Arc::new(Mutex::new(Box::new(MockSandboxBackend::new(Arc::new(
         MockBehavior::new(),
     )))));
 
-    orchestrator.store.add(running_metadata).await.unwrap();
+    orchestrator.store.add(resuming_metadata).await.unwrap();
 
     orchestrator
-        .cleanup_failed_launch(&plan, handle, FailedLaunchStage::RunningPersisted)
+        .cleanup_failed_launch(&plan, handle, FailedLaunchStage::TransitionalPersisted)
         .await;
 
-    assert_eq!(
-        orchestrator
-            .store
-            .get(&sandbox_id)
-            .await
-            .unwrap()
-            .unwrap()
-            .state,
-        SandboxState::Paused
-    );
+    assert!(orchestrator.store.get(&sandbox_id).await.unwrap().is_none());
 }
 
 #[tokio::test]
@@ -1127,7 +1100,11 @@ async fn cleanup_failed_launch_does_not_remove_replacement_runtime_state() {
         .await;
 
     orchestrator
-        .cleanup_failed_launch(&plan, stale_handle, FailedLaunchStage::RunningPersisted)
+        .cleanup_failed_launch(
+            &plan,
+            stale_handle,
+            FailedLaunchStage::TransitionalPersisted,
+        )
         .await;
 
     let current_handle = orchestrator
@@ -1170,11 +1147,14 @@ fn create_request(
     };
 
     CreateSandboxRequest {
-        source: SandboxLaunchSource::Snapshot(Box::new(RunnableSnapshot::mock())),
+        source: SandboxLaunchSource::Snapshot(Box::new(
+            crate::snapshot::SnapshotHandle::mock_record(),
+        )),
         extra_drives: Vec::new(),
         extra_drives_in_snapshot: false,
         timeout: timeout_secs.map(Duration::from_secs),
         timeout_action: SandboxTimeoutAction::Pause,
+        paused_retention: None,
         user_metadata,
         env_vars: None,
         network_policy: SandboxNetworkPolicy::default(),
@@ -1228,17 +1208,21 @@ async fn create_sandbox_from_image_uses_fresh_launch_metadata() -> Result<()> {
         .create_sandbox(CreateSandboxRequest {
             source: SandboxLaunchSource::Image {
                 image_ref: "ubuntu:24.04".to_string(),
-                overlaybd_config_path: PathBuf::from("/tmp/ubuntu-image.json"),
-                context: Default::default(),
-                resources: Some(resources),
-                extra_drives: Vec::new(),
-                extra_boot_args: None,
+                build_spec: Box::new(crate::sandbox::FreshSandboxBuildSpec {
+                    layers: Some(Default::default()),
+                    image_config_path: PathBuf::from("/tmp/ubuntu-image.json"),
+                    context: Default::default(),
+                    resources,
+                    extra_drives: Vec::new(),
+                    extra_boot_args: None,
+                }),
                 image_configs: Box::new(ImageConfigs::new()),
             },
             extra_drives: Vec::new(),
             extra_drives_in_snapshot: false,
             timeout: Some(Duration::from_secs(60)),
             timeout_action: SandboxTimeoutAction::Pause,
+            paused_retention: None,
             user_metadata: None,
             env_vars: None,
             network_policy: SandboxNetworkPolicy::default(),
@@ -1270,6 +1254,7 @@ async fn pause_uses_runtime_config_when_source_config_was_evicted() -> Result<()
             remote_blocks_size_gb: 10,
             capacity_bytes: None,
             open_evict_idle_secs: 600,
+            remote_blocks_refill_size: 262144,
         },
     ));
 
@@ -1329,7 +1314,7 @@ async fn pause_uses_runtime_config_when_source_config_was_evicted() -> Result<()
     assert_eq!(summary.collected, 0);
     assert!(commit_file.exists());
     assert!(
-        summary.retained >= 1,
+        !summary.blocked.is_empty(),
         "paused commit must be retained by its durable pin"
     );
     Ok(())
@@ -1348,7 +1333,8 @@ async fn sandbox_network_policy_is_applied_and_persisted() -> Result<()> {
         SandboxNetworkEgressPolicy::new(
             Some(vec!["8.8.8.8".to_string()]),
             Some(vec!["203.0.113.0/24".to_string()]),
-        )?,
+        )
+        .unwrap(),
     );
     let mut request = create_request(Some(60), &[]);
     request.network_policy = initial_policy.clone();
@@ -1359,12 +1345,12 @@ async fn sandbox_network_policy_is_applied_and_persisted() -> Result<()> {
     let updated_policy = SandboxNetworkPolicy::new(
         true,
         BaseSandboxNetworkPolicy::Allow,
-        SandboxNetworkEgressPolicy::new(None, Some(vec!["198.51.100.0/24".to_string()]))?,
+        SandboxNetworkEgressPolicy::new(None, Some(vec!["198.51.100.0/24".to_string()])).unwrap(),
     );
     let expected_policy = SandboxNetworkPolicy::new(
         false,
         BaseSandboxNetworkPolicy::Allow,
-        SandboxNetworkEgressPolicy::new(None, Some(vec!["198.51.100.0/24".to_string()]))?,
+        SandboxNetworkEgressPolicy::new(None, Some(vec!["198.51.100.0/24".to_string()])).unwrap(),
     );
     orchestrator
         .replace_sandbox_network_policy(created.id, updated_policy)
@@ -1395,13 +1381,10 @@ async fn wait_for_state(
             return Ok(metadata);
         }
         if std::time::Instant::now() >= deadline {
-            return Err(anyhow::anyhow!(
+            return Err(OrchestratorError::InternalError(format!(
                 "sandbox {} did not reach {:?}, final state: {:?}",
-                sandbox_id,
-                expected,
-                metadata.state
-            )
-            .into());
+                sandbox_id, expected, metadata.state
+            )));
         }
         sleep(STATE_POLL_INTERVAL).await;
     }
@@ -1627,37 +1610,6 @@ async fn pause_resume_transitions_and_is_idempotent() -> Result<()> {
 }
 
 #[tokio::test]
-async fn pause_succeeds_and_releases_metrics_even_when_stop_fails_after_snapshot() -> Result<()> {
-    setup();
-    let behavior = Arc::new(MockBehavior::new());
-    behavior.push_action(
-        MockOperation::Stop,
-        MockAction::Fail {
-            message: "stop failed".to_string(),
-        },
-    );
-    let orchestrator =
-        make_orchestrator_with_factory(MockBackendFactory::with_behavior(behavior)).await;
-    let created = orchestrator
-        .create_sandbox(create_request(Some(60), &[]))
-        .await?;
-
-    orchestrator.pause_sandbox(created.id).await?;
-
-    let paused = orchestrator
-        .get_sandbox(&created.id)
-        .await?
-        .expect("sandbox should still exist after pause");
-    assert_eq!(paused.state, SandboxState::Paused);
-
-    // Resource metrics are derived from the current metadata state, so a
-    // sandbox that is logically Paused no longer counts toward allocated
-    // CPU/memory regardless of whether the backing VM `stop()` succeeded.
-    assert_metrics_values(&orchestrator, 1, 0, 0, 0, 0, 0).await;
-    Ok(())
-}
-
-#[tokio::test]
 async fn pause_terminal_failure_removes_sandbox_and_metrics() -> Result<()> {
     setup();
     let behavior = Arc::new(MockBehavior::new());
@@ -1756,7 +1708,7 @@ async fn pause_persists_before_publishing_paused_metadata() -> Result<()> {
     assert_eq!(
         persister.calls(),
         vec![
-            RecordingCall::AllocateArtifactRoot,
+            RecordingCall::PrepareRuntimeRoot,
             RecordingCall::PersistPaused
         ]
     );
@@ -1791,8 +1743,9 @@ async fn pause_persistence_failure_rolls_back_to_running() -> Result<()> {
     assert_eq!(
         persister.calls(),
         vec![
-            RecordingCall::AllocateArtifactRoot,
-            RecordingCall::PersistPaused
+            RecordingCall::PrepareRuntimeRoot,
+            RecordingCall::PersistPaused,
+            RecordingCall::DeleteRecord,
         ]
     );
     let metadata = orchestrator
@@ -1816,106 +1769,21 @@ async fn pause_persistence_failure_rolls_back_to_running() -> Result<()> {
 }
 
 #[tokio::test]
-async fn pause_artifact_root_allocation_failure_restores_running_for_retry() -> Result<()> {
+async fn runtime_directory_failure_does_not_start_a_vm() -> Result<()> {
     setup();
     let persister = RecordingPersister::default();
-    persister.fail_next(RecordingCall::AllocateArtifactRoot);
-    let runtime_artifacts =
-        RuntimeArtifactSet::from_overlaybd_image_configs(vec![PathBuf::from("runtime/image.json")]);
+    persister.fail_next(RecordingCall::PrepareRuntimeRoot);
     let behavior = Arc::new(MockBehavior::new());
-    behavior.set_runtime_info(SandboxRuntimeInfo {
-        runtime_artifacts: runtime_artifacts.clone(),
-        ..Default::default()
-    });
-    let mut orchestrator = make_orchestrator_without_background_with_factory_and_persister(
+    let orchestrator = make_orchestrator_without_background_with_factory_and_persister(
         InMemoryMetadataStore::new(),
-        MockBackendFactory::with_behavior(behavior),
-        persister.clone(),
+        MockBackendFactory::with_behavior(behavior.clone()),
+        persister,
     );
-    let image_refs = Arc::new(RecordingRuntimeImageRefs::default());
-    Arc::get_mut(&mut orchestrator)
-        .expect("orchestrator should be uniquely owned")
-        .image_refs = image_refs.clone();
-
-    let created = orchestrator
-        .create_sandbox(create_request(Some(60), &[("team", "pause-allocate-fail")]))
-        .await?;
-    let sandbox_id = created.id;
-
-    let err = orchestrator
-        .pause_sandbox(sandbox_id)
+    assert!(orchestrator
+        .create_sandbox(create_request(Some(60), &[]))
         .await
-        .expect_err("pause should fail when artifact-root allocation fails");
-    assert!(matches!(
-        err,
-        OrchestratorError::SandboxPersistenceFailed(_)
-    ));
-
-    let running = orchestrator
-        .get_sandbox(&sandbox_id)
-        .await?
-        .expect("metadata should remain after allocation failure");
-    assert_eq!(running.state, SandboxState::Running);
-    assert!(running.paused_state.is_none());
-    assert!(
-        orchestrator
-            .sandboxes
-            .read()
-            .await
-            .contains_key(&sandbox_id),
-        "allocation failure must not detach the runtime handle"
-    );
-    assert_proxy_ready(&orchestrator, &sandbox_id).await?;
-    assert_metrics_values(
-        &orchestrator,
-        1,
-        0,
-        1,
-        0,
-        created.resources.cpu_count,
-        created.resources.memory_mib,
-    )
-    .await;
-    assert_eq!(
-        image_refs.pinned(),
-        vec![
-            (
-                RuntimeImageOwner::StartingSandbox(sandbox_id),
-                RuntimeArtifactSet::empty(),
-            ),
-            (
-                RuntimeImageOwner::PausedSandbox(sandbox_id),
-                runtime_artifacts.clone(),
-            ),
-        ]
-    );
-    assert_eq!(
-        image_refs.unpinned(),
-        vec![
-            RuntimeImageOwner::StartingSandbox(sandbox_id),
-            RuntimeImageOwner::PausedSandbox(sandbox_id),
-        ]
-    );
-    assert_eq!(persister.calls(), vec![RecordingCall::AllocateArtifactRoot]);
-
-    orchestrator.pause_sandbox(sandbox_id).await?;
-    let paused = orchestrator
-        .get_sandbox(&sandbox_id)
-        .await?
-        .expect("metadata should remain after retry");
-    assert_eq!(paused.state, SandboxState::Paused);
-    assert!(paused.paused_state.is_some());
-    assert_proxy_paused(&orchestrator, &sandbox_id).await?;
-    assert_eq!(
-        persister.calls(),
-        vec![
-            RecordingCall::AllocateArtifactRoot,
-            RecordingCall::AllocateArtifactRoot,
-            RecordingCall::PersistPaused,
-        ]
-    );
-
-    orchestrator.delete_sandbox(sandbox_id).await?;
+        .is_err());
+    assert!(orchestrator.store.list().await?.is_empty());
     Ok(())
 }
 
@@ -1928,16 +1796,17 @@ async fn capture_snapshot_returns_snapshot_and_preserves_running_sandbox() -> Re
         .await?;
     let sandbox_id = created.id;
 
-    let result = orchestrator.capture_snapshot(sandbox_id).await?;
+    let snapshot_id = crate::snapshot::SnapshotId::generate();
+    let result = orchestrator
+        .capture_snapshot(
+            sandbox_id,
+            snapshot_id.clone(),
+            crate::snapshot::SnapshotPlacement::Distributed,
+        )
+        .await?;
     assert_eq!(result.metadata.id, sandbox_id);
     assert_eq!(result.metadata.state, SandboxState::Running);
-    assert!(
-        result
-            .captured_snapshot
-            .downcast_artifacts_ref::<crate::sandbox::mock::MockCapturedSnapshot>()
-            .is_some(),
-        "capture_snapshot should return the backend-provided snapshot payload"
-    );
+    assert_eq!(result.captured_snapshot.id(), &snapshot_id);
 
     let persisted = orchestrator
         .get_sandbox(&sandbox_id)
@@ -1980,7 +1849,11 @@ async fn capture_snapshot_recoverable_failure_rolls_back_to_running_and_allows_r
     let baseline_metrics = current_metrics(&orchestrator).await;
 
     let err = orchestrator
-        .capture_snapshot(sandbox_id)
+        .capture_snapshot(
+            sandbox_id,
+            crate::snapshot::SnapshotId::generate(),
+            crate::snapshot::SnapshotPlacement::Distributed,
+        )
         .await
         .expect_err("recoverable snapshot failure should be returned to the caller");
     assert!(matches!(
@@ -1999,61 +1872,18 @@ async fn capture_snapshot_recoverable_failure_rolls_back_to_running_and_allows_r
     assert_proxy_ready(&orchestrator, &sandbox_id).await?;
     assert_metrics_snapshot(&orchestrator, &baseline_metrics).await;
 
-    let retry = orchestrator.capture_snapshot(sandbox_id).await?;
+    let snapshot_id = crate::snapshot::SnapshotId::generate();
+    let retry = orchestrator
+        .capture_snapshot(
+            sandbox_id,
+            snapshot_id.clone(),
+            crate::snapshot::SnapshotPlacement::Distributed,
+        )
+        .await?;
     assert_eq!(retry.metadata.state, SandboxState::Running);
-    assert!(
-        retry
-            .captured_snapshot
-            .downcast_artifacts_ref::<crate::sandbox::mock::MockCapturedSnapshot>()
-            .is_some(),
-        "retry should produce a captured snapshot"
-    );
+    assert_eq!(retry.captured_snapshot.id(), &snapshot_id);
 
     orchestrator.delete_sandbox(sandbox_id).await?;
-    Ok(())
-}
-
-#[tokio::test]
-async fn capture_snapshot_terminal_failure_removes_sandbox_and_releases_metrics() -> Result<()> {
-    setup();
-    let behavior = Arc::new(MockBehavior::new());
-    behavior.push_action(
-        MockOperation::Snapshot,
-        MockAction::FailTerminal {
-            message: "snapshot capture became unrecoverable".to_string(),
-        },
-    );
-    behavior.push_action(
-        MockOperation::Stop,
-        MockAction::Fail {
-            message: "stop failed after terminal snapshot error".to_string(),
-        },
-    );
-    let orchestrator =
-        make_orchestrator_with_factory(MockBackendFactory::with_behavior(behavior)).await;
-    let created = orchestrator
-        .create_sandbox(create_request(Some(60), &[("team", "snapshot-terminal")]))
-        .await?;
-    let sandbox_id = created.id;
-
-    let err = orchestrator
-        .capture_snapshot(sandbox_id)
-        .await
-        .expect_err("terminal snapshot failure should fail the operation");
-    assert!(matches!(
-        err,
-        OrchestratorError::SandboxOperationFailed {
-            operation: SandboxOperation::Snapshot,
-            ..
-        }
-    ));
-
-    assert!(
-        orchestrator.get_sandbox(&sandbox_id).await?.is_none(),
-        "terminal snapshot failure should remove sandbox metadata"
-    );
-    assert_proxy_not_found(&orchestrator, &sandbox_id).await?;
-    assert_metrics_values(&orchestrator, 1, 0, 0, 0, 0, 0).await;
     Ok(())
 }
 
@@ -2088,7 +1918,11 @@ async fn capture_snapshot_without_runtime_handle_removes_sandbox_and_releases_me
     );
 
     let err = orchestrator
-        .capture_snapshot(sandbox_id)
+        .capture_snapshot(
+            sandbox_id,
+            crate::snapshot::SnapshotId::generate(),
+            crate::snapshot::SnapshotPlacement::Distributed,
+        )
         .await
         .expect_err("capture_snapshot should fail when persisted running sandbox has no handle");
     assert!(matches!(err, OrchestratorError::SandboxNotFound(_)));
@@ -2116,7 +1950,11 @@ async fn capture_snapshot_rejects_non_running_states() -> Result<()> {
     orchestrator.pause_sandbox(sandbox_id).await?;
 
     let err = orchestrator
-        .capture_snapshot(sandbox_id)
+        .capture_snapshot(
+            sandbox_id,
+            crate::snapshot::SnapshotId::generate(),
+            crate::snapshot::SnapshotPlacement::Distributed,
+        )
         .await
         .expect_err("capture_snapshot should reject paused sandboxes");
     assert!(matches!(
@@ -2140,7 +1978,11 @@ async fn capture_snapshot_maps_killing_state_to_not_found() -> Result<()> {
         .await?;
 
     let err = orchestrator
-        .capture_snapshot(sandbox_id)
+        .capture_snapshot(
+            sandbox_id,
+            crate::snapshot::SnapshotId::generate(),
+            crate::snapshot::SnapshotPlacement::Distributed,
+        )
         .await
         .expect_err("capture_snapshot should treat killing sandboxes as gone");
     assert!(matches!(err, OrchestratorError::SandboxNotFound(id) if id == sandbox_id));
@@ -2268,7 +2110,7 @@ async fn orchestrator_concurrent_pause_calls_all_succeed() -> Result<()> {
     setup();
     let behavior = Arc::new(MockBehavior::new());
     behavior.push_action(
-        MockOperation::Pause,
+        MockOperation::Stop,
         MockAction::SucceedAfter(Duration::from_millis(200)),
     );
     let orchestrator =
@@ -2837,23 +2679,46 @@ async fn volume_deletion_capture_failure_preserves_runtime() -> Result<()> {
     Ok(())
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn volume_deletion_publication_and_terminal_cleanup_failures_are_retryable(
 ) -> anyhow::Result<()> {
-    use crate::snapshot::backends::{PosixFsBackend, PosixFsBackendConfig};
-    use crate::volume::{VolumeCatalog, VolumeMode, VolumeRecord, VolumeStatus};
+    use crate::repository::backends::PosixFsRepository;
+    use crate::repository::Repository;
+    use crate::volume::{VolumeMode, VolumeRecord, VolumeStatus};
+    use agentenv_metadata::{transport, DatabaseConfig, MetaServer};
+
+    fn bind_reusable(addr: std::net::SocketAddr) -> std::io::Result<tokio::net::TcpListener> {
+        let socket = tokio::net::TcpSocket::new_v4()?;
+        socket.set_reuseaddr(true)?;
+        socket.bind(addr)?;
+        socket.listen(128)
+    }
 
     let temp = TempDir::new()?;
-    let backend = PosixFsBackend::new(PosixFsBackendConfig {
-        root: temp.path().join("repository"),
-        cache_root: Some(temp.path().join("cache")),
-        runtime_cache_root: Some(temp.path().join("runtime")),
-    })?;
-    let repository = backend.repository();
-    let volumes = Arc::new(
-        VolumeManager::open_with_repository(temp.path().join("volumes"), repository.clone())
-            .await?,
-    );
+    let repository: Arc<dyn Repository> =
+        Arc::new(PosixFsRepository::new(temp.path().join("repository")));
+    let db = DatabaseConfig::Sqlite {
+        path: temp.path().join("metadata.sqlite3"),
+    };
+    db.migrate().await?;
+    let server1 = MetaServer::open(&db).await?;
+    let listener1 = bind_reusable("127.0.0.1:0".parse().unwrap())?;
+    let addr = listener1.local_addr()?;
+    let (stop_tx1, stop_rx1) = tokio::sync::oneshot::channel::<()>();
+    let rpc1 = tokio::spawn(transport::serve_tcp(
+        listener1,
+        server1.clone(),
+        async move {
+            let _ = stop_rx1.await;
+            Ok(())
+        },
+    ));
+    let meta = transport::connect(&addr.to_string()).await?;
+    let volumes = Arc::new(VolumeManager::open_with_metadata(
+        temp.path().join("volumes"),
+        repository.clone(),
+        meta.clone(),
+    ));
     let behavior = Arc::new(MockBehavior::new());
     let thawed = Arc::new(AtomicBool::new(false));
     let thawed_hook = thawed.clone();
@@ -2866,7 +2731,7 @@ async fn volume_deletion_publication_and_terminal_cleanup_failures_are_retryable
     let orchestrator = TestOrchestrator::new_inner_with_volumes(
         InMemoryMetadataStore::new(),
         MockBackendFactory::with_behavior(behavior.clone()),
-        DisabledSandboxPersister,
+        DisabledSandboxPersister::default(),
         test_runtime_image_refs(),
         Some(volumes.clone()),
     )
@@ -2881,16 +2746,10 @@ async fn volume_deletion_publication_and_terminal_cleanup_failures_are_retryable
         size_mb: 1024,
         status: VolumeStatus::Ready,
         reserved_by_sandbox_id: Some(sandbox.id.to_string()),
-        backing_image_config: None,
         backing_layers: Vec::new(),
         read_only_mounts: Vec::new(),
-        deleting: false,
     };
-    repository.create_volume(volume.clone()).await?;
-    let record_path = temp
-        .path()
-        .join("repository/volumes/records")
-        .join(format!("{}.json", volume.id));
+    meta.create_volume(volume.clone(), None, Vec::new()).await?;
     let owner = sandbox.id.to_string();
     orchestrator
         .store
@@ -2927,20 +2786,29 @@ async fn volume_deletion_publication_and_terminal_cleanup_failures_are_retryable
             message: "incomplete restack".to_owned(),
         },
     );
-    let saved_path = record_path.with_extension("saved");
-    let record_to_hide = record_path.clone();
-    let saved_record = saved_path.clone();
+    let volumes_hook = Arc::clone(&volumes);
+    let server1_hook = server1.clone();
+    let stop_tx1 = std::sync::Mutex::new(Some(stop_tx1));
+    let volume_id = volume.id.clone();
     behavior.set_on_operation(
         MockOperation::Stop,
         Arc::new(move || {
-            let record: VolumeRecord =
-                serde_json::from_slice(&std::fs::read(&record_to_hide).unwrap()).unwrap();
+            let record = tokio::task::block_in_place(|| {
+                tokio::runtime::Handle::current()
+                    .block_on(volumes_hook.get(&volume_id))
+                    .unwrap()
+            });
             assert_eq!(
                 record.reserved_by_sandbox_id.as_deref(),
                 Some(owner.as_str()),
                 "ownership must remain held until stop completes"
             );
-            std::fs::rename(&record_to_hide, &saved_record).unwrap();
+            tokio::task::block_in_place(|| {
+                tokio::runtime::Handle::current().block_on(server1_hook.close());
+            });
+            if let Some(tx) = stop_tx1.lock().unwrap().take() {
+                let _ = tx.send(());
+            }
         }),
     );
     assert!(orchestrator.delete_sandbox(sandbox.id).await.is_err());
@@ -2955,7 +2823,18 @@ async fn volume_deletion_publication_and_terminal_cleanup_failures_are_retryable
         .get(&sandbox.id)
         .is_none());
     assert_eq!(behavior.stop_calls(), 1);
-    std::fs::rename(saved_path, record_path)?;
+    let _ = rpc1.await;
+    let server2 = MetaServer::open(&db).await?;
+    let listener2 = bind_reusable(addr)?;
+    let (stop_tx2, stop_rx2) = tokio::sync::oneshot::channel::<()>();
+    let rpc2 = tokio::spawn(transport::serve_tcp(
+        listener2,
+        server2.clone(),
+        async move {
+            let _ = stop_rx2.await;
+            Ok(())
+        },
+    ));
     assert_eq!(
         volumes.get(&volume.id).await?.reserved_by_sandbox_id,
         Some(sandbox.id.to_string())
@@ -2966,6 +2845,9 @@ async fn volume_deletion_publication_and_terminal_cleanup_failures_are_retryable
     assert_eq!(record.status, VolumeStatus::Failed);
     assert!(record.reserved_by_sandbox_id.is_none());
     assert!(orchestrator.get_sandbox(&sandbox.id).await?.is_none());
+    let _ = stop_tx2.send(());
+    let _ = rpc2.await;
+    server2.close().await;
     Ok(())
 }
 
@@ -3108,27 +2990,27 @@ async fn buildkit_worker_capture_failure_discards_optional_cache() -> Result<()>
     Ok(())
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn buildkit_cache_publication_failure_releases_worker_after_stop() -> anyhow::Result<()> {
-    use crate::snapshot::backends::{PosixFsBackend, PosixFsBackendConfig};
-    use crate::volume::{VolumeCatalog, VolumeMode, VolumeRecord, VolumeStatus};
+    use crate::metadata::test_meta;
+    use crate::repository::backends::PosixFsRepository;
+    use crate::repository::Repository;
+    use crate::volume::{VolumeMode, VolumeRecord, VolumeStatus};
 
     let temp = TempDir::new()?;
-    let backend = PosixFsBackend::new(PosixFsBackendConfig {
-        root: temp.path().join("repository"),
-        cache_root: Some(temp.path().join("cache")),
-        runtime_cache_root: Some(temp.path().join("runtime")),
-    })?;
-    let repository = backend.repository();
-    let volumes = Arc::new(
-        VolumeManager::open_with_repository(temp.path().join("volumes"), repository.clone())
-            .await?,
-    );
+    let repository: Arc<dyn Repository> =
+        Arc::new(PosixFsRepository::new(temp.path().join("repository")));
+    let (_server, meta) = test_meta(temp.path()).await;
+    let volumes = Arc::new(VolumeManager::open_with_metadata(
+        temp.path().join("volumes"),
+        repository.clone(),
+        meta.clone(),
+    ));
     let behavior = Arc::new(MockBehavior::new());
     let orchestrator = TestOrchestrator::new_inner_with_volumes(
         InMemoryMetadataStore::new(),
         MockBackendFactory::with_behavior(behavior.clone()),
-        DisabledSandboxPersister,
+        DisabledSandboxPersister::default(),
         test_runtime_image_refs(),
         Some(volumes.clone()),
     )
@@ -3143,22 +3025,21 @@ async fn buildkit_cache_publication_failure_releases_worker_after_stop() -> anyh
         size_mb: 1024,
         status: VolumeStatus::Ready,
         reserved_by_sandbox_id: Some(sandbox.id.to_string()),
-        backing_image_config: None,
         backing_layers: Vec::new(),
         read_only_mounts: Vec::new(),
-        deleting: false,
     };
-    repository.create_volume(volume.clone()).await?;
-    let record_path = temp
-        .path()
-        .join("repository/volumes/records")
-        .join(format!("{}.json", volume.id));
+    meta.create_volume(volume.clone(), None, Vec::new()).await?;
     let owner = sandbox.id.to_string();
+    let volumes_hook = Arc::clone(&volumes);
+    let volume_id = volume.id.clone();
     behavior.set_on_operation(
         MockOperation::Stop,
         Arc::new(move || {
-            let record: VolumeRecord =
-                serde_json::from_slice(&std::fs::read(&record_path).unwrap()).unwrap();
+            let record = tokio::task::block_in_place(|| {
+                tokio::runtime::Handle::current()
+                    .block_on(volumes_hook.get(&volume_id))
+                    .unwrap()
+            });
             assert_eq!(
                 record.reserved_by_sandbox_id.as_deref(),
                 Some(owner.as_str()),
@@ -3402,6 +3283,35 @@ async fn auto_evict_sandboxes_skips_non_running_and_non_expired_and_continues_on
     Ok(())
 }
 
+/// A dropped orchestrator closes the shutdown channel without sending `true`.
+/// Its background tasks must stop then. The clock is paused, so no tick can end them.
+#[tokio::test(start_paused = true)]
+async fn background_tasks_stop_when_the_orchestrator_is_dropped() {
+    async fn alive_tasks_reach(count: usize, within: std::time::Duration) -> usize {
+        let metrics = tokio::runtime::Handle::current().metrics();
+        let deadline = Instant::now() + within;
+        while metrics.num_alive_tasks() != count && Instant::now() < deadline {
+            tokio::task::yield_now().await;
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        metrics.num_alive_tasks()
+    }
+
+    setup();
+    let before = tokio::runtime::Handle::current()
+        .metrics()
+        .num_alive_tasks();
+    let orchestrator = make_orchestrator().await;
+    // Each task takes the first tick of its interval while the orchestrator lives.
+    alive_tasks_reach(before, std::time::Duration::from_millis(100)).await;
+    drop(orchestrator);
+    assert_eq!(
+        alive_tasks_reach(before, std::time::Duration::from_secs(5)).await,
+        before,
+        "a background task outlived its orchestrator"
+    );
+}
+
 #[tokio::test(start_paused = true)]
 async fn auto_evict_waits_for_startup_image_reconciliation() -> anyhow::Result<()> {
     #[derive(Debug)]
@@ -3419,14 +3329,14 @@ async fn auto_evict_waits_for_startup_image_reconciliation() -> anyhow::Result<(
             &self,
             _owner: RuntimeImageOwner,
             _artifacts: RuntimeArtifactSet,
-        ) -> anyhow::Result<()> {
+        ) -> crate::image::ImageResult<()> {
             let interval = ConfigManager::global_config()
                 .orchestrator
                 .auto_evict_interval_ms;
             tokio::time::sleep(Duration::from_millis(interval) * 2).await;
             if self.fail_pin {
                 self.startup_finished.store(true, Ordering::SeqCst);
-                anyhow::bail!("paused image protection unavailable");
+                return Err(anyhow::anyhow!("paused image protection unavailable").into());
             }
             Ok(())
         }
@@ -3436,12 +3346,14 @@ async fn auto_evict_waits_for_startup_image_reconciliation() -> anyhow::Result<(
             self.released.notify_one();
         }
 
-        async fn reconcile_paused(&self, _live_paused: &[SandboxId]) -> anyhow::Result<()> {
+        async fn reconcile_paused(
+            &self,
+            _live_paused: &[SandboxId],
+        ) -> crate::image::ImageResult<()> {
             self.startup_finished.store(true, Ordering::SeqCst);
-            anyhow::ensure!(
-                !self.fail_reconcile,
-                "paused image reconciliation unavailable"
-            );
+            if self.fail_reconcile {
+                return Err(anyhow::anyhow!("paused image reconciliation unavailable").into());
+            }
             Ok(())
         }
 
@@ -3468,16 +3380,9 @@ async fn auto_evict_waits_for_startup_image_reconciliation() -> anyhow::Result<(
             paused_state: Some(test_paused_state().clone()),
             ..Default::default()
         };
-        let artifact_root = persister
-            .allocate_artifact_root(&metadata.id)
-            .await?
-            .unwrap();
+        let runtime_root = persister.prepare_runtime_root(&metadata.id).await?;
         persister
-            .persist_paused(
-                &metadata,
-                Some(&artifact_root),
-                test_paused_state().as_ref(),
-            )
+            .persist_paused(&metadata, test_paused_state().as_ref())
             .await?;
         let image_refs = Arc::new(StartupImageRefs {
             fail_pin,
@@ -3501,7 +3406,7 @@ async fn auto_evict_waits_for_startup_image_reconciliation() -> anyhow::Result<(
             .await
             .expect("expiry must finish cleanup after either reconciliation outcome");
         assert!(orchestrator.get_sandbox(&metadata.id).await?.is_none());
-        assert!(!artifact_root.exists());
+        assert!(!runtime_root.exists());
         assert!(orchestrator
             .persister
             .load_all(&MockBackendFactory::new())
@@ -3551,6 +3456,125 @@ async fn auto_evict_deletes_paused_sandbox_and_its_persisted_state() -> Result<(
         vec![RecordingCall::DeleteRecordAndArtifacts]
     );
     assert!(orchestrator.evict_expired_sandboxes().await?.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn paused_retention_deletes_a_paused_sandbox_after_its_deadline() -> Result<()> {
+    setup();
+    let hour = Duration::from_secs(3600);
+    let persister = RecordingPersister::default();
+    let orchestrator = make_orchestrator_without_background_with_factory_and_persister(
+        InMemoryMetadataStore::new(),
+        MockBackendFactory::new(),
+        persister.clone(),
+    );
+    let mut request = create_request(Some(60), &[]);
+    request.paused_retention = Some(2 * hour);
+    let created = orchestrator.create_sandbox(request).await?;
+    assert_eq!(created.paused_retention, Some(2 * hour));
+    assert_eq!(created.paused_retention_deadline, None);
+
+    // A running sandbox keeps a new retention for its next pause, and its
+    // persisted record is not touched.
+    persister.clear_calls();
+    orchestrator
+        .set_paused_retention(created.id, Some(hour))
+        .await?;
+    let running = orchestrator.get_sandbox(&created.id).await?.unwrap();
+    assert_eq!(running.paused_retention, Some(hour));
+    assert_eq!(running.paused_retention_deadline, None);
+    assert!(persister.calls().is_empty());
+
+    // Pause starts the clock. The timeout action is pause, so only the
+    // retention can delete the paused sandbox.
+    let before_pause = SystemTime::now();
+    orchestrator.pause_sandbox(created.id).await?;
+    let paused = orchestrator.get_sandbox(&created.id).await?.unwrap();
+    let deadline = paused.paused_retention_deadline.unwrap();
+    assert!(deadline >= before_pause + hour && deadline <= SystemTime::now() + hour);
+    assert!(orchestrator.evict_expired_sandboxes().await?.is_empty());
+
+    // Replacing the retention of a paused sandbox restarts the clock and
+    // updates the persisted record.
+    persister.clear_calls();
+    orchestrator
+        .set_paused_retention(created.id, Some(3 * hour))
+        .await?;
+    let paused = orchestrator.get_sandbox(&created.id).await?.unwrap();
+    assert!(paused.paused_retention_deadline.unwrap() >= before_pause + 3 * hour);
+    assert_eq!(
+        persister.calls(),
+        vec![RecordingCall::UpdatePausedRetention]
+    );
+
+    // Null removes the retention and its deadline.
+    orchestrator.set_paused_retention(created.id, None).await?;
+    let paused = orchestrator.get_sandbox(&created.id).await?.unwrap();
+    assert_eq!(paused.paused_retention, None);
+    assert_eq!(paused.eviction_deadline(), None);
+
+    // Resume clears the deadline and keeps the retention for the next pause.
+    orchestrator
+        .set_paused_retention(created.id, Some(hour))
+        .await?;
+    let resumed = orchestrator
+        .resume_sandbox(created.id, NewTimeout::UseExisting)
+        .await?;
+    assert_eq!(resumed.paused_retention, Some(hour));
+    assert_eq!(resumed.paused_retention_deadline, None);
+
+    // A paused sandbox whose retention deadline passed is deleted.
+    orchestrator.pause_sandbox(created.id).await?;
+    orchestrator
+        .store
+        .update_if_state(&created.id, &[SandboxState::Paused], |metadata| {
+            metadata.paused_retention_deadline = Some(std::time::UNIX_EPOCH);
+        })
+        .await?;
+    persister.clear_calls();
+    assert_eq!(
+        orchestrator.evict_expired_sandboxes().await?,
+        vec![created.id]
+    );
+    assert!(orchestrator.get_sandbox(&created.id).await?.is_none());
+    assert_eq!(
+        persister.calls(),
+        vec![RecordingCall::DeleteRecordAndArtifacts]
+    );
+    assert!(matches!(
+        orchestrator.set_paused_retention(created.id, None).await,
+        Err(OrchestratorError::SandboxNotFound(_))
+    ));
+    Ok(())
+}
+
+#[tokio::test]
+async fn paused_retention_is_unchanged_when_its_record_cannot_be_written() -> Result<()> {
+    setup();
+    let persister = RecordingPersister::default();
+    let orchestrator = make_orchestrator_without_background_with_factory_and_persister(
+        InMemoryMetadataStore::new(),
+        MockBackendFactory::new(),
+        persister.clone(),
+    );
+    let mut request = create_request(Some(60), &[]);
+    request.paused_retention = Some(Duration::from_secs(3600));
+    let created = orchestrator.create_sandbox(request).await?;
+    orchestrator.pause_sandbox(created.id).await?;
+    let before = orchestrator.get_sandbox(&created.id).await?.unwrap();
+
+    persister.fail_next(RecordingCall::UpdatePausedRetention);
+    assert!(matches!(
+        orchestrator.set_paused_retention(created.id, None).await,
+        Err(OrchestratorError::InternalError(_))
+    ));
+    let after = orchestrator.get_sandbox(&created.id).await?.unwrap();
+    assert_eq!(after.paused_retention, before.paused_retention);
+    assert_eq!(
+        after.paused_retention_deadline,
+        before.paused_retention_deadline
+    );
     Ok(())
 }
 
@@ -4002,7 +4026,7 @@ async fn orchestrator_delete_paused_sandbox_removes_metadata() -> Result<()> {
     assert_eq!(
         persister.calls(),
         vec![
-            RecordingCall::AllocateArtifactRoot,
+            RecordingCall::PrepareRuntimeRoot,
             RecordingCall::PersistPaused,
             RecordingCall::DeleteRecordAndArtifacts
         ]
@@ -4302,145 +4326,135 @@ async fn concurrent_resume_when_leader_build_fails_is_consistent() -> anyhow::Re
 }
 
 #[tokio::test]
-async fn resume_sandbox_start_failure_from_launch_rolls_back_to_paused_and_allows_retry(
-) -> Result<()> {
+async fn failed_resume_stops_runtime_before_reclaiming_storage() -> Result<()> {
     setup();
-    let behavior = Arc::new(MockBehavior::new());
-    let orchestrator =
-        make_orchestrator_with_factory(MockBackendFactory::with_behavior(behavior.clone())).await;
-
-    let created = orchestrator
-        .create_sandbox(create_request(
-            Some(60),
-            &[("team", "resume-start-failure")],
-        ))
-        .await?;
-    let sandbox_id = created.id;
-    orchestrator.pause_sandbox(sandbox_id).await?;
-    let paused_metrics = current_metrics(&orchestrator).await;
-    assert_metrics_values(&orchestrator, 1, 0, 0, 0, 0, 0).await;
-    behavior.push_action(
-        MockOperation::StartNowait,
-        MockAction::Fail {
-            message: "forced resume start_nowait failure".to_string(),
-        },
-    );
-
-    let err = orchestrator
-        .resume_sandbox(sandbox_id, NewTimeout::UseExisting)
-        .await
-        .expect_err("resume should fail when start_nowait fails after snapshot restore");
-    assert!(matches!(
-        err,
-        OrchestratorError::SandboxOperationFailed {
-            operation: SandboxOperation::Start,
-            ..
-        }
-    ));
-
-    let paused = orchestrator
-        .get_sandbox(&sandbox_id)
-        .await?
-        .expect("sandbox metadata should remain after failed resume start");
-    assert_eq!(paused.state, SandboxState::Paused);
-    assert!(
-        paused.paused_state.is_some(),
-        "failed resume start should keep paused state for retry"
-    );
-    assert_metrics_snapshot(&orchestrator, &paused_metrics).await;
-
-    let resumed = orchestrator
-        .resume_sandbox(sandbox_id, NewTimeout::UseExisting)
-        .await?;
-    assert_eq!(resumed.state, SandboxState::Running);
-    assert_metrics_values(
-        &orchestrator,
-        1,
-        0,
-        1,
-        0,
-        created.resources.cpu_count,
-        created.resources.memory_mib,
-    )
-    .await;
-
-    orchestrator.delete_sandbox(sandbox_id).await?;
+    for operation in [MockOperation::StartNowait, MockOperation::WaitForReady] {
+        let behavior = Arc::new(MockBehavior::new());
+        let persister = RecordingPersister::default();
+        let orchestrator = make_orchestrator_without_background_with_factory_and_persister(
+            InMemoryMetadataStore::new(),
+            MockBackendFactory::with_behavior(Arc::clone(&behavior)),
+            persister.clone(),
+        );
+        let created = orchestrator
+            .create_sandbox(create_request(Some(60), &[]))
+            .await?;
+        orchestrator.pause_sandbox(created.id).await?;
+        persister.clear_calls();
+        behavior.push_action(
+            operation,
+            MockAction::Fail {
+                message: "resume failed".into(),
+            },
+        );
+        assert!(orchestrator
+            .resume_sandbox(created.id, NewTimeout::UseExisting)
+            .await
+            .is_err());
+        assert_eq!(behavior.stop_calls(), 2);
+        assert!(persister
+            .calls()
+            .contains(&RecordingCall::DeleteRecordAndArtifacts));
+        assert!(orchestrator.get_sandbox(&created.id).await?.is_none());
+        assert_proxy_not_found(&orchestrator, &created.id).await?;
+    }
     Ok(())
 }
 
 #[tokio::test]
-async fn resume_sandbox_wait_ready_failure_from_launch_rolls_back_to_paused_and_allows_retry(
-) -> Result<()> {
-    setup();
-    let behavior = Arc::new(MockBehavior::new());
-    let orchestrator =
-        make_orchestrator_with_factory(MockBackendFactory::with_behavior(behavior.clone())).await;
-
-    let created = orchestrator
-        .create_sandbox(create_request(
-            Some(60),
-            &[("team", "resume-ready-failure")],
-        ))
-        .await?;
-    let sandbox_id = created.id;
-    orchestrator.pause_sandbox(sandbox_id).await?;
-    let paused_metrics = current_metrics(&orchestrator).await;
-    assert_metrics_values(&orchestrator, 1, 0, 0, 0, 0, 0).await;
-    behavior.push_action(
-        MockOperation::WaitForReady,
-        MockAction::Fail {
-            message: "forced resume wait_for_ready failure".to_string(),
-        },
-    );
-
-    let err = orchestrator
-        .resume_sandbox(sandbox_id, NewTimeout::UseExisting)
-        .await
-        .expect_err("resume should fail when wait_for_ready fails after snapshot restore");
-    assert!(matches!(
-        err,
-        OrchestratorError::SandboxOperationFailed {
-            operation: SandboxOperation::WaitReady,
-            ..
+async fn failed_teardown_terminates_instance() -> anyhow::Result<()> {
+    const CASE: &str = "AENV_TEST_FAILED_TEARDOWN";
+    const ROOT: &str = "AENV_TEST_TEARDOWN_ROOT";
+    if let Ok(case) = std::env::var(CASE) {
+        setup();
+        let root = PathBuf::from(std::env::var(ROOT)?);
+        let _backing = tempfile::Builder::new()
+            .prefix("backing")
+            .rand_bytes(0)
+            .tempdir_in(&root)?;
+        let behavior = Arc::new(MockBehavior::new());
+        let orchestrator = make_orchestrator_without_background_with_factory_and_persister(
+            InMemoryMetadataStore::new(),
+            MockBackendFactory::with_behavior(Arc::clone(&behavior)),
+            RecordingPersister::default(),
+        );
+        let sandbox = orchestrator
+            .create_sandbox(create_request(Some(60), &[]))
+            .await?;
+        if case == "resume" {
+            orchestrator.pause_sandbox(sandbox.id).await?;
+            behavior.push_action(
+                MockOperation::StartNowait,
+                MockAction::Fail {
+                    message: "resume rejected".into(),
+                },
+            );
         }
-    ));
-
-    let paused = orchestrator
-        .get_sandbox(&sandbox_id)
-        .await?
-        .expect("sandbox metadata should remain after failed resume readiness wait");
-    assert_eq!(paused.state, SandboxState::Paused);
-    assert!(
-        paused.paused_state.is_some(),
-        "failed resume readiness wait should keep paused state for retry"
-    );
-    assert_metrics_snapshot(&orchestrator, &paused_metrics).await;
-
-    let resumed = orchestrator
-        .resume_sandbox(sandbox_id, NewTimeout::UseExisting)
-        .await?;
-    assert_eq!(resumed.state, SandboxState::Running);
-    assert_metrics_values(
-        &orchestrator,
-        1,
-        0,
-        1,
-        0,
-        created.resources.cpu_count,
-        created.resources.memory_mib,
-    )
-    .await;
-
-    orchestrator.delete_sandbox(sandbox_id).await?;
+        behavior.push_action(
+            MockOperation::Stop,
+            MockAction::Fail {
+                message: "cannot confirm teardown".into(),
+            },
+        );
+        match case.as_str() {
+            "pause" => {
+                let _ = orchestrator.pause_sandbox(sandbox.id).await;
+            }
+            "resume" => {
+                let _ = orchestrator
+                    .resume_sandbox(sandbox.id, NewTimeout::UseExisting)
+                    .await;
+            }
+            "capture" => {
+                behavior.push_action(
+                    MockOperation::Snapshot,
+                    MockAction::FailTerminal {
+                        message: "capture failed terminally".into(),
+                    },
+                );
+                let _ = orchestrator
+                    .capture_snapshot(
+                        sandbox.id,
+                        crate::snapshot::SnapshotId::generate(),
+                        crate::snapshot::SnapshotPlacement::Local,
+                    )
+                    .await;
+            }
+            _ => unreachable!(),
+        }
+        std::fs::write(root.join("returned"), b"operation returned")?;
+        panic!("failed stop returned to caller");
+    }
+    for case in ["pause", "resume", "capture"] {
+        let root = tempfile::tempdir()?;
+        let output = std::process::Command::new(std::env::current_exe()?)
+            .args([
+                "--exact",
+                "orchestrator::service::tests::failed_teardown_terminates_instance",
+                "--nocapture",
+            ])
+            .env(CASE, case)
+            .env(ROOT, root.path())
+            .output()?;
+        assert_eq!(
+            output.status.code(),
+            Some(70),
+            "{case}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(root.path().join("backing").is_dir(), "{case}");
+        assert!(!root.path().join("returned").exists(), "{case}");
+    }
     Ok(())
 }
 
 #[tokio::test]
-async fn resume_marks_resuming_and_deletes_record_after_success() -> Result<()> {
+async fn resume_deletes_old_record_before_publishing_running() -> Result<()> {
     setup();
     let persister = RecordingPersister::default();
+    let control = Arc::new(ScriptedStoreControl::default());
     let orchestrator = make_orchestrator_without_background_with_factory_and_persister(
-        InMemoryMetadataStore::new(),
+        ScriptedStore::new(Arc::clone(&control)),
         MockBackendFactory::new(),
         persister.clone(),
     );
@@ -4450,19 +4464,39 @@ async fn resume_marks_resuming_and_deletes_record_after_success() -> Result<()> 
     orchestrator.pause_sandbox(created.id).await?;
     persister.clear_calls();
 
+    let observed_persister = persister.clone();
+    *control.on_update.lock().unwrap() = Some(Arc::new(move |metadata| {
+        if metadata.state == SandboxState::Running {
+            assert!(
+                observed_persister
+                    .calls()
+                    .contains(&RecordingCall::DeleteRecord),
+                "a new pause must not become possible before the old resume record is deleted"
+            );
+        }
+    }));
+
     orchestrator
         .resume_sandbox(created.id, NewTimeout::UseExisting)
         .await?;
 
     assert_eq!(
         persister.calls(),
-        vec![RecordingCall::MarkResuming, RecordingCall::DeleteRecord]
+        vec![
+            RecordingCall::MarkResuming,
+            RecordingCall::PrepareRuntimeRoot,
+            RecordingCall::DeleteRecord,
+        ]
     );
     let metadata = orchestrator
         .get_sandbox(&created.id)
         .await?
         .expect("metadata should remain after resume");
     assert_eq!(metadata.state, SandboxState::Running);
+    assert!(
+        metadata.paused_state.is_none(),
+        "successful resume must consume the single-use paused continuation"
+    );
     persister.clear_calls();
 
     orchestrator.delete_sandbox(created.id).await?;
@@ -4508,7 +4542,7 @@ async fn resume_mark_resuming_failure_restores_paused_metadata() -> Result<()> {
 }
 
 #[tokio::test]
-async fn resume_launch_failure_rolls_back_resuming_record() -> Result<()> {
+async fn resume_build_failure_rolls_back_resuming_record() -> Result<()> {
     setup();
     let persister = RecordingPersister::default();
     let behavior = Arc::new(MockBehavior::new());
@@ -4523,27 +4557,31 @@ async fn resume_launch_failure_rolls_back_resuming_record() -> Result<()> {
     orchestrator.pause_sandbox(created.id).await?;
     persister.clear_calls();
     behavior.push_action(
-        MockOperation::WaitForReady,
+        MockOperation::BuildFromSnapshot,
         MockAction::Fail {
-            message: "forced resume wait failure".to_string(),
+            message: "forced resume build failure".to_string(),
         },
     );
 
     let err = orchestrator
         .resume_sandbox(created.id, NewTimeout::UseExisting)
         .await
-        .expect_err("resume should fail when restored sandbox does not become ready");
+        .expect_err("resume should fail when paused sandbox construction fails");
 
     assert!(matches!(
         err,
         OrchestratorError::SandboxOperationFailed {
-            operation: SandboxOperation::WaitReady,
+            operation: SandboxOperation::Build,
             ..
         }
     ));
     assert_eq!(
         persister.calls(),
-        vec![RecordingCall::MarkResuming, RecordingCall::RollbackResuming]
+        vec![
+            RecordingCall::MarkResuming,
+            RecordingCall::PrepareRuntimeRoot,
+            RecordingCall::RollbackResuming
+        ]
     );
     let metadata = orchestrator
         .get_sandbox(&created.id)
@@ -4552,6 +4590,60 @@ async fn resume_launch_failure_rolls_back_resuming_record() -> Result<()> {
     assert_eq!(metadata.state, SandboxState::Paused);
     assert_proxy_paused(&orchestrator, &created.id).await?;
     assert_metrics_values(&orchestrator, 1, 0, 0, 0, 0, 0).await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn failed_resume_stays_resuming_when_durable_rollback_fails() -> Result<()> {
+    setup();
+    let persister = RecordingPersister::default();
+    let behavior = Arc::new(MockBehavior::new());
+    let orchestrator = make_orchestrator_without_background_with_factory_and_persister(
+        InMemoryMetadataStore::new(),
+        MockBackendFactory::with_behavior(behavior.clone()),
+        persister.clone(),
+    );
+    let created = orchestrator
+        .create_sandbox(create_request(
+            Some(60),
+            &[("team", "resume-rollback-fail")],
+        ))
+        .await?;
+    orchestrator.pause_sandbox(created.id).await?;
+    persister.clear_calls();
+    persister.fail_next(RecordingCall::RollbackResuming);
+    behavior.push_action(
+        MockOperation::BuildFromSnapshot,
+        MockAction::Fail {
+            message: "forced resume with durable rollback failure".to_string(),
+        },
+    );
+
+    orchestrator
+        .resume_sandbox(created.id, NewTimeout::UseExisting)
+        .await
+        .expect_err("resume should retain the launch failure");
+
+    assert_eq!(
+        persister.calls(),
+        vec![
+            RecordingCall::MarkResuming,
+            RecordingCall::PrepareRuntimeRoot,
+            RecordingCall::RollbackResuming
+        ]
+    );
+    assert_eq!(
+        orchestrator
+            .get_sandbox(&created.id)
+            .await?
+            .expect("failed rollback should retain fail-closed metadata")
+            .state,
+        SandboxState::Resuming
+    );
+    assert_eq!(
+        orchestrator.proxy_lookup_for(&created.id).await?,
+        ProxyLookupResult::Unavailable(SandboxState::Resuming)
+    );
     Ok(())
 }
 
@@ -4617,6 +4709,98 @@ async fn delete_when_stop_fails_returns_error_and_allows_retry() -> Result<()> {
     orchestrator.delete_sandbox(sandbox_id).await?;
     assert!(orchestrator.get_sandbox(&sandbox_id).await?.is_none());
     assert_metrics_values(&orchestrator, 1, 0, 0, 0, 0, 0).await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn paused_delete_persistence_failure_keeps_sandbox_retryable() -> Result<()> {
+    setup();
+    let persister = RecordingPersister::default();
+    let orchestrator = make_orchestrator_without_background_with_factory_and_persister(
+        InMemoryMetadataStore::new(),
+        MockBackendFactory::new(),
+        persister.clone(),
+    );
+    let created = orchestrator
+        .create_sandbox(create_request(
+            Some(60),
+            &[("team", "paused-delete-persist")],
+        ))
+        .await?;
+    orchestrator.pause_sandbox(created.id).await?;
+    persister.clear_calls();
+    persister.fail_next(RecordingCall::DeleteRecordAndArtifacts);
+
+    let err = orchestrator
+        .delete_sandbox(created.id)
+        .await
+        .expect_err("durable delete failure must not hide a paused sandbox");
+
+    assert!(matches!(
+        err,
+        OrchestratorError::SandboxPersistenceFailed(_)
+    ));
+    let retained = orchestrator
+        .get_sandbox(&created.id)
+        .await?
+        .expect("paused metadata should remain after durable delete failure");
+    assert_eq!(retained.state, SandboxState::Paused);
+    assert!(retained.paused_state.is_some());
+    assert_eq!(
+        persister.calls(),
+        vec![RecordingCall::DeleteRecordAndArtifacts]
+    );
+
+    orchestrator.delete_sandbox(created.id).await?;
+    assert!(orchestrator.get_sandbox(&created.id).await?.is_none());
+    assert_eq!(
+        persister.calls(),
+        vec![
+            RecordingCall::DeleteRecordAndArtifacts,
+            RecordingCall::DeleteRecordAndArtifacts,
+        ]
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn paused_delete_completes_when_artifact_retirement_fails() -> anyhow::Result<()> {
+    setup();
+    let temp = TempDir::new()?;
+    let artifacts = temp.path().join("artifacts");
+    let persister = FileBackedSandboxPersister::new(
+        artifacts.clone(),
+        crate::virtualization::VirtualizationMode::Kvm,
+    )
+    .with_durability(crate::local_store::LocalStoreDurability::Memory);
+    let orchestrator = make_orchestrator_without_background_with_factory_and_persister(
+        InMemoryMetadataStore::new(),
+        MockBackendFactory::new(),
+        persister,
+    );
+    let created = orchestrator
+        .create_sandbox(create_request(Some(60), &[]))
+        .await?;
+    orchestrator.pause_sandbox(created.id).await?;
+
+    // Keep the real record and artifacts, but make directory retirement fail.
+    let held_artifacts = temp.path().join("held-artifacts");
+    tokio::fs::rename(&artifacts, &held_artifacts).await?;
+    tokio::fs::write(&artifacts, b"not a directory").await?;
+    let deleted = orchestrator.delete_sandbox(created.id).await;
+    tokio::fs::remove_file(&artifacts).await?;
+    tokio::fs::rename(&held_artifacts, &artifacts).await?;
+
+    deleted?;
+    assert!(orchestrator.get_sandbox(&created.id).await?.is_none());
+    assert!(artifacts.join(created.id.to_string()).exists());
+
+    let loaded = orchestrator
+        .persister
+        .load_all(&MockBackendFactory::new())
+        .await?;
+    assert!(loaded.is_empty(), "deleted sandbox must not be restored");
+    assert!(!artifacts.join(created.id.to_string()).exists());
     Ok(())
 }
 
@@ -4852,9 +5036,9 @@ async fn shutdown_pauses_running_sandboxes_and_rejects_new_lifecycle_operations(
     assert_eq!(
         persister.calls(),
         vec![
-            RecordingCall::AllocateArtifactRoot,
+            RecordingCall::PrepareRuntimeRoot,
+            RecordingCall::PrepareRuntimeRoot,
             RecordingCall::PersistPaused,
-            RecordingCall::AllocateArtifactRoot,
             RecordingCall::PersistPaused
         ]
     );
@@ -4866,51 +5050,6 @@ async fn shutdown_pauses_running_sandboxes_and_rejects_new_lifecycle_operations(
     assert!(matches!(err, OrchestratorError::ShuttingDown));
     assert_metrics_values(&orchestrator, 2, 1, 0, 0, 0, 0).await;
 
-    Ok(())
-}
-
-#[tokio::test]
-async fn shutdown_succeeds_when_stop_after_pause_fails() -> Result<()> {
-    setup();
-    let behavior = Arc::new(MockBehavior::new());
-    behavior.push_action(
-        MockOperation::Stop,
-        MockAction::Fail {
-            message: "shutdown stop failure 1".to_string(),
-        },
-    );
-    behavior.push_action(
-        MockOperation::Stop,
-        MockAction::Fail {
-            message: "shutdown stop failure 2".to_string(),
-        },
-    );
-    behavior.push_action(
-        MockOperation::Stop,
-        MockAction::Fail {
-            message: "shutdown stop failure 3".to_string(),
-        },
-    );
-    let orchestrator =
-        make_orchestrator_with_factory(MockBackendFactory::with_behavior(behavior)).await;
-
-    let created = orchestrator
-        .create_sandbox(create_request(
-            Some(60),
-            &[("team", "shutdown-stop-failure")],
-        ))
-        .await?;
-    let sandbox_id = created.id;
-
-    orchestrator.shutdown().await?;
-
-    let metadata = orchestrator
-        .get_sandbox(&sandbox_id)
-        .await?
-        .expect("paused sandbox metadata should remain after shutdown");
-    assert_eq!(metadata.state, SandboxState::Paused);
-
-    orchestrator.delete_sandbox(sandbox_id).await?;
     Ok(())
 }
 
@@ -4987,26 +5126,9 @@ async fn shutdown_returns_error_after_exhausting_pause_retries() -> Result<()> {
 async fn shutdown_reuses_recorded_success_instead_of_running_cleanup_again() -> Result<()> {
     setup();
     let behavior = Arc::new(MockBehavior::new());
-    behavior.push_action(
-        MockOperation::Stop,
-        MockAction::Fail {
-            message: "shutdown memoized failure 1".to_string(),
-        },
-    );
-    behavior.push_action(
-        MockOperation::Stop,
-        MockAction::Fail {
-            message: "shutdown memoized failure 2".to_string(),
-        },
-    );
-    behavior.push_action(
-        MockOperation::Stop,
-        MockAction::Fail {
-            message: "shutdown memoized failure 3".to_string(),
-        },
-    );
     let orchestrator =
-        make_orchestrator_with_factory(MockBackendFactory::with_behavior(behavior)).await;
+        make_orchestrator_with_factory(MockBackendFactory::with_behavior(Arc::clone(&behavior)))
+            .await;
 
     let created = orchestrator
         .create_sandbox(create_request(
@@ -5017,7 +5139,9 @@ async fn shutdown_reuses_recorded_success_instead_of_running_cleanup_again() -> 
     let sandbox_id = created.id;
 
     orchestrator.shutdown().await?;
+    let stop_calls = behavior.stop_calls();
     orchestrator.shutdown().await?;
+    assert_eq!(behavior.stop_calls(), stop_calls);
 
     let metadata = orchestrator
         .get_sandbox(&sandbox_id)
@@ -5252,11 +5376,19 @@ async fn launch_sandbox_create_running_metadata_persist_failure_rolls_back() -> 
 }
 
 #[tokio::test]
-async fn launch_sandbox_create_missing_proxy_target_rolls_back_running_state() -> Result<()> {
+async fn launch_sandbox_create_missing_proxy_target_never_publishes_running() -> Result<()> {
     setup();
     let backend_control = Arc::new(MockBehavior::new());
+    let store_control = Arc::new(ScriptedStoreControl::default());
+    *store_control.on_update.lock().unwrap() = Some(Arc::new(|metadata| {
+        assert_ne!(
+            metadata.state,
+            SandboxState::Running,
+            "a launch without a proxy target is not ready"
+        );
+    }));
     let orchestrator = make_orchestrator_without_background_with_factory(
-        InMemoryMetadataStore::new(),
+        ScriptedStore::new(store_control),
         MockBackendFactory::with_behavior_and_host_ip(backend_control.clone(), None),
     );
 
@@ -5345,8 +5477,7 @@ async fn launch_sandbox_create_with_stale_handle_skips_proxy_route_publication()
 }
 
 #[tokio::test]
-async fn launch_sandbox_resume_running_metadata_persist_failure_restores_paused_state() -> Result<()>
-{
+async fn resume_metadata_failure_invalidates_paused_state() -> Result<()> {
     setup();
     let sandbox_id = SandboxId::new();
     let paused_metadata = paused_resume_metadata(sandbox_id);
@@ -5372,26 +5503,122 @@ async fn launch_sandbox_resume_running_metadata_persist_failure_restores_paused_
     assert!(matches!(err, OrchestratorError::StoreOperationFailed(_)));
     assert_eq!(backend_control.stop_calls(), 1);
     assert!(orchestrator.sandboxes.read().await.is_empty());
-    let restored = orchestrator
-        .store
-        .get(&sandbox_id)
-        .await?
-        .expect("resume failure should restore paused metadata");
-    assert_eq!(restored.state, SandboxState::Paused);
-    assert!(restored.paused_state.is_some());
-    assert_proxy_paused(&orchestrator, &sandbox_id).await?;
-    // The rolled-back paused sandbox still exists in the store, so derived
-    // metrics include its paused_* contribution; only the runtime fields are
-    // zero.
+    assert!(orchestrator.store.get(&sandbox_id).await?.is_none());
+    assert_proxy_not_found(&orchestrator, &sandbox_id).await?;
     assert_eq!(
         current_metrics(orchestrator.as_ref()).await,
-        expected_metrics_with_one_paused_default()
+        OrchestratorMetrics::default()
     );
     Ok(())
 }
 
 #[tokio::test]
-async fn launch_sandbox_resume_missing_proxy_target_restores_paused_state() -> Result<()> {
+async fn resume_readiness_failure_removes_persisted_state() -> Result<()> {
+    setup();
+    let sandbox_id = SandboxId::new();
+    let paused_metadata = SandboxMetadata {
+        id: sandbox_id,
+        state: SandboxState::Paused,
+        paused_state: Some(Arc::new(MockSnapshot)),
+        ..Default::default()
+    };
+
+    let persister = RecordingPersister::default();
+    let backend_control = Arc::new(MockBehavior::new());
+    backend_control.push_action(
+        MockOperation::WaitForReady,
+        MockAction::Fail {
+            message: "forced resume wait failure".to_string(),
+        },
+    );
+    let orchestrator = make_orchestrator_without_background_with_factory_and_persister(
+        InMemoryMetadataStore::new(),
+        MockBackendFactory::with_behavior(backend_control.clone()),
+        persister.clone(),
+    );
+    orchestrator.store.add(paused_metadata).await?;
+
+    let err = Arc::clone(&orchestrator)
+        .resume_sandbox(sandbox_id, NewTimeout::UseExisting)
+        .await
+        .expect_err("resume should fail when readiness fails");
+
+    assert!(matches!(
+        err,
+        OrchestratorError::SandboxOperationFailed { .. }
+    ));
+    assert_eq!(backend_control.stop_calls(), 1);
+    assert!(orchestrator.sandboxes.read().await.is_empty());
+    assert!(orchestrator.store.get(&sandbox_id).await?.is_none());
+    assert_eq!(
+        persister.calls(),
+        vec![
+            RecordingCall::MarkResuming,
+            RecordingCall::PrepareRuntimeRoot,
+            RecordingCall::DeleteRecordAndArtifacts,
+        ]
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn resume_build_failure_preserves_persisted_state() -> Result<()> {
+    setup();
+    let sandbox_id = SandboxId::new();
+    let paused_metadata = SandboxMetadata {
+        id: sandbox_id,
+        state: SandboxState::Paused,
+        paused_state: Some(Arc::new(MockSnapshot)),
+        ..Default::default()
+    };
+
+    let persister = RecordingPersister::default();
+    let backend_control = Arc::new(MockBehavior::new());
+    backend_control.push_action(
+        MockOperation::BuildFromSnapshot,
+        MockAction::Fail {
+            message: "forced resume build failure".to_string(),
+        },
+    );
+    let orchestrator = make_orchestrator_without_background_with_factory_and_persister(
+        InMemoryMetadataStore::new(),
+        MockBackendFactory::with_behavior(backend_control),
+        persister.clone(),
+    );
+    orchestrator.store.add(paused_metadata).await?;
+
+    let err = Arc::clone(&orchestrator)
+        .resume_sandbox(sandbox_id, NewTimeout::UseExisting)
+        .await
+        .expect_err("resume build failure should be retryable before source state is consumed");
+
+    assert!(matches!(
+        err,
+        OrchestratorError::SandboxOperationFailed {
+            operation: SandboxOperation::Build,
+            ..
+        }
+    ));
+    let restored = orchestrator
+        .store
+        .get(&sandbox_id)
+        .await?
+        .expect("pre-consume failure should retain paused metadata");
+    assert_eq!(restored.state, SandboxState::Paused);
+    assert!(restored.paused_state.is_some());
+    assert_eq!(
+        persister.calls(),
+        vec![
+            RecordingCall::MarkResuming,
+            RecordingCall::PrepareRuntimeRoot,
+            RecordingCall::RollbackResuming
+        ]
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn resume_missing_proxy_target_invalidates_paused_state() -> Result<()> {
     setup();
     let sandbox_id = SandboxId::new();
     let paused_metadata = paused_resume_metadata(sandbox_id);
@@ -5418,19 +5645,11 @@ async fn launch_sandbox_resume_missing_proxy_target_restores_paused_state() -> R
     }
     assert_eq!(backend_control.stop_calls(), 1);
     assert!(orchestrator.sandboxes.read().await.is_empty());
-    let restored = orchestrator
-        .store
-        .get(&sandbox_id)
-        .await?
-        .expect("resume failure should restore paused metadata");
-    assert_eq!(restored.state, SandboxState::Paused);
-    assert!(restored.paused_state.is_some());
-    assert_proxy_paused(&orchestrator, &sandbox_id).await?;
-    // See the analogous assertion in
-    // launch_sandbox_resume_running_metadata_persist_failure_restores_paused_state.
+    assert!(orchestrator.store.get(&sandbox_id).await?.is_none());
+    assert_proxy_not_found(&orchestrator, &sandbox_id).await?;
     assert_eq!(
         current_metrics(orchestrator.as_ref()).await,
-        expected_metrics_with_one_paused_default()
+        OrchestratorMetrics::default()
     );
     Ok(())
 }
@@ -5750,6 +5969,93 @@ async fn fork_sandbox_recoverable_failure_cleans_up_metrics() -> Result<()> {
     .await;
 
     orchestrator.delete_sandbox(source.id).await?;
+    Ok(())
+}
+
+/// Fork children are described only after the backend captures the source,
+/// so volumes cloned for them come from the seal taken with its memory.
+#[tokio::test]
+async fn fork_sandbox_describes_children_after_capturing_the_source() -> Result<()> {
+    setup();
+    let behavior = Arc::new(MockBehavior::new());
+    let events = Arc::new(StdMutex::new(Vec::new()));
+    let captured = Arc::clone(&events);
+    behavior.set_on_operation(
+        MockOperation::Fork,
+        Arc::new(move || captured.lock().unwrap().push("capture")),
+    );
+    let orchestrator =
+        make_orchestrator_with_factory(MockBackendFactory::with_behavior(Arc::clone(&behavior)))
+            .await;
+    let source = orchestrator
+        .create_sandbox(create_request(Some(60), &[("team", "fork-describe")]))
+        .await?;
+
+    let described = Arc::clone(&events);
+    let outcomes = orchestrator
+        .fork_sandbox_with_specs(
+            source.id,
+            2,
+            async move {
+                described.lock().unwrap().push("describe");
+                Ok((0..2)
+                    .map(|_| SandboxForkChildSpec {
+                        sandbox_id: SandboxId::new(),
+                        ..Default::default()
+                    })
+                    .collect())
+            },
+            NewTimeout::UseExisting,
+        )
+        .await?;
+
+    assert_eq!(*events.lock().unwrap(), vec!["capture", "describe"]);
+    for outcome in outcomes {
+        assert_eq!(outcome?.state, SandboxState::Running);
+    }
+    Ok(())
+}
+
+/// Failing to describe the children after the capture is recoverable: the
+/// source keeps running and every requested child is counted as failed.
+#[tokio::test]
+async fn fork_sandbox_child_description_failure_leaves_source_running() -> Result<()> {
+    setup();
+    let orchestrator = make_orchestrator().await;
+    let source = orchestrator
+        .create_sandbox(create_request(Some(60), &[("team", "fork-describe-fail")]))
+        .await?;
+
+    let err = orchestrator
+        .fork_sandbox_with_specs(
+            source.id,
+            3,
+            async { anyhow::bail!("volume clone failed") },
+            NewTimeout::UseExisting,
+        )
+        .await
+        .expect_err("fork should fail when its children cannot be described");
+    assert!(
+        format!("{err:#}").contains("volume clone failed"),
+        "{err:#}"
+    );
+
+    let source_after = orchestrator
+        .get_sandbox(&source.id)
+        .await?
+        .expect("source sandbox should survive");
+    assert_eq!(source_after.state, SandboxState::Running);
+    assert_proxy_ready(&orchestrator, &source.id).await?;
+    assert_metrics_values(
+        &orchestrator,
+        1,
+        3,
+        1,
+        0,
+        source_after.resources.cpu_count,
+        source_after.resources.memory_mib,
+    )
+    .await;
     Ok(())
 }
 
@@ -6398,5 +6704,201 @@ async fn sandbox_logs_filters_inherited_history_and_does_not_hold_runtime_lock()
     );
     release.notify_one();
     assert!(task.await.unwrap()?.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn fork_storage_failure_reclaims_unstarted_child_and_keeps_source_running() -> Result<()> {
+    setup();
+    let persister = RecordingPersister::default();
+    let orchestrator = make_orchestrator_without_background_with_factory_and_persister(
+        InMemoryMetadataStore::new(),
+        MockBackendFactory::with_behavior(Arc::new(MockBehavior::new())),
+        persister.clone(),
+    );
+    let source = orchestrator
+        .create_sandbox(create_request(Some(60), &[]))
+        .await?;
+    persister.clear_calls();
+    persister.fail_next(RecordingCall::PrepareRuntimeRoot);
+    assert!(orchestrator
+        .fork_sandbox(source.id, 1, NewTimeout::UseExisting)
+        .await
+        .is_err());
+    assert_eq!(
+        persister.calls(),
+        vec![
+            RecordingCall::PrepareRuntimeRoot,
+            RecordingCall::DeleteRecordAndArtifacts
+        ]
+    );
+    assert_eq!(
+        orchestrator.get_sandbox(&source.id).await?.unwrap().state,
+        SandboxState::Running
+    );
+    Ok(())
+}
+
+type PinHook = Arc<
+    dyn Fn(SnapshotId) -> BoxFuture<'static, crate::repository::RepositoryResult<()>> + Send + Sync,
+>;
+
+#[derive(Default)]
+struct PinHookPinner {
+    on_pin: Option<PinHook>,
+    unpins: Arc<StdMutex<Vec<SnapshotId>>>,
+}
+
+#[async_trait]
+impl SnapshotPinner for PinHookPinner {
+    async fn pin(&self, id: &SnapshotId) -> crate::repository::RepositoryResult<()> {
+        match &self.on_pin {
+            Some(hook) => hook(id.clone()).await,
+            None => Ok(()),
+        }
+    }
+
+    fn unpin(&self, id: &SnapshotId) {
+        self.unpins.lock().unwrap().push(id.clone());
+    }
+}
+
+#[tokio::test]
+async fn fork_child_is_hidden_while_pin_blocks_and_delete_stops_backend() -> Result<()> {
+    use tokio::sync::Notify;
+
+    setup();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let child_pin_started = Arc::new(Notify::new());
+    let allow_child_pin = Arc::new(Notify::new());
+    let unpins = Arc::new(StdMutex::new(Vec::new()));
+    let hook_calls = Arc::clone(&calls);
+    let hook_started = Arc::clone(&child_pin_started);
+    let hook_allow = Arc::clone(&allow_child_pin);
+    let pinner: Arc<dyn SnapshotPinner> = Arc::new(PinHookPinner {
+        on_pin: Some(Arc::new(move |_| {
+            let calls = Arc::clone(&hook_calls);
+            let started = Arc::clone(&hook_started);
+            let allow = Arc::clone(&hook_allow);
+            Box::pin(async move {
+                if calls.fetch_add(1, Ordering::SeqCst) == 1 {
+                    started.notify_one();
+                    allow.notified().await;
+                }
+                Ok(())
+            })
+        })),
+        unpins: Arc::clone(&unpins),
+    });
+    let behavior = Arc::new(MockBehavior::new());
+    let orchestrator = Orchestrator::new_inner_with_services(
+        InMemoryMetadataStore::new(),
+        MockBackendFactory::with_behavior(Arc::clone(&behavior)),
+        DisabledSandboxPersister::default(),
+        test_runtime_image_refs(),
+        None,
+        Some(pinner),
+    )
+    .await?;
+
+    let source = orchestrator
+        .create_sandbox(create_request(Some(60), &[]))
+        .await?;
+    let fork_orchestrator = Arc::clone(&orchestrator);
+    let fork_task = tokio::spawn(async move {
+        fork_orchestrator
+            .fork_sandbox(source.id, 1, NewTimeout::UseExisting)
+            .await
+    });
+
+    tokio::time::timeout(Duration::from_secs(2), child_pin_started.notified())
+        .await
+        .expect("fork should reach child pinner.pin");
+
+    // While child pin is blocked, LIST must not expose the child as Running.
+    let listed = orchestrator.list_sandboxes().await?;
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].id, source.id);
+
+    allow_child_pin.notify_one();
+    let outcomes = fork_task.await.expect("fork task should not panic")?;
+    assert_eq!(outcomes.len(), 1);
+    let child_id = outcomes[0].as_ref().expect("fork child succeeds").id;
+
+    orchestrator.delete_sandbox(child_id).await?;
+    assert!(orchestrator.get_sandbox(&child_id).await?.is_none());
+    assert!(!orchestrator.sandboxes.read().await.contains_key(&child_id));
+    assert_eq!(
+        orchestrator.proxy_lookup_for(&child_id).await?,
+        ProxyLookupResult::NotFound
+    );
+    assert_eq!(behavior.stop_calls(), 1);
+    assert_eq!(unpins.lock().unwrap().len(), 1);
+
+    orchestrator.delete_sandbox(source.id).await?;
+    assert_eq!(unpins.lock().unwrap().len(), 2);
+    Ok(())
+}
+
+#[tokio::test]
+async fn restore_paused_sandbox_fails_on_backend_pin_error_but_allows_unavailable() -> Result<()> {
+    setup();
+    let sandbox_id = SandboxId::new();
+    let mut paused = paused_resume_metadata(sandbox_id);
+    paused.snapshot_id = SnapshotId::generate().to_string();
+
+    let persister = RecordingPersister::with_loaded(vec![paused.clone()]);
+    let backend_err: Arc<dyn SnapshotPinner> = Arc::new(PinHookPinner {
+        on_pin: Some(Arc::new(|_| {
+            Box::pin(async {
+                Err(RepositoryError::Backend {
+                    message: "metadata timeout".into(),
+                    source: None,
+                })
+            })
+        })),
+        ..Default::default()
+    });
+    let err = Orchestrator::new_inner_with_services(
+        InMemoryMetadataStore::new(),
+        MockBackendFactory::new(),
+        persister.clone(),
+        test_runtime_image_refs(),
+        None,
+        Some(backend_err),
+    )
+    .await
+    .err()
+    .expect("Backend pin error during Paused restore must fail startup");
+    assert!(matches!(err, OrchestratorError::InternalError(_)));
+    assert_eq!(persister.calls(), vec![RecordingCall::LoadAll]);
+
+    let unavailable_err: Arc<dyn SnapshotPinner> = Arc::new(PinHookPinner {
+        on_pin: Some(Arc::new(|_| {
+            Box::pin(async {
+                Err(RepositoryError::Unavailable {
+                    reason: "retired".into(),
+                })
+            })
+        })),
+        ..Default::default()
+    });
+    let orchestrator = Orchestrator::new_inner_with_services(
+        InMemoryMetadataStore::new(),
+        MockBackendFactory::new(),
+        RecordingPersister::with_loaded(vec![paused]),
+        test_runtime_image_refs(),
+        None,
+        Some(unavailable_err),
+    )
+    .await?;
+    assert_eq!(
+        orchestrator
+            .get_sandbox(&sandbox_id)
+            .await?
+            .expect("retired paused sandbox should still restore")
+            .state,
+        SandboxState::Paused
+    );
     Ok(())
 }

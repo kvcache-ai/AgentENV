@@ -15,7 +15,7 @@ Go implementation of a distributed Gateway and pluggable Scheduler for AgentENV.
 - Scheduler sandbox binding store can be in-memory or Redis-backed.
 - Scheduler can run as a primary read/write service or as query-only replicas that serve only `LookupNode` from Redis.
 - Scheduler observes node health and sandbox roster from heartbeats, and drops expired sandbox-to-node bindings on heartbeat, node unregistration, or lookup.
-- HTTP and WebSocket forwarding.
+- HTTP, WebSocket, and HTTP/1.1 CONNECT forwarding.
 - Optional gateway HTTPS with manual certificates or CertMagic automatic issuance
   and renewal. Local HTTP remains the default. See [Gateway HTTPS](#gateway-https).
 
@@ -41,6 +41,20 @@ only used for sandbox control-plane APIs such as `/sandboxes/{id}/pause`; client
 that proxy sandbox traffic through the gateway must use a sandbox proxy host or a
 sandbox routing header.
 
+HTTP CONNECT data-plane requests are supported as raw TCP tunnels into the sandbox.
+The CONNECT authority's host (`CONNECT host:port`) is the routing source for these
+requests: when it names a sandbox proxy host (`{port}-{sandboxID}.{proxy_domain}`),
+the sandbox and port are derived from the host label and the authority port itself
+is ignored (e.g. `CONNECT 8080-<sandbox-id>.example.com:443` tunnels to sandbox
+`<sandbox-id>` port 8080). Authorities that do not name a sandbox proxy host fall
+back to the sandbox routing headers. Since the reverse proxy only bridges 101
+upgrades, the gateway
+relays CONNECT explicitly: it hijacks the client connection, replays the CONNECT
+request with routing headers to the owning node, forwards the node's response head,
+and then bridges bytes bidirectionally. The routing timeout bounds node lookup and
+the initial dial and response handshake but does not apply to an established
+tunnel. CONNECT currently requires an `http://` node endpoint.
+
 ## Build
 
 Prerequisites:
@@ -53,7 +67,7 @@ Commands (from `services/`):
 make tidy
 make proto
 make build      # builds gateway, scheduler and the Compose planner
-make test       # tests gateway, scheduler and the Compose planner
+make test       # tests gateway, scheduler, the Compose planner, and shared packages
 ```
 
 The Compose planner (`bin/aenv-compose-plan`) is not a control-plane service:
@@ -139,7 +153,7 @@ General config notes:
 - With it on, N replicas compete for a `coordination.k8s.io/Lease`. Exactly one leader schedules and processes heartbeats; standbys stay liveness-healthy and reject everything but health checks with `Unavailable` — the gate is leader-only, matching the leader-only endpoints (see the read gap below).
 - Readiness probes should target the leader-specific health service `scheduler.v1.Scheduler/leader` (`grpc_health_probe -service=scheduler.v1.Scheduler/leader`) so Service endpoints contain only the leader. Liveness keeps probing the overall health status.
 - Traffic rules: node heartbeats → scheduler Service (leader only); gateway writes (`Schedule`, `RecordAssignment`) → same Service; gateway reads (`LookupNode`) → same Service, answered by the leader.
-- On failover, the new leader pulls each node's admin `/nodes` snapshot (sync-node-snapshots) instead of waiting for the next heartbeat; pulls authenticate with the `X-Admin-Token` header set from `SCHEDULER_NODE_ADMIN_API_KEY` — pass it via env/Secret (the HA overlay mounts the shared `agentenv-auth` Secret), not via config files.
+- On failover, the new leader pulls each node's admin `/nodes` snapshot (sync-node-snapshots) instead of waiting for the next heartbeat; pulls authenticate with the `X-API-Key` header set from `SCHEDULER_NODE_ADMIN_API_KEY` — pass it via env/Secret (the HA overlay mounts the shared `agentenv-auth` Secret), not via config files.
 - `redis_addr` is optional but recommended: without it, failover loses routing for pre-failover sandboxes (documented degraded mode). Under election the binding TTL is floored to `lease_duration + 90s` so bindings outlive the failover budget.
 - Mutually exclusive with `--query-only`. Ready-made manifests: `deploy/k8s/overlays/ha` (see its README for upgrade ordering).
 
@@ -169,7 +183,48 @@ If this ever becomes observable in practice, the tracked follow-up is a store-le
 | `round_robin` (default) | Cycles through eligible nodes in stable order |
 | `random` | Picks a uniformly random eligible node |
 
-The strategy interface receives `RichNode` values that carry the node identity (ID + endpoint) together with the latest heartbeat `NodeSnapshot` (sandbox counts, CPU, memory, disk metrics). Current built-in strategies ignore the snapshot, but custom strategy implementations can use it for load-aware decisions.
+The strategy interface receives `RichNode` values that carry the node identity (ID + endpoint) together with a `SchedulingSnapshot`: the sandbox counts, CPU, and memory counters from the node's latest heartbeat `NodeSnapshot`. It leaves out disk metrics and other report fields. Current built-in strategies ignore the snapshot, but custom strategy implementations can use it for load-aware decisions.
+
+Requests with no sandbox affinity bypass this pipeline: when `ScheduleRequest.sandbox_agnostic` is true (the gateway sets it when selecting a node for `/snapshots/...` operations served from the shared snapshot repository), the scheduler returns a uniformly random active (non-lingering) node directly, skipping resource filters and the placement strategy.
+
+### Sandbox creation label affinity
+
+Set `scheduler.affinity_label_keys` to list the sandbox metadata keys that
+express a placement preference. In static discovery, set the corresponding
+labels on each entry in `scheduler.nodes`.
+
+```json
+{
+  "scheduler": {
+    "affinity_label_keys": ["agentenv.io/pool"],
+    "nodes": [
+      {"id": "node-gpu", "endpoint": "http://node-gpu:8000", "labels": {"agentenv.io/pool": "gpu"}},
+      {"id": "node-cpu", "endpoint": "http://node-cpu:8000", "labels": {"agentenv.io/pool": "cpu"}}
+    ]
+  }
+}
+```
+
+With Kubernetes discovery, use the same `affinity_label_keys` setting and set
+`agentenv.io/pool: gpu` under the AgentENV workload's
+`spec.template.metadata.labels` for GPU Pods. The scheduler reads labels from
+each AgentENV Pod referenced by the discovery Service's EndpointSlices. Pod
+label updates apply to subsequent scheduling decisions. The scheduler needs
+Pod list/watch access in the discovery namespace, which the base deployment
+already grants.
+
+Include `"metadata": {"agentenv.io/pool": "gpu"}` in a create request to
+`POST /sandboxes`, `POST /v2/sandboxes`, or `POST /sandboxes-cold`. The
+scheduler prefers eligible nodes that match all configured keys present in
+the scheduling hint, including empty string values. The configured strategy
+picks within the preferred group, with independent round-robin counters
+for active label combinations. If the hint contains no configured key or
+no matching node is eligible, the same strategy picks from all eligible
+nodes. The gateway uses its existing best-effort hint extraction, so bodies
+beyond its 64 KiB inspection budget are scheduled without a preference.
+Routing to existing sandboxes continues to use their recorded bindings.
+
+Affinity is disabled when `affinity_label_keys` is omitted or empty.
 
 ### Node resource limit
 
@@ -207,12 +262,14 @@ When all nodes are filtered out, the scheduler returns `Unavailable` to the call
 
 - `gateway.scheduler_addr` points to the primary scheduler. The gateway uses it for scheduling, assignment writes, node listing, node detail resolution, and P2P scheduler APIs.
 - `gateway.query_only_scheduler_addr` optionally points to a query-only scheduler. When set, sandbox `LookupNode` routing uses this client; when unset, gateway falls back to `gateway.scheduler_addr`.
-- `gateway.request_timeout` must be a duration string such as `"30s"` in JSON config files.
+- `gateway.request_timeout` must be a duration string such as `"30s"` in JSON config files. The effective timeout must be greater than zero after environment overrides.
 - `gateway.request_timeout` bounds scheduler route resolution and regular control-plane requests. Data-plane requests routed by sandbox headers or host-based sandbox domains, streaming requests, and WebSocket connections reuse the client context after routing and are not cut off by this timeout.
 - `gateway.read_header_timeout` (default `10s`) closes connections that do not finish the TLS handshake, or separately the HTTP/1.x request headers, in time, and `gateway.idle_timeout` (default `120s`) closes idle keep-alive connections. Both apply to the main and metrics listeners and must be duration strings greater than zero; `GATEWAY_READ_HEADER_TIMEOUT` and `GATEWAY_IDLE_TIMEOUT` override them. There is no overall read or write timeout, so long uploads, SSE, streaming responses, and WebSocket connections are not cut off. Keep `gateway.idle_timeout` above the idle timeout of any load balancer in front of the gateway (for example `620s` behind a Google Cloud load balancer). Request header size stays bounded by the Go default `MaxHeaderBytes` (1 MiB). The scheduler metrics listener uses the same default limits.
 - `gateway.forward_response_size` only limits how much of a successful `POST /sandboxes` response the gateway buffers while extracting a sandbox ID for `RecordAssignment`; it is not a global response-size cap for all proxied traffic.
 - Cluster list requests (`GET /sandboxes`, `GET /v2/sandboxes`) fan out to every scheduler node and merge results in the gateway. Direct requests to a backend node remain node-scoped.
-- Cluster list requests are strict all-or-nothing: if any node times out, returns a non-2xx response, or cannot be reached, the gateway fails the whole list request rather than returning partial data.
+- Cluster list requests are strict all-or-nothing by default: if any node times out, returns a non-2xx response, or cannot be reached, the gateway fails the whole list request rather than returning partial data.
+- `gateway.cluster_list_node_timeout` (default `5s`) bounds each node call of a cluster list, so one node that accepts the call and never answers cannot hold the list until `gateway.request_timeout`. It must be a duration string greater than zero; `GATEWAY_CLUSTER_LIST_NODE_TIMEOUT` overrides it.
+- A caller that sends the request header `x-agentenv-allow-partial: true` accepts a partial cluster list. The gateway then leaves out a node that cannot be reached, passes `gateway.cluster_list_node_timeout`, returns a 5xx response, or returns a body that does not decode. It answers `200` with the sandboxes of the other nodes and marks the response with `x-agentenv-unreachable-node-count` (the exact number of nodes left out) and `x-agentenv-unreachable-nodes` (their IDs, percent-encoded and comma-separated, at most 32). A complete list carries neither header. A node's 4xx response still fails the whole list with that status, and the list still fails with `502` when no node answers. `GET /v2/sandboxes` fans out again for every page, so every page carries its own headers, and `x-total-running` counts only the nodes that answered.
 - `GET /nodes` returns scheduler-observed node snapshots (including runtime/resource counters), with optional `clusterID` filtering.
 - `GET /nodes/{id}` resolves node endpoint via scheduler and then proxies to the runtime node's admin endpoint.
 - `GATEWAY_REQUEST_TIMEOUT=<duration>` overrides `gateway.request_timeout` from the environment (for example, `1m30s`).

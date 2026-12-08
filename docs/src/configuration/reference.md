@@ -119,6 +119,8 @@ User-visible rootfs images are selected at the template API layer.
 | `search_registries` | array of strings | `["docker.io", "ghcr.io"]` | Registries tried when resolving short image references |
 | `allowed_registries` | array of strings | unset (no restriction) | Whitelist of registry hosts (e.g. `docker.io`, `registry.example.com:5000`). **Omitting the key** imposes no restriction; an **explicit empty list `[]`** denies every registry. When set to a non-empty list, only references whose registry host is in the list resolve; any other host is rejected as a client (4xx, `ImageReferenceError`) error. See *How the three registry settings interact* below. |
 | `try_referrers_overlaybd_prefixes` | array of strings | `[]` | Image reference prefixes for which AgentENV tries OCI Referrers API via `regctl` for an overlaybd-native artifact before converting a standard OCI image locally. Prefixes are matched with simple `starts_with`; include the trailing slash yourself, for example `registry.example.com/` or `registry.example.com/team/`. Requires `regctl` on `PATH`; lookup failures fall back to the source image. |
+| `publish_pulled_images` | boolean | `true` | Publish pulled standard OCI images to the shared repository in the background, as `aenv/<host>/<path>:<tag>`. See [Published copies of pulled images](../concepts/sandboxes/starting.md#published-copies-of-pulled-images). |
+| `publish_pulled_registries` | array of strings | `[]` | Registry hosts whose pulled images `publish_pulled_images` publishes. An empty list allows every registry. `aenv pull --image` publishes regardless of both keys. |
 
 ### How the three registry settings interact
 
@@ -201,6 +203,7 @@ Overlaybd registryfs_v2 remote block cache settings. The directory is always
 |-----|------|---------|-------------|
 | `max_size_gb` | integer | `100` | Maximum size of the overlaybd remote block cache in GiB. This value is written to generated overlaybd `cacheConfig.cacheSizeGB` |
 | `open_evict_idle_secs` | integer | `600` | Idle age in seconds after which a cache entry held open by a running sandbox may have its cached blocks reclaimed under capacity pressure. The entry is kept and refills on demand; `0` disables open-entry eviction. Written to generated overlaybd `cacheConfig.openEvictIdleSecs` and applies to both `remote-blocks` and `memory-blocks` caches |
+| `refill_size` | integer | `262144` | Bytes fetched from the registry for each cache miss, which is also the cache's block size. Must be a power of two of at least `4096`. A larger value reads an image with fewer, larger requests, but each miss waits for more bytes and the node fetches and stores data that a sandbox may never read. A change empties the `remote-blocks` cache at the next start, because cached blocks keep the size they were written with. Written to generated overlaybd `cacheConfig.refillSize` for the `remote-blocks` cache only; the `memory-blocks` cache keeps `262144` |
 
 Resolved image data is cached under:
 
@@ -320,7 +323,7 @@ Sandbox lifecycle management.
 | `metrics_prometheus_max_age_secs` | integer | `60` | Stop exporting resource values at this local sample age; also bounded by `metrics_retention_secs`. Zero makes every sample unavailable. |
 | `default_sandbox_timeout_secs` | integer | `15` | Default keep-alive timeout for sandboxes |
 | `auto_resume_min_sandbox_timeout_secs` | integer | `300` | When a data-plane request targets a non-running sandbox, automatically resume it (if auto-resume is enabled) and refresh its timeout for no-less than this duration |
-| `persisted_sandbox_store_path` | string | `"$AENV_HOME/persisted-sandboxes"` | Directory for persisted sandbox state |
+| `persisted_sandbox_store_path` | string | `"$AENV_HOME/sandboxes"` | Directory for persisted sandbox state |
 
 ## `[pool]`
 
@@ -425,19 +428,34 @@ Custom extension service configuration. When `url` is unset, the integration is 
 | `url` | string | unset | HTTP base URL of the custom extension service. When set, AgentENV invokes sandbox lifecycle hooks under `POST {url}/sandbox-hook/*`. |
 | `timeout_ms` | integer | `5000` | Timeout for each custom extension HTTP call, in milliseconds. |
 
+## `[database]`
+
+Unified SQL metadata catalog settings (`snapshots`, `volumes`, `images`,
+`image_tags`, `build_jobs`, `layers`, `layer_heads`, `gc_pins`). Use a shared
+PostgreSQL database or standalone `server metadata serve` service for nodes
+sharing a repository.
+
+| Key | Environment | Default | Description |
+|-----|-------------|---------|-------------|
+| `url` | `AENV_DATABASE_URL` | `"sqlite://$AENV_HOME/metadata.sqlite3"` | Metadata catalog target URL. Use `sqlite://<path>` for single-node embedded SQLite (initialized automatically on startup), `postgres://...` or `postgresql://...` for direct PostgreSQL (run `server db migrate` before node startup), or `http://...` / `https://...` to connect to a standalone `server metadata serve` service. |
+
 ## `[snapshot]`
 
 Snapshot storage/build configuration.
 
 | Key | Type | Default | Description |
 |-----|------|---------|-------------|
-| `local_cache_path` | string | `"$AENV_HOME/snapshot-local-cache"` | Manager-owned node-local snapshot artifact/cache root. Relative explicit paths are resolved against the config file directory. |
+| `local_root` | string | `"$AENV_HOME/snapshots"` | Manager-owned node-local snapshot artifact/cache root. Relative explicit paths are resolved against the config file directory. |
+| `local_cache_path` | string | unset | Deprecated pre-0.3.0 alias for `local_root`. Honored when `local_root` is left at its default. |
+| `max_local_artifact_bytes` | integer | unset | Node-wide soft admission limit for retained snapshot artifacts, excluding cache. Counts allocated bytes once per inode. Capture requests scan before pausing the VM and reuse a successful result for 60 seconds; concurrent requests share the check. In-flight captures and the reuse window can exceed the limit. Failed scans also remain cached until the next check. Does not reserve capacity or block pause/resume. |
 | `repository_backend` | string | `"posix_fs"` | Snapshot repository backend. Supported values: `"posix_fs"` and `"oss"` |
 | `p2p_enabled` | boolean | `true` | When enabled, the snapshot manager publishes committed snapshots to the P2P transport and attempts to resolve from it before falling back to the repository backend. |
 
 Environment variable overrides:
 
-- `AENV_SNAPSHOT_LOCAL_CACHE_PATH`
+- `AENV_SNAPSHOT_LOCAL_ROOT`
+- `AENV_SNAPSHOT_LOCAL_CACHE_PATH` (deprecated alias for `AENV_SNAPSHOT_LOCAL_ROOT`)
+- `AENV_SNAPSHOT_MAX_LOCAL_ARTIFACT_BYTES`
 
 ## `[snapshot.image_publish]`
 
@@ -445,29 +463,51 @@ Source-registry image publication. Only takes effect when `snapshot.repository_b
 
 | Key | Type | Default | Description |
 |-----|------|---------|-------------|
-| `enabled` | boolean | `false` | When enabled, publishing a snapshot also pushes its rootfs as an OverlayBD-native OCI image tag `agentenv-snapshot-{snapshot_id}` to the original source registry. Requires source images to be OverlayBD-native in that registry and push credentials in the Docker config (`~/.docker/config.json`). Existing remote layers are referenced by digest; only new delta layers are uploaded. The published reference is exposed as `imageRef` in snapshot APIs. Memory and VM-state artifacts always remain in the snapshot repository. |
+| `enabled` | boolean | `false` | When enabled, publishing a snapshot also pushes its rootfs as an OverlayBD-native OCI image tag `agentenv-snapshot-{snapshot_id}` to the original source registry. Requires source images to be OverlayBD-native in that registry and push credentials in the Docker config (`~/.docker/config.json`). Existing remote layers are referenced by digest; only new delta layers are uploaded. Memory and VM-state artifacts always remain in the snapshot repository. |
 
 ## `[snapshot.publish_compression]`
 
-Publish-time compression for snapshot layers uploaded to OSS/ACR. Local layers
-always stay raw, so local resume pays no decompression cost; enabled by default,
-memory layers and incremental read-write layers are compressed once as they
-are uploaded, cutting network bytes for cross-node resume. This is the only
-compression switch; the legacy capture-time knobs under `[memory_snapshot]`
-and `[template_build]` were removed from the configuration schema.
+Compression for snapshot layers uploaded to OSS/ACR. Enabled by default,
+Distributed snapshot memory layers are written in the configured compressed
+format at capture time, and incremental read-write disk layers are compressed
+once as they are uploaded, cutting network bytes for cross-node resume. Local
+snapshot memory layers stay uncompressed sparse by default so local resume pays
+no decompression cost unless `precompress_local = true` opts into capture-time
+encoding. This is the only compression section; the legacy knobs under
+`[memory_snapshot]` and `[template_build]` were removed from the configuration
+schema.
 
 | Key | Type | Default | Description |
 |-----|------|---------|-------------|
-| `enabled` | boolean | `true` | Compress memory layers and incremental read-write layers when uploading them to OSS/ACR. |
-| `algorithm` | string | `"lz4"` | Compression algorithm. Valid values are only `lz4` and `zstd`. |
+| `enabled` | boolean | `true` | Compress memory layers and incremental read-write layers for OSS/ACR publication. |
+| `algorithm` | string | `"lz4"` | Compression algorithm: `lz4`, `zstd`, or `qpl`. `qpl` (Intel QPL / IAA) requires a build with the `qpl` feature on x86_64; startup fails otherwise. |
 | `workers` | integer | `1` | Number of blocking threads used to compress 4 KiB blocks within a layer. `1` is sequential; higher values run in parallel without changing the output layout. Clamped to 64. |
+| `precompress_local` | boolean | `false` | When `true` (and `enabled = true`), write reusable `Local` snapshot memory layers in the configured compressed format with digests at capture time so `promote` uploads them directly without re-encoding or staging writes. Ephemeral `fork` captures always remain uncompressed sparse. |
 
-Known impact: compressed layers are recorded without a layer uuid (ZFile
-layers carry no LSMT uuid), so P2P uuid-keyed acceleration does not apply to
-them. Snapshot P2P publication also skips digest-keyed advertisements for
+Known impact: compressed layers preserve any non-nil LSMT layer UUID (while
+layers originally written without a UUID remain `uuid = None`), so P2P
+UUID-keyed acceleration still applies to compressed layers that carry a
+committed UUID. Snapshot P2P publication skips digest-keyed advertisements for
 local raw layers whose digest is absent from the committed record — the
 record names the compressed bytes, so the raw digest key would never be
 looked up by consumers.
+
+## `[qpl]`
+
+Intel QPL (IAA) settings, used only by builds with the `qpl` feature. IAA work
+queues must be configured with `block_on_fault=1`. Each process creates its job
+pool when it first uses QPL and keeps it until exit. A hardware job takes about
+192 KiB, locked in memory with `mlock`; if `RLIMIT_MEMLOCK` is too low (the
+installed systemd unit sets `LimitMEMLOCK=infinity`), a warning is logged and
+the jobs stay unlocked. Without IAA the software path is used, and its pool
+holds at most 256 jobs. See [Intel IAA Compression (QPL)](../deployment/qpl.md)
+for host setup and enablement.
+
+| Key | Type | Default | Description |
+|-----|------|---------|-------------|
+| `server_job_pool_size` | integer | `256` | QPL jobs in the server, which compresses layers on publish. Valid range 1-4096. |
+| `ublk_daemon_job_pool_size` | integer | `1024` | QPL jobs in `uvm-ublk-daemon`, which decompresses layers on reads. Valid range 1-4096. |
+| `direct_decompress` | bool | `true` | Hardware decompression writes straight into the reader's buffer. `false` writes into the job's locked bounce buffer and copies, so the device does not fault on the reader's pages. Applies to the server and `uvm-ublk-daemon`. |
 
 
 ## `[snapshot.memory_startup_pack]`
@@ -507,6 +547,27 @@ configuration with device prefetch; this is not a claim that device page cache
 is bypassed. The configured I/O engine is never changed. OSS retains its existing
 physical-range planner and executor. Prefetch is not a correctness dependency.
 
+## `[snapshot.gc]`
+
+Optional background garbage collection for retired snapshots and unreferenced
+shared layers. When enabled, the loop runs only on processes hosting an
+embedded metadata server (single-node `server`, direct-PostgreSQL `server`, or
+standalone `server metadata serve`); nodes connected via an `http(s)://`
+`database.url` leave collection to `server metadata serve`. Multi-node
+PostgreSQL deployments coordinate via a PostgreSQL advisory lock.
+
+| Key | Type | Default | Description |
+|-----|------|---------|-------------|
+| `enabled` | boolean | `false` | Enable periodic background garbage collection. |
+| `interval_secs` | integer | `300` | Seconds between background GC sweeps (must be `> 0` when enabled). |
+| `batch_limit` | integer | `64` | Maximum retired snapshots / released heads processed per sweep (must be `> 0` when enabled). |
+
+Environment variable overrides:
+
+- `AENV_SNAPSHOT_GC_ENABLED`
+- `AENV_SNAPSHOT_GC_INTERVAL_SECS`
+- `AENV_SNAPSHOT_GC_BATCH_LIMIT`
+
 ## `[backend.posix_fs]`
 
 POSIX filesystem-backed snapshot repository configuration. This section is used when `snapshot.repository_backend = "posix_fs"`.
@@ -535,6 +596,7 @@ OSS-backed snapshot repository configuration. This section is required when `sna
 | `region` | string | none | Region passed to the S3-compatible object-store client; required for current OSS backend |
 | `addressing_style` | string | auto-detect | Bucket addressing style, `"virtual"` or `"path"`. When unset, the backend auto-detects: Alibaba OSS and bucket-in-endpoint hosts use virtual-host style, other endpoints default to path style. Set either value when a provider's required or preferred style differs from the detected default |
 | `cache_max_size_gb` | integer | `10` | Maximum size of the node-local OSS artifact cache in GiB |
+| `upload_concurrency` | integer | `8` | Parts of one file upload in flight at once, from 1 to 32. More parts in flight upload a file faster until the network or the store limits the total. The server holds about 64 MiB in memory for each part in flight |
 
 Notes:
 
@@ -585,11 +647,26 @@ Userspace block device configuration. Rootfs is served through an OverlayBD-back
 | `daemon_metrics_listen_addr` | string | `"0.0.0.0:9103"` | HTTP listen address for daemon Prometheus metrics; empty string disables it |
 | `recovery_enabled` | bool | `true` | Create devices that survive a daemon restart or crash, using kernel ublk user recovery when supported. While no daemon serves a device, its I/O waits instead of failing |
 | `recovery_concurrency` | int | unset | Devices a replacement daemon recovers at the same time. Unset or `0` uses one per CPU |
+| `queue_depth` | int | `16` | Maximum concurrent requests per ublk queue (`1..=1024`) |
 
 Environment variable override:
 
 - `AENV_UBLK_DAEMON_BINARY_PATH`
 - `AENV_UBLK_DAEMON_METRICS_LISTEN_ADDR`
+- `AENV_UBLK_QUEUE_DEPTH`
+
+The daemon's `/metrics` endpoint includes OverlayBD device I/O metrics,
+aggregated across devices with `target="overlaybd"` (no device ID label):
+
+- `agentenv_ublk_io_requests_total{target,op,errno}`: completed requests; `errno="none"` on success, otherwise the positive errno number. `op` is `read`, `write`, or `other` (including flush, discard, and invalid requests).
+- `agentenv_ublk_io_bytes_total{target,op}`: successfully completed read/write bytes.
+- `agentenv_ublk_io_duration_seconds{target,op}`: read/write completion latency, including errors; the largest finite bucket is 30 seconds.
+- `agentenv_ublk_io_in_flight{target,op,slow_io}`: pending reads/writes, sampled every 5 seconds; `slow_io="true"` means pending for at least 30 seconds.
+
+The in-flight gauge includes requests still waiting on remote storage. Requests
+cancelled during device teardown leave the gauge on the next scan and do not
+count as completed requests. Series reset to zero after the last device is
+released. These metrics use the existing daemon metrics listener setting above.
 
 ## `[ublk.overlaybd]`
 
@@ -606,6 +683,13 @@ OverlayBD configuration for ublk. Legacy `enabled` and `device_type` keys are ig
 | `download_enable` | boolean | `false` | Enables overlaybd layer-level background download for remote layers |
 | `p2p_lookup_timeout_ms` | integer | `300` | Timeout for one foreground Overlaybd descriptor lookup through the localhost P2P HTTP facade. Timeout is treated as a cacheable miss. |
 | `p2p_fetch_range_timeout_ms` | integer | `2000` | Timeout for one foreground Overlaybd range fetch through the localhost P2P HTTP facade before falling back to the origin registry. |
+| `upper_direct_io` | boolean | `false` | Open writable OverlayBD `upper.data` files with `O_DIRECT` (paired with chunked preallocation on hybrid uppers) to avoid host page-cache writeback stalls and io_uring worker-thread offload. Written as `upperDirectIo` into generated overlaybd global configs. |
+| `decompress_workers` | integer | `0` | Shared daemon worker threads for offloading ZFile (LZ4/ZSTD) decompression off ublk queue threads (`0` decodes inline on the queue thread). Written as `decompressWorkers` into generated overlaybd global configs. |
+
+Environment variable overrides:
+
+- `AENV_UBLK_OVERLAYBD_UPPER_DIRECT_IO`
+- `AENV_UBLK_OVERLAYBD_DECOMPRESS_WORKERS`
 
 ### `global_config_path` and auto-generated config
 
@@ -631,6 +715,7 @@ the default path on every startup.
 |-----|------|---------|-------------|
 | `overlaybd_global_config_path` | string | `"$AENV_HOME/overlaybd/mem-overlaybd-global.json"` | Path to the overlaybd global config used for the memory-snapshot ublk backend. Regenerated at startup (manual edits are overwritten); change only to relocate the generated file. |
 | `track_dirty_pages` | bool | `true` | Enable Firecracker KVM dirty-page tracking for memory snapshots. PVM automatically disables it because this combination has not been tested. Memory snapshot packaging always uses the direct OverlayBD path. Set `AGENTENV_MEMORY_SNAPSHOT_TRACK_DIRTY_PAGES=false` to disable it. |
+| `capture_concurrency` | integer | `4` | Chunk reads of guest memory in flight while the capture of a Distributed snapshot copies dirty memory into a new layer. Each read runs on a blocking thread, and at most 16 run at once. Pauses, Local snapshots and a capture that seals the upper of a resumed pause write a sparse upper and do not use it. |
 
 ## `[memory_snapshot.background_download]`
 
@@ -674,10 +759,10 @@ and are then re-fetched on demand.
 ## `[template_build]`
 
 Managed Dockerfile builder resources. The first Dockerfile
-build on a node prepares a reusable internal builder template. Each build mounts
-a separate clone of the repository's shared cache seed; concurrent builds do not
-queue for cache ownership. The last successfully published cache becomes the next
-seed, with best-effort reuse of concurrent branches.
+build on a node prepares a reusable builder template (`aenv-builder-<hash>`). Each build mounts
+a separate clone of the repository's shared cache volume (`aenv-buildkit-cache`); concurrent builds do not
+queue for cache ownership. The last successfully published cache updates the shared
+cache volume, with best-effort reuse of concurrent branches.
 Builder resources do not change the resulting template's CPU or memory.
 
 | Key | Type | Default | Description |

@@ -1,14 +1,12 @@
+use agentenv::snapshot::mock::snapshot_config_for_test;
+use agentenv::snapshot::SnapshotPlacement;
 use std::collections::HashMap;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use agentenv::cfg::ConfigManager;
-use agentenv::sandbox::{
-    CapturedSandboxSnapshot, FirecrackerSandbox, SandboxBackend, SandboxExecutor,
-    SandboxLaunchConfig,
-};
+use agentenv::sandbox::{FirecrackerSandbox, SandboxBackend, SandboxExecutor, SandboxLaunchConfig};
 use agentenv::snapshot::{
-    SnapshotAlias, SnapshotId, SnapshotPublishMetadata, SnapshotPublishSource, SnapshotRecord,
-    SnapshotRuntimeVersions,
+    SnapshotAlias, SnapshotId, SnapshotRecord, SnapshotRuntimeVersions, SnapshotSource,
 };
 use agentenv::template::TemplateBuildSpec;
 use agentenv::types::{SandboxId, SandboxResources};
@@ -75,33 +73,34 @@ async fn publish_captured_snapshot_for_test(
     snapshot_manager: &agentenv::snapshot::SnapshotManager,
     alias: &str,
     source_sandbox_id: SandboxId,
-    captured_snapshot: CapturedSandboxSnapshot,
+    captured_snapshot: std::sync::Arc<agentenv::snapshot::SnapshotHandle>,
 ) -> Result<SnapshotRecord> {
-    Ok(agentenv::sandbox::publish_captured(
-        snapshot_manager,
-        SnapshotPublishMetadata {
-            id: SnapshotId::generate(),
-            alias: Some(SnapshotAlias::parse(alias)?),
-            source: SnapshotPublishSource::Sandbox {
-                source_sandbox_id: source_sandbox_id.to_string(),
-                source_sandbox_metadata: None,
+    Ok(snapshot_manager
+        .publish_snapshot(
+            captured_snapshot,
+            agentenv::snapshot::SnapshotPlacement::Distributed,
+            Some(SnapshotAlias::parse(alias)?),
+            agentenv::snapshot::SnapshotConfig {
+                source: SnapshotSource::Sandbox {
+                    source_sandbox_id: source_sandbox_id.to_string(),
+                    source_sandbox_metadata: None,
+                },
+                context: agentenv::snapshot::CommandContext::default(),
+                startup: None,
+                resources: SandboxResources {
+                    cpu_count: 1,
+                    memory_mib: 128,
+                    disk_size_mib: 0,
+                },
+                runtime_versions: sample_runtime_versions(),
+                virtualization_mode: agentenv::cfg::ConfigManager::global_config()
+                    .virtualization_mode,
+                image_configs: agentenv::types::ImageConfigs::new(),
+                volume_snapshots: Vec::new(),
+                custom_extension_params: None,
             },
-            context: agentenv::snapshot::CommandContext::default(),
-            startup: None,
-            resources: SandboxResources {
-                cpu_count: 1,
-                memory_mib: 128,
-                disk_size_mib: 0,
-            },
-            runtime_versions: sample_runtime_versions(),
-            virtualization_mode: agentenv::cfg::ConfigManager::global_config().virtualization_mode,
-            image_configs: agentenv::types::ImageConfigs::new(),
-            volume_snapshots: Vec::new(),
-            custom_extension_params: None,
-        },
-        captured_snapshot,
-    )
-    .await?)
+        )
+        .await?)
 }
 
 struct DeterministicRng {
@@ -128,7 +127,7 @@ impl DeterministicRng {
 
 enum ScenarioSandboxRuntime {
     Running(Box<FirecrackerSandbox>),
-    Paused(Box<agentenv::sandbox::FirecrackerSnapshotConfig>),
+    Paused(std::sync::Arc<agentenv::snapshot::SnapshotHandle>),
 }
 
 struct ScenarioSandbox {
@@ -223,7 +222,7 @@ fn push_weighted(
 async fn built_and_derived_snapshot_can_be_launched() -> Result<()> {
     common::setup().await;
     let store = tempdir()?;
-    let (builder, snapshot_manager, _) = common::snapshot_test_parts(store.path());
+    let (builder, snapshot_manager, _) = common::snapshot_test_parts(store.path()).await;
     let base_alias = unique_alias_for_test("snapshot_showcase");
     let derived_alias = unique_alias_for_test("snapshot_showcase_derived");
 
@@ -272,21 +271,23 @@ async fn built_and_derived_snapshot_can_be_launched() -> Result<()> {
     );
 
     let runnable = snapshot_manager.resolve_runnable(derived.clone()).await?;
+    // A successful resolve must survive deletion before Firecracker opens VM state.
+    snapshot_manager.delete(&derived_alias).await?;
+    assert!(snapshot_manager.get(&derived_alias).await?.is_none());
+    assert!(snapshot_manager
+        .get(&derived_id.to_string())
+        .await?
+        .is_none());
     let mut sandbox =
-        FirecrackerSandbox::from_snapshot(&runnable, &SandboxLaunchConfig::default())?;
+        FirecrackerSandbox::from_snapshot(&runnable, &SandboxLaunchConfig::default(), None)?;
     sandbox.start().await?;
     let version_out = sandbox
         .run_command("sh", &["-lc", "envd --version 2>&1 || envd -version 2>&1"])
         .await?;
     assert_eq!(version_out.exit_code, 0);
-    assert!(version_out.stdout.contains(
-        &derived
-            .committed
-            .as_ref()
-            .unwrap()
-            .runtime_versions
-            .envd_version
-    ));
+    assert!(version_out
+        .stdout
+        .contains(&derived.config.runtime_versions.envd_version));
     let env_out = sandbox.run_command("cat", &["/workspace/env.txt"]).await?;
     assert_eq!(env_out.exit_code, 0);
     assert_eq!(env_out.stdout.trim(), "snapshot-ready");
@@ -313,18 +314,23 @@ async fn built_and_derived_snapshot_can_be_launched() -> Result<()> {
 async fn persistent_snapshot_lifecycle_preserves_original_pause_resume_state() -> Result<()> {
     common::setup().await;
     let store = tempdir()?;
-    let (_, snapshot_manager, _) = common::snapshot_test_parts(store.path());
+    let (_, snapshot_manager, _) = common::snapshot_test_parts(store.path()).await;
 
     let mut sandbox_config = common::default_sandbox_config()?;
     sandbox_config.vcpu_count = 1;
     sandbox_config.mem_size_mib = 128;
-    let mut original = FirecrackerSandbox::new(sandbox_config)?;
+    let mut original = FirecrackerSandbox::new(sandbox_config, SandboxId::new(), None)?;
     original.start().await?;
     let source_sandbox_id = SandboxId::new();
 
     write_guest_file(&original, "/tmp/agentenv-lifecycle/base.txt", "base").await?;
     let first_alias = unique_alias_for_test("lifecycle_first");
-    let first_capture = SandboxBackend::snapshot(&mut original).await?;
+    let first_capture = SandboxBackend::snapshot(
+        &mut original,
+        agentenv::snapshot::SnapshotId::generate(),
+        SnapshotPlacement::Distributed,
+    )
+    .await?;
     assert_guest_file(&original, "/tmp/agentenv-lifecycle/base.txt", "base").await?;
     write_guest_file(
         &original,
@@ -341,7 +347,12 @@ async fn persistent_snapshot_lifecycle_preserves_original_pause_resume_state() -
     .await?;
 
     let second_alias = unique_alias_for_test("lifecycle_second");
-    let second_capture = SandboxBackend::snapshot(&mut original).await?;
+    let second_capture = SandboxBackend::snapshot(
+        &mut original,
+        agentenv::snapshot::SnapshotId::generate(),
+        SnapshotPlacement::Distributed,
+    )
+    .await?;
     assert_guest_file(&original, "/tmp/agentenv-lifecycle/base.txt", "base").await?;
     assert_guest_file(
         &original,
@@ -370,19 +381,20 @@ async fn persistent_snapshot_lifecycle_preserves_original_pause_resume_state() -
     {
         let launch_config = SandboxLaunchConfig {
             sandbox_id: SandboxId::new(),
-            snapshot_id: runnable.record().id.to_string(),
+            snapshot_id: runnable.id.to_string(),
             env_vars: None,
             network: None,
             extra_mmds: serde_json::Map::new(),
             extra_drives: Vec::new(),
             extra_drives_in_snapshot: false,
             custom_extension_params: None,
+            user_metadata: None,
             envd_access_token: None,
         };
-        let mut child = FirecrackerSandbox::from_snapshot(runnable, &launch_config)?;
+        let mut child = FirecrackerSandbox::from_snapshot(runnable, &launch_config, None)?;
         child.start().await?;
         assert_guest_file(&child, "/tmp/agentenv-lifecycle/base.txt", "base").await?;
-        if runnable.record().id == first_snapshot.id {
+        if runnable.id == first_snapshot.id {
             assert_guest_path_absent(&child, "/tmp/agentenv-lifecycle/after-first.txt").await?;
         } else {
             assert_guest_file(
@@ -401,8 +413,14 @@ async fn persistent_snapshot_lifecycle_preserves_original_pause_resume_state() -
         children.push(child);
     }
 
-    let paused_original = original.pause().await?;
+    let paused_original = original
+        .capture_snapshot(
+            agentenv::snapshot::SnapshotId::generate(),
+            SnapshotPlacement::Distributed,
+        )
+        .await?;
     original.stop().await?;
+    drop(original);
 
     snapshot_manager.delete(&first_alias).await?;
     snapshot_manager.delete(&second_alias).await?;
@@ -415,8 +433,14 @@ async fn persistent_snapshot_lifecycle_preserves_original_pause_resume_state() -
     drop(first_snapshot);
     drop(second_snapshot);
 
-    let mut resumed_original =
-        FirecrackerSandbox::resume_from_snapshot_config(&paused_original).await?;
+    let mut resumed_original = FirecrackerSandbox::from_snapshot_files(
+        std::sync::Arc::clone(&paused_original),
+        agentenv::sandbox::FirecrackerCommonConfig::from_global_config()
+            .expect("snapshot launch config"),
+        SandboxId::new(),
+        None,
+    )?;
+    resumed_original.start().await?;
     assert_guest_file(
         &resumed_original,
         "/tmp/agentenv-lifecycle/base.txt",
@@ -434,10 +458,192 @@ async fn persistent_snapshot_lifecycle_preserves_original_pause_resume_state() -
 }
 
 #[tokio::test]
+async fn local_snapshot_child_survives_source_deletion_and_temporal_resume() -> Result<()> {
+    common::setup().await;
+    let store = tempdir()?;
+    let (_server, snapshot_manager) =
+        agentenv::snapshot::mock::test_snapshot_manager(store.path()).await;
+    let snapshot_manager = snapshot_manager.with_node_id("node-a");
+
+    let mut source =
+        FirecrackerSandbox::new(common::default_sandbox_config()?, SandboxId::new(), None)?;
+    source.start().await?;
+    write_guest_file(&source, "/tmp/local-child-marker.txt", "local-child").await?;
+
+    let captured = SandboxBackend::snapshot(
+        &mut source,
+        agentenv::snapshot::SnapshotId::generate(),
+        SnapshotPlacement::Local,
+    )
+    .await?;
+    let mut config = snapshot_config_for_test(SnapshotSource::Sandbox {
+        source_sandbox_id: SandboxId::new().to_string(),
+        source_sandbox_metadata: None,
+    });
+    config.resources = SandboxResources {
+        cpu_count: 1,
+        memory_mib: 128,
+        disk_size_mib: 0,
+    };
+    let local = snapshot_manager
+        .publish_snapshot(captured, SnapshotPlacement::Local, None, config)
+        .await?;
+    source.stop().await?;
+    drop(source);
+
+    let runnable = snapshot_manager.resolve_runnable(local.clone()).await?;
+    let local_root = runnable
+        .manifest
+        .runtime_manifest()
+        .vm_state_path
+        .parent()
+        .context("Local snapshot root")?
+        .to_path_buf();
+    let launch_config = SandboxLaunchConfig {
+        sandbox_id: SandboxId::new(),
+        snapshot_id: local.id.to_string(),
+        ..SandboxLaunchConfig::default()
+    };
+    let child_root = tempdir()?;
+    let mut child =
+        FirecrackerSandbox::from_snapshot(&runnable, &launch_config, Some(child_root.path()))?;
+    drop(runnable);
+    // The child retains the Local artifact lease, so deleting the canonical
+    // record must not reclaim the bytes it is about to start from.
+    snapshot_manager.delete(local.id.to_string()).await?;
+    child.start().await?;
+    assert_guest_file(&child, "/tmp/local-child-marker.txt", "local-child").await?;
+
+    let checkpoint = child
+        .capture_snapshot(
+            agentenv::snapshot::SnapshotId::generate(),
+            SnapshotPlacement::Local,
+        )
+        .await?;
+    child.resume().await?;
+
+    let paused = SandboxBackend::pause(&mut child).await?;
+    child.stop().await?;
+    let encoded = paused.encode()?;
+    drop(paused);
+    drop(child);
+    // Reclamation is asynchronous; remove the source now so neither restore
+    // can accidentally pass by reading files awaiting background cleanup.
+    match std::fs::remove_dir_all(&local_root) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        result => result?,
+    }
+
+    let mut forked = FirecrackerSandbox::from_snapshot_files(
+        std::sync::Arc::clone(&checkpoint),
+        agentenv::sandbox::FirecrackerCommonConfig::from_global_config()
+            .expect("snapshot launch config"),
+        SandboxId::new(),
+        None,
+    )?;
+    forked.start().await?;
+    assert_guest_file(&forked, "/tmp/local-child-marker.txt", "local-child").await?;
+    forked.stop().await?;
+    drop(forked);
+    drop(checkpoint);
+
+    let decoded = agentenv::sandbox::FirecrackerPausedState::decode(encoded)?;
+    let mut resumed = FirecrackerSandbox::from_paused_state(
+        &decoded,
+        launch_config.sandbox_id,
+        None,
+        child_root.path(),
+    )?;
+    resumed.start().await?;
+    assert_guest_file(&resumed, "/tmp/local-child-marker.txt", "local-child").await?;
+    resumed.stop().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn promoted_snapshot_launches_on_another_owner_and_preserves_local_child() -> Result<()> {
+    common::setup().await;
+    let store = tempdir()?;
+    let (_server, manager) = agentenv::snapshot::mock::test_snapshot_manager(store.path()).await;
+    let manager = manager.with_node_id("node-a");
+    let source_id = SandboxId::new();
+    let mut source = FirecrackerSandbox::new(common::default_sandbox_config()?, source_id, None)?;
+    source.start().await?;
+    write_guest_file(&source, "/tmp/promoted.txt", "promoted").await?;
+    let captured = SandboxBackend::snapshot(
+        &mut source,
+        agentenv::snapshot::SnapshotId::generate(),
+        SnapshotPlacement::Local,
+    )
+    .await?;
+    let mut config = snapshot_config_for_test(SnapshotSource::Sandbox {
+        source_sandbox_id: source_id.to_string(),
+        source_sandbox_metadata: None,
+    });
+    config.resources = SandboxResources {
+        cpu_count: 1,
+        memory_mib: 128,
+        disk_size_mib: 0,
+    };
+    let record = manager
+        .publish_snapshot(captured, SnapshotPlacement::Local, None, config)
+        .await?;
+    let runnable = manager.resolve_runnable(record.clone()).await?;
+    let launch = SandboxLaunchConfig {
+        sandbox_id: SandboxId::new(),
+        snapshot_id: record.id.to_string(),
+        ..SandboxLaunchConfig::default()
+    };
+    let mut local_child = FirecrackerSandbox::from_snapshot(&runnable, &launch, None)?;
+    drop(runnable);
+
+    let promoted = manager
+        .promote(&record.id.to_string())
+        .await?
+        .context("promoted record")?;
+    assert_eq!(promoted.id, record.id);
+    source.stop().await?;
+    drop(source);
+    local_child.start().await?;
+    assert_guest_file(&local_child, "/tmp/promoted.txt", "promoted").await?;
+    local_child.stop().await?;
+    drop(local_child);
+    let other_owner_meta = manager.meta().clone();
+    drop(manager);
+
+    let (other_repo, other_resolver) =
+        agentenv::snapshot::mock::test_posix_storage(store.path(), store.path().join("node-b"))?;
+    let other_owner = agentenv::snapshot::SnapshotManager::from_parts(
+        other_owner_meta,
+        other_repo,
+        other_resolver,
+        None,
+    )
+    .with_node_id("node-b");
+    let published = other_owner
+        .load_runnable(record.id.to_string())
+        .await?
+        .context("published snapshot")?;
+    let mut restored = FirecrackerSandbox::from_snapshot(
+        &published,
+        &SandboxLaunchConfig {
+            sandbox_id: SandboxId::new(),
+            ..launch
+        },
+        None,
+    )?;
+    restored.start().await?;
+    assert_guest_file(&restored, "/tmp/promoted.txt", "promoted").await?;
+    restored.stop().await?;
+    other_owner.delete(record.id.to_string()).await?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn randomized_snapshot_lifecycle_operations_preserve_artifact_ownership() -> Result<()> {
     common::setup().await;
     let store = tempdir()?;
-    let (builder, snapshot_manager, _) = common::snapshot_test_parts(store.path());
+    let (builder, snapshot_manager, _) = common::snapshot_test_parts(store.path()).await;
     let base_alias = unique_alias_for_test("random_lifecycle_base");
     let seed = 0xa6e5_2026_0505_0283;
     let mut rng = DeterministicRng::new(seed);
@@ -539,7 +745,12 @@ async fn randomized_snapshot_lifecycle_operations_preserve_artifact_ownership() 
                     else {
                         unreachable!("candidate must be running");
                     };
-                    let captured = SandboxBackend::snapshot(sandbox.as_mut()).await?;
+                    let captured = SandboxBackend::snapshot(
+                        sandbox.as_mut(),
+                        agentenv::snapshot::SnapshotId::generate(),
+                        SnapshotPlacement::Distributed,
+                    )
+                    .await?;
                     assert_expected_files(sandbox, &expected_files_at_capture).await?;
                     let record = publish_captured_snapshot_for_test(
                         &snapshot_manager,
@@ -573,16 +784,18 @@ async fn randomized_snapshot_lifecycle_operations_preserve_artifact_ownership() 
                     let sandbox_id = SandboxId::new();
                     let launch_config = SandboxLaunchConfig {
                         sandbox_id,
-                        snapshot_id: runnable.record().id.to_string(),
+                        snapshot_id: runnable.id.to_string(),
                         env_vars: None,
                         network: None,
                         extra_mmds: serde_json::Map::new(),
                         extra_drives: Vec::new(),
                         extra_drives_in_snapshot: false,
                         custom_extension_params: None,
+                        user_metadata: None,
                         envd_access_token: None,
                     };
-                    let mut sandbox = FirecrackerSandbox::from_snapshot(&runnable, &launch_config)?;
+                    let mut sandbox =
+                        FirecrackerSandbox::from_snapshot(&runnable, &launch_config, None)?;
                     sandbox.start().await?;
                     assert_expected_files(&sandbox, &snapshots[snapshot_index].expected_files)
                         .await?;
@@ -612,14 +825,19 @@ async fn randomized_snapshot_lifecycle_operations_preserve_artifact_ownership() 
                     let ScenarioSandboxRuntime::Running(mut sandbox) = scenario.runtime else {
                         unreachable!("candidate must be running");
                     };
-                    let paused = sandbox.pause().await?;
+                    let paused = sandbox
+                        .capture_snapshot(
+                            agentenv::snapshot::SnapshotId::generate(),
+                            SnapshotPlacement::Distributed,
+                        )
+                        .await?;
                     sandbox.stop().await?;
                     if scenario.captures > 0 {
                         scenario.ever_paused_after_capture = true;
                         coverage.captured_sandbox_paused = true;
                     }
                     let name = scenario.name.clone();
-                    scenario.runtime = ScenarioSandboxRuntime::Paused(Box::new(paused));
+                    scenario.runtime = ScenarioSandboxRuntime::Paused(paused);
                     sandboxes.push(scenario);
                     operation_log.push(format!("step {step}: completed pause {name}"));
                     Ok(())
@@ -631,8 +849,13 @@ async fn randomized_snapshot_lifecycle_operations_preserve_artifact_ownership() 
                     let ScenarioSandboxRuntime::Paused(paused) = scenario.runtime else {
                         unreachable!("candidate must be paused");
                     };
-                    let sandbox =
-                        FirecrackerSandbox::resume_from_snapshot_config(paused.as_ref()).await?;
+                    let mut sandbox = FirecrackerSandbox::from_snapshot_files(
+                        paused,
+                        agentenv::sandbox::FirecrackerCommonConfig::from_global_config()?,
+                        SandboxId::new(),
+                        None,
+                    )?;
+                    sandbox.start().await?;
                     assert_expected_files(&sandbox, &scenario.expected_files).await?;
                     if scenario.ever_paused_after_capture
                         && scenario.captured_snapshot_deleted_after_child_start

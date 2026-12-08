@@ -18,6 +18,9 @@
 # Usage:
 #   curl -fsSL https://github.com/kvcache-ai/AgentENV/releases/latest/download/install.sh | sudo bash
 #
+# Install a specific release or prerelease (defaults to latest stable):
+#   curl -fsSL https://raw.githubusercontent.com/kvcache-ai/AgentENV/main/scripts/install.sh | sudo AENV_VERSION=<tag> bash
+#
 # Override the AgentENV data directory:
 #   sudo AENV_HOME_PATH=/path/to/aenv/data bash install.sh
 
@@ -73,7 +76,16 @@ if [[ "$OS" != "linux" ]]; then
     exit 1
 fi
 
-RELEASE_API="https://api.github.com/repos/${REPO}/releases/latest"
+VERSION="${AENV_VERSION:-latest}"
+if [[ "$VERSION" == "latest" ]]; then
+    RELEASE_API="https://api.github.com/repos/${REPO}/releases/latest"
+else
+    if [[ ! "$VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.]+)?$ ]]; then
+        echo "error: invalid AENV_VERSION='${VERSION}'; expected 'latest' or a SemVer tag such as vX.Y.Z or vX.Y.Z-beta.1" >&2
+        exit 1
+    fi
+    RELEASE_API="https://api.github.com/repos/${REPO}/releases/tags/${VERSION}"
+fi
 if [[ "$VIRTUALIZATION_MODE" == "pvm" ]]; then
     TARBALL="aenv-server-${OS}-${ARCH_TAG}-pvm.tar.gz"
 else
@@ -196,7 +208,7 @@ download_release_asset() {
 sudo mkdir -p "$INSTALL_DIR"
 
 # ---------------------------------------------------------------------------
-# 1. Install the aenv CLI
+# 1. Download, verify, and unpack CLI and server bundles before stopping service
 # ---------------------------------------------------------------------------
 echo "Downloading aenv CLI and buildctl ..."
 download_release_asset "aenv-linux-${ARCH_TAG}.tar.gz" "$tmp_cli"
@@ -205,6 +217,21 @@ tar -xzf "$tmp_cli" -C "$tmp_dir/cli" aenv aenv-buildctl aenv-compose-plan manif
 test -s "$tmp_dir/cli/aenv"
 test -s "$tmp_dir/cli/aenv-buildctl"
 test -s "$tmp_dir/cli/aenv-compose-plan"
+
+echo "Downloading ${TARBALL} ..."
+download_release_asset "$TARBALL" "$tmp_tarball"
+tar -xzf "$tmp_tarball" -C "$tmp_dir"
+test -s "$tmp_dir/server"
+test -s "$tmp_dir/ublk/uvm-ublk-daemon"
+
+# ---------------------------------------------------------------------------
+# 2. Stop existing service and swap binaries together
+# ---------------------------------------------------------------------------
+if [[ -d /run/systemd/system ]] && systemctl is-active --quiet "${SERVICE_NAME}" 2>/dev/null; then
+    echo "Stopping existing ${SERVICE_NAME} service ..."
+    sudo systemctl stop "${SERVICE_NAME}"
+fi
+
 stage_dir="$(sudo mktemp -d "${INSTALL_DIR}/.aenv-install.XXXXXX")"
 sudo install -m 0755 "$tmp_dir/cli/aenv-buildctl" "$stage_dir/buildctl"
 sudo install -m 0755 "$tmp_dir/cli/aenv-compose-plan" "$stage_dir/compose-plan"
@@ -212,19 +239,6 @@ sudo install -m 0755 "$tmp_dir/cli/aenv" "$stage_dir/aenv"
 sudo mv "$stage_dir/buildctl" "${INSTALL_DIR}/aenv-buildctl"
 sudo mv "$stage_dir/compose-plan" "${INSTALL_DIR}/aenv-compose-plan"
 sudo mv "$stage_dir/aenv" "${INSTALL_DIR}/aenv"
-
-# ---------------------------------------------------------------------------
-# 2. Install the server
-# ---------------------------------------------------------------------------
-if [[ -d /run/systemd/system ]] && systemctl is-active --quiet "${SERVICE_NAME}" 2>/dev/null; then
-    echo "Stopping existing ${SERVICE_NAME} service ..."
-    sudo systemctl stop "${SERVICE_NAME}"
-fi
-
-echo "Downloading ${TARBALL} ..."
-download_release_asset "$TARBALL" "$tmp_tarball"
-
-tar -xzf "$tmp_tarball" -C "$tmp_dir"
 
 sudo mkdir -p "$(dirname "$UBLK_DAEMON_PATH")"
 sudo install -m 0755 "$tmp_dir/server" "${INSTALL_DIR}/server"
@@ -376,11 +390,13 @@ LimitNOFILE=1048576
 LimitMEMLOCK=infinity
 Restart=on-failure
 RestartSec=5
-# KillMode=process lets the server pause and persist running sandboxes before
-# exiting. The default control-group mode would SIGKILL all Firecracker child
-# processes immediately, losing in-memory sandbox state.
-KillMode=process
-TimeoutStopSec=30
+# KillMode=mixed sends SIGTERM only to the main server process on normal stop so
+# it can pause and persist running sandboxes cleanly, then SIGKILLs any leftover
+# Firecracker or daemon child processes in the cgroup after TimeoutStopSec (or
+# immediately if the main server process exits abnormally) before Restart=on-failure
+# triggers startup runtime cleanup.
+KillMode=mixed
+TimeoutStopSec=120
 
 [Install]
 WantedBy=multi-user.target

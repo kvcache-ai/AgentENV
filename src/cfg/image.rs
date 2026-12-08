@@ -8,6 +8,7 @@ use overlaybd::config::lexically_normalize_path;
 const IMAGE_CACHE_COMMIT_DIR: &str = "commits";
 const IMAGE_CACHE_REMOTE_BLOCKS_DIR: &str = "remote-blocks";
 const BYTES_PER_GIB: u64 = 1024 * 1024 * 1024;
+const MIN_REFILL_SIZE: u32 = 4096;
 
 #[derive(Debug, Config, Clone)]
 pub struct ImageConfig {
@@ -44,6 +45,14 @@ pub struct ImageResolverConfig {
     /// `registry.example.com/team/`.
     #[config(default = [])]
     pub try_referrers_overlaybd_prefixes: Vec<String>,
+    /// Publish pulled standard OCI images to the repository in the background
+    /// as `aenv/<host>/<path>:<tag>`.
+    #[config(default = true)]
+    pub publish_pulled_images: bool,
+    /// Registry hosts whose pulled images `publish_pulled_images` publishes.
+    /// An empty list allows every registry.
+    #[config(default = [])]
+    pub publish_pulled_registries: Vec<String>,
 }
 
 #[derive(Debug, Config, Clone)]
@@ -71,6 +80,12 @@ pub struct ImageRemoteBlocksCacheConfig {
     /// for both the remote-blocks and memory-blocks caches.
     #[config(default = 600u64)]
     pub open_evict_idle_secs: u64,
+    /// Bytes fetched from the registry for each cache miss, which is also the
+    /// cache's block size. A power of two of at least 4096. Written to
+    /// generated overlaybd `cacheConfig.refillSize` for the remote-blocks
+    /// cache only; the memory-blocks cache keeps 256 KiB.
+    #[config(default = 262144u32)]
+    pub refill_size: u32,
 }
 
 /// Background hard-commit GC scheduling. When enabled it runs the
@@ -102,6 +117,7 @@ pub struct ResolvedImageCacheConfig {
     pub remote_blocks_size_gb: u32,
     pub capacity_bytes: Option<u64>,
     pub open_evict_idle_secs: u64,
+    pub remote_blocks_refill_size: u32,
 }
 
 /// Resolved background hard-commit GC schedule.
@@ -147,6 +163,7 @@ impl ImageCacheConfig {
             remote_blocks_size_gb,
             capacity_bytes,
             open_evict_idle_secs: self.remote_blocks.open_evict_idle_secs,
+            remote_blocks_refill_size: self.remote_blocks.refill_size,
         }
     }
 
@@ -188,6 +205,21 @@ impl ImageCacheGcConfig {
     }
 }
 
+impl ImageRemoteBlocksCacheConfig {
+    /// OverlayBD accepts only a power of two that is a multiple of 4 KiB, and
+    /// otherwise fails when the ublk daemon opens the cache. Checking here
+    /// fails at startup with the key's name.
+    pub(crate) fn validate(&self) -> Result<()> {
+        if self.refill_size < MIN_REFILL_SIZE || !self.refill_size.is_power_of_two() {
+            bail!(
+                "image.cache.remote_blocks.refill_size must be a power of two >= {MIN_REFILL_SIZE}, got {}",
+                self.refill_size
+            );
+        }
+        Ok(())
+    }
+}
+
 fn validate_ratio(name: &str, value: f64) -> Result<()> {
     if !value.is_finite() || value <= 0.0 || value > 1.0 {
         bail!("{name} must be > 0 and <= 1, got {value}");
@@ -211,6 +243,11 @@ impl ImageResolverConfig {
         }
         self.search_registries = self
             .search_registries
+            .iter()
+            .map(|registry| registry.trim().trim_end_matches('/').to_string())
+            .collect();
+        self.publish_pulled_registries = self
+            .publish_pulled_registries
             .iter()
             .map(|registry| registry.trim().trim_end_matches('/').to_string())
             .collect();
@@ -248,6 +285,19 @@ mod tests {
         assert_eq!(
             ImageCacheConfig::default().layout().open_evict_idle_secs,
             600
+        );
+    }
+
+    #[test]
+    fn layout_carries_remote_blocks_refill_size() {
+        let mut config = ImageCacheConfig::default();
+        config.remote_blocks.refill_size = 1024 * 1024;
+        assert_eq!(config.layout().remote_blocks_refill_size, 1024 * 1024);
+        assert_eq!(
+            ImageCacheConfig::default()
+                .layout()
+                .remote_blocks_refill_size,
+            262144
         );
     }
 

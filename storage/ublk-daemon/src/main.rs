@@ -69,6 +69,15 @@ struct Cli {
     /// Local HTTP endpoint used to publish completed overlaybd layers into P2P.
     #[arg(long)]
     p2p_publish_url: Option<String>,
+
+    /// QPL job pool size of this process (`[qpl].ublk_daemon_job_pool_size`).
+    #[arg(long)]
+    qpl_job_pool_size: Option<usize>,
+
+    /// Whether QPL hardware decompression skips bounce buffers
+    /// (`[qpl].direct_decompress`).
+    #[arg(long)]
+    qpl_direct_decompress: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -83,6 +92,7 @@ struct DaemonTomlConfig {
 struct DaemonUblkTomlConfig {
     recovery_enabled: Option<bool>,
     recovery_concurrency: Option<usize>,
+    queue_depth: Option<u16>,
     overlaybd: Option<DaemonUblkOverlaybdTomlConfig>,
 }
 
@@ -198,7 +208,6 @@ fn load_resize_tool_config(
     );
     Ok(Some(ResizeToolSpec {
         binary: deps_path.join("overlaybd/bin/overlaybd-resize"),
-        lib_dir: None,
         timeout_secs: resize_timeout_secs,
     }))
 }
@@ -259,6 +268,13 @@ fn main() -> Result<()> {
 
     uvm_ublk::setup_tracing(cli.log_file.clone(), cli.log_level).context("setup tracing")?;
 
+    if let Some(size) = cli.qpl_job_pool_size {
+        overlaybd::zfile::set_qpl_job_pool_size(size).context("set QPL job pool size")?;
+    }
+    if let Some(enabled) = cli.qpl_direct_decompress {
+        overlaybd::zfile::set_qpl_direct_decompress(enabled);
+    }
+
     // Capture the parent PID before entering the async runtime so
     // getppid() is called on the main thread where the value is reliable.
     let parent_pid = nix::unistd::getppid();
@@ -280,6 +296,10 @@ fn main() -> Result<()> {
         metrics_server::spawn(&cli.metrics_listen_addr, metrics_shutdown_rx)
             .await
             .context("start ublk daemon metrics server")?;
+
+        // Spawn the process-wide slow-I/O scanner on this (the daemon's
+        // main) runtime, which outlives the per-queue worker runtimes.
+        uvm_ublk::spawn_slow_io_scanner();
 
         // Create a shared ImageService from the global config.
         let image_service = ImageService::from_config_path_with_p2p_publish_url(
@@ -333,6 +353,23 @@ fn main() -> Result<()> {
                 "ublk user recovery is unsupported; devices will not survive daemon restarts"
             );
         }
+        let queue_depth = match std::env::var("AENV_UBLK_QUEUE_DEPTH") {
+            Ok(v) if !v.trim().is_empty() => v
+                .trim()
+                .parse::<u16>()
+                .with_context(|| format!("parse AENV_UBLK_QUEUE_DEPTH={v:?}"))?,
+            _ => daemon_config
+                .as_ref()
+                .and_then(|c| c.ublk.as_ref())
+                .and_then(|u| u.queue_depth)
+                .unwrap_or(16),
+        };
+        anyhow::ensure!(
+            (1..=1024).contains(&queue_depth),
+            "invalid ublk.queue_depth={queue_depth}; expected 1..=1024"
+        );
+        server.set_queue_depth(queue_depth);
+
         server.set_user_recovery(recovery_enabled && recovery_supported);
         if let Some(concurrency) = daemon_config
             .as_ref()
@@ -345,6 +382,7 @@ fn main() -> Result<()> {
         tracing::info!(
             features = format!("{:#x}", features),
             user_recovery = recovery_enabled && recovery_supported,
+            queue_depth,
             "detected ublk features"
         );
 

@@ -113,6 +113,7 @@ func main() {
 				sigCtx,
 				logger,
 				cfg.Scheduler.Discovery.Kubernetes,
+				cfg.Scheduler.AffinityLabelKeys,
 				registry,
 				discoveryReady,
 				func(serving bool) {
@@ -125,10 +126,16 @@ func main() {
 			)
 		default:
 			nodes := make([]scheduler.Node, 0, len(cfg.Scheduler.Nodes))
+			labels := make(map[string]map[string]string)
 			for _, n := range cfg.Scheduler.Nodes {
 				nodes = append(nodes, scheduler.Node{ID: n.ID, Endpoint: n.Endpoint})
+				if len(n.Labels) != 0 {
+					labels[n.ID] = n.Labels
+				} else {
+					delete(labels, n.ID)
+				}
 			}
-			registry.Set(nodes, nil)
+			registry.SetWithLabels(nodes, nil, labels)
 		}
 
 		svcOpts := []scheduler.ServiceOption{
@@ -137,6 +144,7 @@ func main() {
 				cfg.Scheduler.ArtifactLookupNodeLimit,
 			)),
 			scheduler.WithNodeResourceLimit(cfg.Scheduler.NodeResourceLimit),
+			scheduler.WithAffinityLabelKeys(cfg.Scheduler.AffinityLabelKeys),
 		}
 		svcOpts = append(svcOpts, leadership.ServiceOption())
 		svc = scheduler.NewService(
@@ -230,6 +238,22 @@ func main() {
 		logger.Warn("leadership lost; forcing immediate stop to avoid dual-writer overlap")
 		g.Stop()
 	} else {
+		releaseAfterDrain := func() {
+			releaseCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			for {
+				err := leadership.ReleaseAfterDrain(releaseCtx)
+				if err == nil {
+					return
+				}
+				select {
+				case <-releaseCtx.Done():
+					logger.Warn("release leader lease after RPC drain failed", zap.Error(err))
+					return
+				case <-time.After(100 * time.Millisecond):
+				}
+			}
+		}
 		gracefulStopDone := make(chan struct{})
 		go func() {
 			g.GracefulStop()
@@ -242,8 +266,10 @@ func main() {
 		select {
 		case <-gracefulStopDone:
 			logger.Info("scheduler stopped gracefully")
+			releaseAfterDrain()
 		case <-timer.C:
 			logger.Warn("scheduler graceful shutdown timed out; forcing stop")
+			// g.Stop() does not wait for handlers; let the lease expire before failover.
 			g.Stop()
 			<-gracefulStopDone
 		}
@@ -294,6 +320,7 @@ func runKubernetesDiscoveryWithRetry(
 	ctx context.Context,
 	logger *zap.Logger,
 	cfg config.SchedulerDiscoveryKubernetesConfig,
+	affinityLabelKeys []string,
 	registry *scheduler.AtomicNodeRegistry,
 	ready chan<- struct{},
 	healthCallback func(bool),
@@ -315,7 +342,7 @@ func runKubernetesDiscoveryWithRetry(
 		if healthCallback != nil {
 			healthCallback(false)
 		}
-		discovery, err := scheduler.NewKubernetesDiscovery(logger, cfg, registry, ready)
+		discovery, err := scheduler.NewKubernetesDiscovery(logger, cfg, affinityLabelKeys, registry, ready)
 		if err != nil {
 			if errors.Is(err, rest.ErrNotInCluster) {
 				logger.Error("kubernetes discovery initialization failed with non-retryable error; stopping discovery loop",

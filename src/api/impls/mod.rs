@@ -1,11 +1,13 @@
 mod admin;
 mod attached_drives;
 pub(crate) mod auth;
-pub(crate) mod image_build;
+pub(crate) mod buildkit;
+mod error;
+mod images;
 mod pagination;
 mod sandbox;
 mod snapshots;
-mod template;
+pub(crate) mod template;
 mod template_helpers;
 mod volumes;
 
@@ -23,7 +25,10 @@ use crate::repository::RepositoryError;
 use crate::snapshot::SnapshotManager;
 use crate::template::TemplateBuilder;
 use crate::volume::VolumeManager;
-use agentenv_http_server::{apis, models};
+use agentenv_http_server::apis;
+use agentenv_http_server::models;
+
+use error::ApiError;
 
 #[derive(Clone, Debug)]
 pub struct Claims;
@@ -54,15 +59,14 @@ impl From<crate::logging::LogLevel> for models::LogLevel {
 pub struct ApiImpl {
     orchestrator: Arc<Orchestrator>,
     snapshot_manager: Arc<SnapshotManager>,
-    template_builder: Arc<TemplateBuilder>,
+    template_builder: TemplateBuilder,
     image_resolver: Arc<ImageResolver>,
     volume_manager: Arc<VolumeManager>,
     observability: Option<Arc<ObservabilityService>>,
     proxy_client: ProxyClient,
     sandbox_proxy_domains: Vec<String>,
     api_key: ApiKey,
-    build_sessions: Arc<image_build::BuildSessions>,
-    build_logs: crate::template::logs::BuildLogs,
+    builds: Arc<buildkit::BuildState>,
 }
 
 impl ApiImpl {
@@ -70,7 +74,7 @@ impl ApiImpl {
     pub fn new(
         orchestrator: Arc<Orchestrator>,
         snapshot_manager: Arc<SnapshotManager>,
-        template_builder: Arc<TemplateBuilder>,
+        template_builder: TemplateBuilder,
         image_resolver: Arc<ImageResolver>,
         volume_manager: Arc<VolumeManager>,
         observability: Option<Arc<ObservabilityService>>,
@@ -87,8 +91,7 @@ impl ApiImpl {
             proxy_client: build_proxy_client(),
             sandbox_proxy_domains,
             api_key,
-            build_sessions: Arc::new(image_build::BuildSessions::default()),
-            build_logs: Default::default(),
+            builds: Arc::new(buildkit::BuildState::default()),
         }
     }
 
@@ -108,6 +111,14 @@ impl ApiImpl {
         Arc::clone(&self.image_resolver)
     }
 
+    pub(crate) fn snapshot_manager(&self) -> Arc<SnapshotManager> {
+        Arc::clone(&self.snapshot_manager)
+    }
+
+    pub(super) fn meta(&self) -> &agentenv_metadata::MetaClient {
+        self.snapshot_manager.meta()
+    }
+
     /// Returns the optional observability service backing node/admin
     /// observability endpoints. This is `None` when the server is configured
     /// with `observability.enabled = false`.
@@ -115,77 +126,8 @@ impl ApiImpl {
         self.observability.as_ref().map(Arc::clone)
     }
 
-    fn error(code: i32, message: impl Into<String>) -> models::Error {
-        models::Error::new(code, message.into())
-    }
-
-    fn internal_error(err: &dyn std::error::Error) -> models::Error {
-        let mut message = err.to_string();
-        let mut current = err.source();
-        while let Some(source) = current {
-            let cause = source.to_string();
-            if cause != message {
-                message.push_str(": ");
-                message.push_str(&cause);
-            }
-            current = source.source();
-        }
-        Self::error(500, message)
-    }
-
-    fn repository_error(err: &RepositoryError) -> models::Error {
-        match err {
-            RepositoryError::InvalidRequest { .. } => Self::error(400, err.to_string()),
-            RepositoryError::SnapshotNotFound { .. }
-            | RepositoryError::VolumeNotFound { .. }
-            | RepositoryError::AliasNotFound { .. }
-            | RepositoryError::ArtifactNotFound { .. }
-            | RepositoryError::ManagedLayerNotFound { .. } => Self::error(404, err.to_string()),
-            RepositoryError::AliasConflict { .. }
-            | RepositoryError::VolumeNameConflict { .. }
-            | RepositoryError::IntegrityMismatch { .. } => Self::error(409, err.to_string()),
-            RepositoryError::Unsupported { .. } => Self::error(500, err.to_string()),
-            RepositoryError::Backend { .. } => Self::internal_error(err),
-        }
-    }
-
-    fn snapshot_manager_error(err: &AnyhowError) -> models::Error {
-        if let Some(repo_err) = err
-            .chain()
-            .find_map(|e| e.downcast_ref::<RepositoryError>())
-        {
-            Self::repository_error(repo_err)
-        } else {
-            Self::internal_error(err.as_ref())
-        }
-    }
-
-    /// Maps repository errors produced by build/publish flows to a client-facing
-    /// error. `AliasConflict`, `InvalidRequest`, and `IntegrityMismatch` are
-    /// treated as client-side input problems and returned as 400; any other
-    /// variant falls back to `None` so the caller can choose a 500 default.
-    fn bad_request_for_repository_build_error(err: &RepositoryError) -> Option<models::Error> {
-        match err {
-            RepositoryError::InvalidRequest { .. }
-            | RepositoryError::AliasConflict { .. }
-            | RepositoryError::IntegrityMismatch { .. } => Some(Self::error(400, err.to_string())),
-            _ => None,
-        }
-    }
-
-    /// Dispatches a built-up `models::Error` into either a 400 or 500 response
-    /// variant based on its `code`. Keeps build/publish endpoints consistent
-    /// across templates and snapshots.
-    fn client_or_server_response<R>(
-        err: models::Error,
-        bad_request: impl FnOnce(models::Error) -> R,
-        server_error: impl FnOnce(models::Error) -> R,
-    ) -> R {
-        if err.code == 400 {
-            bad_request(err)
-        } else {
-            server_error(err)
-        }
+    pub(crate) fn find_repository_error(err: &AnyhowError) -> Option<&RepositoryError> {
+        ApiError::find_repository_error(err)
     }
 }
 
@@ -200,6 +142,11 @@ impl apis::default::Default<()> for ApiImpl {
         _host: &headers::Host,
         _cookies: &axum_extra::extract::CookieJar,
     ) -> Result<apis::default::HealthGetResponse, ()> {
+        crate::sandbox::UblkDeviceManager::check_health()
+            .await
+            .map_err(|error| {
+                tracing::warn!(%error, "node is not healthy");
+            })?;
         Ok(apis::default::HealthGetResponse::Status204_TheServiceIsHealthy)
     }
 }

@@ -134,11 +134,15 @@ for setup details.
 aenv pull docker.io/library/ubuntu:latest --name ubuntu    # FROM <image> → template
 aenv template list                      # alias: aenv template ls
 
+# Images
+aenv pull --image python:3.12           # pull into the shared repository as aenv/docker.io/library/python:3.12
+aenv pull --image node:22               # ... and as aenv/docker.io/library/node:22
+
 # Sandboxes
 aenv start ubuntu                       # start + attach interactive shell
 aenv start ubuntu --detach              # start, print sandbox ID, don't attach
-aenv start ubuntu --image-mount-ro /mnt/python=python:3.12 \
-  --image-mount /mnt/node=node:22       # + ro / rw image drives (images resolve as for --cold)
+aenv start ubuntu --image-mount-ro /mnt/python=aenv/docker.io/library/python:3.12 \
+  --image-mount /mnt/node=aenv/docker.io/library/node:22   # + ro / rw image drives from the pulled images
 aenv compose up -f compose.yaml         # build + start a Compose project, print sandbox ID
 aenv cn <sandbox-id>                    # reattach a shell
 aenv exec <sandbox-id> ls -la /         # one-shot command
@@ -152,6 +156,12 @@ aenv delete  <sandbox-id>               # alias: aenv rm
 
 `aenv start` accepts a template UUID or human-readable name/alias. `aenv list`
 outputs a table on TTY and JSON when piped; override with `--output table|json`.
+
+---
+
+## 🔄 Upgrading from v0.2.x
+
+`v0.3.0` moves catalog metadata to SQL and requires a one-time offline migration before upgrading existing `v0.2.x` deployments — see 📖 [Snapshot Metadata & Upgrade Guide](docs/src/deployment/snapshot-metadata.md#schema-migrations-vs-legacy-repository-import). Default installs and `:latest` image tags stay on the latest stable release; pass `AENV_VERSION=<tag>` or pull `:<tag>` to install a prerelease.
 
 ---
 

@@ -8,34 +8,34 @@ use http::Method;
 use agentenv_http_server::apis::snapshots::*;
 use agentenv_http_server::models;
 
-use crate::snapshot::{SnapshotId, SnapshotRecord, SnapshotSource};
+use crate::repository::RepositoryError;
+use crate::snapshot::{
+    SnapshotEntry, SnapshotId, SnapshotListCursor, SnapshotListFilter, SnapshotManager,
+    SnapshotPlacement, SnapshotSourceKind,
+};
 
-use super::pagination::PaginationCursor;
+use super::error::ApiError;
+use super::pagination::{Paginated, PaginationCursor};
 use super::ApiImpl;
 
-impl From<SnapshotRecord> for models::SnapshotInfo {
-    fn from(record: SnapshotRecord) -> Self {
-        let snapshot_id = record.id.to_string();
-        let image_ref = record.published_rootfs_image_ref().map(str::to_owned);
-        let names = if let Some(alias) = record.alias {
-            vec![alias.to_string()]
-        } else {
-            vec![]
-        };
-        models::SnapshotInfo {
-            snapshot_id,
-            names,
-            cpu_count: record.resources.cpu_count,
-            memory_mb: record.resources.memory_mib,
-            disk_size_mb: record.resources.disk_size_mib,
-            created_at: chrono::DateTime::<chrono::Utc>::from(system_time_from_unix_ms(
-                record.created_at_unix_ms,
-            )),
-            updated_at: chrono::DateTime::<chrono::Utc>::from(system_time_from_unix_ms(
-                record.updated_at_unix_ms,
-            )),
-            image_ref,
-        }
+pub(super) fn snapshot_info_from_entry(entry: SnapshotEntry) -> models::SnapshotInfo {
+    let names = entry
+        .alias
+        .map(|alias| vec![alias.to_string()])
+        .unwrap_or_default();
+    models::SnapshotInfo {
+        snapshot_id: entry.id.to_string(),
+        names,
+        created_at: chrono::DateTime::<chrono::Utc>::from(system_time_from_unix_ms(
+            entry.created_at_unix_ms,
+        )),
+        updated_at: chrono::DateTime::<chrono::Utc>::from(system_time_from_unix_ms(
+            entry.updated_at_unix_ms,
+        )),
+        snapshot_type: entry.placement.map(|placement| match placement {
+            SnapshotPlacement::Local => models::SnapshotType::Local,
+            SnapshotPlacement::Distributed => models::SnapshotType::Distributed,
+        }),
     }
 }
 
@@ -45,6 +45,65 @@ fn system_time_from_unix_ms(unix_ms: i64) -> SystemTime {
     } else {
         UNIX_EPOCH - Duration::from_millis(unix_ms.unsigned_abs())
     }
+}
+
+pub(super) fn parse_descending_snapshot_cursor(
+    token: Option<&str>,
+) -> Result<Option<SnapshotListCursor>, ApiError> {
+    let Some(token) = token else {
+        return Ok(None);
+    };
+    let cursor = PaginationCursor::<SnapshotId>::parse(token)
+        .map_err(|err| ApiError::bad_request(format!("invalid next token: {err}")))?;
+    if !cursor.is_descending() {
+        return Err(ApiError::bad_request(
+            "next token was issued for a different sort order",
+        ));
+    }
+    let dt = chrono::DateTime::<chrono::Utc>::from(cursor.time());
+    let ms = dt.timestamp_millis();
+    if dt.timestamp_subsec_nanos() % 1_000_000 == 0 {
+        Ok(Some(SnapshotListCursor {
+            created_at_unix_ms: ms,
+            snapshot_id: cursor.value().clone(),
+        }))
+    } else {
+        Ok(ms.checked_add(1).map(|next_ms| SnapshotListCursor {
+            created_at_unix_ms: next_ms,
+            snapshot_id: SnapshotId::max(),
+        }))
+    }
+}
+
+pub(super) async fn paginate_snapshot_metadata(
+    manager: &SnapshotManager,
+    mut filter: SnapshotListFilter,
+    cursor: Option<SnapshotListCursor>,
+    limit: Option<u32>,
+) -> anyhow::Result<Paginated<SnapshotEntry>> {
+    if matches!(limit, Some(0)) {
+        return Ok(Paginated {
+            items: Vec::new(),
+            next_token: None,
+        });
+    }
+    filter.cursor = cursor;
+    filter.limit = limit.and_then(|value| value.checked_add(1));
+    let mut items = manager.list_metadata(filter).await?;
+    let next_token = match limit.and_then(|value| usize::try_from(value).ok()) {
+        Some(limit) if items.len() > limit => {
+            items.truncate(limit);
+            items.last().map(|entry| {
+                PaginationCursor::new_descending(
+                    system_time_from_unix_ms(entry.created_at_unix_ms),
+                    entry.id.clone(),
+                )
+                .encode()
+            })
+        }
+        _ => None,
+    };
+    Ok(Paginated { items, next_token })
 }
 
 #[async_trait]
@@ -59,66 +118,51 @@ impl Snapshots<()> for ApiImpl {
         _claims: &Self::Claims,
         query_params: &models::SnapshotsGetQueryParams,
     ) -> Result<SnapshotsGetResponse, ()> {
-        let cursor = match query_params.next_token.as_deref() {
-            Some(token) => match PaginationCursor::<SnapshotId>::parse(token) {
-                Ok(cursor) if cursor.is_descending() => cursor,
-                Ok(_) => {
-                    return Ok(SnapshotsGetResponse::Status400_BadRequest(Self::error(
-                        400,
-                        "next token was issued for a different sort order".to_string(),
-                    )));
-                }
-                Err(err) => {
-                    return Ok(SnapshotsGetResponse::Status400_BadRequest(Self::error(
-                        400,
-                        format!("invalid next token: {}", err),
-                    )));
-                }
-            },
-            None => PaginationCursor::new_descending(SystemTime::now(), SnapshotId::max()),
-        };
-
-        let summaries = match self
-            .snapshot_manager
-            .list(crate::snapshot::SnapshotListFilter::sandbox_snapshots(
-                query_params.sandbox_id.clone(),
-                query_params.name.clone(),
-            ))
-            .await
-        {
-            Ok(summaries) => summaries,
-            Err(err) => {
-                return Ok(SnapshotsGetResponse::Status500_ServerError(
-                    Self::snapshot_manager_error(&err),
+        let cursor = match parse_descending_snapshot_cursor(query_params.next_token.as_deref()) {
+            Ok(cursor) => cursor,
+            Err(error) => {
+                return Ok(SnapshotsGetResponse::Status400_BadRequest(
+                    error.into_model(),
                 ));
             }
         };
 
-        let page = cursor.paginate_sorted(
-            summaries,
+        let server_error = |err: &anyhow::Error| match ApiError::from_reusable_snapshot_manager(err)
+        {
+            error @ ApiError::ServiceUnavailable(_) => {
+                SnapshotsGetResponse::Status503_ServiceUnavailable(error.into_model())
+            }
+            error => SnapshotsGetResponse::Status500_ServerError(error.into_server_error_model()),
+        };
+
+        let snapshot_name_filter = query_params.name.as_deref().map(|value| {
+            let unqualified = value.rsplit_once('/').map_or(value, |(_, name)| name);
+            unqualified
+                .split_once(':')
+                .map_or(unqualified, |(name, _)| name)
+                .to_owned()
+        });
+        let page = match paginate_snapshot_metadata(
+            &self.snapshot_manager,
+            SnapshotListFilter::sandbox_snapshots(
+                query_params.sandbox_id.clone(),
+                snapshot_name_filter,
+            ),
+            cursor,
             query_params.limit,
-            |record, cursor| {
-                PaginationCursor::compare_desc(
-                    system_time_from_unix_ms(record.created_at_unix_ms),
-                    &record.id,
-                    cursor.time(),
-                    cursor.value(),
-                )
-            },
-            |record| {
-                PaginationCursor::new_descending(
-                    system_time_from_unix_ms(record.created_at_unix_ms),
-                    record.id.clone(),
-                )
-            },
-        );
+        )
+        .await
+        {
+            Ok(page) => page,
+            Err(err) => return Ok(server_error(&err)),
+        };
 
         Ok(
             SnapshotsGetResponse::Status200_SuccessfullyReturnedSnapshots {
                 body: page
                     .items
                     .into_iter()
-                    .map(models::SnapshotInfo::from)
+                    .map(snapshot_info_from_entry)
                     .collect(),
                 x_next_token: page.next_token,
             },
@@ -132,34 +176,45 @@ impl Snapshots<()> for ApiImpl {
         _cookies: &CookieJar,
         _claims: &Self::Claims,
         path_params: &models::SnapshotsSnapshotIdDeletePathParams,
+        // The type hint only guides upstream request routing; the API
+        // semantics do not depend on it.
+        _query_params: &models::SnapshotsSnapshotIdDeleteQueryParams,
     ) -> Result<SnapshotsSnapshotIdDeleteResponse, ()> {
         // Mirror the scoping of the get/list endpoints: only sandbox-sourced
         // snapshots are exposed here. Template records must be deleted through
         // the template APIs instead.
-        let record = match self.snapshot_manager.get(&path_params.snapshot_id).await {
-            Ok(Some(record)) if matches!(record.source, SnapshotSource::Sandbox { .. }) => record,
+        let server_error = |err: &anyhow::Error| match ApiError::from_reusable_snapshot_manager(err)
+        {
+            error @ ApiError::ServiceUnavailable(_) => {
+                SnapshotsSnapshotIdDeleteResponse::Status503_ServiceUnavailable(error.into_model())
+            }
+            error => SnapshotsSnapshotIdDeleteResponse::Status500_ServerError(
+                error.into_server_error_model(),
+            ),
+        };
+        let entry = match self
+            .snapshot_manager
+            .get_metadata(&path_params.snapshot_id)
+            .await
+        {
+            Ok(Some(entry)) if entry.source_kind == SnapshotSourceKind::Sandbox => entry,
             Ok(_) => {
                 return Ok(SnapshotsSnapshotIdDeleteResponse::Status404_NotFound(
-                    Self::error(
-                        404,
-                        format!("snapshot '{}' not found", path_params.snapshot_id),
-                    ),
+                    ApiError::not_found(format!(
+                        "snapshot '{}' not found",
+                        path_params.snapshot_id
+                    ))
+                    .into_model(),
                 ))
             }
-            Err(err) => {
-                return Ok(SnapshotsSnapshotIdDeleteResponse::Status500_ServerError(
-                    Self::snapshot_manager_error(&err),
-                ))
-            }
+            Err(err) => return Ok(server_error(&err)),
         };
 
-        match self.snapshot_manager.delete(record.id.to_string()).await {
+        match self.snapshot_manager.delete_id(entry.id).await {
             Ok(()) => {
                 Ok(SnapshotsSnapshotIdDeleteResponse::Status204_TheSnapshotWasDeletedSuccessfully)
             }
-            Err(err) => Ok(SnapshotsSnapshotIdDeleteResponse::Status500_ServerError(
-                Self::snapshot_manager_error(&err),
-            )),
+            Err(err) => Ok(server_error(&err)),
         }
     }
 
@@ -171,25 +226,86 @@ impl Snapshots<()> for ApiImpl {
         _claims: &Self::Claims,
         path_params: &models::SnapshotsSnapshotIdGetPathParams,
     ) -> Result<SnapshotsSnapshotIdGetResponse, ()> {
-        match self.snapshot_manager.get(&path_params.snapshot_id).await {
+        match self
+            .snapshot_manager
+            .get_metadata(&path_params.snapshot_id)
+            .await
+        {
             // Scope this endpoint to sandbox-sourced snapshots so it stays
             // consistent with the list API, which only exposes
             // `SnapshotSourceKind::Sandbox` records. Template records are
             // surfaced through the template APIs instead.
-            Ok(Some(record)) if matches!(record.source, SnapshotSource::Sandbox { .. }) => Ok(
+            Ok(Some(entry)) if entry.source_kind == SnapshotSourceKind::Sandbox => Ok(
                 SnapshotsSnapshotIdGetResponse::Status200_SuccessfullyReturnedTheSnapshot(
-                    models::SnapshotInfo::from(record),
+                    snapshot_info_from_entry(entry),
                 ),
             ),
             Ok(_) => Ok(SnapshotsSnapshotIdGetResponse::Status404_NotFound(
-                Self::error(
-                    404,
-                    format!("snapshot '{}' not found", path_params.snapshot_id),
+                ApiError::not_found(format!("snapshot '{}' not found", path_params.snapshot_id))
+                    .into_model(),
+            )),
+            Err(err) => Ok(match ApiError::from_reusable_snapshot_manager(&err) {
+                error @ ApiError::BadRequest(_) => {
+                    SnapshotsSnapshotIdGetResponse::Status400_BadRequest(error.into_model())
+                }
+                error @ ApiError::ServiceUnavailable(_) => {
+                    SnapshotsSnapshotIdGetResponse::Status503_ServiceUnavailable(error.into_model())
+                }
+                error => SnapshotsSnapshotIdGetResponse::Status500_ServerError(
+                    error.into_server_error_model(),
                 ),
+            }),
+        }
+    }
+
+    async fn snapshots_snapshot_id_promote_post(
+        &self,
+        _method: &Method,
+        _host: &Host,
+        _cookies: &CookieJar,
+        _claims: &Self::Claims,
+        path_params: &models::SnapshotsSnapshotIdPromotePostPathParams,
+    ) -> Result<SnapshotsSnapshotIdPromotePostResponse, ()> {
+        match self
+            .snapshot_manager
+            .promote(&path_params.snapshot_id)
+            .await
+        {
+            Ok(Some(entry)) => Ok(
+                SnapshotsSnapshotIdPromotePostResponse::Status200_SnapshotIsAvailableAsDistributed(
+                    snapshot_info_from_entry(entry),
+                ),
+            ),
+            Ok(None) => Ok(SnapshotsSnapshotIdPromotePostResponse::Status404_NotFound(
+                ApiError::not_found(format!("snapshot '{}' not found", path_params.snapshot_id))
+                    .into_model(),
             )),
-            Err(err) => Ok(SnapshotsSnapshotIdGetResponse::Status500_ServerError(
-                Self::snapshot_manager_error(&err),
-            )),
+            Err(error) => {
+                let error = match error {
+                    RepositoryError::InvalidRequest { .. } => ApiError::conflict(error.to_string()),
+                    _ => ApiError::from_reusable_repository(&error),
+                };
+                Ok(match error {
+                    ApiError::NotFound(_) => {
+                        SnapshotsSnapshotIdPromotePostResponse::Status404_NotFound(
+                            error.into_model(),
+                        )
+                    }
+                    ApiError::Conflict(_) => {
+                        SnapshotsSnapshotIdPromotePostResponse::Status409_Conflict(
+                            error.into_model(),
+                        )
+                    }
+                    ApiError::ServiceUnavailable(_) => {
+                        SnapshotsSnapshotIdPromotePostResponse::Status503_ServiceUnavailable(
+                            error.into_model(),
+                        )
+                    }
+                    other => SnapshotsSnapshotIdPromotePostResponse::Status500_ServerError(
+                        other.into_server_error_model(),
+                    ),
+                })
+            }
         }
     }
 }
@@ -197,36 +313,30 @@ impl Snapshots<()> for ApiImpl {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::snapshot::{
-        rootfs_snapshot_image_tag, CommittedSnapshot, PersistedDiskImagePublication,
-    };
+    use crate::snapshot::{SnapshotAlias, SnapshotState};
 
     #[test]
-    fn snapshot_info_includes_published_rootfs_image_ref() {
-        let mut record = SnapshotRecord::mock_ready(CommittedSnapshot::mock());
-        let tag = rootfs_snapshot_image_tag(&record.id);
-        let expected = format!("registry.example/ns/app:{tag}");
-        record.committed.as_mut().unwrap().disk_publications =
-            vec![PersistedDiskImagePublication {
-                image_ref: expected.clone(),
-                tag,
-                manifest_digest: "sha256:manifest".to_string(),
-                repo_blob_url: "https://registry.example/v2/ns/app/blobs".to_string(),
-            }];
+    fn snapshot_info_maps_directory_entry_uniformly() {
+        let id = SnapshotId::generate();
+        let entry = SnapshotEntry {
+            id: id.clone(),
+            source_kind: SnapshotSourceKind::Sandbox,
+            alias: Some(SnapshotAlias::parse("checkpoint").unwrap()),
+            state: SnapshotState::Active,
+            placement: Some(SnapshotPlacement::Distributed),
+            owner_node_id: None,
+            source_sandbox_id: Some("sbx-1".into()),
+            created_at_unix_ms: 1_700_000_000_000,
+            updated_at_unix_ms: 1_700_000_000_500,
+        };
 
-        let info = models::SnapshotInfo::from(record);
+        let info = snapshot_info_from_entry(entry);
 
-        assert_eq!(info.image_ref.as_deref(), Some(expected.as_str()));
-    }
-
-    #[test]
-    fn snapshot_info_omits_image_ref_without_publication() {
-        let record = SnapshotRecord::mock_ready(CommittedSnapshot::mock());
-
-        let info = models::SnapshotInfo::from(record);
-
-        assert_eq!(info.image_ref, None);
+        assert_eq!(info.snapshot_id, id.to_string());
+        assert_eq!(info.names, vec!["checkpoint".to_string()]);
+        assert_eq!(info.snapshot_type, Some(models::SnapshotType::Distributed));
         let serialized = serde_json::to_value(&info).expect("serialize SnapshotInfo");
         assert!(serialized.get("imageRef").is_none());
+        assert!(serialized.get("cpuCount").is_none());
     }
 }

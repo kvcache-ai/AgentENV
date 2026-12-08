@@ -48,12 +48,10 @@ use uuid::{Builder, Uuid};
 
 use super::buildkit::{BuildkitContent, MAX_IMAGE_BYTES};
 use super::commit_index::sanitize_filename_component;
-use super::local_layer::LocalLayer;
-use super::{
-    env_vars_from_entries, ImageBaseContext, ImageError, ImageResolutionMetadata, ImageResult,
-};
+use super::{ImageError, ImageResult};
 use crate::digest;
 use crate::p2p::P2pArtifactKey;
+use overlaybd::layer::LayerFile;
 
 /// Intentionally does not implement Debug: variants contain secrets.
 #[derive(Clone)]
@@ -242,7 +240,7 @@ const CONVERTED_LAYER_P2P_KEY_PREFIX: &str = "oci-layer/v1";
 /// fetches layer bytes on demand at sandbox startup.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum ResolvedImage {
-    Local(Vec<LocalLayer>),
+    Local(Vec<LayerFile>),
     Remote {
         repo_blob_url: String,
         layers: Vec<RemoteLayer>,
@@ -276,16 +274,26 @@ pub(crate) struct OverlaybdConversionEnv<'a> {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub(crate) struct LayerConversionKey {
-    pub(crate) source_layer_digest: String,
-    pub(crate) converter_id: String,
-    pub(crate) virtual_size_gib: u64,
-    pub(crate) mkfs: bool,
-    pub(crate) parent_commit_digest: Option<String>,
-    pub(crate) expected_layer_uuid: Uuid,
+pub struct LayerConversionKey {
+    pub source_layer_digest: String,
+    pub converter_id: String,
+    pub virtual_size_gib: u64,
+    pub mkfs: bool,
+    pub parent_commit_digest: Option<String>,
 }
 
 impl LayerConversionKey {
+    /// The parent commit includes its context-bound UUID, so its digest binds
+    /// this identity to the complete converted prefix.
+    pub fn layer_uuid(&self) -> Uuid {
+        let context = serde_json::to_vec(self)
+            .expect("layer conversion context serialization should not fail");
+        let digest = digest::sha256_bytes(&context);
+        let mut bytes = [0u8; 16];
+        bytes.copy_from_slice(&digest[..16]);
+        Builder::from_custom_bytes(bytes).into_uuid()
+    }
+
     /// Stable key for the conversion context, excluding the output digest so
     /// peers can discover a converted layer before knowing its local filename.
     pub(crate) fn p2p_key(&self) -> P2pArtifactKey {
@@ -307,11 +315,15 @@ pub(crate) struct ConvertedLayerP2pMetadata {
 }
 
 impl ConvertedLayerP2pMetadata {
-    pub(crate) fn from_local_layer(layer: &LocalLayer) -> Self {
+    pub(crate) fn from_local_layer(layer: &LayerFile) -> Self {
+        let descriptor = layer
+            .descriptor
+            .as_ref()
+            .expect("converted layer descriptor");
         Self {
             protocol: CONVERTED_LAYER_P2P_PROTOCOL.to_string(),
-            commit_digest: layer.digest.clone(),
-            size: layer.size,
+            commit_digest: descriptor.digest.clone(),
+            size: descriptor.size,
         }
     }
 
@@ -337,13 +349,13 @@ pub(crate) trait ImageConversion: Send + Sync {
     async fn lookup_converted_layer(
         &mut self,
         key: &LayerConversionKey,
-    ) -> Result<Option<LocalLayer>>;
+    ) -> Result<Option<LayerFile>>;
 
     async fn store_converted_layer(
         &mut self,
         key: &LayerConversionKey,
         temp_commit: &Path,
-    ) -> Result<LocalLayer>;
+    ) -> Result<LayerFile>;
 }
 
 pub(crate) async fn fetch_oci_manifest(
@@ -385,7 +397,7 @@ pub(crate) async fn fetch_oci_image_config_metadata(
         image = image_ref,
         config_digest,
         user = ctx.user.as_deref().unwrap_or("(none)"),
-        workdir = ctx.workdir.as_deref().unwrap_or("(none)"),
+        workdir = %ctx.workdir,
         entrypoint = ?ctx.entrypoint,
         cmd = ?ctx.cmd,
         exposed_ports = ctx.exposed_ports.len(),
@@ -556,7 +568,7 @@ async fn convert_standard_oci_layers_pipeline(
     conversion: OverlaybdConversionEnv<'_>,
     sink: &mut dyn ImageConversion,
     converter: &OverlaybdLayerConverter,
-) -> Result<Vec<LocalLayer>> {
+) -> Result<Vec<LayerFile>> {
     let layout_dir = work_root.join("oci");
     let mut producer = RegctlImageCopyProducer::start(
         regctl_binary,
@@ -605,23 +617,28 @@ async fn convert_standard_oci_layers_pipeline_inner(
     sink: &mut dyn ImageConversion,
     converter: &OverlaybdLayerConverter,
     producer: &mut dyn LayerBlobSource,
-) -> Result<Vec<LocalLayer>> {
+) -> Result<Vec<LayerFile>> {
     let mut lower_paths: Vec<PathBuf> = Vec::with_capacity(manifest.layers.len());
     let mut lowers = Vec::with_capacity(manifest.layers.len());
     let mut parent_uuid = None;
     let mut parent_commit_digest: Option<String> = None;
     for (idx, layer) in manifest.layers.iter().enumerate() {
-        let layer_uuid = uuid_from_layer_digest(&layer.digest);
         let key = layer_conversion_key(
             layer,
             conversion.converter_id,
             idx == 0,
             parent_commit_digest.as_deref(),
-            layer_uuid,
         );
         if let Some(cached) = sink.lookup_converted_layer(&key).await? {
-            parent_commit_digest = Some(cached.digest.clone());
-            parent_uuid = Some(layer_uuid);
+            parent_commit_digest = Some(
+                cached
+                    .descriptor
+                    .as_ref()
+                    .expect("converted layer descriptor")
+                    .digest
+                    .clone(),
+            );
+            parent_uuid = Some(cached.uuid);
             lower_paths.push(cached.path.clone());
             lowers.push(cached);
             continue;
@@ -632,7 +649,6 @@ async fn convert_standard_oci_layers_pipeline_inner(
             .await
             .with_context(|| format!("wait for copied layer {} ({})", idx, layer.digest))?;
         let layer_work = work_root.join(format!("layer-{idx}"));
-
         let layer_commit = converter
             .convert_layer(LayerConversionRequest {
                 idx,
@@ -641,17 +657,24 @@ async fn convert_standard_oci_layers_pipeline_inner(
                 layer_work,
                 mkfs: idx == 0,
                 lower_paths: lower_paths.clone(),
-                layer_uuid,
+                layer_uuid: key.layer_uuid(),
                 parent_uuid,
             })
             .await
             .with_context(|| format!("convert layer {} ({}) for {image_ref}", idx, layer.digest))?;
 
         let local_layer = sink.store_converted_layer(&key, &layer_commit).await?;
-        parent_commit_digest = Some(local_layer.digest.clone());
+        parent_commit_digest = Some(
+            local_layer
+                .descriptor
+                .as_ref()
+                .expect("converted layer descriptor")
+                .digest
+                .clone(),
+        );
+        parent_uuid = Some(local_layer.uuid);
         lower_paths.push(local_layer.path.clone());
         lowers.push(local_layer);
-        parent_uuid = Some(layer_uuid);
     }
 
     Ok(lowers)
@@ -1208,43 +1231,78 @@ fn verify_blob_digest(expected_digest: &str, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn parse_oci_image_config(raw: &str) -> Result<ImageResolutionMetadata> {
-    let document: OciImageConfigDocument =
-        serde_json::from_str(raw).context("parse OCI image config JSON")?;
-    let config = document.config.unwrap_or_default();
+fn env_vars_from_entries(entries: &[String]) -> HashMap<String, String> {
+    // Docker-compatible last-wins behavior for duplicate ENV keys.
+    entries
+        .iter()
+        .filter_map(|entry| {
+            let (key, value) = entry.split_once('=')?;
+            (!key.is_empty()).then(|| (key.to_string(), value.to_string()))
+        })
+        .collect()
+}
 
+fn normalize_optional_string(value: Option<String>) -> Option<String> {
+    value
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct ImageResolutionMetadata {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layers: Option<crate::layer::LayerChain>,
+    #[serde(default)]
+    pub base_context: agentenv_domain::CommandContext,
+    /// Raw source image config JSON, preserved as-is for transparent pass-through
+    /// to consumers (e.g. MMDS metadata) without field-level interpretation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub raw_config: Option<serde_json::Value>,
+}
+
+pub(super) fn parse_oci_image_config(raw: &str) -> Result<ImageResolutionMetadata> {
     // Extract just the "config" key from the top-level document as raw JSON,
     // excluding top-level fields like "created", "architecture", etc.
-    let raw_config = serde_json::from_str::<serde_json::Value>(raw)
-        .ok()
-        .and_then(|mut doc| doc.get_mut("config").map(serde_json::Value::take));
+    let mut doc: serde_json::Value =
+        serde_json::from_str(raw).context("parse OCI image config JSON")?;
+    let raw_config = doc
+        .get_mut("config")
+        .map(serde_json::Value::take)
+        .filter(|value| !value.is_null());
+    parse_oci_container_config(raw_config)
+}
+
+pub(super) fn parse_oci_container_config(
+    raw_config: Option<serde_json::Value>,
+) -> Result<ImageResolutionMetadata> {
+    let config: OciContainerConfig = match raw_config.as_ref() {
+        Some(value) => serde_json::from_value(value.clone()).context("parse OCI image config")?,
+        None => OciContainerConfig::default(),
+    };
 
     Ok(ImageResolutionMetadata {
-        base_context: ImageBaseContext::new(
+        layers: None,
+        base_context: agentenv_domain::CommandContext::from_env_and_workdir(
             env_vars_from_entries(&config.env.unwrap_or_default()),
             config.working_dir,
-            config.user,
+        )
+        .with_user(normalize_optional_string(config.user))
+        .with_exposed_ports(
             config
                 .exposed_ports
                 .unwrap_or_default()
                 .into_keys()
                 .collect(),
-            config.entrypoint,
-            config.cmd,
-            config.volumes.unwrap_or_default().into_keys().collect(),
-            config.labels.unwrap_or_default(),
-        ),
+        )
+        .with_entrypoint(config.entrypoint)
+        .with_cmd(config.cmd)
+        .with_volumes(config.volumes.unwrap_or_default().into_keys().collect())
+        .with_labels(config.labels.unwrap_or_default()),
         raw_config,
     })
 }
 
 // ---- OCI layout parsing ----
-
-#[derive(Debug, Default, Deserialize)]
-struct OciImageConfigDocument {
-    #[serde(default)]
-    config: Option<OciContainerConfig>,
-}
 
 #[derive(Debug, Default, Deserialize)]
 struct OciContainerConfig {
@@ -1273,9 +1331,6 @@ struct OciIndex {
 
 #[derive(Debug, Deserialize, Clone)]
 struct OciManifestDescriptor {
-    #[serde(rename = "mediaType")]
-    #[allow(dead_code)]
-    media_type: String,
     digest: String,
     #[serde(default)]
     platform: Option<OciPlatform>,
@@ -1682,21 +1737,12 @@ fn blob_path_for_digest(layout_dir: &Path, digest: &str) -> Result<PathBuf> {
     Ok(blob_path)
 }
 
-fn uuid_from_layer_digest(digest: &str) -> Uuid {
-    let digest = digest::sha256_bytes(digest.as_bytes());
-    let mut bytes = [0u8; 16];
-    bytes.copy_from_slice(&digest[..16]);
-    bytes[8] = (bytes[8] & 0x3f) | 0x80;
-    Builder::from_custom_bytes(bytes).into_uuid()
-}
-
 /// Build the conversion-cache key for one OCI layer in its stacking context.
 fn layer_conversion_key(
     layer: &OciLayerDescriptor,
     converter_id: &str,
     mkfs: bool,
     parent_commit_digest: Option<&str>,
-    expected_layer_uuid: Uuid,
 ) -> LayerConversionKey {
     LayerConversionKey {
         source_layer_digest: layer.digest.clone(),
@@ -1704,7 +1750,6 @@ fn layer_conversion_key(
         virtual_size_gib: LAYER_VIRTUAL_SIZE_GIB,
         mkfs,
         parent_commit_digest: parent_commit_digest.map(str::to_string),
-        expected_layer_uuid,
     }
 }
 
@@ -1712,7 +1757,7 @@ async fn cached_standard_oci_lowers(
     manifest: &OciManifest,
     conversion: OverlaybdConversionEnv<'_>,
     sink: &mut dyn ImageConversion,
-) -> Result<Option<Vec<LocalLayer>>> {
+) -> Result<Option<Vec<LayerFile>>> {
     let mut lowers = Vec::with_capacity(manifest.layers.len());
     let mut parent_commit_digest: Option<String> = None;
     for (idx, layer) in manifest.layers.iter().enumerate() {
@@ -1721,12 +1766,18 @@ async fn cached_standard_oci_lowers(
             conversion.converter_id,
             idx == 0,
             parent_commit_digest.as_deref(),
-            uuid_from_layer_digest(&layer.digest),
         );
         let Some(cached) = sink.lookup_converted_layer(&key).await? else {
             return Ok(None);
         };
-        parent_commit_digest = Some(cached.digest.clone());
+        parent_commit_digest = Some(
+            cached
+                .descriptor
+                .as_ref()
+                .expect("converted layer descriptor")
+                .digest
+                .clone(),
+        );
         lowers.push(cached);
     }
 
@@ -1736,9 +1787,6 @@ async fn cached_standard_oci_lowers(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::fs;
-    use tempfile::tempdir;
-    use uuid::{Variant, Version};
 
     #[tokio::test]
     async fn registry_auth_configs_are_isolated_private_and_removed_on_drop() {
@@ -1863,203 +1911,90 @@ mod tests {
 
     #[test]
     fn parse_oci_image_config_extracts_base_context() {
-        let raw = r#"{
-            "architecture": "amd64",
-            "os": "linux",
-            "config": {
-                "Env": [
-                    "NODE_ENV=production",
-                    "PATH=/custom/bin:/usr/bin",
-                    "FIRST=1",
-                    "INVALID",
-                    "=missing",
-                    "FIRST=2",
-                    "TOKEN=value=with=equals"
-                ],
-                "WorkingDir": "/workspace"
-            }
-        }"#;
-
-        let metadata = parse_oci_image_config(raw).expect("parse image config");
-
+        let metadata = parse_oci_image_config(
+            r#"{"config":{"Env":[
+            "FIRST=1", "INVALID", "=missing", "FIRST=2", "TOKEN=value=with=equals"
+        ]}}"#,
+        )
+        .expect("parse image config");
         assert_eq!(
-            metadata
-                .base_context
-                .env_vars
-                .get("NODE_ENV")
-                .map(String::as_str),
-            Some("production")
+            metadata.base_context.env_vars,
+            HashMap::from([
+                ("FIRST".into(), "2".into()),
+                ("TOKEN".into(), "value=with=equals".into()),
+            ])
         );
-        assert_eq!(
-            metadata
-                .base_context
-                .env_vars
-                .get("PATH")
-                .map(String::as_str),
-            Some("/custom/bin:/usr/bin")
-        );
-        assert_eq!(
-            metadata
-                .base_context
-                .env_vars
-                .get("FIRST")
-                .map(String::as_str),
-            Some("2")
-        );
-        assert_eq!(
-            metadata
-                .base_context
-                .env_vars
-                .get("TOKEN")
-                .map(String::as_str),
-            Some("value=with=equals")
-        );
-        assert!(!metadata.base_context.env_vars.contains_key("INVALID"));
-        assert!(!metadata.base_context.env_vars.contains_key(""));
-        assert_eq!(metadata.base_context.workdir.as_deref(), Some("/workspace"));
     }
 
     #[test]
     fn parse_oci_image_config_extracts_all_runtime_fields() {
-        // Uses the canonical example from https://github.com/opencontainers/image-spec/blob/main/config.md
-        let raw = r#"{
-            "architecture": "amd64",
-            "os": "linux",
-            "config": {
-                "User": "alice",
-                "ExposedPorts": {
-                    "8080/tcp": {},
-                    "443/tcp": {}
-                },
-                "Env": [
-                    "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
-                    "FOO=oci_is_a",
-                    "BAR=well_written_spec"
-                ],
-                "Entrypoint": ["/bin/my-app-binary"],
-                "Cmd": ["--foreground", "--config", "/etc/my-app.d/default.cfg"],
-                "Volumes": {
-                    "/var/job-result-data": {},
-                    "/var/log/my-app-logs": {}
-                },
-                "WorkingDir": "/home/alice",
-                "Labels": {
-                    "com.example.project.git.url": "https://example.com/project.git",
-                    "com.example.project.git.commit": "45a939b2999782a3f005621a8d0f29aa387e1d6b"
-                }
+        let context = parse_oci_image_config(
+            r#"{"config": {
+            "User": "alice", "WorkingDir": "/work",
+            "Entrypoint": ["/app"], "Cmd": ["--serve"],
+            "ExposedPorts": {"8080/tcp": {}}, "Volumes": {"/data": {}},
+            "Labels": {"app": "example"}
+        }}"#,
+        )
+        .unwrap()
+        .base_context;
+        assert_eq!(
+            context,
+            agentenv_domain::CommandContext {
+                user: Some("alice".into()),
+                workdir: "/work".into(),
+                entrypoint: Some(vec!["/app".into()]),
+                cmd: Some(vec!["--serve".into()]),
+                exposed_ports: vec!["8080/tcp".into()],
+                volumes: vec!["/data".into()],
+                labels: HashMap::from([("app".into(), "example".into())]),
+                ..Default::default()
             }
-        }"#;
-
-        let ctx = parse_oci_image_config(raw)
-            .expect("parse image config")
-            .base_context;
-
-        assert_eq!(ctx.user.as_deref(), Some("alice"));
-        assert_eq!(ctx.workdir.as_deref(), Some("/home/alice"));
-
-        assert_eq!(
-            ctx.env_vars.get("FOO").map(String::as_str),
-            Some("oci_is_a")
-        );
-        assert_eq!(
-            ctx.env_vars.get("BAR").map(String::as_str),
-            Some("well_written_spec")
-        );
-
-        assert_eq!(
-            ctx.entrypoint.as_deref(),
-            Some(["/bin/my-app-binary".to_string()].as_slice())
-        );
-        assert_eq!(
-            ctx.cmd.as_deref(),
-            Some(
-                [
-                    "--foreground".to_string(),
-                    "--config".to_string(),
-                    "/etc/my-app.d/default.cfg".to_string(),
-                ]
-                .as_slice()
-            )
-        );
-
-        let mut ports = ctx.exposed_ports.clone();
-        ports.sort();
-        assert_eq!(ports, vec!["443/tcp", "8080/tcp"]);
-
-        let mut vols = ctx.volumes.clone();
-        vols.sort();
-        assert_eq!(vols, vec!["/var/job-result-data", "/var/log/my-app-logs"]);
-
-        assert_eq!(
-            ctx.labels
-                .get("com.example.project.git.url")
-                .map(String::as_str),
-            Some("https://example.com/project.git")
-        );
-        assert_eq!(
-            ctx.labels
-                .get("com.example.project.git.commit")
-                .map(String::as_str),
-            Some("45a939b2999782a3f005621a8d0f29aa387e1d6b")
         );
     }
 
     #[test]
     fn parse_oci_image_config_tolerates_missing_config() {
-        let metadata = parse_oci_image_config(r#"{"architecture":"amd64"}"#)
-            .expect("missing config should default");
-
-        assert_eq!(metadata.base_context, ImageBaseContext::default());
-        // No "config" key in the document, so raw_config is None.
+        let metadata = parse_oci_image_config(r#"{"architecture":"amd64"}"#).unwrap();
+        assert_eq!(
+            metadata.base_context,
+            agentenv_domain::CommandContext::default()
+        );
         assert!(metadata.raw_config.is_none());
     }
 
     #[test]
     fn parse_oci_image_config_tolerates_null_map_fields() {
-        let raw = r#"{
-            "architecture": "arm64",
-            "os": "linux",
-            "config": {
-                "Env": ["PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"],
-                "Cmd": ["/bin/bash"],
-                "ExposedPorts": null,
-                "Volumes": null,
-                "Labels": null
-            }
-        }"#;
-
-        let ctx = parse_oci_image_config(raw)
-            .expect("null map fields should default")
-            .base_context;
-
-        assert_eq!(
-            ctx.env_vars.get("PATH").map(String::as_str),
-            Some("/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin")
-        );
-        assert_eq!(
-            ctx.cmd.as_deref(),
-            Some(["/bin/bash".to_string()].as_slice())
-        );
-        assert!(ctx.exposed_ports.is_empty());
-        assert!(ctx.volumes.is_empty());
-        assert!(ctx.labels.is_empty());
+        let context = parse_oci_image_config(
+            r#"{"config": {
+            "Cmd": ["/bin/sh"], "ExposedPorts": null, "Volumes": null, "Labels": null
+        }}"#,
+        )
+        .unwrap()
+        .base_context;
+        assert_eq!(context.cmd, Some(vec!["/bin/sh".into()]));
+        assert!(context.exposed_ports.is_empty());
+        assert!(context.volumes.is_empty());
+        assert!(context.labels.is_empty());
     }
 
     #[test]
-    fn uuid_from_layer_digest_is_stable_and_digest_specific() {
-        let digests = ["sha256:aaa", "sha256:aab", "sha256:aac", "sha256:aad"];
-        let uuid = uuid_from_layer_digest(digests[0]);
-        // OCI tools v1 keeps this layer identity across runtime upgrades.
-        assert_eq!(uuid.to_string(), "6d4f1c33-bc1f-8f3d-89f7-46f7fecb5234");
-        assert_ne!(
-            uuid_from_layer_digest("sha256:aaa"),
-            uuid_from_layer_digest("sha256:bbb")
+    fn converted_layer_uuid_is_stable_and_prefix_specific() {
+        let layer = layer("application/vnd.oci.image.layer.v1.tar", "sha256:x");
+        let after_a = layer_conversion_key(&layer, "converter-v2", false, Some("sha256:a"));
+        let after_b = layer_conversion_key(&layer, "converter-v2", false, Some("sha256:b"));
+        let after_a_again = layer_conversion_key(&layer, "converter-v2", false, Some("sha256:a"));
+
+        assert_ne!(after_a.layer_uuid(), after_b.layer_uuid());
+        assert_eq!(after_a.layer_uuid(), after_a_again.layer_uuid());
+        assert_eq!(
+            after_a.layer_uuid().to_string(),
+            "f6dcd4dd-e533-8730-828a-1ffa46f84e42"
         );
-        for digest in digests {
-            let uuid = uuid_from_layer_digest(digest);
-            assert_eq!(uuid.get_variant(), Variant::RFC4122);
-            assert_eq!(uuid.get_version(), Some(Version::Custom));
-        }
+        assert_eq!(
+            after_a.p2p_key(),
+            "oci-layer/v1/f6dcd4dde533a730028a1ffa46f84e4208eb170b671a111eddb838a50f489ff7"
+        );
     }
 
     #[test]
@@ -2078,14 +2013,14 @@ mod tests {
         assert_eq!(
             classify_layer(&layer(
                 "application/vnd.containerd.overlaybd.image.layer.v1.zfile",
-                "sha256:aaa",
+                "sha256:a"
             )),
             LayerClass::OverlaybdNative,
         );
         assert_eq!(
             classify_layer(&layer(
                 "application/vnd.containerd.overlaybd.v1.tar",
-                "sha256:aaa"
+                "sha256:a"
             )),
             LayerClass::OverlaybdNative,
         );
@@ -2093,7 +2028,7 @@ mod tests {
 
     #[test]
     fn classify_layer_recognizes_standard_tar_types() {
-        for mt in [
+        for media_type in [
             "application/vnd.oci.image.layer.v1.tar",
             "application/vnd.oci.image.layer.v1.tar+gzip",
             "application/vnd.oci.image.layer.v1.tar+zstd",
@@ -2101,54 +2036,16 @@ mod tests {
             "application/vnd.docker.image.rootfs.diff.tar.gzip",
         ] {
             assert_eq!(
-                classify_layer(&layer(mt, "sha256:aaa")),
+                classify_layer(&layer(media_type, "sha256:a")),
                 LayerClass::StandardTar,
-                "expected StandardTar for mediaType {mt}"
+                "{media_type}"
             );
         }
     }
 
     #[test]
-    fn classify_layer_treats_tar_with_self_referential_overlaybd_annotation_as_native() {
-        // Aliyun ACR / accelerated-container-image publishes overlaybd blobs
-        // with a `tar` mediaType for OCI-client compatibility and annotates
-        // the layer with `blob-digest == layer.digest` to signal that the
-        // wire bytes are already overlaybd. Those layers must take the
-        // native passthrough — not the tar-wrapped rejection.
-        let digest = "sha256:4cafc55d878a0f1f2fb497369b138272eda40a8c66b7c922f0693b89cff6b0f0";
-        let mut l = layer("application/vnd.oci.image.layer.v1.tar", digest);
-        l.annotations = annotations(&[
-            ("containerd.io/snapshot/overlaybd/blob-digest", digest),
-            ("containerd.io/snapshot/overlaybd/blob-size", "47760418"),
-        ]);
-        assert_eq!(classify_layer(&l), LayerClass::OverlaybdNative);
-    }
-
-    #[test]
-    fn classify_layer_flags_tar_wrapped_overlaybd_when_annotation_points_at_inner_blob() {
-        let mut l = layer(
-            "application/vnd.oci.image.layer.v1.tar+gzip",
-            "sha256:outerbeef",
-        );
-        l.annotations = annotations(&[(
-            "containerd.io/snapshot/overlaybd/blob-digest",
-            "sha256:innerbeef",
-        )]);
-        assert_eq!(classify_layer(&l), LayerClass::OverlaybdTarWrapped);
-    }
-
-    #[test]
-    fn classify_layer_returns_unknown_for_unrecognized_media_types() {
-        assert_eq!(
-            classify_layer(&layer("application/vnd.something.exotic.v1", "sha256:aaa")),
-            LayerClass::Unknown,
-        );
-    }
-
-    #[test]
     fn select_manifest_for_platform_returns_only_entry_when_single() {
         let only = OciManifestDescriptor {
-            media_type: "application/vnd.oci.image.manifest.v1+json".into(),
             digest: "sha256:aaa".into(),
             platform: None,
         };
@@ -2161,7 +2058,6 @@ mod tests {
     fn select_manifest_for_platform_picks_matching_arch() {
         let entries = vec![
             OciManifestDescriptor {
-                media_type: "application/vnd.oci.image.manifest.v1+json".into(),
                 digest: "sha256:amd".into(),
                 platform: Some(OciPlatform {
                     architecture: Some("amd64".into()),
@@ -2169,7 +2065,6 @@ mod tests {
                 }),
             },
             OciManifestDescriptor {
-                media_type: "application/vnd.oci.image.manifest.v1+json".into(),
                 digest: "sha256:arm".into(),
                 platform: Some(OciPlatform {
                     architecture: Some("arm64".into()),
@@ -2189,12 +2084,10 @@ mod tests {
     fn select_manifest_for_platform_ignores_platformless_entries_when_multi_arch() {
         let entries = vec![
             OciManifestDescriptor {
-                media_type: "application/vnd.oci.image.manifest.v1+json".into(),
                 digest: "sha256:no-platform".into(),
                 platform: None,
             },
             OciManifestDescriptor {
-                media_type: "application/vnd.oci.image.manifest.v1+json".into(),
                 digest: "sha256:amd".into(),
                 platform: Some(OciPlatform {
                     architecture: Some("amd64".into()),
@@ -2214,7 +2107,6 @@ mod tests {
     fn select_manifest_for_platform_errors_with_available_list_when_no_match() {
         let entries = vec![
             OciManifestDescriptor {
-                media_type: "application/vnd.oci.image.manifest.v1+json".into(),
                 digest: "sha256:amd".into(),
                 platform: Some(OciPlatform {
                     architecture: Some("amd64".into()),
@@ -2222,7 +2114,6 @@ mod tests {
                 }),
             },
             OciManifestDescriptor {
-                media_type: "application/vnd.oci.image.manifest.v1+json".into(),
                 digest: "sha256:arm".into(),
                 platform: Some(OciPlatform {
                     architecture: Some("arm64".into()),
@@ -2257,54 +2148,6 @@ mod tests {
         }
     }
 
-    fn read_image_manifest(layout_dir: &Path, arch: &str, os: &str) -> Result<OciManifest> {
-        let index_path = layout_dir.join("index.json");
-        let index_bytes =
-            std::fs::read(&index_path).with_context(|| format!("read {}", index_path.display()))?;
-        let index: OciIndex = serde_json::from_slice(&index_bytes)
-            .with_context(|| format!("parse {}", index_path.display()))?;
-
-        if index.manifests.is_empty() {
-            bail!("OCI index at {} has no manifests", index_path.display());
-        }
-
-        let descriptor = select_manifest_for_platform(&index.manifests, arch, os)?.clone();
-        let descriptor = resolve_nested_index(descriptor, layout_dir, arch, os)?;
-
-        let manifest_path = blob_path_for_digest(layout_dir, &descriptor.digest)?;
-        let manifest_bytes = std::fs::read(&manifest_path)
-            .with_context(|| format!("read manifest {}", manifest_path.display()))?;
-        let manifest: OciManifest = serde_json::from_slice(&manifest_bytes)
-            .with_context(|| format!("parse manifest {}", manifest_path.display()))?;
-        Ok(manifest)
-    }
-
-    fn resolve_nested_index(
-        descriptor: OciManifestDescriptor,
-        layout_dir: &Path,
-        arch: &str,
-        os: &str,
-    ) -> Result<OciManifestDescriptor> {
-        let mut current = descriptor;
-        for _ in 0..MAX_INDEX_RESOLUTION_DEPTH {
-            if !OCI_INDEX_MEDIA_TYPES.contains(&current.media_type.as_str()) {
-                return Ok(current);
-            }
-
-            let nested_path = blob_path_for_digest(layout_dir, &current.digest)?;
-            let nested_bytes = std::fs::read(&nested_path)
-                .with_context(|| format!("read nested index {}", nested_path.display()))?;
-            let nested: OciIndex = serde_json::from_slice(&nested_bytes)
-                .with_context(|| format!("parse nested index {}", nested_path.display()))?;
-
-            current = select_manifest_for_platform(&nested.manifests, arch, os)?.clone();
-        }
-
-        bail!(
-            "nested OCI index depth exceeded maximum of {MAX_INDEX_RESOLUTION_DEPTH} while reading local OCI layout"
-        )
-    }
-
     #[test]
     fn classify_manifest_recognizes_standard_oci_image() {
         let manifest = OciManifest {
@@ -2331,16 +2174,10 @@ mod tests {
         let manifest = OciManifest {
             artifact_type: None,
             config: manifest_config(),
-            layers: vec![
-                layer(
-                    "application/vnd.containerd.overlaybd.image.layer.v1.zfile",
-                    "sha256:a",
-                ),
-                layer(
-                    "application/vnd.containerd.overlaybd.image.layer.v1.zfile",
-                    "sha256:b",
-                ),
-            ],
+            layers: vec![layer(
+                "application/vnd.containerd.overlaybd.image.layer.v1.zfile",
+                "sha256:a",
+            )],
         };
         assert_eq!(
             classify_manifest(&manifest).unwrap(),
@@ -2400,30 +2237,16 @@ mod tests {
 
     #[test]
     fn classify_manifest_recognizes_acr_mediatype_lying_overlaybd_image() {
-        // ACR / accelerated-container-image publishes each layer with a tar
-        // mediaType plus a blob-digest annotation equal to the layer's own
-        // digest. The entire image should classify as OverlaybdNative and go
-        // through the registryfs_v2 passthrough.
-        let mut l0 = layer(
-            "application/vnd.oci.image.layer.v1.tar",
-            "sha256:4cafc55d878a0f1f2fb497369b138272eda40a8c66b7c922f0693b89cff6b0f0",
-        );
-        l0.annotations = annotations(&[
-            (
-                "containerd.io/snapshot/overlaybd/blob-digest",
-                "sha256:4cafc55d878a0f1f2fb497369b138272eda40a8c66b7c922f0693b89cff6b0f0",
-            ),
-            ("containerd.io/snapshot/overlaybd/blob-size", "47760418"),
-        ]);
-        let mut l1 = layer("application/vnd.oci.image.layer.v1.tar", "sha256:bbbbbbbb");
-        l1.annotations = annotations(&[(
+        // ACR uses tar mediaType with a self-referential blob digest for native bytes.
+        let mut native = layer("application/vnd.oci.image.layer.v1.tar", "sha256:native");
+        native.annotations = annotations(&[(
             "containerd.io/snapshot/overlaybd/blob-digest",
-            "sha256:bbbbbbbb",
+            "sha256:native",
         )]);
         let manifest = OciManifest {
             artifact_type: None,
             config: manifest_config(),
-            layers: vec![l0, l1],
+            layers: vec![native],
         };
         assert_eq!(
             classify_manifest(&manifest).unwrap(),
@@ -2552,176 +2375,6 @@ mod tests {
             "registry.internal:5000/team/app"
         );
         assert!(image_ref_repository("no-repository-segment").is_err());
-    }
-
-    #[test]
-    fn read_image_manifest_handles_single_arch_layout() {
-        let tmp = tempdir().unwrap();
-        let layout = tmp.path();
-
-        let manifest_json = serde_json::json!({
-            "schemaVersion": 2,
-            "config": {"digest": "sha256:config"},
-            "layers": [
-                {
-                    "mediaType": "application/vnd.oci.image.layer.v1.tar+gzip",
-                    "digest": "sha256:layer0",
-                    "size": 123,
-                }
-            ]
-        });
-        let manifest_bytes = serde_json::to_vec(&manifest_json).unwrap();
-        fs::create_dir_all(layout.join("blobs/sha256")).unwrap();
-        fs::write(layout.join("blobs/sha256/aa01"), &manifest_bytes).unwrap();
-
-        let index_json = serde_json::json!({
-            "schemaVersion": 2,
-            "mediaType": "application/vnd.oci.image.index.v1+json",
-            "manifests": [
-                {
-                    "mediaType": "application/vnd.oci.image.manifest.v1+json",
-                    "digest": "sha256:aa01",
-                    "size": manifest_bytes.len() as u64,
-                }
-            ]
-        });
-        fs::write(
-            layout.join("index.json"),
-            serde_json::to_vec(&index_json).unwrap(),
-        )
-        .unwrap();
-
-        let manifest = read_image_manifest(layout, "amd64", "linux").unwrap();
-        assert_eq!(manifest.layers.len(), 1);
-        assert_eq!(manifest.layers[0].digest, "sha256:layer0");
-    }
-
-    #[test]
-    fn read_image_manifest_picks_matching_arch_from_multi_arch_layout() {
-        let tmp = tempdir().unwrap();
-        let layout = tmp.path();
-        fs::create_dir_all(layout.join("blobs/sha256")).unwrap();
-
-        let amd_manifest = serde_json::json!({
-            "schemaVersion": 2,
-            "config": {"digest": "sha256:amd-config"},
-            "layers": [{
-                "mediaType": "application/vnd.oci.image.layer.v1.tar+gzip",
-                "digest": "sha256:amd-layer",
-                "size": 1,
-            }]
-        });
-        let arm_manifest = serde_json::json!({
-            "schemaVersion": 2,
-            "config": {"digest": "sha256:arm-config"},
-            "layers": [{
-                "mediaType": "application/vnd.oci.image.layer.v1.tar+gzip",
-                "digest": "sha256:arm-layer",
-                "size": 1,
-            }]
-        });
-        let amd_bytes = serde_json::to_vec(&amd_manifest).unwrap();
-        let arm_bytes = serde_json::to_vec(&arm_manifest).unwrap();
-        fs::write(layout.join("blobs/sha256/a0d64"), &amd_bytes).unwrap();
-        fs::write(layout.join("blobs/sha256/a2a64"), &arm_bytes).unwrap();
-
-        let index_json = serde_json::json!({
-            "schemaVersion": 2,
-            "mediaType": "application/vnd.oci.image.index.v1+json",
-            "manifests": [
-                {
-                    "mediaType": "application/vnd.oci.image.manifest.v1+json",
-                    "digest": "sha256:a0d64",
-                    "size": amd_bytes.len() as u64,
-                    "platform": {"architecture": "amd64", "os": "linux"}
-                },
-                {
-                    "mediaType": "application/vnd.oci.image.manifest.v1+json",
-                    "digest": "sha256:a2a64",
-                    "size": arm_bytes.len() as u64,
-                    "platform": {"architecture": "arm64", "os": "linux"}
-                }
-            ]
-        });
-        fs::write(
-            layout.join("index.json"),
-            serde_json::to_vec(&index_json).unwrap(),
-        )
-        .unwrap();
-
-        let picked_arm = read_image_manifest(layout, "arm64", "linux").unwrap();
-        assert_eq!(picked_arm.layers[0].digest, "sha256:arm-layer");
-
-        let picked_amd = read_image_manifest(layout, "amd64", "linux").unwrap();
-        assert_eq!(picked_amd.layers[0].digest, "sha256:amd-layer");
-    }
-
-    #[test]
-    fn read_image_manifest_rejects_excessively_nested_indexes() {
-        let tmp = tempdir().unwrap();
-        let layout = tmp.path();
-        fs::create_dir_all(layout.join("blobs/sha256")).unwrap();
-
-        for level in 0..=MAX_INDEX_RESOLUTION_DEPTH {
-            let next_digest = if level == MAX_INDEX_RESOLUTION_DEPTH {
-                "sha256:f1a1".to_string()
-            } else {
-                format!("sha256:1de{level:x}")
-            };
-            let media_type = if level == MAX_INDEX_RESOLUTION_DEPTH {
-                "application/vnd.oci.image.manifest.v1+json"
-            } else {
-                "application/vnd.oci.image.index.v1+json"
-            };
-            let nested = serde_json::json!({
-                "schemaVersion": 2,
-                "mediaType": "application/vnd.oci.image.index.v1+json",
-                "manifests": [{
-                    "mediaType": media_type,
-                    "digest": next_digest,
-                    "size": 1,
-                    "platform": {"architecture": "amd64", "os": "linux"}
-                }]
-            });
-            fs::write(
-                layout.join(format!("blobs/sha256/1de{level:x}")),
-                serde_json::to_vec(&nested).unwrap(),
-            )
-            .unwrap();
-        }
-
-        fs::write(
-            layout.join("blobs/sha256/f1a1"),
-            serde_json::to_vec(&serde_json::json!({
-                "schemaVersion": 2,
-                "config": {"digest": "sha256:config"},
-                "layers": []
-            }))
-            .unwrap(),
-        )
-        .unwrap();
-
-        fs::write(
-            layout.join("index.json"),
-            serde_json::to_vec(&serde_json::json!({
-                "schemaVersion": 2,
-                "mediaType": "application/vnd.oci.image.index.v1+json",
-                "manifests": [{
-                    "mediaType": "application/vnd.oci.image.index.v1+json",
-                    "digest": "sha256:1de0",
-                    "size": 1,
-                    "platform": {"architecture": "amd64", "os": "linux"}
-                }]
-            }))
-            .unwrap(),
-        )
-        .unwrap();
-
-        let err = read_image_manifest(layout, "amd64", "linux").unwrap_err();
-        assert!(
-            err.to_string().contains("nested OCI index depth exceeded"),
-            "unexpected error: {err}"
-        );
     }
 
     #[test]

@@ -3,10 +3,12 @@ package scheduler
 import (
 	"context"
 	"fmt"
+	"maps"
 	"net"
 	"net/netip"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"agentenv/services/shared/config"
@@ -34,8 +36,13 @@ type KubernetesDiscovery struct {
 	endpointSliceInformer cache.SharedIndexInformer
 	ignorePodInformer     cache.SharedIndexInformer
 	noSchedulePodInformer cache.SharedIndexInformer
+	affinityPodInformer   cache.SharedIndexInformer
 	health                *informerHealth
 	healthCallback        func(bool)
+	affinityLabelKeys     []string
+	ignorePodSelector     labels.Selector
+	noSchedulePodSelector labels.Selector
+	syncMu                sync.Mutex
 }
 
 // NewKubernetesDiscovery builds discovery. When ready is non-nil, it is
@@ -48,6 +55,7 @@ type KubernetesDiscovery struct {
 func NewKubernetesDiscovery(
 	logger *zap.Logger,
 	cfg config.SchedulerDiscoveryKubernetesConfig,
+	affinityLabelKeys []string,
 	registry *AtomicNodeRegistry,
 	ready chan<- struct{},
 ) (*KubernetesDiscovery, error) {
@@ -59,7 +67,7 @@ func NewKubernetesDiscovery(
 	if err != nil {
 		return nil, fmt.Errorf("build kubernetes client: %w", err)
 	}
-	return newKubernetesDiscoveryWithClient(logger, cfg, registry, clientset, ready)
+	return newKubernetesDiscoveryWithClient(logger, cfg, affinityLabelKeys, registry, clientset, ready)
 }
 
 // newKubernetesDiscoveryWithClient is the test seam: same wiring, but with
@@ -67,6 +75,7 @@ func NewKubernetesDiscovery(
 func newKubernetesDiscoveryWithClient(
 	logger *zap.Logger,
 	cfg config.SchedulerDiscoveryKubernetesConfig,
+	affinityLabelKeys []string,
 	registry *AtomicNodeRegistry,
 	clientset kubernetes.Interface,
 	ready chan<- struct{},
@@ -78,10 +87,12 @@ func newKubernetesDiscoveryWithClient(
 		return nil, fmt.Errorf("registry is required")
 	}
 
-	if err := validateOptionalPodSelector(cfg.IgnorePodSelector, "ignore_pod_selector"); err != nil {
+	ignorePodSelector, err := parseOptionalPodSelector(cfg.IgnorePodSelector, "ignore_pod_selector")
+	if err != nil {
 		return nil, err
 	}
-	if err := validateOptionalPodSelector(cfg.NoSchedulePodSelector, "no_schedule_pod_selector"); err != nil {
+	noSchedulePodSelector, err := parseOptionalPodSelector(cfg.NoSchedulePodSelector, "no_schedule_pod_selector")
+	if err != nil {
 		return nil, err
 	}
 
@@ -102,41 +113,54 @@ func newKubernetesDiscoveryWithClient(
 		cache.Indexers{},
 	)
 
-	var ignorePodInformer cache.SharedIndexInformer
-	if strings.TrimSpace(cfg.IgnorePodSelector) != "" {
-		ignorePodInformer = newPodSelectorInformer(clientset, cfg.Namespace, cfg.IgnorePodSelector, health, "ignore-pods")
-	}
-	var noSchedulePodInformer cache.SharedIndexInformer
-	if strings.TrimSpace(cfg.NoSchedulePodSelector) != "" {
-		noSchedulePodInformer = newPodSelectorInformer(clientset, cfg.Namespace, cfg.NoSchedulePodSelector, health, "no-schedule-pods")
-	}
-
 	discovery := &KubernetesDiscovery{
 		ready:                 ready,
 		logger:                logger,
 		config:                cfg,
 		registry:              registry,
 		endpointSliceInformer: endpointSliceInformer,
-		ignorePodInformer:     ignorePodInformer,
-		noSchedulePodInformer: noSchedulePodInformer,
 		health:                health,
+		affinityLabelKeys:     affinityLabelKeys,
+		ignorePodSelector:     ignorePodSelector,
+		noSchedulePodSelector: noSchedulePodSelector,
+	}
+	if len(affinityLabelKeys) != 0 {
+		discovery.affinityPodInformer = newPodSelectorInformer(clientset, cfg.Namespace, "", health, "affinity-pods")
+		discovery.affinityPodInformer.AddEventHandler(cache.ResourceEventHandlerFuncs{
+			AddFunc:    func(_ interface{}) { discovery.syncFromStore() },
+			DeleteFunc: func(_ interface{}) { discovery.syncFromStore() },
+			UpdateFunc: func(oldObj, newObj interface{}) {
+				oldPod, newPod := oldObj.(*corev1.Pod), newObj.(*corev1.Pod)
+				if oldPod.UID != newPod.UID || !maps.Equal(oldPod.Labels, newPod.Labels) {
+					discovery.syncFromStore()
+				}
+			},
+		})
+	} else {
+		if ignorePodSelector != nil {
+			discovery.ignorePodInformer = newPodSelectorInformer(clientset, cfg.Namespace, cfg.IgnorePodSelector, health, "ignore-pods")
+		}
+		if noSchedulePodSelector != nil {
+			discovery.noSchedulePodInformer = newPodSelectorInformer(clientset, cfg.Namespace, cfg.NoSchedulePodSelector, health, "no-schedule-pods")
+		}
 	}
 	addSyncEventHandler(endpointSliceInformer, discovery.syncFromStore)
-	addSyncEventHandler(ignorePodInformer, discovery.syncFromStore)
-	addSyncEventHandler(noSchedulePodInformer, discovery.syncFromStore)
+	addSyncEventHandler(discovery.ignorePodInformer, discovery.syncFromStore)
+	addSyncEventHandler(discovery.noSchedulePodInformer, discovery.syncFromStore)
 
 	return discovery, nil
 }
 
-func validateOptionalPodSelector(raw string, field string) error {
+func parseOptionalPodSelector(raw string, field string) (labels.Selector, error) {
 	selector := strings.TrimSpace(raw)
 	if selector == "" {
-		return nil
+		return nil, nil
 	}
-	if _, err := labels.Parse(selector); err != nil {
-		return fmt.Errorf("scheduler.discovery.kubernetes.%s is invalid: %w", field, err)
+	parsed, err := labels.Parse(selector)
+	if err != nil {
+		return nil, fmt.Errorf("scheduler.discovery.kubernetes.%s is invalid: %w", field, err)
 	}
-	return nil
+	return parsed, nil
 }
 
 func newPodSelectorInformer(
@@ -195,16 +219,14 @@ func (d *KubernetesDiscovery) reportHealth(ctx context.Context) {
 
 func (d *KubernetesDiscovery) Run(ctx context.Context) error {
 	d.reportHealth(ctx)
-	go d.endpointSliceInformer.Run(ctx.Done())
-
-	cacheSyncs := []cache.InformerSynced{d.endpointSliceInformer.HasSynced}
-	if d.ignorePodInformer != nil {
-		go d.ignorePodInformer.Run(ctx.Done())
-		cacheSyncs = append(cacheSyncs, d.ignorePodInformer.HasSynced)
-	}
-	if d.noSchedulePodInformer != nil {
-		go d.noSchedulePodInformer.Run(ctx.Done())
-		cacheSyncs = append(cacheSyncs, d.noSchedulePodInformer.HasSynced)
+	informerCtx, stopInformers := context.WithCancel(ctx)
+	defer stopInformers()
+	var cacheSyncs []cache.InformerSynced
+	for _, informer := range d.informers() {
+		if informer != nil {
+			go informer.Run(informerCtx.Done())
+			cacheSyncs = append(cacheSyncs, informer.HasSynced)
+		}
 	}
 
 	syncCtx, cancelSync := context.WithTimeout(ctx, kubernetesDiscoveryCacheSyncTimeout)
@@ -245,14 +267,36 @@ func (d *KubernetesDiscovery) Run(ctx context.Context) error {
 }
 
 func (d *KubernetesDiscovery) syncFromStore() {
+	d.syncMu.Lock()
+	defer d.syncMu.Unlock()
 	if !d.cacheSynced() {
 		return
 	}
 
 	objects := d.endpointSliceInformer.GetStore().List()
-	active, lingering := nodesFromEndpointSliceObjects(objects, d.config)
-	active, lingering = d.filterNodesByPodLabels(active, lingering)
-	d.registry.Set(active, lingering)
+	var labelsByID map[string]map[string]string
+	var classify classifyEndpoint
+	if d.affinityPodInformer != nil {
+		labelsByID = make(map[string]map[string]string)
+		classify = func(ref *corev1.ObjectReference) (ignore, noSchedule bool) {
+			pod := d.podForEndpoint(ref)
+			if pod == nil {
+				delete(labelsByID, ref.Name)
+				return false, false
+			}
+			podLabels := labels.Set(pod.Labels)
+			if d.ignorePodSelector != nil && d.ignorePodSelector.Matches(podLabels) {
+				return true, false
+			}
+			labelsByID[ref.Name] = selectLabelKeys(pod.Labels, d.affinityLabelKeys)
+			return false, d.noSchedulePodSelector != nil && d.noSchedulePodSelector.Matches(podLabels)
+		}
+	}
+	active, lingering := nodesFromEndpointSliceObjects(objects, d.config, classify)
+	if classify == nil {
+		active, lingering = d.filterNodesByPodLabels(active, lingering)
+	}
+	d.registry.SetWithLabels(active, lingering, labelsByID)
 
 	d.logger.Debug("scheduler refreshed kubernetes-discovered nodes",
 		zap.String("namespace", d.config.Namespace),
@@ -263,19 +307,38 @@ func (d *KubernetesDiscovery) syncFromStore() {
 }
 
 func (d *KubernetesDiscovery) cacheSynced() bool {
-	if d.endpointSliceInformer == nil || !d.endpointSliceInformer.HasSynced() {
+	if d.endpointSliceInformer == nil {
 		return false
 	}
-	if d.ignorePodInformer != nil && !d.ignorePodInformer.HasSynced() {
-		return false
-	}
-	if d.noSchedulePodInformer != nil && !d.noSchedulePodInformer.HasSynced() {
-		return false
+	for _, informer := range d.informers() {
+		if informer != nil && !informer.HasSynced() {
+			return false
+		}
 	}
 	return true
 }
 
-func nodesFromEndpointSliceObjects(objects []interface{}, cfg config.SchedulerDiscoveryKubernetesConfig) ([]Node, []Node) {
+func (d *KubernetesDiscovery) informers() [4]cache.SharedIndexInformer {
+	return [4]cache.SharedIndexInformer{
+		d.endpointSliceInformer, d.ignorePodInformer, d.noSchedulePodInformer, d.affinityPodInformer,
+	}
+}
+
+func (d *KubernetesDiscovery) podForEndpoint(ref *corev1.ObjectReference) *corev1.Pod {
+	if ref.Kind != "Pod" || (ref.Namespace != "" && ref.Namespace != d.config.Namespace) {
+		return nil
+	}
+	obj, _, err := d.affinityPodInformer.GetStore().GetByKey(d.config.Namespace + "/" + ref.Name)
+	pod, ok := obj.(*corev1.Pod)
+	if err != nil || !ok || (ref.UID != "" && ref.UID != pod.UID) {
+		return nil
+	}
+	return pod
+}
+
+type classifyEndpoint func(ref *corev1.ObjectReference) (ignore, noSchedule bool)
+
+func nodesFromEndpointSliceObjects(objects []interface{}, cfg config.SchedulerDiscoveryKubernetesConfig, classify classifyEndpoint) ([]Node, []Node) {
 	slices := make([]*discoveryv1.EndpointSlice, 0, len(objects))
 	for _, object := range objects {
 		slice, ok := object.(*discoveryv1.EndpointSlice)
@@ -284,10 +347,10 @@ func nodesFromEndpointSliceObjects(objects []interface{}, cfg config.SchedulerDi
 		}
 		slices = append(slices, slice)
 	}
-	return nodesFromEndpointSlices(slices, cfg)
+	return collectEndpointSliceNodes(slices, cfg, classify)
 }
 
-func nodesFromEndpointSlices(slices []*discoveryv1.EndpointSlice, cfg config.SchedulerDiscoveryKubernetesConfig) (active []Node, lingering []Node) {
+func collectEndpointSliceNodes(slices []*discoveryv1.EndpointSlice, cfg config.SchedulerDiscoveryKubernetesConfig, classify classifyEndpoint) (active []Node, lingering []Node) {
 	if len(slices) == 0 {
 		return nil, nil
 	}
@@ -310,6 +373,13 @@ func nodesFromEndpointSlices(slices []*discoveryv1.EndpointSlice, cfg config.Sch
 			node, lingering, ok := nodeFromEndpoint(endpoint, cfg.Port, scheme)
 			if !ok {
 				continue
+			}
+			if classify != nil {
+				ignore, noSchedule := classify(endpoint.TargetRef)
+				if ignore {
+					continue
+				}
+				lingering = lingering || noSchedule
 			}
 			if lingering {
 				lingeringByID[node.ID] = node

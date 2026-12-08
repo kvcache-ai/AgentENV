@@ -12,6 +12,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"k8s.io/apimachinery/pkg/util/validation"
 )
 
 const defaultSchedulerArtifactStoreCapacity = 1_000_000
@@ -23,11 +25,16 @@ const defaultSchedulerArtifactStoreCapacity = 1_000_000
 const (
 	DefaultHTTPReadHeaderTimeout = 10 * time.Second
 	DefaultHTTPIdleTimeout       = 120 * time.Second
+	// DefaultGatewayClusterListNodeTimeout bounds each node call of a cluster
+	// sandbox list (GET /sandboxes, GET /v2/sandboxes). A node answers its
+	// list from memory, so the default leaves a wide margin.
+	DefaultGatewayClusterListNodeTimeout = 5 * time.Second
 )
 
 type Node struct {
-	ID       string `json:"id"`
-	Endpoint string `json:"endpoint"`
+	ID       string            `json:"id"`
+	Endpoint string            `json:"endpoint"`
+	Labels   map[string]string `json:"labels,omitempty"`
 }
 
 type SchedulerDiscoveryKubernetesConfig struct {
@@ -94,7 +101,7 @@ type SchedulerConfig struct {
 	BindingTTL        time.Duration `json:"binding_ttl"`
 	RedisAddr         string        `json:"redis_addr"`
 	// NodeAdminAPIKey authenticates the scheduler against each node's admin
-	// API (X-Admin-Token header, OpenAPI AdminApiKeyAuth) for
+	// API (X-API-Key header, OpenAPI ApiKeyAuth) for
 	// sync-node-snapshots pulls (#259). It is a credential: prefer the
 	// SCHEDULER_NODE_ADMIN_API_KEY env (mounted from the agentenv-auth
 	// Secret) over this JSON field. Optional; without it, pulls fail auth
@@ -103,6 +110,7 @@ type SchedulerConfig struct {
 	ArtifactStoreCapacity   int                           `json:"artifact_store_capacity"`
 	ArtifactLookupNodeLimit int                           `json:"artifact_lookup_node_limit"`
 	Nodes                   []Node                        `json:"nodes"`
+	AffinityLabelKeys       []string                      `json:"affinity_label_keys,omitempty"`
 	Discovery               SchedulerDiscoveryConfig      `json:"discovery"`
 	NodeResourceLimit       *NodeResourceLimit            `json:"node_resource_limit"`
 	LeaderElection          SchedulerLeaderElectionConfig `json:"leader_election"`
@@ -136,6 +144,7 @@ func (s *SchedulerConfig) UnmarshalJSON(data []byte) error {
 		ArtifactStoreCapacity   *int                      `json:"artifact_store_capacity"`
 		ArtifactLookupNodeLimit *int                      `json:"artifact_lookup_node_limit"`
 		Nodes                   *[]Node                   `json:"nodes"`
+		AffinityLabelKeys       *[]string                 `json:"affinity_label_keys"`
 		Discovery               *SchedulerDiscoveryConfig `json:"discovery"`
 		NodeResourceLimit       *NodeResourceLimit        `json:"node_resource_limit"`
 		LeaderElection          *leaderElectionWire       `json:"leader_election"`
@@ -157,6 +166,9 @@ func (s *SchedulerConfig) UnmarshalJSON(data []byte) error {
 	}
 	if parsed.Nodes != nil {
 		s.Nodes = *parsed.Nodes
+	}
+	if parsed.AffinityLabelKeys != nil {
+		s.AffinityLabelKeys = *parsed.AffinityLabelKeys
 	}
 	if parsed.Discovery != nil {
 		s.Discovery = *parsed.Discovery
@@ -300,6 +312,7 @@ type GatewayConfig struct {
 	RequestTimeout         time.Duration    `json:"request_timeout"`
 	ReadHeaderTimeout      time.Duration    `json:"read_header_timeout"`
 	IdleTimeout            time.Duration    `json:"idle_timeout"`
+	ClusterListNodeTimeout time.Duration    `json:"cluster_list_node_timeout"`
 	ForwardResponseSize    int64            `json:"forward_response_size"`
 	SandboxProxyDomains    []string         `json:"sandbox_proxy_domains"`
 	// DebugMode enables debug-only behaviors in the gateway such as exposing
@@ -318,6 +331,7 @@ func (g *GatewayConfig) UnmarshalJSON(data []byte) error {
 		RequestTimeout         json.RawMessage   `json:"request_timeout"`
 		ReadHeaderTimeout      json.RawMessage   `json:"read_header_timeout"`
 		IdleTimeout            json.RawMessage   `json:"idle_timeout"`
+		ClusterListNodeTimeout json.RawMessage   `json:"cluster_list_node_timeout"`
 		ForwardResponseSize    *int64            `json:"forward_response_size"`
 		SandboxProxyDomains    *[]string         `json:"sandbox_proxy_domains"`
 		DebugMode              *bool             `json:"debug_mode"`
@@ -376,6 +390,13 @@ func (g *GatewayConfig) UnmarshalJSON(data []byte) error {
 			return err
 		}
 		g.IdleTimeout = d
+	}
+	if len(bytes.TrimSpace(parsed.ClusterListNodeTimeout)) > 0 {
+		d, err := parseSchedulerDuration(parsed.ClusterListNodeTimeout, "gateway.cluster_list_node_timeout")
+		if err != nil {
+			return err
+		}
+		g.ClusterListNodeTimeout = d
 	}
 
 	return nil
@@ -461,16 +482,17 @@ func defaultConfig(service string) Config {
 			},
 		},
 		Gateway: GatewayConfig{
-			HTTPSListenAddr:     ":8080",
-			TLS:                 GatewayTLSConfig{Mode: "off"},
-			HTTPListenAddr:      ":8080",
-			MetricsListenAddr:   ":9102",
-			SchedulerAddr:       "127.0.0.1:9090",
-			RequestTimeout:      30 * time.Second,
-			ReadHeaderTimeout:   DefaultHTTPReadHeaderTimeout,
-			IdleTimeout:         DefaultHTTPIdleTimeout,
-			ForwardResponseSize: 4 << 20,
-			SandboxProxyDomains: []string{},
+			HTTPSListenAddr:        ":8080",
+			TLS:                    GatewayTLSConfig{Mode: "off"},
+			HTTPListenAddr:         ":8080",
+			MetricsListenAddr:      ":9102",
+			SchedulerAddr:          "127.0.0.1:9090",
+			RequestTimeout:         30 * time.Second,
+			ReadHeaderTimeout:      DefaultHTTPReadHeaderTimeout,
+			IdleTimeout:            DefaultHTTPIdleTimeout,
+			ClusterListNodeTimeout: DefaultGatewayClusterListNodeTimeout,
+			ForwardResponseSize:    4 << 20,
+			SandboxProxyDomains:    []string{},
 		},
 	}
 }
@@ -546,6 +568,14 @@ func overrideWithEnv(cfg *Config) error {
 			return fmt.Errorf("invalid GATEWAY_IDLE_TIMEOUT %q: %w", v, err)
 		}
 		cfg.Gateway.IdleTimeout = d
+	}
+
+	if v := strings.TrimSpace(os.Getenv("GATEWAY_CLUSTER_LIST_NODE_TIMEOUT")); v != "" {
+		d, err := time.ParseDuration(v)
+		if err != nil {
+			return fmt.Errorf("invalid GATEWAY_CLUSTER_LIST_NODE_TIMEOUT %q: %w", v, err)
+		}
+		cfg.Gateway.ClusterListNodeTimeout = d
 	}
 
 	if v := strings.TrimSpace(os.Getenv("GATEWAY_DEBUG_MODE")); v != "" {
@@ -664,6 +694,11 @@ func (c Config) validate(schedulerQueryOnly bool) error {
 		if c.Scheduler.ArtifactStoreCapacity <= 0 {
 			return errors.New("scheduler.artifact_store_capacity must be greater than zero")
 		}
+		for _, key := range c.Scheduler.AffinityLabelKeys {
+			if problems := validation.IsQualifiedName(key); len(problems) != 0 {
+				return fmt.Errorf("scheduler.affinity_label_keys contains invalid label key %q: %s", key, strings.Join(problems, ", "))
+			}
+		}
 		switch strings.ToLower(strings.TrimSpace(c.Scheduler.Discovery.Mode)) {
 		case "static":
 			if len(c.Scheduler.Nodes) == 0 {
@@ -728,6 +763,9 @@ func (c Config) validate(schedulerQueryOnly bool) error {
 		if c.Gateway.SchedulerAddr == "" {
 			return errors.New("gateway.scheduler_addr is required")
 		}
+		if c.Gateway.RequestTimeout <= 0 {
+			return errors.New("gateway.request_timeout must be greater than zero")
+		}
 		// Zero disables the limit in net/http, so it is rejected rather than
 		// silently reopening slow-client connection exhaustion.
 		if c.Gateway.ReadHeaderTimeout <= 0 {
@@ -735,6 +773,11 @@ func (c Config) validate(schedulerQueryOnly bool) error {
 		}
 		if c.Gateway.IdleTimeout <= 0 {
 			return errors.New("gateway.idle_timeout must be greater than zero")
+		}
+		// Zero would remove the limit, and one node that does not answer
+		// would again hold a cluster list until the request timeout.
+		if c.Gateway.ClusterListNodeTimeout <= 0 {
+			return errors.New("gateway.cluster_list_node_timeout must be greater than zero")
 		}
 	}
 	return nil

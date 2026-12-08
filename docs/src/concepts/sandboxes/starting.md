@@ -144,9 +144,10 @@ Images are referenced by the SHA256 of its canonical OverlayBD
 image description (`sha256:...`), rather than its original OCI manifest digest.
 The description binds the ordered layer digests, platform, and OCI runtime
 configuration, including entrypoint, command, environment, and healthcheck.
-Descriptions live at `images/descriptions/{digest}.json`; layer data uses the
-same content-addressed managed-layer storage as snapshots. Node-local paths are
-materialized on resolution and are not part of the image identity.
+Image descriptions and tags are stored in the shared SQL metadata database
+(`images` and `image_tags`), while layer data uses the same content-addressed
+managed-layer storage as snapshots. Node-local paths are materialized on
+resolution and are not part of the image identity.
 
 Builders and runtime nodes must use the same repository. Every compatible node
 with repository access can resolve an image independently of the build node's
@@ -160,10 +161,10 @@ Image builds use the template build API. `POST /v3/templates` with
 name the image, and no template is created. The builder, status, and logs
 endpoints under `/templates/{templateID}/builds/{buildID}` then work as for a
 Dockerfile template build, and a ready status reports `imageDigest`. The build
-record lives at `images/builds/{buildID}.json`, so any node reports the
-status after the worker exits. `DELETE /templates/{templateID}` removes the
-build record and logs and keeps the published image and its tags. Upgrade the
-server, gateway, and CLI together to use image builds.
+record lives in the SQL `build_jobs` table (`agentenv-metadata`), so any node
+reports the status after the worker exits. `DELETE /templates/{templateID}`
+removes the build record and logs and keeps the published image and its tags.
+Upgrade the server, gateway, and CLI together to use image builds.
 
 ### Tag images
 
@@ -178,12 +179,52 @@ namespace by its full name, such as `docker.io/aenv/app:v1`.
 
 Tags belong to their image name, like template tags. A build points the tag in
 `--name NAME:TAG` and every `--tag TAG` at its image, or `latest` if neither is
-given. Tags live at `images/tags/{name}/{tag}.json` in the shared repository.
+given. Tags are stored in the shared SQL `image_tags` table.
 
 A tag resolves to its digest when a sandbox, volume, or template build uses it.
 Sandboxes, snapshots, and node caches record only the digest, so moving a tag
-later does not change existing workloads. Each tag resolution reads one more
-repository object than a digest reference.
+later does not change existing workloads. Each tag resolution performs a SQL
+lookup to map the tag to its image digest.
+
+### Published copies of pulled images
+
+When a cold start, an image drive, a volume, or a template build pulls a
+standard OCI image, the server publishes the converted image to the shared
+repository in the background and tags it with the image's full reference:
+pulling `python:3.12` publishes `aenv/docker.io/library/python:3.12`. Other
+nodes can then start it from the repository without the registry or a
+conversion:
+
+```bash
+aenv start ubuntu --image-mount-ro /mnt/python=aenv/docker.io/library/python:3.12
+```
+
+`[image.resolver].publish_pulled_images` (default `true`) turns this on, and
+`publish_pulled_registries` (default `[]`, every registry) limits it to the
+listed registry hosts.
+
+To publish an image without starting anything, run `aenv pull --image`. It
+waits for the publication and prints the published reference, whatever the two
+settings say:
+
+```bash
+aenv pull --image python:3.12
+```
+
+Resolving `python:3.12` itself does not change and never reads the
+repository. Build names have a single segment, so these tags never meet the
+tags of `aenv build --image`. Publication does not delay or fail the pull; a
+failure is logged and retried on a later pull. The tag records the source
+manifest, so an unchanged image is not published again, and a pull of a new
+upstream manifest moves the tag. A tag that points to an image of another
+architecture is left unchanged.
+
+Images pulled with `fromImageRegistry` credentials, OverlayBD-native images
+and referrers, the Dockerfile builder image, references pinned by digest, and
+registries with a port are not published; `aenv pull --image` rejects them.
+Set `publish_pulled_images = false` to disable background publication. There
+is currently no supported API or manual file-deletion procedure to remove
+published image descriptions or tags from the SQL catalog.
 
 ## Compose projects
 

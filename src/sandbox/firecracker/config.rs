@@ -11,14 +11,12 @@ use std::sync::Arc;
 
 use super::mmds::MmdsMetadata;
 use crate::cfg::{AppConfig, ConfigManager, EnvdConfig, ToolsConfig};
-use crate::sandbox::ublk::UblkConfig;
 use crate::sandbox::SandboxNetworkPolicy;
-use crate::sandbox::UblkBackend;
 use crate::sandbox::{
     validate_drive_id, EnvdAccessToken, ExtraDrive, OverlaybdConfig, SandboxLaunchConfig,
     FIRECRACKER_BACKEND,
 };
-use crate::snapshot::RunnableSnapshot;
+use crate::snapshot::{SnapshotHandle, SnapshotRecord};
 use crate::virtualization::VirtualizationMode;
 use anyhow::{bail, Context, Result};
 use overlaybd::config::UpperMode;
@@ -29,41 +27,6 @@ use tokio::time::Duration;
 // ── Constants ────────────────────────────────────────────────────────────────
 
 pub(super) const MAX_EXTRA_DRIVES: usize = (b'z' - b'c' + 1) as usize;
-
-#[derive(Debug)]
-pub(crate) struct PersistentSnapshotRootGuard {
-    path: PathBuf,
-}
-
-impl PersistentSnapshotRootGuard {
-    pub(crate) fn new(path: PathBuf) -> Self {
-        Self { path }
-    }
-
-    pub(crate) fn path(&self) -> &Path {
-        &self.path
-    }
-
-    pub(crate) async fn prepare(&self) -> Result<()> {
-        tokio::fs::create_dir_all(&self.path)
-            .await
-            .with_context(|| format!("create managed snapshot root {}", self.path.display()))
-    }
-}
-
-impl Drop for PersistentSnapshotRootGuard {
-    fn drop(&mut self) {
-        if let Err(err) = std::fs::remove_dir_all(&self.path) {
-            if err.kind() != std::io::ErrorKind::NotFound {
-                tracing::warn!(
-                    snapshot_root = %self.path.display(),
-                    error = %err,
-                    "failed to clean up managed snapshot root"
-                );
-            }
-        }
-    }
-}
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 pub struct FirecrackerRuntimePolicy {
@@ -88,7 +51,6 @@ impl FirecrackerRuntimePolicy {
 pub struct FirecrackerCommonConfig {
     pub firecracker_binary: PathBuf,
     /// Immutable release version of the complete tools drive.
-    #[serde(default)]
     pub tools_drive_version: String,
     /// Optional parent directory for this sandbox's Firecracker runtime working directory.
     /// This is a host-side directory containing Firecracker sockets/symlinks/logs and
@@ -110,8 +72,6 @@ pub struct FirecrackerCommonConfig {
     pub firecracker_log_level: Option<String>,
     pub runtime_policy: FirecrackerRuntimePolicy,
     /// Enable Firecracker KVM dirty-page tracking for memory snapshot capture.
-    /// The serde default keeps older persisted snapshot configs compatible.
-    #[serde(default)]
     pub track_dirty_pages: bool,
     pub envd_version: String,
     /// Control plane port inside the VM (default: 49983).
@@ -134,7 +94,6 @@ pub struct FirecrackerCommonConfig {
     /// Existing placeholder drives that can be rebound to launch-time volumes.
     #[serde(default)]
     pub volume_drive_slots: usize,
-    pub ublk_config: Option<UblkConfig>,
     /// Cluster-wide CPU intersection received from the scheduler.
     /// When set, applied via `PUT /cpu-config` before the VM boots.
     pub cpu_config_json: Option<String>,
@@ -143,6 +102,9 @@ pub struct FirecrackerCommonConfig {
     /// start-fresh / start-resume hooks. Persisted with snapshot configs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub custom_extension_params: Option<crate::sandbox::CustomExtensionParams>,
+    /// User-provided sandbox metadata retained across pause/resume.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_metadata: Option<HashMap<String, String>>,
     /// Effective disk I/O rate limit for the user rootfs drive. Carried in the
     /// common config so fresh boot and snapshot resume apply the same config
     /// and it persists across pause/resume, instead of each path reaching for
@@ -183,10 +145,10 @@ impl FirecrackerCommonConfig {
             extra_drives: Vec::new(),
             physical_extra_drive_count: 0,
             volume_drive_slots: 0,
-            ublk_config: None,
             cpu_config_json: None,
             network_policy: None,
             custom_extension_params: None,
+            user_metadata: None,
             disk_rate_limit: crate::cfg::DiskRateLimitConfig::default(),
             envd_access_token: None,
         }
@@ -256,15 +218,6 @@ impl FirecrackerCommonConfig {
         validate_overlaybd_extra_drive_set(&self.extra_drives)?;
         if matches!(self.rootfs_virtual_size, Some(0)) {
             anyhow::bail!("rootfs virtual size must be non-zero");
-        }
-        if let Some(ublk_config) = &self.ublk_config {
-            let UblkBackend::Overlaybd(overlaybd_cfg) = &ublk_config.backend;
-            if !overlaybd_cfg.image_config_path.exists() {
-                anyhow::bail!(
-                    "overlaybd image config not found at {}",
-                    overlaybd_cfg.image_config_path.display()
-                );
-            }
         }
         Ok(())
     }
@@ -364,6 +317,8 @@ impl FirecrackerSandboxConfig {
             FirecrackerRuntimePolicy::from_app_config(&app_config),
         );
         common.rootfs_image_config = Some(OverlaybdConfig {
+            layers: None,
+
             image_config_path: user_image_config_path,
             read_only: false,
             runtime_upper_mode: UpperMode::LogStructured,
@@ -384,17 +339,10 @@ impl FirecrackerSandboxConfig {
     ) -> Result<Self> {
         let kernel_image = config.resolved_kernel_image_path();
 
-        let ublk = &config.ublk;
-        let runtime_upper_mode = ublk.overlaybd.runtime_upper_mode;
-        user_image_config.runtime_upper_mode = runtime_upper_mode;
+        user_image_config.runtime_upper_mode = config.ublk.overlaybd.runtime_upper_mode;
 
         let mut common = FirecrackerCommonConfig::from_app_config(config)?;
-        common.rootfs_image_config = Some(user_image_config.clone());
-        common.ublk_config = Some(UblkConfig::overlaybd_with_runtime_upper_mode(
-            user_image_config.image_config_path.clone(),
-            user_image_config.read_only,
-            runtime_upper_mode,
-        ));
+        common.rootfs_image_config = Some(user_image_config);
 
         Ok(Self {
             common,
@@ -425,6 +373,7 @@ impl FirecrackerSandboxConfig {
         );
         self.common.network_policy = launch_config.network.clone();
         self.common.custom_extension_params = launch_config.custom_extension_params.clone();
+        self.common.user_metadata = launch_config.user_metadata.clone();
         self.common.envd_access_token = launch_config.envd_access_token.clone();
         self
     }
@@ -466,10 +415,6 @@ pub struct FirecrackerSnapshotConfig {
     pub mem_overlaybd_config: OverlaybdConfig,
     /// Virtual size of the memory image in bytes.
     pub mem_virtual_size: u64,
-    /// If `None`, the caller is responsible for managing the snapshot directory lifecycle.
-    /// `Some` is used for keeping the snapshot directory alive across multiple pause/resume cycles.
-    #[serde(skip)]
-    pub(super) managed_snapshot_root: Option<Arc<PersistentSnapshotRootGuard>>,
     /// Marks a throwaway VM booted only to record the startup memory pack at
     /// publish time: the memory device becomes dedicated (never shared or
     /// pooled), the pack recorder is armed before the snapshot loads, and
@@ -484,30 +429,30 @@ pub struct FirecrackerSnapshotConfig {
 }
 
 impl FirecrackerSnapshotConfig {
-    pub fn from_runnable_snapshot(snapshot: &RunnableSnapshot) -> Result<Self> {
+    pub fn from_runnable_snapshot(snapshot: &SnapshotRecord<Arc<SnapshotHandle>>) -> Result<Self> {
         let mut base_common =
             FirecrackerCommonConfig::from_global_config().context("load sandbox common config")?;
-        let manifest = snapshot.manifest();
+        let manifest = snapshot.manifest.runtime_manifest();
         if manifest.backend != FIRECRACKER_BACKEND {
             bail!(
                 "snapshot '{}' was captured by the {} backend, and a capture is restored by \
                  the VMM which took it",
-                snapshot.record().id,
+                snapshot.id,
                 manifest.backend
             );
         }
 
         let app_config = ConfigManager::global_config();
-        let snapshot_mode = snapshot.committed().virtualization_mode;
+        let snapshot_mode = snapshot.config.virtualization_mode;
         if snapshot_mode != app_config.virtualization_mode {
             bail!(
                 "snapshot '{}' uses virtualization mode '{}', but this node runs in mode '{}'",
-                snapshot.record().id,
+                snapshot.id,
                 snapshot_mode,
                 app_config.virtualization_mode
             );
         }
-        let tools_drive_version = &snapshot.committed().runtime_versions.tools_drive_version;
+        let tools_drive_version = &snapshot.config.runtime_versions.tools_drive_version;
         if tools_drive_version.trim().is_empty() {
             bail!(
                 "snapshot does not record a tools drive version; migrate its metadata before launching it"
@@ -515,17 +460,13 @@ impl FirecrackerSnapshotConfig {
         }
         base_common.tools_drive_version = tools_drive_version.clone();
         let rootfs_image_config = OverlaybdConfig {
+            layers: Some(manifest.rootfs.layers.clone()),
             image_config_path: manifest.rootfs.image_config_path.clone(),
             read_only: app_config.ublk.overlaybd.read_only,
             runtime_upper_mode: app_config.ublk.overlaybd.runtime_upper_mode,
         };
-        let overlaybd_ublk_config = UblkConfig::overlaybd_with_runtime_upper_mode(
-            rootfs_image_config.image_config_path.clone(),
-            rootfs_image_config.read_only,
-            rootfs_image_config.runtime_upper_mode,
-        );
 
-        let build_context = &snapshot.committed().context;
+        let build_context = &snapshot.config.context;
         let env_vars = build_context.env_vars.clone();
         // cpu_config_json is intentionally not set here. It is a pre-boot Firecracker
         // API call (PUT /cpu-config) that configures the virtual CPU before the VM
@@ -535,8 +476,7 @@ impl FirecrackerSnapshotConfig {
         let extra_drives = manifest.extra_drives();
         let physical_extra_drive_count = manifest.effective_physical_extra_drive_count();
         let snapshot_common = FirecrackerCommonConfig {
-            ublk_config: Some(overlaybd_ublk_config),
-            envd_version: snapshot.committed().runtime_versions.envd_version.clone(),
+            envd_version: snapshot.config.runtime_versions.envd_version.clone(),
             env_vars: (!env_vars.is_empty()).then_some(env_vars),
             default_workdir: Some(build_context.workdir.clone()),
             default_user: build_context.user.clone(),
@@ -549,6 +489,7 @@ impl FirecrackerSnapshotConfig {
         };
 
         let mem_overlaybd_config = OverlaybdConfig {
+            layers: Some(manifest.memory.layers.clone()),
             image_config_path: manifest.memory.image_config_path.clone(),
             read_only: true,
             runtime_upper_mode: UpperMode::LogStructured,
@@ -556,10 +497,9 @@ impl FirecrackerSnapshotConfig {
 
         Ok(Self {
             common: snapshot_common,
-            vm_state_path: manifest.vm_state.path.clone(),
+            vm_state_path: manifest.vm_state_path.clone(),
             mem_overlaybd_config,
             mem_virtual_size: manifest.memory.virtual_size,
-            managed_snapshot_root: None,
             pack_recording: false,
             memory_startup_pack: manifest.memory_startup_pack.clone(),
         })
@@ -577,6 +517,10 @@ impl FirecrackerSnapshotConfig {
     }
 
     fn validate_persisted_artifacts(&self) -> Result<()> {
+        anyhow::ensure!(
+            self.mem_virtual_size > 0,
+            "memory virtual size must be non-zero"
+        );
         let rootfs_virtual_size = self
             .common
             .rootfs_virtual_size
@@ -675,8 +619,9 @@ fn validate_overlaybd_extra_drive(
 mod tests {
     use super::*;
     use crate::cfg::{UblkOverlaybdTomlConfig, UblkTomlConfig};
-    use crate::snapshot::{CommittedSnapshot, ResolvedAttachedDrive, SnapshotRecord};
+    use crate::snapshot::{SnapshotManifest, SnapshotRecord};
     use crate::types::ExtraDriveKind;
+    #[cfg(target_arch = "x86_64")]
     use serde_json::{json, Value};
     use std::fs;
     use std::sync::{Mutex, OnceLock};
@@ -818,6 +763,7 @@ mod tests {
             let sandbox_config = FirecrackerSandboxConfig::from_app_config_with_user_image(
                 &config,
                 OverlaybdConfig {
+                    layers: None,
                     image_config_path: "custom-image.json".into(),
                     read_only: false,
                     runtime_upper_mode: UpperMode::LogStructured,
@@ -846,25 +792,6 @@ mod tests {
     }
 
     #[test]
-    fn from_app_config_does_not_bind_ublk_without_user_image() -> Result<()> {
-        let mut config = base_app_config();
-        config.ublk = UblkTomlConfig {
-            daemon_binary_path: None,
-            daemon_log_path: None,
-            overlaybd: UblkOverlaybdTomlConfig {
-                global_config_path: "overlaybd_global.json".into(),
-                read_only: true,
-                ..Default::default()
-            },
-            ..UblkTomlConfig::default()
-        };
-
-        let common_config = FirecrackerCommonConfig::from_app_config(&config)?;
-        assert!(common_config.ublk_config.is_none());
-        Ok(())
-    }
-
-    #[test]
     fn sandbox_config_binds_overlaybd_to_user_image() -> Result<()> {
         let mut config = base_app_config();
         config.ublk = UblkTomlConfig {
@@ -872,7 +799,7 @@ mod tests {
             daemon_log_path: None,
             overlaybd: UblkOverlaybdTomlConfig {
                 global_config_path: "overlaybd_global.json".into(),
-                read_only: false,
+                read_only: true,
                 runtime_upper_mode: UpperMode::Sparse,
                 ..Default::default()
             },
@@ -882,27 +809,41 @@ mod tests {
         let sandbox_config = FirecrackerSandboxConfig::from_app_config_with_user_image(
             &config,
             OverlaybdConfig {
+                layers: None,
+
                 image_config_path: PathBuf::from("custom-image.json"),
                 read_only: false,
                 runtime_upper_mode: UpperMode::LogStructured,
             },
         )?;
-        match sandbox_config
-            .common
-            .ublk_config
-            .as_ref()
-            .map(|cfg| &cfg.backend)
-        {
-            Some(UblkBackend::Overlaybd(overlaybd)) => {
-                assert_eq!(
-                    overlaybd.image_config_path,
-                    PathBuf::from("custom-image.json")
-                );
-                assert!(!overlaybd.read_only);
-                assert_eq!(overlaybd.runtime_upper_mode, UpperMode::Sparse);
-            }
-            other => panic!("expected overlaybd backend, got {other:?}"),
-        }
+        let rootfs = sandbox_config.common.rootfs_image_config.as_ref().unwrap();
+        assert_eq!(rootfs.image_config_path, PathBuf::from("custom-image.json"));
+        assert!(!rootfs.read_only);
+        assert_eq!(rootfs.runtime_upper_mode, UpperMode::Sparse);
+        Ok(())
+    }
+
+    #[test]
+    fn persisted_common_config_accepts_removed_ublk_field() -> Result<()> {
+        let mut common = FirecrackerCommonConfig::from_app_config(&base_app_config())?;
+        common.rootfs_image_config = Some(OverlaybdConfig {
+            layers: None,
+
+            image_config_path: "rootfs/image.json".into(),
+            read_only: true,
+            runtime_upper_mode: UpperMode::Sparse,
+        });
+        let mut persisted = serde_json::to_value(common)?;
+        persisted["ublk_config"] = serde_json::json!({
+            "backend": { "Overlaybd": persisted["rootfs_image_config"].clone() }
+        });
+
+        let restored: FirecrackerCommonConfig = serde_json::from_value(persisted)?;
+        let rootfs = restored.rootfs_image_config.as_ref().unwrap();
+        assert_eq!(rootfs.image_config_path, PathBuf::from("rootfs/image.json"));
+        assert!(rootfs.read_only);
+        assert_eq!(rootfs.runtime_upper_mode, UpperMode::Sparse);
+        assert!(serde_json::to_value(restored)?.get("ublk_config").is_none());
         Ok(())
     }
 
@@ -920,6 +861,8 @@ mod tests {
         );
         config.extra_drives = vec![
             ExtraDrive::Overlaybd {
+                layers: None,
+
                 drive_id: "data".to_string(),
                 image_config_path: first_image,
                 read_only: true,
@@ -930,6 +873,8 @@ mod tests {
                 kind: ExtraDriveKind::Physical,
             },
             ExtraDrive::Overlaybd {
+                layers: None,
+
                 drive_id: "data".to_string(),
                 image_config_path: second_image,
                 read_only: true,
@@ -961,6 +906,8 @@ mod tests {
             .map(|i| {
                 let drive_id = format!("data_{i}");
                 ExtraDrive::Overlaybd {
+                    layers: None,
+
                     mount_path: ExtraDrive::default_mount_path(&drive_id),
                     drive_id,
                     image_config_path: write_file(
@@ -1001,12 +948,13 @@ mod tests {
             common,
             vm_state_path: vm_state_path.clone(),
             mem_overlaybd_config: OverlaybdConfig {
+                layers: None,
+
                 image_config_path: image_config_path.clone(),
                 read_only: true,
                 runtime_upper_mode: UpperMode::LogStructured,
             },
             mem_virtual_size: 4096,
-            managed_snapshot_root: None,
             pack_recording: false,
         };
 
@@ -1043,10 +991,9 @@ mod tests {
     #[test]
     fn runnable_snapshot_uses_its_tools_drive_version() -> Result<()> {
         let snapshot_version = "9.9.9";
-        let mut committed = CommittedSnapshot::mock();
-        committed.runtime_versions.tools_drive_version = snapshot_version.to_string();
-        let snapshot =
-            RunnableSnapshot::from_test_manifest(SnapshotRecord::mock_ready(committed), Vec::new());
+        let mut record = SnapshotRecord::mock_ready(SnapshotManifest::mock());
+        record.config.runtime_versions.tools_drive_version = snapshot_version.to_string();
+        let snapshot = crate::snapshot::SnapshotHandle::record_from_test_manifest(record, &[]);
 
         let config = FirecrackerSnapshotConfig::from_runnable_snapshot(&snapshot)?;
 
@@ -1056,17 +1003,20 @@ mod tests {
 
     #[test]
     fn legacy_runnable_snapshot_treats_manifest_drives_as_physical() -> Result<()> {
-        let drive = ResolvedAttachedDrive::Overlaybd {
+        let drive = ExtraDrive::Overlaybd {
             drive_id: "data".to_owned(),
             image_config_path: "/tmp/data.json".into(),
+            layers: None,
             read_only: true,
-            virtual_size: 4096,
+            virtual_size: Some(4096),
             mount_path: ExtraDrive::default_mount_path("data"),
             sub_path: None,
+            snapshot_output_dir: None,
+            kind: crate::sandbox::ExtraDriveKind::Physical,
         };
-        let snapshot = RunnableSnapshot::from_test_legacy_manifest(
-            SnapshotRecord::mock_ready(CommittedSnapshot::mock()),
-            vec![drive],
+        let snapshot = crate::snapshot::SnapshotHandle::record_from_test_legacy_manifest(
+            SnapshotRecord::mock_ready(SnapshotManifest::mock()),
+            &[drive],
         );
 
         let config = FirecrackerSnapshotConfig::from_runnable_snapshot(&snapshot)?;
@@ -1078,17 +1028,20 @@ mod tests {
 
     #[test]
     fn runnable_snapshot_keeps_committed_slot_drives_in_slots() -> Result<()> {
-        let drive = ResolvedAttachedDrive::Overlaybd {
+        let drive = ExtraDrive::Overlaybd {
             drive_id: "data".to_owned(),
             image_config_path: "/tmp/data.json".into(),
+            layers: None,
             read_only: false,
-            virtual_size: 4096,
+            virtual_size: Some(4096),
             mount_path: ExtraDrive::default_mount_path("data"),
             sub_path: None,
+            snapshot_output_dir: None,
+            kind: crate::sandbox::ExtraDriveKind::Physical,
         };
-        let snapshot = RunnableSnapshot::from_test_slot_drive_manifest(
-            SnapshotRecord::mock_ready(CommittedSnapshot::mock()),
-            vec![drive],
+        let snapshot = crate::snapshot::SnapshotHandle::record_from_test_slot_drive_manifest(
+            SnapshotRecord::mock_ready(SnapshotManifest::mock()),
+            &[drive],
         );
 
         let config = FirecrackerSnapshotConfig::from_runnable_snapshot(&snapshot)?;
@@ -1096,25 +1049,24 @@ mod tests {
         assert_eq!(config.common.physical_extra_drive_count, 0);
         assert_eq!(
             config.common.volume_drive_slots,
-            snapshot.manifest().volume_drive_slots
+            snapshot.manifest.runtime_manifest().volume_drive_slots
         );
         assert_eq!(
             config.common.extra_drives[0].kind(),
             ExtraDriveKind::LaunchSlot
         );
         assert_eq!(
-            snapshot.manifest().free_drive_slots(),
-            snapshot.manifest().volume_drive_slots - 1
+            snapshot.manifest.runtime_manifest().free_drive_slots(),
+            snapshot.manifest.runtime_manifest().volume_drive_slots - 1
         );
         Ok(())
     }
 
     #[test]
     fn runnable_snapshot_without_tools_drive_version_is_not_launchable() {
-        let mut committed = CommittedSnapshot::mock();
-        committed.runtime_versions.tools_drive_version.clear();
-        let snapshot =
-            RunnableSnapshot::from_test_manifest(SnapshotRecord::mock_ready(committed), Vec::new());
+        let mut record = SnapshotRecord::mock_ready(SnapshotManifest::mock());
+        record.config.runtime_versions.tools_drive_version.clear();
+        let snapshot = crate::snapshot::SnapshotHandle::record_from_test_manifest(record, &[]);
 
         let err = FirecrackerSnapshotConfig::from_runnable_snapshot(&snapshot)
             .expect_err("legacy snapshot must not launch without a tools drive version");
@@ -1133,10 +1085,9 @@ mod tests {
             VirtualizationMode::Kvm => VirtualizationMode::Pvm,
             VirtualizationMode::Pvm => VirtualizationMode::Kvm,
         };
-        let mut committed = CommittedSnapshot::mock();
-        committed.virtualization_mode = snapshot_mode;
-        let snapshot =
-            RunnableSnapshot::from_test_manifest(SnapshotRecord::mock_ready(committed), Vec::new());
+        let mut record = SnapshotRecord::mock_ready(SnapshotManifest::mock());
+        record.config.virtualization_mode = snapshot_mode;
+        let snapshot = crate::snapshot::SnapshotHandle::record_from_test_manifest(record, &[]);
 
         let err = FirecrackerSnapshotConfig::from_runnable_snapshot(&snapshot)
             .expect_err("node must reject a snapshot from the other virtualization mode");

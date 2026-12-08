@@ -1,7 +1,6 @@
 use anyhow::{bail, Context, Result};
 use arc_swap::{ArcSwap, ArcSwapOption};
 use async_trait::async_trait;
-use clap::Args;
 use overlaybd::image_file::ImageFile;
 use overlaybd::image_service::ImageService;
 use overlaybd::virtual_file::{IoCtx, VirtualFile};
@@ -10,9 +9,11 @@ use std::io::ErrorKind;
 use std::mem::size_of;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Instant;
 use storage_util::io_ring::AsyncIoRing;
 
 use super::startup_pack_recorder::StartupPackRecorder;
+use crate::metrics::{IoOp, SlowIoTracker, UblkIoMetrics};
 use crate::{IOBuffer, UVMUblkTarget, UblkDescOperation};
 
 const DEFAULT_PHYSICAL_BS_SHIFT: u8 = 12;
@@ -35,19 +36,11 @@ impl TargetState {
     }
 }
 
-#[derive(Debug, Clone, Args)]
-pub struct OverlaybdTargetConfig {
-    /// Path to overlaybd global config json.
-    #[arg(long)]
-    pub global_config: PathBuf,
-    /// Path to overlaybd image config json.
-    #[arg(long)]
-    pub image_config: PathBuf,
-}
-
 pub struct OverlaybdTarget {
     state: ArcSwap<TargetState>,
     recorder: ArcSwapOption<StartupPackRecorder>,
+    metrics: UblkIoMetrics,
+    slow_io_tracker: Arc<SlowIoTracker>,
 }
 
 impl fmt::Debug for OverlaybdTarget {
@@ -64,10 +57,6 @@ impl fmt::Debug for OverlaybdTarget {
 }
 
 impl OverlaybdTarget {
-    pub async fn from_config(config: &OverlaybdTargetConfig) -> Result<Self> {
-        Self::open(&config.global_config, &config.image_config).await
-    }
-
     pub async fn open(
         global_config_path: impl AsRef<Path>,
         image_config_path: impl AsRef<Path>,
@@ -120,10 +109,16 @@ impl OverlaybdTarget {
             discard_supported,
         };
 
-        Ok(Self {
+        let target = Self {
             state: ArcSwap::new(Arc::new(state)),
             recorder: ArcSwapOption::new(None),
-        })
+            metrics: UblkIoMetrics::new(Self::DEV_NAME),
+            slow_io_tracker: Arc::new(SlowIoTracker::new(Self::DEV_NAME)),
+        };
+        // Self-register with the process-wide slow-I/O scanner (spawned
+        // once at daemon startup); dead trackers are pruned automatically.
+        crate::metrics::register_slow_io_tracker(&target.slow_io_tracker);
+        Ok(target)
     }
 
     /// Attach (or detach with `None`) a startup-pack first-touch recorder.
@@ -203,7 +198,7 @@ impl OverlaybdTarget {
         // the guard settles in-flight and latency accounting on completion.
         // The remote estimate only counts reads that touched new pages, so
         // re-reads of already-recorded pages cannot trip the abort guard.
-        let _read_guard = self.recorder.load_full().map(|recorder| {
+        let _read_guard = self.recorder.load().as_ref().map(|recorder| {
             let touched_new = recorder.observe_submit(offset, len);
             recorder.read_guard(len as u64, touched_new)
         });
@@ -332,6 +327,7 @@ fn anyhow_to_ublk_errno(err: &anyhow::Error) -> i32 {
 #[async_trait(?Send)]
 impl UVMUblkTarget for OverlaybdTarget {
     const DEV_NAME: &str = "overlaybd";
+    const REGISTER_USER_BUFFERS: bool = false;
 
     async fn init(&self, _qid: u16, _io_ring: &AsyncIoRing) -> Result<()> {
         Ok(())
@@ -361,13 +357,26 @@ impl UVMUblkTarget for OverlaybdTarget {
         _extra: Option<&mut IOBuffer>,
         io_ring: &AsyncIoRing,
     ) -> i32 {
+        let start = Instant::now();
         let state = self.state.load_full();
         let (op, offset, len) = match self.request_meta(&state, io_desc) {
             Ok(meta) => meta,
             Err(err) => {
+                self.metrics
+                    .record_completion(IoOp::Other, Some(err), 0, start.elapsed());
                 tracing::error!(qid, tag, ?io_desc, "invalid overlaybd ublk request");
                 return err;
             }
+        };
+        let io_op = IoOp::from(op);
+        // Read/write requests are tracked from start (not completion) so
+        // stuck I/Os stay visible in the in-flight gauge even if they never
+        // complete; the guard also removes the entry if this future is
+        // dropped during device teardown.
+        let _slow_guard = if io_op.is_data_op() {
+            Some(self.slow_io_tracker.track(qid, tag, io_op, start))
+        } else {
+            None
         };
 
         tracing::debug!(qid, tag, ?op, offset, len, "handle overlaybd ublk request");
@@ -391,9 +400,15 @@ impl UVMUblkTarget for OverlaybdTarget {
         };
 
         match result {
-            Ok(ret) => ret,
+            Ok(ret) => {
+                self.metrics
+                    .record_completion(io_op, None, ret as u64, start.elapsed());
+                ret
+            }
             Err(err) => {
                 let errno = anyhow_to_ublk_errno(&err);
+                self.metrics
+                    .record_completion(io_op, Some(errno), 0, start.elapsed());
                 tracing::error!(
                     qid,
                     tag,
