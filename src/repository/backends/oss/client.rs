@@ -283,7 +283,7 @@ impl OssClient {
     }
 
     /// List all files recursively under a prefix.
-    async fn list_keys_recursive(&self, prefix: &str) -> Result<Vec<String>> {
+    pub(crate) async fn list_keys_recursive(&self, prefix: &str) -> Result<Vec<String>> {
         let keys = self
             .run_with_key(prefix, |operator, prefix| async move {
                 let entries = operator.list_with(&prefix).recursive(true).await?;
@@ -296,46 +296,6 @@ impl OssClient {
             })
             .await
             .with_context(|| format!("oss list '{prefix}'"))?;
-
-        Ok(self.strip_prefix_keys(keys))
-    }
-
-    /// Lists at most `limit` files after a repository-relative key.
-    pub(crate) async fn list_keys_page(
-        &self,
-        prefix: &str,
-        start_after: Option<&str>,
-        limit: usize,
-    ) -> Result<Vec<String>> {
-        let full_prefix = self.full_key(prefix);
-        let full_start_after = start_after.map(|key| self.full_key(key));
-        let keys = self
-            .run_with_operator(|operator| {
-                let full_prefix = full_prefix.clone();
-                let full_start_after = full_start_after.clone();
-                async move {
-                    let builder = operator
-                        .lister_with(&full_prefix)
-                        .recursive(true)
-                        .limit(limit);
-                    let mut lister = match full_start_after.as_deref() {
-                        Some(key) => builder.start_after(key).await?,
-                        None => builder.await?,
-                    };
-                    let mut keys = Vec::with_capacity(limit);
-                    while keys.len() < limit {
-                        let Some(entry) = lister.try_next().await? else {
-                            break;
-                        };
-                        if !entry.metadata().mode().is_dir() {
-                            keys.push(entry.path().to_string());
-                        }
-                    }
-                    Ok(keys)
-                }
-            })
-            .await
-            .with_context(|| format!("oss list page '{prefix}'"))?;
 
         Ok(self.strip_prefix_keys(keys))
     }

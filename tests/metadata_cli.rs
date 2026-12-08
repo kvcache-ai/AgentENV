@@ -65,7 +65,14 @@ fn database_cli_is_read_only_until_migrate() -> Result<()> {
     let dry_run = Command::new(env!("CARGO_BIN_EXE_server"))
         .arg("--config")
         .arg(&cfg)
-        .args(["snapshot", "import", "--all", "--dry-run"])
+        .args([
+            "snapshot",
+            "import",
+            "--all",
+            "--dry-run",
+            "--concurrency",
+            "4",
+        ])
         .env("AENV_DATABASE_URL", sqlite_url(&path))
         .output()?;
     std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o644))?;

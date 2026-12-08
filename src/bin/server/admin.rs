@@ -1,9 +1,12 @@
 use std::io::{self, IsTerminal, Read};
+use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use agentenv::cfg::{AppConfig, ConfigManager, MetadataStoreConfig};
-use agentenv::migration::{import_from_config, parse_snapshot_ids, ImportOptions};
+use agentenv::migration::{
+    import_from_config, parse_snapshot_ids, ImportOptions, DEFAULT_IMPORT_CONCURRENCY,
+};
 use agentenv::snapshot::{open_metadata, open_metadata_read_only, SnapshotId};
 use agentenv_metadata::{transport, DatabaseConfig, MetaServer};
 use anyhow::{bail, Context, Result};
@@ -80,6 +83,9 @@ pub(super) enum SnapshotCommand {
         /// Skip Local snapshots instead of failing when importing with `--all`.
         #[arg(long)]
         skip_local: bool,
+        /// Resources processed at once in each import stage.
+        #[arg(long, default_value_t = DEFAULT_IMPORT_CONCURRENCY)]
+        concurrency: NonZeroUsize,
         /// Snapshot IDs to import (bare UUID or `aenv-snapshot-<uuid>`).
         snapshots: Vec<String>,
     },
@@ -232,6 +238,7 @@ async fn run_snapshot_command(
                 all,
                 dry_run,
                 skip_local,
+                concurrency,
                 snapshots,
             } => {
                 let ids = if all {
@@ -252,6 +259,7 @@ async fn run_snapshot_command(
                         all,
                         dry_run,
                         skip_local,
+                        concurrency,
                     },
                 )
                 .await?;
@@ -362,6 +370,8 @@ mod tests {
             "--all",
             "--dry-run",
             "--skip-local",
+            "--concurrency",
+            "64",
         ])
         .unwrap();
         assert!(matches!(
@@ -372,10 +382,20 @@ mod tests {
                     all: true,
                     dry_run: true,
                     skip_local: true,
+                    concurrency,
                     snapshots,
                 },
-            }) if snapshots.is_empty()
+            }) if snapshots.is_empty() && concurrency.get() == 64
         ));
+        assert!(ServerCli::try_parse_from([
+            "server",
+            "snapshot",
+            "import",
+            "--all",
+            "--concurrency",
+            "0",
+        ])
+        .is_err());
 
         let ids =
             ServerCli::try_parse_from(["server", "snapshot", "import", "aenv-snapshot-1", "2"])
@@ -387,10 +407,11 @@ mod tests {
                     all: false,
                     dry_run: false,
                     skip_local: false,
+                    concurrency,
                     snapshots,
                 },
                 ..
-            }) if snapshots.len() == 2
+            }) if snapshots.len() == 2 && concurrency == DEFAULT_IMPORT_CONCURRENCY
         ));
 
         let gc = ServerCli::try_parse_from(["server", "snapshot", "gc", "--limit", "16"]).unwrap();
