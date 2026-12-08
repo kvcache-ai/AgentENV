@@ -278,3 +278,43 @@ async fn recovery_keeps_ctrl_c_queued_during_another_input() -> Result<()> {
     )
     .await
 }
+
+#[tokio::test]
+async fn route_input_delivers_pty_signals_via_unary_send_input_even_with_open_stream() -> Result<()>
+{
+    let mut fixture = RpcFixture::start().await?;
+    let transport = Transport::new(&fixture.address, TEST_SANDBOX_ID, None)?;
+    let selector = ProcessSelector {
+        selector: Some(process_selector::Selector::Pid(42)),
+    };
+    let (stream_tx, mut stream_rx) = mpsc::unbounded();
+
+    // Ordinary text still uses the live StreamInput channel without a unary round-trip.
+    route_input(
+        &transport,
+        selector.clone(),
+        b"echo hi\n".to_vec(),
+        &stream_tx,
+    )
+    .await;
+    let streamed = stream_rx.try_recv().expect("printable input should stream");
+    assert!(matches!(
+        streamed.event,
+        Some(stream_input_request::Event::Data(_))
+    ));
+    assert!(fixture.next().await.is_none());
+
+    // PTY signal bytes (Ctrl-C / Ctrl-Z / Ctrl-\) bypass the unacknowledged client
+    // stream so interrupts reach envd immediately even if the stream connection stalled.
+    let send_ctrl_c = route_input(&transport, selector, vec![0x03], &stream_tx);
+    let (_, mut request) = tokio::join!(send_ctrl_c, async {
+        fixture
+            .expect_input(&[0x03], "direct unary Ctrl-C")
+            .await
+            .expect("Ctrl-C unary request should arrive")
+    });
+    request.respond(Reply::Success);
+    assert!(stream_rx.try_recv().is_err());
+
+    fixture.finish().await
+}

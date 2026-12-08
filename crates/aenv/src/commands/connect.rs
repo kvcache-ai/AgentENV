@@ -387,10 +387,21 @@ async fn maintain_stream_input(
     SessionEnd::Clean
 }
 
+// Ctrl-C (0x03), Ctrl-\ (0x1c), and Ctrl-Z (0x1a) generate PTY echo / job-control
+// output and must trigger stall detection + unary SendInput delivery so foreground
+// interrupts are never silently dropped on a dead client-streaming socket.
+fn is_pty_signal_input(byte: u8) -> bool {
+    matches!(byte, 0x03 | 0x1a | 0x1c)
+}
+
+fn contains_pty_signal_input(payload: &[u8]) -> bool {
+    payload.iter().copied().any(is_pty_signal_input)
+}
+
 fn should_expect_output(payload: &[u8]) -> bool {
     payload
         .iter()
-        .any(|byte| matches!(*byte, 0x20..=0x7e) || *byte >= 0x80)
+        .any(|byte| matches!(*byte, 0x20..=0x7e) || *byte >= 0x80 || is_pty_signal_input(*byte))
 }
 
 async fn send_recovery_input(transport: &Transport, selector: ProcessSelector, payload: Vec<u8>) {
@@ -408,7 +419,9 @@ async fn route_input(
     payload: Vec<u8>,
     stream_tx: &mpsc::UnboundedSender<StreamInputRequest>,
 ) {
-    if stream_tx.unbounded_send(pty_input(payload.clone())).is_ok() {
+    if !contains_pty_signal_input(&payload)
+        && stream_tx.unbounded_send(pty_input(payload.clone())).is_ok()
+    {
         return;
     }
 
@@ -921,6 +934,9 @@ mod tests {
     #[test]
     fn printable_input_stall_probe_requests_reconnect_after_timeout() {
         assert!(should_expect_output(b"ls\n"));
+        assert!(should_expect_output(&[0x03]));
+        assert!(should_expect_output(&[0x1a]));
+        assert!(should_expect_output(&[0x1c]));
         assert!(!should_expect_output(b"\r"));
 
         let state = SessionState::new();
