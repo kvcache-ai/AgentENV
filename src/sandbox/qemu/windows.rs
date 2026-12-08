@@ -18,10 +18,6 @@ impl QemuSandbox {
             common.extra_drives.is_empty(),
             "Windows test disks do not support attached drives"
         );
-        ensure!(
-            common.envd_access_token.is_none(),
-            "Windows test disks do not support secure mode yet"
-        );
         crate::deps::ensure_qemu(global).await?;
         let binary = global.resolved_qemu_binary_path();
         let firmware = binary

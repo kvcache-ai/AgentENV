@@ -8,13 +8,15 @@ use axum::{
 };
 use serde_json::Value;
 use std::{
-    net::TcpListener,
+    net::{Ipv4Addr, SocketAddr, TcpListener},
     os::fd::AsRawFd,
     path::Path,
     sync::Arc,
     time::{Duration, Instant},
 };
-use tokio::task::JoinHandle;
+use tokio::{net::TcpSocket, task::JoinHandle};
+
+const METADATA_IP: Ipv4Addr = Ipv4Addr::new(169, 254, 169, 254);
 
 #[derive(Clone)]
 struct Metadata {
@@ -67,7 +69,7 @@ impl MetadataServer {
                 // This sysctl is local to the sandbox network namespace. Avoid
                 // adding CAP_NET_BIND_SERVICE to AgentENV's capability contract.
                 std::fs::write("/proc/sys/net/ipv4/ip_unprivileged_port_start", "0")?;
-                let listener = TcpListener::bind("169.254.169.254:80")?;
+                let listener = TcpListener::bind((METADATA_IP, 80))?;
                 listener.set_nonblocking(true)?;
                 Ok(listener)
             },
@@ -94,6 +96,44 @@ impl MetadataServer {
             shutdown: Some(shutdown),
         })
     }
+}
+
+/// Refresh the restored guest's ARP entry for MMDS. A connection sourced from
+/// MMDS after flushing the host neighbor entry makes Linux send an ARP request
+/// with the new TAP MAC before the guest needs to validate /init.
+pub(super) async fn refresh_guest_neighbor(
+    netns: &Path,
+    guest: Ipv4Addr,
+    envd_port: u16,
+) -> Result<()> {
+    let ns = std::fs::File::open(netns)?;
+    let socket = crate::privileges::run_with_scoped_capabilities(
+        &[
+            crate::privileges::CAP_SYS_ADMIN,
+            crate::privileges::CAP_NET_ADMIN,
+        ],
+        move || {
+            if unsafe { libc::setns(ns.as_raw_fd(), libc::CLONE_NEWNET) } != 0 {
+                return Err(std::io::Error::last_os_error().into());
+            }
+            let status = std::process::Command::new("ip")
+                .args(["neigh", "flush", "to", &guest.to_string(), "dev", "tap0"])
+                .status()
+                .context("flush QEMU guest neighbor")?;
+            anyhow::ensure!(status.success(), "flush QEMU guest neighbor");
+            let socket = TcpSocket::new_v4()?;
+            socket.bind(SocketAddr::from((METADATA_IP, 0)))?;
+            Ok(socket)
+        },
+    )?;
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        socket.connect(SocketAddr::from((guest, envd_port))),
+    )
+    .await
+    .context("timed out refreshing Windows guest MMDS neighbor")?
+    .context("connect to Windows envd from QEMU metadata address")?;
+    Ok(())
 }
 
 async fn handler(State(state): State<Metadata>, request: Request) -> Response {

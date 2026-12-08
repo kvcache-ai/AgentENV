@@ -492,6 +492,15 @@ impl SandboxBackend for QemuSandbox {
                 "QEMU guest not ready; q35 requires built-in CONFIG_PCI, CONFIG_VIRTIO_PCI, CONFIG_VIRTIO_BLK and CONFIG_VIRTIO_NET; inspect qemu-stdout.log"
             })?;
         let common = self.launch.common();
+        if self.guest_os == GuestOs::Windows && self.launch.snapshot().is_some() {
+            let slot = self.slot()?;
+            metadata::refresh_guest_neighbor(
+                &slot.namespace_path(),
+                slot.guest_ipv4().address,
+                common.control_plane_port,
+            )
+            .await?;
+        }
         envd.init(
             common.env_vars.clone(),
             common.default_workdir.clone(),

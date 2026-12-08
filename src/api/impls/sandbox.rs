@@ -1143,13 +1143,12 @@ impl Sandboxes<()> for ApiImpl {
         let mut guest_os = crate::sandbox::GuestOs::Linux;
         if body.image.starts_with("windows-test:")
             && (backend != crate::sandbox::SandboxBackendKind::Qemu
-                || body.secure == Some(true)
                 || body.disk_size_mb.is_some()
                 || body.attached_drives.as_ref().is_some_and(|v| !v.is_empty())
                 || body.extra_boot_args.is_some())
         {
             return Ok(SandboxesColdPostResponse::Status400_BadRequest(
-                ApiError::bad_request("windows-test requires qemu; secure mode, disk resize, attached drives and boot args are not implemented").into_model(),
+                ApiError::bad_request("windows-test requires qemu; disk resize, attached drives and boot args are not implemented").into_model(),
             ));
         }
         // TODO: Move cold-start image resolution into an async create operation
