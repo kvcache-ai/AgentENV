@@ -806,6 +806,7 @@ mod tests {
     use super::*;
     use crate::cfg::{ImageConfig, ImageResolverConfig};
     use crate::image::cache::ImageCacheService;
+    use agentenv_domain::ADMIN_TEAM_ID;
     use serde_json::json;
     use tempfile::TempDir;
 
@@ -1587,13 +1588,14 @@ mod tests {
         let second = resolver.publish_image_with_tags(&built, &[]).await?;
 
         let tag = ImageTag::parse("web:v1")?;
-        meta.put_image_tag(tag.clone(), first.clone(), None).await?;
+        meta.put_image_tag(ADMIN_TEAM_ID, tag.clone(), first.clone(), None)
+            .await?;
         let resolved = resolver.resolve(" aenv/web:v1 ").await?;
         assert_eq!(resolved.image_ref, first);
         assert_eq!(resolved.raw_config, Some(json!({"Cmd": ["v1"]})));
 
         // The node cache is keyed by digest, so a moved tag is never served stale.
-        meta.put_image_tag(tag.clone(), second.clone(), None)
+        meta.put_image_tag(ADMIN_TEAM_ID, tag.clone(), second.clone(), None)
             .await?;
         let resolved = resolver.resolve("aenv/web:v1").await?;
         assert_eq!(resolved.image_ref, second);
@@ -1605,7 +1607,12 @@ mod tests {
         ));
         let gone = ImageTag::parse("web:gone")?;
         assert!(meta
-            .put_image_tag(gone, crate::digest::sha256_digest(b"deleted"), None,)
+            .put_image_tag(
+                ADMIN_TEAM_ID,
+                gone,
+                crate::digest::sha256_digest(b"deleted"),
+                None,
+            )
             .await
             .is_err());
         for invalid in [
@@ -1627,7 +1634,7 @@ mod tests {
             Err(ImageError::InvalidReference { reason }) if reason.contains("allowed registr")
         ));
         assert!(meta
-            .put_image_tag(tag, "sha256:short".to_owned(), None)
+            .put_image_tag(ADMIN_TEAM_ID, tag, "sha256:short".to_owned(), None)
             .await
             .is_err());
         Ok(())
@@ -1705,7 +1712,7 @@ mod tests {
             .unwrap();
         newer.await?;
         older.await?;
-        let (record, _) = meta.get_image_tag(tag).await?.unwrap();
+        let (record, _) = meta.get_image_tag(ADMIN_TEAM_ID, tag).await?.unwrap();
         assert_eq!(record.source_manifest_digest, Some(second));
         Ok(())
     }
@@ -1741,7 +1748,10 @@ mod tests {
             .spawn_pulled_publication(tag.clone(), first.clone(), &pulled)
             .unwrap()
             .await?;
-        let (record, _) = meta.get_image_tag(tag.clone()).await?.unwrap();
+        let (record, _) = meta
+            .get_image_tag(ADMIN_TEAM_ID, tag.clone())
+            .await?
+            .unwrap();
         assert_eq!(record.source_manifest_digest, Some(first.clone()));
         let resolved = other.resolve("aenv/docker.io/library/python:3.12").await?;
         assert_eq!(resolved.image_ref, record.image_digest);
@@ -1757,7 +1767,7 @@ mod tests {
             .unwrap()
             .await?;
         assert_eq!(
-            meta.get_image_tag(tag.clone())
+            meta.get_image_tag(ADMIN_TEAM_ID, tag.clone())
                 .await?
                 .map(|(entry, _)| entry),
             Some(record.clone())
@@ -1770,7 +1780,10 @@ mod tests {
             .spawn_pulled_publication(tag.clone(), second.clone(), &pulled)
             .unwrap()
             .await?;
-        let (moved, _) = meta.get_image_tag(tag.clone()).await?.unwrap();
+        let (moved, _) = meta
+            .get_image_tag(ADMIN_TEAM_ID, tag.clone())
+            .await?
+            .unwrap();
         assert_ne!(moved.image_digest, record.image_digest);
         assert_eq!(moved.source_manifest_digest, Some(second));
 
@@ -1785,7 +1798,7 @@ mod tests {
             json!({}),
         );
         let foreign = meta.put_image(foreign, Vec::new()).await?;
-        meta.put_image_tag(tag.clone(), foreign.clone(), None)
+        meta.put_image_tag(ADMIN_TEAM_ID, tag.clone(), foreign.clone(), None)
             .await?;
         resolver
             .spawn_pulled_publication(
@@ -1796,7 +1809,7 @@ mod tests {
             .unwrap()
             .await?;
         assert_eq!(
-            meta.get_image_tag(tag.clone())
+            meta.get_image_tag(ADMIN_TEAM_ID, tag.clone())
                 .await?
                 .map(|(entry, _)| entry.image_digest),
             Some(foreign)
@@ -1848,7 +1861,7 @@ mod tests {
             panic!("expected a publication");
         };
         assert_eq!(
-            meta.get_image_tag(tag.clone())
+            meta.get_image_tag(ADMIN_TEAM_ID, tag.clone())
                 .await?
                 .map(|(entry, _)| entry.image_digest),
             Some(digest.clone())
@@ -1872,7 +1885,8 @@ mod tests {
             json!({}),
         );
         let foreign = meta.put_image(foreign, Vec::new()).await?;
-        meta.put_image_tag(tag.clone(), foreign, None).await?;
+        meta.put_image_tag(ADMIN_TEAM_ID, tag.clone(), foreign, None)
+            .await?;
         let second = crate::digest::sha256_digest(b"second manifest");
         assert_eq!(
             resolver.publish_pulled_now(&tag, &second, &pulled).await?,

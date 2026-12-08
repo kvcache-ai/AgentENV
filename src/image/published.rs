@@ -6,6 +6,7 @@ use std::future::Future;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
+use agentenv_domain::ADMIN_TEAM_ID;
 use anyhow::{Context, Result};
 use serde_json::Value;
 use tracing::{debug, info, warn};
@@ -121,7 +122,7 @@ impl PublishedImageStore {
                 .await?;
         for tag in tags {
             self.meta
-                .put_image_tag(tag.clone(), digest.clone(), None)
+                .put_image_tag(ADMIN_TEAM_ID, tag.clone(), digest.clone(), None)
                 .await
                 .map_err(|error| anyhow::Error::from(map_meta_error(error)))
                 .context("put image tag in metadata service")?;
@@ -157,7 +158,7 @@ impl PublishedImageStore {
         })?;
         let (tag_entry, image) = self
             .meta
-            .get_image_tag(tag.clone())
+            .get_image_tag(ADMIN_TEAM_ID, tag.clone())
             .await
             .map_err(|error| ImageError::Other(anyhow::Error::from(map_meta_error(error))))?
             .ok_or_else(|| ImageError::NotFound {
@@ -409,7 +410,7 @@ impl PublishedImageStore {
         let architecture = oci_image::host_arch_to_oci(&detect_arch()?)?;
         if let Some((tag_entry, current)) = self
             .meta
-            .get_image_tag(tag.clone())
+            .get_image_tag(ADMIN_TEAM_ID, tag.clone())
             .await
             .map_err(map_meta_error)?
         {
@@ -436,6 +437,7 @@ impl PublishedImageStore {
             put_image_with_restore(&self.meta, self.repository.as_ref(), &image, &uploads).await?;
         self.meta
             .put_image_tag(
+                ADMIN_TEAM_ID,
                 tag.clone(),
                 digest.clone(),
                 Some(source_manifest_digest.to_owned()),
