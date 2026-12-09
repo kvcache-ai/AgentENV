@@ -154,7 +154,7 @@ async fn publish_sandbox_snapshot_with_attached_drive(
     setup_cmd: &str,
 ) -> Result<SnapshotRecord> {
     let mut config = small_sandbox_config(image_config)?;
-    config.common.extra_drives = vec![ExtraDrive::try_new_overlaybd(
+    config.common.sandbox.extra_drives = vec![ExtraDrive::try_new_overlaybd(
         "data",
         image_config.to_path_buf(),
         read_only,
@@ -242,18 +242,22 @@ async fn frozen_volumes_survive_deletion_without_vm_snapshot() -> Result<()> {
             .local_backing(&volume)
             .await
             .expect("local volume config");
-        config.common.extra_drives.push(ExtraDrive::Overlaybd {
-            layers: None,
+        config
+            .common
+            .sandbox
+            .extra_drives
+            .push(ExtraDrive::Overlaybd {
+                layers: None,
 
-            drive_id: volume.id,
-            image_config_path: image_config.clone(),
-            read_only: false,
-            mount_path: PathBuf::from(format!("/{name}")),
-            virtual_size: Some(1024 * 1024 * 1024),
-            sub_path: None,
-            snapshot_output_dir: Some(image_config.parent().unwrap().to_path_buf()),
-            kind: ExtraDriveKind::Volume,
-        });
+                drive_id: volume.id,
+                image_config_path: image_config.clone(),
+                read_only: false,
+                mount_path: PathBuf::from(format!("/{name}")),
+                virtual_size: Some(1024 * 1024 * 1024),
+                sub_path: None,
+                snapshot_output_dir: Some(image_config.parent().unwrap().to_path_buf()),
+                kind: ExtraDriveKind::Volume,
+            });
     }
     let mut worker =
         FirecrackerSandbox::new(config.clone(), agentenv::types::SandboxId::new(), None)?;
@@ -336,14 +340,15 @@ async fn frozen_volumes_survive_deletion_without_vm_snapshot() -> Result<()> {
 
     let ExtraDrive::Overlaybd { sub_path, .. } = config
         .common
+        .sandbox
         .extra_drives
         .iter_mut()
         .find(|drive| drive.mount_path() == Path::new("/archive"))
         .ok_or_else(|| anyhow!("archive drive missing"))?;
     *sub_path = Some(PathBuf::from("nested"));
     config.common.stdout_path = Some(root.path().join("replacement-serial"));
-    config.common.default_user = Some("nobody".to_owned());
-    config.common.default_workdir = Some("/".to_owned());
+    config.common.sandbox.default_user = Some("nobody".to_owned());
+    config.common.sandbox.default_workdir = Some("/".to_owned());
 
     let mut replacement = FirecrackerSandbox::new(config, agentenv::types::SandboxId::new(), None)?;
     replacement.start().await?;
@@ -405,8 +410,8 @@ async fn capture_export_failure_keeps_restacked_runtime_usable() -> Result<()> {
     let mut config = common::default_sandbox_config()?;
     config.vcpu_count = 1;
     config.mem_size_mib = 128;
-    let image_config = config.common.rootfs_image_config.as_ref().unwrap();
-    config.common.extra_drives = vec![ExtraDrive::try_new_overlaybd(
+    let image_config = config.common.sandbox.rootfs_image_config.as_ref().unwrap();
+    config.common.sandbox.extra_drives = vec![ExtraDrive::try_new_overlaybd(
         "data",
         image_config.image_config_path.clone(),
         false,
@@ -472,13 +477,13 @@ async fn capture_export_failure_keeps_restacked_runtime_usable() -> Result<()> {
 async fn parallel_drive_capture_failure_keeps_empty_drive_unchanged() -> Result<()> {
     common::setup().await;
     let default = common::default_sandbox_config()?;
-    let mut rootfs = default.common.rootfs_image_config.unwrap();
+    let mut rootfs = default.common.sandbox.rootfs_image_config.unwrap();
     let image = rootfs.image_config_path.clone();
     rootfs.read_only = true;
     let mut config = FirecrackerSandboxConfig::from_global_config_with_user_image(rootfs)?;
     config.vcpu_count = 1;
     config.mem_size_mib = 128;
-    config.common.extra_drives = vec![
+    config.common.sandbox.extra_drives = vec![
         ExtraDrive::try_new_overlaybd("good", image.clone(), false)?,
         ExtraDrive::try_new_overlaybd("broken", image, false)?,
     ];
@@ -520,12 +525,13 @@ async fn forked_drive_snapshots_survive_parent_and_child_backend_drop() -> Resul
     config.mem_size_mib = 128;
     let image_path = config
         .common
+        .sandbox
         .rootfs_image_config
         .as_ref()
         .unwrap()
         .image_config_path
         .clone();
-    config.common.extra_drives = vec![
+    config.common.sandbox.extra_drives = vec![
         ExtraDrive::try_new_overlaybd("data", image_path.clone(), false)?,
         ExtraDrive::try_new_overlaybd("readonly", image_path, true)?,
     ];
@@ -610,7 +616,7 @@ async fn forked_drive_snapshots_survive_parent_and_child_backend_drop() -> Resul
         .downcast_ref::<agentenv::sandbox::FirecrackerPausedState>()
         .unwrap();
     let snapshot = paused.snapshot_config();
-    for drive in &snapshot.common.extra_drives {
+    for drive in &snapshot.common.sandbox.extra_drives {
         let ExtraDrive::Overlaybd {
             image_config_path, ..
         } = drive;
