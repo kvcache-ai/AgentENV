@@ -25,6 +25,31 @@ use crate::snapshot::SnapshotImageArtifacts;
 const RUNTIME_LAYER_BUDGET_BASE: usize = 32;
 const MANAGED_BASE_LAYER_FILE: &str = "managed-base.commit";
 
+fn canonicalize_runtime_root(root: PathBuf) -> PathBuf {
+    // Resolve existing symlinked ancestors before the first sandbox creates
+    // the configured state root.
+    for ancestor in root.ancestors() {
+        if let Ok(resolved) = fs::canonicalize(ancestor) {
+            return resolved.join(root.strip_prefix(ancestor).expect("root ancestor"));
+        }
+    }
+    root
+}
+
+/// Canonical roots of node-local sandbox runtime state, whose layers a
+/// snapshot must adopt rather than reference.
+pub(crate) fn canonicalized_runtime_owned_roots() -> &'static [PathBuf] {
+    static RUNTIME_OWNED_ROOTS: std::sync::OnceLock<Vec<PathBuf>> = std::sync::OnceLock::new();
+    RUNTIME_OWNED_ROOTS
+        .get_or_init(|| {
+            let config = ConfigManager::global_config();
+            vec![canonicalize_runtime_root(
+                config.orchestrator.persisted_sandbox_store_path.clone(),
+            )]
+        })
+        .as_slice()
+}
+
 pub(super) fn runtime_owned_roots_for_live_config(
     roots: &[PathBuf],
     image_config_path: &Path,
@@ -309,6 +334,20 @@ pub(super) async fn capture_disk_snapshot(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn future_runtime_root_resolves_symlinked_ancestors() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let work = temp.path().join("work");
+        fs::create_dir(&work)?;
+        let alias = temp.path().join("alias");
+        std::os::unix::fs::symlink(&work, &alias)?;
+        let runtime_root = alias.join("not-created/sandboxes");
+        let resolved = canonicalize_runtime_root(runtime_root.clone());
+        fs::create_dir_all(&runtime_root)?;
+        assert_eq!(resolved, fs::canonicalize(&runtime_root)?);
+        Ok(())
+    }
     use crate::layer::ManagedLayerRef;
     use overlaybd::backend::local::LocalFile;
     use overlaybd::layer::LayerFile;
