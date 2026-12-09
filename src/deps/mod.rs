@@ -9,6 +9,7 @@ use object_store_operator::{
 };
 use overlaybd::config::DownloadConfig;
 use serde::Deserialize;
+use tokio::io::AsyncWriteExt;
 use tracing::{debug, info};
 
 use crate::cfg::{
@@ -26,9 +27,15 @@ pub(crate) mod overlaybd_tools;
 /// more bytes.
 const MEMORY_BLOCKS_REFILL_SIZE: u32 = 262144;
 
+/// Longest wait for a dependency server to accept a connection.
+const DOWNLOAD_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+/// Longest wait for the next bytes of a dependency download.
+const DOWNLOAD_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+
 #[derive(Debug, Deserialize)]
 struct SetupDependencyManifest {
     firecracker: ManifestVirtualizationDownloads,
+    qemu: ManifestDownload,
     kernel: ManifestVirtualizationDownloads,
     tools: ManifestTools,
     overlaybd: OverlaybdDependencyConfig,
@@ -46,6 +53,8 @@ struct ManifestDownload {
 struct ManifestVirtualizationDownloads {
     kvm: ManifestDownload,
     pvm: ManifestDownload,
+    /// The q35 guest kernel; present only under `[kernel]`.
+    qemu: Option<ManifestDownload>,
 }
 
 impl ManifestVirtualizationDownloads {
@@ -117,6 +126,105 @@ pub async fn ensure(config: &AppConfig, deps_path: &Path) -> Result<()> {
 
     info!(path = %deps_path.display(), "dependencies ready");
     Ok(())
+}
+
+/// Files a QEMU runtime needs, relative to its root.
+const QEMU_RUNTIME_FILES: [(&str, bool); 6] = [
+    ("bin/qemu-system-x86_64", true),
+    ("bin/qemu-img", true),
+    ("share/qemu/bios-256k.bin", false),
+    ("share/qemu/linuxboot_dma.bin", false),
+    ("share/qemu/edk2-x86_64-code.fd", false),
+    ("share/qemu/edk2-i386-vars.fd", false),
+];
+
+/// Provision the QEMU runtime on first use, so Firecracker-only nodes never
+/// download it. An explicit `qemu.binary_path` is only validated.
+pub(crate) async fn ensure_qemu(config: &AppConfig) -> Result<()> {
+    static INSTALL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    if let Some(binary) = config.qemu.binary_path.as_deref() {
+        return validate_explicit_file("qemu.binary_path", binary, true);
+    }
+    let _guard = INSTALL.lock().await;
+    let manifest = &bundled_manifest().qemu;
+    let root = config.deps_path.join("qemu").join(&manifest.version);
+    if root.exists() {
+        return validate_qemu_runtime(&root);
+    }
+    let arch = detect_arch()?;
+    anyhow::ensure!(arch == "x86_64", "the QEMU backend supports x86_64 only");
+    let parent = root
+        .parent()
+        .context("QEMU runtime directory has no parent")?;
+    std::fs::create_dir_all(parent)?;
+    let staging = tempfile::Builder::new()
+        .prefix(".qemu-")
+        .tempdir_in(parent)
+        .context("create QEMU staging directory")?;
+    let archive = staging.path().join("qemu.tgz");
+    let url = resolve_url(
+        &manifest.url,
+        &[("version", &manifest.version), ("arch", &arch)],
+    );
+    download_file(&url, &archive).await?;
+    let unpacked = staging.path().join("runtime");
+    let archive_path = archive.clone();
+    let unpack_path = unpacked.clone();
+    tokio::task::spawn_blocking(move || -> Result<()> {
+        let archive = std::fs::File::open(&archive_path)?;
+        tar::Archive::new(flate2::read::GzDecoder::new(archive))
+            .unpack(&unpack_path)
+            .with_context(|| format!("unpack {}", archive_path.display()))
+    })
+    .await??;
+    validate_qemu_runtime(&unpacked).with_context(|| format!("validate QEMU from {url}"))?;
+    std::fs::rename(&unpacked, &root)
+        .with_context(|| format!("install QEMU runtime at {}", root.display()))?;
+    info!(path = %root.display(), "QEMU runtime installed");
+    Ok(())
+}
+
+fn validate_qemu_runtime(root: &Path) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    for (file, executable) in QEMU_RUNTIME_FILES {
+        let path = root.join(file);
+        let usable = std::fs::metadata(&path).is_ok_and(|metadata| {
+            metadata.is_file()
+                && metadata.len() > 0
+                && (!executable || metadata.permissions().mode() & 0o111 != 0)
+        });
+        anyhow::ensure!(
+            usable,
+            "QEMU runtime file is missing or unusable: {}",
+            path.display()
+        );
+    }
+    Ok(())
+}
+
+/// Provision the q35 guest kernel on first use. An explicit
+/// `qemu.kernel_image_path` is only validated.
+pub(crate) async fn ensure_qemu_kernel(config: &AppConfig) -> Result<()> {
+    static INSTALL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    if let Some(kernel) = config.qemu.kernel_image_path.as_deref() {
+        return validate_explicit_file("qemu.kernel_image_path", kernel, false);
+    }
+    let _guard = INSTALL.lock().await;
+    let path = config.resolved_qemu_kernel_image_path();
+    if file_exists_nonempty(&path) {
+        return Ok(());
+    }
+    let manifest = bundled_manifest()
+        .kernel
+        .qemu
+        .as_ref()
+        .context("bundled manifest has no [kernel.qemu]")?;
+    let url = resolve_url(
+        &manifest.url,
+        &[("version", &manifest.version), ("arch", &detect_arch()?)],
+    );
+    download_file(&url, &path).await
 }
 
 async fn ensure_firecracker(
@@ -546,6 +654,14 @@ fn validate_explicit_file(config_key: &str, path: &Path, executable: bool) -> Re
 }
 
 pub(super) async fn download_file(url: &str, dest: &Path) -> Result<()> {
+    download_file_with_read_timeout(url, dest, DOWNLOAD_READ_TIMEOUT).await
+}
+
+async fn download_file_with_read_timeout(
+    url: &str,
+    dest: &Path,
+    read_timeout: std::time::Duration,
+) -> Result<()> {
     if file_exists_nonempty(dest) {
         debug!(path = %dest.display(), "already present, skipping download");
         return Ok(());
@@ -557,16 +673,33 @@ pub(super) async fn download_file(url: &str, dest: &Path) -> Result<()> {
 
     info!(url = url, dest = %dest.display(), "downloading");
 
-    let response = reqwest::get(url).await.context(format!("GET {url}"))?;
+    // Callers hold install locks; a stalled transfer must fail so a later
+    // attempt can retry. The read timeout bounds idle gaps, not total time.
+    let client = reqwest::Client::builder()
+        .connect_timeout(DOWNLOAD_CONNECT_TIMEOUT)
+        .read_timeout(read_timeout)
+        .build()
+        .context("build download client")?;
+    let response = client.get(url).send().await.context(format!("GET {url}"))?;
     let status = response.status();
     if !status.is_success() {
         bail!("HTTP {} for {}", status, url);
     }
 
-    let bytes = response.bytes().await.context("reading response body")?;
-
     let tmp_path = dest.with_extension("tmp");
-    tokio::fs::write(&tmp_path, &bytes).await?;
+    let mut file = tokio::fs::File::create(&tmp_path)
+        .await
+        .with_context(|| format!("create {}", tmp_path.display()))?;
+    let mut response = response;
+    while let Some(chunk) = response.chunk().await.context("reading response body")? {
+        file.write_all(&chunk)
+            .await
+            .with_context(|| format!("write {}", tmp_path.display()))?;
+    }
+    file.flush()
+        .await
+        .with_context(|| format!("flush {}", tmp_path.display()))?;
+    drop(file);
     tokio::fs::rename(&tmp_path, dest)
         .await
         .context("moving downloaded file to destination")?;
@@ -1005,6 +1138,99 @@ mod tests {
             r#"{"p2pConfig":{"enable":false,"address":"http://old"},"registryFsVersion":"v2"}"#,
         )
         .expect("write global config");
+    }
+
+    fn install_fake_qemu(root: &std::path::Path) {
+        for (file, executable) in super::QEMU_RUNTIME_FILES {
+            let path = root.join(file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, b"test").unwrap();
+            if executable {
+                super::set_executable(&path).unwrap();
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn qemu_reuses_local_assets_without_download() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = AppConfig {
+            deps_path: dir.path().join("deps"),
+            ..Default::default()
+        };
+        let binary = config.resolved_qemu_binary_path();
+        install_fake_qemu(binary.parent().unwrap().parent().unwrap());
+        let kernel = config.resolved_qemu_kernel_image_path();
+        std::fs::create_dir_all(kernel.parent().unwrap()).unwrap();
+        std::fs::write(&kernel, b"test kernel").unwrap();
+
+        super::ensure_qemu(&config).await.unwrap();
+        super::ensure_qemu_kernel(&config).await.unwrap();
+
+        // An installed runtime missing its firmware is reported, not reused.
+        std::fs::remove_file(
+            binary
+                .parent()
+                .unwrap()
+                .join("../share/qemu/edk2-x86_64-code.fd"),
+        )
+        .unwrap();
+        let error = super::ensure_qemu(&config).await.unwrap_err();
+        assert!(
+            format!("{error:#}").contains("edk2-x86_64-code.fd"),
+            "{error:#}"
+        );
+    }
+
+    #[tokio::test]
+    async fn stalled_download_fails_instead_of_hanging() {
+        use tokio::io::AsyncWriteExt;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            socket
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 1024\r\n\r\npartial")
+                .await
+                .unwrap();
+            std::future::pending::<()>().await;
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("asset");
+
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            super::download_file_with_read_timeout(
+                &format!("http://{address}/asset"),
+                &dest,
+                std::time::Duration::from_millis(200),
+            ),
+        )
+        .await
+        .expect("a stalled body must not hang the download");
+        assert!(result.is_err());
+        assert!(!dest.exists());
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn qemu_overrides_are_validated_not_downloaded() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = AppConfig {
+            deps_path: dir.path().join("deps"),
+            ..Default::default()
+        };
+        config.qemu.binary_path = Some(dir.path().join("missing-qemu"));
+        config.qemu.kernel_image_path = Some(dir.path().join("missing-kernel"));
+        let error = super::ensure_qemu(&config).await.unwrap_err();
+        assert!(error.to_string().contains("qemu.binary_path"), "{error}");
+        let error = super::ensure_qemu_kernel(&config).await.unwrap_err();
+        assert!(
+            error.to_string().contains("qemu.kernel_image_path"),
+            "{error}"
+        );
+        assert!(!config.deps_path.exists());
     }
 
     #[test]
