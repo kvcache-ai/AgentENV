@@ -49,6 +49,19 @@ Firecracker VM binary and boot configuration.
 | `serial_dir` | string | `"$AENV_HOME/logs/serial"` | Directory for persistent Firecracker logs when enabled (per-sandbox subdirectories). Setting this path alone does not enable logging |
 | `log_level` | string | unset (disabled) | Optional Firecracker log level (`Error`, `Warning`, `Info`, `Debug`, `Trace`, case-insensitive). A non-empty value enables `firecracker.log` and stdout/stderr capture in each sandbox's log directory. Empty/unset discards stdout/stderr and creates no log files or per-sandbox log directories. Explicit Rust stdout/stderr destinations still enable the requested stream |
 
+## `[qemu]`
+
+Optional QEMU (q35 + KVM) backend for Linux x86_64 KVM hosts, selected per
+cold start with `backend: "qemu"`. The runtime and q35 kernel are downloaded
+from `config/deps_manifest.toml` when a QEMU sandbox first starts, not at server
+startup. QEMU sandboxes reuse `[firecracker]` `boot_args`,
+`allowed_extra_boot_args_prefixes`, `work_dir`, `serial_dir` and `log_level`.
+
+| Key | Type | Default | Description |
+|-----|------|---------|-------------|
+| `binary_path` | string | `$AENV_HOME/deps/qemu/<manifest-version>/bin/qemu-system-x86_64` | Optional `qemu-system-x86_64` override. Its runtime must keep `share/qemu` (firmware) beside `bin` |
+| `kernel_image_path` | string | `$AENV_HOME/deps/kernel/<manifest-version>/vmlinux.bin` | Optional guest kernel override. q35 needs `CONFIG_PCI`, `CONFIG_VIRTIO_PCI`, `CONFIG_VIRTIO_BLK` and `CONFIG_VIRTIO_NET` built in; the Firecracker kernel lacks them |
+
 ## `[kernel]`
 
 Linux kernel image for microVMs.
