@@ -9,7 +9,9 @@ use agentenv::image::ImageResolver;
 use agentenv::observability::{ObservabilityReporter, ObservabilityService};
 use agentenv::orchestrator::Orchestrator;
 use agentenv::overlaybd::OverlaybdP2pRuntime;
-use agentenv::sandbox::{FirecrackerPool, FirecrackerSandboxFactory, UblkDeviceManager};
+use agentenv::sandbox::{
+    FirecrackerPool, FirecrackerSandboxFactory, SandboxFactory, UblkDeviceManager,
+};
 use agentenv::snapshot::SnapshotManager;
 use agentenv::template::TemplateBuilder;
 use agentenv::volume::{VolumeLimits, VolumeManager};
@@ -159,7 +161,9 @@ async fn run_node(config: &AppConfig, meta: agentenv_metadata::MetaClient) -> an
             max_mounts: config.volume.max_volume_count,
         },
     ));
-    let factory = FirecrackerSandboxFactory::with_cpu_config(Arc::clone(&cluster_cpu_arc));
+    let factory = SandboxFactory::with_firecracker(FirecrackerSandboxFactory::with_cpu_config(
+        Arc::clone(&cluster_cpu_arc),
+    ));
     let orchestrator = Orchestrator::with_file_backed_store_factory_and_volumes(
         factory,
         Arc::clone(&volume_manager),

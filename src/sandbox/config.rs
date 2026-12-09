@@ -5,16 +5,18 @@
 //! states and snapshot configs.
 
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
+use tempfile::TempDir;
 
 use crate::cfg::{AppConfig, ConfigManager, EnvdConfig, ToolsConfig};
 use crate::sandbox::{
-    validate_drive_id, CustomExtensionParams, EnvdAccessToken, ExtraDrive, GuestMetadata,
-    OverlaybdConfig, SandboxLaunchConfig, SandboxNetworkPolicy, SnapshotRuntimeManifest,
+    validate_drive_id, CustomExtensionParams, EnvdAccessToken, ExtraDrive, FreshSandboxBuildSpec,
+    GuestMetadata, OverlaybdConfig, SandboxLaunchConfig, SandboxNetworkPolicy,
+    SnapshotRuntimeManifest,
 };
 use crate::snapshot::{SnapshotHandle, SnapshotRecord};
 use crate::types::SandboxId;
@@ -150,6 +152,21 @@ impl SandboxCommonConfig {
         };
 
         Ok(Some(output_dir))
+    }
+
+    /// Apply a fresh build's disk size, drives and command context.
+    pub(crate) fn apply_build_spec(&mut self, build_spec: &FreshSandboxBuildSpec) -> Result<()> {
+        let disk_size_mib = build_spec.resources.disk_size_mib;
+        self.rootfs_virtual_size = (disk_size_mib != 0)
+            .then(|| u64::from(disk_size_mib).checked_mul(1024 * 1024))
+            .map(|size| size.context("requested rootfs size overflows bytes"))
+            .transpose()?;
+        self.extra_drives = build_spec.extra_drives.clone();
+        let context = &build_spec.context;
+        self.env_vars = (!context.env_vars.is_empty()).then(|| context.env_vars.clone());
+        self.default_workdir = Some(context.workdir.clone());
+        self.default_user = context.user.clone();
+        Ok(())
     }
 
     /// Apply a fresh launch request's identity, auth, policy and metadata.
@@ -324,6 +341,22 @@ impl SandboxCommonConfig {
     }
 }
 
+/// Create a sandbox runtime work directory named `{prefix}*` under
+/// `work_dir`, or the system temp directory. Startup recovery reclaims stale
+/// directories by these prefixes.
+pub(crate) fn create_sandbox_work_dir(work_dir: Option<&Path>, prefix: &str) -> Result<TempDir> {
+    match work_dir {
+        Some(parent) => {
+            std::fs::create_dir_all(parent)
+                .with_context(|| format!("create sandbox work_dir {}", parent.display()))?;
+            TempDir::with_prefix_in(prefix, parent).with_context(|| {
+                format!("create sandbox work directory under {}", parent.display())
+            })
+        }
+        None => TempDir::with_prefix(prefix).context("create sandbox work directory"),
+    }
+}
+
 fn validate_overlaybd_extra_drive_set(extra_drives: &[ExtraDrive]) -> Result<()> {
     if extra_drives.len() > MAX_EXTRA_DRIVES {
         bail!(
@@ -379,7 +412,6 @@ fn validate_overlaybd_extra_drive(
 mod tests {
     use super::*;
     use crate::types::ExtraDriveKind;
-    use std::path::Path;
     use tempfile::tempdir;
 
     fn write_file(dir: &Path, name: &str) -> PathBuf {

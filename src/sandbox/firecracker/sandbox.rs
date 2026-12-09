@@ -41,7 +41,10 @@ use crate::sandbox::backend::{
     SandboxForkResult, SandboxForkSpec, SandboxForkSpecs, SandboxRuntimeInfo,
 };
 use crate::sandbox::envd::EnvdInstance;
-use crate::sandbox::extra_drive::{prepare_extra_drives, DriveMount, ExtraDrivePrepareMode};
+use crate::sandbox::extra_drive::{
+    build_drives_boot_arg, mounts_after_boot, prepare_extra_drives, DriveMount,
+    ExtraDrivePrepareMode,
+};
 use crate::sandbox::guest_volumes;
 use crate::sandbox::memory_snapshot::{
     advance_runtime_memory_baseline, capture_memory_snapshot, save_paused_memory,
@@ -850,27 +853,8 @@ impl FirecrackerSandbox {
     }
 
     async fn prepare_tools_drive(&mut self) -> Result<()> {
-        if self.resources.tools_ublk_device.is_some() {
-            return Ok(());
-        }
-        let config = ConfigManager::global_config();
-        if let Some(image_config) = crate::sandbox::resolve_tools_image(
-            config,
-            &self.launch.common().sandbox.tools_drive_version,
-        )
-        .await?
-        {
-            self.resources.tools_ublk_device = Some(
-                UblkDeviceManager::global()
-                    .get_or_create_shared_tools(&UblkCreateSpec {
-                        image_config,
-                        global_config: config.ublk.overlaybd.global_config_path.clone(),
-                        read_only_upper: false,
-                    })
-                    .await?,
-            );
-        }
-        Ok(())
+        let version = self.launch.common().sandbox.tools_drive_version.clone();
+        self.resources.prepare_tools_drive(&version).await
     }
 
     /// Wait for the sandbox to be fully ready.
@@ -1473,43 +1457,6 @@ fn rootfs_and_extra_drive_image_config_paths(common: &FirecrackerCommonConfig) -
             .map(|drive| drive.image_config_path().to_path_buf()),
     );
     paths
-}
-
-/// Read-only drives in writable reserved slots, such as read-only volumes,
-/// would have their superblock written by init's default mount. They are
-/// mounted `ro,noload` through envd after boot instead, as on snapshot launches.
-fn mounts_after_boot(drive: &ExtraDrive) -> bool {
-    drive.uses_reserved_slot() && drive.read_only()
-}
-
-/// Build the `agentenv_drives=vdc:/mnt/data,vdd:/mnt/logs:sub/path` boot arg
-/// for extra drives that init mounts. Returns `None` if there are none.
-/// Drive letter mapping: vda = tools drive, vdb = user image, vdc = first extra drive.
-/// Each entry is `vd<letter>:<mountPath>[:<subPath>]`, with optional
-/// Kubernetes-style `subPath` semantics. API validation rejects `:` in both
-/// `mountPath` and `subPath`, so the `:` separators are unambiguous.
-fn build_drives_boot_arg(extra_drives: &[ExtraDrive]) -> Option<String> {
-    assert!(
-        extra_drives.len() <= MAX_EXTRA_DRIVES,
-        "too many extra drives for guest naming: {} > {}",
-        extra_drives.len(),
-        MAX_EXTRA_DRIVES
-    );
-    let entries: Vec<String> = extra_drives
-        .iter()
-        .enumerate()
-        .filter(|(_, drive)| !mounts_after_boot(drive))
-        .map(|(i, drive)| {
-            let dev_letter = (b'c' + i as u8) as char;
-            let mut entry = format!("vd{}:{}", dev_letter, drive.mount_path().display());
-            if let Some(sub_path) = drive.sub_path() {
-                entry.push(':');
-                entry.push_str(&sub_path.display().to_string());
-            }
-            entry
-        })
-        .collect();
-    (!entries.is_empty()).then(|| format!("agentenv_drives={}", entries.join(",")))
 }
 
 /// Append a space-separated argument to an optional kernel command line.
@@ -2318,45 +2265,8 @@ impl FirecrackerSandbox {
     }
 
     fn link_tools_drive(&self, common: &FirecrackerCommonConfig, work_dir: &Path) -> Result<()> {
-        let tools_drive_path = match &self.resources.tools_ublk_device {
-            Some(device) => Ok(device.device_path().to_path_buf()),
-            None => common
-                .sandbox
-                .resolved_tools_drive_path(ConfigManager::global_config()),
-        }
-        .with_context(|| {
-            format!(
-                "resolve tools drive version '{}' for sandbox {}",
-                common.sandbox.tools_drive_version, self.id
-            )
-        })?;
-        let tools_drive_path = fs::canonicalize(&tools_drive_path).with_context(|| {
-            format!(
-                "open tools drive version '{}' at {} for sandbox {}",
-                common.sandbox.tools_drive_version,
-                tools_drive_path.display(),
-                self.id
-            )
-        })?;
-        let firecracker_path = work_dir.join(ROOTFS_DRIVE_PATH);
-
-        std::os::unix::fs::symlink(&tools_drive_path, &firecracker_path).with_context(|| {
-            format!(
-                "link tools drive version '{}' from {} to {} for sandbox {}",
-                common.sandbox.tools_drive_version,
-                tools_drive_path.display(),
-                firecracker_path.display(),
-                self.id
-            )
-        })?;
-        debug!(
-            sandbox_id = %self.id,
-            tools_drive_version = %common.sandbox.tools_drive_version,
-            source = %tools_drive_path.display(),
-            destination = %firecracker_path.display(),
-            "linked tools drive into Firecracker work directory"
-        );
-        Ok(())
+        self.resources
+            .link_tools_drive(&common.sandbox, &work_dir.join(ROOTFS_DRIVE_PATH), self.id)
     }
 
     #[tracing::instrument(skip_all)]

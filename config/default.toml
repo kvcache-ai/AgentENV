@@ -50,6 +50,13 @@ socket_poll_ms = 1
 # Setting serial_dir alone does not enable logging.
 # log_level = "Info"
 
+[qemu]
+# Optional QEMU backend, selected per cold start with `backend = "qemu"`.
+# Its runtime and q35 kernel are downloaded when a QEMU sandbox first starts.
+# The runtime must keep its share/qemu firmware directory beside bin/.
+# binary_path = "/opt/qemu/bin/qemu-system-x86_64"
+# kernel_image_path = "/opt/agentenv/vmlinux-q35.bin"
+
 [kernel]
 # Use an existing uncompressed Linux kernel image instead of downloading one.
 # The file must be a readable, non-empty regular file.

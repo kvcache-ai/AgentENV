@@ -4,6 +4,7 @@ use anyhow::{Context, Result};
 use overlaybd::config::UpperMode;
 use uvm_ublk_daemon::CreateOverlaybdRuntimeDeviceRequest;
 
+use crate::sandbox::config::MAX_EXTRA_DRIVES;
 use crate::sandbox::ublk::{OverlaybdRuntimeHandle, UblkDeviceManager};
 use crate::types::ExtraDrive;
 
@@ -47,6 +48,43 @@ impl ExtraDrivePrepareMode {
             Self::Snapshot | Self::Paused => false,
         }
     }
+}
+
+/// Read-only drives in writable reserved slots, such as read-only volumes,
+/// would have their superblock written by init's default mount. They are
+/// mounted `ro,noload` through envd after boot instead, as on snapshot launches.
+pub(crate) fn mounts_after_boot(drive: &ExtraDrive) -> bool {
+    drive.uses_reserved_slot() && drive.read_only()
+}
+
+/// Build the `agentenv_drives=vdc:/mnt/data,vdd:/mnt/logs:sub/path` boot arg
+/// for extra drives that init mounts. Returns `None` if there are none.
+/// Drive letter mapping: vda = tools drive, vdb = user image, vdc = first extra drive.
+/// Each entry is `vd<letter>:<mountPath>[:<subPath>]`, with optional
+/// Kubernetes-style `subPath` semantics. API validation rejects `:` in both
+/// `mountPath` and `subPath`, so the `:` separators are unambiguous.
+pub(crate) fn build_drives_boot_arg(extra_drives: &[ExtraDrive]) -> Option<String> {
+    assert!(
+        extra_drives.len() <= MAX_EXTRA_DRIVES,
+        "too many extra drives for guest naming: {} > {}",
+        extra_drives.len(),
+        MAX_EXTRA_DRIVES
+    );
+    let entries: Vec<String> = extra_drives
+        .iter()
+        .enumerate()
+        .filter(|(_, drive)| !mounts_after_boot(drive))
+        .map(|(i, drive)| {
+            let dev_letter = (b'c' + i as u8) as char;
+            let mut entry = format!("vd{}:{}", dev_letter, drive.mount_path().display());
+            if let Some(sub_path) = drive.sub_path() {
+                entry.push(':');
+                entry.push_str(&sub_path.display().to_string());
+            }
+            entry
+        })
+        .collect();
+    (!entries.is_empty()).then(|| format!("agentenv_drives={}", entries.join(",")))
 }
 
 /// Append devices as soon as they are acquired so sandbox stop owns rollback,

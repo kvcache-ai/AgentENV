@@ -45,6 +45,12 @@ pub enum SandboxOperation {
 
 #[derive(thiserror::Error, Debug)]
 pub enum OrchestratorError {
+    #[error("{operation} is not supported for {backend:?} sandboxes")]
+    UnsupportedBackendOperation {
+        backend: crate::sandbox::SandboxBackendKind,
+        operation: &'static str,
+    },
+
     #[error(
         "{resource} uses virtualization mode '{resource_mode}', but this node runs in mode '{node_mode}'"
     )]
