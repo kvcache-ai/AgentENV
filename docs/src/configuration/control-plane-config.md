@@ -40,7 +40,7 @@ All fields in this table are inside `scheduler`.
 | Field | Default | Meaning |
 |---|---|---|
 | `grpc_listen_addr` | `":9090"` | gRPC listener for scheduling, binding lookup, node reports, and related RPCs. Overridden by `SCHEDULER_GRPC_LISTEN_ADDR`. |
-| `metrics_listen_addr` | `":9101"` | Separate HTTP listener for Prometheus metrics. Overridden by `SCHEDULER_METRICS_LISTEN_ADDR`. |
+| `metrics_listen_addr` | `":9101"` | Separate HTTP listener for Prometheus metrics and `GET /livez` liveness checks. Overridden by `SCHEDULER_METRICS_LISTEN_ADDR`. |
 | `strategy` | `"round_robin"` | Node selection strategy: `round_robin` or `random`. Overridden by `SCHEDULER_STRATEGY`. |
 | `report_ttl` | `"30s"` | Age after which a heartbeat report is considered stale in the observed-node view. Use a duration string such as `"30s"`, not numeric seconds. |
 | `binding_ttl` | `"30s"` | Lifetime of a sandbox-to-node routing binding; assignment recording and heartbeat reconciliation refresh bindings.  Use a duration string such as `"30s"`, not numeric seconds. Zero or negative durations fall back to `"30s"`. Overridden by `SCHEDULER_BINDING_TTL`. |
