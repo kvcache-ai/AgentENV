@@ -83,7 +83,7 @@ pub(crate) async fn commit_memory_upper(
         drop(upper);
         tokio::fs::rename(&path, &lower).await?;
         prepare_sparse_memory_upper(&path, size)?;
-        let (lowers, compacted) = if let Some(prepared) = prepared {
+        let (lowers, compacted, _) = if let Some(prepared) = prepared {
             prepared
         } else {
             rewrite_lowers_with_runtime_roots(

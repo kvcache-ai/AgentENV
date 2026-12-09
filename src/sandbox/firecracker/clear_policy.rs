@@ -11,11 +11,21 @@ pub(super) const DEFAULT_CLEAR_DIRTY_PAGES_MAX_OVERLAP_RATIO: f64 = 0.75;
 
 const PAGE_SIZE_BYTES: u64 = 4096;
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(super) enum ClearState {
+    #[default]
+    Idle,
+    PendingClear,
+    /// A CLEAR failed or was cancelled; the KVM dirty log is no longer trusted.
+    BaselinePoisoned,
+}
+
 #[derive(Debug)]
 pub(super) struct ClearPolicy {
     active: bool,
     max_overlap_ratio: f64,
     prev_dirty: Vec<u64>,
+    state: ClearState,
 }
 
 impl ClearPolicy {
@@ -24,6 +34,7 @@ impl ClearPolicy {
             active: enabled,
             max_overlap_ratio,
             prev_dirty: Vec::new(),
+            state: ClearState::Idle,
         }
     }
 
@@ -31,17 +42,47 @@ impl ClearPolicy {
         self.active
     }
 
-    /// Reset per-process dirty history on VM start, pause, or stop.
+    pub(super) fn state(&self) -> ClearState {
+        self.state
+    }
+
     pub(super) fn reset(&mut self) {
+        self.state = ClearState::Idle;
         self.prev_dirty.clear();
+    }
+
+    pub(super) fn revoke_pending_clear(&mut self) {
+        if self.state == ClearState::PendingClear {
+            self.state = ClearState::Idle;
+        }
+    }
+
+    /// Poisons the baseline before CLEAR is sent so a cancelled request
+    /// cannot resume a VM with a partially cleared dirty log.
+    pub(super) fn begin_clear(&mut self) -> bool {
+        if self.state != ClearState::PendingClear {
+            return false;
+        }
+        self.state = ClearState::BaselinePoisoned;
+        true
+    }
+
+    pub(super) fn finish_clear(&mut self) {
+        self.state = ClearState::Idle;
     }
 
     /// Permanently disable CLEAR on this sandbox when Firecracker does not
     /// expose `PUT /vm/dirty-memory-ranges/clear`.
     pub(super) fn mark_unsupported(&mut self) {
         self.active = false;
+        self.state = ClearState::Idle;
         self.prev_dirty.clear();
         self.prev_dirty.shrink_to_fit();
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_state_for_test(&mut self, state: ClearState) {
+        self.state = state;
     }
 
     /// Decide whether this capture should advance the runtime memory baseline
@@ -65,6 +106,9 @@ impl ClearPolicy {
 
     /// Commit policy state after a snapshot capture succeeds.
     pub(super) fn commit(&mut self, dirty: &DirtyMemoryRanges, cleared: bool) {
+        if cleared {
+            self.state = ClearState::PendingClear;
+        }
         if !self.active || dirty_page_ranges(dirty).next().is_none() {
             return;
         }

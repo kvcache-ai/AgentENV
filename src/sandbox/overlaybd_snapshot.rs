@@ -156,33 +156,9 @@ pub(super) fn snapshot_compaction_range(
         .then_some(start..chain.layers.len())
 }
 
+/// Returns `(chain, compacted, kept_prefix_len)`.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn rewrite_lowers_with_runtime_roots(
-    chain: &LayerChain,
-    overlaybd_global_config_path: &Path,
-    output_dir: &Path,
-    appended_layer: Option<LayerFile>,
-    compaction_output_name: &'static str,
-    runtime_owned_roots: &[PathBuf],
-    compaction_output: OverlaybdCompactOutput,
-    compute_digest: bool,
-) -> Result<(LayerChain, bool)> {
-    let (layers, compacted, _) = rewrite_lowers_with_prefix(
-        chain,
-        overlaybd_global_config_path,
-        output_dir,
-        appended_layer,
-        compaction_output_name,
-        runtime_owned_roots,
-        compaction_output,
-        compute_digest,
-    )
-    .await?;
-    Ok((layers, compacted))
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(super) async fn rewrite_lowers_with_prefix(
     chain: &LayerChain,
     overlaybd_global_config_path: &Path,
     output_dir: &Path,
@@ -285,7 +261,7 @@ pub(super) async fn capture_disk_snapshot(
         record_sealed_upper_size(kind, &sealed_path, compacted).await;
     }
     tokio::fs::create_dir_all(output_dir).await?;
-    let (layers, _) = rewrite_lowers_with_runtime_roots(
+    let (layers, _, _) = rewrite_lowers_with_runtime_roots(
         layers,
         &ConfigManager::global_config()
             .ublk
@@ -385,7 +361,7 @@ mod tests {
             local(&second, None),
         ]);
         let output = temp.path().join("capture");
-        let (rewritten, _) = rewrite_lowers_with_runtime_roots(
+        let (rewritten, _, _) = rewrite_lowers_with_runtime_roots(
             &chain,
             Path::new("unused"),
             &output,
@@ -497,7 +473,7 @@ mod tests {
             }),
         )]);
         let output = temp.path().join("out");
-        let (staged, _) = rewrite_lowers_with_runtime_roots(
+        let (staged, _, _) = rewrite_lowers_with_runtime_roots(
             &chain,
             Path::new("unused"),
             &output,
@@ -535,7 +511,7 @@ mod tests {
         );
         let path = temp.path().join("delta.commit");
         fs::write(&path, b"memory delta").unwrap();
-        let (result, _) = rewrite_lowers_with_runtime_roots(
+        let (result, _, _) = rewrite_lowers_with_runtime_roots(
             &chain,
             Path::new("unused"),
             temp.path(),
@@ -586,7 +562,7 @@ mod tests {
         let runtime_owned_roots = [runtime_root.canonicalize().unwrap()];
 
         let chain = LayerChain::from(lowers);
-        let (rewritten, _) = rewrite_lowers_with_runtime_roots(
+        let (rewritten, _, _) = rewrite_lowers_with_runtime_roots(
             &chain,
             &ConfigManager::global_config()
                 .ublk
@@ -677,7 +653,7 @@ mod tests {
         let runtime_owned_roots = [runtime_root.canonicalize().unwrap()];
 
         let chain = LayerChain::from(lowers);
-        let (rewritten, _) = rewrite_lowers_with_runtime_roots(
+        let (rewritten, _, _) = rewrite_lowers_with_runtime_roots(
             &chain,
             &ConfigManager::global_config()
                 .ublk
