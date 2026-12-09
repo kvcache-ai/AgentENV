@@ -479,24 +479,37 @@ func TestCpuIntersectionDropsConfigOfNodeThatLeavesCluster(t *testing.T) {
 		{ID: "node-c", Endpoint: "http://node-c"},
 	}
 	registry := NewAtomicNodeRegistry(nodes, defaultObservedReportTTL)
+	wantLeft := intersectionOfAll(t, left)
+	wantShared := intersectionOfAll(t, left, right)
 	heartbeatWithConfig(t, registry, "node-a", "cluster-1", "svc-a", left)
-	heartbeatWithConfig(t, registry, "node-b", "cluster-1", "svc-b", left)
-	heartbeatWithConfig(t, registry, "node-c", "cluster-1", "svc-c", right)
-
-	// node-c reports from another cluster. A restart of node-b then makes
-	// cluster-1 compute its intersection again.
-	heartbeatWithConfig(t, registry, "node-c", "cluster-2", "svc-c", right)
-	if err := registry.UnregisterObserved("node-b", "svc-b"); err != nil {
-		t.Fatalf("unregister node-b: %v", err)
+	if got := heartbeatWithConfig(t, registry, "node-c", "cluster-1", "svc-c", right); got != wantShared {
+		t.Fatalf("node-c before restart: want %q, got %q", wantShared, got)
 	}
-	if got, want := heartbeatWithConfig(t, registry, "node-b", "cluster-1", "svc-b", left), intersectionOfAll(t, left, left); got != want {
-		t.Fatalf("the only node with a config moved to another cluster: want %q, got %q", want, got)
+	if got := heartbeatWithConfig(t, registry, "node-a", "cluster-1", "svc-a", left); got != wantShared {
+		t.Fatalf("source before restart: want %q, got %q", wantShared, got)
+	}
+	if got := heartbeatWithConfig(t, registry, "node-b", "cluster-2", "svc-b", left); got != wantLeft {
+		t.Fatalf("destination before restart: want %q, got %q", wantLeft, got)
 	}
 
-	heartbeatWithConfig(t, registry, "node-c", "cluster-1", "svc-c", right)
+	// The old observation is still present when node-c restarts in cluster-2.
+	if got := heartbeatWithConfig(t, registry, "node-c", "cluster-2", "svc-c-restarted", right); got != wantShared {
+		t.Errorf("restarted node: want %q, got %q", wantShared, got)
+	}
+	if got := heartbeatWithConfig(t, registry, "node-a", "cluster-1", "svc-a", left); got != wantLeft {
+		t.Errorf("source after restart: want %q, got %q", wantLeft, got)
+	}
+	if got := heartbeatWithConfig(t, registry, "node-b", "cluster-2", "svc-b", left); got != wantShared {
+		t.Errorf("destination after restart: want %q, got %q", wantShared, got)
+	}
+	if got := heartbeatWithConfig(t, registry, "node-c", "cluster-2", "svc-c-restarted", right); got != "" {
+		t.Errorf("restarted node received the intersection twice: %q", got)
+	}
+
+	heartbeatWithConfig(t, registry, "node-c", "cluster-1", "svc-c-restarted-again", right)
 	registry.Set(nodes[:2], nil)
-	if got, want := heartbeatWithConfig(t, registry, "node-a", "cluster-1", "svc-a", left), intersectionOfAll(t, left, left); got != want {
-		t.Fatalf("discovery dropped the only node with a config: want %q, got %q", want, got)
+	if got := heartbeatWithConfig(t, registry, "node-a", "cluster-1", "svc-a", left); got != wantLeft {
+		t.Fatalf("discovery dropped the only node with a config: want %q, got %q", wantLeft, got)
 	}
 }
 
