@@ -36,7 +36,7 @@
             const path_to_root = "../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../searchindex-f5e57527.js";
+            window.path_to_searchindex_js = "../searchindex-658bebaf.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../toc-df37d106.js"></script>
@@ -239,7 +239,7 @@ stop old writers.</li>
 <li><strong>Apply schema migrations</strong> (<code>server db migrate</code>).</li>
 <li><strong>Import legacy repository data offline</strong> before starting upgraded nodes:</li>
 </ol>
-<pre><code class="language-bash"># Validate legacy documents, layer digests, and SQL state without writing
+<pre><code class="language-bash"># Validate legacy documents, managed layers, and SQL state without writing
 server snapshot import --all --dry-run
 
 # Import snapshots, ready templates, volumes, published images, tags, and imageOnly builds
@@ -248,6 +248,14 @@ server snapshot import --all --skip-local
 # Or import specific Distributed snapshot IDs (positional args or stdin)
 server snapshot import &lt;snapshot-id&gt;...
 </code></pre>
+<p>The import does not download or re-hash layer data. For each referenced managed
+layer it checks that the blob exists with the recorded size and reads only its
+sealed OverlayBD trailer to confirm the layer UUID, so corruption that keeps the
+size and trailer intact is not detected. Progress is printed to stderr and the
+JSON report to stdout. Re-running the import is safe: already
+imported resources are reported as <code>reused</code>. <code>--concurrency</code> (default 32) sets how
+many resources each stage processes at once; raising it helps when object-storage
+latency dominates, while SQL work stays bounded by the database connection pool.</p>
 <p>Imported resources keep <code>managed-layers/</code> deduplication and register <code>layer_heads</code>
 so GC protects shared layers across all resource types.</p>
 <h2 id="garbage-collection--pin-reconciliation"><a class="header" href="#garbage-collection--pin-reconciliation">Garbage Collection &amp; Pin Reconciliation</a></h2>
