@@ -64,7 +64,7 @@ pub(crate) struct CacheEntry {
     /// reader publishes a shared future and concurrent readers await a clone
     /// of it, so the source is read once. Independent of the refill election
     /// in `block_states`.
-    pub(crate) miss_fanouts: Mutex<HashMap<u64, SharedBlockRead>>,
+    pub(crate) miss_fanouts: Mutex<MissFanouts>,
 
     /// Memory-mapped region over the data file for zero-copy I/O
     pub(crate) mem_region: MMapRegion,
@@ -93,6 +93,23 @@ pub(crate) struct CacheEntry {
 pub(crate) type SharedBlockRead = futures_util::future::Shared<
     futures_util::future::BoxFuture<'static, Result<Bytes, Arc<anyhow::Error>>>,
 >;
+
+/// Per-entry registry of in-flight uncached block reads.
+#[derive(Default)]
+pub(crate) struct MissFanouts {
+    pub(crate) next_round: u64,
+    pub(crate) inflight: HashMap<u64, MissFanout>,
+}
+
+/// One in-flight uncached source read shared across concurrent readers of a
+/// block. `round` distinguishes successive fetches for the same block so late
+/// cleanup from an earlier round cannot disturb a newer one; `waiters` tracks
+/// live awaiters so cancelling all waiters drops and unregisters the fetch.
+pub(crate) struct MissFanout {
+    pub(crate) round: u64,
+    pub(crate) waiters: usize,
+    pub(crate) future: SharedBlockRead,
+}
 
 impl std::fmt::Debug for CacheEntry {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -302,7 +319,7 @@ impl CacheEntry {
             refills: AtomicU64::new(0),
             dirty: AtomicBool::new(false),
             open_count: AtomicUsize::new(0),
-            miss_fanouts: Mutex::new(HashMap::new()),
+            miss_fanouts: Mutex::new(MissFanouts::default()),
             refill_eviction_barrier: Arc::new(tokio::sync::RwLock::new(())),
         }))
     }
@@ -385,7 +402,7 @@ impl CacheEntry {
             refills: AtomicU64::new(meta.header.refills.get()),
             dirty: AtomicBool::new(false),
             open_count: AtomicUsize::new(0),
-            miss_fanouts: Mutex::new(HashMap::new()),
+            miss_fanouts: Mutex::new(MissFanouts::default()),
             refill_eviction_barrier: Arc::new(tokio::sync::RwLock::new(())),
         }))
     }
@@ -674,6 +691,44 @@ impl CacheEntry {
         for w in wakers {
             w.wake();
         }
+    }
+
+    /// Unregister an uncached miss fanout if `block_id` still refers to
+    /// `round`. Any removed `SharedBlockRead` is dropped after releasing the
+    /// lock so dropping its inner fetch future cannot re-enter `miss_fanouts`.
+    pub(crate) fn remove_miss_fanout(&self, block_id: u64, round: u64) {
+        let _removed = {
+            let mut fanouts = self.miss_fanouts.lock();
+            match fanouts.inflight.entry(block_id) {
+                std::collections::hash_map::Entry::Occupied(slot) if slot.get().round == round => {
+                    Some(slot.remove())
+                }
+                _ => None,
+            }
+        };
+    }
+
+    /// Decrement the live waiter count for `(block_id, round)` and unregister
+    /// the entry once no waiters remain. Any removed `SharedBlockRead` is
+    /// dropped after releasing the lock to avoid re-entrant locking.
+    pub(crate) fn release_miss_fanout_waiter(&self, block_id: u64, round: u64) {
+        let _removed = {
+            let mut fanouts = self.miss_fanouts.lock();
+            match fanouts.inflight.entry(block_id) {
+                std::collections::hash_map::Entry::Occupied(mut slot)
+                    if slot.get().round == round =>
+                {
+                    let fanout = slot.get_mut();
+                    fanout.waiters = fanout.waiters.saturating_sub(1);
+                    if fanout.waiters == 0 {
+                        Some(slot.remove())
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            }
+        };
     }
 
     // -----------------------------------------------------------------------
