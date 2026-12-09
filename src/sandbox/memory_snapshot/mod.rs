@@ -1,5 +1,7 @@
 //! Backend-neutral memory layer construction and paused memory state.
 
+mod capture;
+
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -21,7 +23,34 @@ use overlaybd::virtual_file::VirtualFile;
 use tracing::warn;
 use uuid::Uuid;
 
+pub(crate) use capture::{
+    advance_runtime_memory_baseline, capture_memory_snapshot, save_paused_memory,
+    DeferredMemoryLayerReclaim, MemoryCaptureMode,
+};
+
 pub(crate) const OVERLAYBD_ALIGNMENT: u64 = 512;
+
+/// Guest RAM a VMM reports as written, in the layout of the contiguous memory
+/// image that snapshots store.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct DirtyMemoryRanges {
+    /// Page size used to interpret dirty bits.
+    pub page_size: u64,
+    /// Total byte size of the contiguous memory image.
+    pub memory_size: u64,
+    pub ranges: Vec<DirtyMemoryRange>,
+}
+
+/// A contiguous dirty range of guest RAM.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct DirtyMemoryRange {
+    /// Address of the range in the VMM process's virtual memory.
+    pub base_host_virt_addr: u64,
+    /// Byte offset of the range in the memory image; not a guest physical address.
+    pub image_offset: u64,
+    /// Range length in bytes.
+    pub length: u64,
+}
 
 /// Commit a resumed memory upper while retaining the current base until preparation succeeds.
 pub(crate) async fn commit_memory_upper(

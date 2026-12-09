@@ -1,9 +1,11 @@
 mod access;
 mod backend;
+mod config;
 pub(crate) mod custom_extension;
 mod envd;
 mod extra_drive;
 mod firecracker;
+mod guest_metadata;
 mod guest_volumes;
 pub(crate) mod logs;
 mod memory_snapshot;
@@ -13,6 +15,8 @@ pub(crate) mod mock;
 mod network;
 mod overlaybd_snapshot;
 mod process;
+mod process_vm_reader;
+mod resources;
 mod runtime_versions;
 mod tools_image;
 mod ublk;
@@ -38,12 +42,14 @@ pub use backend::{
     SandboxCaptureResult, SandboxExecutor, SandboxForkResult, SandboxForkSpec, SandboxForkSpecs,
     SandboxRuntimeInfo,
 };
+pub use config::SandboxCommonConfig;
 pub use envd::EnvdApi;
 pub use firecracker::{
     FirecrackerCommonConfig, FirecrackerPausedState, FirecrackerPool, FirecrackerRuntimePolicy,
     FirecrackerSandbox, FirecrackerSandboxConfig, FirecrackerSandboxFactory,
     FirecrackerSnapshotConfig,
 };
+pub use guest_metadata::GuestMetadata;
 pub use logs::SandboxLogEntry;
 pub use metrics::SandboxMetric;
 pub(crate) use network::{prepare_runtime as prepare_network_runtime, NetworkManager};

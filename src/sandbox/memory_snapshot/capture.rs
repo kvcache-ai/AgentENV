@@ -1,20 +1,19 @@
 //! Save paused memory and capture independent OverlayBD memory snapshots.
-use super::process_vm_reader::ProcessVmReader;
+use super::{
+    commit_memory_upper, prepare_sparse_memory_upper, remove_replaced_memory_layers,
+    write_virtual_file_memory_layer, DirtyMemoryRanges, OVERLAYBD_ALIGNMENT,
+};
 use crate::cfg::SnapshotPublishCompressionConfig;
 use crate::layer::{LayerChain, LayerSource};
-use crate::sandbox::memory_snapshot::{
-    commit_memory_upper, prepare_sparse_memory_upper, remove_replaced_memory_layers,
-    write_virtual_file_memory_layer, OVERLAYBD_ALIGNMENT,
-};
 use crate::sandbox::overlaybd_snapshot::{
     record_sealed_upper_size, rewrite_lowers_with_prefix, rewrite_lowers_with_runtime_roots,
     runtime_owned_roots_for_live_config, write_image_config,
 };
+use crate::sandbox::process_vm_reader::ProcessVmReader;
 use crate::sandbox::{SandboxCaptureError, SandboxCaptureResult};
 use crate::snapshot::SnapshotImageArtifacts;
 use crate::snapshot::SnapshotPlacement;
 use anyhow::{ensure, Context, Result};
-use firecracker_client::models::DirtyMemoryRanges;
 use nix::unistd::Pid;
 use overlaybd::backend::local::LocalFile;
 use overlaybd::config::{load_image_config, OverlaybdCompactOutput, UpperConfig, UpperMode};
@@ -26,10 +25,10 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tempfile::NamedTempFile;
 
-const FIRECRACKER_DIRTY_PAGE_SIZE: u64 = 4096;
+const DIRTY_PAGE_SIZE: u64 = 4096;
 const SPARSE_MEMORY_WRITE_CHUNK_SIZE: usize = 4 * 1024 * 1024;
 
-pub(super) async fn save_paused_memory(
+pub(crate) async fn save_paused_memory(
     pid: Pid,
     dirty: &DirtyMemoryRanges,
     base_image_config_path: Option<&Path>,
@@ -52,7 +51,7 @@ pub(super) async fn save_paused_memory(
         tokio::fs::create_dir_all(upper.parent().unwrap())
             .await
             .context("prepare memory upper")?;
-        prepare_sparse_memory_upper(&upper, dirty.memory_size as u64)?;
+        prepare_sparse_memory_upper(&upper, dirty.memory_size)?;
         // This new file is not backing the running VM.
         write_dirty_memory_to_sparse_upper(pid, dirty, &upper)
             .await
@@ -92,7 +91,7 @@ pub(super) async fn save_paused_memory(
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum MemoryCaptureMode {
+pub(crate) enum MemoryCaptureMode {
     /// Ephemeral fork or default Local snapshot: minimize VM pause time with
     /// double-buffered sparse writes (no compression or digest).
     Sparse,
@@ -106,7 +105,7 @@ pub(super) enum MemoryCaptureMode {
 }
 
 impl MemoryCaptureMode {
-    pub(super) fn for_snapshot(
+    pub(crate) fn for_snapshot(
         placement: SnapshotPlacement,
         compression: &SnapshotPublishCompressionConfig,
     ) -> Self {
@@ -127,14 +126,14 @@ fn canonical_or_owned(path: &Path) -> PathBuf {
 /// Replaced runtime memory layers whose filesystem unlink can run after the
 /// parent VM resumes rather than inside the `pause -> resume` critical section.
 #[derive(Debug, Clone)]
-pub(super) struct DeferredMemoryLayerReclaim {
-    pub(super) anchor_config_path: PathBuf,
-    pub(super) previous: Vec<PathBuf>,
-    pub(super) retained: LayerChain,
+pub(crate) struct DeferredMemoryLayerReclaim {
+    pub(crate) anchor_config_path: PathBuf,
+    pub(crate) previous: Vec<PathBuf>,
+    pub(crate) retained: LayerChain,
 }
 
 impl DeferredMemoryLayerReclaim {
-    pub(super) async fn execute(self) {
+    pub(crate) async fn execute(self) {
         remove_replaced_memory_layers(&self.anchor_config_path, &self.previous, &self.retained)
             .await;
     }
@@ -233,7 +232,7 @@ fn sync_runtime_memory_config(
 /// cancellation before `staging.keep()` drops the `TempDir`, leaving the prior
 /// baseline intact.
 #[allow(clippy::too_many_arguments)]
-pub(super) async fn advance_runtime_memory_baseline(
+pub(crate) async fn advance_runtime_memory_baseline(
     runtime_dir: &Path,
     live_config_path: Option<&Path>,
     snapshot_dir: &Path,
@@ -327,7 +326,7 @@ pub(super) async fn advance_runtime_memory_baseline(
 /// so the caller can invoke [`advance_runtime_memory_baseline`] only after the
 /// entire snapshot (disks and manifest finalization) succeeds.
 #[allow(clippy::too_many_arguments)]
-pub(super) async fn capture_memory_snapshot(
+pub(crate) async fn capture_memory_snapshot(
     pid: Pid,
     dirty: &DirtyMemoryRanges,
     base_image_config_path: Option<&Path>,
@@ -454,7 +453,7 @@ pub(super) async fn capture_memory_snapshot(
         let directory = snapshot_dir.join("mem_overlaybd");
         tokio::fs::create_dir_all(&directory).await?;
         let path = directory.join("overlaybd.commit");
-        prepare_sparse_memory_upper(&path, dirty.memory_size as u64)?;
+        prepare_sparse_memory_upper(&path, dirty.memory_size)?;
         write_dirty_memory_to_sparse_upper(pid, dirty, &path)
             .await
             .map_err(|error| SandboxCaptureError::recoverable(error.into()))?;
@@ -491,7 +490,7 @@ pub(super) async fn capture_memory_snapshot(
         prepare_for_publication,
     )
     .await?;
-    let virtual_size = checked_i64_to_u64(dirty.memory_size, "memory_size")?;
+    let virtual_size = dirty.memory_size;
     if let Some(delta) = delta_path {
         record_sealed_upper_size("memory", &delta, compacted).await;
     }
@@ -505,42 +504,37 @@ pub(super) async fn capture_memory_snapshot(
     ))
 }
 
-fn checked_i64_to_u64(value: i64, field: &str) -> Result<u64> {
-    u64::try_from(value).with_context(|| format!("{field} must be non-negative, got {value}"))
-}
-
 fn dirty_ranges_to_segment_mappings(
     dirty_ranges: &DirtyMemoryRanges,
 ) -> Result<(Vec<SegmentMapping>, u64)> {
     ensure!(
-        dirty_ranges.page_size == FIRECRACKER_DIRTY_PAGE_SIZE as i32,
-        "dirty memory page_size must be {FIRECRACKER_DIRTY_PAGE_SIZE}, got {}",
+        dirty_ranges.page_size == DIRTY_PAGE_SIZE,
+        "dirty memory page_size must be {DIRTY_PAGE_SIZE}, got {}",
         dirty_ranges.page_size
     );
-    let memory_size = checked_i64_to_u64(dirty_ranges.memory_size, "memory_size")?;
+    let memory_size = dirty_ranges.memory_size;
     ensure!(
-        memory_size % FIRECRACKER_DIRTY_PAGE_SIZE == 0,
-        "dirty memory_size {memory_size} is not {FIRECRACKER_DIRTY_PAGE_SIZE}-byte aligned"
+        memory_size.is_multiple_of(DIRTY_PAGE_SIZE),
+        "dirty memory_size {memory_size} is not {DIRTY_PAGE_SIZE}-byte aligned"
     );
 
     let mut mappings = Vec::new();
     for range in &dirty_ranges.ranges {
-        let mut base_host_virt_addr =
-            checked_i64_to_u64(range.base_host_virt_addr, "base_host_virt_addr")?;
-        let mut image_offset = checked_i64_to_u64(range.image_offset, "image_offset")?;
-        let length = checked_i64_to_u64(range.length, "length")?;
+        let mut base_host_virt_addr = range.base_host_virt_addr;
+        let mut image_offset = range.image_offset;
+        let length = range.length;
         ensure!(length > 0, "dirty memory range length must be positive");
         ensure!(
-            base_host_virt_addr % FIRECRACKER_DIRTY_PAGE_SIZE == 0,
-            "dirty range base_host_virt_addr {base_host_virt_addr:#x} is not {FIRECRACKER_DIRTY_PAGE_SIZE}-byte aligned"
+            base_host_virt_addr % DIRTY_PAGE_SIZE == 0,
+            "dirty range base_host_virt_addr {base_host_virt_addr:#x} is not {DIRTY_PAGE_SIZE}-byte aligned"
         );
         ensure!(
-            image_offset % FIRECRACKER_DIRTY_PAGE_SIZE == 0,
-            "dirty range image_offset {image_offset} is not {FIRECRACKER_DIRTY_PAGE_SIZE}-byte aligned"
+            image_offset % DIRTY_PAGE_SIZE == 0,
+            "dirty range image_offset {image_offset} is not {DIRTY_PAGE_SIZE}-byte aligned"
         );
         ensure!(
-            length % FIRECRACKER_DIRTY_PAGE_SIZE == 0,
-            "dirty range length {length} is not {FIRECRACKER_DIRTY_PAGE_SIZE}-byte aligned"
+            length % DIRTY_PAGE_SIZE == 0,
+            "dirty range length {length} is not {DIRTY_PAGE_SIZE}-byte aligned"
         );
         ensure!(
             image_offset
@@ -569,7 +563,7 @@ fn dirty_ranges_to_segment_mappings(
 
     mappings.sort_unstable();
     // `offset` and `length` describe destination memory-image sectors, while
-    // `moffset` carries the source Firecracker HVA in sector units. This check
+    // `moffset` carries the source VMM HVA in sector units. This check
     // intentionally rejects overlapping destination ranges, not overlapping
     // source virtual addresses.
     for pair in mappings.windows(2) {
@@ -589,9 +583,9 @@ fn dirty_ranges_to_segment_mappings(
     Ok((mappings, memory_size))
 }
 
-/// Write dirty Firecracker memory ranges into a sealed OverlayBD layer.
+/// Write dirty guest memory ranges into a sealed OverlayBD layer.
 async fn write_dirty_memory_layer(
-    firecracker_pid: Pid,
+    vmm_pid: Pid,
     dirty_ranges: &DirtyMemoryRanges,
     output_dir: &Path,
     mode: OverlaybdCompactOutput,
@@ -602,7 +596,7 @@ async fn write_dirty_memory_layer(
         return Ok(None);
     }
 
-    let source_file: Arc<dyn VirtualFile> = Arc::new(ProcessVmReader::new(firecracker_pid));
+    let source_file: Arc<dyn VirtualFile> = Arc::new(ProcessVmReader::new(vmm_pid));
     write_virtual_file_memory_layer(
         &[source_file],
         &mappings,
@@ -652,22 +646,22 @@ async fn write_memory_batch(
 /// blocking worker while the current batch is written. Both finish before an
 /// error returns, so the caller can safely clean up a failed pause.
 async fn write_dirty_memory_to_sparse_upper(
-    firecracker_pid: Pid,
+    vmm_pid: Pid,
     dirty_ranges: &DirtyMemoryRanges,
     upper_path: &Path,
 ) -> SandboxCaptureResult<()> {
     let buffer_size = dirty_ranges
         .ranges
         .iter()
-        .map(|range| range.length as u64)
+        .map(|range| range.length)
         .sum::<u64>()
         .min(SPARSE_MEMORY_WRITE_CHUNK_SIZE as u64) as usize;
     let sparse_ranges: Vec<Segment> = dirty_ranges
         .ranges
         .iter()
         .flat_map(|range| {
-            let mut offset = range.image_offset as u64 / OVERLAYBD_ALIGNMENT;
-            let mut remaining = range.length as u64 / OVERLAYBD_ALIGNMENT;
+            let mut offset = range.image_offset / OVERLAYBD_ALIGNMENT;
+            let mut remaining = range.length / OVERLAYBD_ALIGNMENT;
             std::iter::from_fn(move || {
                 if remaining == 0 {
                     return None;
@@ -688,8 +682,8 @@ async fn write_dirty_memory_to_sparse_upper(
             (0..len)
                 .step_by(SPARSE_MEMORY_WRITE_CHUNK_SIZE)
                 .map(move |offset| MemoryCopyRange {
-                    host_address: range.base_host_virt_addr as u64 + offset as u64,
-                    file_offset: range.image_offset as u64 + offset as u64,
+                    host_address: range.base_host_virt_addr + offset as u64,
+                    file_offset: range.image_offset + offset as u64,
                     len: (len - offset).min(SPARSE_MEMORY_WRITE_CHUNK_SIZE),
                 })
         })
@@ -715,9 +709,9 @@ async fn write_dirty_memory_to_sparse_upper(
     let file = LocalFile::open_rw(upper_path, false)
         .with_context(|| format!("open sparse memory upper {}", upper_path.display()))
         .map_err(SandboxCaptureError::recoverable)?;
-    if buffer_size == FIRECRACKER_DIRTY_PAGE_SIZE as usize {
+    if buffer_size == DIRTY_PAGE_SIZE as usize {
         let mut buffer = vec![0; buffer_size];
-        ProcessVmReader::new(firecracker_pid)
+        ProcessVmReader::new(vmm_pid)
             .read_exact_remote(first[0].host_address, &mut buffer)
             .map_err(SandboxCaptureError::recoverable)?;
         write_memory_batch(&file, &first, &buffer)
@@ -733,7 +727,7 @@ async fn write_dirty_memory_to_sparse_upper(
             if buffer.is_empty() {
                 buffer = vec![0; buffer_size];
             }
-            let reader = ProcessVmReader::new(firecracker_pid);
+            let reader = ProcessVmReader::new(vmm_pid);
             let len = batch.iter().map(|range| range.len).sum::<usize>();
             let contiguous_source = batch
                 .windows(2)
@@ -782,9 +776,9 @@ async fn write_dirty_memory_to_sparse_upper(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sandbox::memory_snapshot::DirtyMemoryRange;
     use async_trait::async_trait;
     use bytes::Bytes;
-    use firecracker_client::models::DirtyMemoryRange;
     use overlaybd::backend::switch::new_switch_file;
     use overlaybd::config::CompressionAlgorithm;
     use overlaybd::index_file::open_file_ro;
@@ -871,14 +865,14 @@ mod tests {
 
     #[test]
     fn dirty_ranges_to_segment_mappings_splits_large_ranges() {
-        let first_chunk = Segment::MAX_LENGTH as i64 * OVERLAYBD_ALIGNMENT as i64;
+        let first_chunk = Segment::MAX_LENGTH as u64 * OVERLAYBD_ALIGNMENT;
         let dirty_ranges = DirtyMemoryRanges {
             page_size: 4096,
-            memory_size: first_chunk + OVERLAYBD_ALIGNMENT as i64,
+            memory_size: first_chunk + OVERLAYBD_ALIGNMENT,
             ranges: vec![DirtyMemoryRange {
                 base_host_virt_addr: 0x1000_0000,
                 image_offset: 0,
-                length: first_chunk + OVERLAYBD_ALIGNMENT as i64,
+                length: first_chunk + OVERLAYBD_ALIGNMENT,
             }],
         };
 
@@ -902,7 +896,7 @@ mod tests {
     fn dirty_ranges_to_segment_mappings_rejects_non_4k_page_size() {
         let dirty_ranges = DirtyMemoryRanges {
             page_size: 2048,
-            memory_size: FIRECRACKER_DIRTY_PAGE_SIZE as i64,
+            memory_size: DIRTY_PAGE_SIZE,
             ranges: Vec::new(),
         };
 
@@ -917,12 +911,12 @@ mod tests {
     #[test]
     fn dirty_ranges_to_segment_mappings_rejects_non_page_aligned_range() {
         let dirty_ranges = DirtyMemoryRanges {
-            page_size: FIRECRACKER_DIRTY_PAGE_SIZE as i32,
-            memory_size: FIRECRACKER_DIRTY_PAGE_SIZE as i64,
+            page_size: DIRTY_PAGE_SIZE,
+            memory_size: DIRTY_PAGE_SIZE,
             ranges: vec![DirtyMemoryRange {
                 base_host_virt_addr: 0x1000_0000,
                 image_offset: 0,
-                length: OVERLAYBD_ALIGNMENT as i64,
+                length: OVERLAYBD_ALIGNMENT,
             }],
         };
 
@@ -937,18 +931,18 @@ mod tests {
     #[test]
     fn dirty_ranges_to_segment_mappings_rejects_overlaps() {
         let dirty_ranges = DirtyMemoryRanges {
-            page_size: FIRECRACKER_DIRTY_PAGE_SIZE as i32,
-            memory_size: (FIRECRACKER_DIRTY_PAGE_SIZE * 3) as i64,
+            page_size: DIRTY_PAGE_SIZE,
+            memory_size: (DIRTY_PAGE_SIZE * 3),
             ranges: vec![
                 DirtyMemoryRange {
                     base_host_virt_addr: 0x1000_0000,
                     image_offset: 0,
-                    length: (FIRECRACKER_DIRTY_PAGE_SIZE * 2) as i64,
+                    length: (DIRTY_PAGE_SIZE * 2),
                 },
                 DirtyMemoryRange {
                     base_host_virt_addr: 0x2000_0000,
-                    image_offset: FIRECRACKER_DIRTY_PAGE_SIZE as i64,
-                    length: FIRECRACKER_DIRTY_PAGE_SIZE as i64,
+                    image_offset: DIRTY_PAGE_SIZE,
+                    length: DIRTY_PAGE_SIZE,
                 },
             ],
         };
@@ -972,10 +966,10 @@ mod tests {
         let source = &mut backing[alignment..alignment + size];
         let mut ranges = DirtyMemoryRanges {
             page_size: 4096,
-            memory_size: (size + 4096) as i64,
+            memory_size: (size + 4096) as u64,
             ranges: vec![DirtyMemoryRange {
                 base_host_virt_addr: 0,
-                image_offset: size as i64,
+                image_offset: size as u64,
                 length: 4096,
             }],
         };
@@ -986,9 +980,9 @@ mod tests {
         ranges.ranges.insert(
             0,
             DirtyMemoryRange {
-                base_host_virt_addr: source.as_ptr() as i64,
+                base_host_virt_addr: source.as_ptr() as u64,
                 image_offset: 0,
-                length: size as i64,
+                length: size as u64,
             },
         );
         let error = write_dirty_memory_to_sparse_upper(Pid::this(), &ranges, &path)
@@ -1012,17 +1006,17 @@ mod tests {
         source[2 * mib..].fill(0xA7);
         let ranges = DirtyMemoryRanges {
             page_size: 4096,
-            memory_size: 32 * mib as i64,
+            memory_size: 32 * mib as u64,
             ranges: vec![
                 DirtyMemoryRange {
-                    base_host_virt_addr: source.as_ptr() as i64,
+                    base_host_virt_addr: source.as_ptr() as u64,
                     image_offset: 0,
-                    length: (2 * mib) as i64,
+                    length: (2 * mib) as u64,
                 },
                 DirtyMemoryRange {
-                    base_host_virt_addr: source[2 * mib..].as_ptr() as i64,
-                    image_offset: (8 * mib) as i64,
-                    length: (8 * mib + 4096) as i64,
+                    base_host_virt_addr: source[2 * mib..].as_ptr() as u64,
+                    image_offset: (8 * mib) as u64,
+                    length: (8 * mib + 4096) as u64,
                 },
             ],
         };
@@ -1043,7 +1037,7 @@ mod tests {
         source[..4096].fill(0x33);
         let overwrite = DirtyMemoryRanges {
             ranges: vec![DirtyMemoryRange {
-                base_host_virt_addr: source.as_ptr() as i64,
+                base_host_virt_addr: source.as_ptr() as u64,
                 image_offset: 0,
                 length: 4096,
             }],
@@ -1087,7 +1081,7 @@ mod tests {
             page_size: 4096,
             memory_size: 8192,
             ranges: vec![DirtyMemoryRange {
-                base_host_virt_addr: page.as_ptr() as i64,
+                base_host_virt_addr: page.as_ptr() as u64,
                 image_offset: 0,
                 length: 4096,
             }],
@@ -1454,12 +1448,12 @@ mod tests {
             self.buf[self.offset..self.offset + 4096].fill(byte);
         }
 
-        fn ptr(&self) -> i64 {
-            self.buf[self.offset..].as_ptr() as i64
+        fn ptr(&self) -> u64 {
+            self.buf[self.offset..].as_ptr() as u64
         }
     }
 
-    fn dirty_page(memory_size: i64, page: &AlignedPage, image_offset: i64) -> DirtyMemoryRanges {
+    fn dirty_page(memory_size: u64, page: &AlignedPage, image_offset: u64) -> DirtyMemoryRanges {
         DirtyMemoryRanges {
             page_size: 4096,
             memory_size,

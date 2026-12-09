@@ -91,7 +91,7 @@ impl SandboxBackendFactory for FirecrackerSandboxFactory {
             FirecrackerSandboxConfig::from_global_config_with_user_image(user_image_config)?;
         config.vcpu_count = build_spec.resources.cpu_count;
         config.mem_size_mib = build_spec.resources.memory_mib;
-        config.common.rootfs_virtual_size = if build_spec.resources.disk_size_mib == 0 {
+        config.common.sandbox.rootfs_virtual_size = if build_spec.resources.disk_size_mib == 0 {
             None
         } else {
             Some(
@@ -100,7 +100,7 @@ impl SandboxBackendFactory for FirecrackerSandboxFactory {
                     .context("requested rootfs size overflows bytes")?,
             )
         };
-        config.common.extra_drives = build_spec.extra_drives;
+        config.common.sandbox.extra_drives = build_spec.extra_drives;
         let allowed_extra_boot_args_prefixes = ConfigManager::global_config()
             .firecracker
             .allowed_extra_boot_args_prefixes
@@ -119,10 +119,10 @@ impl SandboxBackendFactory for FirecrackerSandboxFactory {
             .cpu_config_arc
             .as_ref()
             .and_then(|arc| arc.read().unwrap().clone());
-        config.common.env_vars = (!build_spec.context.env_vars.is_empty())
+        config.common.sandbox.env_vars = (!build_spec.context.env_vars.is_empty())
             .then_some(build_spec.context.env_vars.clone());
-        config.common.default_workdir = Some(build_spec.context.workdir.clone());
-        config.common.default_user = build_spec.context.user.clone();
+        config.common.sandbox.default_workdir = Some(build_spec.context.workdir.clone());
+        config.common.sandbox.default_user = build_spec.context.user.clone();
         let config = config.apply_launch_config(&launch_config);
         let sandbox =
             FirecrackerSandbox::new(config, launch_config.sandbox_id, Some(storage_root))?;

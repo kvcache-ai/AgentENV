@@ -5,7 +5,6 @@ use std::sync::Arc;
 use anyhow::{bail, Context, Result};
 use async_trait::async_trait;
 use firecracker_client::models::drive::IoEngine;
-use firecracker_client::models::DirtyMemoryRanges;
 use futures::stream::{self, StreamExt};
 use nix::libc;
 use nix::unistd::Pid;
@@ -18,21 +17,17 @@ use super::clear_policy::ClearPolicy;
 use super::config::{
     create_firecracker_work_dir, logging_enabled, FirecrackerCommonConfig,
     FirecrackerRuntimePolicy, FirecrackerSandboxConfig, FirecrackerSnapshotConfig,
-    MAX_EXTRA_DRIVES,
 };
 use super::instance::ClearDirtyMemoryOutcome;
-use super::memory_snapshot::{
-    advance_runtime_memory_baseline, capture_memory_snapshot, save_paused_memory,
-    DeferredMemoryLayerReclaim, MemoryCaptureMode,
-};
-use super::mmds::MmdsMetadata;
 use super::pool::{warm_stdio_paths, FirecrackerPool};
-use super::resources::SandboxResources;
 use super::FirecrackerInstance;
+use crate::sandbox::config::MAX_EXTRA_DRIVES;
 use crate::sandbox::custom_extension::{
     CustomExtensionClient, CustomExtensionHookGuard, CustomExtensionParams,
 };
-use crate::sandbox::overlaybd_snapshot::capture_disk_snapshot;
+use crate::sandbox::overlaybd_snapshot::{
+    canonicalized_runtime_owned_roots, capture_disk_snapshot,
+};
 use crate::snapshot::{
     SnapshotAttachedDriveArtifacts, SnapshotRuntimeManifest, FIRECRACKER_BACKEND,
 };
@@ -48,12 +43,17 @@ use crate::sandbox::backend::{
 use crate::sandbox::envd::EnvdInstance;
 use crate::sandbox::extra_drive::{prepare_extra_drives, DriveMount, ExtraDrivePrepareMode};
 use crate::sandbox::guest_volumes;
+use crate::sandbox::memory_snapshot::{
+    advance_runtime_memory_baseline, capture_memory_snapshot, save_paused_memory,
+    DeferredMemoryLayerReclaim, DirtyMemoryRanges, MemoryCaptureMode,
+};
 use crate::sandbox::network::{NetworkManager, SandboxNetworkPolicy, SlotLease};
 use crate::sandbox::process::Executor;
+use crate::sandbox::resources::SandboxResources;
 use crate::sandbox::ublk::{
     OverlaybdConfig, OverlaybdRuntimeHandle, PackRecordingWindow, UblkCreateSpec, UblkDeviceManager,
 };
-use crate::sandbox::SandboxLaunchConfig;
+use crate::sandbox::{GuestMetadata, SandboxLaunchConfig};
 use crate::snapshot::SnapshotPlacement;
 use crate::snapshot::{create_snapshot_dir, finish_snapshot};
 use crate::snapshot::{SnapshotHandle, SnapshotId, SnapshotRecord, StartupRecording};
@@ -171,29 +171,6 @@ fn volume_drive_slot_id(index: usize) -> String {
     format!("{VOLUME_DRIVE_SLOT_PREFIX}{index}")
 }
 
-fn canonicalize_runtime_root(root: PathBuf) -> PathBuf {
-    // Resolve existing symlinked ancestors before the first sandbox creates
-    // the configured state root.
-    for ancestor in root.ancestors() {
-        if let Ok(resolved) = fs::canonicalize(ancestor) {
-            return resolved.join(root.strip_prefix(ancestor).expect("root ancestor"));
-        }
-    }
-    root
-}
-
-fn canonicalized_runtime_owned_roots() -> &'static [PathBuf] {
-    static RUNTIME_OWNED_ROOTS: std::sync::OnceLock<Vec<PathBuf>> = std::sync::OnceLock::new();
-    RUNTIME_OWNED_ROOTS
-        .get_or_init(|| {
-            let config = ConfigManager::global_config();
-            vec![canonicalize_runtime_root(
-                config.orchestrator.persisted_sandbox_store_path.clone(),
-            )]
-        })
-        .as_slice()
-}
-
 // ── FirecrackerSandbox ───────────────────────────────────────────────────────
 
 /// Tracks whether a paused sandbox has dirty memory awaiting CLEAR before
@@ -270,7 +247,7 @@ impl FirecrackerPausedState {
 
 impl PausedSandboxState for FirecrackerPausedState {
     fn control_plane_port(&self) -> Option<u16> {
-        let port = self.snapshot_config.common.control_plane_port;
+        let port = self.snapshot_config.common.sandbox.control_plane_port;
         (port != 0).then_some(port)
     }
 
@@ -307,16 +284,18 @@ fn snapshot_config_for_fork(
             .ok_or_else(|| anyhow::anyhow!("missing fork replacement drive {replacement_id}"))?;
         let index = snapshot
             .common
+            .sandbox
             .extra_drives
             .iter()
             .position(|drive| drive.drive_id() == drive_id)
             .ok_or_else(|| anyhow::anyhow!("fork source drive {drive_id} does not exist"))?;
-        snapshot.common.extra_drives[index] = replacement.clone();
+        snapshot.common.sandbox.extra_drives[index] = replacement.clone();
     }
     for drive in &child.extra_drives {
         anyhow::ensure!(
             snapshot
                 .common
+                .sandbox
                 .extra_drives
                 .iter()
                 .any(|existing| existing.drive_id() == drive.drive_id()),
@@ -396,8 +375,8 @@ impl SandboxBackend for FirecrackerSandbox {
             .capture_snapshot_with_mode(SnapshotId::generate(), MemoryCaptureMode::Sparse)
             .await?;
         let mut common = self.launch.common().clone();
-        common.network_policy = self.current_network_policy.clone();
-        common.custom_extension_params = self.current_custom_extension_params.clone();
+        common.sandbox.network_policy = self.current_network_policy.clone();
+        common.sandbox.custom_extension_params = self.current_custom_extension_params.clone();
         let snapshot_config =
             Self::snapshot_config_from_manifest(snapshot.runtime_manifest(), common);
 
@@ -413,6 +392,7 @@ impl SandboxBackend for FirecrackerSandbox {
                 if child.replace_drive_ids.iter().any(|(drive_id, _)| {
                     snapshot_config
                         .common
+                        .sandbox
                         .extra_drives
                         .iter()
                         .take(physical_count)
@@ -470,6 +450,7 @@ impl SandboxBackend for FirecrackerSandbox {
             let mounts = self
                 .launch
                 .common()
+                .sandbox
                 .extra_drives
                 .iter()
                 .filter(|drive| !drive.read_only() && drive.snapshot_output_dir().is_some())
@@ -633,7 +614,7 @@ impl FirecrackerSandbox {
         storage_root: Option<&Path>,
     ) -> Result<Self> {
         let (mut physical_drives, mut volume_drives): (Vec<_>, Vec<_>) =
-            std::mem::take(&mut config.common.extra_drives)
+            std::mem::take(&mut config.common.sandbox.extra_drives)
                 .into_iter()
                 .partition(|drive| !drive.uses_reserved_slot());
         // Committed slot drives must take the first slots, before volumes.
@@ -650,9 +631,10 @@ impl FirecrackerSandbox {
             config.common.volume_drive_slots
         );
         physical_drives.extend(volume_drives);
-        config.common.extra_drives = physical_drives;
+        config.common.sandbox.extra_drives = physical_drives;
         let initial_guest_drive_mounts = config
             .common
+            .sandbox
             .extra_drives
             .iter()
             .cloned()
@@ -662,7 +644,7 @@ impl FirecrackerSandbox {
         debug!(
             firecracker_binary = %config.common.firecracker_binary.display(),
             kernel_image = %config.kernel_image.display(),
-            tools_drive_version = %config.common.tools_drive_version,
+            tools_drive_version = %config.common.sandbox.tools_drive_version,
             "creating fresh firecracker sandbox"
         );
         let mut sandbox = Self::build(id, LaunchMode::Fresh(config), storage_root)?;
@@ -683,7 +665,7 @@ impl FirecrackerSandbox {
         Self::from_snapshot_config_with_override(
             snapshot.clone(),
             id,
-            snapshot.common.envd_access_token.clone(),
+            snapshot.common.sandbox.envd_access_token.clone(),
             storage_root,
         )
     }
@@ -692,31 +674,7 @@ impl FirecrackerSandbox {
         manifest: &SnapshotRuntimeManifest,
         mut common: FirecrackerCommonConfig,
     ) -> FirecrackerSnapshotConfig {
-        let config = ConfigManager::global_config();
-        let rootfs = OverlaybdConfig {
-            layers: Some(manifest.rootfs.layers.clone()),
-            image_config_path: manifest.rootfs.image_config_path.clone(),
-            read_only: common
-                .rootfs_image_config
-                .as_ref()
-                .map_or(config.ublk.overlaybd.read_only, |image| image.read_only),
-            runtime_upper_mode: common
-                .rootfs_image_config
-                .as_ref()
-                .map_or(config.ublk.overlaybd.runtime_upper_mode, |image| {
-                    image.runtime_upper_mode
-                }),
-        };
-        let volume_drives = common
-            .extra_drives
-            .iter()
-            .filter(|drive| drive.is_volume())
-            .cloned()
-            .collect::<Vec<_>>();
-        common.rootfs_image_config = Some(rootfs);
-        common.rootfs_virtual_size = Some(manifest.rootfs.virtual_size);
-        common.extra_drives = manifest.extra_drives();
-        common.extra_drives.extend(volume_drives);
+        common.sandbox.apply_snapshot_manifest(manifest);
         common.physical_extra_drive_count = manifest.physical_extra_drive_count;
         common.volume_drive_slots = manifest.volume_drive_slots;
         FirecrackerSnapshotConfig {
@@ -741,7 +699,7 @@ impl FirecrackerSandbox {
         storage_root: Option<&Path>,
     ) -> Result<Self> {
         let config = Self::snapshot_config_from_manifest(snapshot.runtime_manifest(), common);
-        let token = config.common.envd_access_token.clone();
+        let token = config.common.sandbox.envd_access_token.clone();
         let mut sandbox =
             Self::from_snapshot_config_with_override(config, id, token, storage_root)?;
         sandbox.resources.source_snapshot = Some(snapshot);
@@ -765,37 +723,33 @@ impl FirecrackerSandbox {
     ) -> Result<Self> {
         if snapshot.common.volume_drive_slots == 0 {
             // Legacy snapshots contain every configured extra drive directly.
-            snapshot.common.physical_extra_drive_count = snapshot.common.extra_drives.len();
+            snapshot.common.physical_extra_drive_count = snapshot.common.sandbox.extra_drives.len();
         }
         anyhow::ensure!(
-            snapshot.common.physical_extra_drive_count <= snapshot.common.extra_drives.len(),
+            snapshot.common.physical_extra_drive_count
+                <= snapshot.common.sandbox.extra_drives.len(),
             "snapshot records {} physical extra drives but only {} logical drives",
             snapshot.common.physical_extra_drive_count,
-            snapshot.common.extra_drives.len()
+            snapshot.common.sandbox.extra_drives.len()
         );
         anyhow::ensure!(
-            snapshot.common.extra_drives.len() - snapshot.common.physical_extra_drive_count
+            snapshot.common.sandbox.extra_drives.len() - snapshot.common.physical_extra_drive_count
                 <= snapshot.common.volume_drive_slots,
             "snapshot has {} launch-time volume drives but only {} reserved drive slots",
-            snapshot.common.extra_drives.len() - snapshot.common.physical_extra_drive_count,
+            snapshot.common.sandbox.extra_drives.len() - snapshot.common.physical_extra_drive_count,
             snapshot.common.volume_drive_slots
         );
         // Runtime identity and auth override their values in the source snapshot.
-        snapshot.common.envd_access_token = envd_access_token;
-        let FirecrackerCommonConfig {
-            mmds_metadata,
-            envd_access_token,
-            ..
-        } = &mut snapshot.common;
-        let metadata = mmds_metadata.get_or_insert_with(|| MmdsMetadata::new(id, "unknown"));
-        metadata.sandbox_id = id.to_string();
-        metadata.set_access_token(envd_access_token.as_ref());
+        snapshot
+            .common
+            .sandbox
+            .set_runtime_identity(id, envd_access_token);
 
         debug!(
             vm_state_path = %snapshot.vm_state_path.display(),
             mem_image_config_path = %snapshot.mem_overlaybd_config.image_config_path.display(),
-            rootfs_path = ?snapshot.common.rootfs_image_config.as_ref().map(|rootfs| &rootfs.image_config_path),
-            tools_drive_version = %snapshot.common.tools_drive_version,
+            rootfs_path = ?snapshot.common.sandbox.rootfs_image_config.as_ref().map(|rootfs| &rootfs.image_config_path),
+            tools_drive_version = %snapshot.common.sandbox.tools_drive_version,
             "creating firecracker sandbox from snapshot config"
         );
         Self::build(id, LaunchMode::Snapshot(snapshot), storage_root)
@@ -808,13 +762,10 @@ impl FirecrackerSandbox {
         storage_root: &Path,
     ) -> Result<Self> {
         let mut snapshot = state.snapshot_config().clone();
-        snapshot.common.envd_access_token = envd_access_token;
-        let metadata = snapshot
+        snapshot
             .common
-            .mmds_metadata
-            .get_or_insert_with(|| MmdsMetadata::new(id, "unknown"));
-        metadata.sandbox_id = id.to_string();
-        metadata.set_access_token(snapshot.common.envd_access_token.as_ref());
+            .sandbox
+            .set_runtime_identity(id, envd_access_token);
         Self::build(id, LaunchMode::Paused(snapshot), Some(storage_root))
     }
 
@@ -850,7 +801,7 @@ impl FirecrackerSandbox {
 
         // Launch-time drives follow the snapshot's own drives.
         let first_slot_index =
-            snapshot_config.common.extra_drives.len() - launch_config.extra_drives.len();
+            snapshot_config.common.sandbox.extra_drives.len() - launch_config.extra_drives.len();
         launch_config
             .extra_drives
             .iter()
@@ -865,53 +816,10 @@ impl FirecrackerSandbox {
         launch_config: &SandboxLaunchConfig,
     ) -> Result<FirecrackerSnapshotConfig> {
         let mut snapshot_config = FirecrackerSnapshotConfig::from_runnable_snapshot(snapshot)?;
-        let free_slots = snapshot.manifest.runtime_manifest().free_drive_slots();
-        anyhow::ensure!(
-            launch_config.extra_drives.len() <= free_slots,
-            "snapshot supports at most {} launch-time drives, requested {}",
-            free_slots,
-            launch_config.extra_drives.len()
-        );
-        anyhow::ensure!(
-            launch_config
-                .extra_drives
-                .iter()
-                .all(ExtraDrive::uses_reserved_slot)
-                && launch_config
-                    .extra_drives
-                    .is_sorted_by_key(ExtraDrive::is_volume),
-            "launch-time drives must use reserved slots, with attached drives before volumes"
-        );
         snapshot_config
             .common
-            .extra_drives
-            .extend(launch_config.extra_drives.clone());
-        snapshot_config.common.mmds_metadata = Some(
-            MmdsMetadata::new(launch_config.sandbox_id, launch_config.snapshot_id.clone())
-                .with_access_token(launch_config.envd_access_token.as_ref())
-                .with_extra(launch_config.extra_mmds.clone()),
-        );
-        snapshot_config.common.envd_access_token = launch_config.envd_access_token.clone();
-        snapshot_config.common.network_policy = launch_config.network.clone();
-
-        // Launch-provided custom config overrides the value persisted in the
-        // source snapshot; otherwise inherit the snapshot's.
-        snapshot_config.common.custom_extension_params = launch_config
-            .custom_extension_params
-            .clone()
-            .or_else(|| snapshot.config.custom_extension_params.clone());
-
-        // A new sandbox uses its launch metadata, not the source snapshot's provenance.
-        snapshot_config.common.user_metadata = launch_config.user_metadata.clone();
-
-        if let Some(launch_env_vars) = &launch_config.env_vars {
-            snapshot_config
-                .common
-                .env_vars
-                .get_or_insert_default()
-                .extend(launch_env_vars.clone());
-        }
-
+            .sandbox
+            .apply_snapshot_launch(snapshot, launch_config)?;
         Ok(snapshot_config)
     }
 
@@ -946,9 +854,11 @@ impl FirecrackerSandbox {
             return Ok(());
         }
         let config = ConfigManager::global_config();
-        if let Some(image_config) =
-            crate::sandbox::resolve_tools_image(config, &self.launch.common().tools_drive_version)
-                .await?
+        if let Some(image_config) = crate::sandbox::resolve_tools_image(
+            config,
+            &self.launch.common().sandbox.tools_drive_version,
+        )
+        .await?
         {
             self.resources.tools_ublk_device = Some(
                 UblkDeviceManager::global()
@@ -988,7 +898,7 @@ impl FirecrackerSandbox {
                 .await;
         }
         if let Some(runtime) = &self.resources.rootfs_runtime {
-            if let Some(source) = &self.launch.common().rootfs_image_config {
+            if let Some(source) = &self.launch.common().sandbox.rootfs_image_config {
                 UblkDeviceManager::global()
                     .notify_sandbox_ready(&[&source.image_config_path, &runtime.image_config_path])
                     .await;
@@ -996,9 +906,9 @@ impl FirecrackerSandbox {
         }
         envd_instance
             .init(
-                self.launch.common().env_vars.clone(),
-                self.launch.common().default_workdir.clone(),
-                self.launch.common().default_user.clone(),
+                self.launch.common().sandbox.env_vars.clone(),
+                self.launch.common().sandbox.default_workdir.clone(),
+                self.launch.common().sandbox.default_user.clone(),
             )
             .await?;
 
@@ -1098,8 +1008,9 @@ impl FirecrackerSandbox {
             }
             if mode == MemoryCaptureMode::Distributed {
                 let mut common = self.launch.common().clone();
-                common.network_policy = self.current_network_policy.clone();
-                common.custom_extension_params = self.current_custom_extension_params.clone();
+                common.sandbox.network_policy = self.current_network_policy.clone();
+                common.sandbox.custom_extension_params =
+                    self.current_custom_extension_params.clone();
                 let config =
                     Self::snapshot_config_from_manifest(snapshot.runtime_manifest(), common);
                 snapshot.set_startup_recording(StartupRecording::spawn_with_capture_lease(
@@ -1126,11 +1037,11 @@ impl FirecrackerSandbox {
         extra_drives: Vec<ExtraDrive>,
     ) -> FirecrackerCommonConfig {
         let mut common = self.launch.common().clone();
-        common.network_policy = self.current_network_policy.clone();
-        common.custom_extension_params = self.current_custom_extension_params.clone();
-        common.extra_drives = extra_drives;
-        common.rootfs_image_config = Some(rootfs_image_config);
-        common.rootfs_virtual_size = Some(rootfs_virtual_size);
+        common.sandbox.network_policy = self.current_network_policy.clone();
+        common.sandbox.custom_extension_params = self.current_custom_extension_params.clone();
+        common.sandbox.extra_drives = extra_drives;
+        common.sandbox.rootfs_image_config = Some(rootfs_image_config);
+        common.sandbox.rootfs_virtual_size = Some(rootfs_virtual_size);
         common
     }
 
@@ -1169,6 +1080,7 @@ impl FirecrackerSandbox {
         );
         let disks = async {
             let source = common
+                .sandbox
                 .rootfs_image_config
                 .as_ref()
                 .context("running rootfs image config")?;
@@ -1180,6 +1092,7 @@ impl FirecrackerSandbox {
             }
             let path = runtime.image_config_path.clone();
             let captures = common
+                .sandbox
                 .extra_drives
                 .iter()
                 .zip(extra_runtimes.iter_mut())
@@ -1317,6 +1230,7 @@ impl FirecrackerSandbox {
             let physical_extra_drive_count = self
                 .launch
                 .common()
+                .sandbox
                 .extra_drives
                 .iter()
                 .filter(|drive| !drive.is_volume() && !drive.uses_reserved_slot())
@@ -1354,8 +1268,7 @@ impl FirecrackerSandbox {
             .create_state_only_snapshot(vm_state_path)
             .await?;
         let dirty_ranges = self.fc_instance.get_dirty_memory_ranges().await?;
-        let memory_size = u64::try_from(dirty_ranges.memory_size)
-            .context("dirty memory size must be non-negative")?;
+        let memory_size = dirty_ranges.memory_size;
         Ok((firecracker_pid, dirty_ranges, memory_size))
     }
 
@@ -1506,17 +1419,19 @@ impl FirecrackerSandbox {
     fn default_log_dir(&self) -> PathBuf {
         self.launch
             .common()
+            .sandbox
             .serial_output_base_dir
             .clone()
             .map(|p| p.join(self.id.to_string()))
             .unwrap_or_else(|| self.work_dir.path().join("logs"))
     }
 
-    fn mmds_metadata(&self, common: &FirecrackerCommonConfig) -> MmdsMetadata {
+    fn mmds_metadata(&self, common: &FirecrackerCommonConfig) -> GuestMetadata {
         common
-            .mmds_metadata
+            .sandbox
+            .guest_metadata
             .clone()
-            .unwrap_or_else(|| MmdsMetadata::new(self.id, "unknown"))
+            .unwrap_or_else(|| GuestMetadata::new(self.id, "unknown"))
     }
 
     /// Return the writable user image path inside this sandbox's Firecracker CWD.
@@ -1547,11 +1462,12 @@ impl FirecrackerSandbox {
 /// snapshot closure and are not part of the disk image-cache hold set.
 fn rootfs_and_extra_drive_image_config_paths(common: &FirecrackerCommonConfig) -> Vec<PathBuf> {
     let mut paths = Vec::new();
-    if let Some(rootfs) = &common.rootfs_image_config {
+    if let Some(rootfs) = &common.sandbox.rootfs_image_config {
         paths.push(rootfs.image_config_path.clone());
     }
     paths.extend(
         common
+            .sandbox
             .extra_drives
             .iter()
             .map(|drive| drive.image_config_path().to_path_buf()),
@@ -1736,17 +1652,19 @@ impl FirecrackerSandbox {
                 global.memory_snapshot.clear_dirty_pages_max_overlap_ratio;
             config
                 .common
-                .mmds_metadata
-                .get_or_insert_with(|| MmdsMetadata::new(id, "unknown"))
+                .sandbox
+                .guest_metadata
+                .get_or_insert_with(|| GuestMetadata::new(id, "unknown"))
                 .sandbox_id = id.to_string();
         }
         let work_dir = Arc::new(create_firecracker_work_dir(
-            launch.common().firecracker_work_base_dir.as_deref(),
+            launch.common().sandbox.work_base_dir.as_deref(),
         )?);
         let fc_instance = FirecrackerInstance::new(work_dir.path().to_path_buf());
         let runtime_policy = launch.common().runtime_policy;
-        let current_network_policy = launch.common().network_policy.clone();
-        let current_custom_extension_params = launch.common().custom_extension_params.clone();
+        let current_network_policy = launch.common().sandbox.network_policy.clone();
+        let current_custom_extension_params =
+            launch.common().sandbox.custom_extension_params.clone();
         debug!(work_dir = %work_dir.path().display(), "sandbox work directory prepared");
 
         let clear_enabled = launch.common().track_dirty_pages && launch.common().clear_dirty_pages;
@@ -1758,7 +1676,7 @@ impl FirecrackerSandbox {
             current_rootfs_virtual_size: match &launch {
                 LaunchMode::Fresh(_) => None,
                 LaunchMode::Snapshot(config) | LaunchMode::Paused(config) => {
-                    config.common.rootfs_virtual_size
+                    config.common.sandbox.rootfs_virtual_size
                 }
             },
             launch,
@@ -1797,14 +1715,15 @@ impl FirecrackerSandbox {
         // ── User image: overlaybd via ublk, writable, per-sandbox ──
         let rootfs_image_config = config
             .common
+            .sandbox
             .rootfs_image_config
             .as_ref()
             .context("fresh sandbox rootfs image config is missing")?;
         self.attach_user_rootfs(
             rootfs_image_config,
-            config.common.rootfs_virtual_size,
+            config.common.sandbox.rootfs_virtual_size,
             None,
-            config.common.rootfs_allow_shrink,
+            config.common.sandbox.rootfs_allow_shrink,
         )
         .await?;
 
@@ -1821,7 +1740,7 @@ impl FirecrackerSandbox {
 
         // ── Extra drives ──
         let extra_drive_attachments = prepare_extra_drives(
-            &config.common.extra_drives,
+            &config.common.sandbox.extra_drives,
             &global_config.ublk.overlaybd.global_config_path,
             self.work_dir.path(),
             &self.storage_root,
@@ -1835,13 +1754,13 @@ impl FirecrackerSandbox {
         .context("prepare extra drives")?;
 
         // ── Boot args: extra drive mount points (agentenv_drives=vdc:...) ──
-        if let Some(drives_arg) = build_drives_boot_arg(&config.common.extra_drives) {
+        if let Some(drives_arg) = build_drives_boot_arg(&config.common.sandbox.extra_drives) {
             append_boot_arg(&mut boot_args, &drives_arg);
         }
 
         // ── Allocate network slot and create network infrastructure ──
         let slot = self
-            .allocate_network_slot(config.common.network_policy.clone())
+            .allocate_network_slot(config.common.sandbox.network_policy.clone())
             .await?;
         let interaction_ip = slot.host_interaction_ip;
         let netns = slot.namespace_path();
@@ -1858,8 +1777,8 @@ impl FirecrackerSandbox {
                 .start_fresh(
                     &netns.to_string_lossy(),
                     interaction_ip,
-                    config.common.custom_extension_params.as_ref(),
-                    config.common.user_metadata.as_ref(),
+                    config.common.sandbox.custom_extension_params.as_ref(),
+                    config.common.sandbox.user_metadata.as_ref(),
                 )
                 .await?;
             self.resources.custom_extension_hook_guard = Some(guard);
@@ -1905,6 +1824,7 @@ impl FirecrackerSandbox {
 
         let rootfs_virtual_size = config
             .common
+            .sandbox
             .rootfs_virtual_size
             .context("snapshot rootfs virtual size is missing")?;
         self.current_rootfs_virtual_size = Some(rootfs_virtual_size);
@@ -1913,6 +1833,7 @@ impl FirecrackerSandbox {
 
         let rootfs_image_config = config
             .common
+            .sandbox
             .rootfs_image_config
             .as_ref()
             .context("snapshot rootfs image config is missing")?;
@@ -1956,7 +1877,7 @@ impl FirecrackerSandbox {
         let slot = NetworkManager::global()
             .configure(
                 &mut self.resources.network_slot,
-                config.common.network_policy.clone(),
+                config.common.sandbox.network_policy.clone(),
             )
             .await
             .context("Failed to configure sandbox egress policy for resume")?;
@@ -1973,8 +1894,8 @@ impl FirecrackerSandbox {
                     .start_resume(
                         &netns.to_string_lossy(),
                         interaction_ip,
-                        config.common.custom_extension_params.as_ref(),
-                        config.common.user_metadata.as_ref(),
+                        config.common.sandbox.custom_extension_params.as_ref(),
+                        config.common.sandbox.user_metadata.as_ref(),
                     )
                     .await?;
                 self.resources.custom_extension_hook_guard = Some(guard);
@@ -2027,7 +1948,7 @@ impl FirecrackerSandbox {
         // Both buckets are always overwritten (configured or unlimited) so an
         // inherited dimension the current config leaves unset is cleared rather
         // than left unchanged.
-        let reconciled = reconcile_disk_rate_limiter(&config.common.disk_rate_limit)?;
+        let reconciled = reconcile_disk_rate_limiter(&config.common.sandbox.disk_rate_limit)?;
         self.fc_instance
             .patch_drive_rate_limiter(USER_ROOTFS_DRIVE_ID, reconciled)
             .await
@@ -2107,10 +2028,13 @@ impl FirecrackerSandbox {
         interaction_ip: std::net::Ipv4Addr,
         common: &FirecrackerCommonConfig,
     ) {
-        let envd_base_url = format!("http://{}:{}", interaction_ip, common.control_plane_port);
+        let envd_base_url = format!(
+            "http://{}:{}",
+            interaction_ip, common.sandbox.control_plane_port
+        );
         self.envd_instance = Some(EnvdInstance::new(
             envd_base_url,
-            common.envd_access_token.clone(),
+            common.sandbox.envd_access_token.clone(),
         ));
     }
 
@@ -2137,9 +2061,9 @@ impl FirecrackerSandbox {
         let allow_shrink = ConfigManager::global_config().ublk.overlaybd.allow_shrink;
         let paused = matches!(self.launch, LaunchMode::Paused(_));
         let extra_drive_attachments = self
-            .prepare_snapshot_backing_drives(&common.extra_drives, |index| {
+            .prepare_snapshot_backing_drives(&common.sandbox.extra_drives, |index| {
                 if is_new_drive(index)
-                    && common.extra_drives[index].kind() == ExtraDriveKind::LaunchSlot
+                    && common.sandbox.extra_drives[index].kind() == ExtraDriveKind::LaunchSlot
                 {
                     ExtraDrivePrepareMode::Fresh { allow_shrink }
                 } else if paused {
@@ -2319,7 +2243,7 @@ impl FirecrackerSandbox {
                     .stop_startup_prefetch(self.runtime_policy.socket_timeout)
                     .await;
                 self.resources.startup_prefetch_task =
-                    Some(super::startup_pack::submit_local_startup_prefetch(
+                    Some(crate::sandbox::ublk::submit_local_startup_prefetch(
                         mem_device.clone(),
                         mem_global_config.clone(),
                         pack.clone(),
@@ -2396,18 +2320,20 @@ impl FirecrackerSandbox {
     fn link_tools_drive(&self, common: &FirecrackerCommonConfig, work_dir: &Path) -> Result<()> {
         let tools_drive_path = match &self.resources.tools_ublk_device {
             Some(device) => Ok(device.device_path().to_path_buf()),
-            None => common.resolved_tools_drive_path(ConfigManager::global_config()),
+            None => common
+                .sandbox
+                .resolved_tools_drive_path(ConfigManager::global_config()),
         }
         .with_context(|| {
             format!(
                 "resolve tools drive version '{}' for sandbox {}",
-                common.tools_drive_version, self.id
+                common.sandbox.tools_drive_version, self.id
             )
         })?;
         let tools_drive_path = fs::canonicalize(&tools_drive_path).with_context(|| {
             format!(
                 "open tools drive version '{}' at {} for sandbox {}",
-                common.tools_drive_version,
+                common.sandbox.tools_drive_version,
                 tools_drive_path.display(),
                 self.id
             )
@@ -2417,7 +2343,7 @@ impl FirecrackerSandbox {
         std::os::unix::fs::symlink(&tools_drive_path, &firecracker_path).with_context(|| {
             format!(
                 "link tools drive version '{}' from {} to {} for sandbox {}",
-                common.tools_drive_version,
+                common.sandbox.tools_drive_version,
                 tools_drive_path.display(),
                 firecracker_path.display(),
                 self.id
@@ -2425,7 +2351,7 @@ impl FirecrackerSandbox {
         })?;
         debug!(
             sandbox_id = %self.id,
-            tools_drive_version = %common.tools_drive_version,
+            tools_drive_version = %common.sandbox.tools_drive_version,
             source = %tools_drive_path.display(),
             destination = %firecracker_path.display(),
             "linked tools drive into Firecracker work directory"
@@ -2479,7 +2405,7 @@ impl FirecrackerSandbox {
             .with_context(|| {
                 format!(
                     "attach tools drive version '{}' as {} for fresh sandbox {}",
-                    config.common.tools_drive_version, ROOTFS_DRIVE_PATH, self.id
+                    config.common.sandbox.tools_drive_version, ROOTFS_DRIVE_PATH, self.id
                 )
             })?;
 
@@ -2494,7 +2420,7 @@ impl FirecrackerSandbox {
                 false,
                 true,
                 IoEngine::Async,
-                build_disk_rate_limiter(&config.common.disk_rate_limit)?,
+                build_disk_rate_limiter(&config.common.sandbox.disk_rate_limit)?,
             )
             .await?;
 
@@ -2694,7 +2620,7 @@ impl FirecrackerSandbox {
         &mut self,
     ) -> Result<impl ExactSizeIterator<Item = (&ExtraDrive, &mut OverlaybdRuntimeHandle)> + '_>
     {
-        let extra_drives = &self.launch.common().extra_drives;
+        let extra_drives = &self.launch.common().sandbox.extra_drives;
         if extra_drives.len() != self.resources.extra_drive_runtimes.len() {
             bail!(
                 "extra drive bookkeeping mismatch: {} configured drives but {} prepared devices",
@@ -2764,13 +2690,14 @@ impl FirecrackerSandbox {
     fn has_writable_persistent_volumes(&self) -> bool {
         self.launch
             .common()
+            .sandbox
             .extra_drives
             .iter()
             .any(|drive| !drive.read_only() && drive.snapshot_output_dir().is_some())
     }
 
     async fn snapshot_persistent_volume_drives(&mut self) -> Result<()> {
-        let extra_drives = &self.launch.common().extra_drives;
+        let extra_drives = &self.launch.common().sandbox.extra_drives;
         anyhow::ensure!(
             extra_drives.len() == self.resources.extra_drive_runtimes.len(),
             "extra drive bookkeeping mismatch: {} configured drives but {} prepared devices",
@@ -3109,8 +3036,9 @@ mod tests {
                 let root = TempDir::new()?;
                 let serial_root = root.path().join("serial");
                 let mut config = fresh_config();
-                config.common.firecracker_work_base_dir = Some(root.path().join("work"));
-                config.common.serial_output_base_dir = persistent.then(|| serial_root.clone());
+                config.common.sandbox.work_base_dir = Some(root.path().join("work"));
+                config.common.sandbox.serial_output_base_dir =
+                    persistent.then(|| serial_root.clone());
                 config.common.firecracker_log_level = level.map(str::to_owned);
                 let mut sandbox =
                     FirecrackerSandbox::new(config, crate::types::SandboxId::new(), None)?;
@@ -3161,8 +3089,8 @@ mod tests {
         for warm in [false, true] {
             let root = TempDir::new()?;
             let mut config = fresh_config();
-            config.common.firecracker_work_base_dir = Some(root.path().join("work"));
-            config.common.serial_output_base_dir = Some(root.path().join("serial"));
+            config.common.sandbox.work_base_dir = Some(root.path().join("work"));
+            config.common.sandbox.serial_output_base_dir = Some(root.path().join("serial"));
             config.common.firecracker_log_level = Some(" Info ".to_owned());
             let mut sandbox =
                 FirecrackerSandbox::new(config, crate::types::SandboxId::new(), None)?;
@@ -3210,7 +3138,7 @@ mod tests {
             let root = TempDir::new()?;
             let destination = root.path().join("capture");
             let mut config = fresh_config();
-            config.common.firecracker_work_base_dir = Some(root.path().join("work"));
+            config.common.sandbox.work_base_dir = Some(root.path().join("work"));
             config.common.stdout_path = capture_stdout.then(|| destination.clone());
             config.common.stderr_path = (!capture_stdout).then(|| destination.clone());
             let sandbox = FirecrackerSandbox::new(config, crate::types::SandboxId::new(), None)?;
@@ -3235,15 +3163,18 @@ mod tests {
             ExtraDrive::try_new_overlaybd("volume", "/tmp/volume-image.json", false)?
                 .with_volume_snapshot_output_dir(None);
         let mut config = fresh_config();
-        config.common.firecracker_work_base_dir = Some(work_base.path().to_path_buf());
-        config.common.extra_drives = vec![volume_drive.clone(), physical_drive.clone()];
+        config.common.sandbox.work_base_dir = Some(work_base.path().to_path_buf());
+        config.common.sandbox.extra_drives = vec![volume_drive.clone(), physical_drive.clone()];
 
         let sandbox = FirecrackerSandbox::new(config, crate::types::SandboxId::new(), None)?;
         let common = sandbox.launch.common();
 
         assert_eq!(common.physical_extra_drive_count, 1);
         assert!(common.volume_drive_slots >= 1);
-        assert_eq!(common.extra_drives, vec![physical_drive, volume_drive]);
+        assert_eq!(
+            common.sandbox.extra_drives,
+            vec![physical_drive, volume_drive]
+        );
         assert!(sandbox.initial_guest_drive_mounts.is_empty());
         Ok(())
     }
@@ -3259,8 +3190,8 @@ mod tests {
             ExtraDrive::try_new_overlaybd("image", "/tmp/image-image.json", true)?
                 .with_volume_snapshot_output_dir(None);
         let mut config = fresh_config();
-        config.common.firecracker_work_base_dir = Some(work_base.path().to_path_buf());
-        config.common.extra_drives = vec![
+        config.common.sandbox.work_base_dir = Some(work_base.path().to_path_buf());
+        config.common.sandbox.extra_drives = vec![
             read_only_volume.clone(),
             physical_drive.clone(),
             writable_volume.clone(),
@@ -3269,7 +3200,7 @@ mod tests {
         let sandbox = FirecrackerSandbox::new(config, SandboxId::new(), None)?;
 
         assert_eq!(
-            sandbox.launch.common().extra_drives,
+            sandbox.launch.common().sandbox.extra_drives,
             vec![physical_drive, read_only_volume.clone(), writable_volume]
         );
         assert_eq!(
@@ -3277,7 +3208,7 @@ mod tests {
             vec![(1, read_only_volume)]
         );
         assert_eq!(
-            build_drives_boot_arg(&sandbox.launch.common().extra_drives),
+            build_drives_boot_arg(&sandbox.launch.common().sandbox.extra_drives),
             Some("agentenv_drives=vdc:/mnt/data,vde:/mnt/volume".to_string())
         );
         Ok(())
@@ -3285,7 +3216,7 @@ mod tests {
 
     fn overlaybd_config() -> FirecrackerSandboxConfig {
         let mut config = fresh_config();
-        config.common.rootfs_image_config = Some(OverlaybdConfig {
+        config.common.sandbox.rootfs_image_config = Some(OverlaybdConfig {
             layers: None,
 
             image_config_path: "overlaybd-image.json".into(),
@@ -3403,6 +3334,7 @@ mod tests {
     fn paused_state_image_cache_paths_use_snapshot_artifact_config() {
         let mut common = fresh_config().common;
         common
+            .sandbox
             .rootfs_image_config
             .as_mut()
             .expect("fresh config has a rootfs")
@@ -3434,10 +3366,10 @@ mod tests {
     fn snapshot_restore_selects_current_runtime_and_preserves_guest_assets() -> Result<()> {
         let mut common = fresh_config().common;
         common.firecracker_binary = "/missing/old/firecracker".into();
-        common.tools_drive_version = "captured-tools".into();
-        common.envd_version = "captured-envd".into();
-        let rootfs = common.rootfs_image_config.clone();
-        let drives = serde_json::to_value(&common.extra_drives)?;
+        common.sandbox.tools_drive_version = "captured-tools".into();
+        common.sandbox.envd_version = "captured-envd".into();
+        let rootfs = common.sandbox.rootfs_image_config.clone();
+        let drives = serde_json::to_value(&common.sandbox.extra_drives)?;
         let snapshot = FirecrackerSnapshotConfig {
             common,
             vm_state_path: "snapshot/vm_state.bin".into(),
@@ -3461,13 +3393,16 @@ mod tests {
                 restored.firecracker_binary,
                 ConfigManager::global_config().resolved_firecracker_binary_path()
             );
-            assert_eq!(restored.tools_drive_version, "captured-tools");
-            assert_eq!(restored.envd_version, "captured-envd");
+            assert_eq!(restored.sandbox.tools_drive_version, "captured-tools");
+            assert_eq!(restored.sandbox.envd_version, "captured-envd");
             assert_eq!(
-                serde_json::to_value(&restored.rootfs_image_config)?,
+                serde_json::to_value(&restored.sandbox.rootfs_image_config)?,
                 serde_json::to_value(&rootfs)?
             );
-            assert_eq!(serde_json::to_value(&restored.extra_drives)?, drives);
+            assert_eq!(
+                serde_json::to_value(&restored.sandbox.extra_drives)?,
+                drives
+            );
         }
         Ok(())
     }
@@ -3480,9 +3415,9 @@ mod tests {
         let source_token = generator.generate(source_id);
         let child_token = generator.generate(child_id);
         let mut common = fresh_config().common;
-        common.mmds_metadata =
-            Some(MmdsMetadata::new(source_id, "snapshot").with_access_token(Some(&source_token)));
-        common.envd_access_token = Some(source_token.clone());
+        common.sandbox.guest_metadata =
+            Some(GuestMetadata::new(source_id, "snapshot").with_access_token(Some(&source_token)));
+        common.sandbox.envd_access_token = Some(source_token.clone());
         let snapshot = FirecrackerSnapshotConfig {
             common,
             vm_state_path: "snapshot/vm_state.bin".into(),
@@ -3505,17 +3440,24 @@ mod tests {
             None,
         )?;
         let common = child.launch.common();
-        let metadata = common.mmds_metadata.as_ref().expect("child MMDS metadata");
+        let metadata = common
+            .sandbox
+            .guest_metadata
+            .as_ref()
+            .expect("child MMDS metadata");
         let expected =
-            MmdsMetadata::new(child_id, "snapshot").with_access_token(Some(&child_token));
+            GuestMetadata::new(child_id, "snapshot").with_access_token(Some(&child_token));
 
         assert_eq!(child.id, child_id);
-        assert_eq!(common.envd_access_token.as_ref(), Some(&child_token));
+        assert_eq!(
+            common.sandbox.envd_access_token.as_ref(),
+            Some(&child_token)
+        );
         assert_eq!(metadata.sandbox_id, child_id.to_string());
         assert_eq!(metadata.access_token_hash, expected.access_token_hash);
         assert_ne!(
             metadata.access_token_hash,
-            MmdsMetadata::new(source_id, "snapshot")
+            GuestMetadata::new(source_id, "snapshot")
                 .with_access_token(Some(&source_token))
                 .access_token_hash
         );
@@ -3649,14 +3591,14 @@ mod tests {
         let slot_drive = ExtraDrive::try_new_overlaybd("data", "/tmp/data-image.json", false)?
             .with_kind(ExtraDriveKind::LaunchSlot);
         let mut config = fresh_config();
-        config.common.firecracker_work_base_dir = Some(work_base.path().to_path_buf());
-        config.common.extra_drives = vec![volume.clone(), slot_drive.clone()];
+        config.common.sandbox.work_base_dir = Some(work_base.path().to_path_buf());
+        config.common.sandbox.extra_drives = vec![volume.clone(), slot_drive.clone()];
 
         let sandbox = FirecrackerSandbox::new(config, SandboxId::new(), None)?;
 
         let common = sandbox.launch.common();
         assert_eq!(common.physical_extra_drive_count, 0);
-        assert_eq!(common.extra_drives, vec![slot_drive, volume]);
+        assert_eq!(common.sandbox.extra_drives, vec![slot_drive, volume]);
         Ok(())
     }
 
@@ -3693,6 +3635,7 @@ mod tests {
         assert_eq!(
             snapshot_config
                 .common
+                .sandbox
                 .extra_drives
                 .iter()
                 .map(ExtraDrive::kind)
@@ -3772,6 +3715,7 @@ mod tests {
                 .expect("snapshot launch config should merge env vars");
         let env_vars = snapshot_config
             .common
+            .sandbox
             .env_vars
             .as_ref()
             .expect("env vars should be present after merge");
@@ -3815,7 +3759,7 @@ mod tests {
         let snapshot_config =
             FirecrackerSandbox::snapshot_config_for_launch(&snapshot, &launch_config)?;
         assert_eq!(
-            snapshot_config.common.custom_extension_params,
+            snapshot_config.common.sandbox.custom_extension_params,
             Some(params(serde_json::json!({"from": "launch"})))
         );
 
@@ -3828,25 +3772,11 @@ mod tests {
         let snapshot_config =
             FirecrackerSandbox::snapshot_config_for_launch(&snapshot, &launch_config)?;
         assert_eq!(
-            snapshot_config.common.custom_extension_params,
+            snapshot_config.common.sandbox.custom_extension_params,
             Some(params(serde_json::json!({"from": "snapshot"})))
         );
         Ok(())
     }
-    #[test]
-    fn future_runtime_root_resolves_symlinked_ancestors() -> Result<()> {
-        let temp = tempfile::tempdir()?;
-        let work = temp.path().join("work");
-        fs::create_dir(&work)?;
-        let alias = temp.path().join("alias");
-        std::os::unix::fs::symlink(&work, &alias)?;
-        let runtime_root = alias.join("not-created/sandboxes");
-        let resolved = canonicalize_runtime_root(runtime_root.clone());
-        fs::create_dir_all(&runtime_root)?;
-        assert_eq!(resolved, fs::canonicalize(&runtime_root)?);
-        Ok(())
-    }
-
     #[test]
     fn concurrent_drive_capture_preserves_terminal_failure_in_either_completion_order() {
         for terminal_first in [false, true] {
@@ -3893,7 +3823,7 @@ mod tests {
         let snapshot_config =
             FirecrackerSandbox::snapshot_config_for_launch(&snapshot, &launch_config)?;
         assert_eq!(
-            snapshot_config.common.user_metadata,
+            snapshot_config.common.sandbox.user_metadata,
             Some(HashMap::from([("team".to_string(), "alpha".to_string())]))
         );
 
@@ -3906,7 +3836,7 @@ mod tests {
         };
         let snapshot_config =
             FirecrackerSandbox::snapshot_config_for_launch(&snapshot, &launch_config)?;
-        assert_eq!(snapshot_config.common.user_metadata, None);
+        assert_eq!(snapshot_config.common.sandbox.user_metadata, None);
         Ok(())
     }
 

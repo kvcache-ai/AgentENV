@@ -101,10 +101,10 @@ fn build_from_rootfs(
     config.vcpu_count = plan.resources.cpu_count;
     config.mem_size_mib = plan.resources.memory_mib;
     config.common.cpu_config_json = plan.cpu_config_json.clone();
-    config.common.env_vars = (!plan.initial_context.env_vars.is_empty())
+    config.common.sandbox.env_vars = (!plan.initial_context.env_vars.is_empty())
         .then_some(plan.initial_context.env_vars.clone());
-    config.common.default_user = plan.initial_context.user.clone();
-    config.common.default_workdir = Some(plan.initial_context.workdir.clone());
+    config.common.sandbox.default_user = plan.initial_context.user.clone();
+    config.common.sandbox.default_workdir = Some(plan.initial_context.workdir.clone());
     let image_configs = image_configs.clone();
     let launch_config = SandboxLaunchConfig::new(sandbox_id, plan.build_snapshot_id.to_string())
         .with_image_configs(&image_configs);

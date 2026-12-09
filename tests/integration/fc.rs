@@ -341,7 +341,7 @@ async fn oci_tools_share_a_readonly_device_across_concurrent_launches() -> Resul
     }
 
     let mut config = common::default_sandbox_config()?;
-    config.common.tools_drive_version = version.clone();
+    config.common.sandbox.tools_drive_version = version.clone();
     let mut first =
         FirecrackerSandbox::new(config.clone(), agentenv::types::SandboxId::new(), None)?;
     let mut second = FirecrackerSandbox::new(config, agentenv::types::SandboxId::new(), None)?;
@@ -368,6 +368,7 @@ async fn oci_tools_share_a_readonly_device_across_concurrent_launches() -> Resul
             .unwrap()
             .snapshot_config()
             .common
+            .sandbox
             .tools_drive_version,
         version
     );
@@ -440,7 +441,7 @@ async fn memory_snapshot_format_matches_config_and_resumes() -> Result<()> {
 async fn backend_pause_state_round_trips_through_encoded_artifacts() -> Result<()> {
     common::setup().await;
     let sandbox_config = common::default_sandbox_config()?;
-    let tools_version = sandbox_config.common.tools_drive_version.clone();
+    let tools_version = sandbox_config.common.sandbox.tools_drive_version.clone();
     let temp = tempfile::tempdir()?;
     let artifact_root = temp.path().join("paused-artifacts");
     fs::create_dir_all(&artifact_root)?;
@@ -1157,7 +1158,7 @@ async fn microvm_can_access_internet() -> Result<()> {
 async fn microvm_network_policy_controls_egress() -> Result<()> {
     common::setup().await;
     let mut sandbox_config = common::default_sandbox_config()?;
-    sandbox_config.common.network_policy = Some(SandboxNetworkPolicy::new(
+    sandbox_config.common.sandbox.network_policy = Some(SandboxNetworkPolicy::new(
         true,
         BaseSandboxNetworkPolicy::Deny,
         SandboxNetworkEgressPolicy::new(Some(vec!["8.8.8.8".to_string()]), None)?,
