@@ -15,6 +15,7 @@ const ENVD_READY_PROBE_INTERVAL: Duration = Duration::from_millis(100);
   aenv start --cold docker.io/library/ubuntu:24.04
   aenv start --cold docker.io/library/ubuntu:24.04 --cpu 2 --mem 2048 --disk-size-mb 8192
   aenv start --cold -d docker.io/library/ubuntu:24.04
+  aenv start --cold --backend qemu docker.io/library/ubuntu:24.04
   aenv start my-template --image-mount /workspace=aenv/repo:main
   aenv start my-template --image-mount-ro /mnt/models=aenv/models:v1
 
@@ -26,6 +27,9 @@ pub struct Args {
     /// Start directly from an external OCI image instead of a template/snapshot
     #[arg(long)]
     cold: bool,
+    /// VMM for a cold start; qemu sandboxes cannot be paused, snapshotted or forked
+    #[arg(long, requires = "cold", value_parser = ["firecracker", "qemu"])]
+    backend: Option<String>,
     /// Sandbox TTL in seconds
     #[arg(long, default_value_t = super::DEFAULT_TIMEOUT_SECS)]
     timeout: u32,
@@ -68,6 +72,7 @@ pub fn run(args: Args) -> Result<()> {
     )?;
     let sandbox = if args.cold {
         client.create_cold_sandbox(
+            args.backend.as_deref(),
             &args.target,
             Some(args.timeout),
             args.resources.cpu_count,
