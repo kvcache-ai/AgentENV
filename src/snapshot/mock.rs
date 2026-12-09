@@ -17,7 +17,7 @@ pub fn snapshot_config_for_test(source: super::SnapshotSource) -> super::Snapsho
         resources: crate::types::SandboxResources::default(),
         runtime_versions: super::SnapshotRuntimeVersions {
             kernel_version: "kernel".to_string(),
-            firecracker_version: "firecracker".to_string(),
+            vmm_version: "firecracker".to_string(),
             envd_version: "envd".to_string(),
             tools_drive_version: crate::cfg::ConfigManager::global_config()
                 .resolved_tools_version()

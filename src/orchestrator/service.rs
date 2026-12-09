@@ -15,10 +15,10 @@ use crate::metadata::SnapshotPinner;
 use crate::prometheus::SandboxStageTimer;
 use crate::repository::RepositoryError;
 use crate::sandbox::{
-    CustomExtensionClient, CustomExtensionParams, EnvdAccessToken, EnvdApi,
-    FirecrackerSandboxFactory, PausedSandboxState, RuntimeArtifactSet, SandboxAccessTokenGenerator,
-    SandboxBackend, SandboxBackendFactory, SandboxCaptureError, SandboxForkSpec,
-    SandboxLaunchConfig, SandboxLogEntry, SandboxNetworkPolicy, SandboxRuntimeInfo,
+    CustomExtensionClient, CustomExtensionParams, EnvdAccessToken, EnvdApi, PausedSandboxState,
+    RuntimeArtifactSet, SandboxAccessTokenGenerator, SandboxBackend, SandboxBackendFactory,
+    SandboxBackendKind, SandboxCaptureError, SandboxFactory, SandboxForkSpec, SandboxLaunchConfig,
+    SandboxLogEntry, SandboxNetworkPolicy, SandboxRuntimeInfo,
 };
 use crate::snapshot::{SnapshotId, SnapshotRuntimeVersions};
 use crate::types::{bytes_to_mib_ceil, SandboxId, SandboxResources};
@@ -96,7 +96,7 @@ enum FailedLaunchStage {
 
 pub struct Orchestrator<
     S: MetadataStore = InMemoryMetadataStore,
-    F: SandboxBackendFactory = FirecrackerSandboxFactory,
+    F: SandboxBackendFactory = SandboxFactory,
     P: SandboxPersister = FileBackedSandboxPersister,
 > {
     store: S,
@@ -121,11 +121,11 @@ pub struct Orchestrator<
     background_teardowns: Mutex<Vec<tokio::task::JoinHandle<()>>>,
 }
 
-impl Orchestrator<InMemoryMetadataStore, FirecrackerSandboxFactory, DisabledSandboxPersister> {
+impl Orchestrator<InMemoryMetadataStore, SandboxFactory, DisabledSandboxPersister> {
     pub async fn with_in_memory_store() -> Arc<Self> {
         Self::new(
             InMemoryMetadataStore::new(),
-            FirecrackerSandboxFactory::new(),
+            SandboxFactory::new(),
             DisabledSandboxPersister::default(),
         )
         .await
@@ -582,6 +582,24 @@ where
                 image_configs,
             } => {
                 let mut build_spec = *build_spec;
+                // TODO (qemu): enable QEMU auto-pause and auto-resume once the backend supports it.
+                let backend = build_spec.backend;
+                if backend == SandboxBackendKind::Qemu {
+                    if matches!(timeout_action, SandboxTimeoutAction::Pause) {
+                        self.counters.record_create_fail(1);
+                        return Err(OrchestratorError::UnsupportedBackendOperation {
+                            backend,
+                            operation: "autoPause",
+                        });
+                    }
+                    if auto_resume {
+                        self.counters.record_create_fail(1);
+                        return Err(OrchestratorError::UnsupportedBackendOperation {
+                            backend,
+                            operation: "autoResume",
+                        });
+                    }
+                }
                 build_spec.extra_drives.extend(launch_extra_drives);
                 let resources = build_spec.resources;
                 let context = build_spec.context.clone();
@@ -605,12 +623,13 @@ where
                 };
 
                 let transitional_metadata = SandboxMetadata {
+                    backend,
                     id: sandbox_id,
                     template_builder,
                     snapshot_id: image_ref,
                     snapshot_alias: None,
                     virtualization_mode: ConfigManager::global_config().virtualization_mode,
-                    runtime_versions: configured_runtime_versions(),
+                    runtime_versions: configured_runtime_versions(backend),
                     resources,
                     context,
                     image_configs: launch_image_configs,
@@ -723,6 +742,8 @@ where
         new_timeout: NewTimeout,
     ) -> Result<Vec<SandboxForkOutcome>> {
         self.ensure_accepting_lifecycle_operations()?;
+        self.ensure_backend_supports(source_sandbox_id, "fork")
+            .await?;
         info!("forking sandboxes");
 
         let source_handle = {
@@ -945,6 +966,26 @@ where
                 "failed fork {sandbox_id} teardown failed: {error:#}"
             ))
         });
+    }
+
+    /// TODO (qemu): remove this once QEMU supports fork, pause/resume and snapshot.
+    async fn ensure_backend_supports(
+        &self,
+        sandbox_id: SandboxId,
+        operation: &'static str,
+    ) -> Result<()> {
+        let backend = self
+            .store
+            .get(&sandbox_id)
+            .await?
+            .ok_or(OrchestratorError::SandboxNotFound(sandbox_id))?
+            .backend;
+        match backend {
+            SandboxBackendKind::Firecracker => Ok(()),
+            SandboxBackendKind::Qemu => {
+                Err(OrchestratorError::UnsupportedBackendOperation { backend, operation })
+            }
+        }
     }
 
     /// Retrieves the metadata for a sandbox by its ID.
@@ -1670,6 +1711,7 @@ where
         sandbox_id: SandboxId,
         force: bool,
     ) -> Result<()> {
+        self.ensure_backend_supports(sandbox_id, "pause").await?;
         info!("pausing sandbox");
         match self
             .store
@@ -2114,6 +2156,7 @@ where
         placement: crate::snapshot::SnapshotPlacement,
     ) -> Result<SnapshotCaptureResult> {
         info!("capturing sandbox snapshot");
+        self.ensure_backend_supports(sandbox_id, "snapshot").await?;
         let handle = self.begin_snapshot_operation(sandbox_id).await?;
         let result = {
             let mut sandbox = handle.lock().await;
@@ -3223,7 +3266,10 @@ where
                 // If an operation finishes during the last shutdown pass, this
                 // is the final chance to save the sandbox.
                 if metadata.state == SandboxState::Running {
-                    let result = if metadata.template_builder {
+                    // TODO (qemu): remove the QEMU special case once the backend supports pause/resume.
+                    let result = if metadata.template_builder
+                        || metadata.backend == SandboxBackendKind::Qemu
+                    {
                         self.delete_sandbox_inner(sandbox_id, force).await
                     } else {
                         self.pause_sandbox_inner(sandbox_id, force).await
@@ -3479,11 +3525,22 @@ fn resources_with_runtime_info(
     resources
 }
 
-fn configured_runtime_versions() -> SnapshotRuntimeVersions {
+/// Versions a fresh sandbox of `backend` boots with on this node.
+fn configured_runtime_versions(backend: SandboxBackendKind) -> SnapshotRuntimeVersions {
     let config = ConfigManager::global_config();
+    let (kernel_version, vmm_version) = match backend {
+        SandboxBackendKind::Firecracker => (
+            config.resolved_kernel_version(),
+            config.resolved_firecracker_version(),
+        ),
+        SandboxBackendKind::Qemu => (
+            config.resolved_qemu_kernel_version(),
+            config.resolved_qemu_version(),
+        ),
+    };
     SnapshotRuntimeVersions::new(
-        config.resolved_kernel_version().to_string(),
-        config.resolved_firecracker_version().to_string(),
+        kernel_version.to_string(),
+        vmm_version.to_string(),
         config.envd.version.clone(),
         config.resolved_tools_version().to_string(),
     )
