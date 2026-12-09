@@ -25,6 +25,7 @@ const TEST_ACCESS_TOKEN_HASH_SEED: &str = "agentenv-unit-test-access-token-seed"
 #[derive(Debug, Deserialize)]
 struct SetupDependencyManifest {
     firecracker: ManifestVirtualizationDownloads,
+    qemu: ManifestDownload,
     kernel: ManifestVirtualizationDownloads,
     tools: ManifestTools,
     overlaybd: ManifestDownload,
@@ -41,6 +42,8 @@ struct ManifestDownload {
 struct ManifestVirtualizationDownloads {
     kvm: ManifestDownload,
     pvm: ManifestDownload,
+    /// The q35 guest kernel; present only under `[kernel]`.
+    qemu: Option<ManifestDownload>,
 }
 
 impl ManifestVirtualizationDownloads {
@@ -100,6 +103,8 @@ pub struct AppConfig {
     pub virtualization_mode: VirtualizationMode,
     #[config(nested)]
     pub firecracker: FirecrackerConfig,
+    #[config(nested)]
+    pub qemu: QemuConfig,
     #[config(nested)]
     pub kernel: KernelConfig,
     #[config(nested)]
@@ -163,6 +168,16 @@ pub struct PosixFsBackendConfig {
         parse_env = parse_required_path
     )]
     pub snapshot_store: PathBuf,
+}
+
+/// The optional QEMU backend, selected per cold start. Its runtime and q35
+/// kernel are downloaded on first use unless these paths are set.
+#[derive(Debug, Clone, Config)]
+pub struct QemuConfig {
+    /// `qemu-system-x86_64` of a runtime whose `../share/qemu` holds firmware.
+    pub binary_path: Option<PathBuf>,
+    /// Linux kernel with built-in PCI and virtio-pci drivers.
+    pub kernel_image_path: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, Config)]
@@ -903,6 +918,7 @@ impl_config_default!(
     BackendConfig,
     PosixFsBackendConfig,
     FirecrackerConfig,
+    QemuConfig,
     PoolTomlConfig,
     PoolComponentConfig,
     FirecrackerProcessPoolConfig,
@@ -964,6 +980,29 @@ impl AppConfig {
                 .join("firecracker")
                 .join(self.resolved_firecracker_version())
                 .join("firecracker")
+        })
+    }
+
+    pub fn resolved_qemu_binary_path(&self) -> PathBuf {
+        self.qemu.binary_path.clone().unwrap_or_else(|| {
+            self.deps_path
+                .join("qemu")
+                .join(&SetupDependencyManifest::get().qemu.version)
+                .join("bin/qemu-system-x86_64")
+        })
+    }
+
+    pub fn resolved_qemu_kernel_image_path(&self) -> PathBuf {
+        self.qemu.kernel_image_path.clone().unwrap_or_else(|| {
+            let manifest = SetupDependencyManifest::get().kernel.qemu.as_ref();
+            self.deps_path
+                .join("kernel")
+                .join(
+                    &manifest
+                        .expect("bundled manifest has [kernel.qemu]")
+                        .version,
+                )
+                .join("vmlinux.bin")
         })
     }
 
@@ -1211,6 +1250,16 @@ impl AppConfig {
 
         if let Some(binary_path) = self.firecracker.binary_path.as_mut() {
             *binary_path = resolve_path(&home_path, config_dir, binary_path);
+        }
+
+        for path in [
+            self.qemu.binary_path.as_mut(),
+            self.qemu.kernel_image_path.as_mut(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            *path = resolve_path(&home_path, config_dir, path);
         }
 
         if let Some(image_path) = self.kernel.image_path.as_mut() {
@@ -2641,6 +2690,42 @@ mod tests {
             .resolved_tools_drive_path_for_version("1.2.3+rebuilt")
             .is_err());
 
+        Ok(())
+    }
+
+    #[test]
+    fn qemu_dependency_paths_are_separate_and_overridable() -> Result<()> {
+        let root = tempdir()?;
+        let mut config = AppConfig {
+            deps_path: root.path().join("deps"),
+            ..Default::default()
+        };
+        assert_eq!(
+            config.resolved_qemu_binary_path(),
+            root.path()
+                .join("deps/qemu/11.1.3-patch-v1/bin/qemu-system-x86_64")
+        );
+        assert_eq!(
+            config.resolved_qemu_kernel_image_path(),
+            root.path().join("deps/kernel/vmlinux-6.18-q35/vmlinux.bin")
+        );
+        // The Firecracker kernel override does not apply to QEMU.
+        config.kernel.image_path = Some(root.path().join("fc-kernel"));
+        assert_ne!(
+            config.resolved_qemu_kernel_image_path(),
+            config.resolved_kernel_image_path()
+        );
+        config.qemu.binary_path = Some("./qemu/bin/qemu-system-x86_64".into());
+        config.qemu.kernel_image_path = Some("./q35-kernel".into());
+        config.normalize(root.path())?;
+        assert_eq!(
+            config.resolved_qemu_binary_path(),
+            root.path().join("qemu/bin/qemu-system-x86_64")
+        );
+        assert_eq!(
+            config.resolved_qemu_kernel_image_path(),
+            root.path().join("q35-kernel")
+        );
         Ok(())
     }
 

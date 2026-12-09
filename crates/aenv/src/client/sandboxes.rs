@@ -52,6 +52,8 @@ pub struct NewSandboxV2<'a> {
 
 #[derive(Debug, Serialize)]
 pub struct NewColdSandbox<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub backend: Option<&'a str>,
     pub image: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub timeout: Option<u32>,
@@ -135,6 +137,7 @@ impl Client {
     #[allow(clippy::too_many_arguments)]
     pub fn create_cold_sandbox(
         &self,
+        backend: Option<&str>,
         image: &str,
         timeout: Option<u32>,
         cpu_count: Option<u32>,
@@ -144,6 +147,7 @@ impl Client {
         attached_drives: Option<Vec<AttachedDrive>>,
     ) -> Result<Sandbox> {
         let body = NewColdSandbox {
+            backend,
             image,
             timeout,
             cpu_count,
@@ -272,6 +276,7 @@ mod tests {
     #[test]
     fn new_cold_sandbox_serializes_resource_overrides() {
         let body = NewColdSandbox {
+            backend: Some("qemu"),
             image: "ubuntu:24.04",
             timeout: Some(300),
             cpu_count: Some(2),
@@ -283,6 +288,7 @@ mod tests {
         };
 
         let value = serde_json::to_value(body).unwrap();
+        assert_eq!(value["backend"], "qemu");
         assert_eq!(value["image"], "ubuntu:24.04");
         assert_eq!(value["timeout"], 300);
         assert_eq!(value["cpuCount"], 2);
