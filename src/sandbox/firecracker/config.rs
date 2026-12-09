@@ -197,7 +197,7 @@ impl FirecrackerCommonConfig {
         self.validate_persisted_artifacts()
     }
 
-    pub(super) fn resolved_tools_drive_path(&self, config: &AppConfig) -> Result<PathBuf> {
+    pub(crate) fn resolved_tools_drive_path(&self, config: &AppConfig) -> Result<PathBuf> {
         if self.tools_drive_version.trim().is_empty() {
             anyhow::bail!(
                 "sandbox state does not record a tools drive version; migrate its persisted metadata before resuming it"
@@ -430,10 +430,19 @@ pub struct FirecrackerSnapshotConfig {
 
 impl FirecrackerSnapshotConfig {
     pub fn from_runnable_snapshot(snapshot: &SnapshotRecord<Arc<SnapshotHandle>>) -> Result<Self> {
+        Self::from_runnable_snapshot_for(snapshot, FIRECRACKER_BACKEND)
+    }
+
+    /// Restore the config of a snapshot `backend` captured; other backends'
+    /// captures are refused.
+    pub(crate) fn from_runnable_snapshot_for(
+        snapshot: &SnapshotRecord<Arc<SnapshotHandle>>,
+        backend: &str,
+    ) -> Result<Self> {
         let mut base_common =
             FirecrackerCommonConfig::from_global_config().context("load sandbox common config")?;
         let manifest = snapshot.manifest.runtime_manifest();
-        if manifest.backend != FIRECRACKER_BACKEND {
+        if manifest.backend != backend {
             bail!(
                 "snapshot '{}' was captured by the {} backend, and a capture is restored by \
                  the VMM which took it",

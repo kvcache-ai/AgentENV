@@ -38,6 +38,7 @@ where
         .merge(proxy::router(api_impl.clone()))
         .merge(super::snapshot_placement::router(api_impl.clone()))
         .merge(super::impls::buildkit::router(api_impl.clone()))
+        .merge(super::impls::sandbox::vnc_router(api_impl.clone()))
         .merge(super::metrics::router(api_impl.clone()))
         .layer(middleware::from_fn_with_state(
             api_impl.clone(),

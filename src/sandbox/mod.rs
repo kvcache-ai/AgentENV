@@ -13,6 +13,9 @@ pub(crate) mod mock;
 mod network;
 mod overlaybd_snapshot;
 mod process;
+pub(crate) mod qemu;
+mod windows_test_image;
+pub(crate) use windows_test_image::resolve_windows_test_image;
 mod runtime_versions;
 mod tools_image;
 mod ublk;
@@ -23,10 +26,11 @@ pub(crate) use custom_extension::{
     custom_extension_params_is_empty, CustomExtensionClient, CustomExtensionParams,
 };
 
+pub use crate::types::GuestOs;
 pub use crate::types::RuntimeArtifactSet;
 use crate::types::{ImageConfigs, SandboxId};
 
-pub use crate::snapshot::{SnapshotRuntimeManifest, FIRECRACKER_BACKEND};
+pub use crate::snapshot::{SnapshotRuntimeManifest, FIRECRACKER_BACKEND, QEMU_BACKEND};
 pub use crate::types::{
     normalize_mount_path, normalize_mount_path_for_drive, validate_drive_id, validate_mount_path,
     validate_sub_path, ExtraDrive, ExtraDriveKind,
@@ -56,8 +60,31 @@ pub use runtime_versions::probe_runtime_versions;
 pub(crate) use tools_image::resolve_tools_image;
 pub use ublk::{OverlaybdConfig, UblkDaemonConfig, UblkDeviceManager};
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SandboxBackendKind {
+    #[default]
+    Firecracker,
+    Qemu,
+}
+
+impl SandboxBackendKind {
+    /// The backend that restores `snapshot`: the VMM which captured it.
+    pub fn of_snapshot(
+        snapshot: &crate::snapshot::SnapshotRecord<std::sync::Arc<crate::snapshot::SnapshotHandle>>,
+    ) -> Self {
+        if snapshot.manifest.runtime_manifest().backend == QEMU_BACKEND {
+            Self::Qemu
+        } else {
+            Self::Firecracker
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct FreshSandboxBuildSpec {
+    pub backend: SandboxBackendKind,
+    pub guest_os: GuestOs,
     pub layers: Option<crate::layer::LayerChain>,
     pub image_config_path: PathBuf,
     pub context: crate::snapshot::CommandContext,

@@ -16,6 +16,8 @@ pub use id::SandboxId;
 pub use resources::bytes_to_mib_ceil;
 pub use runtime_artifacts::RuntimeArtifactSet;
 
+pub use agentenv_domain::GuestOs;
+
 /// Custom extension params: an opaque JSON object interpreted only by the
 /// custom extension. `None` and an empty map are equivalent (empty params).
 pub(crate) use agentenv_domain::CustomExtensionParams;

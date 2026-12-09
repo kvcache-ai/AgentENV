@@ -50,6 +50,15 @@ pub(super) fn host_ns_fd() -> BorrowedFd<'static> {
         .as_fd()
 }
 
+/// IPv4 configuration of a guest's only interface.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct GuestIpv4 {
+    pub address: Ipv4Addr,
+    pub gateway: Ipv4Addr,
+    pub netmask: Ipv4Addr,
+    pub dns: Ipv4Addr,
+}
+
 #[derive(Debug)]
 pub(crate) struct Slot {
     pub idx: u32,
@@ -429,14 +438,22 @@ impl Slot {
     ///
     /// Format: `ip=<vm_ip>::<tap_ip>:<netmask>:<hostname>:<iface>:<autoconf>:<dns>`
     pub(crate) fn build_ip_boot_arg(&self) -> String {
-        let dns_ip = self.guest_dns_server();
+        let guest = self.guest_ipv4();
         format!(
             "ip={}::{}:{}:instance:eth0:off:{}",
-            self.address_plan.vm_ip(),
-            self.address_plan.tap_ip(),
-            self.address_plan.vm_link_mask(),
-            dns_ip
+            guest.address, guest.gateway, guest.netmask, guest.dns
         )
+    }
+
+    /// The guest side of `tap0`. Linux guests receive it on the kernel command
+    /// line; guests without one (Windows) receive it over DHCP.
+    pub(crate) fn guest_ipv4(&self) -> GuestIpv4 {
+        GuestIpv4 {
+            address: self.address_plan.vm_ip(),
+            gateway: self.address_plan.tap_ip(),
+            netmask: self.address_plan.vm_link_mask(),
+            dns: self.guest_dns_server(),
+        }
     }
 
     pub(crate) fn guest_dns_server(&self) -> Ipv4Addr {
@@ -557,6 +574,14 @@ impl Slot {
                 table: "nat",
                 chain: "PREROUTING",
                 rule: format!("-i vpeer -d {} -j DNAT --to {}", host_interaction_ip, vm_ip),
+            },
+            // A DHCP client asks for its address before it owns one. Only the
+            // namespace-local DHCP responder receives these broadcasts; they
+            // are never forwarded.
+            IptablesRestoreCommand::Append {
+                table: "raw",
+                chain: "PREROUTING",
+                rule: "-i tap0 -s 0.0.0.0/32 -d 255.255.255.255/32 -p udp --sport 68 --dport 67 -j ACCEPT".to_string(),
             },
             // Anti-spoofing: the guest may only send from its assigned address.
             // Other sources would bypass the SNAT above and leave the node as-is.

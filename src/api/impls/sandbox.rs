@@ -3,10 +3,23 @@ use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 use std::time::{Duration, SystemTime};
 
 use async_trait::async_trait;
+use axum::{
+    extract::{
+        ws::{Message, WebSocket, WebSocketUpgrade},
+        Path, State,
+    },
+    response::Response as AxumResponse,
+    routing::get,
+    Router,
+};
 use axum_extra::extract::CookieJar;
+use futures::{SinkExt, StreamExt};
 use headers::Host;
 use http::Method;
-
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::UnixStream,
+};
 use tracing::{warn, Instrument};
 use uuid::Uuid;
 
@@ -540,6 +553,65 @@ impl From<SandboxMetadata> for models::SandboxDetail {
     }
 }
 
+// Hand-written WebSocket console route, mounted alongside the generated API.
+pub(crate) fn vnc_router<I: AsRef<ApiImpl> + Clone + Send + Sync + 'static>(state: I) -> Router {
+    Router::new()
+        .route("/sandboxes/{sandbox_id}/vnc", get(connect_vnc::<I>))
+        .with_state(state)
+}
+
+async fn connect_vnc<I: AsRef<ApiImpl>>(
+    State(state): State<I>,
+    Path(sandbox_id): Path<String>,
+    ws: WebSocketUpgrade,
+) -> AxumResponse {
+    match state.as_ref().open_vnc(&sandbox_id).await {
+        Ok(stream) => ws.on_upgrade(move |socket| async move {
+            if let Err(error) = bridge_vnc(socket, stream).await {
+                tracing::debug!(%sandbox_id, %error, "VNC connection closed");
+            }
+        }),
+        Err(error) => error.into_response(),
+    }
+}
+
+async fn bridge_vnc(socket: WebSocket, stream: UnixStream) -> anyhow::Result<()> {
+    let (mut sender, mut receiver) = socket.split();
+    let (mut read, mut write) = stream.into_split();
+    let upstream = async {
+        while let Some(message) = receiver.next().await {
+            match message? {
+                Message::Binary(bytes) => write.write_all(&bytes).await?,
+                Message::Close(_) => break,
+                Message::Ping(_) | Message::Pong(_) => {}
+                Message::Text(_) => anyhow::bail!("expected binary VNC stream"),
+            }
+        }
+        Ok::<_, anyhow::Error>(())
+    };
+    let downstream = async {
+        let mut buffer = vec![0u8; 64 * 1024];
+        let mut ping = tokio::time::interval(Duration::from_secs(20));
+        loop {
+            tokio::select! {
+                n = read.read(&mut buffer) => {
+                    let n = n?;
+                    if n == 0 {
+                        break;
+                    }
+                    sender.send(Message::Binary(buffer[..n].to_vec().into())).await?;
+                }
+                _ = ping.tick() => sender.send(Message::Ping(Vec::new().into())).await?,
+            }
+        }
+        Ok::<_, anyhow::Error>(())
+    };
+    tokio::select! {
+        result = upstream => result,
+        result = downstream => result,
+    }
+}
+
 impl ApiImpl {
     fn sandbox_model(&self, metadata: SandboxMetadata) -> models::Sandbox {
         let traffic_access_token = (!metadata.network_policy.allow_public_traffic)
@@ -573,6 +645,29 @@ impl ApiImpl {
             .first()
             .map(|domain| Nullable::Present(domain.clone()));
         sandbox
+    }
+
+    async fn open_vnc(&self, sandbox_id: &str) -> Result<UnixStream, ApiError> {
+        let id = SandboxId::parse_str(sandbox_id)
+            .map_err(|_| ApiError::not_found(format!("sandbox {sandbox_id} not found")))?;
+        let socket = match self.orchestrator().vnc_socket(id).await {
+            Ok(Some(socket)) => socket,
+            Ok(None) => {
+                return Err(ApiError::bad_request(
+                    "VNC is only supported for QEMU Windows sandboxes",
+                ))
+            }
+            Err(OrchestratorError::InvalidSandboxState { state, .. }) => {
+                return Err(ApiError::conflict(format!(
+                    "sandbox {sandbox_id} is {state:?}, not running"
+                )))
+            }
+            Err(error) => return Err(error.into()),
+        };
+        tokio::time::timeout(Duration::from_secs(5), UnixStream::connect(&socket))
+            .await
+            .map_err(|_| ApiError::GatewayTimeout("VNC connection timed out".into()))?
+            .map_err(|error| ApiError::BadGateway(format!("VNC connection failed: {error}")))
     }
 }
 
@@ -1018,12 +1113,68 @@ impl Sandboxes<()> for ApiImpl {
         _claims: &Self::Claims,
         body: &models::NewColdSandbox,
     ) -> Result<SandboxesColdPostResponse, ()> {
+        let backend = match body.backend.as_deref().unwrap_or("firecracker") {
+            "firecracker" => crate::sandbox::SandboxBackendKind::Firecracker,
+            "qemu" => crate::sandbox::SandboxBackendKind::Qemu,
+            other => {
+                return Ok(SandboxesColdPostResponse::Status400_BadRequest(
+                    ApiError::bad_request(format!("unknown sandbox backend: {other}")).into_model(),
+                ))
+            }
+        };
+        if backend == crate::sandbox::SandboxBackendKind::Qemu {
+            if body.volume_mounts.as_ref().is_some_and(|v| !v.is_empty()) {
+                return Ok(SandboxesColdPostResponse::Status400_BadRequest(
+                    ApiError::bad_request("QEMU persistent volumes are not supported yet")
+                        .into_model(),
+                ));
+            }
+            let config = crate::cfg::ConfigManager::global_config();
+            if config.virtualization_mode != crate::virtualization::VirtualizationMode::Kvm
+                || !cfg!(target_arch = "x86_64")
+            {
+                return Ok(SandboxesColdPostResponse::Status400_BadRequest(
+                    ApiError::bad_request("QEMU requires Linux x86_64 KVM").into_model(),
+                ));
+            }
+        }
         let image_resolver = self.image_resolver();
         let timer = SandboxStageTimer::new("create_cold");
+        let mut guest_os = crate::sandbox::GuestOs::Linux;
+        if body.image.starts_with("windows-test:")
+            && (backend != crate::sandbox::SandboxBackendKind::Qemu
+                || body.disk_size_mb.is_some()
+                || body.attached_drives.as_ref().is_some_and(|v| !v.is_empty())
+                || body.extra_boot_args.is_some())
+        {
+            return Ok(SandboxesColdPostResponse::Status400_BadRequest(
+                ApiError::bad_request("windows-test requires qemu; disk resize, attached drives and boot args are not implemented").into_model(),
+            ));
+        }
         // TODO: Move cold-start image resolution into an async create operation
         // once the API supports 202 Accepted + status polling.
         let resolved_rootfs = match timer
-            .time("resolve_rootfs", image_resolver.resolve(&body.image))
+            .time("resolve_rootfs", async {
+                if let Some(name) = body.image.strip_prefix("windows-test:") {
+                    let image = crate::sandbox::resolve_windows_test_image(name)
+                        .await
+                        .map_err(crate::image::ImageError::Other)?;
+                    let resolved = ResolvedBlockImage {
+                        image_ref: body.image.clone(),
+                        overlaybd_config_path: image.image_config_path,
+                        layers: image.layers,
+                        base_context: agentenv_domain::CommandContext {
+                            workdir: "C:\\".into(),
+                            ..Default::default()
+                        },
+                        raw_config: None,
+                    };
+                    guest_os = crate::sandbox::GuestOs::Windows;
+                    Ok(resolved)
+                } else {
+                    image_resolver.resolve(&body.image).await
+                }
+            })
             .await
         {
             Ok(resolved) => resolved,
@@ -1162,6 +1313,8 @@ impl Sandboxes<()> for ApiImpl {
                     source: SandboxLaunchSource::Image {
                         image_ref: resolved_rootfs.image_ref,
                         build_spec: Box::new(crate::sandbox::FreshSandboxBuildSpec {
+                            backend,
+                            guest_os,
                             image_config_path: resolved_rootfs.overlaybd_config_path,
                             layers: Some(resolved_rootfs.layers),
                             context: resolved_rootfs.base_context,
@@ -1831,6 +1984,11 @@ impl Sandboxes<()> for ApiImpl {
                             ApiError::conflict(err.to_string()).into_model(),
                         )
                     }
+                    Err(err @ OrchestratorError::UnsupportedBackendOperation { .. }) => {
+                        SandboxesSandboxIdForkPostResponse::Status409_Conflict(
+                            ApiError::conflict(err.to_string()).into_model(),
+                        )
+                    }
                     Err(err) => {
                         // The custom extension rejected the fork's start hook with a 4xx.
                         if let Some(message) = hook_client_error_message(&err) {
@@ -2067,6 +2225,7 @@ impl Sandboxes<()> for ApiImpl {
             Ok(_) => Ok(
                 SandboxesSandboxIdPausePostResponse::Status204_TheSandboxWasPausedSuccessfullyAndCanBeResumed,
             ),
+            Err(err @ OrchestratorError::UnsupportedBackendOperation { .. }) => Ok(SandboxesSandboxIdPausePostResponse::Status409_Conflict(ApiError::conflict(err.to_string()).into_model())),
             Err(OrchestratorError::SandboxNotFound(id)) => Ok(
                 SandboxesSandboxIdPausePostResponse::Status404_NotFound(sandbox_not_found(id)),
             ),
@@ -2148,6 +2307,13 @@ impl Sandboxes<()> for ApiImpl {
                             "sandbox cannot be snapshotted from {state} state"
                         ))
                         .into_model(),
+                    ),
+                );
+            }
+            Err(err @ OrchestratorError::UnsupportedBackendOperation { .. }) => {
+                return Ok(
+                    SandboxesSandboxIdSnapshotsPostResponse::Status400_BadRequest(
+                        ApiError::bad_request(err.to_string()).into_model(),
                     ),
                 );
             }

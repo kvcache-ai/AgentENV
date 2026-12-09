@@ -1,9 +1,16 @@
 use super::{handle_status, Client};
-use anyhow::Result;
+use anyhow::{anyhow, bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::HashMap;
 use std::time::Duration;
+use tokio_tungstenite::{
+    connect_async,
+    tungstenite::{client::IntoClientRequest, handshake::client::Request, Error},
+    MaybeTlsStream, WebSocketStream,
+};
+
+type VncSocket = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
 
 #[derive(Debug, Serialize)]
 pub struct SandboxVolumeMount {
@@ -50,9 +57,19 @@ pub struct NewSandboxV2<'a> {
     pub attached_drives: Option<Vec<AttachedDrive>>,
 }
 
+#[derive(Clone, Copy, Debug, Default, Serialize, clap::ValueEnum)]
+#[serde(rename_all = "lowercase")]
+pub enum ColdBackend {
+    #[default]
+    Firecracker,
+    Qemu,
+}
+
 #[derive(Debug, Serialize)]
 pub struct NewColdSandbox<'a> {
     pub image: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub backend: Option<ColdBackend>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub timeout: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none", rename = "cpuCount")]
@@ -136,6 +153,7 @@ impl Client {
     pub fn create_cold_sandbox(
         &self,
         image: &str,
+        backend: ColdBackend,
         timeout: Option<u32>,
         cpu_count: Option<u32>,
         memory_mb: Option<u32>,
@@ -145,6 +163,7 @@ impl Client {
     ) -> Result<Sandbox> {
         let body = NewColdSandbox {
             image,
+            backend: Some(backend),
             timeout,
             cpu_count,
             memory_mb,
@@ -221,10 +240,52 @@ impl Client {
         )?;
         Ok(())
     }
+
+    fn vnc_request(&self, sandbox_id: &str) -> Result<Request> {
+        let mut url = reqwest::Url::parse(&self.url(&format!("/sandboxes/{sandbox_id}/vnc")))?;
+        let scheme = match url.scheme() {
+            "http" => "ws",
+            "https" => "wss",
+            _ => bail!("API URL must use HTTP or HTTPS"),
+        };
+        url.set_scheme(scheme)
+            .map_err(|_| anyhow!("invalid VNC URL"))?;
+        let mut request = url.as_str().into_client_request()?;
+        request
+            .headers_mut()
+            .insert("X-API-Key", self.api_key.parse()?);
+        Ok(request)
+    }
+
+    /// Open the authenticated console stream of an already-running sandbox.
+    pub(crate) async fn open_vnc(&self, sandbox_id: &str) -> Result<VncSocket> {
+        match tokio::time::timeout(
+            Duration::from_secs(15),
+            connect_async(self.vnc_request(sandbox_id)?),
+        )
+        .await
+        .context("VNC connection timed out")?
+        {
+            Ok((socket, _)) => Ok(socket),
+            Err(Error::Http(response)) => {
+                let body = response
+                    .body()
+                    .as_deref()
+                    .map(String::from_utf8_lossy)
+                    .unwrap_or_default();
+                Err(super::format_status_error(
+                    response.status().as_u16(),
+                    &body,
+                ))
+            }
+            Err(error) => Err(error.into()),
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
+    use super::ColdBackend;
     use super::{AttachedDrive, AttachedDriveSource, NewColdSandbox, NewSandboxV2, RefreshSandbox};
 
     #[test]
@@ -273,6 +334,7 @@ mod tests {
     fn new_cold_sandbox_serializes_resource_overrides() {
         let body = NewColdSandbox {
             image: "ubuntu:24.04",
+            backend: Some(ColdBackend::Qemu),
             timeout: Some(300),
             cpu_count: Some(2),
             memory_mb: Some(1024),
@@ -284,6 +346,7 @@ mod tests {
 
         let value = serde_json::to_value(body).unwrap();
         assert_eq!(value["image"], "ubuntu:24.04");
+        assert_eq!(value["backend"], "qemu");
         assert_eq!(value["timeout"], 300);
         assert_eq!(value["cpuCount"], 2);
         assert_eq!(value["memoryMB"], 1024);

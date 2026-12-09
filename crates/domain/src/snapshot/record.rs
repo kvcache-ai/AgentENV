@@ -154,6 +154,18 @@ impl SnapshotSource {
 
 /// Default VMM backend name for snapshots.
 pub const FIRECRACKER_BACKEND: &str = "firecracker";
+pub const QEMU_BACKEND: &str = "qemu";
+
+/// The QEMU command-line inputs not recorded elsewhere in the snapshot. The
+/// q35 kernel comes from the restoring node; vCPU count and memory size from
+/// the snapshot's resources and memory image.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SnapshotQemuMachine {
+    pub boot_args: Option<String>,
+    #[serde(default)]
+    pub guest_os: crate::sandbox::GuestOs,
+}
 
 fn default_backend() -> String {
     FIRECRACKER_BACKEND.to_string()
@@ -179,6 +191,10 @@ pub struct SnapshotManifest {
     pub disk_publications: Vec<PersistedDiskImagePublication>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub memory_startup: Option<MemoryStartupPackInfo>,
+    /// Launch inputs a QEMU restore must reproduce; absent for Firecracker,
+    /// whose VM state describes the machine.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub qemu: Option<SnapshotQemuMachine>,
 }
 
 impl Default for SnapshotManifest {
@@ -194,6 +210,7 @@ impl Default for SnapshotManifest {
             memory_layers: Vec::new(),
             disk_publications: Vec::new(),
             memory_startup: None,
+            qemu: None,
         }
     }
 }
