@@ -809,14 +809,19 @@ impl LSMTFile {
         Ok(())
     }
 
-    pub async fn data_stat(&self) -> Result<DataStat> {
-        let total = if self.file_type == LSMTFileType::HybridReadWrite {
-            self.rw_data_append_offset
+    async fn upper_total_data_size(&self) -> Result<u64> {
+        if self.file_type == LSMTFileType::HybridReadWrite {
+            Ok(self
+                .rw_data_append_offset
                 .load(Ordering::Acquire)
-                .saturating_sub(HEADER_SIZE)
+                .saturating_sub(HEADER_SIZE))
         } else {
-            self.rw_data_file.size().await?.saturating_sub(HEADER_SIZE)
-        };
+            Ok(self.rw_data_file.size().await?.saturating_sub(HEADER_SIZE))
+        }
+    }
+
+    pub async fn data_stat(&self) -> Result<DataStat> {
+        let total = self.upper_total_data_size().await?;
         let virtual_size = self.virtual_size.load(Ordering::Acquire);
         let query = Segment::new(0, virtual_size.div_ceil(ALIGNMENT) as u32);
         let mut mappings = Vec::new();
@@ -828,6 +833,28 @@ impl LSMTFile {
             .iter()
             .map(|m| m.length() as u64 * (!m.zeroed as u64))
             .sum();
+        Ok(DataStat {
+            total_data_size: total,
+            valid_data_size: valid_blocks * ALIGNMENT,
+        })
+    }
+
+    /// Data usage of the writable upper layer alone: non-zeroed bytes mapped in
+    /// the upper index (`valid_data_size`, excluding lower layers and discarded
+    /// zero ranges) and the upper data file's physical high-water size
+    /// (`total_data_size`).
+    pub async fn upper_stat(&self) -> Result<DataStat> {
+        let total = self.upper_total_data_size().await?;
+        let virtual_blocks = self.virtual_size.load(Ordering::Acquire).div_ceil(ALIGNMENT);
+        let valid_blocks: u64 = {
+            let idx = self.index.read().await;
+            idx.upper
+                .iter()
+                .take_while(|m| m.offset() < virtual_blocks)
+                .filter(|m| !m.zeroed)
+                .map(|m| m.end().min(virtual_blocks) - m.offset())
+                .sum()
+        };
         Ok(DataStat {
             total_data_size: total,
             valid_data_size: valid_blocks * ALIGNMENT,

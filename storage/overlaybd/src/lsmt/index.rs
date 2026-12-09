@@ -596,6 +596,10 @@ impl MutableIndex {
     pub fn dump(&self) -> Vec<SegmentMapping> {
         self.mappings.iter().cloned().collect()
     }
+
+    pub fn iter(&self) -> std::collections::btree_set::Iter<'_, SegmentMapping> {
+        self.mappings.iter()
+    }
 }
 
 impl LogIndex for MutableIndex {
