@@ -571,7 +571,6 @@ impl CacheEntry {
     /// Verify the subblocks overlapping `range` within `block_data` when
     /// checksums are enabled. Always returns `VerifyResult::Valid` when
     /// `self.checksums` is `None`.
-    #[allow(dead_code)] // Called from cache_store in Step 4.
     pub(crate) fn verify_block_range(
         &self,
         block_id: u64,
@@ -584,28 +583,31 @@ impl CacheEntry {
         }
     }
 
-    /// Remove a corrupted block from the in-memory bitmap so a subsequent
-    /// refill can overwrite and repair it from the source.
+    /// Try to remove a corrupted block from the in-memory bitmap so a
+    /// subsequent refill can overwrite and repair it from the source.
     ///
-    /// Takes the write side of `refill_eviction_barrier` before clearing the
-    /// bitmap bit: another reader may currently hold a zero-copy
-    /// `CachedBlockBytes` (`&[u8]`) into a healthy subblock of the same
-    /// `block_id`. Waiting for all in-flight read permits to drop ensures that
-    /// the repair refill's `mmap_mut_for_block` (`&mut [u8]`) cannot alias any
-    /// active reader (same invariant as `evict_all_blocks`).
+    /// Uses non-blocking `try_write()` on `refill_eviction_barrier`: another
+    /// reader — or even the same caller holding a zero-copy `CachedBlockBytes`
+    /// (`&[u8]`) returned by an earlier `read_at` — may currently hold a read
+    /// permit into `mem_region`. Blocking with `write().await` would deadlock
+    /// when the same task holds an earlier `Bytes`, and overwriting without the
+    /// write lock would alias active readers.
     ///
-    /// Returns the number of cached bytes removed (0 if the block was already
-    /// absent).
-    #[allow(dead_code)] // Called from cache_store in Step 4.
-    pub(crate) async fn invalidate_block_for_repair(&self, block_id: u64) -> u64 {
-        let _barrier = self.refill_eviction_barrier.write().await;
+    /// Returns:
+    /// - `Some(removed_bytes)` if the write lock was acquired (0 if already absent).
+    /// - `None` if a reader/refill currently holds the barrier; the caller
+    ///   should fall back directly to the source without in-place overwrite.
+    pub(crate) fn try_invalidate_block_for_repair(&self, block_id: u64) -> Option<u64> {
+        let Ok(_barrier) = self.refill_eviction_barrier.try_write() else {
+            return None;
+        };
         if !self.index.write().remove(block_id as u32) {
-            return 0;
+            return Some(0);
         }
         self.dirty.store(true, Ordering::Relaxed);
         let source_size = self.source_size.load(Ordering::Relaxed);
         let offset = block_id.saturating_mul(self.block_size);
-        source_size.saturating_sub(offset).min(self.block_size)
+        Some(source_size.saturating_sub(offset).min(self.block_size))
     }
 
     /// Evict all cached blocks within this CacheFile.
@@ -954,8 +956,8 @@ mod tests {
         );
 
         // Invalidate block for repair clears bitmap and returns cached bytes
-        assert_eq!(loaded.invalidate_block_for_repair(0).await, 256 * 1024);
-        assert_eq!(loaded.invalidate_block_for_repair(0).await, 0);
+        assert_eq!(loaded.try_invalidate_block_for_repair(0), Some(256 * 1024));
+        assert_eq!(loaded.try_invalidate_block_for_repair(0), Some(0));
         assert!(loaded.read_block(0).unwrap().is_none());
 
         // Re-populate, evict_all_blocks preserves crc.bin header
