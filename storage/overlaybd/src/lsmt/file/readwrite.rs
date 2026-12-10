@@ -845,7 +845,10 @@ impl LSMTFile {
     /// (`total_data_size`).
     pub async fn upper_stat(&self) -> Result<DataStat> {
         let total = self.upper_total_data_size().await?;
-        let virtual_blocks = self.virtual_size.load(Ordering::Acquire).div_ceil(ALIGNMENT);
+        let virtual_blocks = self
+            .virtual_size
+            .load(Ordering::Acquire)
+            .div_ceil(ALIGNMENT);
         let valid_blocks: u64 = {
             let idx = self.index.read().await;
             idx.upper
