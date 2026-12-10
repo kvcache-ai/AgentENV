@@ -1,5 +1,3 @@
-#![allow(dead_code)] // Wired into CacheEntry in Step 3.
-
 use anyhow::{anyhow, ensure, Context, Result};
 use std::fs::OpenOptions;
 use std::ops::Range;
@@ -113,9 +111,38 @@ impl CacheBlockChecksums {
         Ok((subblocks_per_block, total_subblocks, file_len))
     }
 
+    /// Open an existing valid `crc.bin` file if present, or create a fresh one
+    /// otherwise. Matches `CacheEntry::create`'s `truncate(false)` semantics
+    /// (e.g. when `rename` reuses an existing entry directory).
+    pub(crate) fn open_or_create(
+        path: &Path,
+        source_size: u64,
+        block_size: u64,
+        subblock_size: u64,
+    ) -> Result<Self> {
+        match Self::open(path, source_size, block_size, subblock_size) {
+            Ok(cs) => Ok(cs),
+            Err(err) => {
+                let is_not_found = err.chain().any(|cause| {
+                    cause
+                        .downcast_ref::<std::io::Error>()
+                        .is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound)
+                });
+                if !is_not_found {
+                    tracing::warn!(
+                        path = %path.display(),
+                        ?err,
+                        "existing crc.bin is invalid or incompatible; recreating"
+                    );
+                }
+                Self::create(path, source_size, block_size, subblock_size)
+            }
+        }
+    }
+
     /// Create and initialize a new sparse `crc.bin` file with its 64-byte
     /// header.
-    pub(crate) fn create(
+    fn create(
         path: &Path,
         source_size: u64,
         block_size: u64,
@@ -228,10 +255,6 @@ impl CacheBlockChecksums {
             subblocks_per_block,
             total_subblocks,
         })
-    }
-
-    pub(crate) fn subblock_size(&self) -> u64 {
-        self.subblock_size
     }
 
     fn expected_block_len(&self, block_id: u64) -> usize {
