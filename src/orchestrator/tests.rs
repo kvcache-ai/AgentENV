@@ -6903,6 +6903,116 @@ async fn restore_paused_sandbox_fails_on_backend_pin_error_but_allows_unavailabl
     Ok(())
 }
 
+struct CountingMetadataStore {
+    inner: InMemoryMetadataStore,
+    get_calls: Arc<AtomicUsize>,
+    update_if_state_calls: Arc<AtomicUsize>,
+}
+
+impl CountingMetadataStore {
+    fn new() -> Self {
+        Self {
+            inner: InMemoryMetadataStore::new(),
+            get_calls: Arc::new(AtomicUsize::new(0)),
+            update_if_state_calls: Arc::new(AtomicUsize::new(0)),
+        }
+    }
+
+    fn reset_counts(&self) {
+        self.get_calls.store(0, Ordering::SeqCst);
+        self.update_if_state_calls.store(0, Ordering::SeqCst);
+    }
+
+    fn get_calls(&self) -> usize {
+        self.get_calls.load(Ordering::SeqCst)
+    }
+
+    fn update_if_state_calls(&self) -> usize {
+        self.update_if_state_calls.load(Ordering::SeqCst)
+    }
+}
+
+type StoreResult<T> = crate::orchestrator::store::Result<T>;
+
+#[async_trait]
+impl MetadataStore for CountingMetadataStore {
+    async fn add(&self, metadata: SandboxMetadata) -> StoreResult<()> {
+        self.inner.add(metadata).await
+    }
+
+    async fn update(&self, metadata: SandboxMetadata) -> StoreResult<()> {
+        self.inner.update(metadata).await
+    }
+
+    async fn update_state_if_state(
+        &self,
+        sandbox_id: &SandboxId,
+        new_state: SandboxState,
+        expected_states: &[SandboxState],
+    ) -> StoreResult<SandboxState> {
+        self.inner
+            .update_state_if_state(sandbox_id, new_state, expected_states)
+            .await
+    }
+
+    async fn update_if_state<F>(
+        &self,
+        sandbox_id: &SandboxId,
+        expected_states: &[SandboxState],
+        update: F,
+    ) -> StoreResult<MetadataUpdateResult>
+    where
+        F: FnOnce(&mut SandboxMetadata) + Send,
+    {
+        self.update_if_state_calls.fetch_add(1, Ordering::SeqCst);
+        self.inner
+            .update_if_state(sandbox_id, expected_states, update)
+            .await
+    }
+
+    async fn get(&self, sandbox_id: &SandboxId) -> StoreResult<Option<SandboxMetadata>> {
+        self.get_calls.fetch_add(1, Ordering::SeqCst);
+        self.inner.get(sandbox_id).await
+    }
+
+    async fn remove(&self, sandbox_id: &SandboxId) -> StoreResult<Option<SandboxMetadata>> {
+        self.inner.remove(sandbox_id).await
+    }
+
+    async fn list(&self) -> StoreResult<Vec<SandboxMetadata>> {
+        self.inner.list().await
+    }
+
+    async fn list_with_callback<F>(&self, callback: F) -> StoreResult<()>
+    where
+        F: FnMut(&SandboxMetadata) + Send,
+    {
+        self.inner.list_with_callback(callback).await
+    }
+
+    async fn list_filtered(&self, filter: SandboxListFilter) -> StoreResult<Vec<SandboxMetadata>> {
+        self.inner.list_filtered(filter).await
+    }
+
+    async fn list_expired(&self, now: SystemTime) -> StoreResult<Vec<SandboxMetadata>> {
+        self.inner.list_expired(now).await
+    }
+
+    async fn list_ids(&self) -> StoreResult<Vec<SandboxId>> {
+        self.inner.list_ids().await
+    }
+
+    async fn wait_while_in_states(
+        &self,
+        sandbox_id: &SandboxId,
+        transitional_states: &[SandboxState],
+    ) -> StoreResult<Option<SandboxMetadata>> {
+        self.inner
+            .wait_while_in_states(sandbox_id, transitional_states)
+            .await
+    }
+}
+
 #[tokio::test]
 async fn command_activity_refreshes_running_sandbox_ttl_and_prevents_eviction() -> Result<()> {
     setup();
@@ -6932,11 +7042,47 @@ async fn command_activity_refreshes_running_sandbox_ttl_and_prevents_eviction() 
         .unwrap_or_default();
     assert!(
         remaining >= Duration::from_secs(45),
-        "new command should reset expires_at close to 50s, got {remaining:?}"
+        "new command should project expires_at close to 50s, got {remaining:?}"
     );
-    assert!(orchestrator.evict_expired_sandboxes().await?.is_empty());
 
-    // Without further command activity, expiring the TTL pauses the sandbox.
+    let listed = orchestrator.list_sandboxes().await?;
+    let listed_remaining = listed
+        .into_iter()
+        .find(|metadata| metadata.id == created.id)
+        .and_then(|metadata| metadata.expires_at)
+        .expect("listed sandbox should expose projected expires_at")
+        .duration_since(SystemTime::now())
+        .unwrap_or_default();
+    assert!(
+        listed_remaining >= Duration::from_secs(45),
+        "list_sandboxes should project refreshed expires_at, got {listed_remaining:?}"
+    );
+
+    // Eviction rechecks activity, coalesces expires_at into the store, and skips eviction.
+    assert!(orchestrator.evict_expired_sandboxes().await?.is_empty());
+    let stored_after_evict_scan = orchestrator
+        .store
+        .get(&created.id)
+        .await?
+        .expect("sandbox metadata should remain in store");
+    let stored_remaining = stored_after_evict_scan
+        .expires_at
+        .expect("coalesced expires_at should be stored")
+        .duration_since(SystemTime::now())
+        .unwrap_or_default();
+    assert!(
+        stored_remaining >= Duration::from_secs(45),
+        "eviction recheck should coalesce expires_at into store, got {stored_remaining:?}"
+    );
+
+    // Once the full idle window elapses with no newer command, eviction pauses the sandbox.
+    orchestrator
+        .proxy_routes
+        .read()
+        .await
+        .route(&created.id)
+        .expect("running sandbox should have a proxy route")
+        .set_command_activity_for_test(SystemTime::now().checked_sub(Duration::from_secs(51)));
     orchestrator
         .store
         .update_if_state(&created.id, &[SandboxState::Running], |metadata| {
@@ -6952,6 +7098,58 @@ async fn command_activity_refreshes_running_sandbox_ttl_and_prevents_eviction() 
         .await?
         .expect("expired sandbox with default Pause action should remain paused");
     assert_eq!(paused.state, SandboxState::Paused);
+    Ok(())
+}
+
+#[tokio::test]
+async fn command_activity_avoids_metadata_store_writes_and_coalesces_on_eviction() -> Result<()> {
+    setup();
+    let orchestrator = make_orchestrator_without_background(CountingMetadataStore::new());
+    let created = orchestrator
+        .create_sandbox(create_request(Some(50), &[]))
+        .await?;
+
+    orchestrator
+        .store
+        .update_if_state(&created.id, &[SandboxState::Running], |metadata| {
+            metadata.expires_at = SystemTime::now().checked_sub(Duration::from_secs(1));
+        })
+        .await?;
+
+    orchestrator.store.reset_counts();
+
+    let mut tasks = tokio::task::JoinSet::new();
+    for _ in 0..10 {
+        let orch = Arc::clone(&orchestrator);
+        let id = created.id;
+        tasks.spawn(async move {
+            for _ in 0..100 {
+                orch.record_command_activity(&id).await;
+            }
+        });
+    }
+    while let Some(res) = tasks.join_next().await {
+        res.expect("activity task should not panic");
+    }
+
+    assert_eq!(
+        orchestrator.store.update_if_state_calls(),
+        0,
+        "command starts must not acquire metadata store write locks"
+    );
+    assert_eq!(
+        orchestrator.store.get_calls(),
+        0,
+        "command starts must not read from metadata store"
+    );
+
+    // First eviction scan coalesces all 1000 commands into a single expiration-index update.
+    assert!(orchestrator.evict_expired_sandboxes().await?.is_empty());
+    assert_eq!(orchestrator.store.update_if_state_calls(), 1);
+
+    // Subsequent scan sees the updated index and performs zero store writes.
+    assert!(orchestrator.evict_expired_sandboxes().await?.is_empty());
+    assert_eq!(orchestrator.store.update_if_state_calls(), 1);
     Ok(())
 }
 
@@ -6984,6 +7182,32 @@ async fn command_activity_does_not_shorten_longer_deadline() -> Result<()> {
     assert!(
         remaining >= Duration::from_secs(290),
         "command activity should not shorten an existing longer deadline, got {remaining:?}"
+    );
+
+    // Uncoalesced command activity must also be respected by keep_alive_for(..., allow_shorter=false).
+    let active = orchestrator
+        .create_sandbox(create_request(Some(500), &[]))
+        .await?;
+    orchestrator
+        .store
+        .update_if_state(&active.id, &[SandboxState::Running], |metadata| {
+            metadata.expires_at = SystemTime::now().checked_add(Duration::from_secs(100));
+        })
+        .await?;
+    orchestrator.record_command_activity(&active.id).await;
+
+    let updated = orchestrator
+        .keep_alive_for(active.id, Some(Duration::from_secs(200)), false)
+        .await?
+        .expect("sandbox should still exist");
+    let active_remaining = updated
+        .expires_at
+        .expect("expires_at should remain set")
+        .duration_since(SystemTime::now())
+        .unwrap_or_default();
+    assert!(
+        active_remaining >= Duration::from_secs(490),
+        "allow_shorter=false must not shorten an uncoalesced command-activity deadline, got {active_remaining:?}"
     );
     Ok(())
 }
@@ -7030,5 +7254,46 @@ async fn command_activity_skips_template_builder_and_non_expiring_sandboxes() ->
         .expect("sandbox should still exist");
     assert_eq!(non_expiring_after.timeout, None);
     assert_eq!(non_expiring_after.expires_at, None);
+    Ok(())
+}
+
+#[tokio::test]
+async fn command_activity_clears_across_pause_and_resume() -> Result<()> {
+    setup();
+    let orchestrator = make_orchestrator_without_background(InMemoryMetadataStore::new());
+    let created = orchestrator
+        .create_sandbox(create_request(Some(60), &[]))
+        .await?;
+
+    orchestrator.record_command_activity(&created.id).await;
+    assert!(orchestrator
+        .proxy_routes
+        .read()
+        .await
+        .route(&created.id)
+        .and_then(ProxyRoute::last_command_activity)
+        .is_some());
+
+    orchestrator.pause_sandbox(created.id).await?;
+    assert!(orchestrator
+        .proxy_routes
+        .read()
+        .await
+        .route(&created.id)
+        .is_none());
+
+    let resumed = orchestrator
+        .resume_sandbox(created.id, NewTimeout::UseExisting)
+        .await?;
+    assert_eq!(resumed.state, SandboxState::Running);
+    assert_eq!(
+        orchestrator
+            .proxy_routes
+            .read()
+            .await
+            .route(&created.id)
+            .and_then(ProxyRoute::last_command_activity),
+        None
+    );
     Ok(())
 }
