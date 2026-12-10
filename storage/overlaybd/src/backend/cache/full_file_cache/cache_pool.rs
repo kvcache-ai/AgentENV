@@ -59,6 +59,10 @@ pub struct FileCacheBackendOptions {
     /// survives and refills on demand. `Duration::ZERO` disables open-entry
     /// eviction.
     pub open_evict_idle: std::time::Duration,
+    /// Enable per-subblock (16 KiB) CRC32C checksum verification on cached
+    /// data. Disabled by default so existing behavior and performance are
+    /// unchanged.
+    pub checksum: bool,
 }
 
 impl Default for FileCacheBackendOptions {
@@ -74,6 +78,7 @@ impl Default for FileCacheBackendOptions {
             bk_download_block_size: download.block_size,
             bk_download_hedge_timeout: super::super::bk_download::DEFAULT_HEDGE_TIMEOUT,
             open_evict_idle: std::time::Duration::from_secs(600),
+            checksum: false,
         }
     }
 }
@@ -98,6 +103,7 @@ impl FileCacheBackendOptions {
             bk_download_block_size: download.block_size,
             bk_download_hedge_timeout: super::super::bk_download::DEFAULT_HEDGE_TIMEOUT,
             open_evict_idle: std::time::Duration::from_secs(cfg.open_evict_idle_secs),
+            checksum: cfg.checksum,
         };
         opt.normalize()?;
         Ok(opt)
