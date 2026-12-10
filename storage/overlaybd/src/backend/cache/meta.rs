@@ -19,7 +19,6 @@ pub(crate) struct EntryPaths {
     pub(crate) dir: PathBuf,
     pub(crate) data_path: PathBuf,
     pub(crate) meta_path: PathBuf,
-    #[allow(dead_code)] // Used by BlockChecksums in Step 2/3.
     pub(crate) crc_path: PathBuf,
 }
 
