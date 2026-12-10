@@ -161,9 +161,14 @@ exec /agentenv/bin/busybox svlogd -tt /var/log/agentenv/envd
 RUNSV_EOF
 $BB chmod 0755 /run/sv/envd/log/run
 
-/agentenv/bin/busybox runsv /run/sv/envd \
-    >/var/log/agentenv/envd-sv.log \
-    2>&1 &
+# Detach runsv with start-stop-daemon instead of `&`. This shell has no job
+# control, so it would start a background command with SIGINT and SIGQUIT
+# ignored. envd and every process it spawns would inherit the ignored SIGINT,
+# and Ctrl-C in a PTY session could not interrupt foreground commands.
+# The pidfile keeps start-stop-daemon from treating this busybox shell as a
+# running instance of the busybox executable.
+$BB start-stop-daemon -S -b -m -p /run/agentenv-runsv.pid -x "$BB" -- \
+    sh -c 'exec /agentenv/bin/busybox runsv /run/sv/envd >/var/log/agentenv/envd-sv.log 2>&1'
 
 USER_INIT_PATH=""
 for candidate in /init /sbin/init /bin/init /bin/sh; do
