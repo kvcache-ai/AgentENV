@@ -17,6 +17,8 @@ pub const ALL_INTERNET_TRAFFIC_CIDR: IpNetwork =
 const EGRESS_CHAIN: &str = "AGENTENV-EGRESS";
 const USER_EGRESS_CHAIN: &str = "AGENTENV-USER-EGRESS";
 const EGRESS_PROXY_CHAIN: &str = "AGENTENV-EGRESS-PROXY";
+/// Link-local metadata address the guest reads at boot (MMDS).
+const GUEST_METADATA_ADDRESS: &str = "169.254.169.254";
 const DOMAIN_INSPECTION_TCP_PORTS: &[u16] = &[80, 443];
 
 static PLATFORM_DENIED_CIDRS: OnceLock<Box<[Ipv4Network]>> = OnceLock::new();
@@ -398,8 +400,9 @@ fn build_egress_proxy_commands(
         commands.push(IptablesRestoreCommand::Append {
             table: "nat",
             chain: EGRESS_PROXY_CHAIN,
+            // QEMU serves guest metadata inside the namespace on port 80.
             rule: format!(
-                "-i tap0 -p tcp --dport {port} -j REDIRECT --to-ports {egress_proxy_port}"
+                "-i tap0 ! -d {GUEST_METADATA_ADDRESS}/32 -p tcp --dport {port} -j REDIRECT --to-ports {egress_proxy_port}"
             ),
         });
     }
@@ -764,6 +767,9 @@ mod tests {
         assert!(rules[0].contains("--dport 80"));
         assert!(rules[1].contains("--dport 443"));
         assert!(rules.iter().all(|rule| rule.contains("--to-ports 43210")));
+        assert!(rules
+            .iter()
+            .all(|rule| rule.contains("! -d 169.254.169.254/32")));
     }
 
     #[test]

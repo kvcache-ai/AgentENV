@@ -22,8 +22,8 @@ use tokio::process::{Child, Command};
 use tokio::time::{self, Duration, Instant};
 use tracing::{debug, trace, warn};
 
-use super::mmds::MmdsMetadata;
 use super::socket::UnixSocketClient;
+use crate::sandbox::GuestMetadata;
 
 /// Maximum size (in bytes) of the MMDS data store. The Firecracker default is
 /// 51200 (50 KiB); we raise it to 1 MiB to accommodate raw image configs
@@ -441,7 +441,7 @@ impl FirecrackerInstance {
     }
 
     /// Creates or replaces the Firecracker MMDS data store.
-    pub async fn set_mmds(&self, metadata: &MmdsMetadata) -> Result<()> {
+    pub async fn set_mmds(&self, metadata: &GuestMetadata) -> Result<()> {
         let payload_size = serde_json::to_vec(metadata)
             .context("Failed to serialize MMDS metadata for size validation")?
             .len();
@@ -519,11 +519,15 @@ impl FirecrackerInstance {
 
     /// Returns Firecracker's dirty memory ranges for direct memory snapshot packaging.
     #[tracing::instrument(skip(self))]
-    pub async fn get_dirty_memory_ranges(&self) -> Result<DirtyMemoryRanges> {
-        self.client
+    pub async fn get_dirty_memory_ranges(
+        &self,
+    ) -> Result<crate::sandbox::memory_snapshot::DirtyMemoryRanges> {
+        let ranges = self
+            .client
             .request::<(), DirtyMemoryRanges>(Method::GET, "/vm/dirty-memory-ranges", None)
             .await
-            .context("Failed to get dirty memory ranges")
+            .context("Failed to get dirty memory ranges")?;
+        dirty_memory_ranges_from_api(ranges)
     }
 
     /// Clears Firecracker's committed dirty memory records while paused.
@@ -640,6 +644,38 @@ impl Drop for FirecrackerInstance {
             }
         }
     }
+}
+
+/// Convert Firecracker's signed API model to the backend-neutral dirty ranges.
+fn dirty_memory_ranges_from_api(
+    ranges: DirtyMemoryRanges,
+) -> Result<crate::sandbox::memory_snapshot::DirtyMemoryRanges> {
+    fn non_negative<T: Copy + std::fmt::Display>(value: T, field: &str) -> Result<u64>
+    where
+        u64: TryFrom<T>,
+    {
+        u64::try_from(value)
+            .ok()
+            .with_context(|| format!("{field} must be non-negative, got {value}"))
+    }
+    Ok(crate::sandbox::memory_snapshot::DirtyMemoryRanges {
+        page_size: non_negative(ranges.page_size, "page_size")?,
+        memory_size: non_negative(ranges.memory_size, "memory_size")?,
+        ranges: ranges
+            .ranges
+            .into_iter()
+            .map(|range| {
+                Ok(crate::sandbox::memory_snapshot::DirtyMemoryRange {
+                    base_host_virt_addr: non_negative(
+                        range.base_host_virt_addr,
+                        "base_host_virt_addr",
+                    )?,
+                    image_offset: non_negative(range.image_offset, "image_offset")?,
+                    length: non_negative(range.length, "length")?,
+                })
+            })
+            .collect::<Result<_>>()?,
+    })
 }
 
 fn open_log_stdio(path: Option<&Path>) -> Result<Stdio> {

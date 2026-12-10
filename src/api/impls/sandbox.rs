@@ -18,7 +18,9 @@ use crate::orchestrator::{
 };
 use crate::prometheus::SandboxStageTimer;
 use crate::repository::RepositoryError;
-use crate::sandbox::{normalize_mount_path, CustomExtensionParams, ExtraDrive, ExtraDriveKind};
+use crate::sandbox::{
+    normalize_mount_path, CustomExtensionParams, ExtraDrive, ExtraDriveKind, SandboxBackendKind,
+};
 use crate::sandbox::{BaseSandboxNetworkPolicy, SandboxNetworkEgressPolicy, SandboxNetworkPolicy};
 use crate::snapshot::{SnapshotAlias, SnapshotId, SnapshotSource, SnapshotVolume};
 use crate::types::{ImageConfigs, SandboxId, SandboxResources};
@@ -620,6 +622,53 @@ fn cold_start_resources(body: &models::NewColdSandbox) -> Result<SandboxResource
     })
 }
 
+fn cold_start_backend(
+    body: &models::NewColdSandbox,
+    config: &crate::cfg::AppConfig,
+) -> Result<SandboxBackendKind, ApiError> {
+    let backend = match body.backend.as_deref() {
+        None | Some("firecracker") => return Ok(SandboxBackendKind::Firecracker),
+        Some("qemu") => SandboxBackendKind::Qemu,
+        Some(other) => {
+            return Err(ApiError::bad_request(format!(
+                "unknown sandbox backend '{other}'; expected firecracker or qemu"
+            )))
+        }
+    };
+    if !cfg!(all(target_os = "linux", target_arch = "x86_64"))
+        || config.virtualization_mode != crate::virtualization::VirtualizationMode::Kvm
+    {
+        return Err(ApiError::bad_request(
+            "the qemu backend requires a Linux x86_64 node in KVM mode",
+        ));
+    }
+    let unsupported = if body.auto_pause == Some(true) {
+        Some("autoPause")
+    } else if body
+        .auto_resume
+        .as_ref()
+        .is_some_and(|resume| resume.enabled)
+    {
+        Some("autoResume")
+    } else if body
+        .volume_mounts
+        .as_ref()
+        .is_some_and(|mounts| !mounts.is_empty())
+    {
+        Some("volumeMounts")
+    } else if config.machine.disk_rate_limit.enabled {
+        Some("this node's disk rate limit")
+    } else {
+        None
+    };
+    match unsupported {
+        Some(feature) => Err(ApiError::bad_request(format!(
+            "the qemu backend does not support {feature}"
+        ))),
+        None => Ok(backend),
+    }
+}
+
 /// Build source image configs from the resolved rootfs and attached drives.
 fn build_image_configs(
     rootfs: &ResolvedBlockImage,
@@ -1018,6 +1067,14 @@ impl Sandboxes<()> for ApiImpl {
         _claims: &Self::Claims,
         body: &models::NewColdSandbox,
     ) -> Result<SandboxesColdPostResponse, ()> {
+        let backend = match cold_start_backend(body, ConfigManager::global_config()) {
+            Ok(backend) => backend,
+            Err(err) => {
+                return Ok(SandboxesColdPostResponse::Status400_BadRequest(
+                    err.into_bad_request_model(),
+                ));
+            }
+        };
         let image_resolver = self.image_resolver();
         let timer = SandboxStageTimer::new("create_cold");
         // TODO: Move cold-start image resolution into an async create operation
@@ -1102,8 +1159,9 @@ impl Sandboxes<()> for ApiImpl {
         };
         let extra_boot_args = body.extra_boot_args.clone();
         let timeout = duration_from_secs(body.timeout);
-        let timeout_action = match body.auto_pause {
-            Some(false) => SandboxTimeoutAction::Delete,
+        // TODO (qemu): enable QEMU auto-pause once the backend supports it.
+        let timeout_action = match (body.auto_pause, backend) {
+            (Some(false), _) | (None, SandboxBackendKind::Qemu) => SandboxTimeoutAction::Delete,
             _ => SandboxTimeoutAction::Pause,
         };
         let paused_retention = paused_retention_from_model(body.paused_retention_seconds.as_ref());
@@ -1162,6 +1220,7 @@ impl Sandboxes<()> for ApiImpl {
                     source: SandboxLaunchSource::Image {
                         image_ref: resolved_rootfs.image_ref,
                         build_spec: Box::new(crate::sandbox::FreshSandboxBuildSpec {
+                            backend,
                             image_config_path: resolved_rootfs.overlaybd_config_path,
                             layers: Some(resolved_rootfs.layers),
                             context: resolved_rootfs.base_context,
@@ -1826,11 +1885,12 @@ impl Sandboxes<()> for ApiImpl {
                             .into_model(),
                         )
                     }
-                    Err(err @ OrchestratorError::SandboxOperationConflict { .. }) => {
-                        SandboxesSandboxIdForkPostResponse::Status409_Conflict(
-                            ApiError::conflict(err.to_string()).into_model(),
-                        )
-                    }
+                    Err(
+                        err @ (OrchestratorError::SandboxOperationConflict { .. }
+                        | OrchestratorError::UnsupportedBackendOperation { .. }),
+                    ) => SandboxesSandboxIdForkPostResponse::Status409_Conflict(
+                        ApiError::conflict(err.to_string()).into_model(),
+                    ),
                     Err(err) => {
                         // The custom extension rejected the fork's start hook with a 4xx.
                         if let Some(message) = hook_client_error_message(&err) {
@@ -2076,11 +2136,12 @@ impl Sandboxes<()> for ApiImpl {
                         .into_model(),
                 ),
             ),
-            Err(err @ OrchestratorError::SandboxOperationConflict { .. }) => Ok(
-                SandboxesSandboxIdPausePostResponse::Status409_Conflict(
-                    ApiError::conflict(err.to_string()).into_model(),
-                ),
-            ),
+            Err(
+                err @ (OrchestratorError::SandboxOperationConflict { .. }
+                | OrchestratorError::UnsupportedBackendOperation { .. }),
+            ) => Ok(SandboxesSandboxIdPausePostResponse::Status409_Conflict(
+                ApiError::conflict(err.to_string()).into_model(),
+            )),
             Err(err) => Ok(SandboxesSandboxIdPausePostResponse::Status500_ServerError(
                 ApiError::from(err).into_server_error_model(),
             )),
@@ -2148,6 +2209,13 @@ impl Sandboxes<()> for ApiImpl {
                             "sandbox cannot be snapshotted from {state} state"
                         ))
                         .into_model(),
+                    ),
+                );
+            }
+            Err(err @ OrchestratorError::UnsupportedBackendOperation { .. }) => {
+                return Ok(
+                    SandboxesSandboxIdSnapshotsPostResponse::Status400_BadRequest(
+                        ApiError::bad_request(err.to_string()).into_model(),
                     ),
                 );
             }
@@ -2929,6 +2997,66 @@ mod tests {
 
         body.disk_size_mb = Some(1536);
         assert!(cold_start_resources(&body).is_err());
+    }
+
+    #[test]
+    fn cold_start_backend_defaults_to_firecracker_and_validates_qemu() {
+        let config = crate::cfg::AppConfig::default();
+        let mut body = models::NewColdSandbox::new("ubuntu:24.04".to_string());
+        assert_eq!(
+            cold_start_backend(&body, &config).unwrap(),
+            SandboxBackendKind::Firecracker
+        );
+        body.backend = Some("firecracker".into());
+        assert_eq!(
+            cold_start_backend(&body, &config).unwrap(),
+            SandboxBackendKind::Firecracker
+        );
+        body.backend = Some("cloud-hypervisor".into());
+        assert!(cold_start_backend(&body, &config)
+            .unwrap_err()
+            .message()
+            .contains("unknown sandbox backend"));
+
+        body.backend = Some("qemu".into());
+        if !cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+            assert!(cold_start_backend(&body, &config).is_err());
+            return;
+        }
+        assert_eq!(
+            cold_start_backend(&body, &config).unwrap(),
+            SandboxBackendKind::Qemu
+        );
+        let rejects = |body: &models::NewColdSandbox, config: &crate::cfg::AppConfig, what| {
+            let error = cold_start_backend(body, config)
+                .unwrap_err()
+                .message()
+                .to_owned();
+            assert!(error.contains(what), "{error}");
+        };
+
+        let pvm = crate::cfg::AppConfig {
+            virtualization_mode: crate::virtualization::VirtualizationMode::Pvm,
+            ..Default::default()
+        };
+        rejects(&body, &pvm, "KVM");
+        let mut rate_limited = crate::cfg::AppConfig::default();
+        rate_limited.machine.disk_rate_limit.enabled = true;
+        rejects(&body, &rate_limited, "disk rate limit");
+
+        body.auto_pause = Some(false);
+        assert!(cold_start_backend(&body, &config).is_ok());
+        body.auto_pause = Some(true);
+        rejects(&body, &config, "autoPause");
+        body.auto_pause = None;
+        body.auto_resume = Some(models::SandboxAutoResumeConfig { enabled: true });
+        rejects(&body, &config, "autoResume");
+        body.auto_resume = None;
+        body.volume_mounts = Some(vec![models::SandboxVolumeMount::new(
+            "data".into(),
+            "/data".into(),
+        )]);
+        rejects(&body, &config, "volumeMounts");
     }
 
     #[test]

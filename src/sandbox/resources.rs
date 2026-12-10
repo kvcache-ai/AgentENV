@@ -1,46 +1,116 @@
-//! Host resources a running Firecracker sandbox owns.
+//! Host resources a running sandbox owns.
 
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
 use tracing::{debug, warn};
 
-use super::startup_pack::LocalStartupPrefetch;
+use crate::cfg::ConfigManager;
 use crate::sandbox::custom_extension::CustomExtensionHookGuard;
 use crate::sandbox::network::SlotLease;
 use crate::sandbox::ublk::{
-    OverlaybdRuntimeHandle, SharedReadOnlyDevice, UblkDevice, UblkDeviceManager,
+    LocalStartupPrefetch, OverlaybdRuntimeHandle, SharedReadOnlyDevice, UblkCreateSpec, UblkDevice,
+    UblkDeviceManager,
 };
+use crate::sandbox::SandboxCommonConfig;
+use crate::types::SandboxId;
 
 /// Every host resource acquired while starting a sandbox.
 ///
 /// Store each handle here as soon as it is acquired: a later startup failure
 /// is cleaned up by [`release`](Self::release) on `stop()`, or by `Drop`.
 #[derive(Default)]
-pub(super) struct SandboxResources {
-    pub(super) network_slot: Option<SlotLease>,
-    pub(super) rootfs_runtime: Option<OverlaybdRuntimeHandle>,
-    pub(super) tools_ublk_device: Option<SharedReadOnlyDevice>,
-    pub(super) mem_ublk_device: Option<SharedReadOnlyDevice>,
+pub(crate) struct SandboxResources {
+    pub(crate) network_slot: Option<SlotLease>,
+    pub(crate) rootfs_runtime: Option<OverlaybdRuntimeHandle>,
+    pub(crate) tools_ublk_device: Option<SharedReadOnlyDevice>,
+    pub(crate) mem_ublk_device: Option<SharedReadOnlyDevice>,
     /// Dedicated, non-shared memory device used only by startup-pack
     /// recording VMs (`pack_recording = true`). Released with
     /// `UblkDeviceManager::delete_device`, never returned to the warm pool.
-    pub(super) mem_dedicated_device: Option<UblkDevice>,
-    pub(super) startup_prefetch_task: Option<LocalStartupPrefetch>,
-    pub(super) extra_drive_runtimes: Vec<OverlaybdRuntimeHandle>,
+    pub(crate) mem_dedicated_device: Option<UblkDevice>,
+    pub(crate) startup_prefetch_task: Option<LocalStartupPrefetch>,
+    pub(crate) extra_drive_runtimes: Vec<OverlaybdRuntimeHandle>,
     /// Delivers the custom extension stop hook exactly once: `release()` calls
     /// [`CustomExtensionHookGuard::stop`], otherwise its own drop fires the
     /// best-effort notification. `None` when no start hook was delivered (or
     /// no extension is configured).
-    pub(super) custom_extension_hook_guard: Option<CustomExtensionHookGuard>,
+    pub(crate) custom_extension_hook_guard: Option<CustomExtensionHookGuard>,
     /// Declared last so resource handles drop before source files are unpinned.
-    pub(super) source_snapshot: Option<Arc<crate::snapshot::SnapshotHandle>>,
+    pub(crate) source_snapshot: Option<Arc<crate::snapshot::SnapshotHandle>>,
 }
 
 impl SandboxResources {
+    /// Open the shared read-only tools device when `tools_drive_version` is
+    /// published as an image; legacy ext4 tools drives need no device.
+    pub(crate) async fn prepare_tools_drive(&mut self, tools_drive_version: &str) -> Result<()> {
+        if self.tools_ublk_device.is_some() {
+            return Ok(());
+        }
+        let config = ConfigManager::global_config();
+        if let Some(image_config) =
+            crate::sandbox::resolve_tools_image(config, tools_drive_version).await?
+        {
+            self.tools_ublk_device = Some(
+                UblkDeviceManager::global()
+                    .get_or_create_shared_tools(&UblkCreateSpec {
+                        image_config,
+                        global_config: config.ublk.overlaybd.global_config_path.clone(),
+                        read_only_upper: false,
+                    })
+                    .await?,
+            );
+        }
+        Ok(())
+    }
+
+    /// Symlink `link` to the tools drive: the shared device, or the legacy
+    /// ext4 file of `common.tools_drive_version`.
+    pub(crate) fn link_tools_drive(
+        &self,
+        common: &SandboxCommonConfig,
+        link: &Path,
+        sandbox_id: SandboxId,
+    ) -> Result<()> {
+        let tools_drive_path = match &self.tools_ublk_device {
+            Some(device) => Ok(device.device_path().to_path_buf()),
+            None => common.resolved_tools_drive_path(ConfigManager::global_config()),
+        }
+        .with_context(|| {
+            format!(
+                "resolve tools drive version '{}' for sandbox {sandbox_id}",
+                common.tools_drive_version
+            )
+        })?;
+        let tools_drive_path = std::fs::canonicalize(&tools_drive_path).with_context(|| {
+            format!(
+                "open tools drive version '{}' at {} for sandbox {sandbox_id}",
+                common.tools_drive_version,
+                tools_drive_path.display()
+            )
+        })?;
+        std::os::unix::fs::symlink(&tools_drive_path, link).with_context(|| {
+            format!(
+                "link tools drive version '{}' from {} to {} for sandbox {sandbox_id}",
+                common.tools_drive_version,
+                tools_drive_path.display(),
+                link.display()
+            )
+        })?;
+        debug!(
+            sandbox_id = %sandbox_id,
+            tools_drive_version = %common.tools_drive_version,
+            source = %tools_drive_path.display(),
+            destination = %link.display(),
+            "linked tools drive into sandbox work directory"
+        );
+        Ok(())
+    }
+
     /// Ask the startup prefetch reader to stop before the VM is stopped.
-    pub(super) fn cancel_startup_prefetch(&self) {
+    pub(crate) fn cancel_startup_prefetch(&self) {
         if let Some(task) = self.startup_prefetch_task.as_ref() {
             task.cancel();
         }
@@ -48,18 +118,18 @@ impl SandboxResources {
 
     /// Wait for the startup prefetch reader to stop. A timed-out reader keeps
     /// its own device lease until background cleanup completes.
-    pub(super) async fn stop_startup_prefetch(&mut self, timeout: Duration) {
+    pub(crate) async fn stop_startup_prefetch(&mut self, timeout: Duration) {
         if let Some(task) = self.startup_prefetch_task.take() {
             task.stop(timeout).await;
         }
     }
 
-    /// Release everything after the Firecracker process has stopped.
+    /// Release everything after the VMM process has stopped.
     ///
     /// Keep each owned device and source snapshot until its release succeeds.
     /// A failure leaves the remaining handles available to the teardown owner.
-    pub(super) async fn release(&mut self, prefetch_timeout: Duration) -> Result<()> {
-        // ublk devices go after FC stop and before network cleanup.
+    pub(crate) async fn release(&mut self, prefetch_timeout: Duration) -> Result<()> {
+        // ublk devices go after VMM stop and before network cleanup.
         if let Some(runtime) = self.rootfs_runtime.as_ref() {
             UblkDeviceManager::global()
                 .release_device(&runtime.device)

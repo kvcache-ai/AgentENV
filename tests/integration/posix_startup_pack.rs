@@ -26,7 +26,7 @@ async fn posix_startup_pack_publish_resolve_and_resume() -> Result<()> {
     let cpu_count = sandbox_config.vcpu_count;
     let memory_mib = sandbox_config.mem_size_mib;
     let vmm_binary = sandbox_config.common.firecracker_binary.clone();
-    let tools_drive_version = sandbox_config.common.tools_drive_version.clone();
+    let tools_drive_version = sandbox_config.common.sandbox.tools_drive_version.clone();
     let mut original =
         FirecrackerSandbox::new(sandbox_config, agentenv::types::SandboxId::new(), None)?;
     let source_id = original.sandbox_id();

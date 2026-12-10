@@ -1,9 +1,12 @@
 mod access;
 mod backend;
+mod config;
 pub(crate) mod custom_extension;
 mod envd;
 mod extra_drive;
+mod factory;
 mod firecracker;
+mod guest_metadata;
 mod guest_volumes;
 pub(crate) mod logs;
 mod memory_snapshot;
@@ -13,6 +16,9 @@ pub(crate) mod mock;
 mod network;
 mod overlaybd_snapshot;
 mod process;
+mod process_vm_reader;
+mod qemu;
+mod resources;
 mod runtime_versions;
 mod tools_image;
 mod ublk;
@@ -38,12 +44,15 @@ pub use backend::{
     SandboxCaptureResult, SandboxExecutor, SandboxForkResult, SandboxForkSpec, SandboxForkSpecs,
     SandboxRuntimeInfo,
 };
+pub use config::SandboxCommonConfig;
 pub use envd::EnvdApi;
+pub use factory::SandboxFactory;
 pub use firecracker::{
     FirecrackerCommonConfig, FirecrackerPausedState, FirecrackerPool, FirecrackerRuntimePolicy,
     FirecrackerSandbox, FirecrackerSandboxConfig, FirecrackerSandboxFactory,
     FirecrackerSnapshotConfig,
 };
+pub use guest_metadata::GuestMetadata;
 pub use logs::SandboxLogEntry;
 pub use metrics::SandboxMetric;
 pub(crate) use network::{prepare_runtime as prepare_network_runtime, NetworkManager};
@@ -52,12 +61,23 @@ pub use network::{
     ALL_INTERNET_TRAFFIC_CIDR,
 };
 pub use process::{Executor, ProcessHandle, ProcessOpts, ProcessOutput};
+pub use qemu::QemuSandboxFactory;
 pub use runtime_versions::probe_runtime_versions;
 pub(crate) use tools_image::resolve_tools_image;
 pub use ublk::{OverlaybdConfig, UblkDaemonConfig, UblkDeviceManager};
 
+/// VMM that runs a sandbox, chosen per cold start.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SandboxBackendKind {
+    #[default]
+    Firecracker,
+    Qemu,
+}
+
 #[derive(Clone, Debug)]
 pub struct FreshSandboxBuildSpec {
+    pub backend: SandboxBackendKind,
     pub layers: Option<crate::layer::LayerChain>,
     pub image_config_path: PathBuf,
     pub context: crate::snapshot::CommandContext,

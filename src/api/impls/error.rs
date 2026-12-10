@@ -301,7 +301,10 @@ impl From<OrchestratorError> for ApiError {
                 operation,
                 Self::internal_from(source.as_ref()).into_message()
             )),
-            OrchestratorError::SandboxOperationConflict { .. } => Self::Conflict(err.to_string()),
+            OrchestratorError::SandboxOperationConflict { .. }
+            | OrchestratorError::UnsupportedBackendOperation { .. } => {
+                Self::Conflict(err.to_string())
+            }
             other => Self::internal_from(&other),
         }
     }
