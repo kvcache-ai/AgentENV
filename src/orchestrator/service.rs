@@ -1130,6 +1130,56 @@ where
         Ok(Some(update_result.current))
     }
 
+    /// Refreshes a running sandbox's TTL deadline when a new command starts.
+    ///
+    /// Reuses the sandbox's existing `timeout` duration and only extends
+    /// `expires_at` forward so a longer deadline is never shortened.
+    /// Non-running sandboxes, template builders, and sandboxes without an
+    /// active TTL are ignored.
+    pub async fn record_command_activity(&self, sandbox_id: &SandboxId) {
+        let mut refreshed_deadline = None;
+        let result = self
+            .store
+            .update_if_state(sandbox_id, &[SandboxState::Running], |metadata| {
+                if metadata.template_builder {
+                    return;
+                }
+                let (Some(timeout), Some(current_expires_at)) =
+                    (metadata.timeout, metadata.expires_at)
+                else {
+                    return;
+                };
+                if let Some(new_expires_at) = SystemTime::now().checked_add(timeout) {
+                    if new_expires_at > current_expires_at {
+                        metadata.expires_at = Some(new_expires_at);
+                        refreshed_deadline = Some((timeout, new_expires_at));
+                    }
+                }
+            })
+            .await;
+
+        match result {
+            Ok(_) => {
+                if let Some((timeout, expires_at)) = refreshed_deadline {
+                    debug!(
+                        sandbox_id = %sandbox_id,
+                        ?timeout,
+                        ?expires_at,
+                        "sandbox TTL refreshed on command activity"
+                    );
+                }
+            }
+            Err(StoreError::SandboxNotFound { .. } | StoreError::StateConflict { .. }) => {}
+            Err(err) => {
+                warn!(
+                    sandbox_id = %sandbox_id,
+                    error = %err,
+                    "failed to refresh sandbox TTL on command activity"
+                );
+            }
+        }
+    }
+
     /// Replaces the paused retention of a sandbox; `None` removes it.
     ///
     /// A paused sandbox restarts its retention clock now. Its persisted record

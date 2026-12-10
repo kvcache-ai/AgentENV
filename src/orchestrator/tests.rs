@@ -6830,3 +6830,133 @@ async fn restore_paused_sandbox_fails_on_backend_pin_error_but_allows_unavailabl
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn command_activity_refreshes_running_sandbox_ttl_and_prevents_eviction() -> Result<()> {
+    setup();
+    let orchestrator = make_orchestrator_without_background(InMemoryMetadataStore::new());
+    let created = orchestrator
+        .create_sandbox(create_request(Some(50), &[]))
+        .await?;
+
+    // Move expires_at into the past, then dispatch a new command.
+    orchestrator
+        .store
+        .update_if_state(&created.id, &[SandboxState::Running], |metadata| {
+            metadata.expires_at = SystemTime::now().checked_sub(Duration::from_secs(1));
+        })
+        .await?;
+
+    orchestrator.record_command_activity(&created.id).await;
+
+    let refreshed = orchestrator
+        .get_sandbox(&created.id)
+        .await?
+        .expect("sandbox should still exist");
+    let remaining = refreshed
+        .expires_at
+        .expect("expires_at should remain set")
+        .duration_since(SystemTime::now())
+        .unwrap_or_default();
+    assert!(
+        remaining >= Duration::from_secs(45),
+        "new command should reset expires_at close to 50s, got {remaining:?}"
+    );
+    assert!(orchestrator.evict_expired_sandboxes().await?.is_empty());
+
+    // Without further command activity, expiring the TTL pauses the sandbox.
+    orchestrator
+        .store
+        .update_if_state(&created.id, &[SandboxState::Running], |metadata| {
+            metadata.expires_at = SystemTime::now().checked_sub(Duration::from_secs(1));
+        })
+        .await?;
+    assert_eq!(
+        orchestrator.evict_expired_sandboxes().await?,
+        vec![created.id]
+    );
+    let paused = orchestrator
+        .get_sandbox(&created.id)
+        .await?
+        .expect("expired sandbox with default Pause action should remain paused");
+    assert_eq!(paused.state, SandboxState::Paused);
+    Ok(())
+}
+
+#[tokio::test]
+async fn command_activity_does_not_shorten_longer_deadline() -> Result<()> {
+    setup();
+    let orchestrator = make_orchestrator_without_background(InMemoryMetadataStore::new());
+    let created = orchestrator
+        .create_sandbox(create_request(Some(50), &[]))
+        .await?;
+
+    orchestrator
+        .store
+        .update_if_state(&created.id, &[SandboxState::Running], |metadata| {
+            metadata.expires_at = SystemTime::now().checked_add(Duration::from_secs(300));
+        })
+        .await?;
+
+    orchestrator.record_command_activity(&created.id).await;
+
+    let refreshed = orchestrator
+        .get_sandbox(&created.id)
+        .await?
+        .expect("sandbox should still exist");
+    let remaining = refreshed
+        .expires_at
+        .expect("expires_at should remain set")
+        .duration_since(SystemTime::now())
+        .unwrap_or_default();
+    assert!(
+        remaining >= Duration::from_secs(290),
+        "command activity should not shorten an existing longer deadline, got {remaining:?}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn command_activity_skips_template_builder_and_non_expiring_sandboxes() -> Result<()> {
+    setup();
+    let orchestrator = make_orchestrator_without_background(InMemoryMetadataStore::new());
+
+    let builder_id = SandboxId::new();
+    let builder = orchestrator
+        .create_template_builder(builder_id, create_request(Some(50), &[]))
+        .await?;
+    let past_deadline = SystemTime::now().checked_sub(Duration::from_secs(1));
+    orchestrator
+        .store
+        .update_if_state(&builder.id, &[SandboxState::Running], |metadata| {
+            metadata.expires_at = past_deadline;
+        })
+        .await?;
+
+    orchestrator.record_command_activity(&builder.id).await;
+    let builder_after = orchestrator
+        .get_sandbox(&builder.id)
+        .await?
+        .expect("template builder should still exist");
+    assert_eq!(builder_after.expires_at, past_deadline);
+
+    let non_expiring = orchestrator
+        .create_sandbox(create_request(Some(50), &[]))
+        .await?;
+    orchestrator
+        .store
+        .update_if_state(&non_expiring.id, &[SandboxState::Running], |metadata| {
+            metadata.timeout = None;
+            metadata.expires_at = None;
+        })
+        .await?;
+
+    orchestrator.record_command_activity(&non_expiring.id).await;
+    let non_expiring_after = orchestrator
+        .get_sandbox(&non_expiring.id)
+        .await?
+        .expect("sandbox should still exist");
+    assert_eq!(non_expiring_after.timeout, None);
+    assert_eq!(non_expiring_after.expires_at, None);
+    Ok(())
+}
