@@ -123,10 +123,7 @@ impl FileCacheBackend {
         // directly from the mmap region, avoiding the Vec<u8> allocation.
         if start_block == end_block {
             let block_base = start_block * block_size;
-            let block_len = ctx
-                .source_size
-                .saturating_sub(block_base)
-                .min(block_size) as usize;
+            let block_len = ctx.source_size.saturating_sub(block_base).min(block_size) as usize;
             let from = usize::try_from(offset.saturating_sub(block_base)).unwrap_or(0);
             let to = usize::try_from(read_end.saturating_sub(block_base))
                 .unwrap_or(block_len)
@@ -154,10 +151,7 @@ impl FileCacheBackend {
         let mut written = 0usize;
         for block_id in start_block..=end_block {
             let block_base = block_id * block_size;
-            let block_len = ctx
-                .source_size
-                .saturating_sub(block_base)
-                .min(block_size) as usize;
+            let block_len = ctx.source_size.saturating_sub(block_base).min(block_size) as usize;
             let from = if block_id == start_block {
                 usize::try_from(offset.saturating_sub(block_base)).unwrap_or(0)
             } else {
@@ -285,10 +279,7 @@ impl FileCacheBackend {
         let mut written = 0usize;
         for block_id in start_block..=end_block {
             let block_base = block_id * block_size;
-            let block_len = ctx
-                .source_size
-                .saturating_sub(block_base)
-                .min(block_size) as usize;
+            let block_len = ctx.source_size.saturating_sub(block_base).min(block_size) as usize;
             let from = if block_id == start_block {
                 usize::try_from(offset.saturating_sub(block_base)).unwrap_or(0)
             } else {
@@ -345,6 +336,7 @@ impl FileCacheBackend {
         Ok(written)
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn try_preadv2_generic<R: FileReader>(
         &self,
         reader: &R,
@@ -1001,7 +993,8 @@ impl FileCacheBackend {
                         let want = source_size
                             .saturating_sub(block_start)
                             .min(block_size)
-                            .min(block_size_usize as u64) as usize;
+                            .min(block_size_usize as u64)
+                            as usize;
                         if want > 0 {
                             let existed = crate::download_gate::observe_fg_read(
                                 source.as_ref(),

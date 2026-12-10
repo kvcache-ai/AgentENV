@@ -3717,7 +3717,10 @@ async fn test_checksum_disabled_creates_no_crc_and_preserves_legacy_behavior() {
     let backend = FileCacheBackend::with_options(opt).await.expect("backend");
     let payload = uniform_char_random_data(256 * 1024, 0x1234);
     let src = Arc::new(MockSource::new(payload.clone(), Duration::ZERO));
-    let file = backend.open_file("no-crc", src.clone()).await.expect("open");
+    let file = backend
+        .open_file("no-crc", src.clone())
+        .await
+        .expect("open");
 
     let got = file.read_at(0, 4096).await.expect("initial read");
     assert_eq!(got.as_ref(), &payload[..4096]);

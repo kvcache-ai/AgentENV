@@ -951,7 +951,9 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(
-            loaded.verify_block_range(0, &data, 98_304..114_688).unwrap(),
+            loaded
+                .verify_block_range(0, &data, 98_304..114_688)
+                .unwrap(),
             VerifyResult::Valid
         );
 

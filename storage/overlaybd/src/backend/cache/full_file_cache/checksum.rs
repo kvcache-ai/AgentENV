@@ -142,12 +142,7 @@ impl CacheBlockChecksums {
 
     /// Create and initialize a new sparse `crc.bin` file with its 64-byte
     /// header.
-    fn create(
-        path: &Path,
-        source_size: u64,
-        block_size: u64,
-        subblock_size: u64,
-    ) -> Result<Self> {
+    fn create(path: &Path, source_size: u64, block_size: u64, subblock_size: u64) -> Result<Self> {
         let (subblocks_per_block, total_subblocks, file_len) =
             Self::validate_geometry(source_size, block_size, subblock_size)?;
 

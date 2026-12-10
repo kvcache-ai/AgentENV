@@ -1784,15 +1784,16 @@ mod tests {
             })
         );
         assert_eq!(
-            image.data_stat().await.expect("initial data stat").valid_data_size,
+            image
+                .data_stat()
+                .await
+                .expect("initial data stat")
+                .valid_data_size,
             16384
         );
 
         // Overwrite 8 KiB of the lower: upper_stat counts only the 8 KiB upper write.
-        image
-            .write_at(0, &[0x22; 8192])
-            .await
-            .expect("write upper");
+        image.write_at(0, &[0x22; 8192]).await.expect("write upper");
         assert_eq!(
             image.upper_stat().await.expect("after write upper stat"),
             Some(DataStat {
