@@ -77,6 +77,7 @@ async fn envd_recovers_after_sigkill() -> Result<()> {
 /// An ignored SIGINT survives exec, so a PTY Ctrl-C would reach the
 /// foreground process and be discarded (issue #36).
 #[tokio::test]
+#[ignore = "requires a tools drive built with the pivot-init SIGINT fix (newer than 0.1.1)"]
 async fn envd_children_do_not_ignore_sigint() -> Result<()> {
     common::setup().await;
     tokio::time::timeout(TEST_TIMEOUT, async {
