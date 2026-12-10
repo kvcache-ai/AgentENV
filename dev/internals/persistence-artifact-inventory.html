@@ -36,7 +36,7 @@
             const path_to_root = "../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../searchindex-2bae811f.js";
+            window.path_to_searchindex_js = "../searchindex-bc225070.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../toc-df37d106.js"></script>
@@ -324,12 +324,11 @@ committed <code>vm_state.bin</code> into a runnable path.</p>
 <tr><th>Artifact</th><th>Location</th><th>Contents</th><th>Purpose</th><th>Lifecycle</th></tr>
 </thead>
 <tbody>
-<tr><td>Image config cache</td><td><code>&lt;image.cache.root_dir&gt;/configs/*-image.json</code></td><td>Digest-qualified overlaybd image configs for resolved user images</td><td>Avoids repeating OCI manifest classification and config generation</td><td>Written on image resolve. Regenerated if invalid or if referenced local lowers are missing. No unified GC today.</td></tr>
-<tr><td>Image metadata sidecar</td><td><code>&lt;image.cache.root_dir&gt;/configs/*.metadata.json</code></td><td>Base env/workdir metadata from OCI image config</td><td>Preserves image launch context beside cached image config</td><td>Written after image config. Rebuilt if missing while image config is usable.</td></tr>
-<tr><td>Overlaybd commit cache</td><td><code>&lt;image.cache.root_dir&gt;/commits/{digest-slug}/overlaybd.commit</code></td><td>Content-addressed overlaybd commit layers from standard OCI conversion, and target dirs for remote overlaybd-native layers</td><td>Node-local reusable layer store for user image layers</td><td>Standard OCI conversion writes commits. Remote overlaybd-native configs point <code>dir</code> here for runtime population. No unified GC today.</td></tr>
-<tr><td>OCI conversion index</td><td><code>&lt;image.cache.root_dir&gt;/indexes/{source-digest}/...json</code></td><td>Mapping from OCI source layer/context to overlaybd commit digest and size</td><td>Skips repeated layer conversion when converted commits exist</td><td>Written after successful standard OCI conversion. No unified GC today.</td></tr>
-<tr><td>Converted OCI layer P2P artifact</td><td>P2P catalog key <code>oci-layer/v1/{context-hash}</code></td><td>A completed OverlayBD commit plus its conversion context and output digest/size</td><td>Lets another node reuse a compatible standard-OCI conversion</td><td>Published as a Reference after the local commit is durable; ownership is persisted on the hard-commit record and removed by image-cache GC.</td></tr>
-<tr><td>Temporary OCI pull/conversion work</td><td>process temp dir</td><td>OCI layout and per-layer conversion workspace</td><td>Intermediate input for standard OCI conversion</td><td>Owned by <code>TempDir</code>; removed after conversion scope exits.</td></tr>
+<tr><td>Image config cache</td><td><code>&lt;image.cache.root_dir&gt;/configs/*-image.json</code></td><td>Digest-qualified overlaybd image configs for resolved user and published images</td><td>Avoids repeating OCI manifest classification and config generation</td><td>Written atomically with its <code>*.metadata.json</code> sidecar on image resolve; loaded into memory at startup; regenerated if invalid or if referenced commit-store lowers are missing; evicted by LRU capacity policy.</td></tr>
+<tr><td>Image metadata sidecar</td><td><code>&lt;image.cache.root_dir&gt;/configs/*.metadata.json</code></td><td>Layer chain and base env/workdir metadata from the image config</td><td>Preserves image launch context beside cached image config</td><td>Written atomically with <code>*-image.json</code>; a config without a readable sidecar, or an orphaned sidecar, is purged at startup.</td></tr>
+<tr><td>Overlaybd commit cache</td><td><code>&lt;image.cache.root_dir&gt;/commits/{digest-slug}/overlaybd.commit</code></td><td>Content-addressed overlaybd commit layers from standard OCI conversion, and target dirs for remote overlaybd-native layers</td><td>Node-local reusable layer store for user image layers</td><td>Standard OCI conversion writes commits. Remote overlaybd-native configs point <code>dir</code> here for runtime population. Reclaimed by background GC once no cached source config roots a commit and no sandbox pins it.</td></tr>
+<tr><td>OCI conversion index</td><td><code>&lt;image.cache.root_dir&gt;/indexes/{source-digest}/...json</code></td><td>Mapping from OCI source layer/context to overlaybd commit digest and size</td><td>Skips repeated layer conversion when converted commits exist</td><td>Written after successful standard OCI conversion; stale entries are swept by image-cache GC.</td></tr>
+<tr><td>Temporary OCI pull/conversion work</td><td><code>&lt;image.cache.root_dir&gt;/staging/*</code></td><td>OCI layout and per-layer conversion workspace</td><td>Intermediate input for standard OCI conversion</td><td>Owned by <code>TempDir</code>; removed after conversion scope exits.</td></tr>
 </tbody>
 </table>
 </div>
@@ -443,7 +442,7 @@ committed <code>vm_state.bin</code> into a runnable path.</p>
 <li>Snapshot repository artifacts are durable user-visible state. Do not delete them from node-local GC code.</li>
 <li>Paused sandbox artifacts are durable only for the paused sandbox that owns them. Do not treat them as committed snapshots.</li>
 <li>Runtime <code>image.json</code> files under snapshot local cache or ublk runtime dirs are derived artifacts. They should be rebuildable from committed metadata or source image configs.</li>
-<li>Node-local <code>image-cache</code> artifacts are disposable cache, but content-addressed commits may be expensive to regenerate. The metadata-backed GC only reclaims commits no longer rooted by on-disk source configs, held by image-cache leases, or referenced by the in-process running set. Committed snapshots are durable repository state and do not pin ImageCache commits. See <code>[image.cache.gc]</code> in the configuration reference for scheduling.</li>
+<li>Node-local <code>image-cache</code> artifacts are disposable cache, but content-addressed commits may be expensive to regenerate. In-memory reference tracking only reclaims commits no longer rooted by cached source configs or pinned by starting, running, or paused sandboxes. Committed snapshots are durable repository state and do not pin ImageCache commits. See <code>[image.cache.gc]</code> in the configuration reference for scheduling.</li>
 <li>P2P store contents are node-local and optional. Unpublish removes the local catalog entry and related blobs; clearing the store only affects peer-to-peer sharing and may require republishing or refetching artifacts.</li>
 <li>Logs and dependency downloads are operational artifacts. They are not part of sandbox or snapshot correctness, but may require separate retention policy outside image-cache GC.</li>
 </ul>
