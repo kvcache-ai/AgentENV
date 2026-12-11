@@ -16,10 +16,12 @@ use firecracker_client::models::{
     SnapshotCreateParams, SnapshotLoadParams, Vm,
 };
 use hyper::Method;
+use nix::sys::resource::{getrlimit, Resource};
 use nix::sys::signal::{kill, Signal};
 use nix::unistd::Pid;
 use serde_json::value::RawValue;
 use tokio::process::{Child, Command};
+use tokio::sync::OnceCell;
 use tokio::time::{self, Duration, Instant};
 use tracing::{debug, trace, warn};
 
@@ -31,6 +33,10 @@ use crate::sandbox::GuestMetadata;
 /// injected via the extra MMDS metadata pass-through.
 const MMDS_SIZE_LIMIT: usize = 1_048_576;
 const HTTP_API_MAX_PAYLOAD_SIZE: usize = MMDS_SIZE_LIMIT;
+
+// Firecracker preallocates its FD table up to the soft limit. Match the jailer default.
+const FIRECRACKER_RLIMIT_NOFILE: libc::rlim_t = 2048;
+static PRLIMIT_BINARY: OnceCell<PathBuf> = OnceCell::const_new();
 
 /// Outcome of `PUT /vm/dirty-memory-ranges/clear`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -117,11 +123,19 @@ impl FirecrackerInstance {
         }
 
         let firecracker_binary = fs::canonicalize(firecracker_binary)
-            .unwrap_or_else(|_| firecracker_binary.to_path_buf());
+            .with_context(|| format!("resolve Firecracker {}", firecracker_binary.display()))?;
+        let prlimit = PRLIMIT_BINARY
+            .get_or_try_init(|| async { which::which("prlimit") })
+            .await
+            .context("locate prlimit (util-linux)")?;
+        let (_, hard_limit) =
+            getrlimit(Resource::RLIMIT_NOFILE).context("read RLIMIT_NOFILE for Firecracker")?;
+        let nofile_limit = hard_limit.min(FIRECRACKER_RLIMIT_NOFILE);
         trace!(
             binary = %firecracker_binary.display(),
             socket_path = %self.socket_path.display(),
             netns = ?netns,
+            nofile_limit,
             "spawning firecracker process"
         );
 
@@ -136,10 +150,15 @@ impl FirecrackerInstance {
             })
             .transpose()?;
 
-        let mut cmd = Command::new(&firecracker_binary);
+        // prlimit changes only the child and execs Firecracker in place. A pre_exec
+        // hook would force Rust to fall back from posix_spawn to fork.
+        let mut cmd = Command::new(prlimit);
         cmd.process_group(0);
 
-        cmd.arg("--api-sock")
+        cmd.arg(format!("--nofile={nofile_limit}:{nofile_limit}"))
+            .arg("--")
+            .arg(&firecracker_binary)
+            .arg("--api-sock")
             .arg(&self.socket_path)
             .arg("--mmds-size-limit")
             .arg(MMDS_SIZE_LIMIT.to_string())
@@ -169,7 +188,7 @@ impl FirecrackerInstance {
             Ok(())
         })
         .await
-        .context("failed to spawn firecracker")?;
+        .context("failed to spawn firecracker via prlimit")?;
         trace!("firecracker process spawned");
 
         // Set oom_score_adj to maximum (1000) so the firecracker process is

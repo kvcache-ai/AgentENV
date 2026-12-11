@@ -56,6 +56,7 @@ curl = { default = "curl" }
 "iptables-save" = { default = "iptables" }
 jq = { default = "jq" }
 "mkfs.ext4" = { default = "e2fsprogs" }
+prlimit = { default = "util-linux" }
 "resize2fs" = { default = "e2fsprogs" }
 sudo = { default = "sudo" }
 umoci = { default = "umoci" }
