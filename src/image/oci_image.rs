@@ -216,8 +216,12 @@ async fn ecr_credentials(
 /// GOMAXPROCS ceiling applied to every spawned `regctl` process; see
 /// [`regctl_command`] for the rationale.
 const REGCTL_GOMAXPROCS: &str = "4";
-pub(crate) const REGCTL_RETRY_ATTEMPTS: u32 = 5;
-pub(crate) const REGCTL_RETRY_BASE_DELAY: Duration = Duration::from_millis(500);
+const REGCTL_RETRY_ATTEMPTS: u32 = 5;
+const REGCTL_RETRY_BASE_DELAY: Duration = Duration::from_millis(500);
+/// A registry rate limit (HTTP 429) on a shared egress IP can outlast the
+/// ordinary budget, so throttled calls keep retrying for about a minute.
+const REGCTL_RATE_LIMIT_RETRY_ATTEMPTS: u32 = 10;
+const REGCTL_RETRY_MAX_DELAY: Duration = Duration::from_secs(10);
 const OCI_LAYER_BLOB_POLL_INTERVAL: Duration = Duration::from_millis(50);
 const MAX_INDEX_RESOLUTION_DEPTH: usize = 4;
 /// Virtual block-device size baked into every converted overlaybd layer. The
@@ -625,7 +629,6 @@ struct RegctlImageCopyProducer {
     exit_status: Option<std::process::ExitStatus>,
     stderr: Option<String>,
     attempts_started: u32,
-    backoff: Duration,
 }
 
 #[async_trait]
@@ -764,7 +767,6 @@ impl RegctlImageCopyProducer {
             exit_status: None,
             stderr: None,
             attempts_started: 0,
-            backoff: REGCTL_RETRY_BASE_DELAY,
         };
         producer.spawn_child()?;
         Ok(producer)
@@ -834,7 +836,7 @@ impl LayerBlobSource for RegctlImageCopyProducer {
                             ),
                         });
                     }
-                    if self.attempts_started < REGCTL_RETRY_ATTEMPTS {
+                    if let Some(delay) = regctl_retry_delay(self.attempts_started, &stderr) {
                         warn!(
                             attempt = self.attempts_started,
                             idx,
@@ -842,13 +844,13 @@ impl LayerBlobSource for RegctlImageCopyProducer {
                             error = %stderr,
                             "regctl image copy failed before needed layer was ready; retrying"
                         );
-                        tokio::time::sleep(self.backoff).await;
-                        self.backoff *= 2;
+                        tokio::time::sleep(delay).await;
                         self.spawn_child()?;
                         continue;
                     }
                     return Err(ImageError::Other(anyhow!(
-                        "regctl image copy failed after {REGCTL_RETRY_ATTEMPTS} attempts with {:?}: {stderr}",
+                        "regctl image copy failed after {} attempts with {:?}: {stderr}",
+                        self.attempts_started,
                         status.code(),
                     )));
                 }
@@ -1068,6 +1070,21 @@ pub(crate) fn regctl_stderr_is_not_found(stderr: &str) -> bool {
     stderr.contains("[http 404]")
 }
 
+/// Delay before retrying a regctl call that has failed `failed_attempts`
+/// times with `stderr`, or `None` once the retry budget is spent.
+pub(crate) fn regctl_retry_delay(failed_attempts: u32, stderr: &str) -> Option<Duration> {
+    let max_attempts = if stderr.contains("[http 429]") {
+        REGCTL_RATE_LIMIT_RETRY_ATTEMPTS
+    } else {
+        REGCTL_RETRY_ATTEMPTS
+    };
+    (failed_attempts < max_attempts).then(|| {
+        REGCTL_RETRY_BASE_DELAY
+            .saturating_mul(1u32 << failed_attempts.saturating_sub(1).min(16))
+            .min(REGCTL_RETRY_MAX_DELAY)
+    })
+}
+
 /// Build a [`Command`] for `regctl` with a bounded Go runtime.
 ///
 /// `regctl` is a Go binary; the Go runtime defaults GOMAXPROCS to the number
@@ -1100,9 +1117,9 @@ pub(crate) async fn run_regctl(
     registry_config: Option<&Path>,
 ) -> ImageResult<std::process::Output> {
     ensure_regctl_binary(regctl_binary)?;
-    let mut backoff = REGCTL_RETRY_BASE_DELAY;
-    let mut last_stderr = String::new();
-    for attempt in 1..=REGCTL_RETRY_ATTEMPTS {
+    let mut attempt = 0;
+    loop {
+        attempt += 1;
         let output = regctl_command(regctl_binary, registry_config)
             .args(args)
             .output()
@@ -1111,28 +1128,27 @@ pub(crate) async fn run_regctl(
         if output.status.success() {
             return Ok(output);
         }
-        last_stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
         // A 404 is not transient: the manifest/blob/image simply does not
         // exist. Fail fast with a typed error so the API layer can return a
         // 4xx instead of a 5xx, and skip the retry/backoff budget.
-        if regctl_stderr_is_not_found(&last_stderr) {
+        if regctl_stderr_is_not_found(&stderr) {
             return Err(ImageError::NotFound {
                 reason: format!(
-                    "regctl {} reported the OCI resource does not exist: {last_stderr}",
+                    "regctl {} reported the OCI resource does not exist: {stderr}",
                     args.join(" ")
                 ),
             });
         }
-        if attempt < REGCTL_RETRY_ATTEMPTS {
-            warn!(attempt, args = ?args, error = %last_stderr, "regctl failed; retrying");
-            tokio::time::sleep(backoff).await;
-            backoff *= 2;
-        }
+        let Some(delay) = regctl_retry_delay(attempt, &stderr) else {
+            return Err(ImageError::Other(anyhow!(
+                "regctl {} failed after {attempt} attempts: {stderr}",
+                args.join(" ")
+            )));
+        };
+        warn!(attempt, args = ?args, error = %stderr, "regctl failed; retrying");
+        tokio::time::sleep(delay).await;
     }
-    Err(ImageError::Other(anyhow!(
-        "regctl {} failed after {REGCTL_RETRY_ATTEMPTS} attempts: {last_stderr}",
-        args.join(" ")
-    )))
 }
 
 pub(crate) fn ensure_regctl_binary(path: &Path) -> ImageResult<()> {
@@ -1813,6 +1829,74 @@ mod tests {
         assert!(!regctl_stderr_is_not_found(
             "request failed: unauthorized [http 401]"
         ));
+    }
+
+    const RATE_LIMITED: &str = "failed to get manifest ghcr.io/x/y:z: request failed: rate limit exceeded [http 429]: {\"errors\":[{\"code\":\"TOOMANYREQUESTS\"}]}";
+
+    #[test]
+    fn regctl_retry_delay_gives_rate_limits_a_longer_capped_budget() {
+        let delays = |stderr: &str| {
+            (1..)
+                .map_while(|attempt| regctl_retry_delay(attempt, stderr))
+                .map(|delay| delay.as_millis())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(delays("dial tcp: i/o timeout"), [500, 1_000, 2_000, 4_000]);
+        assert_eq!(
+            delays(RATE_LIMITED),
+            [500, 1_000, 2_000, 4_000, 8_000, 10_000, 10_000, 10_000, 10_000]
+        );
+    }
+
+    /// Install a fake regctl that fails with `stderr` for its first `failures`
+    /// calls, then prints `ok`. Returns the binary and its call counter file.
+    fn flaky_regctl(dir: &Path, failures: u32, stderr: &str) -> (PathBuf, PathBuf) {
+        use std::os::unix::fs::PermissionsExt;
+        let binary = dir.join("regctl");
+        let calls = dir.join("calls");
+        std::fs::write(
+            &binary,
+            format!(
+                "#!/usr/bin/env bash\n\
+                 n=$(cat '{calls}' 2>/dev/null || echo 0); echo $((n + 1)) > '{calls}'\n\
+                 if [ \"$n\" -lt {failures} ]; then echo '{stderr}' >&2; exit 1; fi\n\
+                 echo ok\n",
+                calls = calls.display(),
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
+        (binary, calls)
+    }
+
+    fn call_count(calls: &Path) -> u32 {
+        std::fs::read_to_string(calls)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn run_regctl_outlasts_a_rate_limit_longer_than_the_default_budget() {
+        let dir = tempfile::tempdir().unwrap();
+        let (binary, calls) = flaky_regctl(dir.path(), 7, RATE_LIMITED);
+        let output = run_regctl(&binary, &["manifest", "get", "ghcr.io/x/y:z"], None)
+            .await
+            .unwrap();
+        assert_eq!(output.stdout, b"ok\n");
+        assert_eq!(call_count(&calls), 8);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn run_regctl_keeps_the_default_budget_for_other_failures() {
+        let dir = tempfile::tempdir().unwrap();
+        let (binary, calls) = flaky_regctl(dir.path(), u32::MAX, "dial tcp: i/o timeout");
+        let error = run_regctl(&binary, &["manifest", "get", "ghcr.io/x/y:z"], None)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("after 5 attempts"), "{error}");
+        assert_eq!(call_count(&calls), 5);
     }
 
     #[test]
