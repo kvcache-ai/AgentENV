@@ -37,7 +37,7 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-bc225070.js";
+            window.path_to_searchindex_js = "searchindex-01329753.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-df37d106.js"></script>
@@ -5470,6 +5470,25 @@ released. These metrics use the existing daemon metrics listener setting above.<
 <li><code>AENV_UBLK_OVERLAYBD_UPPER_DIRECT_IO</code></li>
 <li><code>AENV_UBLK_OVERLAYBD_DECOMPRESS_WORKERS</code></li>
 </ul>
+<p>The ublk daemon exposes two counters for registry requests:</p>
+<ul>
+<li><code>agentenv_overlaybd_registry_http_responses_total{endpoint, status_code}</code>
+counts each HTTP response to the registry reader and uploader, with retries
+and auth challenges. <code>endpoint</code> is one of: <code>lookup</code> (the request that asks
+the registry for the blob URL), <code>storage</code> (a range request on the redirected
+URL), <code>p2p</code> (a range request through the P2P proxy), <code>registry</code> (any other
+request to the registry), <code>token</code>, <code>credential</code> and <code>upload</code>. A lookup that
+the reader answers from its cache makes no request, so it is not counted. A
+request that gets no HTTP response is not counted.</li>
+<li><code>agentenv_overlaybd_registry_read_retries_total{operation}</code> counts each new
+attempt of a read after a failed one. <code>operation</code> is <code>read_range</code>,
+<code>read_range_into</code> or <code>get_length</code>.</li>
+</ul>
+<p>For the last five minutes, the blob URL lookups that went to the registry by
+status code, and the retries:</p>
+<pre><code class="language-promql">sum by (status_code) (increase(agentenv_overlaybd_registry_http_responses_total{endpoint="lookup"}[5m]))
+sum(increase(agentenv_overlaybd_registry_read_retries_total[5m]))
+</code></pre>
 <h3 id="global_config_path-and-auto-generated-config"><a class="header" href="#global_config_path-and-auto-generated-config"><code>global_config_path</code> and auto-generated config</a></h3>
 <p>The file at the configured default path
 <code>$AENV_HOME/overlaybd/overlaybd-global.json</code> is <strong>auto-generated</strong> by the server
