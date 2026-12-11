@@ -4,6 +4,7 @@ use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::OnceLock;
 
 use anyhow::{bail, Context, Result};
 use firecracker_client::models::drive::IoEngine;
@@ -31,6 +32,42 @@ use super::socket::UnixSocketClient;
 /// injected via the extra MMDS metadata pass-through.
 const MMDS_SIZE_LIMIT: usize = 1_048_576;
 const HTTP_API_MAX_PAYLOAD_SIZE: usize = MMDS_SIZE_LIMIT;
+
+/// Soft and hard `RLIMIT_NOFILE` applied to each spawned Firecracker process.
+///
+/// Firecracker's `resize_fdtable()` expands its kernel fdtable to `RLIMIT_NOFILE`
+/// via `dup2(0, limit - 1)` on startup. Under container and systemd defaults
+/// (`1048576`), `alloc_fdtable()` requests an 8 MiB `kvmalloc()` that triggers
+/// order-9 (2 MiB) huge-vmalloc direct reclaim/compaction stalls on fragmented
+/// hosts. `2048` matches Firecracker's jailer default and comfortably covers
+/// vCPUs, drives, and network devices.
+const FIRECRACKER_RLIMIT_NOFILE: libc::rlim_t = 2048;
+
+fn clamped_firecracker_nofile_rlimit(max_nofile: libc::rlim_t) -> std::io::Result<libc::rlim_t> {
+    let mut current = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: `current` is a valid writable `libc::rlimit`.
+    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut current) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(if current.rlim_max == libc::RLIM_INFINITY {
+        max_nofile
+    } else {
+        current.rlim_max.min(max_nofile)
+    })
+}
+
+fn resolve_prlimit_binary() -> Result<&'static Path> {
+    static PRLIMIT_BINARY: OnceLock<PathBuf> = OnceLock::new();
+    if let Some(path) = PRLIMIT_BINARY.get() {
+        return Ok(path.as_path());
+    }
+    let resolved = which::which("prlimit")
+        .context("locate `prlimit` (util-linux) to cap Firecracker RLIMIT_NOFILE")?;
+    Ok(PRLIMIT_BINARY.get_or_init(|| resolved).as_path())
+}
 
 /// Outcome of `PUT /vm/dirty-memory-ranges/clear`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -116,12 +153,20 @@ impl FirecrackerInstance {
             let _ = fs::remove_file(&self.socket_path);
         }
 
-        let firecracker_binary = fs::canonicalize(firecracker_binary)
-            .unwrap_or_else(|_| firecracker_binary.to_path_buf());
+        let firecracker_binary = fs::canonicalize(firecracker_binary).with_context(|| {
+            format!(
+                "resolve Firecracker binary {}",
+                firecracker_binary.display()
+            )
+        })?;
+        let prlimit_binary = resolve_prlimit_binary()?;
+        let nofile_limit = clamped_firecracker_nofile_rlimit(FIRECRACKER_RLIMIT_NOFILE)
+            .context("read RLIMIT_NOFILE for Firecracker")?;
         trace!(
             binary = %firecracker_binary.display(),
             socket_path = %self.socket_path.display(),
             netns = ?netns,
+            nofile_limit,
             "spawning firecracker process"
         );
 
@@ -136,10 +181,17 @@ impl FirecrackerInstance {
             })
             .transpose()?;
 
-        let mut cmd = Command::new(&firecracker_binary);
+        // Cap Firecracker's RLIMIT_NOFILE via `prlimit` in-place exec rather than
+        // `CommandExt::pre_exec` (which disables Rust's `posix_spawn` fast path and
+        // falls back to `fork()`) or `setrlimit` on the launcher thread (which
+        // would lower the process-wide `signal_struct` limit for the whole server).
+        let mut cmd = Command::new(prlimit_binary);
         cmd.process_group(0);
 
-        cmd.arg("--api-sock")
+        cmd.arg(format!("--nofile={nofile_limit}:{nofile_limit}"))
+            .arg("--")
+            .arg(&firecracker_binary)
+            .arg("--api-sock")
             .arg(&self.socket_path)
             .arg("--mmds-size-limit")
             .arg(MMDS_SIZE_LIMIT.to_string())
@@ -789,6 +841,62 @@ mod tests {
 
         assert!(err.to_string().contains("already started"));
         instance.stop(Duration::from_millis(10)).await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn spawn_with_netns_caps_firecracker_rlimit_nofile_without_mutating_parent() -> Result<()>
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = tempdir()?;
+        let script = temp.path().join("print-nofile.sh");
+        fs::write(&script, "#!/bin/sh\nulimit -Sn\nulimit -Hn\n")?;
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755))?;
+        let stdout_path = temp.path().join("stdout.log");
+
+        let read_nofile = || {
+            let mut limit = libc::rlimit {
+                rlim_cur: 0,
+                rlim_max: 0,
+            };
+            assert_eq!(
+                unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) },
+                0
+            );
+            limit
+        };
+
+        let parent_before = read_nofile();
+        let expected = if parent_before.rlim_max == libc::RLIM_INFINITY {
+            FIRECRACKER_RLIMIT_NOFILE
+        } else {
+            parent_before.rlim_max.min(FIRECRACKER_RLIMIT_NOFILE)
+        };
+
+        let mut instance = FirecrackerInstance::new(temp.path().to_path_buf());
+        instance
+            .spawn_with_netns(&script, Some(&stdout_path), None, None)
+            .await?;
+
+        let status = instance
+            .process
+            .as_mut()
+            .expect("spawned process")
+            .wait()
+            .await?;
+        assert!(status.success());
+
+        let parent_after = read_nofile();
+        assert_eq!(parent_after.rlim_cur, parent_before.rlim_cur);
+        assert_eq!(parent_after.rlim_max, parent_before.rlim_max);
+
+        let output = fs::read_to_string(&stdout_path)?;
+        let limits: Vec<libc::rlim_t> = output
+            .lines()
+            .map(|line| line.trim().parse().expect("numeric ulimit"))
+            .collect();
+        assert_eq!(limits, vec![expected, expected]);
         Ok(())
     }
 
