@@ -1,6 +1,7 @@
 package scheduler
 
 import (
+	"iter"
 	"strings"
 	"sync"
 	"time"
@@ -20,7 +21,7 @@ type BindingStore interface {
 type ArtifactStore interface {
 	Record(clusterID string, backend string, key string, nodeID string)
 	Forget(clusterID string, backend string, key string, nodeID string)
-	Lookup(clusterID string, backend string, key string) []string
+	Lookup(clusterID string, backend string, key string) (nodeIDs iter.Seq[string], limit int)
 	ForgetNode(nodeID string)
 }
 
@@ -220,33 +221,26 @@ func (s *InMemoryArtifactStore) Forget(clusterID string, backend string, key str
 	s.forgetLocked(indexKey, nodeID)
 }
 
-func (s *InMemoryArtifactStore) Lookup(clusterID string, backend string, key string) []string {
+func (s *InMemoryArtifactStore) Lookup(clusterID string, backend string, key string) (iter.Seq[string], int) {
 	indexKey, ok := normalizeArtifactIndexKey(clusterID, backend, key)
-	if !ok {
-		return nil
-	}
-
-	s.mu.RLock()
-	nodes := s.entries[indexKey]
-	if len(nodes) == 0 {
-		s.mu.RUnlock()
-		return nil
-	}
-	s.lru.Get(indexKey)
-	resultCapacity := len(nodes)
-	if s.lookupNodeLimit > 0 && s.lookupNodeLimit < resultCapacity {
-		resultCapacity = s.lookupNodeLimit
-	}
-	result := make([]string, 0, resultCapacity)
-	for nodeID := range nodes {
-		result = append(result, nodeID)
-		if s.lookupNodeLimit > 0 && len(result) >= s.lookupNodeLimit {
-			break
+	return func(yield func(string) bool) {
+		if !ok {
+			return
 		}
-	}
-	s.mu.RUnlock()
 
-	return result
+		s.mu.RLock()
+		defer s.mu.RUnlock()
+		nodes := s.entries[indexKey]
+		if len(nodes) == 0 {
+			return
+		}
+		s.lru.Get(indexKey)
+		for nodeID := range nodes {
+			if !yield(nodeID) {
+				return
+			}
+		}
+	}, s.lookupNodeLimit
 }
 
 func (s *InMemoryArtifactStore) ForgetNode(nodeID string) {
