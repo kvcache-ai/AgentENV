@@ -96,6 +96,33 @@ if [ ! -s /etc/hosts ]; then
     } > /etc/hosts
 fi
 
+# Map the guest hostname to the guest address, as a container runtime does, so
+# self-lookups (sudo, Java InetAddress.getLocalHost, Python socket.getfqdn) do
+# not depend on DNS. The kernel sets both from the ip= boot argument. The VM
+# address is the same in every network slot, so the entry stays valid across
+# snapshot restore, and services bound to the hostname stay reachable from the
+# host. AgentENV owns the marked line and rewrites it on every boot; entries
+# from the image are kept as they are.
+HOSTS_MARK='# agentenv-hostname'
+GUEST_HOSTNAME=$($BB cat /proc/sys/kernel/hostname 2>/dev/null)
+GUEST_IP=""
+for arg in $($BB cat /proc/cmdline); do
+    case "$arg" in
+        ip=*) GUEST_IP="${arg#ip=}"; GUEST_IP="${GUEST_IP%%:*}" ;;
+    esac
+done
+case "$GUEST_HOSTNAME" in ''|'(none)'|localhost|*[!A-Za-z0-9.-]*) GUEST_HOSTNAME="" ;; esac
+case "$GUEST_IP" in ''|*[!0-9.]*) GUEST_IP="" ;; esac
+if [ -n "$GUEST_HOSTNAME" ] && [ -n "$GUEST_IP" ]; then
+    {
+        $BB grep -v "[[:space:]]$HOSTS_MARK\$" /etc/hosts 2>/dev/null
+        echo "$GUEST_IP $GUEST_HOSTNAME $HOSTS_MARK"
+    } > /run/agentenv-hosts \
+        && $BB cat /run/agentenv-hosts > /etc/hosts \
+        || echo "AGENTENV PIVOT INIT WARN: failed to map hostname in /etc/hosts" >&2
+    $BB rm -f /run/agentenv-hosts
+fi
+
 # ---- Guest-visible integration points ----
 
 # Expose envd as a stable guest command.
