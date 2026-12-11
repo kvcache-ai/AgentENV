@@ -20,6 +20,7 @@ use super::super::meta::{
 };
 use super::super::PAGE_SIZE;
 use super::cache_pool::FileCacheBackendOptions;
+use super::checksum::{subblock_size_for_block, CacheBlockChecksums, VerifyResult};
 use crate::sys;
 use storage_util::{MMapRegion, MMapRegionSlice};
 
@@ -70,6 +71,9 @@ pub(crate) struct CacheEntry {
     pub(crate) mem_region: MMapRegion,
     /// Sparse data file (e.g., the backing file of [mem_region][Self::mem_region])
     pub(crate) data_file: std::fs::File,
+    /// Optional per-subblock CRC32C table (`crc.bin`); `None` when checksums
+    /// are disabled so no checksum file is created, read, or synced.
+    pub(crate) checksums: Option<CacheBlockChecksums>,
     // Size (atomic for lock-free reads)
     pub(crate) source_size: AtomicU64,
     // Stats (all AtomicU64 — no mutex needed)
@@ -286,6 +290,17 @@ impl CacheEntry {
             .map_err(|e| anyhow!("mmap cache data file: {e}"))?;
         Self::account_mapping(&mut mem_region, mmap_bytes)?;
 
+        let checksums = if options.checksum {
+            Some(CacheBlockChecksums::open_or_create(
+                &paths.crc_path,
+                source_size,
+                options.block_size,
+                subblock_size_for_block(options.block_size),
+            )?)
+        } else {
+            None
+        };
+
         Ok(Arc::new(Self {
             cache_id,
             key,
@@ -294,6 +309,7 @@ impl CacheEntry {
             index: RwLock::new(RoaringBitmap::new()),
             block_states: Mutex::new(HashMap::new()),
             data_file,
+            checksums,
             mem_region,
             source_size: AtomicU64::new(source_size),
             last_access_nanos: AtomicU64::new(now_unix_nanos()),
@@ -369,6 +385,17 @@ impl CacheEntry {
             .map_err(|e| anyhow!("mmap cache data file on load: {e}"))?;
         Self::account_mapping(&mut mem_region, mmap_bytes)?;
 
+        let checksums = if options.checksum {
+            Some(CacheBlockChecksums::open(
+                &paths.crc_path,
+                source_size,
+                options.block_size,
+                subblock_size_for_block(options.block_size),
+            )?)
+        } else {
+            None
+        };
+
         Ok(Arc::new(Self {
             cache_id,
             key: meta.key,
@@ -377,6 +404,7 @@ impl CacheEntry {
             index: RwLock::new(meta.bitmap),
             block_states: Mutex::new(HashMap::new()),
             data_file,
+            checksums,
             mem_region,
             source_size: AtomicU64::new(source_size),
             last_access_nanos: AtomicU64::new(meta.header.last_access_unix_nanos.get()),
@@ -512,6 +540,10 @@ impl CacheEntry {
     /// block, so the `get_mut` call does not race with concurrent readers or
     /// writers for the same byte range.
     pub(crate) fn write_block(&self, block_id: u64, data: &[u8]) -> Result<()> {
+        // Persist checksums before reserving data space so no fallible step
+        // sits between `ensure_range_allocated` and `mark_block_cached`.
+        self.record_block_checksums(block_id, data)?;
+
         let offset = block_id.saturating_mul(self.block_size);
         self.ensure_range_allocated(offset, data.len() as u64)?;
 
@@ -530,11 +562,62 @@ impl CacheEntry {
         Ok(())
     }
 
+    /// Record per-subblock checksums for `block_id` when checksums are enabled.
+    /// No-op when `self.checksums` is `None`.
+    pub(crate) fn record_block_checksums(&self, block_id: u64, block_data: &[u8]) -> Result<()> {
+        if let Some(checksums) = &self.checksums {
+            checksums.write_block_checksums(block_id, block_data)?;
+        }
+        Ok(())
+    }
+
+    /// Verify the subblocks overlapping `range` within `block_data` when
+    /// checksums are enabled. Always returns `VerifyResult::Valid` when
+    /// `self.checksums` is `None`.
+    pub(crate) fn verify_block_range(
+        &self,
+        block_id: u64,
+        block_data: &[u8],
+        range: std::ops::Range<usize>,
+    ) -> Result<VerifyResult> {
+        match &self.checksums {
+            Some(checksums) => checksums.verify_block_range(block_id, block_data, range),
+            None => Ok(VerifyResult::Valid),
+        }
+    }
+
+    /// Try to remove a corrupted block from the in-memory bitmap so a
+    /// subsequent refill can overwrite and repair it from the source.
+    ///
+    /// Uses non-blocking `try_write()` on `refill_eviction_barrier`: another
+    /// reader — or even the same caller holding a zero-copy `CachedBlockBytes`
+    /// (`&[u8]`) returned by an earlier `read_at` — may currently hold a read
+    /// permit into `mem_region`. Blocking with `write().await` would deadlock
+    /// when the same task holds an earlier `Bytes`, and overwriting without the
+    /// write lock would alias active readers.
+    ///
+    /// Returns:
+    /// - `Some(removed_bytes)` if the write lock was acquired (0 if already absent).
+    /// - `None` if a reader/refill currently holds the barrier; the caller
+    ///   should fall back directly to the source without in-place overwrite.
+    pub(crate) fn try_invalidate_block_for_repair(&self, block_id: u64) -> Option<u64> {
+        let Ok(_barrier) = self.refill_eviction_barrier.try_write() else {
+            return None;
+        };
+        if !self.index.write().remove(block_id as u32) {
+            return Some(0);
+        }
+        self.dirty.store(true, Ordering::Relaxed);
+        let source_size = self.source_size.load(Ordering::Relaxed);
+        let offset = block_id.saturating_mul(self.block_size);
+        Some(source_size.saturating_sub(offset).min(self.block_size))
+    }
+
     /// Evict all cached blocks within this CacheFile.
     ///
     /// Uses `fallocate(PUNCH_HOLE | KEEP_SIZE)` to release disk blocks and
     /// page cache. This avoids munmap/remap while still freeing resources.
-    pub(crate) async fn evict_all_blocks(&self) -> Result<u64> {
+    pub(crate) async fn evict_all_blocks(self: &Arc<Self>) -> Result<u64> {
         // Hold the write side across bitmap clearing, metadata removal, and
         // hole punching so no refill can publish into the entry afterward.
         let barrier = self.refill_eviction_barrier.clone().write_owned().await;
@@ -549,20 +632,18 @@ impl CacheEntry {
 
         // Filesystem operations can block under disk pressure — exactly when
         // eviction runs — so keep them off the async executor.
-        let meta_path = self.paths.meta_path.clone();
-        let meta_dir = self.paths.dir.clone();
-        let data_file = self.data_file.try_clone()?;
+        let entry = Arc::clone(self);
         let source_size = self.source_size.load(Ordering::Relaxed);
         tokio::task::spawn_blocking(move || -> Result<()> {
             // Cancellation of the waiting future must not let refills or
             // checkpoints race with this task's unlink and hole punch.
             let _barrier = barrier;
-            let parent =
-                std::fs::File::open(&meta_dir).context("open cache metadata directory for sync")?;
+            let parent = std::fs::File::open(&entry.paths.dir)
+                .context("open cache metadata directory for sync")?;
             // Remove the on-disk index before punching: a crash after the
             // punch with meta.bin still present would otherwise reload a
             // bitmap claiming blocks the punch already released.
-            match std::fs::remove_file(&meta_path) {
+            match std::fs::remove_file(&entry.paths.meta_path) {
                 Ok(_) => {}
                 Err(err) if err.raw_os_error() == Some(libc::ENOENT) => {}
                 Err(err) => return Err(err.into()),
@@ -575,8 +656,11 @@ impl CacheEntry {
                 // logically gone; this is purely about getting the disk space
                 // back. Failure still propagates: an eviction that cannot
                 // reclaim must not look like it succeeded.
-                sys::release_space_hint(data_file.as_fd(), 0, source_size)
+                sys::release_space_hint(entry.data_file.as_fd(), 0, source_size)
                     .with_context(|| format!("release {source_size} cached bytes"))?;
+            }
+            if let Some(checksums) = &entry.checksums {
+                checksums.evict_all()?;
             }
             Ok(())
         })
@@ -701,12 +785,13 @@ impl CacheEntry {
 
     /// Publish a checkpoint after synchronizing the data referenced by its bitmap:
     ///   1. Sync mapped data using the platform-specific synchronization primitive
-    ///   2. Write meta.bin atomically (tmp → sync_all → rename)
+    ///   2. Sync `crc.bin` (when checksums are enabled)
+    ///   3. Write meta.bin atomically (tmp → sync_all → rename)
     ///
     /// After a crash, the persisted bitmap may be a subset of blocks that
     /// are actually on disk. This is safe — the missing blocks will just
     /// be re-fetched from the remote source.
-    pub(crate) async fn checkpoint(&self) -> Result<()> {
+    pub(crate) async fn checkpoint(self: &Arc<Self>) -> Result<()> {
         // Keep checkpoint publication ordered with logical eviction. Without
         // this permit, an older bitmap snapshot could recreate meta.bin after
         // eviction punched the data file and cleared the in-memory bitmap.
@@ -728,20 +813,20 @@ impl CacheEntry {
         };
 
         // A blocking task keeps running if this future is cancelled. Give it
-        // ownership of the mapping, fd, and eviction permit until sync ends.
-        let region = self.mem_region.clone();
-        let data_file = self
-            .data_file
-            .try_clone()
-            .context("clone cache data file")?;
+        // an Arc clone of the entry and the eviction permit until sync ends.
+        let entry = Arc::clone(self);
         let _barrier = tokio::task::spawn_blocking(move || {
-            sys::sync_mapped_file(data_file.as_fd(), &region).context("sync mapped cache data")?;
+            sys::sync_mapped_file(entry.data_file.as_fd(), &entry.mem_region)
+                .context("sync mapped cache data")?;
+            if let Some(checksums) = &entry.checksums {
+                checksums.sync_all()?;
+            }
             // Keep eviction excluded through metadata publication as well.
             Ok::<_, anyhow::Error>(barrier)
         })
         .await
         .context("join mapped cache data sync task")??;
-        // Publish metadata only after all data synchronization succeeds.
+        // Publish metadata only after all data and checksum synchronization succeeds.
         meta.write_to_path(&self.paths.meta_path).await?;
         self.dirty.store(false, Ordering::Relaxed);
         Ok(())
@@ -782,5 +867,132 @@ impl CacheEntry {
             self.misses.load(Ordering::Relaxed),
             self.refills.load(Ordering::Relaxed),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    fn test_opts(root: &std::path::Path, checksum: bool) -> FileCacheBackendOptions {
+        FileCacheBackendOptions {
+            cache_dir: root.to_path_buf(),
+            block_size: 256 * 1024,
+            checksum,
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn checksum_disabled_creates_no_crc_file() {
+        let dir = TempDir::new().unwrap();
+        let opts = test_opts(dir.path(), false);
+        let paths = EntryPaths::new(dir.path(), "entry-no-crc");
+        let entry = CacheEntry::create(
+            "entry-no-crc".to_string(),
+            "k1".to_string(),
+            256 * 1024,
+            &opts,
+            paths.clone(),
+            Arc::new(AtomicU64::new(0)),
+        )
+        .unwrap();
+
+        assert!(entry.checksums.is_none());
+        assert!(!paths.crc_path.exists());
+
+        let data = vec![0x5a_u8; 256 * 1024];
+        entry.write_block(0, &data).unwrap();
+        entry.checkpoint().await.unwrap();
+        assert!(!paths.crc_path.exists());
+
+        let loaded = CacheEntry::load_from_disk(
+            "entry-no-crc".to_string(),
+            paths,
+            &opts,
+            Arc::new(AtomicU64::new(0)),
+        )
+        .await
+        .unwrap();
+        assert!(loaded.checksums.is_none());
+    }
+
+    #[tokio::test]
+    async fn checksum_enabled_lifecycle_and_legacy_rejection() {
+        let dir = TempDir::new().unwrap();
+        let opts_on = test_opts(dir.path(), true);
+        let paths = EntryPaths::new(dir.path(), "entry-crc");
+        let entry = CacheEntry::create(
+            "entry-crc".to_string(),
+            "k2".to_string(),
+            256 * 1024,
+            &opts_on,
+            paths.clone(),
+            Arc::new(AtomicU64::new(0)),
+        )
+        .unwrap();
+
+        assert!(entry.checksums.is_some());
+        assert!(paths.crc_path.exists());
+
+        let data = vec![0x3c_u8; 256 * 1024];
+        entry.write_block(0, &data).unwrap();
+        assert_eq!(
+            entry.verify_block_range(0, &data, 0..4096).unwrap(),
+            VerifyResult::Valid
+        );
+        entry.checkpoint().await.unwrap();
+
+        // Reload with checksum=true succeeds and verifies persisted crc.bin
+        let loaded = CacheEntry::load_from_disk(
+            "entry-crc".to_string(),
+            paths.clone(),
+            &opts_on,
+            Arc::new(AtomicU64::new(0)),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            loaded
+                .verify_block_range(0, &data, 98_304..114_688)
+                .unwrap(),
+            VerifyResult::Valid
+        );
+
+        // Invalidate block for repair clears bitmap and returns cached bytes
+        assert_eq!(loaded.try_invalidate_block_for_repair(0), Some(256 * 1024));
+        assert_eq!(loaded.try_invalidate_block_for_repair(0), Some(0));
+        assert!(loaded.read_block(0).unwrap().is_none());
+
+        // Re-populate, evict_all_blocks preserves crc.bin header
+        loaded.write_block(0, &data).unwrap();
+        loaded.checkpoint().await.unwrap();
+        loaded.evict_all_blocks().await.unwrap();
+        assert!(paths.crc_path.exists());
+        assert!(!paths.meta_path.exists());
+
+        // Legacy entry without crc.bin is rejected when checksum=true
+        let legacy_paths = EntryPaths::new(dir.path(), "entry-legacy");
+        let opts_off = test_opts(dir.path(), false);
+        let legacy = CacheEntry::create(
+            "entry-legacy".to_string(),
+            "k3".to_string(),
+            256 * 1024,
+            &opts_off,
+            legacy_paths.clone(),
+            Arc::new(AtomicU64::new(0)),
+        )
+        .unwrap();
+        legacy.write_block(0, &data).unwrap();
+        legacy.checkpoint().await.unwrap();
+        assert!(CacheEntry::load_from_disk(
+            "entry-legacy".to_string(),
+            legacy_paths,
+            &opts_on,
+            Arc::new(AtomicU64::new(0)),
+        )
+        .await
+        .is_err());
     }
 }

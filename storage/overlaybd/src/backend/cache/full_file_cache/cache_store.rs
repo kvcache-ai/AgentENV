@@ -14,6 +14,7 @@ use super::super::{
 };
 use super::cache_entry::{AcquireRefillResult, CacheEntry};
 use super::cache_pool::FileCacheBackend;
+use super::checksum::VerifyResult;
 #[cfg(feature = "io-uring")]
 use crate::io::vfile_io::CtxRead;
 use crate::io::vfile_io::{DirectRead, FileReader};
@@ -121,14 +122,24 @@ impl FileCacheBackend {
         // Fast path: single-block read returns a zero-copy Bytes slice
         // directly from the mmap region, avoiding the Vec<u8> allocation.
         if start_block == end_block {
-            let block = self
-                .try_preadv2_generic(reader, cache_id, source, ctx, !did_prefill, start_block)
-                .await?;
             let block_base = start_block * block_size;
+            let block_len = ctx.source_size.saturating_sub(block_base).min(block_size) as usize;
             let from = usize::try_from(offset.saturating_sub(block_base)).unwrap_or(0);
             let to = usize::try_from(read_end.saturating_sub(block_base))
-                .unwrap_or(block.len())
-                .min(block.len());
+                .unwrap_or(block_len)
+                .min(block_len);
+            let block = self
+                .try_preadv2_generic(
+                    reader,
+                    cache_id,
+                    source,
+                    ctx,
+                    !did_prefill,
+                    start_block,
+                    from..to,
+                )
+                .await?;
+            let to = to.min(block.len());
             ensure!(
                 to >= from && to <= block.len(),
                 "invalid block slice in single-block read"
@@ -139,21 +150,31 @@ impl FileCacheBackend {
         let mut out = vec![0u8; want];
         let mut written = 0usize;
         for block_id in start_block..=end_block {
-            let block = self
-                .try_preadv2_generic(reader, cache_id, source, ctx, !did_prefill, block_id)
-                .await?;
             let block_base = block_id * block_size;
+            let block_len = ctx.source_size.saturating_sub(block_base).min(block_size) as usize;
             let from = if block_id == start_block {
                 usize::try_from(offset.saturating_sub(block_base)).unwrap_or(0)
             } else {
                 0
             };
             let to = if block_id == end_block {
-                usize::try_from(read_end.saturating_sub(block_base)).unwrap_or(block.len())
+                usize::try_from(read_end.saturating_sub(block_base)).unwrap_or(block_len)
             } else {
-                block.len()
+                block_len
             }
-            .min(block.len());
+            .min(block_len);
+            let block = self
+                .try_preadv2_generic(
+                    reader,
+                    cache_id,
+                    source,
+                    ctx,
+                    !did_prefill,
+                    block_id,
+                    from..to,
+                )
+                .await?;
+            let to = to.min(block.len());
             ensure!(
                 to >= from && to <= block.len(),
                 "invalid block slice when assembling cached read"
@@ -257,21 +278,31 @@ impl FileCacheBackend {
         let out = &mut dst[..want];
         let mut written = 0usize;
         for block_id in start_block..=end_block {
-            let block = self
-                .try_preadv2_generic(reader, cache_id, source, ctx, !did_prefill, block_id)
-                .await?;
             let block_base = block_id * block_size;
+            let block_len = ctx.source_size.saturating_sub(block_base).min(block_size) as usize;
             let from = if block_id == start_block {
                 usize::try_from(offset.saturating_sub(block_base)).unwrap_or(0)
             } else {
                 0
             };
             let to = if block_id == end_block {
-                usize::try_from(read_end.saturating_sub(block_base)).unwrap_or(block.len())
+                usize::try_from(read_end.saturating_sub(block_base)).unwrap_or(block_len)
             } else {
-                block.len()
+                block_len
             }
-            .min(block.len());
+            .min(block_len);
+            let block = self
+                .try_preadv2_generic(
+                    reader,
+                    cache_id,
+                    source,
+                    ctx,
+                    !did_prefill,
+                    block_id,
+                    from..to,
+                )
+                .await?;
+            let to = to.min(block.len());
             ensure!(
                 to >= from && to <= block.len(),
                 "invalid block slice when assembling cached read"
@@ -305,32 +336,69 @@ impl FileCacheBackend {
         Ok(written)
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn try_preadv2_generic<R: FileReader>(
         &self,
         reader: &R,
         cache_id: &str,
         source: Option<&Arc<dyn VirtualFile>>,
         ctx: ReadCtx,
-        enable_refill: bool,
+        mut enable_refill: bool,
         block_id: u64,
+        verify_range: std::ops::Range<usize>,
     ) -> Result<Bytes> {
+        let cache_only =
+            (ctx.rw_flags & RW_V2_CACHE_ONLY) != 0 || (ctx.open_flags & O_CACHE_ONLY) != 0;
+        let mut bypass_cache_to_source = false;
+
         // Try reading from cache (fast path via bitmap read lock).
         if let Some(entry) = self.get_cache_entry(cache_id) {
             if let Some(bytes) = entry.read_block(block_id)? {
-                entry.record_hit();
-                return Ok(bytes);
+                match entry.verify_block_range(block_id, &bytes, verify_range.clone())? {
+                    VerifyResult::Valid => {
+                        entry.record_hit();
+                        return Ok(bytes);
+                    }
+                    VerifyResult::Mismatch(mismatch) => {
+                        tracing::warn!(
+                            cache_id,
+                            block_id,
+                            subblock = mismatch.subblock_index,
+                            expected = format_args!("0x{:08x}", mismatch.expected),
+                            actual = format_args!("0x{:08x}", mismatch.actual),
+                            "cache block checksum mismatch; invalidating for repair"
+                        );
+                        crate::metrics::record_cache_checksum_mismatch();
+                        // Drop our own zero-copy read guard before try_write.
+                        drop(bytes);
+                        if let Some(removed) = entry.try_invalidate_block_for_repair(block_id) {
+                            if removed > 0 {
+                                self.subtract_current_bytes(removed);
+                            }
+                            // Force refill on repair even if prefill already ran.
+                            enable_refill = true;
+                        } else {
+                            // Another reader (or the same caller holding an
+                            // earlier zero-copy Bytes) holds the barrier: skip
+                            // in-place overwrite and serve clean data from source.
+                            bypass_cache_to_source = true;
+                        }
+                        if cache_only {
+                            bail!(
+                                "cache block checksum mismatch while cache-only flag is set: cache_id={cache_id}, block_id={block_id}"
+                            );
+                        }
+                    }
+                }
             }
         }
 
-        // Cache miss.
+        // Cache miss (or invalidated after checksum mismatch).
         if let Some(entry) = self.get_cache_entry(cache_id) {
             entry.record_miss();
         }
 
-        let cache_only =
-            (ctx.rw_flags & RW_V2_CACHE_ONLY) != 0 || (ctx.open_flags & O_CACHE_ONLY) != 0;
-
-        if self.capacity_bytes() > 0 {
+        if self.capacity_bytes() > 0 && !bypass_cache_to_source {
             let Some(source) = source else {
                 bail!("cache miss without source file");
             };
@@ -349,8 +417,29 @@ impl FileCacheBackend {
             // Retry after refill.
             if let Some(entry) = self.get_cache_entry(cache_id) {
                 if let Some(bytes) = entry.read_block(block_id)? {
-                    entry.record_hit();
-                    return Ok(bytes);
+                    match entry.verify_block_range(block_id, &bytes, verify_range.clone())? {
+                        VerifyResult::Valid => {
+                            entry.record_hit();
+                            return Ok(bytes);
+                        }
+                        VerifyResult::Mismatch(mismatch) => {
+                            tracing::warn!(
+                                cache_id,
+                                block_id,
+                                subblock = mismatch.subblock_index,
+                                expected = format_args!("0x{:08x}", mismatch.expected),
+                                actual = format_args!("0x{:08x}", mismatch.actual),
+                                "cache block checksum mismatch after refill; falling back to source"
+                            );
+                            crate::metrics::record_cache_checksum_mismatch();
+                            drop(bytes);
+                            if let Some(removed) = entry.try_invalidate_block_for_repair(block_id) {
+                                if removed > 0 {
+                                    self.subtract_current_bytes(removed);
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -754,6 +843,9 @@ impl FileCacheBackend {
             );
         }
 
+        // Record per-subblock checksums before committing/publishing the block.
+        entry.record_block_checksums(block_id, &buf[..buf_len])?;
+
         // Commit before publishing: prevent RAII from punching holes in case
         // of error (rollback).
         reservation.commit();
@@ -866,26 +958,69 @@ impl FileCacheBackend {
                 continue;
             }
 
+            let valid = new_size.saturating_sub(block_start).min(block_size) as usize;
+            if valid == 0 {
+                continue;
+            }
+
             let mut block = vec![0u8; block_size_usize];
-            // Try loading existing cached block.
+            // Try loading existing cached block (verifying checksum if enabled).
+            let mut loaded_from_cache = false;
             if let Some(existing) = entry.read_block(block_id)? {
-                let n = existing.len().min(block.len());
-                block[..n].copy_from_slice(&existing[..n]);
-            } else if let Some(source) = source {
-                if block_start < source_size {
-                    let want = source_size
-                        .saturating_sub(block_start)
-                        .min(block_size)
-                        .min(block_size_usize as u64) as usize;
-                    if want > 0 {
-                        let existed = crate::download_gate::observe_fg_read(
-                            source.as_ref(),
-                            |b| b.len() as u64,
-                            reader.read_bytes(source.as_ref(), block_start, want),
-                        )
-                        .await?;
-                        let n = existed.len().min(block.len());
-                        block[..n].copy_from_slice(&existed[..n]);
+                match entry.verify_block_range(block_id, &existing, 0..existing.len())? {
+                    VerifyResult::Valid => {
+                        let n = existing.len().min(block.len());
+                        block[..n].copy_from_slice(&existing[..n]);
+                        loaded_from_cache = true;
+                    }
+                    VerifyResult::Mismatch(mismatch) => {
+                        tracing::warn!(
+                            cache_id,
+                            block_id,
+                            subblock = mismatch.subblock_index,
+                            expected = format_args!("0x{:08x}", mismatch.expected),
+                            actual = format_args!("0x{:08x}", mismatch.actual),
+                            "cache block checksum mismatch during pwrite RMW; invalidating"
+                        );
+                        crate::metrics::record_cache_checksum_mismatch();
+                        drop(existing);
+                        // Corner case for `source.is_none()` (not hit by current
+                        // production paths): without a source, a partial write on
+                        // a corrupted block cannot recover untouched bytes and
+                        // would otherwise zero-fill them.
+                        let is_full_overwrite = in_write_start == block_start
+                            && in_write_end >= block_start.saturating_add(valid as u64);
+                        if source.is_none() && !is_full_overwrite {
+                            bail!(
+                                "cannot partially overwrite corrupted cached block {block_id} without source"
+                            );
+                        }
+                        if let Some(removed) = entry.try_invalidate_block_for_repair(block_id) {
+                            if removed > 0 {
+                                self.subtract_current_bytes(removed);
+                            }
+                        }
+                    }
+                }
+            }
+            if !loaded_from_cache {
+                if let Some(source) = source {
+                    if block_start < source_size {
+                        let want = source_size
+                            .saturating_sub(block_start)
+                            .min(block_size)
+                            .min(block_size_usize as u64)
+                            as usize;
+                        if want > 0 {
+                            let existed = crate::download_gate::observe_fg_read(
+                                source.as_ref(),
+                                |b| b.len() as u64,
+                                reader.read_bytes(source.as_ref(), block_start, want),
+                            )
+                            .await?;
+                            let n = existed.len().min(block.len());
+                            block[..n].copy_from_slice(&existed[..n]);
+                        }
                     }
                 }
             }
@@ -900,12 +1035,6 @@ impl FileCacheBackend {
                 "invalid refill segment boundaries"
             );
             block[dst_begin..dst_end].copy_from_slice(&data[src_begin..src_end]);
-
-            let valid = new_size.saturating_sub(block_start).min(block_size) as usize;
-            let valid = valid.min(block.len());
-            if valid == 0 {
-                continue;
-            }
 
             // Check capacity.
             if self.capacity_bytes() == 0 {
@@ -1317,6 +1446,21 @@ impl CachedFile {
             n as u64 == read_len,
             "short background chunk read at offset {offset}: got {n}, want {read_len}"
         );
+        // Persist checksums for every block in the run before reserving data
+        // space, so any checksum I/O failure returns before any reservation or
+        // bitmap publication occurs (keeping the post-reservation loop
+        // infallible and batched accounting exact).
+        for (block_id, _guard) in &run {
+            let want = source_size
+                .saturating_sub(*block_id * block_size)
+                .min(block_size) as usize;
+            if want == 0 {
+                continue;
+            }
+            let block_off = usize::try_from((*block_id - first) * block_size)?;
+            entry.record_block_checksums(*block_id, &scratch[block_off..block_off + want])?;
+        }
+
         // No rollback guard is needed: nothing past this point awaits or fails.
         // Reserve the whole run before publishing any block: the mmap copies
         // below must never allocate at page-fault time (SIGBUS when the disk

@@ -37,6 +37,7 @@ const DEFAULT_MMAP_CAPACITY_BYTES: u64 = 32 * 1024 * GIB;
 const DEFAULT_DISK_AVAIL_BYTES: u64 = 128 * 1024 * 1024;
 const DATA_FILE_NAME: &str = "data";
 const META_FILE_NAME: &str = "meta.bin";
+const CRC_FILE_NAME: &str = "crc.bin";
 const MAX_PREFETCH_SIZE: u64 = 32 * 1024 * 1024;
 const MAX_FREE_SPACE_BYTES: u64 = 50 * GIB;
 const EVICTION_MARK_BYTES: u64 = 5 * GIB;

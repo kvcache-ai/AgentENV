@@ -8,7 +8,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use zerocopy::little_endian::{U32, U64};
 use zerocopy::{FromBytes, Immutable, IntoBytes};
 
-use super::{DATA_FILE_NAME, META_FILE_NAME, META_MAGIC, META_VERSION};
+use super::{CRC_FILE_NAME, DATA_FILE_NAME, META_FILE_NAME, META_MAGIC, META_VERSION};
 
 // ---------------------------------------------------------------------------
 // EntryPaths
@@ -19,6 +19,7 @@ pub(crate) struct EntryPaths {
     pub(crate) dir: PathBuf,
     pub(crate) data_path: PathBuf,
     pub(crate) meta_path: PathBuf,
+    pub(crate) crc_path: PathBuf,
 }
 
 impl EntryPaths {
@@ -27,6 +28,7 @@ impl EntryPaths {
         Self {
             data_path: dir.join(DATA_FILE_NAME),
             meta_path: dir.join(META_FILE_NAME),
+            crc_path: dir.join(CRC_FILE_NAME),
             dir,
         }
     }

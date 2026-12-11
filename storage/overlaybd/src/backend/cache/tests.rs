@@ -3703,3 +3703,203 @@ async fn test_concurrent_uncached_reads_fetch_source_once() {
         "concurrent readers must share one source fetch"
     );
 }
+
+#[tokio::test]
+async fn test_checksum_disabled_creates_no_crc_and_preserves_legacy_behavior() {
+    use std::os::unix::fs::FileExt;
+
+    let tmp = tempdir().expect("create tempdir");
+    let mut opt = test_options(tmp.path());
+    opt.capacity_bytes = 2 * 1024 * 1024;
+    opt.block_size = 256 * 1024;
+    assert!(!opt.checksum);
+
+    let backend = FileCacheBackend::with_options(opt).await.expect("backend");
+    let payload = uniform_char_random_data(256 * 1024, 0x1234);
+    let src = Arc::new(MockSource::new(payload.clone(), Duration::ZERO));
+    let file = backend
+        .open_file("no-crc", src.clone())
+        .await
+        .expect("open");
+
+    let got = file.read_at(0, 4096).await.expect("initial read");
+    assert_eq!(got.as_ref(), &payload[..4096]);
+    assert_eq!(src.read_calls(), 1);
+
+    let entry = backend
+        .get_cache_entry(&super::cache_key_digest("no-crc"))
+        .expect("entry");
+    assert!(!entry.paths.crc_path.exists());
+
+    // Zeroing 16 KiB in data is not verified when checksum=false.
+    entry
+        .data_file
+        .write_all_at(&vec![0u8; 16 * 1024], 98_304)
+        .expect("corrupt data");
+    let after = file.read_at(98_304, 4096).await.expect("read");
+    assert_eq!(after.as_ref(), &vec![0u8; 4096][..]);
+    assert_eq!(src.read_calls(), 1);
+}
+
+#[tokio::test]
+async fn test_checksum_enabled_detects_16k_zero_hole_and_self_heals_from_source() {
+    use std::os::unix::fs::FileExt;
+
+    let tmp = tempdir().expect("create tempdir");
+    let mut opt = test_options(tmp.path());
+    opt.capacity_bytes = 2 * 1024 * 1024;
+    opt.block_size = 256 * 1024;
+    opt.checksum = true;
+
+    let backend = FileCacheBackend::with_options(opt).await.expect("backend");
+    let payload = uniform_char_random_data(256 * 1024, 0x5678);
+    let src = Arc::new(MockSource::new(payload.clone(), Duration::ZERO));
+    let file = backend
+        .open_file("crc-heal", src.clone())
+        .await
+        .expect("open");
+
+    let got = file.read_at(0, 4096).await.expect("initial read");
+    assert_eq!(got.as_ref(), &payload[..4096]);
+    assert_eq!(src.read_calls(), 1);
+
+    let entry = backend
+        .get_cache_entry(&super::cache_key_digest("crc-heal"))
+        .expect("entry");
+    assert!(entry.paths.crc_path.exists());
+
+    // Corrupt 16 KiB at offset 98_304 (same pattern as macOS mmap dirty-page loss).
+    entry
+        .data_file
+        .write_all_at(&vec![0u8; 16 * 1024], 98_304)
+        .expect("corrupt 16k hole");
+
+    // Reading an untouched subblock still hits cache without refetching source.
+    // Keep `got` alive across the first corrupted read to prove we never
+    // self-deadlock when a caller still holds an earlier zero-copy Bytes.
+    let healthy = file.read_at(0, 4096).await.expect("read healthy subblock");
+    assert_eq!(healthy.as_ref(), &payload[..4096]);
+    assert_eq!(src.read_calls(), 1);
+
+    // While `got`/`healthy` hold read permits, reading the corrupted subblock
+    // serves clean data directly from source without deadlocking.
+    let fallback = file
+        .read_at(98_304, 4096)
+        .await
+        .expect("read corrupted subblock while holding earlier slice");
+    assert_eq!(fallback.as_ref(), &payload[98_304..102_400]);
+    assert_eq!(src.read_calls(), 2);
+
+    // Drop earlier zero-copy slices so repair can take try_write() and heal in-place.
+    drop(got);
+    drop(healthy);
+    drop(fallback);
+
+    let repaired = file
+        .read_at(98_304, 4096)
+        .await
+        .expect("read corrupted subblock for in-place repair");
+    assert_eq!(repaired.as_ref(), &payload[98_304..102_400]);
+    assert_eq!(src.read_calls(), 3);
+    drop(repaired);
+
+    // Subsequent read hits the repaired cache without another source fetch.
+    let cached_again = file
+        .read_at(98_304, 4096)
+        .await
+        .expect("read repaired cache");
+    assert_eq!(cached_again.as_ref(), &payload[98_304..102_400]);
+    assert_eq!(src.read_calls(), 3);
+
+    // Capacity accounting must not double-count the repaired block.
+    assert_eq!(backend.stats().bytes_used, 256 * 1024);
+}
+
+#[tokio::test]
+async fn test_checksum_enabled_cache_only_errors_on_corrupted_block() {
+    use std::os::unix::fs::FileExt;
+
+    let tmp = tempdir().expect("create tempdir");
+    let mut opt = test_options(tmp.path());
+    opt.capacity_bytes = 2 * 1024 * 1024;
+    opt.block_size = 256 * 1024;
+    opt.checksum = true;
+
+    let backend = FileCacheBackend::with_options(opt).await.expect("backend");
+    let payload = uniform_char_random_data(256 * 1024, 0x9abc);
+    let src = Arc::new(MockSource::new(payload.clone(), Duration::ZERO));
+    let file = backend
+        .open_file("crc-cache-only", src.clone())
+        .await
+        .expect("open");
+
+    let _ = file.read_at(0, 4096).await.expect("fill");
+    let entry = backend
+        .get_cache_entry(&super::cache_key_digest("crc-cache-only"))
+        .expect("entry");
+    entry
+        .data_file
+        .write_all_at(&vec![0u8; 16 * 1024], 98_304)
+        .expect("corrupt");
+
+    let err = file
+        .read_at_with_flags(98_304, 4096, super::RW_V2_CACHE_ONLY)
+        .await
+        .expect_err("cache-only read must fail on checksum mismatch");
+    assert!(
+        err.to_string().contains("checksum mismatch"),
+        "unexpected error: {err:#}"
+    );
+}
+
+#[tokio::test]
+async fn test_checksum_pwrite_partial_without_source_rejects_corrupted_block() {
+    use std::os::unix::fs::FileExt;
+
+    let tmp = tempdir().expect("create tempdir");
+    let mut opt = test_options(tmp.path());
+    opt.capacity_bytes = 2 * 1024 * 1024;
+    opt.block_size = 256 * 1024;
+    opt.checksum = true;
+
+    let backend = FileCacheBackend::with_options(opt).await.expect("backend");
+    let payload = uniform_char_random_data(256 * 1024, 0xdef0);
+    let src = Arc::new(MockSource::new(payload.clone(), Duration::ZERO));
+    let file = backend
+        .open_file("crc-pwrite-no-src", src)
+        .await
+        .expect("open");
+
+    let _ = file.read_at(0, 4096).await.expect("fill block 0");
+    file.set_source(None);
+
+    let entry = backend
+        .get_cache_entry(&super::cache_key_digest("crc-pwrite-no-src"))
+        .expect("entry");
+    entry
+        .data_file
+        .write_all_at(&vec![0u8; 16 * 1024], 98_304)
+        .expect("corrupt 16k hole");
+
+    // Partial write on a corrupted block without a source must fail instead of
+    // silently zero-filling untouched bytes and recording fresh checksums.
+    let err = file
+        .write_at(0, &vec![0xaa; 4096])
+        .await
+        .expect_err("partial write on corrupted block without source must fail");
+    assert_err_contains(
+        &err,
+        "cannot partially overwrite corrupted cached block 0 without source",
+    );
+
+    // Full-block overwrite replaces the entire valid range and succeeds.
+    let replacement = uniform_char_random_data(256 * 1024, 0x1357);
+    assert_eq!(
+        file.write_at(0, &replacement)
+            .await
+            .expect("full-block overwrite should succeed"),
+        replacement.len()
+    );
+    let got = file.read_at(0, replacement.len()).await.expect("read back");
+    assert_eq!(got.as_ref(), replacement.as_slice());
+}
