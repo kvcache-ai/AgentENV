@@ -112,10 +112,9 @@ spec:
             initialDelaySeconds: 2
             periodSeconds: 2
           livenessProbe:
-            exec:
-              command:
-                - /grpc_health_probe
-                - -addr=127.0.0.1:9090
+            httpGet:
+              path: /livez
+              port: 9091
             initialDelaySeconds: 5
             periodSeconds: 10
           volumeMounts:

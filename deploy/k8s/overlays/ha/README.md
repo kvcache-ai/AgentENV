@@ -2,8 +2,8 @@
 
 Three leader-elected scheduler replicas behind one Service, competing for a
 `coordination.k8s.io/Lease` (`<namespace>/agentenv-scheduler`). Exactly
-one pod schedules, processes node reports, and answers RPCs; standbys stay
-liveness-healthy and reject non-health RPCs with `Unavailable` until elected.
+one pod accepts scheduler RPCs. All pods serve HTTP `/livez` on the metrics
+port. A separate `--query-only` pool can serve Redis-backed lookups.
 
 Traffic rules:
 
@@ -36,12 +36,19 @@ Prerequisites:
 - `scheduler.node_admin_api_key`: the `X-API-Key` for node admin APIs, used by
   the leader to pull node snapshots right after winning (sync-node-snapshots).
 
-Upgrade ordering (rolling this out over a single-replica deployment):
+Before upgrading an existing deployment to the image with leader-only gRPC,
+switch the scheduler liveness probe to HTTP `GET /livez` on the metrics port
+(default `9101`). Roll out the probe change **with the current image** first:
+its metrics handler already returns HTTP 200 at that path. Keep HA readiness
+on the leader-specific gRPC health service on `9090`. With the old gRPC
+liveness probe, kubelet would restart healthy standbys once they close that
+port. The HTTP probe can stay in place on image rollback.
 
-1. Upgrade the scheduler binary first — with election off it behaves exactly
-   like today, and it must know the leader health service before the probe
-   points at it.
-2. Then apply this overlay (RBAC, probe, replicas, config).
+To enable HA on a single-replica deployment after switching liveness:
+
+1. Upgrade the scheduler binary with election off so that it supports the
+   leader health service before HA readiness uses it.
+2. Then apply this overlay (RBAC, readiness, replicas, config).
 
 Rollback: set `leader_election.enabled` to false and scale back to 1 replica.
 

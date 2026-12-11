@@ -52,10 +52,10 @@ type Leadership interface {
 	// RegisterHealth registers the leader readiness service; no-op when
 	// election is disabled.
 	RegisterHealth(hs *health.Server)
-	// Run drives leader election until ctx is done; svc and registry feed
-	// the post-acquisition sync-node-snapshots rebuild. Returns immediately
-	// when election is disabled.
-	Run(ctx context.Context, svc *Service, registry NodeRegistry, onStop func()) error
+	// Run calls onServe once on acquisition, or immediately without election.
+	// An unexpected lease loss calls onStop after leader readiness is cleared.
+	// Both callbacks are optional.
+	Run(ctx context.Context, svc *Service, registry NodeRegistry, onServe, onStop func()) error
 	// MarkNotServing flips leader readiness off; no-op when disabled.
 	MarkNotServing()
 	// ReleaseAfterDrain shortens this replica's lease after gRPC has drained.
@@ -89,7 +89,10 @@ func (nonLeadership) GateInterceptor() grpc.UnaryServerInterceptor {
 		return handler(ctx, req)
 	}
 }
-func (nonLeadership) Run(ctx context.Context, _ *Service, _ NodeRegistry, _ func()) error {
+func (nonLeadership) Run(ctx context.Context, _ *Service, _ NodeRegistry, onServe, _ func()) error {
+	if onServe != nil {
+		onServe()
+	}
 	<-ctx.Done()
 	return nil
 }
@@ -165,8 +168,8 @@ func (l *leadershipSnapshot) IsLeader() bool {
 // LeaderHealthService is the readiness health service name for leader
 // election (#259): SERVING only while this replica holds the lease, so the
 // K8S Service's endpoints contain only the leader. The deployment's
-// readiness probe points here; liveness keeps reporting the overall ""
-// status. Single definition point: deploy manifests reference the same
+// readiness probe points here. Liveness uses the metrics HTTP listener.
+// Single definition point: deploy manifests reference the same
 // string, and it is derived from the generated service descriptor so a proto
 // package rename cannot drift.
 var LeaderHealthService = schedulerv1.Scheduler_ServiceDesc.ServiceName + "/leader"
@@ -237,7 +240,7 @@ func (l *leadershipManager) RecoveryPending(nodeID string) bool {
 // after the metrics interceptor. gRPC registration must happen before
 // Serve, so gating is an interceptor, not late registration. Behaviour:
 //
-//   - health-check RPCs are never gated (liveness must work on standbys);
+//   - health-check RPCs are never gated (readiness probes must reach the health service);
 //   - the leader serves everything;
 //   - a standby rejects everything else with Unavailable("not the leader").
 //
@@ -345,11 +348,12 @@ func (l *leadershipManager) ReleaseAfterDrain(ctx context.Context) error {
 // Run drives leader election until ctx is done or the lease is lost; it
 // blocks. svc and registry feed the post-acquisition sync-node-snapshots
 // rebuild; the registry is the NodeRegistry interface: the manager only
-// lists nodes through it, never the concrete type. onStop is the
+// lists nodes through it, never the concrete type. onServe runs once after
+// acquisition has flipped leader readiness to SERVING. onStop is the
 // composition root's shutdown hook (e.g. canceling the process root
 // context); it runs after the readiness flip so a partitioned ex-leader
 // stops serving before exiting (fencing, #259).
-func (l *leadershipManager) Run(ctx context.Context, svc *Service, registry NodeRegistry, onStop func()) error {
+func (l *leadershipManager) Run(ctx context.Context, svc *Service, registry NodeRegistry, onServe, onStop func()) error {
 	defer close(l.runDone)
 	restCfg, err := rest.InClusterConfig()
 	if err != nil {
@@ -366,7 +370,9 @@ func (l *leadershipManager) Run(ctx context.Context, svc *Service, registry Node
 
 	elector := newLeaderElector(l.logger, l.cfg.LeaderElection,
 		clientset, hostname,
-		func(ctx context.Context) { l.onStartedLeading(ctx, svc, registry) },
+		func(ctx context.Context) {
+			l.onStartedLeading(ctx, svc, registry, onServe)
+		},
 		func() {
 			l.state.Store(newLeadershipSnapshot(l.cfg.ReportTTL))
 			l.MarkNotServing()
@@ -383,7 +389,7 @@ func (l *leadershipManager) Run(ctx context.Context, svc *Service, registry Node
 // SERVING, then kick off sync-node-snapshots — refresh observations by
 // pulling every node's admin snapshot instead of waiting for the next
 // reporter backoff (#259).
-func (l *leadershipManager) onStartedLeading(ctx context.Context, svc *Service, registry NodeRegistry) {
+func (l *leadershipManager) onStartedLeading(ctx context.Context, svc *Service, registry NodeRegistry, onServe func()) {
 	// Capture the acquisition-time node set for recovery-pending semantics.
 	known := make([]string, 0)
 	for _, n := range registry.Snapshot(false) {
@@ -404,6 +410,9 @@ func (l *leadershipManager) onStartedLeading(ctx context.Context, svc *Service, 
 	go pullNodeSnapshots(ctx, l.logger, registry.Snapshot(false),
 		NewAdminSnapshotFetcher(l.cfg.NodeAdminAPIKey), ingestor,
 		l.cfg.LeaderElection.SnapshotPullConcurrency)
+	if onServe != nil {
+		onServe()
+	}
 }
 
 // ============================================================

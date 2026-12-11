@@ -4,7 +4,7 @@ kind: Kustomization
 # HA scheduler topology (#259): 3 leader-elected scheduler replicas behind
 # one Service. Only the leader is ready (readiness probes the leader-specific
 # health service), so Service endpoints contain only the leader; standbys
-# stay liveness-healthy and reject everything but health checks.
+# serve HTTP liveness and keep the scheduler gRPC port closed.
 #
 # Point scheduler.redis_addr at your Redis for failover-preserved routing
 # (bindings outlive the leader swap under the floored TTL); without it the

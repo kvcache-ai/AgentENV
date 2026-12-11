@@ -72,6 +72,35 @@ func TestLeadershipRecoveryWindowBoundaries(t *testing.T) {
 
 // ============================================================
 
+func TestNonLeadershipRunWithoutCallbacks(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := (nonLeadership{}).Run(ctx, nil, nil, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestNonLeadershipRunCallsOnServeImmediately(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	served := make(chan struct{})
+	done := make(chan error, 1)
+	go func() {
+		done <- (nonLeadership{}).Run(ctx, nil, nil, func() { close(served) }, nil)
+	}()
+
+	select {
+	case <-served:
+	case <-time.After(time.Second):
+		t.Fatal("nonLeadership.Run did not invoke onServe before ctx cancel")
+	}
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatalf("nonLeadership.Run returned error: %v", err)
+	}
+}
+
 func newTestManager() *leadershipManager {
 	return newLeadershipManager(nil, config.SchedulerConfig{
 		ReportTTL:      30 * time.Second,
@@ -100,10 +129,24 @@ func TestLeadershipManagerHealthTransitions(t *testing.T) {
 	}
 
 	svc, registry, _ := newTestService(t, nil)
-	lifecycle.onStartedLeading(context.Background(), svc, registry)
+	onServeCalled := false
+	lifecycle.onStartedLeading(context.Background(), svc, registry, func() {
+		onServeCalled = true
+		if got := check(); got != grpc_health_v1.HealthCheckResponse_SERVING {
+			t.Fatalf("leader health inside onServe = %v; want SERVING", got)
+		}
+		if !lifecycle.isServingLeader() {
+			t.Fatal("isServingLeader must be true before onServe opens gRPC")
+		}
+	})
+	if !onServeCalled {
+		t.Fatal("onStartedLeading did not invoke onServe")
+	}
 	if got := check(); got != grpc_health_v1.HealthCheckResponse_SERVING {
 		t.Fatalf("leader health after acquisition = %v; want SERVING", got)
 	}
+
+	lifecycle.onStartedLeading(context.Background(), svc, registry, nil)
 
 	lifecycle.MarkNotServing()
 	if got := check(); got != grpc_health_v1.HealthCheckResponse_NOT_SERVING {
