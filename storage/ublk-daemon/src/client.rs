@@ -15,6 +15,7 @@ use crate::protocol::{
     PackRecordingState, SnapshotDeviceResult,
 };
 use overlaybd::{
+    backend::registryfs_v2::RegistryReadError,
     config::{ImageConfig, OverlaybdCompactOutput, UpperMode},
     layer::LayerFile,
     RestackSnapshotTerminalFailure,
@@ -572,7 +573,7 @@ impl UblkDaemonClient {
             DaemonResponse::InvalidRequest { message } => {
                 bail!("daemon: start pack recording rejected: {message}")
             }
-            DaemonResponse::Error { message } => {
+            DaemonResponse::Error { message, .. } => {
                 bail!("daemon: start pack recording failed: {message}")
             }
             other => bail!("daemon: unexpected response for start pack recording: {other:?}"),
@@ -587,7 +588,7 @@ impl UblkDaemonClient {
             DaemonResponse::InvalidRequest { message } => {
                 bail!("daemon: pack recording status rejected: {message}")
             }
-            DaemonResponse::Error { message } => {
+            DaemonResponse::Error { message, .. } => {
                 bail!("daemon: pack recording status failed: {message}")
             }
             other => bail!("daemon: unexpected response for pack recording status: {other:?}"),
@@ -600,7 +601,7 @@ impl UblkDaemonClient {
         let request = DaemonRequest::AbortPackRecording { dev_id };
         match self.call(request).await? {
             DaemonResponse::Ok => Ok(()),
-            DaemonResponse::Error { message } => {
+            DaemonResponse::Error { message, .. } => {
                 bail!("daemon: abort pack recording failed: {message}")
             }
             other => bail!("daemon: unexpected response for abort pack recording: {other:?}"),
@@ -632,7 +633,7 @@ impl UblkDaemonClient {
         };
         match self.call(request).await? {
             DaemonResponse::Ok => Ok(()),
-            DaemonResponse::Error { message } => {
+            DaemonResponse::Error { message, .. } => {
                 bail!("daemon: prefetch startup pack failed: {message}")
             }
             other => bail!("daemon: unexpected response for prefetch startup pack: {other:?}"),
@@ -944,12 +945,20 @@ impl UblkDaemonClient {
                 Err(RestackSnapshotTerminalFailure::new(message).into())
             }
             DaemonResponse::TerminalError { message } if !best_effort => fatal_exit(&message),
-            DaemonResponse::Error { message } | DaemonResponse::InvalidRequest { message }
+            DaemonResponse::Error { message, .. } | DaemonResponse::InvalidRequest { message }
                 if releasing_tracked_device =>
             {
                 fatal_exit(&message)
             }
-            DaemonResponse::Error { message } | DaemonResponse::TerminalError { message } => {
+            DaemonResponse::Error {
+                message,
+                registry: Some(failure),
+            } if creating => Err(RegistryReadError {
+                failure,
+                message: format!("daemon: {message}"),
+            }
+            .into()),
+            DaemonResponse::Error { message, .. } | DaemonResponse::TerminalError { message } => {
                 bail!("daemon: {message}")
             }
             DaemonResponse::InvalidRequest { message } => {
@@ -1515,6 +1524,7 @@ mod tests {
                     image_config_path: PathBuf::from("/image.json"),
                 },
                 _ => DaemonResponse::Error {
+                    registry: None,
                     message: "boom".to_string(),
                 },
             },
@@ -1665,6 +1675,7 @@ mod tests {
                 message: "invalid size".into(),
             },
             DaemonResponse::Error {
+                registry: None,
                 message: "invalid image".into(),
             },
         ] {
@@ -1841,6 +1852,7 @@ mod tests {
                         send_message(
                             &mut stream,
                             &DaemonResponse::Error {
+                                registry: None,
                                 message: "device still active".into(),
                             },
                         )

@@ -531,7 +531,18 @@ impl FileCacheBackend {
             block_id,
             round,
         };
-        shared.await.map_err(|err| anyhow!("{err:#}"))
+        shared.await.map_err(|err| {
+            let message = format!("{err:#}");
+            // Each waiter needs an owned error, including the cause of a failed registry read.
+            #[cfg(feature = "full")]
+            if let Some(failure) =
+                crate::backend::registryfs_v2::RegistryReadFailure::from_error(&err)
+            {
+                return crate::backend::registryfs_v2::RegistryReadError { failure, message }
+                    .into();
+            }
+            anyhow!(message)
+        })
     }
 
     // -------------------------------------------------------------------
