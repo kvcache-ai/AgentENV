@@ -3851,3 +3851,55 @@ async fn test_checksum_enabled_cache_only_errors_on_corrupted_block() {
         "unexpected error: {err:#}"
     );
 }
+
+#[tokio::test]
+async fn test_checksum_pwrite_partial_without_source_rejects_corrupted_block() {
+    use std::os::unix::fs::FileExt;
+
+    let tmp = tempdir().expect("create tempdir");
+    let mut opt = test_options(tmp.path());
+    opt.capacity_bytes = 2 * 1024 * 1024;
+    opt.block_size = 256 * 1024;
+    opt.checksum = true;
+
+    let backend = FileCacheBackend::with_options(opt).await.expect("backend");
+    let payload = uniform_char_random_data(256 * 1024, 0xdef0);
+    let src = Arc::new(MockSource::new(payload.clone(), Duration::ZERO));
+    let file = backend
+        .open_file("crc-pwrite-no-src", src)
+        .await
+        .expect("open");
+
+    let _ = file.read_at(0, 4096).await.expect("fill block 0");
+    file.set_source(None);
+
+    let entry = backend
+        .get_cache_entry(&super::cache_key_digest("crc-pwrite-no-src"))
+        .expect("entry");
+    entry
+        .data_file
+        .write_all_at(&vec![0u8; 16 * 1024], 98_304)
+        .expect("corrupt 16k hole");
+
+    // Partial write on a corrupted block without a source must fail instead of
+    // silently zero-filling untouched bytes and recording fresh checksums.
+    let err = file
+        .write_at(0, &vec![0xaa; 4096])
+        .await
+        .expect_err("partial write on corrupted block without source must fail");
+    assert_err_contains(
+        &err,
+        "cannot partially overwrite corrupted cached block 0 without source",
+    );
+
+    // Full-block overwrite replaces the entire valid range and succeeds.
+    let replacement = uniform_char_random_data(256 * 1024, 0x1357);
+    assert_eq!(
+        file.write_at(0, &replacement)
+            .await
+            .expect("full-block overwrite should succeed"),
+        replacement.len()
+    );
+    let got = file.read_at(0, replacement.len()).await.expect("read back");
+    assert_eq!(got.as_ref(), replacement.as_slice());
+}

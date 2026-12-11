@@ -958,6 +958,11 @@ impl FileCacheBackend {
                 continue;
             }
 
+            let valid = new_size.saturating_sub(block_start).min(block_size) as usize;
+            if valid == 0 {
+                continue;
+            }
+
             let mut block = vec![0u8; block_size_usize];
             // Try loading existing cached block (verifying checksum if enabled).
             let mut loaded_from_cache = false;
@@ -979,6 +984,17 @@ impl FileCacheBackend {
                         );
                         crate::metrics::record_cache_checksum_mismatch();
                         drop(existing);
+                        // Corner case for `source.is_none()` (not hit by current
+                        // production paths): without a source, a partial write on
+                        // a corrupted block cannot recover untouched bytes and
+                        // would otherwise zero-fill them.
+                        let is_full_overwrite = in_write_start == block_start
+                            && in_write_end >= block_start.saturating_add(valid as u64);
+                        if source.is_none() && !is_full_overwrite {
+                            bail!(
+                                "cannot partially overwrite corrupted cached block {block_id} without source"
+                            );
+                        }
                         if let Some(removed) = entry.try_invalidate_block_for_repair(block_id) {
                             if removed > 0 {
                                 self.subtract_current_bytes(removed);
@@ -1019,12 +1035,6 @@ impl FileCacheBackend {
                 "invalid refill segment boundaries"
             );
             block[dst_begin..dst_end].copy_from_slice(&data[src_begin..src_end]);
-
-            let valid = new_size.saturating_sub(block_start).min(block_size) as usize;
-            let valid = valid.min(block.len());
-            if valid == 0 {
-                continue;
-            }
 
             // Check capacity.
             if self.capacity_bytes() == 0 {
@@ -1436,6 +1446,21 @@ impl CachedFile {
             n as u64 == read_len,
             "short background chunk read at offset {offset}: got {n}, want {read_len}"
         );
+        // Persist checksums for every block in the run before reserving data
+        // space, so any checksum I/O failure returns before any reservation or
+        // bitmap publication occurs (keeping the post-reservation loop
+        // infallible and batched accounting exact).
+        for (block_id, _guard) in &run {
+            let want = source_size
+                .saturating_sub(*block_id * block_size)
+                .min(block_size) as usize;
+            if want == 0 {
+                continue;
+            }
+            let block_off = usize::try_from((*block_id - first) * block_size)?;
+            entry.record_block_checksums(*block_id, &scratch[block_off..block_off + want])?;
+        }
+
         // No rollback guard is needed: nothing past this point awaits or fails.
         // Reserve the whole run before publishing any block: the mmap copies
         // below must never allocate at page-fault time (SIGBUS when the disk
@@ -1460,7 +1485,6 @@ impl CachedFile {
                     .ok_or_else(|| anyhow!("background cache block offset beyond source size"))?
             };
             dst[..want].copy_from_slice(&scratch[block_off..block_off + want]);
-            entry.record_block_checksums(block_id, &dst[..want])?;
             entry.mark_block_cached(block_id);
             entry.record_refill();
             committed += want as u64;

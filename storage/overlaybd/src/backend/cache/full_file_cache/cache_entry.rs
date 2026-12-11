@@ -540,6 +540,10 @@ impl CacheEntry {
     /// block, so the `get_mut` call does not race with concurrent readers or
     /// writers for the same byte range.
     pub(crate) fn write_block(&self, block_id: u64, data: &[u8]) -> Result<()> {
+        // Persist checksums before reserving data space so no fallible step
+        // sits between `ensure_range_allocated` and `mark_block_cached`.
+        self.record_block_checksums(block_id, data)?;
+
         let offset = block_id.saturating_mul(self.block_size);
         self.ensure_range_allocated(offset, data.len() as u64)?;
 
@@ -554,7 +558,6 @@ impl CacheEntry {
         };
         buf.copy_from_slice(data);
 
-        self.record_block_checksums(block_id, data)?;
         self.mark_block_cached(block_id);
         Ok(())
     }
