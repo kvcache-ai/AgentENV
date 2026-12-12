@@ -17,7 +17,8 @@ import (
 	discoveryv1 "k8s.io/api/discovery/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
-	"k8s.io/client-go/informers"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/watch"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/cache"
@@ -36,6 +37,8 @@ type KubernetesDiscovery struct {
 	ignorePodInformer     cache.SharedIndexInformer
 	noSchedulePodInformer cache.SharedIndexInformer
 	affinityPodInformer   cache.SharedIndexInformer
+	health                *informerHealth
+	healthCallback        func(bool)
 	affinityLabelKeys     []string
 	ignorePodSelector     labels.Selector
 	noSchedulePodSelector labels.Selector
@@ -93,15 +96,22 @@ func newKubernetesDiscoveryWithClient(
 		return nil, err
 	}
 
-	endpointSliceFactory := informers.NewSharedInformerFactoryWithOptions(
-		clientset,
-		0,
-		informers.WithNamespace(cfg.Namespace),
-		informers.WithTweakListOptions(func(options *metav1.ListOptions) {
-			options.LabelSelector = discoveryv1.LabelServiceName + "=" + cfg.ServiceName
+	health := newInformerHealth(time.Now)
+	endpointSliceInformer := cache.NewSharedIndexInformer(
+		health.wrap("endpointslices", &cache.ListWatch{
+			ListFunc: func(options metav1.ListOptions) (runtime.Object, error) {
+				options.LabelSelector = discoveryv1.LabelServiceName + "=" + cfg.ServiceName
+				return clientset.DiscoveryV1().EndpointSlices(cfg.Namespace).List(context.TODO(), options)
+			},
+			WatchFunc: func(options metav1.ListOptions) (watch.Interface, error) {
+				options.LabelSelector = discoveryv1.LabelServiceName + "=" + cfg.ServiceName
+				return clientset.DiscoveryV1().EndpointSlices(cfg.Namespace).Watch(context.TODO(), options)
+			},
 		}),
+		&discoveryv1.EndpointSlice{},
+		0,
+		cache.Indexers{},
 	)
-	endpointSliceInformer := endpointSliceFactory.Discovery().V1().EndpointSlices().Informer()
 
 	discovery := &KubernetesDiscovery{
 		ready:                 ready,
@@ -109,12 +119,13 @@ func newKubernetesDiscoveryWithClient(
 		config:                cfg,
 		registry:              registry,
 		endpointSliceInformer: endpointSliceInformer,
+		health:                health,
 		affinityLabelKeys:     affinityLabelKeys,
 		ignorePodSelector:     ignorePodSelector,
 		noSchedulePodSelector: noSchedulePodSelector,
 	}
 	if len(affinityLabelKeys) != 0 {
-		discovery.affinityPodInformer = newPodSelectorInformer(clientset, cfg.Namespace, "")
+		discovery.affinityPodInformer = newPodSelectorInformer(clientset, cfg.Namespace, "", health, "affinity-pods")
 		discovery.affinityPodInformer.AddEventHandler(cache.ResourceEventHandlerFuncs{
 			AddFunc:    func(_ interface{}) { discovery.syncFromStore() },
 			DeleteFunc: func(_ interface{}) { discovery.syncFromStore() },
@@ -127,10 +138,10 @@ func newKubernetesDiscoveryWithClient(
 		})
 	} else {
 		if ignorePodSelector != nil {
-			discovery.ignorePodInformer = newPodSelectorInformer(clientset, cfg.Namespace, cfg.IgnorePodSelector)
+			discovery.ignorePodInformer = newPodSelectorInformer(clientset, cfg.Namespace, cfg.IgnorePodSelector, health, "ignore-pods")
 		}
 		if noSchedulePodSelector != nil {
-			discovery.noSchedulePodInformer = newPodSelectorInformer(clientset, cfg.Namespace, cfg.NoSchedulePodSelector)
+			discovery.noSchedulePodInformer = newPodSelectorInformer(clientset, cfg.Namespace, cfg.NoSchedulePodSelector, health, "no-schedule-pods")
 		}
 	}
 	addSyncEventHandler(endpointSliceInformer, discovery.syncFromStore)
@@ -152,16 +163,28 @@ func parseOptionalPodSelector(raw string, field string) (labels.Selector, error)
 	return parsed, nil
 }
 
-func newPodSelectorInformer(clientset kubernetes.Interface, namespace string, selector string) cache.SharedIndexInformer {
-	factory := informers.NewSharedInformerFactoryWithOptions(
-		clientset,
-		0,
-		informers.WithNamespace(namespace),
-		informers.WithTweakListOptions(func(options *metav1.ListOptions) {
-			options.LabelSelector = selector
+func newPodSelectorInformer(
+	clientset kubernetes.Interface,
+	namespace string,
+	selector string,
+	health *informerHealth,
+	name string,
+) cache.SharedIndexInformer {
+	return cache.NewSharedIndexInformer(
+		health.wrap(name, &cache.ListWatch{
+			ListFunc: func(options metav1.ListOptions) (runtime.Object, error) {
+				options.LabelSelector = selector
+				return clientset.CoreV1().Pods(namespace).List(context.TODO(), options)
+			},
+			WatchFunc: func(options metav1.ListOptions) (watch.Interface, error) {
+				options.LabelSelector = selector
+				return clientset.CoreV1().Pods(namespace).Watch(context.TODO(), options)
+			},
 		}),
+		&corev1.Pod{},
+		0,
+		cache.Indexers{},
 	)
-	return factory.Core().V1().Pods().Informer()
 }
 
 func addSyncEventHandler(informer cache.SharedIndexInformer, sync func()) {
@@ -181,7 +204,21 @@ func addSyncEventHandler(informer cache.SharedIndexInformer, sync func()) {
 	})
 }
 
+func (d *KubernetesDiscovery) SetHealthCallback(callback func(bool)) {
+	d.healthCallback = callback
+}
+
+func (d *KubernetesDiscovery) reportHealth(ctx context.Context) {
+	if ctx.Err() != nil {
+		return
+	}
+	if d.healthCallback != nil {
+		d.healthCallback(d.health.Healthy())
+	}
+}
+
 func (d *KubernetesDiscovery) Run(ctx context.Context) error {
+	d.reportHealth(ctx)
 	informerCtx, stopInformers := context.WithCancel(ctx)
 	defer stopInformers()
 	var cacheSyncs []cache.InformerSynced
@@ -209,6 +246,20 @@ func (d *KubernetesDiscovery) Run(ctx context.Context) error {
 	// (#341 maintainer review, issue ④).
 	if d.ready != nil {
 		close(d.ready)
+	}
+	d.reportHealth(ctx)
+
+	if d.healthCallback != nil {
+		ticker := time.NewTicker(kubernetesDiscoveryHealthCheckPeriod)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-ticker.C:
+				d.reportHealth(ctx)
+			}
+		}
 	}
 
 	<-ctx.Done()
