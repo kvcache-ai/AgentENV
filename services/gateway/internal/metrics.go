@@ -40,6 +40,13 @@ var (
 		},
 		[]string{"rpc", "status"},
 	)
+	gatewayBindingCacheLookups = promauto.NewCounterVec(
+		prometheus.CounterOpts{
+			Name: "agentenv_gateway_binding_cache_lookups_total",
+			Help: "Gateway binding cache lookups by hit or miss result.",
+		},
+		[]string{"result"},
+	)
 )
 
 type statusRecorder struct {
@@ -155,6 +162,14 @@ func (s *Server) isLocalGatewayEndpointRequest(r *http.Request) bool {
 func recordGatewaySchedulerRPC(rpc string, start time.Time, err error) {
 	status := observability.GRPCStatusLabel(err)
 	gatewaySchedulerRPCDuration.WithLabelValues(rpc, status).Observe(time.Since(start).Seconds())
+}
+
+func recordGatewayBindingCacheLookup(hit bool) {
+	result := "miss"
+	if hit {
+		result = "hit"
+	}
+	gatewayBindingCacheLookups.WithLabelValues(result).Inc()
 }
 
 func recordGatewayUpstreamProxy(route string, start time.Time, w http.ResponseWriter, ctx context.Context) {
