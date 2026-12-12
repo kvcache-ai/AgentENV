@@ -9,6 +9,7 @@ use anyhow::Context;
 use async_trait::async_trait;
 
 use super::store::{delete_snapshot_artifacts, read_snapshot_content};
+use crate::api_key::ApiKey;
 use crate::cfg::{AppConfig, MetadataStoreConfig};
 use crate::repository::{Repository, RepositoryError};
 
@@ -26,15 +27,17 @@ pub async fn open_node_metadata(config: &AppConfig) -> anyhow::Result<MetaClient
             open_metadata(config).await
         }
         MetadataStoreConfig::Embedded(_) => open_metadata(config).await,
-        MetadataStoreConfig::Remote { address } => connect_remote_with_retry(&address).await,
+        MetadataStoreConfig::Remote { address } => {
+            connect_remote_with_retry(&address, &ApiKey::resolve(config)?).await
+        }
     }
 }
 
-async fn connect_remote_with_retry(address: &str) -> anyhow::Result<MetaClient> {
+async fn connect_remote_with_retry(address: &str, api_key: &ApiKey) -> anyhow::Result<MetaClient> {
     let deadline = Instant::now() + REMOTE_METADATA_CONNECT_TIMEOUT;
     let mut backoff = REMOTE_METADATA_INITIAL_BACKOFF;
     loop {
-        match agentenv_metadata::transport::connect(address).await {
+        match agentenv_metadata::transport::connect(address, api_key.expose()).await {
             Ok(client) => return Ok(client),
             Err(error) => {
                 let remaining = deadline.saturating_duration_since(Instant::now());
@@ -75,9 +78,11 @@ async fn open_metadata_with_mode(
     read_only: bool,
 ) -> anyhow::Result<MetaClient> {
     match config.database.store_config()? {
-        MetadataStoreConfig::Remote { address } => agentenv_metadata::transport::connect(&address)
-            .await
-            .with_context(|| format!("connect to metadata server at '{address}'")),
+        MetadataStoreConfig::Remote { address } => {
+            agentenv_metadata::transport::connect(&address, ApiKey::resolve(config)?.expose())
+                .await
+                .with_context(|| format!("connect to metadata server at '{address}'"))
+        }
         MetadataStoreConfig::Embedded(db) => {
             let server = if read_only {
                 MetaServer::open_read_only(&db).await?

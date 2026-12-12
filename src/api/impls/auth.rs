@@ -1,5 +1,6 @@
 use super::{ApiImpl, Claims};
 use crate::{api::proxy, types::SandboxId};
+use agentenv_domain::{TeamId, TeamRef};
 use agentenv_http_server::apis;
 use async_trait::async_trait;
 use axum::{
@@ -11,6 +12,10 @@ use axum::{
 };
 
 pub(crate) const API_KEY_HEADER: &str = "x-api-key";
+/// E2B's `AdminApiKeyAuth` header; it accepts only the deployment's admin key.
+pub(crate) const ADMIN_TOKEN_HEADER: &str = "x-admin-token";
+/// Lets the admin key act as another team (E2B's `AdminTeamAuth`).
+pub(crate) const TEAM_ID_HEADER: &str = "x-team-id";
 pub(crate) const TRAFFIC_ACCESS_TOKEN_HEADER: &str = "e2b-traffic-access-token";
 pub(crate) const ENVD_ACCESS_TOKEN_HEADER: &str = "x-access-token";
 
@@ -20,10 +25,101 @@ fn single_header<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a HeaderVal
     values.next().is_none().then_some(value)
 }
 
+/// Operator routes that only the admin key may call.
+fn is_admin_route(path: &str) -> bool {
+    path == "/nodes" || path.starts_with("/nodes/") || path.starts_with("/admin/")
+}
+
+/// Why a request could not be authenticated.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AuthError {
+    /// No credential, an unknown key, or an unknown `X-Team-ID`.
+    Unauthorized,
+    /// A valid team key whose team is banned.
+    Banned,
+    /// The metadata service could not be reached to check a team key.
+    Unavailable,
+}
+
+impl AuthError {
+    fn status(self) -> StatusCode {
+        match self {
+            Self::Unauthorized => StatusCode::UNAUTHORIZED,
+            Self::Banned => StatusCode::FORBIDDEN,
+            Self::Unavailable => StatusCode::SERVICE_UNAVAILABLE,
+        }
+    }
+}
+
 impl ApiImpl {
-    pub(crate) fn has_valid_api_key(&self, headers: &HeaderMap) -> bool {
-        single_header(headers, API_KEY_HEADER)
-            .is_some_and(|value| self.api_key.matches(value.as_bytes()))
+    /// Resolves the team a request acts as.
+    ///
+    /// The admin key (in `X-Admin-Token` or `X-API-Key`) acts as the `admin`
+    /// team, or as the team named by `X-Team-ID`. Any other `X-API-Key` must be
+    /// a team key; `X-Team-ID` is ignored for team keys.
+    pub(crate) async fn authenticate(&self, headers: &HeaderMap) -> Result<Claims, AuthError> {
+        let api_key = single_header(headers, API_KEY_HEADER);
+        let admin = match single_header(headers, ADMIN_TOKEN_HEADER) {
+            Some(token) if self.api_key.matches(token.as_bytes()) => true,
+            Some(_) => return Err(AuthError::Unauthorized),
+            None => api_key.is_some_and(|key| self.api_key.matches(key.as_bytes())),
+        };
+        if admin {
+            return self.admin_claims(headers).await;
+        }
+        let Some(key) = api_key.and_then(|value| value.to_str().ok()) else {
+            return Err(AuthError::Unauthorized);
+        };
+        let identity = self
+            .team_keys
+            .resolve(key)
+            .await
+            .map_err(|error| {
+                tracing::warn!(%error, "failed to resolve team API key");
+                AuthError::Unavailable
+            })?
+            .ok_or(AuthError::Unauthorized)?;
+        if identity.team_banned {
+            return Err(AuthError::Banned);
+        }
+        Ok(Claims {
+            team: identity.team,
+            admin: false,
+            key_id: Some(identity.key_id),
+        })
+    }
+
+    async fn admin_claims(&self, headers: &HeaderMap) -> Result<Claims, AuthError> {
+        let mut values = headers.get_all(TEAM_ID_HEADER).iter();
+        let team = match (values.next(), values.next()) {
+            (None, _) => TeamRef::admin(),
+            (Some(value), None) => {
+                let id = value
+                    .to_str()
+                    .ok()
+                    .and_then(|value| TeamId::parse(value).ok())
+                    .ok_or(AuthError::Unauthorized)?;
+                if id.is_admin() {
+                    TeamRef::admin()
+                } else {
+                    self.meta()
+                        .get_team(id)
+                        .await
+                        .map_err(|error| {
+                            tracing::warn!(%error, team_id = %id, "failed to look up X-Team-ID");
+                            AuthError::Unavailable
+                        })?
+                        .ok_or(AuthError::Unauthorized)?
+                        .team_ref()
+                }
+            }
+            _ => return Err(AuthError::Unauthorized),
+        };
+        Ok(Claims {
+            team,
+            admin: true,
+            key_id: None,
+        })
     }
 
     pub(crate) fn traffic_access_token(&self, sandbox_id: SandboxId) -> String {
@@ -57,29 +153,33 @@ where
 
     let api_impl = api_impl.as_ref();
     if !proxy_request {
-        return if api_impl.has_valid_api_key(request.headers()) {
-            if let Some(id) = params
-                .as_ref()
-                .ok()
-                .and_then(|params| params.iter().find(|(key, _)| *key == "sandbox_id"))
-                .map(|(_, value)| value)
-                .and_then(|id| SandboxId::parse_str(id).ok())
-            {
-                match api_impl.orchestrator().get_sandbox(&id).await {
-                    Ok(Some(metadata)) if metadata.template_builder => {
-                        return StatusCode::NOT_FOUND.into_response();
-                    }
-                    Ok(_) => {}
-                    Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
-                }
-            }
-            next.run(request).await
-        } else {
-            StatusCode::UNAUTHORIZED.into_response()
+        let claims = match api_impl.authenticate(request.headers()).await {
+            Ok(claims) => claims,
+            Err(error) => return error.status().into_response(),
         };
+        if is_admin_route(request.uri().path()) && !claims.admin {
+            return StatusCode::FORBIDDEN.into_response();
+        }
+        if let Some(id) = params
+            .as_ref()
+            .ok()
+            .and_then(|params| params.iter().find(|(key, _)| *key == "sandbox_id"))
+            .map(|(_, value)| value)
+            .and_then(|id| SandboxId::parse_str(id).ok())
+        {
+            match api_impl.orchestrator().get_sandbox(&id).await {
+                Ok(Some(metadata)) if metadata.template_builder => {
+                    return StatusCode::NOT_FOUND.into_response();
+                }
+                Ok(_) => {}
+                Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+            }
+        }
+        request.extensions_mut().insert(claims);
+        return next.run(request).await;
     }
 
-    let has_api_key = api_impl.has_valid_api_key(request.headers());
+    let has_api_key = api_impl.authenticate(request.headers()).await.is_ok();
 
     let Some((sandbox_id, target_port)) =
         proxy::route_for_auth(&request, api_impl.sandbox_proxy_domains())
@@ -93,6 +193,7 @@ where
     };
     if has_api_key {
         request.headers_mut().remove(API_KEY_HEADER);
+        request.headers_mut().remove(ADMIN_TOKEN_HEADER);
     }
     let metadata = match api_impl.orchestrator().get_sandbox(&sandbox_id).await {
         Ok(Some(metadata)) => metadata,
@@ -143,7 +244,9 @@ impl apis::ApiKeyAuthHeader for ApiImpl {
         headers: &HeaderMap,
         _key: &str,
     ) -> Option<Self::Claims> {
-        self.has_valid_api_key(headers).then_some(Claims)
+        // The outer middleware is authoritative and has already rejected
+        // unauthenticated requests; team keys resolve from its warm cache.
+        self.authenticate(headers).await.ok()
     }
 }
 
@@ -159,6 +262,6 @@ impl apis::ApiAuthBasic for ApiImpl {
     ) -> Option<Self::Claims> {
         // The outer middleware is authoritative. This adapter keeps the
         // E2B-compatible generated router from rejecting its API-key request.
-        self.has_valid_api_key(headers).then_some(Claims)
+        self.authenticate(headers).await.ok()
     }
 }

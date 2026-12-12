@@ -13,7 +13,8 @@ use std::time::{Duration, Instant};
 
 use agentenv_domain::{
     is_sha256_digest, is_valid_volume_component, BuildErrorReason, BuildJobTransition, BuildStatus,
-    BuildTarget, ImageName, ImageTag, ImageTagRecord, PublishedImage, VolumeMode, VolumeRecord,
+    BuildTarget, ImageName, ImageTag, ImageTagRecord, PublishedImage, Scope, TeamRef, VolumeMode,
+    VolumeRecord, ADMIN_TEAM_ID,
 };
 use agentenv_metadata::{MetaClient, SnapshotEntry};
 use anyhow::{bail, ensure, Context, Result};
@@ -1068,7 +1069,7 @@ impl<'a> Importer<'a> {
         ) = tokio::try_join!(
             async {
                 self.meta
-                    .get_snapshot(id_str)
+                    .get_snapshot(Scope::System, id_str)
                     .await
                     .context("query SQL snapshot directory")
             },
@@ -1086,11 +1087,14 @@ impl<'a> Importer<'a> {
                 match alias {
                     Some(alias) => self
                         .meta
-                        .list_snapshots(agentenv_domain::SnapshotListFilter {
-                            alias: Some(alias.to_string()),
-                            limit: Some(1),
-                            ..Default::default()
-                        })
+                        .list_snapshots(
+                            Scope::Team(ADMIN_TEAM_ID),
+                            agentenv_domain::SnapshotListFilter {
+                                alias: Some(alias.to_string()),
+                                limit: Some(1),
+                                ..Default::default()
+                            },
+                        )
                         .await
                         .context("check SQL snapshot alias"),
                     None => Ok(Vec::new()),
@@ -1211,7 +1215,7 @@ impl<'a> Importer<'a> {
             matches!(entry.snapshot_placement(), Ok(SnapshotPlacement::Local))
         });
         if let Some(entry) = existing.as_ref() {
-            let expected = SnapshotEntry::from_record(&record);
+            let expected = SnapshotEntry::from_record(&record, TeamRef::admin());
             if needs_promote {
                 ensure!(
                     entry.source_kind == expected.source_kind
@@ -1337,12 +1341,12 @@ impl<'a> Importer<'a> {
         }
         if needs_promote {
             self.meta
-                .promote_snapshot(record, Vec::new())
+                .promote_snapshot(Scope::System, record, Vec::new())
                 .await
                 .with_context(|| format!("promote snapshot '{id}'"))?;
         } else {
             self.meta
-                .register_snapshot(record, Vec::new())
+                .register_snapshot(ADMIN_TEAM_ID, record, Vec::new())
                 .await
                 .with_context(|| format!("register snapshot '{id}'"))?;
         }
@@ -1353,7 +1357,7 @@ impl<'a> Importer<'a> {
             .with_context(|| format!("recheck legacy snapshot '{id}' after register"))?;
         if !still_live {
             self.meta
-                .retire_snapshot(id.clone())
+                .retire_snapshot(Scope::System, id.clone())
                 .await
                 .with_context(|| format!("retire concurrently deleted snapshot '{id}'"))?;
             bail!("legacy snapshot '{id}' was deleted during import");
@@ -1370,7 +1374,7 @@ impl<'a> Importer<'a> {
             is_valid_volume_component(volume_id),
             "invalid legacy volume id '{volume_id}'"
         );
-        let (raw, deleting) = self
+        let (mut raw, deleting) = self
             .read_legacy_json(
                 &format!("volumes/records/{volume_id}.json"),
                 "volume",
@@ -1379,6 +1383,10 @@ impl<'a> Importer<'a> {
             .await?;
         if deleting {
             return Ok(Step::Done(Outcome::SkippedDeleting));
+        }
+        // Pre-tenancy volumes belong to the admin team.
+        if let Value::Object(fields) = &mut raw {
+            fields.insert("teamId".to_owned(), json!(ADMIN_TEAM_ID));
         }
         let mut record: VolumeRecord = serde_json::from_value(raw)
             .with_context(|| format!("decode legacy volume '{volume_id}'"))?;
@@ -1415,19 +1423,15 @@ impl<'a> Importer<'a> {
             },
             async {
                 self.meta
-                    .get_volume(record.id.clone())
+                    .get_volume(Scope::System, record.id.clone())
                     .await
                     .context("query SQL volume catalog")
             },
             async {
-                if record.name == record.id {
-                    Ok(None)
-                } else {
-                    self.meta
-                        .get_volume(record.name.clone())
-                        .await
-                        .context("check SQL volume name")
-                }
+                self.meta
+                    .get_volume(Scope::Team(ADMIN_TEAM_ID), record.name.clone())
+                    .await
+                    .context("check SQL volume name")
             },
         )?;
         let alias_bytes = alias_bytes
@@ -1569,7 +1573,7 @@ impl<'a> Importer<'a> {
             },
             async {
                 self.meta
-                    .get_image_tag(tag.clone())
+                    .get_image_tag(ADMIN_TEAM_ID, tag.clone())
                     .await
                     .context("query SQL image tag")
             },
@@ -1606,7 +1610,12 @@ impl<'a> Importer<'a> {
         } else {
             if !self.options.dry_run {
                 self.meta
-                    .put_image_tag(tag, record.image_digest, record.source_manifest_digest)
+                    .put_image_tag(
+                        ADMIN_TEAM_ID,
+                        tag,
+                        record.image_digest,
+                        record.source_manifest_digest,
+                    )
                     .await
                     .with_context(|| format!("put image tag '{raw_tag}'"))?;
             }
@@ -1623,7 +1632,7 @@ impl<'a> Importer<'a> {
             self.read_legacy_json(&path, "image build", &id_str),
             async {
                 self.meta
-                    .get_build_job(id.clone())
+                    .get_build_job(Scope::System, id.clone())
                     .await
                     .context("query SQL build job")
             },
@@ -1706,7 +1715,7 @@ impl<'a> Importer<'a> {
         if !self.options.dry_run {
             if existing_status.is_none() {
                 self.meta
-                    .create_build_job(id.clone(), target)
+                    .create_build_job(ADMIN_TEAM_ID, id.clone(), target)
                     .await
                     .with_context(|| format!("create SQL build job '{id}'"))?;
             }
@@ -2209,11 +2218,16 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let addr = listener.local_addr()?;
         let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
-        let rpc = tokio::spawn(transport::serve_tcp(listener, server.clone(), async move {
-            let _ = stop_rx.await;
-            Ok(())
-        }));
-        let meta = transport::connect(&addr.to_string()).await?;
+        let rpc = tokio::spawn(transport::serve_tcp(
+            listener,
+            server.clone(),
+            "metadata-test-token",
+            async move {
+                let _ = stop_rx.await;
+                Ok(())
+            },
+        ));
+        let meta = transport::connect(&addr.to_string(), "metadata-test-token").await?;
         let sbx_src = || json!({"Sandbox": {"source_sandbox_id": "original"}});
         let import_one = |id: &SnapshotId| {
             let id = id.clone();
@@ -2236,7 +2250,9 @@ mod tests {
         };
 
         let unrelated = sandbox_record();
-        server.register_snapshot(unrelated.clone(), &[]).await?;
+        server
+            .register_snapshot(ADMIN_TEAM_ID, unrelated.clone(), &[])
+            .await?;
         let pin_id = Uuid::now_v7();
         server
             .register_pin(
@@ -2285,9 +2301,16 @@ mod tests {
 
         let report = import_one(&selected).await?;
         assert!(!report.has_failures() && report.imported == vec![selected.clone()]);
-        assert_eq!(server.get_snapshot("kept").await?.unwrap().id, selected);
+        assert_eq!(
+            server
+                .get_snapshot(Scope::Team(ADMIN_TEAM_ID), "kept")
+                .await?
+                .unwrap()
+                .id,
+            selected
+        );
         assert!(server
-            .get_snapshot(&unselected.to_string())
+            .get_snapshot(Scope::System, &unselected.to_string())
             .await?
             .is_none());
         let content: Value = serde_json::from_slice(
@@ -2310,7 +2333,9 @@ mod tests {
         local_sql.manifest = None;
         local_sql.created_at_unix_ms = 1;
         local_sql.updated_at_unix_ms = 1;
-        server.register_snapshot(local_sql, &[]).await?;
+        server
+            .register_snapshot(ADMIN_TEAM_ID, local_sql, &[])
+            .await?;
         seed_legacy(
             &repo,
             &repo_root,
@@ -2353,8 +2378,12 @@ mod tests {
         // 3. Guardrails: retired SQL ID, concurrent legacy delete during import.
         let retired = sandbox_record();
         let retired_id = retired.id.clone();
-        server.register_snapshot(retired, &[]).await?;
-        server.retire_snapshot(retired_id.clone()).await?;
+        server
+            .register_snapshot(ADMIN_TEAM_ID, retired, &[])
+            .await?;
+        server
+            .retire_snapshot(Scope::System, retired_id.clone())
+            .await?;
         seed_legacy(
             &repo,
             &repo_root,
@@ -2424,6 +2453,7 @@ mod tests {
         ] {
             let mut val = serde_json::to_value(VolumeRecord {
                 id: id.into(),
+                team_id: ADMIN_TEAM_ID,
                 name: name.into(),
                 mode,
                 size_mb: 128,
@@ -2436,6 +2466,8 @@ mod tests {
                 })],
                 read_only_mounts: Vec::new(),
             })?;
+            // Legacy records predate tenancy and carry no owner.
+            val.as_object_mut().unwrap().remove("teamId");
             if deleting {
                 val["deleting"] = json!(true);
             }
@@ -2532,25 +2564,34 @@ mod tests {
         assert_eq!(dry.skipped_uncommitted, vec![uncommitted_id]);
         assert_eq!(dry.skipped_deleting, vec![deleting_id]);
         assert_eq!(dry.volumes.imported, vec!["vol_user"]);
-        assert!(server.get_snapshot("python-tpl").await?.is_none());
+        assert!(server
+            .get_snapshot(Scope::Team(ADMIN_TEAM_ID), "python-tpl")
+            .await?
+            .is_none());
 
         assert!(!import_all(false).await?.has_failures());
         assert_eq!(
             server
-                .get_snapshot("python-tpl")
+                .get_snapshot(Scope::Team(ADMIN_TEAM_ID), "python-tpl")
                 .await?
                 .unwrap()
                 .source_kind,
             SnapshotSourceKind::Template
         );
-        assert!(server.get_volume("vol_user").await?.is_some());
+        assert!(server
+            .get_volume(Scope::System, "vol_user")
+            .await?
+            .is_some_and(|volume| volume.team_id == ADMIN_TEAM_ID));
         for skipped_vol in ["vol_seed", "vol_retired", "vol_work"] {
-            assert!(server.get_volume(skipped_vol).await?.is_none());
+            assert!(server
+                .get_volume(Scope::System, skipped_vol)
+                .await?
+                .is_none());
         }
         assert_eq!(server.get_image(&image_digest).await?.unwrap(), image);
         assert_eq!(
             server
-                .get_image_tag(&pulled_tag)
+                .get_image_tag(ADMIN_TEAM_ID, &pulled_tag)
                 .await?
                 .unwrap()
                 .0
@@ -2559,12 +2600,16 @@ mod tests {
             Some("sha256:manifest123")
         );
         assert_eq!(
-            server.get_build_job(&ready_build_id).await?.unwrap().status,
+            server
+                .get_build_job(Scope::System, &ready_build_id)
+                .await?
+                .unwrap()
+                .status,
             BuildStatus::Ready
         );
         assert_eq!(
             server
-                .get_build_job(&failed_build_id)
+                .get_build_job(Scope::System, &failed_build_id)
                 .await?
                 .unwrap()
                 .error_reason,
@@ -2572,7 +2617,7 @@ mod tests {
         );
         assert_eq!(
             server
-                .get_build_job(&interrupted_build_id)
+                .get_build_job(Scope::System, &interrupted_build_id)
                 .await?
                 .unwrap()
                 .status,
@@ -2622,7 +2667,9 @@ mod tests {
         let missing_layer = import_all(true).await?;
         assert!(missing_layer.failed[&template_id].contains("missing managed layer"));
 
-        server.retire_snapshot(unrelated.id.clone()).await?;
+        server
+            .retire_snapshot(Scope::System, unrelated.id.clone())
+            .await?;
         server
             .register_pin(
                 agentenv_domain::ResourceKind::Snapshot,

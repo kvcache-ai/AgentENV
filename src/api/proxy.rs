@@ -1838,15 +1838,16 @@ mod tests {
     }
 
     async fn build_api_with_auth(domains: Vec<String>, api_key: &str) -> Arc<ApiImpl> {
-        let root = tempfile::tempdir().unwrap();
+        // The metadata catalog lives under `root`; outlive the returned API.
+        let root = tempfile::tempdir().unwrap().keep();
         let orchestrator = Orchestrator::new(
             crate::orchestrator::InMemoryMetadataStore::new(),
             crate::sandbox::FirecrackerSandboxFactory::new(),
-            FileBackedSandboxPersister::new_for_test(root.path().to_path_buf()),
+            FileBackedSandboxPersister::new_for_test(root.as_path().to_path_buf()),
         )
         .await
         .unwrap();
-        let (_meta_server, snapshot_manager) = test_snapshot_manager(root.path()).await;
+        let (_meta_server, snapshot_manager) = test_snapshot_manager(root.as_path()).await;
         let snapshot_manager = Arc::new(snapshot_manager);
         let meta = snapshot_manager.meta().clone();
         let template_builder = TemplateBuilder::new();
@@ -1855,7 +1856,7 @@ mod tests {
                 .with_repository(snapshot_manager.repository(), meta.clone()),
         );
         let volume_manager = Arc::new(crate::volume::VolumeManager::open_with_metadata(
-            root.path().join("volumes"),
+            root.as_path().join("volumes"),
             snapshot_manager.repository(),
             meta.clone(),
         ));
@@ -2285,6 +2286,146 @@ mod tests {
                 assert!(!body.contains("agentenv_sandbox_guest_memory_used_bytes{"));
             }
         }
+    }
+
+    #[tokio::test]
+    async fn team_keys_act_as_their_team_and_never_reach_admin_routes() {
+        use crate::api::impls::auth::{AuthError, ADMIN_TOKEN_HEADER, TEAM_ID_HEADER};
+        use agentenv_domain::{
+            ApiKeyHash, NewApiKey, TeamBan, TeamId, TeamRef, TeamSlug, TeamUpdate, ADMIN_TEAM_ID,
+        };
+
+        let api = build_api().await;
+        let meta = api.meta().clone();
+        let team = meta
+            .create_team(TeamSlug::parse("auth-team").unwrap(), "Auth".into())
+            .await
+            .unwrap();
+        let issue = |raw: String| {
+            let meta = meta.clone();
+            async move {
+                meta.create_api_key(NewApiKey {
+                    id: uuid::Uuid::now_v7(),
+                    team_id: team.id,
+                    name: "test".into(),
+                    hash: ApiKeyHash::of(&raw),
+                    mask_prefix: raw[4..6].into(),
+                    mask_suffix: raw[raw.len() - 4..].into(),
+                    value_length: 40,
+                })
+                .await
+                .unwrap();
+                raw
+            }
+        };
+        let headers = |pairs: &[(&'static str, &str)]| {
+            let mut headers = HeaderMap::new();
+            for (name, value) in pairs {
+                headers.append(*name, value.parse().unwrap());
+            }
+            headers
+        };
+        let raw = issue(format!("e2b_{}", "c".repeat(40))).await;
+
+        let claims = api
+            .authenticate(&headers(&[(API_KEY_HEADER, raw.as_str())]))
+            .await
+            .unwrap();
+        assert_eq!(claims.team, team.team_ref());
+        assert!(!claims.admin);
+        assert!(claims.key_id.is_some());
+        // X-Team-ID only applies to the admin key.
+        let admin_team = ADMIN_TEAM_ID.to_string();
+        assert_eq!(
+            api.authenticate(&headers(&[
+                (API_KEY_HEADER, raw.as_str()),
+                (TEAM_ID_HEADER, admin_team.as_str())
+            ]))
+            .await
+            .unwrap()
+            .team,
+            team.team_ref()
+        );
+
+        let admin = api
+            .authenticate(&headers(&[(API_KEY_HEADER, TEST_API_KEY)]))
+            .await
+            .unwrap();
+        assert_eq!(
+            (admin.team, admin.admin, admin.key_id),
+            (TeamRef::admin(), true, None)
+        );
+        let team_id = team.id.to_string();
+        let acting = api
+            .authenticate(&headers(&[
+                (ADMIN_TOKEN_HEADER, TEST_API_KEY),
+                (TEAM_ID_HEADER, team_id.as_str()),
+            ]))
+            .await
+            .unwrap();
+        assert_eq!((acting.team, acting.admin), (team.team_ref(), true));
+        let unknown_team = TeamId::new(i64::MAX).unwrap().to_string();
+        for pairs in [
+            vec![(ADMIN_TOKEN_HEADER, raw.as_str())],
+            vec![
+                (API_KEY_HEADER, TEST_API_KEY),
+                (TEAM_ID_HEADER, unknown_team.as_str()),
+            ],
+            vec![
+                (API_KEY_HEADER, TEST_API_KEY),
+                (TEAM_ID_HEADER, "not-a-team-id"),
+            ],
+            vec![(API_KEY_HEADER, TEST_API_KEY), (TEAM_ID_HEADER, "0")],
+            vec![(API_KEY_HEADER, "e2b_unknown")],
+        ] {
+            assert_eq!(
+                api.authenticate(&headers(&pairs)).await,
+                Err(AuthError::Unauthorized)
+            );
+        }
+
+        let app = server::new(Arc::clone(&api));
+        assert_eq!(
+            get_status(&app, "/nonexistent/path", &[(API_KEY_HEADER, raw.as_str())]).await,
+            StatusCode::NOT_FOUND
+        );
+        for path in ["/nodes", "/admin/teams"] {
+            assert_eq!(
+                get_status(&app, path, &[(API_KEY_HEADER, raw.as_str())]).await,
+                StatusCode::FORBIDDEN
+            );
+        }
+        assert!(!matches!(
+            get_status(&app, "/nodes", &[(ADMIN_TOKEN_HEADER, TEST_API_KEY)]).await,
+            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN
+        ));
+
+        // A banned team's keys are rejected once their cache entries expire;
+        // a key first seen after the ban is rejected immediately.
+        meta.update_team(
+            team.id,
+            TeamUpdate {
+                ban: Some(TeamBan::Banned { reason: None }),
+                ..TeamUpdate::default()
+            },
+        )
+        .await
+        .unwrap();
+        let late = issue(format!("e2b_{}", "d".repeat(40))).await;
+        assert_eq!(
+            api.authenticate(&headers(&[(API_KEY_HEADER, late.as_str())]))
+                .await,
+            Err(AuthError::Banned)
+        );
+        assert_eq!(
+            get_status(
+                &app,
+                "/nonexistent/path",
+                &[(API_KEY_HEADER, late.as_str())]
+            )
+            .await,
+            StatusCode::FORBIDDEN
+        );
     }
 
     #[tokio::test]

@@ -2,19 +2,20 @@
 
 use agentenv_domain::{
     is_sha256_digest, BuildErrorReason, BuildJobRecord, BuildJobTransition, BuildStatus,
-    BuildTarget, ImageName, ImageTag, SnapshotId,
+    BuildTarget, ImageName, ImageTag, Scope, SnapshotId, TeamId,
 };
 
 use crate::db::{DbRow, MetaSqlExt, Sql};
 use crate::layers::now_unix_ms;
 use crate::{MetaError, MetaResult, MetaServer};
 
-const COLS: &str = "build_id, status, owner_node_id, target_json, result_image_digest, error_message, error_step, finished_at, created_at, updated_at";
+const COLS: &str = "build_id, status, owner_node_id, target_json, result_image_digest, error_message, error_step, finished_at, created_at, updated_at, team_id";
 
 fn decode_build_job(row: DbRow) -> MetaResult<BuildJobRecord> {
     let step = row.get(6)?;
     Ok(BuildJobRecord {
         build_id: row.snapshot_id(0)?,
+        team_id: row.team_id(10)?,
         status: BuildStatus::parse(&row.get::<String>(1)?)
             .map_err(|e| MetaError::backend("decode build status", e))?,
         owner_node_id: row.get(2)?,
@@ -33,6 +34,7 @@ fn decode_build_job(row: DbRow) -> MetaResult<BuildJobRecord> {
 impl MetaServer {
     pub async fn create_build_job(
         &self,
+        owner: TeamId,
         build_id: &SnapshotId,
         target: &BuildTarget,
     ) -> MetaResult<BuildJobRecord> {
@@ -52,13 +54,14 @@ impl MetaServer {
             .database
             .execute(
                 Sql::new(
-                    "INSERT INTO build_jobs (build_id, status, target_json, created_at, updated_at)
-                     VALUES ($1, 'waiting', $2, $3, $3)
+                    "INSERT INTO build_jobs (build_id, status, target_json, created_at, updated_at, team_id)
+                     VALUES ($1, 'waiting', $2, $3, $3, $4)
                      ON CONFLICT (build_id) DO NOTHING",
                 )
                 .bind(build_id)
                 .bind(&target_json)
-                .bind(now),
+                .bind(now)
+                .bind(owner),
             )
             .await
             .meta_err("insert build job")?;
@@ -69,17 +72,24 @@ impl MetaServer {
         }
         Ok(BuildJobRecord::waiting(
             build_id.clone(),
+            owner,
             target.clone(),
             now,
         ))
     }
 
-    pub async fn get_build_job(&self, build_id: &SnapshotId) -> MetaResult<Option<BuildJobRecord>> {
+    pub async fn get_build_job(
+        &self,
+        scope: Scope,
+        build_id: &SnapshotId,
+    ) -> MetaResult<Option<BuildJobRecord>> {
+        let mut q =
+            Sql::new(format!("SELECT {COLS} FROM build_jobs WHERE build_id = $1")).bind(build_id);
+        if let Scope::Team(team) = scope {
+            q.push(" AND team_id = ").push_bind(team);
+        }
         self.database
-            .fetch_optional(
-                Sql::new(format!("SELECT {COLS} FROM build_jobs WHERE build_id = $1"))
-                    .bind(build_id),
-            )
+            .fetch_optional(q)
             .await
             .meta_err("get build job")?
             .map(decode_build_job)

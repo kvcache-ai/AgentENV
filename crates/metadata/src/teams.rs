@@ -1,0 +1,280 @@
+//! Teams and their API keys.
+
+use agentenv_domain::{
+    ApiKeyHash, ApiKeyIdentity, ApiKeyRecord, NewApiKey, TeamBan, TeamId, TeamRecord, TeamRef,
+    TeamSlug, TeamUpdate,
+};
+use uuid::Uuid;
+
+use crate::db::{is_foreign_key_violation, is_unique_violation, DbRow, MetaSqlExt, Sql};
+use crate::layers::now_unix_ms;
+use crate::{MetaError, MetaResult, MetaServer};
+
+const TEAM_COLS: &str = "team_id, slug, name, is_banned, blocked_reason, created_at, updated_at";
+const KEY_COLS: &str =
+    "key_id, team_id, name, mask_prefix, mask_suffix, value_length, created_at, last_used_at";
+
+fn decode_slug(value: String) -> MetaResult<TeamSlug> {
+    TeamSlug::parse(&value).map_err(|e| MetaError::backend("decode team slug", e))
+}
+
+fn decode_team(row: DbRow) -> MetaResult<TeamRecord> {
+    Ok(TeamRecord {
+        id: row.team_id(0)?,
+        slug: decode_slug(row.get(1)?)?,
+        name: row.get(2)?,
+        is_banned: row.get(3)?,
+        blocked_reason: row.get(4)?,
+        created_at_unix_ms: row.get(5)?,
+        updated_at_unix_ms: row.get(6)?,
+    })
+}
+
+fn decode_key(row: DbRow) -> MetaResult<ApiKeyRecord> {
+    Ok(ApiKeyRecord {
+        id: row.uuid(0)?,
+        team_id: row.team_id(1)?,
+        name: row.get(2)?,
+        mask_prefix: row.get(3)?,
+        mask_suffix: row.get(4)?,
+        value_length: u32::try_from(row.get::<i64>(5)?)
+            .map_err(|e| MetaError::backend("decode API key length", e))?,
+        created_at_unix_ms: row.get(6)?,
+        last_used_at_unix_ms: row.get(7)?,
+    })
+}
+
+fn require_name(name: &str) -> MetaResult<()> {
+    if name.trim().is_empty() {
+        return Err(MetaError::invalid("team name cannot be empty"));
+    }
+    Ok(())
+}
+
+fn missing_team(error: &sqlx::Error, team: TeamId) -> Option<MetaError> {
+    is_foreign_key_violation(error)
+        .then(|| MetaError::invalid(format!("team '{team}' does not exist")))
+}
+
+impl MetaServer {
+    /// Resolves the immutable slug of an existing team.
+    pub(crate) async fn team_ref(&self, id: TeamId) -> MetaResult<TeamRef> {
+        let row = self
+            .database
+            .fetch_optional(Sql::new("SELECT slug FROM teams WHERE team_id = $1").bind(id))
+            .await
+            .meta_err("read team slug")?
+            .ok_or_else(|| MetaError::invalid(format!("team '{id}' does not exist")))?;
+        Ok(TeamRef {
+            id,
+            slug: decode_slug(row.get(0)?)?,
+        })
+    }
+
+    pub async fn create_team(&self, slug: TeamSlug, name: String) -> MetaResult<TeamRecord> {
+        require_name(&name)?;
+        let now = now_unix_ms();
+        let row = self
+            .database
+            .fetch_one(
+                Sql::new(
+                    "INSERT INTO teams (slug, name, created_at, updated_at)
+                     VALUES ($1, $2, $3, $3)
+                     RETURNING team_id",
+                )
+                .bind(slug.as_ref())
+                .bind(&name)
+                .bind(now),
+            )
+            .await
+            .map_err(|error| {
+                if is_unique_violation(&error) {
+                    MetaError::TeamConflict {
+                        slug: slug.to_string(),
+                    }
+                } else {
+                    MetaError::backend("create team", error)
+                }
+            })?;
+        let id = row.team_id(0)?;
+        Ok(TeamRecord {
+            id,
+            slug,
+            name,
+            is_banned: false,
+            blocked_reason: None,
+            created_at_unix_ms: now,
+            updated_at_unix_ms: now,
+        })
+    }
+
+    pub async fn get_team(&self, id: TeamId) -> MetaResult<Option<TeamRecord>> {
+        self.database
+            .fetch_optional(
+                Sql::new(format!("SELECT {TEAM_COLS} FROM teams WHERE team_id = $1")).bind(id),
+            )
+            .await
+            .meta_err("get team")?
+            .map(decode_team)
+            .transpose()
+    }
+
+    pub async fn list_teams(&self) -> MetaResult<Vec<TeamRecord>> {
+        self.database
+            .fetch_all(Sql::new(format!(
+                "SELECT {TEAM_COLS} FROM teams ORDER BY created_at ASC, team_id ASC"
+            )))
+            .await
+            .meta_err("list teams")?
+            .into_iter()
+            .map(decode_team)
+            .collect()
+    }
+
+    /// Applies `update` and returns the team, or `None` if it does not exist.
+    /// The built-in admin team cannot be banned.
+    pub async fn update_team(
+        &self,
+        id: TeamId,
+        update: TeamUpdate,
+    ) -> MetaResult<Option<TeamRecord>> {
+        if let Some(name) = &update.name {
+            require_name(name)?;
+        }
+        if id.is_admin() && matches!(update.ban, Some(TeamBan::Banned { .. })) {
+            return Err(MetaError::invalid("the admin team cannot be banned"));
+        }
+        let mut q = Sql::new("UPDATE teams SET updated_at = $1").bind(now_unix_ms());
+        if let Some(name) = update.name {
+            q.push(", name = ").push_bind(name);
+        }
+        match update.ban {
+            Some(TeamBan::Banned { reason }) => {
+                q.push(", is_banned = ")
+                    .push_bind(true)
+                    .push(", blocked_reason = ")
+                    .push_bind(reason);
+            }
+            Some(TeamBan::Active) => {
+                q.push(", is_banned = ")
+                    .push_bind(false)
+                    .push(", blocked_reason = NULL");
+            }
+            None => {}
+        }
+        q.push(" WHERE team_id = ").push_bind(id);
+        if self.database.execute(q).await.meta_err("update team")? == 0 {
+            return Ok(None);
+        }
+        self.get_team(id).await
+    }
+
+    /// Stores a newly issued key. The caller keeps the raw key; only its hash is persisted.
+    pub async fn create_api_key(&self, key: NewApiKey) -> MetaResult<ApiKeyRecord> {
+        let value_length = i64::from(key.value_length);
+        let now = now_unix_ms();
+        self.database
+            .execute(
+                Sql::new(
+                    "INSERT INTO team_api_keys (key_id, team_id, key_hash, name, mask_prefix, mask_suffix, value_length, created_at)
+                     VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+                )
+                .bind(key.id)
+                .bind(key.team_id)
+                .bind(key.hash.as_str())
+                .bind(&key.name)
+                .bind(&key.mask_prefix)
+                .bind(&key.mask_suffix)
+                .bind(value_length)
+                .bind(now),
+            )
+            .await
+            .map_err(|error| {
+                missing_team(&error, key.team_id)
+                    .unwrap_or_else(|| MetaError::backend("create API key", error))
+            })?;
+        Ok(ApiKeyRecord {
+            id: key.id,
+            team_id: key.team_id,
+            name: key.name,
+            mask_prefix: key.mask_prefix,
+            mask_suffix: key.mask_suffix,
+            value_length: key.value_length,
+            created_at_unix_ms: now,
+            last_used_at_unix_ms: None,
+        })
+    }
+
+    pub async fn list_api_keys(&self, team: TeamId) -> MetaResult<Vec<ApiKeyRecord>> {
+        self.database
+            .fetch_all(
+                Sql::new(format!(
+                    "SELECT {KEY_COLS} FROM team_api_keys WHERE team_id = $1
+                     ORDER BY created_at ASC, key_id ASC"
+                ))
+                .bind(team),
+            )
+            .await
+            .meta_err("list API keys")?
+            .into_iter()
+            .map(decode_key)
+            .collect()
+    }
+
+    /// Deletes a key of `team`; returns whether it existed.
+    pub async fn delete_api_key(&self, team: TeamId, key_id: Uuid) -> MetaResult<bool> {
+        let deleted = self
+            .database
+            .execute(
+                Sql::new("DELETE FROM team_api_keys WHERE key_id = $1 AND team_id = $2")
+                    .bind(key_id)
+                    .bind(team),
+            )
+            .await
+            .meta_err("delete API key")?;
+        Ok(deleted > 0)
+    }
+
+    /// Finds the team a presented key authenticates as.
+    pub async fn resolve_api_key(&self, hash: &ApiKeyHash) -> MetaResult<Option<ApiKeyIdentity>> {
+        let Some(row) = self
+            .database
+            .fetch_optional(
+                Sql::new(
+                    "SELECT k.key_id, k.team_id, t.slug, t.is_banned
+                     FROM team_api_keys k JOIN teams t ON t.team_id = k.team_id
+                     WHERE k.key_hash = $1",
+                )
+                .bind(hash.as_str()),
+            )
+            .await
+            .meta_err("resolve API key")?
+        else {
+            return Ok(None);
+        };
+        Ok(Some(ApiKeyIdentity {
+            key_id: row.uuid(0)?,
+            team: TeamRef {
+                id: row.team_id(1)?,
+                slug: decode_slug(row.get(2)?)?,
+            },
+            team_banned: row.get(3)?,
+        }))
+    }
+
+    /// Advances a key's `last_used_at`; older timestamps are ignored.
+    pub async fn touch_api_key(&self, key_id: Uuid, used_at_unix_ms: i64) -> MetaResult<()> {
+        self.database
+            .execute(
+                Sql::new(
+                    "UPDATE team_api_keys SET last_used_at = $2
+                     WHERE key_id = $1 AND (last_used_at IS NULL OR last_used_at < $2)",
+                )
+                .bind(key_id)
+                .bind(used_at_unix_ms),
+            )
+            .await
+            .meta_err("touch API key")?;
+        Ok(())
+    }
+}

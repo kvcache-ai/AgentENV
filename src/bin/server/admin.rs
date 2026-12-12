@@ -187,6 +187,8 @@ async fn run_metadata_command(
 
 async fn serve(config: &AppConfig, database: &DatabaseConfig, listen: &str) -> Result<()> {
     config.snapshot.gc.validate()?;
+    // Clients authenticate with the deployment's admin key.
+    let api_key = agentenv::api_key::ApiKey::resolve(config)?;
     let shutdown = shutdown_signal().context("register metadata service shutdown signals")?;
     let storage = agentenv::snapshot::SnapshotGcStorage::open(config)?;
     let server = MetaServer::open(database).await?.with_gc_storage(storage);
@@ -203,9 +205,10 @@ async fn serve(config: &AppConfig, database: &DatabaseConfig, listen: &str) -> R
                 gc_stop_rx,
             )
         });
-        let serve_result = transport::serve_tcp(listener, server.clone(), shutdown)
-            .await
-            .context("serve metadata service");
+        let serve_result =
+            transport::serve_tcp(listener, server.clone(), api_key.expose(), shutdown)
+                .await
+                .context("serve metadata service");
         let _ = gc_stop_tx.send(true);
         if let Some(gc_task) = gc_task {
             let _ = gc_task.await;

@@ -3,6 +3,9 @@ use serde_json::{json, Value};
 use std::path::Path;
 use std::process::{Command, Output};
 
+/// Admin key shared by the metadata service and its clients in these tests.
+const API_KEY: &str = "metadata-test-token-0123456789abcdef";
+
 fn sqlite_url(path: &Path) -> String {
     format!("sqlite://{}", path.display())
 }
@@ -26,7 +29,7 @@ fn database_cli_is_read_only_until_migrate() -> Result<()> {
     );
     let initial: Value = serde_json::from_slice(&status.stdout)?;
     assert_eq!(initial["initialized"], false);
-    assert_eq!(initial["pending"], json!([1]));
+    assert_eq!(initial["pending"], json!([1, 2]));
     assert!(!path.parent().unwrap().exists());
     let check = database_command(&path, "check")?;
     assert!(!check.status.success());
@@ -49,7 +52,7 @@ fn database_cli_is_read_only_until_migrate() -> Result<()> {
     let ready: Value = serde_json::from_slice(&ready.stdout)?;
     assert_eq!(ready["initialized"], true);
     assert_eq!(ready["pending"], json!([]));
-    assert_eq!(ready["applied"], json!([1]));
+    assert_eq!(ready["applied"], json!([1, 2]));
 
     // `server snapshot import --all --dry-run` keeps the SQLite file unchanged even when read-only.
     let cfg = directory.path().join("config.toml");
@@ -203,6 +206,7 @@ async fn remote_gc_uses_the_service_repository_and_respects_pins() -> Result<()>
             .arg("--config")
             .arg(&server_cfg)
             .env("AENV_HOME_PATH", root.path())
+            .env("AENV_API_KEY", API_KEY)
             .kill_on_drop(true)
             .spawn()?)
     };
@@ -216,7 +220,7 @@ async fn remote_gc_uses_the_service_repository_and_respects_pins() -> Result<()>
                 if let Some(status) = daemon.try_wait()? {
                     anyhow::bail!("metadata exited: {status}");
                 }
-                if let Ok(client) = agentenv_metadata::transport::connect(addr).await {
+                if let Ok(client) = agentenv_metadata::transport::connect(addr, API_KEY).await {
                     break Ok::<_, anyhow::Error>(client);
                 }
                 tokio::time::sleep(std::time::Duration::from_millis(20)).await;
@@ -233,7 +237,9 @@ async fn remote_gc_uses_the_service_repository_and_respects_pins() -> Result<()>
         source_sandbox_metadata: None,
     };
     let id = record.id.clone();
-    client.register_snapshot(record, Vec::new()).await?;
+    client
+        .register_snapshot(agentenv_domain::ADMIN_TEAM_ID, record, Vec::new())
+        .await?;
     let pin = uuid::Uuid::now_v7();
     client
         .register_pin(
@@ -243,7 +249,9 @@ async fn remote_gc_uses_the_service_repository_and_respects_pins() -> Result<()>
             Some("node-a".into()),
         )
         .await?;
-    client.retire_snapshot(id.clone()).await?;
+    client
+        .retire_snapshot(agentenv_domain::Scope::System, id.clone())
+        .await?;
     let files = |store: &Path| store.join("repository/snapshots").join(id.to_string());
     for store in [&server_store, &client_store] {
         std::fs::create_dir_all(files(store))?;
@@ -255,6 +263,7 @@ async fn remote_gc_uses_the_service_repository_and_respects_pins() -> Result<()>
             .arg(&client_cfg)
             .args(["snapshot", "gc", "--limit", "1"])
             .env("AENV_HOME_PATH", root.path())
+            .env("AENV_API_KEY", API_KEY)
             .output()?;
         anyhow::ensure!(
             output.status.success(),

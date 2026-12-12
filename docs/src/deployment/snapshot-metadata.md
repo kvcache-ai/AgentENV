@@ -1,7 +1,8 @@
 # Snapshot Metadata & Multi-Node Storage
 
 Starting in v0.3.0, durable catalog metadata lives in SQL (`snapshots`, `volumes`,
-`images`, `image_tags`, `build_jobs`, `layers`, `layer_heads`, `gc_pins`), while
+`images`, `image_tags`, `build_jobs`, `layers`, `layer_heads`, `gc_pins`, and the
+team tables `teams`, `team_api_keys`, `team_limits`), while
 the artifact repository stores immutable blobs (`snapshot.json`, `vm_state.bin`,
 `memory-startup.pack`, build logs, and `managed-layers/`).
 
@@ -29,7 +30,8 @@ scheme selects the topology:
     run `/server db migrate`.
   - `K8S_OVERLAY=postgres`: deploys in-cluster `postgres:17.4` (`10Gi` PVC).
   - `K8S_OVERLAY=metadata`: adds `Deployment/agentenv-metadata` (`server metadata serve`)
-    on `agentenv-metadata:9230` (plain HTTP, trusted cluster network only; mount
+    on `agentenv-metadata:9230` (plain HTTP authenticated with the admin API key
+    from `Secret/agentenv-auth`; keep it cluster-internal; mount
     the shared POSIX store if running POSIX GC through it).
   - `K8S_OVERLAY=local-dev`: single-node SQLite for local k3s development.
 

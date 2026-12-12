@@ -2269,7 +2269,10 @@ impl Sandboxes<()> for ApiImpl {
         };
 
         let info = super::snapshots::snapshot_info_from_entry(
-            crate::snapshot::SnapshotEntry::from_record(&published),
+            crate::snapshot::SnapshotEntry::from_record(
+                &published,
+                agentenv_domain::TeamRef::admin(),
+            ),
         );
 
         Ok(SandboxesSandboxIdSnapshotsPostResponse::Status201_SnapshotCreatedSuccessfully(info))

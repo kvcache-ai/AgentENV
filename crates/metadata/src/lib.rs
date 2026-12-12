@@ -11,6 +11,7 @@ mod layers;
 mod pins;
 mod server;
 mod snapshots;
+mod teams;
 pub mod transport;
 mod volumes;
 

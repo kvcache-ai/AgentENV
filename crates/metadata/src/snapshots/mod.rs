@@ -6,7 +6,7 @@ use std::fmt;
 
 use agentenv_domain::{
     SnapshotAlias, SnapshotConfig, SnapshotId, SnapshotManifest, SnapshotPlacement, SnapshotRecord,
-    SnapshotSource, SnapshotSourceKind,
+    SnapshotSource, SnapshotSourceKind, TeamRef,
 };
 use anyhow::{bail, Result};
 use serde::{Deserialize, Serialize};
@@ -51,6 +51,9 @@ impl fmt::Display for SnapshotState {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SnapshotEntry {
     pub id: SnapshotId,
+    pub team: TeamRef,
+    /// Whether every team may launch this template; public aliases are unique across teams.
+    pub public: bool,
     pub source_kind: SnapshotSourceKind,
     pub alias: Option<SnapshotAlias>,
     pub state: SnapshotState,
@@ -62,7 +65,8 @@ pub struct SnapshotEntry {
 }
 
 impl SnapshotEntry {
-    pub fn from_record<M>(record: &SnapshotRecord<M>) -> Self {
+    /// Directory entry for a newly published, non-public `record` owned by `team`.
+    pub fn from_record<M>(record: &SnapshotRecord<M>, team: TeamRef) -> Self {
         let source_sandbox_id = match &record.config.source {
             SnapshotSource::Sandbox {
                 source_sandbox_id, ..
@@ -71,6 +75,8 @@ impl SnapshotEntry {
         };
         Self {
             id: record.id.clone(),
+            team,
+            public: false,
             source_kind: record.config.source.source_kind(),
             alias: record.alias.clone(),
             state: SnapshotState::Active,

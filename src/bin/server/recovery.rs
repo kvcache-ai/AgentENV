@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 
 use agentenv::cfg::AppConfig;
 use agentenv::snapshot::{SnapshotId, SnapshotPlacement};
+use agentenv_domain::Scope;
 use agentenv_metadata::{MetaClient, SnapshotEntry};
 use anyhow::{ensure, Context, Result};
 
@@ -24,13 +25,13 @@ pub(super) async fn cleanup_previous_runtime(
     if let Some(meta) = meta {
         for id in &stale_snapshots {
             if let Some(entry) = meta
-                .get_snapshot(id.to_string())
+                .get_snapshot(Scope::System, id.to_string())
                 .await
                 .context("lookup stale local snapshot metadata")?
                 .filter(SnapshotEntry::is_visible)
             {
                 if &entry.id == id && entry.placement == Some(SnapshotPlacement::Local) {
-                    meta.retire_snapshot(id.clone())
+                    meta.retire_snapshot(Scope::System, id.clone())
                         .await
                         .context("retire stale host-local snapshot")?;
                 }
