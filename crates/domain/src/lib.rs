@@ -6,6 +6,7 @@ pub mod layer;
 pub mod resource;
 pub mod sandbox;
 pub mod snapshot;
+pub mod team;
 pub mod volume;
 
 macro_rules! impl_str_enum {
@@ -42,6 +43,10 @@ pub use snapshot::{
     SnapshotAlias, SnapshotConfig, SnapshotId, SnapshotListCursor, SnapshotListFilter,
     SnapshotManifest, SnapshotPlacement, SnapshotRecord, SnapshotRuntimeVersions, SnapshotSource,
     SnapshotSourceKind, SnapshotVolume, StartupCommand, FIRECRACKER_BACKEND, LAYERS_DIR,
+};
+pub use team::{
+    Scope, TeamBan, TeamId, TeamRecord, TeamRef, TeamSlug, TeamUpdate, ADMIN_TEAM_ID,
+    ADMIN_TEAM_SLUG,
 };
 pub use volume::{
     is_valid_volume_component, VolumeLeaseOp, VolumeMode, VolumeRecord, VolumeStatus,

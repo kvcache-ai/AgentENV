@@ -1,6 +1,7 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
+use agentenv_domain::{Scope, TeamRef};
 use agentenv_metadata::{MetaClient, SnapshotEntry};
 use anyhow::Context;
 use dashmap::DashMap;
@@ -377,7 +378,7 @@ impl SnapshotManager {
             })?;
 
         self.local_snapshots.remove(&entry.id);
-        Ok(Some(SnapshotEntry::from_record(&promoted)))
+        Ok(Some(SnapshotEntry::from_record(&promoted, entry.team)))
     }
 
     fn require_local_owner(
@@ -584,7 +585,7 @@ impl SnapshotManager {
             let _mutation_guard = manager.lock_snapshot_mutation(id.clone()).await;
             manager
                 .meta
-                .retire_snapshot(id.clone())
+                .retire_snapshot(Scope::System, id.clone())
                 .await
                 .map_err(crate::metadata::map_meta_error)?;
             manager.local_snapshots.remove(&id);
@@ -657,7 +658,7 @@ impl SnapshotManager {
                 }
             }
             SnapshotPlacement::Local => {
-                let entry = SnapshotEntry::from_record(&snapshot);
+                let entry = SnapshotEntry::from_record(&snapshot, TeamRef::admin());
                 self.acquire_local_snapshot(&entry)
                     .map(|local| snapshot.with_manifest(local.handle))
                     .map_err(anyhow::Error::new)
@@ -914,7 +915,10 @@ mod tests {
                 .await
         });
         entered.notified().await;
-        assert!(server.get_snapshot(&id.to_string()).await?.is_none());
+        assert!(server
+            .get_snapshot(Scope::System, &id.to_string())
+            .await?
+            .is_none());
         caller.abort();
         assert!(caller.await.unwrap_err().is_cancelled());
         assert!(capture_root.exists());
@@ -923,7 +927,7 @@ mod tests {
         tokio::time::timeout(std::time::Duration::from_secs(5), async {
             loop {
                 if server
-                    .get_snapshot(&id.to_string())
+                    .get_snapshot(Scope::System, &id.to_string())
                     .await
                     .unwrap()
                     .is_some()

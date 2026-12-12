@@ -320,6 +320,8 @@ mod tests {
         let id = SnapshotId::generate();
         let entry = SnapshotEntry {
             id: id.clone(),
+            team: agentenv_domain::TeamRef::admin(),
+            public: false,
             source_kind: SnapshotSourceKind::Sandbox,
             alias: Some(SnapshotAlias::parse("checkpoint").unwrap()),
             state: SnapshotState::Active,

@@ -1,6 +1,8 @@
 //! Published OverlayBD image descriptions and mutable `name:tag` pointers.
 
-use agentenv_domain::{is_sha256_digest, ImageTag, ImageTagRecord, PublishedImage, ResourceKind};
+use agentenv_domain::{
+    is_sha256_digest, ImageTag, ImageTagRecord, PublishedImage, ResourceKind, TeamId,
+};
 
 use crate::db::{is_foreign_key_violation, MetaSqlExt, Sql};
 use crate::layers::{attach_layers, collect_disk_relations};
@@ -73,8 +75,10 @@ impl MetaServer {
             .map_err(|e| MetaError::backend("verify published image", e))
     }
 
+    /// Resolves `tag` among the tags `team` owns.
     pub async fn get_image_tag(
         &self,
+        team: TeamId,
         tag: &ImageTag,
     ) -> MetaResult<Option<(ImageTagRecord, PublishedImage)>> {
         let Some(row) = self
@@ -84,8 +88,9 @@ impl MetaServer {
                     "SELECT t.image_digest, t.source_manifest_digest, i.payload_json
                      FROM image_tags t
                      INNER JOIN images i ON i.digest = t.image_digest
-                     WHERE t.name = $1 AND t.tag = $2",
+                     WHERE t.team_id = $1 AND t.name = $2 AND t.tag = $3",
                 )
+                .bind(team)
                 .bind(tag.name().as_ref())
                 .bind(tag.tag()),
             )
@@ -106,8 +111,10 @@ impl MetaServer {
         )))
     }
 
+    /// Points `owner`'s `tag` at `digest`. Tags of different teams never collide.
     pub async fn put_image_tag(
         &self,
+        owner: TeamId,
         tag: &ImageTag,
         digest: &str,
         source_manifest_digest: Option<&str>,
@@ -119,12 +126,13 @@ impl MetaServer {
         self.database
             .execute(
                 Sql::new(
-                    "INSERT INTO image_tags (name, tag, image_digest, source_manifest_digest)
-                     VALUES ($1, $2, $3, $4)
-                     ON CONFLICT (name, tag) DO UPDATE
+                    "INSERT INTO image_tags (team_id, name, tag, image_digest, source_manifest_digest)
+                     VALUES ($1, $2, $3, $4, $5)
+                     ON CONFLICT (team_id, name, tag) DO UPDATE
                      SET image_digest = EXCLUDED.image_digest,
                          source_manifest_digest = EXCLUDED.source_manifest_digest",
                 )
+                .bind(owner)
                 .bind(tag.name().as_ref())
                 .bind(tag.tag())
                 .bind(digest)

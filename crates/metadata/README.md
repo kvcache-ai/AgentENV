@@ -1,8 +1,11 @@
 # Unified SQL Metadata Catalog
 
-`agentenv-metadata` stores durable catalog metadata in SQLite or PostgreSQL
-across eight tables: `snapshots`, `volumes`, `images`, `image_tags`,
-`build_jobs`, `layers`, `layer_heads`, and `gc_pins`. Runtime nodes and admin
+`agentenv-metadata` stores durable catalog metadata in SQLite or PostgreSQL:
+the resource tables `snapshots`, `volumes`, `images`, `image_tags`, and
+`build_jobs`; the layer substrate `layers`, `layer_heads`, and `gc_pins`; and
+the tenancy tables `teams`, `team_api_keys`, and `team_limits`. Snapshots,
+volumes, image tags, and build jobs belong to a team; images and layers stay
+global and content-addressed. Runtime nodes and admin
 commands call the same service either in-process or over HTTP
 (`server metadata serve`).
 
@@ -30,7 +33,8 @@ server metadata serve --database-url sqlite:///var/lib/aenv/metadata.sqlite3 --l
 ## Testing
 
 Runs against SQLite by default, and also against PostgreSQL when
-`AENV_TEST_DATABASE_URL` points to an empty disposable database:
+`AENV_TEST_DATABASE_URL` points to an empty disposable database. The
+PostgreSQL migration-upgrade test also needs the `CREATEDB` privilege:
 
 ```sh
 cargo test -p agentenv-metadata
