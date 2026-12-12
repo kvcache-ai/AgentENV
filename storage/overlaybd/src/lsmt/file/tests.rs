@@ -4428,6 +4428,114 @@ async fn test_compact_to_unwraps_tar_and_switch_local_layers() {
     assert_compacted_file_matches(&out_path, &expected, "wrapped-layers").await;
 }
 
+async fn compact_disconnected_switch_layer(tar: bool, direct_io: bool, errno: i32) -> Result<()> {
+    use crate::backend::switch::SwitchFile;
+    use crate::backend::tar::{new_tar_file_create, TarFile};
+
+    fn local_handle(mut file: Arc<dyn VirtualFile>) -> LocalFile {
+        loop {
+            if let Some(local) = file
+                .as_any()
+                .and_then(|any| any.downcast_ref::<LocalFile>())
+            {
+                return local.clone_handle();
+            }
+            let tar = file
+                .as_any()
+                .and_then(|any| any.downcast_ref::<TarFile>())
+                .expect("test lower must contain a local file");
+            file = Arc::clone(tar.inner_file());
+        }
+    }
+
+    let temp = TempDir::new()?;
+    let block_size = 64 * 1024;
+    let blocks = 32;
+    let mut expected = vec![0; blocks * block_size];
+    let mut path = create_sealed_test_layer(
+        temp.path(),
+        "reopen-src",
+        expected.len() as u64,
+        block_size,
+        &mut expected,
+        (1..blocks).step_by(2).map(|i| (i, (i * 17 + 3) as u8)),
+    )
+    .await;
+    if tar {
+        let bytes = fs::read(&path)?;
+        path = temp.path().join("reopen-src.tar");
+        let archive = new_tar_file_create(Arc::new(LocalFile::new(&path)?)).await?;
+        archive.write_at(0, &bytes).await?;
+        archive.close().await?;
+    }
+
+    // Each 256 KiB chunk starts with a healthy 64 KiB run, then reads the
+    // disconnected layer. Retrying must overwrite the partially filled buffer
+    // and rebuild its index without duplicating already-read entries.
+    let healthy_path = create_sealed_test_layer(
+        temp.path(),
+        "healthy-src",
+        expected.len() as u64,
+        block_size,
+        &mut expected,
+        (0..blocks).step_by(2).map(|i| (i, (i * 17 + 3) as u8)),
+    )
+    .await;
+    let switch = SwitchFile::open_local(&path, direct_io).await?;
+    let source: Arc<dyn VirtualFile> = switch.clone();
+    let lower =
+        open_files_ro(&[Arc::new(LocalFile::open_ro(&healthy_path)?), source.clone()]).await?;
+    assert!(
+        resolve_local_compact_layer(&source).await.is_some(),
+        "recoverable lowers must retain the local compaction fast path"
+    );
+    let old = switch.local_file().await.expect("local generation");
+    local_handle(old.clone()).set_read_errno(errno);
+
+    let output = temp.path().join("reopen-output.commit");
+    let mut args = CommitArgs::new(Arc::new(LocalFile::new(&output)?));
+    args.concurrency = 16;
+    let result = lower.flatten(args).await;
+    if errno == libc::EIO {
+        let error = result.expect_err("non-connection errors must not reopen the source");
+        assert_eq!(
+            error
+                .downcast_ref::<std::io::Error>()
+                .unwrap()
+                .raw_os_error(),
+            Some(errno)
+        );
+        assert!(Arc::ptr_eq(&old, &switch.local_file().await.unwrap()));
+        return Ok(());
+    }
+    result?;
+    let current = switch
+        .local_file()
+        .await
+        .expect("reopened local generation");
+    assert!(!Arc::ptr_eq(&old, &current));
+    assert_eq!(local_handle(current).is_buffered(), !direct_io);
+    assert_compacted_file_matches(&output, &expected, "reopened lower").await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_compact_to_reopens_disconnected_switch_lowers() -> Result<()> {
+    for tar in [false, true] {
+        for direct_io in [false, true] {
+            for errno in [libc::ENOTCONN, libc::ESTALE] {
+                compact_disconnected_switch_layer(tar, direct_io, errno).await?;
+            }
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_compact_to_preserves_non_connection_errors() -> Result<()> {
+    compact_disconnected_switch_layer(false, false, libc::EIO).await
+}
+
 #[tokio::test]
 async fn test_compact_to_mixed_local_and_async_layers_caps_local_reads() {
     use crate::lsmt::file::helper::{LOCAL_COMPACT_READ_HOOK, MAX_LOCAL_COMPACT_READ_CONCURRENCY};

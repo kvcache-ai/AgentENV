@@ -18,7 +18,7 @@ use zerocopy::little_endian::{U32, U64};
 use zerocopy::{FromBytes, IntoBytes};
 
 use crate::backend::local::LocalFile;
-use crate::backend::switch::SwitchFile;
+use crate::backend::switch::{check_retry_deadline, SwitchFile};
 use crate::backend::tar::TarFile;
 use crate::io::virtual_file::{BlockingRead, VirtualFile, VirtualFileWriter};
 use crate::lsmt::format::{DiskSegmentMapping, HeaderTrailer, NO_PHYSICAL_OFFSET};
@@ -1281,6 +1281,9 @@ pub(super) struct LocalCompactLayer {
     reader: Arc<dyn BlockingRead>,
     base_offset: u64,
     limit: Option<u64>,
+    /// SwitchFile owner and the backing-file Arc used to resolve this handle.
+    /// Keep the wrapper's generation, not just the underlying LocalFile.
+    recovery: Option<(Arc<dyn VirtualFile>, Arc<dyn VirtualFile>)>,
     /// The path of a [`LocalFile`], which the read hook of the tests reports.
     #[cfg(test)]
     path: Option<PathBuf>,
@@ -1313,6 +1316,7 @@ pub(super) async fn resolve_local_compact_layer(
     let mut current = Arc::clone(layer);
     let mut base_offset = 0u64;
     let mut limit: Option<u64> = None;
+    let mut recovery = None;
 
     loop {
         if let Some(reader) = Arc::clone(&current).into_blocking_read() {
@@ -1320,6 +1324,7 @@ pub(super) async fn resolve_local_compact_layer(
                 reader,
                 base_offset,
                 limit,
+                recovery,
                 #[cfg(test)]
                 path: current
                     .as_any()
@@ -1342,6 +1347,7 @@ pub(super) async fn resolve_local_compact_layer(
             .and_then(|any| any.downcast_ref::<SwitchFile>())
         {
             let local = switch.local_file().await?;
+            recovery = Some((current.clone(), local.clone()));
             current = local;
             continue;
         }
@@ -1395,9 +1401,9 @@ impl Drop for LocalReadHookExit {
 
 fn compact_read_chunk_local(
     local_layers: &[Option<LocalCompactLayer>],
-    chunk: CompactChunk,
-    mut buffer: Box<dyn storage_util::CompactBuffer>,
-) -> Result<PreparedCompactChunk> {
+    chunk: &CompactChunk,
+    buffer: &mut dyn CompactBuffer,
+) -> std::result::Result<Vec<SegmentMapping>, (usize, anyhow::Error)> {
     #[cfg(test)]
     let _hook = LOCAL_COMPACT_READ_HOOK
         .get()
@@ -1411,7 +1417,7 @@ fn compact_read_chunk_local(
             Some(LocalReadHookExit(Some((hook, path))))
         });
 
-    let buffer_slice = buffer.as_mut().as_mut();
+    let buffer_slice = buffer.as_mut();
     let mut buffer_offset = 0usize;
     let mut index = Vec::with_capacity(chunk.entries.len());
 
@@ -1422,7 +1428,7 @@ fn compact_read_chunk_local(
         let local = local_layers
             .get(layer_idx)
             .and_then(Option::as_ref)
-            .context("Invalid layer tag")?;
+            .ok_or_else(|| (layer_idx, anyhow::anyhow!("Invalid layer tag")))?;
 
         let mut run_end = run_start + 1;
         let mut run_len = first.len;
@@ -1438,18 +1444,24 @@ fn compact_read_chunk_local(
             run_end += 1;
         }
 
-        let got = local.read_at_into_sync(
-            first.src_offset,
-            &mut buffer_slice[buffer_offset..buffer_offset + run_len],
-        )?;
-        ensure!(
-            got == run_len,
-            "failed to read {} bytes from source layer {} at offset {}, got {}",
-            run_len,
-            layer_idx,
-            first.src_offset,
-            got
-        );
+        let got = local
+            .read_at_into_sync(
+                first.src_offset,
+                &mut buffer_slice[buffer_offset..buffer_offset + run_len],
+            )
+            .map_err(|error| (layer_idx, error))?;
+        if got != run_len {
+            return Err((
+                layer_idx,
+                anyhow::anyhow!(
+                    "failed to read {} bytes from source layer {} at offset {}, got {}",
+                    run_len,
+                    layer_idx,
+                    first.src_offset,
+                    got
+                ),
+            ));
+        }
 
         for entry in &chunk.entries[run_start..run_end] {
             let block_len = (entry.len / ALIGNMENT_USIZE) as u32;
@@ -1467,13 +1479,7 @@ fn compact_read_chunk_local(
         run_start = run_end;
     }
 
-    Ok(PreparedCompactChunk {
-        order: chunk.order,
-        destination_offset: chunk.dest_moffset * ALIGNMENT,
-        len: chunk.total_len,
-        buffer,
-        index,
-    })
+    Ok(index)
 }
 
 /// Read all entries in `chunk` into a single writer-provided buffer.
@@ -1483,35 +1489,93 @@ fn compact_read_chunk_local(
 /// reads across multiple OS threads instead of blocking the async worker.
 async fn compact_read_chunk(
     src_layers: &[Arc<dyn VirtualFile>],
-    local_layers: Option<&Arc<Vec<Option<LocalCompactLayer>>>>,
+    local_layers: Option<&Arc<Vec<bool>>>,
     local_read_semaphore: Option<&Arc<Semaphore>>,
     writer: &dyn CompactWriter,
-    chunk: CompactChunk,
+    mut chunk: CompactChunk,
 ) -> Result<PreparedCompactChunk> {
     let mut buffer = writer.alloc_buffer().await?;
     if let Some(locals) = local_layers {
         let all_local = chunk
             .entries
             .iter()
-            .all(|entry| locals.get(entry.tag as usize).is_some_and(Option::is_some));
+            .all(|entry| locals.get(entry.tag as usize) == Some(&true));
         if all_local {
-            let permit = match local_read_semaphore {
-                Some(sem) => Some(
-                    Arc::clone(sem)
-                        .acquire_owned()
-                        .await
-                        .context("acquire local compact read permit")?,
-                ),
-                None => None,
-            };
-            let locals = Arc::clone(locals);
-            let prepared = tokio::task::spawn_blocking(move || {
-                let _permit = permit;
-                compact_read_chunk_local(&locals, chunk, buffer)
-            })
-            .await
-            .context("join local compact read task")??;
-            return Ok(prepared);
+            let mut deadline = None;
+            loop {
+                check_retry_deadline(deadline)?;
+                // Only eligibility is cached for the whole compaction. Take
+                // current handles for each chunk so later chunks use a file
+                // reopened by this operation or by an unrelated reader.
+                let mut layers: Vec<Option<LocalCompactLayer>> =
+                    (0..src_layers.len()).map(|_| None).collect();
+                for entry in &chunk.entries {
+                    let tag = entry.tag as usize;
+                    if layers[tag].is_none() {
+                        layers[tag] = resolve_local_compact_layer(&src_layers[tag]).await;
+                    }
+                }
+                if chunk
+                    .entries
+                    .iter()
+                    .any(|entry| layers[entry.tag as usize].is_none())
+                {
+                    // A switch may now point to a non-local/non-transparent
+                    // source. Its ordinary VirtualFile path remains valid.
+                    break;
+                }
+                let permit = match local_read_semaphore {
+                    Some(sem) => Some(
+                        Arc::clone(sem)
+                            .acquire_owned()
+                            .await
+                            .context("acquire local compact read permit")?,
+                    ),
+                    None => None,
+                };
+                let (read, returned_chunk, returned_buffer, layers) =
+                    tokio::task::spawn_blocking(move || -> Result<_> {
+                        let _permit = permit;
+                        // A queued retry may have exhausted its budget.
+                        check_retry_deadline(deadline)?;
+                        let read = compact_read_chunk_local(&layers, &chunk, buffer.as_mut());
+                        Ok((read, chunk, buffer, layers))
+                    })
+                    .await
+                    .context("join local compact read task")??;
+                chunk = returned_chunk;
+                buffer = returned_buffer;
+                match read {
+                    Ok(index) => {
+                        return Ok(PreparedCompactChunk {
+                            order: chunk.order,
+                            destination_offset: chunk.dest_moffset * ALIGNMENT,
+                            len: chunk.total_len,
+                            buffer,
+                            index,
+                        });
+                    }
+                    Err((tag, error)) => {
+                        let Some((owner, failed)) = layers[tag]
+                            .as_ref()
+                            .and_then(|layer| layer.recovery.as_ref())
+                        else {
+                            return Err(error);
+                        };
+                        let switch = owner
+                            .as_any()
+                            .and_then(|any| any.downcast_ref::<SwitchFile>())
+                            .expect("local compaction recovery owner is a SwitchFile");
+                        // The worker and its permit have been released. Wait
+                        // asynchronously on the same recovery gate as normal
+                        // reads, retaining the failed generation and deadline.
+                        // Keep this larger future out of the successful path.
+                        Box::pin(switch.reopen_after_error(failed, error, &mut deadline)).await?;
+                    }
+                }
+                // No part of this chunk reached the writer. Immutable source
+                // data can be reread safely into the same owned buffer.
+            }
         }
     }
 
@@ -1591,7 +1655,7 @@ async fn compact_write_chunk(
 
 async fn compact_copy_chunk(
     src_layers: &[Arc<dyn VirtualFile>],
-    local_layers: Option<&Arc<Vec<Option<LocalCompactLayer>>>>,
+    local_layers: Option<&Arc<Vec<bool>>>,
     local_read_semaphore: Option<&Arc<Semaphore>>,
     writer: &dyn CompactWriter,
     chunk: CompactChunk,
@@ -1869,16 +1933,16 @@ pub async fn compact_to(
         }
 
         // Phase 2: Copy data blocks, potentially in parallel.
-        let local_layers: Option<Arc<Vec<Option<LocalCompactLayer>>>> = {
+        let local_layers: Option<Arc<Vec<bool>>> = {
             let mut mapped = Vec::with_capacity(src_layers.len());
             for layer in src_layers {
-                mapped.push(resolve_local_compact_layer(layer).await);
+                mapped.push(resolve_local_compact_layer(layer).await.is_some());
             }
-            mapped.iter().any(Option::is_some).then(|| Arc::new(mapped))
+            mapped.iter().any(|&local| local).then(|| Arc::new(mapped))
         };
         let all_local_sources = local_layers
             .as_ref()
-            .is_some_and(|layers| layers.iter().all(Option::is_some));
+            .is_some_and(|layers| layers.iter().all(|&local| local));
         let concurrency = if all_local_sources {
             concurrency.min(MAX_LOCAL_COMPACT_READ_CONCURRENCY)
         } else {

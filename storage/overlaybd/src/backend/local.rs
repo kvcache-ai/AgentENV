@@ -132,6 +132,8 @@ impl LocalFileBuilder {
                 direct_io: self.direct_io,
                 #[cfg(test)]
                 write_calls: std::sync::atomic::AtomicU64::new(0),
+                #[cfg(test)]
+                read_errno: std::sync::atomic::AtomicI32::new(0),
             }),
         })
     }
@@ -151,6 +153,10 @@ struct LocalFileInner {
     /// buffered small-write fast path plus explicit sync-pwrite calls).
     #[cfg(test)]
     write_calls: std::sync::atomic::AtomicU64,
+    // Descriptor-scoped fault injection: cloned handles fail together, while
+    // a fresh open at the same path remains readable.
+    #[cfg(test)]
+    read_errno: std::sync::atomic::AtomicI32,
 }
 
 pub struct LocalFile {
@@ -205,6 +211,13 @@ impl LocalFile {
     #[cfg(test)]
     pub fn write_calls(&self) -> u64 {
         self.inner.write_calls()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_read_errno(&self, errno: i32) {
+        self.inner
+            .read_errno
+            .store(errno, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// Write the whole buffer with one synchronous positional write, bypassing
@@ -344,6 +357,8 @@ impl LocalFileInner {
     }
 
     fn read_at_sync(&self, offset: u64, len: usize) -> Result<Bytes> {
+        #[cfg(test)]
+        self.check_read_errno()?;
         if len == 0 {
             return Ok(Bytes::new());
         }
@@ -354,6 +369,8 @@ impl LocalFileInner {
     }
 
     fn read_at_into_sync(&self, offset: u64, dst: &mut [u8]) -> Result<usize> {
+        #[cfg(test)]
+        self.check_read_errno()?;
         if dst.is_empty() {
             return Ok(0);
         }
@@ -364,6 +381,15 @@ impl LocalFileInner {
             return Ok(n);
         }
         Self::read_into_at(&self.file, offset, dst)
+    }
+
+    #[cfg(test)]
+    fn check_read_errno(&self) -> Result<()> {
+        let errno = self.read_errno.load(std::sync::atomic::Ordering::SeqCst);
+        if errno != 0 {
+            return Err(std::io::Error::from_raw_os_error(errno).into());
+        }
+        Ok(())
     }
 
     fn write_at_sync(&self, offset: u64, buf: &[u8]) -> Result<usize> {
