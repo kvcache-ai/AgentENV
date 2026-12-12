@@ -164,3 +164,32 @@ func TestClusterListMatchesSharedPaginationVectors(t *testing.T) {
 		})
 	}
 }
+
+func TestClusterListFirstPageKeepsSandboxFromNodeClockAhead(t *testing.T) {
+	now := time.Now().UTC()
+	items := []listedSandbox{
+		{sandboxID: "00000000-0000-0000-0000-000000000002", startedAt: now.Add(time.Hour)},
+		{sandboxID: "00000000-0000-0000-0000-000000000001", startedAt: now.Add(-time.Hour)},
+	}
+	sortListedSandboxes(items, true)
+	limit := 1
+
+	page, nextToken, err := paginateListedSandboxes(items, "", &limit, true)
+	if err != nil {
+		t.Fatalf("first page: %v", err)
+	}
+	if len(page) != 1 || page[0].sandboxID != items[0].sandboxID {
+		t.Fatalf("first page = %v, want the newest sandbox %s", page, items[0].sandboxID)
+	}
+	if nextToken == "" {
+		t.Fatal("first page has no next token for the remaining sandbox")
+	}
+
+	rest, nextToken, err := paginateListedSandboxes(items, nextToken, &limit, true)
+	if err != nil {
+		t.Fatalf("second page: %v", err)
+	}
+	if len(rest) != 1 || rest[0].sandboxID != items[1].sandboxID || nextToken != "" {
+		t.Fatalf("second page = %v next %q, want %s and no token", rest, nextToken, items[1].sandboxID)
+	}
+}
