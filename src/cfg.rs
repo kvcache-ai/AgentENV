@@ -822,6 +822,10 @@ pub struct OrchestratorConfig {
     pub default_sandbox_timeout_secs: u64,
     #[config(default = 300u64)]
     pub auto_resume_min_sandbox_timeout_secs: u64,
+    /// Opt in to extending a running sandbox's TTL on new envd command starts
+    /// (`POST /process.Process/Start`), turning sandbox timeout into an idle timeout.
+    #[config(default = false)]
+    pub renew_timeout_on_command_activity: bool,
     #[config(
         default = "$AENV_HOME/sandboxes",
         env = "AENV_PERSISTED_SANDBOX_STORE_PATH",

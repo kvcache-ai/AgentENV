@@ -115,6 +115,7 @@ pub struct Orchestrator<
     sandbox_metrics: Mutex<SandboxMetrics>,
     sandbox_event_tx: broadcast::Sender<SandboxLifecycleEvent>,
     default_sandbox_timeout: Duration,
+    renew_timeout_on_command_activity: bool,
     is_shutting_down: std::sync::atomic::AtomicBool,
     shutdown_tx: watch::Sender<bool>,
     shutdown_outcome: OnceCell<ShutdownOutcome>,
@@ -265,6 +266,7 @@ where
             sandbox_metrics: Mutex::new(SandboxMetrics::default()),
             sandbox_event_tx,
             default_sandbox_timeout: Duration::from_secs(config.default_sandbox_timeout_secs),
+            renew_timeout_on_command_activity: config.renew_timeout_on_command_activity,
             is_shutting_down: std::sync::atomic::AtomicBool::new(false),
             shutdown_tx,
             shutdown_outcome: OnceCell::new(),
@@ -964,7 +966,7 @@ where
         let Some(mut metadata) = self.store.get(sandbox_id).await? else {
             return Ok(None);
         };
-        if Self::needs_command_activity_projection(&metadata) {
+        if self.needs_command_activity_projection(&metadata) {
             let last_activity = self
                 .proxy_routes
                 .read()
@@ -1022,11 +1024,11 @@ where
             .collect();
         if sandboxes
             .iter()
-            .any(Self::needs_command_activity_projection)
+            .any(|metadata| self.needs_command_activity_projection(metadata))
         {
             let routes = self.proxy_routes.read().await;
             for metadata in &mut sandboxes {
-                if Self::needs_command_activity_projection(metadata) {
+                if self.needs_command_activity_projection(metadata) {
                     let last_activity = routes
                         .route(&metadata.id)
                         .and_then(ProxyRoute::last_command_activity);
@@ -1138,7 +1140,11 @@ where
             });
         }
 
-        let activity_tracker = self.command_activity_tracker(&sandbox_id).await;
+        let activity_tracker = if self.renew_timeout_on_command_activity {
+            self.command_activity_tracker(&sandbox_id).await
+        } else {
+            None
+        };
         let mut timeout_updated = false;
         let update_result = self
             .store
@@ -1184,8 +1190,9 @@ where
         Ok(Some(update_result.current))
     }
 
-    fn needs_command_activity_projection(metadata: &SandboxMetadata) -> bool {
-        !metadata.template_builder
+    fn needs_command_activity_projection(&self, metadata: &SandboxMetadata) -> bool {
+        self.renew_timeout_on_command_activity
+            && !metadata.template_builder
             && metadata.state == SandboxState::Running
             && metadata.timeout.is_some()
             && metadata.expires_at.is_some()
@@ -1220,7 +1227,8 @@ where
     }
 
     /// Records command activity for a running sandbox without acquiring the
-    /// metadata store write lock.
+    /// metadata store write lock when `renew_timeout_on_command_activity` is
+    /// enabled.
     ///
     /// The timestamp is stored atomically on the sandbox's runtime proxy route
     /// and coalesced into `expires_at` / the expiration index when expiry is
@@ -1231,6 +1239,9 @@ where
     }
 
     async fn record_command_activity_at(&self, sandbox_id: &SandboxId, at: SystemTime) {
+        if !self.renew_timeout_on_command_activity {
+            return;
+        }
         if let Some(route) = self.proxy_routes.read().await.route(sandbox_id) {
             route.record_command_activity(at);
         }
@@ -1459,11 +1470,12 @@ where
         expected_state: SandboxState,
         claimed_state: SandboxState,
     ) -> Result<bool> {
-        let activity_tracker = if expected_state == SandboxState::Running {
-            self.command_activity_tracker(&sandbox_id).await
-        } else {
-            None
-        };
+        let activity_tracker =
+            if self.renew_timeout_on_command_activity && expected_state == SandboxState::Running {
+                self.command_activity_tracker(&sandbox_id).await
+            } else {
+                None
+            };
         let mut refreshed_deadline = None;
         match self
             .store
@@ -1887,12 +1899,14 @@ where
                 .get(&sandbox_id)
                 .await?
                 .ok_or(OrchestratorError::SandboxNotFound(sandbox_id))?;
-            Self::refresh_deadline_from_command_activity(
-                &mut metadata,
-                removed_proxy_route
-                    .as_ref()
-                    .and_then(ProxyRoute::last_command_activity),
-            );
+            if self.renew_timeout_on_command_activity {
+                Self::refresh_deadline_from_command_activity(
+                    &mut metadata,
+                    removed_proxy_route
+                        .as_ref()
+                        .and_then(ProxyRoute::last_command_activity),
+                );
+            }
             metadata.state = SandboxState::Paused;
             metadata.paused_state = Some(paused_state.clone());
             metadata.start_paused_retention(SystemTime::now());

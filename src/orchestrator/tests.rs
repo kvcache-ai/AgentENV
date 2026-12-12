@@ -119,6 +119,7 @@ fn make_orchestrator_without_background_with_factory_and_persister<
         sandbox_metrics: Mutex::new(SandboxMetrics::default()),
         sandbox_event_tx,
         default_sandbox_timeout: Duration::from_secs(15),
+        renew_timeout_on_command_activity: false,
         is_shutting_down: std::sync::atomic::AtomicBool::new(false),
         shutdown_tx: tokio::sync::watch::channel(false).0,
         shutdown_outcome: tokio::sync::OnceCell::new(),
@@ -7013,10 +7014,81 @@ impl MetadataStore for CountingMetadataStore {
     }
 }
 
+fn make_orchestrator_with_command_activity_renewal<S: MetadataStore + 'static>(
+    store: S,
+) -> Arc<TestOrchestrator<S>> {
+    let (sandbox_event_tx, _sandbox_event_rx) =
+        tokio::sync::broadcast::channel(SANDBOX_EVENT_CHANNEL_CAPACITY);
+    Arc::new(Orchestrator {
+        store,
+        factory: MockBackendFactory::new(),
+        persister: DisabledSandboxPersister::default(),
+        sandboxes: RwLock::new(HashMap::new()),
+        template_build_ids: RwLock::new(HashSet::new()),
+        deletions: tokio::sync::Mutex::new(HashMap::new()),
+        proxy_routes: RwLock::new(ProxyRouteTable::default()),
+        next_proxy_route_version: AtomicU64::new(1),
+        counters: Default::default(),
+        sandbox_metrics: Mutex::new(SandboxMetrics::default()),
+        sandbox_event_tx,
+        default_sandbox_timeout: Duration::from_secs(15),
+        renew_timeout_on_command_activity: true,
+        is_shutting_down: std::sync::atomic::AtomicBool::new(false),
+        shutdown_tx: tokio::sync::watch::channel(false).0,
+        shutdown_outcome: tokio::sync::OnceCell::new(),
+        image_refs: test_runtime_image_refs(),
+        access_tokens: SandboxAccessTokenGenerator::new("orchestrator-test-seed").unwrap(),
+        volume_manager: None,
+        snapshot_pinner: None,
+    })
+}
+
+#[tokio::test]
+async fn command_activity_does_not_renew_ttl_when_disabled_by_default() -> Result<()> {
+    setup();
+    let orchestrator = make_orchestrator_without_background(InMemoryMetadataStore::new());
+    let mut request = create_request(Some(50), &[]);
+    request.timeout_action = SandboxTimeoutAction::Delete;
+    let created = orchestrator.create_sandbox(request).await?;
+
+    let expired_at = SystemTime::now().checked_sub(Duration::from_secs(1));
+    orchestrator
+        .store
+        .update_if_state(&created.id, &[SandboxState::Running], |metadata| {
+            metadata.expires_at = expired_at;
+        })
+        .await?;
+
+    orchestrator.record_command_activity(&created.id).await;
+    assert_eq!(
+        orchestrator
+            .proxy_routes
+            .read()
+            .await
+            .route(&created.id)
+            .and_then(ProxyRoute::last_command_activity),
+        None
+    );
+
+    let after = orchestrator
+        .get_sandbox(&created.id)
+        .await?
+        .expect("sandbox should still exist before eviction");
+    assert_eq!(after.expires_at, expired_at);
+
+    assert_eq!(
+        orchestrator.evict_expired_sandboxes().await?,
+        vec![created.id]
+    );
+    assert!(orchestrator.get_sandbox(&created.id).await?.is_none());
+    Ok(())
+}
+
 #[tokio::test]
 async fn command_activity_refreshes_running_sandbox_ttl_and_prevents_eviction() -> Result<()> {
     setup();
-    let orchestrator = make_orchestrator_without_background(InMemoryMetadataStore::new());
+    let orchestrator =
+        make_orchestrator_with_command_activity_renewal(InMemoryMetadataStore::new());
     let created = orchestrator
         .create_sandbox(create_request(Some(50), &[]))
         .await?;
@@ -7104,7 +7176,8 @@ async fn command_activity_refreshes_running_sandbox_ttl_and_prevents_eviction() 
 #[tokio::test]
 async fn command_activity_avoids_metadata_store_writes_and_coalesces_on_eviction() -> Result<()> {
     setup();
-    let orchestrator = make_orchestrator_without_background(CountingMetadataStore::new());
+    let orchestrator =
+        make_orchestrator_with_command_activity_renewal(CountingMetadataStore::new());
     let created = orchestrator
         .create_sandbox(create_request(Some(50), &[]))
         .await?;
@@ -7156,7 +7229,8 @@ async fn command_activity_avoids_metadata_store_writes_and_coalesces_on_eviction
 #[tokio::test]
 async fn command_activity_does_not_shorten_longer_deadline() -> Result<()> {
     setup();
-    let orchestrator = make_orchestrator_without_background(InMemoryMetadataStore::new());
+    let orchestrator =
+        make_orchestrator_with_command_activity_renewal(InMemoryMetadataStore::new());
     let created = orchestrator
         .create_sandbox(create_request(Some(50), &[]))
         .await?;
@@ -7215,7 +7289,8 @@ async fn command_activity_does_not_shorten_longer_deadline() -> Result<()> {
 #[tokio::test]
 async fn command_activity_skips_template_builder_and_non_expiring_sandboxes() -> Result<()> {
     setup();
-    let orchestrator = make_orchestrator_without_background(InMemoryMetadataStore::new());
+    let orchestrator =
+        make_orchestrator_with_command_activity_renewal(InMemoryMetadataStore::new());
 
     let builder_id = SandboxId::new();
     let builder = orchestrator
@@ -7260,7 +7335,8 @@ async fn command_activity_skips_template_builder_and_non_expiring_sandboxes() ->
 #[tokio::test]
 async fn command_activity_clears_across_pause_and_resume() -> Result<()> {
     setup();
-    let orchestrator = make_orchestrator_without_background(InMemoryMetadataStore::new());
+    let orchestrator =
+        make_orchestrator_with_command_activity_renewal(InMemoryMetadataStore::new());
     let created = orchestrator
         .create_sandbox(create_request(Some(60), &[]))
         .await?;
