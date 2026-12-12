@@ -252,6 +252,7 @@ async fn run_node(config: &AppConfig, meta: agentenv_metadata::MetaClient) -> an
 
     let (signal_tx, signal_rx) = oneshot::channel::<()>();
     let orchestrator_on_signal = Arc::clone(&orchestrator);
+    let api_on_signal = Arc::clone(&api_impl);
     let reporter = Arc::new(tokio::sync::Mutex::new(reporter));
     let reporter_on_signal = Arc::clone(&reporter);
 
@@ -271,6 +272,9 @@ async fn run_node(config: &AppConfig, meta: agentenv_metadata::MetaClient) -> an
             if let Err(err) = orchestrator_on_signal.shutdown().await {
                 warn!(target: "agentenv", error = %err, "error occurred while shutting down orchestrator");
             }
+            // Sandbox shutdown has returned, and the process will exit even if it failed.
+            // End requests still waiting for a sandbox response.
+            api_on_signal.end_proxied_requests();
         }
     });
 
