@@ -1307,7 +1307,7 @@ impl FirecrackerSandbox {
             let compute_disk_digest = mode == MemoryCaptureMode::Distributed
                 && matches!(memory_encoding, OverlaybdCompactOutput::Raw);
             let clear_after = self.clear_policy.should_clear(&dirty);
-            let (memory, pending_kept) = capture_memory_snapshot(
+            let memory = capture_memory_snapshot(
                 pid,
                 &dirty,
                 source,
@@ -1319,23 +1319,32 @@ impl FirecrackerSandbox {
                 canonicalized_runtime_owned_roots(),
                 &mut self.memory_layers,
                 &self.storage_root,
-            )
-            .await?;
+            );
+            let rootfs_dir = snapshot_dir.join("rootfs");
             let rootfs = capture_disk_snapshot(
                 self.resources
                     .rootfs_runtime
                     .as_mut()
                     .context("snapshot rootfs device")?,
-                &snapshot_dir.join("rootfs"),
+                &rootfs_dir,
                 "rootfs",
                 canonicalized_runtime_owned_roots(),
                 compute_disk_digest,
-            )
-            .await
-            .context("snapshot overlaybd runtime state to persistent dir")?;
-            let attached_drives = self
-                .snapshot_extra_drives(snapshot_dir, compute_disk_digest)
-                .await?;
+            );
+            let drives = Self::snapshot_extra_drives(
+                &self.launch.common().extra_drives,
+                &mut self.resources.extra_drive_runtimes,
+                snapshot_dir,
+                compute_disk_digest,
+            );
+
+            // Drain every mutation before cleaning up the directory or resuming the VM.
+            let (memory, rootfs, drives) = tokio::join!(memory, rootfs, drives);
+            let ((memory, pending_kept), rootfs, attached_drives) = finish_snapshot_capture(
+                memory,
+                rootfs.context("snapshot overlaybd runtime state to persistent dir"),
+                drives,
+            )?;
             let physical_extra_drive_count = self
                 .launch
                 .common()
@@ -2742,30 +2751,21 @@ impl FirecrackerSandbox {
         Ok(())
     }
 
-    fn extra_drives_with_runtimes(
-        &mut self,
-    ) -> Result<impl ExactSizeIterator<Item = (&ExtraDrive, &mut OverlaybdRuntimeHandle)> + '_>
-    {
-        let extra_drives = &self.launch.common().extra_drives;
-        if extra_drives.len() != self.resources.extra_drive_runtimes.len() {
-            bail!(
-                "extra drive bookkeeping mismatch: {} configured drives but {} prepared devices",
-                extra_drives.len(),
-                self.resources.extra_drive_runtimes.len()
-            );
-        }
-        Ok(extra_drives
-            .iter()
-            .zip(self.resources.extra_drive_runtimes.iter_mut()))
-    }
-
     async fn snapshot_extra_drives(
-        &mut self,
+        extra_drives: &[ExtraDrive],
+        runtimes: &mut [OverlaybdRuntimeHandle],
         snapshot_dir: &Path,
         compute_digest: bool,
     ) -> Result<Vec<SnapshotAttachedDriveArtifacts>> {
-        let captures = self
-            .extra_drives_with_runtimes()?
+        anyhow::ensure!(
+            extra_drives.len() == runtimes.len(),
+            "extra drive bookkeeping mismatch: {} configured drives but {} prepared devices",
+            extra_drives.len(),
+            runtimes.len()
+        );
+        let captures = extra_drives
+            .iter()
+            .zip(runtimes)
             .enumerate()
             .map(|(index, (drive, runtime))| async move {
                 let output_dir = drive.snapshot_output_dir().map_or_else(
@@ -2948,6 +2948,28 @@ fn add_damon_monitor_region(
 
 // ── LaunchMode ───────────────────────────────────────────────────────────────
 
+fn is_terminal_capture_error(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<SandboxCaptureError>()
+        .is_some_and(SandboxCaptureError::is_terminal)
+}
+
+fn finish_snapshot_capture<M, R, D>(
+    memory: Result<M>,
+    rootfs: Result<R>,
+    drives: Result<D>,
+) -> Result<(M, R, D)> {
+    // A recoverable failure must never mask an irreversible change in another branch.
+    match (memory, rootfs, drives) {
+        (Err(error), _, _) | (_, Err(error), _) | (_, _, Err(error))
+            if is_terminal_capture_error(&error) =>
+        {
+            Err(error)
+        }
+        (memory, rootfs, drives) => Ok((memory?, rootfs?, drives?)),
+    }
+}
+
 fn finish_drive_capture<T>(results: Vec<Result<(usize, T)>>) -> Result<Vec<T>> {
     let mut drives = Vec::with_capacity(results.len());
     let mut failure = None;
@@ -2957,11 +2979,7 @@ fn finish_drive_capture<T>(results: Vec<Result<(usize, T)>>) -> Result<Vec<T>> {
             Err(error) => {
                 // Completion order must not let a recoverable error hide a
                 // different drive's irreversible mutation.
-                if failure.is_none()
-                    || error
-                        .downcast_ref::<SandboxCaptureError>()
-                        .is_some_and(SandboxCaptureError::is_terminal)
-                {
+                if failure.is_none() || is_terminal_capture_error(&error) {
                     failure = Some(error);
                 }
             }
@@ -3921,6 +3939,32 @@ mod tests {
         let resolved = canonicalize_runtime_root(runtime_root.clone());
         fs::create_dir_all(&runtime_root)?;
         assert_eq!(resolved, fs::canonicalize(&runtime_root)?);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn snapshot_capture_prioritizes_terminal_errors_across_branches() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let socket = temp.path().join("mock-fc.sock");
+        let server = spawn_mock_fc_api(&socket, vec![("PATCH", "/vm", "204 No Content", "")])?;
+        let mut sandbox = test_sandbox_with_mock_api(temp.path(), socket)?;
+        for terminal in 0..3 {
+            let [memory, rootfs, drives] = [0, 1, 2].map(|index| -> Result<()> {
+                if index == terminal {
+                    Err(SandboxCaptureError::terminal(anyhow::anyhow!("upper consumed")).into())
+                } else {
+                    anyhow::bail!("recoverable failure")
+                }
+            });
+            let error = finish_snapshot_capture(memory, rootfs.context("rootfs"), drives)
+                .expect_err("capture must fail");
+            assert!(sandbox.recover_capture_error(error).await.is_terminal());
+            assert!(!server.is_finished(), "terminal error resumed the VM");
+        }
+        let error = finish_snapshot_capture(Ok(()), Ok(()), Err::<(), _>(anyhow::anyhow!("drive")))
+            .expect_err("capture must fail");
+        assert!(!sandbox.recover_capture_error(error).await.is_terminal());
+        server.await?;
         Ok(())
     }
 
