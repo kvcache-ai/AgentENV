@@ -64,7 +64,6 @@ pub(super) struct PublishedImageStore {
     repository: Arc<dyn Repository>,
     meta: MetaClient,
     cache: Arc<ImageCacheService>,
-    overlaybd_layers: Arc<dyn OverlaybdLayerStore>,
     /// The source manifest of each pulled-image tag this node is publishing
     /// or has published, so repeated resolutions skip the repository.
     pulled_publications: Arc<Mutex<HashMap<ImageTag, String>>>,
@@ -78,13 +77,11 @@ impl PublishedImageStore {
         repository: Arc<dyn Repository>,
         meta: MetaClient,
         cache: Arc<ImageCacheService>,
-        overlaybd_layers: Arc<dyn OverlaybdLayerStore>,
     ) -> Self {
         Self {
             repository,
             meta,
             cache,
-            overlaybd_layers,
             pulled_publications: Arc::new(Mutex::new(HashMap::new())),
             pulled_publication_locks: Arc::new(Mutex::new(HashMap::new())),
         }
@@ -188,30 +185,24 @@ impl PublishedImageStore {
             crate::repository::layer_chain_for_refs(self.repository.as_ref(), &image.layers)
                 .map_err(anyhow::Error::from)?;
         let scope = self.published_cache_scope(&image);
-        if let Some(image_config_path) = self
-            .cache
-            .lookup_image_config_path(digest, Some(&scope))
-            .await?
+        let mut runtime_config = layers.to_runtime_config();
+        metadata.layers = Some(layers);
+        if let Some((image_config_path, _)) =
+            self.cache.lookup_image_config(digest, Some(&scope)).await?
         {
-            metadata.layers = Some(layers);
             return Ok(resolved_from_cached_config(
                 digest,
                 image_config_path,
                 metadata,
             ));
         }
-        let mut runtime_config = layers.to_runtime_config();
-        self.overlaybd_layers
-            .attach_to_image_config(&mut runtime_config);
+        self.cache.attach_to_image_config(&mut runtime_config);
         let config = serde_json::to_value(runtime_config).map_err(anyhow::Error::from)?;
-        metadata.layers = Some(layers);
-        let conversion = self
-            .cache
-            .begin_image_conversion(digest, Some(&scope))
-            .await?;
         let path = self
             .cache
-            .publish_image_config(digest, Some(&scope), &config, None, conversion)
+            .begin_image_conversion(digest, Some(&scope))
+            .await?
+            .publish(&config, metadata.clone())
             .await?;
         Ok(resolved_from_cached_config(digest, path, metadata))
     }

@@ -167,6 +167,31 @@ pub(super) async fn rewrite_lowers_with_runtime_roots(
     compaction_output: OverlaybdCompactOutput,
     compute_digest: bool,
 ) -> Result<(LayerChain, bool)> {
+    let (layers, compacted, _) = rewrite_lowers_with_prefix(
+        chain,
+        overlaybd_global_config_path,
+        output_dir,
+        appended_layer,
+        compaction_output_name,
+        runtime_owned_roots,
+        compaction_output,
+        compute_digest,
+    )
+    .await?;
+    Ok((layers, compacted))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn rewrite_lowers_with_prefix(
+    chain: &LayerChain,
+    overlaybd_global_config_path: &Path,
+    output_dir: &Path,
+    appended_layer: Option<LayerFile>,
+    compaction_output_name: &'static str,
+    runtime_owned_roots: &[PathBuf],
+    compaction_output: OverlaybdCompactOutput,
+    compute_digest: bool,
+) -> Result<(LayerChain, bool, usize)> {
     let range =
         snapshot_compaction_range(chain, runtime_owned_roots, appended_layer.as_ref(), false);
     let compacted = range.is_some();
@@ -193,12 +218,13 @@ pub(super) async fn rewrite_lowers_with_runtime_roots(
             .await?;
         new_layers.insert(0, LayerSource::File(layer));
     }
-    ensure!(retained.layers.len() + new_layers.len() <= overlaybd::index_file::MAX_STACK_LAYERS,
+    let kept_prefix_len = retained.layers.len();
+    ensure!(kept_prefix_len + new_layers.len() <= overlaybd::index_file::MAX_STACK_LAYERS,
         "snapshot would exceed lower layer limit: no mergeable history suffix (layer_count={}, appended={}, limit={})",
         chain.layers.len(), new_layers.len(), overlaybd::index_file::MAX_STACK_LAYERS);
     adopt_runtime_owned_layers(&mut retained, output_dir, runtime_owned_roots).await?;
     retained.layers.extend(new_layers);
-    Ok((retained, compacted))
+    Ok((retained, compacted, kept_prefix_len))
 }
 
 async fn adopt_runtime_owned_layers(

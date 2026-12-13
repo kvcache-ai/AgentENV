@@ -174,13 +174,15 @@ Node-local cache root for resolved and converted user images.
 
 ## `[image.cache.gc]`
 
-Background hard-commit garbage collection for the image cache. When enabled,
-each pass reconciles metadata from the on-disk source configs and then deletes
-hard-commit objects that are no longer rooted by source configs, held by
-image-cache leases, or referenced by the in-process running set. Committed
-snapshots are durable repository state and do not pin ImageCache
-commits. With `capacity_gb` set, GC first evicts least-recently-used source
-configs over the high watermark so hard-commit GC can reclaim what they unrooted.
+Background garbage collection for the image cache. References are tracked in
+memory: at startup the cache rebuilds them from the commits and source configs
+on disk, and runtime pins come from starting, running, and paused sandboxes.
+When enabled, each pass first evicts least-recently-used source configs over the
+high watermark (when `capacity_gb` is set) and then deletes local commit files
+that are no longer rooted by a cached source config or pinned by a sandbox.
+Committed snapshots are durable repository state and do not pin image-cache
+commits. Repository-owned layer files of published images are never reclaimed
+by the image cache.
 
 | Key | Type | Default | Description |
 |-----|------|---------|-------------|
@@ -215,8 +217,10 @@ Resolved image data is cached under:
                   # full overlaybd commit store shared by OCI conversion and download
   indexes/        # OCI layer + conversion context -> overlaybd commit descriptor
   remote-blocks/  # overlaybd-native remote block cache
-  configs/         # resolved image configs
-    <slug>-<hash>-image.json
+  staging/        # temporary OCI pull and conversion workspaces
+  configs/        # resolved image configs and their launch metadata sidecars
+    <slug>-image.json
+    <slug>-image.metadata.json
 ```
 
 ## `[sandbox_proxy]`
@@ -482,7 +486,7 @@ schema.
 |-----|------|---------|-------------|
 | `enabled` | boolean | `true` | Compress memory layers and incremental read-write layers for OSS/ACR publication. |
 | `algorithm` | string | `"lz4"` | Compression algorithm: `lz4`, `zstd`, or `qpl`. `qpl` (Intel QPL / IAA) requires a build with the `qpl` feature on x86_64; startup fails otherwise. |
-| `workers` | integer | `1` | Number of blocking threads used to compress 4 KiB blocks within a layer. `1` is sequential; higher values run in parallel without changing the output layout. Clamped to 64. |
+| `workers` | integer | `4` | Number of blocking threads used to compress 4 KiB blocks within a layer. `1` is sequential; higher values run in parallel without changing the output layout. Clamped to 64. |
 | `precompress_local` | boolean | `false` | When `true` (and `enabled = true`), write reusable `Local` snapshot memory layers in the configured compressed format with digests at capture time so `promote` uploads them directly without re-encoding or staging writes. Ephemeral `fork` captures always remain uncompressed sparse. |
 
 Known impact: compressed layers preserve any non-nil LSMT layer UUID (while
@@ -692,6 +696,28 @@ Environment variable overrides:
 - `AENV_UBLK_OVERLAYBD_UPPER_DIRECT_IO`
 - `AENV_UBLK_OVERLAYBD_DECOMPRESS_WORKERS`
 
+The ublk daemon exposes two counters for registry requests:
+
+- `agentenv_overlaybd_registry_http_responses_total{endpoint, status_code}`
+  counts each HTTP response to the registry reader and uploader, with retries
+  and auth challenges. `endpoint` is one of: `lookup` (the request that asks
+  the registry for the blob URL), `storage` (a range request on the redirected
+  URL), `p2p` (a range request through the P2P proxy), `registry` (any other
+  request to the registry), `token`, `credential` and `upload`. A lookup that
+  the reader answers from its cache makes no request, so it is not counted. A
+  request that gets no HTTP response is not counted.
+- `agentenv_overlaybd_registry_read_retries_total{operation}` counts each new
+  attempt of a read after a failed one. `operation` is `read_range`,
+  `read_range_into` or `get_length`.
+
+For the last five minutes, the blob URL lookups that went to the registry by
+status code, and the retries:
+
+```promql
+sum by (status_code) (increase(agentenv_overlaybd_registry_http_responses_total{endpoint="lookup"}[5m]))
+sum(increase(agentenv_overlaybd_registry_read_retries_total[5m]))
+```
+
 ### `global_config_path` and auto-generated config
 
 The file at the configured default path
@@ -717,6 +743,8 @@ the default path on every startup.
 | `overlaybd_global_config_path` | string | `"$AENV_HOME/overlaybd/mem-overlaybd-global.json"` | Path to the overlaybd global config used for the memory-snapshot ublk backend. Regenerated at startup (manual edits are overwritten); change only to relocate the generated file. |
 | `track_dirty_pages` | bool | `true` | Enable Firecracker KVM dirty-page tracking for memory snapshots. PVM automatically disables it because this combination has not been tested. Memory snapshot packaging always uses the direct OverlayBD path. Set `AGENTENV_MEMORY_SNAPSHOT_TRACK_DIRTY_PAGES=false` to disable it. |
 | `capture_concurrency` | integer | `4` | Chunk reads of guest memory in flight while the capture of a Distributed snapshot copies dirty memory into a new layer. Each read runs on a blocking thread, and at most 16 run at once. Pauses, Local snapshots and a capture that seals the upper of a resumed pause write a sparse upper and do not use it. |
+| `clear_dirty_pages` | bool | `false` | Opt-in: commit memory snapshot baselines into the runtime chain and call Firecracker `PUT /vm/dirty-memory-ranges/clear` before resuming so subsequent snapshots export only new dirty pages. Automatically degrades if the host Firecracker binary does not expose the endpoint. Set `AGENTENV_MEMORY_SNAPSHOT_CLEAR_DIRTY_PAGES=true` to enable. |
+| `clear_dirty_pages_max_overlap_ratio` | float | `0.75` | Overlap threshold in `(0.0, 1.0]` between the current dirty pages and the previous cleared capture; meeting or exceeding it skips one CLEAR before resuming on the next dirty capture. Override with `AGENTENV_MEMORY_SNAPSHOT_CLEAR_DIRTY_PAGES_MAX_OVERLAP_RATIO`. |
 
 ## `[memory_snapshot.background_download]`
 

@@ -3703,3 +3703,232 @@ async fn test_concurrent_uncached_reads_fetch_source_once() {
         "concurrent readers must share one source fetch"
     );
 }
+
+/// Fill a small cache backend with a pinned open entry so subsequent reads of
+/// other files bypass cache admission and exercise `pread_from_source_dedup`.
+async fn open_saturated_cache_backend(root: &Path) -> (FileCacheBackend, Arc<CachedFile>) {
+    let mut opt = test_options(root);
+    opt.capacity_bytes = 4 * 4096;
+    opt.block_size = 4096;
+    let backend = FileCacheBackend::with_options(opt).await.expect("backend");
+
+    let filler_payload = uniform_char_random_data(4 * 4096, 0x1eaf);
+    let filler_src = Arc::new(MockSource::new(filler_payload, Duration::ZERO));
+    let filler = backend
+        .open_file("filler", filler_src)
+        .await
+        .expect("open filler");
+    let _ = filler.read_at(0, 4 * 4096).await.expect("fill pool");
+    (backend, filler)
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn test_uncached_read_dedup_recovers_after_creator_cancelled_on_transient_error() {
+    let tmp = tempdir().expect("create tempdir");
+    let (backend, _filler) = open_saturated_cache_backend(tmp.path()).await;
+
+    let payload = uniform_char_random_data(4096, 0xca11);
+    let src = Arc::new(ControlledSource::new(payload.clone(), 4096));
+    src.gate_block(0);
+    src.fail_block(0, 1);
+    let file = backend
+        .open_file("dedup-cancel-err", src.clone())
+        .await
+        .expect("open");
+
+    let r1 = {
+        let file = file.clone();
+        tokio::spawn(async move { file.read_at(0, 4096).await })
+    };
+    src.wait_calls(0, 1).await;
+
+    let r2 = {
+        let file = file.clone();
+        tokio::spawn(async move { file.read_at(0, 4096).await })
+    };
+    // Let r2 join the in-flight fanout created by r1.
+    for _ in 0..8 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(src.calls(0), 1, "r2 must join r1's in-flight source fetch");
+
+    // Cancel the elected creator while the waiter is still awaiting the fetch.
+    r1.abort();
+    let _ = r1.await;
+
+    // Complete the first attempt with a transient error; r2 drives it and fails.
+    src.release_block(0);
+    let err = r2
+        .await
+        .expect("r2 task")
+        .expect_err("r2 must observe the transient error");
+    assert_err_contains(&err, "forced source failure");
+
+    // A subsequent read must start a fresh round instead of replaying the stale
+    // error from a leaked miss_fanouts entry.
+    src.release_block(0);
+    let got = file
+        .read_at(0, 4096)
+        .await
+        .expect("retry after cancelled creator must succeed");
+    assert_eq!(got.as_ref(), payload.as_slice());
+    assert_eq!(src.calls(0), 2, "subsequent read must issue a fresh fetch");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn test_uncached_read_dedup_clears_entry_after_creator_cancelled_on_success() {
+    let tmp = tempdir().expect("create tempdir");
+    let (backend, _filler) = open_saturated_cache_backend(tmp.path()).await;
+
+    let payload = uniform_char_random_data(4096, 0xca12);
+    let src = Arc::new(ControlledSource::new(payload.clone(), 4096));
+    src.gate_block(0);
+    let file = backend
+        .open_file("dedup-cancel-ok", src.clone())
+        .await
+        .expect("open");
+
+    let r1 = {
+        let file = file.clone();
+        tokio::spawn(async move { file.read_at(0, 4096).await })
+    };
+    src.wait_calls(0, 1).await;
+
+    let r2 = {
+        let file = file.clone();
+        tokio::spawn(async move { file.read_at(0, 4096).await })
+    };
+    for _ in 0..8 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(src.calls(0), 1, "r2 must join r1's in-flight source fetch");
+
+    // Cancel the creator; r2 still finishes the shared fetch cleanly, and a
+    // third reader arriving while r2 is waiting still joins the in-flight round.
+    r1.abort();
+    let _ = r1.await;
+
+    let r3 = {
+        let file = file.clone();
+        tokio::spawn(async move { file.read_at(0, 4096).await })
+    };
+    for _ in 0..8 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(
+        src.calls(0),
+        1,
+        "r3 must still share the in-flight fetch while r2 is waiting"
+    );
+
+    src.release_block(0);
+    let got2 = r2
+        .await
+        .expect("r2 task")
+        .expect("waiter must succeed after creator cancellation");
+    let got3 = r3
+        .await
+        .expect("r3 task")
+        .expect("late waiter must share the completed fetch");
+    assert_eq!(got2.as_ref(), payload.as_slice());
+    assert_eq!(got3.as_ref(), payload.as_slice());
+
+    let entry = backend
+        .get_cache_entry(&super::cache_key_digest("dedup-cancel-ok"))
+        .expect("cache entry");
+    assert!(
+        entry.miss_fanouts.lock().inflight.is_empty(),
+        "completed fanout must be removed from miss_fanouts"
+    );
+
+    // The completed fanout entry must have been unregistered rather than
+    // pinning the returned Bytes in miss_fanouts indefinitely.
+    src.release_block(0);
+    let got_again = file
+        .read_at(0, 4096)
+        .await
+        .expect("subsequent uncached read");
+    assert_eq!(got_again.as_ref(), payload.as_slice());
+    assert_eq!(
+        src.calls(0),
+        2,
+        "completed fanout must be unregistered so later reads start a fresh round"
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn test_uncached_read_dedup_cancels_and_cleans_up_when_all_waiters_aborted() {
+    let tmp = tempdir().expect("create tempdir");
+    let (backend, _filler) = open_saturated_cache_backend(tmp.path()).await;
+
+    let payload = uniform_char_random_data(4096, 0xca13);
+    let src = Arc::new(ControlledSource::new(payload.clone(), 4096));
+    src.gate_block(0);
+    let file = backend
+        .open_file("dedup-all-aborted", src.clone())
+        .await
+        .expect("open");
+
+    let r1 = {
+        let file = file.clone();
+        tokio::spawn(async move { file.read_at(0, 4096).await })
+    };
+    src.wait_calls(0, 1).await;
+
+    // Abort the sole reader before the source responds.
+    r1.abort();
+    let _ = r1.await;
+
+    let entry = backend
+        .get_cache_entry(&super::cache_key_digest("dedup-all-aborted"))
+        .expect("cache entry");
+    assert!(
+        entry.miss_fanouts.lock().inflight.is_empty(),
+        "fanout must be removed as soon as its last waiter drops"
+    );
+
+    // With no remaining waiters, the in-flight fanout must be removed and
+    // dropped so a later read starts a fresh round rather than reusing the
+    // abandoned future.
+    src.release_block(0);
+    let got = file
+        .read_at(0, 4096)
+        .await
+        .expect("read after sole reader abort must succeed");
+    assert_eq!(got.as_ref(), payload.as_slice());
+    assert_eq!(
+        src.calls(0),
+        2,
+        "abandoned fetch must be cancelled when the last waiter drops"
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn test_uncached_read_dedup_recovers_after_source_panic() {
+    let tmp = tempdir().expect("create tempdir");
+    let (backend, _filler) = open_saturated_cache_backend(tmp.path()).await;
+
+    let payload = uniform_char_random_data(4096, 0xca14);
+    let src = Arc::new(ControlledSource::new(payload.clone(), 4096));
+    src.panic_next_read();
+    let file = backend
+        .open_file("dedup-panic", src.clone())
+        .await
+        .expect("open");
+
+    let r1 = {
+        let file = file.clone();
+        tokio::spawn(async move { file.read_at(0, 4096).await })
+    };
+    let join_err = r1.await.expect_err("first read must panic");
+    assert!(join_err.is_panic());
+
+    // A later read must start a fresh round instead of hitting the panicked
+    // Shared future.
+    let got = file
+        .read_at(0, 4096)
+        .await
+        .expect("read after source panic must recover");
+    assert_eq!(got.as_ref(), payload.as_slice());
+    assert_eq!(src.calls(0), 2);
+}

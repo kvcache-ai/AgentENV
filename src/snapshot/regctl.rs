@@ -11,8 +11,7 @@ use tokio::io::AsyncWriteExt;
 use tracing::warn;
 
 use crate::image::oci_image::{
-    regctl_command, regctl_stderr_is_not_found, run_regctl, REGCTL_RETRY_ATTEMPTS,
-    REGCTL_RETRY_BASE_DELAY,
+    regctl_command, regctl_retry_delay, regctl_stderr_is_not_found, run_regctl,
 };
 use crate::image::ImageError;
 use crate::repository::{RepositoryError, RepositoryResult};
@@ -160,25 +159,24 @@ impl Regctl {
     ) -> RepositoryResult<()> {
         let description =
             format!("blob get {source} {digest} | blob put {target} --digest {digest}");
-        let mut backoff = REGCTL_RETRY_BASE_DELAY;
-        let mut last_failure = String::new();
-        for attempt in 1..=REGCTL_RETRY_ATTEMPTS {
-            match self.spawn_blob_pipe(source, target, digest).await? {
+        let mut attempt = 0;
+        loop {
+            attempt += 1;
+            let failure = match self.spawn_blob_pipe(source, target, digest).await? {
                 Ok(()) => return Ok(()),
-                Err(summary) => last_failure = summary,
-            }
-            if attempt < REGCTL_RETRY_ATTEMPTS {
-                warn!(attempt, error = %last_failure, "regctl {description} failed; retrying");
-                tokio::time::sleep(backoff).await;
-                backoff *= 2;
-            }
+                Err(summary) => summary,
+            };
+            let Some(delay) = regctl_retry_delay(attempt, &failure) else {
+                return Err(RepositoryError::Backend {
+                    message: format!(
+                        "regctl {description} failed after {attempt} attempts: {failure}"
+                    ),
+                    source: None,
+                });
+            };
+            warn!(attempt, error = %failure, "regctl {description} failed; retrying");
+            tokio::time::sleep(delay).await;
         }
-        Err(RepositoryError::Backend {
-            message: format!(
-                "regctl {description} failed after {REGCTL_RETRY_ATTEMPTS} attempts: {last_failure}"
-            ),
-            source: None,
-        })
     }
 
     /// One regctl invocation reading its payload from a file: transient
@@ -189,9 +187,9 @@ impl Regctl {
         payload: &Path,
         description: &str,
     ) -> RepositoryResult<()> {
-        let mut backoff = REGCTL_RETRY_BASE_DELAY;
-        let mut last_stderr = String::new();
-        for attempt in 1..=REGCTL_RETRY_ATTEMPTS {
+        let mut attempt = 0;
+        loop {
+            attempt += 1;
             let stdin = std::fs::File::open(payload).map_err(|e| {
                 RepositoryError::backend(format!("open regctl {description} payload"), e)
             })?;
@@ -204,25 +202,24 @@ impl Regctl {
             if output.status.success() {
                 return Ok(());
             }
-            last_stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-            if regctl_stderr_is_not_found(&last_stderr) {
+            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+            if regctl_stderr_is_not_found(&stderr) {
                 return Err(RepositoryError::Backend {
-                    message: format!("regctl {description} hit a registry 404: {last_stderr}"),
+                    message: format!("regctl {description} hit a registry 404: {stderr}"),
                     source: None,
                 });
             }
-            if attempt < REGCTL_RETRY_ATTEMPTS {
-                warn!(attempt, error = %last_stderr, "regctl {description} failed; retrying");
-                tokio::time::sleep(backoff).await;
-                backoff *= 2;
-            }
+            let Some(delay) = regctl_retry_delay(attempt, &stderr) else {
+                return Err(RepositoryError::Backend {
+                    message: format!(
+                        "regctl {description} failed after {attempt} attempts: {stderr}"
+                    ),
+                    source: None,
+                });
+            };
+            warn!(attempt, error = %stderr, "regctl {description} failed; retrying");
+            tokio::time::sleep(delay).await;
         }
-        Err(RepositoryError::Backend {
-            message: format!(
-                "regctl {description} failed after {REGCTL_RETRY_ATTEMPTS} attempts: {last_stderr}"
-            ),
-            source: None,
-        })
     }
 
     /// One pipe attempt: `Ok(Ok(()))` transferred, `Ok(Err(summary))` is

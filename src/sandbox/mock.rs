@@ -74,6 +74,7 @@ pub struct MockBehavior {
     source_config_paths: Mutex<Vec<std::path::PathBuf>>,
     stop_calls: AtomicUsize,
     update_network_calls: AtomicUsize,
+    teardown_tasks: Mutex<VecDeque<tokio::task::JoinHandle<()>>>,
 }
 
 impl MockBehavior {
@@ -123,6 +124,20 @@ impl MockBehavior {
             .lock()
             .expect("source_config_paths mutex poisoned")
             .clone()
+    }
+
+    pub fn push_teardown_task(&self, task: tokio::task::JoinHandle<()>) {
+        self.teardown_tasks
+            .lock()
+            .expect("teardown_tasks mutex poisoned")
+            .push_back(task);
+    }
+
+    fn pop_teardown_task(&self) -> Option<tokio::task::JoinHandle<()>> {
+        self.teardown_tasks
+            .lock()
+            .expect("teardown_tasks mutex poisoned")
+            .pop_front()
     }
 
     pub fn stop_calls(&self) -> usize {
@@ -351,6 +366,10 @@ impl SandboxBackend for MockSandboxBackend {
         self.behavior.apply_async(MockOperation::Stop).await?;
         self.volumes_frozen = false;
         Ok(())
+    }
+
+    async fn stop_detached(&mut self) -> (Result<()>, Option<tokio::task::JoinHandle<()>>) {
+        (self.stop().await, self.behavior.pop_teardown_task())
     }
 
     async fn freeze_and_snapshot_volumes(&mut self) -> SandboxCaptureResult<()> {
