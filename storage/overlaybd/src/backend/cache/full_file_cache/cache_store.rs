@@ -6,13 +6,13 @@ use nix::errno::Errno;
 use parking_lot::RwLock;
 use std::fmt;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use super::super::{
     align_down, align_up, div_round_up, DEFAULT_MAX_REFILLING, MAX_PREFETCH_SIZE, O_CACHE_ONLY,
     PAGE_SIZE, RW_V2_CACHE_ONLY,
 };
-use super::cache_entry::{AcquireRefillResult, CacheEntry};
+use super::cache_entry::{AcquireRefillResult, CacheEntry, MissFanout};
 use super::cache_pool::FileCacheBackend;
 #[cfg(feature = "io-uring")]
 use crate::io::vfile_io::CtxRead;
@@ -48,6 +48,38 @@ impl Drop for RefillGuard<'_> {
             active_refills.fetch_sub(1, Ordering::Relaxed);
         }
         self.entry.finish_refill(self.block_id);
+    }
+}
+
+/// Decrements a miss fanout's waiter count on exit or cancellation so an
+/// abandoned fetch is unregistered and dropped once its last waiter goes away.
+struct MissFanoutWaiterGuard<'a> {
+    entry: &'a CacheEntry,
+    block_id: u64,
+    round: u64,
+}
+
+impl Drop for MissFanoutWaiterGuard<'_> {
+    fn drop(&mut self) {
+        self.entry
+            .release_miss_fanout_waiter(self.block_id, self.round);
+    }
+}
+
+/// Unregisters a miss fanout as soon as its shared fetch finishes (success,
+/// error, or panic), regardless of which waiter drove it to completion. Uses
+/// a `Weak` reference so `miss_fanouts` never cycles back to `CacheEntry`.
+struct MissFanoutFetchGuard {
+    entry: Weak<CacheEntry>,
+    block_id: u64,
+    round: u64,
+}
+
+impl Drop for MissFanoutFetchGuard {
+    fn drop(&mut self) {
+        if let Some(entry) = self.entry.upgrade() {
+            entry.remove_miss_fanout(self.block_id, self.round);
+        }
     }
 }
 
@@ -447,13 +479,26 @@ impl FileCacheBackend {
             .min(block_size)
             .min(usize::MAX as u64) as usize;
 
-        let (shared, elected) = {
+        let (shared, round) = {
             let mut fanouts = entry.miss_fanouts.lock();
-            match fanouts.entry(block_id) {
-                std::collections::hash_map::Entry::Occupied(slot) => (slot.get().clone(), false),
+            let fanouts = &mut *fanouts;
+            match fanouts.inflight.entry(block_id) {
+                std::collections::hash_map::Entry::Occupied(mut slot) => {
+                    let fanout = slot.get_mut();
+                    fanout.waiters += 1;
+                    (fanout.future.clone(), fanout.round)
+                }
                 std::collections::hash_map::Entry::Vacant(slot) => {
+                    let round = fanouts.next_round;
+                    fanouts.next_round = fanouts.next_round.wrapping_add(1);
                     let source = source.clone();
+                    let entry_weak = Arc::downgrade(entry);
                     let fetch = async move {
+                        let _cleanup = MissFanoutFetchGuard {
+                            entry: entry_weak,
+                            block_id,
+                            round,
+                        };
                         let bytes = crate::download_gate::observe_fg_read(
                             source.as_ref(),
                             |b| b.len() as u64,
@@ -471,20 +516,22 @@ impl FileCacheBackend {
                     }
                     .boxed()
                     .shared();
-                    slot.insert(fetch.clone());
-                    (fetch, true)
+                    slot.insert(MissFanout {
+                        round,
+                        waiters: 1,
+                        future: fetch.clone(),
+                    });
+                    (fetch, round)
                 }
             }
         };
 
-        let result = shared.await;
-        if elected {
-            // The fetch has concluded; unregister so later readers start a
-            // fresh round instead of joining a finished one. Waiters already
-            // holding a clone still receive the output.
-            entry.miss_fanouts.lock().remove(&block_id);
-        }
-        result.map_err(|err| anyhow!("{err:#}"))
+        let _waiter_guard = MissFanoutWaiterGuard {
+            entry: entry.as_ref(),
+            block_id,
+            round,
+        };
+        shared.await.map_err(|err| anyhow!("{err:#}"))
     }
 
     // -------------------------------------------------------------------

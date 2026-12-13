@@ -105,6 +105,9 @@ jobs:
 
       - name: Package CLI, Compose planner and BuildKit client
         env:
+          # Authenticate the BuildKit release lookup; unauthenticated GitHub API
+          # calls share a per-IP rate limit and fail with 403 on macOS runners.
+          GITHUB_TOKEN: ${{ github.token }}
           RELEASE_VERSION: ${{ github.ref_name }}
         run: |
           BIN=${{ matrix.target && format('target/{0}/dist/aenv', matrix.target) || 'target/dist/aenv' }}

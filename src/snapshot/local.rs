@@ -156,7 +156,7 @@ pub(crate) fn finish_snapshot(manifest: &mut SnapshotRuntimeManifest, root: &Pat
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::image::cache::local_image_services_from_global_config;
+    use crate::image::cache::{ImageCacheService, OverlaybdLayerStore};
     use crate::layer::{LayerRef, LayerSource};
     use crate::snapshot::SnapshotHandle;
     use overlaybd::config::load_image_config;
@@ -271,7 +271,7 @@ mod tests {
         assert!(!manifest.memory.image_config_path.exists());
         finish_snapshot(&mut manifest, directory.path())?;
         let image = load_image_config(&manifest.memory.image_config_path)?;
-        let store = local_image_services_from_global_config().overlaybd_layers;
+        let store = ImageCacheService::shared_from_global_config();
         let crate::image::cache::OverlaybdLayerLocation::CacheDir(expected_cache) =
             store.layer_location("sha256:remote", 0, true)
         else {

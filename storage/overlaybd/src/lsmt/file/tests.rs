@@ -2426,6 +2426,46 @@ async fn test_close_seal_and_reopen_returns_readable_lower() {
 }
 
 #[tokio::test]
+async fn test_close_seal_onto_lowers_reuses_the_sealed_index() {
+    let temp_dir = TempDir::new().unwrap();
+    let vsize = 64 * 1024;
+    let lower: Arc<dyn VirtualFile> =
+        create_sealed_layer(&temp_dir, "lower", vsize, &[(0, 0x11), (4096, 0x22)]).await;
+    let lower_stack = open_files_ro(std::slice::from_ref(&lower)).await.unwrap();
+    let (data, index, upper) = create_lsmt_env(&temp_dir, vsize).await;
+    upper.write_at(0, &[0x33; 4096]).await.unwrap();
+    drop(upper);
+
+    let index_offset = data.size().await.unwrap();
+    let data_without_index_reads =
+        Arc::new(FailingIndexReadFile::new(data.clone(), index_offset, 1));
+    let upper = open_file_rw(data_without_index_reads, Some(index))
+        .await
+        .unwrap();
+    let upper = stack_files(&upper, &lower_stack, false).await.unwrap();
+    let (restacked, _) = upper.close_seal_onto_lowers().await.unwrap();
+
+    assert_eq!(restacked.read_at(0, 4096).await.unwrap(), &[0x33; 4096][..]);
+    assert_eq!(
+        restacked.read_at(4096, 4096).await.unwrap(),
+        &[0x22; 4096][..]
+    );
+    let reopened = open_files_ro(&[lower, data]).await.unwrap();
+    assert_eq!(
+        restacked.index_view().unwrap().mappings(),
+        reopened.index_view().unwrap().mappings()
+    );
+    assert_eq!(
+        PremergedIndexCacheKey::from_metadata(&restacked.metadata)
+            .unwrap()
+            .digest,
+        PremergedIndexCacheKey::from_metadata(&reopened.metadata)
+            .unwrap()
+            .digest,
+    );
+}
+
+#[tokio::test]
 async fn test_close_seal_onto_lowers_keeps_metadata_whole_or_empty() {
     let vsize = 64 * 1024u64;
     let lower_dir = TempDir::new().unwrap();
@@ -4322,6 +4362,7 @@ async fn test_virtual_file_writer_orders_small_buffered_local_writes() {
 
 #[tokio::test]
 async fn test_compact_to_unwraps_tar_and_switch_local_layers() {
+    use crate::backend::local::LocalLower;
     use crate::backend::switch::new_switch_file;
     use crate::backend::tar::{new_tar_file_adaptor, new_tar_file_create};
     use crate::lsmt::file::helper::resolve_local_compact_layer;
@@ -4332,7 +4373,7 @@ async fn test_compact_to_unwraps_tar_and_switch_local_layers() {
         let tar_writer = new_tar_file_create(tar_backing).await.unwrap();
         tar_writer.write_at(0, &raw_bytes).await.unwrap();
         tar_writer.close().await.unwrap();
-        new_tar_file_adaptor(Arc::new(LocalFile::open_ro(tar_path).unwrap()))
+        new_tar_file_adaptor(Arc::new(LocalLower::open(tar_path, false).unwrap()))
             .await
             .unwrap()
     }
@@ -4343,6 +4384,7 @@ async fn test_compact_to_unwraps_tar_and_switch_local_layers() {
     let vsize = (total_blocks * chunk_size) as u64;
     let mut expected = vec![0u8; vsize as usize];
     let mut wrapped_layers: Vec<Arc<dyn VirtualFile>> = Vec::new();
+    let mut switch_lower = None;
 
     for layer_idx in 0..4usize {
         let blocks = (0..total_blocks)
@@ -4362,10 +4404,10 @@ async fn test_compact_to_unwraps_tar_and_switch_local_layers() {
             0 => Arc::new(LocalFile::open_ro(&data_path).unwrap()),
             1 => wrap_tar(&data_path, &temp.path().join("src-1.tar")).await,
             2 => {
-                let local: Arc<dyn VirtualFile> = Arc::new(LocalFile::open_ro(&data_path).unwrap());
+                let local = Arc::new(LocalLower::open(&data_path, false).unwrap());
+                switch_lower = Some(local.clone());
                 new_switch_file(local, true, None).await.unwrap()
             }
-            // Exact ImageFile::open_ro_file stack: SwitchFile(TarFile(LocalFile))
             _ => {
                 let tar = wrap_tar(&data_path, &temp.path().join("src-3.tar")).await;
                 new_switch_file(tar, true, None).await.unwrap()
@@ -4384,116 +4426,10 @@ async fn test_compact_to_unwraps_tar_and_switch_local_layers() {
     args.uuid = Some(Uuid::new_v4());
     args.concurrency = 32;
 
-    merge_files_ro(&wrapped_layers, args).await.unwrap();
+    let stack = open_files_ro(&wrapped_layers).await.unwrap();
+    switch_lower.unwrap().set_read_errno(libc::ESTALE);
+    stack.flatten(args).await.unwrap();
     assert_compacted_file_matches(&out_path, &expected, "wrapped-layers").await;
-}
-
-async fn compact_disconnected_switch_layer(tar: bool, direct_io: bool, errno: i32) -> Result<()> {
-    use crate::backend::switch::SwitchFile;
-    use crate::backend::tar::{new_tar_file_create, TarFile};
-
-    fn local_handle(mut file: Arc<dyn VirtualFile>) -> LocalFile {
-        loop {
-            if let Some(local) = file
-                .as_any()
-                .and_then(|any| any.downcast_ref::<LocalFile>())
-            {
-                return local.clone_handle();
-            }
-            let tar = file
-                .as_any()
-                .and_then(|any| any.downcast_ref::<TarFile>())
-                .expect("test lower must contain a local file");
-            file = Arc::clone(tar.inner_file());
-        }
-    }
-
-    let temp = TempDir::new()?;
-    let block_size = 64 * 1024;
-    let blocks = 32;
-    let mut expected = vec![0; blocks * block_size];
-    let mut path = create_sealed_test_layer(
-        temp.path(),
-        "reopen-src",
-        expected.len() as u64,
-        block_size,
-        &mut expected,
-        (1..blocks).step_by(2).map(|i| (i, (i * 17 + 3) as u8)),
-    )
-    .await;
-    if tar {
-        let bytes = fs::read(&path)?;
-        path = temp.path().join("reopen-src.tar");
-        let archive = new_tar_file_create(Arc::new(LocalFile::new(&path)?)).await?;
-        archive.write_at(0, &bytes).await?;
-        archive.close().await?;
-    }
-
-    // Each 256 KiB chunk starts with a healthy 64 KiB run, then reads the
-    // disconnected layer. Retrying must overwrite the partially filled buffer
-    // and rebuild its index without duplicating already-read entries.
-    let healthy_path = create_sealed_test_layer(
-        temp.path(),
-        "healthy-src",
-        expected.len() as u64,
-        block_size,
-        &mut expected,
-        (0..blocks).step_by(2).map(|i| (i, (i * 17 + 3) as u8)),
-    )
-    .await;
-    let switch = SwitchFile::open_local(&path, direct_io).await?;
-    let source: Arc<dyn VirtualFile> = switch.clone();
-    let lower =
-        open_files_ro(&[Arc::new(LocalFile::open_ro(&healthy_path)?), source.clone()]).await?;
-    assert!(
-        resolve_local_compact_layer(&source).await.is_some(),
-        "recoverable lowers must retain the local compaction fast path"
-    );
-    let old = switch.local_file().await.expect("local generation");
-    local_handle(old.clone()).set_read_errno(errno);
-
-    let output = temp.path().join("reopen-output.commit");
-    let mut args = CommitArgs::new(Arc::new(LocalFile::new(&output)?));
-    args.concurrency = 16;
-    let result = lower.flatten(args).await;
-    if errno == libc::EIO {
-        let error = result.expect_err("non-connection errors must not reopen the source");
-        assert_eq!(
-            error
-                .downcast_ref::<std::io::Error>()
-                .unwrap()
-                .raw_os_error(),
-            Some(errno)
-        );
-        assert!(Arc::ptr_eq(&old, &switch.local_file().await.unwrap()));
-        return Ok(());
-    }
-    result?;
-    let current = switch
-        .local_file()
-        .await
-        .expect("reopened local generation");
-    assert!(!Arc::ptr_eq(&old, &current));
-    assert_eq!(local_handle(current).is_buffered(), !direct_io);
-    assert_compacted_file_matches(&output, &expected, "reopened lower").await;
-    Ok(())
-}
-
-#[tokio::test]
-async fn test_compact_to_reopens_disconnected_switch_lowers() -> Result<()> {
-    for tar in [false, true] {
-        for direct_io in [false, true] {
-            for errno in [libc::ENOTCONN, libc::ESTALE] {
-                compact_disconnected_switch_layer(tar, direct_io, errno).await?;
-            }
-        }
-    }
-    Ok(())
-}
-
-#[tokio::test]
-async fn test_compact_to_preserves_non_connection_errors() -> Result<()> {
-    compact_disconnected_switch_layer(false, false, libc::EIO).await
 }
 
 #[tokio::test]

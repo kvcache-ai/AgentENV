@@ -177,10 +177,4 @@ pub trait Repository: Send + Sync {
     fn staging_dir(&self) -> Option<PathBuf> {
         None
     }
-
-    /// A new temporary file to prepare a blob in. It is placed where putting
-    /// it costs least: a POSIX repository links it in without copying.
-    fn staging_file(&self) -> RepositoryResult<NamedTempFile> {
-        create_staging_file(self.staging_dir().as_deref())
-    }
 }

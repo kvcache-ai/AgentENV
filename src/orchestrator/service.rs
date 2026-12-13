@@ -10,9 +10,7 @@ use tokio::time::MissedTickBehavior;
 use tracing::{debug, info, trace, warn};
 
 use crate::cfg::ConfigManager;
-use crate::image::cache::{
-    local_image_services_from_global_config, RuntimeImageOwner, RuntimeImageRefs,
-};
+use crate::image::cache::{ImageCacheService, RuntimeImageOwner};
 use crate::metadata::SnapshotPinner;
 use crate::prometheus::SandboxStageTimer;
 use crate::repository::RepositoryError;
@@ -116,10 +114,11 @@ pub struct Orchestrator<
     is_shutting_down: std::sync::atomic::AtomicBool,
     shutdown_tx: watch::Sender<bool>,
     shutdown_outcome: OnceCell<ShutdownOutcome>,
-    image_refs: Arc<dyn RuntimeImageRefs>,
+    image_cache: Arc<ImageCacheService>,
     access_tokens: SandboxAccessTokenGenerator,
     volume_manager: Option<Arc<VolumeManager>>,
     snapshot_pinner: Option<Arc<dyn SnapshotPinner>>,
+    background_teardowns: Mutex<Vec<tokio::task::JoinHandle<()>>>,
 }
 
 impl Orchestrator<InMemoryMetadataStore, FirecrackerSandboxFactory, DisabledSandboxPersister> {
@@ -149,12 +148,11 @@ where
             config.orchestrator.persisted_sandbox_store_path.clone(),
             config.virtualization_mode,
         );
-        let image_refs = local_image_services_from_global_config().runtime_refs;
         Self::new_inner_with_services(
             store,
             factory,
             persister,
-            image_refs,
+            ImageCacheService::shared_from_global_config(),
             Some(volume_manager),
             snapshot_pinner,
         )
@@ -169,17 +167,22 @@ where
     P: SandboxPersister + 'static,
 {
     pub async fn new(store: S, factory: F, persister: P) -> Result<Arc<Self>> {
-        let image_refs = local_image_services_from_global_config().runtime_refs;
-        Self::new_inner(store, factory, persister, image_refs).await
+        Self::new_inner(
+            store,
+            factory,
+            persister,
+            ImageCacheService::shared_from_global_config(),
+        )
+        .await
     }
 
     async fn new_inner(
         store: S,
         factory: F,
         persister: P,
-        image_refs: Arc<dyn RuntimeImageRefs>,
+        image_cache: Arc<ImageCacheService>,
     ) -> Result<Arc<Self>> {
-        Self::new_inner_with_services(store, factory, persister, image_refs, None, None).await
+        Self::new_inner_with_services(store, factory, persister, image_cache, None, None).await
     }
 
     #[cfg(test)]
@@ -187,10 +190,10 @@ where
         store: S,
         factory: F,
         persister: P,
-        image_refs: Arc<dyn RuntimeImageRefs>,
+        image_cache: Arc<ImageCacheService>,
         volume_manager: Option<Arc<VolumeManager>>,
     ) -> Result<Arc<Self>> {
-        Self::new_inner_with_services(store, factory, persister, image_refs, volume_manager, None)
+        Self::new_inner_with_services(store, factory, persister, image_cache, volume_manager, None)
             .await
     }
 
@@ -198,7 +201,7 @@ where
         store: S,
         factory: F,
         persister: P,
-        image_refs: Arc<dyn RuntimeImageRefs>,
+        image_cache: Arc<ImageCacheService>,
         volume_manager: Option<Arc<VolumeManager>>,
         snapshot_pinner: Option<Arc<dyn SnapshotPinner>>,
     ) -> Result<Arc<Self>> {
@@ -209,7 +212,7 @@ where
             broadcast::channel(SANDBOX_EVENT_CHANNEL_CAPACITY);
 
         // Restore persisted sandboxes from the previous run, keeping the paused
-        // ones (with their state) for the paused-protection reconcile below.
+        // ones (with their state) for the paused-protection restore below.
         let persisted = persister.load_all(&factory).await?;
         let managed_seed_must_exist = persisted_sandboxes_require_managed_seed(&persisted);
         let access_tokens = tokio::task::spawn_blocking(move || {
@@ -266,19 +269,20 @@ where
             is_shutting_down: std::sync::atomic::AtomicBool::new(false),
             shutdown_tx,
             shutdown_outcome: OnceCell::new(),
-            image_refs,
+            image_cache,
             access_tokens,
             volume_manager,
             snapshot_pinner,
+            background_teardowns: Mutex::new(Vec::new()),
         });
 
         Self::start_metrics_task(&orchestrator);
 
-        // Reconcile durable paused protection, then start maintenance (fail-closed).
+        // Restore durable paused protection, then start maintenance (fail-closed).
         let gc = app_config.image.cache.gc_schedule();
         if gc.enabled {
             match orchestrator
-                .reconcile_paused_at_startup(&restored_paused)
+                .restore_paused_image_refs(&restored_paused)
                 .await
             {
                 Ok(()) => {
@@ -291,14 +295,14 @@ where
                 Err(error) => {
                     warn!(
                         error = %error,
-                        "local image protection reconcile failed at startup, not starting maintenance"
+                        "local image protection restore failed at startup, not starting maintenance"
                     );
                 }
             }
         }
 
-        // Finish startup reconciliation before expiry can release a paused sandbox's
-        // image references. A failed reconciliation keeps image maintenance disabled.
+        // Finish the startup restore before expiry can release a paused sandbox's
+        // image references. A failed restore keeps image maintenance disabled.
         let evict_interval = Duration::from_millis(config.auto_evict_interval_ms);
         Self::start_auto_evict_task(Arc::clone(&orchestrator), evict_interval, shutdown_rx);
 
@@ -339,7 +343,7 @@ where
         artifacts: RuntimeArtifactSet,
         context: &'static str,
     ) -> Result<()> {
-        self.image_refs
+        self.image_cache
             .pin(owner, artifacts)
             .await
             .map_err(|error| {
@@ -347,8 +351,10 @@ where
             })
     }
 
-    async fn release_image_refs(&self, owner: RuntimeImageOwner) {
-        self.image_refs.unpin_best_effort(owner).await;
+    /// The `Running` pin is keyed by the handle, so tearing down a stale handle
+    /// never releases the pin of a replacement for the same sandbox id.
+    fn running_image_owner(handle: &SandboxHandle) -> RuntimeImageOwner {
+        RuntimeImageOwner::Running(Arc::as_ptr(handle) as usize)
     }
 
     async fn publish_sandbox_volume_backings(
@@ -389,51 +395,27 @@ where
         }
     }
 
-    /// Snapshot the running set's local runtime artifacts for maintenance.
-    async fn collect_running_artifacts(&self) -> Vec<(SandboxId, RuntimeArtifactSet)> {
-        let handles = {
-            self.sandboxes
-                .read()
-                .await
-                .iter()
-                .map(|(sandbox_id, handle)| (*sandbox_id, Arc::clone(handle)))
-                .collect::<Vec<_>>()
-        };
-        let mut running = Vec::with_capacity(handles.len());
-        for (sandbox_id, handle) in handles {
-            let artifacts = {
-                let sandbox = handle.lock().await;
-                sandbox.runtime_info().runtime_artifacts
-            };
-            running.push((sandbox_id, artifacts));
-        }
-        running
-    }
-
-    /// Fail-closed startup reconcile before maintenance can run: durably protect
-    /// every restored paused sandbox, then drop orphaned paused protection.
-    async fn reconcile_paused_at_startup(
+    /// Fail-closed startup restore before maintenance can run: initialize the
+    /// local image cache and pin every restored paused sandbox.
+    async fn restore_paused_image_refs(
         &self,
         restored_paused: &[(SandboxId, Arc<dyn PausedSandboxState>)],
     ) -> Result<()> {
-        let mut live_paused = Vec::with_capacity(restored_paused.len());
+        self.image_cache
+            .ensure_initialized()
+            .await
+            .map_err(|error| {
+                OrchestratorError::InternalError(format!("initialize local image cache: {error:#}"))
+            })?;
         for (sandbox_id, paused_state) in restored_paused {
             self.protect_image_refs(
-                RuntimeImageOwner::PausedSandbox(*sandbox_id),
+                RuntimeImageOwner::Paused(*sandbox_id),
                 paused_state.runtime_artifacts(),
                 "paused sandbox",
             )
             .await?;
-            live_paused.push(*sandbox_id);
         }
-        self.image_refs
-            .reconcile_paused(&live_paused)
-            .await
-            .map_err(|error| {
-                OrchestratorError::InternalError(format!(
-                    "reconcile local image protection: {error:#}"
-                ))
-            })
+        Ok(())
     }
 
     /// Creates and starts a new sandbox from a resolved launch source.
@@ -1497,7 +1479,10 @@ where
         let cleanup: anyhow::Result<()> = async {
             if let DeleteProgress::Stop { capture_failed } = *progress {
                 if let Some(handle) = handle.as_ref() {
-                    handle.lock().await.stop().await?;
+                    let (stop_result, teardown_task) = handle.lock().await.stop_detached().await;
+                    self.track_teardown_task(teardown_task).await;
+                    stop_result?;
+                    self.image_cache.unpin(Self::running_image_owner(handle));
                 }
                 *progress = DeleteProgress::Release { capture_failed };
             }
@@ -1604,8 +1589,8 @@ where
                 warn!(error = ?err, "failed to delete persisted sandbox state");
             }
         }
-        self.release_image_refs(RuntimeImageOwner::PausedSandbox(sandbox_id))
-            .await;
+        self.image_cache
+            .unpin(RuntimeImageOwner::Paused(sandbox_id));
         self.deletions.lock().await.remove(&sandbox_id);
         info!("sandbox deleted");
 
@@ -1708,7 +1693,7 @@ where
         };
         if let Err(error) = self
             .protect_image_refs(
-                RuntimeImageOwner::PausedSandbox(sandbox_id),
+                RuntimeImageOwner::Paused(sandbox_id),
                 runtime_artifacts,
                 "paused sandbox",
             )
@@ -1726,8 +1711,8 @@ where
 
         let Some(handle) = handle else {
             warn!("sandbox handle not found while pausing, removing from store");
-            self.release_image_refs(RuntimeImageOwner::PausedSandbox(sandbox_id))
-                .await;
+            self.image_cache
+                .unpin(RuntimeImageOwner::Paused(sandbox_id));
             if let Some(metadata) = self.store.get(&sandbox_id).await? {
                 self.finalize_terminal_volumes(&metadata).await;
             }
@@ -1752,6 +1737,8 @@ where
                     self.stop_detached_sandbox(sandbox_id, handle).await;
                     self.discard_unrecoverable_sandbox(sandbox_id).await;
                 } else {
+                    self.image_cache
+                        .unpin(RuntimeImageOwner::Paused(sandbox_id));
                     self.sandboxes.write().await.insert(sandbox_id, handle);
                     self.restore_proxy_route(sandbox_id, removed_proxy_route)
                         .await;
@@ -1764,8 +1751,6 @@ where
                         )
                         .await;
                 }
-                self.release_image_refs(RuntimeImageOwner::PausedSandbox(sandbox_id))
-                    .await;
                 return Err(OrchestratorError::SandboxOperationFailed {
                     sandbox_id,
                     operation: SandboxOperation::Pause,
@@ -1805,6 +1790,8 @@ where
                 self.stop_detached_sandbox(sandbox_id, handle).await;
                 self.discard_unrecoverable_sandbox(sandbox_id).await;
             } else {
+                self.image_cache
+                    .unpin(RuntimeImageOwner::Paused(sandbox_id));
                 self.sandboxes.write().await.insert(sandbox_id, handle);
                 self.restore_proxy_route(sandbox_id, removed_proxy_route)
                     .await;
@@ -1817,8 +1804,6 @@ where
                     )
                     .await;
             }
-            self.release_image_refs(RuntimeImageOwner::PausedSandbox(sandbox_id))
-                .await;
             return Err(OrchestratorError::InternalError(format!(
                 "failed to persist paused sandbox state: {err:#}"
             )));
@@ -1964,8 +1949,6 @@ where
             ))
             .await;
         if let Ok(metadata) = resumed.as_ref() {
-            self.release_image_refs(RuntimeImageOwner::PausedSandbox(sandbox_id))
-                .await;
             self.publish_sandbox_event(
                 SandboxLifecycleEventType::Resume,
                 metadata.id,
@@ -2611,8 +2594,7 @@ where
                             break;
                         };
 
-                        let running = this.collect_running_artifacts().await;
-                        if let Err(err) = this.image_refs.maintain_running(running).await {
+                        if let Err(err) = this.image_cache.maintain().await {
                             warn!("local image maintenance pass failed: {err:#}");
                         }
                     }
@@ -2658,7 +2640,7 @@ where
         let startup_artifacts = sandbox.startup_artifacts();
         if let Err(err) = self
             .protect_image_refs(
-                RuntimeImageOwner::StartingSandbox(sandbox_id),
+                RuntimeImageOwner::Starting(sandbox_id),
                 startup_artifacts,
                 "starting sandbox",
             )
@@ -2696,23 +2678,38 @@ where
             return Err(OrchestratorError::ShuttingDown);
         }
 
-        let runtime_resources =
-            resources_with_runtime_info(plan.resources(), sandbox.runtime_info());
+        let runtime_info = sandbox.runtime_info();
+        let runtime_artifacts = runtime_info.runtime_artifacts.clone();
+        let runtime_resources = resources_with_runtime_info(plan.resources(), runtime_info);
         let transitional_metadata = plan.transitional_metadata().map(|metadata| {
             let mut metadata = metadata.clone();
             metadata.resources = runtime_resources;
             metadata
         });
 
-        // Store the sandbox handle in memory.
+        // Store the sandbox handle in memory after pinning its materialized runtime artifacts.
         let handle = Arc::new(Mutex::new(sandbox));
+        if let Err(err) = self
+            .protect_image_refs(
+                Self::running_image_owner(&handle),
+                runtime_artifacts,
+                "running sandbox",
+            )
+            .await
+        {
+            warn!(error = %format_args!("{err:#}"), "failed to protect running runtime artifacts");
+            self.stop_detached_sandbox(sandbox_id, handle).await;
+            self.finalize_failed_launch_metadata(&plan, transitional_state, true)
+                .await;
+            return Err(err);
+        }
         self.sandboxes
             .write()
             .await
             .insert(sandbox_id, handle.clone());
 
-        self.release_image_refs(RuntimeImageOwner::StartingSandbox(sandbox_id))
-            .await;
+        self.image_cache
+            .unpin(RuntimeImageOwner::Starting(sandbox_id));
 
         // Persist the sandbox metadata if needed (during creation).
         if let Some(metadata) = transitional_metadata.as_ref() {
@@ -2780,6 +2777,10 @@ where
             if let Err(err) = self.persister.delete_record(&sandbox_id).await {
                 warn!(error = %format_args!("{err:#}"), "failed to delete persisted sandbox paused state after resume");
             }
+            // The running pin is installed; release the paused pin before a
+            // subsequent pause can install a new one for this sandbox id.
+            self.image_cache
+                .unpin(RuntimeImageOwner::Paused(sandbox_id));
         }
         let final_metadata = match self
             .store
@@ -2876,9 +2877,39 @@ where
     }
 
     async fn stop_detached_sandbox(&self, sandbox_id: SandboxId, handle: SandboxHandle) {
-        handle.lock().await.stop().await.unwrap_or_else(|error| {
+        let owner = Self::running_image_owner(&handle);
+        let (stop_result, teardown_task) = handle.lock().await.stop_detached().await;
+        self.track_teardown_task(teardown_task).await;
+        stop_result.unwrap_or_else(|error| {
             storage_util::fatal_exit(&format!("sandbox {sandbox_id} stop failed: {error:#}"))
         });
+        self.image_cache.unpin(owner);
+    }
+
+    async fn track_teardown_task(&self, task: Option<tokio::task::JoinHandle<()>>) {
+        let Some(task) = task else {
+            return;
+        };
+        let mut teardowns = self.background_teardowns.lock().await;
+        teardowns.retain(|handle| !handle.is_finished());
+        teardowns.push(task);
+    }
+
+    async fn drain_background_teardowns(&self) {
+        loop {
+            let batch = std::mem::take(&mut *self.background_teardowns.lock().await);
+            if batch.is_empty() {
+                break;
+            }
+            for handle in batch {
+                if let Err(error) = handle.await {
+                    warn!(
+                        ?error,
+                        "background sandbox teardown task failed during shutdown"
+                    );
+                }
+            }
+        }
     }
 
     async fn finalize_failed_launch_metadata(
@@ -2887,8 +2918,8 @@ where
         expected_state: SandboxState,
         backend_start_attempted: bool,
     ) {
-        self.release_image_refs(RuntimeImageOwner::StartingSandbox(plan.sandbox_id()))
-            .await;
+        self.image_cache
+            .unpin(RuntimeImageOwner::Starting(plan.sandbox_id()));
         match plan {
             LaunchPlan::Create(_) => {
                 if let Err(error) = self
@@ -2934,8 +2965,8 @@ where
         if let Ok(Some(metadata)) = self.store.get(&sandbox_id).await {
             self.finalize_terminal_volumes(&metadata).await;
         }
-        self.release_image_refs(RuntimeImageOwner::PausedSandbox(sandbox_id))
-            .await;
+        self.image_cache
+            .unpin(RuntimeImageOwner::Paused(sandbox_id));
         if let Err(err) = self
             .persister
             .delete_record_and_artifacts(&sandbox_id)
@@ -3074,13 +3105,20 @@ where
 
         // Preserve recoverable sandboxes by pausing running VMs before process exit.
         for pass in 1..=MAX_SHUTDOWN_PASSES {
-            let sandboxes = self
+            let sandboxes = match self
                 .store
                 .list_filtered(SandboxListFilter {
                     excluded_states: Some(vec![SandboxState::Paused]),
                     ..SandboxListFilter::matches_all()
                 })
-                .await?;
+                .await
+            {
+                Ok(sandboxes) => sandboxes,
+                Err(error) => {
+                    self.drain_background_teardowns().await;
+                    return Err(error.into());
+                }
+            };
             if sandboxes.is_empty() {
                 break;
             }
@@ -3141,6 +3179,11 @@ where
                 "shutdown preservation pass completed with failures"
             );
         }
+
+        // Wait for any detached paused-VM reapers before tearing down host
+        // network slots or returning from shutdown (avoiding runtime-exit
+        // cancellation of `abort_on_drop` teardown guards).
+        self.drain_background_teardowns().await;
 
         // Clean up remaining network resources.
         if let Some(manager) = crate::sandbox::NetworkManager::global_if_initialized() {

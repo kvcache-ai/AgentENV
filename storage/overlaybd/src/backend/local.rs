@@ -2,6 +2,7 @@ use anyhow::{anyhow, ensure, Context, Result};
 use async_trait::async_trait;
 use bytes::Bytes;
 use nix::errno::Errno;
+use parking_lot::{RwLock, RwLockUpgradableReadGuard};
 use std::cmp::min;
 use std::ffi::CString;
 use std::fmt;
@@ -10,7 +11,11 @@ use std::os::fd::{AsFd, AsRawFd};
 use std::os::unix::fs::{FileExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
+#[cfg(feature = "io-uring")]
+use crate::io::vfile_io::CtxRead;
+use crate::io::vfile_io::{DirectRead, FileReader};
 use crate::io::virtual_file::{BlockingRead, VirtualFile};
 #[cfg(feature = "io-uring")]
 use crate::io::virtual_file::{IoCtx, LocalBoxFuture};
@@ -22,6 +27,8 @@ use storage_util::AlignedBuffer;
 const DIRECT_IO_ALIGNMENT: usize = 512;
 #[cfg(any(test, feature = "io-uring"))]
 const BUFFERED_PWRITE_FAST_PATH_MAX: usize = 4096;
+const REOPEN_TIMEOUT: Duration = Duration::from_secs(60);
+const REOPEN_RETRY_DELAY: Duration = Duration::from_millis(250);
 
 /// Builder for constructing a [`LocalFile`] with a fluent API.
 ///
@@ -153,8 +160,6 @@ struct LocalFileInner {
     /// buffered small-write fast path plus explicit sync-pwrite calls).
     #[cfg(test)]
     write_calls: std::sync::atomic::AtomicU64,
-    // Descriptor-scoped fault injection: cloned handles fail together, while
-    // a fresh open at the same path remains readable.
     #[cfg(test)]
     read_errno: std::sync::atomic::AtomicI32,
 }
@@ -211,13 +216,6 @@ impl LocalFile {
     #[cfg(test)]
     pub fn write_calls(&self) -> u64 {
         self.inner.write_calls()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn set_read_errno(&self, errno: i32) {
-        self.inner
-            .read_errno
-            .store(errno, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// Write the whole buffer with one synchronous positional write, bypassing
@@ -510,6 +508,8 @@ impl LocalFileInner {
     where
         S: IoUringSubmitter + ?Sized,
     {
+        #[cfg(test)]
+        self.check_read_errno()?;
         if len == 0 {
             return Ok(Bytes::new());
         }
@@ -524,6 +524,8 @@ impl LocalFileInner {
     where
         S: IoUringSubmitter + ?Sized,
     {
+        #[cfg(test)]
+        self.check_read_errno()?;
         if dst.is_empty() {
             return Ok(0);
         }
@@ -894,11 +896,295 @@ impl VirtualFile for LocalFile {
     }
 }
 
+#[derive(Clone)]
+pub(crate) struct LocalLower {
+    current: Arc<RwLock<LocalFile>>,
+    size: u64,
+}
+
+fn errno(error: &anyhow::Error) -> Option<i32> {
+    error.downcast_ref::<std::io::Error>()?.raw_os_error()
+}
+
+fn disconnected(error: &anyhow::Error) -> bool {
+    matches!(errno(error), Some(libc::ENOTCONN | libc::ESTALE))
+}
+
+impl LocalLower {
+    fn open_file(path: &Path, direct_io: bool) -> Result<LocalFile> {
+        LocalFile::builder()
+            .write(false)
+            .create(false)
+            .direct_io(direct_io)
+            .open(path)
+    }
+
+    pub(crate) fn open(path: &Path, direct_io: bool) -> Result<Self> {
+        let file = Self::open_file(path, direct_io)?;
+        let size = file.inner.file.metadata()?.len();
+        Ok(Self {
+            current: Arc::new(RwLock::new(file)),
+            size,
+        })
+    }
+
+    fn file(&self) -> LocalFile {
+        self.current.read().clone_handle()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_read_errno(&self, errno: i32) {
+        self.file()
+            .inner
+            .read_errno
+            .store(errno, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    fn try_reopen(&self, failed: &LocalFile, deadline: Instant) -> Result<bool> {
+        let current = self
+            .current
+            .try_upgradable_read_until(deadline)
+            .context("timed out waiting to reopen disconnected lower")?;
+        ensure!(
+            Instant::now() < deadline,
+            "timed out reopening disconnected lower"
+        );
+        if !Arc::ptr_eq(&current.inner, &failed.inner) {
+            return Ok(true);
+        }
+        let path = failed.path();
+        match Self::open_file(path, failed.inner.direct_io) {
+            Ok(file) => {
+                *RwLockUpgradableReadGuard::upgrade(current) = file;
+                tracing::info!(path = %path.display(), "reopened disconnected lower");
+                Ok(true)
+            }
+            Err(error) if disconnected(&error) || errno(&error) == Some(libc::ENOENT) => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+
+    async fn reopen(&self, failed: LocalFile, deadline: &mut Option<Instant>) -> Result<()> {
+        let deadline = *deadline.get_or_insert_with(|| Instant::now() + REOPEN_TIMEOUT);
+        let retry = async {
+            loop {
+                let lower = self.clone();
+                let file = failed.clone_handle();
+                if tokio::task::spawn_blocking(move || lower.try_reopen(&file, deadline)).await?? {
+                    return Ok(());
+                }
+                tokio::time::sleep(REOPEN_RETRY_DELAY).await;
+            }
+        };
+        tokio::time::timeout_at(deadline.into(), retry)
+            .await
+            .context("timed out reopening disconnected lower")?
+    }
+
+    async fn read_bytes(&self, reader: impl FileReader, offset: u64, len: usize) -> Result<Bytes> {
+        let mut deadline = None;
+        loop {
+            let file = self.file();
+            match reader.read_bytes(&file, offset, len).await {
+                Err(error) if disconnected(&error) => self.reopen(file, &mut deadline).await?,
+                result => return result,
+            }
+        }
+    }
+
+    async fn read_into(
+        &self,
+        reader: impl FileReader,
+        offset: u64,
+        dst: &mut [u8],
+    ) -> Result<usize> {
+        let mut deadline = None;
+        loop {
+            let file = self.file();
+            match reader.read(&file, offset, dst).await {
+                Err(error) if disconnected(&error) => self.reopen(file, &mut deadline).await?,
+                result => return result,
+            }
+        }
+    }
+}
+
+impl BlockingRead for LocalLower {
+    fn read_at_into_sync(&self, offset: u64, dst: &mut [u8]) -> Result<usize> {
+        let mut deadline = None;
+        loop {
+            let file = self.file();
+            match file.read_at_into_sync(offset, dst) {
+                Err(error) if disconnected(&error) => {
+                    let deadline = *deadline.get_or_insert_with(|| Instant::now() + REOPEN_TIMEOUT);
+                    while !self.try_reopen(&file, deadline)? {
+                        std::thread::sleep(REOPEN_RETRY_DELAY);
+                    }
+                }
+                result => return result,
+            }
+        }
+    }
+}
+
+#[async_trait]
+impl VirtualFile for LocalLower {
+    fn into_blocking_read(self: Arc<Self>) -> Option<Arc<dyn BlockingRead>> {
+        Some(self)
+    }
+
+    async fn read_at(&self, offset: u64, len: usize) -> Result<Bytes> {
+        self.read_bytes(DirectRead, offset, len).await
+    }
+
+    async fn read_at_into(&self, offset: u64, dst: &mut [u8]) -> Result<usize> {
+        self.read_into(DirectRead, offset, dst).await
+    }
+
+    #[cfg(feature = "io-uring")]
+    fn read_at_with_ctx<'a>(
+        &'a self,
+        ctx: IoCtx<'a>,
+        offset: u64,
+        len: usize,
+    ) -> LocalBoxFuture<'a, Result<Bytes>> {
+        Box::pin(self.read_bytes(CtxRead { ctx }, offset, len))
+    }
+
+    #[cfg(feature = "io-uring")]
+    fn read_at_into_with_ctx<'a>(
+        &'a self,
+        ctx: IoCtx<'a>,
+        offset: u64,
+        dst: &'a mut [u8],
+    ) -> LocalBoxFuture<'a, Result<usize>> {
+        Box::pin(self.read_into(CtxRead { ctx }, offset, dst))
+    }
+
+    async fn size(&self) -> Result<u64> {
+        Ok(self.size)
+    }
+
+    async fn write_at(&self, _offset: u64, _data: &[u8]) -> Result<usize> {
+        anyhow::bail!("local lower is read-only")
+    }
+
+    async fn sync(&self) -> Result<()> {
+        self.file().sync().await
+    }
+
+    async fn seek_data(&self, offset: u64) -> Result<Option<u64>> {
+        self.file().seek_data(offset).await
+    }
+
+    async fn seek_hole(&self, offset: u64) -> Result<Option<u64>> {
+        self.file().seek_hole(offset).await
+    }
+
+    async fn evict_range(&self, offset: u64, len: u64) -> Result<()> {
+        self.file().evict_range(offset, len).await
+    }
+
+    async fn evict_all(&self) -> Result<()> {
+        self.file().evict_all().await
+    }
+
+    async fn fgetxattr(&self, name: &str) -> Result<Vec<u8>> {
+        self.file().fgetxattr(name).await
+    }
+
+    async fn flistxattr(&self) -> Result<Vec<String>> {
+        self.file().flistxattr().await
+    }
+
+    async fn fsetxattr(&self, name: &str, value: &[u8], flags: i32) -> Result<()> {
+        self.file().fsetxattr(name, value, flags).await
+    }
+
+    async fn fremovexattr(&self, name: &str) -> Result<()> {
+        self.file().fremovexattr(name).await
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use storage_util::AlignedBuffer;
     use tempfile::{NamedTempFile, TempDir};
+
+    #[tokio::test]
+    async fn disconnected_lower_waits_for_remount_and_preserves_direct_io() -> Result<()> {
+        let temp = TempDir::new()?;
+        let path = temp.path().join("lower");
+        let hidden = temp.path().join("hidden");
+        std::fs::write(&path, [0x37; 4096])?;
+        let lower = LocalLower::open(&path, true)?;
+        std::fs::rename(&path, &hidden)?;
+        lower.set_read_errno(libc::ENOTCONN);
+        let mut dst = [0; 4];
+        let (bytes, count, ()) = tokio::try_join!(
+            lower.read_at(1, 4),
+            lower.read_at_into(5, &mut dst),
+            async {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                Ok(std::fs::rename(hidden, path)?)
+            }
+        )?;
+        assert_eq!(bytes.as_ref(), &[0x37; 4]);
+        assert_eq!(count, dst.len());
+        assert_eq!(dst, [0x37; 4]);
+        assert!(!lower.file().is_buffered());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn lower_only_reopens_on_disconnect() -> Result<()> {
+        let temp = TempDir::new()?;
+        let path = temp.path().join("lower");
+        std::fs::write(&path, b"original")?;
+        let lower = LocalLower::open(&path, false)?;
+        for code in [libc::EIO, libc::ENOENT, libc::EACCES] {
+            lower.set_read_errno(code);
+            assert_eq!(errno(&lower.read_at(0, 4).await.unwrap_err()), Some(code));
+        }
+        std::fs::write(&path, b"new")?;
+        lower.set_read_errno(libc::ENOTCONN);
+        assert_eq!(lower.read_at(0, 3).await?, &b"new"[..]);
+        Ok(())
+    }
+
+    #[cfg(feature = "io-uring")]
+    #[tokio::test]
+    #[ignore = "requires a host with io-uring enabled; run explicitly with --ignored"]
+    async fn disconnected_lower_reopens_for_io_uring_reads() -> Result<()> {
+        use storage_util::io_ring::{AsyncIoRing, AsyncIoRingBuilder};
+
+        let ring: AsyncIoRing = AsyncIoRingBuilder::new().sqe_entries(16).build()?;
+        let ctx = IoCtx::new(&ring);
+        let temp = TempDir::new()?;
+        let path = temp.path().join("lower");
+        std::fs::write(&path, b"abcdefgh")?;
+        let lower = LocalLower::open(&path, false)?;
+        let read = async {
+            lower.set_read_errno(libc::ENOTCONN);
+            assert_eq!(lower.read_at_with_ctx(ctx, 1, 4).await?, &b"bcde"[..]);
+            lower.set_read_errno(libc::ESTALE);
+            let mut dst = [0; 4];
+            assert_eq!(lower.read_at_into_with_ctx(ctx, 2, &mut dst).await?, 4);
+            assert_eq!(&dst, b"cdef");
+            Ok(())
+        };
+        let completion = ring.handle_completion();
+        tokio::pin!(read, completion);
+        let mut submit = tokio::time::interval(Duration::from_millis(1));
+        loop {
+            tokio::select! {
+                result = &mut read => return result,
+                result = &mut completion => panic!("io-uring completion loop exited: {result:?}"),
+                _ = submit.tick() => { ring.borrow().submit()?; }
+            }
+        }
+    }
 
     /// Open a fresh O_DIRECT file at `path` (truncated).
     fn open_direct_io_file(path: impl AsRef<std::path::Path>) -> LocalFile {
