@@ -3,6 +3,7 @@
   "log_format": "json",
   "gateway": {
     "http_listen_addr": ":8080",
+    "metrics_listen_addr": ":9102",
     "scheduler_addr": "agentenv-scheduler:9090",
     "request_timeout": "90s",
     "forward_response_size": 4194304,
