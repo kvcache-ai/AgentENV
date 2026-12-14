@@ -15,7 +15,7 @@ Deploy AgentENV across a Kubernetes cluster with a gateway, scheduler, and runti
 
 - Each Pod needs host-local access to `/dev/kvm`
 - Sandbox networking uses host iptables and network namespaces
-- Runtime assets and committed snapshot state are cached per-host at `/var/lib/aenv`
+- Runtime state is persisted per-host; runtime dependencies are pre-baked into the container image
 
 ## Prerequisites
 
@@ -108,6 +108,18 @@ wildcard DNS for `*.sandbox.example.com`.
 The default overlay is `deploy/k8s/overlays/default`, targeting the `agentenv-system` namespace. The gateway is exposed as ClusterIP by default. Add your own Ingress or LoadBalancer for external access.
 
 The make targets build a temporary Kustomize context so runtime Pods mount the repository's `config/default.toml` rather than a separate checked-in copy.
+
+Runtime Pods keep the `workspace` volume, mounting the host's `/var/lib/aenv`
+at `/workspace`, with `AENV_HOME_PATH=/workspace/env`. The runtime image bakes
+dependencies into `/opt/aenv/deps`, selected through `AENV_DEPS_PATH`, so the
+persistent workspace mount cannot hide them.
+The host state directory and container state paths are unchanged. Existing
+deployments reuse their workspace data without manual migration. Rebuild the
+runtime image with the updated Dockerfile before deploying these manifests so
+the pre-baked dependencies are available at `/opt/aenv/deps`. Existing host
+dependency caches under `/var/lib/aenv/env/deps` remain on disk; the default
+deployment uses the image's dependency tree. `local-dev` continues to use the
+repository's `env/deps` through its `/workspace/env` mount.
 
 The runtime DaemonSet injects scheduler-report wiring for each node Pod:
 

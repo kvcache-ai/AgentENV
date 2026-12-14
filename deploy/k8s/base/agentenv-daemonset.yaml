@@ -49,6 +49,10 @@ spec:
                   key: AENV_API_KEY
             - name: AENV_CONFIG_PATH
               value: /workspace/config/agentenv.toml
+            - name: AENV_HOME_PATH
+              value: /workspace/env
+            - name: AENV_DEPS_PATH
+              value: /opt/aenv/deps
             - name: AENV_DATABASE_URL
               valueFrom:
                 secretKeyRef:
