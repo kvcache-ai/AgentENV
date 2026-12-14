@@ -56,10 +56,10 @@ patches:
       # the cluster-wide admin key; mount it from the shared agentenv-auth
       # Secret, never from a ConfigMap.
       - op: add
-        path: /spec/template/spec/containers/0/env
+        path: /spec/template/spec/containers/0/env/-
         value:
-          - name: SCHEDULER_NODE_ADMIN_API_KEY
-            valueFrom:
-              secretKeyRef:
-                name: agentenv-auth
-                key: AENV_API_KEY
+          name: SCHEDULER_NODE_ADMIN_API_KEY
+          valueFrom:
+            secretKeyRef:
+              name: agentenv-auth
+              key: AENV_API_KEY
