@@ -604,6 +604,7 @@ where
                     }
                 }
                 build_spec.extra_drives.extend(launch_extra_drives);
+                let guest_os = build_spec.guest_os;
                 let resources = build_spec.resources;
                 let context = build_spec.context.clone();
                 let launch_image_configs = *image_configs;
@@ -628,6 +629,7 @@ where
 
                 let transitional_metadata = SandboxMetadata {
                     backend,
+                    guest_os,
                     id: sandbox_id,
                     team_id,
                     template_builder,
@@ -2277,6 +2279,32 @@ where
             .await?;
 
         Ok(())
+    }
+
+    /// VNC socket of a running sandbox's graphical console; `None` when its
+    /// backend exports none.
+    pub async fn vnc_socket(&self, sandbox_id: SandboxId) -> Result<Option<std::path::PathBuf>> {
+        let metadata = self
+            .store
+            .get(&sandbox_id)
+            .await?
+            .ok_or(OrchestratorError::SandboxNotFound(sandbox_id))?;
+        let not_running = OrchestratorError::InvalidSandboxState {
+            sandbox_id,
+            state: metadata.state,
+        };
+        if metadata.state != SandboxState::Running || metadata.template_builder {
+            return Err(not_running);
+        }
+        let sandbox = self
+            .sandboxes
+            .read()
+            .await
+            .get(&sandbox_id)
+            .cloned()
+            .ok_or(not_running)?;
+        let socket = sandbox.lock().await.vnc_socket();
+        Ok(socket)
     }
 
     /// Patch the custom extension params of a running sandbox.

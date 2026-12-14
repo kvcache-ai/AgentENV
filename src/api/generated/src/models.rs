@@ -6699,6 +6699,12 @@ pub struct Sandbox {
     #[serde(default = "default_optional_nullable")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub domain: Option<Nullable<String>>,
+
+    /// Guest operating system of the sandbox (linux or windows)
+    #[serde(rename = "guestOS")]
+    #[validate(custom(function = "check_xss_string"))]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub guest_os: Option<String>,
 }
 
 impl Sandbox {
@@ -6718,6 +6724,7 @@ impl Sandbox {
             envd_access_token: None,
             traffic_access_token: None,
             domain: None,
+            guest_os: None,
         }
     }
 }
@@ -6762,6 +6769,9 @@ impl std::fmt::Display for Sandbox {
                 ]
                 .join(",")
             }),
+            self.guest_os
+                .as_ref()
+                .map(|guest_os| ["guestOS".to_string(), guest_os.to_string()].join(",")),
         ];
 
         write!(
@@ -6791,6 +6801,7 @@ impl std::str::FromStr for Sandbox {
             pub envd_access_token: Vec<String>,
             pub traffic_access_token: Vec<String>,
             pub domain: Vec<String>,
+            pub guest_os: Vec<String>,
         }
 
         let mut intermediate_rep = IntermediateRep::default();
@@ -6848,6 +6859,10 @@ impl std::str::FromStr for Sandbox {
                                 .to_string(),
                         );
                     }
+                    #[allow(clippy::redundant_clone)]
+                    "guestOS" => intermediate_rep.guest_os.push(
+                        <String as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
+                    ),
                     _ => {
                         return std::result::Result::Err(
                             "Unexpected key while parsing Sandbox".to_string(),
@@ -6890,6 +6905,7 @@ impl std::str::FromStr for Sandbox {
             domain: std::result::Result::Err(
                 "Nullable types not supported in Sandbox".to_string(),
             )?,
+            guest_os: intermediate_rep.guest_os.into_iter().next(),
         })
     }
 }

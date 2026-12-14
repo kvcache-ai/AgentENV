@@ -67,6 +67,12 @@ aenv connect <sandbox-id>
 
 Resumes the sandbox if paused before attaching.
 
+In a Windows sandbox, the shell is `cmd.exe`.
+
+| Flag | Description |
+|------|-------------|
+| `--vnc` | Open the graphical console of a QEMU Windows sandbox instead of a shell. `aenv` serves it on a local port with a random VNC password, opens the system VNC viewer (`open` on macOS, `xdg-open` elsewhere), and keeps the sandbox alive until you press Ctrl-C. |
+
 ## `aenv exec <sandbox-id> <command> [args...]`
 
 Run a one-shot command in a sandbox and stream its output.
