@@ -37,6 +37,8 @@ spec:
           ports:
             - name: grpc
               containerPort: 9090
+            - name: metrics
+              containerPort: 9101
           readinessProbe:
             exec:
               command:

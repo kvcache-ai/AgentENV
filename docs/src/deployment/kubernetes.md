@@ -201,3 +201,7 @@ To preserve bindings in Redis, create `Secret/agentenv-scheduler-redis`
 with a `redis_addr` key containing a Redis address or URL. The reference is
 optional; without it, the Scheduler uses its configured binding store.
 The `ha` overlay also accepts this Secret.
+
+Gateway and Scheduler expose named `metrics` container ports at 9102 and 9101,
+respectively. If you change their metrics listen addresses, update those ports
+as well so Pod discovery continues to find the correct endpoint.
