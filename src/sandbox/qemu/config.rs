@@ -10,6 +10,7 @@ use crate::sandbox::factory::filter_extra_boot_args;
 use crate::sandbox::{
     ExtraDrive, FreshSandboxBuildSpec, OverlaybdConfig, SandboxCommonConfig, SandboxLaunchConfig,
 };
+use crate::types::GuestOs;
 use crate::virtualization::VirtualizationMode;
 
 #[derive(Clone, Copy, Debug)]
@@ -33,6 +34,7 @@ impl QemuRuntimePolicy {
 #[derive(Clone, Debug)]
 pub struct QemuSandboxConfig {
     pub common: SandboxCommonConfig,
+    pub guest_os: GuestOs,
     pub qemu_binary: PathBuf,
     pub kernel_image: PathBuf,
     pub boot_args: Option<String>,
@@ -68,6 +70,7 @@ impl QemuSandboxConfig {
         }
         Ok(Self {
             common,
+            guest_os: build_spec.guest_os,
             qemu_binary: config.resolved_qemu_binary_path(),
             kernel_image: config.resolved_qemu_kernel_image_path(),
             boot_args: Some(boot_args),
@@ -94,7 +97,15 @@ impl QemuSandboxConfig {
                 && config.virtualization_mode == VirtualizationMode::Kvm,
             "QEMU sandboxes require a Linux x86_64 KVM host"
         );
-        self.common.resolved_tools_drive_path(config)?;
+        match self.guest_os {
+            GuestOs::Linux => {
+                self.common.resolved_tools_drive_path(config)?;
+            }
+            GuestOs::Windows => ensure!(
+                self.common.extra_drives.is_empty(),
+                "Windows sandboxes do not support attached drives"
+            ),
+        }
         ensure!(
             !self.common.extra_drives.iter().any(ExtraDrive::is_volume),
             "QEMU sandboxes do not support persistent volumes yet"

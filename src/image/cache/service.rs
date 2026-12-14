@@ -28,6 +28,7 @@ use crate::image::ImageResolutionMetadata;
 use crate::types::{RuntimeArtifactSet, SandboxId};
 
 const IMAGE_CACHE_CONFIG_DIR: &str = "configs";
+const IMAGE_CACHE_QEMU_DIR: &str = "qemu";
 const IMAGE_CACHE_INDEX_DIR: &str = "indexes";
 const IMAGE_CACHE_STAGING_DIR: &str = "staging";
 const CONFIG_MTIME_TOUCH_DEBOUNCE_SECS: u64 = 60;
@@ -83,6 +84,7 @@ pub(crate) struct ImageCacheService {
     pub(super) commit_store: PathBuf,
     pub(super) index_dir: PathBuf,
     pub(super) config_dir: PathBuf,
+    qemu_dir: PathBuf,
     staging_dir: PathBuf,
     gc_watermark: Option<(u64, u64)>,
     gc_min_age: Duration,
@@ -121,6 +123,7 @@ impl ImageCacheService {
         Self {
             index_dir: layout.root_dir.join(IMAGE_CACHE_INDEX_DIR),
             config_dir: layout.root_dir.join(IMAGE_CACHE_CONFIG_DIR),
+            qemu_dir: layout.root_dir.join(IMAGE_CACHE_QEMU_DIR),
             staging_dir: layout.root_dir.join(IMAGE_CACHE_STAGING_DIR),
             commit_store: layout.commit_store,
             gc_watermark,
@@ -129,6 +132,14 @@ impl ImageCacheService {
             state: Arc::new(StdMutex::new(ImageCacheState::default())),
             owner_pins: StdMutex::new(HashMap::new()),
             config_locks: StdMutex::new(HashMap::new()),
+        }
+    }
+
+    pub(super) fn config_path(&self, key: &str) -> PathBuf {
+        if let Some(filename) = key.strip_prefix("qemu/") {
+            self.qemu_dir.join(filename)
+        } else {
+            self.config_dir.join(key)
         }
     }
 
@@ -159,6 +170,7 @@ impl ImageCacheService {
     async fn load_initial_state(&self) -> Result<()> {
         let commit_store = self.commit_store.clone();
         let config_dir = self.config_dir.clone();
+        let qemu_dir = self.qemu_dir.clone();
 
         let loaded = tokio::task::spawn_blocking(move || -> Result<ImageCacheState> {
             let mut state = ImageCacheState::default();
@@ -182,22 +194,24 @@ impl ImageCacheService {
 
             let mut config_files = Vec::new();
             let mut metadata_files = Vec::new();
-            for entry in read_dir_if_exists(&config_dir, "configs dir")? {
-                let path = entry.path();
-                let Some(filename) = path.file_name().and_then(|n| n.to_str()) else {
-                    continue;
-                };
-                if filename.ends_with(".tmp") {
-                    let _ = std::fs::remove_file(&path);
-                } else if filename.ends_with("-image.json") {
-                    let meta = entry
-                        .metadata()
-                        .with_context(|| format!("stat cached config {}", path.display()))?;
-                    if meta.is_file() {
-                        config_files.push((filename.to_string(), path, meta));
+            for (dir, prefix) in [(&config_dir, ""), (&qemu_dir, "qemu/")] {
+                for entry in read_dir_if_exists(dir, "image config dir")? {
+                    let path = entry.path();
+                    let Some(filename) = path.file_name().and_then(|n| n.to_str()) else {
+                        continue;
+                    };
+                    if filename.ends_with(".tmp") {
+                        let _ = std::fs::remove_file(&path);
+                    } else if filename.ends_with("-image.json") {
+                        let meta = entry
+                            .metadata()
+                            .with_context(|| format!("stat cached config {}", path.display()))?;
+                        if meta.is_file() {
+                            config_files.push((format!("{prefix}{filename}"), path, meta));
+                        }
+                    } else if prefix.is_empty() && filename.ends_with(".metadata.json") {
+                        metadata_files.push(path);
                     }
-                } else if filename.ends_with(".metadata.json") {
-                    metadata_files.push(path);
                 }
             }
 
@@ -390,10 +404,16 @@ impl ImageCacheService {
     ) -> Result<Option<(PathBuf, ImageResolutionMetadata)>> {
         self.ensure_initialized().await?;
         let filename = Self::source_image_filename(manifest_digest, repository_scope)?;
-        let image_config_path = self.config_dir.join(&filename);
         let _lock = self.config_mutex(&filename).lock_owned().await;
+        self.lookup_config_locked(&filename).await
+    }
 
-        let Some((commits, metadata)) = self.lock_state().lookup_config(&filename) else {
+    async fn lookup_config_locked(
+        &self,
+        filename: &str,
+    ) -> Result<Option<(PathBuf, ImageResolutionMetadata)>> {
+        let image_config_path = self.config_path(filename);
+        let Some((commits, metadata)) = self.lock_state().lookup_config(filename) else {
             return Ok(None);
         };
 
@@ -422,14 +442,14 @@ impl ImageCacheService {
                 error = %error,
                 "cached image config is unusable; removing so resolver can regenerate"
             );
-            self.lock_state().unroot_config(&filename);
+            self.lock_state().unroot_config(filename);
             let _ = tokio::fs::remove_file(&image_config_path).await;
             let _ = tokio::fs::remove_file(image_config_path.with_extension("metadata.json")).await;
             return Ok(None);
         }
 
         if self.lock_state().touch_config(
-            &filename,
+            filename,
             unix_now_secs(),
             CONFIG_MTIME_TOUCH_DEBOUNCE_SECS,
         ) {
@@ -455,11 +475,25 @@ impl ImageCacheService {
     ) -> Result<ConversionHold> {
         self.ensure_initialized().await?;
         let filename = Self::source_image_filename(manifest_digest, repository_scope)?;
+        self.begin_config_conversion(filename).await
+    }
+
+    pub(crate) async fn begin_qemu_preparation(
+        self: &Arc<Self>,
+        key: &str,
+    ) -> Result<ConversionHold> {
+        self.ensure_initialized().await?;
+        self.begin_config_conversion(format!("qemu/{key}-image.json"))
+            .await
+    }
+
+    async fn begin_config_conversion(self: &Arc<Self>, filename: String) -> Result<ConversionHold> {
         let lock = self.config_mutex(&filename).lock_owned().await;
+        let config_path = self.config_path(&filename);
         for path in [
             &self.commit_store,
             &self.index_dir,
-            &self.config_dir,
+            config_path.parent().expect("cache config has a parent"),
             &self.staging_dir,
         ] {
             tokio::fs::create_dir_all(path)
@@ -581,6 +615,64 @@ pub(crate) struct ConversionHold {
 }
 
 impl ConversionHold {
+    pub(crate) fn qemu_config_path(&self) -> PathBuf {
+        self.image_cache.config_path(&self.filename)
+    }
+
+    pub(crate) async fn qemu_config_is_cached(&self) -> Result<bool> {
+        Ok(self
+            .image_cache
+            .lookup_config_locked(&self.filename)
+            .await?
+            .is_some())
+    }
+
+    pub(crate) async fn store_qemu_bake(&mut self, layer: LayerFile) -> Result<LayerFile> {
+        let described = FileDigest::describe(&layer.path).await?;
+        let (path, pin) = self
+            .image_cache
+            .store_and_pin_commit(&layer.path, &described.sha256, described.size)
+            .await?;
+        self.pins.push(pin);
+        Ok(LayerFile::dense(
+            path,
+            layer.uuid,
+            Some(overlaybd::LayerDescriptor {
+                digest: described.sha256,
+                size: described.size,
+            }),
+        ))
+    }
+
+    pub(crate) async fn publish_qemu_preparation(
+        self,
+        config: Option<Value>,
+        record: &impl serde::Serialize,
+    ) -> Result<()> {
+        let bytes = serde_json::to_vec_pretty(record)?;
+        if let Some(config) = config {
+            self.publish_config(&config, ImageResolutionMetadata::default(), bytes)
+                .await?;
+        } else {
+            let path = self.qemu_config_path();
+            match tokio::fs::remove_file(&path).await {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
+            }
+            self.image_cache.lock_state().unroot_config(&self.filename);
+            let target = path.with_extension("metadata.json");
+            tokio::task::spawn_blocking(move || -> Result<()> {
+                stage_temp_file(&target, &bytes, "QEMU image metadata")?
+                    .persist(&target)
+                    .map_err(|error| error.error)?;
+                Ok(())
+            })
+            .await??;
+        }
+        Ok(())
+    }
+
     pub(crate) fn remote_layer_dir_hint(&self, layer_digest: &str) -> PathBuf {
         commit_index::commit_dir(&self.image_cache.commit_store, layer_digest)
     }
@@ -677,10 +769,20 @@ impl ConversionHold {
         overlaybd_config: &Value,
         metadata: ImageResolutionMetadata,
     ) -> Result<PathBuf> {
-        let image_config_path = self.image_cache.config_dir.join(&self.filename);
+        let meta_bytes = serde_json::to_vec_pretty(&metadata)?;
+        self.publish_config(overlaybd_config, metadata, meta_bytes)
+            .await
+    }
+
+    async fn publish_config(
+        self,
+        overlaybd_config: &Value,
+        metadata: ImageResolutionMetadata,
+        meta_bytes: Vec<u8>,
+    ) -> Result<PathBuf> {
+        let image_config_path = self.image_cache.config_path(&self.filename);
         let metadata_path = image_config_path.with_extension("metadata.json");
         let cfg_bytes = serde_json::to_vec_pretty(overlaybd_config)?;
-        let meta_bytes = serde_json::to_vec_pretty(&metadata)?;
 
         let mut parsed: ImageConfig = serde_json::from_slice(&cfg_bytes)
             .with_context(|| format!("parse image config json {}", image_config_path.display()))?;
@@ -976,6 +1078,47 @@ mod tests {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(&path, payload).unwrap();
         path
+    }
+
+    #[tokio::test]
+    async fn qemu_bake_is_rooted_across_cache_restart() -> Result<()> {
+        let temp = TempDir::new()?;
+        let service = test_service(&temp);
+        let source = temp.path().join("bake.commit");
+        std::fs::write(&source, b"bake")?;
+        let mut hold = service.begin_qemu_preparation("test").await?;
+        let config_path = hold.qemu_config_path();
+        let layer = hold
+            .store_qemu_bake(LayerFile::dense(source, uuid::Uuid::nil(), None))
+            .await?;
+        let descriptor = layer.descriptor.as_ref().unwrap();
+        let config = cfg_json(
+            "",
+            json!([file_lower(&layer.path, &descriptor.digest, descriptor.size)]),
+        );
+        hold.publish_qemu_preparation(
+            Some(config),
+            &json!({ "guest_os": "windows", "envd_version": "v1", "baked_layer": layer }),
+        )
+        .await?;
+        assert!(config_path.is_file());
+        assert!(config_path.with_extension("metadata.json").is_file());
+        assert!(layer.path.starts_with(&service.commit_store));
+
+        let restarted = test_service(&temp);
+        restarted.run_maintenance(None, Duration::ZERO).await?;
+        assert!(layer.path.is_file());
+        let hold = restarted.begin_qemu_preparation("test").await?;
+        assert!(hold.qemu_config_is_cached().await?);
+        drop(hold);
+
+        restarted
+            .run_maintenance(Some((1, 0)), Duration::ZERO)
+            .await?;
+        assert!(!config_path.exists());
+        assert!(!config_path.with_extension("metadata.json").exists());
+        assert!(!layer.path.exists());
+        Ok(())
     }
 
     async fn write_test_index(service: &ImageCacheService, src: &str, commit: &str) {

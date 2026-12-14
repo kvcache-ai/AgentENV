@@ -1,4 +1,4 @@
-//! A QEMU (q35 + KVM) sandbox: cold boots of Linux guests.
+//! A QEMU (q35 + KVM) sandbox: cold boots of Linux and Windows guests.
 //!
 //! The lifecycle mirrors [`FirecrackerSandbox`](crate::sandbox::FirecrackerSandbox):
 //! [`start_nowait`](QemuSandbox::start_nowait) acquires storage and network
@@ -17,6 +17,7 @@ use uvm_ublk_daemon::CreateOverlaybdRuntimeDeviceRequest;
 
 use super::args::{self, Disk};
 use super::config::{QemuRuntimePolicy, QemuSandboxConfig};
+use super::dhcp::DhcpServer;
 use super::instance::QemuInstance;
 use super::metadata::MetadataServer;
 use crate::cfg::ConfigManager;
@@ -33,11 +34,12 @@ use crate::sandbox::extra_drive::{
     build_drives_boot_arg, prepare_extra_drives, ExtraDrivePrepareMode,
 };
 use crate::sandbox::network::{NetworkManager, SandboxNetworkPolicy, SlotLease};
+use crate::sandbox::process::Executor;
 use crate::sandbox::resources::SandboxResources;
 use crate::sandbox::ublk::UblkDeviceManager;
 use crate::sandbox::{EnvdApi, GuestMetadata};
 use crate::snapshot::{SnapshotHandle, SnapshotId, SnapshotPlacement};
-use crate::types::{RuntimeArtifactSet, SandboxId};
+use crate::types::{GuestOs, RuntimeArtifactSet, SandboxId};
 use storage_util::{abort_on_drop, fatal_exit};
 
 const WORK_DIR_PREFIX: &str = "agentenv-qemu-";
@@ -48,6 +50,16 @@ const USER_ROOTFS_DRIVE_PATH: &str = "user-rootfs";
 const GUEST_ARP_NOTIFY_BOOT_ARG: &str = "sysctl.net.ipv4.conf.all.arp_notify=1";
 /// How long QEMU may take to quit before it is killed.
 const STOP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
+/// UEFI firmware and its variable-store template in the QEMU runtime.
+const UEFI_CODE_FIRMWARE: &str = "edk2-x86_64-code.fd";
+const UEFI_VARS_FIRMWARE: &str = "edk2-i386-vars.fd";
+const WINDOWS_POWERSHELL: &str = r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe";
+/// Grow C: into space added at the end of the disk. A partition after C:
+/// (e.g. a recovery partition) leaves C: as is.
+const WINDOWS_EXTEND_SYSTEM_VOLUME: &str = "$ErrorActionPreference = 'Stop'; \
+    Update-HostStorageCache; \
+    $max = (Get-PartitionSupportedSize -DriveLetter C).SizeMax; \
+    if ($max -gt (Get-Partition -DriveLetter C).Size + 1MB) { Resize-Partition -DriveLetter C -Size $max }";
 
 pub struct QemuSandbox {
     id: SandboxId,
@@ -59,6 +71,8 @@ pub struct QemuSandbox {
     resources: SandboxResources,
     /// Serves the guest's startup metadata in place of Firecracker's MMDS.
     metadata_server: Option<MetadataServer>,
+    /// Hands a Windows guest its address, which Linux takes from `ip=`.
+    dhcp_server: Option<DhcpServer>,
     current_network_policy: Option<SandboxNetworkPolicy>,
     current_custom_extension_params: Option<CustomExtensionParams>,
     envd_instance: Option<EnvdInstance>,
@@ -94,6 +108,7 @@ impl QemuSandbox {
             work_dir,
             resources: SandboxResources::default(),
             metadata_server: None,
+            dhcp_server: None,
             envd_instance: None,
             current_rootfs_virtual_size: None,
         })
@@ -101,9 +116,12 @@ impl QemuSandbox {
 
     /// Start the sandbox WITHOUT waiting for envd's readiness.
     pub(crate) async fn start_nowait(&mut self) -> Result<()> {
-        self.resources
-            .prepare_tools_drive(&self.config.common.tools_drive_version)
-            .await?;
+        // Windows guests run their own disk without the tools drive.
+        if self.config.guest_os == GuestOs::Linux {
+            self.resources
+                .prepare_tools_drive(&self.config.common.tools_drive_version)
+                .await?;
+        }
         self.config.validate(ConfigManager::global_config())?;
         self.start_fresh().await
     }
@@ -111,8 +129,13 @@ impl QemuSandbox {
     async fn start_fresh(&mut self) -> Result<()> {
         let global_config = ConfigManager::global_config();
         crate::deps::ensure_qemu(global_config).await?;
-        crate::deps::ensure_qemu_kernel(global_config).await?;
-        self.boot_linux().await
+        match self.config.guest_os {
+            GuestOs::Linux => {
+                crate::deps::ensure_qemu_kernel(global_config).await?;
+                self.boot_linux().await
+            }
+            GuestOs::Windows => self.boot_windows().await,
+        }
     }
 
     async fn boot_linux(&mut self) -> Result<()> {
@@ -155,19 +178,7 @@ impl QemuSandbox {
         self.start_metadata_server(&netns).await?;
 
         // ── Custom extension hook: start-fresh (may contribute boot args) ──
-        if let Some(client) = CustomExtensionClient::global() {
-            let mut guard = CustomExtensionHookGuard::new(client, self.id);
-            let extra_boot_args = guard
-                .start_fresh(
-                    &netns.to_string_lossy(),
-                    interaction_ip,
-                    common.custom_extension_params.as_ref(),
-                    common.user_metadata.as_ref(),
-                )
-                .await?;
-            self.resources.custom_extension_hook_guard = Some(guard);
-            boot_args.extend(extra_boot_args.filter(|args| !args.trim().is_empty()));
-        }
+        boot_args.extend(self.start_custom_extension(&netns, interaction_ip).await?);
 
         let mut disks = vec![
             Disk {
@@ -197,6 +208,72 @@ impl QemuSandbox {
         self.init_envd_instance(interaction_ip);
         debug!("fresh QEMU sandbox started");
         Ok(())
+    }
+
+    async fn boot_windows(&mut self) -> Result<()> {
+        let config = self.config.clone();
+        let work_dir = self.work_dir.path().to_owned();
+
+        // ── System disk (enlarged to the requested size) and UEFI firmware ──
+        self.attach_user_rootfs().await?;
+        prepare_uefi(&config.qemu_binary, &work_dir)?;
+
+        // ── Network slot and the services the guest reaches through it ──
+        let slot = self
+            .allocate_network_slot(config.common.network_policy.clone())
+            .await?;
+        let interaction_ip = slot.host_interaction_ip;
+        let guest = slot.guest_ipv4();
+        let netns = slot.namespace_path();
+        self.start_metadata_server(&netns).await?;
+        self.dhcp_server =
+            Some(DhcpServer::start(&netns, guest).context("start QEMU guest DHCP responder")?);
+
+        // ── Custom extension hook: start-fresh ──
+        if let Some(boot_args) = self.start_custom_extension(&netns, interaction_ip).await? {
+            bail!(
+                "the custom extension returned boot arguments ({boot_args}), \
+                 but Windows guests have no kernel command line"
+            );
+        }
+
+        let args = args::windows_args(
+            config.vcpu_count,
+            config.mem_size_mib,
+            &Disk {
+                path: USER_ROOTFS_DRIVE_PATH.into(),
+                read_only: false,
+                block_device: true,
+            },
+        );
+        self.spawn_qemu(&config.qemu_binary, &args, &netns).await?;
+        self.init_envd_instance(interaction_ip);
+        debug!("fresh QEMU Windows sandbox started");
+        Ok(())
+    }
+
+    /// Deliver the custom extension's start-fresh hook; returns the boot
+    /// arguments it contributes, if any.
+    async fn start_custom_extension(
+        &mut self,
+        netns: &Path,
+        interaction_ip: std::net::Ipv4Addr,
+    ) -> Result<Option<String>> {
+        let Some(client) = CustomExtensionClient::global() else {
+            return Ok(None);
+        };
+        let common = &self.config.common;
+        let mut guard = CustomExtensionHookGuard::new(client, self.id);
+        let extra_boot_args = guard
+            .start_fresh(
+                &netns.to_string_lossy(),
+                interaction_ip,
+                common.custom_extension_params.as_ref(),
+                common.user_metadata.as_ref(),
+            )
+            .await?;
+        self.resources.custom_extension_hook_guard = Some(guard);
+        Ok(extra_boot_args.filter(|args| !args.trim().is_empty()))
     }
 
     /// Wait for the guest's envd, then initialize it.
@@ -235,7 +312,28 @@ impl QemuSandbox {
             common.default_workdir.clone(),
             common.default_user.clone(),
         )
-        .await
+        .await?;
+        if extends_windows_system_volume(self.config.guest_os, common.rootfs_virtual_size) {
+            let output = Executor::new(envd.clone())
+                .run_command(
+                    WINDOWS_POWERSHELL,
+                    &[
+                        "-NoProfile",
+                        "-NonInteractive",
+                        "-Command",
+                        WINDOWS_EXTEND_SYSTEM_VOLUME,
+                    ],
+                )
+                .await
+                .context("extend the Windows system volume")?;
+            anyhow::ensure!(
+                output.exit_code == 0,
+                "extend the Windows system volume (exit code {}): {}",
+                output.exit_code,
+                output.stderr.trim()
+            );
+        }
+        Ok(())
     }
 
     /// Stop QEMU and release every host resource. Idempotent.
@@ -246,6 +344,9 @@ impl QemuSandbox {
             envd.invalidate();
         }
         if let Some(mut server) = self.metadata_server.take() {
+            server.shutdown().await;
+        }
+        if let Some(server) = self.dhcp_server.take() {
             server.shutdown().await;
         }
         self.resources.release(STOP_TIMEOUT).await?;
@@ -357,8 +458,9 @@ impl QemuSandbox {
         if let Some(envd) = self.envd_instance.as_ref() {
             envd.invalidate();
         }
-        // The server shuts itself down when dropped.
+        // The servers shut themselves down when dropped.
         drop(self.metadata_server.take());
+        drop(self.dhcp_server.take());
         let child = self.instance.take_process();
         let resources = std::mem::take(&mut self.resources);
         if child.is_none()
@@ -467,6 +569,11 @@ impl SandboxBackend for QemuSandbox {
             .map(|slot| slot.host_interaction_ip)
     }
 
+    fn vnc_socket(&self) -> Option<PathBuf> {
+        (self.config.guest_os == GuestOs::Windows && self.resources.network_slot.is_some())
+            .then(|| self.work_dir.path().join(args::VNC_SOCKET_FILE_NAME))
+    }
+
     fn runtime_info(&self) -> SandboxRuntimeInfo {
         SandboxRuntimeInfo {
             rootfs_virtual_size: self.current_rootfs_virtual_size,
@@ -511,6 +618,35 @@ impl SandboxBackend for QemuSandbox {
     }
 }
 
+/// Link the read-only UEFI firmware into `work_dir` and give this guest a
+/// writable copy of the variable store, both from the QEMU runtime's
+/// `share/qemu`.
+fn prepare_uefi(qemu_binary: &Path, work_dir: &Path) -> Result<()> {
+    let firmware = qemu_binary
+        .parent()
+        .and_then(Path::parent)
+        .context("QEMU binary has no runtime directory")?
+        .join("share/qemu");
+    let code = firmware.join(UEFI_CODE_FIRMWARE);
+    anyhow::ensure!(
+        code.is_file(),
+        "UEFI firmware missing at {}",
+        code.display()
+    );
+    std::os::unix::fs::symlink(&code, work_dir.join(args::UEFI_CODE_FILE_NAME))
+        .context("link UEFI firmware")?;
+    let vars = firmware.join(UEFI_VARS_FIRMWARE);
+    std::fs::copy(&vars, work_dir.join(args::UEFI_VARS_FILE_NAME))
+        .with_context(|| format!("copy UEFI variable store {}", vars.display()))?;
+    Ok(())
+}
+
+/// A requested disk size may have added space after C:, which Windows does
+/// not claim by itself.
+fn extends_windows_system_volume(guest_os: GuestOs, requested_size: Option<u64>) -> bool {
+    guest_os == GuestOs::Windows && requested_size.is_some()
+}
+
 impl Drop for QemuSandbox {
     fn drop(&mut self) {
         drop(self.spawn_teardown());
@@ -527,6 +663,7 @@ mod tests {
             &crate::cfg::AppConfig::default(),
             &FreshSandboxBuildSpec {
                 backend: crate::sandbox::SandboxBackendKind::Qemu,
+                guest_os: Default::default(),
                 layers: None,
                 image_config_path: root.join("image.json"),
                 context: Default::default(),
@@ -537,6 +674,47 @@ mod tests {
         )?;
         config.common.work_base_dir = Some(root.join("work"));
         QemuSandbox::new(config, SandboxId::new(), root)
+    }
+
+    #[test]
+    fn prepare_uefi_links_code_and_copies_vars() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let runtime = root.path().join("qemu");
+        std::fs::create_dir_all(runtime.join("bin"))?;
+        std::fs::create_dir_all(runtime.join("share/qemu"))?;
+        std::fs::write(runtime.join("share/qemu").join(UEFI_CODE_FIRMWARE), b"code")?;
+        std::fs::write(runtime.join("share/qemu").join(UEFI_VARS_FIRMWARE), b"vars")?;
+        let work = root.path().join("work");
+        std::fs::create_dir(&work)?;
+        prepare_uefi(&runtime.join("bin/qemu-system-x86_64"), &work)?;
+        let code = work.join(args::UEFI_CODE_FILE_NAME);
+        assert!(code.symlink_metadata()?.file_type().is_symlink());
+        assert_eq!(std::fs::read(&code)?, b"code");
+        let vars = work.join(args::UEFI_VARS_FILE_NAME);
+        assert!(!vars.symlink_metadata()?.file_type().is_symlink());
+        // The guest writes its variables to its own copy only.
+        std::fs::write(&vars, b"changed")?;
+        assert_eq!(
+            std::fs::read(runtime.join("share/qemu").join(UEFI_VARS_FIRMWARE))?,
+            b"vars"
+        );
+
+        let empty = root.path().join("empty/bin/qemu-system-x86_64");
+        assert!(prepare_uefi(&empty, &work).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn only_enlarged_windows_disks_extend_the_system_volume() {
+        assert!(extends_windows_system_volume(
+            GuestOs::Windows,
+            Some(64 << 30)
+        ));
+        assert!(!extends_windows_system_volume(GuestOs::Windows, None));
+        assert!(!extends_windows_system_volume(
+            GuestOs::Linux,
+            Some(64 << 30)
+        ));
     }
 
     #[tokio::test]

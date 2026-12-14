@@ -136,6 +136,7 @@ mod tests {
             .build(
                 FreshSandboxBuildSpec {
                     backend: SandboxBackendKind::Qemu,
+                    guest_os: Default::default(),
                     layers: None,
                     image_config_path: root.path().join("image.json"),
                     context: Default::default(),

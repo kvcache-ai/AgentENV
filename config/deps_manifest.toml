@@ -10,6 +10,10 @@ url = "https://github.com/kvcache-ai/firecracker-next/releases/download/{version
 version = "11.1.3-patch-v1"
 url = "https://github.com/zlzGithub-0801/qemu/releases/download/v{version}/qemu-{version}-{arch}.tgz"
 
+[windows_envd]
+version = "v1"
+url = "https://github.com/zlzGithub-0801/e2b-runtime/releases/download/windows-envd-v1/windows-envd-{version}.tgz"
+
 [kernel.kvm]
 version = "vmlinux-6.18"
 url = "https://github.com/kvcache-ai/firecracker/releases/download/v1.15.1-patch-v2/{version}-{arch}"
