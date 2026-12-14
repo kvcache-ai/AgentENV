@@ -61,7 +61,9 @@ pub use network::{
     ALL_INTERNET_TRAFFIC_CIDR,
 };
 pub use process::{Executor, ProcessHandle, ProcessOpts, ProcessOutput};
-pub use qemu::QemuSandboxFactory;
+pub use qemu::{
+    prepare_disk as prepare_qemu_disk, PreparedDisk, QemuSandboxFactory, UnsupportedDisk,
+};
 pub use runtime_versions::probe_runtime_versions;
 pub(crate) use tools_image::resolve_tools_image;
 pub use ublk::{OverlaybdConfig, UblkDaemonConfig, UblkDeviceManager};
@@ -78,6 +80,7 @@ pub enum SandboxBackendKind {
 #[derive(Clone, Debug)]
 pub struct FreshSandboxBuildSpec {
     pub backend: SandboxBackendKind,
+    pub guest_os: crate::types::GuestOs,
     pub layers: Option<crate::layer::LayerChain>,
     pub image_config_path: PathBuf,
     pub context: crate::snapshot::CommandContext,

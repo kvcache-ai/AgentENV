@@ -10,7 +10,7 @@ use crate::orchestrator::SandboxState;
 use crate::sandbox::CustomExtensionParams;
 use crate::sandbox::{PausedSandboxState, SandboxBackendKind, SandboxNetworkPolicy};
 use crate::snapshot::{CommandContext, SnapshotRuntimeVersions, StartupCommand};
-use crate::types::{ImageConfigs, SandboxId, SandboxResources, TeamId, DEFAULT_TEAM_ID};
+use crate::types::{GuestOs, ImageConfigs, SandboxId, SandboxResources, TeamId, DEFAULT_TEAM_ID};
 use crate::virtualization::VirtualizationMode;
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
@@ -37,6 +37,9 @@ pub struct SandboxMetadata {
     /// Firecracker's.
     #[serde(default)]
     pub backend: SandboxBackendKind,
+    /// Guest operating system, used by clients to pick the shell.
+    #[serde(default)]
+    pub guest_os: GuestOs,
     pub id: SandboxId,
     /// Team that owns the sandbox. Records persisted before tenancy belong to
     /// the admin team, so the record version stays unchanged.
@@ -90,6 +93,7 @@ impl Default for SandboxMetadata {
     fn default() -> Self {
         Self {
             backend: SandboxBackendKind::default(),
+            guest_os: GuestOs::default(),
             id: SandboxId::new(),
             team_id: DEFAULT_TEAM_ID,
             template_builder: false,
