@@ -6,6 +6,9 @@ metadata:
     app.kubernetes.io/name: agentenv-scheduler
 spec:
   replicas: 1
+  # Without leader election, a rolling update would serve two schedulers.
+  strategy:
+    type: Recreate
   selector:
     matchLabels:
       app.kubernetes.io/name: agentenv-scheduler
