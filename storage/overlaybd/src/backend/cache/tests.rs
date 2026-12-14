@@ -1063,6 +1063,126 @@ async fn test_startup_pack_dispatches_when_background_file_slots_saturated() {
 }
 
 #[tokio::test]
+async fn test_stale_startup_pack_handle_drop_does_not_cancel_newer_task() {
+    let tmp = tempdir().unwrap();
+    let mut options = test_options(tmp.path());
+    options.block_size = 4096;
+    let backend = FileCacheBackend::with_options(options).await.unwrap();
+
+    // First submission reaches a terminal phase while handle1 stays alive.
+    let first_src = Arc::new(ControlledSource::new(vec![0u8; 16], 16));
+    let handle1 = backend
+        .submit_startup_pack(crate::backend::cache::StartupPackSubmission {
+            task_key: "shared-pack-key".to_string(),
+            pack_source: first_src,
+            pack_size: 16,
+            index_sha256: "0".repeat(64),
+            mem_virtual_size: 1 << 20,
+            layers: vec![],
+            timeout: Duration::from_secs(10),
+        })
+        .unwrap();
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(2), handle1.wait_terminal())
+            .await
+            .expect("first startup pack must reach terminal"),
+        crate::backend::cache::StartupPackPhase::Failed
+    );
+
+    // A second submission with the same key starts a fresh live task.
+    let second_src = Arc::new(ControlledSource::new(vec![0u8; 128], 64));
+    second_src.gate_block(0);
+    let handle2 = backend
+        .submit_startup_pack(crate::backend::cache::StartupPackSubmission {
+            task_key: "shared-pack-key".to_string(),
+            pack_source: second_src.clone(),
+            pack_size: 128,
+            index_sha256: "0".repeat(64),
+            mem_virtual_size: 1 << 20,
+            layers: vec![],
+            timeout: Duration::from_secs(10),
+        })
+        .unwrap();
+    second_src.wait_calls(0, 1).await;
+
+    // Dropping the stale handle from task 1 must NOT cancel or deregister task 2.
+    drop(handle1);
+    assert_eq!(
+        handle2.phase(),
+        crate::backend::cache::StartupPackPhase::Running,
+        "stale handle drop must not cancel or evict a newer live task"
+    );
+    assert!(handle2.stats().is_some());
+
+    second_src.release_block(0);
+    let final_phase = tokio::time::timeout(Duration::from_secs(2), handle2.wait_terminal())
+        .await
+        .expect("second startup pack must finish after gate release");
+    assert_eq!(
+        final_phase,
+        crate::backend::cache::StartupPackPhase::Failed,
+        "second task should fail on magic probe rather than being Canceled by stale handle1"
+    );
+    backend.shutdown_bk_downloads().await;
+}
+
+#[tokio::test]
+async fn test_shutdown_drains_inflight_startup_pack_without_deadlock() {
+    let tmp = tempdir().unwrap();
+    let mut options = test_options(tmp.path());
+    options.block_size = 4096;
+    let backend = FileCacheBackend::with_options(options).await.unwrap();
+
+    let pack_src = Arc::new(ControlledSource::new(vec![0u8; 64], 64));
+    pack_src.gate_block(0);
+    let _handle = backend
+        .submit_startup_pack(crate::backend::cache::StartupPackSubmission {
+            task_key: "shutdown-inflight-startup".to_string(),
+            pack_source: pack_src.clone(),
+            pack_size: 64,
+            index_sha256: "0".repeat(64),
+            mem_virtual_size: 1 << 20,
+            layers: vec![],
+            timeout: Duration::from_secs(30),
+        })
+        .unwrap();
+    pack_src.wait_calls(0, 1).await;
+
+    // Shutdown aborts the in-flight JoinSet startup future while its read is blocked;
+    // the RAII active guard must unwind cleanly so shutdown never deadlocks.
+    tokio::time::timeout(Duration::from_secs(2), backend.shutdown_bk_downloads())
+        .await
+        .expect("shutdown must not deadlock when an in-flight startup pack is aborted");
+}
+
+#[tokio::test]
+async fn test_startup_pack_panic_does_not_hang_shutdown() {
+    let tmp = tempdir().unwrap();
+    let mut options = test_options(tmp.path());
+    options.block_size = 4096;
+    let backend = FileCacheBackend::with_options(options).await.unwrap();
+
+    let pack_src = Arc::new(ControlledSource::new(vec![0u8; 64], 64));
+    pack_src.panic_next_read();
+    let _handle = backend
+        .submit_startup_pack(crate::backend::cache::StartupPackSubmission {
+            task_key: "panic-startup-pack".to_string(),
+            pack_source: pack_src.clone(),
+            pack_size: 64,
+            index_sha256: "0".repeat(64),
+            mem_virtual_size: 1 << 20,
+            layers: vec![],
+            timeout: Duration::from_secs(30),
+        })
+        .unwrap();
+    pack_src.wait_calls(0, 1).await;
+
+    tokio::time::timeout(Duration::from_secs(2), backend.shutdown_bk_downloads())
+        .await
+        .expect("shutdown must drain cleanly after a startup pack task panics");
+}
+
+#[tokio::test]
 async fn test_dropping_backend_clone_does_not_stop_background_downloads() {
     let tmp = tempdir().expect("create tempdir");
     let mut options = test_options(tmp.path());
