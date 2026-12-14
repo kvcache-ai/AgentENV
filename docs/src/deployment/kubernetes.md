@@ -121,6 +121,19 @@ dependency caches under `/var/lib/aenv/env/deps` remain on disk; the default
 deployment uses the image's dependency tree. `local-dev` continues to use the
 repository's `env/deps` through its `/workspace/env` mount.
 
+For private sandbox images, create the optional registry credential Secret:
+
+```bash
+kubectl -n agentenv-system create secret generic agentenv-registry-auth \
+  --from-file=config.json=/path/to/docker/config.json
+```
+
+Runtime Pods mount it read-only under `DOCKER_CONFIG=/etc/agentenv/docker`.
+The Secret uses a `config.json` key. A Kubernetes image-pull Secret with a
+`.dockerconfigjson` key needs that key remapped to `config.json` in the volume.
+Configure workload `imagePullSecrets` separately when the AgentENV images
+themselves are hosted in a private registry.
+
 The runtime DaemonSet injects scheduler-report wiring for each node Pod:
 
 - `AENV_UBLK_DAEMON_BINARY_PATH=/usr/local/bin/uvm-ublk-daemon` so the Pod uses the `uvm-ublk-daemon` binary included in the runtime image
