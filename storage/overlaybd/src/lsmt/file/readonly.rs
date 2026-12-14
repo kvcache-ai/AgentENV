@@ -1,3 +1,4 @@
+use super::format;
 use super::helper::*;
 use super::types::*;
 use anyhow::{bail, ensure, Context, Result};
@@ -25,43 +26,28 @@ pub struct LSMTReadOnlyFile {
     pub(super) layers: Vec<Arc<dyn VirtualFile>>,
     pub(super) virtual_size: u64,
     max_io_size: AtomicUsize,
+    /// Newest first, parallel to `layers`.
     pub(super) uuids: Vec<Uuid>,
     /// Header and trailer metadata of each layer, in the order of `layers`,
-    /// kept so a restack can key the premerged index cache without
-    /// reading the layers again.
-    pub(super) metadata: Vec<ReadOnlyLayerMetadata>,
+    /// available only for fully known native stacks. Used by commit and cache keying.
+    pub(super) metadata: Vec<NativeLayerMetadata>,
     file_type: LSMTFileType,
 }
 
 impl LSMTReadOnlyFile {
+    /// Open a single layer, not its parent chain. For a QCOW2 differencing
+    /// disk, inherited sectors read as zero in this view; use `open_files_ro`
+    /// with all ancestors for the complete disk.
     pub async fn open(file: Arc<dyn VirtualFile>) -> Result<Self> {
-        let file_size = file.size().await?;
+        format::open_layer(file).await
+    }
 
-        let header = verify_ht(&file, false, file_size).await?;
-
-        let trailer = verify_ht(&file, true, file_size).await?;
-
-        let mappings = load_index_and_reset_tags(
-            &file,
-            trailer.index_offset.get(),
-            trailer.index_size.get() as usize,
-        )
-        .await?;
-
-        let index = Arc::new(ReadOnlyIndex::new(mappings));
-        let uuid = parse_uuid_field(&trailer.uuid).unwrap_or_else(Uuid::nil);
-        let metadata = ReadOnlyLayerMetadata::new(file_size, &header, &trailer);
-
-        Ok(Self {
-            index: index.clone(),
-            index_view: Some(index),
-            layers: vec![file],
-            virtual_size: trailer.virtual_size.get(),
-            max_io_size: AtomicUsize::new(MAX_IO_SIZE),
-            uuids: vec![uuid],
-            metadata: vec![metadata],
-            file_type: LSMTFileType::ReadOnly,
-        })
+    fn ensure_native_source(&self) -> Result<()> {
+        ensure!(
+            self.metadata.len() == 1,
+            "commit requires a native sealed LSMT source; use flatten or merge_files_ro to export other formats"
+        );
+        Ok(())
     }
 
     pub async fn commit(&self, dest_file: Arc<dyn VirtualFile>) -> Result<()> {
@@ -69,6 +55,7 @@ impl LSMTReadOnlyFile {
             self.layers.len() <= 1,
             "not supported: commit stacked files"
         );
+        self.ensure_native_source()?;
 
         let file_size = self.layers[0].size().await?;
 
@@ -98,6 +85,7 @@ impl LSMTReadOnlyFile {
             self.layers.len() == 1,
             "commit_preserving_metadata requires a sealed single-file overlaybd layer; stacked read-only layers are not supported"
         );
+        self.ensure_native_source()?;
 
         let file_size = self.layers[0].size().await?;
         let trailer = verify_ht(&self.layers[0], true, file_size).await?;
@@ -198,7 +186,7 @@ impl LSMTReadOnlyFile {
         merged: Arc<ReadOnlyIndex>,
         virtual_size: u64,
         uuids: Vec<Uuid>,
-        metadata: Vec<ReadOnlyLayerMetadata>,
+        metadata: Vec<NativeLayerMetadata>,
         file_type: LSMTFileType,
     ) -> Self {
         Self {

@@ -1,13 +1,15 @@
+mod format;
 mod helper;
 mod readonly;
 mod readwrite;
 mod stack;
 mod types;
 
+pub(crate) use format::load_native_layer_metadata;
+pub(crate) use helper::initialize_file_rw_paths;
 pub use helper::{
     checkpoint_sparse_index, compact_to, create_mappings_from_sparse, validate_rw_header_pair_paths,
 };
-pub(crate) use helper::{initialize_file_rw_paths, load_readonly_layers_metadata};
 pub use readonly::LSMTReadOnlyFile;
 pub use readwrite::{write_sparse_upper, LSMTFile};
 pub use stack::{
@@ -18,7 +20,7 @@ pub use types::{
     CommitArgs, DataStat, LSMTFileType, LayerDescriptor, LayerInfo, PremergedIndexCachePolicy,
     RwLayout, MAX_STACK_LAYERS,
 };
-pub(crate) use types::{ReadOnlyLayerMetadata, PARALLEL_LOAD_INDEX, PREMERGED_INDEX_DIR};
+pub(crate) use types::{NativeLayerMetadata, PARALLEL_LOAD_INDEX, PREMERGED_INDEX_DIR};
 
 #[cfg(test)]
 mod tests;

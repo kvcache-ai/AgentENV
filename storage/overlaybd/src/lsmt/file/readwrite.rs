@@ -282,7 +282,7 @@ pub struct LSMTFile {
     /// empty when it is not known. It only keys the premerged index cache:
     /// `stack_files` sets it, and a stack whose lowers were passed to `open`
     /// directly restacks correctly without it but does not warm that cache.
-    pub(super) lower_metadata: Vec<ReadOnlyLayerMetadata>,
+    pub(super) lower_metadata: Vec<NativeLayerMetadata>,
     file_type: LSMTFileType,
     pub(super) group_commit_size: AtomicUsize,
     group_commit_buf: Arc<Mutex<Vec<DiskSegmentMapping>>>,
@@ -1458,7 +1458,7 @@ impl LSMTFile {
     ) -> Result<(
         Option<LayerDescriptor>,
         Vec<SegmentMapping>,
-        ReadOnlyLayerMetadata,
+        NativeLayerMetadata,
     )> {
         ensure!(
             !self.sealed.swap(true, Ordering::SeqCst),
@@ -1558,7 +1558,7 @@ impl LSMTFile {
         Ok((
             tracker.as_ref().map(AppendDigestTracker::descriptor),
             sealed_mappings,
-            ReadOnlyLayerMetadata::new(final_size, &header, &trailer),
+            NativeLayerMetadata::new(final_size, &header, &trailer),
         ))
     }
 
@@ -1615,7 +1615,7 @@ impl LSMTFile {
         &self,
         top: Arc<dyn VirtualFile>,
         mappings: Vec<SegmentMapping>,
-        top_metadata: ReadOnlyLayerMetadata,
+        top_metadata: NativeLayerMetadata,
         compacted: Option<&LSMTReadOnlyFile>,
     ) -> Result<LSMTReadOnlyFile> {
         let (lower_index, lowers, lower_uuids, lower_metadata) = match compacted {
@@ -1651,7 +1651,7 @@ impl LSMTFile {
             .iter()
             .map(|layer| layer.virtual_size)
             .find(|&size| size > 0)
-            .unwrap_or(0);
+            .unwrap_or_else(|| self.virtual_size.load(Ordering::Acquire));
         // Keep the metadata whole or not at all. Lowers passed to `open`
         // directly have none, and a partial list would leave this stack and
         // every later restack of it without a consistent cache key.

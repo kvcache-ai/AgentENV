@@ -25,6 +25,7 @@ crossbeam-channel = "0.5"
 zerocopy = { version = "0.8.36", features = ["derive"] }
 uuid = { version = "1.0", features = ["v4", "fast-rng", "serde"] }
 crc32c = "0.6"
+flate2 = "1"
 lz4-sys = "1.11"
 zstd = "0.13.3"
 serde = { version = "1.0", features = ["derive"] }
