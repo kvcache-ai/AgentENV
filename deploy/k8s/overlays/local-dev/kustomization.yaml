@@ -22,6 +22,20 @@ generatorOptions:
   disableNameSuffixHash: true
 
 patches:
+  # Local development reads dependencies from the mounted repository env/.
+  - patch: |-
+      apiVersion: apps/v1
+      kind: DaemonSet
+      metadata:
+        name: agentenv-node
+      spec:
+        template:
+          spec:
+            containers:
+              - name: agentenv
+                env:
+                  - name: AENV_DEPS_PATH
+                    value: /workspace/env/deps
   - target:
       kind: DaemonSet
       name: agentenv-node
