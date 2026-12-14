@@ -102,7 +102,7 @@ impl SnapshotManager {
             NodePins::open(meta.clone(), &config.snapshot.local_root, node_id.clone()).await?,
         );
         let mut manager = Self::from_parts(meta, repository, runtime_resolver, p2p_transport);
-        manager.regctl = Regctl::new(config.resolved_regctl_binary());
+        manager.regctl = Regctl::from_config(config);
         manager.pins = Some(pins);
         manager.node_id = node_id;
         Ok(manager)

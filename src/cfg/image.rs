@@ -53,6 +53,14 @@ pub struct ImageResolverConfig {
     /// An empty list allows every registry.
     #[config(default = [])]
     pub publish_pulled_registries: Vec<String>,
+    /// Seconds one regctl call for metadata (a manifest, an index, the
+    /// referrers) may take before it is killed and retried, and a background
+    /// image copy may go without progress.
+    #[config(default = 60u64)]
+    pub regctl_timeout_secs: u64,
+    /// Seconds one blob transfer through regctl (an image export) may take.
+    #[config(default = 1800u64)]
+    pub regctl_blob_timeout_secs: u64,
 }
 
 #[derive(Debug, Config, Clone)]
@@ -236,6 +244,14 @@ super::impl_config_default!(
 );
 
 impl ImageResolverConfig {
+    pub(crate) fn regctl_timeout(&self) -> Duration {
+        Duration::from_secs(self.regctl_timeout_secs.max(1))
+    }
+
+    pub(crate) fn regctl_blob_timeout(&self) -> Duration {
+        Duration::from_secs(self.regctl_blob_timeout_secs.max(1))
+    }
+
     fn normalize(&mut self) {
         self.default_image = self.default_image.trim().to_string();
         if self.default_image.is_empty() {
@@ -328,5 +344,17 @@ mod tests {
                 "expected error containing {expected_error:?}, got: {err}"
             );
         }
+    }
+
+    #[test]
+    fn resolver_regctl_timeouts_default_and_clamp_zero() {
+        let mut config = ImageResolverConfig::default();
+        assert_eq!(config.regctl_timeout(), Duration::from_secs(60));
+        assert_eq!(config.regctl_blob_timeout(), Duration::from_secs(1800));
+
+        config.regctl_timeout_secs = 0;
+        config.regctl_blob_timeout_secs = 0;
+        assert_eq!(config.regctl_timeout(), Duration::from_secs(1));
+        assert_eq!(config.regctl_blob_timeout(), Duration::from_secs(1));
     }
 }

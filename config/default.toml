@@ -94,6 +94,15 @@ publish_pulled_images = true
 # registry.
 publish_pulled_registries = []
 
+# Seconds one regctl metadata call (manifest, index, referrers) may take
+# before it is killed and retried, and how long a background image copy may
+# go without progress before it is killed and restarted.
+regctl_timeout_secs = 60
+
+# Seconds one regctl blob transfer (snapshot image export) may take before
+# it is killed and retried.
+regctl_blob_timeout_secs = 1800
+
 [image.cache]
 # Root for converted commits, resolution indexes, configs, and remote blocks.
 # root_dir = "$AENV_HOME/image-cache"

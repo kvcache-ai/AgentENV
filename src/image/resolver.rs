@@ -697,15 +697,24 @@ async fn discover_overlaybd_referrer(
     // OVERLAYBD_REFERRER_ARTIFACT_TYPES: `regctl artifact list` takes a single
     // `--filter-artifact-type`, which cannot express "any of these types" in
     // one call.
-    let output = oci_image::regctl_command(regctl_binary, registry_config)
-        .arg("artifact")
-        .arg("list")
-        .arg("--format")
-        .arg("body")
-        .arg(subject_ref)
-        .output()
-        .await
-        .context("spawn regctl artifact list")?;
+    let timeout = oci_image::regctl_timeout();
+    let output = oci_image::output_within(
+        oci_image::regctl_command(regctl_binary, registry_config)
+            .arg("artifact")
+            .arg("list")
+            .arg("--format")
+            .arg("body")
+            .arg(subject_ref),
+        timeout,
+    )
+    .await
+    .context("spawn regctl artifact list")?
+    .with_context(|| {
+        format!(
+            "regctl artifact list for {subject_ref} timed out after {}s",
+            timeout.as_secs()
+        )
+    })?;
 
     if !output.status.success() {
         bail!(

@@ -223,7 +223,37 @@ const REGCTL_RETRY_BASE_DELAY: Duration = Duration::from_millis(500);
 const REGCTL_RATE_LIMIT_RETRY_ATTEMPTS: u32 = 10;
 const REGCTL_RETRY_MAX_DELAY: Duration = Duration::from_secs(10);
 const OCI_LAYER_BLOB_POLL_INTERVAL: Duration = Duration::from_millis(50);
+/// How often a background image copy is checked for progress.
+const OCI_COPY_PROGRESS_INTERVAL: Duration = Duration::from_secs(1);
 const MAX_INDEX_RESOLUTION_DEPTH: usize = 4;
+
+/// Deadline of one regctl metadata call (`image.resolver.regctl_timeout_secs`).
+/// Falls back to defaults when `ConfigManager` is not globally initialized
+/// (for example in standalone CLI tools or unit tests).
+pub(crate) fn regctl_timeout() -> Duration {
+    crate::cfg::ConfigManager::try_global()
+        .map(|manager| manager.config().image.resolver.regctl_timeout())
+        .unwrap_or_else(|| crate::cfg::ImageResolverConfig::default().regctl_timeout())
+}
+
+/// Deadline of one regctl blob transfer (`image.resolver.regctl_blob_timeout_secs`).
+pub(crate) fn regctl_blob_timeout() -> Duration {
+    crate::cfg::ConfigManager::try_global()
+        .map(|manager| manager.config().image.resolver.regctl_blob_timeout())
+        .unwrap_or_else(|| crate::cfg::ImageResolverConfig::default().regctl_blob_timeout())
+}
+
+/// Runs `command` to completion within `timeout`. On timeout the child is
+/// killed (every regctl command is `kill_on_drop`) and `Ok(None)` returned.
+pub(crate) async fn output_within(
+    command: &mut Command,
+    timeout: Duration,
+) -> std::io::Result<Option<std::process::Output>> {
+    match tokio::time::timeout(timeout, command.output()).await {
+        Ok(output) => output.map(Some),
+        Err(_) => Ok(None),
+    }
+}
 /// Virtual block-device size baked into every converted overlaybd layer. The
 /// VM sees this as the rootfs device capacity; actual storage is only what the
 /// layers contain. 64 GiB comfortably covers common base images.
@@ -623,12 +653,16 @@ struct RegctlImageCopyProducer {
     registry_config: Option<PathBuf>,
     image_ref: String,
     layout_dir: PathBuf,
+    stall_timeout: Duration,
     child: Option<tokio::process::Child>,
     stdout_task: Option<JoinHandle<std::io::Result<Vec<u8>>>>,
     stderr_task: Option<JoinHandle<std::io::Result<Vec<u8>>>>,
     exit_status: Option<std::process::ExitStatus>,
     stderr: Option<String>,
     attempts_started: u32,
+    progress_bytes: u64,
+    progress_at: std::time::Instant,
+    last_progress_check: std::time::Instant,
 }
 
 #[async_trait]
@@ -756,17 +790,22 @@ impl RegctlImageCopyProducer {
         registry_config: Option<&Path>,
     ) -> ImageResult<Self> {
         ensure_regctl_binary(regctl_binary)?;
+        let now = std::time::Instant::now();
         let mut producer = Self {
             regctl_binary: regctl_binary.to_path_buf(),
             registry_config: registry_config.map(Path::to_path_buf),
             image_ref: image_ref.to_string(),
             layout_dir,
+            stall_timeout: regctl_timeout(),
             child: None,
             stdout_task: None,
             stderr_task: None,
             exit_status: None,
             stderr: None,
             attempts_started: 0,
+            progress_bytes: 0,
+            progress_at: now,
+            last_progress_check: now,
         };
         producer.spawn_child()?;
         Ok(producer)
@@ -776,6 +815,10 @@ impl RegctlImageCopyProducer {
         self.abort_pipe_tasks();
         self.exit_status = None;
         self.stderr = None;
+        let now = std::time::Instant::now();
+        self.progress_bytes = tree_bytes(&self.layout_dir);
+        self.progress_at = now;
+        self.last_progress_check = now;
         let dest = format!("ocidir://{}:latest", self.layout_dir.display());
         let mut command = regctl_command(&self.regctl_binary, self.registry_config.as_deref());
         command
@@ -788,8 +831,7 @@ impl RegctlImageCopyProducer {
                 &dest,
             ])
             .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .kill_on_drop(true);
+            .stderr(std::process::Stdio::piped());
         let mut child = command.spawn().context("spawn regctl image copy")?;
         let stdout_task = child
             .stdout
@@ -864,12 +906,56 @@ impl LayerBlobSource for RegctlImageCopyProducer {
                 )));
             }
 
+            self.kill_if_stalled();
             tokio::time::sleep(OCI_LAYER_BLOB_POLL_INTERVAL).await;
         }
     }
 }
 
+/// Total bytes of files under `dir`, or 0 if it cannot be read.
+fn tree_bytes(dir: &Path) -> u64 {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    entries
+        .flatten()
+        .map(|entry| match entry.file_type() {
+            Ok(kind) if kind.is_dir() => tree_bytes(&entry.path()),
+            Ok(_) => entry.metadata().map_or(0, |metadata| metadata.len()),
+            Err(_) => 0,
+        })
+        .sum()
+}
+
 impl RegctlImageCopyProducer {
+    /// Kills a copy that has written nothing for `stall_timeout` so the caller
+    /// can retry instead of hanging on an unresponsive registry.
+    fn kill_if_stalled(&mut self) {
+        let check_interval = OCI_COPY_PROGRESS_INTERVAL.min(self.stall_timeout);
+        let now = std::time::Instant::now();
+        if now.saturating_duration_since(self.last_progress_check) < check_interval {
+            return;
+        }
+        self.last_progress_check = now;
+        let now_bytes = tree_bytes(&self.layout_dir);
+        if now_bytes != self.progress_bytes {
+            self.progress_bytes = now_bytes;
+            self.progress_at = now;
+            return;
+        }
+        if now.saturating_duration_since(self.progress_at) < self.stall_timeout {
+            return;
+        }
+        if let Some(child) = self.child.as_mut() {
+            warn!(
+                image = %self.image_ref,
+                stalled_secs = self.stall_timeout.as_secs(),
+                "regctl image copy made no progress; killing it"
+            );
+            let _ = child.start_kill();
+        }
+        self.progress_at = now;
+    }
     async fn poll_exit(&mut self) -> Result<Option<std::process::ExitStatus>> {
         if let Some(status) = self.exit_status {
             return Ok(Some(status));
@@ -1106,29 +1192,61 @@ pub(crate) fn regctl_command(
         command.env("REGCTL_CONFIG", path);
     }
     command.env("GOMAXPROCS", REGCTL_GOMAXPROCS);
+    // A request that gives up (or times out) must not leave regctl running.
+    command.kill_on_drop(true);
     command
 }
 
-/// Run a regctl invocation, retrying failures with exponential backoff to
-/// absorb transient registry errors.
+/// Run a regctl invocation bounded by `image.resolver.regctl_timeout_secs`,
+/// retrying failures and timeouts with exponential backoff.
 pub(crate) async fn run_regctl(
     regctl_binary: &Path,
     args: &[&str],
     registry_config: Option<&Path>,
 ) -> ImageResult<std::process::Output> {
+    run_regctl_with_timeout(regctl_binary, args, registry_config, regctl_timeout()).await
+}
+
+/// Run a regctl invocation with an explicit per-attempt `timeout`, retrying
+/// failures and timeouts with exponential backoff.
+pub(crate) async fn run_regctl_with_timeout(
+    regctl_binary: &Path,
+    args: &[&str],
+    registry_config: Option<&Path>,
+    timeout: Duration,
+) -> ImageResult<std::process::Output> {
+    run_regctl_inner(
+        regctl_binary,
+        args,
+        registry_config,
+        timeout,
+        regctl_retry_delay,
+    )
+    .await
+}
+
+async fn run_regctl_inner(
+    regctl_binary: &Path,
+    args: &[&str],
+    registry_config: Option<&Path>,
+    timeout: Duration,
+    retry_delay: impl Fn(u32, &str) -> Option<Duration>,
+) -> ImageResult<std::process::Output> {
     ensure_regctl_binary(regctl_binary)?;
     let mut attempt = 0;
     loop {
         attempt += 1;
-        let output = regctl_command(regctl_binary, registry_config)
-            .args(args)
-            .output()
-            .await
-            .context("spawn regctl")?;
-        if output.status.success() {
-            return Ok(output);
-        }
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        let output = output_within(
+            regctl_command(regctl_binary, registry_config).args(args),
+            timeout,
+        )
+        .await
+        .context("spawn regctl")?;
+        let stderr = match output {
+            Some(output) if output.status.success() => return Ok(output),
+            Some(output) => String::from_utf8_lossy(&output.stderr).trim().to_string(),
+            None => format!("timed out after {}s", timeout.as_secs()),
+        };
         // A 404 is not transient: the manifest/blob/image simply does not
         // exist. Fail fast with a typed error so the API layer can return a
         // 4xx instead of a 5xx, and skip the retry/backoff budget.
@@ -1140,7 +1258,7 @@ pub(crate) async fn run_regctl(
                 ),
             });
         }
-        let Some(delay) = regctl_retry_delay(attempt, &stderr) else {
+        let Some(delay) = retry_delay(attempt, &stderr) else {
             return Err(ImageError::Other(anyhow!(
                 "regctl {} failed after {attempt} attempts: {stderr}",
                 args.join(" ")
@@ -1735,7 +1853,7 @@ async fn cached_standard_oci_lowers(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[tokio::test]
@@ -1877,26 +1995,126 @@ mod tests {
             .unwrap()
     }
 
-    #[tokio::test(start_paused = true)]
+    // Real clock + zero backoff sleep: `start_paused = true` would auto-advance
+    // `output_within`'s timeout while the fake `regctl` subprocess is running.
+    #[tokio::test]
     async fn run_regctl_outlasts_a_rate_limit_longer_than_the_default_budget() {
         let dir = tempfile::tempdir().unwrap();
         let (binary, calls) = flaky_regctl(dir.path(), 7, RATE_LIMITED);
-        let output = run_regctl(&binary, &["manifest", "get", "ghcr.io/x/y:z"], None)
-            .await
-            .unwrap();
+        let output = run_regctl_inner(
+            &binary,
+            &["manifest", "get", "ghcr.io/x/y:z"],
+            None,
+            regctl_timeout(),
+            |attempt, stderr| regctl_retry_delay(attempt, stderr).map(|_| Duration::ZERO),
+        )
+        .await
+        .unwrap();
         assert_eq!(output.stdout, b"ok\n");
         assert_eq!(call_count(&calls), 8);
     }
 
-    #[tokio::test(start_paused = true)]
+    #[tokio::test]
     async fn run_regctl_keeps_the_default_budget_for_other_failures() {
         let dir = tempfile::tempdir().unwrap();
         let (binary, calls) = flaky_regctl(dir.path(), u32::MAX, "dial tcp: i/o timeout");
-        let error = run_regctl(&binary, &["manifest", "get", "ghcr.io/x/y:z"], None)
-            .await
-            .unwrap_err();
+        let error = run_regctl_inner(
+            &binary,
+            &["manifest", "get", "ghcr.io/x/y:z"],
+            None,
+            regctl_timeout(),
+            |attempt, stderr| regctl_retry_delay(attempt, stderr).map(|_| Duration::ZERO),
+        )
+        .await
+        .unwrap_err();
         assert!(error.to_string().contains("after 5 attempts"), "{error}");
         assert_eq!(call_count(&calls), 5);
+    }
+
+    pub(crate) fn write_fake_script(dir: &Path, body: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let path = dir.join("regctl");
+        std::fs::write(&path, body).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    }
+
+    pub(crate) fn assert_pid_reaped(pid_file: &Path) {
+        let pid = std::fs::read_to_string(pid_file).unwrap().trim().to_owned();
+        let gone = (0..100).any(|_| {
+            let state = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok();
+            if state.as_deref().is_none_or(|stat| stat.contains(") Z ")) {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+            false
+        });
+        assert!(gone, "regctl {pid} still runs after its deadline");
+    }
+
+    #[tokio::test]
+    async fn hung_regctl_is_killed_at_deadline_and_retried() {
+        let temp = tempfile::tempdir().unwrap();
+        let count_file = temp.path().join("count");
+        let pid_file = temp.path().join("pid");
+        let regctl = write_fake_script(
+            temp.path(),
+            &format!(
+                "#!/bin/sh\nc=$(cat {c} 2>/dev/null || echo 0); c=$((c + 1)); echo $c > {c}\nif [ \"$c\" -eq 1 ]; then echo $$ > {p}; exec sleep 30; fi\necho ok\n",
+                c = count_file.display(),
+                p = pid_file.display(),
+            ),
+        );
+        let started = std::time::Instant::now();
+        let output = run_regctl_inner(
+            &regctl,
+            &["manifest", "get", "x"],
+            None,
+            Duration::from_millis(250),
+            |attempt, stderr| regctl_retry_delay(attempt, stderr).map(|_| Duration::ZERO),
+        )
+        .await
+        .expect("second attempt should succeed after first hangs");
+        assert!(started.elapsed() < Duration::from_secs(5));
+        assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "ok");
+        assert_eq!(call_count(&count_file), 2);
+        assert_pid_reaped(&pid_file);
+    }
+
+    #[tokio::test]
+    async fn stalled_image_copy_is_killed_and_retried() {
+        let temp = tempfile::tempdir().unwrap();
+        let layout_dir = temp.path().join("layout");
+        std::fs::create_dir_all(&layout_dir).unwrap();
+        let count_file = temp.path().join("count");
+        let payload = b"hello-layer-bytes";
+        let hex = digest::sha256_hex(payload);
+        let regctl = write_fake_script(
+            temp.path(),
+            &format!(
+                "#!/bin/sh\nc=$(cat {c} 2>/dev/null || echo 0); c=$((c + 1)); echo $c > {c}\n[ \"$c\" -eq 1 ] && exec sleep 30\nmkdir -p {l}/blobs/sha256\nprintf '%s' 'hello-layer-bytes' > {l}/blobs/sha256/{h}\n",
+                c = count_file.display(),
+                l = layout_dir.display(),
+                h = hex,
+            ),
+        );
+        let mut producer =
+            RegctlImageCopyProducer::start(&regctl, "example.com/repo:tag", layout_dir, None)
+                .await
+                .unwrap();
+        producer.stall_timeout = Duration::from_millis(250);
+        let layer = OciLayerDescriptor {
+            media_type: "application/vnd.oci.image.layer.v1.tar".to_string(),
+            digest: format!("sha256:{hex}"),
+            size: payload.len() as u64,
+            annotations: std::collections::BTreeMap::new(),
+        };
+        let path = producer
+            .wait_layer_blob(0, &layer)
+            .await
+            .expect("stalled copy should be killed and retried");
+        assert_eq!(std::fs::read(&path).unwrap(), payload);
+        assert_eq!(call_count(&count_file), 2);
     }
 
     #[test]
