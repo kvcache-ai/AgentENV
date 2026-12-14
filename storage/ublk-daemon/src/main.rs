@@ -293,9 +293,6 @@ fn main() -> Result<()> {
 
     rt.block_on(async {
         let (metrics_shutdown_tx, metrics_shutdown_rx) = tokio::sync::watch::channel(false);
-        metrics_server::spawn(&cli.metrics_listen_addr, metrics_shutdown_rx)
-            .await
-            .context("start ublk daemon metrics server")?;
 
         // Spawn the process-wide slow-I/O scanner on this (the daemon's
         // main) runtime, which outlives the per-queue worker runtimes.
@@ -408,6 +405,16 @@ fn main() -> Result<()> {
             tracing::info!(update_size_supported, "enabling overlaybd warm pool");
             server.enable_pool(pool_config, features);
         }
+
+        // Start the metrics server after the device maps exist, so scrapes can
+        // render the per-device upper metrics from them.
+        metrics_server::spawn(
+            &cli.metrics_listen_addr,
+            metrics_shutdown_rx,
+            server.metrics_extra(),
+        )
+        .await
+        .context("start ublk daemon metrics server")?;
 
         // Open a pidfd for the parent process. When the parent process
         // exits the fd becomes readable, allowing us to shut down

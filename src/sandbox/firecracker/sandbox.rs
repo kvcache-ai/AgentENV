@@ -113,6 +113,40 @@ fn ops_bucket(
     Ok(Some(Box::new(ops)))
 }
 
+/// Effective cap on the bytes a sandbox may write into its rootfs upper: the
+/// sandbox's own value when the create request set one, else the node default
+/// (`machine.disk.default_upper_write_mib`). `None` leaves writes unbounded.
+fn effective_rootfs_upper_write_limit(common: &FirecrackerCommonConfig) -> Result<Option<u64>> {
+    if let Some(mib) = common.rootfs_upper_write_mib {
+        return mib
+            .checked_mul(1024 * 1024)
+            .context("rootfs upper write limit overflows bytes")
+            .map(Some);
+    }
+    ConfigManager::global_config()
+        .machine
+        .disk
+        .default_upper_write_bytes()
+}
+
+/// Reject a snapshot whose recorded upper write consumption already exceeds
+/// the effective limit instead of arming a budget that can never admit a
+/// write. A rejected snapshot is a configuration error the caller can report;
+/// arming it would boot a sandbox whose every write fails with ENOSPC.
+fn validate_rootfs_upper_write_budget(
+    prior_consumed: Option<u64>,
+    limit: Option<u64>,
+) -> Result<()> {
+    if let (Some(consumed), Some(limit)) = (prior_consumed, limit) {
+        anyhow::ensure!(
+            consumed <= limit,
+            "snapshot rootfs upper write consumed {consumed} bytes exceeds the \
+             effective limit {limit} bytes"
+        );
+    }
+    Ok(())
+}
+
 /// Build the limiter attached to the user rootfs drive at fresh boot (pre-boot
 /// `PUT /drives`). Returns `None` when limiting is disabled or no dimension is
 /// configured, in which case the drive is added with no limiter.
@@ -722,6 +756,9 @@ impl FirecrackerSandbox {
             .collect::<Vec<_>>();
         common.rootfs_image_config = Some(rootfs);
         common.rootfs_virtual_size = Some(manifest.rootfs.virtual_size);
+        // The capture sealed the consumed upper writes into a layer; resume
+        // restores them into the fresh upper it creates.
+        common.rootfs_upper_write_consumed = manifest.rootfs.upper_write_consumed;
         common.extra_drives = manifest.extra_drives();
         common.extra_drives.extend(volume_drives);
         common.physical_extra_drive_count = manifest.physical_extra_drive_count;
@@ -900,6 +937,11 @@ impl FirecrackerSandbox {
         );
         snapshot_config.common.envd_access_token = launch_config.envd_access_token.clone();
         snapshot_config.common.network_policy = launch_config.network.clone();
+        // The request's value is authoritative: a limit set on this launch
+        // applies to this child, and an omitted one means the node default
+        // (per the create API contract), never the cap the source snapshot's
+        // own sandbox happened to run with.
+        snapshot_config.common.rootfs_upper_write_mib = launch_config.rootfs_upper_write_mib;
 
         // Launch-provided custom config overrides the value persisted in the
         // source snapshot; otherwise inherit the snapshot's.
@@ -1857,6 +1899,8 @@ impl FirecrackerSandbox {
             config.common.rootfs_virtual_size,
             None,
             config.common.rootfs_allow_shrink,
+            None,
+            effective_rootfs_upper_write_limit(&config.common)?,
         )
         .await?;
 
@@ -1990,6 +2034,8 @@ impl FirecrackerSandbox {
             Some(rootfs_virtual_size),
             Some(rootfs_virtual_size),
             false,
+            config.common.rootfs_upper_write_consumed,
+            effective_rootfs_upper_write_limit(&config.common)?,
         )
         .await?;
 
@@ -2391,7 +2437,10 @@ impl FirecrackerSandbox {
         requested_virtual_size: Option<u64>,
         known_source_virtual_size: Option<u64>,
         allow_shrink: bool,
+        prior_upper_write_consumed: Option<u64>,
+        upper_write_limit: Option<u64>,
     ) -> Result<()> {
+        validate_rootfs_upper_write_budget(prior_upper_write_consumed, upper_write_limit)?;
         let global_cfg_path = ConfigManager::global_config()
             .ublk
             .overlaybd
@@ -2412,6 +2461,8 @@ impl FirecrackerSandbox {
                 requested_virtual_size,
                 known_source_virtual_size,
                 allow_shrink,
+                prior_upper_write_consumed,
+                upper_write_limit,
             },
             layers,
             &rootfs_image_config.image_config_path,
@@ -3000,6 +3051,45 @@ impl LaunchMode {
 mod tests {
     use super::*;
     use crate::cfg::ToolsConfig;
+
+    #[test]
+    fn effective_rootfs_upper_write_limit_prefers_sandbox_value() {
+        let mut common = FirecrackerCommonConfig::new(
+            PathBuf::from("firecracker"),
+            "0.1.0".to_string(),
+            FirecrackerRuntimePolicy {
+                socket_timeout: std::time::Duration::from_secs(1),
+                socket_poll_interval: std::time::Duration::from_millis(1),
+                envd_timeout: std::time::Duration::from_secs(1),
+                envd_poll_interval: std::time::Duration::from_millis(1),
+            },
+        );
+        common.rootfs_upper_write_mib = Some(20);
+        assert_eq!(
+            effective_rootfs_upper_write_limit(&common).expect("explicit limit"),
+            Some(20 * 1024 * 1024)
+        );
+
+        // No per-sandbox value and the bundled node default is 0: unbounded.
+        common.rootfs_upper_write_mib = None;
+        assert_eq!(
+            effective_rootfs_upper_write_limit(&common).expect("no limit"),
+            None
+        );
+    }
+
+    #[test]
+    fn rootfs_upper_write_budget_rejects_consumed_above_the_limit() {
+        validate_rootfs_upper_write_budget(Some(8), Some(8)).expect("equal is allowed");
+        validate_rootfs_upper_write_budget(Some(8), None).expect("unbounded accepts any total");
+        validate_rootfs_upper_write_budget(None, Some(8)).expect("fresh upper has no total");
+        let err = validate_rootfs_upper_write_budget(Some(9), Some(8)).unwrap_err();
+        assert!(
+            err.to_string().contains("exceeds the effective limit"),
+            "{err:#}"
+        );
+    }
+
     use crate::sandbox::{SandboxAccessTokenGenerator, SandboxExecutor};
     use crate::snapshot::{SnapshotManifest, SnapshotRecord};
     use std::collections::HashMap;
@@ -3842,6 +3932,7 @@ mod tests {
             custom_extension_params: None,
             user_metadata: None,
             envd_access_token: None,
+            rootfs_upper_write_mib: None,
         };
 
         let snapshot_config =
@@ -3855,6 +3946,34 @@ mod tests {
         assert_eq!(env_vars.get("FROM_SNAPSHOT"), Some(&"true".to_string()));
         assert_eq!(env_vars.get("FROM_LAUNCH"), Some(&"true".to_string()));
         assert_eq!(env_vars.get("SHARED_KEY"), Some(&"launch".to_string()));
+        Ok(())
+    }
+
+    #[test]
+    fn snapshot_launch_uses_only_the_request_upper_write_limit() -> Result<()> {
+        let record = SnapshotRecord::mock_ready(SnapshotManifest::mock());
+        let snapshot = crate::snapshot::SnapshotHandle::record_from_test_manifest(record, &[]);
+
+        // A request limit applies to this launch.
+        let launch_config = SandboxLaunchConfig {
+            sandbox_id: SandboxId::new(),
+            snapshot_id: "tpl-test".to_string(),
+            rootfs_upper_write_mib: Some(10),
+            ..SandboxLaunchConfig::default()
+        };
+        let snapshot_config =
+            FirecrackerSandbox::snapshot_config_for_launch(&snapshot, &launch_config)?;
+        assert_eq!(snapshot_config.common.rootfs_upper_write_mib, Some(10));
+
+        // Omitting it means the node default, not anything the snapshot's own
+        // sandbox may have been capped at.
+        let launch_config = SandboxLaunchConfig {
+            rootfs_upper_write_mib: None,
+            ..launch_config
+        };
+        let snapshot_config =
+            FirecrackerSandbox::snapshot_config_for_launch(&snapshot, &launch_config)?;
+        assert_eq!(snapshot_config.common.rootfs_upper_write_mib, None);
         Ok(())
     }
 

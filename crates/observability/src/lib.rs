@@ -1,5 +1,5 @@
 use std::future::Future;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use axum::http::{header::CONTENT_TYPE, StatusCode};
@@ -134,10 +134,92 @@ pub async fn serve_metrics(
     listener: tokio::net::TcpListener,
     shutdown: impl Future<Output = ()> + Send + 'static,
 ) -> std::io::Result<()> {
+    serve_metrics_with_extra(listener, shutdown, None).await
+}
+
+/// Serve `/metrics`, prepending the text `extra` produces on every scrape.
+///
+/// `extra` renders state the recorder cannot see by itself, such as per-device
+/// gauges owned by a device manager. Rendering at scrape time keeps the output
+/// limited to live objects instead of leaving stale series behind.
+///
+/// The callback runs inline on the request future, so it must be nonblocking
+/// and bounded: walk in-memory maps, never wait on I/O, and do not hold locks
+/// or guards across awaits. Keep it to one line per live object; a scrape must
+/// not take longer as historical (dead) objects accumulate. Its output must be
+/// Prometheus exposition text, one complete line per sample. A missing final
+/// newline is added before the recorder output so the two documents cannot
+/// merge into an unparsable line.
+pub async fn serve_metrics_with_extra(
+    listener: tokio::net::TcpListener,
+    shutdown: impl Future<Output = ()> + Send + 'static,
+    extra: Option<Arc<dyn Fn() -> String + Send + Sync>>,
+) -> std::io::Result<()> {
     axum::serve(
         listener,
-        Router::new().route("/metrics", get(metrics_handler)),
+        Router::new().route(
+            "/metrics",
+            get(move || {
+                let extra = extra.clone();
+                async move {
+                    match render_metrics() {
+                        Some(body) => {
+                            let extra = extra.as_ref().map(|extra| extra()).unwrap_or_default();
+                            (
+                                [(CONTENT_TYPE, TEXT_CONTENT_TYPE)],
+                                prepend_extra(extra, body),
+                            )
+                                .into_response()
+                        }
+                        None => (
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            "prometheus recorder is not initialized",
+                        )
+                            .into_response(),
+                    }
+                }
+            }),
+        ),
     )
     .with_graceful_shutdown(shutdown)
     .await
+}
+
+/// Join the extra producer's output with the recorder body, keeping them on
+/// separate lines even when the producer omits its final newline.
+fn prepend_extra(mut extra: String, body: String) -> String {
+    if !extra.is_empty() && !extra.ends_with('\n') {
+        extra.push('\n');
+    }
+    extra.push_str(&body);
+    extra
+}
+
+#[cfg(test)]
+mod tests {
+    use super::prepend_extra;
+
+    #[test]
+    fn extra_without_trailing_newline_does_not_merge_with_recorder_output() {
+        assert_eq!(
+            prepend_extra("agentenv_x 1".to_string(), "other 2\n".to_string()),
+            "agentenv_x 1\nother 2\n"
+        );
+    }
+
+    #[test]
+    fn empty_extra_leaves_the_recorder_output_unchanged() {
+        assert_eq!(
+            prepend_extra(String::new(), "other 2\n".to_string()),
+            "other 2\n"
+        );
+    }
+
+    #[test]
+    fn extra_with_trailing_newline_is_kept_verbatim() {
+        assert_eq!(
+            prepend_extra("agentenv_x 1\n".to_string(), "other 2\n".to_string()),
+            "agentenv_x 1\nother 2\n"
+        );
+    }
 }

@@ -390,6 +390,7 @@ async fn persistent_snapshot_lifecycle_preserves_original_pause_resume_state() -
             custom_extension_params: None,
             user_metadata: None,
             envd_access_token: None,
+            rootfs_upper_write_mib: None,
         };
         let mut child = FirecrackerSandbox::from_snapshot(runnable, &launch_config, None)?;
         child.start().await?;
@@ -793,6 +794,7 @@ async fn randomized_snapshot_lifecycle_operations_preserve_artifact_ownership() 
                         custom_extension_params: None,
                         user_metadata: None,
                         envd_access_token: None,
+                        rootfs_upper_write_mib: None,
                     };
                     let mut sandbox =
                         FirecrackerSandbox::from_snapshot(&runnable, &launch_config, None)?;

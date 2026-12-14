@@ -509,6 +509,7 @@ where
                 backend: manifest.backend.clone(),
                 memory_virtual_size: manifest.memory.virtual_size,
                 rootfs_virtual_size: manifest.rootfs.virtual_size,
+                rootfs_upper_write_consumed: manifest.rootfs.upper_write_consumed,
                 volume_drive_slots: manifest.volume_drive_slots,
                 physical_extra_drive_count: manifest.physical_extra_drive_count,
                 rootfs_layers,
