@@ -2188,7 +2188,10 @@ mod tests {
         State(state): State<ReadTestState>,
         headers: HttpHeaderMap,
     ) -> Response<Body> {
-        assert!(!headers.contains_key(AUTHORIZATION_RAW));
+        assert!(
+            !headers.contains_key(AUTHORIZATION_RAW),
+            "registry credentials must not be sent to the blob download URL"
+        );
         let (start, end) = parse_request_range(&headers).expect("range header");
         let len = state.blob.len() as u64;
         let start = start.min(len.saturating_sub(1));
@@ -2561,12 +2564,12 @@ mod tests {
 
         let lookups = Arc::new(AtomicUsize::new(0));
         let seen = lookups.clone();
-        // A redirect with a relative `Location`. No request can be built from it.
+        // An unsupported URL scheme cannot be requested, even after resolution.
         let registry = Router::new().route("/v2/", get(|| async { "" })).route(
             "/v2/test/blobs/digest",
             get(move || {
                 seen.fetch_add(1, Ordering::Relaxed);
-                async { Redirect::temporary("/blob") }
+                async { Redirect::temporary("ftp://registry.test/blob") }
             }),
         );
         let (base, server) = spawn_server(registry).await;
@@ -2930,14 +2933,23 @@ mod tests {
                 get(|state, headers| async {
                     let mut response = handle_read_blob(state, headers).await;
                     if response.status().is_redirection() {
-                        response
-                            .headers_mut()
-                            .insert(LOCATION, "/data".parse().expect("relative location"));
+                        response.headers_mut().insert(
+                            LOCATION,
+                            "/data?signature=test%2Bsignature%2Fvalue%3D"
+                                .parse()
+                                .expect("relative location"),
+                        );
                     }
                     response
                 }),
             )
-            .route("/data", get(handle_read_data))
+            .route(
+                "/data",
+                get(|state, uri: axum::http::Uri, headers| async move {
+                    assert_eq!(uri.query(), Some("signature=test%2Bsignature%2Fvalue%3D"));
+                    handle_read_data(state, headers).await
+                }),
+            )
             .route("/token", get(handle_token))
             .with_state(read_state.clone());
         let (source_base, source_handle) = spawn_server(source_app).await;
