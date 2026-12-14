@@ -1274,8 +1274,7 @@ impl FirecrackerSandbox {
             .create_state_only_snapshot(vm_state_path)
             .await?;
         let dirty_ranges = fc_instance.get_dirty_memory_ranges().await?;
-        let memory_size = u64::try_from(dirty_ranges.memory_size)
-            .context("dirty memory size must be non-negative")?;
+        let memory_size = dirty_ranges.memory_size;
         Ok((firecracker_pid, dirty_ranges, memory_size))
     }
 

@@ -1207,6 +1207,7 @@ async fn create_sandbox_from_image_uses_fresh_launch_metadata() -> Result<()> {
                 image_ref: "ubuntu:24.04".to_string(),
                 build_spec: Box::new(crate::sandbox::FreshSandboxBuildSpec {
                     backend: Default::default(),
+                    guest_os: Default::default(),
                     layers: Some(Default::default()),
                     image_config_path: PathBuf::from("/tmp/ubuntu-image.json"),
                     context: Default::default(),
@@ -1296,6 +1297,32 @@ async fn pause_uses_runtime_config_when_source_config_was_evicted() -> Result<()
     orchestrator.delete_sandbox(created.id).await?;
     image_cache.maintain().await.expect("run gc after delete");
     assert!(!commit_file.exists());
+    Ok(())
+}
+
+#[tokio::test]
+async fn vnc_socket_reports_backend_console() -> Result<()> {
+    setup();
+    let behavior = Arc::new(MockBehavior::new());
+    let orchestrator =
+        make_orchestrator_with_factory(MockBackendFactory::with_behavior(Arc::clone(&behavior)))
+            .await;
+    let created = orchestrator
+        .create_sandbox(create_request(Some(60), &[]))
+        .await?;
+    assert!(orchestrator.vnc_socket(created.id).await?.is_none());
+
+    behavior.set_vnc_socket(PathBuf::from("/run/vnc.socket"));
+    assert_eq!(
+        orchestrator.vnc_socket(created.id).await?,
+        Some(PathBuf::from("/run/vnc.socket"))
+    );
+
+    let missing = SandboxId::new();
+    assert!(matches!(
+        orchestrator.vnc_socket(missing).await,
+        Err(OrchestratorError::SandboxNotFound(id)) if id == missing
+    ));
     Ok(())
 }
 
@@ -6882,6 +6909,7 @@ fn qemu_create_request(
             image_ref: "ubuntu:24.04".into(),
             build_spec: Box::new(crate::sandbox::FreshSandboxBuildSpec {
                 backend: crate::sandbox::SandboxBackendKind::Qemu,
+                guest_os: Default::default(),
                 layers: Some(Default::default()),
                 image_config_path: "/tmp/qemu-test-image.json".into(),
                 context: Default::default(),
