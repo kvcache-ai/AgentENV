@@ -27,6 +27,13 @@ spec:
           args:
             - -config
             - /config/scheduler.json
+          env:
+            - name: SCHEDULER_REDIS_ADDR
+              valueFrom:
+                secretKeyRef:
+                  name: agentenv-scheduler-redis
+                  key: redis_addr
+                  optional: true
           ports:
             - name: grpc
               containerPort: 9090

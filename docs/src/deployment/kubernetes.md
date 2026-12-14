@@ -190,9 +190,14 @@ kubectl -n agentenv-system rollout restart deployment/agentenv-scheduler deploym
 
 The scheduler watches EndpointSlices for the headless `agentenv-nodes` Service and watches Pods for optional label-based discovery policy. It schedules only serving, non-terminating DaemonSet Pods. Pods matching `scheduler.discovery.kubernetes.no_schedule_pod_selector` stay discoverable as lingering/no-schedule nodes, while Pods matching `scheduler.discovery.kubernetes.ignore_pod_selector` are excluded. Both IPv4 and IPv6 endpoint addresses are supported.
 
-> Sandbox bindings remain in-memory, so the scheduler should run as a single replica. Bindings are lost on restart.
+> By default, sandbox bindings remain in-memory, so the scheduler should run as a single replica. Bindings are lost on restart.
 
 The single-replica Scheduler uses `Recreate` updates to prevent two independent
 schedulers from serving during a rollout. Updates briefly interrupt Scheduler
 requests. The `ha` overlay retains its own rolling update strategy for
 leader-elected replicas.
+
+To preserve bindings in Redis, create `Secret/agentenv-scheduler-redis`
+with a `redis_addr` key containing a Redis address or URL. The reference is
+optional; without it, the Scheduler uses its configured binding store.
+The `ha` overlay also accepts this Secret.
