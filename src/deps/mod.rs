@@ -36,6 +36,7 @@ const DOWNLOAD_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_sec
 struct SetupDependencyManifest {
     firecracker: ManifestVirtualizationDownloads,
     qemu: ManifestDownload,
+    windows_envd: ManifestDownload,
     kernel: ManifestVirtualizationDownloads,
     tools: ManifestTools,
     overlaybd: OverlaybdDependencyConfig,
@@ -128,10 +129,10 @@ pub async fn ensure(config: &AppConfig, deps_path: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Files a QEMU runtime needs, relative to its root.
-const QEMU_RUNTIME_FILES: [(&str, bool); 6] = [
+/// Files a QEMU runtime needs, relative to its root: the emulator and the
+/// BIOS, UEFI and direct-kernel boot firmware it loads from `share/qemu`.
+const QEMU_RUNTIME_FILES: [(&str, bool); 5] = [
     ("bin/qemu-system-x86_64", true),
-    ("bin/qemu-img", true),
     ("share/qemu/bios-256k.bin", false),
     ("share/qemu/linuxboot_dma.bin", false),
     ("share/qemu/edk2-x86_64-code.fd", false),
@@ -225,6 +226,119 @@ pub(crate) async fn ensure_qemu_kernel(config: &AppConfig) -> Result<()> {
         &[("version", &manifest.version), ("arch", &detect_arch()?)],
     );
     download_file(&url, &path).await
+}
+
+/// Version of the windows-envd that QEMU bakes into Windows disks.
+pub(crate) fn windows_envd_version() -> &'static str {
+    &bundled_manifest().windows_envd.version
+}
+
+/// windows-envd and the offline tools that install it into a Windows disk.
+pub(crate) struct WindowsEnvd {
+    pub(crate) exe: PathBuf,
+    /// Directory of `aenv-ntfs-install`, `aenv-reg-set`, `hivexsh`,
+    /// `ntfscat` and `ntfsls`.
+    pub(crate) tools: PathBuf,
+}
+
+const WINDOWS_ENVD_EXE: &str = "envd.exe";
+const WINDOWS_BAKE_TOOLS_DIR: &str = "bake-tools";
+const WINDOWS_BAKE_TOOLS: [&str; 5] = [
+    "aenv-ntfs-install",
+    "aenv-reg-set",
+    "hivexsh",
+    "ntfscat",
+    "ntfsls",
+];
+
+/// Provision windows-envd and its bake tools on first use, at
+/// `deps/windows-envd/<version>`.
+pub(crate) async fn ensure_windows_envd(config: &AppConfig) -> Result<WindowsEnvd> {
+    static INSTALL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let guard = INSTALL.lock().await;
+    let manifest = &bundled_manifest().windows_envd;
+    let root = config
+        .deps_path
+        .join("windows-envd")
+        .join(&manifest.version);
+    if validate_windows_envd(&root).is_err() {
+        let parent = root
+            .parent()
+            .context("windows-envd directory has no parent")?;
+        std::fs::create_dir_all(parent)?;
+        let download = tempfile::Builder::new()
+            .prefix(".windows-envd-")
+            .tempdir_in(parent)
+            .context("create windows-envd staging directory")?;
+        let archive = download.path().join("windows-envd.tgz");
+        let url = resolve_url(&manifest.url, &[("version", &manifest.version)]);
+        download_file(&url, &archive).await?;
+        let root = root.clone();
+        let url = url.clone();
+        // Keep the lock and the downloaded archive until the install finishes,
+        // even if this future is cancelled, so another caller cannot race the
+        // replacement of `root`.
+        tokio::task::spawn_blocking(move || {
+            let _guard = guard;
+            install_windows_envd(&archive, &root)
+                .with_context(|| format!("install windows-envd from {url}"))?;
+            drop(download);
+            Ok::<_, anyhow::Error>(())
+        })
+        .await??;
+    }
+    Ok(WindowsEnvd {
+        exe: root.join(WINDOWS_ENVD_EXE),
+        tools: root.join(WINDOWS_BAKE_TOOLS_DIR),
+    })
+}
+
+/// Unpack `archive` beside `root`, then replace `root`, which may hold an
+/// incomplete earlier install.
+fn install_windows_envd(archive: &Path, root: &Path) -> Result<()> {
+    let parent = root
+        .parent()
+        .context("windows-envd directory has no parent")?;
+    std::fs::create_dir_all(parent)?;
+    let staging = tempfile::Builder::new()
+        .prefix(".windows-envd-")
+        .tempdir_in(parent)?;
+    let unpacked = staging.path().join("windows-envd");
+    tar::Archive::new(flate2::read::GzDecoder::new(std::fs::File::open(archive)?))
+        .unpack(&unpacked)
+        .with_context(|| format!("unpack {}", archive.display()))?;
+    validate_windows_envd(&unpacked)?;
+    if root.exists() {
+        std::fs::remove_dir_all(root)
+            .with_context(|| format!("remove incomplete {}", root.display()))?;
+    }
+    std::fs::rename(&unpacked, root)
+        .with_context(|| format!("install windows-envd at {}", root.display()))?;
+    info!(path = %root.display(), "windows-envd installed");
+    Ok(())
+}
+
+fn validate_windows_envd(root: &Path) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let exe = root.join(WINDOWS_ENVD_EXE);
+    anyhow::ensure!(
+        file_exists_nonempty(&exe),
+        "windows-envd is missing: {}",
+        exe.display()
+    );
+    for tool in WINDOWS_BAKE_TOOLS {
+        let path = root.join(WINDOWS_BAKE_TOOLS_DIR).join(tool);
+        let usable = std::fs::metadata(&path).is_ok_and(|metadata| {
+            metadata.is_file() && metadata.len() > 0 && metadata.permissions().mode() & 0o111 != 0
+        });
+        anyhow::ensure!(
+            usable,
+            "Windows bake tool is missing or not executable: {}",
+            path.display()
+        );
+    }
+    Ok(())
 }
 
 async fn ensure_firecracker(
@@ -1079,15 +1193,73 @@ fn detect_docker_credential_config() -> Option<PathBuf> {
 mod tests {
     use super::{
         bundled_manifest, ensure_firecracker, ensure_kernel, ensure_legacy_tools_drive,
-        ensure_tools, file_exists_nonempty, overlaybd_credential_fields,
-        overlaybd_runtime_oss_config, validate_explicit_file, version_output_mentions_exact_token,
-        write_generated_overlaybd_global_configs,
+        ensure_tools, file_exists_nonempty, install_windows_envd, overlaybd_credential_fields,
+        overlaybd_runtime_oss_config, validate_explicit_file, validate_windows_envd,
+        version_output_mentions_exact_token, write_generated_overlaybd_global_configs,
+        WINDOWS_BAKE_TOOLS,
     };
     use overlaybd::config::{load_global_config, DownloadConfig};
 
     use crate::cfg::{
         AppConfig, MemorySnapshotConfig, OssBackendConfig, UblkOverlaybdTomlConfig, UblkTomlConfig,
     };
+
+    fn windows_envd_archive(path: &std::path::Path, tools: &[&str]) -> anyhow::Result<()> {
+        let mut builder = tar::Builder::new(flate2::write::GzEncoder::new(
+            std::fs::File::create(path)?,
+            flate2::Compression::fast(),
+        ));
+        let mut add = |name: &str, mode: u32| -> anyhow::Result<()> {
+            let mut header = tar::Header::new_gnu();
+            header.set_size(4);
+            header.set_mode(mode);
+            header.set_cksum();
+            builder.append_data(&mut header, name, &b"data"[..])?;
+            Ok(())
+        };
+        add("envd.exe", 0o644)?;
+        for tool in tools {
+            add(&format!("bake-tools/{tool}"), 0o755)?;
+        }
+        builder.into_inner()?.finish()?;
+        Ok(())
+    }
+
+    #[test]
+    fn windows_envd_archive_replaces_an_incomplete_install() -> anyhow::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().join("windows-envd/v1");
+        // An earlier install that has only the agent.
+        std::fs::create_dir_all(&root)?;
+        std::fs::write(root.join("envd.exe"), b"old")?;
+        assert!(validate_windows_envd(&root).is_err());
+
+        let archive = temp.path().join("windows-envd.tgz");
+        windows_envd_archive(&archive, &WINDOWS_BAKE_TOOLS)?;
+        install_windows_envd(&archive, &root)?;
+        validate_windows_envd(&root)?;
+        assert_eq!(std::fs::read(root.join("envd.exe"))?, b"data");
+        let tool = root.join("bake-tools/aenv-reg-set");
+        assert!(tool.is_file());
+        std::fs::write(&tool, b"")?;
+        assert!(validate_windows_envd(&root)
+            .unwrap_err()
+            .to_string()
+            .contains("aenv-reg-set"));
+        Ok(())
+    }
+
+    #[test]
+    fn windows_envd_archive_without_every_tool_is_rejected() -> anyhow::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().join("windows-envd/v1");
+        let archive = temp.path().join("windows-envd.tgz");
+        windows_envd_archive(&archive, &WINDOWS_BAKE_TOOLS[..4])?;
+        let error = install_windows_envd(&archive, &root).unwrap_err();
+        assert!(error.to_string().contains("ntfsls"), "{error:#}");
+        assert!(!root.exists());
+        Ok(())
+    }
 
     fn sample_oss_config() -> OssBackendConfig {
         OssBackendConfig {

@@ -56,6 +56,15 @@ cold start with `backend: "qemu"`. The runtime and q35 kernel are downloaded
 from `config/deps_manifest.toml` when a QEMU sandbox first starts, not at server
 startup.
 
+Windows guests boot with the runtime's `share/qemu` UEFI firmware. The first
+start of a Windows disk that lacks windows-envd also downloads windows-envd
+and the offline NTFS/registry tools that install it (`[windows_envd]` in the
+manifest) to `$AENV_HOME/deps/windows-envd/<version>`. The prepared
+disk config and metadata are cached under `<image.cache.root_dir>/qemu`, and
+the baked layer is stored in the shared commit store. Installing
+windows-envd briefly uses `CAP_SYS_ADMIN` to add a partition node for the
+disk's ublk device.
+
 | Key | Type | Default | Description |
 |-----|------|---------|-------------|
 | `binary_path` | string | `$AENV_HOME/deps/qemu/<manifest-version>/bin/qemu-system-x86_64` | Optional `qemu-system-x86_64` override. Its runtime must keep `share/qemu` (firmware) beside `bin` |

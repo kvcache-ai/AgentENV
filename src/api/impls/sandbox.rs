@@ -3,11 +3,25 @@ use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 use std::time::{Duration, SystemTime};
 
 use async_trait::async_trait;
+use axum::{
+    extract::{
+        ws::{Message, WebSocket, WebSocketUpgrade},
+        Path, State,
+    },
+    response::Response as AxumResponse,
+    routing::get,
+    Router,
+};
 use axum_extra::extract::CookieJar;
+use futures::{SinkExt, StreamExt};
 use headers::Host;
 use http::Method;
 
-use tracing::{warn, Instrument};
+use tokio::{
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
+    net::UnixStream,
+};
+use tracing::{debug, warn, Instrument};
 use uuid::Uuid;
 
 use crate::cfg::ConfigManager;
@@ -20,10 +34,11 @@ use crate::prometheus::SandboxStageTimer;
 use crate::repository::RepositoryError;
 use crate::sandbox::{
     normalize_mount_path, CustomExtensionParams, ExtraDrive, ExtraDriveKind, SandboxBackendKind,
+    UnsupportedDisk,
 };
 use crate::sandbox::{BaseSandboxNetworkPolicy, SandboxNetworkEgressPolicy, SandboxNetworkPolicy};
 use crate::snapshot::{SnapshotAlias, SnapshotId, SnapshotSource, SnapshotVolume};
-use crate::types::{ImageConfigs, SandboxId, SandboxResources};
+use crate::types::{GuestOs, ImageConfigs, SandboxId, SandboxResources};
 use crate::volume::{VolumeManager, VolumeMode};
 use agentenv_http_server::apis::sandboxes::*;
 use agentenv_http_server::models;
@@ -34,6 +49,9 @@ use super::error::{hook_client_error_message, hook_status_error, ApiError};
 use super::pagination::PaginationCursor;
 use super::volumes::resolve_volume_mounts;
 use super::ApiImpl;
+
+const VNC_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+const VNC_PING_INTERVAL: Duration = Duration::from_secs(20);
 
 fn sandbox_not_found(id: impl Into<String>) -> models::Error {
     ApiError::not_found(format!("sandbox {} not found", id.into())).into_model()
@@ -493,6 +511,13 @@ impl From<SandboxMetadata> for models::Sandbox {
             envd_access_token: None,
             traffic_access_token: None,
             domain: None,
+            guest_os: Some(
+                match m.guest_os {
+                    GuestOs::Linux => "linux",
+                    GuestOs::Windows => "windows",
+                }
+                .to_owned(),
+            ),
         }
     }
 }
@@ -582,7 +607,94 @@ impl From<SandboxMetadata> for models::SandboxDetail {
     }
 }
 
+/// Mount the authenticated VNC WebSocket route alongside the sandbox API.
+pub(crate) fn vnc_router<I: AsRef<ApiImpl> + Clone + Send + Sync + 'static>(state: I) -> Router {
+    Router::new()
+        .route("/sandboxes/{sandbox_id}/vnc", get(connect_vnc::<I>))
+        .with_state(state)
+}
+
+async fn connect_vnc<I: AsRef<ApiImpl>>(
+    State(state): State<I>,
+    Path(sandbox_id): Path<String>,
+    ws: WebSocketUpgrade,
+) -> AxumResponse {
+    match state.as_ref().open_vnc(&sandbox_id).await {
+        Ok(stream) => ws.on_upgrade(move |socket| async move {
+            let (read, write) = stream.into_split();
+            if let Err(error) = bridge_vnc(socket, read, write).await {
+                debug!(%sandbox_id, %error, "VNC connection closed");
+            }
+        }),
+        Err(error) => error.into_response(),
+    }
+}
+
+/// Relay binary WebSocket messages to the VNC server and its bytes back.
+async fn bridge_vnc(
+    socket: WebSocket,
+    mut read: impl AsyncRead + Unpin,
+    mut write: impl AsyncWrite + Unpin,
+) -> anyhow::Result<()> {
+    let (mut sender, mut receiver) = socket.split();
+    let upstream = async {
+        while let Some(message) = receiver.next().await {
+            match message? {
+                Message::Binary(bytes) => write.write_all(&bytes).await?,
+                Message::Close(_) => break,
+                Message::Ping(_) | Message::Pong(_) => {}
+                Message::Text(_) => anyhow::bail!("expected binary VNC stream"),
+            }
+        }
+        Ok::<_, anyhow::Error>(())
+    };
+    let downstream = async {
+        let mut buffer = vec![0u8; 64 * 1024];
+        let mut ping = tokio::time::interval(VNC_PING_INTERVAL);
+        loop {
+            tokio::select! {
+                n = read.read(&mut buffer) => {
+                    let n = n?;
+                    if n == 0 {
+                        break;
+                    }
+                    sender.send(Message::Binary(buffer[..n].to_vec().into())).await?;
+                }
+                _ = ping.tick() => sender.send(Message::Ping(Vec::new().into())).await?,
+            }
+        }
+        Ok::<_, anyhow::Error>(())
+    };
+    tokio::select! {
+        result = upstream => result,
+        result = downstream => result,
+    }
+}
+
 impl ApiImpl {
+    async fn open_vnc(&self, sandbox_id: &str) -> Result<UnixStream, ApiError> {
+        let id = SandboxId::parse_str(sandbox_id)
+            .map_err(|_| ApiError::not_found(format!("sandbox {sandbox_id} not found")))?;
+        let socket = match self.orchestrator().vnc_socket(id).await {
+            Ok(Some(socket)) => socket,
+            Ok(None) => {
+                return Err(ApiError::bad_request(
+                    "VNC is only supported for QEMU Windows sandboxes",
+                ))
+            }
+            Err(OrchestratorError::InvalidSandboxState { state, .. }) => {
+                return Err(ApiError::conflict(format!(
+                    "sandbox {sandbox_id} is {state:?}, not running"
+                )))
+            }
+            Err(error) => return Err(error.into()),
+        };
+        tokio::time::timeout(VNC_CONNECT_TIMEOUT, UnixStream::connect(&socket))
+            .await
+            .map_err(|_| ApiError::GatewayTimeout("VNC connection timed out".into()))?
+            .map_err(|error| ApiError::BadGateway(format!("VNC connection failed: {error}")))
+    }
+
     fn sandbox_model(&self, metadata: SandboxMetadata) -> models::Sandbox {
         let traffic_access_token = (!metadata.network_policy.allow_public_traffic)
             .then(|| self.traffic_access_token(metadata.id));
@@ -706,6 +818,62 @@ fn cold_start_backend(
             "the qemu backend does not support {feature}"
         ))),
         None => Ok(backend),
+    }
+}
+
+/// Detect the guest OS of a QEMU disk, bake envd into a Windows disk that
+/// lacks it, and boot the prepared disk instead.
+async fn prepare_qemu_rootfs(
+    body: &models::NewColdSandbox,
+    rootfs: &mut ResolvedBlockImage,
+) -> Result<GuestOs, ApiError> {
+    let prepared =
+        crate::sandbox::prepare_qemu_disk(&rootfs.overlaybd_config_path, rootfs.layers.clone())
+            .await
+            .map_err(|error| match error.downcast_ref::<UnsupportedDisk>() {
+                Some(unsupported) => ApiError::bad_request(format!(
+                    "image '{}' cannot boot on the qemu backend: {unsupported}",
+                    body.image
+                )),
+                None => ApiError::internal(format!(
+                    "prepare image '{}' for the qemu backend: {error:#}",
+                    body.image
+                )),
+            })?;
+    if prepared.guest_os == GuestOs::Windows {
+        validate_windows_cold_start(body)?;
+        rootfs.base_context.workdir = WINDOWS_DEFAULT_WORKDIR.to_owned();
+    }
+    rootfs.overlaybd_config_path = prepared.image_config_path;
+    rootfs.layers = prepared.layers;
+    Ok(prepared.guest_os)
+}
+
+const WINDOWS_DEFAULT_WORKDIR: &str = "C:\\";
+
+/// Windows has no kernel command line and runs no tools drive to mount
+/// attached drives.
+fn validate_windows_cold_start(body: &models::NewColdSandbox) -> Result<(), ApiError> {
+    let unsupported = if body
+        .attached_drives
+        .as_ref()
+        .is_some_and(|drives| !drives.is_empty())
+    {
+        Some("attachedDrives")
+    } else if body
+        .extra_boot_args
+        .as_deref()
+        .is_some_and(|args| !args.trim().is_empty())
+    {
+        Some("extraBootArgs")
+    } else {
+        None
+    };
+    match unsupported {
+        Some(field) => Err(ApiError::bad_request(format!(
+            "Windows sandboxes do not support {field}"
+        ))),
+        None => Ok(()),
     }
 }
 
@@ -1121,6 +1289,14 @@ impl Sandboxes<()> for ApiImpl {
             }
         };
         let image_resolver = self.image_resolver();
+        let resources = match cold_start_resources(body) {
+            Ok(resources) => resources,
+            Err(err) => {
+                return Ok(SandboxesColdPostResponse::Status400_BadRequest(
+                    err.into_bad_request_model(),
+                ));
+            }
+        };
         let timer = SandboxStageTimer::new("create_cold");
         // TODO: Move cold-start image resolution into an async create operation
         // once the API supports 202 Accepted + status polling.
@@ -1145,13 +1321,24 @@ impl Sandboxes<()> for ApiImpl {
                 ));
             }
         };
-        let resources = match cold_start_resources(body) {
-            Ok(resources) => resources,
-            Err(err) => {
-                return Ok(SandboxesColdPostResponse::Status400_BadRequest(
-                    err.into_bad_request_model(),
-                ));
-            }
+        let mut resolved_rootfs = resolved_rootfs;
+        let guest_os = match backend {
+            SandboxBackendKind::Firecracker => GuestOs::Linux,
+            SandboxBackendKind::Qemu => match timer
+                .time(
+                    "prepare_qemu_disk",
+                    prepare_qemu_rootfs(body, &mut resolved_rootfs),
+                )
+                .await
+            {
+                Ok(guest_os) => guest_os,
+                Err(err) => {
+                    return Ok(err.client_or_server_response(
+                        SandboxesColdPostResponse::Status400_BadRequest,
+                        SandboxesColdPostResponse::Status500_ServerError,
+                    ));
+                }
+            },
         };
         let resolved_attached = match timer
             .time(
@@ -1266,6 +1453,7 @@ impl Sandboxes<()> for ApiImpl {
                         image_ref: resolved_rootfs.image_ref,
                         build_spec: Box::new(crate::sandbox::FreshSandboxBuildSpec {
                             backend,
+                            guest_os,
                             image_config_path: resolved_rootfs.overlaybd_config_path,
                             layers: Some(resolved_rootfs.layers),
                             context: resolved_rootfs.base_context,
@@ -3161,6 +3349,31 @@ mod tests {
             "/data".into(),
         )]);
         rejects(&body, &config, "volumeMounts");
+    }
+
+    #[test]
+    fn windows_cold_starts_reject_linux_only_fields() {
+        let mut body = models::NewColdSandbox::new("example.com/windows:disk".to_string());
+        body.disk_size_mb = Some(65536);
+        body.extra_boot_args = Some("  ".into());
+        body.attached_drives = Some(Vec::new());
+        assert!(validate_windows_cold_start(&body).is_ok());
+
+        body.extra_boot_args = Some("quiet".into());
+        assert!(validate_windows_cold_start(&body)
+            .unwrap_err()
+            .message()
+            .contains("extraBootArgs"));
+        body.extra_boot_args = None;
+        body.attached_drives = Some(vec![models::AttachedDrive::new(
+            "data".into(),
+            models::AttachedDriveSource::new("example.com/data:1".into()),
+        )]);
+        assert!(validate_windows_cold_start(&body)
+            .unwrap_err()
+            .message()
+            .contains("attachedDrives"));
+        assert_eq!(WINDOWS_DEFAULT_WORKDIR, r"C:\");
     }
 
     #[test]

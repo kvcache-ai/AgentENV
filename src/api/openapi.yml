@@ -538,6 +538,9 @@ components:
           type: string
           nullable: true
           description: Base domain where the sandbox traffic is accessible
+        guestOS:
+          type: string
+          description: Guest operating system of the sandbox (linux or windows)
 
     SandboxDetail:
       required:
