@@ -977,6 +977,7 @@ impl ApiImpl {
                 secure: true,
                 custom_extension_params: None,
                 volume_mounts: HashMap::from([(normalized_path, volume.id)]),
+                rootfs_upper_write_mib: None,
             },
         ))
         .await?;

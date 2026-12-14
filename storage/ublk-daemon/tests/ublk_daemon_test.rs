@@ -228,9 +228,12 @@ mod client_tests {
                 requested_virtual_size,
                 known_source_virtual_size,
                 allow_shrink,
+                prior_upper_write_consumed,
+                upper_write_limit,
             } => {
                 assert_eq!(*image, expected_image);
                 assert_eq!(source_root, PathBuf::from("/src"));
+                assert_eq!(prior_upper_write_consumed, None);
                 assert_eq!(global_config, PathBuf::from("/global.json"));
                 assert_eq!(runtime_dir, PathBuf::from("/work/overlaybd"));
                 assert!(!read_only);
@@ -238,6 +241,7 @@ mod client_tests {
                 assert_eq!(requested_virtual_size, None);
                 assert_eq!(known_source_virtual_size, Some(8192));
                 assert!(!allow_shrink);
+                assert_eq!(upper_write_limit, Some(20480 * 1024 * 1024));
                 DaemonResponse::OverlaybdRuntimeDeviceCreated {
                     dev_id: 11,
                     device_path: PathBuf::from("/dev/ublkb11"),
@@ -269,6 +273,8 @@ mod client_tests {
                 requested_virtual_size: None,
                 known_source_virtual_size: Some(8192),
                 allow_shrink: false,
+                prior_upper_write_consumed: None,
+                upper_write_limit: Some(20480 * 1024 * 1024),
             })
             .await
             .unwrap();
@@ -291,6 +297,38 @@ mod client_tests {
     }
 
     #[tokio::test]
+    async fn create_overlaybd_runtime_device_error() {
+        let server = MockServer::start(Box::new(|req| match req {
+            DaemonRequest::CreateOverlaybdRuntimeDevice { .. } => DaemonResponse::Error {
+                message: "bad runtime".into(),
+            },
+            _ => DaemonResponse::Error {
+                message: "unexpected request".into(),
+            },
+        }))
+        .await;
+
+        let client = server.client();
+        let err = client
+            .create_overlaybd_runtime_device(CreateOverlaybdRuntimeDeviceRequest {
+                image: ImageConfig::default(),
+                source_root: Path::new("/src"),
+                global_config: Path::new("/global.json"),
+                runtime_dir: Path::new("/work/overlaybd"),
+                read_only: false,
+                runtime_upper_mode: UpperMode::LogStructured,
+                requested_virtual_size: None,
+                known_source_virtual_size: None,
+                allow_shrink: false,
+                prior_upper_write_consumed: None,
+                upper_write_limit: None,
+            })
+            .await
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("bad runtime"));
+    }
+
+    #[tokio::test]
     async fn create_overlaybd_runtime_device_preserves_invalid_request_type() {
         let server = MockServer::start(Box::new(|_| DaemonResponse::InvalidRequest {
             message: "disk size is invalid".into(),
@@ -308,10 +346,79 @@ mod client_tests {
                 requested_virtual_size: None,
                 known_source_virtual_size: None,
                 allow_shrink: false,
+                prior_upper_write_consumed: None,
+                upper_write_limit: None,
             })
             .await
             .unwrap_err();
         assert!(err.downcast_ref::<InvalidRequestError>().is_some());
+    }
+
+    #[tokio::test]
+    async fn create_overlaybd_runtime_device_unexpected_response() {
+        let server = MockServer::start(Box::new(|_| DaemonResponse::Deleted)).await;
+
+        let client = server.client();
+        let err = client
+            .create_overlaybd_runtime_device(CreateOverlaybdRuntimeDeviceRequest {
+                image: ImageConfig::default(),
+                source_root: Path::new("/src"),
+                global_config: Path::new("/global.json"),
+                runtime_dir: Path::new("/work/overlaybd"),
+                read_only: false,
+                runtime_upper_mode: UpperMode::LogStructured,
+                requested_virtual_size: None,
+                known_source_virtual_size: None,
+                allow_shrink: false,
+                prior_upper_write_consumed: None,
+                upper_write_limit: None,
+            })
+            .await
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("unexpected response"));
+    }
+
+    // ── delete ──────────────────────────────────────────────────────────
+
+    #[tokio::test]
+    async fn delete_success() {
+        let server = MockServer::start(Box::new(|req| match req {
+            DaemonRequest::Delete { .. } => DaemonResponse::Deleted,
+            _ => DaemonResponse::Error {
+                message: "unexpected".into(),
+            },
+        }))
+        .await;
+
+        let client = server.client();
+        client.delete(7).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn delete_error() {
+        let server = MockServer::start(Box::new(|_| DaemonResponse::Error {
+            message: "device 99 not found".into(),
+        }))
+        .await;
+
+        let client = server.client();
+        let err = client.delete(99).await.unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("not found"), "error: {msg}");
+    }
+
+    #[tokio::test]
+    async fn delete_unexpected_response() {
+        let server = MockServer::start(Box::new(|_| DaemonResponse::DeviceCreated {
+            dev_id: 0,
+            device_path: PathBuf::from("/dev/ublkb0"),
+        }))
+        .await;
+
+        let client = server.client();
+        let err = client.delete(1).await.unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("unexpected"), "error: {msg}");
     }
 
     // ── snapshot ────────────────────────────────────────────────────────
@@ -344,6 +451,7 @@ mod client_tests {
                 compute_compaction_digest: true,
             } => DaemonResponse::SnapshotDeviceCreated(uvm_ublk_daemon::SnapshotDeviceResult {
                 restack: Some(response.clone()),
+                upper_write_consumed: None,
                 data_stat: None,
                 ext4_used_bytes: None,
             }),

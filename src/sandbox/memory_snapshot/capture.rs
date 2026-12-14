@@ -499,6 +499,7 @@ pub(crate) async fn capture_memory_snapshot(
             image_config_path: snapshot_dir.join("mem_image.json"),
             layers,
             virtual_size,
+            upper_write_consumed: None,
         },
         has_new_delta.then_some(kept_prefix_len),
     ))
