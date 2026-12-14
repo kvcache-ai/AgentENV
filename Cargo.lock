@@ -5272,6 +5272,7 @@ dependencies = [
  "criterion",
  "crossbeam-channel",
  "dashmap",
+ "flate2",
  "futures-util",
  "hex",
  "libc",

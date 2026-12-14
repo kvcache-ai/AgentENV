@@ -253,7 +253,7 @@ fn hex_lower(bytes: &[u8]) -> String {
 }
 
 impl PremergedIndexCacheKey {
-    pub(super) fn from_metadata(metadata: &[ReadOnlyLayerMetadata]) -> Option<Self> {
+    pub(super) fn from_metadata(metadata: &[NativeLayerMetadata]) -> Option<Self> {
         if metadata.is_empty() || metadata.iter().any(|m| m.uuid.is_nil()) {
             return None;
         }
@@ -1027,6 +1027,20 @@ pub(super) fn check_alignment(offset: u64, len: usize) -> Result<()> {
     Ok(())
 }
 
+pub(super) fn parse_native_header(bytes: &[u8]) -> Result<HeaderTrailer> {
+    ensure!(
+        bytes.len() >= size_of::<HeaderTrailer>(),
+        "failed to read file header."
+    );
+    let ht = HeaderTrailer::read_from_bytes(&bytes[..size_of::<HeaderTrailer>()])
+        .map_err(|_| anyhow!("Invalid header"))?;
+    ensure!(
+        ht.verify_magic() && ht.is_header(),
+        "header magic/type don't match"
+    );
+    Ok(ht)
+}
+
 pub(super) async fn verify_ht(
     file: &Arc<dyn VirtualFile>,
     is_trailer: bool,
@@ -1035,17 +1049,7 @@ pub(super) async fn verify_ht(
     if !is_trailer {
         let mut bytes = vec![0u8; HEADER_SIZE as usize];
         let read = file.read_at_into(0, &mut bytes).await?;
-        ensure!(
-            read >= size_of::<HeaderTrailer>(),
-            "failed to read file header."
-        );
-        let ht = HeaderTrailer::read_from_bytes(&bytes[..size_of::<HeaderTrailer>()])
-            .map_err(|_| anyhow!("Invalid header"))?;
-        ensure!(
-            ht.verify_magic() && ht.is_header(),
-            "header magic/type don't match"
-        );
-        Ok(ht)
+        parse_native_header(&bytes[..read])
     } else {
         ensure!(file_size >= HEADER_SIZE, "File too small for trailer");
         let trailer_offset = file_size - HEADER_SIZE;
@@ -1065,10 +1069,11 @@ pub(super) async fn verify_ht(
     }
 }
 
-impl ReadOnlyLayerMetadata {
+impl NativeLayerMetadata {
     pub(super) fn new(file_size: u64, header: &HeaderTrailer, trailer: &HeaderTrailer) -> Self {
         Self {
             uuid: parse_uuid_field(&trailer.uuid).unwrap_or_else(Uuid::nil),
+            parent_uuid: parse_uuid_field(&header.parent_uuid),
             file_size,
             virtual_size: trailer.virtual_size.get(),
             index_offset: trailer.index_offset.get(),
@@ -1079,43 +1084,6 @@ impl ReadOnlyLayerMetadata {
             trailer_sub_version: trailer.sub_version,
         }
     }
-}
-
-async fn load_readonly_layer_metadata(file: Arc<dyn VirtualFile>) -> Result<ReadOnlyLayerMetadata> {
-    let file_size = file.size().await?;
-    let header = verify_ht(&file, false, file_size).await?;
-    let trailer = verify_ht(&file, true, file_size).await?;
-    Ok(ReadOnlyLayerMetadata::new(file_size, &header, &trailer))
-}
-
-pub(crate) async fn load_readonly_layers_metadata(
-    files: &[Arc<dyn VirtualFile>],
-) -> Result<Vec<ReadOnlyLayerMetadata>> {
-    let s = stream::iter(files.iter().cloned().enumerate())
-        .map(|(layer_index, file)| async move {
-            (layer_index, load_readonly_layer_metadata(file).await)
-        })
-        .buffer_unordered(files.len().min(PARALLEL_LOAD_INDEX))
-        .collect::<Vec<_>>();
-    let results = storage_util::AlwaysSend::new(s).await;
-
-    let mut ordered: Vec<Option<ReadOnlyLayerMetadata>> =
-        std::iter::repeat_with(|| None).take(files.len()).collect();
-    for (layer_index, result) in results {
-        ordered[layer_index] = Some(result.context(format!(
-            "failed to read readonly layer {layer_index} metadata"
-        ))?);
-    }
-
-    ordered
-        .into_iter()
-        .enumerate()
-        .map(|(layer_index, entry)| {
-            entry.ok_or_else(|| {
-                anyhow!("parallel readonly metadata read returned missing layer slot {layer_index}")
-            })
-        })
-        .collect()
 }
 
 async fn load_index(

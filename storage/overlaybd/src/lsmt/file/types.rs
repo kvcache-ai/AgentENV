@@ -75,8 +75,10 @@ fn premerged_index_cache_limit_bytes(cache_size_gb: u32) -> u64 {
 }
 
 #[derive(Clone, Debug)]
-pub(crate) struct ReadOnlyLayerMetadata {
+pub(crate) struct NativeLayerMetadata {
     pub(crate) uuid: Uuid,
+    /// From the header; not part of the premerged cache key.
+    pub(super) parent_uuid: Option<Uuid>,
     pub(crate) file_size: u64,
     pub(crate) virtual_size: u64,
     pub(crate) index_offset: u64,
