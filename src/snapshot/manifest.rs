@@ -44,6 +44,11 @@ pub struct SnapshotImageArtifacts {
     pub image_config_path: PathBuf,
     pub layers: LayerChain,
     pub virtual_size: u64,
+    /// Cumulative rootfs upper write budget the live device had consumed when
+    /// its upper was sealed into `layers`. A resume that creates a fresh upper
+    /// restores the budget from here; `None` for images with no writable upper
+    /// (memory) and for captures that were not bounded.
+    pub upper_write_consumed: Option<u64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -100,11 +105,13 @@ impl SnapshotRuntimeManifest {
                 image_config_path: mem_image_config_path.into(),
                 layers: LayerChain::default(),
                 virtual_size: mem_virtual_size,
+                upper_write_consumed: None,
             },
             rootfs: SnapshotImageArtifacts {
                 image_config_path: rootfs_image_config_path.into(),
                 layers: LayerChain::default(),
                 virtual_size: rootfs_virtual_size,
+                upper_write_consumed: None,
             },
             attached_drives: Vec::new(),
             volume_drive_slots: 0,
@@ -247,11 +254,13 @@ mod tests {
                 layers: Default::default(),
                 image_config_path: PathBuf::from("mem_image.json"),
                 virtual_size: 4096,
+                upper_write_consumed: None,
             },
             rootfs: SnapshotImageArtifacts {
                 layers: Default::default(),
                 image_config_path: PathBuf::from("rootfs/image.json"),
                 virtual_size: 4096,
+                upper_write_consumed: None,
             },
             attached_drives: vec![known],
             volume_drive_slots: 0,

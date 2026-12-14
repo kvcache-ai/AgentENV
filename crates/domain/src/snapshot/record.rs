@@ -168,6 +168,10 @@ pub struct SnapshotManifest {
     pub memory_virtual_size: u64,
     #[serde(default)]
     pub rootfs_virtual_size: u64,
+    /// Cumulative rootfs upper write budget sealed into the rootfs layers at
+    /// capture. Restored into the fresh upper a resume creates.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rootfs_upper_write_consumed: Option<u64>,
     #[serde(default)]
     pub volume_drive_slots: usize,
     #[serde(default)]
@@ -187,6 +191,7 @@ impl Default for SnapshotManifest {
             backend: default_backend(),
             memory_virtual_size: 0,
             rootfs_virtual_size: 0,
+            rootfs_upper_write_consumed: None,
             volume_drive_slots: 0,
             physical_extra_drive_count: 0,
             rootfs_layers: Vec::new(),
