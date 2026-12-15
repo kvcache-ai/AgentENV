@@ -168,6 +168,15 @@ $BB mkdir -p /var/run /tmp /var/log/agentenv/envd /run/sv/envd/log
 # arbitrary user images get working DNS without needing a distro-specific unit.
 generate_resolv_conf
 
+# Set RLIMIT_NOFILE before runsv so envd restarts and the user init inherit it.
+# Use systemd's default hard limit and the server's 64K soft target.
+if [ "$(ulimit -Hn)" -lt 524288 ]; then
+    ulimit -Hn 524288 || echo "AGENTENV PIVOT INIT WARN: failed to raise hard RLIMIT_NOFILE" >&2
+fi
+if [ "$(ulimit -Sn)" -lt 65536 ]; then
+    ulimit -Sn 65536 || echo "AGENTENV PIVOT INIT WARN: failed to raise soft RLIMIT_NOFILE" >&2
+fi
+
 # Supervise envd under runsv so that crashes, OOM-kills, and accidental
 # SIGKILLs from inside the guest trigger an automatic restart. runsv enforces
 # a 1-second minimum between restarts to prevent tight crash loops.
