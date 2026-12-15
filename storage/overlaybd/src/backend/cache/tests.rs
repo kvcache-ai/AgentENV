@@ -1135,7 +1135,7 @@ async fn test_shutdown_drains_inflight_startup_pack_without_deadlock() {
 
     let pack_src = Arc::new(ControlledSource::new(vec![0u8; 64], 64));
     pack_src.gate_block(0);
-    let _handle = backend
+    let handle = backend
         .submit_startup_pack(crate::backend::cache::StartupPackSubmission {
             task_key: "shutdown-inflight-startup".to_string(),
             pack_source: pack_src.clone(),
@@ -1149,14 +1149,26 @@ async fn test_shutdown_drains_inflight_startup_pack_without_deadlock() {
     pack_src.wait_calls(0, 1).await;
 
     // Shutdown aborts the in-flight JoinSet startup future while its read is blocked;
-    // the RAII active guard must unwind cleanly so shutdown never deadlocks.
+    // the RAII guard must transition the task to Canceled and unwind cleanly so
+    // neither shutdown nor existing handles hang.
     tokio::time::timeout(Duration::from_secs(2), backend.shutdown_bk_downloads())
         .await
         .expect("shutdown must not deadlock when an in-flight startup pack is aborted");
+    assert_eq!(
+        handle.phase(),
+        crate::backend::cache::StartupPackPhase::Canceled,
+        "aborted in-flight startup pack must transition to Canceled"
+    );
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(2), handle.wait_terminal())
+            .await
+            .expect("handle.wait_terminal must not hang after shutdown abort"),
+        crate::backend::cache::StartupPackPhase::Canceled
+    );
 }
 
 #[tokio::test]
-async fn test_startup_pack_panic_does_not_hang_shutdown() {
+async fn test_startup_pack_panic_marks_failed_and_allows_fresh_submission() {
     let tmp = tempdir().unwrap();
     let mut options = test_options(tmp.path());
     options.block_size = 4096;
@@ -1164,7 +1176,7 @@ async fn test_startup_pack_panic_does_not_hang_shutdown() {
 
     let pack_src = Arc::new(ControlledSource::new(vec![0u8; 64], 64));
     pack_src.panic_next_read();
-    let _handle = backend
+    let panicked_handle = backend
         .submit_startup_pack(crate::backend::cache::StartupPackSubmission {
             task_key: "panic-startup-pack".to_string(),
             pack_source: pack_src.clone(),
@@ -1175,11 +1187,107 @@ async fn test_startup_pack_panic_does_not_hang_shutdown() {
             timeout: Duration::from_secs(30),
         })
         .unwrap();
-    pack_src.wait_calls(0, 1).await;
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(2), panicked_handle.wait_terminal())
+            .await
+            .expect("panicked startup pack must transition to terminal phase"),
+        crate::backend::cache::StartupPackPhase::Failed
+    );
+
+    // A new submission for the same key while the scheduler is still open must
+    // spawn a fresh task instead of re-attaching to the dead panicked run.
+    let retry_src = Arc::new(ControlledSource::new(vec![0u8; 64], 64));
+    let retry_handle = backend
+        .submit_startup_pack(crate::backend::cache::StartupPackSubmission {
+            task_key: "panic-startup-pack".to_string(),
+            pack_source: retry_src.clone(),
+            pack_size: 64,
+            index_sha256: "0".repeat(64),
+            mem_virtual_size: 1 << 20,
+            layers: vec![],
+            timeout: Duration::from_secs(30),
+        })
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(2), retry_src.wait_calls(0, 1))
+        .await
+        .expect("fresh submission after panic must be dispatched");
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(2), retry_handle.wait_terminal())
+            .await
+            .expect("retry startup pack must complete"),
+        crate::backend::cache::StartupPackPhase::Failed
+    );
 
     tokio::time::timeout(Duration::from_secs(2), backend.shutdown_bk_downloads())
         .await
         .expect("shutdown must drain cleanly after a startup pack task panics");
+}
+
+#[tokio::test]
+async fn test_stop_cancels_queued_startup_packs_for_waiting_handles() {
+    let tmp = tempdir().unwrap();
+    let mut options = test_options(tmp.path());
+    options.block_size = 4096;
+    let backend = FileCacheBackend::with_options(options).await.unwrap();
+
+    // Saturate both startup pack slots so the 3rd submission stays Queued.
+    let src1 = Arc::new(ControlledSource::new(vec![0u8; 64], 64));
+    let src2 = Arc::new(ControlledSource::new(vec![0u8; 64], 64));
+    let src3 = Arc::new(ControlledSource::new(vec![0u8; 64], 64));
+    src1.gate_block(0);
+    src2.gate_block(0);
+
+    let make_sub =
+        |key: &str, src: Arc<ControlledSource>| crate::backend::cache::StartupPackSubmission {
+            task_key: key.to_string(),
+            pack_source: src,
+            pack_size: 64,
+            index_sha256: "0".repeat(64),
+            mem_virtual_size: 1 << 20,
+            layers: vec![],
+            timeout: Duration::from_secs(30),
+        };
+
+    let h1 = backend
+        .submit_startup_pack(make_sub("stop-slot-1", src1.clone()))
+        .unwrap();
+    let h2 = backend
+        .submit_startup_pack(make_sub("stop-slot-2", src2.clone()))
+        .unwrap();
+    src1.wait_calls(0, 1).await;
+    src2.wait_calls(0, 1).await;
+
+    let queued = backend
+        .submit_startup_pack(make_sub("stop-queued-3", src3.clone()))
+        .unwrap();
+    assert_eq!(
+        queued.phase(),
+        crate::backend::cache::StartupPackPhase::Queued
+    );
+
+    // Dropping the backend invokes stop() (production path outside test shutdown);
+    // queued and running handles must all reach Canceled without hanging.
+    drop(backend);
+
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(2), queued.wait_terminal())
+            .await
+            .expect("queued startup pack must transition to Canceled on stop()"),
+        crate::backend::cache::StartupPackPhase::Canceled
+    );
+    assert_eq!(src3.calls(0), 0, "queued task must not run after stop()");
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(2), h1.wait_terminal())
+            .await
+            .expect("running startup pack 1 must transition to Canceled on stop()"),
+        crate::backend::cache::StartupPackPhase::Canceled
+    );
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(2), h2.wait_terminal())
+            .await
+            .expect("running startup pack 2 must transition to Canceled on stop()"),
+        crate::backend::cache::StartupPackPhase::Canceled
+    );
 }
 
 #[tokio::test]

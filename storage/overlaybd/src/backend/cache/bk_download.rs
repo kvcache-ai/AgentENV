@@ -626,8 +626,22 @@ impl BkDownloadScheduler {
         }
         self.ready.lock().unwrap().groups.clear();
         self.tasks.clear();
-        self.startup_ready.lock().unwrap().clear();
+        self.cancel_queued_startup_packs();
         self.startup_tasks.clear();
+    }
+
+    /// Drain all queued startup packs that will never be dispatched and mark
+    /// them canceled so existing handles observe a terminal phase instead of
+    /// waiting forever in `Queued`.
+    fn cancel_queued_startup_packs(&self) {
+        let remaining: Vec<Arc<StartupPackTask>> =
+            self.startup_ready.lock().unwrap().drain(..).collect();
+        for task in remaining {
+            task.cancel();
+            task.mark_terminal_if_unfinished(StartupPackPhase::Canceled);
+            self.startup_tasks
+                .remove_if(&task.task_key, |_, existing| Arc::ptr_eq(existing, &task));
+        }
     }
 
     /// Atomically close submission and signal every scheduled future to wind
@@ -644,6 +658,8 @@ impl BkDownloadScheduler {
         self.ready_notify.notify_waiters();
         self.pending_notify.notify_waiters();
         self.shutdown_notify.notify_waiters();
+        drop(closed);
+        self.cancel_queued_startup_packs();
     }
 
     #[cfg(test)]
@@ -700,7 +716,10 @@ impl StartupPackHandle {
             tokio::pin!(notified);
             notified.as_mut().enable();
             let phase = self.task.phase();
-            if self.task.is_terminal() {
+            if matches!(
+                phase,
+                StartupPackPhase::Done | StartupPackPhase::Failed | StartupPackPhase::Canceled
+            ) {
                 return phase;
             }
             notified.await;
@@ -788,15 +807,30 @@ impl Drop for RunGuard {
     }
 }
 
-/// RAII guard for one dispatched startup pack run: balances `active` and
-/// notifies `idle_notify` even if the future is aborted when `dispatch_loop`
-/// drops its `JoinSet` during shutdown or if the task panics.
+/// RAII guard for one dispatched startup pack run: ensures an unfinished run
+/// (aborted when `dispatch_loop` drops its `JoinSet` during shutdown, or
+/// unwound by a panic) reaches a terminal phase and is deregistered before
+/// balancing `active` and notifying `idle_notify`.
 struct StartupRunGuard {
     scheduler: Arc<BkDownloadScheduler>,
+    task: Arc<StartupPackTask>,
 }
 
 impl Drop for StartupRunGuard {
     fn drop(&mut self) {
+        let fallback_phase =
+            if self.task.is_canceled() || !self.scheduler.running.load(Ordering::Acquire) {
+                self.task.cancel();
+                StartupPackPhase::Canceled
+            } else {
+                StartupPackPhase::Failed
+            };
+        self.task.mark_terminal_if_unfinished(fallback_phase);
+        self.scheduler
+            .startup_tasks
+            .remove_if(&self.task.task_key, |_, existing| {
+                Arc::ptr_eq(existing, &self.task)
+            });
         self.scheduler.active.fetch_sub(1, Ordering::AcqRel);
         self.scheduler.idle_notify.notify_waiters();
     }
@@ -880,6 +914,7 @@ async fn dispatch_loop(scheduler: Arc<BkDownloadScheduler>) {
             };
             let run_guard = StartupRunGuard {
                 scheduler: runner.clone(),
+                task: task.clone(),
             };
             runs.spawn(async move {
                 let _slot_guard = slot_guard;
@@ -959,6 +994,9 @@ async fn dispatch_loop(scheduler: Arc<BkDownloadScheduler>) {
             _ = scheduler.shutdown_notify.notified() => break,
         }
     }
+    // Drain any queued startup packs that will never be dispatched now that
+    // dispatch_loop is exiting.
+    scheduler.cancel_queued_startup_packs();
     // Dropping the JoinSet aborts any live run futures; cancellation lands at
     // a block boundary (an await point), where refill guards unwind safely.
     scheduler.active.fetch_sub(1, Ordering::AcqRel);

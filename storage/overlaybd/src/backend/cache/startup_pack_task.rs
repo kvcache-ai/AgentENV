@@ -146,6 +146,21 @@ impl StartupPackTask {
         self.set_phase(StartupPackPhase::Canceled);
     }
 
+    /// Transition to `phase` only if the task has not already reached a
+    /// terminal phase.
+    pub(crate) fn mark_terminal_if_unfinished(&self, phase: StartupPackPhase) {
+        let mut current = self.phase.lock().unwrap();
+        if matches!(
+            *current,
+            StartupPackPhase::Done | StartupPackPhase::Failed | StartupPackPhase::Canceled
+        ) {
+            return;
+        }
+        *current = phase;
+        drop(current);
+        self.phase_notify.notify_waiters();
+    }
+
     /// Mark the task failed when its queue+download deadline has passed.
     /// Returns true when the task is (now) terminal and must not run.
     pub(crate) fn fail_if_past_deadline(&self) -> bool {
