@@ -5264,6 +5264,62 @@ async fn shutdown_stops_unsaved_sandbox_after_exhausting_pause_retries() -> Resu
 }
 
 #[tokio::test]
+async fn shutdown_returns_error_for_sandbox_discarded_in_an_earlier_pass() -> Result<()> {
+    setup();
+    let behavior = Arc::new(MockBehavior::new());
+    // Both sandboxes take their pause result from this queue. The first pause of
+    // pass 1 fails terminally and the second fails once, so pass 2 still has a
+    // sandbox to pause.
+    behavior.push_action(
+        MockOperation::Pause,
+        MockAction::FailTerminal {
+            message: "shutdown terminal pause failure".to_string(),
+        },
+    );
+    behavior.push_action(
+        MockOperation::Pause,
+        MockAction::Fail {
+            message: "shutdown pause failure".to_string(),
+        },
+    );
+    let orchestrator =
+        make_orchestrator_with_factory(MockBackendFactory::with_behavior(behavior)).await;
+
+    let first = orchestrator
+        .create_sandbox(create_request(Some(60), &[("team", "shutdown-discard-1")]))
+        .await?;
+    let second = orchestrator
+        .create_sandbox(create_request(Some(60), &[("team", "shutdown-discard-2")]))
+        .await?;
+
+    let err = orchestrator
+        .shutdown()
+        .await
+        .expect_err("shutdown should report the sandbox that pass 1 discarded");
+
+    // The store lists sandboxes in no fixed order, so either one may be the
+    // sandbox that pass 1 discarded.
+    let sandboxes = orchestrator.list_sandboxes().await?;
+    assert_eq!(sandboxes.len(), 1);
+    let preserved = &sandboxes[0];
+    assert_eq!(preserved.state, SandboxState::Paused);
+    let discarded_id = [first.id, second.id]
+        .into_iter()
+        .find(|sandbox_id| *sandbox_id != preserved.id)
+        .expect("one of the two sandboxes should be discarded");
+
+    let message = err.to_string();
+    assert!(message.contains(&discarded_id.to_string()), "{message}");
+    assert!(
+        message.contains("shutdown terminal pause failure"),
+        "{message}"
+    );
+    assert!(!message.contains(&preserved.id.to_string()), "{message}");
+
+    Ok(())
+}
+
+#[tokio::test]
 async fn shutdown_reuses_recorded_success_instead_of_running_cleanup_again() -> Result<()> {
     setup();
     let behavior = Arc::new(MockBehavior::new());
