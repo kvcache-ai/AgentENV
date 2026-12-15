@@ -16,7 +16,7 @@ use agentenv::snapshot::{
 };
 use agentenv::template::{TemplateBuildSpec, TemplateBuilder};
 use agentenv::types::{SandboxId, SandboxResources};
-use anyhow::{anyhow, Result};
+use anyhow::{anyhow, Context, Result};
 use tempfile::tempdir;
 
 async fn test_parts(root: &Path) -> (TemplateBuilder, SnapshotManager) {
@@ -399,8 +399,7 @@ async fn frozen_volumes_survive_deletion_without_vm_snapshot() -> Result<()> {
     Ok(())
 }
 
-#[tokio::test]
-async fn capture_export_failure_keeps_restacked_runtime_usable() -> Result<()> {
+async fn sandbox_with_writable_drive() -> Result<FirecrackerSandbox> {
     common::setup().await;
     let mut config = common::default_sandbox_config()?;
     config.vcpu_count = 1;
@@ -411,61 +410,203 @@ async fn capture_export_failure_keeps_restacked_runtime_usable() -> Result<()> {
         image_config.image_config_path.clone(),
         false,
     )?];
-    let mut sandbox = FirecrackerSandbox::new(config, SandboxId::new(), None)?;
-    sandbox.start().await?;
-    let work_dir = sandbox.work_rootfs_path().parent().unwrap().to_path_buf();
-    let rootfs_config = work_dir.join("overlaybd/image.json");
-    let rootfs_output = work_dir.join("overlaybd/runtime-layers");
-    fs::write(&rootfs_output, b"blocked capture output")?;
-    let err = SandboxBackend::fork(
-        &mut sandbox,
-        Box::pin(async {
-            Ok(vec![agentenv::sandbox::SandboxForkSpec {
-                sandbox_id: SandboxId::new(),
-                storage_root: PathBuf::from("/unused"),
-                envd_access_token: None,
-                extra_drives: Vec::new(),
-                replace_drive_ids: Vec::new(),
-            }])
-        }),
-    )
-    .await
-    .err()
-    .expect("blocked output directory must fail before restack");
-    assert!(!err.is_terminal(), "{err:#}");
-    fs::remove_file(&rootfs_output)?;
+    FirecrackerSandbox::new(config, SandboxId::new(), None)
+}
+
+async fn with_running_sandbox<T>(
+    mut sandbox: FirecrackerSandbox,
+    operation: impl AsyncFnOnce(&mut FirecrackerSandbox) -> Result<T>,
+) -> Result<T> {
+    let result = async {
+        sandbox.start().await?;
+        operation(&mut sandbox).await
+    }
+    .await;
+    let stopped = sandbox.stop_and_wait().await;
+    let value = result?;
+    stopped?;
+    Ok(value)
+}
+
+async fn write_capture_markers(sandbox: &FirecrackerSandbox, phase: &str) -> Result<String> {
+    // Separate files keep the retry from rewriting the earlier marker's data block.
+    let command = r#"
+        for file in /capture-$1 /mnt/data/capture-$1; do
+            dd if=/dev/urandom of="$file" bs=4096 count=1 iflag=fullblock status=none
+            sha256sum < "$file"
+        done
+        sync
+    "#;
     let output = tokio::time::timeout(
         std::time::Duration::from_secs(10),
-        sandbox.run_command("echo", &["still-running"]),
+        sandbox.run_command("sh", &["-ec", command, "write-markers", phase]),
     )
     .await??;
-    assert_eq!(output.exit_code, 0);
-    assert_eq!(output.stdout.trim(), "still-running");
+    anyhow::ensure!(output.exit_code == 0, "{}", output.stderr);
+    Ok(output.stdout)
+}
 
-    let lower_count = overlaybd_lower_count(&rootfs_config)?;
-    let drive_output = work_dir.join("extra-drive-runtime-data/runtime-layers");
-    fs::write(&drive_output, b"blocked capture output")?;
-    let err = sandbox
-        .capture_snapshot(
-            agentenv::snapshot::SnapshotId::generate(),
+async fn verify_capture_retry(
+    sandbox: FirecrackerSandbox,
+    inject_failure: impl AsyncFnOnce(&mut FirecrackerSandbox, &Path) -> Result<()>,
+) -> Result<()> {
+    let (snapshot, expected) = with_running_sandbox(sandbox, async |sandbox| {
+        let before = write_capture_markers(sandbox, "before").await?;
+        let rootfs = sandbox.work_rootfs_path();
+        inject_failure(
+            sandbox,
+            rootfs.parent().context("missing VM work directory")?,
+        )
+        .await?;
+        let after = write_capture_markers(sandbox, "after").await?;
+        let snapshot = SandboxBackend::snapshot(
+            sandbox,
+            SnapshotId::generate(),
             SnapshotPlacement::Distributed,
         )
-        .await
-        .expect_err("blocked drive output must fail after rootfs restack");
-    assert!(!err.is_terminal(), "{err:#}");
-    assert_eq!(overlaybd_lower_count(&rootfs_config)?, lower_count + 1);
-    fs::remove_file(drive_output)?;
-    assert_eq!(sandbox.run_command("true", &[]).await?.exit_code, 0);
-    drop(
-        SandboxBackend::snapshot(
-            &mut sandbox,
-            agentenv::snapshot::SnapshotId::generate(),
-            SnapshotPlacement::Distributed,
-        )
-        .await?,
-    );
-    sandbox.stop().await?;
+        .await?;
+        Ok((snapshot, before + &after))
+    })
+    .await?;
+
+    let restored = FirecrackerSandbox::from_snapshot_files(
+        snapshot,
+        agentenv::sandbox::FirecrackerCommonConfig::from_global_config()?,
+        SandboxId::new(),
+        None,
+    )?;
+    // Bypass the guest page cache restored with the VM's memory.
+    let verify = r#"
+        for phase in before after; do
+            for file in /capture-$phase /mnt/data/capture-$phase; do
+                dd if="$file" bs=4096 iflag=direct status=none | sha256sum
+            done
+        done
+    "#;
+    let output = with_running_sandbox(restored, async |vm| {
+        vm.run_command("bash", &["-eo", "pipefail", "-c", verify])
+            .await
+    })
+    .await?;
+    assert_eq!(output.exit_code, 0, "{}", output.stderr);
+    assert_eq!(output.stdout, expected);
     Ok(())
+}
+
+#[tokio::test]
+async fn fork_rootfs_failure_keeps_restacked_drive_usable() -> Result<()> {
+    verify_capture_retry(
+        sandbox_with_writable_drive().await?,
+        async |sandbox, work_dir| {
+            let drive_config = work_dir.join("extra-drive-runtime-data/image.json");
+            let lower_count = overlaybd_lower_count(&drive_config)?;
+            let rootfs_output = work_dir.join("overlaybd/runtime-layers");
+            fs::write(&rootfs_output, b"blocked capture output")?;
+            let mut requested = false;
+            let capture = SandboxBackend::fork(
+                sandbox,
+                Box::pin(async {
+                    requested = true;
+                    Ok(Vec::new())
+                }),
+            )
+            .await;
+            fs::remove_file(rootfs_output)?;
+            anyhow::ensure!(!requested, "failed capture requested fork specifications");
+            let err = capture
+                .err()
+                .context("blocked rootfs output must fail fork")?;
+            anyhow::ensure!(!err.is_terminal(), "{err:#}");
+            anyhow::ensure!(
+                overlaybd_lower_count(&drive_config)? == lower_count + 1,
+                "drive did not restack"
+            );
+            Ok(())
+        },
+    )
+    .await
+}
+
+#[tokio::test]
+async fn capture_export_failure_keeps_restacked_runtime_usable() -> Result<()> {
+    verify_capture_retry(
+        sandbox_with_writable_drive().await?,
+        async |sandbox, work_dir| {
+            let rootfs_config = work_dir.join("overlaybd/image.json");
+            let lower_count = overlaybd_lower_count(&rootfs_config)?;
+            let drive_output = work_dir.join("extra-drive-runtime-data/runtime-layers");
+            fs::write(&drive_output, b"blocked capture output")?;
+            let capture = sandbox
+                .capture_snapshot(SnapshotId::generate(), SnapshotPlacement::Distributed)
+                .await;
+            fs::remove_file(drive_output)?;
+            let err = capture
+                .err()
+                .context("blocked drive output must fail capture")?;
+            anyhow::ensure!(!err.is_terminal(), "{err:#}");
+            anyhow::ensure!(
+                overlaybd_lower_count(&rootfs_config)? == lower_count + 1,
+                "rootfs did not restack"
+            );
+            Ok(())
+        },
+    )
+    .await
+}
+
+#[tokio::test]
+async fn memory_capture_failure_keeps_restacked_disks_usable() -> Result<()> {
+    let base = with_running_sandbox(sandbox_with_writable_drive().await?, async |source| {
+        Ok(source
+            .capture_snapshot(SnapshotId::generate(), SnapshotPlacement::Local)
+            .await?)
+    })
+    .await?;
+    let memory = base.runtime_manifest().memory.image_config_path.clone();
+    let sandbox = FirecrackerSandbox::from_snapshot_files(
+        base,
+        agentenv::sandbox::FirecrackerCommonConfig::from_global_config()?,
+        SandboxId::new(),
+        None,
+    )?;
+    verify_capture_retry(sandbox, async |sandbox, work_dir| {
+        let rootfs = work_dir.join("overlaybd/image.json");
+        let drive = work_dir.join("extra-drive-runtime-data/image.json");
+        let rootfs_lowers = overlaybd_lower_count(&rootfs)?;
+        let drive_lowers = overlaybd_lower_count(&drive)?;
+
+        // Distributed capture rereads the base config. Hide only that file, leaving the
+        // opened memory device and all live layers intact.
+        let hidden = memory.with_extension("hidden");
+        let id = SnapshotId::generate();
+        let output = ConfigManager::global_config()
+            .snapshot
+            .local_root
+            .join(id.to_string());
+        fs::rename(&memory, &hidden)?;
+        let capture = sandbox
+            .capture_snapshot(id, SnapshotPlacement::Distributed)
+            .await;
+        fs::rename(hidden, memory)?;
+        let error = capture
+            .err()
+            .context("missing memory config must fail capture")?;
+        anyhow::ensure!(!error.is_terminal(), "{error:#}");
+        anyhow::ensure!(
+            !output.try_exists()?,
+            "failed snapshot directory survived cleanup"
+        );
+        anyhow::ensure!(
+            overlaybd_lower_count(&rootfs)? == rootfs_lowers + 1,
+            "rootfs did not restack"
+        );
+        anyhow::ensure!(
+            overlaybd_lower_count(&drive)? == drive_lowers + 1,
+            "drive did not restack"
+        );
+        Ok(())
+    })
+    .await
 }
 
 #[tokio::test]
