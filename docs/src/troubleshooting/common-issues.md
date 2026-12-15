@@ -22,6 +22,37 @@ If the cloud server does not expose standard KVM, follow
 [PVM Deployment](../deployment/pvm.md). That guide covers the additional host
 setup needed before starting AgentENV.
 
+## `ublk_drv` cannot be loaded
+
+**Symptom**: `modprobe ublk_drv` reports that the module cannot be found, or
+the installer cannot open `/dev/ublk-control`.
+
+**Solution**: For the default ublk storage path, check
+the kernel configuration and control device:
+
+```bash
+if [ -r /proc/config.gz ]; then
+  zgrep -E '^(CONFIG_BLK_DEV_UBLK=|# CONFIG_BLK_DEV_UBLK is not set)' /proc/config.gz
+elif [ -r "/boot/config-$(uname -r)" ]; then
+  grep -E '^(CONFIG_BLK_DEV_UBLK=|# CONFIG_BLK_DEV_UBLK is not set)' "/boot/config-$(uname -r)"
+else
+  echo "Kernel configuration is not available at the standard paths"
+fi
+ls -ld /sys/module/ublk_drv /dev/ublk-control
+```
+
+`CONFIG_BLK_DEV_UBLK=y` means the driver is built into the kernel, so no
+separate module needs to be loaded; `/dev/ublk-control` must still exist.
+`CONFIG_BLK_DEV_UBLK=m` means the matching kernel module must be installed and
+loadable with `sudo modprobe ublk_drv`. If the option is explicitly unset,
+use a kernel built with ublk support. A missing configuration file alone
+does not establish that the driver is absent. On WSL2, check the running
+kernel configuration rather than relying on the version number.
+
+After host setup, the server checks for `/sys/module/ublk_drv` and opens
+`/dev/ublk-control` for reading and writing. If both paths exist but access
+is denied, check the runtime user's group membership and device permissions.
+
 ## The configured virtualization mode does not match the host
 
 **Symptom**: Startup reports that KVM cannot run while the PVM module is
