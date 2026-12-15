@@ -36,7 +36,7 @@
             const path_to_root = "../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../searchindex-2361b29e.js";
+            window.path_to_searchindex_js = "../searchindex-19b6540a.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../toc-df37d106.js"></script>
@@ -220,7 +220,7 @@ published images (fat LTO, stripped); this takes noticeably longer.</p>
   -p 8000:8000 \
   ghcr.io/kvcache-ai/aenv-server:latest   # or aenv:latest if built from source
 </code></pre>
-<p>The <code>--privileged</code> flag is required for Firecracker’s network namespace operations (veth pairs, iptables). The server auto-downloads runtime assets on first start and is accessible at <code>http://127.0.0.1:8000</code> once ready.</p>
+<p>The <code>--privileged</code> flag is required for Firecracker’s network namespace operations (veth pairs, iptables). The runtime image pre-bakes assets into <code>/opt/aenv/deps</code>, selected by <code>AENV_DEPS_PATH</code>; startup downloads any missing dependencies. The server is accessible at <code>http://127.0.0.1:8000</code> once ready.</p>
 <p>On normal startup, the server generates the API key inside the container at
 <code>/workspace/env/secrets/api-key</code>. Read it while the container is running with:</p>
 <pre><code class="language-bash">docker exec aenv-server cat /workspace/env/secrets/api-key

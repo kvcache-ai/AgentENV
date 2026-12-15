@@ -37,7 +37,7 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-2361b29e.js";
+            window.path_to_searchindex_js = "searchindex-19b6540a.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-df37d106.js"></script>
@@ -875,7 +875,7 @@ published images (fat LTO, stripped); this takes noticeably longer.</p>
   -p 8000:8000 \
   ghcr.io/kvcache-ai/aenv-server:latest   # or aenv:latest if built from source
 </code></pre>
-<p>The <code>--privileged</code> flag is required for Firecracker’s network namespace operations (veth pairs, iptables). The server auto-downloads runtime assets on first start and is accessible at <code>http://127.0.0.1:8000</code> once ready.</p>
+<p>The <code>--privileged</code> flag is required for Firecracker’s network namespace operations (veth pairs, iptables). The runtime image pre-bakes assets into <code>/opt/aenv/deps</code>, selected by <code>AENV_DEPS_PATH</code>; startup downloads any missing dependencies. The server is accessible at <code>http://127.0.0.1:8000</code> once ready.</p>
 <p>On normal startup, the server generates the API key inside the container at
 <code>/workspace/env/secrets/api-key</code>. Read it while the container is running with:</p>
 <pre><code class="language-bash">docker exec aenv-server cat /workspace/env/secrets/api-key
@@ -1277,7 +1277,7 @@ AENV_OBSERVABILITY_SCHEDULER_ENDPOINT = http://10.0.0.10:9090
 <ul>
 <li>Each Pod needs host-local access to <code>/dev/kvm</code></li>
 <li>Sandbox networking uses host iptables and network namespaces</li>
-<li>Runtime assets and committed snapshot state are cached per-host at <code>/var/lib/aenv</code></li>
+<li>Runtime state is persisted per-host; runtime dependencies are pre-baked into the container image</li>
 </ul>
 <h2 id="prerequisites-5"><a class="header" href="#prerequisites-5">Prerequisites</a></h2>
 <ul>
@@ -1345,6 +1345,26 @@ The domain must resolve to the gateway Ingress or LoadBalancer, usually through
 wildcard DNS for <code>*.sandbox.example.com</code>.</p>
 <p>The default overlay is <code>deploy/k8s/overlays/default</code>, targeting the <code>agentenv-system</code> namespace. The gateway is exposed as ClusterIP by default. Add your own Ingress or LoadBalancer for external access.</p>
 <p>The make targets build a temporary Kustomize context so runtime Pods mount the repository’s <code>config/default.toml</code> rather than a separate checked-in copy.</p>
+<p>Runtime Pods keep the <code>workspace</code> volume, mounting the host’s <code>/var/lib/aenv</code>
+at <code>/workspace</code>, with <code>AENV_HOME_PATH=/workspace/env</code>. The runtime image bakes
+dependencies into <code>/opt/aenv/deps</code>, selected through <code>AENV_DEPS_PATH</code>, so the
+persistent workspace mount cannot hide them.
+The host state directory and container state paths are unchanged. Existing
+deployments reuse their workspace data without manual migration. Rebuild the
+runtime image with the updated Dockerfile before deploying these manifests so
+the pre-baked dependencies are available at <code>/opt/aenv/deps</code>. Existing host
+dependency caches under <code>/var/lib/aenv/env/deps</code> remain on disk; the default
+deployment uses the image’s dependency tree. <code>local-dev</code> continues to use the
+repository’s <code>env/deps</code> through its <code>/workspace/env</code> mount.</p>
+<p>For private sandbox images, create the optional registry credential Secret:</p>
+<pre><code class="language-bash">kubectl -n agentenv-system create secret generic agentenv-registry-auth \
+  --from-file=config.json=/path/to/docker/config.json
+</code></pre>
+<p>Runtime Pods mount it read-only under <code>DOCKER_CONFIG=/etc/agentenv/docker</code>.
+The Secret uses a <code>config.json</code> key. A Kubernetes image-pull Secret with a
+<code>.dockerconfigjson</code> key needs that key remapped to <code>config.json</code> in the volume.
+Configure workload <code>imagePullSecrets</code> separately when the AgentENV images
+themselves are hosted in a private registry.</p>
 <p>The runtime DaemonSet injects scheduler-report wiring for each node Pod:</p>
 <ul>
 <li><code>AENV_UBLK_DAEMON_BINARY_PATH=/usr/local/bin/uvm-ublk-daemon</code> so the Pod uses the <code>uvm-ublk-daemon</code> binary included in the runtime image</li>
@@ -1386,8 +1406,19 @@ namespace:</p>
 <h2 id="service-discovery"><a class="header" href="#service-discovery">Service Discovery</a></h2>
 <p>The scheduler watches EndpointSlices for the headless <code>agentenv-nodes</code> Service and watches Pods for optional label-based discovery policy. It schedules only serving, non-terminating DaemonSet Pods. Pods matching <code>scheduler.discovery.kubernetes.no_schedule_pod_selector</code> stay discoverable as lingering/no-schedule nodes, while Pods matching <code>scheduler.discovery.kubernetes.ignore_pod_selector</code> are excluded. Both IPv4 and IPv6 endpoint addresses are supported.</p>
 <blockquote>
-<p>Sandbox bindings remain in-memory, so the scheduler should run as a single replica. Bindings are lost on restart.</p>
+<p>By default, sandbox bindings remain in-memory, so the scheduler should run as a single replica. Bindings are lost on restart.</p>
 </blockquote>
+<p>The single-replica Scheduler uses <code>Recreate</code> updates to prevent two independent
+schedulers from serving during a rollout. Updates briefly interrupt Scheduler
+requests. The <code>ha</code> overlay retains its own rolling update strategy for
+leader-elected replicas.</p>
+<p>To preserve bindings in Redis, create <code>Secret/agentenv-scheduler-redis</code>
+with a <code>redis_addr</code> key containing a Redis address or URL. The reference is
+optional; without it, the Scheduler uses its configured binding store.
+The <code>ha</code> overlay also accepts this Secret.</p>
+<p>Gateway and Scheduler expose named <code>metrics</code> container ports at 9102 and 9101,
+respectively. If you change their metrics listen addresses, update those ports
+as well so Pod discovery continues to find the correct endpoint.</p>
 <div style="break-before: page; page-break-before: always;"></div>
 <h1 id="snapshot-metadata--multi-node-storage"><a class="header" href="#snapshot-metadata--multi-node-storage">Snapshot Metadata &amp; Multi-Node Storage</a></h1>
 <p>Starting in v0.3.0, durable catalog metadata lives in SQL (<code>snapshots</code>, <code>volumes</code>,
