@@ -315,6 +315,10 @@ pub struct CacheConfig {
     /// than this many seconds may have their cached blocks reclaimed. The entry
     /// itself is kept and refills on demand. 0 disables open-entry eviction.
     pub open_evict_idle_secs: u64,
+    /// Enable per-subblock (16 KiB) CRC32C checksums for full-file cache
+    /// entries. When false (default), no checksum file is created or read and
+    /// behavior is identical to the unverified cache path.
+    pub checksum: bool,
 }
 
 impl Default for CacheConfig {
@@ -325,6 +329,7 @@ impl Default for CacheConfig {
             cache_size_gb: 4,
             refill_size: 262_144,
             open_evict_idle_secs: 600,
+            checksum: false,
         }
     }
 }
@@ -1308,5 +1313,19 @@ mod tests {
         assert_eq!(cfg.upper.mode, Some(UpperMode::LogStructured));
         assert_eq!(cfg.result_file, "/tmp/agentenv/overlaybd/result.txt");
         assert_eq!(cfg.record_trace_path, "/tmp/agentenv/overlaybd/trace.log");
+    }
+
+    #[test]
+    fn test_cache_config_checksum_default_and_explicit() {
+        let default_cfg: CacheConfig = serde_json::from_str("{}").expect("parse default");
+        assert!(!default_cfg.checksum);
+
+        let enabled: CacheConfig =
+            serde_json::from_str(r#"{"checksum": true}"#).expect("parse enabled");
+        assert!(enabled.checksum);
+
+        let disabled: CacheConfig =
+            serde_json::from_str(r#"{"checksum": false}"#).expect("parse disabled");
+        assert!(!disabled.checksum);
     }
 }

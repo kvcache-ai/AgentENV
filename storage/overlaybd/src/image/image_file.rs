@@ -234,6 +234,18 @@ impl ImageFile {
         }
     }
 
+    /// Data usage of the writable upper layer alone, or `None` for a read-only
+    /// image. Both `valid_data_size` (non-zeroed bytes written to the upper,
+    /// excluding lower layers and discarded ranges) and `total_data_size`
+    /// (upper physical data high-water size) are scoped to the upper layer.
+    pub async fn upper_stat(&self) -> Result<Option<DataStat>> {
+        let state = self.state.read().await;
+        match &state.base {
+            ImageFileBase::ReadOnly(_) => Ok(None),
+            ImageFileBase::Upper { file, .. } => file.upper_stat().await.map(Some),
+        }
+    }
+
     pub fn get_uuid(&self, layer_idx: usize) -> Result<Uuid> {
         let state = self.state.blocking_read();
         match &state.base {
@@ -1708,6 +1720,126 @@ mod tests {
         let stat = image.data_stat().await.expect("data stat");
         assert_eq!(stat.valid_data_size, 8192);
         assert!(stat.total_data_size >= 4096);
+    }
+
+    #[tokio::test]
+    async fn test_upper_stat_tracks_upper_writes_and_excludes_discards_and_lowers() {
+        let tmp = TempDir::new().expect("tempdir");
+        let lower_path = tmp.path().join("lower.data");
+        let lower_index = tmp.path().join("lower.index");
+        create_sealed_lower(&lower_path, &lower_index, &[0x11; 16384])
+            .await
+            .expect("build sealed lower");
+
+        // Read-only image has no writable upper.
+        let ro_cfg = ImageConfig {
+            lowers: vec![LayerConfig {
+                file: lower_path.to_string_lossy().into_owned(),
+                ..LayerConfig::default()
+            }],
+            download_override: Some(DownloadConfig::default()),
+            ..Default::default()
+        };
+        let service = build_service(&tmp).await;
+        let ro_image = ImageFile::open(ro_cfg, service.clone(), None)
+            .await
+            .expect("open read-only image");
+        assert_eq!(ro_image.upper_stat().await.expect("ro upper stat"), None);
+
+        // Writable hybrid upper stacked over the 16 KiB lower.
+        let upper_data = tmp.path().join("upper.data");
+        let upper_index = tmp.path().join("upper.index");
+        create_initialized_upper_with_mode(
+            &upper_data,
+            Some(&upper_index),
+            16384,
+            UpperMode::HybridLogStructured,
+        )
+        .await
+        .expect("build hybrid upper");
+        let rw_cfg = ImageConfig {
+            lowers: vec![LayerConfig {
+                file: lower_path.to_string_lossy().into_owned(),
+                ..LayerConfig::default()
+            }],
+            upper: UpperConfig {
+                mode: Some(UpperMode::HybridLogStructured),
+                index: upper_index.to_string_lossy().into_owned(),
+                data: upper_data.to_string_lossy().into_owned(),
+                ..Default::default()
+            },
+            download_override: Some(DownloadConfig::default()),
+            ..Default::default()
+        };
+        let image = ImageFile::open(rw_cfg, service, None)
+            .await
+            .expect("open rw image");
+
+        // Before any write: upper is empty while merged data_stat includes the lower.
+        assert_eq!(
+            image.upper_stat().await.expect("initial upper stat"),
+            Some(DataStat {
+                total_data_size: 0,
+                valid_data_size: 0,
+            })
+        );
+        assert_eq!(
+            image
+                .data_stat()
+                .await
+                .expect("initial data stat")
+                .valid_data_size,
+            16384
+        );
+
+        // Overwrite 8 KiB of the lower: upper_stat counts only the 8 KiB upper write.
+        image.write_at(0, &[0x22; 8192]).await.expect("write upper");
+        assert_eq!(
+            image.upper_stat().await.expect("after write upper stat"),
+            Some(DataStat {
+                total_data_size: 8192,
+                valid_data_size: 8192,
+            })
+        );
+
+        // Discard 4 KiB of the upper write: valid drops to 4 KiB while hybrid retains 8 KiB physical.
+        image.discard(0, 4096).await.expect("discard upper range");
+        assert_eq!(
+            image.upper_stat().await.expect("after discard upper stat"),
+            Some(DataStat {
+                total_data_size: 8192,
+                valid_data_size: 4096,
+            })
+        );
+
+        // Discard 4 KiB of untouched lower: unbacked zero marker does not add to upper stats.
+        image
+            .discard(12288, 4096)
+            .await
+            .expect("discard lower range");
+        assert_eq!(
+            image
+                .upper_stat()
+                .await
+                .expect("after lower discard upper stat"),
+            Some(DataStat {
+                total_data_size: 8192,
+                valid_data_size: 4096,
+            })
+        );
+
+        // Rewrite the discarded 4 KiB upper range: reuses physical space without growing total_data_size.
+        image
+            .write_at(0, &[0x33; 4096])
+            .await
+            .expect("rewrite discarded upper range");
+        assert_eq!(
+            image.upper_stat().await.expect("after rewrite upper stat"),
+            Some(DataStat {
+                total_data_size: 8192,
+                valid_data_size: 8192,
+            })
+        );
     }
 
     #[tokio::test]
