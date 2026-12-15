@@ -19,7 +19,7 @@ version = "0.1.2"
 url = "ghcr.io/kvcache-ai/agentenv-tools:{version}"
 
 [overlaybd]
-version = "v1.0.18-aenv.1"
+version = "v1.0.18-aenv.2"
 package_url = "https://github.com/kvcache-ai/overlaybd/releases/download/static-{version}/overlaybd-tools-{version}-linux-{arch}.tar.gz"
 
 [regclient]
