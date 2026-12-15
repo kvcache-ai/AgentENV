@@ -387,7 +387,10 @@ where
         if fail_volumes {
             // The backing lacks the writes since the last capture. Do not publish it.
             if let Err(error) = manager.fail_backings(&owner, &volume_ids).await {
-                warn!(sandbox_id = %metadata.id, %error, "failed to mark volumes failed during terminal sandbox cleanup");
+                // Keep the reservations: a released volume that is still `Ready`
+                // could be mounted without those writes.
+                warn!(sandbox_id = %metadata.id, %error, "failed to mark volumes failed during terminal sandbox cleanup; keeping their reservations");
+                return;
             }
         } else if let Err(error) = manager
             .recover_and_publish_backings(&owner, &volume_ids)
