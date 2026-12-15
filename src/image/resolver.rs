@@ -573,36 +573,60 @@ impl ImageResolver {
             .begin_image_conversion(&manifest_digest, scope)
             .await?;
 
-        let mut metric = MetricGuard::stage(IMAGE_RESOLVE_STAGE_DURATION, "config_fetch");
-        let image_config_metadata = oci_image::fetch_oci_image_config_metadata(
-            &self.regctl_binary,
-            &source_image_ref,
-            &source_config_digest,
-            registry_config,
-        )
-        .await
-        .map_err(|e| e.context(format!("fetch image metadata for '{source_image_ref}'")));
-        metric.finish(&image_config_metadata);
-        let mut image_config_metadata = image_config_metadata?;
-
-        let mut metric = MetricGuard::stage(IMAGE_RESOLVE_STAGE_DURATION, "layer_convert");
-        let resolved = oci_image::convert_fetched_oci_image_to_overlaybd(
-            &overlaybd_image_ref,
-            fetched,
-            oci_image::OverlaybdConversionEnv {
-                install_root: &self.overlaybd_install_root,
-                global_config: &self.overlaybd_convert_global_config,
-                converter_id: &self.overlaybd_oci_converter_id,
-                regctl_binary: &self.regctl_binary,
+        let disk = super::oci_image::detect_disk(&self.regctl_binary, &fetched, registry_config)
+            .await
+            .map_err(|e| e.context(format!("inspect image '{source_image_ref}'")))?;
+        let (resolved, mut image_config_metadata) = if let Some(disk) = disk {
+            // Disk images carry no container config to run.
+            let mut metric = MetricGuard::stage(IMAGE_RESOLVE_STAGE_DURATION, "disk_convert");
+            let resolved = super::oci_image::convert_disk(
+                &overlaybd_image_ref,
+                disk,
+                oci_image::OverlaybdConversionEnv {
+                    install_root: &self.overlaybd_install_root,
+                    global_config: &self.overlaybd_convert_global_config,
+                    converter_id: &self.overlaybd_oci_converter_id,
+                    regctl_binary: &self.regctl_binary,
+                    registry_config,
+                },
+                &mut conversion,
+            )
+            .await
+            .map_err(|e| e.context(format!("convert disk image '{image_ref}' to overlaybd")));
+            metric.finish(&resolved);
+            (resolved?, ImageResolutionMetadata::default())
+        } else {
+            let mut metric = MetricGuard::stage(IMAGE_RESOLVE_STAGE_DURATION, "config_fetch");
+            let image_config_metadata = oci_image::fetch_oci_image_config_metadata(
+                &self.regctl_binary,
+                &source_image_ref,
+                &source_config_digest,
                 registry_config,
-            },
-            &mut conversion,
-            arch,
-        )
-        .await
-        .map_err(|e| e.context(format!("resolve image '{image_ref}' to overlaybd")));
-        metric.finish(&resolved);
-        let resolved = resolved?;
+            )
+            .await
+            .map_err(|e| e.context(format!("fetch image metadata for '{source_image_ref}'")));
+            metric.finish(&image_config_metadata);
+            let image_config_metadata = image_config_metadata?;
+
+            let mut metric = MetricGuard::stage(IMAGE_RESOLVE_STAGE_DURATION, "layer_convert");
+            let resolved = oci_image::convert_fetched_oci_image_to_overlaybd(
+                &overlaybd_image_ref,
+                fetched,
+                oci_image::OverlaybdConversionEnv {
+                    install_root: &self.overlaybd_install_root,
+                    global_config: &self.overlaybd_convert_global_config,
+                    converter_id: &self.overlaybd_oci_converter_id,
+                    regctl_binary: &self.regctl_binary,
+                    registry_config,
+                },
+                &mut conversion,
+                arch,
+            )
+            .await
+            .map_err(|e| e.context(format!("resolve image '{image_ref}' to overlaybd")));
+            metric.finish(&resolved);
+            (resolved?, image_config_metadata)
+        };
         let layers = resolved_layer_chain(&resolved);
         let overlaybd_config = overlaybd_image_config_json(&resolved, &layers);
         image_config_metadata.layers = Some(layers);

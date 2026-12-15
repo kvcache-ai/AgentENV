@@ -1206,6 +1206,8 @@ async fn create_sandbox_from_image_uses_fresh_launch_metadata() -> Result<()> {
             source: SandboxLaunchSource::Image {
                 image_ref: "ubuntu:24.04".to_string(),
                 build_spec: Box::new(crate::sandbox::FreshSandboxBuildSpec {
+                    backend: Default::default(),
+                    guest_os: Default::default(),
                     layers: Some(Default::default()),
                     image_config_path: PathBuf::from("/tmp/ubuntu-image.json"),
                     context: Default::default(),
@@ -1295,6 +1297,32 @@ async fn pause_uses_runtime_config_when_source_config_was_evicted() -> Result<()
     orchestrator.delete_sandbox(created.id).await?;
     image_cache.maintain().await.expect("run gc after delete");
     assert!(!commit_file.exists());
+    Ok(())
+}
+
+#[tokio::test]
+async fn vnc_socket_reports_backend_console() -> Result<()> {
+    setup();
+    let behavior = Arc::new(MockBehavior::new());
+    let orchestrator =
+        make_orchestrator_with_factory(MockBackendFactory::with_behavior(Arc::clone(&behavior)))
+            .await;
+    let created = orchestrator
+        .create_sandbox(create_request(Some(60), &[]))
+        .await?;
+    assert!(orchestrator.vnc_socket(created.id).await?.is_none());
+
+    behavior.set_vnc_socket(PathBuf::from("/run/vnc.socket"));
+    assert_eq!(
+        orchestrator.vnc_socket(created.id).await?,
+        Some(PathBuf::from("/run/vnc.socket"))
+    );
+
+    let missing = SandboxId::new();
+    assert!(matches!(
+        orchestrator.vnc_socket(missing).await,
+        Err(OrchestratorError::SandboxNotFound(id)) if id == missing
+    ));
     Ok(())
 }
 
@@ -6869,5 +6897,106 @@ async fn shutdown_drains_detached_pause_teardown_tasks() -> Result<()> {
     let _ = allow_exit_tx.send(());
     shutdown_fut.await.expect("join shutdown")?;
     assert!(reaped.load(Ordering::Acquire));
+    Ok(())
+}
+
+fn qemu_create_request(
+    timeout_action: SandboxTimeoutAction,
+    auto_resume: bool,
+) -> CreateSandboxRequest {
+    CreateSandboxRequest {
+        source: SandboxLaunchSource::Image {
+            image_ref: "ubuntu:24.04".into(),
+            build_spec: Box::new(crate::sandbox::FreshSandboxBuildSpec {
+                backend: crate::sandbox::SandboxBackendKind::Qemu,
+                guest_os: Default::default(),
+                layers: Some(Default::default()),
+                image_config_path: "/tmp/qemu-test-image.json".into(),
+                context: Default::default(),
+                resources: Default::default(),
+                extra_drives: Vec::new(),
+                extra_boot_args: None,
+            }),
+            image_configs: Default::default(),
+        },
+        extra_drives: Vec::new(),
+        extra_drives_in_snapshot: false,
+        timeout: Some(Duration::from_secs(300)),
+        timeout_action,
+        paused_retention: None,
+        auto_resume,
+        user_metadata: None,
+        env_vars: None,
+        network_policy: Default::default(),
+        secure: false,
+        custom_extension_params: None,
+        volume_mounts: Default::default(),
+    }
+}
+
+#[tokio::test]
+async fn qemu_sandbox_rejects_capture_and_is_deleted_on_shutdown() -> Result<()> {
+    setup();
+    let persister = RecordingPersister::default();
+    let orchestrator = make_orchestrator_without_background_with_factory_and_persister(
+        InMemoryMetadataStore::new(),
+        MockBackendFactory::new(),
+        persister.clone(),
+    );
+    for (timeout_action, auto_resume) in [
+        (SandboxTimeoutAction::Pause, false),
+        (SandboxTimeoutAction::Delete, true),
+    ] {
+        assert!(matches!(
+            orchestrator
+                .create_sandbox(qemu_create_request(timeout_action, auto_resume))
+                .await,
+            Err(OrchestratorError::UnsupportedBackendOperation { .. })
+        ));
+    }
+
+    let created = orchestrator
+        .create_sandbox(qemu_create_request(SandboxTimeoutAction::Delete, false))
+        .await?;
+    assert_eq!(created.backend, crate::sandbox::SandboxBackendKind::Qemu);
+    let unsupported = |result: Result<_>, operation: &str| match result {
+        Err(OrchestratorError::UnsupportedBackendOperation {
+            operation: actual, ..
+        }) => assert_eq!(actual, operation),
+        Err(error) => panic!("{operation}: unexpected error {error}"),
+        Ok(_) => panic!("{operation} should be rejected"),
+    };
+    unsupported(
+        orchestrator.pause_sandbox(created.id).await.map(|_| ()),
+        "pause",
+    );
+    unsupported(
+        orchestrator
+            .capture_snapshot(
+                created.id,
+                crate::snapshot::SnapshotId::generate(),
+                crate::snapshot::SnapshotPlacement::Distributed,
+            )
+            .await
+            .map(|_| ()),
+        "snapshot",
+    );
+    unsupported(
+        orchestrator
+            .fork_sandbox(created.id, 1, NewTimeout::UseExisting)
+            .await
+            .map(|_| ()),
+        "fork",
+    );
+    assert_eq!(
+        orchestrator.get_sandbox(&created.id).await?.unwrap().state,
+        SandboxState::Running
+    );
+    assert_proxy_ready(&orchestrator, &created.id).await?;
+
+    // A QEMU sandbox cannot be paused, so shutdown deletes it.
+    orchestrator.shutdown().await?;
+    assert!(orchestrator.get_sandbox(&created.id).await?.is_none());
+    assert!(!persister.calls().contains(&RecordingCall::PersistPaused));
     Ok(())
 }

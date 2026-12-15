@@ -32,15 +32,19 @@
 use std::collections::{BTreeMap, HashMap};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::process::Stdio;
 use std::time::Duration;
 
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use async_trait::async_trait;
 use base64::{engine::general_purpose::STANDARD, Engine};
+use overlaybd::backend::local::LocalFile;
+use overlaybd::index_file::CommitArgs;
 use overlaybd::tools::{ConvertLayerRequest, OverlaybdTools};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use tokio::io::AsyncReadExt;
+use sha2::{Digest, Sha256};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
 use tokio::task::JoinHandle;
 use tracing::{debug, info, warn};
@@ -213,6 +217,14 @@ async fn ecr_credentials(
     Ok((username.into(), password.into()))
 }
 
+/// Suffix of the converter ID of disk layers, so they never share a cache
+/// entry with a filesystem conversion of the same blob.
+const DISK_CONVERTER_SUFFIX: &str = "+disk-v1";
+/// Enough of a blob to identify a disk, or the first entries of a layer tar.
+const PROBE_BYTES: u64 = 64 * 1024;
+const QCOW2_MAGIC: &[u8; 4] = b"QFI\xfb";
+const SECTOR_SIZE: u64 = 512;
+
 /// GOMAXPROCS ceiling applied to every spawned `regctl` process; see
 /// [`regctl_command`] for the rationale.
 const REGCTL_GOMAXPROCS: &str = "4";
@@ -356,6 +368,14 @@ impl FetchedManifest {
     pub(crate) fn config_digest(&self) -> &str {
         &self.manifest.config.digest
     }
+
+    /// Digest and size of the only layer, if the manifest has exactly one.
+    pub(crate) fn single_layer(&self) -> Option<(&str, u64)> {
+        match self.manifest.layers.as_slice() {
+            [layer] => Some((&layer.digest, layer.size)),
+            _ => None,
+        }
+    }
 }
 
 pub(crate) async fn convert_fetched_oci_image_to_overlaybd(
@@ -396,6 +416,9 @@ pub(crate) async fn convert_fetched_oci_image_to_overlaybd(
                 layers,
             })
         }
+        ImageFormat::DiskArtifact => Err(ImageError::UnsupportedImage {
+            reason: format!("'{image_ref}' is an OCI artifact, not a container image"),
+        }),
         ImageFormat::StandardOci => {
             // This only runs when the digest-qualified image.json cache is
             // missing or stale. Cache-hit descriptors computed here are
@@ -1028,7 +1051,7 @@ async fn fetch_manifest(
             let format = classify_manifest(&manifest)?;
             let selected_image_ref = image_ref_with_digest(&current_ref, &manifest_digest)?;
             let repository_scope = match format {
-                ImageFormat::StandardOci => None,
+                ImageFormat::StandardOci | ImageFormat::DiskArtifact => None,
                 ImageFormat::OverlaybdNative => {
                     let (host, repository) = parse_image_ref(&selected_image_ref)?;
                     Some(repository_cache_key(&host, &repository))
@@ -1304,6 +1327,8 @@ struct OciManifest {
 
 #[derive(Debug, Deserialize, Clone)]
 struct OciManifestConfigDescriptor {
+    #[serde(rename = "mediaType", default)]
+    media_type: Option<String>,
     digest: String,
 }
 
@@ -1386,6 +1411,7 @@ enum LayerClass {
 pub(crate) enum ImageFormat {
     StandardOci,
     OverlaybdNative,
+    DiskArtifact,
 }
 
 impl std::fmt::Display for ImageFormat {
@@ -1393,6 +1419,7 @@ impl std::fmt::Display for ImageFormat {
         match self {
             Self::StandardOci => f.write_str("standard_oci"),
             Self::OverlaybdNative => f.write_str("overlaybd_native"),
+            Self::DiskArtifact => f.write_str("disk_artifact"),
         }
     }
 }
@@ -1417,6 +1444,10 @@ fn classify_manifest(manifest: &OciManifest) -> ImageResult<ImageFormat> {
         return Err(turbo_unsupported(format!(
             "artifactType={OVERLAYBD_TURBO_ARTIFACT_TYPE}"
         )));
+    }
+
+    if is_disk_artifact(manifest) {
+        return Ok(ImageFormat::DiskArtifact);
     }
 
     let classes: Vec<LayerClass> = manifest.layers.iter().map(classify_layer).collect();
@@ -1468,6 +1499,30 @@ fn classify_manifest(manifest: &OciManifest) -> ImageResult<ImageFormat> {
                 .to_string(),
         })
     }
+}
+
+/// Config mediaTypes of container images; any other config marks an OCI
+/// artifact, such as one pushed with ORAS.
+const IMAGE_CONFIG_MEDIA_TYPES: &[&str] = &[
+    "application/vnd.oci.image.config.v1+json",
+    "application/vnd.docker.container.image.v1+json",
+];
+
+/// A single-blob artifact that is not an overlaybd layer. Whether the blob
+/// really is a disk is checked against its content before it is downloaded.
+fn is_disk_artifact(manifest: &OciManifest) -> bool {
+    let [layer] = manifest.layers.as_slice() else {
+        return false;
+    };
+    manifest
+        .config
+        .media_type
+        .as_deref()
+        .is_some_and(|media_type| !IMAGE_CONFIG_MEDIA_TYPES.contains(&media_type))
+        && matches!(
+            classify_layer(layer),
+            LayerClass::StandardTar | LayerClass::Unknown
+        )
 }
 
 fn classify_layer(layer: &OciLayerDescriptor) -> LayerClass {
@@ -1732,6 +1787,591 @@ async fn cached_standard_oci_lowers(
     }
 
     Ok(Some(lowers))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum DiskSource {
+    /// The blob is the disk.
+    Blob,
+    /// The blob is a tar layer holding the disk at this path.
+    ContainerDisk { member: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct DiskLayer {
+    digest: String,
+    size: u64,
+    source: DiskSource,
+}
+
+/// Detect a whole-disk blob or a container layer with one disk under `disk/`.
+/// Read only the start of the blob to identify it.
+pub(super) async fn detect_disk(
+    regctl_binary: &Path,
+    fetched: &FetchedManifest,
+    registry_config: Option<&Path>,
+) -> ImageResult<Option<DiskLayer>> {
+    let Some((digest, size)) = fetched.single_layer() else {
+        return Ok(None);
+    };
+    let format = fetched.format();
+    if format == ImageFormat::OverlaybdNative {
+        return Ok(None);
+    }
+    let repository = image_ref_repository(&fetched.selected_image_ref)?;
+    let head = read_blob_head(regctl_binary, &repository, digest, registry_config).await?;
+    let source = match format {
+        ImageFormat::DiskArtifact => {
+            if disk_format(&head).is_none() {
+                return Err(ImageError::UnsupportedImage {
+                    reason: format!(
+                        "'{}' is an OCI artifact whose blob is neither a qcow2 nor a raw disk image",
+                        fetched.selected_image_ref
+                    ),
+                });
+            }
+            DiskSource::Blob
+        }
+        _ => match container_disk_member(&head) {
+            Some(member) => DiskSource::ContainerDisk { member },
+            None => return Ok(None),
+        },
+    };
+    Ok(Some(DiskLayer {
+        digest: digest.to_owned(),
+        size,
+        source,
+    }))
+}
+
+/// Download `disk` and package it as a single sealed overlaybd layer.
+pub(super) async fn convert_disk(
+    image_ref: &str,
+    disk: DiskLayer,
+    env: OverlaybdConversionEnv<'_>,
+    sink: &mut ConversionHold,
+) -> ImageResult<ResolvedImage> {
+    let key = LayerConversionKey {
+        source_layer_digest: disk.digest.clone(),
+        converter_id: format!("{}{DISK_CONVERTER_SUFFIX}", env.converter_id),
+        // The layer takes the size of the disk.
+        virtual_size_gib: 0,
+        mkfs: false,
+        parent_commit_digest: None,
+    };
+    if let Some(layer) = sink.lookup_converted_layer(&key).await? {
+        info!(
+            image = image_ref,
+            "disk image layer is cached; skipping download"
+        );
+        return Ok(ResolvedImage::Local(vec![layer]));
+    }
+    info!(
+        image = image_ref,
+        digest = %disk.digest,
+        size = disk.size,
+        "downloading disk image in full"
+    );
+    let work = sink.create_temp_staging_dir()?;
+    let blob = work.path().join("blob");
+    let repository = image_ref_repository(image_ref)?;
+    download_blob(
+        env.regctl_binary,
+        &repository,
+        &disk.digest,
+        disk.size,
+        env.registry_config,
+        &blob,
+    )
+    .await?;
+    let source = match &disk.source {
+        DiskSource::Blob => blob,
+        DiskSource::ContainerDisk { member } => {
+            let extracted = work.path().join("disk");
+            extract_member(&blob, member, &extracted).await?;
+            tokio::fs::remove_file(&blob).await.ok();
+            extracted
+        }
+    };
+    let commit = work.path().join("layer.commit");
+    package_disk(&source, work.path(), &commit, &key, env).await?;
+    let layer = sink.store_converted_layer(&key, &commit).await?;
+    info!(image = image_ref, "disk image converted to overlaybd");
+    Ok(ResolvedImage::Local(vec![layer]))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DiskFormat {
+    Qcow2,
+    Raw,
+}
+
+/// The format of a disk starting with `head`: qcow2 by its magic, raw by a
+/// partition table signature or an ext4 superblock.
+fn disk_format(head: &[u8]) -> Option<DiskFormat> {
+    if head.starts_with(QCOW2_MAGIC) {
+        Some(DiskFormat::Qcow2)
+    } else if head.get(510..512) == Some(&[0x55, 0xaa])
+        || head.get(1080..1082) == Some(&[0x53, 0xef])
+    {
+        Some(DiskFormat::Raw)
+    } else {
+        None
+    }
+}
+
+/// The disk a containerDisk layer starts with, given the start of the layer.
+/// Only directories may precede it.
+fn container_disk_member(head: &[u8]) -> Option<String> {
+    let reader: Box<dyn std::io::Read + '_> = if head.starts_with(&[0x1f, 0x8b]) {
+        Box::new(flate2::read::GzDecoder::new(head))
+    } else {
+        Box::new(head)
+    };
+    let mut archive = tar::Archive::new(reader);
+    for entry in archive.entries().ok()? {
+        let entry = entry.ok()?;
+        let kind = entry.header().entry_type();
+        if kind.is_dir() {
+            continue;
+        }
+        let path = entry.path().ok()?.to_string_lossy().into_owned();
+        return (kind.is_file() && is_container_disk_path(&path)).then_some(path);
+    }
+    None
+}
+
+fn is_container_disk_path(path: &str) -> bool {
+    let Some(name) = path.trim_start_matches("./").strip_prefix("disk/") else {
+        return false;
+    };
+    let lower = name.to_ascii_lowercase();
+    !name.contains('/')
+        && [".qcow2", ".img", ".raw"]
+            .iter()
+            .any(|ext| lower.ends_with(ext))
+}
+
+async fn read_blob_head(
+    regctl_binary: &Path,
+    repository: &str,
+    digest: &str,
+    registry_config: Option<&Path>,
+) -> Result<Vec<u8>> {
+    let mut child = regctl_command(regctl_binary, registry_config)
+        .args(["blob", "get", repository, digest])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .context("spawn regctl blob get")?;
+    let mut head = Vec::new();
+    child
+        .stdout
+        .take()
+        .context("regctl stdout")?
+        .take(PROBE_BYTES)
+        .read_to_end(&mut head)
+        .await
+        .with_context(|| format!("read the start of blob {digest}"))?;
+    let _ = child.start_kill();
+    let _ = child.wait().await;
+    ensure!(
+        !head.is_empty(),
+        "blob {digest} of {repository} is empty or unreadable"
+    );
+    Ok(head)
+}
+
+async fn download_blob(
+    regctl_binary: &Path,
+    repository: &str,
+    digest: &str,
+    size: u64,
+    registry_config: Option<&Path>,
+    dest: &Path,
+) -> Result<()> {
+    let expected = digest
+        .strip_prefix("sha256:")
+        .with_context(|| format!("unsupported digest algorithm: {digest}"))?;
+    let mut child = regctl_command(regctl_binary, registry_config)
+        .args(["blob", "get", repository, digest])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .context("spawn regctl blob get")?;
+    let mut stdout = child.stdout.take().context("regctl stdout")?;
+    let mut file = tokio::fs::File::create(dest)
+        .await
+        .with_context(|| format!("create {}", dest.display()))?;
+    let mut hasher = Sha256::new();
+    let mut written = 0u64;
+    let mut buffer = vec![0u8; 1 << 20];
+    loop {
+        let read = stdout.read(&mut buffer).await.context("read disk blob")?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..read]);
+        file.write_all(&buffer[..read])
+            .await
+            .with_context(|| format!("write {}", dest.display()))?;
+        written += read as u64;
+    }
+    file.sync_all().await?;
+    let output = child.wait_with_output().await.context("wait for regctl")?;
+    ensure!(
+        output.status.success(),
+        "regctl blob get {repository} {digest} failed: {}",
+        String::from_utf8_lossy(&output.stderr).trim()
+    );
+    ensure!(
+        written == size,
+        "disk blob {digest} has {written} bytes, the manifest declares {size}"
+    );
+    let actual = hex::encode(hasher.finalize());
+    ensure!(
+        actual == expected,
+        "disk blob digest mismatch: manifest declares {digest}, downloaded sha256:{actual}"
+    );
+    Ok(())
+}
+
+/// Extract the containerDisk's disk, refusing layers with other files.
+async fn extract_member(layer: &Path, member: &str, dest: &Path) -> Result<()> {
+    let (layer, member, dest) = (layer.to_owned(), member.to_owned(), dest.to_owned());
+    tokio::task::spawn_blocking(move || -> Result<()> {
+        let mut file = std::fs::File::open(&layer)?;
+        let mut magic = [0u8; 2];
+        let gzip =
+            std::io::Read::read_exact(&mut file, &mut magic).is_ok() && magic == [0x1f, 0x8b];
+        let file = std::fs::File::open(&layer)?;
+        let reader: Box<dyn std::io::Read> = if gzip {
+            Box::new(flate2::read::GzDecoder::new(std::io::BufReader::new(file)))
+        } else {
+            Box::new(std::io::BufReader::new(file))
+        };
+        let mut archive = tar::Archive::new(reader);
+        let mut found = false;
+        for entry in archive.entries()? {
+            let mut entry = entry?;
+            if entry.header().entry_type().is_dir() {
+                continue;
+            }
+            let path = entry.path()?.to_string_lossy().into_owned();
+            ensure!(
+                path == member && !found,
+                "containerDisk layer must hold only {member}, found {path}"
+            );
+            let mut out = std::fs::File::create(&dest)?;
+            std::io::copy(&mut entry, &mut out)
+                .with_context(|| format!("extract {member} from the containerDisk layer"))?;
+            out.sync_all()?;
+            found = true;
+        }
+        ensure!(found, "containerDisk layer has no {member}");
+        Ok(())
+    })
+    .await
+    .context("join containerDisk extraction")?
+}
+
+/// Package the disk at `source` as one sealed overlaybd layer carrying the
+/// UUID of `key`: qcow2 disks through `overlaybd-apply`, raw disks in-process.
+async fn package_disk(
+    source: &Path,
+    work: &Path,
+    commit: &Path,
+    key: &LayerConversionKey,
+    env: OverlaybdConversionEnv<'_>,
+) -> Result<()> {
+    let mut head = vec![0u8; 2048];
+    let mut file = tokio::fs::File::open(source).await?;
+    let read = file.read(&mut head).await?;
+    head.truncate(read);
+    match disk_format(&head) {
+        Some(DiskFormat::Raw) => {
+            let size = file.metadata().await?.len();
+            ensure!(
+                size % SECTOR_SIZE == 0,
+                "raw disk image size {size} is not a multiple of {SECTOR_SIZE} bytes"
+            );
+            package_raw(source, commit, key).await
+        }
+        Some(DiskFormat::Qcow2) => {
+            let virtual_size = standalone_qcow2_size(&head)?;
+            package_qcow2(source, virtual_size, work, commit, key, env).await
+        }
+        None => bail!("disk image is neither qcow2 nor a raw disk"),
+    }
+}
+
+/// qcow2 incompatible feature bits AgentENV refuses.
+const QCOW2_CORRUPT: u64 = 1 << 1;
+const QCOW2_EXTERNAL_DATA_FILE: u64 = 1 << 2;
+
+/// The virtual size of a qcow2 disk whose data is all in the file.
+/// `overlaybd-apply` ignores a backing file, leaving its clusters zero.
+fn standalone_qcow2_size(header: &[u8]) -> Result<u64> {
+    let field = |offset: usize, size: usize| -> Result<u64> {
+        let bytes = header
+            .get(offset..offset + size)
+            .context("qcow2 header is truncated")?;
+        Ok(bytes
+            .iter()
+            .fold(0, |value, byte| value << 8 | u64::from(*byte)))
+    };
+    ensure!(header.starts_with(QCOW2_MAGIC), "not a qcow2 disk image");
+    let version = field(4, 4)?;
+    ensure!(
+        version == 2 || version == 3,
+        "unsupported qcow2 version {version}"
+    );
+    ensure!(
+        field(8, 8)? == 0,
+        "qcow2 disk images with a backing file are not supported; flatten the disk with `qemu-img convert`"
+    );
+    ensure!(
+        field(32, 4)? == 0,
+        "encrypted qcow2 disk images are not supported"
+    );
+    if version == 3 {
+        let incompatible = field(72, 8)?;
+        ensure!(
+            incompatible & QCOW2_EXTERNAL_DATA_FILE == 0,
+            "qcow2 disk images with an external data file are not supported"
+        );
+        ensure!(
+            incompatible & QCOW2_CORRUPT == 0,
+            "the qcow2 disk image is marked corrupt"
+        );
+    }
+    let size = field(24, 8)?;
+    ensure!(size > 0, "the qcow2 disk image is empty");
+    Ok(size)
+}
+
+/// Decode a qcow2 disk into a fresh overlaybd upper and seal it. The layer's
+/// size is the disk's rounded up to whole GiB, as `overlaybd-create` takes.
+async fn package_qcow2(
+    source: &Path,
+    virtual_size: u64,
+    work: &Path,
+    commit: &Path,
+    key: &LayerConversionKey,
+    env: OverlaybdConversionEnv<'_>,
+) -> Result<()> {
+    const GIB: u64 = 1 << 30;
+    let bin = env.install_root.join("bin");
+    let data = work.join("upper.data");
+    let index = work.join("upper.index");
+    let image_config = work.join("image.json");
+    run(Command::new(bin.join("overlaybd-create"))
+        .current_dir(work)
+        .arg(&data)
+        .arg(&index)
+        .arg(virtual_size.div_ceil(GIB).to_string()))
+    .await?;
+    tokio::fs::write(
+        &image_config,
+        serde_json::to_vec(&json!({
+            "lowers": [],
+            "upper": {"data": data, "index": index},
+            "resultFile": work.join("result.txt"),
+        }))?,
+    )
+    .await?;
+    run(Command::new(bin.join("overlaybd-apply"))
+        .current_dir(work)
+        .args(["--from_qcow2", "--no-extract-rootfs"])
+        .arg(format!(
+            "--service_config_path={}",
+            env.global_config.display()
+        ))
+        .arg(source)
+        .arg(&image_config))
+    .await
+    .context("decode the qcow2 disk image")?;
+    run(Command::new(bin.join("overlaybd-commit"))
+        .current_dir(work)
+        .arg("--uuid")
+        .arg(key.layer_uuid().to_string())
+        .arg(&data)
+        .arg(&index)
+        .arg(commit))
+    .await?;
+    Ok(())
+}
+
+async fn run(command: &mut Command) -> Result<Vec<u8>> {
+    let output = command
+        .stdin(Stdio::null())
+        .output()
+        .await
+        .with_context(|| format!("run {command:?}"))?;
+    ensure!(
+        output.status.success(),
+        "{command:?} failed ({}): {}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr).trim()
+    );
+    Ok(output.stdout)
+}
+
+async fn package_raw(raw: &Path, commit: &Path, key: &LayerConversionKey) -> Result<()> {
+    let output = std::sync::Arc::new(
+        LocalFile::new(commit).with_context(|| format!("create {}", commit.display()))?,
+    );
+    let mut args = CommitArgs::new(output);
+    args.uuid = Some(key.layer_uuid());
+    args.concurrency = 32;
+    overlaybd::tools::package_raw_as_overlaybd_with_args(raw, args)
+        .await
+        .context("package disk image as overlaybd")
+}
+
+#[cfg(test)]
+mod disk_tests {
+    use super::*;
+
+    fn tar_with(entries: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut builder = tar::Builder::new(Vec::new());
+        for (path, data) in entries {
+            let mut header = tar::Header::new_gnu();
+            if path.ends_with('/') {
+                header.set_entry_type(tar::EntryType::Directory);
+                header.set_size(0);
+            } else {
+                header.set_size(data.len() as u64);
+            }
+            header.set_mode(0o644);
+            header.set_cksum();
+            builder.append_data(&mut header, path, *data).unwrap();
+        }
+        builder.into_inner().unwrap()
+    }
+
+    fn gzip(bytes: &[u8]) -> Vec<u8> {
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        std::io::Write::write_all(&mut encoder, bytes).unwrap();
+        encoder.finish().unwrap()
+    }
+
+    #[test]
+    fn container_disk_member_reads_plain_and_gzip_layers() {
+        let disk = vec![7u8; 200_000];
+        let layer = tar_with(&[("disk/", b""), ("disk/windows.qcow2", &disk)]);
+        // The probe only sees the start of a layer.
+        let head = &layer[..PROBE_BYTES as usize];
+        assert_eq!(
+            container_disk_member(head).as_deref(),
+            Some("disk/windows.qcow2")
+        );
+        let compressed = gzip(&layer);
+        assert_eq!(
+            container_disk_member(&compressed[..1024]).as_deref(),
+            Some("disk/windows.qcow2")
+        );
+        let layer = tar_with(&[("./disk/disk.IMG", b"x")]);
+        assert_eq!(
+            container_disk_member(&layer).as_deref(),
+            Some("disk/disk.IMG")
+        );
+    }
+
+    #[test]
+    fn ordinary_layers_are_not_container_disks() {
+        for layer in [
+            tar_with(&[("bin/", b""), ("bin/sh", b"x")]),
+            tar_with(&[("disk/", b""), ("disk/readme.txt", b"x")]),
+            tar_with(&[("disk/nested/a.qcow2", b"x")]),
+            tar_with(&[("etc/hosts", b"x"), ("disk/a.qcow2", b"x")]),
+            b"not a tar".to_vec(),
+        ] {
+            assert_eq!(container_disk_member(&layer), None);
+        }
+        assert_eq!(container_disk_member(&gzip(b"truncated")[..5]), None);
+    }
+
+    #[test]
+    fn disk_format_recognizes_qcow2_partition_tables_and_ext4() {
+        assert_eq!(disk_format(b"QFI\xfb\0\0\0\x03"), Some(DiskFormat::Qcow2));
+        let mut mbr = vec![0u8; 2048];
+        mbr[510..512].copy_from_slice(&[0x55, 0xaa]);
+        assert_eq!(disk_format(&mbr), Some(DiskFormat::Raw));
+        let mut ext4 = vec![0u8; 2048];
+        ext4[1080..1082].copy_from_slice(&[0x53, 0xef]);
+        assert_eq!(disk_format(&ext4), Some(DiskFormat::Raw));
+        assert_eq!(disk_format(&[0u8; 2048]), None);
+        assert_eq!(disk_format(b"{\"apiVersion\":\"v2\"}"), None);
+    }
+
+    #[tokio::test]
+    async fn extract_member_refuses_extra_files() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let layer = temp.path().join("layer");
+        let dest = temp.path().join("disk");
+        std::fs::write(
+            &layer,
+            gzip(&tar_with(&[("disk/", b""), ("disk/a.img", b"disk")])),
+        )?;
+        extract_member(&layer, "disk/a.img", &dest).await?;
+        assert_eq!(std::fs::read(&dest)?, b"disk");
+        std::fs::write(
+            &layer,
+            tar_with(&[("disk/a.img", b"disk"), ("disk/b.img", b"other")]),
+        )?;
+        let error = extract_member(&layer, "disk/a.img", &dest)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("must hold only"), "{error:#}");
+        Ok(())
+    }
+
+    /// A qcow2 header as `qemu-img create` writes it.
+    fn qcow2_header(version: u32, backing: u64, crypt: u32, incompatible: u64) -> Vec<u8> {
+        let mut header = vec![0u8; 112];
+        header[..4].copy_from_slice(QCOW2_MAGIC);
+        header[4..8].copy_from_slice(&version.to_be_bytes());
+        header[8..16].copy_from_slice(&backing.to_be_bytes());
+        header[20..24].copy_from_slice(&16u32.to_be_bytes());
+        header[24..32].copy_from_slice(&(3u64 << 30).to_be_bytes());
+        header[32..36].copy_from_slice(&crypt.to_be_bytes());
+        header[72..80].copy_from_slice(&incompatible.to_be_bytes());
+        header
+    }
+
+    #[test]
+    fn standalone_qcow2_disks_are_accepted() {
+        for version in [2, 3] {
+            assert_eq!(
+                standalone_qcow2_size(&qcow2_header(version, 0, 0, 0)).unwrap(),
+                3 << 30
+            );
+        }
+        // Dirty refcounts do not affect the data.
+        assert!(standalone_qcow2_size(&qcow2_header(3, 0, 0, 1)).is_ok());
+    }
+
+    #[test]
+    fn qcow2_disks_with_data_elsewhere_are_rejected() {
+        for (header, reason) in [
+            (qcow2_header(3, 0x150, 0, 0), "backing file"),
+            (qcow2_header(2, 0x150, 0, 0), "backing file"),
+            (
+                qcow2_header(3, 0, 0, QCOW2_EXTERNAL_DATA_FILE),
+                "external data file",
+            ),
+            (qcow2_header(3, 0, 0, QCOW2_CORRUPT), "corrupt"),
+            (qcow2_header(3, 0, 2, 0), "encrypted"),
+            (qcow2_header(4, 0, 0, 0), "version"),
+            (qcow2_header(3, 0, 0, 0)[..40].to_vec(), "truncated"),
+        ] {
+            let error = standalone_qcow2_size(&header).unwrap_err().to_string();
+            assert!(error.contains(reason), "{error}");
+        }
+    }
 }
 
 #[cfg(test)]
@@ -2147,8 +2787,67 @@ mod tests {
 
     fn manifest_config() -> OciManifestConfigDescriptor {
         OciManifestConfigDescriptor {
+            media_type: Some("application/vnd.oci.image.config.v1+json".into()),
             digest: "sha256:config".into(),
         }
+    }
+
+    #[test]
+    fn classify_manifest_recognizes_single_blob_artifacts() {
+        let artifact = |config: &str, layers: Vec<OciLayerDescriptor>| OciManifest {
+            artifact_type: None,
+            config: OciManifestConfigDescriptor {
+                media_type: Some(config.into()),
+                digest: "sha256:config".into(),
+            },
+            layers,
+        };
+        // ORAS defaults: an empty config and a tar layer, or a custom type.
+        for (config, layer_type) in [
+            (
+                "application/vnd.oci.empty.v1+json",
+                "application/vnd.oci.image.layer.v1.tar",
+            ),
+            (
+                "application/vnd.unknown.config.v1+json",
+                "application/vnd.example.disk.qcow2",
+            ),
+        ] {
+            assert_eq!(
+                classify_manifest(&artifact(config, vec![layer(layer_type, "sha256:disk")]))
+                    .unwrap(),
+                ImageFormat::DiskArtifact
+            );
+        }
+        // A container image, even with one layer, is not an artifact.
+        let image = artifact(
+            "application/vnd.docker.container.image.v1+json",
+            vec![layer(
+                "application/vnd.docker.image.rootfs.diff.tar.gzip",
+                "sha256:a",
+            )],
+        );
+        assert_eq!(classify_manifest(&image).unwrap(), ImageFormat::StandardOci);
+        // Multi-blob artifacts and overlaybd layers keep their classification.
+        let multi = artifact(
+            "application/vnd.oci.empty.v1+json",
+            vec![
+                layer("application/vnd.oci.image.layer.v1.tar", "sha256:a"),
+                layer("application/vnd.oci.image.layer.v1.tar", "sha256:b"),
+            ],
+        );
+        assert_eq!(classify_manifest(&multi).unwrap(), ImageFormat::StandardOci);
+        let overlaybd = artifact(
+            "application/vnd.oci.empty.v1+json",
+            vec![layer(
+                "application/vnd.containerd.overlaybd.native.v1+json",
+                "sha256:a",
+            )],
+        );
+        assert_eq!(
+            classify_manifest(&overlaybd).unwrap(),
+            ImageFormat::OverlaybdNative
+        );
     }
 
     #[test]

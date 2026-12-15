@@ -14,6 +14,7 @@ use super::config::FirecrackerSandboxConfig;
 use super::sandbox::{FirecrackerPausedState, FirecrackerSandbox};
 use crate::cfg::ConfigManager;
 use crate::sandbox::backend::{PausedSandboxState, SandboxBackend, SandboxBackendFactory};
+use crate::sandbox::factory::filter_extra_boot_args;
 use crate::sandbox::{
     EnvdAccessToken, FreshSandboxBuildSpec, OverlaybdConfig, SandboxLaunchConfig,
 };
@@ -44,36 +45,6 @@ impl Default for FirecrackerSandboxFactory {
     }
 }
 
-fn filter_extra_boot_args(
-    extra_boot_args: Option<&str>,
-    allowed_prefixes: &[String],
-) -> Option<String> {
-    let extra_boot_args = extra_boot_args?.trim();
-    if extra_boot_args.is_empty() {
-        return None;
-    }
-
-    let filtered: Vec<&str> = extra_boot_args
-        .split_whitespace()
-        .filter(|arg| is_allowed_extra_boot_arg(arg, allowed_prefixes))
-        .collect();
-
-    (!filtered.is_empty()).then(|| filtered.join(" "))
-}
-
-fn is_allowed_extra_boot_arg(arg: &str, allowed_prefixes: &[String]) -> bool {
-    let is_valid_char =
-        |ch: char| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '.' | '/' | '+' | '=');
-    if arg.is_empty() || !arg.chars().all(is_valid_char) {
-        return false;
-    }
-
-    allowed_prefixes
-        .iter()
-        .filter(|prefix| !prefix.is_empty())
-        .any(|prefix| arg.starts_with(prefix))
-}
-
 impl SandboxBackendFactory for FirecrackerSandboxFactory {
     fn build(
         &self,
@@ -82,8 +53,8 @@ impl SandboxBackendFactory for FirecrackerSandboxFactory {
         storage_root: &Path,
     ) -> Result<Box<dyn SandboxBackend>> {
         let user_image_config = OverlaybdConfig {
-            layers: build_spec.layers,
-            image_config_path: build_spec.image_config_path,
+            layers: build_spec.layers.clone(),
+            image_config_path: build_spec.image_config_path.clone(),
             read_only: false,
             runtime_upper_mode: overlaybd::config::UpperMode::LogStructured,
         };
@@ -91,16 +62,7 @@ impl SandboxBackendFactory for FirecrackerSandboxFactory {
             FirecrackerSandboxConfig::from_global_config_with_user_image(user_image_config)?;
         config.vcpu_count = build_spec.resources.cpu_count;
         config.mem_size_mib = build_spec.resources.memory_mib;
-        config.common.rootfs_virtual_size = if build_spec.resources.disk_size_mib == 0 {
-            None
-        } else {
-            Some(
-                u64::from(build_spec.resources.disk_size_mib)
-                    .checked_mul(1024 * 1024)
-                    .context("requested rootfs size overflows bytes")?,
-            )
-        };
-        config.common.extra_drives = build_spec.extra_drives;
+        config.common.sandbox.apply_build_spec(&build_spec)?;
         let allowed_extra_boot_args_prefixes = ConfigManager::global_config()
             .firecracker
             .allowed_extra_boot_args_prefixes
@@ -119,10 +81,6 @@ impl SandboxBackendFactory for FirecrackerSandboxFactory {
             .cpu_config_arc
             .as_ref()
             .and_then(|arc| arc.read().unwrap().clone());
-        config.common.env_vars = (!build_spec.context.env_vars.is_empty())
-            .then_some(build_spec.context.env_vars.clone());
-        config.common.default_workdir = Some(build_spec.context.workdir.clone());
-        config.common.default_user = build_spec.context.user.clone();
         let config = config.apply_launch_config(&launch_config);
         let sandbox =
             FirecrackerSandbox::new(config, launch_config.sandbox_id, Some(storage_root))?;
@@ -182,51 +140,6 @@ mod tests {
         fn runtime_artifacts(&self) -> RuntimeArtifactSet {
             RuntimeArtifactSet::empty()
         }
-    }
-
-    #[test]
-    fn filter_extra_boot_args_keeps_only_allowed_prefixes() {
-        let prefixes = vec!["agentenv-custom.".to_string(), "agentenv.safe=".to_string()];
-
-        assert_eq!(
-            filter_extra_boot_args(
-                Some("agentenv-custom.foo=bar debug agentenv.safe=1 root=/dev/vda"),
-                &prefixes,
-            ),
-            Some("agentenv-custom.foo=bar agentenv.safe=1".to_string())
-        );
-    }
-
-    #[test]
-    fn filter_extra_boot_args_drops_when_no_prefix_matches() {
-        let prefixes = vec!["agentenv-custom.".to_string()];
-
-        assert_eq!(
-            filter_extra_boot_args(Some("debug panic=1"), &prefixes),
-            None
-        );
-        assert_eq!(
-            filter_extra_boot_args(Some("agentenv-custom.foo=bar"), &[]),
-            None
-        );
-    }
-
-    #[test]
-    fn filter_extra_boot_args_drops_invalid_chars() {
-        let prefixes = vec!["agentenv-custom.".to_string()];
-
-        assert_eq!(
-            filter_extra_boot_args(
-                Some(
-                    "agentenv-custom.flag agentenv-custom.bad_char=a:b agentenv-custom.good=azAZ09_-./+= agentenv-custom.base64=YWJjZA==/+",
-                ),
-                &prefixes,
-            ),
-            Some(
-                "agentenv-custom.flag agentenv-custom.good=azAZ09_-./+= agentenv-custom.base64=YWJjZA==/+"
-                    .to_string()
-            )
-        );
     }
 
     #[test]
