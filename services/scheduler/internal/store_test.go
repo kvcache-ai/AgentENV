@@ -66,7 +66,7 @@ func TestBindingStoreMovesBindingBetweenNodes(t *testing.T) {
 }
 
 func TestArtifactStoreRecordsForgetsAndRemovesNode(t *testing.T) {
-	store := NewInMemoryArtifactStore(10, 0)
+	store := NewInMemoryArtifactStore(10)
 
 	store.Record("cluster-1", "backend", "artifact-a", "node-a")
 	store.Record("cluster-1", "backend", "artifact-a", "node-b")
@@ -93,7 +93,7 @@ func TestArtifactStoreRecordsForgetsAndRemovesNode(t *testing.T) {
 }
 
 func TestArtifactStoreCapacityCountsArtifactKeys(t *testing.T) {
-	store := NewInMemoryArtifactStore(2, 0)
+	store := NewInMemoryArtifactStore(2)
 
 	store.Record("cluster-1", "backend", "artifact-a", "node-a")
 	store.Record("cluster-1", "backend", "artifact-a", "node-b")
@@ -109,7 +109,7 @@ func TestArtifactStoreCapacityCountsArtifactKeys(t *testing.T) {
 }
 
 func TestArtifactStoreEvictsLeastRecentlyUsedArtifactKey(t *testing.T) {
-	store := NewInMemoryArtifactStore(2, 0)
+	store := NewInMemoryArtifactStore(2)
 
 	store.Record("cluster-1", "backend", "artifact-a", "node-a")
 	store.Record("cluster-1", "backend", "artifact-a", "node-b")
@@ -133,7 +133,7 @@ func TestArtifactStoreEvictsLeastRecentlyUsedArtifactKey(t *testing.T) {
 }
 
 func TestArtifactStoreLookupRefreshesLRU(t *testing.T) {
-	store := NewInMemoryArtifactStore(2, 0)
+	store := NewInMemoryArtifactStore(2)
 
 	store.Record("cluster-1", "backend", "artifact-a", "node-a")
 	store.Record("cluster-1", "backend", "artifact-b", "node-b")
@@ -151,7 +151,7 @@ func TestArtifactStoreLookupRefreshesLRU(t *testing.T) {
 }
 
 func TestArtifactStoreRecordRefreshesLRU(t *testing.T) {
-	store := NewInMemoryArtifactStore(2, 0)
+	store := NewInMemoryArtifactStore(2)
 
 	store.Record("cluster-1", "backend", "artifact-a", "node-a")
 	store.Record("cluster-1", "backend", "artifact-b", "node-b")
@@ -168,7 +168,7 @@ func TestArtifactStoreRecordRefreshesLRU(t *testing.T) {
 }
 
 func TestArtifactStoreForgetRemovesKeysFromLRU(t *testing.T) {
-	store := NewInMemoryArtifactStore(2, 0)
+	store := NewInMemoryArtifactStore(2)
 
 	store.Record("cluster-1", "backend", "artifact-a", "node-a")
 	store.Record("cluster-1", "backend", "artifact-b", "node-b")
@@ -184,7 +184,7 @@ func TestArtifactStoreForgetRemovesKeysFromLRU(t *testing.T) {
 }
 
 func TestArtifactStoreForgetNodeRemovesKeysFromLRU(t *testing.T) {
-	store := NewInMemoryArtifactStore(2, 0)
+	store := NewInMemoryArtifactStore(2)
 
 	store.Record("cluster-1", "backend", "artifact-a", "node-a")
 	store.Record("cluster-1", "backend", "artifact-b", "node-b")
@@ -200,15 +200,12 @@ func TestArtifactStoreForgetNodeRemovesKeysFromLRU(t *testing.T) {
 }
 
 func TestArtifactStoreLookupCanStopEarly(t *testing.T) {
-	store := NewInMemoryArtifactStore(10, 2)
+	store := NewInMemoryArtifactStore(10)
 	store.Record("cluster-1", "backend", "artifact-a", "node-a")
 	store.Record("cluster-1", "backend", "artifact-a", "node-b")
 	store.Record("cluster-1", "backend", "artifact-a", "node-c")
 
-	nodes, limit := store.Lookup("cluster-1", "backend", "artifact-a")
-	if limit != 2 {
-		t.Fatalf("lookup limit = %d, want 2", limit)
-	}
+	nodes := store.Lookup("cluster-1", "backend", "artifact-a")
 	var first string
 	for id := range nodes {
 		first = id
@@ -224,6 +221,5 @@ func TestArtifactStoreLookupCanStopEarly(t *testing.T) {
 }
 
 func lookupArtifactNodesForTest(store *InMemoryArtifactStore, clusterID, backend, key string) []string {
-	nodes, _ := store.Lookup(clusterID, backend, key)
-	return slices.Collect(nodes)
+	return slices.Collect(store.Lookup(clusterID, backend, key))
 }

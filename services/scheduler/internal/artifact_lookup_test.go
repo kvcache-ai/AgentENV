@@ -32,7 +32,8 @@ func TestP2pArtifactLookupAppliesLimitAfterFiltering(t *testing.T) {
 			}, defaultObservedReportTTL)
 			svc := NewService(nil, registry, NewStrategy("round_robin"),
 				NewInMemoryBindingStore(defaultBindingTTL),
-				WithArtifactStore(NewInMemoryArtifactStore(8, tc.limit)))
+				WithArtifactStore(NewInMemoryArtifactStore(8)),
+				WithArtifactLookupNodeLimit(tc.limit))
 			heartbeat := func(nodeID, backend string) {
 				t.Helper()
 				_, err := svc.Heartbeat(ctx, &schedulerv1.HeartbeatRequest{

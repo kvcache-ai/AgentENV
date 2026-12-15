@@ -21,7 +21,7 @@ type BindingStore interface {
 type ArtifactStore interface {
 	Record(clusterID string, backend string, key string, nodeID string)
 	Forget(clusterID string, backend string, key string, nodeID string)
-	Lookup(clusterID string, backend string, key string) (nodeIDs iter.Seq[string], limit int)
+	Lookup(clusterID string, backend string, key string) iter.Seq[string]
 	ForgetNode(nodeID string)
 }
 
@@ -162,22 +162,20 @@ type artifactIndexKey struct {
 }
 
 type InMemoryArtifactStore struct {
-	mu              sync.RWMutex
-	entries         map[artifactIndexKey]map[string]struct{}
-	nodeKeys        map[string]map[artifactIndexKey]struct{}
-	lru             *lru.Cache[artifactIndexKey, struct{}]
-	lookupNodeLimit int
+	mu       sync.RWMutex
+	entries  map[artifactIndexKey]map[string]struct{}
+	nodeKeys map[string]map[artifactIndexKey]struct{}
+	lru      *lru.Cache[artifactIndexKey, struct{}]
 }
 
-func NewInMemoryArtifactStore(capacity int, lookupNodeLimit int) *InMemoryArtifactStore {
+func NewInMemoryArtifactStore(capacity int) *InMemoryArtifactStore {
 	if capacity <= 0 {
 		capacity = defaultArtifactStoreCapacity
 	}
 
 	store := &InMemoryArtifactStore{
-		entries:         make(map[artifactIndexKey]map[string]struct{}),
-		nodeKeys:        make(map[string]map[artifactIndexKey]struct{}),
-		lookupNodeLimit: lookupNodeLimit,
+		entries:  make(map[artifactIndexKey]map[string]struct{}),
+		nodeKeys: make(map[string]map[artifactIndexKey]struct{}),
 	}
 	cache, err := lru.NewWithEvict(capacity, store.evictLocked)
 	if err != nil {
@@ -221,7 +219,7 @@ func (s *InMemoryArtifactStore) Forget(clusterID string, backend string, key str
 	s.forgetLocked(indexKey, nodeID)
 }
 
-func (s *InMemoryArtifactStore) Lookup(clusterID string, backend string, key string) (iter.Seq[string], int) {
+func (s *InMemoryArtifactStore) Lookup(clusterID string, backend string, key string) iter.Seq[string] {
 	indexKey, ok := normalizeArtifactIndexKey(clusterID, backend, key)
 	return func(yield func(string) bool) {
 		if !ok {
@@ -240,7 +238,7 @@ func (s *InMemoryArtifactStore) Lookup(clusterID string, backend string, key str
 				return
 			}
 		}
-	}, s.lookupNodeLimit
+	}
 }
 
 func (s *InMemoryArtifactStore) ForgetNode(nodeID string) {

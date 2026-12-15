@@ -392,17 +392,26 @@ func (r *AtomicNodeRegistry) ListObserved(clusterID string, now time.Time) []*sc
 }
 
 func (r *AtomicNodeRegistry) ListP2pPeers(clusterID string, backend string, excludeNodeID string, now time.Time) []*schedulerv1.P2PPeer {
-	return r.filterP2pPeers(clusterID, backend, nil, 0, excludeNodeID, now)
+	nowMs := now.UTC().UnixMilli()
+	trimmedCluster := strings.TrimSpace(clusterID)
+	trimmedBackend := strings.TrimSpace(backend)
+	trimmedExcludeNodeID := strings.TrimSpace(excludeNodeID)
+
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	peers := make([]*schedulerv1.P2PPeer, 0, len(r.observed))
+	for _, record := range r.observed {
+		if peer := r.eligibleP2pPeerLocked(record, trimmedCluster, trimmedBackend, trimmedExcludeNodeID, nowMs); peer != nil {
+			peers = append(peers, peer)
+		}
+	}
+	return peers
 }
 
 func (r *AtomicNodeRegistry) FilterP2pPeers(clusterID string, backend string, nodeIDs iter.Seq[string], limit int, excludeNodeID string, now time.Time) []*schedulerv1.P2PPeer {
 	if nodeIDs == nil {
 		return nil
 	}
-	return r.filterP2pPeers(clusterID, backend, nodeIDs, limit, excludeNodeID, now)
-}
-
-func (r *AtomicNodeRegistry) filterP2pPeers(clusterID string, backend string, nodeIDs iter.Seq[string], limit int, excludeNodeID string, now time.Time) []*schedulerv1.P2PPeer {
 	nowMs := now.UTC().UnixMilli()
 	trimmedCluster := strings.TrimSpace(clusterID)
 	trimmedBackend := strings.TrimSpace(backend)
@@ -411,48 +420,48 @@ func (r *AtomicNodeRegistry) filterP2pPeers(clusterID string, backend string, no
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	var peers []*schedulerv1.P2PPeer
-	appendPeer := func(record observedNodeRecord) {
-		if trimmedCluster != "" && record.node.GetClusterId() != trimmedCluster {
-			return
-		}
-		node := r.deriveObservedNodeViewLocked(record, nowMs)
-		if node.GetNodeId() == trimmedExcludeNodeID {
-			return
-		}
-		if node.GetSnapshot().GetStatus() != schedulerv1.NodeStatus_NODE_STATUS_READY {
-			return
-		}
-		endpoint := record.p2pEndpoint
-		if endpoint.GetBackend() == "" || endpoint.GetAddress() == "" {
-			return
-		}
-		if trimmedBackend != "" && endpoint.GetBackend() != trimmedBackend {
-			return
-		}
-		peers = append(peers, &schedulerv1.P2PPeer{
-			NodeId:   node.GetNodeId(),
-			Endpoint: cloneP2PEndpoint(endpoint),
-		})
-	}
-
-	if nodeIDs == nil {
-		peers = make([]*schedulerv1.P2PPeer, 0, len(r.observed))
-		for _, record := range r.observed {
-			appendPeer(record)
-		}
-		return peers
-	}
-
 	// The artifact iterator takes its read lock under the registry lock.
 	for nodeID := range nodeIDs {
-		if record, ok := r.observed[nodeID]; ok {
-			appendPeer(record)
-			if limit > 0 && len(peers) == limit {
-				break
-			}
+		record, ok := r.observed[nodeID]
+		if !ok {
+			continue
+		}
+		peer := r.eligibleP2pPeerLocked(record, trimmedCluster, trimmedBackend, trimmedExcludeNodeID, nowMs)
+		if peer == nil {
+			continue
+		}
+		peers = append(peers, peer)
+		if limit > 0 && len(peers) == limit {
+			break
 		}
 	}
 	return peers
+}
+
+// eligibleP2pPeerLocked applies the per-node eligibility checks shared by
+// ListP2pPeers and FilterP2pPeers. Filter arguments must already be trimmed.
+func (r *AtomicNodeRegistry) eligibleP2pPeerLocked(record observedNodeRecord, trimmedCluster string, trimmedBackend string, trimmedExcludeNodeID string, nowMs int64) *schedulerv1.P2PPeer {
+	if trimmedCluster != "" && record.node.GetClusterId() != trimmedCluster {
+		return nil
+	}
+	node := r.deriveObservedNodeViewLocked(record, nowMs)
+	if node.GetNodeId() == trimmedExcludeNodeID {
+		return nil
+	}
+	if node.GetSnapshot().GetStatus() != schedulerv1.NodeStatus_NODE_STATUS_READY {
+		return nil
+	}
+	endpoint := record.p2pEndpoint
+	if endpoint.GetBackend() == "" || endpoint.GetAddress() == "" {
+		return nil
+	}
+	if trimmedBackend != "" && endpoint.GetBackend() != trimmedBackend {
+		return nil
+	}
+	return &schedulerv1.P2PPeer{
+		NodeId:   node.GetNodeId(),
+		Endpoint: cloneP2PEndpoint(endpoint),
+	}
 }
 
 func (r *AtomicNodeRegistry) GetObserved(nodeID string, clusterID string, now time.Time) (*schedulerv1.ObservedNode, bool) {
