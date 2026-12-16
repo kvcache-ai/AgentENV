@@ -48,8 +48,9 @@ The process contains one global `NetworkManager` and one global `EgressProxy` re
 | Owner | Source | Responsibility |
 | --- | --- | --- |
 | `NetworkManager` | `src/sandbox/network/manager.rs` | Process-wide slot bitmap, warm pool, global host iptables, proxy registry, shutdown |
-| `Slot` | `src/sandbox/network/slot.rs` | One namespace, veth/TAP setup, address plan, namespace iptables, policy application, cleanup |
+| `Slot` | `src/sandbox/network/slot.rs` | One namespace, veth/TAP setup, per-slot addresses, namespace iptables, policy application, cleanup |
 | Address plan | `src/sandbox/network/address_plan.rs` | Slot-derived host interaction, veth, and VM-link addresses and internal deny ranges |
+| Host DNS configuration | `src/sandbox/network/host_dns.rs` | Reads the host resolver configuration to select a DNS server address |
 | Policy | `src/sandbox/network/policy.rs` | API-normalized base/allow/deny semantics, absolute deny checks, proxy interception ports |
 | Egress proxy | `src/sandbox/network/egress_proxy.rs` | Namespace-local listener, original-destination inspection, Host/SNI parsing, relay, staged policy state |
 | Host resolver | `src/sandbox/network/resolver.rs` | Process-wide long-lived host-netns DNS worker used for trusted domain resolution |
@@ -57,6 +58,8 @@ The process contains one global `NetworkManager` and one global `EgressProxy` re
 | Orchestrator/API | `src/orchestrator/`, `src/api/impls/sandbox.rs` | Validates requests, persists policy, and replaces the running sandbox policy |
 
 ## Address Plan
+
+`NetworkManager` creates one shared `SlotConfig` containing the parsed address plan, guest DNS address, and namespace root directory. `SlotConfig` is defined in `slot.rs`; the manager reads the host DNS address through `host_dns.rs` once during initialization and injects it as `guest_dns_ip`. Slots and namespace setup threads hold an `Arc` to that configuration.
 
 `NetworkAddressPlan` derives addresses from `[network.internal]` and allocates them from the slot index:
 

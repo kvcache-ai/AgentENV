@@ -50,6 +50,28 @@ pub(super) fn host_ns_fd() -> BorrowedFd<'static> {
         .as_fd()
 }
 
+/// Immutable node configuration shared by all slots owned by a network manager.
+#[derive(Debug)]
+pub(super) struct SlotConfig {
+    pub(super) address_plan: NetworkAddressPlan,
+    guest_dns_ip: Ipv4Addr,
+    netns_dir: PathBuf,
+}
+
+impl SlotConfig {
+    pub(super) fn new(
+        address_plan: NetworkAddressPlan,
+        guest_dns_ip: Ipv4Addr,
+        netns_dir: PathBuf,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            address_plan,
+            guest_dns_ip,
+            netns_dir,
+        })
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct Slot {
     pub idx: u32,
@@ -57,9 +79,7 @@ pub(crate) struct Slot {
     pub host_interaction_ip: Ipv4Addr,
     pub veth_host_ip: Ipv4Addr, // The IP on the Host side interface
     pub veth_vm_ip: Ipv4Addr,   // The IP on the VM/NS side interface (vpeer)
-    address_plan: NetworkAddressPlan,
-    guest_dns_ip: Ipv4Addr,
-    netns_dir: PathBuf,
+    config: Arc<SlotConfig>,
     egress_proxy: Arc<EgressProxy>,
     cleanup_armed: bool,
     /// Whether this namespace's user egress chain currently contains rules.
@@ -74,9 +94,7 @@ struct NamespaceSetup {
     veth_vm_ip: Ipv4Addr,
     veth_host_ip: Ipv4Addr,
     host_interaction_ip: Ipv4Addr,
-    address_plan: NetworkAddressPlan,
-    guest_dns_ip: Ipv4Addr,
-    netns_dir: PathBuf,
+    config: Arc<SlotConfig>,
 }
 
 impl Slot {
@@ -86,8 +104,7 @@ impl Slot {
 
     pub(super) fn new(
         idx: u32,
-        address_plan: NetworkAddressPlan,
-        netns_dir: PathBuf,
+        config: Arc<SlotConfig>,
         egress_proxy: Arc<EgressProxy>,
     ) -> Result<Self, NetworkError> {
         // Validation for zero and overflow.
@@ -99,7 +116,8 @@ impl Slot {
         }
 
         let namespace_id = format!("{}{}", NETNS_PREFIX, uuid::Uuid::now_v7());
-        let (host_interaction_ip, veth_host_ip, veth_vm_ip) = address_plan
+        let (host_interaction_ip, veth_host_ip, veth_vm_ip) = config
+            .address_plan
             .slot_ips(idx)
             .map_err(NetworkError::NamespaceError)?;
 
@@ -109,9 +127,7 @@ impl Slot {
             host_interaction_ip,
             veth_host_ip,
             veth_vm_ip,
-            address_plan,
-            guest_dns_ip: resolve_guest_dns_server(),
-            netns_dir,
+            config,
             egress_proxy,
             cleanup_armed: false,
             user_egress_rules_present: false,
@@ -143,9 +159,7 @@ impl Slot {
             veth_vm_ip: self.veth_vm_ip,
             veth_host_ip: self.veth_host_ip,
             host_interaction_ip: self.host_interaction_ip,
-            address_plan: self.address_plan,
-            guest_dns_ip: self.guest_dns_ip,
-            netns_dir: self.netns_dir.clone(),
+            config: Arc::clone(&self.config),
         };
         let idx = setup.idx;
         let veth_host_ip = setup.veth_host_ip;
@@ -208,14 +222,14 @@ impl Slot {
             veth_vm_ip,
             veth_host_ip,
             host_interaction_ip,
-            address_plan,
-            guest_dns_ip,
-            netns_dir,
+            config,
         } = setup;
+        let address_plan = &config.address_plan;
+        let netns_dir = &config.netns_dir;
 
         // 1. Create/Open Target Network Namespace
         if !netns_dir.exists() {
-            fs::create_dir_all(&netns_dir).with_context(|| {
+            fs::create_dir_all(netns_dir).with_context(|| {
                 format!(
                     "Failed to create AENV network namespace directory {}",
                     netns_dir.display()
@@ -280,7 +294,7 @@ impl Slot {
             host_interaction_ip,
             veth_vm_ip,
             address_plan.vm_ip(),
-            guest_dns_ip,
+            config.guest_dns_ip,
             &address_plan.internal_egress_denied_cidrs(),
         )
     }
@@ -440,15 +454,15 @@ impl Slot {
     pub(crate) fn build_ip_boot_arg(&self) -> String {
         format!(
             "ip={}::{}:{}:instance:eth0:off:{}",
-            self.address_plan.vm_ip(),
-            self.address_plan.tap_ip(),
-            self.address_plan.vm_link_mask(),
-            self.guest_dns_ip
+            self.config.address_plan.vm_ip(),
+            self.config.address_plan.tap_ip(),
+            self.config.address_plan.vm_link_mask(),
+            self.config.guest_dns_ip
         )
     }
 
     pub(crate) fn namespace_path(&self) -> std::path::PathBuf {
-        self.netns_dir.join(&self.namespace_id)
+        self.config.netns_dir.join(&self.namespace_id)
     }
 
     pub(crate) fn set_egress_policy(
@@ -481,7 +495,7 @@ impl Slot {
         }
 
         let netns_path = self.namespace_path();
-        let guest_dns_ip = self.guest_dns_ip;
+        let guest_dns_ip = self.config.guest_dns_ip;
         let egress_proxy_port = self.egress_proxy.port();
         let policy = policy.cloned();
         let handle = thread::spawn(move || -> Result<()> {
@@ -937,53 +951,6 @@ impl Drop for Slot {
     }
 }
 
-fn resolve_guest_dns_server() -> Ipv4Addr {
-    for path in ["/run/systemd/resolve/resolv.conf", "/etc/resolv.conf"] {
-        if let Ok(contents) = fs::read_to_string(path) {
-            if let Some(ip) = parse_nameserver_ipv4(&contents) {
-                return ip;
-            }
-        }
-    }
-
-    let fallback = Ipv4Addr::new(8, 8, 8, 8);
-    warn!(dns = %fallback, "falling back to public DNS for guest network");
-    fallback
-}
-
-fn parse_nameserver_ipv4(contents: &str) -> Option<Ipv4Addr> {
-    for line in contents.lines() {
-        let line = line.trim();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-
-        let mut parts = line.split_whitespace();
-        let Some(directive) = parts.next() else {
-            continue;
-        };
-        if directive != "nameserver" {
-            continue;
-        }
-
-        let Some(candidate) = parts.next() else {
-            continue;
-        };
-        let ip = match candidate.parse::<Ipv4Addr>() {
-            Ok(ip) => ip,
-            Err(_) => continue,
-        };
-
-        if ip.is_loopback() || ip.is_unspecified() {
-            continue;
-        }
-
-        return Some(ip);
-    }
-
-    None
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -991,8 +958,11 @@ mod tests {
     fn test_slot(idx: u32, address_plan: NetworkAddressPlan) -> Result<Slot, NetworkError> {
         Slot::new(
             idx,
-            address_plan,
-            std::env::temp_dir().join("aenv-network-tests/netns"),
+            SlotConfig::new(
+                address_plan,
+                Ipv4Addr::new(192, 0, 2, 53),
+                std::env::temp_dir().join("aenv-network-tests/netns"),
+            ),
             EgressProxy::new(),
         )
     }
@@ -1061,9 +1031,10 @@ mod tests {
         assert_eq!(slot.host_interaction_ip.to_string(), "100.64.0.2");
         assert_eq!(slot.veth_host_ip.to_string(), "100.65.0.4");
         assert_eq!(slot.veth_vm_ip.to_string(), "100.65.0.5");
-        assert!(slot
-            .build_ip_boot_arg()
-            .starts_with("ip=169.254.0.21::169.254.0.22:255.255.255.252:"));
+        assert_eq!(
+            slot.build_ip_boot_arg(),
+            "ip=169.254.0.21::169.254.0.22:255.255.255.252:instance:eth0:off:192.0.2.53"
+        );
     }
 
     #[test]
@@ -1085,51 +1056,6 @@ mod tests {
             }
             _ => panic!("Expected SlotOutOfRange error"),
         }
-    }
-
-    #[test]
-    fn parse_nameserver_ipv4_prefers_non_loopback_ipv4() {
-        let conf = r#"
-            # generated by systemd-resolved
-            nameserver 127.0.0.53
-            nameserver 10.0.0.2
-            nameserver 8.8.8.8
-        "#;
-        assert_eq!(
-            parse_nameserver_ipv4(conf),
-            Some(Ipv4Addr::new(10, 0, 0, 2))
-        );
-    }
-
-    #[test]
-    fn parse_nameserver_ipv4_ignores_non_ipv4_entries() {
-        let conf = r#"
-            nameserver ::1
-            nameserver not_an_ip
-            search example.com
-        "#;
-        assert_eq!(parse_nameserver_ipv4(conf), None);
-    }
-
-    #[test]
-    fn parse_nameserver_ipv4_accepts_link_local_dns() {
-        let conf = "nameserver 169.254.169.253\n";
-        assert_eq!(
-            parse_nameserver_ipv4(conf),
-            Some(Ipv4Addr::new(169, 254, 169, 253))
-        );
-    }
-
-    #[test]
-    fn parse_nameserver_ipv4_skips_malformed_nameserver_lines() {
-        let conf = r#"
-            nameserver
-            nameserver 10.1.2.1
-        "#;
-        assert_eq!(
-            parse_nameserver_ipv4(conf),
-            Some(Ipv4Addr::new(10, 1, 2, 1))
-        );
     }
 
     #[test]
@@ -1199,7 +1125,7 @@ mod tests {
         let expected_node_dns = ["udp", "tcp"].map(|protocol| {
             format!(
                 "-A AGENTENV-NODE-DNS -d {}/32 -p {protocol} -m {protocol} --dport 53 -j ACCEPT",
-                slot.guest_dns_ip
+                slot.config.guest_dns_ip
             )
         });
         for rules in [&baseline, &restored] {
@@ -1432,10 +1358,10 @@ mod tests {
             (Ipv4Addr::new(10, 11, 0, 9), "10.11.0.0/16"),
         ] {
             let mut slot = unused_test_slot();
-            slot.guest_dns_ip = dns_ip;
+            Arc::get_mut(&mut slot.config).unwrap().guest_dns_ip = dns_ip;
             slot.create_network().unwrap();
             let netns_path = slot.namespace_path();
-            let vm_ip = slot.address_plan.vm_ip();
+            let vm_ip = slot.config.address_plan.vm_ip();
             let result = thread::spawn(move || {
                 let netns = File::open(netns_path).unwrap();
                 nix::sched::setns(netns.as_fd(), CloneFlags::CLONE_NEWNET).unwrap();
@@ -1494,7 +1420,7 @@ mod tests {
         }
 
         let netns_path = slot.namespace_path();
-        let vm_ip = slot.address_plan.vm_ip();
+        let vm_ip = slot.config.address_plan.vm_ip();
         let local_ip = slot.veth_vm_ip;
         // Another slot's routable identity and an arbitrary public address.
         let foreign_sources = [Ipv4Addr::new(10, 11, 0, 9), Ipv4Addr::new(203, 0, 113, 7)];
