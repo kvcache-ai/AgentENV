@@ -300,8 +300,12 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request) {
 			node = routedNode
 			ownerBound = routedOwnerBound
 		} else {
-			scheduleReq := &schedulerv1.ScheduleRequest{SandboxAgnostic: true}
-			if !buildReadFallback {
+			// Shared-catalog APIs and completed build reads have no sandbox
+			// placement signal; keep them off the resource-filtered path.
+			scheduleReq := &schedulerv1.ScheduleRequest{}
+			if buildReadFallback || isCatalogRequest(r) {
+				scheduleReq.SandboxAgnostic = true
+			} else {
 				hint, err := buildScheduleHint(r)
 				if err != nil {
 					// this only happens it cannot read request body, so the request cannot continue
@@ -313,7 +317,7 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request) {
 					http.Error(w, "failed to read request body", http.StatusBadRequest)
 					return
 				}
-				scheduleReq = &schedulerv1.ScheduleRequest{Hint: hint}
+				scheduleReq.Hint = hint
 			}
 			rpcStart := time.Now()
 			resp, err := s.scheduler.Schedule(routingCtx, scheduleReq)

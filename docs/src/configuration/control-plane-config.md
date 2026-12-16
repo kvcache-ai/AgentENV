@@ -127,7 +127,11 @@ for the Service `agentenv-nodes` in namespace `agentenv-system`:
 
 For a new scheduling request, the Scheduler takes discovered, non-lingering
 nodes, filters them against `scheduler.node_resource_limit`, then selects one
-using round robin or random selection.
+using round robin or random selection. Requests that do not place a sandbox,
+including shared template, volume, and image catalog operations and snapshot
+repository operations, use the sandbox-agnostic fast path and skip these
+resource filters. Sandbox creation and template build allocation still apply
+the configured limits.
 
 Every resource-limit field is optional. An omitted field imposes no limit.
 
