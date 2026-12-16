@@ -14,7 +14,9 @@ use tracing::{debug, trace, warn};
 use warm_pool::{PoolConfig, PoolMaintenanceAction, WarmPool};
 
 use super::egress_proxy::EgressProxy;
+use super::host_dns::resolve_host_dns_server;
 use super::iptables_util::{apply_iptables_commands, IptablesRestoreCommand, OpenFailurePolicy};
+use super::slot::SlotConfig;
 use super::{
     NetworkAddressPlan, NetworkError, SandboxNetworkPolicy, Slot, HOST_VETH_PREFIX, MAX_SLOTS,
 };
@@ -54,11 +56,8 @@ pub(crate) struct NetworkManager {
     /// Warm slots ready for immediate reuse.
     pool: WarmPool<Slot>,
 
-    /// Configured address plan for newly allocated network slots.
-    address_plan: NetworkAddressPlan,
-
-    /// Directory containing persistent namespace bind mounts.
-    netns_dir: PathBuf,
+    /// Immutable node configuration shared with every network slot.
+    slot_config: Arc<SlotConfig>,
 
     /// Namespace-local transparent proxy for egress capabilities that require
     /// connection inspection or mediation.
@@ -129,8 +128,11 @@ impl NetworkManager {
         let manager = Self {
             allocated: AtomicBitSet::new(),
             pool: WarmPool::new(config.pool),
-            address_plan: config.address_plan,
-            netns_dir: config.netns_dir,
+            slot_config: SlotConfig::new(
+                config.address_plan,
+                resolve_host_dns_server(),
+                config.netns_dir,
+            ),
             egress_proxy,
             shutting_down: AtomicBool::new(false),
         };
@@ -174,8 +176,7 @@ impl NetworkManager {
             // insert returns true when the bit WAS already set (duplicate)
             Some(false) => Ok(Slot::new(
                 idx,
-                self.address_plan,
-                self.netns_dir.clone(),
+                Arc::clone(&self.slot_config),
                 Arc::clone(&self.egress_proxy),
             )
             .expect("Slot index just validated")),
@@ -275,8 +276,7 @@ impl NetworkManager {
             Some(idx) => {
                 let mut slot = Slot::new(
                     idx as u32,
-                    self.address_plan,
-                    self.netns_dir.clone(),
+                    Arc::clone(&self.slot_config),
                     Arc::clone(&self.egress_proxy),
                 )
                 .expect("BitSet index within valid range");
@@ -547,7 +547,7 @@ impl NetworkManager {
             );
         }
 
-        let network_range_patterns = self.address_plan.conflict_patterns();
+        let network_range_patterns = self.slot_config.address_plan.conflict_patterns();
         let firewall_conflict_patterns = std::iter::once(HOST_VETH_PREFIX.to_string())
             .chain(network_range_patterns.iter().cloned())
             .collect::<Vec<_>>();
@@ -616,7 +616,8 @@ impl NetworkManager {
             return Ok(());
         }
 
-        let commands = global_host_iptables_commands(self.address_plan.host_interaction_cidr());
+        let commands =
+            global_host_iptables_commands(self.slot_config.address_plan.host_interaction_cidr());
 
         match apply_iptables_commands(&commands, OpenFailurePolicy::ReturnErr) {
             Ok(()) => {
@@ -635,8 +636,9 @@ impl NetworkManager {
             return;
         }
 
-        let delete_commands =
-            global_host_iptables_delete_commands(self.address_plan.host_interaction_cidr());
+        let delete_commands = global_host_iptables_delete_commands(
+            self.slot_config.address_plan.host_interaction_cidr(),
+        );
 
         if let Err(e) = apply_iptables_commands(
             &delete_commands,
@@ -876,6 +878,7 @@ mod tests {
     use super::*;
     use index_set::BitSet;
     use std::collections::HashSet;
+    use std::net::Ipv4Addr;
     use std::sync::Arc;
     use std::time::{Duration, Instant};
 
@@ -886,8 +889,11 @@ mod tests {
     fn test_slot(idx: u32) -> Slot {
         Slot::new(
             idx,
-            NetworkAddressPlan::default(),
-            std::env::temp_dir().join("aenv-network-tests/netns"),
+            SlotConfig::new(
+                NetworkAddressPlan::default(),
+                Ipv4Addr::new(192, 0, 2, 53),
+                std::env::temp_dir().join("aenv-network-tests/netns"),
+            ),
             EgressProxy::new(),
         )
         .unwrap()
