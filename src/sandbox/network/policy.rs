@@ -1,4 +1,4 @@
-use anyhow::{bail, Context, Result};
+use anyhow::{bail, ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashSet,
@@ -15,6 +15,7 @@ pub const ALL_INTERNET_TRAFFIC_CIDR: IpNetwork =
     IpNetwork::V4(Ipv4Network::new_checked(Ipv4Addr::UNSPECIFIED, 0).unwrap());
 
 const EGRESS_CHAIN: &str = "AGENTENV-EGRESS";
+const NODE_DNS_CHAIN: &str = "AGENTENV-NODE-DNS";
 const USER_EGRESS_CHAIN: &str = "AGENTENV-USER-EGRESS";
 const EGRESS_PROXY_CHAIN: &str = "AGENTENV-EGRESS-PROXY";
 const DOMAIN_INSPECTION_TCP_PORTS: &[u16] = &[80, 443];
@@ -35,10 +36,16 @@ pub struct SandboxNetworkEgressPolicy {
     pub allowed_cidrs: Vec<IpNetwork>,
     pub allowed_domains: Vec<String>,
     pub denied_cidrs: Vec<IpNetwork>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dns_servers: Option<Vec<Ipv4Addr>>,
 }
 
 impl SandboxNetworkEgressPolicy {
-    pub fn new(allow_out: Option<Vec<String>>, deny_out: Option<Vec<String>>) -> Result<Self> {
+    pub fn new(
+        allow_out: Option<Vec<String>>,
+        deny_out: Option<Vec<String>>,
+        dns_servers: Option<&[String]>,
+    ) -> Result<Self> {
         let mut policy = Self::default();
         let mut allowed_cidrs = HashSet::new();
         let mut allowed_domains = HashSet::new();
@@ -67,10 +74,44 @@ impl SandboxNetworkEgressPolicy {
             }
         }
 
+        if let Some(servers) = dns_servers {
+            ensure!(
+                servers.len() <= 10,
+                "dnsServers accepts at most 10 IPv4 addresses"
+            );
+            policy.dns_servers = Some(
+                servers
+                    .iter()
+                    .map(|s| {
+                        let ip: Ipv4Addr = s
+                            .parse()
+                            .with_context(|| format!("invalid dnsServers IPv4 address {s:?}"))?;
+                        if ip.is_unspecified() {
+                            bail!("invalid dnsServers IPv4 address {s:?}: unspecified address");
+                        }
+                        Ok(ip)
+                    })
+                    .collect::<Result<_>>()?,
+            );
+        }
         Ok(policy)
     }
 
+    fn allowed_dns_ips(&self) -> &[Ipv4Addr] {
+        if self.has_domain_allow_rules() {
+            self.dns_servers.as_deref().unwrap_or_default()
+        } else {
+            &[]
+        }
+    }
+
+    /// Whether allow/deny rules or an explicit DNS setting are present.
+    /// DNS settings count even when empty or inactive without domain rules.
     pub(crate) fn has_explicit_rules(&self) -> bool {
+        self.has_allow_deny_rules() || self.dns_servers.is_some()
+    }
+
+    pub(crate) fn has_allow_deny_rules(&self) -> bool {
         !self.allowed_cidrs.is_empty()
             || !self.allowed_domains.is_empty()
             || !self.denied_cidrs.is_empty()
@@ -120,12 +161,18 @@ impl SandboxNetworkPolicy {
         self.has_runtime_egress_rules().then(|| self.clone())
     }
 
+    /// Whether the policy has egress settings to expose in API responses.
+    /// An explicit `dnsServers` value, including `[]`, must round-trip even
+    /// without a domain allowlist. The base internet-access flag is separate.
     pub(crate) fn has_explicit_egress_rules(&self) -> bool {
         self.egress.has_explicit_rules()
     }
 
+    /// Whether the base deny policy or explicit allow/deny rules require
+    /// per-sandbox runtime enforcement. `dnsServers` alone does not: it only
+    /// takes effect with a domain allowlist, which already requires rules.
     pub(crate) fn has_runtime_egress_rules(&self) -> bool {
-        self.base_policy == BaseSandboxNetworkPolicy::Deny || self.has_explicit_egress_rules()
+        self.base_policy == BaseSandboxNetworkPolicy::Deny || self.egress.has_allow_deny_rules()
     }
 
     pub(crate) fn has_domain_allow_rules(&self) -> bool {
@@ -156,11 +203,12 @@ impl SandboxNetworkPolicy {
         if self.is_absolutely_denied(ip) {
             return false;
         }
-        if self
-            .egress
-            .allowed_cidrs
-            .iter()
-            .any(|cidr| matches!(cidr, IpNetwork::V4(network) if network.contains(ip)))
+        if self.egress.allowed_dns_ips().contains(&ip)
+            || self
+                .egress
+                .allowed_cidrs
+                .iter()
+                .any(|cidr| matches!(cidr, IpNetwork::V4(network) if network.contains(ip)))
         {
             return true;
         }
@@ -218,16 +266,30 @@ impl SandboxNetworkPolicy {
             .iter()
             .any(|cidr| cidr.contains(ip))
     }
+
+    fn allows_node_dns(&self, ip: Ipv4Addr) -> bool {
+        if self.has_domain_allow_rules() {
+            return self.egress.dns_servers.is_none();
+        }
+        self.base_policy != BaseSandboxNetworkPolicy::Deny
+            && !self
+                .egress
+                .denied_cidrs
+                .iter()
+                .any(|cidr| cidr.contains(IpAddr::V4(ip)))
+    }
 }
 
 pub(super) fn set_namespace_egress_policy(
     policy: Option<&SandboxNetworkPolicy>,
+    guest_dns_ip: Ipv4Addr,
     egress_proxy_port: u16,
 ) -> Result<()> {
     let default_policy = SandboxNetworkPolicy::default();
     let policy = policy.unwrap_or(&default_policy);
 
-    let mut commands = build_user_egress_commands(policy, true);
+    let mut commands = build_node_dns_commands(policy, guest_dns_ip);
+    commands.extend(build_user_egress_commands(policy, true));
     commands.extend(build_egress_proxy_commands(policy, egress_proxy_port));
     apply_iptables_commands(&commands, OpenFailurePolicy::ReturnErr)
 }
@@ -271,6 +333,10 @@ pub(super) fn initialize_namespace_egress_chain(
             table: "filter",
             chain: USER_EGRESS_CHAIN,
         },
+        IptablesRestoreCommand::NewChain {
+            table: "filter",
+            chain: NODE_DNS_CHAIN,
+        },
         IptablesRestoreCommand::Insert {
             table: "filter",
             chain: "FORWARD",
@@ -282,8 +348,11 @@ pub(super) fn initialize_namespace_egress_chain(
             chain: EGRESS_CHAIN,
         },
     ];
-    commands.extend(build_static_egress_commands(
+    commands.extend(build_node_dns_commands(
+        &SandboxNetworkPolicy::default(),
         guest_dns_ip,
+    ));
+    commands.extend(build_static_egress_commands(
         internal_egress_denied_cidrs,
         configured_always_denied_cidrs(),
     ));
@@ -309,7 +378,6 @@ pub(super) fn initialize_namespace_egress_chain(
 }
 
 fn build_static_egress_commands(
-    guest_dns_ip: Ipv4Addr,
     internal_egress_denied_cidrs: &[String],
     node_always_denied_cidrs: &[String],
 ) -> Vec<IptablesRestoreCommand> {
@@ -320,13 +388,6 @@ fn build_static_egress_commands(
     commands.push(append_egress_command(
         "-i tap0 -o vpeer -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT".to_string(),
     ));
-
-    // Allow DNS traffic to the guest DNS server.
-    for protocol in ["udp", "tcp"] {
-        commands.push(append_egress_command(format!(
-            "-i tap0 -o vpeer -d {guest_dns_ip}/32 -p {protocol} --dport 53 -j ACCEPT"
-        )));
-    }
 
     // Internal AgentENV networks are denied before user rules so a sandbox
     // cannot reach another sandbox's namespace or VM link addresses.
@@ -339,10 +400,35 @@ fn build_static_egress_commands(
         )));
     }
 
+    // Default DNS grants may override user denies, but never platform denies.
+    commands.push(append_egress_command(format!(
+        "-i tap0 -o vpeer -j {NODE_DNS_CHAIN}"
+    )));
+
     commands.push(append_egress_command(format!(
         "-i tap0 -o vpeer -j {USER_EGRESS_CHAIN}"
     )));
 
+    commands
+}
+
+fn build_node_dns_commands(
+    policy: &SandboxNetworkPolicy,
+    ip: Ipv4Addr,
+) -> Vec<IptablesRestoreCommand> {
+    let mut commands = vec![IptablesRestoreCommand::FlushChain {
+        table: "filter",
+        chain: NODE_DNS_CHAIN,
+    }];
+    if policy.allows_node_dns(ip) {
+        for protocol in ["udp", "tcp"] {
+            commands.push(IptablesRestoreCommand::Append {
+                table: "filter",
+                chain: NODE_DNS_CHAIN,
+                rule: format!("-d {ip}/32 -p {protocol} --dport 53 -j ACCEPT"),
+            });
+        }
+    }
     commands
 }
 
@@ -365,6 +451,12 @@ fn build_user_egress_commands(
         };
         commands.push(append_user_egress_command(format!(
             "-i tap0 -o vpeer -d {cidr} -j ACCEPT"
+        )));
+    }
+
+    for ip in policy.egress.allowed_dns_ips() {
+        commands.push(append_user_egress_command(format!(
+            "-i tap0 -o vpeer -d {ip}/32 -j ACCEPT"
         )));
     }
 
@@ -475,6 +567,7 @@ mod tests {
                 "*.example.com".to_string(),
             ]),
             Some(vec!["203.0.113.0/24".to_string()]),
+            None,
         )
         .unwrap();
 
@@ -501,6 +594,7 @@ mod tests {
                 "203.0.113.1/32".to_string(),
                 "203.0.113.0/24".to_string(),
             ]),
+            None,
         )
         .unwrap();
 
@@ -523,6 +617,7 @@ mod tests {
         let policy = SandboxNetworkEgressPolicy::new(
             Some(vec!["8.8.8.8".to_string(), "2001:db8::1/128".to_string()]),
             Some(vec!["0.0.0.0/0".to_string()]),
+            None,
         )
         .unwrap();
 
@@ -546,7 +641,8 @@ mod tests {
         let policy = SandboxNetworkPolicy::new(
             false,
             BaseSandboxNetworkPolicy::Deny,
-            SandboxNetworkEgressPolicy::new(Some(vec!["8.8.8.8/32".to_string()]), None).unwrap(),
+            SandboxNetworkEgressPolicy::new(Some(vec!["8.8.8.8/32".to_string()]), None, None)
+                .unwrap(),
         );
 
         assert!(!policy.allow_public_traffic);
@@ -576,6 +672,7 @@ mod tests {
             egress: SandboxNetworkEgressPolicy {
                 allowed_cidrs: vec!["8.8.8.8/32".parse().unwrap()],
                 denied_cidrs: Vec::new(),
+                dns_servers: None,
                 allowed_domains: Vec::new(),
             },
         };
@@ -605,6 +702,7 @@ mod tests {
             egress: SandboxNetworkEgressPolicy {
                 allowed_cidrs: vec!["8.8.8.8/32".parse().unwrap()],
                 denied_cidrs: vec!["203.0.113.0/24".parse().unwrap()],
+                dns_servers: None,
                 allowed_domains: Vec::new(),
             },
         };
@@ -636,6 +734,7 @@ mod tests {
             egress: SandboxNetworkEgressPolicy {
                 allowed_cidrs: vec!["2001:db8::/32".parse().unwrap()],
                 denied_cidrs: vec!["2001:db8:1::/48".parse().unwrap()],
+                dns_servers: None,
                 allowed_domains: Vec::new(),
             },
         };
@@ -657,60 +756,115 @@ mod tests {
     }
 
     #[test]
+    fn node_dns_exception_tracks_egress_policy() {
+        let resolver = Ipv4Addr::new(10, 1, 2, 1);
+        let mut policy = SandboxNetworkPolicy::default();
+        let check = |policy: &SandboxNetworkPolicy, allowed: bool| {
+            let commands = build_node_dns_commands(policy, resolver);
+            assert!(matches!(
+                commands.first(),
+                Some(IptablesRestoreCommand::FlushChain {
+                    chain: NODE_DNS_CHAIN,
+                    ..
+                })
+            ));
+            let rules = commands.iter().filter_map(append_rule).collect::<Vec<_>>();
+            if allowed {
+                assert_eq!(
+                    rules,
+                    [
+                        "-d 10.1.2.1/32 -p udp --dport 53 -j ACCEPT",
+                        "-d 10.1.2.1/32 -p tcp --dport 53 -j ACCEPT",
+                    ]
+                );
+            } else {
+                assert!(rules.is_empty());
+            }
+        };
+
+        check(&policy, true);
+        policy.base_policy = BaseSandboxNetworkPolicy::Deny;
+        check(&policy, false);
+        policy.egress.dns_servers = Some(vec![Ipv4Addr::new(1, 1, 1, 1)]);
+        check(&policy, false);
+        assert!(!policy.is_ip_allowed(Ipv4Addr::new(1, 1, 1, 1)));
+        policy.base_policy = BaseSandboxNetworkPolicy::Allow;
+        check(&policy, true);
+        policy
+            .egress
+            .denied_cidrs
+            .push("10.1.2.0/24".parse().unwrap());
+        check(&policy, false);
+        policy.egress = SandboxNetworkEgressPolicy::new(
+            Some(vec!["1.1.1.1".into()]),
+            Some(vec!["0.0.0.0/0".into()]),
+            None,
+        )
+        .unwrap();
+        check(&policy, false);
+        policy.egress.allowed_domains.push("example.com".into());
+        check(&policy, true);
+        assert!(!policy.is_ip_allowed(resolver));
+        policy.egress.dns_servers = Some(vec![]);
+        check(&policy, false);
+        policy.egress.dns_servers = Some(vec![resolver]);
+        check(&policy, false);
+        assert!(!policy.is_ip_allowed(resolver));
+    }
+
+    #[test]
+    fn explicit_dns_grants_require_domains_and_precede_user_denies() {
+        let mut policy = SandboxNetworkPolicy::default();
+        let ip = Ipv4Addr::new(203, 0, 113, 53);
+        policy.egress.dns_servers = Some(vec![ip]);
+        policy.egress.denied_cidrs.push(ALL_INTERNET_TRAFFIC_CIDR);
+        assert!(!policy.is_ip_allowed(ip));
+        assert_eq!(build_user_egress_commands(&policy, false).len(), 1);
+
+        policy.egress.allowed_domains.push("example.com".into());
+        assert!(policy.is_ip_allowed(ip));
+        assert_eq!(
+            build_user_egress_commands(&policy, false)
+                .iter()
+                .filter_map(append_rule)
+                .collect::<Vec<_>>(),
+            [
+                "-i tap0 -o vpeer -d 203.0.113.53/32 -j ACCEPT",
+                "-i tap0 -o vpeer -d 0.0.0.0/0 -j REJECT",
+            ]
+        );
+        policy.egress.dns_servers = Some(vec![]);
+        assert!(!policy.is_ip_allowed(ip));
+        assert_eq!(build_user_egress_commands(&policy, true).len(), 2);
+    }
+
+    #[test]
     fn build_static_rules_include_baseline_in_order() {
         let denied_cidrs = NetworkConfig::default().egress.always_denied_cidrs;
-        let internal_egress_denied_cidrs = Vec::new();
-        let commands = build_static_egress_commands(
-            Ipv4Addr::new(10, 1, 2, 1),
-            &internal_egress_denied_cidrs,
-            &denied_cidrs,
-        );
+        let internal_egress_denied_cidrs = vec!["10.11.0.0/16".to_string()];
+        let commands = build_static_egress_commands(&internal_egress_denied_cidrs, &denied_cidrs);
 
         assert_eq!(
             append_rule(&commands[0]),
             Some("-i tap0 -o vpeer -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT")
         );
-        let established_pos = commands
+        let dns_chain_pos = commands
             .iter()
             .position(|command| {
-                append_rule(command)
-                    == Some("-i tap0 -o vpeer -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT")
+                append_rule(command) == Some("-i tap0 -o vpeer -j AGENTENV-NODE-DNS")
             })
             .unwrap();
-        let dns_udp_pos = commands
+        assert!(!commands
             .iter()
-            .position(|command| {
-                append_rule(command)
-                    == Some("-i tap0 -o vpeer -d 10.1.2.1/32 -p udp --dport 53 -j ACCEPT")
-            })
-            .unwrap();
-        let dns_tcp_pos = commands
-            .iter()
-            .position(|command| {
-                append_rule(command)
-                    == Some("-i tap0 -o vpeer -d 10.1.2.1/32 -p tcp --dport 53 -j ACCEPT")
-            })
-            .unwrap();
-        assert!(commands.iter().any(|command| {
-            append_rule(command)
-                == Some("-i tap0 -o vpeer -d 10.1.2.1/32 -p udp --dport 53 -j ACCEPT")
-        }));
-        assert!(commands.iter().any(|command| {
-            append_rule(command)
-                == Some("-i tap0 -o vpeer -d 10.1.2.1/32 -p tcp --dport 53 -j ACCEPT")
-        }));
-        assert!(!commands.iter().any(|command| {
-            append_rule(command) == Some("-i tap0 -o vpeer -d 10.12.0.2/32 -j ACCEPT")
-        }));
+            .filter_map(append_rule)
+            .any(|rule| rule.contains("--dport 53")));
         let hard_deny_pos = commands
             .iter()
             .position(|command| {
                 append_rule(command) == Some("-i tap0 -o vpeer -d 10.0.0.0/8 -j REJECT")
             })
             .unwrap();
-        assert!(established_pos < hard_deny_pos);
-        assert!(dns_udp_pos < hard_deny_pos);
-        assert!(dns_tcp_pos < hard_deny_pos);
+        assert!(1 < hard_deny_pos);
         let shared_deny_pos = commands
             .iter()
             .position(|command| {
@@ -725,19 +879,25 @@ mod tests {
             .unwrap();
 
         assert!(hard_deny_pos < shared_deny_pos);
-        assert!(hard_deny_pos < user_chain_pos);
-        assert!(shared_deny_pos < user_chain_pos);
+        for cidr in internal_egress_denied_cidrs
+            .iter()
+            .chain(denied_cidrs.iter())
+        {
+            let rule = format!("-i tap0 -o vpeer -d {cidr} -j REJECT");
+            let deny_pos = commands
+                .iter()
+                .position(|command| append_rule(command) == Some(rule.as_str()))
+                .unwrap();
+            assert!(deny_pos < dns_chain_pos, "DNS must not override {cidr}");
+        }
+        assert!(dns_chain_pos < user_chain_pos);
     }
 
     #[test]
     fn build_static_rules_use_configured_denied_cidrs() {
         let denied_cidrs = vec!["203.0.113.0/24".to_string()];
         let internal_egress_denied_cidrs = Vec::new();
-        let commands = build_static_egress_commands(
-            Ipv4Addr::new(10, 1, 2, 1),
-            &internal_egress_denied_cidrs,
-            &denied_cidrs,
-        );
+        let commands = build_static_egress_commands(&internal_egress_denied_cidrs, &denied_cidrs);
 
         assert!(commands.iter().any(|command| {
             append_rule(command) == Some("-i tap0 -o vpeer -d 203.0.113.0/24 -j REJECT")
@@ -755,6 +915,7 @@ mod tests {
             SandboxNetworkEgressPolicy::new(
                 Some(vec!["example.com".to_string()]),
                 Some(vec![ALL_INTERNET_TRAFFIC_CIDR.to_string()]),
+                None,
             )
             .unwrap(),
         );
@@ -798,6 +959,7 @@ mod tests {
             SandboxNetworkEgressPolicy::new(
                 Some(vec!["example.com".to_string()]),
                 Some(Vec::new()),
+                None,
             )
             .unwrap(),
         );

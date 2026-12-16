@@ -8648,7 +8648,7 @@ pub struct SandboxNetworkConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub allow_public_traffic: Option<bool>,
 
-    /// List of allowed destinations for egress traffic. Each entry can be a CIDR block (e.g. \"8.8.8.8/32\"), a bare IP address (e.g. \"8.8.8.8\"), or a domain name (e.g. \"example.com\", \"*.example.com\"). Allowed entries always take precedence over denied entries.
+    /// List of allowed destinations for egress traffic. Each entry can be a CIDR block (e.g. \"8.8.8.8/32\"), a bare IP address (e.g. \"8.8.8.8\"), or a domain name (e.g. \"example.com\", \"*.example.com\"). Allowed entries always take precedence over denied entries. When allowOut contains a domain, see dnsServers for additional DNS access.
     #[serde(rename = "allowOut")]
     #[validate(custom(function = "check_xss_vec_string"))]
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -8659,6 +8659,12 @@ pub struct SandboxNetworkConfig {
     #[validate(custom(function = "check_xss_vec_string"))]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub deny_out: Option<Vec<String>>,
+
+    /// Only applies when allowOut contains a domain. Omit to allow UDP/TCP port 53 on the node-selected resolver (fallback 8.8.8.8). An explicit list instead allows all ports on the listed IPv4 addresses, subject to node restrictions. An empty list grants no additional access. This does not change the sandbox's /etc/resolv.conf.
+    #[serde(rename = "dnsServers")]
+    #[validate(length(max = 10), custom(function = "check_xss_vec_string"))]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dns_servers: Option<Vec<String>>,
 
     /// Specify host mask which will be used for all sandbox requests
     #[serde(rename = "maskRequestHost")]
@@ -8674,6 +8680,7 @@ impl SandboxNetworkConfig {
             allow_public_traffic: Some(true),
             allow_out: None,
             deny_out: None,
+            dns_servers: None,
             mask_request_host: None,
         }
     }
@@ -8716,6 +8723,17 @@ impl std::fmt::Display for SandboxNetworkConfig {
                 ]
                 .join(",")
             }),
+            self.dns_servers.as_ref().map(|dns_servers| {
+                [
+                    "dnsServers".to_string(),
+                    dns_servers
+                        .iter()
+                        .map(|x| x.to_string())
+                        .collect::<Vec<_>>()
+                        .join(","),
+                ]
+                .join(",")
+            }),
             self.mask_request_host.as_ref().map(|mask_request_host| {
                 ["maskRequestHost".to_string(), mask_request_host.to_string()].join(",")
             }),
@@ -8743,6 +8761,7 @@ impl std::str::FromStr for SandboxNetworkConfig {
             pub allow_public_traffic: Vec<bool>,
             pub allow_out: Vec<Vec<String>>,
             pub deny_out: Vec<Vec<String>>,
+            pub dns_servers: Vec<Vec<String>>,
             pub mask_request_host: Vec<String>,
         }
 
@@ -8769,6 +8788,7 @@ impl std::str::FromStr for SandboxNetworkConfig {
                     "allowPublicTraffic" => intermediate_rep.allow_public_traffic.push(<bool as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?),
                     "allowOut" => return std::result::Result::Err("Parsing a container in this style is not supported in SandboxNetworkConfig".to_string()),
                     "denyOut" => return std::result::Result::Err("Parsing a container in this style is not supported in SandboxNetworkConfig".to_string()),
+                    "dnsServers" => return std::result::Result::Err("Parsing a container in this style is not supported in SandboxNetworkConfig".to_string()),
                     #[allow(clippy::redundant_clone)]
                     "maskRequestHost" => intermediate_rep.mask_request_host.push(<String as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?),
                     _ => return std::result::Result::Err("Unexpected key while parsing SandboxNetworkConfig".to_string())
@@ -8784,6 +8804,7 @@ impl std::str::FromStr for SandboxNetworkConfig {
             allow_public_traffic: intermediate_rep.allow_public_traffic.into_iter().next(),
             allow_out: intermediate_rep.allow_out.into_iter().next(),
             deny_out: intermediate_rep.deny_out.into_iter().next(),
+            dns_servers: intermediate_rep.dns_servers.into_iter().next(),
             mask_request_host: intermediate_rep.mask_request_host.into_iter().next(),
         })
     }
@@ -8835,7 +8856,7 @@ impl std::convert::TryFrom<HeaderValue> for header::IntoHeaderValue<SandboxNetwo
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, validator::Validate)]
 #[cfg_attr(feature = "conversion", derive(frunk::LabelledGeneric))]
 pub struct SandboxNetworkUpdateConfig {
-    /// List of allowed destinations for egress traffic. Each entry can be a CIDR block (e.g. \"8.8.8.8/32\"), a bare IP address (e.g. \"8.8.8.8\"), or a domain name (e.g. \"example.com\", \"*.example.com\"). Allowed entries always take precedence over denied entries.
+    /// List of allowed destinations for egress traffic. Each entry can be a CIDR block (e.g. \"8.8.8.8/32\"), a bare IP address (e.g. \"8.8.8.8\"), or a domain name (e.g. \"example.com\", \"*.example.com\"). Allowed entries always take precedence over denied entries. When allowOut contains a domain, see dnsServers for additional DNS access.
     #[serde(rename = "allowOut")]
     #[validate(custom(function = "check_xss_vec_string"))]
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -8846,6 +8867,12 @@ pub struct SandboxNetworkUpdateConfig {
     #[validate(custom(function = "check_xss_vec_string"))]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub deny_out: Option<Vec<String>>,
+
+    /// Only applies when allowOut contains a domain. Omit to reset to UDP/TCP port 53 on the node-selected resolver (fallback 8.8.8.8). An explicit list instead allows all ports on the listed IPv4 addresses, subject to node restrictions. An empty list grants no additional access. This does not change the sandbox's /etc/resolv.conf.
+    #[serde(rename = "dnsServers")]
+    #[validate(length(max = 10), custom(function = "check_xss_vec_string"))]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dns_servers: Option<Vec<String>>,
 
     /// Allow sandbox to access the internet. When set to false, it behaves the same as specifying denyOut to 0.0.0.0/0 in the network config.
     #[serde(rename = "allow_internet_access")]
@@ -8859,6 +8886,7 @@ impl SandboxNetworkUpdateConfig {
         SandboxNetworkUpdateConfig {
             allow_out: None,
             deny_out: None,
+            dns_servers: None,
             allow_internet_access: None,
         }
     }
@@ -8885,6 +8913,17 @@ impl std::fmt::Display for SandboxNetworkUpdateConfig {
                 [
                     "denyOut".to_string(),
                     deny_out
+                        .iter()
+                        .map(|x| x.to_string())
+                        .collect::<Vec<_>>()
+                        .join(","),
+                ]
+                .join(",")
+            }),
+            self.dns_servers.as_ref().map(|dns_servers| {
+                [
+                    "dnsServers".to_string(),
+                    dns_servers
                         .iter()
                         .map(|x| x.to_string())
                         .collect::<Vec<_>>()
@@ -8924,6 +8963,7 @@ impl std::str::FromStr for SandboxNetworkUpdateConfig {
         struct IntermediateRep {
             pub allow_out: Vec<Vec<String>>,
             pub deny_out: Vec<Vec<String>>,
+            pub dns_servers: Vec<Vec<String>>,
             pub allow_internet_access: Vec<bool>,
         }
 
@@ -8948,6 +8988,7 @@ impl std::str::FromStr for SandboxNetworkUpdateConfig {
                 match key {
                     "allowOut" => return std::result::Result::Err("Parsing a container in this style is not supported in SandboxNetworkUpdateConfig".to_string()),
                     "denyOut" => return std::result::Result::Err("Parsing a container in this style is not supported in SandboxNetworkUpdateConfig".to_string()),
+                    "dnsServers" => return std::result::Result::Err("Parsing a container in this style is not supported in SandboxNetworkUpdateConfig".to_string()),
                     #[allow(clippy::redundant_clone)]
                     "allow_internet_access" => intermediate_rep.allow_internet_access.push(<bool as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?),
                     _ => return std::result::Result::Err("Unexpected key while parsing SandboxNetworkUpdateConfig".to_string())
@@ -8962,6 +9003,7 @@ impl std::str::FromStr for SandboxNetworkUpdateConfig {
         std::result::Result::Ok(SandboxNetworkUpdateConfig {
             allow_out: intermediate_rep.allow_out.into_iter().next(),
             deny_out: intermediate_rep.deny_out.into_iter().next(),
+            dns_servers: intermediate_rep.dns_servers.into_iter().next(),
             allow_internet_access: intermediate_rep.allow_internet_access.into_iter().next(),
         })
     }
