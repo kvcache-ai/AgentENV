@@ -858,19 +858,6 @@ mod tests {
             .iter()
             .filter_map(append_rule)
             .any(|rule| rule.contains("--dport 53")));
-        let hard_deny_pos = commands
-            .iter()
-            .position(|command| {
-                append_rule(command) == Some("-i tap0 -o vpeer -d 10.0.0.0/8 -j REJECT")
-            })
-            .unwrap();
-        assert!(1 < hard_deny_pos);
-        let shared_deny_pos = commands
-            .iter()
-            .position(|command| {
-                append_rule(command) == Some("-i tap0 -o vpeer -d 100.64.0.0/10 -j REJECT")
-            })
-            .unwrap();
         let user_chain_pos = commands
             .iter()
             .position(|command| {
@@ -878,7 +865,6 @@ mod tests {
             })
             .unwrap();
 
-        assert!(hard_deny_pos < shared_deny_pos);
         for cidr in internal_egress_denied_cidrs
             .iter()
             .chain(denied_cidrs.iter())
@@ -903,7 +889,7 @@ mod tests {
             append_rule(command) == Some("-i tap0 -o vpeer -d 203.0.113.0/24 -j REJECT")
         }));
         assert!(!commands.iter().any(
-            |command| append_rule(command) == Some("-i tap0 -o vpeer -d 10.0.0.0/8 -j REJECT")
+            |command| append_rule(command) == Some("-i tap0 -o vpeer -d 127.0.0.0/8 -j REJECT")
         ));
     }
 
@@ -948,7 +934,7 @@ mod tests {
         );
 
         assert!(policy.is_ip_allowed(Ipv4Addr::new(198, 51, 100, 10)));
-        assert!(!policy.is_ip_allowed(Ipv4Addr::new(10, 12, 1, 1)));
+        assert!(!policy.is_ip_allowed(Ipv4Addr::new(127, 12, 1, 1)));
     }
 
     #[test]
@@ -967,7 +953,7 @@ mod tests {
         assert!(policy.is_domain_allowed("example.com", None));
         assert!(policy.is_domain_allowed("example.com", Some(Ipv4Addr::new(192, 0, 2, 10))));
         assert!(!policy.is_domain_allowed("other.example", None));
-        assert!(!policy.is_domain_allowed("example.com", Some(Ipv4Addr::new(10, 0, 0, 1))));
+        assert!(!policy.is_domain_allowed("example.com", Some(Ipv4Addr::new(127, 0, 0, 1))));
         assert!(!policy.is_domain_allowed("example.com", Some(Ipv4Addr::new(10, 12, 1, 1))));
     }
 

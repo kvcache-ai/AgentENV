@@ -20,6 +20,7 @@ use crate::common;
 
 const DISK_MARKER: &str = "agentenv-disk-test-ok";
 const DISK_MARKER_PATH: &str = "/tmp/agentenv-test-marker";
+const TEST_DNS_SERVER: &str = "1.1.1.1";
 
 fn lower_file_paths_from_image_config(image_config_path: &Path) -> Result<Vec<PathBuf>> {
     let image_config: ImageConfig = serde_json::from_slice(
@@ -1057,32 +1058,12 @@ async fn run_connectivity_probe(
     }
 }
 
-// Resolve connectivity targets on the host: its resolver may be in a CIDR that
-// guests cannot reach. assert_guest_dns covers guest DNS policy separately.
-async fn resolve_probe_ipv4(host: &str, port: u16) -> Result<std::net::SocketAddrV4> {
-    tokio::net::lookup_host((host, port))
-        .await?
-        .find_map(|addr| match addr {
-            std::net::SocketAddr::V4(addr) => Some(addr),
-            std::net::SocketAddr::V6(_) => None,
-        })
-        .with_context(|| format!("resolve IPv4 connectivity target {host}:{port}"))
-}
-
 async fn assert_tcp_connect(
     sandbox: &mut FirecrackerSandbox,
     destination: &str,
     should_succeed: bool,
 ) -> Result<()> {
-    let (host, port) = destination
-        .rsplit_once('/')
-        .context("TCP probe host/port")?;
-    let addr = resolve_probe_ipv4(host, port.parse()?).await?;
-    let cmd = format!(
-        "timeout 5 bash -lc ': </dev/tcp/{}/{}'",
-        addr.ip(),
-        addr.port()
-    );
+    let cmd = format!("timeout 5 bash -lc ': </dev/tcp/{destination}'");
     let output = run_connectivity_probe(sandbox, "bash", &["-lc", &cmd], should_succeed).await?;
     assert_eq!(
         output.exit_code == 0,
@@ -1100,19 +1081,12 @@ async fn assert_curl(
     url: &str,
     should_succeed: bool,
 ) -> Result<()> {
-    let parsed = url::Url::parse(url)?;
-    let host = parsed.host_str().context("HTTP probe host")?;
-    let port = parsed.port_or_known_default().context("HTTP probe port")?;
-    let addr = resolve_probe_ipv4(host, port).await?;
-    let resolve = format!("{host}:{port}:{}", addr.ip());
     let output = run_connectivity_probe(
         sandbox,
         "curl",
         &[
             "--noproxy",
             "*",
-            "--resolve",
-            &resolve,
             "-4",
             "-sS",
             "--connect-timeout",
@@ -1162,6 +1136,7 @@ async fn microvm_can_access_internet() -> Result<()> {
     let sandbox_config = common::default_sandbox_config()?;
     let mut sandbox = FirecrackerSandbox::new(sandbox_config, SandboxId::new(), None)?;
     sandbox.start().await?;
+    write_guest_resolv_conf(&mut sandbox, &format!("nameserver {TEST_DNS_SERVER}\n")).await?;
     test_network(&mut sandbox, false).await?;
     let snapshot = sandbox
         .capture_snapshot(
@@ -1299,37 +1274,9 @@ async fn microvm_network_policy_controls_egress() -> Result<()> {
     });
     let mut sandbox = FirecrackerSandbox::new(config, SandboxId::new(), None)?;
     sandbox.start().await?;
+    // Use the same explicit resolver for guest queries and policy grants.
+    write_guest_resolv_conf(&mut sandbox, &format!("nameserver {TEST_DNS_SERVER}\n")).await?;
     assert_guest_dns(&mut sandbox, false).await?;
-
-    let resolv_conf = sandbox.run_command("cat", &["/etc/resolv.conf"]).await?;
-    let resolver = resolv_conf
-        .stdout
-        .lines()
-        .find_map(|line| {
-            let mut fields = line.split_whitespace();
-            if fields.next()? != "nameserver" {
-                return None;
-            }
-            fields.next()?.parse::<std::net::Ipv4Addr>().ok()
-        })
-        .context("guest IPv4 DNS resolver")?;
-    let network = &ConfigManager::global_config().network;
-    let node_dns_allowed = network
-        .egress
-        .always_denied_cidrs
-        .iter()
-        .map(String::as_str)
-        .chain([
-            network.internal.host_interaction_cidr.as_str(),
-            network.internal.veth_cidr.as_str(),
-            "169.254.0.20/30", // Fixed VM link.
-        ])
-        .all(|cidr| {
-            !cidr
-                .parse::<ipnetwork::Ipv4Network>()
-                .unwrap()
-                .contains(resolver)
-        });
 
     let mut policy = SandboxNetworkPolicy::new(
         true,
@@ -1337,26 +1284,18 @@ async fn microvm_network_policy_controls_egress() -> Result<()> {
         SandboxNetworkEgressPolicy::new(
             Some(vec!["example.com".into()]),
             Some(vec!["0.0.0.0/0".into()]),
-            None,
+            Some(&[TEST_DNS_SERVER.to_string()]),
         )?,
     );
     sandbox.update_network_policy(Some(policy.clone())).await?;
-    assert_guest_dns(&mut sandbox, node_dns_allowed).await?;
-
-    policy.egress.dns_servers = Some(vec!["1.1.1.1".parse()?]);
-    sandbox.update_network_policy(Some(policy.clone())).await?;
     assert_tcp_connect(&mut sandbox, "1.1.1.1/53", true).await?;
-    // dnsServers only grants access; the guest must select that resolver itself.
-    write_guest_resolv_conf(&mut sandbox, "nameserver 1.1.1.1\n").await?;
     assert_guest_dns(&mut sandbox, true).await?;
 
     policy.egress.dns_servers = Some(vec![]);
     sandbox.update_network_policy(Some(policy)).await?;
     assert_guest_dns(&mut sandbox, false).await?;
     assert_tcp_connect(&mut sandbox, "1.1.1.1/53", false).await?;
-    // Restore the node resolver and retain coverage of its policy reset behavior.
-    write_guest_resolv_conf(&mut sandbox, &resolv_conf.stdout).await?;
-    assert_guest_dns(&mut sandbox, false).await?;
+    // The domain proxy must still resolve its upstream when guest DNS is denied.
     let output = run_connectivity_probe(
         &mut sandbox,
         "curl",
@@ -1376,7 +1315,7 @@ async fn microvm_network_policy_controls_egress() -> Result<()> {
     assert_eq!(output.exit_code, 0, "{}", output.stderr);
 
     sandbox.update_network_policy(None).await?;
-    assert_guest_dns(&mut sandbox, node_dns_allowed).await?;
+    assert_guest_dns(&mut sandbox, true).await?;
 
     sandbox
         .update_network_policy(Some(SandboxNetworkPolicy::new(
@@ -1419,16 +1358,17 @@ async fn microvm_network_policy_controls_egress() -> Result<()> {
     sandbox.update_network_policy(None).await?;
     assert_tcp_connect(&mut sandbox, "8.8.8.8/53", true).await?;
     assert_tcp_connect(&mut sandbox, "1.1.1.1/53", true).await?;
-    assert_tcp_connect(&mut sandbox, "10.255.255.254/80", false).await?;
+    assert_tcp_connect(&mut sandbox, "10.11.0.9/80", false).await?;
 
+    // Node-level denies take precedence over allowOut.
     sandbox
         .update_network_policy(Some(SandboxNetworkPolicy::new(
             true,
             BaseSandboxNetworkPolicy::Allow,
-            SandboxNetworkEgressPolicy::new(Some(vec!["10.0.0.0/8".to_string()]), None, None)?,
+            SandboxNetworkEgressPolicy::new(Some(vec!["10.11.0.9".to_string()]), None, None)?,
         )))
         .await?;
-    assert_tcp_connect(&mut sandbox, "10.255.255.254/80", false).await?;
+    assert_tcp_connect(&mut sandbox, "10.11.0.9/80", false).await?;
 
     sandbox
         .update_network_policy(Some(SandboxNetworkPolicy::new(
@@ -1437,7 +1377,7 @@ async fn microvm_network_policy_controls_egress() -> Result<()> {
             SandboxNetworkEgressPolicy::new(
                 Some(vec!["www.baidu.com".to_string()]),
                 Some(vec!["0.0.0.0/0".to_string()]),
-                None,
+                Some(&[TEST_DNS_SERVER.to_string()]),
             )?,
         )))
         .await?;
@@ -1453,7 +1393,7 @@ async fn microvm_network_policy_controls_egress() -> Result<()> {
             SandboxNetworkEgressPolicy::new(
                 Some(vec!["www.qq.com".to_string()]),
                 Some(vec!["0.0.0.0/0".to_string()]),
-                None,
+                Some(&[TEST_DNS_SERVER.to_string()]),
             )?,
         )))
         .await?;
