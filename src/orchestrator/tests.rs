@@ -1747,6 +1747,32 @@ async fn pause_persistence_failure_rolls_back_to_running() -> Result<()> {
 }
 
 #[tokio::test]
+async fn forced_pause_persistence_failure_stops_sandbox() -> Result<()> {
+    setup();
+    let persister = RecordingPersister::default();
+    persister.fail_next(RecordingCall::PersistPaused);
+    let behavior = Arc::new(MockBehavior::new());
+    let orchestrator = make_orchestrator_without_background_with_factory_and_persister(
+        InMemoryMetadataStore::new(),
+        MockBackendFactory::with_behavior(behavior.clone()),
+        persister,
+    );
+    let created = orchestrator
+        .create_sandbox(create_request(Some(60), &[]))
+        .await?;
+
+    let err = orchestrator
+        .pause_sandbox_inner(created.id, true)
+        .await
+        .expect_err("a forced pause should return the persistence error");
+
+    assert!(err.to_string().contains("forced persist_paused failure"));
+    assert_eq!(behavior.stop_calls(), 1);
+    assert_proxy_not_found(&orchestrator, &created.id).await?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn runtime_directory_failure_does_not_start_a_vm() -> Result<()> {
     setup();
     let persister = RecordingPersister::default();
@@ -2657,6 +2683,32 @@ async fn volume_deletion_capture_failure_preserves_runtime() -> Result<()> {
     Ok(())
 }
 
+#[tokio::test]
+async fn forced_volume_deletion_capture_failure_stops_sandbox() -> Result<()> {
+    let behavior = Arc::new(MockBehavior::new());
+    behavior.push_action(
+        MockOperation::SnapshotVolumes,
+        MockAction::Fail {
+            message: "freeze or seal failed".to_owned(),
+        },
+    );
+    let orchestrator =
+        make_orchestrator_with_factory(MockBackendFactory::with_behavior(behavior.clone())).await;
+    let mut request = create_request(Some(60), &[]);
+    request
+        .volume_mounts
+        .insert("/data".to_owned(), "volume".to_owned());
+    let sandbox = orchestrator.create_sandbox(request).await?;
+    let error = orchestrator
+        .delete_sandbox_inner(sandbox.id, true)
+        .await
+        .expect_err("a forced delete should return the capture error");
+    assert!(error.to_string().contains("freeze or seal failed"));
+    assert_eq!(behavior.stop_calls(), 1);
+    assert_proxy_not_found(&orchestrator, &sandbox.id).await?;
+    Ok(())
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn volume_deletion_publication_and_terminal_cleanup_failures_are_retryable(
 ) -> anyhow::Result<()> {
@@ -3038,6 +3090,81 @@ async fn buildkit_cache_publication_failure_releases_worker_after_stop() -> anyh
     assert_eq!(record.status, VolumeStatus::Failed);
     deleted?;
     assert!(orchestrator.store.get(&sandbox.id).await?.is_none());
+    assert!(record.reserved_by_sandbox_id.is_none());
+    Ok(())
+}
+
+#[tokio::test]
+async fn forced_pause_pin_failure_marks_volume_failed() -> anyhow::Result<()> {
+    use crate::metadata::test_meta;
+    use crate::repository::backends::PosixFsRepository;
+    use crate::repository::Repository;
+    use crate::volume::{VolumeMode, VolumeRecord, VolumeStatus};
+
+    let temp = TempDir::new()?;
+    let repository: Arc<dyn Repository> =
+        Arc::new(PosixFsRepository::new(temp.path().join("repository")));
+    let (_server, meta) = test_meta(temp.path()).await;
+    let volumes = Arc::new(VolumeManager::open_with_metadata(
+        temp.path().join("volumes"),
+        repository,
+        meta.clone(),
+    ));
+    let behavior = Arc::new(MockBehavior::new());
+    let orchestrator = TestOrchestrator::new_inner_with_volumes(
+        InMemoryMetadataStore::new(),
+        MockBackendFactory::with_behavior(behavior.clone()),
+        DisabledSandboxPersister::default(),
+        test_image_cache(),
+        Some(volumes.clone()),
+    )
+    .await?;
+    let sandbox = orchestrator
+        .create_sandbox(create_request(Some(60), &[]))
+        .await?;
+    let volume = VolumeRecord {
+        id: "vol_unsealed".to_owned(),
+        name: "unsealed".to_owned(),
+        mode: VolumeMode::Exclusive,
+        size_mb: 1024,
+        status: VolumeStatus::Ready,
+        reserved_by_sandbox_id: Some(sandbox.id.to_string()),
+        backing_layers: Vec::new(),
+        read_only_mounts: Vec::new(),
+    };
+    meta.create_volume(volume.clone(), None, Vec::new()).await?;
+    // The backing of the last capture exists, so publishing it would succeed.
+    let backing = volumes.data_dir(&volume.id).join("image.json");
+    std::fs::create_dir_all(backing.parent().expect("backing parent"))?;
+    std::fs::write(
+        &backing,
+        r#"{"repoBlobUrl":"","lowers":[],"upper":{},"resultFile":""}"#,
+    )?;
+    orchestrator
+        .store
+        .update_if_state(&sandbox.id, &[SandboxState::Running], |metadata| {
+            metadata
+                .volume_mounts
+                .insert("/data".to_owned(), volume.id.clone());
+        })
+        .await?;
+    // The pin of the paused sandbox reads this image config, which is missing.
+    behavior.set_runtime_info(SandboxRuntimeInfo {
+        runtime_artifacts: RuntimeArtifactSet::from_overlaybd_image_configs(vec![temp
+            .path()
+            .join("runtime/image.json")]),
+        ..Default::default()
+    });
+
+    let err = orchestrator
+        .pause_sandbox_inner(sandbox.id, true)
+        .await
+        .expect_err("a forced pause should return the pin error");
+
+    assert!(err.to_string().contains("pin paused sandbox image refs"));
+    assert_eq!(behavior.stop_calls(), 1);
+    let record = volumes.get(&volume.id).await?;
+    assert_eq!(record.status, VolumeStatus::Failed);
     assert!(record.reserved_by_sandbox_id.is_none());
     Ok(())
 }
@@ -5014,8 +5141,51 @@ async fn shutdown_retries_pause_failures_and_preserves_sandbox_on_success() -> R
     Ok(())
 }
 
+#[tokio::test(start_paused = true)]
+async fn shutdown_preserves_sandbox_that_finishes_snapshot_during_final_pass() -> Result<()> {
+    setup();
+    let behavior = Arc::new(MockBehavior::new());
+    behavior.push_action(
+        MockOperation::Snapshot,
+        MockAction::SucceedAfter(Duration::from_secs(121)),
+    );
+    let orchestrator = make_orchestrator_without_background_with_factory(
+        InMemoryMetadataStore::new(),
+        MockBackendFactory::with_behavior(behavior.clone()),
+    );
+    let created = orchestrator
+        .create_sandbox(create_request(Some(600), &[]))
+        .await?;
+    let capture = orchestrator.clone().capture_snapshot_inner(
+        created.id,
+        crate::snapshot::SnapshotId::generate(),
+        crate::snapshot::SnapshotPlacement::Distributed,
+    );
+    tokio::pin!(capture);
+    assert!(futures::poll!(&mut capture).is_pending());
+    let cleanup = orchestrator.run_shutdown_cleanup();
+    tokio::pin!(cleanup);
+    assert!(futures::poll!(&mut cleanup).is_pending());
+
+    // Let the first two shutdown waits time out, then finish the snapshot
+    // while the third and final pass is waiting.
+    tokio::time::advance(Duration::from_secs(60)).await;
+    assert!(futures::poll!(&mut cleanup).is_pending());
+    tokio::time::advance(Duration::from_secs(60)).await;
+    assert!(futures::poll!(&mut cleanup).is_pending());
+    tokio::time::advance(Duration::from_secs(1)).await;
+    capture.await?;
+    cleanup.await?;
+
+    let metadata = orchestrator.get_sandbox(&created.id).await?.unwrap();
+    assert_eq!(metadata.state, SandboxState::Paused);
+    assert_eq!(behavior.stop_calls(), 1);
+    assert!(orchestrator.sandboxes.read().await.is_empty());
+    Ok(())
+}
+
 #[tokio::test]
-async fn shutdown_returns_error_after_exhausting_pause_retries() -> Result<()> {
+async fn shutdown_stops_unsaved_sandbox_after_exhausting_pause_retries() -> Result<()> {
     setup();
     let behavior = Arc::new(MockBehavior::new());
     for pass in 1..=3 {
@@ -5027,7 +5197,8 @@ async fn shutdown_returns_error_after_exhausting_pause_retries() -> Result<()> {
         );
     }
     let orchestrator =
-        make_orchestrator_with_factory(MockBackendFactory::with_behavior(behavior)).await;
+        make_orchestrator_with_factory(MockBackendFactory::with_behavior(Arc::clone(&behavior)))
+            .await;
 
     let created = orchestrator
         .create_sandbox(create_request(
@@ -5041,12 +5212,11 @@ async fn shutdown_returns_error_after_exhausting_pause_retries() -> Result<()> {
         .await
         .expect_err("shutdown should fail after exhausting pause retries");
     assert!(matches!(err, OrchestratorError::InternalError(_)));
+    assert!(err.to_string().contains("shutdown pause failure pass 3"));
 
-    let metadata = orchestrator
-        .get_sandbox(&created.id)
-        .await?
-        .expect("running sandbox metadata should remain after failed shutdown pause");
-    assert_eq!(metadata.state, SandboxState::Running);
+    assert_eq!(behavior.stop_calls(), 1);
+    assert_proxy_not_found(&orchestrator, &created.id).await?;
+    assert!(orchestrator.sandboxes.read().await.is_empty());
 
     Ok(())
 }
