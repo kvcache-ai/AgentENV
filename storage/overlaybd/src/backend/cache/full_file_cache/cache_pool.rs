@@ -334,6 +334,76 @@ struct EvictedBytes {
     mmap: u64,
 }
 
+/// Restores a `CacheSlot::Evicting` slot back to `CacheSlot::Active` and wakes
+/// waiters if eviction fails or the caller future is cancelled/panics before
+/// directory removal starts.
+struct EvictingSlotGuard {
+    state: Arc<BackendState>,
+    cache_id: String,
+    entry: Option<Arc<CacheEntry>>,
+    notify: Arc<Notify>,
+}
+
+impl EvictingSlotGuard {
+    fn restore_now(mut self) {
+        self.restore();
+    }
+
+    fn restore(&mut self) {
+        let Some(entry) = self.entry.take() else {
+            return;
+        };
+        if let Some(mut slot_ref) = self.state.cache_entries.get_mut(&self.cache_id) {
+            let matches_ours = matches!(
+                slot_ref.value(),
+                CacheSlot::Evicting(existing) if Arc::ptr_eq(existing, &self.notify)
+            );
+            if matches_ours {
+                *slot_ref.value_mut() = CacheSlot::Active(entry);
+            }
+        }
+        self.notify.notify_waiters();
+    }
+
+    /// Hand off ownership of the `Evicting` slot to non-cancellable directory
+    /// cleanup so dropping the guard no longer restores `CacheSlot::Active`.
+    fn disarm_into_retire(mut self) -> (Arc<BackendState>, String, Arc<CacheEntry>, Arc<Notify>) {
+        let entry = self
+            .entry
+            .take()
+            .expect("EvictingSlotGuard disarmed more than once");
+        (
+            self.state.clone(),
+            std::mem::take(&mut self.cache_id),
+            entry,
+            self.notify.clone(),
+        )
+    }
+}
+
+impl Drop for EvictingSlotGuard {
+    fn drop(&mut self) {
+        self.restore();
+    }
+}
+
+/// Ensures the `CacheSlot::Evicting` marker is always removed and waiters are
+/// woken once directory cleanup finishes (or unwinds).
+struct RetireEvictingSlotGuard {
+    state: Arc<BackendState>,
+    cache_id: String,
+    notify: Arc<Notify>,
+}
+
+impl Drop for RetireEvictingSlotGuard {
+    fn drop(&mut self) {
+        self.state.cache_entries.remove_if(&self.cache_id, |_, slot| {
+            matches!(slot, CacheSlot::Evicting(existing) if Arc::ptr_eq(existing, &self.notify))
+        });
+        self.notify.notify_waiters();
+    }
+}
+
 #[derive(Debug, Clone, Copy, Default)]
 struct DiskPressureSnapshot {
     /// Bytes to reclaim to restore DEFAULT_DISK_AVAIL_BYTES of free space on
@@ -728,7 +798,12 @@ impl FileCacheBackend {
         if entry.open_count.load(Ordering::SeqCst) == 0 || !entry.block_states.lock().is_empty() {
             return 0;
         }
-        let released = match entry.evict_all_blocks().await {
+        let released = match entry
+            .evict_all_blocks_with(|cleared| {
+                Self::subtract_current_bytes_for(state, options, cleared)
+            })
+            .await
+        {
             Ok(bytes) => bytes,
             Err(err) => {
                 tracing::error!(
@@ -741,7 +816,6 @@ impl FileCacheBackend {
             }
         };
         if released > 0 {
-            Self::subtract_current_bytes_for(state, options, released);
             match counter {
                 EvictionCounter::Global => {
                     state.evict_global.fetch_add(released, Ordering::Relaxed);
@@ -754,13 +828,29 @@ impl FileCacheBackend {
         released
     }
 
+    async fn retire_evicted_entry(guard: EvictingSlotGuard) {
+        let (state, cache_id, entry, notify) = guard.disarm_into_retire();
+        // Run directory removal + slot removal in a detached task so cancelling
+        // the caller future neither strands `CacheSlot::Evicting` nor lets a
+        // concurrent open race with an in-flight `remove_dir_all`.
+        let cleanup_task = tokio::spawn(async move {
+            let _slot_guard = RetireEvictingSlotGuard {
+                state,
+                cache_id: cache_id.clone(),
+                notify,
+            };
+            Self::remove_entry_dir(&entry, &cache_id).await;
+        });
+        let _ = cleanup_task.await;
+    }
+
     async fn evict_entry(
-        state: &BackendState,
+        state: &Arc<BackendState>,
         options: &FileCacheBackendOptions,
         cache_id: &str,
-        counter: EvictionCounter,
+        counter: Option<EvictionCounter>,
     ) -> EvictedBytes {
-        let (entry, notify) = {
+        let (entry, guard) = {
             let mut slot_ref = match state.cache_entries.get_mut(cache_id) {
                 Some(r) => r,
                 None => return EvictedBytes::default(),
@@ -771,10 +861,21 @@ impl FileCacheBackend {
             };
             let notify = Arc::new(Notify::new());
             *slot_ref.value_mut() = CacheSlot::Evicting(notify.clone());
-            (entry, notify)
+            let guard = EvictingSlotGuard {
+                state: state.clone(),
+                cache_id: cache_id.to_string(),
+                entry: Some(entry.clone()),
+                notify,
+            };
+            (entry, guard)
         };
 
-        let released = match entry.evict_all_blocks().await {
+        let released = match entry
+            .evict_all_blocks_with(|cleared| {
+                Self::subtract_current_bytes_for(state, options, cleared)
+            })
+            .await
+        {
             Ok(bytes) => bytes,
             Err(err) => {
                 tracing::warn!(
@@ -783,30 +884,27 @@ impl FileCacheBackend {
                     ?err,
                     "failed to evict cache entry; keeping it active"
                 );
-                if let Some(mut slot_ref) = state.cache_entries.get_mut(cache_id) {
-                    *slot_ref.value_mut() = CacheSlot::Active(entry);
-                }
-                notify.notify_waiters();
+                guard.restore_now();
                 return EvictedBytes::default();
             }
         };
-        Self::remove_entry_dir(&entry, cache_id).await;
-        state.cache_entries.remove(cache_id);
-        notify.notify_waiters();
 
         if released > 0 {
-            Self::subtract_current_bytes_for(state, options, released);
-            match counter {
-                EvictionCounter::Global => {
-                    state.evict_global.fetch_add(released, Ordering::Relaxed);
-                }
-                EvictionCounter::User => {
-                    state.evict_user.fetch_add(released, Ordering::Relaxed);
+            if let Some(counter) = counter {
+                match counter {
+                    EvictionCounter::Global => {
+                        state.evict_global.fetch_add(released, Ordering::Relaxed);
+                    }
+                    EvictionCounter::User => {
+                        state.evict_user.fetch_add(released, Ordering::Relaxed);
+                    }
                 }
             }
         }
 
         let mmap = entry.mmap_bytes();
+        Self::retire_evicted_entry(guard).await;
+
         tracing::debug!(
             cache_id,
             reason = ?counter,
@@ -835,7 +933,7 @@ impl FileCacheBackend {
         }
     }
 
-    async fn eviction_inner_for(state: &BackendState, options: &FileCacheBackendOptions) {
+    async fn eviction_inner_for(state: &Arc<BackendState>, options: &FileCacheBackendOptions) {
         let disk = Self::capture_disk_pressure(options);
         let (disk_target, mmap_target, current_bytes, mmap_bytes) = {
             let _pressure_guard = state.pressure_lock.lock();
@@ -865,7 +963,8 @@ impl FileCacheBackend {
                     break;
                 }
                 let evicted =
-                    Self::evict_entry(state, options, &cache_id, EvictionCounter::Global).await;
+                    Self::evict_entry(state, options, &cache_id, Some(EvictionCounter::Global))
+                        .await;
                 // Every removed entry has a non-empty mapping.
                 if evicted.mmap > 0 {
                     evicted_entries += 1;
@@ -1138,9 +1237,13 @@ impl FileCacheBackend {
             if size == 0 {
                 break;
             }
-            let bytes =
-                Self::evict_entry(&self.state, &self.options, &cache_id, EvictionCounter::User)
-                    .await;
+            let bytes = Self::evict_entry(
+                &self.state,
+                &self.options,
+                &cache_id,
+                Some(EvictionCounter::User),
+            )
+            .await;
             evicted = evicted.saturating_add(bytes.disk);
             size = size.saturating_sub(bytes.disk);
         }
@@ -1149,10 +1252,13 @@ impl FileCacheBackend {
 
     pub async fn evict_store_key(&self, store_key: &str) -> Result<()> {
         let cache_id = cache_key_digest(store_key);
-        let bytes = self.force_recycle(&cache_id).await;
-        if bytes > 0 {
-            self.state.evict_user.fetch_add(bytes, Ordering::Relaxed);
-        }
+        let _ = Self::evict_entry(
+            &self.state,
+            &self.options,
+            &cache_id,
+            Some(EvictionCounter::User),
+        )
+        .await;
         Ok(())
     }
 
@@ -1177,7 +1283,7 @@ impl FileCacheBackend {
                 &self.state,
                 &self.options,
                 &cache_id,
-                EvictionCounter::Global,
+                Some(EvictionCounter::Global),
             )
             .await;
         }
@@ -1629,45 +1735,9 @@ impl FileCacheBackend {
     }
 
     async fn force_recycle(&self, cache_id: &str) -> u64 {
-        let (entry, notify) = {
-            let mut slot_ref = match self.state.cache_entries.get_mut(cache_id) {
-                Some(r) => r,
-                None => return 0,
-            };
-            let entry = match slot_ref.value().as_active() {
-                Some(e) if !Self::entry_is_busy(e) => e.clone(),
-                _ => return 0,
-            };
-            let notify = Arc::new(Notify::new());
-            *slot_ref.value_mut() = CacheSlot::Evicting(notify.clone());
-            (entry, notify)
-        };
-        let released = match entry.evict_all_blocks().await {
-            Ok(bytes) => bytes,
-            Err(err) => {
-                tracing::warn!(
-                    cache_id,
-                    ?err,
-                    "failed to recycle cache entry; keeping it active"
-                );
-                if let Some(mut slot_ref) = self.state.cache_entries.get_mut(cache_id) {
-                    *slot_ref.value_mut() = CacheSlot::Active(entry);
-                }
-                notify.notify_waiters();
-                return 0;
-            }
-        };
-        Self::remove_entry_dir(&entry, cache_id).await;
-        self.state.cache_entries.remove(cache_id);
-        notify.notify_waiters();
-        self.subtract_current_bytes(released);
-        tracing::debug!(
-            cache_id,
-            cached_bytes = released,
-            mmap_bytes = entry.mmap_bytes(),
-            "recycled cache entry"
-        );
-        released
+        Self::evict_entry(&self.state, &self.options, cache_id, None)
+            .await
+            .disk
     }
 }
 
@@ -1696,7 +1766,10 @@ mod tests {
             ..Default::default()
         };
         // No background workers: observe one pass at a time.
-        let state = BackendState::new(options.capacity_bytes, options.mmap_capacity_bytes);
+        let state = Arc::new(BackendState::new(
+            options.capacity_bytes,
+            options.mmap_capacity_bytes,
+        ));
         let large = CacheEntry::create(
             "large".into(),
             "large".into(),
