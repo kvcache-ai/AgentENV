@@ -444,11 +444,11 @@ func (r *AtomicNodeRegistry) eligibleP2pPeerLocked(record observedNodeRecord, tr
 	if trimmedCluster != "" && record.node.GetClusterId() != trimmedCluster {
 		return nil
 	}
-	node := r.deriveObservedNodeViewLocked(record, nowMs)
-	if node.GetNodeId() == trimmedExcludeNodeID {
+	nodeID := record.node.GetNodeId()
+	if nodeID == trimmedExcludeNodeID {
 		return nil
 	}
-	if node.GetSnapshot().GetStatus() != schedulerv1.NodeStatus_NODE_STATUS_READY {
+	if r.effectiveObservedStatusLocked(record, nowMs) != schedulerv1.NodeStatus_NODE_STATUS_READY {
 		return nil
 	}
 	endpoint := record.p2pEndpoint
@@ -459,7 +459,7 @@ func (r *AtomicNodeRegistry) eligibleP2pPeerLocked(record observedNodeRecord, tr
 		return nil
 	}
 	return &schedulerv1.P2PPeer{
-		NodeId:   node.GetNodeId(),
+		NodeId:   nodeID,
 		Endpoint: cloneP2PEndpoint(endpoint),
 	}
 }
@@ -526,6 +526,35 @@ func (r *AtomicNodeRegistry) UnregisterObserved(nodeID string, serviceInstanceID
 	return nil
 }
 
+// effectiveObservedStatusLocked derives the status from the stored record and
+// current discovery state without cloning the ObservedNode. See NodeStatus in
+// scheduler.proto for the derivation table. r.mu must be held by the caller.
+func (r *AtomicNodeRegistry) effectiveObservedStatusLocked(record observedNodeRecord, nowMs int64) schedulerv1.NodeStatus {
+	nodeID := record.node.GetNodeId()
+	_, inDiscovery := r.nodesByID[nodeID]
+	isLingering := r.lingeringIDs[nodeID]
+
+	ttl := record.reportTTL
+	if ttl <= 0 {
+		ttl = defaultObservedReportTTL
+	}
+
+	if lastSeen := record.node.GetLastSeenUnixMs(); lastSeen > 0 && nowMs-lastSeen > ttl.Milliseconds() {
+		return schedulerv1.NodeStatus_NODE_STATUS_UNHEALTHY
+	}
+	if !inDiscovery {
+		return schedulerv1.NodeStatus_NODE_STATUS_CONNECTING
+	}
+	if isLingering {
+		return schedulerv1.NodeStatus_NODE_STATUS_LINGERING
+	}
+	status := record.node.GetSnapshot().GetStatus()
+	if status == schedulerv1.NodeStatus_NODE_STATUS_UNSPECIFIED {
+		return schedulerv1.NodeStatus_NODE_STATUS_CONNECTING
+	}
+	return status
+}
+
 // deriveObservedNodeViewLocked builds the external ObservedNode view for a
 // heartbeat record, overriding the endpoint and status based on the current
 // discovery state. See NodeStatus in scheduler.proto for the full derivation
@@ -539,29 +568,10 @@ func (r *AtomicNodeRegistry) deriveObservedNodeViewLocked(record observedNodeRec
 	nodeID := out.GetNodeId()
 
 	knownNode, inDiscovery := r.nodesByID[nodeID]
-	isLingering := r.lingeringIDs[nodeID]
-
 	if inDiscovery && strings.TrimSpace(knownNode.Endpoint) != "" {
 		out.Endpoint = knownNode.Endpoint
 	}
-
-	ttl := record.reportTTL
-	if ttl <= 0 {
-		ttl = defaultObservedReportTTL
-	}
-
-	if out.GetLastSeenUnixMs() > 0 && nowMs-out.GetLastSeenUnixMs() > ttl.Milliseconds() {
-		out.Snapshot.Status = schedulerv1.NodeStatus_NODE_STATUS_UNHEALTHY
-	} else if !inDiscovery {
-		out.Snapshot.Status = schedulerv1.NodeStatus_NODE_STATUS_CONNECTING
-	} else if isLingering {
-		out.Snapshot.Status = schedulerv1.NodeStatus_NODE_STATUS_LINGERING
-	} else {
-		// Active — keep the status reported by the node.
-		if out.Snapshot.GetStatus() == schedulerv1.NodeStatus_NODE_STATUS_UNSPECIFIED {
-			out.Snapshot.Status = schedulerv1.NodeStatus_NODE_STATUS_CONNECTING
-		}
-	}
+	out.Snapshot.Status = r.effectiveObservedStatusLocked(record, nowMs)
 
 	return out
 }
