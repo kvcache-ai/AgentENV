@@ -16,9 +16,17 @@ pub async fn probe_runtime_versions(
     vmm_binary: PathBuf,
     tools_drive_version: String,
 ) -> Result<SnapshotRuntimeVersions> {
+    probe_guest_versions(sandbox, probe_vmm_version(vmm_binary), tools_drive_version).await
+}
+
+pub(crate) async fn probe_guest_versions(
+    sandbox: &impl SandboxExecutor,
+    vmm_version: impl std::future::Future<Output = Result<String>> + Send,
+    tools_drive_version: String,
+) -> Result<SnapshotRuntimeVersions> {
     let (kernel_version, firecracker_version, envd_version) = tokio::join!(
         probe_kernel_version(sandbox),
-        probe_vmm_version(vmm_binary),
+        vmm_version,
         probe_envd_version(sandbox),
     );
 
@@ -75,7 +83,7 @@ async fn probe_kernel_version(sandbox: &impl SandboxExecutor) -> Result<String> 
     parse_kernel_version(&output.stdout)
 }
 
-async fn probe_vmm_version(vmm_binary: PathBuf) -> Result<String> {
+pub(crate) async fn probe_vmm_version(vmm_binary: PathBuf) -> Result<String> {
     let output = tokio::time::timeout(
         Duration::from_secs(5),
         tokio::task::spawn_blocking(move || {
