@@ -1892,6 +1892,45 @@ async fn capture_snapshot_recoverable_failure_rolls_back_to_running_and_allows_r
 }
 
 #[tokio::test]
+async fn capture_snapshot_terminal_failure_stops_and_removes_sandbox() -> Result<()> {
+    setup();
+    let behavior = Arc::new(MockBehavior::new());
+    behavior.push_action(
+        MockOperation::Snapshot,
+        MockAction::FailTerminal {
+            message: "snapshot failed after sealing the upper layer".into(),
+        },
+    );
+    let orchestrator =
+        make_orchestrator_with_factory(MockBackendFactory::with_behavior(Arc::clone(&behavior)))
+            .await;
+    let sandbox = orchestrator
+        .create_sandbox(create_request(Some(60), &[]))
+        .await?;
+
+    let error = orchestrator
+        .capture_snapshot(
+            sandbox.id,
+            crate::snapshot::SnapshotId::generate(),
+            crate::snapshot::SnapshotPlacement::Distributed,
+        )
+        .await
+        .expect_err("terminal capture failure must reach the caller");
+    assert!(matches!(
+        error,
+        OrchestratorError::SandboxOperationFailed {
+            operation: SandboxOperation::Snapshot,
+            ..
+        }
+    ));
+    assert_eq!(behavior.stop_calls(), 1);
+    assert!(orchestrator.get_sandbox(&sandbox.id).await?.is_none());
+    assert_proxy_not_found(&orchestrator, &sandbox.id).await?;
+    assert_metrics_values(&orchestrator, 1, 0, 0, 0, 0, 0).await;
+    Ok(())
+}
+
+#[tokio::test]
 async fn capture_snapshot_without_runtime_handle_removes_sandbox_and_releases_metrics() -> Result<()>
 {
     setup();
@@ -6192,6 +6231,7 @@ async fn fork_sandbox_terminal_failure_removes_source_and_cleans_up_metrics() ->
     ));
 
     // Source sandbox must be gone and all metrics zeroed.
+    assert_eq!(behavior.stop_calls(), 1);
     assert!(
         orchestrator.get_sandbox(&source.id).await?.is_none(),
         "source sandbox must be removed after a terminal fork failure"
