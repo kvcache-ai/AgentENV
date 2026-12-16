@@ -314,6 +314,10 @@ impl SandboxBackend for FirecrackerSandbox {
         Some(Arc::new(envd))
     }
 
+    fn process_executor(&self) -> Result<crate::sandbox::Executor> {
+        SandboxExecutor::executor(self)
+    }
+
     async fn start(&mut self) -> Result<()> {
         FirecrackerSandbox::start(self).await
     }

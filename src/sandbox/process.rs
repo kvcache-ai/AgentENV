@@ -236,9 +236,17 @@ impl ProcessHandle {
 ///
 /// Obtained via [`SandboxExecutor::executor`][crate::sandbox::SandboxExecutor::executor].
 /// Owns a lightweight clone of the sandbox's envd connection settings.
+#[derive(Clone)]
 pub struct Executor {
     envd_instance: EnvdInstance,
     root_user: bool,
+}
+
+#[async_trait::async_trait(?Send)]
+impl crate::sandbox::SandboxExecutor for Executor {
+    fn executor(&self) -> Result<Executor> {
+        Ok(self.clone())
+    }
 }
 
 impl Executor {
