@@ -12,6 +12,7 @@ import (
 	"net"
 	"os"
 	"os/exec"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -19,6 +20,7 @@ import (
 	schedulerv1 "agentenv/services/api/proto"
 
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/status"
 )
@@ -300,47 +302,53 @@ func TestTakeoverSchedulingSemantics(t *testing.T) {
 	})
 }
 
-// T4 (guozy's R3 delayed-write case, yingdi-shan's review ⑤): a
-// demoted-but-ALIVE leader must stop serving. Cut the leader off from the
-// API server (iptables REJECT from an ephemeral netadmin container — Kind's
-// kindnet ignores NetworkPolicy) and probe the timing invariant directly
-// (lease_duration 15s, renew_deadline 10s, retry_period 2s):
-//
-//   - after the last successful renew at T, wait.Until waits retry_period
-//     (2s) and then polls for up to renew_deadline (10s):
-//     OnStoppedLeading fires and the process force-stops by ~T+12s;
-//   - the standby acquires no earlier than T + lease_duration (~T+15s;
-//     the Lease stores whole seconds and expiry uses the observer's own
-//     clock, so no synchronized clocks are needed), after the old leader
-//     has stopped — no overlap. Config validation enforces
-//     lease_duration (whole seconds) > renew_deadline + retry_period so
-//     the ordering holds for any accepted triple (#341 maintainer review;
-//     the holder watch that used to fail the gate closed faster is
-//     removed, a self-invalidating gate follows on
-//     feat/scheduler-elect-loop).
-//
-// Writes the victim serves right after isolation are LEGAL — it is still
-// the single writer until OnStoppedLeading — so the probe keeps polling
-// through early successes and accepts "not the leader" or a broken
-// connection (the process force-stopped) as the stop signal. A
-// freeze/resume (SIGSTOP/SIGCONT) cannot probe this: on resume the renew
-// timer fires immediately, so the process exits within milliseconds —
-// before any probe can reach it (run 38496719364).
+// T4 exercises a live API partition. The victim keeps its gRPC and Redis
+// connections but cannot renew its Lease. Pod process freezes cannot measure
+// this window: the old leader must be able to accept requests after the cut.
 func TestDemotedLeaderDelayedWrite(t *testing.T) {
 	ctx := context.Background()
 
 	victim := leaderIdentity(t)
+	restartsAtStart := kube(t, "get", "pod", victim, "-o", "jsonpath={.status.containerStatuses[0].restartCount}")
 	apiIP := kube(t, "get", "svc", "kubernetes", "-n", "default", "-o", "jsonpath={.spec.clusterIP}")
-	t.Logf("isolating leader %s from the API server (%s)", victim, apiIP)
+
+	// Forward directly to the victim before the fault. Service routing would
+	// hide whether the old process itself still accepts writes.
+	demotedCmd := exec.Command("kubectl", "port-forward", "pod/"+victim, "19091:9090")
+	if err := demotedCmd.Start(); err != nil {
+		t.Fatalf("port-forward to leader %s: %v", victim, err)
+	}
+	t.Cleanup(func() {
+		_ = demotedCmd.Process.Kill()
+		_ = demotedCmd.Wait()
+	})
+	waitForTCPPort(t, "127.0.0.1:19091", "port-forward to leader "+victim)
+	demotedConn, err := grpc.NewClient("127.0.0.1:19091", grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err != nil {
+		t.Fatalf("dial old leader: %v", err)
+	}
+	defer demotedConn.Close()
+	demoted := schedulerv1.NewSchedulerClient(demotedConn)
+	node := firstDiscoveredNode(t, demoted)
+
+	write := func(client schedulerv1.SchedulerClient, target *schedulerv1.Node) error {
+		rpcCtx, cancel := context.WithTimeout(ctx, time.Second)
+		defer cancel()
+		_, err := client.RecordAssignment(rpcCtx, &schedulerv1.RecordAssignmentRequest{
+			SandboxId: "sbx-e2e-t4",
+			Node:      target,
+		})
+		return err
+	}
+	if err := write(demoted, node); err != nil {
+		t.Fatalf("write before the API fault failed: %v", err)
+	}
 
 	iptables := func(action string) error {
-		// --attach=true is load-bearing: without it kubectl debug returns
-		// once the ephemeral container is CREATED, and the rule only takes
-		// effect when the image finishes pulling and the container runs
-		// (~8s of netshoot pull on a cold node — runs 38498840011,
-		// 38500409403). Attached, the call returns after the rule exists.
+		// Wait for the command to apply the rule, not just for the
+		// ephemeral container to be created. Its image may need pulling.
 		out, err := exec.Command("kubectl", "debug", "-q", "--attach=true", victim,
-			"--image=nicolaka/netshoot:latest", "--profile=netadmin",
+			"--image=nicolaka/netshoot:latest", "--image-pull-policy=IfNotPresent", "--profile=netadmin",
 			"--", "iptables", action, "OUTPUT", "-p", "tcp", "-d", apiIP,
 			"-j", "REJECT", "--reject-with", "tcp-reset").CombinedOutput()
 		if err != nil {
@@ -351,77 +359,94 @@ func TestDemotedLeaderDelayedWrite(t *testing.T) {
 	if err := iptables("-A"); err != nil {
 		t.Fatalf("add API-isolation rule: %v", err)
 	}
-	// restartCount is cumulative over the pod's life and earlier tests (and
-	// deploy-time crashloops) legitimately restart containers — compare
-	// against the baseline, never against zero (run 38498840011: the victim
-	// already had 2 restarts and the probe short-circuited every poll).
-	restartsAtStart := kube(t, "get", "pod", victim, "-o", "jsonpath={.status.containerStatuses[0].restartCount}")
 	t.Cleanup(func() {
-		// The rule lives in the pod's network namespace and survives the
-		// container restart below; remove it so the pod rejoins the election.
+		// The rule lives in the pod network namespace and can outlive a
+		// container restart. Remove it so the pod can rejoin the election.
 		if err := iptables("-D"); err != nil {
 			t.Logf("cleanup: remove API-isolation rule: %v", err)
 		}
 	})
 
-	// Talk to the demoted leader directly; the Service only routes to the
-	// ready leader.
-	demotedCmd := exec.Command("kubectl", "port-forward", "pod/"+victim, "19091:9090")
-	if err := demotedCmd.Start(); err != nil {
-		t.Fatalf("port-forward to demoted leader: %v", err)
+	// Read the last renewal from the real API server after the fault is in
+	// place. Measuring from kubectl debug startup would include image pulls
+	// and the time since the old leader last renewed.
+	lastRenewal, leaseDuration := observedLeaderRenewal(t, victim)
+	const observationSlack = time.Second
+	budget := leaseDuration / 2
+	elapsed := time.Since(lastRenewal)
+	if elapsed < -observationSlack || elapsed >= budget-observationSlack {
+		t.Fatalf("cannot observe the live window: fault took effect with last renewal %s ago (budget %s)", elapsed.Round(time.Millisecond), budget)
 	}
-	defer func() { _ = demotedCmd.Process.Kill() }()
-	waitForTCPPort(t, "127.0.0.1:19091", "port-forward to demoted leader "+victim)
-	demotedConn, err := grpc.NewClient("127.0.0.1:19091", grpc.WithTransportCredentials(insecure.NewCredentials()))
-	if err != nil {
-		t.Fatalf("dial demoted leader: %v", err)
+	if err := write(demoted, node); err != nil {
+		t.Fatalf("direct write after cutting only the API should still work at %s after renewal: %v", time.Since(lastRenewal).Round(time.Millisecond), err)
 	}
-	defer demotedConn.Close()
-	demoted := schedulerv1.NewSchedulerClient(demotedConn)
+	t.Logf("old leader %s wrote after API isolation at %s after renewal; its local serving budget is %s", victim, time.Since(lastRenewal).Round(time.Millisecond), budget)
 
-	// The victim stops serving writes within renew_deadline of its last
-	// successful renew (~10s), either with a gated "not the leader" or by
-	// force-stopping (which kills the port-forward). Early successes are
-	// legal single-writer serves, not a dual-leader window — keep polling.
-	eventually(t, 15*time.Second, "demoted leader stops serving the delayed write", func() (bool, error) {
-		_, err := demoted.RecordAssignment(ctx, &schedulerv1.RecordAssignmentRequest{
-			SandboxId: "sbx-e2e-t4",
-			Node:      &schedulerv1.Node{NodeId: "node-a"},
-		})
+	// A legacy scheduler can still accept the write here until client-go
+	// gives up. Record a failing assertion, then observe when it actually
+	// closes and whether a standby can take over.
+	eventually(t, leaseDuration, "old leader stops accepting writes", func() (bool, error) {
+		probedAt := time.Now()
+		err := write(demoted, node)
+		afterRenewal := probedAt.Sub(lastRenewal)
+		limit := budget + observationSlack
 		if err == nil {
+			if afterRenewal > limit && !t.Failed() {
+				t.Errorf("old leader still accepted a write %s after the last renewal (budget %s + observation slack %s)", afterRenewal.Round(time.Millisecond), budget, observationSlack)
+			}
 			return false, nil
 		}
-		msg := err.Error()
-		return strings.Contains(msg, "not the leader") ||
-			strings.Contains(msg, "connect") ||
-			strings.Contains(msg, "EOF"), nil
+		if status.Code(err) != codes.Unavailable || status.Convert(err).Message() == "binding store unavailable" {
+			t.Fatalf("expected Unavailable from the gate or closed transport, got %v", err)
+		}
+		t.Logf("old leader first returned Unavailable %s after the last renewal: %v", afterRenewal.Round(time.Millisecond), err)
+		if afterRenewal > limit && !t.Failed() {
+			t.Errorf("did not observe the old leader rejecting writes by %s after the last renewal", limit)
+		}
+		return true, nil
 	})
+	if renewal, _ := observedLeaderRenewal(t, victim); !renewal.Equal(lastRenewal) {
+		t.Fatalf("the old leader unexpectedly renewed after API isolation: %v to %v", lastRenewal, renewal)
+	}
 
-	// The standby takes over once the lease expires.
 	eventually(t, 60*time.Second, "standby takes over", func() (bool, error) {
 		cur := leaderIdentity(t)
 		return cur != "" && cur != victim, nil
 	})
 
-	// The new leader serves the same write fine.
 	forwardLeader(t)
 	client := dial(t)
-	if _, err := client.RecordAssignment(ctx, &schedulerv1.RecordAssignmentRequest{
-		SandboxId: "sbx-e2e-t4",
-		Node:      firstDiscoveredNode(t, client),
-	}); err != nil {
+	if err := write(client, firstDiscoveredNode(t, client)); err != nil {
 		t.Fatalf("write through the new leader failed: %v", err)
 	}
+	t.Logf("standby %s took over and accepted a write %s after the old leader's last renewal", leaderIdentity(t), time.Since(lastRenewal).Round(time.Millisecond))
 
-	// Past the renew deadline the ex-leader force-stops and restarts as
-	// standby; the cluster converges back to one serving leader.
 	eventually(t, 90*time.Second, "API-blind ex-leader exits (container restarts)", func() (bool, error) {
 		out := kube(t, "get", "pod", victim, "-o", "jsonpath={.status.containerStatuses[0].restartCount}")
 		return out != restartsAtStart, nil
 	})
-	eventually(t, 60*time.Second, "still exactly one leader after the ex-leader rejoins", func() (bool, error) {
+	eventually(t, 60*time.Second, "still exactly one ready leader after the ex-leader exits", func() (bool, error) {
 		return len(schedulerEndpoints(t)) == 1, nil
 	})
+}
+
+func observedLeaderRenewal(t *testing.T, victim string) (time.Time, time.Duration) {
+	t.Helper()
+	raw := kube(t, "get", "lease", "agentenv-scheduler", "-o",
+		"jsonpath={.spec.holderIdentity}{' '}{.spec.renewTime}{' '}{.spec.leaseDurationSeconds}")
+	fields := strings.Fields(raw)
+	if len(fields) != 3 || fields[0] != victim {
+		t.Fatalf("cannot observe the old leader's last renewal in Lease: %q; want holder %q", raw, victim)
+	}
+	timestamp, err := time.Parse(time.RFC3339Nano, fields[1])
+	if err != nil {
+		t.Fatalf("parse Lease renewal %q: %v", fields[1], err)
+	}
+	seconds, err := strconv.Atoi(fields[2])
+	if err != nil || seconds <= 0 {
+		t.Fatalf("invalid Lease duration %q: %v", fields[2], err)
+	}
+	return timestamp, time.Duration(seconds) * time.Second
 }
 
 // T5 (guozy18 rolling-update deadlock): an image update must replace every
