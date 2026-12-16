@@ -1311,6 +1311,7 @@ async fn sandbox_network_policy_is_applied_and_persisted() -> Result<()> {
         SandboxNetworkEgressPolicy::new(
             Some(vec!["8.8.8.8".to_string()]),
             Some(vec!["203.0.113.0/24".to_string()]),
+            Some(&["1.1.1.1".to_string()]),
         )
         .unwrap(),
     );
@@ -1323,12 +1324,14 @@ async fn sandbox_network_policy_is_applied_and_persisted() -> Result<()> {
     let updated_policy = SandboxNetworkPolicy::new(
         true,
         BaseSandboxNetworkPolicy::Allow,
-        SandboxNetworkEgressPolicy::new(None, Some(vec!["198.51.100.0/24".to_string()])).unwrap(),
+        SandboxNetworkEgressPolicy::new(None, Some(vec!["198.51.100.0/24".to_string()]), None)
+            .unwrap(),
     );
     let expected_policy = SandboxNetworkPolicy::new(
         false,
         BaseSandboxNetworkPolicy::Allow,
-        SandboxNetworkEgressPolicy::new(None, Some(vec!["198.51.100.0/24".to_string()])).unwrap(),
+        SandboxNetworkEgressPolicy::new(None, Some(vec!["198.51.100.0/24".to_string()]), None)
+            .unwrap(),
     );
     orchestrator
         .replace_sandbox_network_policy(created.id, updated_policy)

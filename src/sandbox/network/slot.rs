@@ -58,6 +58,7 @@ pub(crate) struct Slot {
     pub veth_host_ip: Ipv4Addr, // The IP on the Host side interface
     pub veth_vm_ip: Ipv4Addr,   // The IP on the VM/NS side interface (vpeer)
     address_plan: NetworkAddressPlan,
+    guest_dns_ip: Ipv4Addr,
     netns_dir: PathBuf,
     egress_proxy: Arc<EgressProxy>,
     cleanup_armed: bool,
@@ -74,6 +75,7 @@ struct NamespaceSetup {
     veth_host_ip: Ipv4Addr,
     host_interaction_ip: Ipv4Addr,
     address_plan: NetworkAddressPlan,
+    guest_dns_ip: Ipv4Addr,
     netns_dir: PathBuf,
 }
 
@@ -108,6 +110,7 @@ impl Slot {
             veth_host_ip,
             veth_vm_ip,
             address_plan,
+            guest_dns_ip: resolve_guest_dns_server(),
             netns_dir,
             egress_proxy,
             cleanup_armed: false,
@@ -141,6 +144,7 @@ impl Slot {
             veth_host_ip: self.veth_host_ip,
             host_interaction_ip: self.host_interaction_ip,
             address_plan: self.address_plan,
+            guest_dns_ip: self.guest_dns_ip,
             netns_dir: self.netns_dir.clone(),
         };
         let idx = setup.idx;
@@ -205,6 +209,7 @@ impl Slot {
             veth_host_ip,
             host_interaction_ip,
             address_plan,
+            guest_dns_ip,
             netns_dir,
         } = setup;
 
@@ -275,6 +280,7 @@ impl Slot {
             host_interaction_ip,
             veth_vm_ip,
             address_plan.vm_ip(),
+            guest_dns_ip,
             &address_plan.internal_egress_denied_cidrs(),
         )
     }
@@ -432,18 +438,13 @@ impl Slot {
     ///
     /// Format: `ip=<vm_ip>::<tap_ip>:<netmask>:<hostname>:<iface>:<autoconf>:<dns>`
     pub(crate) fn build_ip_boot_arg(&self) -> String {
-        let dns_ip = self.guest_dns_server();
         format!(
             "ip={}::{}:{}:instance:eth0:off:{}",
             self.address_plan.vm_ip(),
             self.address_plan.tap_ip(),
             self.address_plan.vm_link_mask(),
-            dns_ip
+            self.guest_dns_ip
         )
-    }
-
-    pub(crate) fn guest_dns_server(&self) -> Ipv4Addr {
-        resolve_guest_dns_server()
     }
 
     pub(crate) fn namespace_path(&self) -> std::path::PathBuf {
@@ -480,6 +481,7 @@ impl Slot {
         }
 
         let netns_path = self.namespace_path();
+        let guest_dns_ip = self.guest_dns_ip;
         let egress_proxy_port = self.egress_proxy.port();
         let policy = policy.cloned();
         let handle = thread::spawn(move || -> Result<()> {
@@ -488,7 +490,7 @@ impl Slot {
             })?;
             nix::sched::setns(netns.as_fd(), CloneFlags::CLONE_NEWNET)
                 .context("failed to enter sandbox network namespace")?;
-            set_namespace_egress_policy(policy.as_ref(), egress_proxy_port)
+            set_namespace_egress_policy(policy.as_ref(), guest_dns_ip, egress_proxy_port)
         });
 
         let result = match handle.join() {
@@ -523,6 +525,7 @@ impl Slot {
         host_interaction_ip: Ipv4Addr,
         veth_vm_ip: Ipv4Addr,
         vm_ip: Ipv4Addr,
+        guest_dns_ip: Ipv4Addr,
         internal_egress_denied_cidrs: &[String],
     ) -> Result<()> {
         let commands = [
@@ -571,7 +574,7 @@ impl Slot {
         ];
 
         apply_iptables_commands(&commands, OpenFailurePolicy::ReturnErr)?;
-        initialize_namespace_egress_chain(resolve_guest_dns_server(), internal_egress_denied_cidrs)
+        initialize_namespace_egress_chain(guest_dns_ip, internal_egress_denied_cidrs)
     }
 
     fn tune_neigh_retrans_time_ms(interface: &str) {
@@ -1166,6 +1169,54 @@ mod tests {
 
     #[test]
     #[ignore = "requires CAP_NET_ADMIN/CAP_SYS_ADMIN and affects system configuration"]
+    fn reused_slot_restores_node_dns_and_clears_custom_dns() {
+        crate::logging::init_for_tests();
+        let mut slot = unused_test_slot();
+        slot.create_network().unwrap();
+        let filter = |slot: &Slot| {
+            let namespace = File::open(slot.namespace_path()).unwrap();
+            thread::spawn(move || {
+                nix::sched::setns(namespace.as_fd(), CloneFlags::CLONE_NEWNET).unwrap();
+                command_stdout("iptables-save", &["-t", "filter"]).unwrap()
+            })
+            .join()
+            .unwrap()
+        };
+        let baseline = filter(&slot);
+        let mut policy = SandboxNetworkPolicy::default();
+        policy.egress.allowed_domains.push("example.com".into());
+        policy
+            .egress
+            .denied_cidrs
+            .push(crate::sandbox::ALL_INTERNET_TRAFFIC_CIDR);
+        policy.egress.dns_servers = Some(vec![Ipv4Addr::new(203, 0, 113, 53)]);
+        slot.set_egress_policy(Some(&policy)).unwrap();
+        let custom = filter(&slot);
+        assert!(!custom.contains("--dport 53"));
+        assert!(custom.contains("-d 203.0.113.53/32 "));
+        slot.set_egress_policy(None).unwrap();
+        let restored = filter(&slot);
+        let expected_node_dns = ["udp", "tcp"].map(|protocol| {
+            format!(
+                "-A AGENTENV-NODE-DNS -d {}/32 -p {protocol} -m {protocol} --dport 53 -j ACCEPT",
+                slot.guest_dns_ip
+            )
+        });
+        for rules in [&baseline, &restored] {
+            assert_eq!(
+                rules
+                    .lines()
+                    .filter(|line| line.starts_with("-A AGENTENV-NODE-DNS "))
+                    .collect::<Vec<_>>(),
+                expected_node_dns
+            );
+        }
+        assert!(!restored.contains("-d 203.0.113.53/32 "));
+        slot.cleanup(false).unwrap();
+    }
+
+    #[test]
+    #[ignore = "requires CAP_NET_ADMIN/CAP_SYS_ADMIN and affects system configuration"]
     fn test_network_lifecycle() {
         crate::logging::init_for_tests();
 
@@ -1368,6 +1419,62 @@ mod tests {
         frame.extend_from_slice(&[0, 0]);
         frame.extend_from_slice(payload);
         frame
+    }
+
+    #[test]
+    #[ignore = "requires CAP_NET_ADMIN/CAP_SYS_ADMIN and affects system configuration"]
+    fn node_dns_cannot_bypass_platform_denies() {
+        use std::io::Write as _;
+
+        crate::logging::init_for_tests();
+        for (dns_ip, denied_cidr) in [
+            (Ipv4Addr::new(10, 1, 2, 1), "10.0.0.0/8"),
+            (Ipv4Addr::new(10, 11, 0, 9), "10.11.0.0/16"),
+        ] {
+            let mut slot = unused_test_slot();
+            slot.guest_dns_ip = dns_ip;
+            slot.create_network().unwrap();
+            let netns_path = slot.namespace_path();
+            let vm_ip = slot.address_plan.vm_ip();
+            let result = thread::spawn(move || {
+                let netns = File::open(netns_path).unwrap();
+                nix::sched::setns(netns.as_fd(), CloneFlags::CLONE_NEWNET).unwrap();
+                // Keep even a mistakenly accepted probe inside this namespace.
+                apply_iptables_commands(
+                    &[IptablesRestoreCommand::Append {
+                        table: "mangle",
+                        chain: "POSTROUTING",
+                        rule: "-o vpeer -j DROP".to_string(),
+                    }],
+                    OpenFailurePolicy::ReturnErr,
+                )
+                .unwrap();
+                let mut tap = open_tap0();
+                tap.write_all(&udp_frame(&tap0_mac(), vm_ip, dns_ip, 53))
+                    .unwrap();
+                let destination = format!("-d {denied_cidr} ");
+                for _ in 0..100 {
+                    let rules = command_stdout("iptables-save", &["-c", "-t", "filter"])
+                        .expect("read firewall counters");
+                    if rules.lines().any(|line| {
+                        line.starts_with("[1:")
+                            && line.contains("-A AGENTENV-EGRESS ")
+                            && line.contains(&destination)
+                            && line.contains("-j REJECT")
+                    }) {
+                        return;
+                    }
+                    thread::sleep(Duration::from_millis(10));
+                }
+                panic!(
+                    "DNS to {dns_ip} must hit the platform deny for {denied_cidr}:\n{}",
+                    command_stdout("iptables-save", &["-c", "-t", "filter"]).unwrap()
+                );
+            })
+            .join();
+            slot.cleanup(false).unwrap();
+            result.expect("DNS probe thread panicked");
+        }
     }
 
     #[test]
