@@ -634,18 +634,45 @@ impl CacheEntry {
     ///
     /// Uses `fallocate(PUNCH_HOLE | KEEP_SIZE)` to release disk blocks and
     /// page cache. This avoids munmap/remap while still freeing resources.
+    #[cfg(test)]
     pub(crate) async fn evict_all_blocks(self: &Arc<Self>) -> Result<u64> {
+        self.evict_all_blocks_with(|_| {}).await
+    }
+
+    /// Evict all cached blocks within this CacheFile, invoking `on_cleared`
+    /// synchronously with the logically evicted byte count immediately after
+    /// clearing the in-memory bitmap (before any fallible or cancellable disk
+    /// reclamation runs).
+    ///
+    /// Callers tracking aggregate cached bytes should subtract inside
+    /// `on_cleared` so that a failure or cancellation during disk reclamation
+    /// cannot permanently leak bytes that are already cleared from the bitmap.
+    pub(crate) async fn evict_all_blocks_with<F>(self: &Arc<Self>, on_cleared: F) -> Result<u64>
+    where
+        F: FnOnce(u64),
+    {
         // Hold the write side across bitmap clearing, metadata removal, and
         // hole punching so no refill can publish into the entry afterward.
         let barrier = self.refill_eviction_barrier.clone().write_owned().await;
-        let bytes_before = self.total_cached_bytes();
 
         // Clear the in-memory bitmap before any destructive filesystem
         // operation: from here on every read misses and falls back to the
         // source, so a failure partway can never leave a bitmap that claims
         // cached data whose blocks are already gone.
-        self.index.write().clear();
+        let bytes_before = {
+            let mut index = self.index.write();
+            let bytes = Self::cached_bytes_for_bitmap(
+                &index,
+                self.block_size,
+                self.source_size.load(Ordering::Relaxed),
+            );
+            index.clear();
+            bytes
+        };
         self.dirty.store(true, Ordering::Relaxed);
+        if bytes_before > 0 {
+            on_cleared(bytes_before);
+        }
 
         // Filesystem operations can block under disk pressure — exactly when
         // eviction runs — so keep them off the async executor.
@@ -819,23 +846,26 @@ impl CacheEntry {
     // Metadata & checkpoint
     // -----------------------------------------------------------------------
 
-    /// Total cached bytes according to the bitmap.
-    pub(crate) fn total_cached_bytes(&self) -> u64 {
-        let index = self.index.read();
+    /// Total cached bytes according to a bitmap snapshot.
+    fn cached_bytes_for_bitmap(index: &RoaringBitmap, block_size: u64, source_size: u64) -> u64 {
         let block_count = index.len();
-        let source_size = self.source_size.load(Ordering::Relaxed);
         if block_count == 0 {
             return 0;
         }
-        let full_blocks_bytes = block_count
-            .saturating_sub(1)
-            .saturating_mul(self.block_size);
+        let full_blocks_bytes = block_count.saturating_sub(1).saturating_mul(block_size);
         let last_block_id = index.max().unwrap_or(0) as u64;
-        let last_block_offset = last_block_id.saturating_mul(self.block_size);
+        let last_block_offset = last_block_id.saturating_mul(block_size);
         let last_block_bytes = source_size
             .saturating_sub(last_block_offset)
-            .min(self.block_size);
+            .min(block_size);
         full_blocks_bytes.saturating_add(last_block_bytes)
+    }
+
+    /// Total cached bytes according to the bitmap.
+    pub(crate) fn total_cached_bytes(&self) -> u64 {
+        let index = self.index.read();
+        let source_size = self.source_size.load(Ordering::Relaxed);
+        Self::cached_bytes_for_bitmap(&index, self.block_size, source_size)
     }
 
     /// Publish a checkpoint after synchronizing the data referenced by its bitmap:

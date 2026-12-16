@@ -4360,3 +4360,288 @@ async fn test_checksum_pwrite_partial_without_source_rejects_corrupted_block() {
     let got = file.read_at(0, replacement.len()).await.expect("read back");
     assert_eq!(got.as_ref(), replacement.as_slice());
 }
+
+#[tokio::test]
+async fn test_cancelled_evict_global_restores_slot_and_wakes_open_waiter() {
+    use super::full_file_cache::cache_pool::CacheSlot;
+
+    let tmp = tempdir().expect("create tempdir");
+    let backend = FileCacheBackend::with_options(test_options(tmp.path()))
+        .await
+        .expect("backend");
+    let file = backend
+        .open_cache_only("cancel-evict-global", 4096)
+        .await
+        .expect("open");
+    file.refill_from_slice(0, &[0x5a; 4096])
+        .await
+        .expect("fill");
+    let held_bytes = file.read_at(0, 4096).await.expect("read");
+    drop(file);
+
+    let cache_id = super::cache_key_digest("cancel-evict-global");
+
+    // Start eviction and stop while it waits on the read permit held by `held_bytes`.
+    let mut eviction = Box::pin(backend.evict_global());
+    assert!(futures_util::poll!(eviction.as_mut()).is_pending());
+    assert!(matches!(
+        backend.state.cache_entries.get(&cache_id).unwrap().value(),
+        CacheSlot::Evicting(_)
+    ));
+
+    // A concurrent open parks on the `Evicting` notify.
+    let reopen = backend.open_cache_only("cancel-evict-global", 4096);
+    tokio::pin!(reopen);
+    assert!(futures_util::poll!(reopen.as_mut()).is_pending());
+
+    // Cancel the eviction future before the bitmap is cleared.
+    drop(eviction);
+
+    assert!(matches!(
+        backend.state.cache_entries.get(&cache_id).unwrap().value(),
+        CacheSlot::Active(_)
+    ));
+    assert_eq!(backend.stats().bytes_used, 4096);
+
+    // The parked open must wake promptly and still observe the cached data.
+    let reopened = tokio::time::timeout(Duration::from_secs(5), reopen)
+        .await
+        .expect("open timed out after cancelled eviction")
+        .expect("reopen");
+    let data = reopened.read_at(0, 4096).await.expect("read reopened");
+    assert_eq!(data.as_ref(), &[0x5a; 4096]);
+
+    drop(data);
+    drop(held_bytes);
+    drop(reopened);
+
+    // Subsequent eviction cleans up normally.
+    backend.evict_global().await.expect("evict_global");
+    assert_eq!(backend.stats().entries, 0);
+    assert_eq!(backend.stats().bytes_used, 0);
+}
+
+#[tokio::test]
+async fn test_cancelled_evict_store_key_restores_slot_and_wakes_open_waiter() {
+    use super::full_file_cache::cache_pool::CacheSlot;
+
+    let tmp = tempdir().expect("create tempdir");
+    let backend = FileCacheBackend::with_options(test_options(tmp.path()))
+        .await
+        .expect("backend");
+    let file = backend
+        .open_cache_only("cancel-evict-store-key", 4096)
+        .await
+        .expect("open");
+    file.refill_from_slice(0, &[0x3c; 4096])
+        .await
+        .expect("fill");
+    let held_bytes = file.read_at(0, 4096).await.expect("read");
+    drop(file);
+
+    let cache_id = super::cache_key_digest("cancel-evict-store-key");
+
+    let mut eviction = Box::pin(backend.evict_store_key("cancel-evict-store-key"));
+    assert!(futures_util::poll!(eviction.as_mut()).is_pending());
+    assert!(matches!(
+        backend.state.cache_entries.get(&cache_id).unwrap().value(),
+        CacheSlot::Evicting(_)
+    ));
+
+    let reopen = backend.open_cache_only("cancel-evict-store-key", 4096);
+    tokio::pin!(reopen);
+    assert!(futures_util::poll!(reopen.as_mut()).is_pending());
+
+    drop(eviction);
+
+    assert!(matches!(
+        backend.state.cache_entries.get(&cache_id).unwrap().value(),
+        CacheSlot::Active(_)
+    ));
+    let reopened = tokio::time::timeout(Duration::from_secs(5), reopen)
+        .await
+        .expect("open timed out after cancelled evict_store_key")
+        .expect("reopen");
+    let data = reopened.read_at(0, 4096).await.expect("read reopened");
+    assert_eq!(data.as_ref(), &[0x3c; 4096]);
+    drop((data, held_bytes, reopened));
+}
+
+#[tokio::test]
+async fn test_cancelled_eviction_after_bitmap_clear_does_not_leak_slot_or_bytes() {
+    use super::full_file_cache::cache_pool::CacheSlot;
+
+    let tmp = tempdir().expect("create tempdir");
+    let backend = FileCacheBackend::with_options(test_options(tmp.path()))
+        .await
+        .expect("backend");
+    let file = backend
+        .open_cache_only("cancel-after-clear", 4096)
+        .await
+        .expect("open");
+    file.refill_from_slice(0, &[0x7e; 4096])
+        .await
+        .expect("fill");
+    let held_bytes = file.read_at(0, 4096).await.expect("read");
+    drop(file);
+    assert_eq!(backend.stats().bytes_used, 4096);
+
+    let cache_id = super::cache_key_digest("cancel-after-clear");
+    let mut eviction = Box::pin(backend.evict_store_key("cancel-after-clear"));
+    // Park on the refill/eviction barrier while `held_bytes` is alive.
+    assert!(futures_util::poll!(eviction.as_mut()).is_pending());
+
+    // Release the barrier and poll once so `evict_all_blocks_with` acquires the
+    // write guard, clears the bitmap, updates byte accounting, and yields on
+    // `spawn_blocking`.
+    drop(held_bytes);
+    let _ = futures_util::poll!(eviction.as_mut());
+    // Drop regardless of whether `spawn_blocking` finished synchronously or is
+    // still pending; neither path may strand `CacheSlot::Evicting` or leak bytes.
+    drop(eviction);
+
+    assert_eq!(backend.stats().bytes_used, 0);
+    let reopened = tokio::time::timeout(
+        Duration::from_secs(5),
+        backend.open_cache_only("cancel-after-clear", 4096),
+    )
+    .await
+    .expect("open timed out after mid-eviction cancellation")
+    .expect("reopen");
+    reopened
+        .refill_from_slice(0, &[0x99; 4096])
+        .await
+        .expect("refill after cancelled eviction");
+    let got = reopened
+        .read_at(0, 4096)
+        .await
+        .expect("read refilled data after cancelled eviction");
+    assert_eq!(got.as_ref(), &[0x99; 4096]);
+    assert_eq!(backend.stats().bytes_used, 4096);
+    assert!(matches!(
+        backend.state.cache_entries.get(&cache_id).unwrap().value(),
+        CacheSlot::Active(_)
+    ));
+}
+
+#[tokio::test]
+async fn test_failed_evict_entry_releases_current_bytes_and_clears_pressure() {
+    use super::full_file_cache::cache_pool::CacheSlot;
+
+    let tmp = tempdir().expect("create tempdir");
+    let mut opt = test_options(tmp.path());
+    opt.capacity_bytes = 16 * 1024;
+    opt.block_size = 4096;
+
+    let backend = FileCacheBackend::with_options(opt).await.expect("backend");
+    let file = backend
+        .open_cache_only("fail-evict-entry", 16 * 1024)
+        .await
+        .expect("open");
+    file.refill_from_slice(0, &vec![0xaa; 16 * 1024])
+        .await
+        .expect("fill");
+    let cache_id = super::cache_key_digest("fail-evict-entry");
+    let entry_dir = backend
+        .get_cache_entry(&cache_id)
+        .expect("entry")
+        .paths
+        .dir
+        .clone();
+    drop(file);
+
+    assert_eq!(backend.stats().bytes_used, 16 * 1024);
+    assert!(backend.state.is_full.load(Ordering::Relaxed));
+
+    // Remove the entry directory so `evict_all_blocks_with` clears the in-memory
+    // bitmap and then fails when opening the directory for sync.
+    std::fs::remove_dir_all(&entry_dir).expect("remove entry dir");
+
+    backend.evict_global().await.expect("evict_global");
+
+    // Failed physical eviction restores the entry as Active, but its cleared
+    // bitmap bytes must not stay leaked in `current_bytes` or pin `is_full`.
+    assert!(matches!(
+        backend.state.cache_entries.get(&cache_id).unwrap().value(),
+        CacheSlot::Active(_)
+    ));
+    assert_eq!(
+        backend
+            .get_cache_entry(&cache_id)
+            .expect("restored entry")
+            .total_cached_bytes(),
+        0
+    );
+    assert_eq!(backend.stats().bytes_used, 0);
+    assert!(!backend.state.is_full.load(Ordering::Relaxed));
+    assert_eq!(backend.state.evict_global.load(Ordering::Relaxed), 0);
+
+    // Another file can now refill under the same capacity limit.
+    let other = backend
+        .open_cache_only("other-after-failed-evict", 4096)
+        .await
+        .expect("open other");
+    other
+        .refill_from_slice(0, &[0xbb; 4096])
+        .await
+        .expect("refill other");
+    assert_eq!(backend.stats().bytes_used, 4096);
+}
+
+#[tokio::test]
+async fn test_failed_open_entry_eviction_releases_current_bytes_and_clears_pressure() {
+    let tmp = tempdir().expect("create tempdir");
+    let mut opt = test_options(tmp.path());
+    opt.capacity_bytes = 16 * 1024;
+    opt.block_size = 4096;
+    opt.open_evict_idle = Duration::from_secs(60);
+
+    let backend = FileCacheBackend::with_options(opt).await.expect("backend");
+    let file = backend
+        .open_cache_only("fail-open-evict", 16 * 1024)
+        .await
+        .expect("open");
+    file.refill_from_slice(0, &vec![0xcc; 16 * 1024])
+        .await
+        .expect("fill");
+
+    let cache_id = super::cache_key_digest("fail-open-evict");
+    let entry = backend.get_cache_entry(&cache_id).expect("entry");
+    // Mark the open entry as idle so Tier-2 eviction targets its blocks.
+    entry.last_access_nanos.store(1, Ordering::Relaxed);
+    std::fs::remove_dir_all(&entry.paths.dir).expect("remove entry dir");
+
+    assert_eq!(backend.stats().bytes_used, 16 * 1024);
+    assert!(backend.state.is_full.load(Ordering::Relaxed));
+
+    backend.eviction_inner().await;
+
+    assert_eq!(entry.total_cached_bytes(), 0);
+    assert_eq!(backend.stats().bytes_used, 0);
+    assert!(!backend.state.is_full.load(Ordering::Relaxed));
+    drop(file);
+}
+
+#[tokio::test]
+async fn test_failed_file_evict_all_releases_current_bytes() {
+    let tmp = tempdir().expect("create tempdir");
+    let backend = FileCacheBackend::with_options(test_options(tmp.path()))
+        .await
+        .expect("backend");
+    let file = backend
+        .open_cache_only("fail-file-evict-all", 8192)
+        .await
+        .expect("open");
+    file.refill_from_slice(0, &[0xdd; 8192])
+        .await
+        .expect("fill");
+    assert_eq!(backend.stats().bytes_used, 8192);
+
+    let cache_id = super::cache_key_digest("fail-file-evict-all");
+    let entry = backend.get_cache_entry(&cache_id).expect("entry");
+    std::fs::remove_dir_all(&entry.paths.dir).expect("remove entry dir");
+
+    assert!(file.evict_all().await.is_err());
+    assert_eq!(entry.total_cached_bytes(), 0);
+    assert_eq!(backend.stats().bytes_used, 0);
+}
