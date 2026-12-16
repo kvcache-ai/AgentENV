@@ -184,10 +184,11 @@ var LeaderHealthService = schedulerv1.Scheduler_ServiceDesc.ServiceName + "/lead
 //	NewLeadershipManager → ServiceOption / GateInterceptor → (build Service)
 //	→ RegisterHealth → Run(svc, registry, …)
 type leadershipManager struct {
-	logger *zap.Logger
-	cfg    config.SchedulerConfig
-	state  atomic.Pointer[leadershipSnapshot]
-	health *health.Server
+	logger  *zap.Logger
+	cfg     config.SchedulerConfig
+	state   atomic.Pointer[leadershipSnapshot]
+	serving leaseServingWindow
+	health  *health.Server
 	// Populated with the immutable elector before Run starts its event loop.
 	elector atomic.Value
 	runDone chan struct{}
@@ -252,6 +253,10 @@ func (l *leadershipManager) RecoveryPending(nodeID string) bool {
 func (l *leadershipManager) GateInterceptor() grpc.UnaryServerInterceptor {
 	return func(ctx context.Context, req any, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
 		if strings.HasPrefix(info.FullMethod, "/grpc.health.v1.") {
+			if check, ok := req.(*grpc_health_v1.HealthCheckRequest); ok &&
+				check.GetService() == LeaderHealthService && !l.isServingLeader() {
+				return &grpc_health_v1.HealthCheckResponse{Status: grpc_health_v1.HealthCheckResponse_NOT_SERVING}, nil
+			}
 			return handler(ctx, req)
 		}
 		if l.isServingLeader() {
@@ -269,20 +274,10 @@ func (l *leadershipManager) RegisterHealth(hs *health.Server) {
 	hs.SetServingStatus(LeaderHealthService, grpc_health_v1.HealthCheckResponse_NOT_SERVING)
 }
 
-// TODO(#341 follow-up — feat/scheduler-elect-loop): the gate trusts only
-// the local acquisition flag, which lags the real Lease holder by up to
-// retry_period + renew_deadline. The configured inequality
-// lease_duration (whole seconds) > renew_deadline + retry_period
-// (enforced in config validation) makes client-go stop the old leader
-// before any standby can acquire, so no two replicas serve concurrently
-// (#341 maintainer review, yingdi-shan). A self-invalidating gate
-// (serving deadline = last renew + lease_duration/2, driven by a
-// single-goroutine elect loop) replaces the local flag on the follow-up
-// branch.
-//
-// isServingLeader reports whether this replica may serve leader-gated RPCs.
+// isServingLeader closes the gate on local expiry even if the election loop
+// is still waiting on the API server or has not run its loss callback.
 func (l *leadershipManager) isServingLeader() bool {
-	return l.state.Load().IsLeader()
+	return l.state.Load().IsLeader() && l.serving.canServe()
 }
 
 // MarkNotServing flips the leader readiness service off; called on
@@ -375,6 +370,7 @@ func (l *leadershipManager) Run(ctx context.Context, svc *Service, registry Node
 			}
 		},
 	)
+	elector.serving = &l.serving
 	l.elector.Store(elector)
 	return elector.Run(ctx)
 }
@@ -388,6 +384,9 @@ func (l *leadershipManager) onStartedLeading(ctx context.Context, svc *Service, 
 	known := make([]string, 0)
 	for _, n := range registry.Snapshot(false) {
 		known = append(known, n.ID)
+	}
+	if ctx.Err() != nil {
+		return
 	}
 	snap := acquiredLeadershipSnapshot(l.cfg.ReportTTL, time.Now(), known...)
 	l.state.Store(snap)
@@ -419,6 +418,7 @@ type leaderElector struct {
 	cfg       config.SchedulerLeaderElectionConfig
 	clientset kubernetes.Interface
 	identity  string
+	serving   *leaseServingWindow
 	onStarted func(ctx context.Context)
 	onStopped func()
 }
@@ -442,6 +442,7 @@ func newLeaderElector(
 		cfg:       cfg,
 		clientset: clientset,
 		identity:  identity,
+		serving:   &leaseServingWindow{},
 		onStarted: onStarted,
 		onStopped: onStopped,
 	}
@@ -459,8 +460,16 @@ func (r *leaderElector) Run(ctx context.Context) error {
 		},
 	}
 
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
 	elector, err := leaderelection.NewLeaderElector(leaderelection.LeaderElectionConfig{
-		Lock:          lock,
+		Lock: &servingLeaseLock{
+			Interface: lock,
+			window:    r.serving,
+			budget:    r.cfg.LeaseDuration.Truncate(time.Second) / 2,
+			expire:    cancel,
+		},
 		LeaseDuration: r.cfg.LeaseDuration,
 		RenewDeadline: r.cfg.RenewDeadline,
 		RetryPeriod:   r.cfg.RetryPeriod,
@@ -474,6 +483,7 @@ func (r *leaderElector) Run(ctx context.Context) error {
 				}
 			},
 			OnStoppedLeading: func() {
+				r.serving.close()
 				r.logger.Warn("scheduler lost leadership; shutting down for fencing")
 				if r.onStopped != nil {
 					r.onStopped()

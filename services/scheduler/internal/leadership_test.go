@@ -131,6 +131,7 @@ func invokeGate(t *testing.T, isLeader bool, method string) (bool, error) {
 	l.state.Store(newLeadershipSnapshot(30 * time.Second))
 	if isLeader {
 		l.state.Store(acquiredLeadershipSnapshot(30*time.Second, time.Now()))
+		l.serving.deadline = time.Now().Add(time.Minute)
 	}
 	interceptor := l.GateInterceptor()
 	handlerCalled := false
