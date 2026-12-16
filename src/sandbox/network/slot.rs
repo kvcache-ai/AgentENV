@@ -1428,7 +1428,7 @@ mod tests {
 
         crate::logging::init_for_tests();
         for (dns_ip, denied_cidr) in [
-            (Ipv4Addr::new(10, 1, 2, 1), "10.0.0.0/8"),
+            (Ipv4Addr::new(169, 254, 1, 1), "169.254.0.0/16"),
             (Ipv4Addr::new(10, 11, 0, 9), "10.11.0.0/16"),
         ] {
             let mut slot = unused_test_slot();
