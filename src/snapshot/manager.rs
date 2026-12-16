@@ -835,6 +835,40 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn distributed_publish_keeps_capture_paths_private() -> anyhow::Result<()> {
+        let root = TempDir::new()?;
+        let (server, mut manager) = test_manager(root.path()).await;
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        manager.repository = Arc::new(DeferredPublicationRepository {
+            inner: Arc::clone(&manager.repository),
+            entered: Arc::clone(&entered),
+            release: Arc::clone(&release),
+        });
+        let capture_root = root.path().join("private-capture");
+        let (config, capture) = local_capture(&capture_root);
+        let handle = Arc::downgrade(&capture);
+        let publish =
+            manager.publish_snapshot(capture, SnapshotPlacement::Distributed, None, config);
+        tokio::pin!(publish);
+        tokio::select! {
+            result = &mut publish => panic!("publication ended before writing the record: {result:?}"),
+            _ = entered.notified() => {}
+        }
+        assert!(handle.upgrade().is_some(), "capture dropped before commit");
+        release.notify_one();
+        let record = publish.await?;
+        assert!(handle.upgrade().is_none(), "capture retained after commit");
+        let bytes = manager
+            .repository
+            .read_blob(&BlobKey::Snapshot(record.id, SnapshotFile::Record))
+            .await?;
+        assert!(!std::str::from_utf8(&bytes)?.contains(capture_root.to_str().unwrap()));
+        server.close().await;
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn cancelled_local_publication_keeps_its_capture_until_catalog_commit_finishes(
     ) -> anyhow::Result<()> {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
