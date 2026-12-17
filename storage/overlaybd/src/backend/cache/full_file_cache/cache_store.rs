@@ -1138,9 +1138,11 @@ impl FileCacheBackend {
 
     async fn evict_all_blocks(&self, cache_id: &str) -> Result<()> {
         if let Some(entry) = self.get_cache_entry(cache_id) {
-            entry
-                .evict_all_blocks_with(|cleared| self.subtract_current_bytes(cleared))
-                .await?;
+            let res = entry
+                .evict_all_blocks_with(|cleared| self.subtract_current_bytes_only(cleared))
+                .await;
+            self.refresh_pressure();
+            res?;
         }
         Ok(())
     }

@@ -639,18 +639,12 @@ impl CacheEntry {
         self.evict_all_blocks_with(|_| {}).await
     }
 
-    /// Evict all cached blocks within this CacheFile, invoking `on_cleared`
-    /// synchronously with the logically evicted byte count immediately after
-    /// clearing the in-memory bitmap (before any fallible or cancellable disk
-    /// reclamation runs).
-    ///
-    /// Callers tracking aggregate cached bytes should subtract inside
-    /// `on_cleared` so that a failure or cancellation during disk reclamation
-    /// cannot permanently leak bytes that are already cleared from the bitmap.
-    pub(crate) async fn evict_all_blocks_with<F>(self: &Arc<Self>, on_cleared: F) -> Result<u64>
-    where
-        F: FnOnce(u64),
-    {
+    /// Acquire the refill/eviction write barrier, clear the in-memory bitmap,
+    /// and return `(barrier, bytes_cleared, source_size)` for blocking disk
+    /// reclamation.
+    pub(crate) async fn begin_evict_all_blocks(
+        self: &Arc<Self>,
+    ) -> (tokio::sync::OwnedRwLockWriteGuard<()>, u64, u64) {
         // Hold the write side across bitmap clearing, metadata removal, and
         // hole punching so no refill can publish into the entry afterward.
         let barrier = self.refill_eviction_barrier.clone().write_owned().await;
@@ -659,17 +653,69 @@ impl CacheEntry {
         // operation: from here on every read misses and falls back to the
         // source, so a failure partway can never leave a bitmap that claims
         // cached data whose blocks are already gone.
+        let source_size = self.source_size.load(Ordering::Relaxed);
         let bytes_before = {
             let mut index = self.index.write();
-            let bytes = Self::cached_bytes_for_bitmap(
-                &index,
-                self.block_size,
-                self.source_size.load(Ordering::Relaxed),
-            );
+            let bytes = Self::cached_bytes_for_bitmap(&index, self.block_size, source_size);
             index.clear();
             bytes
         };
         self.dirty.store(true, Ordering::Relaxed);
+        (barrier, bytes_before, source_size)
+    }
+
+    /// Synchronous disk reclamation phase paired with `begin_evict_all_blocks`.
+    /// Must run on a blocking thread while holding `barrier`.
+    pub(crate) fn finish_evict_all_blocks_blocking(
+        &self,
+        barrier: tokio::sync::OwnedRwLockWriteGuard<()>,
+        source_size: u64,
+    ) -> Result<()> {
+        // Cancellation of any waiting future must not let refills or
+        // checkpoints race with this task's unlink and hole punch.
+        let _barrier = barrier;
+        let parent = std::fs::File::open(&self.paths.dir)
+            .context("open cache metadata directory for sync")?;
+        // Remove the on-disk index before punching: a crash after the
+        // punch with meta.bin still present would otherwise reload a
+        // bitmap claiming blocks the punch already released.
+        match std::fs::remove_file(&self.paths.meta_path) {
+            Ok(_) => {}
+            Err(err) if err.raw_os_error() == Some(libc::ENOENT) => {}
+            Err(err) => return Err(err.into()),
+        }
+        // Persist the removal before destroying the data. Even ENOENT
+        // can follow an earlier removal that was not yet synchronized.
+        sys::sync_directory(&parent).context("sync cache metadata removal")?;
+        if source_size > 0 {
+            // The bitmap was cleared above, so the bytes are already
+            // logically gone; this is purely about getting the disk space
+            // back. Failure still propagates: an eviction that cannot
+            // reclaim must not look like it succeeded.
+            sys::release_space_hint(self.data_file.as_fd(), 0, source_size)
+                .with_context(|| format!("release {source_size} cached bytes"))?;
+        }
+        if let Some(checksums) = &self.checksums {
+            checksums.evict_all()?;
+        }
+        Ok(())
+    }
+
+    /// Evict all cached blocks within this CacheFile, invoking `on_cleared`
+    /// synchronously with the logically evicted byte count immediately after
+    /// clearing the in-memory bitmap (before any fallible or cancellable disk
+    /// reclamation runs).
+    ///
+    /// Callers tracking aggregate cached bytes should subtract inside
+    /// `on_cleared` (without blocking filesystem probes) so that a failure or
+    /// cancellation during disk reclamation cannot permanently leak bytes that
+    /// are already cleared from the bitmap, and refresh disk pressure after
+    /// reclamation completes.
+    pub(crate) async fn evict_all_blocks_with<F>(self: &Arc<Self>, on_cleared: F) -> Result<u64>
+    where
+        F: FnOnce(u64),
+    {
+        let (barrier, bytes_before, source_size) = self.begin_evict_all_blocks().await;
         if bytes_before > 0 {
             on_cleared(bytes_before);
         }
@@ -677,36 +723,8 @@ impl CacheEntry {
         // Filesystem operations can block under disk pressure — exactly when
         // eviction runs — so keep them off the async executor.
         let entry = Arc::clone(self);
-        let source_size = self.source_size.load(Ordering::Relaxed);
-        tokio::task::spawn_blocking(move || -> Result<()> {
-            // Cancellation of the waiting future must not let refills or
-            // checkpoints race with this task's unlink and hole punch.
-            let _barrier = barrier;
-            let parent = std::fs::File::open(&entry.paths.dir)
-                .context("open cache metadata directory for sync")?;
-            // Remove the on-disk index before punching: a crash after the
-            // punch with meta.bin still present would otherwise reload a
-            // bitmap claiming blocks the punch already released.
-            match std::fs::remove_file(&entry.paths.meta_path) {
-                Ok(_) => {}
-                Err(err) if err.raw_os_error() == Some(libc::ENOENT) => {}
-                Err(err) => return Err(err.into()),
-            }
-            // Persist the removal before destroying the data. Even ENOENT
-            // can follow an earlier removal that was not yet synchronized.
-            sys::sync_directory(&parent).context("sync cache metadata removal")?;
-            if source_size > 0 {
-                // The bitmap was cleared above, so the bytes are already
-                // logically gone; this is purely about getting the disk space
-                // back. Failure still propagates: an eviction that cannot
-                // reclaim must not look like it succeeded.
-                sys::release_space_hint(entry.data_file.as_fd(), 0, source_size)
-                    .with_context(|| format!("release {source_size} cached bytes"))?;
-            }
-            if let Some(checksums) = &entry.checksums {
-                checksums.evict_all()?;
-            }
-            Ok(())
+        tokio::task::spawn_blocking(move || {
+            entry.finish_evict_all_blocks_blocking(barrier, source_size)
         })
         .await??;
 
