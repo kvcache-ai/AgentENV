@@ -4,6 +4,7 @@ mod config;
 pub(crate) mod custom_extension;
 mod envd;
 mod extra_drive;
+mod factory;
 mod firecracker;
 mod guest_metadata;
 mod guest_volumes;
@@ -45,6 +46,11 @@ pub use backend::{
 };
 pub use config::SandboxCommonConfig;
 pub use envd::EnvdApi;
+pub(crate) use factory::probe_vmm_version_for;
+pub use factory::{
+    configured_backend_factory, configured_vmm_version, ConfiguredSandboxFactory,
+    SandboxBackendKind,
+};
 pub(crate) use firecracker::filter_extra_boot_args;
 pub use firecracker::{
     FirecrackerCommonConfig, FirecrackerPausedState, FirecrackerPool, FirecrackerRuntimePolicy,
@@ -64,8 +70,8 @@ pub use network::{
     ALL_INTERNET_TRAFFIC_CIDR,
 };
 pub use process::{Executor, ProcessHandle, ProcessOpts, ProcessOutput};
+pub(crate) use runtime_versions::probe_guest_versions;
 pub use runtime_versions::probe_runtime_versions;
-pub(crate) use runtime_versions::{probe_guest_versions, probe_vmm_version};
 pub(crate) use tools_image::resolve_tools_image;
 pub use ublk::{OverlaybdConfig, UblkDaemonConfig, UblkDeviceManager};
 

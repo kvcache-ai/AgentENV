@@ -206,6 +206,10 @@ init_timeout_secs = 60
 poll_ms = 3
 
 [sandbox]
+# VMM backend for fresh sandboxes: "firecracker" (default) or "lingcore".
+# Snapshots and paused sandboxes are always restored by the VMM which captured
+# them. AENV_SANDBOX_BACKEND overrides this value.
+backend = "firecracker"
 # Optional secret used to derive per-sandbox envd and traffic access tokens. When unset,
 # AgentENV creates a node-local seed under $AENV_HOME/secrets. Configure the
 # same explicit value on every node when cross-node sandbox recovery is required.
@@ -227,6 +231,7 @@ socket_poll_ms = 1
 balloon = true
 # Pass --seccomp errno to confine VMM threads.
 confine = false
+
 [volume]
 # Maximum persistent volume size in MiB (256 GiB by default).
 max_size_mb = 262144

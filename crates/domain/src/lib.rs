@@ -35,7 +35,9 @@ pub use image::{
 };
 pub use layer::{ExternalLayer, LayerRef, ManagedLayerRef};
 pub use resource::ResourceKind;
-pub use sandbox::{CustomExtensionParams, SandboxResources, VirtualizationMode};
+pub use sandbox::{
+    CustomExtensionParams, SandboxBackendKind, SandboxResources, VirtualizationMode,
+};
 pub use snapshot::{
     layer_path, posix_layer_path, posix_snapshot_dir, rootfs_snapshot_image_tag, snapshot_dir,
     CommandContext, CommittedAttachedDrive, MemoryStartupPackInfo, PersistedDiskImagePublication,
