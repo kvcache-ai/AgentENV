@@ -1,7 +1,9 @@
 mod kvm;
+mod nbd;
 mod network_capacity;
 mod packages;
 mod ublk;
+mod udev;
 
 use anyhow::{Context, Result};
 use nix::sys::resource::{getrlimit, setrlimit, Resource};
@@ -9,7 +11,8 @@ use nix::unistd::{Gid, Group, User};
 use std::fs;
 use tracing::{info, warn};
 
-use crate::cfg::AppConfig;
+use crate::cfg::{AppConfig, BlockDeviceBackend};
+use uvm_ublk_daemon::DeviceBackendKind;
 
 /// Provision runtime dependencies into the configured deps path.
 pub async fn ensure_dependencies(config: &AppConfig) -> Result<()> {
@@ -50,7 +53,21 @@ pub fn ensure_host(config: &AppConfig, runtime_user: &str, runtime_group: &str) 
             "runtime user added to the kvm group; restart its session before starting AENV manually"
         );
     }
-    ublk::provision(runtime_group)?;
+    let device_backend = match config.ublk.device_backend {
+        // Unlike the startup probe, try installing ublk before falling back.
+        BlockDeviceBackend::Auto => match ublk::load() {
+            Ok(()) => DeviceBackendKind::Ublk,
+            Err(err) => {
+                warn!(error = %format_args!("{err:#}"), "ublk is unavailable; using nbd");
+                DeviceBackendKind::Nbd
+            }
+        },
+        backend => backend.resolve(),
+    };
+    match device_backend {
+        DeviceBackendKind::Ublk => ublk::provision(runtime_group)?,
+        DeviceBackendKind::Nbd => nbd::provision(runtime_group)?,
+    }
     crate::deps::overlaybd_tools::install_system_default_config(&config.deps_path, runtime_gid)?;
     network_capacity::install_persistent_config().context("install /etc/sysctl.d/99-aenv.conf")?;
     fs::write("/proc/sys/net/ipv4/ip_forward", "1\n").context("enable host IPv4 forwarding")?;
@@ -96,7 +113,7 @@ fn is_valid_runtime_account_name(name: &str) -> bool {
 ///
 /// Steps:
 /// 1. Verify the configured KVM/PVM host mode and `/dev/kvm` access
-/// 2. Ensure ublk kernel module is loaded and permissions are set
+/// 2. Ensure the ublk (or nbd) kernel module is loaded and permissions are set
 /// 3. Provision firecracker, kernel, local tools overrides, and OverlayBD
 pub async fn ensure_environment(
     config: &AppConfig,
@@ -120,9 +137,16 @@ pub async fn ensure_environment(
     info!(virtualization_mode = %config.virtualization_mode, "checking virtualization availability");
     kvm::check(config.virtualization_mode)?;
 
-    // 3. ublk setup
-    info!("checking ublk module and permissions");
-    ublk::check()?;
+    // 3. Block device module setup
+    let device_backend = config.ublk.device_backend.resolve();
+    info!(
+        device_backend = device_backend.as_str(),
+        "checking block device module and permissions"
+    );
+    match device_backend {
+        DeviceBackendKind::Ublk => ublk::check()?,
+        DeviceBackendKind::Nbd => nbd::check()?,
+    }
 
     // 4. Download dependencies and generate overlaybd runtime configs.
     ensure_dependencies(config).await?;

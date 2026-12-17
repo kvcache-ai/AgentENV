@@ -367,6 +367,12 @@ daemon_metrics_listen_addr = "0.0.0.0:9103"
 # recovery_concurrency = 0
 # Maximum concurrent requests per ublk queue (1..=1024).
 # queue_depth = 16
+# Kernel interface for OverlayBD block devices: "auto" picks ublk when the
+# running kernel provides it and "nbd" otherwise (older kernels). With nbd,
+# including via fallback, host setup grants the runtime group read/write
+# access to every /dev/nbd* device, so reserve NBD for AENV on that host.
+# Rerun `server --setup-host` after changing.
+# device_backend = "auto"
 
 [ublk.overlaybd]
 # Generated OverlayBD runtime config. The server rewrites it at every startup;
