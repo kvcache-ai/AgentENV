@@ -8,10 +8,21 @@ pub mod index;
 #[path = "qcow2/qcow2.rs"]
 mod qcow2;
 
+/// Direct mappings address the input file; adapted offsets require the supplied view.
+enum LayerDataSource {
+    Direct(Arc<dyn VirtualFile>),
+    Adapted(Arc<dyn VirtualFile>),
+}
+
+impl LayerDataSource {
+    fn into_file(self) -> Arc<dyn VirtualFile> {
+        match self {
+            Self::Direct(file) | Self::Adapted(file) => file,
+        }
+    }
+}
+
 struct LoadedReadOnlyLayer {
     index: ReadOnlyIndex,
-    /// Present when mappings require a decoding view instead of the source file.
-    decoded_file: Option<Arc<dyn VirtualFile>>,
-    virtual_size: u64,
-    has_backing: bool,
+    data_source: LayerDataSource,
 }
