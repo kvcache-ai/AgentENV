@@ -62,9 +62,45 @@ impl From<SandboxState> for models::SandboxState {
             | SandboxState::Paused
             | SandboxState::Snapshotting
             | SandboxState::Forking => Self::Paused,
-            _ => Self::Running,
+            SandboxState::Creating
+            | SandboxState::Resuming
+            | SandboxState::Running
+            | SandboxState::Killing => Self::Running,
         }
     }
+}
+
+/// The internal states that the API reports as `state`.
+///
+/// The list filter must agree with the sandbox answers: a sandbox whose answer
+/// says `running` must be returned by `?state=running`, including while it is
+/// being created, resumed, or killed.
+fn states_for_api_state(state: models::SandboxState) -> Vec<SandboxState> {
+    match state {
+        models::SandboxState::Running => vec![
+            SandboxState::Creating,
+            SandboxState::Resuming,
+            SandboxState::Running,
+            SandboxState::Killing,
+        ],
+        models::SandboxState::Paused => vec![
+            SandboxState::Pausing,
+            SandboxState::Paused,
+            SandboxState::Snapshotting,
+            SandboxState::Forking,
+        ],
+    }
+}
+
+/// The number of sandboxes that the API reports as running.
+fn running_sandbox_count(list: &[SandboxMetadata]) -> i32 {
+    list.iter()
+        .filter(|sandbox| {
+            models::SandboxState::from(sandbox.state) == models::SandboxState::Running
+        })
+        .count()
+        .try_into()
+        .unwrap_or(i32::MAX)
 }
 
 fn started_at(created_at: SystemTime) -> chrono::DateTime<chrono::Utc> {
@@ -2428,10 +2464,7 @@ impl Sandboxes<()> for ApiImpl {
         query_params: &models::V2SandboxesGetQueryParams,
     ) -> Result<V2SandboxesGetResponse, ()> {
         let states = if query_params.state.len() == 1 {
-            Some(vec![match query_params.state[0] {
-                models::SandboxState::Running => SandboxState::Running,
-                models::SandboxState::Paused => SandboxState::Paused,
-            }])
+            Some(states_for_api_state(query_params.state[0]))
         } else {
             // Only two states are supported. If multiple states are provided,
             // treat it as no state filter (i.e. return all sandboxes regardless of state)
@@ -2480,13 +2513,7 @@ impl Sandboxes<()> for ApiImpl {
             }
         };
 
-        let x_total_running = include_running.then(|| {
-            list.iter()
-                .filter(|sandbox| sandbox.state == SandboxState::Running)
-                .count()
-                .try_into()
-                .unwrap_or(i32::MAX)
-        });
+        let x_total_running = include_running.then(|| running_sandbox_count(&list));
 
         let page = cursor.paginate(
             list,
@@ -2534,6 +2561,74 @@ mod tests {
             serde_json::to_value(models::ListedSandbox::from(m.clone()))?,
             serde_json::to_value(models::SandboxDetail::from(m.clone()))?,
         ])
+    }
+
+    #[test]
+    fn state_filter_covers_every_state_the_api_reports() {
+        let states = [
+            SandboxState::Creating,
+            SandboxState::Resuming,
+            SandboxState::Running,
+            SandboxState::Snapshotting,
+            SandboxState::Forking,
+            SandboxState::Pausing,
+            SandboxState::Paused,
+            SandboxState::Killing,
+        ];
+
+        let running = states_for_api_state(models::SandboxState::Running);
+        let paused = states_for_api_state(models::SandboxState::Paused);
+
+        // A sandbox must be returned by the filter of the state its answer
+        // reports, including while it is in a transitional state.
+        for state in states {
+            let reported = models::SandboxState::from(state);
+            let filter = match reported {
+                models::SandboxState::Running => &running,
+                models::SandboxState::Paused => &paused,
+            };
+            assert!(
+                filter.contains(&state),
+                "{state} is reported as {reported:?} but the filter leaves it out"
+            );
+        }
+        assert_eq!(
+            running.len() + paused.len(),
+            states.len(),
+            "the state filters must cover every internal state exactly once"
+        );
+    }
+
+    #[test]
+    fn running_count_counts_every_sandbox_the_api_reports_as_running() {
+        let sandbox = |state| SandboxMetadata {
+            state,
+            ..Default::default()
+        };
+        let list = [
+            sandbox(SandboxState::Running),
+            sandbox(SandboxState::Creating),
+            sandbox(SandboxState::Resuming),
+            sandbox(SandboxState::Killing),
+            sandbox(SandboxState::Pausing),
+            sandbox(SandboxState::Paused),
+            sandbox(SandboxState::Snapshotting),
+            sandbox(SandboxState::Forking),
+        ];
+
+        assert_eq!(running_sandbox_count(&list), 4);
+
+        // For a running filter the header counts the same sandboxes the
+        // filter returns, so it matches the page length.
+        let running_filter = states_for_api_state(models::SandboxState::Running);
+        let filtered = list
+            .iter()
+            .filter(|sandbox| running_filter.contains(&sandbox.state))
+            .count();
+        assert_eq!(
+            usize::try_from(running_sandbox_count(&list)).unwrap(),
+            filtered
+        );
     }
 
     #[test]

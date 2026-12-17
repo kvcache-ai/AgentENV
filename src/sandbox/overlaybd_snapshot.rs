@@ -25,6 +25,31 @@ use crate::snapshot::SnapshotImageArtifacts;
 const RUNTIME_LAYER_BUDGET_BASE: usize = 32;
 const MANAGED_BASE_LAYER_FILE: &str = "managed-base.commit";
 
+fn canonicalize_runtime_root(root: PathBuf) -> PathBuf {
+    // Resolve existing symlinked ancestors before the first sandbox creates
+    // the configured state root.
+    for ancestor in root.ancestors() {
+        if let Ok(resolved) = fs::canonicalize(ancestor) {
+            return resolved.join(root.strip_prefix(ancestor).expect("root ancestor"));
+        }
+    }
+    root
+}
+
+/// Canonical roots of node-local sandbox runtime state, whose layers a
+/// snapshot must adopt rather than reference.
+pub(crate) fn canonicalized_runtime_owned_roots() -> &'static [PathBuf] {
+    static RUNTIME_OWNED_ROOTS: std::sync::OnceLock<Vec<PathBuf>> = std::sync::OnceLock::new();
+    RUNTIME_OWNED_ROOTS
+        .get_or_init(|| {
+            let config = ConfigManager::global_config();
+            vec![canonicalize_runtime_root(
+                config.orchestrator.persisted_sandbox_store_path.clone(),
+            )]
+        })
+        .as_slice()
+}
+
 pub(super) fn runtime_owned_roots_for_live_config(
     roots: &[PathBuf],
     image_config_path: &Path,
@@ -167,6 +192,31 @@ pub(super) async fn rewrite_lowers_with_runtime_roots(
     compaction_output: OverlaybdCompactOutput,
     compute_digest: bool,
 ) -> Result<(LayerChain, bool)> {
+    let (layers, compacted, _) = rewrite_lowers_with_prefix(
+        chain,
+        overlaybd_global_config_path,
+        output_dir,
+        appended_layer,
+        compaction_output_name,
+        runtime_owned_roots,
+        compaction_output,
+        compute_digest,
+    )
+    .await?;
+    Ok((layers, compacted))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn rewrite_lowers_with_prefix(
+    chain: &LayerChain,
+    overlaybd_global_config_path: &Path,
+    output_dir: &Path,
+    appended_layer: Option<LayerFile>,
+    compaction_output_name: &'static str,
+    runtime_owned_roots: &[PathBuf],
+    compaction_output: OverlaybdCompactOutput,
+    compute_digest: bool,
+) -> Result<(LayerChain, bool, usize)> {
     let range =
         snapshot_compaction_range(chain, runtime_owned_roots, appended_layer.as_ref(), false);
     let compacted = range.is_some();
@@ -193,12 +243,13 @@ pub(super) async fn rewrite_lowers_with_runtime_roots(
             .await?;
         new_layers.insert(0, LayerSource::File(layer));
     }
-    ensure!(retained.layers.len() + new_layers.len() <= overlaybd::index_file::MAX_STACK_LAYERS,
+    let kept_prefix_len = retained.layers.len();
+    ensure!(kept_prefix_len + new_layers.len() <= overlaybd::index_file::MAX_STACK_LAYERS,
         "snapshot would exceed lower layer limit: no mergeable history suffix (layer_count={}, appended={}, limit={})",
         chain.layers.len(), new_layers.len(), overlaybd::index_file::MAX_STACK_LAYERS);
     adopt_runtime_owned_layers(&mut retained, output_dir, runtime_owned_roots).await?;
     retained.layers.extend(new_layers);
-    Ok((retained, compacted))
+    Ok((retained, compacted, kept_prefix_len))
 }
 
 async fn adopt_runtime_owned_layers(
@@ -283,6 +334,20 @@ pub(super) async fn capture_disk_snapshot(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn future_runtime_root_resolves_symlinked_ancestors() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let work = temp.path().join("work");
+        fs::create_dir(&work)?;
+        let alias = temp.path().join("alias");
+        std::os::unix::fs::symlink(&work, &alias)?;
+        let runtime_root = alias.join("not-created/sandboxes");
+        let resolved = canonicalize_runtime_root(runtime_root.clone());
+        fs::create_dir_all(&runtime_root)?;
+        assert_eq!(resolved, fs::canonicalize(&runtime_root)?);
+        Ok(())
+    }
     use crate::layer::ManagedLayerRef;
     use overlaybd::backend::local::LocalFile;
     use overlaybd::layer::LayerFile;

@@ -21,11 +21,7 @@ use super::super::persistence::{
 use super::super::types::SandboxLaunchSource;
 use super::sandbox_metrics::metrics_concurrency;
 use super::*;
-use crate::cfg::ResolvedImageCacheConfig;
-use crate::image::cache::test_support::{
-    test_local_image_services_from_service, ImageCacheService,
-};
-use crate::image::cache::{local_image_services_from_global_config, RuntimeImageRefs};
+use crate::image::cache::ImageCacheService;
 use crate::sandbox::mock::{
     MockAction, MockBackendFactory, MockBehavior, MockOperation, MockSandboxBackend, MockSnapshot,
 };
@@ -49,8 +45,8 @@ fn setup() {
     crate::logging::init_for_tests();
 }
 
-fn test_runtime_image_refs() -> Arc<dyn RuntimeImageRefs> {
-    local_image_services_from_global_config().runtime_refs
+fn test_image_cache() -> Arc<ImageCacheService> {
+    ImageCacheService::shared_from_global_config()
 }
 
 async fn make_orchestrator() -> Arc<TestOrchestrator> {
@@ -58,7 +54,7 @@ async fn make_orchestrator() -> Arc<TestOrchestrator> {
         InMemoryMetadataStore::new(),
         MockBackendFactory::new(),
         DisabledSandboxPersister::default(),
-        test_runtime_image_refs(),
+        test_image_cache(),
     )
     .await
     .expect("in-memory orchestrator should not fail to construct")
@@ -69,7 +65,7 @@ async fn make_orchestrator_with_factory(factory: MockBackendFactory) -> Arc<Test
         InMemoryMetadataStore::new(),
         factory,
         DisabledSandboxPersister::default(),
-        test_runtime_image_refs(),
+        test_image_cache(),
     )
     .await
     .expect("in-memory orchestrator should not fail to construct")
@@ -122,10 +118,11 @@ fn make_orchestrator_without_background_with_factory_and_persister<
         is_shutting_down: std::sync::atomic::AtomicBool::new(false),
         shutdown_tx: tokio::sync::watch::channel(false).0,
         shutdown_outcome: tokio::sync::OnceCell::new(),
-        image_refs: test_runtime_image_refs(),
+        image_cache: test_image_cache(),
         access_tokens: SandboxAccessTokenGenerator::new("orchestrator-test-seed").unwrap(),
         volume_manager: None,
         snapshot_pinner: None,
+        background_teardowns: tokio::sync::Mutex::new(Vec::new()),
     })
 }
 
@@ -1246,77 +1243,58 @@ async fn pause_uses_runtime_config_when_source_config_was_evicted() -> Result<()
     setup();
     let temp = TempDir::new().expect("tempdir");
     let root_dir = temp.path().join("image-cache");
-    let image_cache = Arc::new(ImageCacheService::from_resolved_config(
-        ResolvedImageCacheConfig {
-            commit_store: root_dir.join("commits"),
-            remote_blocks_dir: root_dir.join("remote-blocks"),
-            root_dir: root_dir.clone(),
-            remote_blocks_size_gb: 10,
-            capacity_bytes: None,
-            open_evict_idle_secs: 600,
-            remote_blocks_refill_size: 262144,
-        },
-    ));
+    let commit_file = root_dir.join("commits/sha256-paused/overlaybd.commit");
+    std::fs::create_dir_all(commit_file.parent().expect("commit parent")).expect("commit dir");
+    std::fs::write(&commit_file, b"paused").expect("write cached commit");
 
-    let source = temp.path().join("source.commit");
-    std::fs::write(&source, b"paused").expect("write source commit");
-    let commit_file = image_cache
-        .import_hard_commit_trusted_descriptor(&source, "sha256:paused", 6)
-        .await
-        .expect("import paused commit");
-
-    let source_config = root_dir.join("configs/source-image.json");
+    let source_config = temp.path().join("source/image.json");
     let runtime_config = temp.path().join("runtime/image.json");
     write_local_commit_image_config(&source_config, &commit_file, "sha256:paused", 6);
     write_local_commit_image_config(&runtime_config, &commit_file, "sha256:paused", 6);
 
+    let mut app_config = ConfigManager::global_config().clone();
+    app_config.image.cache.root_dir = root_dir;
+    app_config.image.cache.capacity_gb = None;
+    app_config.image.cache.gc.min_age_secs = 0;
+    let image_cache = ImageCacheService::shared_from_app_config(&app_config);
+
     let behavior = Arc::new(MockBehavior::new());
     behavior.set_source_config_paths(vec![source_config.clone()]);
     behavior.set_runtime_info(SandboxRuntimeInfo {
-        runtime_artifacts: RuntimeArtifactSet::from_overlaybd_image_configs(vec![runtime_config]),
+        runtime_artifacts: RuntimeArtifactSet::from_overlaybd_image_configs(vec![
+            runtime_config.clone()
+        ]),
         ..Default::default()
     });
     let mut orchestrator = make_orchestrator_without_background_with_factory(
         InMemoryMetadataStore::new(),
-        MockBackendFactory::with_behavior(behavior),
+        MockBackendFactory::with_behavior(Arc::clone(&behavior)),
     );
     Arc::get_mut(&mut orchestrator)
         .expect("orchestrator should be uniquely owned")
-        .image_refs = test_local_image_services_from_service(
-        Arc::clone(&image_cache),
-        None,
-        Duration::from_secs(0),
-    )
-    .runtime_refs;
+        .image_cache = Arc::clone(&image_cache);
 
     let created = orchestrator
         .create_sandbox(create_request(Some(60), &[]))
         .await?;
     std::fs::remove_file(&source_config).expect("evict source config");
+    image_cache.maintain().await.expect("run gc while running");
+    assert!(commit_file.exists());
 
     orchestrator.pause_sandbox(created.id).await?;
-    let running: Vec<(String, Vec<PathBuf>)> = orchestrator
-        .collect_running_artifacts()
-        .await
-        .into_iter()
-        .map(|(id, artifacts)| {
-            (
-                id.to_string(),
-                artifacts.into_overlaybd_image_config_paths(),
-            )
-        })
-        .collect();
-    let summary = image_cache
-        .run_maintenance(running, None, Duration::from_secs(0))
-        .await
-        .expect("run gc");
-
-    assert_eq!(summary.collected, 0);
+    image_cache.maintain().await.expect("run gc while paused");
     assert!(commit_file.exists());
-    assert!(
-        !summary.blocked.is_empty(),
-        "paused commit must be retained by its durable pin"
-    );
+
+    behavior.set_source_config_paths(vec![runtime_config]);
+    orchestrator
+        .resume_sandbox(created.id, NewTimeout::UseExisting)
+        .await?;
+    image_cache.maintain().await.expect("run gc after resume");
+    assert!(commit_file.exists());
+
+    orchestrator.delete_sandbox(created.id).await?;
+    image_cache.maintain().await.expect("run gc after delete");
+    assert!(!commit_file.exists());
     Ok(())
 }
 
@@ -1769,6 +1747,32 @@ async fn pause_persistence_failure_rolls_back_to_running() -> Result<()> {
 }
 
 #[tokio::test]
+async fn forced_pause_persistence_failure_stops_sandbox() -> Result<()> {
+    setup();
+    let persister = RecordingPersister::default();
+    persister.fail_next(RecordingCall::PersistPaused);
+    let behavior = Arc::new(MockBehavior::new());
+    let orchestrator = make_orchestrator_without_background_with_factory_and_persister(
+        InMemoryMetadataStore::new(),
+        MockBackendFactory::with_behavior(behavior.clone()),
+        persister,
+    );
+    let created = orchestrator
+        .create_sandbox(create_request(Some(60), &[]))
+        .await?;
+
+    let err = orchestrator
+        .pause_sandbox_inner(created.id, true)
+        .await
+        .expect_err("a forced pause should return the persistence error");
+
+    assert!(err.to_string().contains("forced persist_paused failure"));
+    assert_eq!(behavior.stop_calls(), 1);
+    assert_proxy_not_found(&orchestrator, &created.id).await?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn runtime_directory_failure_does_not_start_a_vm() -> Result<()> {
     setup();
     let persister = RecordingPersister::default();
@@ -1884,6 +1888,45 @@ async fn capture_snapshot_recoverable_failure_rolls_back_to_running_and_allows_r
     assert_eq!(retry.captured_snapshot.id(), &snapshot_id);
 
     orchestrator.delete_sandbox(sandbox_id).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn capture_snapshot_terminal_failure_stops_and_removes_sandbox() -> Result<()> {
+    setup();
+    let behavior = Arc::new(MockBehavior::new());
+    behavior.push_action(
+        MockOperation::Snapshot,
+        MockAction::FailTerminal {
+            message: "snapshot failed after sealing the upper layer".into(),
+        },
+    );
+    let orchestrator =
+        make_orchestrator_with_factory(MockBackendFactory::with_behavior(Arc::clone(&behavior)))
+            .await;
+    let sandbox = orchestrator
+        .create_sandbox(create_request(Some(60), &[]))
+        .await?;
+
+    let error = orchestrator
+        .capture_snapshot(
+            sandbox.id,
+            crate::snapshot::SnapshotId::generate(),
+            crate::snapshot::SnapshotPlacement::Distributed,
+        )
+        .await
+        .expect_err("terminal capture failure must reach the caller");
+    assert!(matches!(
+        error,
+        OrchestratorError::SandboxOperationFailed {
+            operation: SandboxOperation::Snapshot,
+            ..
+        }
+    ));
+    assert_eq!(behavior.stop_calls(), 1);
+    assert!(orchestrator.get_sandbox(&sandbox.id).await?.is_none());
+    assert_proxy_not_found(&orchestrator, &sandbox.id).await?;
+    assert_metrics_values(&orchestrator, 1, 0, 0, 0, 0, 0).await;
     Ok(())
 }
 
@@ -2679,6 +2722,32 @@ async fn volume_deletion_capture_failure_preserves_runtime() -> Result<()> {
     Ok(())
 }
 
+#[tokio::test]
+async fn forced_volume_deletion_capture_failure_stops_sandbox() -> Result<()> {
+    let behavior = Arc::new(MockBehavior::new());
+    behavior.push_action(
+        MockOperation::SnapshotVolumes,
+        MockAction::Fail {
+            message: "freeze or seal failed".to_owned(),
+        },
+    );
+    let orchestrator =
+        make_orchestrator_with_factory(MockBackendFactory::with_behavior(behavior.clone())).await;
+    let mut request = create_request(Some(60), &[]);
+    request
+        .volume_mounts
+        .insert("/data".to_owned(), "volume".to_owned());
+    let sandbox = orchestrator.create_sandbox(request).await?;
+    let error = orchestrator
+        .delete_sandbox_inner(sandbox.id, true)
+        .await
+        .expect_err("a forced delete should return the capture error");
+    assert!(error.to_string().contains("freeze or seal failed"));
+    assert_eq!(behavior.stop_calls(), 1);
+    assert_proxy_not_found(&orchestrator, &sandbox.id).await?;
+    Ok(())
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn volume_deletion_publication_and_terminal_cleanup_failures_are_retryable(
 ) -> anyhow::Result<()> {
@@ -2732,7 +2801,7 @@ async fn volume_deletion_publication_and_terminal_cleanup_failures_are_retryable
         InMemoryMetadataStore::new(),
         MockBackendFactory::with_behavior(behavior.clone()),
         DisabledSandboxPersister::default(),
-        test_runtime_image_refs(),
+        test_image_cache(),
         Some(volumes.clone()),
     )
     .await?;
@@ -3011,7 +3080,7 @@ async fn buildkit_cache_publication_failure_releases_worker_after_stop() -> anyh
         InMemoryMetadataStore::new(),
         MockBackendFactory::with_behavior(behavior.clone()),
         DisabledSandboxPersister::default(),
-        test_runtime_image_refs(),
+        test_image_cache(),
         Some(volumes.clone()),
     )
     .await?;
@@ -3060,6 +3129,81 @@ async fn buildkit_cache_publication_failure_releases_worker_after_stop() -> anyh
     assert_eq!(record.status, VolumeStatus::Failed);
     deleted?;
     assert!(orchestrator.store.get(&sandbox.id).await?.is_none());
+    assert!(record.reserved_by_sandbox_id.is_none());
+    Ok(())
+}
+
+#[tokio::test]
+async fn forced_pause_pin_failure_marks_volume_failed() -> anyhow::Result<()> {
+    use crate::metadata::test_meta;
+    use crate::repository::backends::PosixFsRepository;
+    use crate::repository::Repository;
+    use crate::volume::{VolumeMode, VolumeRecord, VolumeStatus};
+
+    let temp = TempDir::new()?;
+    let repository: Arc<dyn Repository> =
+        Arc::new(PosixFsRepository::new(temp.path().join("repository")));
+    let (_server, meta) = test_meta(temp.path()).await;
+    let volumes = Arc::new(VolumeManager::open_with_metadata(
+        temp.path().join("volumes"),
+        repository,
+        meta.clone(),
+    ));
+    let behavior = Arc::new(MockBehavior::new());
+    let orchestrator = TestOrchestrator::new_inner_with_volumes(
+        InMemoryMetadataStore::new(),
+        MockBackendFactory::with_behavior(behavior.clone()),
+        DisabledSandboxPersister::default(),
+        test_image_cache(),
+        Some(volumes.clone()),
+    )
+    .await?;
+    let sandbox = orchestrator
+        .create_sandbox(create_request(Some(60), &[]))
+        .await?;
+    let volume = VolumeRecord {
+        id: "vol_unsealed".to_owned(),
+        name: "unsealed".to_owned(),
+        mode: VolumeMode::Exclusive,
+        size_mb: 1024,
+        status: VolumeStatus::Ready,
+        reserved_by_sandbox_id: Some(sandbox.id.to_string()),
+        backing_layers: Vec::new(),
+        read_only_mounts: Vec::new(),
+    };
+    meta.create_volume(volume.clone(), None, Vec::new()).await?;
+    // The backing of the last capture exists, so publishing it would succeed.
+    let backing = volumes.data_dir(&volume.id).join("image.json");
+    std::fs::create_dir_all(backing.parent().expect("backing parent"))?;
+    std::fs::write(
+        &backing,
+        r#"{"repoBlobUrl":"","lowers":[],"upper":{},"resultFile":""}"#,
+    )?;
+    orchestrator
+        .store
+        .update_if_state(&sandbox.id, &[SandboxState::Running], |metadata| {
+            metadata
+                .volume_mounts
+                .insert("/data".to_owned(), volume.id.clone());
+        })
+        .await?;
+    // The pin of the paused sandbox reads this image config, which is missing.
+    behavior.set_runtime_info(SandboxRuntimeInfo {
+        runtime_artifacts: RuntimeArtifactSet::from_overlaybd_image_configs(vec![temp
+            .path()
+            .join("runtime/image.json")]),
+        ..Default::default()
+    });
+
+    let err = orchestrator
+        .pause_sandbox_inner(sandbox.id, true)
+        .await
+        .expect_err("a forced pause should return the pin error");
+
+    assert!(err.to_string().contains("pin paused sandbox image refs"));
+    assert_eq!(behavior.stop_calls(), 1);
+    let record = volumes.get(&volume.id).await?;
+    assert_eq!(record.status, VolumeStatus::Failed);
     assert!(record.reserved_by_sandbox_id.is_none());
     Ok(())
 }
@@ -3313,66 +3457,24 @@ async fn background_tasks_stop_when_the_orchestrator_is_dropped() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn auto_evict_waits_for_startup_image_reconciliation() -> anyhow::Result<()> {
-    #[derive(Debug)]
-    struct StartupImageRefs {
-        fail_pin: bool,
-        fail_reconcile: bool,
-        released: tokio::sync::Notify,
-        startup_finished: AtomicBool,
-        maintenance_runs: AtomicUsize,
-    }
-
-    #[async_trait]
-    impl RuntimeImageRefs for StartupImageRefs {
-        async fn pin(
-            &self,
-            _owner: RuntimeImageOwner,
-            _artifacts: RuntimeArtifactSet,
-        ) -> crate::image::ImageResult<()> {
-            let interval = ConfigManager::global_config()
-                .orchestrator
-                .auto_evict_interval_ms;
-            tokio::time::sleep(Duration::from_millis(interval) * 2).await;
-            if self.fail_pin {
-                self.startup_finished.store(true, Ordering::SeqCst);
-                return Err(anyhow::anyhow!("paused image protection unavailable").into());
-            }
-            Ok(())
-        }
-
-        async fn unpin_best_effort(&self, _owner: RuntimeImageOwner) {
-            assert!(self.startup_finished.load(Ordering::SeqCst));
-            self.released.notify_one();
-        }
-
-        async fn reconcile_paused(
-            &self,
-            _live_paused: &[SandboxId],
-        ) -> crate::image::ImageResult<()> {
-            self.startup_finished.store(true, Ordering::SeqCst);
-            if self.fail_reconcile {
-                return Err(anyhow::anyhow!("paused image reconciliation unavailable").into());
-            }
-            Ok(())
-        }
-
-        async fn maintain_running(
-            &self,
-            _running: Vec<(SandboxId, RuntimeArtifactSet)>,
-        ) -> anyhow::Result<()> {
-            assert!(self.startup_finished.load(Ordering::SeqCst));
-            self.maintenance_runs.fetch_add(1, Ordering::SeqCst);
-            Ok(())
-        }
-    }
-
+async fn startup_restore_failure_disables_image_maintenance_but_not_expiry() -> anyhow::Result<()> {
     setup();
     let config = ConfigManager::global_config();
     assert!(config.image.cache.gc_schedule().enabled);
-    for (fail_pin, fail_reconcile) in [(true, false), (false, true), (false, false)] {
+    for restore_fails in [true, false] {
         let temp = TempDir::new()?;
-        let persister = FileBackedSandboxPersister::new_for_test(temp.path().to_path_buf());
+        let mut app_config = config.clone();
+        app_config.image.cache.root_dir = temp.path().join("image-cache");
+        let layout = app_config.image_cache_layout();
+        let orphan = layout.commit_store.join("sha256-orphan/overlaybd.commit");
+        std::fs::create_dir_all(orphan.parent().expect("orphan commit parent"))?;
+        std::fs::write(&orphan, b"orphan")?;
+        if restore_fails {
+            // An unreadable config dir fails the startup restore closed.
+            std::fs::write(layout.root_dir.join("configs"), b"not a directory")?;
+        }
+
+        let persister = FileBackedSandboxPersister::new_for_test(temp.path().join("sandboxes"));
         let metadata = SandboxMetadata {
             state: SandboxState::Paused,
             timeout_action: SandboxTimeoutAction::Delete,
@@ -3384,38 +3486,31 @@ async fn auto_evict_waits_for_startup_image_reconciliation() -> anyhow::Result<(
         persister
             .persist_paused(&metadata, test_paused_state().as_ref())
             .await?;
-        let image_refs = Arc::new(StartupImageRefs {
-            fail_pin,
-            fail_reconcile,
-            released: tokio::sync::Notify::new(),
-            startup_finished: AtomicBool::new(false),
-            maintenance_runs: AtomicUsize::new(0),
-        });
         let orchestrator = Orchestrator::new_inner(
             InMemoryMetadataStore::new(),
             MockBackendFactory::new(),
             persister,
-            image_refs.clone(),
+            ImageCacheService::shared_from_app_config(&app_config),
         )
         .await?;
 
-        tokio::time::sleep(Duration::from_millis(config.orchestrator.auto_evict_interval_ms) * 2)
-            .await;
-
-        tokio::time::timeout(Duration::from_secs(10), image_refs.released.notified())
-            .await
-            .expect("expiry must finish cleanup after either reconciliation outcome");
-        assert!(orchestrator.get_sandbox(&metadata.id).await?.is_none());
-        assert!(!runtime_root.exists());
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while orchestrator.get_sandbox(&metadata.id).await?.is_some() || runtime_root.exists() {
+                sleep(STATE_POLL_INTERVAL).await;
+            }
+            anyhow::Ok(())
+        })
+        .await
+        .expect("expiry must finish cleanup after either restore outcome")?;
         assert!(orchestrator
             .persister
             .load_all(&MockBackendFactory::new())
             .await?
             .is_empty());
         assert_eq!(
-            image_refs.maintenance_runs.load(Ordering::SeqCst) > 0,
-            !fail_pin && !fail_reconcile,
-            "image maintenance must stay disabled after a reconciliation failure"
+            orphan.exists(),
+            restore_fails,
+            "image maintenance must stay disabled after a restore failure"
         );
         orchestrator.shutdown().await?;
     }
@@ -4868,7 +4963,7 @@ async fn resume_rejects_paused_sandbox_from_other_virtualization_mode_without_mu
         InMemoryMetadataStore::new(),
         MockBackendFactory::new(),
         persister.clone(),
-        test_runtime_image_refs(),
+        test_image_cache(),
     )
     .await
     .expect("orchestrator should retain incompatible paused metadata");
@@ -5085,8 +5180,51 @@ async fn shutdown_retries_pause_failures_and_preserves_sandbox_on_success() -> R
     Ok(())
 }
 
+#[tokio::test(start_paused = true)]
+async fn shutdown_preserves_sandbox_that_finishes_snapshot_during_final_pass() -> Result<()> {
+    setup();
+    let behavior = Arc::new(MockBehavior::new());
+    behavior.push_action(
+        MockOperation::Snapshot,
+        MockAction::SucceedAfter(Duration::from_secs(121)),
+    );
+    let orchestrator = make_orchestrator_without_background_with_factory(
+        InMemoryMetadataStore::new(),
+        MockBackendFactory::with_behavior(behavior.clone()),
+    );
+    let created = orchestrator
+        .create_sandbox(create_request(Some(600), &[]))
+        .await?;
+    let capture = orchestrator.clone().capture_snapshot_inner(
+        created.id,
+        crate::snapshot::SnapshotId::generate(),
+        crate::snapshot::SnapshotPlacement::Distributed,
+    );
+    tokio::pin!(capture);
+    assert!(futures::poll!(&mut capture).is_pending());
+    let cleanup = orchestrator.run_shutdown_cleanup();
+    tokio::pin!(cleanup);
+    assert!(futures::poll!(&mut cleanup).is_pending());
+
+    // Let the first two shutdown waits time out, then finish the snapshot
+    // while the third and final pass is waiting.
+    tokio::time::advance(Duration::from_secs(60)).await;
+    assert!(futures::poll!(&mut cleanup).is_pending());
+    tokio::time::advance(Duration::from_secs(60)).await;
+    assert!(futures::poll!(&mut cleanup).is_pending());
+    tokio::time::advance(Duration::from_secs(1)).await;
+    capture.await?;
+    cleanup.await?;
+
+    let metadata = orchestrator.get_sandbox(&created.id).await?.unwrap();
+    assert_eq!(metadata.state, SandboxState::Paused);
+    assert_eq!(behavior.stop_calls(), 1);
+    assert!(orchestrator.sandboxes.read().await.is_empty());
+    Ok(())
+}
+
 #[tokio::test]
-async fn shutdown_returns_error_after_exhausting_pause_retries() -> Result<()> {
+async fn shutdown_stops_unsaved_sandbox_after_exhausting_pause_retries() -> Result<()> {
     setup();
     let behavior = Arc::new(MockBehavior::new());
     for pass in 1..=3 {
@@ -5098,7 +5236,8 @@ async fn shutdown_returns_error_after_exhausting_pause_retries() -> Result<()> {
         );
     }
     let orchestrator =
-        make_orchestrator_with_factory(MockBackendFactory::with_behavior(behavior)).await;
+        make_orchestrator_with_factory(MockBackendFactory::with_behavior(Arc::clone(&behavior)))
+            .await;
 
     let created = orchestrator
         .create_sandbox(create_request(
@@ -5112,12 +5251,11 @@ async fn shutdown_returns_error_after_exhausting_pause_retries() -> Result<()> {
         .await
         .expect_err("shutdown should fail after exhausting pause retries");
     assert!(matches!(err, OrchestratorError::InternalError(_)));
+    assert!(err.to_string().contains("shutdown pause failure pass 3"));
 
-    let metadata = orchestrator
-        .get_sandbox(&created.id)
-        .await?
-        .expect("running sandbox metadata should remain after failed shutdown pause");
-    assert_eq!(metadata.state, SandboxState::Running);
+    assert_eq!(behavior.stop_calls(), 1);
+    assert_proxy_not_found(&orchestrator, &created.id).await?;
+    assert!(orchestrator.sandboxes.read().await.is_empty());
 
     Ok(())
 }
@@ -6093,6 +6231,7 @@ async fn fork_sandbox_terminal_failure_removes_source_and_cleans_up_metrics() ->
     ));
 
     // Source sandbox must be gone and all metrics zeroed.
+    assert_eq!(behavior.stop_calls(), 1);
     assert!(
         orchestrator.get_sandbox(&source.id).await?.is_none(),
         "source sandbox must be removed after a terminal fork failure"
@@ -6795,7 +6934,7 @@ async fn fork_child_is_hidden_while_pin_blocks_and_delete_stops_backend() -> Res
         InMemoryMetadataStore::new(),
         MockBackendFactory::with_behavior(Arc::clone(&behavior)),
         DisabledSandboxPersister::default(),
-        test_runtime_image_refs(),
+        test_image_cache(),
         None,
         Some(pinner),
     )
@@ -6863,7 +7002,7 @@ async fn restore_paused_sandbox_fails_on_backend_pin_error_but_allows_unavailabl
         InMemoryMetadataStore::new(),
         MockBackendFactory::new(),
         persister.clone(),
-        test_runtime_image_refs(),
+        test_image_cache(),
         None,
         Some(backend_err),
     )
@@ -6887,7 +7026,7 @@ async fn restore_paused_sandbox_fails_on_backend_pin_error_but_allows_unavailabl
         InMemoryMetadataStore::new(),
         MockBackendFactory::new(),
         RecordingPersister::with_loaded(vec![paused]),
-        test_runtime_image_refs(),
+        test_image_cache(),
         None,
         Some(unavailable_err),
     )
@@ -6900,5 +7039,45 @@ async fn restore_paused_sandbox_fails_on_backend_pin_error_but_allows_unavailabl
             .state,
         SandboxState::Paused
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn shutdown_drains_detached_pause_teardown_tasks() -> Result<()> {
+    setup();
+    let behavior = Arc::new(MockBehavior::new());
+    let orchestrator =
+        make_orchestrator_with_factory(MockBackendFactory::with_behavior(Arc::clone(&behavior)))
+            .await;
+    let sandbox = orchestrator
+        .create_sandbox(create_request(Some(60), &[("team", "pause-shutdown")]))
+        .await?;
+
+    let (allow_exit_tx, allow_exit_rx) = tokio::sync::oneshot::channel();
+    let reaped = Arc::new(AtomicBool::new(false));
+    let reaped_in_task = Arc::clone(&reaped);
+    behavior.push_teardown_task(tokio::spawn(async move {
+        let _ = allow_exit_rx.await;
+        reaped_in_task.store(true, Ordering::Release);
+    }));
+
+    orchestrator.pause_sandbox(sandbox.id).await?;
+    assert!(
+        !reaped.load(Ordering::Acquire),
+        "pause must return while background teardown is still in flight"
+    );
+
+    let orchestrator_for_shutdown = Arc::clone(&orchestrator);
+    let shutdown_fut = tokio::spawn(async move { orchestrator_for_shutdown.shutdown().await });
+    tokio::task::yield_now().await;
+    sleep(Duration::from_millis(20)).await;
+    assert!(
+        !shutdown_fut.is_finished(),
+        "orchestrator shutdown must wait for detached pause teardown tasks"
+    );
+
+    let _ = allow_exit_tx.send(());
+    shutdown_fut.await.expect("join shutdown")?;
+    assert!(reaped.load(Ordering::Acquire));
     Ok(())
 }

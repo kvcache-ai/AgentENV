@@ -1,3 +1,4 @@
+use super::format::load_native_layer_metadata;
 use super::helper::*;
 use super::readonly::LSMTReadOnlyFile;
 use super::readwrite::LSMTFile;
@@ -268,6 +269,61 @@ async fn assert_unsealed_upper_headers_and_reopen(
     open_file_rw(data_file, Some(index_file))
         .await
         .expect("reopen unsealed upper");
+}
+
+#[tokio::test]
+async fn qcow2_mixed_cow_preserves_native_metadata_boundaries() -> Result<()> {
+    use crate::lsmt::qcow2::tests::qcow2_base;
+
+    let dir = TempDir::new()?;
+    let base = qcow2_base();
+    let view = open_file_ro(base.clone()).await?;
+    let vsize = view.size().await?;
+    let layer = |name: &str| -> Result<LayerInfo> {
+        let data = Arc::new(LocalFile::new(dir.path().join(format!("{name}.data")))?);
+        let idx = Arc::new(LocalFile::new(dir.path().join(format!("{name}.idx")))?);
+        Ok(LayerInfo::new(data, Some(idx), vsize))
+    };
+    let upper = create_file_rw(layer("upper")?).await?;
+    let stacked = stack_files(&upper, &view, true).await?;
+    stacked.write_at(4096, &[0x77; 4096]).await?;
+    let (restacked, _) = stacked.close_seal_onto(None).await?;
+    assert_eq!(restacked.size().await?, vsize);
+    assert_eq!(&restacked.read_at(0, 4096).await?[..], &[0xaa; 4096]);
+    assert_eq!(&restacked.read_at(4096, 4096).await?[..], &[0x77; 4096]);
+
+    let mut next = layer("next")?;
+    next.parent_uuid = Some(restacked.get_uuid(0)?);
+    let next = create_file_rw(next).await?;
+    let stacked = stack_files(&next, &restacked, true).await?;
+    stacked.write_at(8192, &[0x33; 4096]).await?;
+    let (again, _) = stacked.close_seal_onto_lowers().await?;
+    assert_eq!(again.get_uuid(2)?, Uuid::nil());
+    assert_eq!(again.get_uuid(1)?, restacked.get_uuid(0)?);
+    assert!(again.metadata.is_empty());
+    assert_eq!(&again.read_at(0, 4096).await?[..], &[0xaa; 4096]);
+    assert_eq!(&again.read_at(4096, 4096).await?[..], &[0x77; 4096]);
+    assert_eq!(&again.read_at(8192, 4096).await?[..], &[0x33; 4096]);
+    let mut files = again.get_lower_files();
+    files.reverse();
+    let reopened = open_files_ro(&files).await?;
+    let output = Arc::new(LocalFile::new(dir.path().join("merged.commit"))?);
+    merge_files_ro(&files, CommitArgs::new(output.clone())).await?;
+    let merged = open_file_ro(output).await?;
+    let expected = again.read_at(0, vsize as usize).await?;
+    assert_eq!(reopened.read_at(0, expected.len()).await?, expected);
+    assert_eq!(merged.read_at(0, expected.len()).await?, expected);
+
+    // The first native layer has no QCOW2 parent UUID. The second names the first.
+    assert_eq!(
+        load_native_layer_metadata(&files[1]).await?.parent_uuid,
+        None
+    );
+    open_files_ro(&[base, files[2].clone()]).await?;
+    files[1] = create_sealed_layer(&dir, "unrelated", vsize, &[]).await;
+    let err = open_files_ro(&files).await.err().expect("parent mismatch");
+    assert!(format!("{err:#}").contains("parent uuid mismatch"));
+    Ok(())
 }
 
 #[tokio::test]
@@ -2426,6 +2482,46 @@ async fn test_close_seal_and_reopen_returns_readable_lower() {
 }
 
 #[tokio::test]
+async fn test_close_seal_onto_lowers_reuses_the_sealed_index() {
+    let temp_dir = TempDir::new().unwrap();
+    let vsize = 64 * 1024;
+    let lower: Arc<dyn VirtualFile> =
+        create_sealed_layer(&temp_dir, "lower", vsize, &[(0, 0x11), (4096, 0x22)]).await;
+    let lower_stack = open_files_ro(std::slice::from_ref(&lower)).await.unwrap();
+    let (data, index, upper) = create_lsmt_env(&temp_dir, vsize).await;
+    upper.write_at(0, &[0x33; 4096]).await.unwrap();
+    drop(upper);
+
+    let index_offset = data.size().await.unwrap();
+    let data_without_index_reads =
+        Arc::new(FailingIndexReadFile::new(data.clone(), index_offset, 1));
+    let upper = open_file_rw(data_without_index_reads, Some(index))
+        .await
+        .unwrap();
+    let upper = stack_files(&upper, &lower_stack, false).await.unwrap();
+    let (restacked, _) = upper.close_seal_onto_lowers().await.unwrap();
+
+    assert_eq!(restacked.read_at(0, 4096).await.unwrap(), &[0x33; 4096][..]);
+    assert_eq!(
+        restacked.read_at(4096, 4096).await.unwrap(),
+        &[0x22; 4096][..]
+    );
+    let reopened = open_files_ro(&[lower, data]).await.unwrap();
+    assert_eq!(
+        restacked.index_view().unwrap().mappings(),
+        reopened.index_view().unwrap().mappings()
+    );
+    assert_eq!(
+        PremergedIndexCacheKey::from_metadata(&restacked.metadata)
+            .unwrap()
+            .digest,
+        PremergedIndexCacheKey::from_metadata(&reopened.metadata)
+            .unwrap()
+            .digest,
+    );
+}
+
+#[tokio::test]
 async fn test_close_seal_onto_lowers_keeps_metadata_whole_or_empty() {
     let vsize = 64 * 1024u64;
     let lower_dir = TempDir::new().unwrap();
@@ -3200,9 +3296,18 @@ async fn test_sparse_factory_without_index() {
     assert_eq!(&out[..], &payload[..]);
 }
 
-fn test_layer_metadata(uuid: Uuid, index_size: u64) -> ReadOnlyLayerMetadata {
-    ReadOnlyLayerMetadata {
+async fn load_test_native_metadata(files: &[Arc<dyn VirtualFile>]) -> Vec<NativeLayerMetadata> {
+    let mut metadata = Vec::new();
+    for file in files {
+        metadata.push(load_native_layer_metadata(file).await.unwrap());
+    }
+    metadata
+}
+
+fn test_layer_metadata(uuid: Uuid, index_size: u64) -> NativeLayerMetadata {
+    NativeLayerMetadata {
         uuid,
+        parent_uuid: None,
         file_size: 1024 * 1024,
         virtual_size: 512 * 1024,
         index_offset: 4096,
@@ -3462,7 +3567,7 @@ async fn test_premerged_index_artifact_hit_skips_layer_index_load() {
     wait_premerged_artifact_count(&cache_dir, 1).await;
     assert_eq!(premerged_artifact_count(&cache_dir), 1);
 
-    let metadata = load_readonly_layers_metadata(&files).await.unwrap();
+    let metadata = load_test_native_metadata(&files).await;
     let wrapped: Vec<Arc<dyn VirtualFile>> = files
         .iter()
         .cloned()
@@ -3505,7 +3610,7 @@ async fn test_premerged_index_artifact_corruption_falls_back_and_rewrites() {
         .await
         .unwrap();
     wait_premerged_artifact_count(&cache_dir, 1).await;
-    let metadata = load_readonly_layers_metadata(&files).await.unwrap();
+    let metadata = load_test_native_metadata(&files).await;
     let key = PremergedIndexCacheKey::from_metadata(&metadata).unwrap();
     let artifact_path = key.artifact_path(&cache_dir);
     tokio::fs::write(&artifact_path, b"corrupt").await.unwrap();

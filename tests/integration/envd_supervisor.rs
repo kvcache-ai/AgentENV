@@ -71,3 +71,40 @@ async fn envd_recovers_after_sigkill() -> Result<()> {
     .await
     .map_err(|_| anyhow::anyhow!("test timed out after {:?}", TEST_TIMEOUT))?
 }
+
+/// Verify that processes envd spawns do not inherit an ignored SIGINT.
+///
+/// An ignored SIGINT survives exec, so a PTY Ctrl-C would reach the
+/// foreground process and be discarded (issue #36).
+#[tokio::test]
+async fn envd_children_do_not_ignore_sigint() -> Result<()> {
+    common::setup().await;
+    tokio::time::timeout(TEST_TIMEOUT, async {
+        let sandbox_config = common::default_sandbox_config()?;
+        let mut sandbox = FirecrackerSandbox::new(sandbox_config, SandboxId::new(), None)?;
+        sandbox.start().await?;
+
+        let out = sandbox
+            .run_command("sh", &["-c", "grep '^SigIgn:' /proc/self/status"])
+            .await?;
+        sandbox.stop().await?;
+
+        assert_eq!(out.exit_code, 0, "stderr: {}", out.stderr);
+        let mask = out
+            .stdout
+            .trim()
+            .strip_prefix("SigIgn:")
+            .map(str::trim)
+            .and_then(|hex| u64::from_str_radix(hex, 16).ok())
+            .ok_or_else(|| anyhow::anyhow!("unexpected SigIgn output: {:?}", out.stdout))?;
+        let sigint = 1u64 << (libc::SIGINT - 1);
+        assert_eq!(
+            mask & sigint,
+            0,
+            "envd children must not ignore SIGINT (SigIgn={mask:#x})"
+        );
+        Ok(())
+    })
+    .await
+    .map_err(|_| anyhow::anyhow!("test timed out after {:?}", TEST_TIMEOUT))?
+}

@@ -110,7 +110,7 @@ These variables apply to both the gateway and scheduler processes.
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `SCHEDULER_GRPC_LISTEN_ADDR` | `:9090` | gRPC listen address |
-| `SCHEDULER_METRICS_LISTEN_ADDR` | `:9101` | Prometheus metrics listen address |
+| `SCHEDULER_METRICS_LISTEN_ADDR` | `:9101` | HTTP listen address for Prometheus metrics and `GET /livez` liveness checks |
 | `SCHEDULER_STRATEGY` | `round_robin` | Node selection strategy for new sandboxes: `round_robin` or `random` |
 | `SCHEDULER_REDIS_ADDR` | unset | Redis address for persistent sandbox-to-node bindings (for example, `redis:6379`). Unset = in-memory bindings, lost on scheduler restart. |
 | `SCHEDULER_BINDING_TTL` | `30s` | How long a sandbox-to-node binding is kept without a confirming heartbeat. Accepts Go duration strings (for example, `1m`). |

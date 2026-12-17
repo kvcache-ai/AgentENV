@@ -15,7 +15,7 @@ Deploy AgentENV across a Kubernetes cluster with a gateway, scheduler, and runti
 
 - Each Pod needs host-local access to `/dev/kvm`
 - Sandbox networking uses host iptables and network namespaces
-- Runtime assets and committed snapshot state are cached per-host at `/var/lib/aenv`
+- Runtime state is persisted per-host; runtime dependencies are pre-baked into the container image
 
 ## Prerequisites
 
@@ -109,6 +109,31 @@ The default overlay is `deploy/k8s/overlays/default`, targeting the `agentenv-sy
 
 The make targets build a temporary Kustomize context so runtime Pods mount the repository's `config/default.toml` rather than a separate checked-in copy.
 
+Runtime Pods keep the `workspace` volume, mounting the host's `/var/lib/aenv`
+at `/workspace`, with `AENV_HOME_PATH=/workspace/env`. The runtime image bakes
+dependencies into `/opt/aenv/deps`, selected through `AENV_DEPS_PATH`, so the
+persistent workspace mount cannot hide them.
+The host state directory and container state paths are unchanged. Existing
+deployments reuse their workspace data without manual migration. Rebuild the
+runtime image with the updated Dockerfile before deploying these manifests so
+the pre-baked dependencies are available at `/opt/aenv/deps`. Existing host
+dependency caches under `/var/lib/aenv/env/deps` remain on disk; the default
+deployment uses the image's dependency tree. `local-dev` continues to use the
+repository's `env/deps` through its `/workspace/env` mount.
+
+For private sandbox images, create the optional registry credential Secret:
+
+```bash
+kubectl -n agentenv-system create secret generic agentenv-registry-auth \
+  --from-file=config.json=/path/to/docker/config.json
+```
+
+Runtime Pods mount it read-only under `DOCKER_CONFIG=/etc/agentenv/docker`.
+The Secret uses a `config.json` key. A Kubernetes image-pull Secret with a
+`.dockerconfigjson` key needs that key remapped to `config.json` in the volume.
+Configure workload `imagePullSecrets` separately when the AgentENV images
+themselves are hosted in a private registry.
+
 The runtime DaemonSet injects scheduler-report wiring for each node Pod:
 
 - `AENV_UBLK_DAEMON_BINARY_PATH=/usr/local/bin/uvm-ublk-daemon` so the Pod uses the `uvm-ublk-daemon` binary included in the runtime image
@@ -165,4 +190,18 @@ kubectl -n agentenv-system rollout restart deployment/agentenv-scheduler deploym
 
 The scheduler watches EndpointSlices for the headless `agentenv-nodes` Service and watches Pods for optional label-based discovery policy. It schedules only serving, non-terminating DaemonSet Pods. Pods matching `scheduler.discovery.kubernetes.no_schedule_pod_selector` stay discoverable as lingering/no-schedule nodes, while Pods matching `scheduler.discovery.kubernetes.ignore_pod_selector` are excluded. Both IPv4 and IPv6 endpoint addresses are supported.
 
-> Sandbox bindings remain in-memory, so the scheduler should run as a single replica. Bindings are lost on restart.
+> By default, sandbox bindings remain in-memory, so the scheduler should run as a single replica. Bindings are lost on restart.
+
+The single-replica Scheduler uses `Recreate` updates to prevent two independent
+schedulers from serving during a rollout. Updates briefly interrupt Scheduler
+requests. The `ha` overlay retains its own rolling update strategy for
+leader-elected replicas.
+
+To preserve bindings in Redis, create `Secret/agentenv-scheduler-redis`
+with a `redis_addr` key containing a Redis address or URL. The reference is
+optional; without it, the Scheduler uses its configured binding store.
+The `ha` overlay also accepts this Secret.
+
+Gateway and Scheduler expose named `metrics` container ports at 9102 and 9101,
+respectively. If you change their metrics listen addresses, update those ports
+as well so Pod discovery continues to find the correct endpoint.

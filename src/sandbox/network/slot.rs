@@ -374,12 +374,15 @@ impl Slot {
                 .context("Failed to set vpeer up")?;
         }
 
-        // Create tap0 interface (Tun/Tap)
+        // Create tap0 owned by the runtime user. Firecracker runs without
+        // CAP_NET_ADMIN, and some kernels refuse to attach an unprivileged
+        // process to a persistent tap device that has no owner.
+        let owner = nix::unistd::Uid::effective().to_string();
         let status = crate::privileges::run_with_scoped_capabilities(
             &[crate::privileges::CAP_NET_ADMIN],
             || {
                 Command::new("ip")
-                    .args(["tuntap", "add", "tap0", "mode", "tap"])
+                    .args(["tuntap", "add", "tap0", "mode", "tap", "user", &owner])
                     .status()
                     .context("Failed to execute ip tuntap")
             },
@@ -1252,6 +1255,19 @@ mod tests {
                     "1"
                 );
             });
+            // Firecracker attaches to tap0 without CAP_NET_ADMIN, so the
+            // runtime user must own it. `ip` prints the owner by name.
+            let euid = nix::unistd::Uid::effective();
+            let owner = nix::unistd::User::from_uid(euid)
+                .ok()
+                .flatten()
+                .map_or_else(|| euid.to_string(), |user| user.name);
+            let details = command_stdout("ip", &["-d", "link", "show", "tap0"])
+                .expect("ip -d link show tap0");
+            assert!(
+                details.contains(&format!("persist on user {owner} ")),
+                "tap0 should be owned by {owner}: {details}"
+            );
         })
         .join();
 

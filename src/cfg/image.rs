@@ -88,8 +88,8 @@ pub struct ImageRemoteBlocksCacheConfig {
     pub refill_size: u32,
 }
 
-/// Background hard-commit GC scheduling. When enabled it runs the
-/// reconcile/plan/verify/delete pass on each interval.
+/// Background image-cache GC scheduling. When enabled it evicts eligible
+/// source configs and reclaims unreferenced local commits on each interval.
 #[derive(Debug, Config, Clone)]
 pub struct ImageCacheGcConfig {
     #[config(default = true)]
@@ -120,7 +120,7 @@ pub struct ResolvedImageCacheConfig {
     pub remote_blocks_refill_size: u32,
 }
 
-/// Resolved background hard-commit GC schedule.
+/// Resolved background image-cache GC schedule.
 #[derive(Clone, Debug)]
 pub struct ResolvedImageCacheGcConfig {
     pub enabled: bool,

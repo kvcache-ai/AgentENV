@@ -8,7 +8,7 @@ use tracing::{info, trace, warn};
 
 use crate::layer::{LayerChain, LayerRef, LayerSource};
 
-use super::cache::{local_image_services_from_app_config, ImageCacheService, OverlaybdLayerStore};
+use super::cache::ImageCacheService;
 use super::oci_image::{self, RegistryAuth, ResolvedImage};
 use super::published::{PublishedImageStore, PulledPublication};
 use super::reference::{image_ref_candidates, pulled_image_tag, registry_host_of};
@@ -61,7 +61,6 @@ pub struct ResolvedBlockImage {
 pub struct ImageResolver {
     published: Option<PublishedImageStore>,
     cache: Arc<ImageCacheService>,
-    overlaybd_layers: Arc<dyn OverlaybdLayerStore>,
     overlaybd_install_root: PathBuf,
     overlaybd_convert_global_config: PathBuf,
     overlaybd_oci_converter_id: String,
@@ -84,11 +83,9 @@ impl std::fmt::Debug for ImageResolver {
 
 impl ImageResolver {
     pub fn new(config: &AppConfig) -> Self {
-        let services = local_image_services_from_app_config(config);
         Self {
             published: None,
-            cache: services.source_images,
-            overlaybd_layers: services.overlaybd_layers,
+            cache: ImageCacheService::shared_from_app_config(config),
             overlaybd_install_root: config.deps_path.join("overlaybd"),
             overlaybd_convert_global_config: config.resolved_overlaybd_convert_global_config_path(),
             overlaybd_oci_converter_id: config.resolved_overlaybd_oci_converter_id(),
@@ -155,14 +152,10 @@ impl ImageResolver {
         .await?;
         let layers = resolved_layer_chain(&image);
         metadata.layers = Some(layers.clone());
-        let path = self
-            .cache
-            .publish_image_config(
-                &fetched.manifest_digest,
-                None,
+        let path = conversion
+            .publish(
                 &overlaybd_image_config_json(&image, &layers),
-                Some(&metadata),
-                conversion,
+                metadata.clone(),
             )
             .await?;
         Ok(resolved_from_cached_config(
@@ -227,7 +220,6 @@ impl ImageResolver {
             repository,
             meta,
             Arc::clone(&self.cache),
-            Arc::clone(&self.overlaybd_layers),
         ));
         self
     }
@@ -614,15 +606,8 @@ impl ImageResolver {
         let layers = resolved_layer_chain(&resolved);
         let overlaybd_config = overlaybd_image_config_json(&resolved, &layers);
         image_config_metadata.layers = Some(layers);
-        let image_config_path = self
-            .cache
-            .publish_image_config(
-                &manifest_digest,
-                scope,
-                &overlaybd_config,
-                Some(&image_config_metadata),
-                conversion,
-            )
+        let image_config_path = conversion
+            .publish(&overlaybd_config, image_config_metadata.clone())
             .await?;
 
         info!(

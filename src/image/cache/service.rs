@@ -1,1109 +1,568 @@
-// This facade keeps image-cache ownership in one place while callers describe
-// only the cache objects they currently hold.
+//! Node-local image cache: source image configs, converted commits, runtime
+//! pins, and the placement of OverlayBD lowers on this node.
 
-use std::collections::{BTreeMap, BTreeSet};
-use std::fmt;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex as StdMutex, OnceLock};
-use std::time::Duration;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::path::{Component, Path, PathBuf};
+use std::sync::{Arc, Mutex as StdMutex, MutexGuard, OnceLock, Weak};
+use std::time::{Duration, SystemTime};
 
-use anyhow::{ensure, Context, Result};
-use async_trait::async_trait;
-use overlaybd::layer_metadata::read_overlaybd_layer_uuid;
-use serde_json::Value;
-use tokio::sync::OnceCell;
-use tracing::{debug, info, warn};
-
-use super::gc::{
-    ImageCacheGcBlocked, ImageCacheGcBlockedReason, ImageCacheGcReport, ImageCacheLiveRuntimeRefs,
-};
-use super::graph::{
-    non_empty, path_is_inside, stable_path_identity, unix_now_secs, CapacityEvictionCandidate,
-    HardCommitId, HardCommitObjectRecord, ImageCacheConfigId, ImageCacheHoldOwner,
-    ImageCacheMetadataStore,
-};
-use super::source_config::{
-    read_source_image_metadata, source_image_config_filename, source_image_config_is_usable,
-    source_image_metadata_path_for_config_path, write_json_atomic, ImageCacheSourceImageKey,
-    SourceImageCache, SourceImageLock,
-};
-use super::store::OverlaybdLayerLocation;
-use crate::cfg::{AppConfig, ResolvedImageCacheConfig};
-use crate::digest::FileDigest;
-use crate::image::commit_index::{self, CommitIndex};
-use crate::image::oci_image::{ConvertedLayerP2pMetadata, ImageConversion, LayerConversionKey};
-use crate::image::{ImageResolutionMetadata, ImageResult};
-use crate::local_store::LocalStoreDurability;
-use crate::p2p::{
-    P2pArtifactKey, P2pFetchOptions, P2pPublishMode, P2pPublishRequest, P2pTransport,
+use anyhow::{anyhow, bail, ensure, Context, Result};
+use overlaybd::config::{
+    lexically_normalize_path, load_image_config as load_overlaybd_image_config,
+    resolve_image_config_local_paths, validate_image_config, ImageConfig,
 };
 use overlaybd::layer::LayerFile;
+use overlaybd::layer_metadata::read_overlaybd_layer_uuid;
+use serde_json::Value;
+use tokio::sync::{Mutex as AsyncMutex, OnceCell, OwnedMutexGuard};
+use tracing::{info, warn};
+
+use super::state::{CommitEntry, ImageCacheState, RuntimeImagePin};
+use crate::cfg::{AppConfig, ConfigManager, ResolvedImageCacheConfig};
+use crate::digest::{self, FileDigest};
+use crate::image::commit_index::{
+    self, sanitize_filename_component, CommitIndex, OVERLAYBD_COMMIT_FILE,
+};
+use crate::image::oci_image::LayerConversionKey;
+use crate::image::ImageResolutionMetadata;
+use crate::types::{RuntimeArtifactSet, SandboxId};
 
 const IMAGE_CACHE_CONFIG_DIR: &str = "configs";
 const IMAGE_CACHE_INDEX_DIR: &str = "indexes";
-const IMAGE_CACHE_METADATA_DIR: &str = "metadata";
 const IMAGE_CACHE_STAGING_DIR: &str = "staging";
-const RUNTIME_HOLD_NAMESPACE: &str = "runtime";
-const PAUSED_HOLD_NAMESPACE: &str = "paused";
+const CONFIG_MTIME_TOUCH_DEBOUNCE_SECS: u64 = 60;
+const MAX_SOURCE_IMAGE_SCOPE_COMPONENT_LEN: usize = 96;
+const SOURCE_IMAGE_SCOPE_HASH_HEX_LEN: usize = 16;
 
-/// Namespace of a local-image protection lease. Neutral to sandbox lifecycle —
-/// callers map their own lifecycle states (e.g. starting, paused) onto these.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum HoldNamespace {
-    /// Transient lease for an owner that is starting or running.
-    Runtime,
-    /// Durable lease for an owner that is paused.
-    Paused,
+#[derive(Debug)]
+pub(crate) enum OverlaybdLayerLocation {
+    LocalFile(PathBuf),
+    CacheDir(PathBuf),
 }
 
-impl HoldNamespace {
-    fn as_str(self) -> &'static str {
-        match self {
-            HoldNamespace::Runtime => RUNTIME_HOLD_NAMESPACE,
-            HoldNamespace::Paused => PAUSED_HOLD_NAMESPACE,
-        }
-    }
+/// Owner of a runtime pin. `Running` is keyed by the sandbox handle so a stale
+/// handle being torn down never releases the pin of its replacement.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+pub(crate) enum RuntimeImageOwner {
+    Starting(SandboxId),
+    Running(usize),
+    Paused(SandboxId),
+}
 
-    fn release_reason(self) -> &'static str {
-        match self {
-            HoldNamespace::Runtime => "runtime_release",
-            HoldNamespace::Paused => "paused_release",
+pub(crate) trait OverlaybdLayerStore: Send + Sync + std::fmt::Debug {
+    fn layer_location(&self, digest: &str, size: u64, has_remote: bool) -> OverlaybdLayerLocation;
+
+    /// Point each unresolved lower at its node-local placement as decided by
+    /// this image store (`dir=` for remote-recoverable layers so the local copy
+    /// stays reclaimable, `file=` for local-only layers).
+    fn attach_to_image_config(&self, image: &mut ImageConfig) {
+        for lower in &mut image.lowers {
+            if !lower.file.is_empty() || !lower.dir.is_empty() || lower.digest.is_empty() {
+                continue;
+            }
+            let has_remote = !lower.repo_blob_url.is_empty();
+            match self.layer_location(&lower.digest, lower.size, has_remote) {
+                OverlaybdLayerLocation::LocalFile(file) => {
+                    lower.file = file.to_string_lossy().into_owned();
+                }
+                OverlaybdLayerLocation::CacheDir(dir) => {
+                    lower.dir = dir.to_string_lossy().into_owned();
+                }
+            }
         }
     }
 }
 
+/// Attach node-local image-cache placement hints from the global image cache.
+pub(crate) fn attach_local_layer_locations(image: &mut ImageConfig) {
+    ImageCacheService::shared_from_global_config().attach_to_image_config(image);
+}
+
+#[derive(Debug)]
 pub(crate) struct ImageCacheService {
-    commit_store: PathBuf,
-    index_dir: PathBuf,
-    config_dir: PathBuf,
-    metadata_store_path: PathBuf,
+    pub(super) commit_store: PathBuf,
+    pub(super) index_dir: PathBuf,
+    pub(super) config_dir: PathBuf,
     staging_dir: PathBuf,
-    metadata_store: OnceCell<ImageCacheMetadataStore>,
-    source_images: Arc<SourceImageCache>,
-    p2p_transport: OnceLock<Arc<dyn P2pTransport>>,
-}
-
-impl fmt::Debug for ImageCacheService {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("ImageCacheService")
-            .field("commit_store", &self.commit_store)
-            .field("index_dir", &self.index_dir)
-            .field("config_dir", &self.config_dir)
-            .finish_non_exhaustive()
-    }
+    gc_watermark: Option<(u64, u64)>,
+    gc_min_age: Duration,
+    initialized: OnceCell<()>,
+    state: Arc<StdMutex<ImageCacheState>>,
+    owner_pins: StdMutex<HashMap<RuntimeImageOwner, RuntimeImagePin>>,
+    config_locks: StdMutex<HashMap<String, Weak<AsyncMutex<()>>>>,
 }
 
 impl ImageCacheService {
     pub(crate) fn shared_from_app_config(config: &AppConfig) -> Arc<Self> {
-        Self::shared_from_resolved_config(config.image_cache_layout())
-    }
-
-    fn shared_from_resolved_config(config: ResolvedImageCacheConfig) -> Arc<Self> {
         static SHARED: OnceLock<StdMutex<BTreeMap<PathBuf, Arc<ImageCacheService>>>> =
             OnceLock::new();
-        let key = stable_path_identity(&config.root_dir);
-        let services = SHARED.get_or_init(|| StdMutex::new(BTreeMap::new()));
-        let mut services = services
+        let layout = config.image_cache_layout();
+        let gc = config.image.cache.gc_schedule();
+        let watermark = gc.watermark_bytes(layout.capacity_bytes);
+        let key = stable_path_identity(&layout.root_dir);
+        SHARED
+            .get_or_init(|| StdMutex::new(BTreeMap::new()))
             .lock()
-            .expect("image cache service registry lock poisoned");
-        if let Some(service) = services.get(&key) {
-            return Arc::clone(service);
-        }
-        let service = Arc::new(Self::from_resolved_config(config));
-        services.insert(key, Arc::clone(&service));
-        service
+            .expect("image cache service registry lock poisoned")
+            .entry(key)
+            .or_insert_with(|| Arc::new(Self::new(layout, watermark, gc.min_age)))
+            .clone()
     }
 
-    pub(crate) fn from_resolved_config(config: ResolvedImageCacheConfig) -> Self {
-        let root_dir = config.root_dir;
-        let commit_store = config.commit_store;
+    pub(crate) fn shared_from_global_config() -> Arc<Self> {
+        Self::shared_from_app_config(ConfigManager::global_config())
+    }
 
+    fn new(
+        layout: ResolvedImageCacheConfig,
+        gc_watermark: Option<(u64, u64)>,
+        gc_min_age: Duration,
+    ) -> Self {
         Self {
-            index_dir: root_dir.join(IMAGE_CACHE_INDEX_DIR),
-            config_dir: root_dir.join(IMAGE_CACHE_CONFIG_DIR),
-            metadata_store_path: root_dir.join(IMAGE_CACHE_METADATA_DIR),
-            staging_dir: root_dir.join(IMAGE_CACHE_STAGING_DIR),
-            commit_store,
-            metadata_store: OnceCell::new(),
-            source_images: Arc::new(SourceImageCache::default()),
-            p2p_transport: OnceLock::new(),
+            index_dir: layout.root_dir.join(IMAGE_CACHE_INDEX_DIR),
+            config_dir: layout.root_dir.join(IMAGE_CACHE_CONFIG_DIR),
+            staging_dir: layout.root_dir.join(IMAGE_CACHE_STAGING_DIR),
+            commit_store: layout.commit_store,
+            gc_watermark,
+            gc_min_age,
+            initialized: OnceCell::new(),
+            state: Arc::new(StdMutex::new(ImageCacheState::default())),
+            owner_pins: StdMutex::new(HashMap::new()),
+            config_locks: StdMutex::new(HashMap::new()),
         }
     }
 
-    pub(crate) fn initialize_p2p_transport(&self, transport: Arc<dyn P2pTransport>) {
-        assert!(
-            self.p2p_transport.set(transport).is_ok(),
-            "image cache P2P transport already initialized"
-        );
+    pub(super) fn lock_state(&self) -> MutexGuard<'_, ImageCacheState> {
+        self.state.lock().expect("image cache state poisoned")
     }
 
-    /// Compute the `(config, metadata)` sidecar paths for a source image
-    /// identity. The `ImageCacheSourceImageKey` is built and consumed here, so
-    /// callers and the resource ports speak only the raw
-    /// `(manifest_digest, repository_scope)`.
-    fn source_image_paths(
-        &self,
-        manifest_digest: &str,
-        repository_scope: Option<&str>,
-    ) -> Result<(PathBuf, PathBuf)> {
-        let key = ImageCacheSourceImageKey::new(
-            manifest_digest,
-            repository_scope.map(|s| s.to_string()),
-        )?;
-        let image_config_path = self.config_dir.join(source_image_config_filename(&key));
-        let metadata_path = source_image_metadata_path_for_config_path(&image_config_path);
-        Ok((image_config_path, metadata_path))
-    }
-
-    async fn open_source_image(
-        self: &Arc<Self>,
-        manifest_digest: &str,
-        repository_scope: Option<&str>,
-    ) -> Result<SourceImageSession> {
-        let (image_config_path, metadata_path) =
-            self.source_image_paths(manifest_digest, repository_scope)?;
-        let lock = self.source_images.acquire_lock(&image_config_path).await;
-        Ok(SourceImageSession {
-            image_cache: Arc::clone(self),
-            _lock: lock,
-            image_config_path,
-            metadata_path,
-        })
-    }
-
-    pub(crate) async fn ensure_layout(&self) -> Result<()> {
-        for (label, path) in [
-            ("overlaybd commit cache", self.commit_store.as_path()),
-            ("image cache index", self.index_dir.as_path()),
-            ("image cache config", self.config_dir.as_path()),
-            ("image cache metadata", self.metadata_store_path.as_path()),
-            ("image cache staging", self.staging_dir.as_path()),
-        ] {
-            tokio::fs::create_dir_all(path)
-                .await
-                .with_context(|| format!("create {label} dir {}", path.display()))?;
+    pub(super) fn config_mutex(&self, filename: &str) -> Arc<AsyncMutex<()>> {
+        let mut map = self.config_locks.lock().expect("config locks poisoned");
+        map.retain(|_, weak| weak.strong_count() > 0);
+        if let Some(existing) = map.get(filename).and_then(Weak::upgrade) {
+            return existing;
         }
-        Ok(())
+        let mutex = Arc::new(AsyncMutex::new(()));
+        map.insert(filename.to_string(), Arc::downgrade(&mutex));
+        mutex
     }
 
-    async fn commit_store_hard_commits_from_config_paths(
-        &self,
-        config_paths: impl IntoIterator<Item = PathBuf>,
-        context: &'static str,
-    ) -> Result<BTreeSet<HardCommitId>> {
+    /// Build the reference table from disk once: commits found in the commit
+    /// store, and source configs with their metadata sidecars.
+    pub(crate) async fn ensure_initialized(&self) -> Result<()> {
+        self.initialized
+            .get_or_try_init(|| self.load_initial_state())
+            .await
+            .copied()
+    }
+
+    async fn load_initial_state(&self) -> Result<()> {
         let commit_store = self.commit_store.clone();
-        let config_paths = config_paths.into_iter().collect::<Vec<_>>();
-        tokio::task::spawn_blocking(move || {
-            let mut objects = BTreeSet::new();
-            for config_path in config_paths {
-                objects.extend(
-                    ImageCacheMetadataStore::commit_store_hard_commit_digests_from_config_path(
-                        &config_path,
-                        &commit_store,
-                    )
-                    .with_context(|| format!("{context} {}", config_path.display()))?,
-                );
-            }
-            Ok(objects)
-        })
-        .await
-        .context("join image-cache config parse")?
-    }
+        let config_dir = self.config_dir.clone();
 
-    async fn record_source_config_refs_from_config_path(
-        &self,
-        image_config_path: &Path,
-    ) -> Result<()> {
-        self.metadata_store()
-            .await?
-            .record_config_refs_from_config_path(image_config_path, &self.commit_store)
-            .await?;
-        Ok(())
-    }
+        let loaded = tokio::task::spawn_blocking(move || -> Result<ImageCacheState> {
+            let mut state = ImageCacheState::default();
 
-    async fn record_source_config_refs_from_config_path_best_effort(
-        &self,
-        image_config_path: &Path,
-        reason: &str,
-    ) {
-        if let Err(error) = self
-            .record_source_config_refs_from_config_path(image_config_path)
-            .await
-        {
-            warn!(
-                reason,
-                config = %image_config_path.display(),
-                error = %error,
-                "failed to record image cache source config refs"
-            );
-        }
-    }
-
-    async fn rebuild_metadata_from_configs(&self) -> Result<()> {
-        self.metadata_store()
-            .await?
-            .rebuild_from_configs(&self.config_dir, &self.commit_store)
-            .await
-    }
-
-    async fn record_hard_commit_object(
-        &self,
-        digest: impl Into<String>,
-        file: Option<PathBuf>,
-        size: Option<u64>,
-        p2p_keys: &[P2pArtifactKey],
-    ) -> Result<()> {
-        self.metadata_store()
-            .await?
-            .record_hard_commit_object(
-                HardCommitId::new(digest)?,
-                file,
-                size,
-                p2p_keys.iter().cloned().collect(),
-            )
-            .await
-    }
-
-    pub(crate) async fn add_hard_commit_p2p_key(
-        &self,
-        digest: &str,
-        key: &P2pArtifactKey,
-    ) -> Result<()> {
-        self.metadata_store()
-            .await?
-            .add_hard_commit_p2p_key(&HardCommitId::new(digest)?, key)
-            .await
-    }
-
-    /// Persist ownership for a converted OCI layer before publishing it to the
-    /// P2P catalog. A missing or disabled transport is a normal no-op; callers
-    /// can keep the local conversion path usable when P2P is disabled.
-    async fn publish_converted_layer(
-        &self,
-        key: &LayerConversionKey,
-        layer: &LayerFile,
-    ) -> Result<bool> {
-        let Some(transport) = self.p2p_transport.get().cloned() else {
-            return Ok(false);
-        };
-        if transport.local_endpoint().is_none() {
-            return Ok(false);
-        }
-
-        // Recording ownership first closes the crash window where a catalog entry could
-        // outlive the cache metadata that tells GC how to remove it.
-        let p2p_key = key.p2p_key();
-        let p2p_metadata = ConvertedLayerP2pMetadata::from_local_layer(layer);
-        let serialized_metadata = serde_json::to_value(&p2p_metadata)
-            .context("serialize converted image layer P2P metadata")?;
-        self.add_hard_commit_p2p_key(
-            &layer
-                .descriptor
-                .as_ref()
-                .expect("converted layer descriptor")
-                .digest,
-            &p2p_key,
-        )
-        .await
-        .with_context(|| format!("record converted image layer P2P ownership '{p2p_key}'"))?;
-
-        let request = P2pPublishRequest::file(p2p_key.clone(), layer.path.clone())
-            .with_publish_mode(P2pPublishMode::Reference)
-            .with_metadata(serialized_metadata);
-        transport
-            .publish(&request)
-            .await
-            .with_context(|| format!("publish converted image layer '{p2p_key}'"))?;
-
-        Ok(true)
-    }
-
-    #[cfg(test)]
-    pub(crate) async fn import_hard_commit_trusted_descriptor(
-        self: &Arc<Self>,
-        source: &Path,
-        digest: &str,
-        size: u64,
-    ) -> Result<PathBuf> {
-        let hold = Self::acquire_operation_hold_for_hard_commits(
-            Arc::clone(self),
-            "import_hard_commit_trusted_descriptor",
-            [digest.to_string()],
-        )
-        .await?;
-
-        let result = self
-            .seed_and_record_hard_commit(source, digest, size, &[])
-            .await;
-        hold.release_best_effort("hard_commit_import_release").await;
-        result
-    }
-
-    /// Seed a commit file into the commit store and record its hard-commit
-    /// object fact. Hold lifecycle is the caller's responsibility; this helper
-    /// only does the seed + record shared by import and overlaybd persist.
-    async fn seed_and_record_hard_commit(
-        &self,
-        source: &Path,
-        digest: &str,
-        size: u64,
-        p2p_keys: &[P2pArtifactKey],
-    ) -> Result<PathBuf> {
-        let commit_store = self.commit_store.clone();
-        let source = source.to_path_buf();
-        let digest_owned = digest.to_string();
-        let cached_path = tokio::task::spawn_blocking(move || {
-            commit_index::seed_commit_file_trusted_descriptor(
-                &commit_store,
-                &source,
-                &digest_owned,
-                size,
-            )
-        })
-        .await
-        .context("join hard commit seed task")??;
-        self.record_hard_commit_object(digest, Some(cached_path.clone()), Some(size), p2p_keys)
-            .await?;
-        Ok(cached_path)
-    }
-
-    async fn create_or_replace_hold(
-        &self,
-        owner: ImageCacheHoldOwner,
-        refs: BTreeSet<HardCommitId>,
-    ) -> Result<()> {
-        self.metadata_store()
-            .await?
-            .create_or_replace_hold(&owner, &refs)
-            .await
-    }
-
-    async fn release_hold(&self, owner: &ImageCacheHoldOwner) -> Result<()> {
-        self.metadata_store().await?.release_hold(owner).await
-    }
-
-    async fn release_hold_best_effort(&self, owner: &ImageCacheHoldOwner, reason: &str) {
-        if let Err(error) = self.release_hold(owner).await {
-            warn!(
-                reason,
-                owner = %owner,
-                error = %error,
-                "failed to release image cache hold"
-            );
-        }
-    }
-
-    /// Owner keys of all holds in `namespace` (e.g. the sandbox ids of
-    /// `paused/*` holds). Used by startup reconcile to find orphaned holds.
-    async fn list_hold_keys_in_namespace(&self, namespace: &str) -> Result<Vec<String>> {
-        Ok(self
-            .metadata_store()
-            .await?
-            .list_hold_owners_in_namespaces(&[namespace])
-            .await?
-            .into_iter()
-            .map(|owner| owner.key().to_string())
-            .collect())
-    }
-
-    /// Startup cleanup for transient holds only; durable `paused/*` holds and
-    /// source config roots are preserved.
-    async fn cleanup_stale_runtime_holds(&self) -> Result<usize> {
-        let released = self
-            .metadata_store()
-            .await?
-            .release_holds_in_namespaces(&["runtime", "operation"])
-            .await?;
-        if !released.is_empty() {
-            info!(
-                count = released.len(),
-                "released stale runtime image-cache holds at startup"
-            );
-        }
-        Ok(released.len())
-    }
-
-    fn next_operation_hold_owner(operation: &str) -> Result<ImageCacheHoldOwner> {
-        static NEXT_OPERATION_HOLD_ID: AtomicU64 = AtomicU64::new(1);
-        let operation = non_empty("image cache operation", operation.to_string())?;
-        let hold_id = NEXT_OPERATION_HOLD_ID.fetch_add(1, Ordering::Relaxed);
-        ImageCacheHoldOwner::new("operation", format!("{operation}/{hold_id}"))
-    }
-
-    async fn acquire_operation_hold_for_hard_commits(
-        image_cache: Arc<Self>,
-        operation: impl Into<String>,
-        digests: impl IntoIterator<Item = String>,
-    ) -> Result<ImageCacheOperationHold> {
-        let owner = Self::next_operation_hold_owner(&operation.into())?;
-        let digests: BTreeSet<HardCommitId> = digests
-            .into_iter()
-            .map(HardCommitId::new)
-            .collect::<Result<BTreeSet<_>>>()?;
-        image_cache
-            .create_or_replace_hold(owner.clone(), digests.clone())
-            .await?;
-        Ok(ImageCacheOperationHold {
-            image_cache,
-            _lock: None,
-            owner,
-            digests,
-            attempted_p2p_lookups: BTreeSet::new(),
-            materialized: true,
-            released: false,
-        })
-    }
-
-    /// Lazy resolve-scoped operation hold; materialized on first protected commit.
-    fn begin_hard_commit_operation(
-        self: &Arc<Self>,
-        operation: &str,
-        lock: Option<SourceImageLock>,
-    ) -> Result<ImageCacheOperationHold> {
-        Ok(ImageCacheOperationHold {
-            image_cache: Arc::clone(self),
-            _lock: lock,
-            owner: Self::next_operation_hold_owner(operation)?,
-            digests: BTreeSet::new(),
-            attempted_p2p_lookups: BTreeSet::new(),
-            materialized: false,
-            released: false,
-        })
-    }
-
-    /// Hold cache-owned commit-store `file=` commits from these configs; skip
-    /// recoverable `dir=` layers and runtime-owned local files. Callers fail
-    /// closed on commit-store descriptor errors.
-    async fn acquire_hold_for_config_paths(
-        &self,
-        owner: ImageCacheHoldOwner,
-        config_paths: impl IntoIterator<Item = PathBuf>,
-    ) -> Result<()> {
-        let refs = self
-            .commit_store_hard_commits_from_config_paths(
-                config_paths,
-                "parse image-cache hold config",
-            )
-            .await?;
-        if refs.is_empty() {
-            return Ok(());
-        }
-        self.create_or_replace_hold(owner, refs).await
-    }
-
-    // --- Liveness-facing facade: hold owner/key encoding stays internal here, so
-    // callers describe only a namespace, an opaque owner id, and the neutral
-    // image config paths whose cache-owned commit-store refs should be protected.
-
-    /// Protect the cache-owned commit-store refs an owner opens, in `namespace`.
-    pub(crate) async fn protect(
-        &self,
-        namespace: HoldNamespace,
-        owner_id: &str,
-        image_config_paths: Vec<PathBuf>,
-    ) -> ImageResult<()> {
-        let owner = ImageCacheHoldOwner::new(namespace.as_str(), owner_id.to_string())?;
-        Ok(self
-            .acquire_hold_for_config_paths(owner, image_config_paths)
-            .await?)
-    }
-
-    pub(crate) async fn release_protection_best_effort(
-        &self,
-        namespace: HoldNamespace,
-        owner_id: &str,
-    ) {
-        if let Ok(owner) = ImageCacheHoldOwner::new(namespace.as_str(), owner_id.to_string()) {
-            self.release_hold_best_effort(&owner, namespace.release_reason())
-                .await;
-        }
-    }
-
-    /// Startup reconcile: drop transient runtime/operation holds, then release
-    /// holds in `namespace` whose owner is no longer live.
-    pub(crate) async fn reconcile_namespace(
-        &self,
-        namespace: HoldNamespace,
-        live_owner_ids: &[String],
-    ) -> ImageResult<()> {
-        self.cleanup_stale_runtime_holds().await?;
-        let live: BTreeSet<&str> = live_owner_ids.iter().map(String::as_str).collect();
-        for key in self.list_hold_keys_in_namespace(namespace.as_str()).await? {
-            if !live.contains(key.as_str()) {
-                if let Ok(owner) = ImageCacheHoldOwner::new(namespace.as_str(), key) {
-                    self.release_hold_best_effort(&owner, "startup_reconcile_orphan")
-                        .await;
-                }
-            }
-        }
-        Ok(())
-    }
-
-    /// Run a maintenance pass (optional capacity eviction + fail-closed GC),
-    /// deriving live refs from the running-set artifacts the adapter passes in.
-    /// Callers never see holds, digests, or the metadata graph.
-    pub(crate) async fn run_maintenance(
-        self: &Arc<Self>,
-        running: Vec<(String, Vec<PathBuf>)>,
-        watermark: Option<(u64, u64)>,
-        min_age: Duration,
-    ) -> Result<ImageCacheGcReport> {
-        let reconciled = if let Some((high, low)) = watermark {
-            self.evict_source_configs_over_capacity(high, low, min_age)
-                .await?;
-            true
-        } else {
-            false
-        };
-        let live_refs = self.live_refs_from_running(running).await?;
-        self.run_gc(live_refs, !reconciled).await
-    }
-
-    async fn live_refs_from_running(
-        &self,
-        running: Vec<(String, Vec<PathBuf>)>,
-    ) -> Result<ImageCacheLiveRuntimeRefs> {
-        let mut refs = ImageCacheLiveRuntimeRefs::new();
-        for (sandbox_id, image_config_paths) in running {
-            let owner = ImageCacheHoldOwner::new(RUNTIME_HOLD_NAMESPACE, sandbox_id)?;
-            for object in self
-                .commit_store_hard_commits_from_config_paths(
-                    image_config_paths,
-                    "parse live runtime image config",
-                )
-                .await?
-            {
-                refs.entry(object).or_default().push(owner.clone());
-            }
-        }
-        for owners in refs.values_mut() {
-            owners.sort();
-            owners.dedup();
-        }
-        Ok(refs)
-    }
-
-    async fn check_collectable_hard_commit(
-        &self,
-        record: &HardCommitObjectRecord,
-        config_referrers: Vec<ImageCacheConfigId>,
-        live_refs: &ImageCacheLiveRuntimeRefs,
-        ignore_owner: Option<&ImageCacheHoldOwner>,
-    ) -> Result<HardCommitGcDecision> {
-        let digest = record.digest.clone();
-
-        if !config_referrers.is_empty() {
-            return Ok(HardCommitGcDecision::Blocked(ImageCacheGcBlocked {
-                digest,
-                reason: ImageCacheGcBlockedReason::RootedByConfig {
-                    configs: config_referrers
-                        .into_iter()
-                        .map(|config_id| config_id.as_str().to_string())
-                        .collect(),
-                },
-            }));
-        }
-
-        let owners = self
-            .metadata_store()
-            .await?
-            .hard_commit_hold_referrers(&digest)
-            .await?
-            .into_iter()
-            .filter(|owner| ignore_owner != Some(owner))
-            .collect::<Vec<_>>();
-        if !owners.is_empty() {
-            return Ok(HardCommitGcDecision::Blocked(ImageCacheGcBlocked {
-                digest,
-                reason: ImageCacheGcBlockedReason::Held { owners },
-            }));
-        }
-
-        let Some(file) = record.file.clone() else {
-            return Ok(HardCommitGcDecision::Blocked(ImageCacheGcBlocked {
-                digest,
-                reason: ImageCacheGcBlockedReason::Unverifiable(
-                    "hard commit object has no recorded file".to_string(),
-                ),
-            }));
-        };
-        if let Some(reason) = self.commit_file_block_reason(&file, record.size) {
-            return Ok(HardCommitGcDecision::Blocked(ImageCacheGcBlocked {
-                digest,
-                reason,
-            }));
-        }
-
-        if let Some(owners) = live_refs.get(&digest) {
-            if !owners.is_empty() {
-                return Ok(HardCommitGcDecision::Blocked(ImageCacheGcBlocked {
-                    digest,
-                    reason: ImageCacheGcBlockedReason::LiveRuntime {
-                        owners: owners.clone(),
-                    },
-                }));
-            }
-        }
-
-        Ok(HardCommitGcDecision::Collectable {
-            digest,
-            file,
-            size: record.size,
-            p2p_keys: record.p2p_keys.clone(),
-        })
-    }
-
-    async fn metadata_store(&self) -> Result<&ImageCacheMetadataStore> {
-        self.metadata_store
-            .get_or_try_init(|| {
-                ImageCacheMetadataStore::open(
-                    self.metadata_store_path.clone(),
-                    LocalStoreDurability::Sync,
-                )
-            })
-            .await
-    }
-
-    fn commit_file_block_reason(
-        &self,
-        file: &Path,
-        size: Option<u64>,
-    ) -> Option<ImageCacheGcBlockedReason> {
-        if !path_is_inside(file, &self.commit_store) {
-            return Some(ImageCacheGcBlockedReason::Unverifiable(
-                "commit file is outside the commit store".to_string(),
-            ));
-        }
-        let metadata = match std::fs::symlink_metadata(file) {
-            Ok(metadata) => metadata,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                return Some(ImageCacheGcBlockedReason::Unverifiable(
-                    "commit file is missing".to_string(),
-                ));
-            }
-            Err(error) => {
-                return Some(ImageCacheGcBlockedReason::Unverifiable(format!(
-                    "stat commit file failed: {error}"
-                )));
-            }
-        };
-        if !metadata.is_file() {
-            return Some(ImageCacheGcBlockedReason::Unverifiable(
-                "commit path is not a regular file".to_string(),
-            ));
-        }
-        if let Some(expected) = size {
-            let actual = metadata.len();
-            if actual != expected {
-                return Some(ImageCacheGcBlockedReason::Unverifiable(format!(
-                    "commit file size mismatch: expected {expected}, got {actual}"
-                )));
-            }
-        }
-        None
-    }
-
-    async fn delete_collectable_hard_commit(
-        &self,
-        digest: &HardCommitId,
-        file: &Path,
-        p2p_keys: &BTreeSet<P2pArtifactKey>,
-    ) -> Result<()> {
-        if !p2p_keys.is_empty() {
-            let transport = self
-                .p2p_transport
-                .get()
-                .cloned()
-                .context("image cache P2P transport is not initialized")?;
-            for key in p2p_keys {
-                transport
-                    .unpublish(key)
-                    .await
-                    .with_context(|| format!("unpublish image cache P2P key '{key}'"))?;
-            }
-        }
-
-        tokio::fs::remove_file(file)
-            .await
-            .with_context(|| format!("remove image cache commit file {}", file.display()))?;
-
-        if let Some(parent) = file.parent() {
-            if parent != self.commit_store && path_is_inside(parent, &self.commit_store) {
-                let _ = tokio::fs::remove_dir(parent).await;
-            }
-        }
-
-        self.metadata_store()
-            .await?
-            .remove_hard_commit_object(digest)
-            .await
-    }
-
-    /// Deleting GC is fail-closed: reconcile roots, collect live runtime refs,
-    /// then re-check each candidate under an operation hold before deleting.
-    /// Fail-closed deleting GC over the candidate hard commits, given the live
-    /// runtime refs the caller already computed. Optionally rebuilds the
-    /// config-derived metadata first (skip it when capacity eviction already
-    /// reconciled it this pass).
-    async fn run_gc(
-        self: &Arc<Self>,
-        live_refs: ImageCacheLiveRuntimeRefs,
-        rebuild_metadata: bool,
-    ) -> Result<ImageCacheGcReport> {
-        if rebuild_metadata {
-            self.rebuild_metadata_from_configs().await?;
-        }
-
-        let metadata = self.metadata_store().await?;
-        let config_referrers = metadata.hard_commit_config_referrer_map().await?;
-        let hard_commit_objects = metadata.list_hard_commit_objects().await?;
-        let mut report = ImageCacheGcReport::default();
-        for record in hard_commit_objects {
-            let referrers = config_referrers
-                .get(&record.digest)
-                .cloned()
-                .unwrap_or_default();
-            match self
-                .check_collectable_hard_commit(&record, referrers, &live_refs, None)
-                .await?
-            {
-                HardCommitGcDecision::Blocked(blocked) => {
-                    report.blocked.push(blocked);
+            for entry in read_dir_if_exists(&commit_store, "commit store")? {
+                if !entry.file_type().is_ok_and(|ft| ft.is_dir()) {
                     continue;
                 }
-                HardCommitGcDecision::Collectable { .. } => {}
-            }
-
-            let digest = record.digest.clone();
-            let hold = Self::acquire_operation_hold_for_hard_commits(
-                Arc::clone(self),
-                "gc",
-                [digest.as_str().to_string()],
-            )
-            .await?;
-
-            let result = async {
-                let fresh = self
-                    .metadata_store()
-                    .await?
-                    .get_hard_commit_object(&digest)
-                    .await?;
-
-                match fresh {
-                    None => report.blocked.push(ImageCacheGcBlocked {
-                        digest: digest.clone(),
-                        reason: ImageCacheGcBlockedReason::Unverifiable(
-                            "hard commit object record disappeared before delete".to_string(),
-                        ),
-                    }),
-                    Some(record) => {
-                        // Source-config publish is not serialized by the GC
-                        // operation hold, so refresh roots after taking the
-                        // hold and before deleting the commit.
-                        let fresh_referrers = self
-                            .metadata_store()
-                            .await?
-                            .hard_commit_config_referrers(&digest)
-                            .await?;
-                        match self
-                            .check_collectable_hard_commit(
-                                &record,
-                                fresh_referrers,
-                                &live_refs,
-                                Some(hold.owner()),
-                            )
-                            .await?
-                        {
-                            HardCommitGcDecision::Collectable {
-                                digest,
-                                file,
-                                size,
-                                p2p_keys,
-                            } => {
-                                match self
-                                    .delete_collectable_hard_commit(&digest, &file, &p2p_keys)
-                                    .await
-                                {
-                                    Ok(()) => {
-                                        report.collected += 1;
-                                        report.freed_bytes += size.unwrap_or(0);
-                                    }
-                                    Err(error) => {
-                                        warn!(
-                                            digest = %digest,
-                                            error = %error,
-                                            "failed to delete collectable image cache commit"
-                                        );
-                                        report.blocked.push(ImageCacheGcBlocked {
-                                            digest,
-                                            reason: ImageCacheGcBlockedReason::DeleteFailed(
-                                                error.to_string(),
-                                            ),
-                                        });
-                                    }
-                                }
-                            }
-                            HardCommitGcDecision::Blocked(blocked) => report.blocked.push(blocked),
-                        }
-                    }
-                }
-                Ok::<(), anyhow::Error>(())
-            }
-            .await;
-
-            hold.release_best_effort("gc").await;
-            result?;
-        }
-
-        match self.reclaim_stale_indexes().await {
-            Ok(stale_indexes) => {
-                if stale_indexes > 0 {
-                    info!(
-                        stale_indexes,
-                        "image cache reclaimed stale conversion indexes"
-                    );
-                }
-            }
-            Err(error) => warn!(error = %error, "image cache stale-index reclaim failed"),
-        }
-
-        Ok(report)
-    }
-
-    async fn reclaim_stale_indexes(&self) -> Result<usize> {
-        let mut removed = 0usize;
-        let mut digest_dirs = match tokio::fs::read_dir(&self.index_dir).await {
-            Ok(dirs) => dirs,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(0),
-            Err(error) => return Err(error).context("read image cache index dir"),
-        };
-        while let Some(digest_dir) = digest_dirs.next_entry().await? {
-            if !digest_dir.file_type().await?.is_dir() {
-                continue;
-            }
-            let digest_dir_path = digest_dir.path();
-            let mut index_files = tokio::fs::read_dir(&digest_dir_path).await?;
-            let mut remaining = 0usize;
-            while let Some(index_file) = index_files.next_entry().await? {
-                let index_path = index_file.path();
-                let stale = match commit_index::CommitIndex::read(&index_path).await {
-                    Ok(Some(index)) => {
-                        !commit_index::commit_file(&self.commit_store, &index.commit_digest)
-                            .exists()
-                    }
-                    Ok(None) => true,
-                    Err(error) => {
-                        warn!(
-                            index = %index_path.display(),
-                            error = %error,
-                            "failed to read image cache index; keeping it"
-                        );
-                        false
-                    }
+                let Some(slug) = entry.file_name().to_str().map(str::to_owned) else {
+                    continue;
                 };
-                if stale && tokio::fs::remove_file(&index_path).await.is_ok() {
-                    removed += 1;
-                } else if !stale {
-                    remaining += 1;
+                match std::fs::symlink_metadata(entry.path().join(OVERLAYBD_COMMIT_FILE)) {
+                    Ok(meta) if meta.file_type().is_file() && meta.len() > 0 => {
+                        state.confirm_commits(&[(slug, meta.len())]);
+                    }
+                    Ok(_) => {}
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(err) => return Err(err).context("stat cached commit at startup"),
                 }
             }
-            if remaining == 0 {
-                let _ = tokio::fs::remove_dir(&digest_dir_path).await;
+
+            let mut config_files = Vec::new();
+            let mut metadata_files = Vec::new();
+            for entry in read_dir_if_exists(&config_dir, "configs dir")? {
+                let path = entry.path();
+                let Some(filename) = path.file_name().and_then(|n| n.to_str()) else {
+                    continue;
+                };
+                if filename.ends_with(".tmp") {
+                    let _ = std::fs::remove_file(&path);
+                } else if filename.ends_with("-image.json") {
+                    let meta = entry
+                        .metadata()
+                        .with_context(|| format!("stat cached config {}", path.display()))?;
+                    if meta.is_file() {
+                        config_files.push((filename.to_string(), path, meta));
+                    }
+                } else if filename.ends_with(".metadata.json") {
+                    metadata_files.push(path);
+                }
             }
-        }
-        Ok(removed)
-    }
 
-    async fn evict_source_configs_over_capacity(
-        &self,
-        high_watermark_bytes: u64,
-        low_watermark_bytes: u64,
-        min_age: Duration,
-    ) -> Result<()> {
-        self.rebuild_metadata_from_configs().await?;
-        let now = unix_now_secs();
-        let evictable_before = now.saturating_sub(min_age.as_secs());
-        let plan = self
-            .metadata_store()
-            .await?
-            .plan_capacity_eviction(high_watermark_bytes, low_watermark_bytes, evictable_before)
-            .await?;
+            config_files.sort_by(|a, b| a.0.cmp(&b.0));
+            let now = unix_now_secs();
+            for (filename, path, meta) in config_files {
+                let meta_path = path.with_extension("metadata.json");
+                let loaded_pair = (|| -> Result<(Vec<(String, u64)>, ImageResolutionMetadata)> {
+                    let commits = load_config_commits(&path, &commit_store, true)?;
+                    verify_commit_files(&commit_store, &commits)?;
+                    let bytes = std::fs::read(&meta_path)
+                        .with_context(|| format!("read image metadata {}", meta_path.display()))?;
+                    let metadata = serde_json::from_slice(&bytes)
+                        .with_context(|| format!("parse image metadata {}", meta_path.display()))?;
+                    Ok((commits, metadata))
+                })();
+                match loaded_pair {
+                    Ok((commits, metadata)) => {
+                        let ts = mtime_secs(&meta).unwrap_or(now);
+                        state.root_config(filename, commits, metadata, ts, ts)?;
+                    }
+                    Err(error) if is_missing_or_invalid(&error) => {
+                        warn!(
+                            config = %path.display(),
+                            error = %error,
+                            "removing invalid or incomplete cached image config at startup"
+                        );
+                        let _ = std::fs::remove_file(&path);
+                        let _ = std::fs::remove_file(&meta_path);
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
 
-        for candidate in &plan.candidates {
-            self.delete_source_image_config_best_effort(candidate, evictable_before)
-                .await;
-        }
+            for meta_path in metadata_files {
+                let Some(stem) = meta_path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .and_then(|n| n.strip_suffix(".metadata.json"))
+                else {
+                    continue;
+                };
+                if !state.configs.contains_key(&format!("{stem}.json")) {
+                    let _ = std::fs::remove_file(&meta_path);
+                }
+            }
 
+            Ok(state)
+        })
+        .await
+        .context("join image cache startup state build")??;
+
+        *self.lock_state() = loaded;
         Ok(())
     }
 
-    async fn delete_source_image_config_best_effort(
+    fn source_image_filename(
+        manifest_digest: &str,
+        repository_scope: Option<&str>,
+    ) -> Result<String> {
+        let manifest_digest = manifest_digest.trim();
+        if manifest_digest.is_empty() {
+            bail!("image cache source manifest digest is empty");
+        }
+        let slug = sanitize_filename_component(manifest_digest, usize::MAX);
+        let slug = if slug.is_empty() { "image" } else { &slug };
+        let scope = repository_scope.map(str::trim).and_then(|raw| {
+            if raw.is_empty() {
+                return None;
+            }
+            let mut comp = sanitize_filename_component(raw, usize::MAX);
+            if comp.is_empty() {
+                return None;
+            }
+            if comp.len() > MAX_SOURCE_IMAGE_SCOPE_COMPONENT_LEN {
+                let hash = digest::sha256_hex(raw.as_bytes());
+                comp.truncate(
+                    MAX_SOURCE_IMAGE_SCOPE_COMPONENT_LEN
+                        .saturating_sub(SOURCE_IMAGE_SCOPE_HASH_HEX_LEN + 1),
+                );
+                comp = format!("{comp}-{}", &hash[..SOURCE_IMAGE_SCOPE_HASH_HEX_LEN]);
+            }
+            Some(comp)
+        });
+        Ok(match scope {
+            Some(scope) => format!("{slug}-{scope}-image.json"),
+            None => format!("{slug}-image.json"),
+        })
+    }
+
+    async fn store_and_pin_commit(
         &self,
-        candidate: &CapacityEvictionCandidate,
-        evictable_before: u64,
-    ) {
-        let config_id = &candidate.config_id;
-        let config_path = self.config_dir.join(config_id.as_str());
-        let _lock = self.source_images.acquire_lock(&config_path).await;
-        let metadata = match self.metadata_store().await {
-            Ok(metadata) => metadata,
-            Err(error) => {
-                warn!(
-                    config = %config_path.display(),
-                    error = %error,
-                    "failed to open image cache metadata while evicting source config"
-                );
-                return;
-            }
-        };
-        match metadata.config_last_used(config_id).await {
-            Ok(Some(last_used))
-                if last_used == candidate.last_used && last_used <= evictable_before => {}
-            Ok(_) => return,
-            Err(error) => {
-                warn!(
-                    config = %config_path.display(),
-                    error = %error,
-                    "failed to recheck source image config eviction candidate"
-                );
-                return;
-            }
-        }
-        if let Err(error) = tokio::fs::remove_file(&config_path).await {
-            if error.kind() != std::io::ErrorKind::NotFound {
-                warn!(
-                    config = %config_path.display(),
-                    error = %error,
-                    "failed to evict source image config"
-                );
-                return;
-            }
-        }
-        if let Err(error) = metadata.remove_config_refs(config_id).await {
-            warn!(
-                config = %config_path.display(),
-                error = %error,
-                "failed to remove evicted source image config refs"
-            );
-        }
-        let _ =
-            tokio::fs::remove_file(source_image_metadata_path_for_config_path(&config_path)).await;
+        source: &Path,
+        digest: &str,
+        size: u64,
+    ) -> Result<(PathBuf, RuntimeImagePin)> {
+        self.ensure_initialized().await?;
+        let slug = commit_index::digest_slug(digest);
+        let pin = ImageCacheState::pin_waiting(&self.state, std::slice::from_ref(&slug)).await;
+
+        let commit_store = self.commit_store.clone();
+        let source_buf = source.to_path_buf();
+        let digest_owned = digest.to_string();
+        let state = Arc::clone(&self.state);
+        tokio::task::spawn_blocking(move || -> Result<(PathBuf, RuntimeImagePin)> {
+            let pin = pin;
+            let cached_path = commit_index::seed_commit_file_trusted_descriptor(
+                &commit_store,
+                &source_buf,
+                &digest_owned,
+                size,
+            )?;
+            state
+                .lock()
+                .expect("image cache state poisoned")
+                .confirm_commits(&[(slug, size)]);
+            Ok((cached_path, pin))
+        })
+        .await
+        .context("join hard commit seed task")?
     }
-}
 
-pub(crate) struct SourceImageSession {
-    image_cache: Arc<ImageCacheService>,
-    _lock: SourceImageLock,
-    image_config_path: PathBuf,
-    metadata_path: PathBuf,
-}
-
-impl SourceImageSession {
-    async fn lookup_cached_config(&self) -> Result<Option<(PathBuf, ImageResolutionMetadata)>> {
-        if !source_image_config_is_usable(&self.image_config_path) {
-            return Ok(None);
-        }
-        let Some(metadata) = read_source_image_metadata(&self.metadata_path).await? else {
+    async fn try_pin_indexed_commit(
+        &self,
+        index: &CommitIndex,
+        key: &LayerConversionKey,
+    ) -> Result<Option<(PathBuf, uuid::Uuid, RuntimeImagePin)>> {
+        self.ensure_initialized().await?;
+        let slug = commit_index::digest_slug(&index.commit_digest);
+        let Ok(pin) = ImageCacheState::try_pin(&self.state, std::slice::from_ref(&slug)) else {
             return Ok(None);
         };
-        self.touch_root_best_effort("resolve_cache_hit").await;
-        Ok(Some((self.image_config_path.clone(), metadata)))
+
+        let commit_store = self.commit_store.clone();
+        let expected_size = index.size;
+        let expected_uuid = key.layer_uuid();
+        let source_digest = key.source_layer_digest.clone();
+        let commit_digest = index.commit_digest.clone();
+        let state = Arc::clone(&self.state);
+
+        tokio::task::spawn_blocking(move || -> Option<(PathBuf, uuid::Uuid, RuntimeImagePin)> {
+            let pin = pin;
+            let Some(cached) = (expected_size > 0)
+                .then(|| {
+                    commit_index::cached_commit_file_if_usable(
+                        &commit_store,
+                        &commit_digest,
+                        expected_size,
+                    )
+                })
+                .flatten()
+            else {
+                info!(
+                    digest = %source_digest,
+                    commit_digest = %commit_digest,
+                    "converted user image layer commit is missing or size-mismatched in cache"
+                );
+                return None;
+            };
+            match read_overlaybd_layer_uuid(&cached) {
+                Ok(uuid) if uuid == expected_uuid => {
+                    state
+                        .lock()
+                        .expect("image cache state poisoned")
+                        .confirm_commits(&[(slug, expected_size)]);
+                    Some((cached, uuid, pin))
+                }
+                other => {
+                    info!(
+                        digest = %source_digest,
+                        commit_digest = %commit_digest,
+                        path = %cached.display(),
+                        ?other,
+                        %expected_uuid,
+                        "converted user image layer cache has invalid or stale UUID"
+                    );
+                    None
+                }
+            }
+        })
+        .await
+        .context("join indexed commit verification")
     }
 
-    async fn lookup_cached_config_path(&self) -> Option<PathBuf> {
-        if !source_image_config_is_usable(&self.image_config_path) {
-            return None;
-        }
-        self.touch_root_best_effort("resolve_cache_hit").await;
-        Some(self.image_config_path.clone())
-    }
-
-    async fn touch_root_best_effort(&self, reason: &str) {
-        self.image_cache
-            .record_source_config_refs_from_config_path_best_effort(&self.image_config_path, reason)
-            .await
-    }
-}
-
-impl ImageCacheService {
-    /// Look up a cached resolved config and its metadata by source identity (short-lived lock).
+    /// Look up a cached source config and its metadata by source identity.
     pub(crate) async fn lookup_image_config(
-        self: &Arc<Self>,
+        &self,
         manifest_digest: &str,
         repository_scope: Option<&str>,
     ) -> Result<Option<(PathBuf, ImageResolutionMetadata)>> {
-        self.open_source_image(manifest_digest, repository_scope)
-            .await?
-            .lookup_cached_config()
-            .await
+        self.ensure_initialized().await?;
+        let filename = Self::source_image_filename(manifest_digest, repository_scope)?;
+        let image_config_path = self.config_dir.join(&filename);
+        let _lock = self.config_mutex(&filename).lock_owned().await;
+
+        let Some((commits, metadata)) = self.lock_state().lookup_config(&filename) else {
+            return Ok(None);
+        };
+
+        let config_check = image_config_path.clone();
+        let commit_store = self.commit_store.clone();
+        let valid = tokio::task::spawn_blocking(move || -> Result<()> {
+            let meta = config_check
+                .metadata()
+                .with_context(|| format!("stat cached config {}", config_check.display()))?;
+            ensure!(
+                meta.is_file() && meta.len() > 0,
+                "cached config {} is empty or not a regular file",
+                config_check.display()
+            );
+            verify_commit_files(&commit_store, &commits)
+        })
+        .await
+        .context("join cached image config validation")?;
+
+        if let Err(error) = valid {
+            if !is_missing_or_invalid(&error) {
+                return Err(error);
+            }
+            warn!(
+                config = %image_config_path.display(),
+                error = %error,
+                "cached image config is unusable; removing so resolver can regenerate"
+            );
+            self.lock_state().unroot_config(&filename);
+            let _ = tokio::fs::remove_file(&image_config_path).await;
+            let _ = tokio::fs::remove_file(image_config_path.with_extension("metadata.json")).await;
+            return Ok(None);
+        }
+
+        if self.lock_state().touch_config(
+            &filename,
+            unix_now_secs(),
+            CONFIG_MTIME_TOUCH_DEBOUNCE_SECS,
+        ) {
+            let path = image_config_path.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                if let Ok(file) = std::fs::OpenOptions::new().write(true).open(path) {
+                    let _ = file.set_modified(SystemTime::now());
+                }
+            })
+            .await;
+        }
+
+        Ok(Some((image_config_path, metadata)))
     }
 
-    /// Look up a cached config path without reading the metadata sidecar (for SQL-backed images).
-    pub(crate) async fn lookup_image_config_path(
-        self: &Arc<Self>,
-        manifest_digest: &str,
-        repository_scope: Option<&str>,
-    ) -> Result<Option<PathBuf>> {
-        Ok(self
-            .open_source_image(manifest_digest, repository_scope)
-            .await?
-            .lookup_cached_config_path()
-            .await)
-    }
-
-    /// Begin a resolve-scoped conversion, taking the per-image lock + operation
-    /// hold and returning a handle that carries both until publish.
+    /// Begin a conversion for one source image. The returned hold serializes
+    /// work on that source config, blocks its eviction, and pins every commit
+    /// it reuses or stores until it is published or dropped.
     pub(crate) async fn begin_image_conversion(
         self: &Arc<Self>,
         manifest_digest: &str,
         repository_scope: Option<&str>,
-    ) -> Result<ImageCacheOperationHold> {
-        let session = self
-            .open_source_image(manifest_digest, repository_scope)
-            .await?;
-        self.ensure_layout().await?;
-        self.begin_hard_commit_operation("oci-conversion", Some(session._lock))
-    }
-
-    /// Publish the resolved config (the durable root for its commits) and optional
-    /// metadata sidecar, then finish the conversion session. The config root is recorded
-    /// BEFORE the conversion handle is dropped, so commits stay protected across
-    /// the whole publish; the drop then releases the per-image lock + hold.
-    pub(crate) async fn publish_image_config(
-        self: &Arc<Self>,
-        manifest_digest: &str,
-        repository_scope: Option<&str>,
-        overlaybd_config: &Value,
-        metadata: Option<&ImageResolutionMetadata>,
-        conversion: ImageCacheOperationHold,
-    ) -> Result<PathBuf> {
-        self.ensure_layout().await?;
-        let (image_config_path, metadata_path) =
-            self.source_image_paths(manifest_digest, repository_scope)?;
-        write_json_atomic(&image_config_path, overlaybd_config, "image config").await?;
-        self.record_source_config_refs_from_config_path_best_effort(
-            &image_config_path,
-            "publish_source_image_config",
-        )
-        .await;
-        if let Some(metadata) = metadata {
-            write_json_atomic(&metadata_path, metadata, "image metadata").await?;
+    ) -> Result<ConversionHold> {
+        self.ensure_initialized().await?;
+        let filename = Self::source_image_filename(manifest_digest, repository_scope)?;
+        let lock = self.config_mutex(&filename).lock_owned().await;
+        for path in [
+            &self.commit_store,
+            &self.index_dir,
+            &self.config_dir,
+            &self.staging_dir,
+        ] {
+            tokio::fs::create_dir_all(path)
+                .await
+                .with_context(|| format!("create image cache dir {}", path.display()))?;
         }
-        drop(conversion);
-        Ok(image_config_path)
+        Ok(ConversionHold {
+            image_cache: Arc::clone(self),
+            filename,
+            _lock: lock,
+            pins: Vec::new(),
+        })
     }
 
-    /// Decide where a runnable snapshot lower should point for `digest`: bind to
-    /// the cached `file=` only for cache-local layers with no registry fallback,
-    /// else the commit `dir=` (overlaybd falls back to the registry).
-    pub(crate) fn overlaybd_layer_location(
+    /// Pin the commit-store commits referenced by an owner's runtime image
+    /// configs, replacing any pin the owner already holds.
+    pub(crate) async fn pin(
         &self,
-        digest: &str,
-        size: u64,
-        has_remote: bool,
-    ) -> OverlaybdLayerLocation {
-        if !has_remote {
+        owner: RuntimeImageOwner,
+        artifacts: RuntimeArtifactSet,
+    ) -> Result<()> {
+        let paths = artifacts.into_overlaybd_image_config_paths();
+        if paths.is_empty() {
+            self.unpin(owner);
+            return Ok(());
+        }
+        self.ensure_initialized().await?;
+        let (context, verify) = match owner {
+            RuntimeImageOwner::Paused(_) => ("parse paused image config", false),
+            _ => ("parse active runtime image config", true),
+        };
+        let commit_store = self.commit_store.clone();
+        let state = Arc::clone(&self.state);
+        let pin = tokio::task::spawn_blocking(move || -> Result<Option<RuntimeImagePin>> {
+            let mut refs = Vec::new();
+            for path in paths {
+                refs.extend(
+                    load_config_commits(&path, &commit_store, false)
+                        .with_context(|| format!("{context} {}", path.display()))?,
+                );
+            }
+            if refs.is_empty() {
+                return Ok(None);
+            }
+            let slugs: Vec<String> = refs.iter().map(|(s, _)| s.clone()).collect();
+            let pin = ImageCacheState::try_pin(&state, &slugs)
+                .map_err(|_| anyhow!("commit is being reclaimed by GC"))?;
+            if verify {
+                verify_commit_files(&commit_store, &refs)?;
+                state
+                    .lock()
+                    .expect("image cache state poisoned")
+                    .confirm_commits(&refs);
+            }
+            Ok(Some(pin))
+        })
+        .await
+        .context("join runtime image config pin")??;
+
+        let mut pins = self.owner_pins.lock().expect("runtime image pins poisoned");
+        let replaced = match pin {
+            Some(pin) => pins.insert(owner, pin),
+            None => pins.remove(&owner),
+        };
+        drop(pins);
+        drop(replaced);
+        Ok(())
+    }
+
+    pub(crate) fn unpin(&self, owner: RuntimeImageOwner) {
+        let removed = self
+            .owner_pins
+            .lock()
+            .expect("runtime image pins poisoned")
+            .remove(&owner);
+        drop(removed);
+    }
+
+    /// Run one GC pass: capacity eviction of source configs, then reclaim of
+    /// commits no longer referenced by a source config or a runtime pin.
+    pub(crate) async fn maintain(&self) -> Result<()> {
+        let (collected, freed_bytes, retained) = self
+            .run_maintenance(self.gc_watermark, self.gc_min_age)
+            .await?;
+        info!(
+            reclaimed = collected,
+            freed_bytes, retained, "image cache maintenance pass complete"
+        );
+        Ok(())
+    }
+}
+
+impl OverlaybdLayerStore for ImageCacheService {
+    /// Bind to the cached `file=` only for cache-local layers with no remote
+    /// fallback, else the commit `dir=` (overlaybd falls back to the remote).
+    fn layer_location(&self, digest: &str, size: u64, has_remote: bool) -> OverlaybdLayerLocation {
+        if !has_remote
+            && !self
+                .lock_state()
+                .commits
+                .get(&commit_index::digest_slug(digest))
+                .is_some_and(CommitEntry::is_deleting)
+        {
             if let Some(file) =
                 commit_index::cached_commit_file_if_usable(&self.commit_store, digest, size)
             {
@@ -1112,223 +571,24 @@ impl ImageCacheService {
         }
         OverlaybdLayerLocation::CacheDir(commit_index::commit_dir(&self.commit_store, digest))
     }
-
-    /// Local roots P2P may publish overlaybd layer bytes from.
-    pub(crate) fn allowed_overlaybd_publish_roots(&self) -> Vec<PathBuf> {
-        vec![self.commit_store.clone()]
-    }
 }
 
-pub(crate) struct ImageCacheOperationHold {
+pub(crate) struct ConversionHold {
     image_cache: Arc<ImageCacheService>,
-    _lock: Option<SourceImageLock>,
-    owner: ImageCacheHoldOwner,
-    digests: BTreeSet<HardCommitId>,
-    attempted_p2p_lookups: BTreeSet<P2pArtifactKey>,
-    materialized: bool,
-    released: bool,
+    filename: String,
+    _lock: OwnedMutexGuard<()>,
+    pins: Vec<RuntimeImagePin>,
 }
 
-impl ImageCacheOperationHold {
-    fn owner(&self) -> &ImageCacheHoldOwner {
-        &self.owner
+impl ConversionHold {
+    pub(crate) fn remote_layer_dir_hint(&self, layer_digest: &str) -> PathBuf {
+        commit_index::commit_dir(&self.image_cache.commit_store, layer_digest)
     }
 
-    pub(crate) async fn release_best_effort(mut self, reason: &str) {
-        self.released = true;
-        if !self.materialized {
-            return;
-        }
-        self.image_cache
-            .release_hold_best_effort(&self.owner, reason)
-            .await;
-    }
-
-    fn commit_dir(&self, commit_digest: &str) -> PathBuf {
-        commit_index::commit_dir(&self.image_cache.commit_store, commit_digest)
-    }
-
-    fn commit_file(&self, commit_digest: &str) -> PathBuf {
-        commit_index::commit_file(&self.image_cache.commit_store, commit_digest)
-    }
-
-    fn conversion_index_path(
-        &self,
-        source_digest: &str,
-        converter: &str,
-        virtual_size_gib: u64,
-        mkfs: bool,
-        parent_commit_digest: Option<&str>,
-    ) -> PathBuf {
-        commit_index::index_path(
-            &self.image_cache.index_dir,
-            source_digest,
-            converter,
-            virtual_size_gib,
-            mkfs,
-            parent_commit_digest,
-        )
-    }
-
-    async fn protect_hard_commit(&mut self, digest: &str) -> Result<()> {
-        let digest = HardCommitId::new(digest)?;
-        if self.digests.insert(digest) {
-            self.image_cache
-                .create_or_replace_hold(self.owner.clone(), self.digests.clone())
-                .await?;
-            self.materialized = true;
-        }
-        Ok(())
-    }
-
-    async fn persist_overlaybd_commit(
-        &mut self,
-        temp_commit: &Path,
-        digest: &str,
-        size: u64,
-        p2p_keys: &[P2pArtifactKey],
-    ) -> Result<PathBuf> {
-        self.protect_hard_commit(digest).await?;
-        self.image_cache
-            .seed_and_record_hard_commit(temp_commit, digest, size, p2p_keys)
-            .await
-    }
-
-    async fn write_conversion_index(
-        &self,
-        key: &LayerConversionKey,
-        layer: &LayerFile,
-    ) -> Result<()> {
-        let index = CommitIndex::oci_layer(
-            key.source_layer_digest.clone(),
-            layer
-                .descriptor
-                .as_ref()
-                .expect("converted layer descriptor")
-                .digest
-                .clone(),
-            layer
-                .descriptor
-                .as_ref()
-                .expect("converted layer descriptor")
-                .size,
-            key.converter_id.clone(),
-            key.virtual_size_gib,
-            key.mkfs,
-            key.parent_commit_digest.clone(),
-        );
-        index
-            .write(&self.conversion_index_path(
-                &key.source_layer_digest,
-                &key.converter_id,
-                key.virtual_size_gib,
-                key.mkfs,
-                key.parent_commit_digest.as_deref(),
-            ))
-            .await
-    }
-
-    async fn lookup_remote_converted_layer(
-        &mut self,
-        key: &LayerConversionKey,
-    ) -> Result<Option<LayerFile>> {
-        let Some(transport) = self.image_cache.p2p_transport.get().cloned() else {
-            return Ok(None);
-        };
-        let p2p_key = key.p2p_key();
-        if !self.attempted_p2p_lookups.insert(p2p_key.clone()) {
-            debug!(key = %p2p_key, "skipping repeated P2P converted image layer lookup");
-            return Ok(None);
-        }
-        let descriptor = match transport.lookup(&p2p_key).await {
-            Ok(Some(descriptor)) => descriptor,
-            Ok(None) => return Ok(None),
-            Err(error) => {
-                debug!(key = %p2p_key, error = %error, "P2P converted image layer lookup failed; falling back to registry conversion");
-                return Ok(None);
-            }
-        };
-        let metadata = match ConvertedLayerP2pMetadata::parse(&descriptor.metadata) {
-            Ok(metadata) => metadata,
-            Err(error) => {
-                debug!(key = %p2p_key, error = %error, "P2P converted image layer metadata mismatch; falling back to registry conversion");
-                return Ok(None);
-            }
-        };
-
-        let staging = self.create_temp_staging_dir()?;
-        let destination = staging.path().join("overlaybd.commit");
-        if let Err(error) = transport
-            .fetch_with_options(
-                &descriptor,
-                &destination,
-                P2pFetchOptions { advertise: false },
-            )
-            .await
-        {
-            debug!(key = %p2p_key, error = %error, "P2P converted image layer fetch failed; falling back to registry conversion");
-            return Ok(None);
-        }
-        let described = match FileDigest::describe(&destination).await {
-            Ok(described) => described,
-            Err(error) => {
-                debug!(key = %p2p_key, error = %error, "P2P converted image layer digest failed; falling back to registry conversion");
-                return Ok(None);
-            }
-        };
-        if described.sha256 != metadata.commit_digest || described.size != metadata.size {
-            debug!(
-                key = %p2p_key,
-                expected_digest = %metadata.commit_digest,
-                actual_digest = %described.sha256,
-                expected_size = metadata.size,
-                actual_size = described.size,
-                "P2P converted image layer failed digest or size validation"
-            );
-            return Ok(None);
-        }
-        let expected_uuid = key.layer_uuid();
-        let uuid = match read_overlaybd_layer_uuid(&destination) {
-            Ok(uuid) if uuid == expected_uuid => uuid,
-            Ok(uuid) => {
-                debug!(key = %p2p_key, found_uuid = %uuid, %expected_uuid, "P2P converted image layer UUID mismatch");
-                return Ok(None);
-            }
-            Err(error) => {
-                debug!(key = %p2p_key, error = %error, "P2P converted image layer is not a sealed OverlayBD layer");
-                return Ok(None);
-            }
-        };
-
-        let stored = self
-            .persist_overlaybd_commit(&destination, &metadata.commit_digest, metadata.size, &[])
-            .await?;
-        let layer = LayerFile::dense(
-            stored,
-            uuid,
-            Some(overlaybd::LayerDescriptor {
-                digest: metadata.commit_digest,
-                size: metadata.size,
-            }),
-        );
-        if let Err(error) = self.image_cache.publish_converted_layer(key, &layer).await {
-            debug!(key = %p2p_key, error = %error, "failed to publish reused converted image layer to P2P");
-        }
-        self.write_conversion_index(key, &layer).await?;
-        info!(key = %p2p_key, digest = %layer.descriptor.as_ref().expect("converted layer descriptor").digest, "reused converted user image layer from P2P");
-        Ok(Some(layer))
-    }
-}
-
-#[async_trait]
-impl ImageConversion for ImageCacheOperationHold {
-    fn remote_layer_dir_hint(&self, layer_digest: &str) -> PathBuf {
-        self.commit_dir(layer_digest)
-    }
-
-    fn create_temp_staging_dir(&self) -> Result<tempfile::TempDir> {
-        // Stay on the same filesystem as the commit cache so produced
-        // `layer.commit` files can be hard-linked into it (avoids EXDEV).
+    /// Create a fresh staging dir for OCI-pull intermediates on the same
+    /// filesystem as the commit store, so `layer.commit` can be hard-linked
+    /// into it (avoids EXDEV).
+    pub(crate) fn create_temp_staging_dir(&self) -> Result<tempfile::TempDir> {
         let parent = &self.image_cache.staging_dir;
         std::fs::create_dir_all(parent)
             .with_context(|| format!("create staging dir {}", parent.display()))?;
@@ -1336,87 +596,23 @@ impl ImageConversion for ImageCacheOperationHold {
             .with_context(|| format!("create tempdir in {}", parent.display()))
     }
 
-    async fn lookup_converted_layer(
+    pub(crate) async fn lookup_converted_layer(
         &mut self,
         key: &LayerConversionKey,
     ) -> Result<Option<LayerFile>> {
-        let index_path = self.conversion_index_path(
-            &key.source_layer_digest,
-            &key.converter_id,
-            key.virtual_size_gib,
-            key.mkfs,
-            key.parent_commit_digest.as_deref(),
-        );
+        let index_path = commit_index::index_path(&self.image_cache.index_dir, key);
         let Some(index) = CommitIndex::read(&index_path).await? else {
-            debug!(
-                digest = %key.source_layer_digest,
-                path = %index_path.display(),
-                "converted user image layer index is missing from cache"
-            );
-            return self.lookup_remote_converted_layer(key).await;
+            return Ok(None);
         };
-        if !index.matches_oci_context(
-            &key.source_layer_digest,
-            &key.converter_id,
-            key.virtual_size_gib,
-            key.mkfs,
-            key.parent_commit_digest.as_deref(),
-        ) {
-            debug!(
-                digest = %key.source_layer_digest,
-                path = %index_path.display(),
-                "converted user image layer index has stale conversion context"
-            );
-            return self.lookup_remote_converted_layer(key).await;
+        if !index.matches_oci_context(key) {
+            return Ok(None);
         }
-
-        // Protect the indexed commit BEFORE stat'ing its file. A concurrent GC
-        // pass re-checks hold referrers at delete time, so this hold blocks
-        // deletion of a commit we are about to reuse into the (not-yet-published)
-        // source config. If GC already won the race, the stat below finds the
-        // file gone and the caller falls through to a fresh conversion — both
-        // outcomes are safe.
-        self.protect_hard_commit(&index.commit_digest).await?;
-
-        let cached = self.commit_file(&index.commit_digest);
-        let cached_metadata = tokio::fs::metadata(&cached).await.ok();
-        if !cached_metadata.is_some_and(|metadata| {
-            metadata.is_file() && metadata.len() > 0 && metadata.len() == index.size
-        }) {
-            info!(
-                digest = %key.source_layer_digest,
-                commit_digest = %index.commit_digest,
-                path = %cached.display(),
-                "converted user image layer commit is missing from cache"
-            );
-            return self.lookup_remote_converted_layer(key).await;
-        }
-
-        let expected_uuid = key.layer_uuid();
-        let uuid = match read_overlaybd_layer_uuid(&cached) {
-            Ok(uuid) if uuid == expected_uuid => uuid,
-            Ok(uuid) => {
-                info!(
-                    digest = %key.source_layer_digest,
-                    commit_digest = %index.commit_digest,
-                    path = %cached.display(),
-                    found_uuid = %uuid,
-                    %expected_uuid,
-                    "converted user image layer cache has stale UUID"
-                );
-                return self.lookup_remote_converted_layer(key).await;
-            }
-            Err(err) => {
-                info!(
-                    digest = %key.source_layer_digest,
-                    commit_digest = %index.commit_digest,
-                    path = %cached.display(),
-                    error = %err,
-                    "converted user image layer cache is not a valid sealed overlaybd layer"
-                );
-                return self.lookup_remote_converted_layer(key).await;
-            }
+        let Some((cached, uuid, pin)) =
+            self.image_cache.try_pin_indexed_commit(&index, key).await?
+        else {
+            return Ok(None);
         };
+        self.pins.push(pin);
 
         info!(
             digest = %key.source_layer_digest,
@@ -1434,104 +630,292 @@ impl ImageConversion for ImageCacheOperationHold {
         )))
     }
 
-    async fn store_converted_layer(
+    pub(crate) async fn store_converted_layer(
         &mut self,
         key: &LayerConversionKey,
         temp_commit: &Path,
     ) -> Result<LayerFile> {
-        let uuid = read_overlaybd_layer_uuid(temp_commit).with_context(|| {
-            format!(
-                "read converted user image layer UUID {}",
-                temp_commit.display()
-            )
-        })?;
+        let temp_for_uuid = temp_commit.to_path_buf();
+        let uuid = tokio::task::spawn_blocking(move || read_overlaybd_layer_uuid(&temp_for_uuid))
+            .await
+            .context("join converted layer UUID check")?
+            .with_context(|| format!("read converted layer UUID {}", temp_commit.display()))?;
         let expected_uuid = key.layer_uuid();
         ensure!(
             uuid == expected_uuid,
             "converted user image layer {} has UUID {uuid}, expected {expected_uuid}",
             temp_commit.display()
         );
-        let described = FileDigest::describe(temp_commit).await.with_context(|| {
-            format!(
-                "describe converted user image layer {}",
-                temp_commit.display()
-            )
-        })?;
-        let stored = self
-            .persist_overlaybd_commit(temp_commit, &described.sha256, described.size, &[])
+        let described = FileDigest::describe(temp_commit)
+            .await
+            .with_context(|| format!("describe converted layer {}", temp_commit.display()))?;
+        let (stored, pin) = self
+            .image_cache
+            .store_and_pin_commit(temp_commit, &described.sha256, described.size)
             .await?;
-        let layer = LayerFile::dense(
+        self.pins.push(pin);
+
+        let index_path = commit_index::index_path(&self.image_cache.index_dir, key);
+        CommitIndex::oci_layer(key, described.sha256.clone(), described.size)
+            .write(&index_path)
+            .await?;
+
+        Ok(LayerFile::dense(
             stored,
             uuid,
             Some(overlaybd::LayerDescriptor {
                 digest: described.sha256,
                 size: described.size,
             }),
-        );
-        if let Err(error) = self.image_cache.publish_converted_layer(key, &layer).await {
-            debug!(
-                key = %key.p2p_key(),
-                error = %error,
-                "failed to publish converted image layer to P2P"
-            );
-        }
-        self.write_conversion_index(key, &layer).await?;
-        Ok(layer)
+        ))
+    }
+
+    /// Atomically publish the source config and its metadata sidecar, root the
+    /// config's commits, and then release the conversion.
+    pub(crate) async fn publish(
+        self,
+        overlaybd_config: &Value,
+        metadata: ImageResolutionMetadata,
+    ) -> Result<PathBuf> {
+        let image_config_path = self.image_cache.config_dir.join(&self.filename);
+        let metadata_path = image_config_path.with_extension("metadata.json");
+        let cfg_bytes = serde_json::to_vec_pretty(overlaybd_config)?;
+        let meta_bytes = serde_json::to_vec_pretty(&metadata)?;
+
+        let mut parsed: ImageConfig = serde_json::from_slice(&cfg_bytes)
+            .with_context(|| format!("parse image config json {}", image_config_path.display()))?;
+        resolve_image_config_local_paths(&image_config_path, &mut parsed);
+        validate_image_config(&parsed)
+            .with_context(|| format!("validate image config {}", image_config_path.display()))?;
+        let commits = extract_commits(
+            &image_config_path,
+            parsed,
+            &self.image_cache.commit_store,
+            true,
+        )?;
+
+        let slugs: Vec<String> = commits.iter().map(|(s, _)| s.clone()).collect();
+        let temp_pin = ImageCacheState::pin_waiting(&self.image_cache.state, &slugs).await;
+        let commit_store = self.image_cache.commit_store.clone();
+        let state = Arc::clone(&self.image_cache.state);
+        let cfg_target = image_config_path.clone();
+
+        tokio::task::spawn_blocking(move || -> Result<()> {
+            let (_pin, hold) = (temp_pin, self);
+            if !commits.is_empty() {
+                verify_commit_files(&commit_store, &commits)?;
+            }
+            let staged_cfg = stage_temp_file(&cfg_target, &cfg_bytes, "image config")?;
+            let staged_meta = stage_temp_file(&metadata_path, &meta_bytes, "image metadata")?;
+            staged_cfg
+                .persist(&cfg_target)
+                .map_err(|e| e.error)
+                .with_context(|| format!("persist image config {}", cfg_target.display()))?;
+            let finish = (|| -> Result<()> {
+                staged_meta
+                    .persist(&metadata_path)
+                    .map_err(|e| e.error)
+                    .with_context(|| {
+                        format!("persist image metadata {}", metadata_path.display())
+                    })?;
+                let now = unix_now_secs();
+                let mtime = std::fs::metadata(&cfg_target)
+                    .ok()
+                    .and_then(|m| mtime_secs(&m))
+                    .unwrap_or(now);
+                state
+                    .lock()
+                    .expect("image cache state poisoned")
+                    .root_config(hold.filename.clone(), commits, metadata, now, mtime)
+            })();
+            if let Err(err) = finish {
+                state
+                    .lock()
+                    .expect("image cache state poisoned")
+                    .unroot_config(&hold.filename);
+                let _ = std::fs::remove_file(&cfg_target);
+                let _ = std::fs::remove_file(&metadata_path);
+                return Err(err);
+            }
+            Ok(())
+        })
+        .await
+        .context("join image config atomic publish")??;
+
+        Ok(image_config_path)
     }
 }
 
-impl Drop for ImageCacheOperationHold {
-    fn drop(&mut self) {
-        if self.released || !self.materialized {
-            return;
-        }
-        release_operation_hold_best_effort(
-            Arc::clone(&self.image_cache),
-            self.owner.clone(),
-            "operation_hold_drop",
-        );
-    }
+pub(super) fn unix_now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
 }
 
-fn release_operation_hold_best_effort(
-    image_cache: Arc<ImageCacheService>,
-    owner: ImageCacheHoldOwner,
-    reason: &'static str,
-) {
-    // Operation holds are created and dropped inside async resolver/import/GC
-    // paths, so a drop with no current runtime means the hold outlived its
-    // normal lifecycle. Best-effort release favors keeping over mis-deleting,
-    // and the transient `operation` namespace is reclaimed by the startup
-    // `cleanup_stale_runtime_holds` pass, so skipping release here is safe.
-    let Ok(handle) = tokio::runtime::Handle::try_current() else {
-        warn!(
-            owner = %owner,
-            reason,
-            "skipping image cache operation hold release: no current Tokio runtime"
+fn load_config_commits(
+    image_config_path: &Path,
+    commit_store: &Path,
+    source_only: bool,
+) -> Result<Vec<(String, u64)>> {
+    let image_config = load_overlaybd_image_config(image_config_path)
+        .with_context(|| format!("load image config {}", image_config_path.display()))?;
+    extract_commits(image_config_path, image_config, commit_store, source_only)
+}
+
+/// Commit-store `file=` lowers of an image config, as `(slug, size)`. Lowers
+/// outside the commit store (remote `dir=` layers, repository-owned files of
+/// published images, runtime-owned files) are owned elsewhere and skipped.
+fn extract_commits(
+    image_config_path: &Path,
+    image_config: ImageConfig,
+    commit_store: &Path,
+    source_only: bool,
+) -> Result<Vec<(String, u64)>> {
+    ensure!(
+        !source_only || image_config.upper.data.is_empty(),
+        "source image config {} must not declare an upper layer",
+        image_config_path.display()
+    );
+    let canonical_store = stable_path_identity(commit_store);
+    let mut commits = Vec::new();
+    let mut seen = BTreeSet::new();
+
+    for (idx, lower) in image_config.lowers.into_iter().enumerate() {
+        if lower.file.is_empty() {
+            continue;
+        }
+        let file = PathBuf::from(&lower.file);
+        let canonical_file = stable_path_identity(&file);
+        let Ok(rel) = canonical_file.strip_prefix(&canonical_store) else {
+            continue;
+        };
+        let mut comps = rel.components();
+        let slug = match (comps.next(), comps.next(), comps.next()) {
+            (Some(Component::Normal(slug)), Some(Component::Normal(leaf)), None)
+                if leaf == OVERLAYBD_COMMIT_FILE =>
+            {
+                slug.to_str()
+                    .with_context(|| format!("non-utf8 commit dir in {}", file.display()))?
+                    .to_string()
+            }
+            _ => bail!(
+                "commit-store path {} does not match <slug>/{OVERLAYBD_COMMIT_FILE}",
+                file.display()
+            ),
+        };
+        ensure!(
+            !lower.digest.trim().is_empty() && lower.size > 0,
+            "image config {} lower {idx} missing digest or size",
+            image_config_path.display()
         );
-        return;
+        if seen.insert(slug.clone()) {
+            commits.push((slug, lower.size));
+        }
+    }
+    Ok(commits)
+}
+
+/// True when an error means a cached file is missing or malformed, not that it
+/// could not be read; only the former justifies dropping a cached config.
+fn is_missing_or_invalid(error: &anyhow::Error) -> bool {
+    error.chain().all(|cause| {
+        cause.downcast_ref::<std::io::Error>().is_none_or(|io_err| {
+            matches!(
+                io_err.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::InvalidData
+            )
+        })
+    })
+}
+
+fn verify_commit_files(commit_store: &Path, commits: &[(String, u64)]) -> Result<()> {
+    for (slug, expected_size) in commits {
+        let dir = commit_store.join(slug);
+        let dir_meta = std::fs::symlink_metadata(&dir)
+            .with_context(|| format!("stat cached commit dir {}", dir.display()))?;
+        ensure!(
+            dir_meta.file_type().is_dir(),
+            "cached commit dir {} is not a real directory",
+            dir.display()
+        );
+        let file = dir.join(OVERLAYBD_COMMIT_FILE);
+        let meta = std::fs::symlink_metadata(&file)
+            .with_context(|| format!("stat cached commit {}", file.display()))?;
+        ensure!(
+            meta.file_type().is_file() && meta.len() == *expected_size,
+            "cached commit {} invalid or size mismatch (expected {expected_size}, got {})",
+            file.display(),
+            meta.len()
+        );
+    }
+    Ok(())
+}
+
+fn stable_path_identity(path: &Path) -> PathBuf {
+    let base = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir().unwrap_or_default().join(path)
     };
-    let _release_task = handle.spawn(async move {
-        image_cache.release_hold_best_effort(&owner, reason).await;
-    });
+    let mut cur = lexically_normalize_path(&base);
+    for _ in 0..8 {
+        let mut tail = Vec::new();
+        let mut p = cur.as_path();
+        cur = loop {
+            if let Ok(real) = std::fs::canonicalize(p) {
+                return tail.into_iter().rev().fold(real, |acc, c| acc.join(c));
+            }
+            if let Ok(link) = std::fs::read_link(p) {
+                let target = p.parent().unwrap_or(Path::new("")).join(link);
+                let next = tail.into_iter().rev().fold(target, |acc, c| acc.join(c));
+                break lexically_normalize_path(&next);
+            }
+            let (Some(name), Some(parent)) = (p.file_name(), p.parent().filter(|&x| x != p)) else {
+                return cur;
+            };
+            tail.push(name.to_os_string());
+            p = parent;
+        };
+    }
+    cur
 }
 
-enum HardCommitGcDecision {
-    Collectable {
-        digest: HardCommitId,
-        file: PathBuf,
-        size: Option<u64>,
-        p2p_keys: BTreeSet<P2pArtifactKey>,
-    },
-    Blocked(ImageCacheGcBlocked),
+fn mtime_secs(meta: &std::fs::Metadata) -> Option<u64> {
+    meta.modified()
+        .ok()?
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .ok()
+        .map(|d| d.as_secs())
+}
+
+fn read_dir_if_exists(dir: &Path, label: &str) -> Result<Vec<std::fs::DirEntry>> {
+    match std::fs::read_dir(dir) {
+        Ok(entries) => entries
+            .collect::<std::io::Result<Vec<_>>>()
+            .with_context(|| format!("read {label} {}", dir.display())),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(err) => Err(err).with_context(|| format!("read {label} {}", dir.display())),
+    }
+}
+
+fn stage_temp_file(target: &Path, bytes: &[u8], label: &str) -> Result<tempfile::NamedTempFile> {
+    let parent = target
+        .parent()
+        .with_context(|| format!("{label} path has no parent: {}", target.display()))?;
+    std::fs::create_dir_all(parent)
+        .with_context(|| format!("create {label} parent {}", parent.display()))?;
+    let tmp = tempfile::Builder::new()
+        .suffix(".tmp")
+        .tempfile_in(parent)
+        .with_context(|| format!("create temp {label} in {}", parent.display()))?;
+    std::fs::write(tmp.path(), bytes)
+        .with_context(|| format!("write temp {label} {}", tmp.path().display()))?;
+    Ok(tmp)
 }
 
 #[cfg(test)]
 mod tests {
-    use std::collections::{BTreeMap, BTreeSet};
-    use std::path::Path;
-    use std::sync::Arc;
-
+    use agentenv_domain::CommandContext;
     use overlaybd::backend::local::LocalFile;
     use overlaybd::index_file::{create_file_rw, LayerInfo};
     use overlaybd::virtual_file::VirtualFile;
@@ -1539,15 +923,10 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
-    use crate::cfg::ResolvedImageCacheConfig;
-    use crate::image::commit_index;
-    use crate::p2p::mock::MockTransport;
-    use crate::p2p::{DisabledP2pTransport, P2pArtifactDescriptor, P2pArtifactProvider};
-    use agentenv_domain::CommandContext;
 
-    fn test_service(temp: &TempDir) -> ImageCacheService {
+    fn test_layout(temp: &TempDir) -> ResolvedImageCacheConfig {
         let root_dir = temp.path().join("image-cache");
-        ImageCacheService::from_resolved_config(ResolvedImageCacheConfig {
+        ResolvedImageCacheConfig {
             commit_store: root_dir.join("commits"),
             remote_blocks_dir: root_dir.join("remote-blocks"),
             root_dir,
@@ -1555,514 +934,218 @@ mod tests {
             capacity_bytes: None,
             open_evict_idle_secs: 600,
             remote_blocks_refill_size: 262144,
-        })
+        }
     }
 
-    fn image_config_json(repo_blob_url: &str, lowers: serde_json::Value) -> serde_json::Value {
-        json!({
-            "repoBlobUrl": repo_blob_url,
-            "lowers": lowers,
-            "upper": {},
-            "resultFile": ""
-        })
+    fn test_service(temp: &TempDir) -> Arc<ImageCacheService> {
+        Arc::new(ImageCacheService::new(
+            test_layout(temp),
+            None,
+            Duration::ZERO,
+        ))
     }
 
-    fn write_image_config(path: &Path, repo_blob_url: &str, lowers: serde_json::Value) {
-        std::fs::create_dir_all(path.parent().expect("config parent")).expect("create config dir");
+    fn cfg_json(repo_blob_url: &str, lowers: Value) -> Value {
+        json!({ "repoBlobUrl": repo_blob_url, "lowers": lowers, "upper": {}, "resultFile": "" })
+    }
+
+    fn file_lower(path: &Path, digest: &str, size: u64) -> Value {
+        json!({ "file": path.display().to_string(), "digest": digest, "size": size })
+    }
+
+    fn write_cfg(path: &Path, repo_blob_url: &str, lowers: Value) {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(
             path,
-            serde_json::to_vec_pretty(&image_config_json(repo_blob_url, lowers))
-                .expect("serialize config"),
+            serde_json::to_vec_pretty(&cfg_json(repo_blob_url, lowers)).unwrap(),
         )
-        .expect("write config");
+        .unwrap();
     }
 
-    fn write_config(path: &Path) {
-        write_image_config(
-            path,
-            "https://registry.example/v2/repo/blobs",
-            json!([{
-                "file": "../commits/sha256-hard/overlaybd.commit",
-                "digest": "sha256:hard",
-                "size": 11
-            }]),
-        );
+    fn write_cached_pair(path: &Path, repo_blob_url: &str, lowers: Value) {
+        write_cfg(path, repo_blob_url, lowers);
+        std::fs::write(
+            path.with_extension("metadata.json"),
+            serde_json::to_vec(&ImageResolutionMetadata::default()).unwrap(),
+        )
+        .unwrap();
     }
 
-    fn write_commit_file(service: &ImageCacheService, digest: &str, payload: &[u8]) -> PathBuf {
+    fn write_commit(service: &ImageCacheService, digest: &str, payload: &[u8]) -> PathBuf {
         let path = commit_index::commit_file(&service.commit_store, digest);
-        std::fs::create_dir_all(path.parent().expect("commit parent")).expect("create commit dir");
-        std::fs::write(&path, payload).expect("write commit file");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, payload).unwrap();
         path
     }
 
-    async fn assert_imported_commit_is_collectable(
-        service: &Arc<ImageCacheService>,
-        cached: PathBuf,
-        digest: &str,
-        payload: &[u8],
-    ) {
-        assert_eq!(
-            cached,
-            commit_index::commit_file(&service.commit_store, digest)
-        );
-        assert_eq!(std::fs::read(&cached).expect("read cached commit"), payload);
-
-        let report = service
-            .run_gc(ImageCacheLiveRuntimeRefs::new(), true)
+    async fn write_test_index(service: &ImageCacheService, src: &str, commit: &str) {
+        let key = conv_key(src);
+        CommitIndex::oci_layer(&key, commit.into(), 4)
+            .write(&commit_index::index_path(&service.index_dir, &key))
             .await
-            .expect("run gc");
-        assert_eq!(report.collected, 1);
-        assert_eq!(report.freed_bytes, payload.len() as u64);
-        assert!(!cached.exists());
-    }
-
-    async fn write_test_index(
-        service: &ImageCacheService,
-        source_digest: &str,
-        commit_digest: &str,
-    ) {
-        let index = commit_index::CommitIndex::oci_layer(
-            source_digest.to_string(),
-            commit_digest.to_string(),
-            4,
-            "test-converter".to_string(),
-            1,
-            false,
-            None,
-        );
-        index
-            .write(&commit_index::index_path(
-                &service.index_dir,
-                source_digest,
-                "test-converter",
-                1,
-                false,
-                None,
-            ))
-            .await
-            .expect("write index");
-    }
-
-    fn hard_refs(digests: impl IntoIterator<Item = &'static str>) -> BTreeSet<HardCommitId> {
-        digests
-            .into_iter()
-            .map(|digest| HardCommitId::new(digest).expect("hard commit id"))
-            .collect()
+            .unwrap();
     }
 
     async fn write_sealed_layer(path: &Path, uuid: uuid::Uuid) {
-        let index_path = path.with_extension("index");
-        let data_file: Arc<dyn VirtualFile> = Arc::new(LocalFile::new(path).expect("data file"));
+        let data_file: Arc<dyn VirtualFile> = Arc::new(LocalFile::new(path).unwrap());
         let index_file: Arc<dyn VirtualFile> =
-            Arc::new(LocalFile::new(index_path).expect("index file"));
+            Arc::new(LocalFile::new(path.with_extension("index")).unwrap());
         let mut info = LayerInfo::new(data_file, Some(index_file), 8192);
         info.uuid = uuid;
-        let file = create_file_rw(info).await.expect("create rw layer");
-        file.write_at(0, &[0x5a; 4096]).await.expect("write layer");
-        file.close_seal().await.expect("seal layer");
+        let file = create_file_rw(info).await.unwrap();
+        file.write_at(0, &[0x5a; 4096]).await.unwrap();
+        file.close_seal().await.unwrap();
     }
 
-    /// Conversion key matching `write_test_index`'s context (converter
-    /// `test-converter`, virtual size 1, no parent, mkfs false).
-    fn test_conversion_key(source_digest: &str) -> LayerConversionKey {
+    fn conv_key(src: &str) -> LayerConversionKey {
         LayerConversionKey {
-            source_layer_digest: source_digest.to_string(),
-            converter_id: "test-converter".to_string(),
+            source_layer_digest: src.into(),
+            converter_id: "test-conv".into(),
             virtual_size_gib: 1,
             mkfs: false,
             parent_commit_digest: None,
         }
     }
 
-    #[tokio::test]
-    async fn lookup_converted_layer_misses_for_missing_or_invalid_commit() {
-        let temp = TempDir::new().expect("tempdir");
-        let service = Arc::new(test_service(&temp));
-        service.ensure_layout().await.expect("ensure layout");
-        write_test_index(&service, "sha256:src", "sha256:commit-missing").await;
-        write_test_index(&service, "sha256:bad-src", "sha256:commit-bad").await;
-        // 4 bytes matches the indexed size, so the lookup passes the size gate and
-        // is rejected purely because the bytes are not a sealed overlaybd layer.
-        write_commit_file(&service, "sha256:commit-bad", b"junk");
+    #[test]
+    fn source_config_filename_scopes_and_bounds_remote_repository() {
+        let scope_a = format!("registry.example.com/team/{}", "x".repeat(160));
+        let scope_b = format!("registry.example.com/team/{}", "y".repeat(160));
+        let first =
+            ImageCacheService::source_image_filename("sha256:abc123", Some(&scope_a)).unwrap();
+        let second =
+            ImageCacheService::source_image_filename("sha256:abc123", Some(&scope_b)).unwrap();
+        assert!(!first.contains('/') && first.len() < 255);
+        assert_eq!(
+            first,
+            ImageCacheService::source_image_filename("sha256:abc123", Some(&scope_a)).unwrap()
+        );
+        assert_ne!(first, second);
+        assert_eq!(
+            ImageCacheService::source_image_filename("sha256:abc123", Some("  ")).unwrap(),
+            "sha256-abc123-image.json"
+        );
+    }
 
+    #[tokio::test]
+    async fn converted_layer_cache_validates_commit_and_uuid() {
+        let temp = TempDir::new().unwrap();
+        let service = test_service(&temp);
         let mut hold = service
-            .begin_hard_commit_operation("test", None)
-            .expect("hold");
-        let key = test_conversion_key("sha256:src");
-        assert!(hold
-            .lookup_converted_layer(&key)
+            .begin_image_conversion("sha256:conv-test", None)
             .await
-            .expect("lookup")
-            .is_none());
-        let key = test_conversion_key("sha256:bad-src");
-        assert!(hold
-            .lookup_converted_layer(&key)
-            .await
-            .expect("lookup")
-            .is_none());
+            .unwrap();
+        write_test_index(&service, "sha256:src", "sha256:missing").await;
+        write_test_index(&service, "sha256:bad-src", "sha256:bad").await;
+        write_commit(&service, "sha256:bad", b"junk");
 
-        let key = test_conversion_key("sha256:source");
-        let invalid = temp.path().join("wrong-identity.commit");
-        let other_key = test_conversion_key("sha256:other-source");
-        write_sealed_layer(&invalid, other_key.layer_uuid()).await;
-
-        let error = hold
-            .store_converted_layer(&key, &invalid)
-            .await
-            .expect_err("reject unexpected conversion identity");
-        assert!(error.to_string().contains("has UUID"));
-        assert!(hold
-            .lookup_converted_layer(&key)
-            .await
-            .expect("lookup rejected layer")
-            .is_none());
-    }
-
-    #[tokio::test]
-    async fn publish_converted_layer_records_p2p_ownership() {
-        let temp = TempDir::new().expect("tempdir");
-        let service = Arc::new(test_service(&temp));
-        service.ensure_layout().await.expect("ensure layout");
-        let transport = Arc::new(MockTransport::default());
-        service.initialize_p2p_transport(transport.clone());
-
-        let digest = "sha256:converted";
-        let file = write_commit_file(&service, digest, b"converted");
-        service
-            .record_hard_commit_object(digest, Some(file.clone()), Some(9), &[])
-            .await
-            .expect("record converted commit");
-        let key = test_conversion_key("sha256:source");
-        let layer = LayerFile::dense(
-            file,
-            key.layer_uuid(),
-            Some(overlaybd::LayerDescriptor {
-                digest: digest.to_string(),
-                size: 9,
-            }),
-        );
-
-        assert!(service
-            .publish_converted_layer(&key, &layer)
-            .await
-            .expect("publish converted layer"));
-        let p2p_key = key.p2p_key();
-        let descriptor = transport
-            .descriptors
-            .read()
-            .await
-            .get(&p2p_key)
-            .cloned()
-            .expect("published descriptor");
-        assert_eq!(
-            ConvertedLayerP2pMetadata::parse(&descriptor.metadata)
-                .expect("metadata")
-                .commit_digest,
-            digest
-        );
-        let record = service
-            .metadata_store()
-            .await
-            .expect("metadata store")
-            .get_hard_commit_object(&HardCommitId::new(digest).expect("commit id"))
-            .await
-            .expect("read commit record")
-            .expect("commit record");
-        assert!(record.p2p_keys.contains(&p2p_key));
-    }
-
-    #[tokio::test]
-    async fn disabled_p2p_publish_does_not_record_ownership() {
-        let temp = TempDir::new().expect("tempdir");
-        let service = Arc::new(test_service(&temp));
-        service.ensure_layout().await.expect("ensure layout");
-        service.initialize_p2p_transport(Arc::new(DisabledP2pTransport));
-
-        let digest = "sha256:disabled-p2p";
-        let file = write_commit_file(&service, digest, b"converted");
-        service
-            .record_hard_commit_object(digest, Some(file.clone()), Some(9), &[])
-            .await
-            .expect("record converted commit");
-        let key = test_conversion_key("sha256:disabled-source");
-        let layer = LayerFile::dense(
-            file,
-            key.layer_uuid(),
-            Some(overlaybd::LayerDescriptor {
-                digest: digest.to_string(),
-                size: 9,
-            }),
-        );
-
-        assert!(!service
-            .publish_converted_layer(&key, &layer)
-            .await
-            .expect("skip disabled P2P publish"));
-        let record = service
-            .metadata_store()
-            .await
-            .expect("metadata store")
-            .get_hard_commit_object(&HardCommitId::new(digest).expect("commit id"))
-            .await
-            .expect("read commit record")
-            .expect("commit record");
-        assert!(record.p2p_keys.is_empty());
-    }
-
-    #[tokio::test]
-    async fn failed_converted_layer_publish_keeps_gc_ownership_record() {
-        let temp = TempDir::new().expect("tempdir");
-        let service = Arc::new(test_service(&temp));
-        service.ensure_layout().await.expect("ensure layout");
-        let transport = Arc::new(MockTransport::default());
-        transport
-            .fail_publish
-            .store(true, std::sync::atomic::Ordering::Relaxed);
-        service.initialize_p2p_transport(transport);
-
-        let digest = "sha256:publish-failure";
-        let file = write_commit_file(&service, digest, b"payload");
-        service
-            .record_hard_commit_object(digest, Some(file.clone()), Some(7), &[])
-            .await
-            .expect("record converted commit");
-        let key = test_conversion_key("sha256:source-failure");
-        let layer = LayerFile::dense(
-            file,
-            key.layer_uuid(),
-            Some(overlaybd::LayerDescriptor {
-                digest: digest.to_string(),
-                size: 7,
-            }),
-        );
-
-        assert!(service.publish_converted_layer(&key, &layer).await.is_err());
-        let record = service
-            .metadata_store()
-            .await
-            .expect("metadata store")
-            .get_hard_commit_object(&HardCommitId::new(digest).expect("commit id"))
-            .await
-            .expect("read commit record")
-            .expect("commit record");
-        assert!(record.p2p_keys.contains(&key.p2p_key()));
-    }
-
-    #[tokio::test]
-    async fn lookup_converted_layer_rehydrates_from_p2p() {
-        let provider_temp = TempDir::new().expect("provider tempdir");
-        let consumer_temp = TempDir::new().expect("consumer tempdir");
-        let provider = Arc::new(test_service(&provider_temp));
-        let consumer = Arc::new(test_service(&consumer_temp));
-        provider.ensure_layout().await.expect("provider layout");
-        consumer.ensure_layout().await.expect("consumer layout");
-        let transport = Arc::new(MockTransport::default());
-        provider.initialize_p2p_transport(transport.clone());
-        consumer.initialize_p2p_transport(transport.clone());
-
-        let key = test_conversion_key("sha256:source-p2p");
-        let provider_path = provider_temp.path().join("provider.commit");
-        write_sealed_layer(&provider_path, key.layer_uuid()).await;
-        let described = FileDigest::describe(&provider_path)
-            .await
-            .expect("describe provider layer");
-        let provider_digest = HardCommitId::new(&described.sha256).expect("provider digest");
-        let mut provider_hold = provider
-            .begin_hard_commit_operation("p2p-provider", None)
-            .expect("provider hold");
-        let stored = provider_hold
-            .store_converted_layer(&key, &provider_path)
-            .await
-            .expect("store provider layer");
-        assert_eq!(stored.uuid, key.layer_uuid());
-
-        let mut hold = consumer
-            .begin_hard_commit_operation("p2p-rehydrate", None)
-            .expect("hold");
-        let layer = hold
-            .lookup_converted_layer(&key)
-            .await
-            .expect("lookup remote layer")
-            .expect("remote layer");
-        let descriptor = layer
-            .descriptor
-            .as_ref()
-            .expect("converted layer descriptor");
-        assert_eq!(descriptor.digest, described.sha256);
-        assert_eq!(descriptor.size, described.size);
-        assert_eq!(layer.uuid, key.layer_uuid());
-        assert!(layer.path.exists());
-        assert_eq!(
-            hold.lookup_converted_layer(&key)
+        for src in ["sha256:src", "sha256:bad-src"] {
+            assert!(hold
+                .lookup_converted_layer(&conv_key(src))
                 .await
-                .expect("lookup rehydrated local layer"),
-            Some(layer)
-        );
-        let record = consumer
-            .metadata_store()
-            .await
-            .expect("consumer metadata store")
-            .get_hard_commit_object(&provider_digest)
-            .await
-            .expect("read consumer record")
-            .expect("consumer commit record");
-        assert!(record.p2p_keys.contains(&key.p2p_key()));
-    }
-
-    #[tokio::test]
-    async fn failed_p2p_fetch_is_attempted_once_per_operation() {
-        let temp = TempDir::new().expect("tempdir");
-        let service = Arc::new(test_service(&temp));
-        service.ensure_layout().await.expect("ensure layout");
-        let transport = Arc::new(MockTransport::default());
-        service.initialize_p2p_transport(transport.clone());
-
-        let key = test_conversion_key("sha256:stale-p2p");
-        let p2p_key = key.p2p_key();
-        let advertised_layer = LayerFile::dense(
-            temp.path().join("missing.commit"),
-            key.layer_uuid(),
-            Some(overlaybd::LayerDescriptor {
-                digest: "sha256:missing-p2p-blob".to_string(),
-                size: 123,
-            }),
-        );
-        transport.descriptors.write().await.insert(
-            p2p_key.clone(),
-            P2pArtifactDescriptor {
-                key: p2p_key,
-                providers: vec![P2pArtifactProvider::Local],
-                backend_locator: Some("missing-mock-blob".to_string()),
-                metadata: serde_json::to_value(ConvertedLayerP2pMetadata::from_local_layer(
-                    &advertised_layer,
-                ))
-                .expect("serialize converted layer metadata"),
-            },
-        );
-
-        let mut first_hold = service
-            .begin_hard_commit_operation("first-p2p-fetch", None)
-            .expect("first hold");
-        for _ in 0..2 {
-            assert!(first_hold
-                .lookup_converted_layer(&key)
-                .await
-                .expect("lookup converted layer")
+                .unwrap()
                 .is_none());
         }
-        assert_eq!(
-            transport
-                .lookup_count
-                .load(std::sync::atomic::Ordering::Relaxed),
-            1
-        );
-        assert_eq!(
-            transport
-                .fetch_count
-                .load(std::sync::atomic::Ordering::Relaxed),
-            1
-        );
-        drop(first_hold);
 
-        let mut second_hold = service
-            .begin_hard_commit_operation("second-p2p-fetch", None)
-            .expect("second hold");
-        assert!(second_hold
-            .lookup_converted_layer(&key)
+        let key = conv_key("sha256:source");
+        let invalid = temp.path().join("wrong.commit");
+        write_sealed_layer(&invalid, conv_key("sha256:other").layer_uuid()).await;
+        let err = hold
+            .store_converted_layer(&key, &invalid)
             .await
-            .expect("retry lookup in new operation")
-            .is_none());
-        assert_eq!(
-            transport
-                .lookup_count
-                .load(std::sync::atomic::Ordering::Relaxed),
-            2
-        );
-        assert_eq!(
-            transport
-                .fetch_count
-                .load(std::sync::atomic::Ordering::Relaxed),
-            2
-        );
+            .unwrap_err();
+        assert!(err.to_string().contains("has UUID"));
+        assert!(hold.lookup_converted_layer(&key).await.unwrap().is_none());
     }
 
     #[tokio::test]
-    async fn import_hard_commit_publishes_facts_and_releases_operation_hold() {
-        let temp = TempDir::new().expect("tempdir");
-        let service = Arc::new(test_service(&temp));
-        let payload = b"trusted descriptor commit";
-        let source = temp.path().join("trusted.commit");
-        std::fs::write(&source, payload).expect("write source");
-        let digest = "sha256:trusted-descriptor";
-
-        let cached = service
-            .import_hard_commit_trusted_descriptor(&source, digest, payload.len() as u64)
-            .await
-            .expect("import trusted hard commit");
-
-        assert_imported_commit_is_collectable(&service, cached, digest, payload).await;
-    }
-
-    #[tokio::test]
-    async fn publish_source_image_config_writes_files_and_records_refs() {
-        let temp = TempDir::new().expect("tempdir");
-        let service = Arc::new(test_service(&temp));
-        let manifest_digest = "sha256:manifest";
-        let repository_scope = Some("repo/app");
-        let commit_file = write_commit_file(&service, "sha256:layer", b"payload");
-        let config = image_config_json(
-            "",
-            json!([{
-                "file": commit_file.display().to_string(),
-                "digest": "sha256:layer",
-                "size": 7
-            }]),
-        );
+    async fn publish_lookup_restart_and_failed_republish_preserve_atomic_state() {
+        let temp = TempDir::new().unwrap();
+        let service = test_service(&temp);
+        let commit_file = write_commit(&service, "sha256:layer", b"payload");
+        let config = cfg_json("", json!([file_lower(&commit_file, "sha256:layer", 7)]));
         let metadata = ImageResolutionMetadata {
-            layers: None,
             base_context: CommandContext {
-                workdir: "/work".to_string(),
+                workdir: "/work".into(),
                 ..Default::default()
             },
-            raw_config: Some(json!({ "architecture": "x86_64" })),
+            ..Default::default()
         };
 
-        let conversion = service
-            .begin_image_conversion(manifest_digest, repository_scope)
+        let published = service
+            .begin_image_conversion("sha256:m", Some("repo/app"))
             .await
-            .expect("begin conversion");
-        let published_path = service
-            .publish_image_config(
-                manifest_digest,
-                repository_scope,
-                &config,
-                Some(&metadata),
-                conversion,
+            .unwrap()
+            .publish(&config, metadata.clone())
+            .await
+            .unwrap();
+        assert_eq!(
+            service
+                .run_maintenance(None, Duration::ZERO)
+                .await
+                .unwrap()
+                .0,
+            0
+        );
+        let filename = published.file_name().unwrap().to_str().unwrap().to_string();
+
+        let missing = commit_index::commit_file(&service.commit_store, "sha256:missing");
+        let conv_bad = service
+            .begin_image_conversion("sha256:m", Some("repo/app"))
+            .await
+            .unwrap();
+        assert!(conv_bad
+            .publish(
+                &cfg_json("", json!([file_lower(&missing, "sha256:missing", 7)])),
+                ImageResolutionMetadata::default(),
             )
             .await
-            .expect("publish source image config");
+            .is_err());
 
-        assert!(published_path.exists());
-        let (_, cached_metadata) = service
-            .lookup_image_config(manifest_digest, repository_scope)
+        for svc in [Arc::clone(&service), test_service(&temp)] {
+            let (_, found_meta) = svc
+                .lookup_image_config("sha256:m", Some("repo/app"))
+                .await
+                .unwrap()
+                .expect("published config must survive failed republish & restart");
+            assert_eq!(found_meta, metadata);
+            assert!(svc.lock_state().commits["sha256-layer"]
+                .config_refs
+                .contains(&filename));
+        }
+        let has_tmp = std::fs::read_dir(&service.config_dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .any(|e| e.file_name().to_string_lossy().ends_with(".tmp"));
+        assert!(!has_tmp);
+
+        // If metadata persist fails after config rename overwrote disk, rollback must
+        // purge both the half-written disk config and the stale in-memory config entry.
+        let commit_v2 = write_commit(&service, "sha256:layer-v2", b"payload2");
+        let meta_path = published.with_extension("metadata.json");
+        std::fs::remove_file(&meta_path).unwrap();
+        std::fs::create_dir(&meta_path).unwrap();
+        let republish_err = service
+            .begin_image_conversion("sha256:m", Some("repo/app"))
             .await
-            .expect("lookup cached config")
-            .expect("source config and metadata should be cached");
-        assert_eq!(cached_metadata, metadata);
-        let mut config_referrers = service
-            .metadata_store()
+            .unwrap()
+            .publish(
+                &cfg_json("", json!([file_lower(&commit_v2, "sha256:layer-v2", 8)])),
+                metadata,
+            )
+            .await;
+        assert!(republish_err.is_err());
+        assert!(!published.exists());
+        assert!(!service.lock_state().configs.contains_key(&filename));
+        assert!(service.lock_state().commits["sha256-layer"]
+            .config_refs
+            .is_empty());
+        std::fs::remove_dir(&meta_path).unwrap();
+        assert!(service
+            .lookup_image_config("sha256:m", Some("repo/app"))
             .await
-            .expect("metadata store")
-            .hard_commit_config_referrer_map()
-            .await
-            .expect("config referrers");
-        assert_eq!(
-            config_referrers
-                .remove(&HardCommitId::new("sha256:layer").expect("hard commit id"))
-                .unwrap_or_default(),
-            vec![ImageCacheConfigId::from_config_path(&published_path).expect("config id")]
-        );
+            .unwrap()
+            .is_none());
     }
 
     #[tokio::test]
@@ -2084,7 +1167,6 @@ mod tests {
             .publish_image_with_tags(
                 &ResolvedBlockImage {
                     layers: Default::default(),
-
                     image_ref: crate::digest::sha256_digest(b"source manifest"),
                     overlaybd_config_path: write_built_image(&temp.path().join("build")).await?,
                     base_context: CommandContext::default(),
@@ -2094,460 +1176,436 @@ mod tests {
             )
             .await?;
 
-        let metadata = service.metadata_store().await?;
+        // The published config points at repository-owned files: it is cached
+        // and survives a restart, but owns no commit-store commits.
         let resolved = resolver.resolve(&digest).await?;
         assert!(resolved
             .overlaybd_config_path
             .starts_with(&service.config_dir));
-        service.rebuild_metadata_from_configs().await?;
-        assert!(metadata.list_hard_commit_objects().await?.is_empty());
+        let published_name = resolved
+            .overlaybd_config_path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap()
+            .to_string();
+        let restarted = Arc::new(ImageCacheService::new(
+            config.image_cache_layout(),
+            None,
+            Duration::ZERO,
+        ));
+        restarted.ensure_initialized().await?;
+        for svc in [&service, &restarted] {
+            let state = svc.lock_state();
+            assert!(state.configs[&published_name].commits.is_empty());
+            assert!(state.commits.is_empty());
+        }
+        assert_eq!(resolver.resolve(&digest).await?, resolved);
 
         // A converted source can have a separate local copy of the same layer.
         let published = overlaybd::config::load_image_config(&resolved.overlaybd_config_path)?;
         let layer = &published.lowers[0];
         let repository_file = PathBuf::from(&layer.file);
         let payload = std::fs::read(&repository_file)?;
-        let local = write_commit_file(&service, &layer.digest, &payload);
-        let source_config = service.config_dir.join("converted-image.json");
-        write_image_config(
-            &source_config,
-            "",
-            json!([{"file": local, "digest": layer.digest, "size": layer.size}]),
-        );
-        service
-            .record_source_config_refs_from_config_path(&source_config)
+        let local = write_commit(&service, &layer.digest, &payload);
+        let source_config = service
+            .begin_image_conversion("sha256:converted", None)
+            .await?
+            .publish(
+                &cfg_json("", json!([file_lower(&local, &layer.digest, layer.size)])),
+                ImageResolutionMetadata::default(),
+            )
             .await?;
-        service.rebuild_metadata_from_configs().await?;
-        let records = metadata.list_hard_commit_objects().await?;
-        assert_eq!(records.len(), 1);
-        assert_eq!(records[0].file.as_ref(), Some(&local));
-        assert_eq!(
-            metadata
-                .plan_capacity_eviction(0, 0, u64::MAX)
-                .await?
-                .total_bytes,
-            layer.size
-        );
 
         // Evicting the source must collect only its local copy, even while the
         // published config continues to refer to the same digest in POSIX.
-        let report = service
-            .run_maintenance(Vec::new(), Some((0, 0)), Duration::ZERO)
+        let (collected, freed_bytes, _) = service
+            .run_maintenance(Some((0, 0)), Duration::ZERO)
             .await?;
-        assert_eq!(report.collected, 1);
-        assert_eq!(report.freed_bytes, layer.size);
+        assert_eq!((collected, freed_bytes), (1, layer.size));
         assert!(!source_config.exists());
         assert!(!local.exists());
         assert_eq!(std::fs::read(&repository_file)?, payload);
         assert!(resolved.overlaybd_config_path.exists());
-        assert!(metadata.list_hard_commit_objects().await?.is_empty());
         Ok(())
     }
 
     #[test]
-    fn overlaybd_layer_location_binds_file_for_cache_local_and_dir_for_remote() {
-        let temp = TempDir::new().expect("tempdir");
+    fn overlaybd_layer_location_respects_local_remote_and_deleting_states() {
+        let temp = TempDir::new().unwrap();
         let service = test_service(&temp);
-        let payload = b"layerbytes";
-        let commit_file = write_commit_file(&service, "sha256:layer", payload);
-        let size = payload.len() as u64;
+        let commit_file = write_commit(&service, "sha256:layer", b"layerbytes");
+        assert!(matches!(
+            service.layer_location("sha256:layer", 10, false),
+            OverlaybdLayerLocation::LocalFile(p) if p == commit_file
+        ));
 
-        // Cache-local layer with a usable cached commit binds to `file=`.
-        match service.overlaybd_layer_location("sha256:layer", size, false) {
-            OverlaybdLayerLocation::LocalFile(path) => assert_eq!(path, commit_file),
-            other => panic!("expected LocalFile, got {other:?}"),
-        }
-
-        // A remote-recoverable layer must use `dir=` even when the commit is
-        // cached, so the local commit stays GC-reclaimable (overlaybd falls back
-        // to the registry) — the GC-safety invariant.
-        match service.overlaybd_layer_location("sha256:layer", size, true) {
-            OverlaybdLayerLocation::CacheDir(path) => assert_eq!(
-                path,
-                commit_index::commit_dir(&service.commit_store, "sha256:layer")
-            ),
-            other => panic!("expected CacheDir for remote layer, got {other:?}"),
-        }
-
-        // Local-only layer without a usable cached commit falls back to `dir=`.
-        match service.overlaybd_layer_location("sha256:absent", size, false) {
-            OverlaybdLayerLocation::CacheDir(_) => {}
-            other => panic!("expected CacheDir for missing commit, got {other:?}"),
-        }
+        service
+            .lock_state()
+            .confirm_commits(&[("sha256-layer".into(), 10)]);
+        service.lock_state().claim_deleting("sha256-layer").unwrap();
+        assert!(matches!(
+            service.layer_location("sha256:layer", 10, false),
+            OverlaybdLayerLocation::CacheDir(_)
+        ));
+        service.lock_state().abort_delete("sha256-layer");
+        assert!(matches!(
+            service.layer_location("sha256:layer", 10, true),
+            OverlaybdLayerLocation::CacheDir(_)
+        ));
+        assert!(matches!(
+            service.layer_location("sha256:absent", 10, false),
+            OverlaybdLayerLocation::CacheDir(_)
+        ));
     }
 
     #[tokio::test]
-    async fn run_gc_collects_free_candidate_and_skips_roots_holds_and_live_refs() {
-        let temp = TempDir::new().expect("tempdir");
-        let service = Arc::new(test_service(&temp));
-        let p2p = Arc::new(MockTransport::default());
-        service.initialize_p2p_transport(p2p.clone());
-        let free_file = write_commit_file(&service, "sha256:free", b"free");
-        let rooted_file = write_commit_file(&service, "sha256:rooted", b"rooted");
-        let held_file = write_commit_file(&service, "sha256:held", b"held");
-        let live_file = write_commit_file(&service, "sha256:live", b"live");
-        service
-            .record_hard_commit_object(
-                "sha256:free",
-                Some(free_file.clone()),
-                Some(4),
-                &["overlaybd-layer/v1/explicit-free".to_string()],
-            )
-            .await
-            .expect("record free object");
-        service
-            .record_hard_commit_object("sha256:rooted", Some(rooted_file.clone()), Some(6), &[])
-            .await
-            .expect("record rooted object");
-        service
-            .record_hard_commit_object("sha256:held", Some(held_file.clone()), Some(4), &[])
-            .await
-            .expect("record held object");
-        service
-            .record_hard_commit_object("sha256:live", Some(live_file.clone()), Some(4), &[])
-            .await
-            .expect("record live object");
-        let source_config = service.config_dir.join("base-image.json");
-        write_image_config(
-            &source_config,
+    async fn gc_preserves_rooted_active_paused_and_rejects_symlink_dir_aliases() {
+        let temp = TempDir::new().unwrap();
+        let service = test_service(&temp);
+
+        let dead = write_commit(&service, "sha256:dead", b"dead!");
+        let shared = write_commit(&service, "sha512-256:shared", b"shared");
+        let rooted_only = write_commit(&service, "sha256:rooted", b"rooted");
+        let active_only = write_commit(&service, "sha256:active", b"active");
+        let paused_only = write_commit(&service, "sha256:paused", b"paused");
+
+        let alias_dir = service.commit_store.join("sha256-alias");
+        std::os::unix::fs::symlink(active_only.parent().unwrap(), &alias_dir).unwrap();
+
+        write_cached_pair(
+            &service.config_dir.join("rooted-image.json"),
             "",
-            json!([{
-                "file": rooted_file.display().to_string(),
-                "digest": "sha256:rooted",
-                "size": 6
-            }]),
-        );
-        service
-            .record_source_config_refs_from_config_path(&source_config)
-            .await
-            .expect("record source config root");
-        let paused_owner =
-            ImageCacheHoldOwner::new("paused", "sandbox-paused").expect("paused owner");
-        service
-            .create_or_replace_hold(paused_owner.clone(), hard_refs(["sha256:held"]))
-            .await
-            .expect("record paused hold");
-
-        let live_owner = ImageCacheHoldOwner::new("runtime", "sandbox-live").expect("live owner");
-        let report = service
-            .run_gc(
-                BTreeMap::from([(
-                    HardCommitId::new("sha256:live").expect("live object"),
-                    vec![live_owner.clone()],
-                )]),
-                true,
-            )
-            .await
-            .expect("run gc");
-
-        assert_eq!(report.collected, 1);
-        assert_eq!(report.freed_bytes, 4);
-        assert!(!free_file.exists());
-        assert_eq!(
-            *p2p.unpublished_keys.read().await,
-            vec!["overlaybd-layer/v1/explicit-free".to_string()]
-        );
-        assert!(held_file.exists());
-        assert!(live_file.exists());
-        assert!(rooted_file.exists());
-
-        let reasons = report
-            .blocked
-            .iter()
-            .map(|blocked| (blocked.digest.as_str().to_string(), blocked.reason.clone()))
-            .collect::<BTreeMap<_, _>>();
-        assert_eq!(
-            reasons.get("sha256:held"),
-            Some(&ImageCacheGcBlockedReason::Held {
-                owners: vec![paused_owner]
-            })
-        );
-        assert_eq!(
-            reasons.get("sha256:live"),
-            Some(&ImageCacheGcBlockedReason::LiveRuntime {
-                owners: vec![live_owner]
-            })
-        );
-        assert_eq!(
-            reasons.get("sha256:rooted"),
-            Some(&ImageCacheGcBlockedReason::RootedByConfig {
-                configs: vec!["base-image.json".to_string()]
-            })
-        );
-    }
-
-    #[tokio::test]
-    async fn run_gc_refuses_p2p_object_without_initialized_transport() {
-        let temp = TempDir::new().expect("tempdir");
-        let service = Arc::new(test_service(&temp));
-        let file = write_commit_file(&service, "sha256:p2p", b"p2p");
-        service
-            .record_hard_commit_object(
-                "sha256:p2p",
-                Some(file.clone()),
-                Some(3),
-                &["overlaybd-layer/v1/p2p".to_string()],
-            )
-            .await
-            .expect("record P2P object");
-
-        let report = service.run_gc(BTreeMap::new(), true).await.expect("run gc");
-
-        assert_eq!(report.collected, 0);
-        assert!(file.exists());
-        assert!(report.blocked.iter().any(|blocked| {
-            blocked.digest.as_str() == "sha256:p2p"
-                && matches!(
-                    &blocked.reason,
-                    ImageCacheGcBlockedReason::DeleteFailed(reason)
-                        if reason.contains("P2P transport is not initialized")
-                )
-        }));
-    }
-
-    #[tokio::test]
-    async fn runtime_config_hold_tracks_only_commit_store_commits() {
-        let temp = TempDir::new().expect("tempdir");
-        let service = Arc::new(test_service(&temp));
-        let leased = write_commit_file(&service, "sha256:leased", b"leased");
-        let outside_file = temp.path().join("elsewhere/foreign.commit");
-        let outside_file_only = temp.path().join("elsewhere/runtime.commit");
-        service
-            .record_hard_commit_object("sha256:leased", Some(leased.clone()), Some(6), &[])
-            .await
-            .expect("record leased object");
-
-        let runtime_config = temp.path().join("runtime/image.json");
-        write_image_config(
-            &runtime_config,
-            "https://registry.example/v2/repo/blobs",
             json!([
-                {
-                    "file": leased.display().to_string(),
-                    "digest": "sha256:leased",
-                    "size": 6
-                },
-                {
-                    "file": outside_file.display().to_string(),
-                    "digest": "sha256:outside",
-                    "size": 7
-                },
-                {
-                    "file": outside_file_only.display().to_string()
-                },
-                {
-                    "dir": "../commits/sha256-remote",
-                    "digest": "sha256:remote",
-                    "size": 9
-                }
+                file_lower(&shared, "sha512-256:shared", 6),
+                file_lower(&rooted_only, "sha256:rooted", 6),
             ]),
         );
 
-        let owner = ImageCacheHoldOwner::new("runtime", "sandbox-running").expect("runtime owner");
-        service
-            .acquire_hold_for_config_paths(owner.clone(), [runtime_config])
-            .await
-            .expect("acquire runtime lease");
+        let links_dir = temp.path().join("links");
+        std::fs::create_dir_all(&links_dir).unwrap();
+        let active_link = links_dir.join("active-link.commit");
+        std::os::unix::fs::symlink(&active_only, &active_link).unwrap();
+        let dangling_link = links_dir.join("dangling.commit");
+        std::os::unix::fs::symlink(
+            commit_index::commit_file(&service.commit_store, "sha256:missing"),
+            &dangling_link,
+        )
+        .unwrap();
 
-        let metadata = service.metadata_store().await.expect("metadata store");
-        assert_eq!(
-            metadata
-                .hard_commit_hold_referrers(&HardCommitId::new("sha256:leased").unwrap())
-                .await
-                .expect("leased referrers"),
-            vec![owner.clone()]
+        let active_cfg = temp.path().join("runtime/active.json");
+        write_cfg(
+            &active_cfg,
+            "https://registry.example/v2/repo/blobs",
+            json!([
+                file_lower(&paused_only, "sha256:paused", 6),
+                file_lower(&shared, "sha512-256:shared", 6),
+                file_lower(&active_link, "sha256:active", 6),
+                { "file": temp.path().join("elsewhere/foreign.commit").display().to_string() },
+                { "dir": "../commits/sha256-remote", "digest": "sha256:remote", "size": 9 },
+            ]),
         );
-        for digest in ["sha256:outside", "sha256:remote"] {
-            assert!(metadata
-                .hard_commit_hold_referrers(&HardCommitId::new(digest).unwrap())
+        let paused_cfg = temp.path().join("runtime/paused.json");
+        write_cfg(
+            &paused_cfg,
+            "",
+            json!([file_lower(&paused_only, "sha256:paused", 6)]),
+        );
+
+        let active_owner = RuntimeImageOwner::Running(1);
+        let paused_owner = RuntimeImageOwner::Paused(SandboxId::new());
+        service
+            .pin(
+                active_owner,
+                RuntimeArtifactSet::from_overlaybd_image_configs(vec![active_cfg]),
+            )
+            .await
+            .unwrap();
+        service
+            .pin(
+                paused_owner,
+                RuntimeArtifactSet::from_overlaybd_image_configs(vec![paused_cfg]),
+            )
+            .await
+            .unwrap();
+
+        for bad_lower in [
+            json!([file_lower(&dangling_link, "sha256:missing", 999_999)]),
+            json!([{ "file": active_only.display().to_string() }]),
+            json!([{ "file": active_only.display().to_string(), "digest": "sha256:active" }]),
+        ] {
+            let bad_path = temp.path().join("runtime/bad.json");
+            write_cfg(&bad_path, "", bad_lower);
+            assert!(service
+                .pin(
+                    RuntimeImageOwner::Running(2),
+                    RuntimeArtifactSet::from_overlaybd_image_configs(vec![bad_path]),
+                )
                 .await
-                .expect("excluded referrers")
-                .is_empty());
+                .is_err());
         }
-
-        let report = service
-            .run_gc(ImageCacheLiveRuntimeRefs::new(), true)
-            .await
-            .expect("run gc");
-
-        assert_eq!(report.collected, 0);
-        assert!(leased.exists());
-        let reasons = report
-            .blocked
-            .iter()
-            .map(|blocked| (blocked.digest.as_str().to_string(), blocked.reason.clone()))
-            .collect::<BTreeMap<_, _>>();
-        assert_eq!(
-            reasons.get("sha256:leased"),
-            Some(&ImageCacheGcBlockedReason::Held {
-                owners: vec![owner]
-            })
-        );
-    }
-
-    #[tokio::test]
-    async fn runtime_config_hold_fails_closed_for_descriptorless_commit_store_file() {
-        let temp = TempDir::new().expect("tempdir");
-        let service = Arc::new(test_service(&temp));
-        let commit_file = write_commit_file(&service, "sha256:missing-descriptor", b"payload");
-        let runtime_config = temp.path().join("runtime/image.json");
-        write_image_config(
-            &runtime_config,
-            "",
-            json!([{
-                "file": commit_file.display().to_string()
-            }]),
-        );
-
-        let owner = ImageCacheHoldOwner::new("runtime", "sandbox-running").expect("runtime owner");
-        let err = service
-            .acquire_hold_for_config_paths(owner, [runtime_config])
-            .await
-            .expect_err("commit-store local file without digest must fail closed");
-
-        assert!(
-            format!("{err:#}").contains("commit-store file but no digest"),
-            "unexpected error: {err:#}"
-        );
-    }
-
-    #[tokio::test]
-    async fn runtime_config_hold_fails_closed_for_sizeless_commit_store_file() {
-        let temp = TempDir::new().expect("tempdir");
-        let service = Arc::new(test_service(&temp));
-        let commit_file = write_commit_file(&service, "sha256:missing-size", b"payload");
-        let runtime_config = temp.path().join("runtime/image.json");
-        write_image_config(
-            &runtime_config,
-            "",
-            json!([{
-                "file": commit_file.display().to_string(),
-                "digest": "sha256:missing-size"
-            }]),
-        );
-
-        let owner = ImageCacheHoldOwner::new("runtime", "sandbox-running").expect("runtime owner");
-        let err = service
-            .acquire_hold_for_config_paths(owner, [runtime_config])
-            .await
-            .expect_err("commit-store local file without size must fail closed");
-
-        assert!(
-            format!("{err:#}").contains("commit-store file but no size"),
-            "unexpected error: {err:#}"
-        );
-    }
-
-    #[tokio::test]
-    async fn cleanup_stale_runtime_holds_clears_only_runtime_namespaces() {
-        let temp = TempDir::new().expect("tempdir");
-        let service = Arc::new(test_service(&temp));
-        let file = write_commit_file(&service, "sha256:held", b"held");
-        service
-            .record_hard_commit_object("sha256:held", Some(file.clone()), Some(4), &[])
-            .await
-            .expect("record fact");
-
-        let runtime_owner =
-            ImageCacheHoldOwner::new("runtime", "sandbox-1").expect("runtime owner");
-        let paused_owner =
-            ImageCacheHoldOwner::new("paused", "sandbox-paused").expect("paused owner");
-        let operation_owner =
-            ImageCacheHoldOwner::new("operation", "oci-conversion/1").expect("operation owner");
-        let config = service.config_dir.join("base-image.json");
-        write_image_config(
-            &config,
-            "",
-            json!([{
-                "file": file.display().to_string(),
-                "digest": "sha256:held",
-                "size": 4
-            }]),
-        );
-        service
-            .record_source_config_refs_from_config_path(&config)
-            .await
-            .expect("source config root");
-        for owner in [&runtime_owner, &paused_owner, &operation_owner] {
-            service
-                .create_or_replace_hold(owner.clone(), hard_refs(["sha256:held"]))
-                .await
-                .expect("runtime hold");
-        }
-
-        let released = service
-            .cleanup_stale_runtime_holds()
-            .await
-            .expect("cleanup stale holds");
-        assert_eq!(released, 2);
-
-        // Runtime/operation leases gone; the source config root
-        // and the paused hold (durable across restart) survive.
-        let digest = HardCommitId::new("sha256:held").expect("hard commit");
-        let metadata = service.metadata_store().await.expect("metadata store");
-        let mut config_referrers = metadata
-            .hard_commit_config_referrer_map()
-            .await
-            .expect("config refs");
-        assert_eq!(
-            config_referrers
-                .remove(&HardCommitId::new("sha256:held").expect("hard commit id"))
-                .unwrap_or_default(),
-            vec![ImageCacheConfigId::from_config_path(&config).expect("config id")]
-        );
-        assert_eq!(
-            metadata
-                .hard_commit_hold_referrers(&digest)
-                .await
-                .expect("hold referrers"),
-            vec![paused_owner]
-        );
-
-        let report = service
-            .run_gc(ImageCacheLiveRuntimeRefs::new(), true)
-            .await
-            .expect("run gc");
-        assert_eq!(report.collected, 0);
-        assert!(file.exists());
-    }
-
-    #[tokio::test]
-    async fn maintenance_sweeps_stale_indexes() {
-        let temp = TempDir::new().expect("tempdir");
-        let service = Arc::new(test_service(&temp));
-        write_commit_file(&service, "sha256:live", b"live");
-        write_test_index(&service, "sha256:src-live", "sha256:live").await;
-        write_test_index(&service, "sha256:src-dead", "sha256:dead").await;
-
-        let removed = service
-            .reclaim_stale_indexes()
-            .await
-            .expect("reclaim stale indexes");
-
-        assert_eq!(removed, 1);
         assert!(service
-            .index_dir
-            .join(commit_index::digest_slug("sha256:src-live"))
-            .exists());
-        assert!(!service
-            .index_dir
-            .join(commit_index::digest_slug("sha256:src-dead"))
-            .exists());
+            .lock_state()
+            .plan_capacity_eviction(100, 0, u64::MAX)
+            .is_empty());
+
+        service
+            .lock_state()
+            .confirm_commits(&[("sha256-alias".into(), 6)]);
+        let (c1, f1, _) = service.run_maintenance(None, Duration::ZERO).await.unwrap();
+        assert_eq!((c1, f1), (1, 5));
+        assert!(!dead.exists() && std::fs::File::open(&active_only).is_ok());
+        assert!(shared.exists() && rooted_only.exists() && paused_only.exists());
+        std::fs::remove_file(&alias_dir).unwrap();
+        service.lock_state().complete_delete("sha256-alias");
+
+        let (c2, _, _) = service
+            .run_maintenance(Some((0, 0)), Duration::ZERO)
+            .await
+            .unwrap();
+        assert_eq!(c2, 1);
+        assert!(!rooted_only.exists() && shared.exists());
+
+        service.unpin(active_owner);
+        service.unpin(paused_owner);
+        let (c3, _, _) = service.run_maintenance(None, Duration::ZERO).await.unwrap();
+        assert_eq!(c3, 3);
+        assert!(!shared.exists() && !active_only.exists() && !paused_only.exists());
     }
 
     #[tokio::test]
-    async fn evict_source_configs_over_capacity_removes_unrooted_config() {
-        let temp = TempDir::new().expect("tempdir");
-        let service = Arc::new(test_service(&temp));
-        let config_path = service.config_dir.join("base-image.json");
-        write_config(&config_path);
+    async fn startup_purges_corrupt_configs_and_fails_closed_on_io_errors() {
+        let temp = TempDir::new().unwrap();
+        let service = test_service(&temp);
+        let orphan_commit = write_commit(&service, "sha256:orphan", b"0123456789");
 
-        // High/low watermark 0 selects every config; eviction un-roots it by
-        // removing the source config file so the hard-commit GC can reclaim it.
-        service
-            .evict_source_configs_over_capacity(0, 0, Duration::from_secs(0))
+        let sidecarless_path = service
+            .config_dir
+            .join(ImageCacheService::source_image_filename("sha256:no-meta", None).unwrap());
+        write_cfg(
+            &sidecarless_path,
+            "https://registry.example/v2/repo/blobs",
+            json!([{ "digest": "sha256:remote", "size": 123 }]),
+        );
+        let bad_path = service
+            .config_dir
+            .join(ImageCacheService::source_image_filename("sha256:bad", None).unwrap());
+        let bad_meta = bad_path.with_extension("metadata.json");
+        std::fs::write(&bad_path, [0xff, 0xfe]).unwrap();
+        std::fs::write(&bad_meta, b"{}").unwrap();
+        let orphan_meta = service.config_dir.join("orphan-image.metadata.json");
+        std::fs::write(&orphan_meta, b"{}").unwrap();
+        let leftover_tmp = service.config_dir.join("stale.tmp");
+        std::fs::write(&leftover_tmp, b"tmp").unwrap();
+
+        let good_path = service
+            .config_dir
+            .join(ImageCacheService::source_image_filename("sha256:good", None).unwrap());
+        let good_meta = good_path.with_extension("metadata.json");
+        write_cfg(
+            &good_path,
+            "https://registry.example/v2/repo/blobs",
+            json!([{ "digest": "sha256:remote", "size": 123 }]),
+        );
+        std::fs::create_dir(&good_meta).unwrap();
+        assert!(service
+            .lookup_image_config("sha256:good", None)
             .await
-            .expect("eviction");
-        assert!(!config_path.exists());
+            .is_err());
+        assert!(good_path.exists());
+
+        std::fs::remove_dir(&good_meta).unwrap();
+        std::fs::write(
+            &good_meta,
+            serde_json::to_vec(&ImageResolutionMetadata::default()).unwrap(),
+        )
+        .unwrap();
+
+        assert!(service
+            .lookup_image_config("sha256:good", None)
+            .await
+            .unwrap()
+            .is_some());
+        for miss in ["sha256:no-meta", "sha256:bad"] {
+            assert!(service
+                .lookup_image_config(miss, None)
+                .await
+                .unwrap()
+                .is_none());
+        }
+        assert!(!sidecarless_path.exists() && !bad_path.exists() && !bad_meta.exists());
+        assert!(!orphan_meta.exists() && !leftover_tmp.exists());
+
+        let (collected, _, _) = service.run_maintenance(None, Duration::ZERO).await.unwrap();
+        assert_eq!(collected, 1);
+        assert!(!orphan_commit.exists());
+    }
+
+    #[tokio::test]
+    async fn maintenance_evicts_capacity_configs_and_sweeps_stale_indexes() {
+        let temp = TempDir::new().unwrap();
+        let service = test_service(&temp);
+        let commit = write_commit(&service, "sha256:hard", b"hard-commit");
+        let local_cfg = service.config_dir.join("base-image.json");
+        let remote_cfg = service.config_dir.join("remote-image.json");
+        write_cached_pair(
+            &local_cfg,
+            "",
+            json!([{ "file": "../commits/sha256-hard/overlaybd.commit", "digest": "sha256:hard", "size": 11 }]),
+        );
+        write_cached_pair(
+            &remote_cfg,
+            "https://registry.example/v2/repo/blobs",
+            json!([{ "digest": "sha256:remote", "size": 123 }]),
+        );
+
+        let _live_idx_commit = write_commit(&service, "sha256:idx-live", b"live");
+        write_test_index(&service, "sha256:src-live", "sha256:idx-live").await;
+        write_test_index(&service, "sha256:src-dead", "sha256:idx-dead").await;
+        let tmp_idx = service.index_dir.join("sha256-src-inflight/.tmp12345");
+        std::fs::create_dir_all(tmp_idx.parent().unwrap()).unwrap();
+        std::fs::write(&tmp_idx, b"").unwrap();
+        service.ensure_initialized().await.unwrap();
+        let _idx_pin =
+            ImageCacheState::try_pin(&service.state, &["sha256-idx-live".into()]).unwrap();
+
+        // A read error other than "missing" fails the lookup and keeps the cached config.
+        let parked = service.commit_store.with_file_name("commits.parked");
+        std::fs::rename(&service.commit_store, &parked).unwrap();
+        std::os::unix::fs::symlink("commits", &service.commit_store).unwrap();
+        assert!(service.lookup_image_config("base", None).await.is_err());
+        std::fs::remove_file(&service.commit_store).unwrap();
+        std::fs::rename(&parked, &service.commit_store).unwrap();
+        assert!(local_cfg.exists() && service.lock_state().configs.contains_key("base-image.json"));
+
+        let (collected, _, _) = service
+            .run_maintenance(Some((0, 0)), Duration::ZERO)
+            .await
+            .unwrap();
+        assert!(!local_cfg.exists() && !commit.exists() && remote_cfg.exists());
+        assert_eq!(collected, 1);
+        assert!(service.index_dir.join("sha256-src-live").exists());
+        assert!(!service.index_dir.join("sha256-src-dead").exists());
+        assert!(tmp_idx.exists());
+    }
+
+    #[tokio::test]
+    async fn conversion_reuse_deleting_gate_notify_wakeup_and_reader_isolation() {
+        let temp = TempDir::new().unwrap();
+        let service = test_service(&temp);
+
+        let key = conv_key("sha256:det-src");
+        let staged = temp.path().join("det.commit");
+        write_sealed_layer(&staged, key.layer_uuid()).await;
+        let described = FileDigest::describe(&staged).await.unwrap();
+        let slug = commit_index::digest_slug(&described.sha256);
+
+        let mut hold1 = service
+            .begin_image_conversion("sha256:m1", None)
+            .await
+            .unwrap();
+        let seeded = hold1.store_converted_layer(&key, &staged).await.unwrap();
+        assert_eq!(
+            service
+                .run_maintenance(None, Duration::ZERO)
+                .await
+                .unwrap()
+                .0,
+            0
+        );
+
+        let mut hold2 = service
+            .begin_image_conversion("sha256:m2", None)
+            .await
+            .unwrap();
+        let reused_lookup = hold2
+            .lookup_converted_layer(&key)
+            .await
+            .unwrap()
+            .expect("indexed commit must hit");
+        drop(hold1);
+        assert_eq!(
+            service
+                .run_maintenance(None, Duration::ZERO)
+                .await
+                .unwrap()
+                .0,
+            0
+        );
+        assert!(std::fs::File::open(&reused_lookup.path).is_ok());
+
+        let mut hold3 = service
+            .begin_image_conversion("sha256:m3", None)
+            .await
+            .unwrap();
+        let reused_store = hold3.store_converted_layer(&key, &staged).await.unwrap();
+        drop(hold2);
+        assert_eq!(
+            service
+                .run_maintenance(None, Duration::ZERO)
+                .await
+                .unwrap()
+                .0,
+            0
+        );
+        assert!(std::fs::File::open(&reused_store.path).is_ok());
+        drop(hold3);
+
+        // GC claims Deleting first: lookup misses immediately, OwnedNotified created under lock
+        // never loses a pre-poll broadcast, and concurrent store waits then rebuilds cleanly.
+        assert_eq!(
+            service.lock_state().claim_deleting(&slug),
+            Some(Some(described.size))
+        );
+        let mut reader = service
+            .begin_image_conversion("sha256:reader", None)
+            .await
+            .unwrap();
+        assert!(reader.lookup_converted_layer(&key).await.unwrap().is_none());
+
+        let pre_poll_waiter =
+            ImageCacheState::try_pin(&service.state, std::slice::from_ref(&slug)).unwrap_err();
+        let (svc, k, stg) = (Arc::clone(&service), key.clone(), staged.clone());
+        let writer = tokio::spawn(async move {
+            let mut h = svc
+                .begin_image_conversion("sha256:writer", None)
+                .await
+                .unwrap();
+            let layer = h.store_converted_layer(&k, &stg).await.unwrap();
+            (layer, h)
+        });
+        tokio::task::yield_now().await;
+        assert!(!writer.is_finished());
+
+        tokio::fs::remove_file(&seeded.path).await.unwrap();
+        let _ = tokio::fs::remove_dir(seeded.path.parent().unwrap()).await;
+        service.lock_state().complete_delete(&slug);
+
+        tokio::time::timeout(Duration::from_secs(1), pre_poll_waiter)
+            .await
+            .expect("OwnedNotified created under state lock must not miss notify_waiters");
+        let (rebuilt, writer_hold) = writer.await.unwrap();
+        assert!(std::fs::File::open(&rebuilt.path).is_ok());
+        drop(writer_hold);
+
+        // Failed lookup on a missing commit with stale index must neither inflate confirmed
+        // capacity nor remove a concurrent writer's shared entry.
+        tokio::fs::remove_file(&rebuilt.path).await.unwrap();
+        service.lock_state().claim_deleting(&slug).unwrap();
+        service.lock_state().complete_delete(&slug);
+
+        let writer_pin =
+            ImageCacheState::try_pin(&service.state, std::slice::from_ref(&slug)).unwrap();
+        assert!(reader.lookup_converted_layer(&key).await.unwrap().is_none());
+        assert_eq!(
+            service
+                .lock_state()
+                .commits
+                .values()
+                .filter(|e| e.size.is_some())
+                .count(),
+            0
+        );
+        assert_eq!(service.lock_state().commits[&slug].pins, 1);
+        drop(writer_pin);
     }
 }

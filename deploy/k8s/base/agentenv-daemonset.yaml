@@ -49,6 +49,12 @@ spec:
                   key: AENV_API_KEY
             - name: AENV_CONFIG_PATH
               value: /workspace/config/agentenv.toml
+            - name: AENV_HOME_PATH
+              value: /workspace/env
+            - name: AENV_DEPS_PATH
+              value: /opt/aenv/deps
+            - name: DOCKER_CONFIG
+              value: /etc/agentenv/docker
             - name: AENV_DATABASE_URL
               valueFrom:
                 secretKeyRef:
@@ -165,6 +171,9 @@ spec:
               readOnly: true
             - name: host-dev
               mountPath: /dev
+            - name: registry-auth
+              mountPath: /etc/agentenv/docker
+              readOnly: true
       volumes:
         - name: workspace
           hostPath:
@@ -177,3 +186,10 @@ spec:
           hostPath:
             path: /dev
             type: Directory
+        - name: registry-auth
+          secret:
+            secretName: agentenv-registry-auth
+            optional: true
+            items:
+              - key: config.json
+                path: config.json

@@ -140,7 +140,7 @@ General config notes:
 - `scheduler.redis_addr` selects Redis-backed sandbox binding storage when set; when empty, the scheduler uses the in-memory binding store. It accepts either `host:port` or a Redis URL such as `redis://[:password@]host:6379/db`.
 - `--query-only` starts a read-only scheduler that supports only `LookupNode`; it requires `scheduler.redis_addr` and does not need node discovery config.
 - `scheduler.artifact_store_capacity` controls how many distinct P2P artifact keys the in-memory artifact index keeps before LRU eviction; defaults to `1000000`.
-- `scheduler.artifact_lookup_node_limit` controls how many node IDs a P2P artifact lookup returns; values `<= 0` return all matching nodes.
+- `scheduler.artifact_lookup_node_limit` caps the number of eligible peers returned by a P2P artifact lookup after node filtering; values `<= 0` return all matching peers.
 - `SCHEDULER_BINDING_TTL=<duration>` overrides `scheduler.binding_ttl` from the environment.
 - `SCHEDULER_REDIS_ADDR=<addr>` overrides `scheduler.redis_addr` from the environment.
 - `SCHEDULER_ARTIFACT_STORE_CAPACITY=<count>` overrides `scheduler.artifact_store_capacity` from the environment.
@@ -150,8 +150,8 @@ General config notes:
 
 `scheduler.leader_election` enables Kubernetes Lease-based leader election (#259). Off by default; with it off, the scheduler behaves exactly as a single-writer process.
 
-- With it on, N replicas compete for a `coordination.k8s.io/Lease`. Exactly one leader schedules and processes heartbeats; standbys stay liveness-healthy and reject everything but health checks with `Unavailable` — the gate is leader-only, matching the leader-only endpoints (see the read gap below).
-- Readiness probes should target the leader-specific health service `scheduler.v1.Scheduler/leader` (`grpc_health_probe -service=scheduler.v1.Scheduler/leader`) so Service endpoints contain only the leader. Liveness keeps probing the overall health status.
+- With it on, N replicas compete for a `coordination.k8s.io/Lease`. Exactly one leader schedules and processes heartbeats; only that replica opens the scheduler gRPC listener. A connection routed to a standby during Service endpoint propagation is refused, so clients can reconnect.
+- Readiness probes should target the leader-specific health service `scheduler.v1.Scheduler/leader` (`grpc_health_probe -service=scheduler.v1.Scheduler/leader`) so Service endpoints contain only the leader. All replicas serve HTTP `GET /livez` on the metrics port (default 9101), including while waiting for the lease; with Kubernetes discovery, `/livez` returns `503` when discovery is stale.
 - Traffic rules: node heartbeats → scheduler Service (leader only); gateway writes (`Schedule`, `RecordAssignment`) → same Service; gateway reads (`LookupNode`) → same Service, answered by the leader.
 - On failover, the new leader pulls each node's admin `/nodes` snapshot (sync-node-snapshots) instead of waiting for the next heartbeat; pulls authenticate with the `X-API-Key` header set from `SCHEDULER_NODE_ADMIN_API_KEY` — pass it via env/Secret (the HA overlay mounts the shared `agentenv-auth` Secret), not via config files.
 - `redis_addr` is optional but recommended: without it, failover loses routing for pre-failover sandboxes (documented degraded mode). Under election the binding TTL is floored to `lease_duration + 90s` so bindings outlive the failover budget.
@@ -185,7 +185,7 @@ If this ever becomes observable in practice, the tracked follow-up is a store-le
 
 The strategy interface receives `RichNode` values that carry the node identity (ID + endpoint) together with a `SchedulingSnapshot`: the sandbox counts, CPU, and memory counters from the node's latest heartbeat `NodeSnapshot`. It leaves out disk metrics and other report fields. Current built-in strategies ignore the snapshot, but custom strategy implementations can use it for load-aware decisions.
 
-Requests with no sandbox affinity bypass this pipeline: when `ScheduleRequest.sandbox_agnostic` is true (the gateway sets it when selecting a node for `/snapshots/...` operations served from the shared snapshot repository), the scheduler returns a uniformly random active (non-lingering) node directly, skipping resource filters and the placement strategy.
+Requests with no sandbox affinity bypass this pipeline: when `ScheduleRequest.sandbox_agnostic` is true (the gateway sets it for `/snapshots/...` operations and for shared-catalog template, volume, and image APIs), the scheduler returns a uniformly random active (non-lingering) node directly, skipping resource filters and the placement strategy.
 
 ### Sandbox creation label affinity
 
@@ -256,7 +256,7 @@ Example:
 }
 ```
 
-When all nodes are filtered out, the scheduler returns `Unavailable` to the caller.
+When all nodes are filtered out, sandbox placement and build allocation requests fail with `Unavailable`; shared-catalog requests stay available on any active node.
 
 ## Gateway configuration
 
@@ -526,7 +526,7 @@ Kubernetes endpoint address handling:
 Operational notes:
 
 - The scheduler uses in-cluster Kubernetes config and watches EndpointSlices plus Pods for service discovery.
-- With Kubernetes discovery, the overall gRPC health service reports `SERVING` only after every enabled informer has completed a successful list or watch open within the last three minutes. Watches use a 60-second server-side timeout and health is evaluated every 30 seconds, so a quiet cluster stays healthy while a wedged informer turns the overall status `NOT_SERVING`. Existing liveness probes can therefore restart a scheduler whose process is alive but whose discovery is stale; a prolonged Kubernetes apiserver outage has the same effect. The leader-specific readiness service is unchanged.
+- With Kubernetes discovery, the overall gRPC health service reports `SERVING` and HTTP `GET /livez` returns `200` only after every enabled informer has completed a successful list or watch open within the last three minutes. Watches use a 60-second server-side timeout and health is evaluated every 30 seconds, so a quiet cluster stays healthy while a wedged informer turns the overall gRPC status `NOT_SERVING` and `GET /livez` returns `503`. The Kubernetes liveness probe (`GET /livez` on the metrics port) can therefore restart a scheduler whose process is alive but whose discovery is stale; a prolonged Kubernetes apiserver outage has the same effect. The leader-specific readiness service is unchanged.
 - Only serving, non-terminating DaemonSet Pods are schedulable. Use `no_schedule_pod_selector` for drain/no-new-work labels and `ignore_pod_selector` for Pods that should be completely hidden from discovery.
 - For the default `memory` binding store, `scheduler` should stay single-replica because sandbox bindings are process-local.
 - For high availability, run one primary scheduler with `scheduler.redis_addr` set and multiple query-only scheduler replicas started with `--query-only` against the same Redis. Point gateways at the primary with `gateway.scheduler_addr` and at the query-only service with `gateway.query_only_scheduler_addr`. The primary writes sandbox bindings to Redis while query-only replicas continue to serve data-plane `LookupNode` during primary restarts or upgrades. This HA mode is intentionally data-plane only: requests that proxy to existing sandboxes can keep routing, but control-plane operations that need the primary scheduler, such as creating new sandboxes, scheduling, assignment writes, node listing, node detail resolution, and P2P scheduler APIs, still fail while the primary scheduler is unavailable. Artifact store state is still in-memory and is not covered by this HA mode.

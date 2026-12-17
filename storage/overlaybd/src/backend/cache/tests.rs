@@ -1063,6 +1063,234 @@ async fn test_startup_pack_dispatches_when_background_file_slots_saturated() {
 }
 
 #[tokio::test]
+async fn test_stale_startup_pack_handle_drop_does_not_cancel_newer_task() {
+    let tmp = tempdir().unwrap();
+    let mut options = test_options(tmp.path());
+    options.block_size = 4096;
+    let backend = FileCacheBackend::with_options(options).await.unwrap();
+
+    // First submission reaches a terminal phase while handle1 stays alive.
+    let first_src = Arc::new(ControlledSource::new(vec![0u8; 16], 16));
+    let handle1 = backend
+        .submit_startup_pack(crate::backend::cache::StartupPackSubmission {
+            task_key: "shared-pack-key".to_string(),
+            pack_source: first_src,
+            pack_size: 16,
+            index_sha256: "0".repeat(64),
+            mem_virtual_size: 1 << 20,
+            layers: vec![],
+            timeout: Duration::from_secs(10),
+        })
+        .unwrap();
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(2), handle1.wait_terminal())
+            .await
+            .expect("first startup pack must reach terminal"),
+        crate::backend::cache::StartupPackPhase::Failed
+    );
+
+    // A second submission with the same key starts a fresh live task.
+    let second_src = Arc::new(ControlledSource::new(vec![0u8; 128], 64));
+    second_src.gate_block(0);
+    let handle2 = backend
+        .submit_startup_pack(crate::backend::cache::StartupPackSubmission {
+            task_key: "shared-pack-key".to_string(),
+            pack_source: second_src.clone(),
+            pack_size: 128,
+            index_sha256: "0".repeat(64),
+            mem_virtual_size: 1 << 20,
+            layers: vec![],
+            timeout: Duration::from_secs(10),
+        })
+        .unwrap();
+    second_src.wait_calls(0, 1).await;
+
+    // Dropping the stale handle from task 1 must NOT cancel or deregister task 2.
+    drop(handle1);
+    assert_eq!(
+        handle2.phase(),
+        crate::backend::cache::StartupPackPhase::Running,
+        "stale handle drop must not cancel or evict a newer live task"
+    );
+    assert!(handle2.stats().is_some());
+
+    second_src.release_block(0);
+    let final_phase = tokio::time::timeout(Duration::from_secs(2), handle2.wait_terminal())
+        .await
+        .expect("second startup pack must finish after gate release");
+    assert_eq!(
+        final_phase,
+        crate::backend::cache::StartupPackPhase::Failed,
+        "second task should fail on magic probe rather than being Canceled by stale handle1"
+    );
+    backend.shutdown_bk_downloads().await;
+}
+
+#[tokio::test]
+async fn test_shutdown_drains_inflight_startup_pack_without_deadlock() {
+    let tmp = tempdir().unwrap();
+    let mut options = test_options(tmp.path());
+    options.block_size = 4096;
+    let backend = FileCacheBackend::with_options(options).await.unwrap();
+
+    let pack_src = Arc::new(ControlledSource::new(vec![0u8; 64], 64));
+    pack_src.gate_block(0);
+    let handle = backend
+        .submit_startup_pack(crate::backend::cache::StartupPackSubmission {
+            task_key: "shutdown-inflight-startup".to_string(),
+            pack_source: pack_src.clone(),
+            pack_size: 64,
+            index_sha256: "0".repeat(64),
+            mem_virtual_size: 1 << 20,
+            layers: vec![],
+            timeout: Duration::from_secs(30),
+        })
+        .unwrap();
+    pack_src.wait_calls(0, 1).await;
+
+    // Shutdown aborts the in-flight JoinSet startup future while its read is blocked;
+    // the RAII guard must transition the task to Canceled and unwind cleanly so
+    // neither shutdown nor existing handles hang.
+    tokio::time::timeout(Duration::from_secs(2), backend.shutdown_bk_downloads())
+        .await
+        .expect("shutdown must not deadlock when an in-flight startup pack is aborted");
+    assert_eq!(
+        handle.phase(),
+        crate::backend::cache::StartupPackPhase::Canceled,
+        "aborted in-flight startup pack must transition to Canceled"
+    );
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(2), handle.wait_terminal())
+            .await
+            .expect("handle.wait_terminal must not hang after shutdown abort"),
+        crate::backend::cache::StartupPackPhase::Canceled
+    );
+}
+
+#[tokio::test]
+async fn test_startup_pack_panic_marks_failed_and_allows_fresh_submission() {
+    let tmp = tempdir().unwrap();
+    let mut options = test_options(tmp.path());
+    options.block_size = 4096;
+    let backend = FileCacheBackend::with_options(options).await.unwrap();
+
+    let pack_src = Arc::new(ControlledSource::new(vec![0u8; 64], 64));
+    pack_src.panic_next_read();
+    let panicked_handle = backend
+        .submit_startup_pack(crate::backend::cache::StartupPackSubmission {
+            task_key: "panic-startup-pack".to_string(),
+            pack_source: pack_src.clone(),
+            pack_size: 64,
+            index_sha256: "0".repeat(64),
+            mem_virtual_size: 1 << 20,
+            layers: vec![],
+            timeout: Duration::from_secs(30),
+        })
+        .unwrap();
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(2), panicked_handle.wait_terminal())
+            .await
+            .expect("panicked startup pack must transition to terminal phase"),
+        crate::backend::cache::StartupPackPhase::Failed
+    );
+
+    // A new submission for the same key while the scheduler is still open must
+    // spawn a fresh task instead of re-attaching to the dead panicked run.
+    let retry_src = Arc::new(ControlledSource::new(vec![0u8; 64], 64));
+    let retry_handle = backend
+        .submit_startup_pack(crate::backend::cache::StartupPackSubmission {
+            task_key: "panic-startup-pack".to_string(),
+            pack_source: retry_src.clone(),
+            pack_size: 64,
+            index_sha256: "0".repeat(64),
+            mem_virtual_size: 1 << 20,
+            layers: vec![],
+            timeout: Duration::from_secs(30),
+        })
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(2), retry_src.wait_calls(0, 1))
+        .await
+        .expect("fresh submission after panic must be dispatched");
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(2), retry_handle.wait_terminal())
+            .await
+            .expect("retry startup pack must complete"),
+        crate::backend::cache::StartupPackPhase::Failed
+    );
+
+    tokio::time::timeout(Duration::from_secs(2), backend.shutdown_bk_downloads())
+        .await
+        .expect("shutdown must drain cleanly after a startup pack task panics");
+}
+
+#[tokio::test]
+async fn test_stop_cancels_queued_startup_packs_for_waiting_handles() {
+    let tmp = tempdir().unwrap();
+    let mut options = test_options(tmp.path());
+    options.block_size = 4096;
+    let backend = FileCacheBackend::with_options(options).await.unwrap();
+
+    // Saturate both startup pack slots so the 3rd submission stays Queued.
+    let src1 = Arc::new(ControlledSource::new(vec![0u8; 64], 64));
+    let src2 = Arc::new(ControlledSource::new(vec![0u8; 64], 64));
+    let src3 = Arc::new(ControlledSource::new(vec![0u8; 64], 64));
+    src1.gate_block(0);
+    src2.gate_block(0);
+
+    let make_sub =
+        |key: &str, src: Arc<ControlledSource>| crate::backend::cache::StartupPackSubmission {
+            task_key: key.to_string(),
+            pack_source: src,
+            pack_size: 64,
+            index_sha256: "0".repeat(64),
+            mem_virtual_size: 1 << 20,
+            layers: vec![],
+            timeout: Duration::from_secs(30),
+        };
+
+    let h1 = backend
+        .submit_startup_pack(make_sub("stop-slot-1", src1.clone()))
+        .unwrap();
+    let h2 = backend
+        .submit_startup_pack(make_sub("stop-slot-2", src2.clone()))
+        .unwrap();
+    src1.wait_calls(0, 1).await;
+    src2.wait_calls(0, 1).await;
+
+    let queued = backend
+        .submit_startup_pack(make_sub("stop-queued-3", src3.clone()))
+        .unwrap();
+    assert_eq!(
+        queued.phase(),
+        crate::backend::cache::StartupPackPhase::Queued
+    );
+
+    // Dropping the backend invokes stop() (production path outside test shutdown);
+    // queued and running handles must all reach Canceled without hanging.
+    drop(backend);
+
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(2), queued.wait_terminal())
+            .await
+            .expect("queued startup pack must transition to Canceled on stop()"),
+        crate::backend::cache::StartupPackPhase::Canceled
+    );
+    assert_eq!(src3.calls(0), 0, "queued task must not run after stop()");
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(2), h1.wait_terminal())
+            .await
+            .expect("running startup pack 1 must transition to Canceled on stop()"),
+        crate::backend::cache::StartupPackPhase::Canceled
+    );
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(2), h2.wait_terminal())
+            .await
+            .expect("running startup pack 2 must transition to Canceled on stop()"),
+        crate::backend::cache::StartupPackPhase::Canceled
+    );
+}
+
+#[tokio::test]
 async fn test_dropping_backend_clone_does_not_stop_background_downloads() {
     let tmp = tempdir().expect("create tempdir");
     let mut options = test_options(tmp.path());
@@ -3702,4 +3930,433 @@ async fn test_concurrent_uncached_reads_fetch_source_once() {
         1,
         "concurrent readers must share one source fetch"
     );
+}
+
+/// Fill a small cache backend with a pinned open entry so subsequent reads of
+/// other files bypass cache admission and exercise `pread_from_source_dedup`.
+async fn open_saturated_cache_backend(root: &Path) -> (FileCacheBackend, Arc<CachedFile>) {
+    let mut opt = test_options(root);
+    opt.capacity_bytes = 4 * 4096;
+    opt.block_size = 4096;
+    let backend = FileCacheBackend::with_options(opt).await.expect("backend");
+
+    let filler_payload = uniform_char_random_data(4 * 4096, 0x1eaf);
+    let filler_src = Arc::new(MockSource::new(filler_payload, Duration::ZERO));
+    let filler = backend
+        .open_file("filler", filler_src)
+        .await
+        .expect("open filler");
+    let _ = filler.read_at(0, 4 * 4096).await.expect("fill pool");
+    (backend, filler)
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn test_uncached_read_dedup_recovers_after_creator_cancelled_on_transient_error() {
+    let tmp = tempdir().expect("create tempdir");
+    let (backend, _filler) = open_saturated_cache_backend(tmp.path()).await;
+
+    let payload = uniform_char_random_data(4096, 0xca11);
+    let src = Arc::new(ControlledSource::new(payload.clone(), 4096));
+    src.gate_block(0);
+    src.fail_block(0, 1);
+    let file = backend
+        .open_file("dedup-cancel-err", src.clone())
+        .await
+        .expect("open");
+
+    let r1 = {
+        let file = file.clone();
+        tokio::spawn(async move { file.read_at(0, 4096).await })
+    };
+    src.wait_calls(0, 1).await;
+
+    let r2 = {
+        let file = file.clone();
+        tokio::spawn(async move { file.read_at(0, 4096).await })
+    };
+    // Let r2 join the in-flight fanout created by r1.
+    for _ in 0..8 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(src.calls(0), 1, "r2 must join r1's in-flight source fetch");
+
+    // Cancel the elected creator while the waiter is still awaiting the fetch.
+    r1.abort();
+    let _ = r1.await;
+
+    // Complete the first attempt with a transient error; r2 drives it and fails.
+    src.release_block(0);
+    let err = r2
+        .await
+        .expect("r2 task")
+        .expect_err("r2 must observe the transient error");
+    assert_err_contains(&err, "forced source failure");
+
+    // A subsequent read must start a fresh round instead of replaying the stale
+    // error from a leaked miss_fanouts entry.
+    src.release_block(0);
+    let got = file
+        .read_at(0, 4096)
+        .await
+        .expect("retry after cancelled creator must succeed");
+    assert_eq!(got.as_ref(), payload.as_slice());
+    assert_eq!(src.calls(0), 2, "subsequent read must issue a fresh fetch");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn test_uncached_read_dedup_clears_entry_after_creator_cancelled_on_success() {
+    let tmp = tempdir().expect("create tempdir");
+    let (backend, _filler) = open_saturated_cache_backend(tmp.path()).await;
+
+    let payload = uniform_char_random_data(4096, 0xca12);
+    let src = Arc::new(ControlledSource::new(payload.clone(), 4096));
+    src.gate_block(0);
+    let file = backend
+        .open_file("dedup-cancel-ok", src.clone())
+        .await
+        .expect("open");
+
+    let r1 = {
+        let file = file.clone();
+        tokio::spawn(async move { file.read_at(0, 4096).await })
+    };
+    src.wait_calls(0, 1).await;
+
+    let r2 = {
+        let file = file.clone();
+        tokio::spawn(async move { file.read_at(0, 4096).await })
+    };
+    for _ in 0..8 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(src.calls(0), 1, "r2 must join r1's in-flight source fetch");
+
+    // Cancel the creator; r2 still finishes the shared fetch cleanly, and a
+    // third reader arriving while r2 is waiting still joins the in-flight round.
+    r1.abort();
+    let _ = r1.await;
+
+    let r3 = {
+        let file = file.clone();
+        tokio::spawn(async move { file.read_at(0, 4096).await })
+    };
+    for _ in 0..8 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(
+        src.calls(0),
+        1,
+        "r3 must still share the in-flight fetch while r2 is waiting"
+    );
+
+    src.release_block(0);
+    let got2 = r2
+        .await
+        .expect("r2 task")
+        .expect("waiter must succeed after creator cancellation");
+    let got3 = r3
+        .await
+        .expect("r3 task")
+        .expect("late waiter must share the completed fetch");
+    assert_eq!(got2.as_ref(), payload.as_slice());
+    assert_eq!(got3.as_ref(), payload.as_slice());
+
+    let entry = backend
+        .get_cache_entry(&super::cache_key_digest("dedup-cancel-ok"))
+        .expect("cache entry");
+    assert!(
+        entry.miss_fanouts.lock().inflight.is_empty(),
+        "completed fanout must be removed from miss_fanouts"
+    );
+
+    // The completed fanout entry must have been unregistered rather than
+    // pinning the returned Bytes in miss_fanouts indefinitely.
+    src.release_block(0);
+    let got_again = file
+        .read_at(0, 4096)
+        .await
+        .expect("subsequent uncached read");
+    assert_eq!(got_again.as_ref(), payload.as_slice());
+    assert_eq!(
+        src.calls(0),
+        2,
+        "completed fanout must be unregistered so later reads start a fresh round"
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn test_uncached_read_dedup_cancels_and_cleans_up_when_all_waiters_aborted() {
+    let tmp = tempdir().expect("create tempdir");
+    let (backend, _filler) = open_saturated_cache_backend(tmp.path()).await;
+
+    let payload = uniform_char_random_data(4096, 0xca13);
+    let src = Arc::new(ControlledSource::new(payload.clone(), 4096));
+    src.gate_block(0);
+    let file = backend
+        .open_file("dedup-all-aborted", src.clone())
+        .await
+        .expect("open");
+
+    let r1 = {
+        let file = file.clone();
+        tokio::spawn(async move { file.read_at(0, 4096).await })
+    };
+    src.wait_calls(0, 1).await;
+
+    // Abort the sole reader before the source responds.
+    r1.abort();
+    let _ = r1.await;
+
+    let entry = backend
+        .get_cache_entry(&super::cache_key_digest("dedup-all-aborted"))
+        .expect("cache entry");
+    assert!(
+        entry.miss_fanouts.lock().inflight.is_empty(),
+        "fanout must be removed as soon as its last waiter drops"
+    );
+
+    // With no remaining waiters, the in-flight fanout must be removed and
+    // dropped so a later read starts a fresh round rather than reusing the
+    // abandoned future.
+    src.release_block(0);
+    let got = file
+        .read_at(0, 4096)
+        .await
+        .expect("read after sole reader abort must succeed");
+    assert_eq!(got.as_ref(), payload.as_slice());
+    assert_eq!(
+        src.calls(0),
+        2,
+        "abandoned fetch must be cancelled when the last waiter drops"
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn test_uncached_read_dedup_recovers_after_source_panic() {
+    let tmp = tempdir().expect("create tempdir");
+    let (backend, _filler) = open_saturated_cache_backend(tmp.path()).await;
+
+    let payload = uniform_char_random_data(4096, 0xca14);
+    let src = Arc::new(ControlledSource::new(payload.clone(), 4096));
+    src.panic_next_read();
+    let file = backend
+        .open_file("dedup-panic", src.clone())
+        .await
+        .expect("open");
+
+    let r1 = {
+        let file = file.clone();
+        tokio::spawn(async move { file.read_at(0, 4096).await })
+    };
+    let join_err = r1.await.expect_err("first read must panic");
+    assert!(join_err.is_panic());
+
+    // A later read must start a fresh round instead of hitting the panicked
+    // Shared future.
+    let got = file
+        .read_at(0, 4096)
+        .await
+        .expect("read after source panic must recover");
+    assert_eq!(got.as_ref(), payload.as_slice());
+    assert_eq!(src.calls(0), 2);
+}
+
+#[tokio::test]
+async fn test_checksum_disabled_creates_no_crc_and_preserves_legacy_behavior() {
+    use std::os::unix::fs::FileExt;
+
+    let tmp = tempdir().expect("create tempdir");
+    let mut opt = test_options(tmp.path());
+    opt.capacity_bytes = 2 * 1024 * 1024;
+    opt.block_size = 256 * 1024;
+    assert!(!opt.checksum);
+
+    let backend = FileCacheBackend::with_options(opt).await.expect("backend");
+    let payload = uniform_char_random_data(256 * 1024, 0x1234);
+    let src = Arc::new(MockSource::new(payload.clone(), Duration::ZERO));
+    let file = backend
+        .open_file("no-crc", src.clone())
+        .await
+        .expect("open");
+
+    let got = file.read_at(0, 4096).await.expect("initial read");
+    assert_eq!(got.as_ref(), &payload[..4096]);
+    assert_eq!(src.read_calls(), 1);
+
+    let entry = backend
+        .get_cache_entry(&super::cache_key_digest("no-crc"))
+        .expect("entry");
+    assert!(!entry.paths.crc_path.exists());
+
+    // Zeroing 16 KiB in data is not verified when checksum=false.
+    entry
+        .data_file
+        .write_all_at(&vec![0u8; 16 * 1024], 98_304)
+        .expect("corrupt data");
+    let after = file.read_at(98_304, 4096).await.expect("read");
+    assert_eq!(after.as_ref(), &vec![0u8; 4096][..]);
+    assert_eq!(src.read_calls(), 1);
+}
+
+#[tokio::test]
+async fn test_checksum_enabled_detects_16k_zero_hole_and_self_heals_from_source() {
+    use std::os::unix::fs::FileExt;
+
+    let tmp = tempdir().expect("create tempdir");
+    let mut opt = test_options(tmp.path());
+    opt.capacity_bytes = 2 * 1024 * 1024;
+    opt.block_size = 256 * 1024;
+    opt.checksum = true;
+
+    let backend = FileCacheBackend::with_options(opt).await.expect("backend");
+    let payload = uniform_char_random_data(256 * 1024, 0x5678);
+    let src = Arc::new(MockSource::new(payload.clone(), Duration::ZERO));
+    let file = backend
+        .open_file("crc-heal", src.clone())
+        .await
+        .expect("open");
+
+    let got = file.read_at(0, 4096).await.expect("initial read");
+    assert_eq!(got.as_ref(), &payload[..4096]);
+    assert_eq!(src.read_calls(), 1);
+
+    let entry = backend
+        .get_cache_entry(&super::cache_key_digest("crc-heal"))
+        .expect("entry");
+    assert!(entry.paths.crc_path.exists());
+
+    // Corrupt 16 KiB at offset 98_304 (same pattern as macOS mmap dirty-page loss).
+    entry
+        .data_file
+        .write_all_at(&vec![0u8; 16 * 1024], 98_304)
+        .expect("corrupt 16k hole");
+
+    // Reading an untouched subblock still hits cache without refetching source.
+    // Keep `got` alive across the first corrupted read to prove we never
+    // self-deadlock when a caller still holds an earlier zero-copy Bytes.
+    let healthy = file.read_at(0, 4096).await.expect("read healthy subblock");
+    assert_eq!(healthy.as_ref(), &payload[..4096]);
+    assert_eq!(src.read_calls(), 1);
+
+    // While `got`/`healthy` hold read permits, reading the corrupted subblock
+    // serves clean data directly from source without deadlocking.
+    let fallback = file
+        .read_at(98_304, 4096)
+        .await
+        .expect("read corrupted subblock while holding earlier slice");
+    assert_eq!(fallback.as_ref(), &payload[98_304..102_400]);
+    assert_eq!(src.read_calls(), 2);
+
+    // Drop earlier zero-copy slices so repair can take try_write() and heal in-place.
+    drop(got);
+    drop(healthy);
+    drop(fallback);
+
+    let repaired = file
+        .read_at(98_304, 4096)
+        .await
+        .expect("read corrupted subblock for in-place repair");
+    assert_eq!(repaired.as_ref(), &payload[98_304..102_400]);
+    assert_eq!(src.read_calls(), 3);
+    drop(repaired);
+
+    // Subsequent read hits the repaired cache without another source fetch.
+    let cached_again = file
+        .read_at(98_304, 4096)
+        .await
+        .expect("read repaired cache");
+    assert_eq!(cached_again.as_ref(), &payload[98_304..102_400]);
+    assert_eq!(src.read_calls(), 3);
+
+    // Capacity accounting must not double-count the repaired block.
+    assert_eq!(backend.stats().bytes_used, 256 * 1024);
+}
+
+#[tokio::test]
+async fn test_checksum_enabled_cache_only_errors_on_corrupted_block() {
+    use std::os::unix::fs::FileExt;
+
+    let tmp = tempdir().expect("create tempdir");
+    let mut opt = test_options(tmp.path());
+    opt.capacity_bytes = 2 * 1024 * 1024;
+    opt.block_size = 256 * 1024;
+    opt.checksum = true;
+
+    let backend = FileCacheBackend::with_options(opt).await.expect("backend");
+    let payload = uniform_char_random_data(256 * 1024, 0x9abc);
+    let src = Arc::new(MockSource::new(payload.clone(), Duration::ZERO));
+    let file = backend
+        .open_file("crc-cache-only", src.clone())
+        .await
+        .expect("open");
+
+    let _ = file.read_at(0, 4096).await.expect("fill");
+    let entry = backend
+        .get_cache_entry(&super::cache_key_digest("crc-cache-only"))
+        .expect("entry");
+    entry
+        .data_file
+        .write_all_at(&vec![0u8; 16 * 1024], 98_304)
+        .expect("corrupt");
+
+    let err = file
+        .read_at_with_flags(98_304, 4096, super::RW_V2_CACHE_ONLY)
+        .await
+        .expect_err("cache-only read must fail on checksum mismatch");
+    assert!(
+        err.to_string().contains("checksum mismatch"),
+        "unexpected error: {err:#}"
+    );
+}
+
+#[tokio::test]
+async fn test_checksum_pwrite_partial_without_source_rejects_corrupted_block() {
+    use std::os::unix::fs::FileExt;
+
+    let tmp = tempdir().expect("create tempdir");
+    let mut opt = test_options(tmp.path());
+    opt.capacity_bytes = 2 * 1024 * 1024;
+    opt.block_size = 256 * 1024;
+    opt.checksum = true;
+
+    let backend = FileCacheBackend::with_options(opt).await.expect("backend");
+    let payload = uniform_char_random_data(256 * 1024, 0xdef0);
+    let src = Arc::new(MockSource::new(payload.clone(), Duration::ZERO));
+    let file = backend
+        .open_file("crc-pwrite-no-src", src)
+        .await
+        .expect("open");
+
+    let _ = file.read_at(0, 4096).await.expect("fill block 0");
+    file.set_source(None);
+
+    let entry = backend
+        .get_cache_entry(&super::cache_key_digest("crc-pwrite-no-src"))
+        .expect("entry");
+    entry
+        .data_file
+        .write_all_at(&vec![0u8; 16 * 1024], 98_304)
+        .expect("corrupt 16k hole");
+
+    // Partial write on a corrupted block without a source must fail instead of
+    // silently zero-filling untouched bytes and recording fresh checksums.
+    let err = file
+        .write_at(0, &vec![0xaa; 4096])
+        .await
+        .expect_err("partial write on corrupted block without source must fail");
+    assert_err_contains(
+        &err,
+        "cannot partially overwrite corrupted cached block 0 without source",
+    );
+
+    // Full-block overwrite replaces the entire valid range and succeeds.
+    let replacement = uniform_char_random_data(256 * 1024, 0x1357);
+    assert_eq!(
+        file.write_at(0, &replacement)
+            .await
+            .expect("full-block overwrite should succeed"),
+        replacement.len()
+    );
+    let got = file.read_at(0, replacement.len()).await.expect("read back");
+    assert_eq!(got.as_ref(), replacement.as_slice());
 }

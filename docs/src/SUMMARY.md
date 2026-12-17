@@ -83,6 +83,7 @@
 # Developer Internals
 
 - [System Architecture](./internals/architecture.md)
+- [Read-only QCOW2 Layers](./internals/qcow2-layers.md)
 - [Sandbox Network Architecture](./internals/networking.md)
 - [Sandbox Internals and Testing](./internals/sandbox-testing.md)
 - [Template Builder and Testing](./internals/template-builder-testing.md)

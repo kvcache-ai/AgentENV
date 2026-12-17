@@ -138,8 +138,27 @@ impl StartupPackTask {
         )
     }
 
-    fn is_canceled(&self) -> bool {
+    pub(crate) fn is_canceled(&self) -> bool {
         self.canceled.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn mark_canceled(&self) {
+        self.set_phase(StartupPackPhase::Canceled);
+    }
+
+    /// Transition to `phase` only if the task has not already reached a
+    /// terminal phase.
+    pub(crate) fn mark_terminal_if_unfinished(&self, phase: StartupPackPhase) {
+        let mut current = self.phase.lock().unwrap();
+        if matches!(
+            *current,
+            StartupPackPhase::Done | StartupPackPhase::Failed | StartupPackPhase::Canceled
+        ) {
+            return;
+        }
+        *current = phase;
+        drop(current);
+        self.phase_notify.notify_waiters();
     }
 
     /// Mark the task failed when its queue+download deadline has passed.
@@ -155,15 +174,46 @@ impl StartupPackTask {
         false
     }
 
-    /// Add one holder (a shared device attaching to the same manifest).
+    /// Add one holder for an already-held task (used when cloning a handle).
     pub(crate) fn retain(&self) {
-        self.holders.fetch_add(1, Ordering::AcqRel);
+        let prev = self.holders.fetch_add(1, Ordering::AcqRel);
+        debug_assert!(
+            prev > 0,
+            "cannot retain a startup pack task with zero holders"
+        );
     }
 
-    /// Drop one holder. Returns true when this was the last holder and the
-    /// task was not terminal (the caller cancels and deregisters it).
+    /// Attach a new caller to an active task. Returns `false` if the task is
+    /// terminal, canceled, or its last holder has already released it, so the
+    /// caller should spawn a fresh task instead of attaching to a dying one.
+    pub(crate) fn try_retain(&self) -> bool {
+        let mut current = self.holders.load(Ordering::Acquire);
+        loop {
+            if current == 0 || self.is_canceled() || self.is_terminal() {
+                return false;
+            }
+            match self.holders.compare_exchange_weak(
+                current,
+                current + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => {
+                    if self.is_canceled() || self.is_terminal() {
+                        self.holders.fetch_sub(1, Ordering::AcqRel);
+                        return false;
+                    }
+                    return true;
+                }
+                Err(actual) => current = actual,
+            }
+        }
+    }
+
+    /// Drop one holder. Returns `true` when this was the last holder
+    /// (`holders` reached zero).
     pub(crate) fn release(&self) -> bool {
-        self.holders.fetch_sub(1, Ordering::AcqRel) == 1 && !self.is_terminal()
+        self.holders.fetch_sub(1, Ordering::AcqRel) == 1
     }
 
     pub(crate) fn cancel(&self) {
@@ -204,6 +254,7 @@ async fn execute(
     task: &Arc<StartupPackTask>,
     scheduler: &super::bk_download::BkDownloadScheduler,
 ) -> Result<()> {
+    ensure!(!task.is_canceled(), "manifest prefetch canceled");
     task.set_phase(StartupPackPhase::Running);
 
     // Probe the magic first: legacy (v1/v2) or corrupt startup objects are
@@ -653,6 +704,113 @@ mod tests {
             0,
             "v4-listed pages must be served from the prefetched cache"
         );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn try_retain_rejects_dying_and_terminal_tasks() {
+        let make_task = || {
+            StartupPackTask::new(StartupPackSubmission {
+                task_key: "retain-race".to_string(),
+                pack_source: Arc::new(VecFile {
+                    data: vec![0u8; 16],
+                }),
+                pack_size: 16,
+                index_sha256: "0".repeat(64),
+                mem_virtual_size: 1 << 20,
+                layers: vec![],
+                timeout: Duration::from_secs(30),
+            })
+        };
+
+        // Once the last holder releases (holders 1 -> 0), try_retain must fail
+        // even before cancel() sets the canceled flag.
+        let dying = make_task();
+        assert!(dying.try_retain());
+        assert!(!dying.release());
+        assert!(dying.release());
+        assert!(
+            !dying.try_retain(),
+            "a task whose last holder released must not be resurrected"
+        );
+        assert_eq!(dying.holders.load(Ordering::Acquire), 0);
+
+        // Terminal tasks must also reject try_retain without changing holders.
+        let done = make_task();
+        done.set_phase(StartupPackPhase::Done);
+        assert!(!done.try_retain());
+        assert_eq!(done.holders.load(Ordering::Acquire), 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn dropping_one_shared_handle_preserves_peer_phase_and_stats() {
+        let dir = tempfile::tempdir().unwrap();
+        let pages: Vec<(u32, u8)> = (0..16u32).map(|page| (page, page as u8)).collect();
+        let layer_path = make_lsmt_layer(&dir, "mem-shared", &pages).await;
+        let layer_bytes = std::fs::read(&layer_path).unwrap();
+        let layer_size = layer_bytes.len() as u64;
+
+        let backend = crate::backend::cache::FileCacheBackend::with_options(
+            crate::backend::cache::FileCacheBackendOptions {
+                cache_dir: dir.path().join("shared-handle-cache"),
+                capacity_bytes: 64 << 20,
+                block_size: OBJECT_BLOCK_BYTES,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("backend");
+        let layer_source = Arc::new(CountingVecFile::new(layer_bytes));
+        let layer_file = backend
+            .open_file_with_source_size("shared-layer", layer_source.clone(), layer_size)
+            .await
+            .expect("open layer");
+
+        let manifest = crate::startup_manifest::StartupManifest {
+            mem_virtual_size: 1 << 30,
+            prefix_pages: vec![0, 4096],
+            ranges: vec![],
+        };
+        let manifest_bytes = crate::startup_manifest::encode_manifest(&manifest).unwrap();
+        let index_sha256 = {
+            use sha2::Digest as _;
+            let digest = sha2::Sha256::digest(&manifest_bytes);
+            let mut out = String::with_capacity(64);
+            for byte in digest {
+                use std::fmt::Write as _;
+                let _ = write!(out, "{byte:02x}");
+            }
+            out
+        };
+        let submission = StartupPackSubmission {
+            task_key: "shared-done-key".to_string(),
+            pack_source: Arc::new(VecFile {
+                data: manifest_bytes.clone(),
+            }),
+            pack_size: manifest_bytes.len() as u64,
+            index_sha256,
+            mem_virtual_size: 1 << 30,
+            layers: vec![StartupPackLayer {
+                digest: "sha256:mem-shared".to_string(),
+                size: layer_size,
+                file: layer_file,
+                source: layer_source,
+            }],
+            timeout: Duration::from_secs(30),
+        };
+
+        let handle1 = backend.submit_startup_pack(submission).expect("submit");
+        let handle2 = handle1.clone();
+        assert_eq!(handle1.wait_terminal().await, StartupPackPhase::Done);
+        let expected_stats = handle1.stats().expect("stats before peer drop");
+        assert!(expected_stats.oss_bytes > 0);
+
+        drop(handle1);
+        assert_eq!(
+            handle2.phase(),
+            StartupPackPhase::Done,
+            "dropping a peer handle must not turn the remaining handle's phase into Failed"
+        );
+        assert_eq!(handle2.stats(), Some(expected_stats));
     }
 
     /// VecFile with a read counter.

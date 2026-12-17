@@ -1,5 +1,5 @@
 [firecracker.kvm]
-version = "1.15.1-patch-v2"
+version = "1.15.1-patch-v3"
 url = "https://github.com/kvcache-ai/firecracker/releases/download/v{version}/firecracker-{version}-{arch}.tgz"
 
 [firecracker.pvm]
@@ -15,11 +15,11 @@ version = "6.12.33-pvm"
 url = "https://github.com/kvcache-ai/linux/releases/download/pvm-kernel-6.12.33/vmlinux-guest-6.12.33-pvm"
 
 [tools]
-version = "0.1.1"
+version = "0.1.2"
 url = "ghcr.io/kvcache-ai/agentenv-tools:{version}"
 
 [overlaybd]
-version = "v1.0.18-aenv.1"
+version = "v1.0.18-aenv.2"
 package_url = "https://github.com/kvcache-ai/overlaybd/releases/download/static-{version}/overlaybd-tools-{version}-linux-{arch}.tar.gz"
 
 [regclient]
@@ -56,6 +56,7 @@ curl = { default = "curl" }
 "iptables-save" = { default = "iptables" }
 jq = { default = "jq" }
 "mkfs.ext4" = { default = "e2fsprogs" }
+prlimit = { default = "util-linux" }
 "resize2fs" = { default = "e2fsprogs" }
 sudo = { default = "sudo" }
 umoci = { default = "umoci" }

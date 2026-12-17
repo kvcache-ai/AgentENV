@@ -2,6 +2,9 @@ package main
 
 import (
 	"context"
+	"net/http"
+	"net/http/httptest"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -9,6 +12,8 @@ import (
 	"agentenv/services/shared/config"
 
 	"go.uber.org/zap"
+	"google.golang.org/grpc/health"
+	"google.golang.org/grpc/health/grpc_health_v1"
 )
 
 func TestDiscoveryRetryMarksUnhealthyBeforeConstruction(t *testing.T) {
@@ -33,5 +38,42 @@ func TestDiscoveryRetryMarksUnhealthyBeforeConstruction(t *testing.T) {
 	}
 	if statuses[0] {
 		t.Fatal("constructor failure initially reported discovery as healthy")
+	}
+}
+
+func TestDiscoveryHealthCallbackUpdatesGRPCHealthAndLivez(t *testing.T) {
+	hs := health.NewServer()
+	hs.SetServingStatus("", grpc_health_v1.HealthCheckResponse_SERVING)
+	var discoveryLive atomic.Bool
+	discoveryLive.Store(true)
+	report := newDiscoveryHealthCallback(hs, &discoveryLive)
+	h := newMetricsHandler(context.Background(), discoveryLive.Load)
+
+	report(false)
+	resp, err := hs.Check(context.Background(), &grpc_health_v1.HealthCheckRequest{})
+	if err != nil {
+		t.Fatalf("health check failed: %v", err)
+	}
+	if resp.GetStatus() != grpc_health_v1.HealthCheckResponse_NOT_SERVING {
+		t.Fatalf("gRPC health after stale discovery = %v; want NOT_SERVING", resp.GetStatus())
+	}
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/livez", nil))
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("GET /livez after stale discovery = %d; want %d", rec.Code, http.StatusServiceUnavailable)
+	}
+
+	report(true)
+	resp, err = hs.Check(context.Background(), &grpc_health_v1.HealthCheckRequest{})
+	if err != nil {
+		t.Fatalf("health check failed: %v", err)
+	}
+	if resp.GetStatus() != grpc_health_v1.HealthCheckResponse_SERVING {
+		t.Fatalf("gRPC health after fresh discovery = %v; want SERVING", resp.GetStatus())
+	}
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/livez", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /livez after fresh discovery = %d; want %d", rec.Code, http.StatusOK)
 	}
 }

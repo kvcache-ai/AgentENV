@@ -3,6 +3,7 @@ use std::io::{Read, Seek, SeekFrom};
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::{bail, Context, Result};
 use firecracker_client::models::drive::IoEngine;
@@ -15,15 +16,17 @@ use firecracker_client::models::{
     SnapshotCreateParams, SnapshotLoadParams, Vm,
 };
 use hyper::Method;
+use nix::sys::resource::{getrlimit, Resource};
 use nix::sys::signal::{kill, Signal};
 use nix::unistd::Pid;
 use serde_json::value::RawValue;
 use tokio::process::{Child, Command};
+use tokio::sync::OnceCell;
 use tokio::time::{self, Duration, Instant};
 use tracing::{debug, trace, warn};
 
-use super::mmds::MmdsMetadata;
 use super::socket::UnixSocketClient;
+use crate::sandbox::GuestMetadata;
 
 /// Maximum size (in bytes) of the MMDS data store. The Firecracker default is
 /// 51200 (50 KiB); we raise it to 1 MiB to accommodate raw image configs
@@ -31,12 +34,37 @@ use super::socket::UnixSocketClient;
 const MMDS_SIZE_LIMIT: usize = 1_048_576;
 const HTTP_API_MAX_PAYLOAD_SIZE: usize = MMDS_SIZE_LIMIT;
 
+// Firecracker preallocates its FD table up to the soft limit. Match the jailer default.
+const FIRECRACKER_RLIMIT_NOFILE: libc::rlim_t = 2048;
+static PRLIMIT_BINARY: OnceCell<PathBuf> = OnceCell::const_new();
+
+/// Outcome of `PUT /vm/dirty-memory-ranges/clear`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum ClearDirtyMemoryOutcome {
+    /// Firecracker accepted the request and cleared KVM dirty tracking.
+    Cleared,
+    /// Host Firecracker binary does not expose the CLEAR endpoint; zero dirty
+    /// records were modified and callers may safely degrade to cumulative mode.
+    Unsupported,
+}
+
+fn is_unsupported_clear_response(status: hyper::StatusCode, body: &str) -> bool {
+    matches!(
+        status,
+        hyper::StatusCode::NOT_FOUND
+            | hyper::StatusCode::METHOD_NOT_ALLOWED
+            | hyper::StatusCode::NOT_IMPLEMENTED
+    ) || (status == hyper::StatusCode::BAD_REQUEST
+        && body.contains("Invalid request method and/or path"))
+}
+
 pub(crate) struct FirecrackerInstance {
     client: UnixSocketClient,
     work_dir: PathBuf,
     socket_path: PathBuf,
     stderr_path: Option<PathBuf>,
     process: Option<Child>,
+    paused: AtomicBool,
 }
 
 impl FirecrackerInstance {
@@ -48,7 +76,25 @@ impl FirecrackerInstance {
             socket_path,
             stderr_path: None,
             process: None,
+            paused: AtomicBool::new(false),
         }
+    }
+
+    pub(super) fn is_paused(&self) -> bool {
+        self.paused.load(Ordering::Acquire)
+    }
+
+    /// Send `SIGKILL` to an already-paused Firecracker process and remove its
+    /// API socket, keeping `Child` in place for background reaping.
+    pub(super) fn start_kill_paused(&mut self) -> Result<()> {
+        self.paused.store(false, Ordering::Release);
+        if let Some(child) = self.process.as_mut() {
+            child.start_kill().context("kill paused Firecracker")?;
+            if self.socket_path.exists() {
+                let _ = fs::remove_file(&self.socket_path);
+            }
+        }
+        Ok(())
     }
 
     pub fn pid(&self) -> Result<Pid> {
@@ -77,11 +123,19 @@ impl FirecrackerInstance {
         }
 
         let firecracker_binary = fs::canonicalize(firecracker_binary)
-            .unwrap_or_else(|_| firecracker_binary.to_path_buf());
+            .with_context(|| format!("resolve Firecracker {}", firecracker_binary.display()))?;
+        let prlimit = PRLIMIT_BINARY
+            .get_or_try_init(|| async { which::which("prlimit") })
+            .await
+            .context("locate prlimit (util-linux)")?;
+        let (_, hard_limit) =
+            getrlimit(Resource::RLIMIT_NOFILE).context("read RLIMIT_NOFILE for Firecracker")?;
+        let nofile_limit = hard_limit.min(FIRECRACKER_RLIMIT_NOFILE);
         trace!(
             binary = %firecracker_binary.display(),
             socket_path = %self.socket_path.display(),
             netns = ?netns,
+            nofile_limit,
             "spawning firecracker process"
         );
 
@@ -96,10 +150,15 @@ impl FirecrackerInstance {
             })
             .transpose()?;
 
-        let mut cmd = Command::new(&firecracker_binary);
+        // prlimit changes only the child and execs Firecracker in place. A pre_exec
+        // hook would force Rust to fall back from posix_spawn to fork.
+        let mut cmd = Command::new(prlimit);
         cmd.process_group(0);
 
-        cmd.arg("--api-sock")
+        cmd.arg(format!("--nofile={nofile_limit}:{nofile_limit}"))
+            .arg("--")
+            .arg(&firecracker_binary)
+            .arg("--api-sock")
             .arg(&self.socket_path)
             .arg("--mmds-size-limit")
             .arg(MMDS_SIZE_LIMIT.to_string())
@@ -129,7 +188,7 @@ impl FirecrackerInstance {
             Ok(())
         })
         .await
-        .context("failed to spawn firecracker")?;
+        .context("failed to spawn firecracker via prlimit")?;
         trace!("firecracker process spawned");
 
         // Set oom_score_adj to maximum (1000) so the firecracker process is
@@ -221,6 +280,7 @@ impl FirecrackerInstance {
     #[tracing::instrument(skip(self))]
     pub async fn stop(&mut self, timeout: Duration) {
         let stopping = storage_util::abort_on_drop((), "Firecracker stop was cancelled");
+        self.paused.store(false, Ordering::Release);
         debug!(
             timeout_ms = timeout.as_millis(),
             "stopping firecracker process"
@@ -260,6 +320,7 @@ impl FirecrackerInstance {
     }
 
     pub(super) fn take_process(&mut self) -> Option<tokio::process::Child> {
+        self.paused.store(false, Ordering::Release);
         self.process.take()
     }
 
@@ -421,7 +482,7 @@ impl FirecrackerInstance {
     }
 
     /// Creates or replaces the Firecracker MMDS data store.
-    pub async fn set_mmds(&self, metadata: &MmdsMetadata) -> Result<()> {
+    pub async fn set_mmds(&self, metadata: &GuestMetadata) -> Result<()> {
         let payload_size = serde_json::to_vec(metadata)
             .context("Failed to serialize MMDS metadata for size validation")?
             .len();
@@ -458,6 +519,7 @@ impl FirecrackerInstance {
 
     /// Starts the microVM.
     pub async fn start(&self) -> Result<()> {
+        self.paused.store(false, Ordering::Release);
         let action = InstanceActionInfo::new(ActionType::InstanceStart);
         self.client
             .request_no_content(Method::PUT, "/actions", Some(&action))
@@ -476,6 +538,7 @@ impl FirecrackerInstance {
 
     /// Resumes the microVM.
     pub async fn resume(&self) -> Result<()> {
+        self.paused.store(false, Ordering::Release);
         let body = Vm::new(VmState::Resumed);
         self.client
             .request_no_content(Method::PATCH, "/vm", Some(&body))
@@ -494,16 +557,55 @@ impl FirecrackerInstance {
         self.client
             .request_no_content(Method::PUT, "/snapshot/create", Some(&params))
             .await
-            .context("Failed to create state-only snapshot")
+            .context("Failed to create state-only snapshot")?;
+        // The snapshot drains in-flight guest I/O, so a stop may skip waiting for exit.
+        self.paused.store(true, Ordering::Release);
+        Ok(())
     }
 
     /// Returns Firecracker's dirty memory ranges for direct memory snapshot packaging.
     #[tracing::instrument(skip(self))]
-    pub async fn get_dirty_memory_ranges(&self) -> Result<DirtyMemoryRanges> {
-        self.client
+    pub async fn get_dirty_memory_ranges(
+        &self,
+    ) -> Result<crate::sandbox::memory_snapshot::DirtyMemoryRanges> {
+        let ranges = self
+            .client
             .request::<(), DirtyMemoryRanges>(Method::GET, "/vm/dirty-memory-ranges", None)
             .await
-            .context("Failed to get dirty memory ranges")
+            .context("Failed to get dirty memory ranges")?;
+        dirty_memory_ranges_from_api(ranges)
+    }
+
+    /// Clears Firecracker's committed dirty memory records while paused.
+    ///
+    /// Call only after the caller has durably retained a complete memory baseline.
+    /// Returns [`ClearDirtyMemoryOutcome::Unsupported`] when the host Firecracker
+    /// binary does not expose the endpoint (zero dirty records touched). Any other
+    /// failure may have partially cleared KVM dirty logs and must be treated as
+    /// terminal by the caller.
+    #[tracing::instrument(skip(self))]
+    pub(super) async fn clear_dirty_memory_ranges(&self) -> Result<ClearDirtyMemoryOutcome> {
+        let (status, body) = self
+            .client
+            .request_no_content_status(
+                Method::PUT,
+                "/vm/dirty-memory-ranges/clear",
+                Some(&serde_json::json!({})),
+            )
+            .await
+            .context("Failed to clear dirty memory ranges")?;
+        if status.is_success() {
+            return Ok(ClearDirtyMemoryOutcome::Cleared);
+        }
+        if is_unsupported_clear_response(status, &body) {
+            return Ok(ClearDirtyMemoryOutcome::Unsupported);
+        }
+        bail!("Failed to clear dirty memory ranges: {status} - {body}");
+    }
+
+    #[cfg(test)]
+    pub(super) fn redirect_api_for_test(&mut self, socket_path: PathBuf) {
+        self.client = UnixSocketClient::new(socket_path);
     }
 
     /// Loads a snapshot with a file-backed memory backend.
@@ -538,7 +640,9 @@ impl FirecrackerInstance {
         self.client
             .request_no_content(Method::PUT, "/snapshot/load", Some(&params))
             .await
-            .context("Failed to load snapshot with file backend")
+            .context("Failed to load snapshot with file backend")?;
+        self.paused.store(!resume_vm, Ordering::Release);
+        Ok(())
     }
 
     fn resolve_host_path(&self, path: &Path) -> PathBuf {
@@ -547,6 +651,12 @@ impl FirecrackerInstance {
         } else {
             self.work_dir.join(path)
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_paused_process_for_test(&mut self, child: Child) {
+        self.process = Some(child);
+        self.paused.store(true, Ordering::Release);
     }
 }
 
@@ -588,6 +698,38 @@ impl Drop for FirecrackerInstance {
             }
         }
     }
+}
+
+/// Convert Firecracker's signed API model to the backend-neutral dirty ranges.
+fn dirty_memory_ranges_from_api(
+    ranges: DirtyMemoryRanges,
+) -> Result<crate::sandbox::memory_snapshot::DirtyMemoryRanges> {
+    fn non_negative<T: Copy + std::fmt::Display>(value: T, field: &str) -> Result<u64>
+    where
+        u64: TryFrom<T>,
+    {
+        u64::try_from(value)
+            .ok()
+            .with_context(|| format!("{field} must be non-negative, got {value}"))
+    }
+    Ok(crate::sandbox::memory_snapshot::DirtyMemoryRanges {
+        page_size: non_negative(ranges.page_size, "page_size")?,
+        memory_size: non_negative(ranges.memory_size, "memory_size")?,
+        ranges: ranges
+            .ranges
+            .into_iter()
+            .map(|range| {
+                Ok(crate::sandbox::memory_snapshot::DirtyMemoryRange {
+                    base_host_virt_addr: non_negative(
+                        range.base_host_virt_addr,
+                        "base_host_virt_addr",
+                    )?,
+                    image_offset: non_negative(range.image_offset, "image_offset")?,
+                    length: non_negative(range.length, "length")?,
+                })
+            })
+            .collect::<Result<_>>()?,
+    })
 }
 
 fn open_log_stdio(path: Option<&Path>) -> Result<Stdio> {
@@ -773,5 +915,23 @@ mod tests {
         );
 
         Ok(())
+    }
+
+    #[test]
+    fn is_unsupported_clear_response_matches_only_missing_endpoint_errors() {
+        use hyper::StatusCode;
+        assert!(is_unsupported_clear_response(StatusCode::NOT_FOUND, ""));
+        assert!(is_unsupported_clear_response(
+            StatusCode::BAD_REQUEST,
+            r#"{"fault_message":"Invalid request method and/or path: PUT /vm/dirty-memory-ranges/clear."}"#,
+        ));
+        assert!(!is_unsupported_clear_response(
+            StatusCode::BAD_REQUEST,
+            r#"{"fault_message":"VM must be paused"}"#,
+        ));
+        assert!(!is_unsupported_clear_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "dirty log failure",
+        ));
     }
 }

@@ -75,10 +75,10 @@ func leaderIdentity(t *testing.T) string {
 var currentForward *exec.Cmd
 
 // forwardLeader port-forwards to the current leader POD. kubectl port-forward
-// to a Service ignores readiness and can land on a gated standby (every RPC
-// rejected with "not the leader"), so tests must target the leader pod
-// directly and re-resolve it after every failover. Any previous forward is
-// killed first, since the pod it targeted may have been deleted mid-test.
+// to a Service can select a standby with no gRPC listener, so these tests
+// target the leader pod directly and re-resolve it after every failover. Any
+// previous forward is killed first, since the pod it targeted may have been
+// deleted mid-test.
 func forwardLeader(t *testing.T) {
 	t.Helper()
 	if currentForward != nil {
@@ -144,6 +144,69 @@ func schedulerEndpoints(t *testing.T) []string {
 		}
 	}
 	return names
+}
+
+// Check pod IPs directly so Service readiness cannot hide a listening standby.
+func TestOnlyLeaderAcceptsSchedulerConnections(t *testing.T) {
+	var leader string
+	var pods [][2]string
+	eventually(t, 60*time.Second, "three running scheduler pods with a ready leader", func() (bool, error) {
+		leader = leaderIdentity(t)
+		if leader == "" {
+			return false, nil
+		}
+		leaderReady := false
+		for _, ep := range schedulerEndpoints(t) {
+			if ep == leader {
+				leaderReady = true
+				break
+			}
+		}
+		if !leaderReady {
+			return false, nil
+		}
+		out := kube(t, "get", "pods", "-l", "app=agentenv-scheduler", "--field-selector=status.phase=Running",
+			"-o", `jsonpath={range .items[*]}{.metadata.name}{"\t"}{.status.podIP}{"\t"}{.metadata.deletionTimestamp}{"\n"}{end}`)
+		pods = pods[:0]
+		for _, row := range strings.Split(out, "\n") {
+			fields := strings.Fields(row)
+			if len(fields) == 2 && net.ParseIP(fields[1]) != nil {
+				pods = append(pods, [2]string{fields[0], fields[1]})
+			}
+		}
+		if len(pods) != 3 {
+			return false, nil
+		}
+		for _, pod := range pods {
+			out, err := exec.Command("kubectl", "exec", "deploy/redis", "--",
+				"wget", "-q", "-T", "2", "-O", "/dev/null",
+				"http://"+net.JoinHostPort(pod[1], "9091")+"/livez").CombinedOutput()
+			if err != nil {
+				return false, fmt.Errorf("livez on %s (%s): %v: %s", pod[0], pod[1], err, strings.TrimSpace(string(out)))
+			}
+		}
+		return true, nil
+	})
+
+	var leaders, standbys int
+	for _, pod := range pods {
+		name, ip := pod[0], pod[1]
+		code := kube(t, "exec", "deploy/redis", "--", "sh", "-c", `nc -z -w 2 "$1" 9090; echo $?`, "probe", ip)
+		if name == leader {
+			leaders++
+			if code != "0" {
+				t.Fatalf("leader %s: nc exited %s", name, code)
+			}
+		} else {
+			standbys++
+			if code != "1" {
+				t.Fatalf("standby %s: nc exited %s, want 1", name, code)
+			}
+		}
+	}
+	if leaders != 1 || standbys != 2 {
+		t.Fatalf("expected 1 leader and 2 standbys, got %d and %d", leaders, standbys)
+	}
 }
 
 // T1: kill the leader pod — a standby must take over within the lease

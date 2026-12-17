@@ -22,14 +22,15 @@ import (
 
 type Service struct {
 	schedulerv1.UnimplementedSchedulerServer
-	logger        *zap.Logger
-	nodes         NodeRegistry
-	strategy      Strategy
-	store         BindingStore
-	artifacts     ArtifactStore
-	resourceLimit *config.NodeResourceLimit
-	affinity      *labelAffinity
-	leadership    leadershipView
+	logger                  *zap.Logger
+	nodes                   NodeRegistry
+	strategy                Strategy
+	store                   BindingStore
+	artifacts               ArtifactStore
+	artifactLookupNodeLimit int
+	resourceLimit           *config.NodeResourceLimit
+	affinity                *labelAffinity
+	leadership              leadershipView
 	// for test cases, inject for time-related function checking on `inRecoveryWindow`
 	now func() time.Time
 }
@@ -46,7 +47,7 @@ func NewService(logger *zap.Logger, nodes NodeRegistry, strategy Strategy, store
 		nodes:     nodes,
 		strategy:  strategy,
 		store:     store,
-		artifacts: NewInMemoryArtifactStore(defaultArtifactStoreCapacity, 0),
+		artifacts: NewInMemoryArtifactStore(defaultArtifactStoreCapacity),
 		now:       time.Now,
 	}
 	for _, opt := range opts {
@@ -68,6 +69,14 @@ func WithNodeResourceLimit(limit *config.NodeResourceLimit) ServiceOption {
 func WithArtifactStore(store ArtifactStore) ServiceOption {
 	return func(s *Service) {
 		s.artifacts = store
+	}
+}
+
+// WithArtifactLookupNodeLimit caps the peers returned by LookupP2PArtifact
+// after eligibility filtering (scheduler.artifact_lookup_node_limit).
+func WithArtifactLookupNodeLimit(limit int) ServiceOption {
+	return func(s *Service) {
+		s.artifactLookupNodeLimit = limit
 	}
 }
 
@@ -475,6 +484,7 @@ func (s *Service) LookupP2PArtifact(_ context.Context, req *schedulerv1.LookupP2
 		req.GetClusterId(),
 		req.GetBackend(),
 		nodeIDs,
+		s.artifactLookupNodeLimit,
 		req.GetExcludeNodeId(),
 		time.Now(),
 	)

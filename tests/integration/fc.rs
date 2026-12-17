@@ -341,7 +341,7 @@ async fn oci_tools_share_a_readonly_device_across_concurrent_launches() -> Resul
     }
 
     let mut config = common::default_sandbox_config()?;
-    config.common.tools_drive_version = version.clone();
+    config.common.sandbox.tools_drive_version = version.clone();
     let mut first =
         FirecrackerSandbox::new(config.clone(), agentenv::types::SandboxId::new(), None)?;
     let mut second = FirecrackerSandbox::new(config, agentenv::types::SandboxId::new(), None)?;
@@ -368,6 +368,7 @@ async fn oci_tools_share_a_readonly_device_across_concurrent_launches() -> Resul
             .unwrap()
             .snapshot_config()
             .common
+            .sandbox
             .tools_drive_version,
         version
     );
@@ -440,7 +441,7 @@ async fn memory_snapshot_format_matches_config_and_resumes() -> Result<()> {
 async fn backend_pause_state_round_trips_through_encoded_artifacts() -> Result<()> {
     common::setup().await;
     let sandbox_config = common::default_sandbox_config()?;
-    let tools_version = sandbox_config.common.tools_drive_version.clone();
+    let tools_version = sandbox_config.common.sandbox.tools_drive_version.clone();
     let temp = tempfile::tempdir()?;
     let artifact_root = temp.path().join("paused-artifacts");
     fs::create_dir_all(&artifact_root)?;
@@ -1153,11 +1154,60 @@ async fn microvm_can_access_internet() -> Result<()> {
     Ok(())
 }
 
+/// Checks that `/etc/hosts` alone maps the guest hostname to the address the
+/// kernel took from the `ip=` boot argument.
+async fn assert_hostname_resolves_from_hosts_file(sandbox: &mut FirecrackerSandbox) -> Result<()> {
+    let script = r#"host=$(hostname)
+addr=$(sed -n 's/.*[[:space:]]ip=\([0-9.]*\):.*/\1/p' /proc/cmdline)
+resolved=$(getent -s files hosts "$host" | awk '{print $1}')
+echo "$host $addr $resolved""#;
+    let output = sandbox.run_command("sh", &["-c", script]).await?;
+    assert_eq!(output.exit_code, 0, "stderr: {}", output.stderr);
+    let fields: Vec<&str> = output.stdout.split_whitespace().collect();
+    assert!(
+        matches!(fields.as_slice(), ["instance", addr, resolved] if addr == resolved),
+        "expected hostname `instance` to resolve to the guest address from /etc/hosts, \
+         got (hostname, guest address, resolved address) = {fields:?}"
+    );
+    Ok(())
+}
+
+/// Issue #319: the guest hostname must resolve without DNS, on cold start and
+/// after a snapshot restore.
+#[tokio::test]
+async fn guest_hostname_resolves_without_dns() -> Result<()> {
+    common::setup().await;
+    let sandbox_config = common::default_sandbox_config()?;
+    let mut sandbox = FirecrackerSandbox::new(sandbox_config, SandboxId::new(), None)?;
+    sandbox.start().await?;
+    assert_hostname_resolves_from_hosts_file(&mut sandbox).await?;
+    let snapshot = sandbox
+        .capture_snapshot(
+            agentenv::snapshot::SnapshotId::generate(),
+            SnapshotPlacement::Distributed,
+        )
+        .await?;
+    sandbox.stop().await?;
+
+    let mut resumed_sandbox = FirecrackerSandbox::from_snapshot_files(
+        std::sync::Arc::clone(&snapshot),
+        agentenv::sandbox::FirecrackerCommonConfig::from_global_config()
+            .expect("snapshot launch config"),
+        SandboxId::new(),
+        None,
+    )?;
+    resumed_sandbox.start().await?;
+    assert_hostname_resolves_from_hosts_file(&mut resumed_sandbox).await?;
+    resumed_sandbox.stop().await?;
+
+    Ok(())
+}
+
 #[tokio::test]
 async fn microvm_network_policy_controls_egress() -> Result<()> {
     common::setup().await;
     let mut sandbox_config = common::default_sandbox_config()?;
-    sandbox_config.common.network_policy = Some(SandboxNetworkPolicy::new(
+    sandbox_config.common.sandbox.network_policy = Some(SandboxNetworkPolicy::new(
         true,
         BaseSandboxNetworkPolicy::Deny,
         SandboxNetworkEgressPolicy::new(Some(vec!["8.8.8.8".to_string()]), None)?,

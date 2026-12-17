@@ -40,7 +40,7 @@ All fields in this table are inside `scheduler`.
 | Field | Default | Meaning |
 |---|---|---|
 | `grpc_listen_addr` | `":9090"` | gRPC listener for scheduling, binding lookup, node reports, and related RPCs. Overridden by `SCHEDULER_GRPC_LISTEN_ADDR`. |
-| `metrics_listen_addr` | `":9101"` | Separate HTTP listener for Prometheus metrics. Overridden by `SCHEDULER_METRICS_LISTEN_ADDR`. |
+| `metrics_listen_addr` | `":9101"` | Separate HTTP listener for Prometheus metrics and `GET /livez` liveness checks. Overridden by `SCHEDULER_METRICS_LISTEN_ADDR`. |
 | `strategy` | `"round_robin"` | Node selection strategy: `round_robin` or `random`. Overridden by `SCHEDULER_STRATEGY`. |
 | `report_ttl` | `"30s"` | Age after which a heartbeat report is considered stale in the observed-node view. Use a duration string such as `"30s"`, not numeric seconds. |
 | `binding_ttl` | `"30s"` | Lifetime of a sandbox-to-node routing binding; assignment recording and heartbeat reconciliation refresh bindings.  Use a duration string such as `"30s"`, not numeric seconds. Zero or negative durations fall back to `"30s"`. Overridden by `SCHEDULER_BINDING_TTL`. |
@@ -127,7 +127,11 @@ for the Service `agentenv-nodes` in namespace `agentenv-system`:
 
 For a new scheduling request, the Scheduler takes discovered, non-lingering
 nodes, filters them against `scheduler.node_resource_limit`, then selects one
-using round robin or random selection.
+using round robin or random selection. Requests that do not place a sandbox,
+including shared template, volume, and image catalog operations and snapshot
+repository operations, use the sandbox-agnostic fast path and skip these
+resource filters. Sandbox creation and template build allocation still apply
+the configured limits.
 
 Every resource-limit field is optional. An omitted field imposes no limit.
 

@@ -4,15 +4,12 @@
 //! [`FirecrackerSandboxFactory`] which wires sandbox configuration from the
 //! global [`ConfigManager`][crate::cfg::ConfigManager].
 
+mod clear_policy;
 mod config;
 mod connector;
 mod factory;
 mod instance;
-mod memory_snapshot;
-mod mmds;
 mod pool;
-mod process_vm_reader;
-mod resources;
 mod sandbox;
 mod socket;
 mod startup_pack;

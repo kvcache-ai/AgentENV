@@ -76,6 +76,7 @@ RUN export DEBIAN_FRONTEND=noninteractive \
         jq \
         sudo \
         umoci \
+        util-linux \
         zstd \
     && if [ -n "${EXTRA_RUNTIME_PACKAGES}" ]; then \
         printf '%s\n' "${EXTRA_RUNTIME_PACKAGES}" \
@@ -87,6 +88,7 @@ RUN export DEBIAN_FRONTEND=noninteractive \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /workspace
+ENV AENV_DEPS_PATH=/opt/aenv/deps
 RUN mkdir -p /workspace/config
 
 # overlaybd-apply validates its built-in default service config path even when
@@ -111,8 +113,10 @@ RUN DEBIAN_FRONTEND=noninteractive /server --setup-only
 FROM runtime-base
 ARG AENV_VIRTUALIZATION_MODE
 
-# Pre-baked runtime deps from `deps-stage`. Paths must match what `--setup-only`
-# produces; see src/deps/mod.rs and src/deps/overlaybd_tools.rs.
+# Pre-baked runtime deps stay outside the persistent /workspace mount. Both
+# stages inherit AENV_DEPS_PATH so --setup-only uses the same dependency paths.
+# Keep generated state and configs at the existing /workspace/env paths.
+COPY --from=deps-stage /opt/aenv/deps /opt/aenv/deps
 COPY --from=deps-stage /workspace/env /workspace/env
 
 # Binaries: ublk-daemon first (less likely to change) so a server-only code
