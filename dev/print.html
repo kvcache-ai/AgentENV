@@ -37,7 +37,7 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-d4a2bc08.js";
+            window.path_to_searchindex_js = "searchindex-f4336b0e.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-df37d106.js"></script>
@@ -4526,7 +4526,11 @@ for the Service <code>agentenv-nodes</code> in namespace <code>agentenv-system</
 <h4 id="schedulernode_resource_limit"><a class="header" href="#schedulernode_resource_limit"><code>scheduler.node_resource_limit</code></a></h4>
 <p>For a new scheduling request, the Scheduler takes discovered, non-lingering
 nodes, filters them against <code>scheduler.node_resource_limit</code>, then selects one
-using round robin or random selection.</p>
+using round robin or random selection. Requests that do not place a sandbox,
+including shared template, volume, and image catalog operations and snapshot
+repository operations, use the sandbox-agnostic fast path and skip these
+resource filters. Sandbox creation and template build allocation still apply
+the configured limits.</p>
 <p>Every resource-limit field is optional. An omitted field imposes no limit.</p>
 <div class="table-wrapper">
 <table>
