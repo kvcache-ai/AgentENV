@@ -365,19 +365,18 @@ impl EvictingSlotGuard {
         self.notify.notify_waiters();
     }
 
-    /// Hand off ownership of the `Evicting` slot to non-cancellable directory
-    /// cleanup so dropping the guard no longer restores `CacheSlot::Active`.
-    fn disarm_into_retire(mut self) -> (Arc<BackendState>, String, Arc<CacheEntry>, Arc<Notify>) {
-        let entry = self
+    /// Convert into a `RetireEvictingSlotGuard` so dropping the guard removes
+    /// the `CacheSlot::Evicting` entry rather than restoring `CacheSlot::Active`.
+    fn into_retire_guard(mut self) -> RetireEvictingSlotGuard {
+        let _ = self
             .entry
             .take()
             .expect("EvictingSlotGuard disarmed more than once");
-        (
-            self.state.clone(),
-            std::mem::take(&mut self.cache_id),
-            entry,
-            self.notify.clone(),
-        )
+        RetireEvictingSlotGuard {
+            state: self.state.clone(),
+            cache_id: std::mem::take(&mut self.cache_id),
+            notify: self.notify.clone(),
+        }
     }
 }
 
@@ -701,6 +700,17 @@ impl FileCacheBackend {
         Self::publish_pressure_locked(state, disk);
     }
 
+    fn subtract_current_bytes_only_for(state: &BackendState, bytes: u64) {
+        let _pressure_guard = state.pressure_lock.lock();
+        state.current_bytes.fetch_sub(bytes, Ordering::Relaxed);
+    }
+
+    fn refresh_pressure_for(state: &BackendState, options: &FileCacheBackendOptions) {
+        let disk = Self::capture_disk_pressure(options);
+        let _pressure_guard = state.pressure_lock.lock();
+        Self::publish_pressure_locked(state, disk);
+    }
+
     fn subtract_current_bytes_for(
         state: &BackendState,
         options: &FileCacheBackendOptions,
@@ -718,6 +728,14 @@ impl FileCacheBackend {
 
     pub(crate) fn subtract_current_bytes(&self, bytes: u64) {
         Self::subtract_current_bytes_for(&self.state, &self.options, bytes);
+    }
+
+    pub(crate) fn subtract_current_bytes_only(&self, bytes: u64) {
+        Self::subtract_current_bytes_only_for(&self.state, bytes);
+    }
+
+    pub(crate) fn refresh_pressure(&self) {
+        Self::refresh_pressure_for(&self.state, &self.options);
     }
 
     // -------------------------------------------------------------------
@@ -798,12 +816,11 @@ impl FileCacheBackend {
         if entry.open_count.load(Ordering::SeqCst) == 0 || !entry.block_states.lock().is_empty() {
             return 0;
         }
-        let released = match entry
-            .evict_all_blocks_with(|cleared| {
-                Self::subtract_current_bytes_for(state, options, cleared)
-            })
-            .await
-        {
+        let res = entry
+            .evict_all_blocks_with(|cleared| Self::subtract_current_bytes_only_for(state, cleared))
+            .await;
+        Self::refresh_pressure_for(state, options);
+        let released = match res {
             Ok(bytes) => bytes,
             Err(err) => {
                 tracing::error!(
@@ -826,22 +843,6 @@ impl FileCacheBackend {
             }
         }
         released
-    }
-
-    async fn retire_evicted_entry(guard: EvictingSlotGuard) {
-        let (state, cache_id, entry, notify) = guard.disarm_into_retire();
-        // Run directory removal + slot removal in a detached task so cancelling
-        // the caller future neither strands `CacheSlot::Evicting` nor lets a
-        // concurrent open race with an in-flight `remove_dir_all`.
-        let cleanup_task = tokio::spawn(async move {
-            let _slot_guard = RetireEvictingSlotGuard {
-                state,
-                cache_id: cache_id.clone(),
-                notify,
-            };
-            Self::remove_entry_dir(&entry, &cache_id).await;
-        });
-        let _ = cleanup_task.await;
     }
 
     async fn evict_entry(
@@ -870,16 +871,26 @@ impl FileCacheBackend {
             (entry, guard)
         };
 
-        let released = match entry
-            .evict_all_blocks_with(|cleared| {
-                Self::subtract_current_bytes_for(state, options, cleared)
-            })
-            .await
-        {
-            Ok(bytes) => bytes,
-            Err(err) => {
+        let (barrier, released, source_size) = entry.begin_evict_all_blocks().await;
+        if released > 0 {
+            Self::subtract_current_bytes_only_for(state, released);
+        }
+
+        // Move `guard` directly into `spawn_blocking` before scheduling so:
+        // 1. Cancelling the caller future cannot restore `CacheSlot::Active`
+        //    while hole punching or directory removal is still in flight.
+        // 2. Runtime shutdown before the blocking job starts still drops
+        //    `guard` and restores `CacheSlot::Active`.
+        // 3. `RetireEvictingSlotGuard` covers the synchronous `remove_dir_all`
+        //    directly on this blocking thread until it finishes.
+        let state_bg = state.clone();
+        let options_bg = options.clone();
+        let cache_id_bg = cache_id.to_string();
+        let evicted = tokio::task::spawn_blocking(move || -> EvictedBytes {
+            if let Err(err) = entry.finish_evict_all_blocks_blocking(barrier, source_size) {
+                Self::refresh_pressure_for(&state_bg, &options_bg);
                 tracing::warn!(
-                    cache_id,
+                    cache_id = %cache_id_bg,
                     reason = ?counter,
                     ?err,
                     "failed to evict cache entry; keeping it active"
@@ -887,41 +898,57 @@ impl FileCacheBackend {
                 guard.restore_now();
                 return EvictedBytes::default();
             }
-        };
 
-        if released > 0 {
-            if let Some(counter) = counter {
-                match counter {
-                    EvictionCounter::Global => {
-                        state.evict_global.fetch_add(released, Ordering::Relaxed);
-                    }
-                    EvictionCounter::User => {
-                        state.evict_user.fetch_add(released, Ordering::Relaxed);
+            if released > 0 {
+                if let Some(counter) = counter {
+                    match counter {
+                        EvictionCounter::Global => {
+                            state_bg.evict_global.fetch_add(released, Ordering::Relaxed);
+                        }
+                        EvictionCounter::User => {
+                            state_bg.evict_user.fetch_add(released, Ordering::Relaxed);
+                        }
                     }
                 }
             }
-        }
 
-        let mmap = entry.mmap_bytes();
-        Self::retire_evicted_entry(guard).await;
+            let mmap = entry.mmap_bytes();
+            let _retire_guard = guard.into_retire_guard();
+            Self::remove_entry_dir_sync(&entry, &cache_id_bg);
+            Self::refresh_pressure_for(&state_bg, &options_bg);
 
-        tracing::debug!(
-            cache_id,
-            reason = ?counter,
-            cached_bytes = released,
-            mmap_bytes = mmap,
-            "evicted cache entry"
-        );
-        EvictedBytes {
-            disk: released,
-            mmap,
+            tracing::debug!(
+                cache_id = %cache_id_bg,
+                reason = ?counter,
+                cached_bytes = released,
+                mmap_bytes = mmap,
+                "evicted cache entry"
+            );
+            EvictedBytes {
+                disk: released,
+                mmap,
+            }
+        })
+        .await;
+
+        match evicted {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                tracing::warn!(
+                    cache_id,
+                    reason = ?counter,
+                    ?err,
+                    "evict_entry blocking task failed"
+                );
+                EvictedBytes::default()
+            }
         }
     }
 
     /// Best-effort: a leftover directory has no meta.bin after eviction, so
     /// the next startup discards it.
-    async fn remove_entry_dir(entry: &CacheEntry, cache_id: &str) {
-        match tokio::fs::remove_dir_all(&entry.paths.dir).await {
+    fn remove_entry_dir_sync(entry: &CacheEntry, cache_id: &str) {
+        match std::fs::remove_dir_all(&entry.paths.dir) {
             Ok(()) => {}
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
             Err(err) => tracing::warn!(
