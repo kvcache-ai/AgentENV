@@ -235,6 +235,7 @@ To build a PVM Docker image:
 
 ```bash
 docker build \
+  --build-arg AENV_GIT_COMMIT="$(git rev-parse --short HEAD)" \
   --build-arg AENV_VIRTUALIZATION_MODE=pvm \
   -f deploy/docker/Dockerfile.agentenv \
   -t aenv:pvm .

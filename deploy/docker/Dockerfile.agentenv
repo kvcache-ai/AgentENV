@@ -49,6 +49,8 @@ FROM build-deps AS builder
 ARG CARGO_PROFILE
 
 COPY . .
+# Only the final compilation depends on the source revision, not cargo chef cook.
+ARG AENV_GIT_COMMIT
 RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
     --mount=type=cache,target=/usr/local/cargo/git,sharing=locked \
     cargo build --profile "${CARGO_PROFILE}" \
