@@ -1,8 +1,8 @@
 //! Translate active QCOW2 L1/L2 addressing metadata, never payload, into an LSMT layer.
 mod compressed;
 
-use super::LoadedReadOnlyLayer;
-use crate::io::vfile_io::{read_exact, DirectRead};
+use super::{LayerDataSource, LoadedReadOnlyLayer};
+use crate::io::vfile_io::{read_exact, DirectRead, FileReader};
 use crate::io::virtual_file::VirtualFile;
 use crate::lsmt::format::NO_PHYSICAL_OFFSET;
 use crate::lsmt::index::{compress_raw_index, ReadOnlyIndex, SegmentMapping};
@@ -30,32 +30,52 @@ fn within(off: u64, len: u64, limit: u64) -> Result<()> {
     );
     Ok(())
 }
-async fn bytes(f: &dyn VirtualFile, off: u64, n: usize) -> Result<Vec<u8>> {
+async fn bytes(
+    reader: &impl FileReader,
+    f: &dyn VirtualFile,
+    off: u64,
+    n: usize,
+) -> Result<Vec<u8>> {
     let mut b = vec![0; n];
-    read_exact(&DirectRead, f, off, &mut b).await?;
+    read_exact(reader, f, off, &mut b).await?;
     Ok(b)
 }
 
-pub(super) async fn load(file: &Arc<dyn VirtualFile>) -> Result<LoadedReadOnlyLayer> {
-    // Restacking may pass a previously opened view back to the loader.
-    let source = file
-        .as_any()
+pub(super) struct Qcow2LayerMetadata {
+    pub(super) virtual_size: u64,
+    pub(super) has_backing: bool,
+    file_size: u64,
+    version: u32,
+    bits: u32,
+    extended: bool,
+    zstd: bool,
+    l1_table: u64,
+    needed: u64,
+}
+
+// Compaction reopens lower views even when the premerged cache is disabled.
+fn source_file(file: &Arc<dyn VirtualFile>) -> &Arc<dyn VirtualFile> {
+    file.as_any()
         .and_then(|v| v.downcast_ref::<Qcow2File>())
-        .map_or(file, |v| &v.source);
-    let f = source.as_ref();
+        .map_or(file, |v| &v.source)
+}
+
+pub(super) async fn probe(
+    file: &Arc<dyn VirtualFile>,
+    mut header: Vec<u8>,
+) -> Result<Qcow2LayerMetadata> {
+    let f = source_file(file).as_ref();
     let file_size = f.size().await?;
     ensure!(file_size >= 512, "QCOW2 file too small");
-    let head = bytes(f, 0, 104.min(file_size as usize)).await?;
-    ensure!(
-        head.len() >= 72 && head.starts_with(SIGNATURE),
-        "invalid QCOW2 signature"
-    );
-    let version = u32_at(&head, 4);
+    if header.len() < 72 {
+        header = bytes(&DirectRead, f, 0, 72).await?;
+    }
+    let version = u32_at(&header, 4);
     ensure!(
         matches!(version, 2 | 3),
         "unsupported QCOW2 version {version}"
     );
-    let bits = u32_at(&head, 20);
+    let bits = u32_at(&header, 20);
     ensure!(
         (9..=21).contains(&bits),
         "invalid QCOW2 cluster_bits {bits}"
@@ -63,14 +83,18 @@ pub(super) async fn load(file: &Arc<dyn VirtualFile>) -> Result<LoadedReadOnlyLa
     let cluster = 1u64 << bits;
     within(0, cluster, file_size)?;
 
-    let virtual_size = u64_at(&head, 24);
+    let virtual_size = u64_at(&header, 24);
     ensure!(
         virtual_size > 0 && virtual_size.is_multiple_of(512) && virtual_size <= 1 << 59,
         "unsupported QCOW2 virtual size {virtual_size}"
     );
-    ensure!(u32_at(&head, 32) == 0, "encrypted QCOW2 is unsupported");
+    ensure!(u32_at(&header, 32) == 0, "encrypted QCOW2 is unsupported");
 
-    let header = bytes(f, 0, cluster as usize).await?;
+    let read = header.len();
+    header.resize(cluster as usize, 0);
+    if read < header.len() {
+        read_exact(&DirectRead, f, read as u64, &mut header[read..]).await?;
+    }
     let mut zstd = false;
     let mut extended = false;
     let mut header_len = 72usize;
@@ -162,6 +186,39 @@ pub(super) async fn load(file: &Arc<dyn VirtualFile>) -> Result<LoadedReadOnlyLa
     );
     within(l1_table, l1_count * 8, file_size)?;
 
+    Ok(Qcow2LayerMetadata {
+        virtual_size,
+        has_backing,
+        file_size,
+        version,
+        bits,
+        extended,
+        zstd,
+        l1_table,
+        needed,
+    })
+}
+
+pub(super) async fn load(
+    file: &Arc<dyn VirtualFile>,
+    metadata: &Qcow2LayerMetadata,
+) -> Result<LoadedReadOnlyLayer> {
+    let Qcow2LayerMetadata {
+        virtual_size,
+        file_size,
+        version,
+        bits,
+        extended,
+        zstd,
+        l1_table,
+        needed,
+        ..
+    } = *metadata;
+    let source = source_file(file);
+    let f = source.as_ref();
+    let cluster = 1u64 << bits;
+    let entry_size = if extended { 16 } else { 8 };
+    let entries = cluster / entry_size;
     let mut mappings = Vec::new();
     let mut compressed = Vec::new();
     // Leave one unmapped sector so neither index compression nor compaction
@@ -174,6 +231,7 @@ pub(super) async fn load(file: &Arc<dyn VirtualFile>) -> Result<LoadedReadOnlyLa
         .context("QCOW2 file too large")?;
     for base in (0..needed).step_by(8192) {
         let l1 = bytes(
+            &DirectRead,
             f,
             l1_table + base * 8,
             ((needed - base).min(8192) * 8) as usize,
@@ -190,7 +248,7 @@ pub(super) async fn load(file: &Arc<dyn VirtualFile>) -> Result<LoadedReadOnlyLa
                 "invalid QCOW2 L1 entry"
             );
             within(l2, cluster, file_size)?;
-            let buf = bytes(f, l2, cluster as usize).await?;
+            let buf = bytes(&DirectRead, f, l2, cluster as usize).await?;
             for (j, entry) in buf.chunks_exact(entry_size as usize).enumerate() {
                 let guest = ((base + i as u64) * entries + j as u64) * cluster;
                 if guest >= virtual_size {
@@ -276,10 +334,10 @@ pub(super) async fn load(file: &Arc<dyn VirtualFile>) -> Result<LoadedReadOnlyLa
     }
     compress_raw_index(&mut mappings);
 
-    let decoded_file: Option<Arc<dyn VirtualFile>> = if compressed.is_empty() {
-        None
+    let data_source = if compressed.is_empty() {
+        LayerDataSource::Direct(source.clone())
     } else {
-        Some(Arc::new(Qcow2File {
+        LayerDataSource::Adapted(Arc::new(Qcow2File {
             source: source.clone(),
             decoded: start..start + cluster * compressed.len() as u64,
             cluster,
@@ -288,10 +346,8 @@ pub(super) async fn load(file: &Arc<dyn VirtualFile>) -> Result<LoadedReadOnlyLa
         }))
     };
     Ok(LoadedReadOnlyLayer {
-        decoded_file,
+        data_source,
         index: ReadOnlyIndex::new(mappings),
-        virtual_size,
-        has_backing,
     })
 }
 

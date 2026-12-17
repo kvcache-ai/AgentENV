@@ -16,6 +16,8 @@ const VSIZE: u64 = 3 * CLUSTER + 512;
 struct RecordedFile {
     bytes: Bytes,
     reads: Mutex<Vec<(u64, usize)>>,
+    #[cfg(feature = "io-uring")]
+    ctx_reads: Mutex<Vec<u64>>,
 }
 
 #[async_trait]
@@ -27,6 +29,16 @@ impl VirtualFile for RecordedFile {
         self.reads.lock().unwrap().push((off, n));
         let start = (off as usize).min(self.bytes.len());
         Ok(self.bytes.slice(start..(start + n).min(self.bytes.len())))
+    }
+    #[cfg(feature = "io-uring")]
+    fn read_at_into_with_ctx<'a>(
+        &'a self,
+        _: crate::io::virtual_file::IoCtx<'a>,
+        offset: u64,
+        dst: &'a mut [u8],
+    ) -> crate::io::virtual_file::LocalBoxFuture<'a, Result<usize>> {
+        self.ctx_reads.lock().unwrap().push(offset);
+        Box::pin(self.read_at_into(offset, dst))
     }
     async fn write_at(&self, _: u64, _: &[u8]) -> Result<usize> {
         bail!("read only")
@@ -79,6 +91,8 @@ impl Image {
         Arc::new(RecordedFile {
             bytes: self.bytes.into(),
             reads: Mutex::default(),
+            #[cfg(feature = "io-uring")]
+            ctx_reads: Mutex::default(),
         })
     }
 }
@@ -162,7 +176,14 @@ async fn qcow2_backing_chain_inherits_holes_masks_zeros_and_checks_structure() -
     let reversed = open_files_ro(&[child, base.clone()]).await;
     assert!(err_text(reversed).contains("must be the bottom layer"));
     let wrong = Image::new(3, VSIZE + 512, Some("base.qcow2")).file();
-    assert!(err_text(open_files_ro(&[base, wrong]).await).contains("virtual size mismatch"));
+    assert!(err_text(open_files_ro(&[base, wrong.clone()]).await).contains("virtual size mismatch"));
+    // Reject incompatible parents before reading L1/L2 tables.
+    assert!(wrong
+        .reads
+        .lock()
+        .unwrap()
+        .iter()
+        .all(|&(off, len)| off + len as u64 <= CLUSTER));
     Ok(())
 }
 
@@ -247,17 +268,52 @@ async fn compressed_clusters_are_lazy_and_bounded() -> Result<()> {
     Ok(())
 }
 
-fn deflate(fill: u8) -> Result<Vec<u8>> {
+fn deflate(fill: u8, len: usize) -> Result<Vec<u8>> {
     use std::io::Write;
     let mut encoder =
         flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::default());
-    encoder.write_all(&vec![fill; CLUSTER as usize])?;
+    encoder.write_all(&vec![fill; len])?;
     Ok(encoder.finish()?)
+}
+
+#[cfg(feature = "io-uring")]
+#[tokio::test]
+#[ignore = "requires io_uring_setup"]
+async fn qcow2_forwards_ctx_for_raw_and_compressed_reads() -> Result<()> {
+    use crate::io::virtual_file::IoCtx;
+    use storage_util::io_ring::AsyncIoRingBuilder;
+
+    let ring = AsyncIoRingBuilder::new().build()?;
+    let ctx = IoCtx::new(&ring);
+    let mut img = base_image();
+    img.l2(1, COMPRESSED | (5 * CLUSTER));
+    img.put(5 * CLUSTER, deflate(0x55, CLUSTER as usize)?);
+    let src = img.file();
+    let view = open_file_ro(src.clone()).await?;
+    let data = view.read_at_with_ctx(ctx, CLUSTER - 512, 1024).await?;
+    assert_eq!(&data[..512], &[0xaa; 512]);
+    assert_eq!(&data[512..], &[0x55; 512]);
+    let mut reads = src.ctx_reads.lock().unwrap();
+    reads.sort_unstable();
+    assert_eq!(*reads, [5 * CLUSTER - 512, 5 * CLUSTER]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn deflate_requires_exact_cluster_size() -> Result<()> {
+    for len in [CLUSTER - 1, CLUSTER + 1] {
+        let mut img = Image::new(2, CLUSTER, None);
+        img.l2(0, COMPRESSED | (4 * CLUSTER));
+        img.put(4 * CLUSTER, deflate(0x55, len as usize)?);
+        let view = open_file_ro(img.file()).await?;
+        assert!(view.read_at(0, 512).await.is_err());
+    }
+    Ok(())
 }
 
 #[tokio::test]
 async fn truncated_final_compressed_stream_fails_on_read() -> Result<()> {
-    let stream = deflate(0x55)?;
+    let stream = deflate(0x55, CLUSTER as usize)?;
     let mut img = Image::new(2, CLUSTER, None);
     img.l2(0, COMPRESSED | (4 * CLUSTER));
     img.bytes.truncate(4 * CLUSTER as usize);
@@ -273,7 +329,7 @@ async fn qcow2_deflate_shared_sector_survives_reopen() -> Result<()> {
     img.bytes.truncate(4 * CLUSTER as usize);
     for i in 0..2 {
         img.l2(i, COMPRESSED | img.bytes.len() as u64);
-        img.bytes.extend(deflate(i as u8 + 1)?);
+        img.bytes.extend(deflate(i as u8 + 1, CLUSTER as usize)?);
     }
     assert!(img.bytes.len() < 4 * CLUSTER as usize + 512);
     let view = open_file_ro(img.file()).await?;
@@ -337,7 +393,7 @@ async fn compact_last_physical_cluster_followed_by_compressed_data() -> Result<(
     img.l2(0, 7 * CLUSTER);
     img.put(7 * CLUSTER, vec![0x11; CLUSTER as usize]);
     img.l2(1, COMPRESSED | (4 * CLUSTER));
-    img.put(4 * CLUSTER, deflate(0x22)?);
+    img.put(4 * CLUSTER, deflate(0x22, CLUSTER as usize)?);
     let view = open_file_ro(img.file()).await?;
     let output = Arc::new(LocalFile::new(dir.path().join("mixed.commit"))?);
     view.flatten(CommitArgs::new(output.clone())).await?;

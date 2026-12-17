@@ -11,6 +11,7 @@ use uuid::Uuid;
 
 use crate::io::virtual_file::VirtualFile;
 use crate::lsmt::index::ReadOnlyIndex;
+use crate::lsmt::LayerDataSource;
 
 pub async fn create_file_rw(args: LayerInfo) -> Result<LSMTFile> {
     LSMTFile::create_with_metadata(
@@ -78,7 +79,7 @@ pub async fn open_files_ro_with_premerged_cache(
 
     if policy.read {
         if let Some(merged) = try_read_premerged_index_artifact(&cache_dir, &key).await {
-            return Ok(format::stack_from_premerged(files, &probed, merged));
+            return Ok(format::build_stack(files, &probed, merged));
         }
     }
 
@@ -87,7 +88,7 @@ pub async fn open_files_ro_with_premerged_cache(
 
     if policy.read {
         if let Some(merged) = try_read_premerged_index_artifact(&cache_dir, &key).await {
-            let result = Ok(format::stack_from_premerged(files, &probed, merged));
+            let result = Ok(format::build_stack(files, &probed, merged));
             drop(guard);
             release_premerged_index_lock(&key.digest_hex, &lock).await;
             return result;
@@ -221,7 +222,7 @@ pub async fn stack_files(
 pub async fn open_file_index(file: Arc<dyn VirtualFile>) -> Result<ReadOnlyIndex> {
     let layer = format::load_layer(&file).await?;
     ensure!(
-        layer.decoded_file.is_none(),
+        matches!(layer.data_source, LayerDataSource::Direct(_)),
         "compressed QCOW2 requires open_file_ro for decoded offsets"
     );
     Ok(layer.index)

@@ -42,7 +42,7 @@ impl LSMTReadOnlyFile {
         format::open_layer(file).await
     }
 
-    fn ensure_native_source(&self) -> Result<()> {
+    fn ensure_single_native_source(&self) -> Result<()> {
         ensure!(
             self.metadata.len() == 1,
             "commit requires a native sealed LSMT source; use flatten or merge_files_ro to export other formats"
@@ -55,7 +55,7 @@ impl LSMTReadOnlyFile {
             self.layers.len() <= 1,
             "not supported: commit stacked files"
         );
-        self.ensure_native_source()?;
+        self.ensure_single_native_source()?;
 
         let file_size = self.layers[0].size().await?;
 
@@ -85,7 +85,7 @@ impl LSMTReadOnlyFile {
             self.layers.len() == 1,
             "commit_preserving_metadata requires a sealed single-file overlaybd layer; stacked read-only layers are not supported"
         );
-        self.ensure_native_source()?;
+        self.ensure_single_native_source()?;
 
         let file_size = self.layers[0].size().await?;
         let trailer = verify_ht(&self.layers[0], true, file_size).await?;

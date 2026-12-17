@@ -9,7 +9,7 @@ use super::readonly::LSMTReadOnlyFile;
 use super::types::*;
 use crate::io::virtual_file::VirtualFile;
 use crate::lsmt::index::ReadOnlyIndex;
-use crate::lsmt::{qcow2, LoadedReadOnlyLayer};
+use crate::lsmt::{qcow2, LayerDataSource, LoadedReadOnlyLayer};
 use anyhow::{bail, ensure, Context, Result};
 use futures_util::stream::{self, StreamExt};
 use std::sync::Arc;
@@ -19,25 +19,36 @@ use uuid::Uuid;
 /// header/trailer metadata, which keys the premerged index cache.
 pub(super) enum ProbedLayer {
     Lsmt(NativeLayerMetadata),
-    Qcow2,
+    Qcow2(qcow2::Qcow2LayerMetadata),
 }
 
 impl ProbedLayer {
     fn uuid(&self) -> Uuid {
         match self {
             Self::Lsmt(m) => m.uuid,
-            Self::Qcow2 => Uuid::nil(),
+            Self::Qcow2(_) => Uuid::nil(),
+        }
+    }
+
+    fn virtual_size(&self) -> u64 {
+        match self {
+            Self::Lsmt(m) => m.virtual_size,
+            Self::Qcow2(m) => m.virtual_size,
         }
     }
 
     async fn probe(file: &Arc<dyn VirtualFile>) -> Result<Self> {
         let mut bytes = vec![0u8; HEADER_SIZE as usize];
         let read = file.read_at_into(0, &mut bytes).await?;
-        let bytes = &bytes[..read];
+        bytes.truncate(read);
         if bytes.starts_with(qcow2::SIGNATURE) {
-            return Ok(Self::Qcow2);
+            return Ok(Self::Qcow2(
+                qcow2::probe(file, bytes)
+                    .await
+                    .context("invalid QCOW2 layer")?,
+            ));
         }
-        let header = parse_native_header(bytes)?;
+        let header = parse_native_header(&bytes)?;
         let file_size = file.size().await?;
         let trailer = verify_ht(file, true, file_size).await?;
         Ok(Self::Lsmt(NativeLayerMetadata::new(
@@ -51,13 +62,11 @@ impl ProbedLayer {
                 let count = usize::try_from(m.index_size).context("index size overflow")?;
                 let mappings = load_index_and_reset_tags(file, m.index_offset, count).await?;
                 Ok(LoadedReadOnlyLayer {
-                    decoded_file: None,
+                    data_source: LayerDataSource::Direct(file.clone()),
                     index: ReadOnlyIndex::new(mappings),
-                    virtual_size: m.virtual_size,
-                    has_backing: false,
                 })
             }
-            Self::Qcow2 => qcow2::load(file).await.context("invalid QCOW2 layer"),
+            Self::Qcow2(m) => qcow2::load(file, m).await.context("invalid QCOW2 layer"),
         }
     }
 }
@@ -72,9 +81,8 @@ pub(super) async fn open_layer(file: Arc<dyn VirtualFile>) -> Result<LSMTReadOnl
     let probed = ProbedLayer::probe(&file).await?;
     let layer = probed.load(&file).await?;
     Ok(build_stack(
-        &[layer.decoded_file.unwrap_or(file)],
+        &[layer.data_source.into_file()],
         &[probed],
-        layer.virtual_size,
         Arc::new(layer.index),
     ))
 }
@@ -84,7 +92,7 @@ pub(crate) async fn load_native_layer_metadata(
 ) -> Result<NativeLayerMetadata> {
     match ProbedLayer::probe(file).await? {
         ProbedLayer::Lsmt(m) => Ok(m),
-        ProbedLayer::Qcow2 => bail!("expected a native LSMT layer, found QCOW2"),
+        ProbedLayer::Qcow2(_) => bail!("expected a native LSMT layer, found QCOW2"),
     }
 }
 
@@ -106,7 +114,7 @@ fn all_native_metadata(probed: &[ProbedLayer]) -> Option<Vec<NativeLayerMetadata
         .iter()
         .map(|p| match p {
             ProbedLayer::Lsmt(m) => Some(m.clone()),
-            ProbedLayer::Qcow2 => None,
+            ProbedLayer::Qcow2(_) => None,
         })
         .collect()
 }
@@ -116,25 +124,7 @@ pub(super) fn premerged_cache_key(probed: &[ProbedLayer]) -> Option<PremergedInd
     PremergedIndexCacheKey::from_metadata(&all_native_metadata(probed)?)
 }
 
-/// Assemble a stack from a cached merged index. Only reachable with a key
-/// from `premerged_cache_key`, so every layer is native.
-pub(super) fn stack_from_premerged(
-    files: &[Arc<dyn VirtualFile>],
-    probed: &[ProbedLayer],
-    merged: Arc<ReadOnlyIndex>,
-) -> LSMTReadOnlyFile {
-    let virtual_size = probed
-        .iter()
-        .rev()
-        .find_map(|p| match p {
-            ProbedLayer::Lsmt(m) if m.virtual_size > 0 => Some(m.virtual_size),
-            _ => None,
-        })
-        .unwrap_or(0);
-    build_stack(files, probed, virtual_size, merged)
-}
-
-/// Load, validate and merge a stack ordered base to newest.
+/// Validate, load and merge a stack ordered base to newest.
 pub(super) async fn open_stack(
     files: &[Arc<dyn VirtualFile>],
     probed: &[ProbedLayer],
@@ -143,6 +133,7 @@ pub(super) async fn open_stack(
         files.len() == probed.len(),
         "readonly files/metadata length mismatch"
     );
+    validate_stack(probed)?;
     let s = stream::iter(files.iter().zip(probed).enumerate())
         .map(|(i, (file, p))| async move {
             p.load(file)
@@ -155,35 +146,26 @@ pub(super) async fn open_stack(
         .await
         .into_iter()
         .collect::<Result<Vec<_>>>()?;
-    validate_stack(probed, &layers)?;
     let indexes = layers.iter().rev().map(|l| &l.index).collect::<Vec<_>>();
     let merged = Arc::new(ReadOnlyIndex::merge(&indexes));
-    let virtual_size = layers
-        .iter()
-        .rev()
-        .map(|l| l.virtual_size)
-        .find(|&s| s > 0)
-        .unwrap_or(0);
     let files = layers
         .into_iter()
-        .zip(files)
-        .map(|(layer, file)| layer.decoded_file.unwrap_or_else(|| file.clone()))
+        .map(|layer| layer.data_source.into_file())
         .collect::<Vec<_>>();
-    Ok(build_stack(&files, probed, virtual_size, merged))
+    Ok(build_stack(&files, probed, merged))
 }
 
 /// Pure native stacks keep their historical unchecked behavior. In partial
 /// stacks the bottom layer may be a delta. In mixed stacks, verify UUID links only between adjacent native layers.
-fn validate_stack(probed: &[ProbedLayer], layers: &[LoadedReadOnlyLayer]) -> Result<()> {
-    if !probed.iter().any(|p| matches!(p, ProbedLayer::Qcow2)) {
+fn validate_stack(probed: &[ProbedLayer]) -> Result<()> {
+    if probed.iter().all(|p| matches!(p, ProbedLayer::Lsmt(_))) {
         return Ok(());
     }
-    for (i, layer) in layers.iter().enumerate() {
-        match &probed[i] {
+    for (i, pair) in probed.windows(2).enumerate() {
+        let i = i + 1;
+        match &pair[1] {
             ProbedLayer::Lsmt(m) => {
-                if let (Some(parent), Some(ProbedLayer::Lsmt(below))) =
-                    (m.parent_uuid, probed[..i].last())
-                {
+                if let (Some(parent), ProbedLayer::Lsmt(below)) = (m.parent_uuid, &pair[0]) {
                     let actual = below.uuid;
                     ensure!(
                         actual == parent,
@@ -191,26 +173,16 @@ fn validate_stack(probed: &[ProbedLayer], layers: &[LoadedReadOnlyLayer]) -> Res
                     );
                 }
             }
-            ProbedLayer::Qcow2 => {
-                if !layer.has_backing {
-                    // Unallocated base clusters read as zero; above other layers
-                    // they would expose lower data instead.
-                    ensure!(
-                        i == 0,
-                        "QCOW2 base disk must be the bottom layer, found at layer {i}"
-                    );
-                    continue;
-                }
-                if i == 0 {
-                    continue;
-                }
-                let below = &layers[i - 1];
+            ProbedLayer::Qcow2(m) => {
                 ensure!(
-                    matches!(probed[i - 1], ProbedLayer::Qcow2),
-                    "QCOW2 parent format mismatch at layer {i}"
+                    m.has_backing,
+                    "QCOW2 base disk must be the bottom layer, found at layer {i}"
                 );
+                let ProbedLayer::Qcow2(below) = &pair[0] else {
+                    bail!("QCOW2 parent format mismatch at layer {i}");
+                };
                 ensure!(
-                    layer.virtual_size == below.virtual_size,
+                    m.virtual_size == below.virtual_size,
                     "QCOW2 parent virtual size mismatch at layer {i}"
                 );
             }
@@ -220,12 +192,17 @@ fn validate_stack(probed: &[ProbedLayer], layers: &[LoadedReadOnlyLayer]) -> Res
 }
 
 /// Discard format information after validation. Tag 0 is the newest layer.
-fn build_stack(
+pub(super) fn build_stack(
     files: &[Arc<dyn VirtualFile>],
     probed: &[ProbedLayer],
-    virtual_size: u64,
     merged: Arc<ReadOnlyIndex>,
 ) -> LSMTReadOnlyFile {
+    let virtual_size = probed
+        .iter()
+        .rev()
+        .map(ProbedLayer::virtual_size)
+        .find(|&s| s > 0)
+        .unwrap_or(0);
     let mut metadata = all_native_metadata(probed).unwrap_or_default();
     metadata.reverse();
     LSMTReadOnlyFile::from_merged_layers(
