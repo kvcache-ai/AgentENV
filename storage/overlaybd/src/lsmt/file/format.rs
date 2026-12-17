@@ -12,6 +12,7 @@ use crate::lsmt::index::ReadOnlyIndex;
 use crate::lsmt::{qcow2, LayerDataSource, LoadedReadOnlyLayer};
 use anyhow::{bail, ensure, Context, Result};
 use futures_util::stream::{self, StreamExt};
+use std::future::Future;
 use std::sync::Arc;
 use uuid::Uuid;
 
@@ -96,17 +97,31 @@ pub(crate) async fn load_native_layer_metadata(
     }
 }
 
+// Refill slots as layers finish, but return results and errors in stack order.
+async fn collect_layers<T: Send, F: Future<Output = Result<T>> + Send>(
+    count: usize,
+    load: impl Fn(usize) -> F + Send,
+) -> Result<Vec<T>> {
+    let pending = stream::iter(0..count)
+        .map(move |i| {
+            let task = load(i);
+            async move { (i, task.await) }
+        })
+        .buffer_unordered(PARALLEL_LOAD_INDEX)
+        .collect::<Vec<_>>();
+    let mut results = storage_util::AlwaysSend::new(pending).await;
+    results.sort_unstable_by_key(|(i, _)| *i);
+    results.into_iter().map(|(_, result)| result).collect()
+}
+
 /// Probe layers in input order (base to newest).
 pub(super) async fn probe_layers(files: &[Arc<dyn VirtualFile>]) -> Result<Vec<ProbedLayer>> {
-    let s = stream::iter(files.iter().enumerate())
-        .map(|(i, file)| async move {
-            ProbedLayer::probe(file)
-                .await
-                .with_context(|| format!("failed to read readonly layer {i} metadata"))
-        })
-        .buffered(files.len().min(PARALLEL_LOAD_INDEX))
-        .collect::<Vec<_>>();
-    storage_util::AlwaysSend::new(s).await.into_iter().collect()
+    collect_layers(files.len(), |i| async move {
+        ProbedLayer::probe(&files[i])
+            .await
+            .with_context(|| format!("failed to read readonly layer {i} metadata"))
+    })
+    .await
 }
 
 fn all_native_metadata(probed: &[ProbedLayer]) -> Option<Vec<NativeLayerMetadata>> {
@@ -134,18 +149,13 @@ pub(super) async fn open_stack(
         "readonly files/metadata length mismatch"
     );
     validate_stack(probed)?;
-    let s = stream::iter(files.iter().zip(probed).enumerate())
-        .map(|(i, (file, p))| async move {
-            p.load(file)
-                .await
-                .with_context(|| format!("failed to load readonly layer {i} index"))
-        })
-        .buffered(files.len().min(PARALLEL_LOAD_INDEX))
-        .collect::<Vec<_>>();
-    let layers = storage_util::AlwaysSend::new(s)
-        .await
-        .into_iter()
-        .collect::<Result<Vec<_>>>()?;
+    let layers = collect_layers(files.len(), |i| async move {
+        probed[i]
+            .load(&files[i])
+            .await
+            .with_context(|| format!("failed to load readonly layer {i} index"))
+    })
+    .await?;
     let indexes = layers.iter().rev().map(|l| &l.index).collect::<Vec<_>>();
     let merged = Arc::new(ReadOnlyIndex::merge(&indexes));
     let files = layers

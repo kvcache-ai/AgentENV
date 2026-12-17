@@ -5,7 +5,7 @@ use super::{LayerDataSource, LoadedReadOnlyLayer};
 use crate::io::vfile_io::{read_exact, DirectRead, FileReader};
 use crate::io::virtual_file::VirtualFile;
 use crate::lsmt::format::NO_PHYSICAL_OFFSET;
-use crate::lsmt::index::{compress_raw_index, ReadOnlyIndex, SegmentMapping};
+use crate::lsmt::index::{ReadOnlyIndex, SegmentMapping};
 use anyhow::{ensure, Context, Result};
 use compressed::Qcow2File;
 use std::sync::Arc;
@@ -279,13 +279,16 @@ pub(super) async fn load(
                         .context("QCOW2 decoded offset overflow")?;
                     within(mapped, cluster, u64::MAX)?;
                     compressed.push((off, len as usize));
-                    mappings.push(SegmentMapping::new(
-                        guest / 512,
-                        ((virtual_size - guest).min(cluster) / 512) as u32,
-                        mapped / 512,
-                        false,
-                        0,
-                    ));
+                    push_mapping(
+                        &mut mappings,
+                        SegmentMapping::new(
+                            guest / 512,
+                            ((virtual_size - guest).min(cluster) / 512) as u32,
+                            mapped / 512,
+                            false,
+                            0,
+                        ),
+                    );
                     continue;
                 }
                 ensure!(
@@ -318,21 +321,23 @@ pub(super) async fn load(
                     continue;
                 }
                 ensure!(offset != 0 || zero, "invalid empty QCOW2 data descriptor");
-                mappings.push(SegmentMapping::new(
-                    guest / 512,
-                    ((virtual_size - guest).min(cluster) / 512) as u32,
-                    if zero {
-                        NO_PHYSICAL_OFFSET
-                    } else {
-                        offset / 512
-                    },
-                    zero,
-                    0,
-                ));
+                push_mapping(
+                    &mut mappings,
+                    SegmentMapping::new(
+                        guest / 512,
+                        ((virtual_size - guest).min(cluster) / 512) as u32,
+                        if zero {
+                            NO_PHYSICAL_OFFSET
+                        } else {
+                            offset / 512
+                        },
+                        zero,
+                        0,
+                    ),
+                );
             }
         }
     }
-    compress_raw_index(&mut mappings);
 
     let data_source = if compressed.is_empty() {
         LayerDataSource::Direct(source.clone())
@@ -349,6 +354,15 @@ pub(super) async fn load(
         data_source,
         index: ReadOnlyIndex::new(mappings),
     })
+}
+
+// Guest offsets arrive in order, so only the last mapping can grow.
+fn push_mapping(mappings: &mut Vec<SegmentMapping>, next: SegmentMapping) {
+    if let Some(last) = mappings.last_mut().filter(|m| m.can_merge_with(&next)) {
+        last.segment.length += next.length();
+    } else {
+        mappings.push(next);
+    }
 }
 
 /// Emit runs of allocated or explicitly zero subclusters. Unset bits inherit
@@ -389,17 +403,20 @@ fn map_subclusters(
         if !zero {
             within(offset + delta, length, file_size)?;
         }
-        mappings.push(SegmentMapping::new(
-            (guest + delta) / 512,
-            (length / 512) as u32,
-            if zero {
-                NO_PHYSICAL_OFFSET
-            } else {
-                (offset + delta) / 512
-            },
-            zero,
-            0,
-        ));
+        push_mapping(
+            mappings,
+            SegmentMapping::new(
+                (guest + delta) / 512,
+                (length / 512) as u32,
+                if zero {
+                    NO_PHYSICAL_OFFSET
+                } else {
+                    (offset + delta) / 512
+                },
+                zero,
+                0,
+            ),
+        );
         i += count;
     }
     Ok(())
