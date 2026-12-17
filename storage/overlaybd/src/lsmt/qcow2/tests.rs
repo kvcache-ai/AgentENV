@@ -12,6 +12,21 @@ use tempfile::TempDir;
 
 const CLUSTER: u64 = 65536;
 const VSIZE: u64 = 3 * CLUSTER + 512;
+
+#[test]
+fn incremental_mappings_match_batch_compression() {
+    let mut raw = (0..256)
+        .map(|i| SegmentMapping::new(i * 128, 128, i * 128, false, 0))
+        .collect::<Vec<_>>();
+    raw.extend([32768, 32896].map(|i| SegmentMapping::new(i, 128, NO_PHYSICAL_OFFSET, true, 0)));
+    let mut mappings = Vec::new();
+    for &mapping in &raw {
+        push_mapping(&mut mappings, mapping);
+    }
+    crate::lsmt::index::compress_raw_index(&mut raw);
+    assert_eq!(mappings, raw);
+}
+
 /// Record reads to distinguish metadata loading from payload access.
 struct RecordedFile {
     bytes: Bytes,

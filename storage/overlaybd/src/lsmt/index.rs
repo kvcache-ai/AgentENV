@@ -115,7 +115,7 @@ impl SegmentMapping {
         self.segment.backward_end_to(x);
     }
 
-    fn can_merge_with(&self, next: &Self) -> bool {
+    pub(super) fn can_merge_with(&self, next: &Self) -> bool {
         self.end() == next.offset()
             && self.zeroed == next.zeroed
             && self.tag == next.tag
