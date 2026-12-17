@@ -9,7 +9,9 @@ use agentenv::image::ImageResolver;
 use agentenv::observability::{ObservabilityReporter, ObservabilityService};
 use agentenv::orchestrator::Orchestrator;
 use agentenv::overlaybd::OverlaybdP2pRuntime;
-use agentenv::sandbox::{FirecrackerPool, FirecrackerSandboxFactory, UblkDeviceManager};
+use agentenv::sandbox::{
+    configured_backend_factory, FirecrackerPool, SandboxBackendKind, UblkDeviceManager,
+};
 use agentenv::snapshot::SnapshotManager;
 use agentenv::template::TemplateBuilder;
 use agentenv::volume::{VolumeLimits, VolumeManager};
@@ -158,7 +160,7 @@ async fn run_node(config: &AppConfig, meta: agentenv_metadata::MetaClient) -> an
             max_mounts: config.volume.max_volume_count,
         },
     ));
-    let factory = FirecrackerSandboxFactory::with_cpu_config(Arc::clone(&cluster_cpu_arc));
+    let factory = configured_backend_factory(config, Some(Arc::clone(&cluster_cpu_arc)));
     let orchestrator = Orchestrator::with_file_backed_store_factory_and_volumes(
         factory,
         Arc::clone(&volume_manager),
@@ -175,8 +177,10 @@ async fn run_node(config: &AppConfig, meta: agentenv_metadata::MetaClient) -> an
         overlaybd_p2p.publish_address(),
     )
     .await?;
-    if let Err(err) = FirecrackerPool::prime(std::time::Duration::from_secs(10)).await {
-        warn!(target: "agentenv", error = %err, "firecracker pool prime failed; continuing startup");
+    if config.sandbox.backend == SandboxBackendKind::Firecracker {
+        if let Err(err) = FirecrackerPool::prime(std::time::Duration::from_secs(10)).await {
+            warn!(target: "agentenv", error = %err, "firecracker pool prime failed; continuing startup");
+        }
     }
 
     let observability_config = &config.observability;

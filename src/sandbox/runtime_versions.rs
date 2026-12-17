@@ -142,7 +142,7 @@ fn parse_firecracker_version(output: &str) -> Result<String> {
     parse_runtime_component_version(output, "firecracker")
 }
 
-fn parse_runtime_component_version(output: &str, component: &str) -> Result<String> {
+pub(crate) fn parse_runtime_component_version(output: &str, component: &str) -> Result<String> {
     for token in output
         .split(|c: char| !(c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == '_'))
         .filter(|token| !token.is_empty())
