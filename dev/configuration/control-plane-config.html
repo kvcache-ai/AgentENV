@@ -36,7 +36,7 @@
             const path_to_root = "../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../searchindex-19b6540a.js";
+            window.path_to_searchindex_js = "../searchindex-d4a2bc08.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../toc-df37d106.js"></script>
@@ -233,7 +233,7 @@ Runtime-node TOML settings are documented separately in the
 </thead>
 <tbody>
 <tr><td><code>grpc_listen_addr</code></td><td><code>":9090"</code></td><td>gRPC listener for scheduling, binding lookup, node reports, and related RPCs. Overridden by <code>SCHEDULER_GRPC_LISTEN_ADDR</code>.</td></tr>
-<tr><td><code>metrics_listen_addr</code></td><td><code>":9101"</code></td><td>Separate HTTP listener for Prometheus metrics. Overridden by <code>SCHEDULER_METRICS_LISTEN_ADDR</code>.</td></tr>
+<tr><td><code>metrics_listen_addr</code></td><td><code>":9101"</code></td><td>Separate HTTP listener for Prometheus metrics and <code>GET /livez</code> liveness checks. Overridden by <code>SCHEDULER_METRICS_LISTEN_ADDR</code>.</td></tr>
 <tr><td><code>strategy</code></td><td><code>"round_robin"</code></td><td>Node selection strategy: <code>round_robin</code> or <code>random</code>. Overridden by <code>SCHEDULER_STRATEGY</code>.</td></tr>
 <tr><td><code>report_ttl</code></td><td><code>"30s"</code></td><td>Age after which a heartbeat report is considered stale in the observed-node view. Use a duration string such as <code>"30s"</code>, not numeric seconds.</td></tr>
 <tr><td><code>binding_ttl</code></td><td><code>"30s"</code></td><td>Lifetime of a sandbox-to-node routing binding; assignment recording and heartbeat reconciliation refresh bindings.  Use a duration string such as <code>"30s"</code>, not numeric seconds. Zero or negative durations fall back to <code>"30s"</code>. Overridden by <code>SCHEDULER_BINDING_TTL</code>.</td></tr>

@@ -36,7 +36,7 @@
             const path_to_root = "../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../searchindex-19b6540a.js";
+            window.path_to_searchindex_js = "../searchindex-d4a2bc08.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../toc-df37d106.js"></script>
@@ -310,7 +310,7 @@ export E2B_API_KEY=${AENV_API_KEY}
 </thead>
 <tbody>
 <tr><td><code>SCHEDULER_GRPC_LISTEN_ADDR</code></td><td><code>:9090</code></td><td>gRPC listen address</td></tr>
-<tr><td><code>SCHEDULER_METRICS_LISTEN_ADDR</code></td><td><code>:9101</code></td><td>Prometheus metrics listen address</td></tr>
+<tr><td><code>SCHEDULER_METRICS_LISTEN_ADDR</code></td><td><code>:9101</code></td><td>HTTP listen address for Prometheus metrics and <code>GET /livez</code> liveness checks</td></tr>
 <tr><td><code>SCHEDULER_STRATEGY</code></td><td><code>round_robin</code></td><td>Node selection strategy for new sandboxes: <code>round_robin</code> or <code>random</code></td></tr>
 <tr><td><code>SCHEDULER_REDIS_ADDR</code></td><td>unset</td><td>Redis address for persistent sandbox-to-node bindings (for example, <code>redis:6379</code>). Unset = in-memory bindings, lost on scheduler restart.</td></tr>
 <tr><td><code>SCHEDULER_BINDING_TTL</code></td><td><code>30s</code></td><td>How long a sandbox-to-node binding is kept without a confirming heartbeat. Accepts Go duration strings (for example, <code>1m</code>).</td></tr>
