@@ -479,6 +479,14 @@ components:
           type: integer
           format: int64
           description: Total disk space in bytes
+        netRxBytes:
+          type: integer
+          format: int64
+          description: Bytes the sandbox received on its network interface, cumulative since the host-side interface was created; absent when the runtime cannot read the counter
+        netTxBytes:
+          type: integer
+          format: int64
+          description: Bytes the sandbox sent on its network interface, cumulative since the host-side interface was created; absent when the runtime cannot read the counter
 
     SandboxVolumeMount:
       type: object

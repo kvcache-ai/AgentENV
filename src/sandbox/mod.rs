@@ -51,7 +51,7 @@ pub use firecracker::{
 };
 pub use guest_metadata::GuestMetadata;
 pub use logs::SandboxLogEntry;
-pub use metrics::SandboxMetric;
+pub use metrics::{SandboxMetric, SandboxNetworkCounters};
 pub(crate) use network::{prepare_runtime as prepare_network_runtime, NetworkManager};
 pub use network::{
     BaseSandboxNetworkPolicy, SandboxNetworkEgressPolicy, SandboxNetworkPolicy,

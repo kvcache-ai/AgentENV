@@ -8395,6 +8395,16 @@ pub struct SandboxMetric {
     /// Total disk space in bytes
     #[serde(rename = "diskTotal")]
     pub disk_total: i64,
+
+    /// Bytes the sandbox received on its network interface, cumulative since the host-side interface was created; absent when the runtime cannot read the counter
+    #[serde(rename = "netRxBytes")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub net_rx_bytes: Option<i64>,
+
+    /// Bytes the sandbox sent on its network interface, cumulative since the host-side interface was created; absent when the runtime cannot read the counter
+    #[serde(rename = "netTxBytes")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub net_tx_bytes: Option<i64>,
 }
 
 impl SandboxMetric {
@@ -8420,6 +8430,8 @@ impl SandboxMetric {
             mem_cache,
             disk_used,
             disk_total,
+            net_rx_bytes: None,
+            net_tx_bytes: None,
         }
     }
 }
@@ -8447,6 +8459,12 @@ impl std::fmt::Display for SandboxMetric {
             Some(self.disk_used.to_string()),
             Some("diskTotal".to_string()),
             Some(self.disk_total.to_string()),
+            self.net_rx_bytes
+                .as_ref()
+                .map(|net_rx_bytes| ["netRxBytes".to_string(), net_rx_bytes.to_string()].join(",")),
+            self.net_tx_bytes
+                .as_ref()
+                .map(|net_tx_bytes| ["netTxBytes".to_string(), net_tx_bytes.to_string()].join(",")),
         ];
 
         write!(
@@ -8477,6 +8495,8 @@ impl std::str::FromStr for SandboxMetric {
             pub mem_cache: Vec<i64>,
             pub disk_used: Vec<i64>,
             pub disk_total: Vec<i64>,
+            pub net_rx_bytes: Vec<i64>,
+            pub net_tx_bytes: Vec<i64>,
         }
 
         let mut intermediate_rep = IntermediateRep::default();
@@ -8533,6 +8553,14 @@ impl std::str::FromStr for SandboxMetric {
                     ),
                     #[allow(clippy::redundant_clone)]
                     "diskTotal" => intermediate_rep.disk_total.push(
+                        <i64 as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
+                    ),
+                    #[allow(clippy::redundant_clone)]
+                    "netRxBytes" => intermediate_rep.net_rx_bytes.push(
+                        <i64 as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
+                    ),
+                    #[allow(clippy::redundant_clone)]
+                    "netTxBytes" => intermediate_rep.net_tx_bytes.push(
                         <i64 as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
                     ),
                     _ => {
@@ -8594,6 +8622,8 @@ impl std::str::FromStr for SandboxMetric {
                 .into_iter()
                 .next()
                 .ok_or_else(|| "diskTotal missing in SandboxMetric".to_string())?,
+            net_rx_bytes: intermediate_rep.net_rx_bytes.into_iter().next(),
+            net_tx_bytes: intermediate_rep.net_tx_bytes.into_iter().next(),
         })
     }
 }

@@ -141,6 +141,7 @@ mod tests {
             mem_cache: 3_221_225_472,
             disk_used: 0,
             disk_total: 0,
+            network: None,
         };
         let text = encode_samples(&[(id, Some(sample))]);
         for (name, value) in [
