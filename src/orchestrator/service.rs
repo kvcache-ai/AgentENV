@@ -5,7 +5,7 @@ use std::sync::{
 };
 use std::time::{Duration, SystemTime};
 
-use tokio::sync::{broadcast, oneshot, watch, Mutex, OnceCell, RwLock};
+use tokio::sync::{broadcast, oneshot, watch, Mutex, OnceCell, RwLock, Semaphore};
 use tokio::time::MissedTickBehavior;
 use tracing::{debug, info, trace, warn};
 
@@ -65,6 +65,25 @@ const SANDBOX_EVENT_CHANNEL_CAPACITY: usize = 1024;
 const MAX_SANDBOX_LOG_LIMIT: usize = 1000;
 const SANDBOX_LOG_QUERY_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// Maps `[orchestrator].pause_concurrency_limit` onto the node-wide pause
+/// semaphore.
+///
+/// `0` keeps the documented unbounded behavior (no semaphore at all), while
+/// any other value is clamped to the platform semaphore capacity so the
+/// effective bound can only differ from the configured one by that documented
+/// clamp.
+fn pause_semaphore_for(limit: u64) -> Option<Arc<Semaphore>> {
+    match limit {
+        0 => None,
+        limit => {
+            let permits = usize::try_from(limit)
+                .unwrap_or(usize::MAX)
+                .min(Semaphore::MAX_PERMITS);
+            Some(Arc::new(Semaphore::new(permits)))
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 enum ShutdownOutcome {
     Success,
@@ -111,6 +130,11 @@ pub struct Orchestrator<
     sandbox_metrics: Mutex<SandboxMetrics>,
     sandbox_event_tx: broadcast::Sender<SandboxLifecycleEvent>,
     default_sandbox_timeout: Duration,
+    /// Node-level bound on concurrent pause operations, shared by TTL
+    /// auto-eviction and explicit pause requests. `None` means unbounded.
+    pause_semaphore: Option<Arc<Semaphore>>,
+    /// True while the auto-evictor already has one queued pause-slot waiter.
+    evict_pause_admission_pending: std::sync::atomic::AtomicBool,
     is_shutting_down: std::sync::atomic::AtomicBool,
     shutdown_tx: watch::Sender<bool>,
     shutdown_outcome: OnceCell<ShutdownOutcome>,
@@ -253,6 +277,10 @@ where
             store.add(metadata).await?;
         }
 
+        // Batch pause shaping: the semaphore bounds how many pause snapshots
+        // run at once across every entry point.
+        let pause_semaphore = pause_semaphore_for(config.pause_concurrency_limit);
+
         let orchestrator = Arc::new(Self {
             store,
             factory,
@@ -266,6 +294,8 @@ where
             sandbox_metrics: Mutex::new(SandboxMetrics::default()),
             sandbox_event_tx,
             default_sandbox_timeout: Duration::from_secs(config.default_sandbox_timeout_secs),
+            pause_semaphore,
+            evict_pause_admission_pending: std::sync::atomic::AtomicBool::new(false),
             is_shutting_down: std::sync::atomic::AtomicBool::new(false),
             shutdown_tx,
             shutdown_outcome: OnceCell::new(),
@@ -1671,6 +1701,10 @@ where
         force: bool,
     ) -> Result<()> {
         info!("pausing sandbox");
+        // Claim the `Running -> Pausing` transition before waiting for pause
+        // capacity: `Pausing` covers both queueing and execution, and a
+        // duplicate call then fails this CAS and takes the existing
+        // `join_concurrent_pause` path instead of queueing a second time.
         match self
             .store
             .update_state_if_state(&sandbox_id, SandboxState::Pausing, &[SandboxState::Running])
@@ -1699,15 +1733,34 @@ where
             Err(err) => return Err(OrchestratorError::from(err)),
         }
 
-        self.pause_sandbox_impl(sandbox_id, force).await
+        // The transition is claimed: wait for pause capacity, then run. The
+        // sandbox stays `Pausing` while it queues.
+        let pause_slot = match &self.pause_semaphore {
+            None => None,
+            Some(semaphore) => Some(
+                Arc::clone(semaphore)
+                    .acquire_owned()
+                    .await
+                    .expect("pause semaphore is never closed"),
+            ),
+        };
+        self.pause_sandbox_impl(sandbox_id, force, pause_slot).await
     }
 
     /// With `force`, a failed pause does not put the sandbox back to `Running`:
     /// the sandbox is stopped and removed, and the pause error is returned.
+    ///
+    /// Runs the pause capture-and-stop sequence for a sandbox whose transition
+    /// the caller has already claimed.
+    ///
+    /// `_pause_slot` is the caller's pause-shaping permit. Explicit pause calls
+    /// acquire it after claiming `Pausing`; auto-eviction acquires it before
+    /// claiming. It is held for the whole sequence below.
     async fn pause_sandbox_impl(
         self: &Arc<Self>,
         sandbox_id: SandboxId,
         force: bool,
+        _pause_slot: Option<tokio::sync::OwnedSemaphorePermit>,
     ) -> Result<()> {
         // Pin paused runtime artifacts before detaching from the running set.
         let runtime_artifacts = {
@@ -2516,9 +2569,34 @@ where
                 | (SandboxState::Paused, _) => SandboxState::Killing,
                 _ => continue,
             };
-            // Use the same operation lock as explicit deletion before claiming Killing.
+            // Reserve pause capacity without waiting so a saturated pool
+            // does not block this scan's deletes. When no permit is free the
+            // pause entry is skipt here and the evictor queues one waiter
+            // (`schedule_evict_pause_admission`) so released permits are not
+            // forever handed only to explicit pause callers.
+            let pause_slot = if matches!(claimed_state, SandboxState::Pausing) {
+                match &self.pause_semaphore {
+                    None => None,
+                    Some(semaphore) => match Arc::clone(semaphore).try_acquire_owned() {
+                        Ok(permit) => Some(permit),
+                        Err(_) => {
+                            self.schedule_evict_pause_admission(metadata.id);
+                            continue;
+                        }
+                    },
+                }
+            } else {
+                None
+            };
+            // Try to claim the per-sandbox operation lock without waiting: an
+            // in-flight delete (or an overlapping pass) already owns this
+            // sandbox's fate, and holding the pause permit while waiting for
+            // that lock would waste node-wide pause capacity. Deferred
+            // entries are retried on the next eviction pass.
             let deletion = self.deletion_progress(metadata.id).await;
-            let mut progress = deletion.lock_owned().await;
+            let Ok(mut progress) = Arc::clone(&deletion).try_lock_owned() else {
+                continue;
+            };
             let result = match self
                 .claim_expired_sandbox(metadata.id, eviction_cutoff, metadata.state, claimed_state)
                 .await
@@ -2531,9 +2609,10 @@ where
                     let eviction = self.run_cancellation_safe("auto_evict", sandbox_id, async move {
                         let result = match claimed_state {
                             SandboxState::Pausing => {
-                                this.pause_sandbox_impl(sandbox_id, false).await
+                                this.pause_sandbox_impl(sandbox_id, false, pause_slot).await
                             }
                             _ => {
+                                drop(pause_slot);
                                 this.delete_sandbox_impl(
                                     sandbox_id,
                                     previous_state,
@@ -2573,6 +2652,96 @@ where
         }
 
         Ok(evicted_ids)
+    }
+
+    /// Queues one pause-slot waiter for TTL auto-eviction.
+    ///
+    /// The scan skips a pause entry when no permit is free (so deletes in the
+    /// same pass are not blocked). Without a queued waiter, permits released
+    /// by explicit pauses would always be handed to the next explicit caller
+    /// and the expired sandbox could be skipt forever. One pending waiter per
+    /// orchestrator waits for a permit and rechecks state and expiry on
+    /// admission before pausing.
+    fn schedule_evict_pause_admission(self: &Arc<Self>, sandbox_id: SandboxId) {
+        if self.is_shutting_down() {
+            return;
+        }
+        let Some(semaphore) = &self.pause_semaphore else {
+            return;
+        };
+        if self
+            .evict_pause_admission_pending
+            .swap(true, Ordering::AcqRel)
+        {
+            return;
+        }
+        let Ok(runtime_handle) = tokio::runtime::Handle::try_current() else {
+            self.evict_pause_admission_pending
+                .store(false, Ordering::Release);
+            return;
+        };
+        let this = Arc::clone(self);
+        let semaphore = Arc::clone(semaphore);
+        runtime_handle.spawn(async move {
+            let pause_slot = Arc::clone(&semaphore)
+                .acquire_owned()
+                .await
+                .expect("pause semaphore is never closed");
+            // Clear the flag on admission, before running the pause, so the
+            // next scan can queue one waiter while the semaphore bounds work.
+            this.evict_pause_admission_pending
+                .store(false, Ordering::Release);
+            if let Err(err) = this.admit_evict_pause(sandbox_id, pause_slot).await {
+                warn!(%sandbox_id, error = ?err, "deferred auto-evict pause failed");
+            }
+        });
+    }
+
+    /// Pauses a sandbox whose evicted pause was deferred behind a full pool.
+    ///
+    /// `pause_slot` is the queued permit. State and expiry are rechecked at
+    /// admission so a sandbox resumed, extended or deleted while waiting is
+    /// not evicted on stale metadata.
+    async fn admit_evict_pause(
+        self: &Arc<Self>,
+        sandbox_id: SandboxId,
+        pause_slot: tokio::sync::OwnedSemaphorePermit,
+    ) -> Result<()> {
+        // Claim first so a sandbox deleted while we were queued returns here
+        // without recreating its `deletions` entry.
+        if !self
+            .claim_expired_sandbox(
+                sandbox_id,
+                SystemTime::now(),
+                SandboxState::Running,
+                SandboxState::Pausing,
+            )
+            .await?
+        {
+            return Ok(());
+        }
+        let deletion = self.deletion_progress(sandbox_id).await;
+        let Ok(_progress) = Arc::clone(&deletion).try_lock_owned() else {
+            // A concurrent operation owns the sandbox; put the state back so
+            // nothing is left `Pausing` without a task to finish it.
+            let _ = self
+                .store
+                .update_state_if_state(&sandbox_id, SandboxState::Running, &[SandboxState::Pausing])
+                .await;
+            return Ok(());
+        };
+        let this = Arc::clone(self);
+        let eviction = self.run_cancellation_safe("auto_evict", sandbox_id, async move {
+            this.pause_sandbox_impl(sandbox_id, false, Some(pause_slot))
+                .await
+        });
+        match tokio::time::timeout(WAIT_TRANSITION_TIMEOUT, eviction).await {
+            Ok(result) => result,
+            Err(_) => {
+                warn!(%sandbox_id, "deferred auto-eviction still running; leaving it to the evictor");
+                Ok(())
+            }
+        }
     }
 
     /// Starts a background task that periodically evicts expired sandboxes.
@@ -3226,7 +3395,11 @@ where
                     let result = if metadata.template_builder {
                         self.delete_sandbox_inner(sandbox_id, force).await
                     } else {
-                        self.pause_sandbox_inner(sandbox_id, force).await
+                        let this = Arc::clone(self);
+                        self.run_cancellation_safe("shutdown_pause", sandbox_id, async move {
+                            this.pause_sandbox_inner(sandbox_id, force).await
+                        })
+                        .await
                     };
                     if let Err(err) = result {
                         last_failures.push(format!("{sandbox_id}: {err}"));

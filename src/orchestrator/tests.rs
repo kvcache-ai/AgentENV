@@ -1,8 +1,8 @@
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 use std::result::Result as StdResult;
-use std::sync::atomic::{AtomicBool, AtomicUsize};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 use std::time::Instant;
 
@@ -10,7 +10,7 @@ use async_trait::async_trait;
 use futures::future::BoxFuture;
 use serde_json::json;
 use tempfile::TempDir;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, Semaphore};
 use tokio::time::{sleep, Duration};
 use uuid::Uuid;
 
@@ -100,6 +100,21 @@ fn make_orchestrator_without_background_with_factory_and_persister<
     factory: F,
     persister: P,
 ) -> Arc<TestOrchestrator<S, F, P>> {
+    make_orchestrator_shaped(store, factory, persister, None)
+}
+
+/// Builds an orchestrator without background tasks, with explicit batch
+/// pause-shaping configuration.
+fn make_orchestrator_shaped<
+    S: MetadataStore + 'static,
+    F: SandboxBackendFactory,
+    P: SandboxPersister + 'static,
+>(
+    store: S,
+    factory: F,
+    persister: P,
+    pause_concurrency_limit: Option<usize>,
+) -> Arc<TestOrchestrator<S, F, P>> {
     let (sandbox_event_tx, _sandbox_event_rx) =
         tokio::sync::broadcast::channel(SANDBOX_EVENT_CHANNEL_CAPACITY);
     Arc::new(Orchestrator {
@@ -115,6 +130,13 @@ fn make_orchestrator_without_background_with_factory_and_persister<
         sandbox_metrics: Mutex::new(SandboxMetrics::default()),
         sandbox_event_tx,
         default_sandbox_timeout: Duration::from_secs(15),
+        // Mirror the production mapping through the shared helper: 0 means
+        // unlimited (no semaphore), so a caller passing Some(0) must not create
+        // a zero-permit semaphore that would deadlock every pause, and
+        // oversized limits clamp exactly like the constructor.
+        pause_semaphore: pause_concurrency_limit
+            .and_then(|limit| pause_semaphore_for(u64::try_from(limit).unwrap_or(u64::MAX))),
+        evict_pause_admission_pending: std::sync::atomic::AtomicBool::new(false),
         is_shutting_down: std::sync::atomic::AtomicBool::new(false),
         shutdown_tx: tokio::sync::watch::channel(false).0,
         shutdown_outcome: tokio::sync::OnceCell::new(),
@@ -233,6 +255,9 @@ impl ScriptedStoreControl {
 struct ScriptedStore {
     inner: InMemoryMetadataStore,
     control: Arc<ScriptedStoreControl>,
+    /// Signalled every time `wait_while_in_states` is entered, so tests can
+    /// observe exactly when a caller starts waiting on a transition.
+    wait_notify: Option<Arc<tokio::sync::Notify>>,
 }
 
 impl ScriptedStore {
@@ -240,7 +265,13 @@ impl ScriptedStore {
         Self {
             inner: InMemoryMetadataStore::new(),
             control,
+            wait_notify: None,
         }
+    }
+
+    fn with_wait_notify(mut self, notify: Arc<tokio::sync::Notify>) -> Self {
+        self.wait_notify = Some(notify);
+        self
     }
 }
 
@@ -363,6 +394,9 @@ impl MetadataStore for ScriptedStore {
         sandbox_id: &SandboxId,
         transitional_states: &[SandboxState],
     ) -> StdResult<Option<SandboxMetadata>, StoreError> {
+        if let Some(notify) = &self.wait_notify {
+            notify.notify_one();
+        }
         self.inner
             .wait_while_in_states(sandbox_id, transitional_states)
             .await
@@ -7002,6 +7036,338 @@ async fn restore_paused_sandbox_fails_on_backend_pin_error_but_allows_unavailabl
     Ok(())
 }
 
+/// Counts pause captures that started but whose sandbox has not stopped yet.
+/// The mock fires these hooks synchronously, so the peak is a faithful
+/// observation of how many pause operations overlapped.
+fn pacing_probe(behavior: &Arc<MockBehavior>) -> (Arc<AtomicUsize>, Arc<AtomicUsize>) {
+    let in_flight = Arc::new(AtomicUsize::new(0));
+    let peak = Arc::new(AtomicUsize::new(0));
+    let enter = Arc::clone(&in_flight);
+    let record = Arc::clone(&peak);
+    behavior.set_on_operation(
+        MockOperation::Pause,
+        Arc::new(move || {
+            let current = enter.fetch_add(1, Ordering::SeqCst) + 1;
+            record.fetch_max(current, Ordering::SeqCst);
+        }),
+    );
+    let exit = Arc::clone(&in_flight);
+    behavior.set_on_operation(
+        MockOperation::Stop,
+        Arc::new(move || {
+            exit.fetch_sub(1, Ordering::SeqCst);
+        }),
+    );
+    (in_flight, peak)
+}
+
+async fn pause_cohort_with_probe(pause_concurrency_limit: Option<usize>) -> Result<(usize, usize)> {
+    const COHORT: usize = 6;
+    let behavior = Arc::new(MockBehavior::new());
+    for _ in 0..COHORT {
+        behavior.push_action(
+            MockOperation::Pause,
+            MockAction::SucceedAfter(Duration::from_millis(40)),
+        );
+    }
+    let (in_flight, peak) = pacing_probe(&behavior);
+
+    let orchestrator = make_orchestrator_shaped(
+        InMemoryMetadataStore::new(),
+        MockBackendFactory::with_behavior(behavior),
+        DisabledSandboxPersister::default(),
+        pause_concurrency_limit,
+    );
+
+    let mut sandboxes = Vec::new();
+    for _ in 0..COHORT {
+        sandboxes.push(
+            orchestrator
+                .create_sandbox(create_request(Some(60), &[]))
+                .await?
+                .id,
+        );
+    }
+
+    let mut pauses = Vec::new();
+    for sandbox_id in sandboxes {
+        let orchestrator = Arc::clone(&orchestrator);
+        pauses.push(tokio::spawn(async move {
+            orchestrator.pause_sandbox(sandbox_id).await
+        }));
+    }
+    for pause in pauses {
+        pause
+            .await
+            .expect("pause task should not panic")
+            .expect("pause should succeed");
+    }
+
+    assert_eq!(
+        in_flight.load(Ordering::SeqCst),
+        0,
+        "every pause capture should have stopped its sandbox"
+    );
+    Ok((peak.load(Ordering::SeqCst), COHORT))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pause_concurrency_limit_bounds_parallel_pause_cohort() -> Result<()> {
+    setup();
+    const LIMIT: usize = 2;
+    let (peak, cohort) = pause_cohort_with_probe(Some(LIMIT)).await?;
+    assert!(
+        peak <= LIMIT,
+        "observed {peak} concurrent pause captures for a cohort of {cohort}; the configured limit is {LIMIT}"
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pause_cohort_without_limit_runs_concurrently() -> Result<()> {
+    setup();
+    let (peak, cohort) = pause_cohort_with_probe(None).await?;
+    assert!(
+        peak > 2,
+        "without a limit the cohort must overlap (peak {peak} of {cohort})"
+    );
+    Ok(())
+}
+
+/// A pause that has claimed `Pausing` while the node-wide slot is busy stays
+/// `Pausing`; a duplicate call joins instead of queueing and both complete
+/// after one backend pause once the slot frees.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn queued_pause_and_duplicate_share_one_slot_and_one_capture() -> Result<()> {
+    setup();
+    let wait_entered = Arc::new(tokio::sync::Notify::new());
+    let behavior = Arc::new(MockBehavior::new());
+    let pause_calls = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&pause_calls);
+    behavior.set_on_operation(
+        MockOperation::Pause,
+        Arc::new(move || {
+            counter.fetch_add(1, Ordering::SeqCst);
+        }),
+    );
+    let orchestrator = make_orchestrator_shaped(
+        ScriptedStore::new(Arc::new(ScriptedStoreControl::default()))
+            .with_wait_notify(Arc::clone(&wait_entered)),
+        MockBackendFactory::with_behavior(behavior),
+        DisabledSandboxPersister::default(),
+        Some(1),
+    );
+    let sandbox_id = orchestrator
+        .create_sandbox(create_request(Some(60), &[]))
+        .await?
+        .id;
+
+    // Reserve the only pause slot from the test so the calls below queue.
+    let reserved = Arc::clone(
+        orchestrator
+            .pause_semaphore
+            .as_ref()
+            .expect("pause concurrency limit configures a semaphore"),
+    )
+    .acquire_owned()
+    .await
+    .expect("pause semaphore is never closed");
+
+    let pause = tokio::spawn({
+        let orchestrator = Arc::clone(&orchestrator);
+        async move { orchestrator.pause_sandbox(sandbox_id).await }
+    });
+
+    // Wait until the call has claimed the transition and is queueing for the
+    // reserved slot.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let state = orchestrator
+                .get_sandbox(&sandbox_id)
+                .await
+                .ok()
+                .flatten()
+                .map(|metadata| metadata.state);
+            if state == Some(SandboxState::Pausing) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("pause must claim Pausing before waiting for the slot");
+    assert!(
+        !pause.is_finished(),
+        "pause must wait for the reserved slot"
+    );
+    assert_eq!(
+        pause_calls.load(Ordering::SeqCst),
+        0,
+        "no capture while queueing"
+    );
+
+    // A duplicate call joins the in-flight pause instead of queueing for a slot.
+    let duplicate = tokio::spawn({
+        let orchestrator = Arc::clone(&orchestrator);
+        async move { orchestrator.pause_sandbox(sandbox_id).await }
+    });
+    tokio::time::timeout(Duration::from_secs(5), wait_entered.notified())
+        .await
+        .expect("duplicate pause should reach the join wait");
+    assert!(!duplicate.is_finished(), "duplicate must still be waiting");
+
+    drop(reserved);
+    pause.await.expect("pause task should not panic")?;
+    duplicate.await.expect("duplicate task should not panic")?;
+    assert_eq!(
+        orchestrator
+            .get_sandbox(&sandbox_id)
+            .await?
+            .expect("sandbox exists")
+            .state,
+        SandboxState::Paused
+    );
+    assert_eq!(
+        pause_calls.load(Ordering::SeqCst),
+        1,
+        "both calls complete with one backend pause"
+    );
+    assert_eq!(
+        orchestrator
+            .pause_semaphore
+            .as_ref()
+            .expect("pause concurrency limit configures a semaphore")
+            .available_permits(),
+        1,
+        "the slot is released after the pause completes"
+    );
+    Ok(())
+}
+
+/// The documented pause-limit mapping: 0 stays unbounded, small limits pass
+/// through, and anything above the platform capacity clamps to it (both at
+/// the boundary and for pathological values).
+#[test]
+fn pause_concurrency_limit_maps_onto_the_node_semaphore() {
+    assert!(
+        pause_semaphore_for(0).is_none(),
+        "0 must keep the unbounded behavior (no semaphore)"
+    );
+    let one = pause_semaphore_for(1).expect("nonzero limit configures a semaphore");
+    assert_eq!(one.available_permits(), 1);
+
+    let capacity = u64::try_from(Semaphore::MAX_PERMITS).unwrap_or(u64::MAX);
+    let max = pause_semaphore_for(capacity).expect("capacity-sized limit configures a semaphore");
+    assert_eq!(max.available_permits(), Semaphore::MAX_PERMITS);
+
+    let oversized = pause_semaphore_for(capacity.saturating_add(1))
+        .expect("oversized limit still configures a semaphore");
+    assert_eq!(
+        oversized.available_permits(),
+        Semaphore::MAX_PERMITS,
+        "oversized limits clamp to the platform capacity"
+    );
+
+    let saturated = pause_semaphore_for(u64::MAX).expect("u64::MAX still configures a semaphore");
+    assert_eq!(saturated.available_permits(), Semaphore::MAX_PERMITS);
+}
+
+/// Expired pause entries are deferred while the pool is saturated and
+/// deletes still complete in the same pass; releasing capacity lets the
+/// evictor's admission waiter pause the deferred sandbox. Explicit delete is
+/// unaffected by the saturation.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn auto_evict_defers_pause_and_completes_deletes_while_the_pool_is_saturated() -> Result<()> {
+    setup();
+    let orchestrator = make_orchestrator_shaped(
+        InMemoryMetadataStore::new(),
+        MockBackendFactory::new(),
+        DisabledSandboxPersister::default(),
+        Some(1),
+    );
+    let mut pause_request = create_request(Some(60), &[]);
+    pause_request.timeout_action = SandboxTimeoutAction::Pause;
+    let pausing = orchestrator.create_sandbox(pause_request).await?.id;
+    let mut delete_request = create_request(Some(60), &[]);
+    delete_request.timeout_action = SandboxTimeoutAction::Delete;
+    let deleting = orchestrator.create_sandbox(delete_request).await?.id;
+
+    // Expire both; the pause entry expires strictly earlier, so the store
+    // lists it first and the scan reaches it while the pool is saturated.
+    let now = std::time::SystemTime::now();
+    orchestrator
+        .store
+        .update_if_state(&pausing, &[SandboxState::Running], |metadata| {
+            metadata.expires_at = Some(now - Duration::from_secs(60));
+        })
+        .await?;
+    orchestrator
+        .store
+        .update_if_state(&deleting, &[SandboxState::Running], |metadata| {
+            metadata.expires_at = Some(now - Duration::from_secs(30));
+        })
+        .await?;
+
+    let reserved = Arc::clone(
+        orchestrator
+            .pause_semaphore
+            .as_ref()
+            .expect("pause concurrency limit configures a semaphore"),
+    )
+    .acquire_owned()
+    .await
+    .expect("pause semaphore is never closed");
+
+    // First pass: the pause entry is deferred, the delete still runs.
+    let first = orchestrator.evict_expired_sandboxes().await?;
+    assert_eq!(
+        first,
+        vec![deleting],
+        "the delete entry completes in the same pass"
+    );
+    assert!(orchestrator.get_sandbox(&deleting).await?.is_none());
+    assert_eq!(
+        orchestrator
+            .get_sandbox(&pausing)
+            .await?
+            .expect("sandbox exists")
+            .state,
+        SandboxState::Running,
+        "the deferred pause entry stays Running until a slot frees"
+    );
+
+    // Explicit deletion is unaffected by the saturation.
+    let explicit = orchestrator
+        .create_sandbox(create_request(Some(60), &[]))
+        .await?
+        .id;
+    orchestrator.delete_sandbox(explicit).await?;
+    assert!(orchestrator.get_sandbox(&explicit).await?.is_none());
+
+    // Releasing the slot hands the permit to the queued eviction waiter,
+    // which rechecks state and expiry and pauses the deferred sandbox.
+    drop(reserved);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if matches!(
+                orchestrator
+                    .get_sandbox(&pausing)
+                    .await?
+                    .expect("sandbox exists")
+                    .state,
+                SandboxState::Paused
+            ) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        Result::Ok(())
+    })
+    .await
+    .expect("deferred pause should complete after the slot frees")?;
+    Ok(())
+}
+
 #[tokio::test]
 async fn shutdown_drains_detached_pause_teardown_tasks() -> Result<()> {
     setup();
@@ -7039,5 +7405,76 @@ async fn shutdown_drains_detached_pause_teardown_tasks() -> Result<()> {
     let _ = allow_exit_tx.send(());
     shutdown_fut.await.expect("join shutdown")?;
     assert!(reaped.load(Ordering::Acquire));
+    Ok(())
+}
+
+/// A per-sandbox operation already in flight (here: the deletion lock held by
+/// another task) makes the evictor defer its pause entry instead of holding
+/// the pause permit while it waits: queue capacity is not consumed, and the
+/// entry is retried on the next pass.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn auto_evict_defers_pause_entries_while_another_operation_owns_the_sandbox() -> Result<()> {
+    setup();
+    let orchestrator = make_orchestrator_shaped(
+        InMemoryMetadataStore::new(),
+        MockBackendFactory::new(),
+        DisabledSandboxPersister::default(),
+        Some(1),
+    );
+    let created = orchestrator
+        .create_sandbox(create_request(Some(60), &[]))
+        .await?;
+    let sandbox_id = created.id;
+    orchestrator
+        .store
+        .update_if_state(&sandbox_id, &[SandboxState::Running], |metadata| {
+            metadata.expires_at = Some(std::time::UNIX_EPOCH);
+        })
+        .await?;
+
+    // Simulate a lifecycle operation holding the per-sandbox lock.
+    let deletion = orchestrator.deletion_progress(sandbox_id).await;
+    let held = deletion.lock().await;
+
+    let evicted = tokio::time::timeout(
+        Duration::from_secs(5),
+        orchestrator.evict_expired_sandboxes(),
+    )
+    .await
+    .expect("the evictor must not wait for a contended per-sandbox lock")?;
+    assert!(
+        evicted.is_empty(),
+        "the pause entry is deferred while the lock is contended"
+    );
+    assert_eq!(
+        orchestrator
+            .pause_semaphore
+            .as_ref()
+            .expect("pause concurrency limit configures a semaphore")
+            .available_permits(),
+        1,
+        "the deferred entry must not hold the pause permit"
+    );
+    assert_eq!(
+        orchestrator
+            .get_sandbox(&sandbox_id)
+            .await?
+            .expect("sandbox exists")
+            .state,
+        SandboxState::Running
+    );
+
+    // Once the lock is free the next pass claims and pauses it.
+    drop(held);
+    let evicted = orchestrator.evict_expired_sandboxes().await?;
+    assert_eq!(evicted, vec![sandbox_id]);
+    assert_eq!(
+        orchestrator
+            .get_sandbox(&sandbox_id)
+            .await?
+            .expect("sandbox exists")
+            .state,
+        SandboxState::Paused
+    );
     Ok(())
 }
