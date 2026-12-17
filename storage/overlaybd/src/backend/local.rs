@@ -898,8 +898,13 @@ impl VirtualFile for LocalFile {
 
 #[derive(Clone)]
 pub(crate) struct LocalLower {
-    current: Arc<RwLock<LocalFile>>,
+    current: Arc<RwLock<LocalLowerState>>,
     size: u64,
+}
+
+struct LocalLowerState {
+    file: LocalFile,
+    next_attempt: Instant,
 }
 
 fn errno(error: &anyhow::Error) -> Option<i32> {
@@ -911,25 +916,29 @@ fn disconnected(error: &anyhow::Error) -> bool {
 }
 
 impl LocalLower {
-    fn open_file(path: &Path, direct_io: bool) -> Result<LocalFile> {
-        LocalFile::builder()
+    fn open_file(path: &Path, direct_io: bool) -> Result<(LocalFile, u64)> {
+        let file = LocalFile::builder()
             .write(false)
             .create(false)
             .direct_io(direct_io)
-            .open(path)
+            .open(path)?;
+        let size = file.inner.file.metadata()?.len();
+        Ok((file, size))
     }
 
     pub(crate) fn open(path: &Path, direct_io: bool) -> Result<Self> {
-        let file = Self::open_file(path, direct_io)?;
-        let size = file.inner.file.metadata()?.len();
+        let (file, size) = Self::open_file(path, direct_io)?;
         Ok(Self {
-            current: Arc::new(RwLock::new(file)),
+            current: Arc::new(RwLock::new(LocalLowerState {
+                file,
+                next_attempt: Instant::now(),
+            })),
             size,
         })
     }
 
     fn file(&self) -> LocalFile {
-        self.current.read().clone_handle()
+        self.current.read().file.clone_handle()
     }
 
     #[cfg(test)]
@@ -940,26 +949,46 @@ impl LocalLower {
             .store(errno, std::sync::atomic::Ordering::SeqCst);
     }
 
-    fn try_reopen(&self, failed: &LocalFile, deadline: Instant) -> Result<bool> {
+    fn try_reopen(&self, failed: &LocalFile, deadline: Instant) -> Result<Option<Instant>> {
+        // Serialize reopens while ordinary readers can still clone the current handle.
         let current = self
             .current
             .try_upgradable_read_until(deadline)
             .context("timed out waiting to reopen disconnected lower")?;
-        ensure!(
-            Instant::now() < deadline,
-            "timed out reopening disconnected lower"
-        );
-        if !Arc::ptr_eq(&current.inner, &failed.inner) {
-            return Ok(true);
+        let now = Instant::now();
+        ensure!(now < deadline, "timed out reopening disconnected lower");
+        if !Arc::ptr_eq(&current.file.inner, &failed.inner) {
+            return Ok(None);
         }
+        if now < current.next_attempt {
+            return Ok(Some(current.next_attempt.min(deadline)));
+        }
+
         let path = failed.path();
-        match Self::open_file(path, failed.inner.direct_io) {
+        let opened = Self::open_file(path, failed.inner.direct_io).and_then(|(file, size)| {
+            ensure!(
+                size == self.size,
+                "lower file size changed for {}: expected {}, got {size}",
+                path.display(),
+                self.size
+            );
+            Ok(file)
+        });
+
+        // The guard keeps the failed handle current, so even a late open can
+        // serve other readers after the initiating read has timed out.
+        let mut current = RwLockUpgradableReadGuard::upgrade(current);
+        current.next_attempt = Instant::now() + REOPEN_RETRY_DELAY;
+        match opened {
             Ok(file) => {
-                *RwLockUpgradableReadGuard::upgrade(current) = file;
+                current.file = file;
+                drop(current);
                 tracing::info!(path = %path.display(), "reopened disconnected lower");
-                Ok(true)
+                Ok(None)
             }
-            Err(error) if disconnected(&error) || errno(&error) == Some(libc::ENOENT) => Ok(false),
+            Err(error) if disconnected(&error) || errno(&error) == Some(libc::ENOENT) => {
+                Ok(Some(current.next_attempt.min(deadline)))
+            }
             Err(error) => Err(error),
         }
     }
@@ -970,10 +999,13 @@ impl LocalLower {
             loop {
                 let lower = self.clone();
                 let file = failed.clone_handle();
-                if tokio::task::spawn_blocking(move || lower.try_reopen(&file, deadline)).await?? {
+                let retry_at =
+                    tokio::task::spawn_blocking(move || lower.try_reopen(&file, deadline))
+                        .await??;
+                let Some(retry_at) = retry_at else {
                     return Ok(());
-                }
-                tokio::time::sleep(REOPEN_RETRY_DELAY).await;
+                };
+                tokio::time::sleep_until(retry_at.into()).await;
             }
         };
         tokio::time::timeout_at(deadline.into(), retry)
@@ -1017,8 +1049,8 @@ impl BlockingRead for LocalLower {
             match file.read_at_into_sync(offset, dst) {
                 Err(error) if disconnected(&error) => {
                     let deadline = *deadline.get_or_insert_with(|| Instant::now() + REOPEN_TIMEOUT);
-                    while !self.try_reopen(&file, deadline)? {
-                        std::thread::sleep(REOPEN_RETRY_DELAY);
+                    while let Some(retry_at) = self.try_reopen(&file, deadline)? {
+                        std::thread::sleep(retry_at.saturating_duration_since(Instant::now()));
                     }
                 }
                 result => return result,
@@ -1143,13 +1175,79 @@ mod tests {
         let path = temp.path().join("lower");
         std::fs::write(&path, b"original")?;
         let lower = LocalLower::open(&path, false)?;
+        let original = lower.file();
         for code in [libc::EIO, libc::ENOENT, libc::EACCES] {
             lower.set_read_errno(code);
             assert_eq!(errno(&lower.read_at(0, 4).await.unwrap_err()), Some(code));
+            assert!(Arc::ptr_eq(&original.inner, &lower.file().inner));
         }
+        lower.set_read_errno(libc::ENOTCONN);
+        assert_eq!(lower.read_at(0, 8).await?, &b"original"[..]);
+        assert!(!Arc::ptr_eq(&original.inner, &lower.file().inner));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn disconnected_lower_rejects_size_change() -> Result<()> {
+        let temp = TempDir::new()?;
+        let path = temp.path().join("lower");
+        std::fs::write(&path, b"original")?;
+        let lower = LocalLower::open(&path, false)?;
+        let original = lower.file();
+        std::fs::rename(&path, temp.path().join("old"))?;
         std::fs::write(&path, b"new")?;
         lower.set_read_errno(libc::ENOTCONN);
-        assert_eq!(lower.read_at(0, 3).await?, &b"new"[..]);
+
+        let error = lower.read_at(0, 3).await.unwrap_err();
+        assert!(error.to_string().contains("size changed"), "{error:#}");
+        assert!(Arc::ptr_eq(&original.inner, &lower.file().inner));
+        assert_eq!(lower.size().await?, 8);
+        Ok(())
+    }
+
+    #[test]
+    fn concurrent_lower_readers_share_failed_reopen() -> Result<()> {
+        let temp = NamedTempFile::new()?;
+        let lower = LocalLower::open(temp.path(), false)?;
+        let failed = lower.file();
+        temp.close()?;
+        let deadline = Instant::now() + REOPEN_TIMEOUT;
+        std::thread::scope(|scope| {
+            let other = scope.spawn(|| lower.try_reopen(&failed, deadline));
+            let retry_at = lower.try_reopen(&failed, deadline)?;
+            assert!(retry_at.is_some());
+            assert_eq!(other.join().unwrap()?, retry_at);
+            Ok(())
+        })
+    }
+
+    #[tokio::test]
+    async fn lower_throttles_repeated_disconnects_across_handles() -> Result<()> {
+        let temp = NamedTempFile::new()?;
+        let lower = LocalLower::open(temp.path(), false)?;
+        let failed = lower.file();
+        lower.set_read_errno(libc::ESTALE);
+        let start = Instant::now();
+        lower.read_at_into_sync(0, &mut [0])?;
+        let reopened = lower.file();
+        assert!(!Arc::ptr_eq(&failed.inner, &reopened.inner));
+        assert_eq!(lower.try_reopen(&failed, start + REOPEN_TIMEOUT)?, None);
+
+        lower.set_read_errno(libc::ESTALE);
+        lower.read_at(0, 1).await?;
+        assert!(start.elapsed() >= REOPEN_RETRY_DELAY);
+        assert!(!Arc::ptr_eq(&reopened.inner, &lower.file().inner));
+        Ok(())
+    }
+
+    #[test]
+    fn lower_skips_reopen_after_deadline() -> Result<()> {
+        let temp = NamedTempFile::new()?;
+        let lower = LocalLower::open(temp.path(), false)?;
+        let failed = lower.file();
+        let result = lower.try_reopen(&failed, Instant::now());
+        assert!(result.unwrap_err().to_string().contains("timed out"));
+        assert!(Arc::ptr_eq(&failed.inner, &lower.file().inner));
         Ok(())
     }
 
