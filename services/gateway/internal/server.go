@@ -345,7 +345,7 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request) {
 	}
 
 	decodedPath := upstreamTargetPath(routeSource, r.URL.Path)
-	escapedPath := upstreamTargetEscapedPath(routeSource, requestEscapedPath(r))
+	escapedPath := upstreamTargetEscapedPath(routeSource, r.URL.Path, requestEscapedPath(r))
 	upstreamURL, err := joinUpstream(node.GetEndpoint(), decodedPath, escapedPath, r.URL.RawQuery)
 	if err != nil {
 		if ownerBound {
@@ -744,13 +744,19 @@ func isDataPlaneRouteSource(routeSource routeSource) bool {
 // requests are forwarded as-is.
 func upstreamTargetPath(routeSource routeSource, originalPath string) string {
 	if isDataPlaneRouteSource(routeSource) {
+		if isExplicitProxyPath(originalPath) {
+			return originalPath
+		}
 		return "/proxy" + originalPath
 	}
 	return originalPath
 }
 
-func upstreamTargetEscapedPath(routeSource routeSource, originalEscapedPath string) string {
+func upstreamTargetEscapedPath(routeSource routeSource, originalPath, originalEscapedPath string) string {
 	if isDataPlaneRouteSource(routeSource) {
+		if isExplicitProxyPath(originalPath) {
+			return originalEscapedPath
+		}
 		return "/proxy" + originalEscapedPath
 	}
 	return originalEscapedPath
