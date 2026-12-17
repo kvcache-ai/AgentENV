@@ -5,6 +5,7 @@ fn main() {
     println!("cargo:rerun-if-changed=services/api/proto/scheduler.proto");
     println!("cargo:rerun-if-changed=src/image/content.proto");
     println!("cargo:rerun-if-changed=src/image/build_history.proto");
+    println!("cargo:rerun-if-env-changed=AENV_GIT_COMMIT");
     emit_git_rerun_inputs();
 
     tonic_prost_build::configure()
@@ -57,6 +58,14 @@ fn git_path(path: &str) -> Option<PathBuf> {
 }
 
 fn resolve_git_commit() -> Option<String> {
+    if let Ok(commit) = std::env::var("AENV_GIT_COMMIT") {
+        let commit = commit.trim();
+        // Cargo build-script directives must stay on a single line.
+        if !commit.is_empty() && !commit.contains(['\n', '\r']) {
+            return Some(commit.to_owned());
+        }
+    }
+
     let commit = git_stdout(["rev-parse", "--short", "HEAD"])?;
     let commit = commit.trim();
     (!commit.is_empty()).then(|| commit.to_string())
