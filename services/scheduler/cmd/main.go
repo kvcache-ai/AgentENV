@@ -124,8 +124,8 @@ func main() {
 		svcOpts := []scheduler.ServiceOption{
 			scheduler.WithArtifactStore(scheduler.NewInMemoryArtifactStore(
 				cfg.Scheduler.ArtifactStoreCapacity,
-				cfg.Scheduler.ArtifactLookupNodeLimit,
 			)),
+			scheduler.WithArtifactLookupNodeLimit(cfg.Scheduler.ArtifactLookupNodeLimit),
 			scheduler.WithNodeResourceLimit(cfg.Scheduler.NodeResourceLimit),
 			scheduler.WithAffinityLabelKeys(cfg.Scheduler.AffinityLabelKeys),
 		}
