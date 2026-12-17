@@ -886,6 +886,8 @@ impl LayerBlobSource for RegctlImageCopyProducer {
                             error = %stderr,
                             "regctl image copy failed before needed layer was ready; retrying"
                         );
+                        remove_partial_blobs(&self.layout_dir)
+                            .context("clean up partial regctl blobs before retry")?;
                         tokio::time::sleep(delay).await;
                         self.spawn_child()?;
                         continue;
@@ -910,6 +912,25 @@ impl LayerBlobSource for RegctlImageCopyProducer {
             tokio::time::sleep(OCI_LAYER_BLOB_POLL_INTERVAL).await;
         }
     }
+}
+
+// regctl renames each *.tmp to its digest when the download completes.
+fn remove_partial_blobs(dir: &Path) -> std::io::Result<()> {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(err),
+    };
+    for entry in entries {
+        let entry = entry?;
+        let kind = entry.file_type()?;
+        if kind.is_dir() {
+            remove_partial_blobs(&entry.path())?;
+        } else if kind.is_file() && entry.path().extension().is_some_and(|ext| ext == "tmp") {
+            std::fs::remove_file(entry.path())?;
+        }
+    }
+    Ok(())
 }
 
 /// Total bytes of files under `dir`, or 0 if it cannot be read.
@@ -2092,7 +2113,18 @@ pub(crate) mod tests {
         let regctl = write_fake_script(
             temp.path(),
             &format!(
-                "#!/bin/sh\nc=$(cat {c} 2>/dev/null || echo 0); c=$((c + 1)); echo $c > {c}\n[ \"$c\" -eq 1 ] && exec sleep 30\nmkdir -p {l}/blobs/sha256\nprintf '%s' 'hello-layer-bytes' > {l}/blobs/sha256/{h}\n",
+                r#"#!/bin/sh
+c=$(cat {c} 2>/dev/null || echo 0); c=$((c + 1)); echo $c > {c}
+blobs="{l}/blobs/sha256"
+if [ "$c" -eq 1 ]; then
+    mkdir -p "$blobs"
+    printf complete > "$blobs/abc123"
+    printf partial > "$blobs/123.tmp"
+    exec sleep 30
+fi
+[ ! -e "$blobs/123.tmp" ] && [ "$(cat "$blobs/abc123")" = complete ] || exit 1
+printf '%s' 'hello-layer-bytes' > "$blobs/{h}"
+"#,
                 c = count_file.display(),
                 l = layout_dir.display(),
                 h = hex,
