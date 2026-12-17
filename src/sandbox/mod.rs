@@ -59,6 +59,7 @@ pub use network::{
 };
 pub use process::{Executor, ProcessHandle, ProcessOpts, ProcessOutput};
 pub use runtime_versions::probe_runtime_versions;
+pub(crate) use runtime_versions::{probe_guest_versions, probe_vmm_version};
 pub(crate) use tools_image::resolve_tools_image;
 pub use ublk::{OverlaybdConfig, UblkDaemonConfig, UblkDeviceManager};
 
