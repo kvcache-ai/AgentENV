@@ -114,6 +114,8 @@ pub struct AppConfig {
     #[config(nested)]
     pub sandbox: SandboxConfig,
     #[config(nested)]
+    pub lingcore: LingcoreConfig,
+    #[config(nested)]
     pub volume: VolumeConfig,
     #[config(nested)]
     pub orchestrator: OrchestratorConfig,
@@ -323,6 +325,35 @@ impl std::fmt::Debug for SandboxConfig {
             )
             .finish()
     }
+}
+
+#[derive(Debug, Clone, Config)]
+pub struct LingcoreConfig {
+    /// Use an existing `lingcore` executable instead of `$AENV_DEPS_PATH/lingcore/lingcore`.
+    #[config(env = "AENV_LINGCORE_BINARY", parse_env = parse_required_path)]
+    pub binary_path: Option<PathBuf>,
+    /// Optional parent directory for per-sandbox lingcore work directories.
+    /// Defaults to `$AENV_HOME/lingcore-work`.
+    #[config(env = "AENV_LINGCORE_WORK_DIR", parse_env = parse_required_path)]
+    pub work_dir: Option<PathBuf>,
+    /// Optional directory for persistent guest serial output.
+    /// Defaults to `$AENV_HOME/logs/serial`.
+    #[config(env = "AENV_LINGCORE_SERIAL_DIR", parse_env = parse_required_path)]
+    pub serial_dir: Option<PathBuf>,
+    /// Enable guest serial and VMM diagnostics capture (e.g. "Info").
+    pub log_level: Option<String>,
+    /// Maximum control-socket wait in seconds.
+    #[config(default = 3u64)]
+    pub socket_timeout_secs: u64,
+    /// Control-socket polling interval in milliseconds.
+    #[config(default = 1u64)]
+    pub socket_poll_ms: u64,
+    /// Attach a virtio-balloon device for guest free-page reporting.
+    #[config(default = true)]
+    pub balloon: bool,
+    /// Pass `--seccomp errno` to confine VMM threads.
+    #[config(default = false)]
+    pub confine: bool,
 }
 
 /// Firecracker exposes /dev/vdc through /dev/vdz for extra drives.
@@ -967,6 +998,13 @@ impl AppConfig {
         })
     }
 
+    pub fn resolved_lingcore_binary_path(&self) -> PathBuf {
+        self.lingcore
+            .binary_path
+            .clone()
+            .unwrap_or_else(|| self.deps_path.join("lingcore").join("lingcore"))
+    }
+
     pub fn resolved_kernel_image_path(&self) -> PathBuf {
         self.kernel.image_path.clone().unwrap_or_else(|| {
             self.deps_path
@@ -1134,6 +1172,18 @@ impl AppConfig {
             config_dir,
             "logs/serial",
         );
+        resolve_optional_config_path_or(
+            &mut self.lingcore.work_dir,
+            &self.home_path,
+            config_dir,
+            "lingcore-work",
+        );
+        resolve_optional_config_path_or(
+            &mut self.lingcore.serial_dir,
+            &self.home_path,
+            config_dir,
+            "logs/serial",
+        );
 
         resolve_optional_config_path_or(
             &mut self.ublk.daemon_binary_path,
@@ -1213,6 +1263,10 @@ impl AppConfig {
             *binary_path = resolve_path(&home_path, config_dir, binary_path);
         }
 
+        if let Some(binary_path) = self.lingcore.binary_path.as_mut() {
+            *binary_path = resolve_path(&home_path, config_dir, binary_path);
+        }
+
         if let Some(image_path) = self.kernel.image_path.as_mut() {
             *image_path = resolve_path(&home_path, config_dir, image_path);
         }
@@ -1237,6 +1291,14 @@ impl AppConfig {
         }
         if self.ublk.overlaybd.resize_timeout_secs == 0 {
             bail!("invalid ublk.overlaybd config: resize_timeout_secs must be > 0");
+        }
+        if self.lingcore.socket_timeout_secs == 0 {
+            bail!("invalid lingcore config: socket_timeout_secs must be > 0");
+        }
+        let poll_ms = self.lingcore.socket_poll_ms;
+        let timeout_ms = u128::from(self.lingcore.socket_timeout_secs) * 1000;
+        if poll_ms == 0 || u128::from(poll_ms) >= timeout_ms {
+            bail!("invalid lingcore config: socket_poll_ms ({poll_ms}) must be in 1..{timeout_ms}");
         }
         self.validate_memory_snapshot_options()?;
         if self.ublk.overlaybd.remote_io_workers == 0 {
@@ -2913,6 +2975,31 @@ mod tests {
             err.to_string().contains("resize_timeout_secs must be > 0"),
             "unexpected error: {err}"
         );
+    }
+
+    #[test]
+    fn validate_rejects_invalid_lingcore_socket_polling() {
+        let mut config = AppConfig::default();
+        config.lingcore.socket_timeout_secs = 0;
+        let err = config.validate().unwrap_err();
+        assert!(err.to_string().contains("socket_timeout_secs must be > 0"));
+
+        let mut config = AppConfig::default();
+        config.lingcore.socket_poll_ms = 0;
+        assert!(config
+            .validate()
+            .unwrap_err()
+            .to_string()
+            .contains("socket_poll_ms"));
+
+        let mut config = AppConfig::default();
+        config.lingcore.socket_timeout_secs = 3;
+        config.lingcore.socket_poll_ms = 3000;
+        assert!(config
+            .validate()
+            .unwrap_err()
+            .to_string()
+            .contains("socket_poll_ms"));
     }
 
     #[test]

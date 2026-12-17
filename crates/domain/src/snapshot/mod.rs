@@ -12,4 +12,5 @@ pub use record::{
     rootfs_snapshot_image_tag, CommittedAttachedDrive, MemoryStartupPackInfo,
     PersistedDiskImagePublication, SnapshotConfig, SnapshotManifest, SnapshotPlacement,
     SnapshotRecord, SnapshotSource, SnapshotSourceKind, SnapshotVolume, FIRECRACKER_BACKEND,
+    LINGCORE_BACKEND,
 };

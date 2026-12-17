@@ -18,6 +18,7 @@ pub use config::{
     FirecrackerCommonConfig, FirecrackerRuntimePolicy, FirecrackerSandboxConfig,
     FirecrackerSnapshotConfig,
 };
+pub(crate) use factory::filter_extra_boot_args;
 pub use factory::FirecrackerSandboxFactory;
 pub(super) use instance::FirecrackerInstance;
 pub use pool::FirecrackerPool;
