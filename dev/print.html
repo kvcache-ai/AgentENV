@@ -37,10 +37,10 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-f4336b0e.js";
+            window.path_to_searchindex_js = "searchindex-a7b52d01.js";
         </script>
         <!-- Start loading toc.js asap -->
-        <script src="toc-df37d106.js"></script>
+        <script src="toc-70b4035f.js"></script>
     </head>
     <body>
     <div id="mdbook-help-container">
@@ -6041,6 +6041,40 @@ services/                       # distributed control plane (Go)
 ├── api/proto/                  # protobuf contracts
 └── shared/                     # config, logging
 </code></pre>
+<div style="break-before: page; page-break-before: always;"></div>
+<h1 id="read-only-qcow2-layers-in-overlaybd"><a class="header" href="#read-only-qcow2-layers-in-overlaybd">Read-only QCOW2 layers in OverlayBD</a></h1>
+<p><code>LSMTReadOnlyFile::open</code> recognizes the <code>QFI\xfb</code> signature independently of the file name. It builds one in-memory LSMT index from the active QCOW2 v2/v3 header and L1/L2 tables. It does not read or copy payload while opening. Keep the underlying files immutable for the lifetime of the view. Encrypted, dirty/corrupt, or external-data-file images fail to open; the library never repairs an image or opens paths named in a backing header on its own.</p>
+<p>For images with internal snapshots, OverlayBD reads the active disk state at open time, including writes made after the most recent snapshot. It does not select historical snapshots or treat them as additional layers. No extra <code>image.json</code> fields are required.</p>
+<h2 id="mixed-format-stacks"><a class="header" href="#mixed-format-stacks">Mixed-format stacks</a></h2>
+<p>Format handling lives in <code>storage/overlaybd/src/lsmt/file/format.rs</code>. Each layer is probed from its first 4 KiB and loaded independently into an index, a virtual size, and UUID (nil for QCOW2). Format tags are used only during open and validation; neither the runtime stack nor restacking retains them. Layers are then merged regardless of format, so native sealed LSMT layers can sit above a QCOW2 chain (for example <code>[qcow2_base, qcow2_child, lsmt_snapshot]</code>), and a native writable <code>upper</code> provides copy-on-write without mutating any QCOW2 source.</p>
+<p><code>open_files_ro</code> applies these checks:</p>
+<ul>
+<li>A QCOW2 differencing layer may start a partial stack. If a layer is supplied immediately below it, it must be QCOW2 with the same virtual size.</li>
+<li>A QCOW2 base disk must be the bottom layer. Its unallocated clusters read as zero, which a hole above another layer cannot express.</li>
+<li>In mixed stacks, a declared <code>parent_uuid</code> must match the layer directly below only when both layers are native LSMT. QCOW2 has no LSMT UUID, so the first native layer above it is accepted regardless of <code>parent_uuid</code>. Pure native stacks keep their existing unchecked behavior.</li>
+</ul>
+<p>Only all-native stacks use the premerged index cache; any non-native layer bypasses it. Compaction reads the merged index and writes a new native LSMT layer without modifying the QCOW2 inputs. A compacted suffix preserves holes and explicit zeros. Reattach it above the omitted parents to recover the full disk. The pack planner reads native layers only. <code>commit</code> and <code>commit_preserving_metadata</code> reject QCOW2 sources; use <code>flatten</code> or <code>merge_files_ro</code> to export them as native LSMT.</p>
+<h2 id="index-mapping"><a class="header" href="#index-mapping">Index mapping</a></h2>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>QCOW2 L2 cluster state</th><th>LSMT read semantics</th></tr>
+</thead>
+<tbody>
+<tr><td>Standard allocated data cluster</td><td>Map the virtual range directly to the original file’s cluster offset.</td></tr>
+<tr><td>Unallocated (<code>0</code>)</td><td>Leave a hole: inherit from an older layer, or return zero at the base.</td></tr>
+<tr><td>Explicit zero (<code>bit 0</code> set, v3)</td><td>Emit an explicit zero mapping (<code>NO_PHYSICAL_OFFSET</code>), masking parent data.</td></tr>
+<tr><td>Extended L2 (v3, clusters ≥ 16 KiB)</td><td>Map each of 32 subclusters as allocated, explicitly zero, or inherited. Compressed entries still describe a whole cluster.</td></tr>
+<tr><td>Compressed (<code>bit 62</code> set)</td><td>Decode the requested cluster on demand (raw DEFLATE or ZSTD).</td></tr>
+</tbody>
+</table>
+</div>
+<p>After merging, tag 0 denotes the newest file. <code>segment.offset</code> and <code>moffset</code> are both in <strong>512-byte units</strong>. Ordinary clusters retain their physical offsets. For compressed layers, <code>Qcow2File</code> marks a decoded address range after the source file. One unmapped 512-byte sector separates the two ranges so that compaction cannot combine raw and compressed reads. The adapter checks each mapped offset against that range to decide whether to decompress. Each read decodes only the touched slots, without a persistent decompression cache. No L1/L2 access is needed after opening. Use <code>open_file_ro</code> instead of <code>open_file_index</code> for compressed layers: the index alone cannot address decoded bytes in the original file.</p>
+<h2 id="verification"><a class="header" href="#verification">Verification</a></h2>
+<ul>
+<li>Self-contained unit tests: <code>cargo test -p overlaybd --lib qcow2</code></li>
+<li>Opt-in QEMU chain &amp; COW oracle test: <code>cargo test -p overlaybd --test qcow2_chain -- --ignored</code></li>
+</ul>
 <div style="break-before: page; page-break-before: always;"></div>
 <h1 id="sandbox-network-architecture"><a class="header" href="#sandbox-network-architecture">Sandbox Network Architecture</a></h1>
 <p>This document describes the network data plane for one AgentENV node. It covers the Linux network namespaces used by Firecracker sandboxes, host and namespace iptables, runtime egress policy updates, and the namespace-local egress proxy.</p>
