@@ -235,6 +235,16 @@ components:
         snapshotType:
           $ref: "#/components/schemas/SnapshotType"
           description: Storage availability of this reusable snapshot.
+        sourceSandboxMetadata:
+          type: object
+          additionalProperties:
+            type: string
+          description: >
+            User metadata saved from the source sandbox at capture time.
+            Returned only by the lookup of one Distributed snapshot.
+            Omitted when the snapshot has no saved source metadata.
+            An empty map means the source sandbox had empty metadata.
+            These values do not change the settings used to restore a sandbox.
 
     EnvVars:
       additionalProperties:

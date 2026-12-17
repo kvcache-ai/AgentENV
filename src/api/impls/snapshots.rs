@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
@@ -11,7 +12,7 @@ use agentenv_http_server::models;
 use crate::repository::RepositoryError;
 use crate::snapshot::{
     SnapshotEntry, SnapshotId, SnapshotListCursor, SnapshotListFilter, SnapshotManager,
-    SnapshotPlacement, SnapshotSourceKind,
+    SnapshotPlacement, SnapshotSource, SnapshotSourceKind,
 };
 
 use super::error::ApiError;
@@ -36,7 +37,33 @@ pub(super) fn snapshot_info_from_entry(entry: SnapshotEntry) -> models::Snapshot
             SnapshotPlacement::Local => models::SnapshotType::Local,
             SnapshotPlacement::Distributed => models::SnapshotType::Distributed,
         }),
+        // The directory entry does not hold this map. Only the lookup of one
+        // Distributed snapshot returns it, from `source_sandbox_metadata`.
+        source_sandbox_metadata: None,
     }
+}
+
+/// Reads the user metadata that a Distributed snapshot saved from its source
+/// sandbox at capture time.
+///
+/// The snapshot directory does not hold this map, so this reads the snapshot's
+/// stored content from the repository. The content of a Local snapshot stays
+/// in the process that captured it, so the result for one is `None`.
+async fn source_sandbox_metadata(
+    manager: &SnapshotManager,
+    entry: &SnapshotEntry,
+) -> anyhow::Result<Option<HashMap<String, String>>> {
+    if entry.placement != Some(SnapshotPlacement::Distributed) {
+        return Ok(None);
+    }
+    let record = manager.assemble_entries(vec![entry.clone()]).await?.pop();
+    Ok(record.and_then(|record| match record.config.source {
+        SnapshotSource::Sandbox {
+            source_sandbox_metadata,
+            ..
+        } => source_sandbox_metadata,
+        SnapshotSource::Template => None,
+    }))
 }
 
 fn system_time_from_unix_ms(unix_ms: i64) -> SystemTime {
@@ -226,6 +253,18 @@ impl Snapshots<()> for ApiImpl {
         _claims: &Self::Claims,
         path_params: &models::SnapshotsSnapshotIdGetPathParams,
     ) -> Result<SnapshotsSnapshotIdGetResponse, ()> {
+        let server_error = |err: &anyhow::Error| match ApiError::from_reusable_snapshot_manager(err)
+        {
+            error @ ApiError::BadRequest(_) => {
+                SnapshotsSnapshotIdGetResponse::Status400_BadRequest(error.into_model())
+            }
+            error @ ApiError::ServiceUnavailable(_) => {
+                SnapshotsSnapshotIdGetResponse::Status503_ServiceUnavailable(error.into_model())
+            }
+            error => SnapshotsSnapshotIdGetResponse::Status500_ServerError(
+                error.into_server_error_model(),
+            ),
+        };
         match self
             .snapshot_manager
             .get_metadata(&path_params.snapshot_id)
@@ -235,26 +274,28 @@ impl Snapshots<()> for ApiImpl {
             // consistent with the list API, which only exposes
             // `SnapshotSourceKind::Sandbox` records. Template records are
             // surfaced through the template APIs instead.
-            Ok(Some(entry)) if entry.source_kind == SnapshotSourceKind::Sandbox => Ok(
-                SnapshotsSnapshotIdGetResponse::Status200_SuccessfullyReturnedTheSnapshot(
-                    snapshot_info_from_entry(entry),
-                ),
-            ),
+            Ok(Some(entry)) if entry.source_kind == SnapshotSourceKind::Sandbox => {
+                // A failed read fails the lookup. Leaving the map out would
+                // tell the caller that the snapshot saved no metadata.
+                let source_sandbox_metadata =
+                    match source_sandbox_metadata(&self.snapshot_manager, &entry).await {
+                        Ok(metadata) => metadata,
+                        Err(err) => return Ok(server_error(&err)),
+                    };
+                Ok(
+                    SnapshotsSnapshotIdGetResponse::Status200_SuccessfullyReturnedTheSnapshot(
+                        models::SnapshotInfo {
+                            source_sandbox_metadata,
+                            ..snapshot_info_from_entry(entry)
+                        },
+                    ),
+                )
+            }
             Ok(_) => Ok(SnapshotsSnapshotIdGetResponse::Status404_NotFound(
                 ApiError::not_found(format!("snapshot '{}' not found", path_params.snapshot_id))
                     .into_model(),
             )),
-            Err(err) => Ok(match ApiError::from_reusable_snapshot_manager(&err) {
-                error @ ApiError::BadRequest(_) => {
-                    SnapshotsSnapshotIdGetResponse::Status400_BadRequest(error.into_model())
-                }
-                error @ ApiError::ServiceUnavailable(_) => {
-                    SnapshotsSnapshotIdGetResponse::Status503_ServiceUnavailable(error.into_model())
-                }
-                error => SnapshotsSnapshotIdGetResponse::Status500_ServerError(
-                    error.into_server_error_model(),
-                ),
-            }),
+            Err(err) => Ok(server_error(&err)),
         }
     }
 
@@ -338,5 +379,176 @@ mod tests {
         let serialized = serde_json::to_value(&info).expect("serialize SnapshotInfo");
         assert!(serialized.get("imageRef").is_none());
         assert!(serialized.get("cpuCount").is_none());
+        assert!(serialized.get("sourceSandboxMetadata").is_none());
+    }
+
+    fn sandbox_snapshot_config(
+        source_sandbox_metadata: Option<serde_json::Value>,
+    ) -> crate::snapshot::SnapshotConfig {
+        crate::snapshot::SnapshotConfig {
+            source: SnapshotSource::Sandbox {
+                source_sandbox_id: "source-sandbox".to_string(),
+                source_sandbox_metadata: source_sandbox_metadata
+                    .map(|metadata| serde_json::from_value(metadata).unwrap()),
+            },
+            ..crate::snapshot::SnapshotConfig::mock()
+        }
+    }
+
+    async fn request(api: &ApiImpl, method: Method, path: &str) -> axum::response::Response {
+        use tower::ServiceExt;
+
+        let request = http::Request::builder()
+            .method(method)
+            .uri(path)
+            .header("host", "localhost")
+            .header("x-api-key", "build-cleanup-test-api-key-0123456789")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        crate::api::server::new(std::sync::Arc::new(api.clone()))
+            .oneshot(request)
+            .await
+            .unwrap()
+    }
+
+    async fn send(api: &ApiImpl, method: Method, path: &str) -> serde_json::Value {
+        let response = request(api, method, path).await;
+        assert_eq!(response.status(), http::StatusCode::OK, "{path}");
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        serde_json::from_slice(&body).unwrap()
+    }
+
+    #[tokio::test]
+    async fn lookup_returns_source_metadata_of_distributed_snapshot() {
+        use crate::api::impls::template::tests::test_api_without_template;
+        use crate::snapshot::mock::write_mock_built_artifacts;
+
+        let (root, api) = test_api_without_template(crate::volume::VolumeLimits::default())
+            .await
+            .unwrap();
+
+        // A saved map, a saved empty map, and a snapshot that saved none.
+        for (alias, saved) in [
+            (
+                "with-metadata",
+                Some(serde_json::json!({"network": "private", "team": "alpha"})),
+            ),
+            ("empty-metadata", Some(serde_json::json!({}))),
+            ("no-metadata", None),
+        ] {
+            let (_, _, manifest) = write_mock_built_artifacts(&root.path().join(alias)).unwrap();
+            let record = api
+                .snapshot_manager
+                .publish(
+                    SnapshotId::generate(),
+                    Some(SnapshotAlias::parse(alias).unwrap()),
+                    sandbox_snapshot_config(saved.clone()),
+                    manifest,
+                    None,
+                )
+                .await
+                .unwrap();
+
+            for path in [
+                format!("/snapshots/{}", record.id),
+                format!("/snapshots/{alias}"),
+            ] {
+                let snapshot = send(&api, Method::GET, &path).await;
+                assert_eq!(snapshot["snapshotID"], record.id.to_string(), "{path}");
+                assert_eq!(
+                    snapshot.get("sourceSandboxMetadata"),
+                    saved.as_ref(),
+                    "{path}"
+                );
+            }
+        }
+
+        // The list reads only the snapshot directory, so it leaves the map out.
+        let list = send(&api, Method::GET, "/snapshots").await;
+        let list = list.as_array().unwrap();
+        assert_eq!(list.len(), 3);
+        for snapshot in list {
+            assert!(snapshot.get("sourceSandboxMetadata").is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn lookup_returns_source_metadata_of_local_snapshot_after_promotion() {
+        use crate::api::impls::template::tests::test_api_without_template;
+        use crate::snapshot::mock::write_mock_built_artifacts;
+        use crate::snapshot::SnapshotHandle;
+
+        let (root, api) = test_api_without_template(crate::volume::VolumeLimits::default())
+            .await
+            .unwrap();
+        let saved = serde_json::json!({"network": "private"});
+        let capture_dir = tempfile::Builder::new()
+            .prefix("capture")
+            .rand_bytes(0)
+            .tempdir_in(root.path())
+            .unwrap();
+        let manifest = write_mock_built_artifacts(capture_dir.path()).unwrap().2;
+        let capture = std::sync::Arc::new(SnapshotHandle::new(
+            SnapshotId::generate(),
+            manifest,
+            capture_dir,
+        ));
+        let local = api
+            .snapshot_manager
+            .publish_snapshot(
+                capture,
+                SnapshotPlacement::Local,
+                None,
+                sandbox_snapshot_config(Some(saved.clone())),
+            )
+            .await
+            .unwrap();
+        let path = format!("/snapshots/{}", local.id);
+
+        let snapshot = send(&api, Method::GET, &path).await;
+        assert_eq!(snapshot["snapshotType"], "local");
+        assert!(snapshot.get("sourceSandboxMetadata").is_none());
+
+        let promoted = send(&api, Method::POST, &format!("{path}/promote")).await;
+        assert_eq!(promoted["snapshotType"], "distributed");
+        assert!(promoted.get("sourceSandboxMetadata").is_none());
+
+        let snapshot = send(&api, Method::GET, &path).await;
+        assert_eq!(snapshot.get("sourceSandboxMetadata"), Some(&saved));
+    }
+
+    #[tokio::test]
+    async fn lookup_fails_when_content_of_distributed_snapshot_is_missing() {
+        use crate::api::impls::template::tests::test_api_without_template;
+        use crate::repository::{BlobKey, SnapshotFile};
+        use crate::snapshot::mock::write_mock_built_artifacts;
+
+        let (root, api) = test_api_without_template(crate::volume::VolumeLimits::default())
+            .await
+            .unwrap();
+        let (_, _, manifest) = write_mock_built_artifacts(&root.path().join("built")).unwrap();
+        let record = api
+            .snapshot_manager
+            .publish(
+                SnapshotId::generate(),
+                None,
+                sandbox_snapshot_config(Some(serde_json::json!({"network": "private"}))),
+                manifest,
+                None,
+            )
+            .await
+            .unwrap();
+        // The directory still lists the snapshot, but its stored content is gone.
+        api.snapshot_manager
+            .repository()
+            .delete_blob(&BlobKey::Snapshot(record.id.clone(), SnapshotFile::Record))
+            .await
+            .unwrap();
+
+        let response = request(&api, Method::GET, &format!("/snapshots/{}", record.id)).await;
+
+        assert_eq!(response.status(), http::StatusCode::SERVICE_UNAVAILABLE);
     }
 }
