@@ -29,7 +29,7 @@ pub(crate) use local::{create_snapshot_dir, finish_snapshot};
 pub use manager::SnapshotManager;
 pub use manifest::{
     SnapshotAttachedDriveArtifacts, SnapshotImageArtifacts, SnapshotRuntimeManifest,
-    FIRECRACKER_BACKEND,
+    FIRECRACKER_BACKEND, LINGCORE_BACKEND,
 };
 pub use resolver::{build_snapshot_storage_from_config, RepositoryRuntimeResolver};
 pub use runtime::SnapshotHandle;

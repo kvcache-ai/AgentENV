@@ -42,6 +42,7 @@ pub use snapshot::{
     SnapshotAlias, SnapshotConfig, SnapshotId, SnapshotListCursor, SnapshotListFilter,
     SnapshotManifest, SnapshotPlacement, SnapshotRecord, SnapshotRuntimeVersions, SnapshotSource,
     SnapshotSourceKind, SnapshotVolume, StartupCommand, FIRECRACKER_BACKEND, LAYERS_DIR,
+    LINGCORE_BACKEND,
 };
 pub use volume::{
     is_valid_volume_component, VolumeLeaseOp, VolumeMode, VolumeRecord, VolumeStatus,

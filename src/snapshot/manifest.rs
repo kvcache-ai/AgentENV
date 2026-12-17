@@ -3,13 +3,13 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Result};
 
-pub use agentenv_domain::FIRECRACKER_BACKEND;
+pub use agentenv_domain::{FIRECRACKER_BACKEND, LINGCORE_BACKEND};
 
 use crate::layer::LayerChain;
 use crate::types::{ExtraDrive, ExtraDriveKind};
 
 /// Names a restore knows how to reach a VMM by.
-const KNOWN_BACKENDS: &[&str] = &[FIRECRACKER_BACKEND];
+const KNOWN_BACKENDS: &[&str] = &[FIRECRACKER_BACKEND, LINGCORE_BACKEND];
 
 /// Node-local runtime artifact layout for a captured or resolved sandbox snapshot.
 ///
@@ -33,6 +33,8 @@ pub struct SnapshotRuntimeManifest {
     /// Later attached drives occupy the first reserved slots, and launch-time
     /// drives use the slots that follow them.
     pub physical_extra_drive_count: usize,
+    /// Whether the guest booted with a balloon device at capture time.
+    pub balloon: Option<bool>,
     /// Runtime-only startup pack reference resolved from the committed
     /// record when consumption is enabled. It is absent for older snapshots,
     /// disabled consumption, and best-effort manifest resolution failures.
@@ -112,6 +114,7 @@ impl SnapshotRuntimeManifest {
                 .iter()
                 .filter(|drive| !drive.uses_reserved_slot())
                 .count(),
+            balloon: None,
             memory_startup_pack: None,
         }
         .with_extra_drives(attached_drives)
@@ -256,6 +259,7 @@ mod tests {
             attached_drives: vec![known],
             volume_drive_slots: 0,
             physical_extra_drive_count: 1,
+            balloon: None,
             memory_startup_pack: None,
         };
 
