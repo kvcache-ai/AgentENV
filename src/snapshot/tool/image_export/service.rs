@@ -66,7 +66,13 @@ impl SnapshotImageService {
     }
 
     async fn record(&self, reference: &str) -> RepositoryResult<crate::snapshot::SnapshotRecord> {
-        crate::snapshot::store::get_snapshot(&self.meta, self.repository.as_ref(), reference)
+        // Operators export any snapshot by ID; aliases resolve within the admin team.
+        let scope = if crate::snapshot::SnapshotId::parse(reference).is_ok() {
+            crate::types::Scope::System
+        } else {
+            crate::types::Scope::ADMIN
+        };
+        crate::snapshot::store::get_snapshot(&self.meta, self.repository.as_ref(), scope, reference)
             .await?
             .ok_or_else(|| RepositoryError::SnapshotNotFound {
                 lookup: reference.to_owned(),
@@ -453,7 +459,7 @@ mod tests {
             source_sandbox_metadata: None,
         };
         let lookup = uncommitted.id.to_string();
-        crate::snapshot::store::commit_local(&meta, uncommitted)
+        crate::snapshot::store::commit_local(&meta, crate::types::ADMIN_TEAM_ID, uncommitted)
             .await
             .unwrap();
         let pins = crate::metadata::NodePins::ephemeral(meta.clone(), "test-export");

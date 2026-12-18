@@ -231,7 +231,10 @@ async fn fresh_sandbox_config(mem_size_mib: u32) -> Result<FirecrackerSandboxCon
         .get_or_try_init(|| async {
             let image_resolver = ImageResolver::new(app_config);
             image_resolver
-                .resolve(image_resolver.default_image())
+                .resolve(
+                    agentenv::types::ADMIN_TEAM_ID,
+                    image_resolver.default_image(),
+                )
                 .await
                 .map(|resolved| resolved.overlaybd_config_path)
         })

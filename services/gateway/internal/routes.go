@@ -81,11 +81,21 @@ var catalogRoutes = []catalogRoute{
 	{http.MethodGet, "/templates"},
 	{http.MethodGet, "/templates/aliases/{alias}"},
 	{http.MethodGet, "/templates/{templateID}"},
+	{http.MethodPatch, "/templates/{templateID}"},
 	{http.MethodGet, "/volumes"},
 	{http.MethodPost, "/volumes"},
 	{http.MethodGet, "/volumes/{volumeID}"},
 	{http.MethodDelete, "/volumes/{volumeID}"},
 	{http.MethodPost, "/images"},
+	{http.MethodGet, "/admin/teams"},
+	{http.MethodPost, "/admin/teams"},
+	{http.MethodGet, "/admin/teams/{teamID}"},
+	{http.MethodPatch, "/admin/teams/{teamID}"},
+	{http.MethodGet, "/admin/teams/{teamID}/api-keys"},
+	{http.MethodPost, "/admin/teams/{teamID}/api-keys"},
+	{http.MethodDelete, "/admin/teams/{teamID}/api-keys/{keyID}"},
+	{http.MethodGet, "/admin/teams/{teamID}/limits"},
+	{http.MethodPut, "/admin/teams/{teamID}/limits"},
 }
 
 func isCatalogRequest(r *http.Request) bool {

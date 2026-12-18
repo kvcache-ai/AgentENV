@@ -285,6 +285,7 @@ impl MetadataStore for InMemoryMetadataStore {
         let user_metadata_filter = filter.user_metadata;
         let started_after_filter = filter.started_after;
         let template_filter = filter.template;
+        let team_filter = filter.team_id;
         let inner = self.inner.read().await;
 
         let matched = inner
@@ -309,11 +310,13 @@ impl MetadataStore for InMemoryMetadataStore {
                             .as_deref()
                             .is_some_and(|alias| alias == template)
                 });
+                let team_matches = team_filter.is_none_or(|team| metadata.team_id == team);
                 state_matches
                     && !excluded_state_matches
                     && user_metadata_matches
                     && started_after_matches
                     && template_matches
+                    && team_matches
             })
             .map(|record| record.metadata.clone())
             .collect();

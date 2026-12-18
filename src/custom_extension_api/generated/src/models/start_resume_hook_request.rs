@@ -15,6 +15,9 @@ use serde::{Deserialize, Serialize};
 pub struct StartResumeHookRequest {
     #[serde(rename = "sandboxId")]
     pub sandbox_id: String,
+    /// ID of the team that owns the sandbox.
+    #[serde(rename = "teamId")]
+    pub team_id: String,
     /// Unique identifier of this runtime instance of the sandbox. A new value is generated for every start-fresh / start-resume; the subsequent stop hook carries the same value.
     #[serde(rename = "sandboxInstanceId")]
     pub sandbox_instance_id: String,
@@ -38,12 +41,14 @@ pub struct StartResumeHookRequest {
 impl StartResumeHookRequest {
     pub fn new(
         sandbox_id: String,
+        team_id: String,
         sandbox_instance_id: String,
         network_namespace_path: String,
         host_interaction_ip: String,
     ) -> StartResumeHookRequest {
         StartResumeHookRequest {
             sandbox_id,
+            team_id,
             sandbox_instance_id,
             network_namespace_path,
             host_interaction_ip,

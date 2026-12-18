@@ -24,7 +24,7 @@ pub async fn setup() {
     DEFAULT_ROOTFS_IMAGE_CONFIG
         .get_or_init(|| async {
             let resolved = ImageResolver::new(config)
-                .resolve(TEST_ROOTFS_IMAGE)
+                .resolve(agentenv::types::ADMIN_TEAM_ID, TEST_ROOTFS_IMAGE)
                 .await
                 .expect("failed to resolve default template rootfs image");
             resolved.overlaybd_config_path

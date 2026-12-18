@@ -17,7 +17,7 @@ use agentenv::snapshot::{
     SnapshotHandle, SnapshotId, SnapshotListFilter, SnapshotManager, SnapshotRuntimeVersions,
     SnapshotSource,
 };
-use agentenv::types::SandboxResources;
+use agentenv::types::{SandboxResources, Scope, ADMIN_TEAM_ID};
 use agentenv::volume::{VolumeLeaseOp, VolumeManager, VolumeMode, VolumeRecord, VolumeStatus};
 use agentenv_test_support::minio::{MinioFixture, MINIO_PASS, MINIO_USER};
 use anyhow::{Context, Result};
@@ -325,6 +325,7 @@ async fn snapshot_oss_publish_retains_dense_delta_for_p2p() -> Result<()> {
         let captured = Arc::new(SnapshotHandle::new(snapshot_id, manifest, capture_root));
         let stored = manager
             .publish_snapshot(
+                agentenv::types::ADMIN_TEAM_ID,
                 captured,
                 agentenv::snapshot::SnapshotPlacement::Distributed,
                 None,
@@ -395,6 +396,7 @@ async fn snapshot_oss_publish_and_resolve_remote_managed_layers() -> Result<()> 
 
     let stored = manager
         .publish(
+            agentenv::types::ADMIN_TEAM_ID,
             snapshot_id.clone(),
             Some(SnapshotAlias::parse("oss-e2e").expect("alias should parse")),
             agentenv::snapshot::SnapshotConfig {
@@ -550,6 +552,7 @@ async fn snapshot_oss_publish_compresses_raw_layers_when_enabled() -> Result<()>
 
     let stored = manager
         .publish(
+            agentenv::types::ADMIN_TEAM_ID,
             snapshot_id,
             None,
             agentenv::snapshot::SnapshotConfig {
@@ -675,6 +678,7 @@ async fn snapshot_oss_resolve_reports_missing_managed_layer() -> Result<()> {
 
     let stored = manager
         .publish(
+            agentenv::types::ADMIN_TEAM_ID,
             snapshot_id.clone(),
             None,
             agentenv::snapshot::SnapshotConfig {
@@ -745,6 +749,7 @@ async fn snapshot_oss_delete_by_alias_removes_manifest_and_listing() -> Result<(
 
     let stored = manager
         .publish(
+            agentenv::types::ADMIN_TEAM_ID,
             snapshot_id.clone(),
             Some(alias.clone()),
             agentenv::snapshot::SnapshotConfig {
@@ -763,12 +768,22 @@ async fn snapshot_oss_delete_by_alias_removes_manifest_and_listing() -> Result<(
         )
         .await?;
 
-    manager.delete(alias.as_ref()).await?;
+    manager
+        .delete(agentenv::types::Scope::ADMIN, alias.as_ref())
+        .await?;
 
-    assert!(manager.get(alias.as_ref()).await?.is_none());
-    assert_eq!(manager.resolve_committed_alias(alias.as_ref()).await?, None);
     assert!(manager
-        .list(SnapshotListFilter::default())
+        .get(agentenv::types::Scope::ADMIN, alias.as_ref())
+        .await?
+        .is_none());
+    assert_eq!(
+        manager
+            .resolve_committed_alias(agentenv::types::Scope::ADMIN, alias.as_ref())
+            .await?,
+        None
+    );
+    assert!(manager
+        .list(agentenv::types::Scope::ADMIN, SnapshotListFilter::default())
         .await?
         .is_empty());
     let report = server.collect_garbage(64).await?;
@@ -788,6 +803,7 @@ async fn snapshot_oss_delete_by_alias_removes_manifest_and_listing() -> Result<(
 fn volume_record(id: &str, name: &str) -> Result<VolumeRecord> {
     Ok(serde_json::from_value(serde_json::json!({
         "id": id,
+        "teamId": 1,
         "name": name,
         "mode": "Exclusive",
         "sizeMb": 1024,
@@ -839,7 +855,7 @@ async fn volume_metadata_and_oss_layer_gc_follow_shared_rules() -> Result<()> {
     }
     assert_eq!(created.len(), 1);
     let winner = meta
-        .get_volume("shared".to_owned())
+        .get_volume(Scope::Team(ADMIN_TEAM_ID), "shared".to_owned())
         .await?
         .context("shared volume")?;
     assert_eq!(winner.id, created[0]);
@@ -847,6 +863,7 @@ async fn volume_metadata_and_oss_layer_gc_follow_shared_rules() -> Result<()> {
     // Reservations need a ready volume and report conflicting owners.
     let leased = meta
         .update_volume_lease(
+            Scope::System,
             winner.id.clone(),
             VolumeLeaseOp::Acquire {
                 owner: "sandbox-a".to_owned(),
@@ -857,6 +874,7 @@ async fn volume_metadata_and_oss_layer_gc_follow_shared_rules() -> Result<()> {
     assert_eq!(leased.reserved_by_sandbox_id.as_deref(), Some("sandbox-a"));
     assert!(matches!(
         meta.update_volume_lease(
+            Scope::System,
             winner.id.clone(),
             VolumeLeaseOp::Acquire {
                 owner: "sandbox-b".to_owned(),
@@ -865,8 +883,12 @@ async fn volume_metadata_and_oss_layer_gc_follow_shared_rules() -> Result<()> {
         .await,
         Err(agentenv::metadata::MetaError::VolumeReserved { owner, .. }) if owner == "sandbox-a"
     ));
-    assert!(meta.delete_volume(winner.id.clone()).await.is_err());
+    assert!(meta
+        .delete_volume(Scope::System, winner.id.clone())
+        .await
+        .is_err());
     meta.update_volume_lease(
+        Scope::System,
         winner.id.clone(),
         VolumeLeaseOp::Release {
             owner: "sandbox-a".to_owned(),
@@ -883,6 +905,7 @@ async fn volume_metadata_and_oss_layer_gc_follow_shared_rules() -> Result<()> {
         let meta = meta.clone();
         mounts.push(tokio::spawn(async move {
             meta.update_volume_lease(
+                Scope::System,
                 "vol_shared".to_owned(),
                 VolumeLeaseOp::Acquire {
                     owner: format!("sandbox-{index}"),
@@ -896,7 +919,7 @@ async fn volume_metadata_and_oss_layer_gc_follow_shared_rules() -> Result<()> {
         mount.await??;
     }
     let shared = meta
-        .get_volume("shared-ro".to_owned())
+        .get_volume(Scope::Team(ADMIN_TEAM_ID), "shared-ro".to_owned())
         .await?
         .context("shared-ro")?;
     assert_eq!(shared.read_only_mounts.len(), 16);
@@ -906,9 +929,10 @@ async fn volume_metadata_and_oss_layer_gc_follow_shared_rules() -> Result<()> {
     cache_vol.mode = VolumeMode::ReadOnly;
     meta.create_volume(cache_vol.clone(), None, Vec::new())
         .await?;
-    let (vols, _) = meta.list_volumes(None, 1000).await?;
+    let (vols, _) = meta.list_volumes(Scope::System, None, 1000).await?;
     assert!(vols.iter().any(|v| v.id == "vol_cache_ro"));
-    meta.delete_volume("vol_cache_ro".to_owned()).await?;
+    meta.delete_volume(Scope::System, "vol_cache_ro".to_owned())
+        .await?;
 
     // Volume deletion releases its OSS managed layers for GC.
     let volumes = VolumeManager::open_with_metadata(
@@ -930,6 +954,7 @@ async fn volume_metadata_and_oss_layer_gc_follow_shared_rules() -> Result<()> {
     )?;
     let uploaded = volumes
         .create(
+            agentenv::types::ADMIN_TEAM_ID,
             "gc-vol".to_owned(),
             VolumeMode::Exclusive,
             None,
@@ -947,7 +972,9 @@ async fn volume_metadata_and_oss_layer_gc_follow_shared_rules() -> Result<()> {
             .object_exists(&prefixed_key(prefix, &format!("managed-layers/{digest}")))
             .await?
     );
-    volumes.delete(&uploaded.id).await?;
+    volumes
+        .delete(agentenv::types::Scope::System, &uploaded.id)
+        .await?;
     let report = server.collect_garbage(64).await?;
     assert_eq!(report.deleted_layers, 1);
     assert!(

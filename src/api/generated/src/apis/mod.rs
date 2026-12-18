@@ -3,6 +3,7 @@ pub mod default;
 pub mod images;
 pub mod sandboxes;
 pub mod snapshots;
+pub mod teams;
 pub mod templates;
 pub mod volumes;
 

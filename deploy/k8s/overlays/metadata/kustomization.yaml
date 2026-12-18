@@ -36,3 +36,17 @@ patches:
                   - name: AENV_DATABASE_URL
                     value: http://agentenv-metadata:9230
                     valueFrom: null
+  - patch: |-
+      apiVersion: apps/v1
+      kind: Deployment
+      metadata:
+        name: agentenv-gateway
+      spec:
+        template:
+          spec:
+            containers:
+              - name: gateway
+                env:
+                  - name: AENV_DATABASE_URL
+                    value: http://agentenv-metadata:9230
+                    valueFrom: null

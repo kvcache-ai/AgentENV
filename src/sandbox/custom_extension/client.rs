@@ -47,7 +47,7 @@ use tracing::{debug, warn};
 use uuid::Uuid;
 
 use crate::cfg::ConfigManager;
-use crate::types::{CustomExtensionParams, SandboxId};
+use crate::types::{CustomExtensionParams, SandboxId, TeamId};
 
 /// Unique identifier of one runtime instance of a sandbox, internal to the
 /// custom extension lifecycle hooks.
@@ -120,9 +120,11 @@ impl CustomExtensionClient {
     /// Invoke the start-fresh hook: a fresh sandbox is about to boot.
     ///
     /// Returns extra kernel boot args to append, if any.
+    #[allow(clippy::too_many_arguments)]
     async fn hook_start_fresh(
         &self,
         sandbox_id: SandboxId,
+        team_id: TeamId,
         sandbox_instance_id: SandboxInstanceId,
         network_namespace_path: &str,
         host_interaction_ip: Ipv4Addr,
@@ -131,6 +133,7 @@ impl CustomExtensionClient {
     ) -> Result<Option<String>> {
         let request = models::StartFreshHookRequest {
             sandbox_id: sandbox_id.to_string(),
+            team_id: team_id.to_string(),
             sandbox_instance_id: sandbox_instance_id.to_string(),
             network_namespace_path: network_namespace_path.to_string(),
             host_interaction_ip: host_interaction_ip.to_string(),
@@ -149,9 +152,11 @@ impl CustomExtensionClient {
     }
 
     /// Invoke the start-resume hook: a sandbox is about to resume from a snapshot.
+    #[allow(clippy::too_many_arguments)]
     async fn hook_start_resume(
         &self,
         sandbox_id: SandboxId,
+        team_id: TeamId,
         sandbox_instance_id: SandboxInstanceId,
         network_namespace_path: &str,
         host_interaction_ip: Ipv4Addr,
@@ -160,6 +165,7 @@ impl CustomExtensionClient {
     ) -> Result<()> {
         let request = models::StartResumeHookRequest {
             sandbox_id: sandbox_id.to_string(),
+            team_id: team_id.to_string(),
             sandbox_instance_id: sandbox_instance_id.to_string(),
             network_namespace_path: network_namespace_path.to_string(),
             host_interaction_ip: host_interaction_ip.to_string(),
@@ -186,11 +192,13 @@ impl CustomExtensionClient {
     pub(crate) async fn hook_patch_params(
         &self,
         sandbox_id: SandboxId,
+        team_id: TeamId,
         patch: serde_json::Map<String, serde_json::Value>,
         user_metadata: Option<&HashMap<String, String>>,
     ) -> Result<Option<CustomExtensionParams>> {
         let request = models::PatchCustomExtensionParamsHookRequest {
             sandbox_id: sandbox_id.to_string(),
+            team_id: team_id.to_string(),
             patch: Some(serde_json::Value::Object(patch)),
             metadata: user_metadata.cloned(),
         };
@@ -216,9 +224,15 @@ impl CustomExtensionClient {
     /// runtime and fires start-resume). Stop notification is best-effort:
     /// delivery failures are logged here and never propagated, so callers
     /// (stop() and Drop) share the same fire-and-forget semantics.
-    async fn hook_stop(&self, sandbox_id: SandboxId, sandbox_instance_id: SandboxInstanceId) {
+    async fn hook_stop(
+        &self,
+        sandbox_id: SandboxId,
+        team_id: TeamId,
+        sandbox_instance_id: SandboxInstanceId,
+    ) {
         let request = models::StopHookRequest {
             sandbox_id: sandbox_id.to_string(),
+            team_id: team_id.to_string(),
             sandbox_instance_id: sandbox_instance_id.to_string(),
         };
         if let Err(err) = default_api::sandbox_stop(&self.configuration, request).await {
@@ -253,6 +267,7 @@ impl CustomExtensionClient {
 pub(crate) struct CustomExtensionHookGuard {
     client: Arc<CustomExtensionClient>,
     sandbox_id: SandboxId,
+    team_id: TeamId,
     /// Instance id established by the start hook (recorded just before the
     /// hook is delivered); `None` while the guard has not started or after
     /// its stop hook was delivered, in which case this guard is inert.
@@ -260,10 +275,15 @@ pub(crate) struct CustomExtensionHookGuard {
 }
 
 impl CustomExtensionHookGuard {
-    pub(crate) fn new(client: Arc<CustomExtensionClient>, sandbox_id: SandboxId) -> Self {
+    pub(crate) fn new(
+        client: Arc<CustomExtensionClient>,
+        sandbox_id: SandboxId,
+        team_id: TeamId,
+    ) -> Self {
         Self {
             client,
             sandbox_id,
+            team_id,
             sandbox_instance_id: None,
         }
     }
@@ -287,6 +307,7 @@ impl CustomExtensionHookGuard {
             .client
             .hook_start_fresh(
                 self.sandbox_id,
+                self.team_id,
                 sandbox_instance_id,
                 network_namespace_path,
                 host_interaction_ip,
@@ -317,6 +338,7 @@ impl CustomExtensionHookGuard {
         self.client
             .hook_start_resume(
                 self.sandbox_id,
+                self.team_id,
                 sandbox_instance_id,
                 network_namespace_path,
                 host_interaction_ip,
@@ -336,7 +358,7 @@ impl CustomExtensionHookGuard {
     pub(crate) async fn stop(mut self) {
         if let Some(sandbox_instance_id) = self.sandbox_instance_id.take() {
             self.client
-                .hook_stop(self.sandbox_id, sandbox_instance_id)
+                .hook_stop(self.sandbox_id, self.team_id, sandbox_instance_id)
                 .await;
         }
     }
@@ -349,10 +371,13 @@ impl Drop for CustomExtensionHookGuard {
         };
         let client = Arc::clone(&self.client);
         let sandbox_id = self.sandbox_id;
+        let team_id = self.team_id;
         match tokio::runtime::Handle::try_current() {
             Ok(handle) => {
                 handle.spawn(async move {
-                    client.hook_stop(sandbox_id, sandbox_instance_id).await;
+                    client
+                        .hook_stop(sandbox_id, team_id, sandbox_instance_id)
+                        .await;
                 });
             }
             Err(_) => warn!(
@@ -564,6 +589,7 @@ pub(crate) mod tests {
         let extra = client
             .hook_start_fresh(
                 sandbox_id,
+                crate::types::TeamId::new(42).unwrap(),
                 sandbox_instance_id,
                 "/var/run/netns/agentenv-ns-test",
                 Ipv4Addr::new(10, 11, 0, 123),
@@ -583,6 +609,7 @@ pub(crate) mod tests {
             json["networkNamespacePath"],
             "/var/run/netns/agentenv-ns-test"
         );
+        assert_eq!(json["teamId"], "42");
         assert_eq!(json["hostInteractionIp"], "10.11.0.123");
         assert_eq!(
             json["customExtensionParams"],
@@ -602,6 +629,7 @@ pub(crate) mod tests {
         client
             .hook_start_fresh(
                 SandboxId::new(),
+                crate::types::ADMIN_TEAM_ID,
                 SandboxInstanceId::new(),
                 "/var/run/netns/agentenv-ns-test",
                 Ipv4Addr::new(10, 11, 0, 124),
@@ -625,6 +653,7 @@ pub(crate) mod tests {
         let err = client
             .hook_start_fresh(
                 SandboxId::new(),
+                crate::types::ADMIN_TEAM_ID,
                 SandboxInstanceId::new(),
                 "/var/run/netns/agentenv-ns-test",
                 Ipv4Addr::new(10, 11, 0, 125),
@@ -645,6 +674,7 @@ pub(crate) mod tests {
         let err = client
             .hook_start_fresh(
                 SandboxId::new(),
+                crate::types::ADMIN_TEAM_ID,
                 SandboxInstanceId::new(),
                 "/proc/1000/task/1001/ns/net",
                 Ipv4Addr::new(10, 11, 0, 131),
@@ -669,7 +699,12 @@ pub(crate) mod tests {
         let client = test_client(&base);
 
         let err = client
-            .hook_patch_params(SandboxId::new(), params(serde_json::json!({})), None)
+            .hook_patch_params(
+                SandboxId::new(),
+                crate::types::ADMIN_TEAM_ID,
+                params(serde_json::json!({})),
+                None,
+            )
             .await
             .expect_err("5xx response must fail the hook");
 
@@ -690,6 +725,7 @@ pub(crate) mod tests {
         client
             .hook_start_resume(
                 sandbox_id,
+                crate::types::ADMIN_TEAM_ID,
                 sandbox_instance_id,
                 "/var/run/netns/agentenv-ns-resume",
                 Ipv4Addr::new(10, 11, 0, 126),
@@ -718,7 +754,8 @@ pub(crate) mod tests {
         let client = Arc::new(test_client(&base));
         let sandbox_id = SandboxId::new();
 
-        let mut guard = CustomExtensionHookGuard::new(client, sandbox_id);
+        let mut guard =
+            CustomExtensionHookGuard::new(client, sandbox_id, crate::types::ADMIN_TEAM_ID);
         let extra_boot_args = guard
             .start_fresh(
                 "/var/run/netns/agentenv-ns-test",
@@ -756,6 +793,7 @@ pub(crate) mod tests {
         let new_params = client
             .hook_patch_params(
                 sandbox_id,
+                crate::types::ADMIN_TEAM_ID,
                 params(serde_json::json!({"op": "set", "team": "beta"})),
                 Some(&user_metadata(&[("team", "beta")])),
             )
@@ -786,6 +824,7 @@ pub(crate) mod tests {
         let new_params = client
             .hook_patch_params(
                 SandboxId::new(),
+                crate::types::ADMIN_TEAM_ID,
                 params(serde_json::json!({"op": "clear"})),
                 None,
             )
@@ -801,7 +840,12 @@ pub(crate) mod tests {
         let client = test_client(&base);
 
         let err = client
-            .hook_patch_params(SandboxId::new(), params(serde_json::json!({})), None)
+            .hook_patch_params(
+                SandboxId::new(),
+                crate::types::ADMIN_TEAM_ID,
+                params(serde_json::json!({})),
+                None,
+            )
             .await
             .expect_err("non-2xx response must fail the hook");
 
@@ -814,13 +858,17 @@ pub(crate) mod tests {
         let client = test_client(&base);
         let sandbox_id = SandboxId::new();
         let sandbox_instance_id = SandboxInstanceId::new();
+        let team_id = crate::types::TeamId::new(42).unwrap();
 
-        client.hook_stop(sandbox_id, sandbox_instance_id).await;
+        client
+            .hook_stop(sandbox_id, team_id, sandbox_instance_id)
+            .await;
 
         let (request_line, body) = rx.recv().unwrap();
         assert_eq!(request_line, "POST /sandbox-hook/stop HTTP/1.1");
         let json: serde_json::Value = serde_json::from_str(&body).unwrap();
         assert_eq!(json["sandboxId"], sandbox_id.to_string());
+        assert_eq!(json["teamId"], "42");
         assert_eq!(json["sandboxInstanceId"], sandbox_instance_id.to_string());
         assert!(json.get("networkNamespacePath").is_none());
     }
@@ -830,7 +878,11 @@ pub(crate) mod tests {
         let (base, rx) = spawn_test_server(200, "{}".to_string(), 2).await;
         let client = test_client(&base);
         let sandbox_id = SandboxId::new();
-        let mut guard = CustomExtensionHookGuard::new(Arc::new(client), sandbox_id);
+        let mut guard = CustomExtensionHookGuard::new(
+            Arc::new(client),
+            sandbox_id,
+            crate::types::ADMIN_TEAM_ID,
+        );
         guard
             .start_resume(
                 "/var/run/netns/agentenv-ns-resume",
@@ -869,7 +921,11 @@ pub(crate) mod tests {
         let sandbox_id = SandboxId::new();
 
         {
-            let mut guard = CustomExtensionHookGuard::new(Arc::new(client), sandbox_id);
+            let mut guard = CustomExtensionHookGuard::new(
+                Arc::new(client),
+                sandbox_id,
+                crate::types::ADMIN_TEAM_ID,
+            );
             guard
                 .start_fresh(
                     "/var/run/netns/agentenv-ns-test",
@@ -912,7 +968,11 @@ pub(crate) mod tests {
         let sandbox_id = SandboxId::new();
 
         {
-            let mut guard = CustomExtensionHookGuard::new(Arc::new(client), sandbox_id);
+            let mut guard = CustomExtensionHookGuard::new(
+                Arc::new(client),
+                sandbox_id,
+                crate::types::ADMIN_TEAM_ID,
+            );
             guard
                 .start_fresh(
                     "/var/run/netns/agentenv-ns-test",

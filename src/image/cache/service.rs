@@ -1165,6 +1165,7 @@ mod tests {
         let resolver = ImageResolver::new(&config).with_repository(repository, meta);
         let digest = resolver
             .publish_image_with_tags(
+                crate::types::ADMIN_TEAM_ID,
                 &ResolvedBlockImage {
                     layers: Default::default(),
                     image_ref: crate::digest::sha256_digest(b"source manifest"),
@@ -1178,7 +1179,9 @@ mod tests {
 
         // The published config points at repository-owned files: it is cached
         // and survives a restart, but owns no commit-store commits.
-        let resolved = resolver.resolve(&digest).await?;
+        let resolved = resolver
+            .resolve(crate::types::ADMIN_TEAM_ID, &digest)
+            .await?;
         assert!(resolved
             .overlaybd_config_path
             .starts_with(&service.config_dir));
@@ -1199,7 +1202,12 @@ mod tests {
             assert!(state.configs[&published_name].commits.is_empty());
             assert!(state.commits.is_empty());
         }
-        assert_eq!(resolver.resolve(&digest).await?, resolved);
+        assert_eq!(
+            resolver
+                .resolve(crate::types::ADMIN_TEAM_ID, &digest)
+                .await?,
+            resolved
+        );
 
         // A converted source can have a separate local copy of the same layer.
         let published = overlaybd::config::load_image_config(&resolved.overlaybd_config_path)?;

@@ -24,6 +24,8 @@ import (
 
 const (
 	headerAPIKey               = "X-API-Key"
+	headerAdminToken           = "X-Admin-Token"
+	headerTeamID               = "X-Team-ID"
 	headerTrafficToken         = "e2b-traffic-access-token"
 	headerEnvdAccessToken      = "X-Access-Token"
 	headerSandboxID            = "x-agentenv-sandbox-id"
@@ -45,7 +47,9 @@ const (
 )
 
 type ServerOptions struct {
-	APIKey                   string
+	APIKey string
+	// TeamKeys resolves team API keys. Nil accepts only the admin APIKey.
+	TeamKeys                 TeamKeyLookup
 	RequestTimeout           time.Duration
 	MaxResponseSize          int64
 	DebugMode                bool
@@ -62,6 +66,7 @@ type Server struct {
 	queryOnlyScheduler schedulerv1.SchedulerClient
 	httpClient         *http.Client
 	apiKey             []byte
+	teamKeys           *teamKeyCache
 	proxyTransport     *http.Transport
 	requestTimeout     time.Duration
 	maxRespSize        int64
@@ -88,7 +93,13 @@ func NewServer(logger *zap.Logger, schedulerClient schedulerv1.SchedulerClient, 
 		queryOnlyScheduler = schedulerClient
 	}
 
+	var teamKeys *teamKeyCache
+	if options.TeamKeys != nil {
+		teamKeys = newTeamKeyCache(options.TeamKeys)
+	}
+
 	return &Server{
+		teamKeys:            teamKeys,
 		logger:              logger,
 		scheduler:           schedulerClient,
 		queryOnlyScheduler:  queryOnlyScheduler,
@@ -999,11 +1010,66 @@ func (s *Server) authenticate(next http.Handler) http.Handler {
 			return
 		}
 
-		if !singleHeaderMatches(r.Header, headerAPIKey, s.apiKey) {
-			w.WriteHeader(http.StatusUnauthorized)
+		if status := s.controlPlaneStatus(r); status != 0 {
+			w.WriteHeader(status)
 			return
 		}
 
 		next.ServeHTTP(w, r)
 	})
+}
+
+// isAdminRoute reports operator routes that only admin credentials may call.
+// It matches every request the gateway dispatches as a node route, so a path
+// such as "/nodes%20" cannot pass this check and still reach the node list.
+func isAdminRoute(r *http.Request) bool {
+	path := r.URL.Path
+	if path == "/nodes" || strings.HasPrefix(path, "/nodes/") || strings.HasPrefix(path, "/admin/") {
+		return true
+	}
+	if isNodeListRequest(r) {
+		return true
+	}
+	_, nodeDetail := isNodeDetailRequest(r)
+	return nodeDetail
+}
+
+// controlPlaneStatus validates a control-plane credential before scheduling
+// or fanning out, and returns 0 when the request may proceed. Runtime nodes
+// repeat the check and enforce resource ownership.
+func (s *Server) controlPlaneStatus(r *http.Request) int {
+	if len(r.Header.Values(headerAdminToken)) > 0 {
+		if singleHeaderMatches(r.Header, headerAdminToken, s.apiKey) {
+			return 0
+		}
+		return http.StatusUnauthorized
+	}
+	if singleHeaderMatches(r.Header, headerAPIKey, s.apiKey) {
+		return 0
+	}
+	values := r.Header.Values(headerAPIKey)
+	if len(values) != 1 || s.teamKeys == nil {
+		return http.StatusUnauthorized
+	}
+	// The lookup runs before handleProxy sets its deadline, so bound it here.
+	ctx := r.Context()
+	if s.requestTimeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, s.requestTimeout)
+		defer cancel()
+	}
+	identity, err := s.teamKeys.resolve(ctx, values[0])
+	switch {
+	case err != nil:
+		s.logger.Warn("resolve team API key failed", zap.Error(err))
+		return http.StatusServiceUnavailable
+	case identity == nil:
+		return http.StatusUnauthorized
+	case identity.Banned:
+		return http.StatusForbidden
+	case isAdminRoute(r) && !identity.Admin:
+		// Keys of admin teams have the admin key's rights.
+		return http.StatusForbidden
+	}
+	return 0
 }

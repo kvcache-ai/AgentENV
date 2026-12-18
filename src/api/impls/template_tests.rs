@@ -1,6 +1,8 @@
 use std::{sync::Arc, time::Duration};
 
-use agentenv_domain::{BuildErrorReason, BuildJobTransition, BuildStatus, BuildTarget};
+use agentenv_domain::{
+    BuildErrorReason, BuildJobTransition, BuildStatus, BuildTarget, Scope, ADMIN_TEAM_ID,
+};
 use anyhow::{Context, Result};
 use axum::body::{to_bytes, Body};
 use http::{Method, Request, StatusCode};
@@ -32,7 +34,7 @@ use crate::{
     volume::{VolumeLimits, VolumeManager, VolumeMode, VolumeRecord, VolumeStatus},
 };
 
-const TEST_API_KEY: &str = "build-cleanup-test-api-key-0123456789";
+pub(crate) const TEST_API_KEY: &str = "build-cleanup-test-api-key-0123456789";
 
 pub(crate) async fn test_api_without_template(
     limits: VolumeLimits,
@@ -85,6 +87,7 @@ pub(crate) async fn test_api(
     let record = api
         .snapshot_manager
         .publish(
+            crate::types::ADMIN_TEAM_ID,
             SnapshotId::generate(),
             Some(SnapshotAlias::parse("test-template")?),
             SnapshotConfig::mock(),
@@ -136,6 +139,7 @@ async fn create_work_volume(api: &ApiImpl, build_id: &SnapshotId) -> Result<Stri
         .create_volume(
             VolumeRecord {
                 id: id.clone(),
+                team_id: ADMIN_TEAM_ID,
                 name: work_cache_name(build_id),
                 mode: VolumeMode::Exclusive,
                 size_mb: 1024,
@@ -153,7 +157,9 @@ async fn create_work_volume(api: &ApiImpl, build_id: &SnapshotId) -> Result<Stri
 
 async fn create_job(api: &ApiImpl, target: BuildTarget) -> Result<SnapshotId> {
     let id = SnapshotId::generate();
-    api.meta().create_build_job(id.clone(), target).await?;
+    api.meta()
+        .create_build_job(ADMIN_TEAM_ID, id.clone(), target)
+        .await?;
     Ok(id)
 }
 
@@ -256,6 +262,7 @@ async fn image_and_template_build_creation_alias_resolution_and_tombstone() -> R
     let (_, _, manifest1) = write_mock_built_artifacts(&root.path().join("win"))?;
     api.snapshot_manager
         .publish(
+            crate::types::ADMIN_TEAM_ID,
             id1.clone(),
             Some(SnapshotAlias::parse("shared-alias")?),
             SnapshotConfig::mock(),
@@ -278,6 +285,7 @@ async fn image_and_template_build_creation_alias_resolution_and_tombstone() -> R
     assert!(matches!(
         api.snapshot_manager
             .publish(
+                crate::types::ADMIN_TEAM_ID,
                 id2,
                 Some(SnapshotAlias::parse("shared-alias")?),
                 SnapshotConfig::mock(),
@@ -326,7 +334,11 @@ async fn image_and_template_build_creation_alias_resolution_and_tombstone() -> R
         .0,
         StatusCode::NOT_FOUND
     );
-    assert!(api.meta().get_snapshot(id3.to_string()).await?.is_none());
+    assert!(api
+        .meta()
+        .get_snapshot(Scope::System, id3.to_string())
+        .await?
+        .is_none());
     Ok(())
 }
 
@@ -443,7 +455,11 @@ async fn builder_allocation_guards_and_concurrency_cap() -> Result<()> {
         StatusCode::CONFLICT
     );
     assert_eq!(
-        api.meta().get_build_job(waiting_tpl).await?.unwrap().status,
+        api.meta()
+            .get_build_job(Scope::System, waiting_tpl)
+            .await?
+            .unwrap()
+            .status,
         BuildStatus::Waiting
     );
     Ok(())
@@ -527,6 +543,7 @@ async fn build_status_projection_active_delete_protection_and_route_disambiguati
     let digest = api
         .meta()
         .put_image(
+            ADMIN_TEAM_ID,
             PublishedImage::new(
                 "amd64".into(),
                 vec![LayerRef::Managed(ManagedLayerRef {
@@ -540,7 +557,12 @@ async fn build_status_projection_active_delete_protection_and_route_disambiguati
         )
         .await?;
     api.meta()
-        .put_image_tag(ImageTag::parse("web:v1")?, digest.clone(), None)
+        .put_image_tag(
+            ADMIN_TEAM_ID,
+            ImageTag::parse("web:v1")?,
+            digest.clone(),
+            None,
+        )
         .await?;
     let img_id = create_job(
         &api,
@@ -594,6 +616,7 @@ async fn build_status_projection_active_delete_protection_and_route_disambiguati
     let builds_tpl = api
         .snapshot_manager
         .publish(
+            crate::types::ADMIN_TEAM_ID,
             SnapshotId::generate(),
             Some(SnapshotAlias::parse("builds")?),
             SnapshotConfig::mock(),
@@ -681,13 +704,21 @@ async fn supervision_cleanup_retries_and_sql_restart_recovery() -> Result<()> {
         panic!("injected worker panic");
     })
     .await;
-    let panic_job = api.meta().get_build_job(panic_id.clone()).await?.unwrap();
+    let panic_job = api
+        .meta()
+        .get_build_job(Scope::System, panic_id.clone())
+        .await?
+        .unwrap();
     assert_eq!(panic_job.status, BuildStatus::Error);
     assert_eq!(
         panic_job.error_reason.unwrap().message,
         "build worker panicked"
     );
-    assert!(api.meta().get_volume(panic_vol).await?.is_none());
+    assert!(api
+        .meta()
+        .get_volume(Scope::System, panic_vol)
+        .await?
+        .is_none());
     assert!(api.orchestrator.list_sandbox_ids().await?.is_empty());
     assert_eq!(
         read_build_logs(api.snapshot_manager.repository().as_ref(), &panic_id)
@@ -709,12 +740,13 @@ async fn supervision_cleanup_retries_and_sql_restart_recovery() -> Result<()> {
     let rpc1 = tokio::spawn(transport::serve_tcp(
         listener1,
         server1.clone(),
+        "metadata-test-token",
         async move {
             let _ = stop_rx1.await;
             Ok(())
         },
     ));
-    let tcp_meta = transport::connect(&addr.to_string()).await?;
+    let tcp_meta = transport::connect(&addr.to_string(), "metadata-test-token").await?;
     let (_, resolver) =
         crate::snapshot::mock::test_posix_storage(root.path(), root.path().join("retry-local"))?;
     api.snapshot_manager = Arc::new(
@@ -776,6 +808,7 @@ async fn supervision_cleanup_retries_and_sql_restart_recovery() -> Result<()> {
     let rpc2 = tokio::spawn(transport::serve_tcp(
         listener2,
         server2.clone(),
+        "metadata-test-token",
         async move {
             let _ = stop_rx2.await;
             Ok(())
@@ -784,10 +817,14 @@ async fn supervision_cleanup_retries_and_sql_restart_recovery() -> Result<()> {
 
     api.recover_builds().await?;
     assert!(!api.builds.contains(&retry_id));
-    assert!(api.meta().get_volume(retry_vol).await?.is_none());
+    assert!(api
+        .meta()
+        .get_volume(Scope::System, retry_vol)
+        .await?
+        .is_none());
     assert_eq!(
         api.meta()
-            .get_build_job(retry_id)
+            .get_build_job(Scope::System, retry_id)
             .await?
             .unwrap()
             .error_reason
@@ -846,24 +883,36 @@ async fn supervision_cleanup_retries_and_sql_restart_recovery() -> Result<()> {
     api.recover_builds().await?;
 
     for id in [&interrupted_bk, &interrupted_steps] {
-        let job = api.meta().get_build_job(id.clone()).await?.unwrap();
+        let job = api
+            .meta()
+            .get_build_job(Scope::System, id.clone())
+            .await?
+            .unwrap();
         assert_eq!(job.status, BuildStatus::Error);
         assert_eq!(
             job.error_reason.unwrap().message,
             "build interrupted by server restart"
         );
     }
-    assert!(api.meta().get_volume(interrupted_vol).await?.is_none());
+    assert!(api
+        .meta()
+        .get_volume(Scope::System, interrupted_vol)
+        .await?
+        .is_none());
     assert_eq!(
         api.meta()
-            .get_build_job(remote_running)
+            .get_build_job(Scope::System, remote_running)
             .await?
             .unwrap()
             .status,
         BuildStatus::Building
     );
     assert_eq!(
-        api.meta().get_build_job(live_id).await?.unwrap().status,
+        api.meta()
+            .get_build_job(Scope::System, live_id)
+            .await?
+            .unwrap()
+            .status,
         BuildStatus::Building
     );
     let _ = stop_tx2.send(());
@@ -920,6 +969,7 @@ async fn builder_template_respects_delete_and_releases_pin_for_gc() -> Result<()
     let (_, _, manifest_a) = write_mock_built_artifacts(&root.path().join("a"))?;
     let snap_a = manager
         .publish(
+            crate::types::ADMIN_TEAM_ID,
             SnapshotId::generate(),
             Some(alias.clone()),
             SnapshotConfig::mock(),
@@ -931,12 +981,15 @@ async fn builder_template_respects_delete_and_releases_pin_for_gc() -> Result<()
     let handle_a = api.builder_template().await?;
     assert_eq!(handle_a.id, snap_a.id);
 
-    api.delete_template_ref(&alias_str).await.unwrap();
+    api.delete_template_ref(crate::types::Scope::ADMIN, &alias_str)
+        .await
+        .unwrap();
     assert_eq!(server.collect_garbage(64).await?.reaped_snapshots, 0);
 
     let (_, _, manifest_b) = write_mock_built_artifacts(&root.path().join("b"))?;
     let snap_b = manager
         .publish(
+            crate::types::ADMIN_TEAM_ID,
             SnapshotId::generate(),
             Some(alias),
             SnapshotConfig::mock(),
