@@ -1,13 +1,13 @@
 //! Snapshot directory storage covering sandbox and template snapshots.
 
 use agentenv_domain::{
-    ResourceKind, SnapshotAlias, SnapshotId, SnapshotListFilter, SnapshotPlacement, SnapshotRecord,
-    SnapshotSourceKind,
+    BuildStatus, BuildTarget, ResourceKind, SnapshotAlias, SnapshotId, SnapshotListCursor,
+    SnapshotListFilter, SnapshotPlacement, SnapshotRecord, SnapshotSourceKind,
 };
 
-use crate::db::{is_unique_violation, DbRow, MetaSqlExt, Sql};
+use crate::db::{is_unique_violation, DatabasePool, DbRow, MetaSqlExt, Sql};
 use crate::layers::{attach_layers, collect_snapshot_relations, now_unix_ms};
-use crate::{MetaError, MetaResult, MetaServer, SnapshotEntry, SnapshotState};
+use crate::{MetaError, MetaResult, MetaServer, SnapshotEntry, SnapshotState, TemplateEntry};
 
 const COLS: &str = "snapshot_id, source_kind, alias, state, placement, owner_node_id, source_sandbox_id, created_at, updated_at";
 
@@ -283,6 +283,40 @@ impl MetaServer {
         Ok(None)
     }
 
+    pub async fn list_templates(
+        &self,
+        cursor: Option<SnapshotListCursor>,
+        limit: Option<u32>,
+    ) -> MetaResult<Vec<TemplateEntry>> {
+        let kind = match self.database {
+            DatabasePool::Postgres(_) => "CAST(target_json AS json) ->> 'kind'",
+            DatabasePool::Sqlite(_) => "json_extract(target_json, '$.kind')",
+        };
+        // Publication can precede the job's final status update. Suppress that job
+        // against the whole directory, even if its snapshot is on an earlier page.
+        let mut q = Sql::new(format!(
+            "SELECT * FROM (
+                SELECT {COLS}, NULL AS status, NULL AS target_json
+                FROM snapshots WHERE state = 'active' AND source_kind = 'template'
+                UNION ALL
+                SELECT build_id, NULL, NULL, NULL, NULL, NULL, NULL,
+                       created_at, updated_at, status, target_json
+                FROM build_jobs
+                WHERE status IN ('waiting', 'building', 'error') AND {kind} = 'template'
+                  AND NOT EXISTS (SELECT 1 FROM snapshots WHERE snapshot_id = build_id
+                                  AND state = 'active' AND source_kind = 'template')
+            ) AS templates WHERE TRUE"
+        ));
+        apply_list_order(&mut q, cursor, limit);
+        self.database
+            .fetch_all(q)
+            .await
+            .meta_err("list templates")?
+            .into_iter()
+            .map(decode_template)
+            .collect()
+    }
+
     pub async fn list_snapshots(
         &self,
         filter: SnapshotListFilter,
@@ -321,19 +355,7 @@ impl MetaServer {
                 .push_in(sources.iter().map(|s| s.as_str()))
                 .push(")");
         }
-        if let Some(cursor) = &filter.cursor {
-            q.push(" AND created_at <= ")
-                .push_bind(cursor.created_at_unix_ms)
-                .push(" AND (created_at < ")
-                .push_bind(cursor.created_at_unix_ms)
-                .push(" OR snapshot_id > ")
-                .push_bind(&cursor.snapshot_id)
-                .push(")");
-        }
-        q.push(" ORDER BY created_at DESC, snapshot_id ASC");
-        if let Some(limit) = filter.limit {
-            q.push(" LIMIT ").push_bind(i64::from(limit));
-        }
+        apply_list_order(&mut q, filter.cursor, filter.limit);
         self.database
             .fetch_all(q)
             .await
@@ -342,4 +364,42 @@ impl MetaServer {
             .map(decode_snapshot)
             .collect()
     }
+}
+
+fn apply_list_order(q: &mut Sql, cursor: Option<SnapshotListCursor>, limit: Option<u32>) {
+    if let Some(cursor) = cursor {
+        q.push(" AND created_at <= ")
+            .push_bind(cursor.created_at_unix_ms)
+            .push(" AND (created_at < ")
+            .push_bind(cursor.created_at_unix_ms)
+            .push(" OR snapshot_id > ")
+            .push_bind(&cursor.snapshot_id)
+            .push(")");
+    }
+    q.push(" ORDER BY created_at DESC, snapshot_id ASC");
+    if let Some(limit) = limit {
+        q.push(" LIMIT ").push_bind(i64::from(limit));
+    }
+}
+
+fn decode_template(row: DbRow) -> MetaResult<TemplateEntry> {
+    let Some(status) = row.get::<Option<String>>(9)? else {
+        return decode_snapshot(row).map(TemplateEntry::Snapshot);
+    };
+    let target = serde_json::from_str(&row.get::<String>(10)?)
+        .map_err(|e| MetaError::backend("decode build target", e))?;
+    let BuildTarget::Template { alias, resources } = target else {
+        return Err(MetaError::unavailable(
+            "unexpected image job in template list",
+        ));
+    };
+    Ok(TemplateEntry::Build {
+        id: row.snapshot_id(0)?,
+        alias,
+        resources,
+        status: BuildStatus::parse(&status)
+            .map_err(|e| MetaError::backend("decode build status", e))?,
+        created_at_unix_ms: row.get(7)?,
+        updated_at_unix_ms: row.get(8)?,
+    })
 }
