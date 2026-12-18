@@ -184,8 +184,8 @@ func (s *Server) handleNodeDetail(
 
 	upstreamURL, err := joinUpstream(
 		resolved.GetEndpoint(),
-		r.URL.Path,
-		requestEscapedPath(r),
+		normalizeControlPlanePath(r.URL.Path),
+		normalizeControlPlanePath(requestEscapedPath(r)),
 		r.URL.RawQuery,
 	)
 	if err != nil {

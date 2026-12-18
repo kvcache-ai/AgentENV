@@ -277,8 +277,8 @@ func (s *Server) fetchNodeClusterList(ctx context.Context, incoming *http.Reques
 
 	target, err := joinUpstream(
 		node.GetEndpoint(),
-		incoming.URL.Path,
-		requestEscapedPath(incoming),
+		normalizeControlPlanePath(incoming.URL.Path),
+		normalizeControlPlanePath(requestEscapedPath(incoming)),
 		clusterListRawQuery(incoming),
 	)
 	if err != nil {

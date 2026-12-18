@@ -741,19 +741,31 @@ func isDataPlaneRouteSource(routeSource routeSource) bool {
 // upstreamTargetPath returns the path to use when forwarding to the upstream
 // node. Requests routed via sandbox proxy host or routing headers are forwarded
 // to the /proxy sub-tree on the upstream, while control-plane and scheduled
-// requests are forwarded as-is.
+// requests are forwarded without trailing slashes; the node API routes are
+// exact matches.
+func normalizeControlPlanePath(path string) string {
+	if len(path) <= 1 {
+		return path
+	}
+	trimmed := strings.TrimRight(path, "/")
+	if trimmed == "" {
+		return "/"
+	}
+	return trimmed
+}
+
 func upstreamTargetPath(routeSource routeSource, originalPath string) string {
 	if isDataPlaneRouteSource(routeSource) {
 		return "/proxy" + originalPath
 	}
-	return originalPath
+	return normalizeControlPlanePath(originalPath)
 }
 
 func upstreamTargetEscapedPath(routeSource routeSource, originalEscapedPath string) string {
 	if isDataPlaneRouteSource(routeSource) {
 		return "/proxy" + originalEscapedPath
 	}
-	return originalEscapedPath
+	return normalizeControlPlanePath(originalEscapedPath)
 }
 
 func joinUpstream(endpoint string, path string, escapedPath string, rawQuery string) (string, error) {
