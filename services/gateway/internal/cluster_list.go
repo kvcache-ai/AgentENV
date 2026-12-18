@@ -19,8 +19,6 @@ import (
 	"go.uber.org/zap"
 )
 
-const maxCursorSandboxID = "ffffffff-ffff-ffff-ffff-ffffffffffff"
-
 // clusterListCursorTimeFormat matches the node API, which always writes nine
 // fraction digits in UTC.
 const clusterListCursorTimeFormat = "2006-01-02T15:04:05.000000000Z07:00"
@@ -444,21 +442,25 @@ func dedupListedSandboxes(items []listedSandbox) []listedSandbox {
 }
 
 func paginateListedSandboxes(items []listedSandbox, nextToken string, limit *int, descending bool) ([]listedSandbox, string, error) {
-	cursorTime, cursorID, err := parseClusterListNextToken(nextToken, descending)
-	if err != nil {
-		return nil, "", err
-	}
-
 	page := make([]listedSandbox, 0, len(items))
-	for _, item := range items {
-		pastCursor := item.startedAt.Before(cursorTime)
-		pastID := item.sandboxID > cursorID
-		if !descending {
-			pastCursor = item.startedAt.After(cursorTime)
-			pastID = item.sandboxID < cursorID
+	if strings.TrimSpace(nextToken) == "" {
+		// Node timestamps need not agree with the gateway's clock.
+		page = append(page, items...)
+	} else {
+		cursorTime, cursorID, err := parseClusterListNextToken(nextToken, descending)
+		if err != nil {
+			return nil, "", err
 		}
-		if pastCursor || (item.startedAt.Equal(cursorTime) && pastID) {
-			page = append(page, item)
+		for _, item := range items {
+			pastCursor := item.startedAt.Before(cursorTime)
+			pastID := item.sandboxID > cursorID
+			if !descending {
+				pastCursor = item.startedAt.After(cursorTime)
+				pastID = item.sandboxID < cursorID
+			}
+			if pastCursor || (item.startedAt.Equal(cursorTime) && pastID) {
+				page = append(page, item)
+			}
 		}
 	}
 
@@ -475,13 +477,6 @@ func paginateListedSandboxes(items []listedSandbox, nextToken string, limit *int
 
 func parseClusterListNextToken(token string, descending bool) (time.Time, string, error) {
 	token = strings.TrimSpace(token)
-	if token == "" {
-		if descending {
-			return time.Now(), maxCursorSandboxID, nil
-		}
-		return time.Unix(0, 0).UTC(), "00000000-0000-0000-0000-000000000000", nil
-	}
-
 	decoded, err := base64.URLEncoding.DecodeString(token)
 	if err != nil {
 		return time.Time{}, "", fmt.Errorf("error decoding cursor: %w", err)
