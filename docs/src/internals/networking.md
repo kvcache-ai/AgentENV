@@ -50,7 +50,7 @@ The process contains one global `NetworkManager` and one global `EgressProxy` re
 | `NetworkManager` | `src/sandbox/network/manager.rs` | Process-wide slot bitmap, warm pool, global host iptables, proxy registry, shutdown |
 | `Slot` | `src/sandbox/network/slot.rs` | One namespace, veth/TAP setup, per-slot addresses, namespace iptables, policy application, cleanup |
 | Address plan | `src/sandbox/network/address_plan.rs` | Slot-derived host interaction, veth, and VM-link addresses and internal deny ranges |
-| Host DNS configuration | `src/sandbox/network/host_dns.rs` | Reads the host resolver configuration to select a DNS server address |
+| Host DNS configuration | `src/sandbox/network/host_dns.rs` | Resolves the guest DNS address from `network.guest_dns_server` or the node resolver configuration |
 | Policy | `src/sandbox/network/policy.rs` | API-normalized base/allow/deny semantics, absolute deny checks, proxy interception ports |
 | Egress proxy | `src/sandbox/network/egress_proxy.rs` | Namespace-local listener, original-destination inspection, Host/SNI parsing, relay, staged policy state |
 | Host resolver | `src/sandbox/network/resolver.rs` | Process-wide long-lived host-netns DNS worker used for trusted domain resolution |
@@ -59,7 +59,9 @@ The process contains one global `NetworkManager` and one global `EgressProxy` re
 
 ## Address Plan
 
-`NetworkManager` creates one shared `SlotConfig` containing the parsed address plan, guest DNS address, and namespace root directory. `SlotConfig` is defined in `slot.rs`; the manager reads the host DNS address through `host_dns.rs` once during initialization and injects it as `guest_dns_ip`. Slots and namespace setup threads hold an `Arc` to that configuration.
+`NetworkManager` creates one shared `SlotConfig` containing the parsed address plan, guest DNS address, and namespace root directory. `SlotConfig` is defined in `slot.rs`; the manager resolves the guest DNS address through `host_dns.rs` once during initialization and injects it as `guest_dns_ip`. Slots and namespace setup threads hold an `Arc` to that configuration.
+
+`network.guest_dns_server` selects that address. `"auto"` reads the nameserver entries of `/run/systemd/resolve/resolv.conf` and `/etc/resolv.conf` in order and takes the first IPv4 address that is neither loopback nor inside a node-denied destination, because the static chain rejects those before the DNS grant. When no candidate qualifies, the manager logs the skipped addresses and falls back to `8.8.8.8`, raising the log to `error` when that fallback is denied as well. A fixed address is used verbatim; configuration validation rejects one inside a denied destination, so the server fails to start instead of booting guests with an unreachable resolver.
 
 `NetworkAddressPlan` derives addresses from `[network.internal]` and allocates them from the slot index:
 
@@ -67,7 +69,7 @@ The process contains one global `NetworkManager` and one global `EgressProxy` re
 - `veth_host_ip` and `veth_vm_ip`: the two endpoints of the slot's `/31` veth link. The host endpoint is assigned to `veth-{slot}` and the namespace endpoint is assigned to `vpeer`.
 - `vm_ip` and `tap_ip`: fixed endpoints of the VM link on `vm_link_cidr`. The VM receives `vm_ip`; the namespace TAP interface receives `tap_ip`.
 
-The namespace adds a default route through `veth_host_ip`. Firecracker receives an `ip=` boot argument containing the VM address, TAP link, netmask, guest hostname (`instance`), and the guest DNS server selected from the host resolver configuration. The tools drive's `pivot-init` maps the hostname to `vm_ip` in the guest's `/etc/hosts` on every cold boot, as a container runtime does, so self-lookups do not depend on DNS.
+The namespace adds a default route through `veth_host_ip`. Firecracker receives an `ip=` boot argument containing the VM address, TAP link, netmask, guest hostname (`instance`), and the guest DNS server resolved above. The tools drive's `pivot-init` maps the hostname to `vm_ip` in the guest's `/etc/hosts` on every cold boot, as a container runtime does, so self-lookups do not depend on DNS.
 
 Cold boots also append `sysctl.net.ipv4.conf.all.arp_notify=1`. The guest NIC has no configured MAC, and guest userspace may change it after boot (for example systemd-udevd's `MACAddressPolicy=persistent` rewrites the random boot MAC). With `arp_notify` the guest kernel sends a gratuitous ARP on each change, so the namespace's `tap0` neighbour entry for `vm_ip` follows the new MAC instead of going stale. The argument is appended in code, so it also applies when `firecracker.boot_args` is overridden.
 
@@ -154,12 +156,13 @@ The static filter chain is ordered as follows:
 3. Jump to `AGENTENV-NODE-DNS`.
 4. Jump to `AGENTENV-USER-EGRESS`.
 
-The slot selects the node resolver once for both the boot argument and the
-firewall. The DNS chain accepts UDP/TCP port 53 to that address only, after
-internal and platform denies. It cannot override a node-level deny. It is
-empty when the base policy denies internet access or a user deny covers the
-resolver. With a domain allowlist, the grant instead depends on whether
-`dnsServers` was omitted. An explicit list, including `[]`, clears it.
+The slot uses the same resolver address for both the boot argument and the
+firewall, and that address is never one the node denies. The DNS chain accepts
+UDP/TCP port 53 to that address only, after internal and platform denies. It
+cannot override a node-level deny. It is empty when the base policy denies
+internet access or a user deny covers the resolver. With a domain allowlist,
+the grant instead depends on whether `dnsServers` was omitted. An explicit
+list, including `[]`, clears it.
 
 The user chain is rendered in this order:
 

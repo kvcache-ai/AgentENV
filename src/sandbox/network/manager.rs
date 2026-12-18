@@ -14,7 +14,7 @@ use tracing::{debug, trace, warn};
 use warm_pool::{PoolConfig, PoolMaintenanceAction, WarmPool};
 
 use super::egress_proxy::EgressProxy;
-use super::host_dns::resolve_host_dns_server;
+use super::host_dns::resolve_guest_dns_server;
 use super::iptables_util::{apply_iptables_commands, IptablesRestoreCommand, OpenFailurePolicy};
 use super::slot::SlotConfig;
 use super::{
@@ -130,7 +130,7 @@ impl NetworkManager {
             pool: WarmPool::new(config.pool),
             slot_config: SlotConfig::new(
                 config.address_plan,
-                resolve_host_dns_server(),
+                resolve_guest_dns_server(),
                 config.netns_dir,
             ),
             egress_proxy,

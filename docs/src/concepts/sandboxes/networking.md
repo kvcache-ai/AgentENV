@@ -52,14 +52,14 @@ outside the domain, IP, and DNS grants.
 
 ## DNS Access
 
-AgentENV configures the guest with the node's upstream IPv4 resolver on cold
-boot, falling back to `8.8.8.8`. Ordinary internet-enabled sandboxes can reach
-that resolver subject to node-level and sandbox egress rules. With internet
-access disabled or all traffic denied, an IP-only allowlist grants no
-additional DNS access.
+AgentENV configures the guest with an IPv4 resolver on cold boot. By default it
+is the first node resolver that node egress policy permits, falling back to
+`8.8.8.8`. Ordinary internet-enabled sandboxes can reach that resolver subject
+to node-level and sandbox egress rules. With internet access disabled or all
+traffic denied, an IP-only allowlist grants no additional DNS access.
 
 > [!NOTE]
-> All DNS grants, including the default node resolver, remain subject to internal network denies and `always_denied_cidrs`. If the node resolver is in a denied private range, adjust the node policy or use a resolver outside those ranges.
+> All DNS grants, including the default node resolver, remain subject to internal network denies and `always_denied_cidrs`. Resolvers inside those ranges are skipped during selection, so a node whose resolvers are all denied needs `network.guest_dns_server` set to a permitted address, or the range allowed in the node policy.
 
 When `allowOut` includes a domain, `dnsServers` (`dns_servers` in the E2B
 Python SDK) controls additional access.

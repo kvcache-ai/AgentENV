@@ -1019,6 +1019,7 @@ mod tests {
     #[test]
     fn custom_address_plan_calculates_slot_ips_and_boot_arg() {
         let config = crate::cfg::NetworkConfig {
+            guest_dns_server: "auto".to_string(),
             egress: crate::cfg::NetworkEgressConfig::default(),
             internal: crate::cfg::NetworkInternalConfig {
                 host_interaction_cidr: "100.64.0.0/16".to_string(),
