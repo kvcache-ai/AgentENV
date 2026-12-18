@@ -32,6 +32,7 @@ where
     agentenv_http_server::server::new::<I, A, E, C>(api_impl.clone())
         .route_layer(middleware::from_fn(optional_connect_body))
         .route_layer(middleware::from_fn(sandbox_logs_cursor))
+        .merge(super::internal_auth::router(api_impl.clone()))
         .merge(super::snapshot_placement::router(api_impl.clone()))
         .merge(super::impls::buildkit::router(api_impl.clone()))
         .merge(super::metrics::router(api_impl.clone()))

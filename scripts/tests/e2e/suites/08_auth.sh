@@ -31,11 +31,7 @@ _curl_do -s -H "Authorization: Bearer ${AENV_API_KEY}" "${AENV_URL}/sandboxes"
 assert_status "$HTTP_STATUS" "401" "Authorization does not authenticate AgentENV"
 
 _curl_do -s -H "X-Admin-Token: ${AENV_API_KEY}" "${AENV_URL}/sandboxes"
-if e2e_mode_is_clustered; then
-  assert_status "$HTTP_STATUS" "401" "gateway does not accept X-Admin-Token"
-else
-  assert_status "$HTTP_STATUS" "200" "admin key in X-Admin-Token authenticates AgentENV"
-fi
+assert_status "$HTTP_STATUS" "200" "admin key in X-Admin-Token authenticates AgentENV"
 
 _curl_do -s -H "X-Admin-Token: ${AENV_API_KEY}x" "${AENV_URL}/sandboxes"
 assert_status "$HTTP_STATUS" "401" "wrong X-Admin-Token returns 401"

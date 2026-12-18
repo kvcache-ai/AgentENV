@@ -194,7 +194,8 @@ func TestNewServerRejectsEmptyAPIKey(t *testing.T) {
 }
 
 func TestGatewayRequiresExactAPIKey(t *testing.T) {
-	server := newTestServer(t, stubSchedulerClient{}, time.Second, 1024)
+	scheduler, _ := newAuthNode(t, teamKeyAnswers)
+	server := newTestServer(t, scheduler, time.Second, 1024)
 	handler := server.Handler()
 	tests := []struct {
 		name       string
@@ -212,6 +213,20 @@ func TestGatewayRequiresExactAPIKey(t *testing.T) {
 				headers.Set(headerAPIKey, "wrong-key")
 			},
 			wantStatus: http.StatusUnauthorized,
+		},
+		{
+			name: "team key on an operator route",
+			addHeaders: func(headers http.Header) {
+				headers.Set(headerAPIKey, "team-key")
+			},
+			wantStatus: http.StatusForbidden,
+		},
+		{
+			name: "admin team key",
+			addHeaders: func(headers http.Header) {
+				headers.Set(headerAPIKey, "admins-key")
+			},
+			wantStatus: http.StatusBadGateway,
 		},
 		{
 			name: "authorization is application data",
