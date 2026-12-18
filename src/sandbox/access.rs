@@ -236,7 +236,6 @@ mod tests {
         let config = AppConfig {
             home_path: temp.path().to_owned(),
             sandbox: crate::cfg::SandboxConfig {
-                backend: Default::default(),
                 access_token_hash_seed: Some("configured-seed".to_owned()),
             },
             ..Default::default()

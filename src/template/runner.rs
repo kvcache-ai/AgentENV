@@ -89,6 +89,7 @@ fn build_from_rootfs(
     let sandbox_id = SandboxId::new();
     let global = ConfigManager::global_config();
     let build_spec = FreshSandboxBuildSpec {
+        backend: SandboxBackendKind::Firecracker,
         layers: None,
         image_config_path: launch_rootfs_path.to_path_buf(),
         context: plan.initial_context.clone(),
@@ -108,7 +109,7 @@ fn build_from_rootfs(
         sandbox_id,
         image_configs,
         tools_drive_version,
-        global.sandbox.backend,
+        SandboxBackendKind::Firecracker,
         move |runtime_dir| factory.build(build_spec, launch_config, runtime_dir),
     )
 }

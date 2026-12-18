@@ -100,11 +100,9 @@ pub async fn ensure(config: &AppConfig, deps_path: &Path) -> Result<()> {
     std::fs::create_dir_all(deps_path)?;
 
     // Firecracker snapshots may still be scheduled here for recovery even when
-    // fresh sandboxes default to lingcore.
+    // callers cold-start sandboxes with lingcore.
     ensure_firecracker(config, manifest, &arch).await?;
-    if config.sandbox.backend == agentenv_domain::SandboxBackendKind::Lingcore
-        || config.lingcore.binary_path.is_some()
-    {
+    if needs_lingcore_validation(config)? {
         ensure_lingcore(config)?;
     }
     ensure_kernel(config, manifest, &arch).await?;
@@ -124,6 +122,18 @@ pub async fn ensure(config: &AppConfig, deps_path: &Path) -> Result<()> {
 
     info!(path = %deps_path.display(), "dependencies ready");
     Ok(())
+}
+
+/// Validate an explicit `lingcore.binary_path` or an existing default binary,
+/// while allowing Firecracker-only nodes to omit lingcore entirely.
+fn needs_lingcore_validation(config: &AppConfig) -> Result<bool> {
+    if config.lingcore.binary_path.is_some() {
+        return Ok(true);
+    }
+    config
+        .resolved_lingcore_binary_path()
+        .try_exists()
+        .context("check default lingcore binary")
 }
 
 fn ensure_lingcore(config: &AppConfig) -> Result<()> {
@@ -966,9 +976,9 @@ fn detect_docker_credential_config() -> Option<PathBuf> {
 mod tests {
     use super::{
         bundled_manifest, ensure_firecracker, ensure_kernel, ensure_legacy_tools_drive,
-        ensure_tools, file_exists_nonempty, overlaybd_credential_fields,
-        overlaybd_runtime_oss_config, validate_explicit_file, version_output_mentions_exact_token,
-        write_generated_overlaybd_global_configs,
+        ensure_lingcore, ensure_tools, file_exists_nonempty, needs_lingcore_validation,
+        overlaybd_credential_fields, overlaybd_runtime_oss_config, validate_explicit_file,
+        version_output_mentions_exact_token, write_generated_overlaybd_global_configs,
     };
     use overlaybd::config::{load_global_config, DownloadConfig};
 
@@ -1076,6 +1086,38 @@ mod tests {
         let err =
             overlaybd_runtime_oss_config(&oss).expect_err("blank static credential should fail");
         assert!(err.to_string().contains("backend.oss.access_key_id"));
+    }
+
+    #[test]
+    fn existing_default_lingcore_binary_is_validated_when_present() -> anyhow::Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = tempfile::tempdir()?;
+        let mut config = crate::cfg::AppConfig {
+            deps_path: temp.path().to_path_buf(),
+            ..Default::default()
+        };
+
+        // Absent default binary: optional on Firecracker-only nodes.
+        assert!(!needs_lingcore_validation(&config)?);
+
+        // Present but non-executable default binary must fail validation.
+        let default_bin = config.resolved_lingcore_binary_path();
+        std::fs::create_dir_all(default_bin.parent().unwrap())?;
+        std::fs::write(&default_bin, "#!/bin/sh\n")?;
+        std::fs::set_permissions(&default_bin, std::fs::Permissions::from_mode(0o644))?;
+        assert!(needs_lingcore_validation(&config)?);
+        assert!(ensure_lingcore(&config).is_err());
+
+        // Executable default binary passes.
+        std::fs::set_permissions(&default_bin, std::fs::Permissions::from_mode(0o755))?;
+        ensure_lingcore(&config)?;
+
+        // Explicit override pointing at a missing file is always validated.
+        config.lingcore.binary_path = Some(temp.path().join("missing-lingcore"));
+        assert!(needs_lingcore_validation(&config)?);
+        assert!(ensure_lingcore(&config).is_err());
+        Ok(())
     }
 
     #[test]
