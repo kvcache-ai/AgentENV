@@ -419,16 +419,34 @@ impl MetaServer {
                 .push_bind(source.as_str());
         }
         if let Some(reference) = &filter.snapshot_id_or_alias {
-            q.push(" AND (CAST(s.snapshot_id AS TEXT) = ")
-                .push_bind(reference.as_str())
-                .push(" OR s.alias = ")
-                .push_bind(reference.as_str())
-                .push(")");
+            match SnapshotId::parse(reference) {
+                // Keep exact string matching. A canonical ID can also be another
+                // snapshot's alias. Look it up separately so both databases can
+                // use the primary key and the team's unique alias index.
+                Ok(id) if id.to_string() == *reference => {
+                    q.push(" AND s.snapshot_id IN (")
+                        .push_bind(id)
+                        .push(", (SELECT snapshot_id FROM snapshots WHERE team_id = ")
+                        .push_bind(scope.team())
+                        .push(" AND NOT internal AND alias = ")
+                        .push_bind(reference.as_str())
+                        .push("))");
+                }
+                _ => {
+                    q.push(" AND s.alias = ").push_bind(reference.as_str());
+                }
+            }
         }
         if let Some(sources) = &filter.sources {
-            q.push(" AND s.source_kind IN (")
-                .push_in(sources.iter().map(|s| s.as_str()))
-                .push(")");
+            // Match the partial predicate of snapshots_active_source_order
+            // even with SQLite and PostgreSQL generic prepared plans.
+            if matches!(sources.as_slice(), [SnapshotSourceKind::Sandbox]) {
+                q.push(" AND s.source_kind = 'sandbox'");
+            } else {
+                q.push(" AND s.source_kind IN (")
+                    .push_in(sources.iter().map(|s| s.as_str()))
+                    .push(")");
+            }
         }
         apply_list_order(&mut q, filter.cursor, filter.limit);
         self.database

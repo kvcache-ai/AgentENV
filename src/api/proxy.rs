@@ -175,14 +175,43 @@ where
     match classify_request(&request, api.sandbox_proxy_domains()) {
         RequestRoute::LocalProbe => Ok(next.run(request).await),
         RequestRoute::ControlPlane => {
+            if request.method() == Method::POST && request.uri().path() == "/api-keys" {
+                return Ok(route_team_key_creation(api, request, next).await);
+            }
             let sandbox_id = params
                 .as_ref()
                 .ok()
                 .and_then(|params| params.iter().find(|(key, _)| *key == "sandbox_id"))
                 .and_then(|(_, value)| SandboxId::parse_str(value).ok());
-            let path = request.uri().path();
-            auth::authorize_control_plane(api, request.headers(), path, sandbox_id).await?;
-            Ok(next.run(request).await)
+            let admin_route = auth::is_admin_route(request.uri().path());
+            let claims =
+                auth::authorize_control_plane(api, request.headers(), admin_route, sandbox_id)
+                    .await?;
+            if !admin_route {
+                return Ok(next.run(request).await);
+            }
+
+            // Only log the route template and typed IDs. Raw paths, query strings
+            // and request/response bodies can contain sensitive data.
+            let method = request.method().clone();
+            let route = request.extensions().get::<MatchedPath>().cloned();
+            let target_team_id = params.as_ref().ok().and_then(|params| {
+                params
+                    .iter()
+                    .find(|(name, _)| matches!(*name, "team_id" | "project_id"))
+                    .and_then(|(_, value)| value.parse::<i64>().ok())
+            });
+            let response = next.run(request).await;
+            info!(
+                %method,
+                route = route.as_ref().map(MatchedPath::as_str),
+                status = response.status().as_u16(),
+                effective_team_id = %claims.team.id,
+                actor_key_id = ?claims.key_id,
+                target_team_id,
+                "admin request"
+            );
+            Ok(response)
         }
         RequestRoute::Sandbox(route) => {
             let response = match auth::authorize_sandbox(
@@ -204,6 +233,37 @@ where
             Ok(with_route_source(proxy_error_response(&error), source))
         }
     }
+}
+
+async fn route_team_key_creation(
+    api: &ApiImpl,
+    mut request: Request,
+    next: Next,
+) -> Response<Body> {
+    // Even an admin team's key can issue keys only for its own team here.
+    // Remove the override before both middleware and generated route auth.
+    request.headers_mut().remove(auth::TEAM_ID_HEADER);
+    let status = match auth::authorize_control_plane(api, request.headers(), false, None).await {
+        Err(status) => status,
+        Ok(claims) if claims.key_id.is_none() => StatusCode::UNAUTHORIZED,
+        Ok(_) => {
+            let response = next.run(request).await;
+            // E2B reports malformed or missing JSON and invalid fields as 400.
+            match response.status() {
+                StatusCode::BAD_REQUEST
+                | StatusCode::UNSUPPORTED_MEDIA_TYPE
+                | StatusCode::UNPROCESSABLE_ENTITY => StatusCode::BAD_REQUEST,
+                _ => return response,
+            }
+        }
+    };
+    let message = match status {
+        StatusCode::BAD_REQUEST => "Expected a JSON object with a string field 'name'",
+        StatusCode::UNAUTHORIZED => "A team API key is required",
+        _ => status.canonical_reason().unwrap_or("Request failed"),
+    };
+    let error = agentenv_http_server::models::Error::new(status.as_u16().into(), message.into());
+    (status, axum::Json(error)).into_response()
 }
 
 /// Select the destination once, before authentication. The same destination
@@ -2316,7 +2376,7 @@ mod tests {
                     team_id: team.id,
                     name: "test".into(),
                     hash: ApiKeyHash::of(&raw),
-                    mask_prefix: raw[4..6].into(),
+                    mask_prefix: raw[5..7].into(),
                     mask_suffix: raw[raw.len() - 4..].into(),
                     value_length: 40,
                 })
@@ -2332,7 +2392,7 @@ mod tests {
             }
             headers
         };
-        let raw = issue(format!("e2b_{}", "c".repeat(40))).await;
+        let raw = issue(format!("aenv_{}", "c".repeat(40))).await;
 
         let claims = api
             .authenticate(&headers(&[(API_KEY_HEADER, raw.as_str())]))
@@ -2383,7 +2443,7 @@ mod tests {
                 (TEAM_ID_HEADER, "not-a-team-id"),
             ],
             vec![(API_KEY_HEADER, TEST_API_KEY), (TEAM_ID_HEADER, "0")],
-            vec![(API_KEY_HEADER, "e2b_unknown")],
+            vec![(API_KEY_HEADER, "aenv_unknown")],
         ] {
             assert_eq!(
                 api.authenticate(&headers(&pairs)).await,
@@ -2396,10 +2456,18 @@ mod tests {
             get_status(&app, "/nonexistent/path", &[(API_KEY_HEADER, raw.as_str())]).await,
             StatusCode::NOT_FOUND
         );
-        for path in ["/nodes", "/admin/teams"] {
+        for path in [
+            "/nodes",
+            "/admin/teams",
+            "/admin/teams/1/api-keys",
+            "/unstable/admin/teams/1",
+            "/unstable/management/projects/1",
+            "/unstable/teams/1/limits",
+        ] {
             assert_eq!(
                 get_status(&app, path, &[(API_KEY_HEADER, raw.as_str())]).await,
-                StatusCode::FORBIDDEN
+                StatusCode::FORBIDDEN,
+                "{path}"
             );
         }
         assert!(!matches!(
@@ -2417,7 +2485,7 @@ mod tests {
             (StatusCode::OK, json!({"teamID": admin_team, "admin": true}))
         );
         assert_eq!(
-            gateway_identity(&app, "e2b_unknown").await,
+            gateway_identity(&app, "aenv_unknown").await,
             (StatusCode::UNAUTHORIZED, Value::Null)
         );
 
@@ -2448,7 +2516,7 @@ mod tests {
         )
         .await
         .unwrap();
-        let late = issue(format!("e2b_{}", "d".repeat(40))).await;
+        let late = issue(format!("aenv_{}", "d".repeat(40))).await;
         assert_eq!(
             api.authenticate(&headers(&[(API_KEY_HEADER, late.as_str())]))
                 .await,
@@ -2493,13 +2561,13 @@ mod tests {
         )
         .await
         .unwrap();
-        let raw = format!("e2b_{}", "e".repeat(40));
+        let raw = format!("aenv_{}", "e".repeat(40));
         meta.create_api_key(NewApiKey {
             id: uuid::Uuid::now_v7(),
             team_id: admins.id,
             name: "test".into(),
             hash: ApiKeyHash::of(&raw),
-            mask_prefix: raw[4..6].into(),
+            mask_prefix: raw[5..7].into(),
             mask_suffix: raw[raw.len() - 4..].into(),
             value_length: 40,
         })
@@ -3116,14 +3184,14 @@ mod tests {
             .create_team(TeamSlug::parse("banned-team").unwrap(), "Banned".into())
             .await
             .unwrap();
-        let team_key = format!("e2b_{}", "e".repeat(40));
+        let team_key = format!("aenv_{}", "e".repeat(40));
         api.meta()
             .create_api_key(NewApiKey {
                 id: uuid::Uuid::now_v7(),
                 team_id: team.id,
                 name: "test".into(),
                 hash: ApiKeyHash::of(&team_key),
-                mask_prefix: team_key[4..6].into(),
+                mask_prefix: team_key[5..7].into(),
                 mask_suffix: team_key[team_key.len() - 4..].into(),
                 value_length: 40,
             })
@@ -3185,7 +3253,7 @@ mod tests {
                 port,
                 &[
                     (ADMIN_TOKEN_HEADER, "application-token"),
-                    (API_KEY_HEADER, "e2b_unknown"),
+                    (API_KEY_HEADER, "aenv_unknown"),
                 ],
             )
             .await,

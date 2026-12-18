@@ -23,6 +23,7 @@ use crate::sandbox::{BaseSandboxNetworkPolicy, SandboxNetworkEgressPolicy, Sandb
 use crate::snapshot::{SnapshotAlias, SnapshotId, SnapshotSource, SnapshotVolume};
 use crate::types::{ImageConfigs, SandboxId, SandboxResources, Scope, TeamId};
 use crate::volume::{VolumeManager, VolumeMode};
+use agentenv_domain::TeamLimits;
 use agentenv_http_server::apis::sandboxes::*;
 use agentenv_http_server::models;
 use agentenv_http_server::types::Nullable;
@@ -35,6 +36,17 @@ use super::ApiImpl;
 
 fn sandbox_not_found(id: impl Into<String>) -> models::Error {
     ApiError::not_found(format!("sandbox {} not found", id.into())).into_model()
+}
+
+/// Answers `POST /sandboxes` for a request that fails before the launch.
+pub(super) fn launch_error_response(error: ApiError) -> SandboxesPostResponse {
+    match error {
+        ApiError::BadRequest(_) => SandboxesPostResponse::Status400_BadRequest(error.into_model()),
+        ApiError::ServiceUnavailable(_) => {
+            SandboxesPostResponse::Status503_ServiceUnavailable(error.into_model())
+        }
+        other => SandboxesPostResponse::Status500_ServerError(other.into_server_error_model()),
+    }
 }
 
 fn default_sandbox_timeout() -> Duration {
@@ -812,7 +824,99 @@ fn validate_domain_allowlist(policy: &SandboxNetworkPolicy) -> anyhow::Result<()
     Ok(())
 }
 
+/// Rejects resources above a team's per-sandbox limits.
+fn check_resources(limits: &TeamLimits, resources: SandboxResources) -> Result<(), ApiError> {
+    if let Some(max) = limits
+        .max_vcpu
+        .filter(|max| u64::from(resources.cpu_count) > *max)
+    {
+        return Err(ApiError::bad_request(format!(
+            "cpuCount exceeds the team limit of {max} vCPUs"
+        )));
+    }
+    if let Some(max) = limits
+        .max_ram_mb
+        .filter(|max| u64::from(resources.memory_mib) > *max)
+    {
+        return Err(ApiError::bad_request(format!(
+            "memoryMB exceeds the team limit of {max} MiB"
+        )));
+    }
+    Ok(())
+}
+
 impl ApiImpl {
+    /// Rejects a launch that exceeds the team's per-sandbox limits.
+    pub(super) async fn check_team_limits(
+        &self,
+        team_id: TeamId,
+        resources: SandboxResources,
+        timeout: Option<Duration>,
+    ) -> Result<(), ApiError> {
+        let limits = self.meta().get_team_limits(team_id).await?;
+        check_resources(&limits, resources)?;
+        let timeout = timeout.unwrap_or(default_sandbox_timeout());
+        if let Some(max) = limits
+            .max_length_hours
+            .filter(|max| timeout.as_secs() > max.saturating_mul(3600))
+        {
+            return Err(ApiError::bad_request(format!(
+                "timeout exceeds the team limit of {max} hours"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Rejects a template whose sandboxes would exceed the team's limits. Its
+    /// build already boots a VM of that size.
+    pub(super) async fn check_template_limits(
+        &self,
+        team_id: TeamId,
+        resources: SandboxResources,
+    ) -> Result<(), ApiError> {
+        let limits = self.meta().get_team_limits(team_id).await?;
+        check_resources(&limits, resources)
+    }
+
+    /// Checks a fork against the team's limits and returns the timeout of its
+    /// children. They take the source's resources and, unless `requested` is
+    /// given, its timeout, and the limits may have been lowered since the
+    /// source was created.
+    pub(super) async fn fork_timeout(
+        &self,
+        team_id: TeamId,
+        source: &SandboxMetadata,
+        requested: Option<Duration>,
+    ) -> Result<NewTimeout, ApiError> {
+        let limits = self.meta().get_team_limits(team_id).await?;
+        check_resources(&limits, source.resources)?;
+        let max = limits
+            .max_length_hours
+            .map(|hours| Duration::from_secs(hours.saturating_mul(3600)));
+        Ok(match (requested, max) {
+            (Some(timeout), Some(max)) => NewTimeout::Set(timeout.min(max)),
+            (Some(timeout), None) => NewTimeout::Set(timeout),
+            (None, Some(max)) if source.timeout.is_none_or(|timeout| timeout > max) => {
+                NewTimeout::Set(max)
+            }
+            (None, _) => NewTimeout::UseExisting,
+        })
+    }
+
+    /// Caps a timeout requested for an existing sandbox at the team's limit.
+    pub(super) async fn cap_timeout(
+        &self,
+        team_id: TeamId,
+        timeout: Option<Duration>,
+    ) -> Result<Option<Duration>, ApiError> {
+        let limits = self.meta().get_team_limits(team_id).await?;
+        let Some(max) = limits.max_length_hours else {
+            return Ok(timeout);
+        };
+        let max = Duration::from_secs(max.saturating_mul(3600));
+        Ok(Some(timeout.unwrap_or(default_sandbox_timeout()).min(max)))
+    }
+
     /// Creates a sandbox from a template or snapshot. `attached_drives` are
     /// added at launch and are only accepted by the v2 endpoint.
     async fn create_sandbox_from_snapshot(
@@ -839,18 +943,9 @@ impl ApiImpl {
             }
             Err(err) => {
                 warn!(error = ?err, template_id = %body.template_id, "failed to load runnable snapshot");
-                let error = ApiError::from_reusable_snapshot_manager(&err);
-                return Ok(match error {
-                    ApiError::BadRequest(_) => {
-                        SandboxesPostResponse::Status400_BadRequest(error.into_model())
-                    }
-                    ApiError::ServiceUnavailable(_) => {
-                        SandboxesPostResponse::Status503_ServiceUnavailable(error.into_model())
-                    }
-                    other => SandboxesPostResponse::Status500_ServerError(
-                        other.into_server_error_model(),
-                    ),
-                });
+                return Ok(launch_error_response(
+                    ApiError::from_reusable_snapshot_manager(&err),
+                ));
             }
         };
 
@@ -945,6 +1040,13 @@ impl ApiImpl {
         };
 
         let timeout = duration_from_secs(body.timeout);
+        if let Err(error) = self
+            .check_team_limits(team_id, snapshot.config.resources, timeout)
+            .await
+        {
+            // The limits come from the catalog, whose outage is a 503 here.
+            return Ok(launch_error_response(error));
+        }
         let timeout_action = match body.auto_pause {
             Some(false) => SandboxTimeoutAction::Delete,
             _ => SandboxTimeoutAction::Pause,
@@ -1178,6 +1280,12 @@ impl Sandboxes<()> for ApiImpl {
         };
         let extra_boot_args = body.extra_boot_args.clone();
         let timeout = duration_from_secs(body.timeout);
+        if let Err(error) = self.check_team_limits(team_id, resources, timeout).await {
+            return Ok(error.client_or_server_response(
+                SandboxesColdPostResponse::Status400_BadRequest,
+                SandboxesColdPostResponse::Status500_ServerError,
+            ));
+        }
         let timeout_action = match body.auto_pause {
             Some(false) => SandboxTimeoutAction::Delete,
             _ => SandboxTimeoutAction::Pause,
@@ -1614,7 +1722,7 @@ impl Sandboxes<()> for ApiImpl {
         _method: &Method,
         _host: &Host,
         _cookies: &CookieJar,
-        _claims: &Self::Claims,
+        claims: &Self::Claims,
         path_params: &models::SandboxesSandboxIdConnectPostPathParams,
         body: &models::ConnectSandbox,
     ) -> Result<SandboxesSandboxIdConnectPostResponse, ()> {
@@ -1639,6 +1747,17 @@ impl Sandboxes<()> for ApiImpl {
                 );
             }
         };
+        let requested = Duration::from_secs(body.timeout as u64);
+        let timeout = match self.cap_timeout(claims.team.id, Some(requested)).await {
+            Ok(capped) => capped.unwrap_or(requested),
+            Err(error) => {
+                return Ok(
+                    SandboxesSandboxIdConnectPostResponse::Status500_ServerError(
+                        error.into_server_error_model(),
+                    ),
+                );
+            }
+        };
 
         match metadata.state {
             SandboxState::Creating
@@ -1648,7 +1767,7 @@ impl Sandboxes<()> for ApiImpl {
             | SandboxState::Forking => {
                 match self
                     .orchestrator
-                    .keep_alive_for(sandbox_id, duration_from_secs(Some(body.timeout)), false)
+                    .keep_alive_for(sandbox_id, Some(timeout), false)
                     .await
                 {
                     Ok(_) => {}
@@ -1687,10 +1806,7 @@ impl Sandboxes<()> for ApiImpl {
         // try to resume the sandbox
         match self
             .orchestrator
-            .resume_sandbox(
-                sandbox_id,
-                NewTimeout::Set(Duration::from_secs(body.timeout as u64)),
-            )
+            .resume_sandbox(sandbox_id, NewTimeout::Set(timeout))
             .await
         {
             Ok(resumed_metadata) => return Ok(
@@ -1762,7 +1878,7 @@ impl Sandboxes<()> for ApiImpl {
         _method: &Method,
         _host: &Host,
         _cookies: &CookieJar,
-        _claims: &Self::Claims,
+        claims: &Self::Claims,
         path_params: &models::SandboxesSandboxIdForkPostPathParams,
         body: &Option<models::SandboxForkRequest>,
     ) -> Result<SandboxesSandboxIdForkPostResponse, ()> {
@@ -1793,6 +1909,22 @@ impl Sandboxes<()> for ApiImpl {
                 ApiError::bad_request("count must be between 1 and 100").into_model(),
             ));
         }
+        let requested = body
+            .as_ref()
+            .and_then(|body| body.timeout)
+            .map(|timeout| Duration::from_secs(timeout as u64));
+        let new_timeout = match self
+            .fork_timeout(claims.team.id, &source_metadata, requested)
+            .await
+        {
+            Ok(new_timeout) => new_timeout,
+            Err(error) => {
+                return Ok(error.client_or_server_response(
+                    SandboxesSandboxIdForkPostResponse::Status400_BadRequest,
+                    SandboxesSandboxIdForkPostResponse::Status500_ServerError,
+                ));
+            }
+        };
         if !source_metadata.volume_mounts.is_empty() {
             if let Err(error) = self
                 .volume_manager
@@ -1842,12 +1974,6 @@ impl Sandboxes<()> for ApiImpl {
                 specs
             }
         };
-        let new_timeout = body
-            .as_ref()
-            .and_then(|body| body.timeout)
-            .map_or(NewTimeout::UseExisting, |timeout| {
-                NewTimeout::Set(Duration::from_secs(timeout as u64))
-            });
         let api = self.clone();
         let volume_scope = Scope::of_owner(source_metadata.team_id);
         let (response_tx, response_rx) = tokio::sync::oneshot::channel();
@@ -2350,7 +2476,7 @@ impl Sandboxes<()> for ApiImpl {
         _method: &Method,
         _host: &Host,
         _cookies: &CookieJar,
-        _claims: &Self::Claims,
+        claims: &Self::Claims,
         path_params: &models::SandboxesSandboxIdRefreshesPostPathParams,
         body: &Option<models::SandboxRefreshRequest>,
     ) -> Result<SandboxesSandboxIdRefreshesPostResponse, ()> {
@@ -2364,6 +2490,16 @@ impl Sandboxes<()> for ApiImpl {
             .as_ref()
             .and_then(|b| b.duration)
             .map(|d| Duration::from_secs(d as u64));
+        let timeout = match self.cap_timeout(claims.team.id, timeout).await {
+            Ok(timeout) => timeout,
+            Err(error) => {
+                return Ok(
+                    SandboxesSandboxIdRefreshesPostResponse::Status500_ServerError(
+                        error.into_server_error_model(),
+                    ),
+                );
+            }
+        };
 
         match self
             .orchestrator
@@ -2389,7 +2525,7 @@ impl Sandboxes<()> for ApiImpl {
         _method: &Method,
         _host: &Host,
         _cookies: &CookieJar,
-        _claims: &Self::Claims,
+        claims: &Self::Claims,
         path_params: &models::SandboxesSandboxIdResumePostPathParams,
         body: &models::ResumedSandbox,
     ) -> Result<SandboxesSandboxIdResumePostResponse, ()> {
@@ -2399,7 +2535,15 @@ impl Sandboxes<()> for ApiImpl {
                 sandbox_not_found(path_id),
             ));
         };
-        let timeout = duration_from_secs(body.timeout).unwrap_or(default_sandbox_timeout());
+        let requested = duration_from_secs(body.timeout).unwrap_or(default_sandbox_timeout());
+        let timeout = match self.cap_timeout(claims.team.id, Some(requested)).await {
+            Ok(capped) => capped.unwrap_or(requested),
+            Err(error) => {
+                return Ok(SandboxesSandboxIdResumePostResponse::Status500_ServerError(
+                    error.into_server_error_model(),
+                ));
+            }
+        };
 
         match self
             .orchestrator
@@ -2450,7 +2594,7 @@ impl Sandboxes<()> for ApiImpl {
         _method: &Method,
         _host: &Host,
         _cookies: &CookieJar,
-        _claims: &Self::Claims,
+        claims: &Self::Claims,
         path_params: &models::SandboxesSandboxIdTimeoutPostPathParams,
         body: &Option<models::SandboxTimeoutRequest>,
     ) -> Result<SandboxesSandboxIdTimeoutPostResponse, ()> {
@@ -2461,6 +2605,16 @@ impl Sandboxes<()> for ApiImpl {
             ));
         };
         let timeout = body.as_ref().map(|b| Duration::from_secs(b.timeout as u64));
+        let timeout = match self.cap_timeout(claims.team.id, timeout).await {
+            Ok(timeout) => timeout,
+            Err(error) => {
+                return Ok(
+                    SandboxesSandboxIdTimeoutPostResponse::Status500_ServerError(
+                        error.into_server_error_model(),
+                    ),
+                );
+            }
+        };
 
         match self
             .orchestrator

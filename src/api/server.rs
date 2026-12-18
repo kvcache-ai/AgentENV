@@ -15,10 +15,12 @@ pub fn new<I, A, E, C>(api_impl: I) -> Router
 where
     I: AsRef<A> + AsRef<ApiImpl> + Clone + Send + Sync + 'static,
     A: apis::admin::Admin<E, Claims = C>
+        + apis::api_keys::ApiKeys<E, Claims = C>
         + apis::default::Default<E>
         + apis::images::Images<E, Claims = C>
         + apis::sandboxes::Sandboxes<E, Claims = C>
         + apis::snapshots::Snapshots<E, Claims = C>
+        + apis::teams::Teams<E, Claims = C>
         + apis::templates::Templates<E, Claims = C>
         + apis::volumes::Volumes<E, Claims = C>
         + apis::ApiKeyAuthHeader<Claims = C>
@@ -81,15 +83,21 @@ async fn sandbox_logs_cursor(request: Request, next: Next) -> Response {
     next.run(request).await
 }
 
-// The generated Json<Option<ConnectSandboxV2>> extractor accepts JSON null,
-// but rejects an absent body even though the v2 contract permits it.
+// The generated Json<Option<T>> extractor accepts JSON null, but rejects an
+// absent body even when the OpenAPI contract permits an empty request body.
 async fn optional_connect_body(request: Request, next: Next) -> Response {
-    let is_connect = request.method() == Method::POST
-        && request
-            .extensions()
-            .get::<MatchedPath>()
-            .is_some_and(|path| path.as_str() == "/v2/sandboxes/{sandbox_id}/connect");
-    if !is_connect {
+    let accepts_empty_body = matches!(
+        (
+            request.method(),
+            request
+                .extensions()
+                .get::<MatchedPath>()
+                .map(MatchedPath::as_str),
+        ),
+        (&Method::POST, Some("/v2/sandboxes/{sandbox_id}/connect"))
+            | (&Method::PUT, Some("/unstable/admin/teams/{team_id}/ban"))
+    );
+    if !accepts_empty_body {
         return next.run(request).await;
     }
 

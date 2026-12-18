@@ -1,4 +1,4 @@
-//! Tenant identity: teams, their API keys, and the visibility scope of catalog reads.
+//! Tenant identity: teams, their API keys and limits, and the visibility scope of catalog reads.
 
 use std::fmt;
 use std::num::NonZeroI64;
@@ -171,6 +171,7 @@ pub struct TeamRecord {
     pub id: TeamId,
     pub slug: TeamSlug,
     pub name: String,
+    pub email: String,
     pub is_admin: bool,
     pub is_banned: bool,
     pub blocked_reason: Option<String>,
@@ -187,10 +188,19 @@ impl TeamRecord {
     }
 }
 
+/// Desired identity properties when creating or reconciling a team by ID.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TeamUpsert {
+    pub slug: TeamSlug,
+    pub name: String,
+    pub email: String,
+}
+
 /// Fields a team update may change; `None` leaves the field unchanged.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TeamUpdate {
     pub name: Option<String>,
+    pub email: Option<String>,
     /// Banning sets `blocked_reason`; unbanning clears it.
     pub ban: Option<TeamBan>,
     pub is_admin: Option<bool>,
@@ -200,6 +210,14 @@ pub struct TeamUpdate {
 pub enum TeamBan {
     Banned { reason: Option<String> },
     Active,
+}
+
+/// Per-sandbox limits enforced on the owning node; `None` means unlimited.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TeamLimits {
+    pub max_vcpu: Option<u64>,
+    pub max_ram_mb: Option<u64>,
+    pub max_length_hours: Option<u64>,
 }
 
 /// Stored digest of a raw API key in E2B's `$sha256$<base64>` form.
