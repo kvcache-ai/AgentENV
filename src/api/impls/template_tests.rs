@@ -195,7 +195,7 @@ async fn template_list_tracks_same_name_retry_through_publication() -> Result<()
         .await?;
         assert_eq!(status, StatusCode::ACCEPTED);
         assert_eq!(body["templateID"], body["buildID"]);
-        Ok(SnapshotId::parse(body["templateID"].as_str().unwrap())?)
+        SnapshotId::parse(body["templateID"].as_str().unwrap())
     }
 
     let (root, api) = test_api_without_template(VolumeLimits::default()).await?;
