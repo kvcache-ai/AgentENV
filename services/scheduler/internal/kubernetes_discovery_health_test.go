@@ -62,7 +62,7 @@ func TestInformerHealthTracksSuccessfulListsAndIgnoresBareWatchOpen(t *testing.T
 	}
 }
 
-func TestInformerHealthIgnoresQuietWatchCloseWithoutDeliveredEvent(t *testing.T) {
+func TestInformerHealthQuietWatchTimeoutsRequestRelist(t *testing.T) {
 	now := time.Unix(2_500, 0)
 	health := newInformerHealth(func() time.Time { return now })
 	var nextWatch watch.Interface
@@ -77,39 +77,101 @@ func TestInformerHealthIgnoresQuietWatchCloseWithoutDeliveredEvent(t *testing.T)
 	if _, err := wrapped.ListFunc(metav1.ListOptions{}); err != nil {
 		t.Fatalf("list: %v", err)
 	}
-	now = now.Add(kubernetesDiscoveryMaxStaleness + time.Second)
-
-	earlyInner := watch.NewFake()
-	nextWatch = earlyInner
-	early, err := wrapped.WatchFunc(metav1.ListOptions{})
-	if err != nil {
-		t.Fatalf("early watch: %v", err)
+	if !health.Healthy() {
+		t.Fatal("successful initial list did not make discovery healthy")
 	}
-	now = now.Add(2 * time.Second)
-	earlyInner.Stop()
-	if _, ok := <-early.ResultChan(); ok {
-		t.Fatal("early watch emitted an unexpected event")
+
+	closeWatch := func(wantRelist bool) {
+		t.Helper()
+		inner := watch.NewFake()
+		nextWatch = inner
+		watcher, err := wrapped.WatchFunc(metav1.ListOptions{})
+		if err != nil {
+			t.Fatalf("watch: %v", err)
+		}
+		now = now.Add(kubernetesDiscoveryWatchTimeout)
+		inner.Stop()
+		if wantRelist {
+			select {
+			case event, ok := <-watcher.ResultChan():
+				if !ok || event.Type != watch.Error {
+					t.Fatalf("quiet watch close event = (%v, %v), want watch.Error", event.Type, ok)
+				}
+				status, ok := event.Object.(*metav1.Status)
+				if !ok || status.Reason != metav1.StatusReasonExpired {
+					t.Fatalf("quiet watch relist status = %#v, want Expired", event.Object)
+				}
+			case <-time.After(time.Second):
+				t.Fatal("timed out waiting for relist request")
+			}
+		}
+		if _, ok := <-watcher.ResultChan(); ok {
+			t.Fatal("quiet watch emitted an unexpected event")
+		}
+		watcher.Stop()
+	}
+
+	// The first clean timeout leaves a minute before the freshness deadline.
+	closeWatch(false)
+	if !health.Healthy() {
+		t.Fatal("first quiet timeout should not be stale yet")
+	}
+	// The second timeout is two minutes after the last list, so it asks
+	// client-go to relist before the three-minute deadline.
+	closeWatch(true)
+	if !health.Healthy() {
+		t.Fatal("discovery turned stale before its deadline")
+	}
+	if _, err := wrapped.ListFunc(metav1.ListOptions{}); err != nil {
+		t.Fatalf("relist: %v", err)
+	}
+
+	// A second pair of quiet timeouts asks for another relist at the same
+	// point; without that relist the cache goes stale after three minutes.
+	closeWatch(false)
+	closeWatch(true)
+	now = now.Add(kubernetesDiscoveryMaxStaleness - kubernetesDiscoveryWatchTimeout + time.Second)
+	if health.Healthy() {
+		t.Fatal("quiet watch timeouts kept discovery healthy without a complete relist")
+	}
+}
+
+func TestInformerHealthRequiresCompleteList(t *testing.T) {
+	now := time.Unix(2_600, 0)
+	health := newInformerHealth(func() time.Time { return now })
+	calls := 0
+	wrapped := health.wrap("endpointslices", &cache.ListWatch{
+		ListFunc: func(metav1.ListOptions) (runtime.Object, error) {
+			calls++
+			switch calls {
+			case 1:
+				return &corev1.PodList{ListMeta: metav1.ListMeta{Continue: "next-page"}}, nil
+			case 2:
+				return nil, errors.New("continuation page failed")
+			default:
+				return &corev1.PodList{}, nil
+			}
+		},
+	})
+
+	if _, err := wrapped.ListFunc(metav1.ListOptions{}); err != nil {
+		t.Fatalf("first page: %v", err)
 	}
 	if health.Healthy() {
-		t.Fatal("a quiet watch dropped early refreshed discovery health")
+		t.Fatal("a list page with a continuation token refreshed discovery health")
 	}
-	early.Stop()
-
-	fullInner := watch.NewFake()
-	nextWatch = fullInner
-	full, err := wrapped.WatchFunc(metav1.ListOptions{})
-	if err != nil {
-		t.Fatalf("full watch: %v", err)
-	}
-	now = now.Add(kubernetesDiscoveryWatchTimeout)
-	fullInner.Stop()
-	if _, ok := <-full.ResultChan(); ok {
-		t.Fatal("full watch emitted an unexpected event")
+	if _, err := wrapped.ListFunc(metav1.ListOptions{}); err == nil {
+		t.Fatal("expected continuation page failure")
 	}
 	if health.Healthy() {
-		t.Fatal("a quiet watch close without a delivered event refreshed discovery health")
+		t.Fatal("a failed continuation page refreshed discovery health")
 	}
-	full.Stop()
+	if _, err := wrapped.ListFunc(metav1.ListOptions{}); err != nil {
+		t.Fatalf("complete list: %v", err)
+	}
+	if !health.Healthy() {
+		t.Fatal("a complete list did not restore discovery health")
+	}
 }
 
 func TestInformerHealthIgnoresRepeatedShortEmptyWatches(t *testing.T) {

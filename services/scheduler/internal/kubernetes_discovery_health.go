@@ -4,6 +4,7 @@ import (
 	"sync"
 	"time"
 
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/watch"
@@ -27,21 +28,23 @@ type informerHealth struct {
 }
 
 type informerHealthWatch struct {
-	inner    watch.Interface
-	events   chan watch.Event
-	stopCh   chan struct{}
-	stopped  chan struct{}
-	stopOnce sync.Once
-	mark     func()
+	inner       watch.Interface
+	events      chan watch.Event
+	stopCh      chan struct{}
+	stopped     chan struct{}
+	stopOnce    sync.Once
+	mark        func()
+	needsRelist func() bool
 }
 
-func newInformerHealthWatch(inner watch.Interface, mark func()) *informerHealthWatch {
+func newInformerHealthWatch(inner watch.Interface, mark func(), needsRelist func() bool) *informerHealthWatch {
 	w := &informerHealthWatch{
-		inner:   inner,
-		events:  make(chan watch.Event),
-		stopCh:  make(chan struct{}),
-		stopped: make(chan struct{}),
-		mark:    mark,
+		inner:       inner,
+		events:      make(chan watch.Event),
+		stopCh:      make(chan struct{}),
+		stopped:     make(chan struct{}),
+		mark:        mark,
+		needsRelist: needsRelist,
 	}
 	go w.forward()
 	return w
@@ -67,6 +70,22 @@ func (w *informerHealthWatch) forward() {
 		select {
 		case event, ok := <-inner:
 			if !ok {
+				if w.needsRelist != nil && w.needsRelist() {
+					// Force client-go to relist before freshness expires instead of
+					// relying on optional bookmarks or reopening an idle watch.
+					select {
+					case w.events <- watch.Event{
+						Type: watch.Error,
+						Object: &metav1.Status{
+							Status:  metav1.StatusFailure,
+							Reason:  metav1.StatusReasonExpired,
+							Code:    410,
+							Message: "relist to refresh discovery health",
+						},
+					}:
+					case <-w.stopCh:
+					}
+				}
 				return
 			}
 			select {
@@ -96,7 +115,7 @@ func (h *informerHealth) wrap(name string, listWatch *cache.ListWatch) *cache.Li
 	wrapped := *listWatch
 	wrapped.ListFunc = func(options metav1.ListOptions) (runtime.Object, error) {
 		object, err := listWatch.ListFunc(options)
-		if err == nil {
+		if err == nil && listIsComplete(object) {
 			h.mark(name)
 		}
 		return object, err
@@ -109,9 +128,29 @@ func (h *informerHealth) wrap(name string, listWatch *cache.ListWatch) *cache.Li
 		if err != nil {
 			return nil, err
 		}
-		return newInformerHealthWatch(watcher, func() { h.mark(name) }), nil
+		return newInformerHealthWatch(
+			watcher,
+			func() { h.mark(name) },
+			func() bool { return h.needsRelist(name) },
+		), nil
 	}
 	return &wrapped
+}
+
+func listIsComplete(object runtime.Object) bool {
+	accessor, err := meta.ListAccessor(object)
+	if err != nil {
+		return false
+	}
+	return accessor.GetContinue() == ""
+}
+
+func (h *informerHealth) needsRelist(name string) bool {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	lastSuccess := h.lastSuccess[name]
+	return lastSuccess.IsZero() ||
+		h.now().Sub(lastSuccess) >= kubernetesDiscoveryMaxStaleness-kubernetesDiscoveryWatchTimeout
 }
 
 func (h *informerHealth) mark(name string) {
