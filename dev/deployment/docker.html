@@ -36,7 +36,7 @@
             const path_to_root = "../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../searchindex-a7b52d01.js";
+            window.path_to_searchindex_js = "../searchindex-d56928d2.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../toc-70b4035f.js"></script>
@@ -201,11 +201,18 @@ curl -fsSL https://raw.githubusercontent.com/kvcache-ai/AgentENV/main/scripts/do
 <pre><code class="language-bash">git clone https://github.com/kvcache-ai/AgentENV.git
 cd AgentENV
 sudo bash scripts/docker-setup.sh
-docker build -f deploy/docker/Dockerfile.agentenv -t aenv:latest .
+docker build --build-arg AENV_GIT_COMMIT="$(git rev-parse --short HEAD)" \
+  -f deploy/docker/Dockerfile.agentenv -t aenv:latest .
 </code></pre>
+<p>The Docker context excludes <code>.git</code>, so pass the source commit at build time
+for <code>GET /nodes</code> to report it. Without that argument the image reports
+<code>unknown</code>; setting the variable at runtime does not change the binary.
+<code>make deploy-build</code>, <code>make deploy-up</code>, and <code>make k8s-build</code> supply the commit
+automatically from a Git checkout.</p>
 <p>To use a regional apt mirror for both build and runtime stages, pass a base URL
 that contains <code>debian</code>, <code>debian-security</code>, and <code>ubuntu</code> mirror paths:</p>
 <pre><code class="language-bash">docker build \
+  --build-arg AENV_GIT_COMMIT="$(git rev-parse --short HEAD)" \
   --build-arg APT_MIRROR_BASE=https://mirrors.example.com \
   -f deploy/docker/Dockerfile.agentenv \
   -t aenv:latest .
