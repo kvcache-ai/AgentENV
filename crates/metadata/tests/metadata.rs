@@ -6,8 +6,8 @@ use agentenv_domain::{
     ExternalLayer, ImageTag, LayerRef, ManagedLayerRef, NewApiKey, PublishedImage, ResourceKind,
     SandboxResources, Scope, SnapshotAlias, SnapshotConfig, SnapshotId, SnapshotListCursor,
     SnapshotListFilter, SnapshotManifest, SnapshotPlacement, SnapshotRecord, SnapshotSource,
-    SnapshotVolume, TeamBan, TeamId, TeamRecord, TeamRef, TeamSlug, TeamUpdate, VolumeLeaseOp,
-    VolumeMode, VolumeRecord, VolumeStatus, DEFAULT_TEAM_ID,
+    SnapshotVolume, TeamBan, TeamId, TeamLimits, TeamRecord, TeamRef, TeamSlug, TeamUpdate,
+    TeamUpsert, VolumeLeaseOp, VolumeMode, VolumeRecord, VolumeStatus, DEFAULT_TEAM_ID,
 };
 use agentenv_metadata::{
     transport, DatabaseConfig, GcStorage, MetaClient, MetaError, MetaServer, SnapshotEntry,
@@ -422,10 +422,25 @@ async fn exercise_directory(database: &DatabaseConfig) -> Result<()> {
         ),
         (
             SnapshotListFilter {
-                alias: Some(alias),
+                alias: Some(alias.clone()),
                 ..SnapshotListFilter::default()
             },
             vec![&first.id],
+        ),
+        (
+            SnapshotListFilter::sandbox_snapshots(None, Some(alias)),
+            vec![&first.id],
+        ),
+        (
+            SnapshotListFilter::sandbox_snapshots(None, Some(second.id.to_string())),
+            vec![&second.id],
+        ),
+        (
+            SnapshotListFilter::sandbox_snapshots(
+                None,
+                Some(second.id.as_uuid().simple().to_string()),
+            ),
+            vec![],
         ),
         (source_filter.clone(), vec![&first.id]),
         (
@@ -601,6 +616,10 @@ async fn exercise_lifecycle(
             .id,
         uuid_aliased.id
     );
+    let filter = SnapshotListFilter::sandbox_snapshots(None, Some(late.id.to_string()));
+    let listed = client.list_snapshots(ADMIN, filter).await?;
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].id, uuid_aliased.id);
 
     // Batch retirement marks all active Local rows owned by a node retired in one statement.
     let node_local = local_record();
@@ -1304,6 +1323,9 @@ async fn teams_scope_catalog_resources() -> Result<()> {
 async fn exercise_tenancy_transports(database: &DatabaseConfig) -> Result<()> {
     database.migrate().await?;
     let server = MetaServer::open(database).await?;
+    if let DatabaseConfig::Postgres { url } = database {
+        check_reserved_team_ids(&server, url).await?;
+    }
     Box::pin(exercise_tenancy(&transport::embedded(server.clone()))).await?;
     Box::pin(exercise_image_rows(database, &server)).await?;
 
@@ -1326,6 +1348,37 @@ async fn exercise_tenancy_transports(database: &DatabaseConfig) -> Result<()> {
     let _ = stop.send(());
     serving.await??;
     server.close().await;
+    Ok(())
+}
+
+async fn check_reserved_team_ids(server: &MetaServer, url: &str) -> Result<()> {
+    // Model another connection having allocated its ID before the row is visible.
+    // Inserting an earlier ID must not cause the reserved one to be handed out again.
+    let mut connection = sqlx::PgConnection::connect(url).await?;
+    let next_id = || {
+        sqlx::query_scalar::<_, i64>("SELECT nextval(pg_get_serial_sequence('teams', 'team_id'))")
+    };
+    let earlier = TeamId::new(next_id().fetch_one(&mut connection).await?)?;
+    let reserved = TeamId::new(next_id().fetch_one(&mut connection).await?)?;
+    let suffix = Uuid::now_v7().simple().to_string();
+    let (_, created) = server
+        .upsert_team(
+            earlier,
+            TeamUpsert {
+                slug: TeamSlug::parse(&format!("earlier-{suffix}"))?,
+                name: "Earlier".into(),
+                email: "earlier@example.com".into(),
+            },
+        )
+        .await?;
+    assert!(created);
+    let next = server
+        .create_team(TeamSlug::parse(&format!("next-{suffix}"))?, "Next".into())
+        .await?;
+    assert!(
+        next.id > reserved,
+        "team sequence reused reserved ID {reserved}"
+    );
     Ok(())
 }
 
@@ -1526,6 +1579,80 @@ async fn exercise_tenancy(client: &MetaClient) -> Result<()> {
         .update_team(TeamId::new(i64::MAX)?, TeamUpdate::default())
         .await?
         .is_none());
+
+    // Concurrent project inserts must advance the sequence past both explicit IDs.
+    let explicit_id = TeamId::new(team_c.id.get() + 5)?;
+    let lower_id = TeamId::new(explicit_id.get() - 1)?;
+    let project = TeamUpsert {
+        slug: TeamSlug::parse(&format!("up-{suffix}"))?,
+        name: "Upserted".into(),
+        email: "up@example.com".into(),
+    };
+    let lower = TeamUpsert {
+        slug: TeamSlug::parse(&format!("lower-{suffix}"))?,
+        ..project.clone()
+    };
+    let ((upserted, created), (_, lower_created)) = tokio::try_join!(
+        client.upsert_team(explicit_id, project),
+        client.upsert_team(lower_id, lower),
+    )?;
+    assert!(created && lower_created);
+    assert_eq!(
+        (upserted.id, upserted.email.as_str()),
+        (explicit_id, "up@example.com")
+    );
+    let after_upsert = create_team(client, "seq", &suffix).await?;
+    assert!(
+        after_upsert.id > explicit_id,
+        "sequence must advance past explicit ID {explicit_id:?}, got {:?}",
+        after_upsert.id
+    );
+    let (reconciled, created_again) = client
+        .upsert_team(
+            explicit_id,
+            TeamUpsert {
+                slug: upserted.slug.clone(),
+                name: "Upserted 2".into(),
+                email: "up2@example.com".into(),
+            },
+        )
+        .await?;
+    assert!(!created_again);
+    assert_eq!(
+        (
+            reconciled.slug.as_ref(),
+            reconciled.name.as_str(),
+            reconciled.email.as_str()
+        ),
+        (upserted.slug.as_ref(), "Upserted 2", "up2@example.com")
+    );
+    // An existing team's slug cannot be changed; a new team with a duplicate slug conflicts.
+    assert!(matches!(
+        client
+            .upsert_team(
+                explicit_id,
+                TeamUpsert {
+                    slug: TeamSlug::parse(&format!("renamed-{suffix}"))?,
+                    name: "Renamed".into(),
+                    email: "up2@example.com".into(),
+                },
+            )
+            .await,
+        Err(MetaError::InvalidRequest { .. })
+    ));
+    assert!(matches!(
+        client
+            .upsert_team(
+                TeamId::new(after_upsert.id.get() + 1)?,
+                TeamUpsert {
+                    slug: team_a.slug.clone(),
+                    name: "Dup".into(),
+                    email: "dup@example.com".into(),
+                },
+            )
+            .await,
+        Err(MetaError::TeamConflict { .. })
+    ));
 
     // Snapshot aliases are unique per team; a bare alias resolves to the caller's own.
     let alias = SnapshotAlias::parse(&format!("python-{suffix}"))?;
@@ -1831,13 +1958,13 @@ async fn exercise_tenancy(client: &MetaClient) -> Result<()> {
     assert!(client.get_build_job_by_id(job).await?.is_some());
 
     // API keys resolve to their team, follow bans, and are deleted by their team only.
-    let raw = format!("e2b_{suffix}{}", &suffix[..8]);
+    let raw = format!("aenv_{suffix}{}", &suffix[..8]);
     let key = NewApiKey {
         id: Uuid::now_v7(),
         team_id: team_a.id,
         name: "ci".into(),
         hash: ApiKeyHash::of(&raw),
-        mask_prefix: raw[4..6].into(),
+        mask_prefix: suffix[..2].into(),
         mask_suffix: raw[raw.len() - 4..].into(),
         value_length: 40,
     };
@@ -1854,7 +1981,7 @@ async fn exercise_tenancy(client: &MetaClient) -> Result<()> {
         })
     );
     assert!(client
-        .resolve_api_key(ApiKeyHash::of("e2b_unknown"))
+        .resolve_api_key(ApiKeyHash::of("aenv_unknown"))
         .await?
         .is_none());
     client.touch_api_key(key.id, 2_000).await?;
@@ -1957,6 +2084,34 @@ async fn exercise_tenancy(client: &MetaClient) -> Result<()> {
         Err(MetaError::InvalidRequest { .. })
     ));
 
+    // Limits default to unlimited and must be positive.
+    assert_eq!(
+        client.get_team_limits(team_a.id).await?,
+        TeamLimits::default()
+    );
+    let limits = TeamLimits {
+        max_vcpu: Some(4),
+        max_ram_mb: Some(8192),
+        max_length_hours: None,
+    };
+    client.put_team_limits(team_a.id, limits).await?;
+    assert_eq!(client.get_team_limits(team_a.id).await?, limits);
+    assert!(matches!(
+        client
+            .put_team_limits(
+                team_a.id,
+                TeamLimits {
+                    max_vcpu: Some(0),
+                    ..limits
+                },
+            )
+            .await,
+        Err(MetaError::InvalidRequest { .. })
+    ));
+    assert!(matches!(
+        client.put_team_limits(TeamId::new(i64::MAX)?, limits).await,
+        Err(MetaError::InvalidRequest { .. })
+    ));
     Ok(())
 }
 

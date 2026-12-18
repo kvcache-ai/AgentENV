@@ -113,6 +113,29 @@ func TestNodeRequestsShareTheProxyConnectionPool(t *testing.T) {
 	}
 }
 
+func TestSelfServiceKeyCreationRequiresTeamKey(t *testing.T) {
+	scheduler, _ := newAuthNode(t, teamKeyAnswers)
+	s := newTestServer(t, scheduler, time.Second, 1024)
+	for _, tc := range []struct {
+		header, value string
+		want          int
+	}{
+		{headerAPIKey, "team-key", 0},
+		{headerAPIKey, "admins-key", 0},
+		{headerAPIKey, testAPIKey, http.StatusUnauthorized},
+		{headerAdminToken, testAPIKey, http.StatusUnauthorized},
+		{headerAPIKey, "unknown-key", http.StatusUnauthorized},
+		{headerAPIKey, "banned-key", http.StatusForbidden},
+	} {
+		req := httptest.NewRequest(http.MethodPost, "/api-keys", nil)
+		req.Header.Set(tc.header, tc.value)
+		req.Header.Set(headerTeamID, "1")
+		if got := s.controlPlaneStatus(req); got != tc.want {
+			t.Errorf("%s=%s: status %d, want %d", tc.header, tc.value, got, tc.want)
+		}
+	}
+}
+
 func TestControlPlaneStatusForTeamKeys(t *testing.T) {
 	scheduler, nodeRequests := newAuthNode(t, teamKeyAnswers)
 	s := newTestServer(t, scheduler, time.Second, 1024)
@@ -127,12 +150,19 @@ func TestControlPlaneStatusForTeamKeys(t *testing.T) {
 		{"/sandboxes", headerAPIKey, "banned-key", http.StatusForbidden},
 		{"/nodes", headerAPIKey, "team-key", http.StatusForbidden},
 		{"/admin/teams", headerAPIKey, "team-key", http.StatusForbidden},
+		{"/admin/teams/2/api-keys", headerAPIKey, "team-key", http.StatusForbidden},
+		{"/unstable/admin/teams/query", headerAPIKey, "team-key", http.StatusForbidden},
+		{"/unstable/management/projects/2", headerAPIKey, "team-key", http.StatusForbidden},
+		{"/unstable/teams/2/limits", headerAPIKey, "team-key", http.StatusForbidden},
 		// The gateway dispatches node routes only by their exact paths. Any other
 		// spelling is an ordinary request, which the runtime node answers.
 		{"/nodes%20", headerAPIKey, "team-key", 0},
 		{"//nodes/node-a", headerAPIKey, "team-key", 0},
 		{"/nodes", headerAPIKey, "admins-key", 0},
 		{"/admin/teams", headerAPIKey, "admins-key", 0},
+		{"/unstable/admin/teams/query", headerAPIKey, "admins-key", 0},
+		{"/unstable/management/projects/2", headerAPIKey, "admins-key", 0},
+		{"/unstable/teams/2/limits", headerAPIKey, "admins-key", 0},
 		{"/nodes", headerAdminToken, "admins-key", http.StatusUnauthorized},
 		{"/nodes", headerAdminToken, "team-key", http.StatusUnauthorized},
 		{"/sandboxes", headerAPIKey, "", http.StatusUnauthorized},

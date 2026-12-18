@@ -243,6 +243,10 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request) {
 
 	if !isDataPlaneRouteSource(routeSource) {
 		if status := s.controlPlaneStatus(r); status != 0 {
+			if isTeamKeyCreation(r) {
+				s.writeJSONError(w, status, http.StatusText(status))
+				return
+			}
 			w.WriteHeader(status)
 			return
 		}
@@ -984,7 +988,11 @@ func isExplicitProxyPath(path string) bool {
 // two cannot drift apart.
 func isAdminRoute(r *http.Request) bool {
 	path := r.URL.Path
-	if path == "/nodes" || strings.HasPrefix(path, "/nodes/") || strings.HasPrefix(path, "/admin/") {
+	if path == "/nodes" || strings.HasPrefix(path, "/nodes/") ||
+		path == "/admin" || strings.HasPrefix(path, "/admin/") ||
+		path == "/unstable/admin" || strings.HasPrefix(path, "/unstable/admin/") ||
+		path == "/unstable/management" || strings.HasPrefix(path, "/unstable/management/") ||
+		path == "/unstable/teams" || strings.HasPrefix(path, "/unstable/teams/") {
 		return true
 	}
 	if isNodeListRequest(r) {
@@ -994,18 +1002,24 @@ func isAdminRoute(r *http.Request) bool {
 	return nodeDetail
 }
 
+func isTeamKeyCreation(r *http.Request) bool {
+	return r.Method == http.MethodPost && r.URL.Path == "/api-keys"
+}
+
 // controlPlaneStatus validates a control-plane credential before scheduling
 // or fanning out, and returns 0 when the request may proceed. A runtime node
 // says who a team key authenticates as. Nodes repeat the check on the request
 // itself and enforce resource ownership.
 func (s *Server) controlPlaneStatus(r *http.Request) int {
-	if len(r.Header.Values(headerAdminToken)) > 0 {
-		if singleHeaderMatches(r.Header, headerAdminToken, s.apiKey) {
-			return 0
-		}
+	hasAdminToken := len(r.Header.Values(headerAdminToken)) > 0
+	if hasAdminToken && !singleHeaderMatches(r.Header, headerAdminToken, s.apiKey) {
 		return http.StatusUnauthorized
 	}
-	if singleHeaderMatches(r.Header, headerAPIKey, s.apiKey) {
+	if hasAdminToken || singleHeaderMatches(r.Header, headerAPIKey, s.apiKey) {
+		// The deployment credential issues keys via the admin API only.
+		if isTeamKeyCreation(r) {
+			return http.StatusUnauthorized
+		}
 		return 0
 	}
 	values := r.Header.Values(headerAPIKey)

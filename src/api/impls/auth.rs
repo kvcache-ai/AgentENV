@@ -14,9 +14,9 @@ pub(crate) const API_KEY_HEADER: &str = "x-api-key";
 pub(crate) const ADMIN_TOKEN_HEADER: &str = "x-admin-token";
 /// Lets an admin credential act as another team (E2B's `AdminTeamAuth`).
 pub(crate) const TEAM_ID_HEADER: &str = "x-team-id";
-/// Prefix of team API keys, as in E2B. Sandbox traffic looks up only such
-/// values, so an application's own `X-API-Key` never waits for the catalog.
-pub(crate) const TEAM_KEY_PREFIX: &str = "e2b_";
+/// Sandbox traffic only looks up this prefix to avoid a catalog lookup for
+/// an application's own `X-API-Key`.
+pub(crate) const TEAM_KEY_PREFIX: &str = "aenv_";
 pub(crate) const TRAFFIC_ACCESS_TOKEN_HEADER: &str = "e2b-traffic-access-token";
 pub(crate) const ENVD_ACCESS_TOKEN_HEADER: &str = "x-access-token";
 
@@ -27,8 +27,17 @@ fn single_header<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a HeaderVal
 }
 
 /// Operator routes that only admin credentials may call.
-fn is_admin_route(path: &str) -> bool {
-    path == "/nodes" || path.starts_with("/nodes/") || path.starts_with("/admin/")
+pub(in crate::api) fn is_admin_route(path: &str) -> bool {
+    path == "/nodes"
+        || path.starts_with("/nodes/")
+        || path == "/admin"
+        || path.starts_with("/admin/")
+        || path == "/unstable/admin"
+        || path.starts_with("/unstable/admin/")
+        || path == "/unstable/management"
+        || path.starts_with("/unstable/management/")
+        || path == "/unstable/teams"
+        || path.starts_with("/unstable/teams/")
 }
 
 /// Why a request could not be authenticated.
@@ -177,11 +186,11 @@ impl ApiImpl {
 pub(in crate::api) async fn authorize_control_plane(
     api: &ApiImpl,
     headers: &HeaderMap,
-    path: &str,
+    admin_route: bool,
     sandbox_id: Option<SandboxId>,
-) -> Result<(), StatusCode> {
+) -> Result<Claims, StatusCode> {
     let claims = api.authenticate(headers).await.map_err(AuthError::status)?;
-    if is_admin_route(path) && !claims.admin {
+    if admin_route && !claims.admin {
         return Err(StatusCode::FORBIDDEN);
     }
 
@@ -198,7 +207,7 @@ pub(in crate::api) async fn authorize_control_plane(
             return Err(StatusCode::NOT_FOUND);
         }
     }
-    Ok(())
+    Ok(claims)
 }
 
 /// Authorize the selected sandbox service and retain only credentials it may receive.
