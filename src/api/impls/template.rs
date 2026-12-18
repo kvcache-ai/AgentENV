@@ -324,16 +324,16 @@ impl ApiImpl {
         self.build_lookup_id(scope, &id).await
     }
 
-    /// Deletes a template or build of `scope`'s team. Other teams' templates,
-    /// including public ones, are left untouched.
+    /// Deletes a template or build of `scope`'s team; `false` if there is none.
+    /// Other teams' templates, including public ones, are left untouched.
     pub(super) async fn delete_template_ref(
         &self,
         scope: Scope,
         template_ref: &str,
-    ) -> Result<(), ApiError> {
+    ) -> Result<bool, ApiError> {
         let parsed_id = SnapshotId::parse(template_ref).ok();
         if let Some(id) = parsed_id.as_ref() {
-            if self.builds.blocks_delete(id) {
+            if self.builds.blocks_delete(scope.team(), id) {
                 return Err(ApiError::conflict(
                     "template build is active; cancel the builder or wait for it to finish",
                 ));
@@ -346,7 +346,7 @@ impl ApiImpl {
             .await
             .map(|entry| entry.filter(|entry| scope.team() == entry.team.id))
         {
-            Ok(Some(entry)) if self.builds.blocks_delete(&entry.id) => {
+            Ok(Some(entry)) if self.builds.blocks_delete(scope.team(), &entry.id) => {
                 return Err(ApiError::conflict(
                     "template build is active; cancel the builder or wait for it to finish",
                 ));
@@ -365,7 +365,7 @@ impl ApiImpl {
                 .await
                 .map_err(|err| ApiError::from_reusable_snapshot_manager(&err))?;
             self.cleanup_build_logs(&deleted_id).await;
-            return Ok(());
+            return Ok(true);
         }
 
         if let Some(id) = parsed_id {
@@ -377,9 +377,45 @@ impl ApiImpl {
             {
                 self.meta().delete_build_job(id.clone()).await?;
                 self.cleanup_build_logs(&id).await;
+                return Ok(true);
             }
         }
-        Ok(())
+        Ok(false)
+    }
+
+    /// Looks up a template for a request. Admin requests also reach internal
+    /// templates, such as the BuildKit builder, by ID or alias.
+    async fn template_metadata(
+        &self,
+        claims: &super::Claims,
+        reference: &str,
+    ) -> anyhow::Result<Option<crate::snapshot::SnapshotEntry>> {
+        let entry = self
+            .snapshot_manager
+            .get_metadata(claims.scope(), reference)
+            .await?;
+        if entry.is_some() || !claims.admin {
+            return Ok(entry);
+        }
+        self.snapshot_manager.get_internal_metadata(reference).await
+    }
+
+    /// Deletes an internal template by ID or alias; `false` if there is none.
+    /// Deleting the BuildKit builder lets the next build prepare a new one.
+    pub(super) async fn delete_internal_template(&self, reference: &str) -> Result<bool, ApiError> {
+        let Some(entry) = self
+            .snapshot_manager
+            .get_internal_metadata(reference)
+            .await
+            .map_err(|err| ApiError::from_reusable_snapshot_manager(&err))?
+        else {
+            return Ok(false);
+        };
+        self.snapshot_manager
+            .delete_id(entry.team.scope(), entry.id)
+            .await
+            .map_err(|err| ApiError::from_reusable_snapshot_manager(&err))?;
+        Ok(true)
     }
 
     async fn cleanup_build_logs(&self, id: &SnapshotId) {
@@ -570,7 +606,19 @@ impl ApiImpl {
             },
             || ApiError::bad_request(format!("invalid buildID: {build_id}")),
         )?;
-        let session = self.builds.reserve(id.clone(), BuildKind::Steps)?;
+        if self
+            .meta()
+            .get_build_job(scope, id.clone())
+            .await?
+            .is_none()
+        {
+            return Err(ApiError::not_found(format!(
+                "template {template_id} not found"
+            )));
+        }
+        let session = self
+            .builds
+            .reserve(id.clone(), BuildKind::Steps, scope.team())?;
         let api = self.clone();
         let template_id = template_id.to_owned();
         let (sender, receiver) = oneshot::channel();
@@ -663,6 +711,7 @@ impl ApiImpl {
                 };
                 let resolved_rootfs = self
                     .resolve_template_rootfs_image(
+                        owner,
                         requested_image.as_deref(),
                         registry_auth.as_ref(),
                     )
@@ -691,7 +740,7 @@ impl ApiImpl {
             TemplateBuildBaseSource::Template(alias) => {
                 let base_runnable = match self
                     .snapshot_manager
-                    .load_runnable_distributed(Scope::of_owner(owner), alias.as_ref())
+                    .load_runnable_distributed(Scope::of_owner(owner), &alias)
                     .await
                 {
                     Ok(Some(runnable)) => runnable,
@@ -738,6 +787,7 @@ impl ApiImpl {
     #[tracing::instrument(skip(self, registry_auth))]
     async fn resolve_template_rootfs_image(
         &self,
+        owner: TeamId,
         requested_image: Option<&str>,
         registry_auth: Option<&RegistryAuth>,
     ) -> Result<ResolvedBlockImage, ApiError> {
@@ -746,7 +796,7 @@ impl ApiImpl {
             .filter(|value| !value.is_empty())
             .unwrap_or_else(|| self.image_resolver.default_image());
         self.image_resolver
-            .resolve_with_registry_auth(image_ref, registry_auth)
+            .resolve_with_registry_auth(owner, image_ref, registry_auth)
             .await
             .map_err(|err| {
                 if err.is_user_error() {
@@ -760,7 +810,7 @@ impl ApiImpl {
 
 fn handle_steps_build_error(
     build_id: &SnapshotId,
-    base_template: Option<&SnapshotAlias>,
+    base_template: Option<&str>,
     err: &TemplateBuildError,
 ) -> BuildErrorReason {
     match err {
@@ -775,7 +825,7 @@ fn handle_steps_build_error(
             ) {
                 warn!(
                     %build_id,
-                    base_template = base_template.map(AsRef::as_ref),
+                    base_template = base_template,
                     error = %repo,
                     "template build publication failed"
                 );
@@ -785,7 +835,7 @@ fn handle_steps_build_error(
         TemplateBuildError::Internal(source) => {
             warn!(
                 %build_id,
-                base_template = base_template.map(AsRef::as_ref),
+                base_template = base_template,
                 error = %format_args!("{source:#}"),
                 "template build failed"
             );
@@ -1095,21 +1145,24 @@ impl Templates<()> for ApiImpl {
         _query_params: &models::TemplatesTemplateIdDeleteQueryParams,
     ) -> Result<TemplatesTemplateIdDeleteResponse, ()> {
         use TemplatesTemplateIdDeleteResponse as Response;
-        Ok(
-            match self
-                .delete_template_ref(claims.scope(), &path_params.template_id)
-                .await
-            {
-                Ok(()) => Response::Status204_TheTemplateWasDeletedSuccessfully,
-                Err(error) => match error {
-                    ApiError::Conflict(_) => Response::Status409_Conflict(error.into_model()),
-                    ApiError::ServiceUnavailable(_) => {
-                        Response::Status503_ServiceUnavailable(error.into_model())
-                    }
-                    other => Response::Status500_ServerError(other.into_server_error_model()),
-                },
+        let reference = &path_params.template_id;
+        // An admin request may delete an internal template such as the
+        // BuildKit builder; the next build prepares a new one. The caller's
+        // own template goes first, in the order a lookup resolves them.
+        let mut deleted = self.delete_template_ref(claims.scope(), reference).await;
+        if claims.admin && matches!(deleted, Ok(false)) {
+            deleted = self.delete_internal_template(reference).await;
+        }
+        Ok(match deleted {
+            Ok(_) => Response::Status204_TheTemplateWasDeletedSuccessfully,
+            Err(error) => match error {
+                ApiError::Conflict(_) => Response::Status409_Conflict(error.into_model()),
+                ApiError::ServiceUnavailable(_) => {
+                    Response::Status503_ServiceUnavailable(error.into_model())
+                }
+                other => Response::Status500_ServerError(other.into_server_error_model()),
             },
-        )
+        })
     }
 
     async fn templates_template_id_patch(
@@ -1185,8 +1238,7 @@ impl Templates<()> for ApiImpl {
         query_params: &models::TemplatesTemplateIdGetQueryParams,
     ) -> Result<TemplatesTemplateIdGetResponse, ()> {
         let record = match self
-            .snapshot_manager
-            .get_metadata(claims.scope(), &path_params.template_id)
+            .template_metadata(claims, &path_params.template_id)
             .await
         {
             Ok(Some(entry))

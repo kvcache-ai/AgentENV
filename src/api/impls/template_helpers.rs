@@ -1,3 +1,4 @@
+use agentenv_domain::TeamSlug;
 use agentenv_http_server::models;
 
 use super::error::ApiError;
@@ -9,7 +10,7 @@ use crate::template::TemplateBuildSpec;
 pub(super) enum TemplateBuildBaseSource {
     DefaultImage,
     Image(String),
-    Template(SnapshotAlias),
+    Template(String),
 }
 
 pub(super) fn template_build_spec_from_start_request(
@@ -88,9 +89,17 @@ pub(super) fn template_build_start_base_source(
             "cannot specify both fromImage and fromTemplate",
         )),
         (Some(image), None) => Ok(TemplateBuildBaseSource::Image(image.to_string())),
-        (None, Some(template)) => SnapshotAlias::parse(template)
-            .map(TemplateBuildBaseSource::Template)
-            .map_err(|err| ApiError::bad_request(err.to_string())),
+        (None, Some(template)) => {
+            let (namespace, alias) = match template.split_once('/') {
+                Some((namespace, alias)) => (Some(namespace), alias),
+                None => (None, template),
+            };
+            if let Some(namespace) = namespace {
+                TeamSlug::parse(namespace).map_err(|err| ApiError::bad_request(err.to_string()))?;
+            }
+            SnapshotAlias::parse(alias).map_err(|err| ApiError::bad_request(err.to_string()))?;
+            Ok(TemplateBuildBaseSource::Template(template.to_string()))
+        }
         (None, None) => Ok(TemplateBuildBaseSource::DefaultImage),
     }
 }
@@ -211,8 +220,29 @@ mod tests {
         body.from_template = Some("base-tpl".into());
         assert_eq!(
             template_build_start_base_source(&body).unwrap(),
-            TemplateBuildBaseSource::Template(SnapshotAlias::parse("base-tpl").unwrap())
+            TemplateBuildBaseSource::Template("base-tpl".into())
         );
+        body.from_template = Some("acme/base-tpl".into());
+        assert_eq!(
+            template_build_start_base_source(&body).unwrap(),
+            TemplateBuildBaseSource::Template("acme/base-tpl".into())
+        );
+        for invalid in [
+            "Acme/base-tpl",
+            "acme/base tpl",
+            "acme/team/base-tpl",
+            "/base-tpl",
+        ] {
+            body.from_template = Some(invalid.into());
+            assert_eq!(
+                template_build_start_base_source(&body)
+                    .unwrap_err()
+                    .status_code(),
+                400,
+                "{invalid}"
+            );
+        }
+        body.from_template = Some("base-tpl".into());
         body.from_image = Some("ubuntu:24.04".into());
         assert_eq!(
             template_build_start_base_source(&body)

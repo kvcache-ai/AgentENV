@@ -107,6 +107,7 @@ mod tests {
         std::fs::write(&path, serde_json::to_vec(&config).unwrap()).unwrap();
         manager
             .create(
+                crate::types::DEFAULT_TEAM_ID,
                 "parent".to_owned(),
                 VolumeMode::Exclusive,
                 None,
@@ -154,6 +155,7 @@ mod tests {
         {
             let child = manager
                 .create(
+                    crate::types::DEFAULT_TEAM_ID,
                     format!("child-{index}"),
                     mode,
                     Some(parent.id.clone()),
@@ -168,7 +170,10 @@ mod tests {
             assert!(!manager.data_dir(&child.id).exists());
             children.push(child);
         }
-        manager.delete(&parent.id).await.unwrap();
+        manager
+            .delete(crate::types::Scope::DEFAULT_TEAM, &parent.id)
+            .await
+            .unwrap();
         // Deleting the parent releases its layer head, while the clones keep
         // the shared managed layer alive across GC sweeps.
         let report = server.collect_garbage(64).await.unwrap();
@@ -217,6 +222,7 @@ mod tests {
         // Read-only volumes support cloning and atomic in-place backing replacement.
         let mut ro_clone = restarted
             .create(
+                crate::types::DEFAULT_TEAM_ID,
                 "ro-cache".into(),
                 VolumeMode::ReadOnly,
                 Some(children[0].id.clone()),
@@ -226,14 +232,20 @@ mod tests {
             .await
             .unwrap();
         for child in children {
-            restarted.delete(&child.id).await.unwrap();
+            restarted
+                .delete(crate::types::Scope::DEFAULT_TEAM, &child.id)
+                .await
+                .unwrap();
         }
         assert_eq!(server.collect_garbage(64).await.unwrap().deleted_layers, 0);
         restarted
             .replace_backing_layers(&mut ro_clone, Vec::new())
             .await
             .unwrap();
-        restarted.delete(&ro_clone.id).await.unwrap();
+        restarted
+            .delete(crate::types::Scope::DEFAULT_TEAM, &ro_clone.id)
+            .await
+            .unwrap();
         let report = server.collect_garbage(64).await.unwrap();
         assert_eq!(report.deleted_layers, 1);
         assert!(!repository
@@ -249,6 +261,7 @@ mod tests {
         let parent = published_volume(temp.path(), &manager).await;
         let seed = manager
             .create(
+                crate::types::DEFAULT_TEAM_ID,
                 "seed".to_owned(),
                 VolumeMode::ReadOnly,
                 Some(parent.id.clone()),
@@ -257,9 +270,13 @@ mod tests {
             )
             .await
             .unwrap();
-        manager.reserve(&seed.id, "builder").await.unwrap();
+        manager
+            .reserve(crate::types::Scope::DEFAULT_TEAM, &seed.id, "builder")
+            .await
+            .unwrap();
         let child = manager
             .create_child_for_owner(
+                crate::types::DEFAULT_TEAM_ID,
                 &seed.id,
                 "work".to_owned(),
                 VolumeMode::Exclusive,
@@ -295,7 +312,10 @@ mod tests {
             .release_for("builder", &[seed.id, child.id.clone()])
             .await
             .unwrap();
-        let published = manager.get(&child.id).await.unwrap();
+        let published = manager
+            .get(crate::types::Scope::DEFAULT_TEAM, &child.id)
+            .await
+            .unwrap();
         assert_eq!(
             &published.backing_layers[..2],
             parent.backing_layers.as_slice()
@@ -303,6 +323,7 @@ mod tests {
         assert_eq!(published.backing_layers[2], LayerRef::Managed(appended));
         let next_seed = manager
             .create(
+                crate::types::DEFAULT_TEAM_ID,
                 "next-seed".to_owned(),
                 VolumeMode::ReadOnly,
                 Some(child.id),
@@ -320,10 +341,14 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let (server, _meta, _repo, manager) = manager_at(temp.path()).await;
         let parent = published_volume(temp.path(), &manager).await;
-        manager.reserve(&parent.id, "source").await.unwrap();
+        manager
+            .reserve(crate::types::Scope::DEFAULT_TEAM, &parent.id, "source")
+            .await
+            .unwrap();
         let appended = append_local_layer(&manager, &parent).await;
         let child = manager
             .create_child_for_owner(
+                crate::types::DEFAULT_TEAM_ID,
                 &parent.id,
                 "fork".to_owned(),
                 VolumeMode::Exclusive,
@@ -338,13 +363,19 @@ mod tests {
             .release_for("source", std::slice::from_ref(&parent.id))
             .await
             .unwrap();
-        manager.delete(&parent.id).await.unwrap();
+        manager
+            .delete(crate::types::Scope::DEFAULT_TEAM, &parent.id)
+            .await
+            .unwrap();
         assert_eq!(server.collect_garbage(64).await.unwrap().deleted_layers, 0);
         manager
             .recover_and_publish_backings("child", std::slice::from_ref(&child.id))
             .await
             .unwrap();
-        let child = manager.get(&child.id).await.unwrap();
+        let child = manager
+            .get(crate::types::Scope::DEFAULT_TEAM, &child.id)
+            .await
+            .unwrap();
         assert_eq!(child.backing_layers.len(), 3);
         assert_eq!(child.backing_layers[2], LayerRef::Managed(appended));
     }
@@ -357,6 +388,7 @@ mod tests {
         assert_eq!(
             manager
                 .create(
+                    crate::types::DEFAULT_TEAM_ID,
                     "wrong-size".to_owned(),
                     VolumeMode::ReadOnly,
                     Some(parent.id.clone()),
@@ -367,10 +399,14 @@ mod tests {
                 .unwrap_err(),
             VolumeError::SizeMismatch
         );
-        manager.reserve(&parent.id, "owner").await.unwrap();
+        manager
+            .reserve(crate::types::Scope::DEFAULT_TEAM, &parent.id, "owner")
+            .await
+            .unwrap();
         assert_eq!(
             manager
                 .create(
+                    crate::types::DEFAULT_TEAM_ID,
                     "reserved".to_owned(),
                     VolumeMode::ReadOnly,
                     Some(parent.id.clone()),
@@ -386,6 +422,7 @@ mod tests {
             manager.persist_catalog(&parent, &[]).await.unwrap();
             let error = manager
                 .create(
+                    crate::types::DEFAULT_TEAM_ID,
                     "unready".to_owned(),
                     VolumeMode::ReadOnly,
                     Some(parent.id.clone()),
@@ -413,6 +450,7 @@ mod tests {
         assert_eq!(
             manager
                 .create_from_snapshot(
+                    crate::types::DEFAULT_TEAM_ID,
                     "empty-snapshot".to_owned(),
                     VolumeMode::ReadOnly,
                     1024,
@@ -425,6 +463,7 @@ mod tests {
         );
         let restored = manager
             .create_from_snapshot(
+                crate::types::DEFAULT_TEAM_ID,
                 "restored-read-only".to_owned(),
                 VolumeMode::ReadOnly,
                 1024,
@@ -441,7 +480,7 @@ mod tests {
         assert_eq!(restored.mode, VolumeMode::ReadOnly);
         assert_eq!(
             manager
-                .get(&restored.id)
+                .get(crate::types::Scope::DEFAULT_TEAM, &restored.id)
                 .await
                 .expect("persisted volume")
                 .mode,
@@ -466,6 +505,7 @@ mod tests {
         })];
         let deleted = node_a
             .create_from_snapshot(
+                crate::types::DEFAULT_TEAM_ID,
                 "cross-node-deleted".into(),
                 VolumeMode::Exclusive,
                 1024,
@@ -476,6 +516,7 @@ mod tests {
             .unwrap();
         let live = node_a
             .create_from_snapshot(
+                crate::types::DEFAULT_TEAM_ID,
                 "cross-node-live".into(),
                 VolumeMode::Exclusive,
                 1024,
@@ -496,7 +537,10 @@ mod tests {
         std::fs::create_dir_all(&inflight_dir).unwrap();
         std::fs::write(inflight_dir.join("base.commit"), b"inflight-bytes").unwrap();
 
-        node_b.delete(&deleted.id).await.unwrap();
+        node_b
+            .delete(crate::types::Scope::DEFAULT_TEAM, &deleted.id)
+            .await
+            .unwrap();
         assert!(node_a.data_dir(&deleted.id).join("base.commit").exists());
 
         assert_eq!(node_a.reclaim_orphaned_local_backings().await.unwrap(), 1);

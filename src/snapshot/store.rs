@@ -260,6 +260,18 @@ pub(crate) async fn get_snapshot_metadata_by_id(
         .filter(SnapshotEntry::is_visible))
 }
 
+/// Reads an internal template, which only the server launches, by ID or alias.
+pub(crate) async fn get_internal_snapshot_metadata(
+    meta: &MetaClient,
+    reference: &str,
+) -> RepositoryResult<Option<SnapshotEntry>> {
+    Ok(meta
+        .get_internal_snapshot(reference.to_string())
+        .await
+        .map_err(map_meta_error)?
+        .filter(SnapshotEntry::is_visible))
+}
+
 pub(crate) async fn list_snapshot_metadata(
     meta: &MetaClient,
     scope: Scope,

@@ -1,5 +1,6 @@
 //! API-level tenancy: cross-team isolation of catalog resources.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use agentenv_domain::{
@@ -12,8 +13,11 @@ use serde_json::{json, Value};
 use tower::ServiceExt;
 use uuid::Uuid;
 
+use super::error::ApiError;
+use super::sandbox::prepare_volume_fork_specs;
 use super::template::tests::{test_api, test_api_without_template, TEST_API_KEY};
 use super::ApiImpl;
+use crate::orchestrator::SandboxMetadata;
 use crate::types::DEFAULT_TEAM_ID;
 use crate::volume::VolumeLimits;
 
@@ -60,7 +64,7 @@ fn has_id(list: &Value, field: &str, id: &str) -> bool {
 }
 
 /// Creates a team with one API key in the catalog and returns the raw key.
-async fn team_key(api: &ApiImpl, slug: &str) -> Result<String> {
+pub(super) async fn team_key(api: &ApiImpl, slug: &str) -> Result<String> {
     let team = api
         .meta()
         .create_team(TeamSlug::parse(slug)?, slug.into())
@@ -257,5 +261,181 @@ async fn snapshots_belong_to_one_team() -> Result<()> {
     assert_eq!(status, StatusCode::OK);
     let (status, listed) = client.send(&key, Method::GET, "/snapshots", None).await?;
     assert_eq!((status, listed), (StatusCode::OK, json!([])));
+    Ok(())
+}
+
+#[tokio::test]
+async fn active_builds_belong_to_one_team() -> Result<()> {
+    let (_root, api) = test_api_without_template(VolumeLimits::default()).await?;
+    let client = Client::new(&api);
+    let key = team_key(&api, "alpha").await?;
+
+    let build = crate::types::SnapshotId::generate();
+    api.meta()
+        .create_build_job(
+            DEFAULT_TEAM_ID,
+            build.clone(),
+            agentenv_domain::BuildTarget::Template {
+                alias: None,
+                resources: crate::types::SandboxResources::default(),
+            },
+        )
+        .await?;
+    let session = api
+        .builds
+        .reserve(
+            build.clone(),
+            super::buildkit::BuildKind::Buildkit,
+            DEFAULT_TEAM_ID,
+        )
+        .unwrap();
+    let template = format!("/templates/{build}");
+    let builder = format!("{template}/builds/{build}/builder");
+    let steps = format!("/v2/templates/{build}/builds/{build}");
+
+    let (status, _) = client
+        .send(&key, Method::PUT, &builder, Some(json!({})))
+        .await?;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, _) = client
+        .send(&key, Method::POST, &steps, Some(json!({})))
+        .await?;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, _) = client.send(&key, Method::DELETE, &builder, None).await?;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, _) = client.send(&key, Method::DELETE, &template, None).await?;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+
+    assert!(matches!(
+        *session.state.borrow(),
+        super::buildkit::SessionState::Starting
+    ));
+    assert!(api.meta().get_build_job_by_id(build).await?.is_some());
+    let (status, _) = client
+        .send(TEST_API_KEY, Method::DELETE, &template, None)
+        .await?;
+    assert_eq!(status, StatusCode::CONFLICT);
+    Ok(())
+}
+
+#[tokio::test]
+async fn admin_delete_resolves_its_own_template_before_an_internal_one() -> Result<()> {
+    let (_root, api, record) = test_api(VolumeLimits::default()).await?;
+    let client = Client::new(&api);
+    let alias = "test-template";
+    let by_alias = format!("/templates/{alias}");
+
+    let internal = SnapshotRecord::mock_ready(SnapshotManifest::default());
+    let internal_id = internal.id.clone();
+    api.meta()
+        .register_snapshot(DEFAULT_TEAM_ID, internal, Vec::new())
+        .await?;
+    assert!(
+        api.meta()
+            .set_snapshot_internal(DEFAULT_TEAM_ID, internal_id.clone(), alias.to_owned())
+            .await?
+    );
+
+    let (status, found) = client
+        .send(TEST_API_KEY, Method::GET, &by_alias, None)
+        .await?;
+    assert_eq!(status, StatusCode::OK, "{found}");
+    assert_eq!(found["templateID"], json!(record.id.to_string()));
+    let (status, _) = client
+        .send(TEST_API_KEY, Method::DELETE, &by_alias, None)
+        .await?;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert!(api
+        .snapshot_manager
+        .get_metadata(agentenv_domain::Scope::DEFAULT_TEAM, alias)
+        .await?
+        .is_none());
+    let remaining = api.snapshot_manager.get_internal_metadata(alias).await?;
+    assert_eq!(remaining.map(|entry| entry.id), Some(internal_id));
+
+    let (status, _) = client
+        .send(TEST_API_KEY, Method::DELETE, &by_alias, None)
+        .await?;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert!(api
+        .snapshot_manager
+        .get_internal_metadata(alias)
+        .await?
+        .is_none());
+    Ok(())
+}
+
+// ---- volumes ----
+
+#[tokio::test]
+async fn volumes_belong_to_one_team() -> Result<()> {
+    let (_root, api) = test_api_without_template(VolumeLimits::default()).await?;
+    let client = Client::new(&api);
+    let key = team_key(&api, "alpha").await?;
+    let new_volume = || Some(json!({ "name": "data", "sizeMB": 1024 }));
+
+    let (status, volume) = client
+        .send(TEST_API_KEY, Method::POST, "/volumes", new_volume())
+        .await?;
+    assert_eq!(status, StatusCode::CREATED, "{volume}");
+    let volume_id = volume["volumeID"].as_str().unwrap().to_owned();
+    let volume_path = format!("/volumes/{volume_id}");
+    for method in [Method::GET, Method::DELETE] {
+        let (status, _) = client
+            .send(&key, method.clone(), &volume_path, None)
+            .await?;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{method}");
+    }
+    let (status, listed) = client.send(&key, Method::GET, "/volumes", None).await?;
+    assert_eq!((status, listed), (StatusCode::OK, json!([])));
+
+    // Volume names are unique within a team, not across teams.
+    let (status, theirs) = client
+        .send(&key, Method::POST, "/volumes", new_volume())
+        .await?;
+    assert_eq!(status, StatusCode::CREATED, "{theirs}");
+    let (status, _) = client
+        .send(TEST_API_KEY, Method::POST, "/volumes", new_volume())
+        .await?;
+    assert_eq!(status, StatusCode::CONFLICT);
+    let (status, ours) = client
+        .send(TEST_API_KEY, Method::GET, "/volumes/data", None)
+        .await?;
+    assert_eq!(
+        (status, &ours["volumeID"]),
+        (StatusCode::OK, &json!(volume_id))
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn fork_resolves_volumes_within_the_sandbox_team() -> Result<()> {
+    let (_root, api) = test_api_without_template(VolumeLimits::default()).await?;
+    let client = Client::new(&api);
+    let team = api
+        .meta()
+        .create_team(TeamSlug::parse("alpha")?, "alpha".into())
+        .await?;
+    let new_volume = || Some(json!({ "name": "data", "sizeMB": 1024 }));
+    let (status, volume) = client
+        .send(TEST_API_KEY, Method::POST, "/volumes", new_volume())
+        .await?;
+    assert_eq!(status, StatusCode::CREATED, "{volume}");
+    let volume_id = volume["volumeID"].as_str().unwrap().to_owned();
+
+    // Another team's volume is as good as missing to a fork, so no child
+    // volume is cloned from it.
+    let source = SandboxMetadata {
+        team_id: team.id,
+        volume_mounts: HashMap::from([("/mnt/data".to_owned(), volume_id)]),
+        ..Default::default()
+    };
+    let forked = prepare_volume_fork_specs(&api.volume_manager, &source, 1).await;
+    assert!(matches!(forked, Err(ApiError::NotFound(_))));
+    let (status, listed) = client
+        .send(TEST_API_KEY, Method::GET, "/volumes", None)
+        .await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(listed.as_array().unwrap().len(), 1);
     Ok(())
 }

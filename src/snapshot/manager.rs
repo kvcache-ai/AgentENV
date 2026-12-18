@@ -590,6 +590,17 @@ impl SnapshotManager {
             .context("look up snapshot placement")
     }
 
+    /// Looks up an internal template by ID or alias. Internal templates are
+    /// server-owned and never resolve through [`Self::get_metadata`].
+    pub(crate) async fn get_internal_metadata(
+        &self,
+        reference: &str,
+    ) -> anyhow::Result<Option<SnapshotEntry>> {
+        store::get_internal_snapshot_metadata(&self.meta, reference)
+            .await
+            .context("look up internal template")
+    }
+
     /// Deletes a snapshot by id or alias.
     ///
     /// Returns `Ok(())` on success. The operation is idempotent:
@@ -736,6 +747,27 @@ impl SnapshotManager {
         let Some(entry) = self.get_metadata(scope, id_or_alias).await? else {
             return Ok(None);
         };
+        self.load_runnable_entry(entry, id_or_alias, allow_local)
+            .await
+    }
+
+    /// Loads an internal template, which only the server launches, by ID or alias.
+    pub(crate) async fn load_runnable_internal(
+        &self,
+        id_or_alias: &str,
+    ) -> anyhow::Result<Option<SnapshotRecord<Arc<SnapshotHandle>>>> {
+        let Some(entry) = self.get_internal_metadata(id_or_alias).await? else {
+            return Ok(None);
+        };
+        self.load_runnable_entry(entry, id_or_alias, false).await
+    }
+
+    async fn load_runnable_entry(
+        &self,
+        entry: SnapshotEntry,
+        id_or_alias: &str,
+        allow_local: bool,
+    ) -> anyhow::Result<Option<SnapshotRecord<Arc<SnapshotHandle>>>> {
         match entry.placement {
             Some(SnapshotPlacement::Local) if !allow_local => {
                 Err(anyhow::Error::new(RepositoryError::InvalidRequest {
