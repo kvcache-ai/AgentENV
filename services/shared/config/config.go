@@ -48,6 +48,7 @@ type SchedulerDiscoveryKubernetesConfig struct {
 	Scheme                string `json:"scheme"`
 	IgnorePodSelector     string `json:"ignore_pod_selector"`
 	NoSchedulePodSelector string `json:"no_schedule_pod_selector"`
+	AffinityLabelSource   string `json:"affinity_label_source,omitempty"`
 }
 
 type SchedulerDiscoveryConfig struct {
@@ -496,7 +497,8 @@ func defaultConfig(service string) Config {
 			Discovery: SchedulerDiscoveryConfig{
 				Mode: "static",
 				Kubernetes: SchedulerDiscoveryKubernetesConfig{
-					Scheme: "http",
+					Scheme:              "http",
+					AffinityLabelSource: "pod",
 				},
 			},
 		},
@@ -644,6 +646,9 @@ func (c *Config) applyDefaults() {
 	if strings.TrimSpace(c.Scheduler.Discovery.Kubernetes.Scheme) == "" {
 		c.Scheduler.Discovery.Kubernetes.Scheme = "http"
 	}
+	if c.Scheduler.Discovery.Kubernetes.AffinityLabelSource == "" {
+		c.Scheduler.Discovery.Kubernetes.AffinityLabelSource = "pod"
+	}
 	if strings.TrimSpace(c.Gateway.MetricsListenAddr) == "" {
 		c.Gateway.MetricsListenAddr = ":9102"
 	}
@@ -742,6 +747,9 @@ func (c Config) validate(schedulerQueryOnly bool) error {
 			}
 			if strings.TrimSpace(kube.Scheme) == "" {
 				return errors.New("scheduler.discovery.kubernetes.scheme is required")
+			}
+			if kube.AffinityLabelSource != "pod" && kube.AffinityLabelSource != "node" {
+				return errors.New("scheduler.discovery.kubernetes.affinity_label_source must be one of pod, node")
 			}
 		default:
 			return errors.New("scheduler.discovery.mode must be one of static, kubernetes")
