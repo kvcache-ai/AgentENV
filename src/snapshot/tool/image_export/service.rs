@@ -66,11 +66,23 @@ impl SnapshotImageService {
     }
 
     async fn record(&self, reference: &str) -> RepositoryResult<crate::snapshot::SnapshotRecord> {
-        crate::snapshot::store::get_snapshot(&self.meta, self.repository.as_ref(), reference)
+        // Operators export any snapshot by ID; aliases resolve within the default team.
+        let entry = if crate::snapshot::SnapshotId::parse(reference).is_ok() {
+            crate::snapshot::store::get_snapshot_metadata_by_id(&self.meta, reference).await?
+        } else {
+            crate::snapshot::store::get_snapshot_metadata(
+                &self.meta,
+                crate::types::Scope::DEFAULT_TEAM,
+                reference,
+            )
             .await?
-            .ok_or_else(|| RepositoryError::SnapshotNotFound {
+        };
+        let Some(entry) = entry else {
+            return Err(RepositoryError::SnapshotNotFound {
                 lookup: reference.to_owned(),
-            })
+            });
+        };
+        crate::snapshot::store::assemble_record(self.repository.as_ref(), entry).await
     }
 
     pub async fn export_image(
@@ -453,7 +465,7 @@ mod tests {
             source_sandbox_metadata: None,
         };
         let lookup = uncommitted.id.to_string();
-        crate::snapshot::store::commit_local(&meta, uncommitted)
+        crate::snapshot::store::commit_local(&meta, crate::types::DEFAULT_TEAM_ID, uncommitted)
             .await
             .unwrap();
         let pins = crate::metadata::NodePins::ephemeral(meta.clone(), "test-export");

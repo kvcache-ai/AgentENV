@@ -1,7 +1,7 @@
 //! Durable snapshot storage over the SQL metadata directory (`MetaClient`),
 //! immutable artifact [`Repository`], and optional source-registry export.
 
-use agentenv_domain::{Scope, SnapshotListFilter, SnapshotPlacement, DEFAULT_TEAM_ID};
+use agentenv_domain::{Scope, SnapshotListFilter, SnapshotPlacement, TeamId};
 use agentenv_metadata::{MetaClient, MetaError, SnapshotEntry};
 use futures::{stream, StreamExt, TryStreamExt};
 use tracing::{debug, info, warn};
@@ -110,6 +110,7 @@ pub(crate) async fn assemble_record(
 
 async fn prepare_distributed(
     meta: &MetaClient,
+    owner: TeamId,
     id: &SnapshotId,
     alias: Option<&SnapshotAlias>,
     promoting: Option<&SnapshotEntry>,
@@ -137,7 +138,7 @@ async fn prepare_distributed(
     if let Some(alias) = alias.filter(|_| !alias_unchanged) {
         if let Some(entry) = meta
             .list_snapshots(
-                Scope::DEFAULT_TEAM,
+                Scope::of_owner(owner),
                 SnapshotListFilter {
                     alias: Some(alias.to_string()),
                     limit: Some(1),
@@ -161,6 +162,7 @@ async fn prepare_distributed(
 
 pub(crate) async fn commit_local(
     meta: &MetaClient,
+    owner: TeamId,
     record: SnapshotRecord,
 ) -> RepositoryResult<SnapshotRecord> {
     if record.snapshot_type != SnapshotPlacement::Local {
@@ -172,7 +174,7 @@ pub(crate) async fn commit_local(
         .validate()
         .map_err(|reason| RepositoryError::InvalidRequest { reason })?;
     let entry = meta
-        .register_snapshot(DEFAULT_TEAM_ID, record.clone(), Vec::new())
+        .register_snapshot(owner, record.clone(), Vec::new())
         .await
         .map_err(map_meta_error)?;
     entry
@@ -183,6 +185,7 @@ pub(crate) async fn commit_local(
 async fn commit_distributed(
     meta: &MetaClient,
     repository: &dyn Repository,
+    owner: TeamId,
     record: SnapshotRecord,
     uploads: &[PreparedLayerUpload],
     promoting: bool,
@@ -204,14 +207,13 @@ async fn commit_distributed(
             async move {
                 if promoting {
                     let id = record.id.clone();
-                    meta.promote_snapshot(Scope::DEFAULT_TEAM, record, restored)
+                    meta.promote_snapshot(Scope::of_owner(owner), record, restored)
                         .await?
                         .ok_or_else(|| MetaError::Unavailable {
                             reason: format!("snapshot '{id}' is not found for promotion"),
                         })
                 } else {
-                    meta.register_snapshot(DEFAULT_TEAM_ID, record, restored)
-                        .await
+                    meta.register_snapshot(owner, record, restored).await
                 }
             }
         },
@@ -225,9 +227,10 @@ async fn commit_distributed(
 pub(crate) async fn get_snapshot(
     meta: &MetaClient,
     repository: &dyn Repository,
+    scope: Scope,
     id_or_alias: &str,
 ) -> RepositoryResult<Option<SnapshotRecord>> {
-    match get_snapshot_metadata(meta, id_or_alias).await? {
+    match get_snapshot_metadata(meta, scope, id_or_alias).await? {
         Some(entry) => assemble_record(repository, entry).await.map(Some),
         None => Ok(None),
     }
@@ -235,10 +238,23 @@ pub(crate) async fn get_snapshot(
 
 pub(crate) async fn get_snapshot_metadata(
     meta: &MetaClient,
+    scope: Scope,
     reference: &str,
 ) -> RepositoryResult<Option<SnapshotEntry>> {
     Ok(meta
-        .get_snapshot(Scope::DEFAULT_TEAM, reference.to_string())
+        .get_snapshot(scope, reference.to_string())
+        .await
+        .map_err(map_meta_error)?
+        .filter(SnapshotEntry::is_visible))
+}
+
+/// Reads a snapshot of any team by ID, for server paths that already hold the ID.
+pub(crate) async fn get_snapshot_metadata_by_id(
+    meta: &MetaClient,
+    id: &str,
+) -> RepositoryResult<Option<SnapshotEntry>> {
+    Ok(meta
+        .get_snapshot_by_id(id.to_string())
         .await
         .map_err(map_meta_error)?
         .filter(SnapshotEntry::is_visible))
@@ -246,9 +262,10 @@ pub(crate) async fn get_snapshot_metadata(
 
 pub(crate) async fn list_snapshot_metadata(
     meta: &MetaClient,
+    scope: Scope,
     filter: SnapshotListFilter,
 ) -> RepositoryResult<Vec<SnapshotEntry>> {
-    meta.list_snapshots(Scope::DEFAULT_TEAM, filter)
+    meta.list_snapshots(scope, filter)
         .await
         .map_err(map_meta_error)
 }
@@ -267,9 +284,10 @@ pub(crate) async fn assemble_records(
 pub(crate) async fn list_snapshots(
     meta: &MetaClient,
     repository: &dyn Repository,
+    scope: Scope,
     filter: SnapshotListFilter,
 ) -> RepositoryResult<Vec<SnapshotRecord>> {
-    let sql = list_snapshot_metadata(meta, filter).await?;
+    let sql = list_snapshot_metadata(meta, scope, filter).await?;
     assemble_records(repository, sql).await
 }
 
@@ -279,6 +297,7 @@ pub(crate) async fn publish_snapshot(
     meta: &MetaClient,
     repository: &dyn Repository,
     regctl: &Regctl,
+    owner: TeamId,
     id: SnapshotId,
     alias: Option<SnapshotAlias>,
     mut config: SnapshotConfig,
@@ -299,7 +318,7 @@ pub(crate) async fn publish_snapshot(
             reason: "snapshot rootfs has no layers".into(),
         });
     }
-    prepare_distributed(meta, &id, alias.as_ref(), promoting).await?;
+    prepare_distributed(meta, owner, &id, alias.as_ref(), promoting).await?;
 
     let chains = [&mut manifest.rootfs.layers, &mut manifest.memory.layers]
         .into_iter()
@@ -353,9 +372,15 @@ pub(crate) async fn publish_snapshot(
             .map_err(|reason| RepositoryError::InvalidRequest { reason })?;
         write_content(repository, &record).await?;
         sql_attempted = true;
-        let record =
-            commit_distributed(meta, repository, record, &local_layers, promoting.is_some())
-                .await?;
+        let record = commit_distributed(
+            meta,
+            repository,
+            owner,
+            record,
+            &local_layers,
+            promoting.is_some(),
+        )
+        .await?;
         Ok::<_, RepositoryError>((record, local_layers))
     }
     .await;
@@ -778,7 +803,13 @@ mod tests {
             ..SnapshotConfig::mock()
         };
         let local_record = tcp_node_a
-            .publish_snapshot(local_snap, SnapshotPlacement::Local, None, local_config)
+            .publish_snapshot(
+                agentenv_domain::DEFAULT_TEAM_ID,
+                local_snap,
+                SnapshotPlacement::Local,
+                None,
+                local_config,
+            )
             .await?;
         assert_eq!(local_record.snapshot_type, SnapshotPlacement::Local);
         assert!(!root
@@ -787,23 +818,32 @@ mod tests {
             .join(local_id.to_string())
             .exists());
         assert!(tcp_node_a
-            .load_runnable(local_id.to_string())
+            .load_runnable(Scope::DEFAULT_TEAM, local_id.to_string())
             .await?
             .is_some());
-        assert!(node_b.load_runnable(local_id.to_string()).await.is_err());
+        assert!(node_b
+            .load_runnable(Scope::DEFAULT_TEAM, local_id.to_string())
+            .await
+            .is_err());
 
         drop_promote.store(true, Ordering::SeqCst);
-        assert!(tcp_node_a.promote(&local_id.to_string()).await.is_err());
+        assert!(tcp_node_a
+            .promote(Scope::DEFAULT_TEAM, &local_id.to_string())
+            .await
+            .is_err());
         let snapshot_dir = root
             .path()
             .join("repository/snapshots")
             .join(local_id.to_string());
         assert!(snapshot_dir.join(SnapshotFile::VmState.name()).is_file());
 
-        let promoted = node_a.promote(&local_id.to_string()).await?.unwrap();
+        let promoted = node_a
+            .promote(Scope::DEFAULT_TEAM, &local_id.to_string())
+            .await?
+            .unwrap();
         assert_eq!(promoted.placement, Some(SnapshotPlacement::Distributed));
         assert!(node_b
-            .load_runnable(local_id.to_string())
+            .load_runnable(Scope::DEFAULT_TEAM, local_id.to_string())
             .await?
             .unwrap()
             .manifest
@@ -836,19 +876,24 @@ mod tests {
         };
         node_a
             .publish_snapshot(
+                agentenv_domain::DEFAULT_TEAM_ID,
                 dist_capture,
                 SnapshotPlacement::Distributed,
                 Some(alias.clone()),
                 dist_config.clone(),
             )
             .await?;
-        let resolved_dist = node_b.load_runnable(alias.as_ref()).await?.unwrap();
+        let resolved_dist = node_b
+            .load_runnable(Scope::DEFAULT_TEAM, alias.as_ref())
+            .await?
+            .unwrap();
         assert!(resolved_dist.config.source == dist_config.source);
 
         let conflict_id = SnapshotId::generate();
         assert!(matches!(
             node_a
                 .publish_snapshot(
+                    agentenv_domain::DEFAULT_TEAM_ID,
                     built_capture(root.path(), conflict_id.clone()),
                     SnapshotPlacement::Distributed,
                     Some(alias.clone()),
@@ -879,6 +924,7 @@ mod tests {
                 node_a.meta(),
                 node_a.repository().as_ref(),
                 &Regctl::new("regctl"),
+                agentenv_domain::DEFAULT_TEAM_ID,
                 SnapshotId::generate(),
                 None,
                 SnapshotConfig::mock(),
@@ -890,8 +936,11 @@ mod tests {
             Err(RepositoryError::InvalidRequest { .. })
         ));
 
-        node_b.delete(alias.as_ref()).await?;
-        assert!(node_a.get(alias.as_ref()).await?.is_none());
+        node_b.delete(Scope::DEFAULT_TEAM, alias.as_ref()).await?;
+        assert!(node_a
+            .get(Scope::DEFAULT_TEAM, alias.as_ref())
+            .await?
+            .is_none());
 
         let _ = stop.send(());
         serving.await??;
@@ -909,6 +958,7 @@ mod tests {
         let parent_id = SnapshotId::generate();
         let mut parent = manager
             .publish_snapshot(
+                agentenv_domain::DEFAULT_TEAM_ID,
                 built_capture(root.path(), parent_id.clone()),
                 SnapshotPlacement::Distributed,
                 None,
@@ -937,12 +987,16 @@ mod tests {
         manifest.rootfs_layers.insert(0, external);
         write_content(repo.as_ref(), &parent).await?;
 
-        let runnable = manager.load_runnable(parent_id.to_string()).await?.unwrap();
+        let runnable = manager
+            .load_runnable(Scope::DEFAULT_TEAM, parent_id.to_string())
+            .await?
+            .unwrap();
         let child_id = SnapshotId::generate();
         publish_snapshot(
             manager.meta(),
             repo.as_ref(),
             &Regctl::new(install_fake_regctl(root.path())),
+            agentenv_domain::DEFAULT_TEAM_ID,
             child_id.clone(),
             None,
             runnable.config,
@@ -1025,7 +1079,15 @@ mod tests {
             now_unix_ms(),
         );
         write_content(repo.as_ref(), &first_record).await?;
-        let first = commit_distributed(&meta, repo.as_ref(), first_record, &[], false).await?;
+        let first = commit_distributed(
+            &meta,
+            repo.as_ref(),
+            agentenv_domain::DEFAULT_TEAM_ID,
+            first_record,
+            &[],
+            false,
+        )
+        .await?;
         meta.retire_snapshot(Scope::DEFAULT_TEAM, first.id)
             .await
             .unwrap();
@@ -1042,11 +1104,24 @@ mod tests {
             now_unix_ms(),
         );
         write_content(repo.as_ref(), &next_record).await?;
-        commit_distributed(&meta, repo.as_ref(), next_record, &[prepared], false).await?;
+        commit_distributed(
+            &meta,
+            repo.as_ref(),
+            agentenv_domain::DEFAULT_TEAM_ID,
+            next_record,
+            &[prepared],
+            false,
+        )
+        .await?;
         assert_eq!(repo.read_blob(&key).await?, bytes);
-        assert!(get_snapshot(&meta, repo.as_ref(), &next_id.to_string())
-            .await?
-            .is_some());
+        assert!(get_snapshot(
+            &meta,
+            repo.as_ref(),
+            Scope::DEFAULT_TEAM,
+            &next_id.to_string()
+        )
+        .await?
+        .is_some());
         server.close().await;
         Ok(())
     }

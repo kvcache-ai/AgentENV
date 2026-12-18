@@ -9,6 +9,8 @@ mod sandbox;
 mod snapshots;
 pub(crate) mod template;
 mod template_helpers;
+#[cfg(test)]
+mod tenancy_tests;
 mod volumes;
 
 use std::sync::Arc;
@@ -26,7 +28,7 @@ use crate::repository::RepositoryError;
 use crate::snapshot::SnapshotManager;
 use crate::template::TemplateBuilder;
 use crate::volume::VolumeManager;
-use agentenv_domain::TeamRef;
+use agentenv_domain::{Scope, TeamRef};
 use agentenv_http_server::apis;
 use agentenv_http_server::models;
 use uuid::Uuid;
@@ -47,6 +49,11 @@ pub struct Claims {
 }
 
 impl Claims {
+    /// Catalog visibility of the team the request acts as.
+    pub(crate) fn scope(&self) -> Scope {
+        self.team.scope()
+    }
+
     /// Claims of a request authenticated with the admin key.
     #[cfg(test)]
     pub(crate) fn admin() -> Self {

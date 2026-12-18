@@ -271,6 +271,7 @@ async fn sandboxes_survive_random_ublk_daemon_crashes() -> Result<()> {
     let template = builder
         .build_and_publish(
             &snapshot_manager,
+            agentenv::types::DEFAULT_TEAM_ID,
             common::default_rootfs_template_build_spec()
                 .alias(format!("ublk-crash-{}", Uuid::now_v7()))
                 .resources(1, 256),

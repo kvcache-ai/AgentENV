@@ -10,18 +10,25 @@ use agentenv_http_server::models;
 
 use crate::repository::RepositoryError;
 use crate::snapshot::{
-    SnapshotEntry, SnapshotId, SnapshotListCursor, SnapshotListFilter, SnapshotManager,
-    SnapshotPlacement, SnapshotSourceKind,
+    SnapshotAlias, SnapshotEntry, SnapshotId, SnapshotListCursor, SnapshotListFilter,
+    SnapshotManager, SnapshotPlacement, SnapshotSourceKind,
 };
+use crate::types::Scope;
 
 use super::error::ApiError;
 use super::pagination::{Paginated, PaginationCursor};
 use super::ApiImpl;
 
+/// E2B-style `namespace/alias` name of a snapshot alias.
+pub(super) fn namespaced_name(entry: &SnapshotEntry, alias: &SnapshotAlias) -> String {
+    format!("{}/{alias}", entry.team.slug)
+}
+
 pub(super) fn snapshot_info_from_entry(entry: SnapshotEntry) -> models::SnapshotInfo {
     let names = entry
         .alias
-        .map(|alias| vec![alias.to_string()])
+        .as_ref()
+        .map(|alias| vec![namespaced_name(&entry, alias)])
         .unwrap_or_default();
     models::SnapshotInfo {
         snapshot_id: entry.id.to_string(),
@@ -77,6 +84,7 @@ pub(super) fn parse_descending_snapshot_cursor(
 
 pub(super) async fn paginate_snapshot_metadata(
     manager: &SnapshotManager,
+    scope: Scope,
     mut filter: SnapshotListFilter,
     cursor: Option<SnapshotListCursor>,
     limit: Option<u32>,
@@ -89,7 +97,7 @@ pub(super) async fn paginate_snapshot_metadata(
     }
     filter.cursor = cursor;
     filter.limit = limit.and_then(|value| value.checked_add(1));
-    let items = manager.list_metadata(filter).await?;
+    let items = manager.list_metadata(scope, filter).await?;
     Ok(snapshot_page(items, limit, |entry| {
         (entry.created_at_unix_ms, &entry.id)
     }))
@@ -123,7 +131,7 @@ impl Snapshots<()> for ApiImpl {
         _method: &Method,
         _host: &Host,
         _cookies: &CookieJar,
-        _claims: &Self::Claims,
+        claims: &Self::Claims,
         query_params: &models::SnapshotsGetQueryParams,
     ) -> Result<SnapshotsGetResponse, ()> {
         let cursor = match parse_descending_snapshot_cursor(query_params.next_token.as_deref()) {
@@ -143,7 +151,21 @@ impl Snapshots<()> for ApiImpl {
             error => SnapshotsGetResponse::Status500_ServerError(error.into_server_error_model()),
         };
 
-        let snapshot_name_filter = query_params.name.as_deref().map(|value| {
+        // Names are returned as `team-slug/alias`; another team's namespace
+        // matches nothing.
+        let name = query_params.name.as_deref();
+        let namespace = name
+            .and_then(|value| value.rsplit_once('/'))
+            .map(|(slug, _)| slug);
+        if namespace.is_some_and(|slug| claims.team.slug.as_ref() != slug) {
+            return Ok(
+                SnapshotsGetResponse::Status200_SuccessfullyReturnedSnapshots {
+                    body: Vec::new(),
+                    x_next_token: None,
+                },
+            );
+        }
+        let snapshot_name_filter = name.map(|value| {
             let unqualified = value.rsplit_once('/').map_or(value, |(_, name)| name);
             unqualified
                 .split_once(':')
@@ -152,6 +174,7 @@ impl Snapshots<()> for ApiImpl {
         });
         let page = match paginate_snapshot_metadata(
             &self.snapshot_manager,
+            claims.scope(),
             SnapshotListFilter::sandbox_snapshots(
                 query_params.sandbox_id.clone(),
                 snapshot_name_filter,
@@ -182,7 +205,7 @@ impl Snapshots<()> for ApiImpl {
         _method: &Method,
         _host: &Host,
         _cookies: &CookieJar,
-        _claims: &Self::Claims,
+        claims: &Self::Claims,
         path_params: &models::SnapshotsSnapshotIdDeletePathParams,
         // The type hint only guides upstream request routing; the API
         // semantics do not depend on it.
@@ -202,10 +225,15 @@ impl Snapshots<()> for ApiImpl {
         };
         let entry = match self
             .snapshot_manager
-            .get_metadata(&path_params.snapshot_id)
+            .get_metadata(claims.scope(), &path_params.snapshot_id)
             .await
         {
-            Ok(Some(entry)) if entry.source_kind == SnapshotSourceKind::Sandbox => entry,
+            Ok(Some(entry))
+                if entry.source_kind == SnapshotSourceKind::Sandbox
+                    && entry.team.id == claims.team.id =>
+            {
+                entry
+            }
             Ok(_) => {
                 return Ok(SnapshotsSnapshotIdDeleteResponse::Status404_NotFound(
                     ApiError::not_found(format!(
@@ -218,7 +246,11 @@ impl Snapshots<()> for ApiImpl {
             Err(err) => return Ok(server_error(&err)),
         };
 
-        match self.snapshot_manager.delete_id(entry.id).await {
+        match self
+            .snapshot_manager
+            .delete_id(claims.scope(), entry.id)
+            .await
+        {
             Ok(()) => {
                 Ok(SnapshotsSnapshotIdDeleteResponse::Status204_TheSnapshotWasDeletedSuccessfully)
             }
@@ -231,12 +263,12 @@ impl Snapshots<()> for ApiImpl {
         _method: &Method,
         _host: &Host,
         _cookies: &CookieJar,
-        _claims: &Self::Claims,
+        claims: &Self::Claims,
         path_params: &models::SnapshotsSnapshotIdGetPathParams,
     ) -> Result<SnapshotsSnapshotIdGetResponse, ()> {
         match self
             .snapshot_manager
-            .get_metadata(&path_params.snapshot_id)
+            .get_metadata(claims.scope(), &path_params.snapshot_id)
             .await
         {
             // Scope this endpoint to sandbox-sourced snapshots so it stays
@@ -271,12 +303,12 @@ impl Snapshots<()> for ApiImpl {
         _method: &Method,
         _host: &Host,
         _cookies: &CookieJar,
-        _claims: &Self::Claims,
+        claims: &Self::Claims,
         path_params: &models::SnapshotsSnapshotIdPromotePostPathParams,
     ) -> Result<SnapshotsSnapshotIdPromotePostResponse, ()> {
         match self
             .snapshot_manager
-            .promote(&path_params.snapshot_id)
+            .promote(claims.scope(), &path_params.snapshot_id)
             .await
         {
             Ok(Some(entry)) => Ok(
@@ -343,7 +375,7 @@ mod tests {
         let info = snapshot_info_from_entry(entry);
 
         assert_eq!(info.snapshot_id, id.to_string());
-        assert_eq!(info.names, vec!["checkpoint".to_string()]);
+        assert_eq!(info.names, vec!["admin/checkpoint".to_string()]);
         assert_eq!(info.snapshot_type, Some(models::SnapshotType::Distributed));
         let serialized = serde_json::to_value(&info).expect("serialize SnapshotInfo");
         assert!(serialized.get("imageRef").is_none());

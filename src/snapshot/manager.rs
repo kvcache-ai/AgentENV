@@ -1,7 +1,7 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use agentenv_domain::{Scope, TeamRef};
+use agentenv_domain::{Scope, TeamId, TeamRef};
 use agentenv_metadata::{MetaClient, SnapshotEntry};
 use anyhow::Context;
 use dashmap::DashMap;
@@ -185,9 +185,10 @@ impl SnapshotManager {
 
     async fn resolve_snapshot_id(
         &self,
+        scope: Scope,
         reference: &str,
     ) -> crate::repository::RepositoryResult<Option<SnapshotId>> {
-        Ok(store::get_snapshot_metadata(&self.meta, reference)
+        Ok(store::get_snapshot_metadata(&self.meta, scope, reference)
             .await?
             .map(|entry| entry.id))
     }
@@ -198,18 +199,21 @@ impl SnapshotManager {
     #[tracing::instrument(skip(self, alias, config, manifest, recording), fields(snapshot_id = %id))]
     pub async fn publish(
         &self,
+        owner: TeamId,
         id: SnapshotId,
         alias: Option<SnapshotAlias>,
         config: SnapshotConfig,
         manifest: SnapshotRuntimeManifest,
         recording: Option<crate::snapshot::StartupRecording>,
     ) -> crate::repository::RepositoryResult<SnapshotRecord> {
-        self.publish_with_promotion(id, alias, config, manifest, recording, None)
+        self.publish_with_promotion(owner, id, alias, config, manifest, recording, None)
             .await
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn publish_with_promotion(
         &self,
+        owner: TeamId,
         id: SnapshotId,
         alias: Option<SnapshotAlias>,
         config: SnapshotConfig,
@@ -221,6 +225,7 @@ impl SnapshotManager {
             &self.meta,
             self.repository.as_ref(),
             &self.regctl,
+            owner,
             id,
             alias,
             config,
@@ -239,6 +244,7 @@ impl SnapshotManager {
     #[tracing::instrument(skip(self, snapshot, alias, config), fields(snapshot_id = %snapshot.id()))]
     pub async fn publish_snapshot(
         &self,
+        owner: TeamId,
         snapshot: Arc<SnapshotHandle>,
         placement: SnapshotPlacement,
         alias: Option<SnapshotAlias>,
@@ -247,11 +253,12 @@ impl SnapshotManager {
         let manager = self.clone();
         tokio::spawn(async move {
             if placement == SnapshotPlacement::Local {
-                return manager.publish_local(snapshot, alias, config).await;
+                return manager.publish_local(owner, snapshot, alias, config).await;
             }
             let recording = snapshot.take_startup_recording();
             manager
                 .publish(
+                    owner,
                     snapshot.id().clone(),
                     alias,
                     config,
@@ -266,6 +273,7 @@ impl SnapshotManager {
 
     async fn publish_local(
         &self,
+        owner: TeamId,
         snapshot: Arc<SnapshotHandle>,
         alias: Option<SnapshotAlias>,
         config: SnapshotConfig,
@@ -302,12 +310,12 @@ impl SnapshotManager {
                 })
             }
         }
-        match store::commit_local(&self.meta, record).await {
+        match store::commit_local(&self.meta, owner, record).await {
             Ok(record) => Ok(record),
             Err(error) => {
                 // A failed response may follow a successful catalog write.
                 if matches!(
-                    store::get_snapshot_metadata(&self.meta, &id.to_string()).await,
+                    store::get_snapshot_metadata_by_id(&self.meta, &id.to_string()).await,
                     Ok(None)
                 ) {
                     self.local_snapshots.remove(&id);
@@ -323,9 +331,10 @@ impl SnapshotManager {
     /// foreign-owner Local snapshot is never substituted from node-local state.
     pub async fn promote(
         &self,
+        scope: Scope,
         id_or_alias: &str,
     ) -> crate::repository::RepositoryResult<Option<SnapshotEntry>> {
-        let Some(snapshot_id) = self.resolve_snapshot_id(id_or_alias).await? else {
+        let Some(snapshot_id) = self.resolve_snapshot_id(scope, id_or_alias).await? else {
             return Ok(None);
         };
         let manager = self.clone();
@@ -339,7 +348,7 @@ impl SnapshotManager {
         snapshot_id: SnapshotId,
     ) -> crate::repository::RepositoryResult<Option<SnapshotEntry>> {
         let _mutation_guard = self.lock_snapshot_mutation(snapshot_id.clone()).await;
-        let Some(entry) = store::get_snapshot_metadata(&self.meta, &snapshot_id.to_string())
+        let Some(entry) = store::get_snapshot_metadata_by_id(&self.meta, &snapshot_id.to_string())
             .await?
             .filter(|entry| entry.id == snapshot_id)
         else {
@@ -358,6 +367,7 @@ impl SnapshotManager {
         let recording = local.handle.take_startup_recording();
         let promoted = self
             .publish_with_promotion(
+                entry.team.id,
                 local.handle.id().clone(),
                 entry.alias.clone(),
                 local.config,
@@ -522,21 +532,31 @@ impl SnapshotManager {
     /// Loads a committed snapshot record by id or alias.
     pub async fn get(
         &self,
+        scope: Scope,
         id_or_alias: impl AsRef<str>,
     ) -> anyhow::Result<Option<SnapshotRecord>> {
-        store::get_snapshot(&self.meta, self.repository.as_ref(), id_or_alias.as_ref())
-            .await
-            .with_context(|| {
-                format!(
-                    "load committed snapshot '{}' through repository",
-                    id_or_alias.as_ref()
-                )
-            })
+        store::get_snapshot(
+            &self.meta,
+            self.repository.as_ref(),
+            scope,
+            id_or_alias.as_ref(),
+        )
+        .await
+        .with_context(|| {
+            format!(
+                "load committed snapshot '{}' through repository",
+                id_or_alias.as_ref()
+            )
+        })
     }
 
     /// Lists snapshot records that match the given filter.
-    pub async fn list(&self, filter: SnapshotListFilter) -> anyhow::Result<Vec<SnapshotRecord>> {
-        store::list_snapshots(&self.meta, self.repository.as_ref(), filter)
+    pub async fn list(
+        &self,
+        scope: Scope,
+        filter: SnapshotListFilter,
+    ) -> anyhow::Result<Vec<SnapshotRecord>> {
+        store::list_snapshots(&self.meta, self.repository.as_ref(), scope, filter)
             .await
             .context("list committed snapshots through repository")
     }
@@ -552,18 +572,20 @@ impl SnapshotManager {
 
     pub(crate) async fn list_metadata(
         &self,
+        scope: Scope,
         filter: SnapshotListFilter,
     ) -> anyhow::Result<Vec<SnapshotEntry>> {
-        store::list_snapshot_metadata(&self.meta, filter)
+        store::list_snapshot_metadata(&self.meta, scope, filter)
             .await
             .context("list snapshot directory")
     }
 
     pub(crate) async fn get_metadata(
         &self,
+        scope: Scope,
         reference: &str,
     ) -> anyhow::Result<Option<SnapshotEntry>> {
-        store::get_snapshot_metadata(&self.meta, reference)
+        store::get_snapshot_metadata(&self.meta, scope, reference)
             .await
             .context("look up snapshot placement")
     }
@@ -572,20 +594,24 @@ impl SnapshotManager {
     ///
     /// Returns `Ok(())` on success. The operation is idempotent:
     /// if the snapshot does not exist, it is still considered success.
-    pub async fn delete(&self, id_or_alias: impl AsRef<str>) -> anyhow::Result<()> {
-        let Some(id) = self.resolve_snapshot_id(id_or_alias.as_ref()).await? else {
+    pub async fn delete(&self, scope: Scope, id_or_alias: impl AsRef<str>) -> anyhow::Result<()> {
+        let Some(id) = self
+            .resolve_snapshot_id(scope, id_or_alias.as_ref())
+            .await?
+        else {
             return Ok(());
         };
-        self.delete_id(id).await
+        self.delete_id(scope, id).await
     }
 
-    pub(crate) async fn delete_id(&self, id: SnapshotId) -> anyhow::Result<()> {
+    /// Retires `id` if `scope` owns it; another team's snapshot is left untouched.
+    pub(crate) async fn delete_id(&self, scope: Scope, id: SnapshotId) -> anyhow::Result<()> {
         let manager = self.clone();
         tokio::spawn(async move {
             let _mutation_guard = manager.lock_snapshot_mutation(id.clone()).await;
             manager
                 .meta
-                .retire_snapshot(Scope::DEFAULT_TEAM, id.clone())
+                .retire_snapshot(scope, id.clone())
                 .await
                 .map_err(crate::metadata::map_meta_error)?;
             manager.local_snapshots.remove(&id);
@@ -595,13 +621,18 @@ impl SnapshotManager {
         .context("finish snapshot deletion")?
     }
 
-    /// Resolves an alias to its committed snapshot id.
-    pub async fn resolve_committed_alias(&self, alias: &str) -> anyhow::Result<Option<SnapshotId>> {
+    /// Resolves an alias to its committed snapshot.
+    pub async fn resolve_committed_alias(
+        &self,
+        scope: Scope,
+        alias: &str,
+    ) -> anyhow::Result<Option<SnapshotEntry>> {
         SnapshotAlias::parse(alias).map_err(|error| RepositoryError::InvalidRequest {
             reason: error.to_string(),
         })?;
         store::list_snapshot_metadata(
             &self.meta,
+            scope,
             SnapshotListFilter {
                 alias: Some(alias.to_owned()),
                 limit: Some(1),
@@ -609,7 +640,7 @@ impl SnapshotManager {
             },
         )
         .await
-        .map(|entries| entries.into_iter().next().map(|entry| entry.id))
+        .map(|entries| entries.into_iter().next())
         .with_context(|| format!("resolve committed snapshot alias '{alias}' through repository"))
     }
 
@@ -674,9 +705,10 @@ impl SnapshotManager {
     )]
     pub async fn load_runnable(
         &self,
+        scope: Scope,
         id_or_alias: impl AsRef<str>,
     ) -> anyhow::Result<Option<SnapshotRecord<Arc<SnapshotHandle>>>> {
-        self.load_runnable_with_policy(id_or_alias.as_ref(), true)
+        self.load_runnable_with_policy(scope, id_or_alias.as_ref(), true)
             .await
     }
 
@@ -688,18 +720,20 @@ impl SnapshotManager {
     )]
     pub async fn load_runnable_distributed(
         &self,
+        scope: Scope,
         id_or_alias: impl AsRef<str>,
     ) -> anyhow::Result<Option<SnapshotRecord<Arc<SnapshotHandle>>>> {
-        self.load_runnable_with_policy(id_or_alias.as_ref(), false)
+        self.load_runnable_with_policy(scope, id_or_alias.as_ref(), false)
             .await
     }
 
     async fn load_runnable_with_policy(
         &self,
+        scope: Scope,
         id_or_alias: &str,
         allow_local: bool,
     ) -> anyhow::Result<Option<SnapshotRecord<Arc<SnapshotHandle>>>> {
-        let Some(entry) = self.get_metadata(id_or_alias).await? else {
+        let Some(entry) = self.get_metadata(scope, id_or_alias).await? else {
             return Ok(None);
         };
         match entry.placement {
@@ -849,8 +883,13 @@ mod tests {
         let capture_root = root.path().join("private-capture");
         let (config, capture) = local_capture(&capture_root);
         let handle = Arc::downgrade(&capture);
-        let publish =
-            manager.publish_snapshot(capture, SnapshotPlacement::Distributed, None, config);
+        let publish = manager.publish_snapshot(
+            agentenv_domain::DEFAULT_TEAM_ID,
+            capture,
+            SnapshotPlacement::Distributed,
+            None,
+            config,
+        );
         tokio::pin!(publish);
         tokio::select! {
             result = &mut publish => panic!("publication ended before writing the record: {result:?}"),
@@ -946,7 +985,13 @@ mod tests {
         let publishing = manager.clone();
         let caller = tokio::spawn(async move {
             publishing
-                .publish_snapshot(capture, SnapshotPlacement::Local, None, config)
+                .publish_snapshot(
+                    agentenv_domain::DEFAULT_TEAM_ID,
+                    capture,
+                    SnapshotPlacement::Local,
+                    None,
+                    config,
+                )
                 .await
         });
         entered.notified().await;
@@ -975,13 +1020,16 @@ mod tests {
             .join("repository/snapshots")
             .join(id.to_string())
             .exists());
-        let runnable = manager.load_runnable(id.to_string()).await?.unwrap();
+        let runnable = manager
+            .load_runnable(Scope::DEFAULT_TEAM, id.to_string())
+            .await?
+            .unwrap();
         assert!(runnable
             .manifest
             .runtime_manifest()
             .vm_state_path
             .starts_with(&capture_root));
-        manager.delete(id.to_string()).await?;
+        manager.delete(Scope::DEFAULT_TEAM, id.to_string()).await?;
         assert!(capture_root.exists());
         drop(runnable);
         tokio::time::timeout(std::time::Duration::from_secs(5), async {
@@ -1003,6 +1051,7 @@ mod tests {
             write_mock_built_artifacts(workspace.path()).expect("mock artifacts should write");
         manager
             .publish(
+                agentenv_domain::DEFAULT_TEAM_ID,
                 snapshot_id,
                 Some(SnapshotAlias::parse(alias).expect("alias should parse")),
                 SnapshotConfig::mock(),
@@ -1058,6 +1107,7 @@ mod tests {
         let (recording, release, dropped) = pending_recording();
         assert!(manager
             .publish(
+                agentenv_domain::DEFAULT_TEAM_ID,
                 SnapshotId::generate(),
                 None,
                 SnapshotConfig::mock(),
@@ -1079,6 +1129,7 @@ mod tests {
         let (_, _, manifest) = write_mock_built_artifacts(tempdir.path()).unwrap();
         let (recording, release, dropped) = pending_recording();
         let publish = manager.publish(
+            agentenv_domain::DEFAULT_TEAM_ID,
             SnapshotId::generate(),
             None,
             SnapshotConfig::mock(),
@@ -1100,11 +1151,14 @@ mod tests {
         let (server, manager) = test_manager(root.path()).await;
         let id = SnapshotId::generate();
         seed_built_snapshot(&manager, id.clone(), "retained").await;
-        let reader = manager.load_runnable("retained").await?.unwrap();
+        let reader = manager
+            .load_runnable(Scope::DEFAULT_TEAM, "retained")
+            .await?
+            .unwrap();
         let vm_state = reader.manifest.runtime_manifest().vm_state_path.clone();
         let expected = std::fs::read(&vm_state)?;
 
-        manager.delete("retained").await?;
+        manager.delete(Scope::DEFAULT_TEAM, "retained").await?;
         let report = server.collect_garbage(64).await?;
         assert_eq!(report.reaped_snapshots, 1);
 
@@ -1142,28 +1196,46 @@ mod tests {
             source_sandbox_metadata: Some(source_metadata.clone()),
         };
         let local = manager
-            .publish_snapshot(capture, SnapshotPlacement::Local, None, config)
+            .publish_snapshot(
+                agentenv_domain::DEFAULT_TEAM_ID,
+                capture,
+                SnapshotPlacement::Local,
+                None,
+                config,
+            )
             .await?;
         let reference = local.id.to_string();
-        let reader = manager.load_runnable(&reference).await?.unwrap();
+        let reader = manager
+            .load_runnable(Scope::DEFAULT_TEAM, &reference)
+            .await?
+            .unwrap();
         let config = &reader.manifest.runtime_manifest().memory.image_config_path;
         let original = std::fs::read(config)?;
         assert!(!root.path().join("repository").exists());
         let blocked = root.path().join("repository/managed-layers");
         std::fs::create_dir_all(blocked.parent().unwrap())?;
         std::fs::write(&blocked, b"blocked")?;
-        assert!(manager.promote(&reference).await.is_err());
+        assert!(manager
+            .promote(Scope::DEFAULT_TEAM, &reference)
+            .await
+            .is_err());
         assert_eq!(
-            manager.get_metadata(&reference).await?.unwrap().placement,
+            manager
+                .get_metadata(Scope::DEFAULT_TEAM, &reference)
+                .await?
+                .unwrap()
+                .placement,
             Some(SnapshotPlacement::Local)
         );
         std::fs::remove_file(blocked)?;
 
-        let (first, repeated) =
-            tokio::join!(manager.promote(&reference), manager.promote(&reference));
+        let (first, repeated) = tokio::join!(
+            manager.promote(Scope::DEFAULT_TEAM, &reference),
+            manager.promote(Scope::DEFAULT_TEAM, &reference)
+        );
         let promoted = first?.unwrap();
         let repeated = repeated?.unwrap();
-        let stored = manager.get(&reference).await?.unwrap();
+        let stored = manager.get(Scope::DEFAULT_TEAM, &reference).await?.unwrap();
         let SnapshotSource::Sandbox {
             source_sandbox_id,
             source_sandbox_metadata,
@@ -1189,7 +1261,13 @@ mod tests {
         let (server, mut manager) = local_manager(root.path()).await;
         let (config, capture) = local_capture(&root.path().join("capture"));
         let record = manager
-            .publish_snapshot(capture, SnapshotPlacement::Local, None, config)
+            .publish_snapshot(
+                agentenv_domain::DEFAULT_TEAM_ID,
+                capture,
+                SnapshotPlacement::Local,
+                None,
+                config,
+            )
             .await?;
         let entered = Arc::new(tokio::sync::Notify::new());
         let release = Arc::new(tokio::sync::Notify::new());
@@ -1200,7 +1278,8 @@ mod tests {
         });
         let publishing = manager.clone();
         let reference = record.id.to_string();
-        let caller = tokio::spawn(async move { publishing.promote(&reference).await });
+        let caller =
+            tokio::spawn(async move { publishing.promote(Scope::DEFAULT_TEAM, &reference).await });
         entered.notified().await;
         caller.abort();
         assert!(caller.await.unwrap_err().is_cancelled());
@@ -1208,8 +1287,13 @@ mod tests {
         assert!(futures::poll!(waiting.as_mut()).is_pending());
         drop(waiting);
         release.notify_one();
-        manager.delete(record.id.to_string()).await?;
-        assert!(manager.get(record.id.to_string()).await?.is_none());
+        manager
+            .delete(Scope::DEFAULT_TEAM, record.id.to_string())
+            .await?;
+        assert!(manager
+            .get(Scope::DEFAULT_TEAM, record.id.to_string())
+            .await?
+            .is_none());
         assert!(!manager.local_snapshots.contains_key(&record.id));
         server.close().await;
         Ok(())
@@ -1224,10 +1308,19 @@ mod tests {
         let id = capture.id().clone();
 
         manager
-            .publish_snapshot(capture, SnapshotPlacement::Local, None, config)
+            .publish_snapshot(
+                agentenv_domain::DEFAULT_TEAM_ID,
+                capture,
+                SnapshotPlacement::Local,
+                None,
+                config,
+            )
             .await
             .unwrap_err();
-        assert!(manager.get(id.to_string()).await.is_err());
+        assert!(manager
+            .get(Scope::DEFAULT_TEAM, id.to_string())
+            .await
+            .is_err());
         let snapshot = manager.local_snapshots.get(&id).unwrap();
         assert!(snapshot.handle.runtime_manifest().vm_state_path.is_file());
         Ok(())
@@ -1239,14 +1332,26 @@ mod tests {
         let (server, manager) = local_manager(root.path()).await;
         let (config, capture) = local_capture(&root.path().join("capture"));
         let entry = manager
-            .publish_snapshot(capture, SnapshotPlacement::Local, None, config)
+            .publish_snapshot(
+                agentenv_domain::DEFAULT_TEAM_ID,
+                capture,
+                SnapshotPlacement::Local,
+                None,
+                config,
+            )
             .await?;
-        let runnable = manager.load_runnable(entry.id.to_string()).await?.unwrap();
+        let runnable = manager
+            .load_runnable(Scope::DEFAULT_TEAM, entry.id.to_string())
+            .await?
+            .unwrap();
         let foreign = SnapshotManager {
             node_id: "node-b".to_string(),
             ..manager.clone()
         };
-        assert!(foreign.load_runnable(entry.id.to_string()).await.is_err());
+        assert!(foreign
+            .load_runnable(Scope::DEFAULT_TEAM, entry.id.to_string())
+            .await
+            .is_err());
         drop(foreign);
         drop(manager);
 
@@ -1259,16 +1364,18 @@ mod tests {
         );
         restarted.node_id = "node-a".to_string();
         let error = restarted
-            .load_runnable(entry.id.to_string())
+            .load_runnable(Scope::DEFAULT_TEAM, entry.id.to_string())
             .await
             .unwrap_err();
         assert!(error.chain().any(|cause| matches!(
             cause.downcast_ref::<RepositoryError>(),
             Some(RepositoryError::Unavailable { .. })
         )));
-        restarted.delete(entry.id.to_string()).await?;
+        restarted
+            .delete(Scope::DEFAULT_TEAM, entry.id.to_string())
+            .await?;
         assert!(restarted
-            .get_metadata(&entry.id.to_string())
+            .get_metadata(Scope::DEFAULT_TEAM, &entry.id.to_string())
             .await?
             .is_none());
         assert!(runnable.manifest.runtime_manifest().vm_state_path.is_file());
@@ -1284,34 +1391,37 @@ mod tests {
         seed_built_snapshot(&manager, snapshot_id.clone(), "managed").await;
 
         let resolved = manager
-            .resolve_committed_alias("managed")
+            .resolve_committed_alias(Scope::DEFAULT_TEAM, "managed")
             .await
             .expect("resolve alias should work");
-        assert_eq!(resolved, Some(snapshot_id.clone()));
+        assert_eq!(resolved.map(|entry| entry.id), Some(snapshot_id.clone()));
         assert_eq!(
             manager
-                .resolve_committed_alias(&snapshot_id.to_string())
+                .resolve_committed_alias(Scope::DEFAULT_TEAM, &snapshot_id.to_string())
                 .await
                 .expect("id lookup via alias endpoint should succeed"),
             None
         );
 
         let loaded = manager
-            .get("managed")
+            .get(Scope::DEFAULT_TEAM, "managed")
             .await
             .expect("load should work")
             .expect("snapshot should exist");
         assert_eq!(loaded.id, snapshot_id);
 
         let listed = manager
-            .list(SnapshotListFilter::default())
+            .list(Scope::DEFAULT_TEAM, SnapshotListFilter::default())
             .await
             .expect("list should work");
         assert_eq!(listed.len(), 1);
 
-        manager.delete("managed").await.expect("delete should work");
+        manager
+            .delete(Scope::DEFAULT_TEAM, "managed")
+            .await
+            .expect("delete should work");
         assert!(manager
-            .get("managed")
+            .get(Scope::DEFAULT_TEAM, "managed")
             .await
             .expect("load after delete should work")
             .is_none());
@@ -1338,8 +1448,11 @@ mod tests {
         server.set_snapshot_public(team.id, id, true).await?;
 
         // Publication makes a template visible to other teams, not theirs to delete.
-        manager.delete("shared").await?;
-        assert!(manager.get_metadata("shared").await?.is_some());
+        manager.delete(Scope::DEFAULT_TEAM, "shared").await?;
+        assert!(manager
+            .get_metadata(Scope::DEFAULT_TEAM, "shared")
+            .await?
+            .is_some());
         server.close().await;
         Ok(())
     }
@@ -1352,7 +1465,7 @@ mod tests {
         seed_built_snapshot(&manager, snapshot_id.clone(), "runnable").await;
 
         let runnable = manager
-            .load_runnable("runnable")
+            .load_runnable(Scope::DEFAULT_TEAM, "runnable")
             .await
             .expect("load runnable should work")
             .expect("runnable snapshot should exist");
@@ -1386,6 +1499,7 @@ mod tests {
 
         manager
             .publish(
+                agentenv_domain::DEFAULT_TEAM_ID,
                 snapshot_id.clone(),
                 None,
                 SnapshotConfig::mock(),
@@ -1434,6 +1548,7 @@ mod tests {
         let snapshot_id = SnapshotId::generate();
         let record = manager
             .publish(
+                agentenv_domain::DEFAULT_TEAM_ID,
                 snapshot_id.clone(),
                 None,
                 SnapshotConfig::mock(),
@@ -1497,6 +1612,7 @@ mod tests {
         let (_, _, manifest) = write_mock_built_artifacts(workspace.path()).expect("artifacts");
         manager
             .publish(
+                agentenv_domain::DEFAULT_TEAM_ID,
                 SnapshotId::generate(),
                 None,
                 SnapshotConfig::mock(),
@@ -1524,6 +1640,7 @@ mod tests {
             write_mock_built_artifacts(&workspace.path().join("artifacts")).expect("artifacts");
         let stored = manager
             .publish(
+                agentenv_domain::DEFAULT_TEAM_ID,
                 SnapshotId::generate(),
                 None,
                 SnapshotConfig::mock(),
@@ -1533,7 +1650,11 @@ mod tests {
             .await
             .expect("P2P failure must not fail the commit");
         assert!(p2p.publish_count.load(std::sync::atomic::Ordering::Relaxed) > 0);
-        let loaded = manager.get(stored.id.to_string()).await.unwrap().unwrap();
+        let loaded = manager
+            .get(Scope::DEFAULT_TEAM, stored.id.to_string())
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(loaded.id, stored.id);
         assert!(loaded.manifest.is_some());
         server.close().await;
