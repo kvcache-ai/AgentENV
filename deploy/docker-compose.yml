@@ -108,6 +108,7 @@ services:
       - gateway-tls:/var/lib/agentenv/tls
     environment:
       AENV_API_KEY:
+      AENV_DATABASE_URL: postgresql://agentenv:agentenv@postgres:5432/agentenv
       GATEWAY_HTTP_LISTEN_ADDR: :8080
       GATEWAY_HTTPS_LISTEN_ADDR: :8080
       GATEWAY_SCHEDULER_ADDR: scheduler:9090

@@ -150,7 +150,16 @@ func main() {
 		queryOnlySchedulerClient = schedulerv1.NewSchedulerClient(queryOnlyConn)
 	}
 
+	// Team API keys are looked up in the shared metadata catalog: PostgreSQL
+	// directly, or the metadata service authenticated with the admin key.
+	teamKeys, closeTeamKeys, err := gateway.NewTeamKeyLookup(context.Background(), os.Getenv("AENV_DATABASE_URL"), apiKey)
+	if err != nil {
+		logger.Fatal("init team API key lookup failed", zap.Error(err))
+	}
+	defer closeTeamKeys()
+
 	s, err := gateway.NewServer(logger, schedulerClient, gateway.ServerOptions{
+		TeamKeys:                 teamKeys,
 		RequestTimeout:           cfg.Gateway.RequestTimeout,
 		ClusterListNodeTimeout:   cfg.Gateway.ClusterListNodeTimeout,
 		MaxResponseSize:          cfg.Gateway.ForwardResponseSize,
