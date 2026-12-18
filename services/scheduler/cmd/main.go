@@ -118,7 +118,7 @@ func main() {
 		registry = scheduler.NewAtomicNodeRegistry(nil, cfg.Scheduler.ReportTTL)
 		switch strings.ToLower(strings.TrimSpace(cfg.Scheduler.Discovery.Mode)) {
 		case "kubernetes":
-			discoveryLive.Store(false)
+			markDiscoveryStarting(hs, &discoveryLive)
 			go runKubernetesDiscoveryWithRetry(
 				sigCtx,
 				logger,
@@ -324,6 +324,11 @@ func newMetricsHandler(ctx context.Context, discoveryLive func() bool) http.Hand
 		w.WriteHeader(http.StatusOK)
 	})
 	return mux
+}
+
+func markDiscoveryStarting(hs *health.Server, discoveryLive *atomic.Bool) {
+	discoveryLive.Store(false)
+	hs.SetServingStatus("", grpc_health_v1.HealthCheckResponse_NOT_SERVING)
 }
 
 func newDiscoveryHealthCallback(hs *health.Server, discoveryLive *atomic.Bool) func(bool) {

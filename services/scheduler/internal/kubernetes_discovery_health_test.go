@@ -15,7 +15,7 @@ import (
 	"k8s.io/client-go/tools/cache"
 )
 
-func TestInformerHealthTracksSuccessfulListAndWatchOpen(t *testing.T) {
+func TestInformerHealthTracksSuccessfulListsAndIgnoresBareWatchOpen(t *testing.T) {
 	now := time.Unix(1_000, 0)
 	health := newInformerHealth(func() time.Time { return now })
 	var watchTimeout *int64
@@ -41,7 +41,7 @@ func TestInformerHealthTracksSuccessfulListAndWatchOpen(t *testing.T) {
 
 	now = now.Add(kubernetesDiscoveryMaxStaleness + time.Second)
 	if health.Healthy() {
-		t.Fatal("an informer with no successful list or watch open stayed healthy")
+		t.Fatal("an informer with no successful list or watch activity stayed healthy")
 	}
 	watcher, err := wrapped.WatchFunc(metav1.ListOptions{})
 	if err != nil {
@@ -51,8 +51,139 @@ func TestInformerHealthTracksSuccessfulListAndWatchOpen(t *testing.T) {
 	if watchTimeout == nil || *watchTimeout != int64(kubernetesDiscoveryWatchTimeout/time.Second) {
 		t.Fatalf("watch timeout = %v, want %s", watchTimeout, kubernetesDiscoveryWatchTimeout)
 	}
+	if health.Healthy() {
+		t.Fatal("a bare watch open refreshed discovery health without progress")
+	}
+}
+
+func TestInformerHealthQuietWatchRequiresFullDuration(t *testing.T) {
+	now := time.Unix(2_500, 0)
+	health := newInformerHealth(func() time.Time { return now })
+	var nextWatch watch.Interface
+	wrapped := health.wrap("endpointslices", &cache.ListWatch{
+		ListFunc: func(metav1.ListOptions) (runtime.Object, error) {
+			return &corev1.PodList{}, nil
+		},
+		WatchFunc: func(metav1.ListOptions) (watch.Interface, error) {
+			return nextWatch, nil
+		},
+	})
+	if _, err := wrapped.ListFunc(metav1.ListOptions{}); err != nil {
+		t.Fatalf("list: %v", err)
+	}
+	now = now.Add(kubernetesDiscoveryMaxStaleness + time.Second)
+
+	earlyInner := watch.NewFake()
+	nextWatch = earlyInner
+	early, err := wrapped.WatchFunc(metav1.ListOptions{})
+	if err != nil {
+		t.Fatalf("early watch: %v", err)
+	}
+	now = now.Add(2 * time.Second)
+	earlyInner.Stop()
+	if _, ok := <-early.ResultChan(); ok {
+		t.Fatal("early watch emitted an unexpected event")
+	}
+	if health.Healthy() {
+		t.Fatal("a quiet watch dropped early refreshed discovery health")
+	}
+	early.Stop()
+
+	fullInner := watch.NewFake()
+	nextWatch = fullInner
+	full, err := wrapped.WatchFunc(metav1.ListOptions{})
+	if err != nil {
+		t.Fatalf("full watch: %v", err)
+	}
+	now = now.Add(kubernetesDiscoveryWatchTimeout)
+	fullInner.Stop()
+	if _, ok := <-full.ResultChan(); ok {
+		t.Fatal("full watch emitted an unexpected event")
+	}
 	if !health.Healthy() {
-		t.Fatal("a successful watch open did not restore health without any events")
+		t.Fatal("a quiet watch closed at its server timeout did not restore health")
+	}
+	full.Stop()
+}
+
+func TestInformerHealthIgnoresRepeatedShortEmptyWatches(t *testing.T) {
+	now := time.Unix(3_000, 0)
+	health := newInformerHealth(func() time.Time { return now })
+	wrapped := health.wrap("endpointslices", &cache.ListWatch{
+		ListFunc: func(metav1.ListOptions) (runtime.Object, error) {
+			return &corev1.PodList{}, nil
+		},
+		WatchFunc: func(metav1.ListOptions) (watch.Interface, error) {
+			return watch.NewFake(), nil
+		},
+	})
+	if _, err := wrapped.ListFunc(metav1.ListOptions{}); err != nil {
+		t.Fatalf("list: %v", err)
+	}
+	if !health.Healthy() {
+		t.Fatal("successful initial list did not make discovery healthy")
+	}
+
+	for range 100 {
+		now = now.Add(2 * time.Second)
+		watcher, err := wrapped.WatchFunc(metav1.ListOptions{})
+		if err != nil {
+			t.Fatalf("short watch: %v", err)
+		}
+		watcher.Stop()
+	}
+	if health.Healthy() {
+		t.Fatal("repeated short empty watches kept discovery healthy past max staleness")
+	}
+}
+
+func TestInformerHealthMarksWatchEvents(t *testing.T) {
+	now := time.Unix(4_000, 0)
+	health := newInformerHealth(func() time.Time { return now })
+	fakeWatch := watch.NewFake()
+	wrapped := health.wrap("endpointslices", &cache.ListWatch{
+		ListFunc: func(metav1.ListOptions) (runtime.Object, error) {
+			return &corev1.PodList{}, nil
+		},
+		WatchFunc: func(metav1.ListOptions) (watch.Interface, error) {
+			return fakeWatch, nil
+		},
+	})
+	if _, err := wrapped.ListFunc(metav1.ListOptions{}); err != nil {
+		t.Fatalf("list: %v", err)
+	}
+	now = now.Add(kubernetesDiscoveryMaxStaleness + time.Second)
+	if health.Healthy() {
+		t.Fatal("discovery stayed healthy without new evidence")
+	}
+
+	watcher, err := wrapped.WatchFunc(metav1.ListOptions{})
+	if err != nil {
+		t.Fatalf("watch: %v", err)
+	}
+	defer watcher.Stop()
+	go fakeWatch.Add(&corev1.Pod{})
+	select {
+	case <-watcher.ResultChan():
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for forwarded watch event")
+	}
+	if !health.Healthy() {
+		t.Fatal("a delivered watch event did not restore health")
+	}
+
+	now = now.Add(kubernetesDiscoveryMaxStaleness + time.Second)
+	if health.Healthy() {
+		t.Fatal("discovery stayed healthy without new evidence")
+	}
+	go fakeWatch.Action(watch.Bookmark, &corev1.Pod{})
+	select {
+	case <-watcher.ResultChan():
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for forwarded bookmark event")
+	}
+	if !health.Healthy() {
+		t.Fatal("a delivered bookmark event did not restore health")
 	}
 }
 

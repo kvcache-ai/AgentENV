@@ -41,6 +41,31 @@ func TestDiscoveryRetryMarksUnhealthyBeforeConstruction(t *testing.T) {
 	}
 }
 
+func TestKubernetesDiscoveryStartsNotServingBeforeRun(t *testing.T) {
+	hs := health.NewServer()
+	hs.SetServingStatus("", grpc_health_v1.HealthCheckResponse_SERVING)
+	var discoveryLive atomic.Bool
+	discoveryLive.Store(true)
+
+	markDiscoveryStarting(hs, &discoveryLive)
+
+	if discoveryLive.Load() {
+		t.Fatal("discovery reported live before its goroutine started")
+	}
+	resp, err := hs.Check(context.Background(), &grpc_health_v1.HealthCheckRequest{})
+	if err != nil {
+		t.Fatalf("health check failed: %v", err)
+	}
+	if resp.GetStatus() != grpc_health_v1.HealthCheckResponse_NOT_SERVING {
+		t.Fatalf("gRPC health before discovery starts = %v; want NOT_SERVING", resp.GetStatus())
+	}
+	rec := httptest.NewRecorder()
+	newMetricsHandler(context.Background(), discoveryLive.Load).ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/livez", nil))
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("GET /livez before discovery starts = %d; want %d", rec.Code, http.StatusServiceUnavailable)
+	}
+}
+
 func TestDiscoveryHealthCallbackUpdatesGRPCHealthAndLivez(t *testing.T) {
 	hs := health.NewServer()
 	hs.SetServingStatus("", grpc_health_v1.HealthCheckResponse_SERVING)
