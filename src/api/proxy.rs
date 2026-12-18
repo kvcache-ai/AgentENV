@@ -1946,6 +1946,26 @@ mod tests {
             .status()
     }
 
+    /// Asks `/internal/auth` who `key` authenticates as, as the gateway does.
+    async fn gateway_identity(app: &axum::Router, key: &str) -> (StatusCode, Value) {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/internal/auth")
+                    .header(API_KEY_HEADER, key)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = response.status();
+        let body = axum::body::to_bytes(response.into_body(), 1024)
+            .await
+            .unwrap();
+        (status, serde_json::from_slice(&body).unwrap_or_default())
+    }
+
     /// Proxies a request to the sandbox and reports whether the guest saw
     /// `X-API-Key` and `X-Admin-Token`.
     async fn credentials_seen_by_guest(
@@ -2387,6 +2407,20 @@ mod tests {
             StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN
         ));
 
+        // The gateway learns from a node who a key authenticates as.
+        assert_eq!(
+            gateway_identity(&app, &raw).await,
+            (StatusCode::OK, json!({"teamID": team_id, "admin": false}))
+        );
+        assert_eq!(
+            gateway_identity(&app, TEST_API_KEY).await,
+            (StatusCode::OK, json!({"teamID": admin_team, "admin": true}))
+        );
+        assert_eq!(
+            gateway_identity(&app, "e2b_unknown").await,
+            (StatusCode::UNAUTHORIZED, Value::Null)
+        );
+
         // Another team's sandbox is indistinguishable from a missing one.
         let sandbox_id = SandboxId::new();
         api.orchestrator()
@@ -2428,6 +2462,10 @@ mod tests {
             )
             .await,
             StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            gateway_identity(&app, &late).await,
+            (StatusCode::FORBIDDEN, Value::Null)
         );
     }
 
@@ -2485,6 +2523,11 @@ mod tests {
             get_status(&app, "/nodes", &[(API_KEY_HEADER, raw.as_str())]).await,
             StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN
         ));
+        let admins_id = admins.id.to_string();
+        assert_eq!(
+            gateway_identity(&app, &raw).await,
+            (StatusCode::OK, json!({"teamID": admins_id, "admin": true}))
+        );
     }
 
     #[tokio::test]

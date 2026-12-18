@@ -1,4 +1,5 @@
 mod impls;
+mod internal_auth;
 mod metrics;
 mod proxy;
 pub mod server;
