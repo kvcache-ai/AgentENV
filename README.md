@@ -34,7 +34,11 @@ AgentENV (AENV) is a platform for running agent environments at scale, powering 
 
 ## 📋 Prerequisites
 
-- **Linux kernel 6.8+** 
+- **Linux kernel 6.8+**
+- For the default ublk storage path, a host kernel with
+  `CONFIG_BLK_DEV_UBLK=y` or `m`. Host setup needs to make
+  `/dev/ublk-control` accessible to the runtime user.
+  See [ublk troubleshooting](docs/src/troubleshooting/common-issues.md#ublk_drv-cannot-be-loaded).
 - `/dev/kvm` access for Firecracker microVM execution
 
 If your server does not support standard KVM, see the [PVM deployment guide](https://kvcache-ai.github.io/AgentENV/dev/deployment/pvm.html) before installing.
