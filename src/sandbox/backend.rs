@@ -53,6 +53,9 @@ impl dyn PausedSandboxState {
 
 #[derive(thiserror::Error, Debug)]
 pub enum SandboxCaptureError {
+    /// The backend cannot capture this sandbox; it keeps running untouched.
+    #[error("{0} is not supported by this sandbox backend")]
+    Unsupported(&'static str),
     #[error("{0}")]
     Recoverable(#[source] anyhow::Error),
     #[error("{0}")]
