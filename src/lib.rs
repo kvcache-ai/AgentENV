@@ -1,6 +1,7 @@
 pub mod api;
 pub mod api_key;
 pub mod cfg;
+pub mod dashboard;
 mod deps;
 mod digest;
 pub mod identity;

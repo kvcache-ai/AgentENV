@@ -9,6 +9,7 @@ members = [
     ".",
     "adev",
     "crates/aenv",
+    "crates/dashboard-server",
     "crates/benchmarks",
     "crates/e2e-tests",
     "crates/domain",
@@ -46,6 +47,7 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 
 [dependencies]
+aenv-dashboard-server = { path = "crates/dashboard-server" }
 agentenv-domain = { path = "crates/domain" }
 agentenv-metadata = { path = "crates/metadata" }
 firecracker_client = { version = "1.15.1", path = "thirdparty/firecracker-client", default-features = false }
