@@ -2810,6 +2810,7 @@ async fn volume_deletion_publication_and_terminal_cleanup_failures_are_retryable
         .await?;
     let volume = VolumeRecord {
         id: "vol_missing_backing".to_owned(),
+        team_id: agentenv_domain::ADMIN_TEAM_ID,
         name: "missing-backing".to_owned(),
         mode: VolumeMode::Exclusive,
         size_mb: 1024,
@@ -3089,6 +3090,7 @@ async fn buildkit_cache_publication_failure_releases_worker_after_stop() -> anyh
         .await?;
     let volume = VolumeRecord {
         id: "vol_missing_backing".to_owned(),
+        team_id: agentenv_domain::ADMIN_TEAM_ID,
         name: "missing-backing".to_owned(),
         mode: VolumeMode::Exclusive,
         size_mb: 1024,
@@ -3163,6 +3165,7 @@ async fn forced_pause_pin_failure_marks_volume_failed() -> anyhow::Result<()> {
         .await?;
     let volume = VolumeRecord {
         id: "vol_unsealed".to_owned(),
+        team_id: agentenv_domain::ADMIN_TEAM_ID,
         name: "unsealed".to_owned(),
         mode: VolumeMode::Exclusive,
         size_mb: 1024,

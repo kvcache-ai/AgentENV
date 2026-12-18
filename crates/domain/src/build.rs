@@ -4,7 +4,7 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
-use crate::{impl_str_enum, SandboxResources, SnapshotAlias, SnapshotId};
+use crate::{impl_str_enum, SandboxResources, SnapshotAlias, SnapshotId, TeamId};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -78,6 +78,7 @@ pub enum BuildJobTransition {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BuildJobRecord {
     pub build_id: SnapshotId,
+    pub team_id: TeamId,
     pub status: BuildStatus,
     pub owner_node_id: Option<String>,
     pub target: BuildTarget,
@@ -89,9 +90,15 @@ pub struct BuildJobRecord {
 }
 
 impl BuildJobRecord {
-    pub fn waiting(build_id: SnapshotId, target: BuildTarget, now_unix_ms: i64) -> Self {
+    pub fn waiting(
+        build_id: SnapshotId,
+        team_id: TeamId,
+        target: BuildTarget,
+        now_unix_ms: i64,
+    ) -> Self {
         Self {
             build_id,
+            team_id,
             status: BuildStatus::Waiting,
             owner_node_id: None,
             target,
