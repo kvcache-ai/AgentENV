@@ -117,12 +117,26 @@ func (s *Server) handleClusterList(w http.ResponseWriter, r *http.Request, routi
 	}
 
 	descending := true
+	var limit *int
+	var nextToken string
 	if canonicalClusterListPath(r.URL.Path) == "/v2/sandboxes" {
 		var err error
 		descending, err = parseClusterListOrder(r)
 		if err != nil {
 			http.Error(w, fmt.Sprintf("invalid order: %v", err), http.StatusBadRequest)
 			return
+		}
+		limit, err = parseClusterListLimit(r)
+		if err != nil {
+			http.Error(w, fmt.Sprintf("invalid limit: %v", err), http.StatusBadRequest)
+			return
+		}
+		nextToken = r.URL.Query().Get("nextToken")
+		if strings.TrimSpace(nextToken) != "" {
+			if _, _, err := parseClusterListNextToken(nextToken, descending); err != nil {
+				http.Error(w, fmt.Sprintf("invalid next token: %v", err), http.StatusBadRequest)
+				return
+			}
 		}
 	}
 
@@ -167,13 +181,7 @@ func (s *Server) handleClusterList(w http.ResponseWriter, r *http.Request, routi
 		return
 	}
 
-	limit, err := parseClusterListLimit(r)
-	if err != nil {
-		http.Error(w, fmt.Sprintf("invalid limit: %v", err), http.StatusBadRequest)
-		return
-	}
-
-	page, nextToken, err := paginateListedSandboxes(items, r.URL.Query().Get("nextToken"), limit, descending)
+	page, nextToken, err := paginateListedSandboxes(items, nextToken, limit, descending)
 	if err != nil {
 		http.Error(w, fmt.Sprintf("invalid next token: %v", err), http.StatusBadRequest)
 		return
@@ -379,6 +387,9 @@ func parseClusterListLimit(r *http.Request) (*int, error) {
 	limit, err := strconv.Atoi(raw)
 	if err != nil {
 		return nil, err
+	}
+	if limit < 1 || limit > 100 {
+		return nil, fmt.Errorf("must be between 1 and 100")
 	}
 	return &limit, nil
 }
