@@ -4427,6 +4427,7 @@ async fn test_virtual_file_writer_orders_small_buffered_local_writes() {
 
 #[tokio::test]
 async fn test_compact_to_unwraps_tar_and_switch_local_layers() {
+    use crate::backend::local::LocalLower;
     use crate::backend::switch::new_switch_file;
     use crate::backend::tar::{new_tar_file_adaptor, new_tar_file_create};
     use crate::lsmt::file::helper::resolve_local_compact_layer;
@@ -4437,7 +4438,7 @@ async fn test_compact_to_unwraps_tar_and_switch_local_layers() {
         let tar_writer = new_tar_file_create(tar_backing).await.unwrap();
         tar_writer.write_at(0, &raw_bytes).await.unwrap();
         tar_writer.close().await.unwrap();
-        new_tar_file_adaptor(Arc::new(LocalFile::open_ro(tar_path).unwrap()))
+        new_tar_file_adaptor(Arc::new(LocalLower::open(tar_path, false).unwrap()))
             .await
             .unwrap()
     }
@@ -4448,6 +4449,7 @@ async fn test_compact_to_unwraps_tar_and_switch_local_layers() {
     let vsize = (total_blocks * chunk_size) as u64;
     let mut expected = vec![0u8; vsize as usize];
     let mut wrapped_layers: Vec<Arc<dyn VirtualFile>> = Vec::new();
+    let mut switch_lower = None;
 
     for layer_idx in 0..4usize {
         let blocks = (0..total_blocks)
@@ -4467,10 +4469,10 @@ async fn test_compact_to_unwraps_tar_and_switch_local_layers() {
             0 => Arc::new(LocalFile::open_ro(&data_path).unwrap()),
             1 => wrap_tar(&data_path, &temp.path().join("src-1.tar")).await,
             2 => {
-                let local: Arc<dyn VirtualFile> = Arc::new(LocalFile::open_ro(&data_path).unwrap());
+                let local = Arc::new(LocalLower::open(&data_path, false).unwrap());
+                switch_lower = Some(local.clone());
                 new_switch_file(local, true, None).await.unwrap()
             }
-            // Exact ImageFile::open_ro_file stack: SwitchFile(TarFile(LocalFile))
             _ => {
                 let tar = wrap_tar(&data_path, &temp.path().join("src-3.tar")).await;
                 new_switch_file(tar, true, None).await.unwrap()
@@ -4489,7 +4491,9 @@ async fn test_compact_to_unwraps_tar_and_switch_local_layers() {
     args.uuid = Some(Uuid::new_v4());
     args.concurrency = 32;
 
-    merge_files_ro(&wrapped_layers, args).await.unwrap();
+    let stack = open_files_ro(&wrapped_layers).await.unwrap();
+    switch_lower.unwrap().set_read_errno(libc::ESTALE);
+    stack.flatten(args).await.unwrap();
     assert_compacted_file_matches(&out_path, &expected, "wrapped-layers").await;
 }
 
