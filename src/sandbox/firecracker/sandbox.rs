@@ -309,6 +309,9 @@ fn snapshot_config_for_fork(
 
 #[async_trait]
 impl SandboxBackend for FirecrackerSandbox {
+    fn rootfs_reclaimable(&self) -> Option<crate::sandbox::ReclaimEstimate> {
+        self.resources.rootfs_runtime.as_ref()?.reclaimable
+    }
     fn envd(&self) -> Option<Arc<dyn crate::sandbox::EnvdApi>> {
         let envd = self.envd_instance.clone()?;
         Some(Arc::new(envd))

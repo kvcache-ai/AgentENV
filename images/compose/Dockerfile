@@ -3,7 +3,7 @@
 #   docker build images/compose
 # `aenv compose up` runs /usr/bin/env, curl, /usr/local/bin/docker and
 # /usr/local/bin/plain-snapshotter through envd and requires the plain storage
-# driver; keep these in sync with crates/aenv/src/commands/compose/guest.rs.
+# driver; keep these in sync with crates/aenv-cli/src/commands/compose/guest.rs.
 FROM golang:1.25.0-bookworm AS snapshotter
 WORKDIR /src
 COPY plain-snapshotter/go.mod plain-snapshotter/go.sum ./

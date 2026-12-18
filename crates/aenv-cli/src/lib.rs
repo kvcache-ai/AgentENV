@@ -2,9 +2,11 @@ use anyhow::Result;
 use clap::{CommandFactory, Parser, Subcommand};
 use clap_complete::CompleteEnv;
 
-mod auth;
-mod client;
+pub mod auth;
+pub mod client;
 mod commands;
+#[cfg(feature = "dashboard")]
+pub mod dashboard;
 mod grpc;
 mod output;
 mod progress;
@@ -70,12 +72,12 @@ enum Cmd {
 /// different providers (aws-lc-rs and ring), so rustls cannot pick a default
 /// on its own, and a connection that relies on the default -- the `wss://`
 /// BuildKit tunnel of `aenv build` -- panics instead of connecting.
-fn install_crypto_provider() {
+pub fn install_crypto_provider() {
     // Fails only when a provider is already installed, which serves as well.
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 }
 
-fn main() -> Result<()> {
+pub fn run() -> Result<()> {
     install_crypto_provider();
     CompleteEnv::with_factory(Cli::command).complete();
     let cli = Cli::parse();

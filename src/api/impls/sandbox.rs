@@ -3188,7 +3188,7 @@ mod tests {
 
 impl From<crate::sandbox::SandboxMetric> for models::SandboxMetric {
     fn from(sample: crate::sandbox::SandboxMetric) -> Self {
-        Self::new(
+        let mut result = Self::new(
             sample.timestamp,
             sample.timestamp.timestamp(),
             sample.cpu_count,
@@ -3198,7 +3198,12 @@ impl From<crate::sandbox::SandboxMetric> for models::SandboxMetric {
             sample.mem_cache,
             sample.disk_used,
             sample.disk_total,
-        )
+        );
+        if let Some(estimate) = sample.reclaimable {
+            result.reclaimable_bytes = Some(estimate.bytes);
+            result.reclaimable_timestamp_unix = Some(estimate.measured_at);
+        }
+        result
     }
 }
 

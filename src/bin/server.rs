@@ -222,13 +222,14 @@ async fn run_node(config: &AppConfig, meta: agentenv_metadata::MetaClient) -> an
     if let Err(error) = api_impl.recover_builds().await {
         warn!(error = %format_args!("{error:#}"), "build recovery unavailable; will retry after startup");
     }
-    let app = server::new(Arc::clone(&api_impl));
     let (bg_stop_tx, bg_stop_rx) = watch::channel(false);
 
     // envd streams a command's lifecycle as a burst of tiny Connect-RPC frames.
     // With Nagle left on, the frame after the first one waits for the client's
     // delayed ACK, adding a ~40ms floor to every short-lived command.
-    let listener = tokio::net::TcpListener::bind(&addr).await?.tap_io(|stream| {
+    let listener = tokio::net::TcpListener::bind(&addr).await?;
+    let app = server::with_dashboard(Arc::clone(&api_impl), listener.local_addr()?);
+    let listener = listener.tap_io(|stream| {
         if let Err(err) = stream.set_nodelay(true) {
             warn!(target: "agentenv", error = %err, "failed to set TCP_NODELAY on incoming connection");
         }

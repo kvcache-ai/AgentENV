@@ -8395,6 +8395,16 @@ pub struct SandboxMetric {
     /// Total disk space in bytes
     #[serde(rename = "diskTotal")]
     pub disk_total: i64,
+
+    /// Estimated rootfs bytes reclaimable by TRIM at the last measured restack of this runtime
+    #[serde(rename = "reclaimableBytes")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reclaimable_bytes: Option<i64>,
+
+    /// Time of the rootfs space estimate in Unix seconds
+    #[serde(rename = "reclaimableTimestampUnix")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reclaimable_timestamp_unix: Option<i64>,
 }
 
 impl SandboxMetric {
@@ -8420,6 +8430,8 @@ impl SandboxMetric {
             mem_cache,
             disk_used,
             disk_total,
+            reclaimable_bytes: None,
+            reclaimable_timestamp_unix: None,
         }
     }
 }
@@ -8447,6 +8459,22 @@ impl std::fmt::Display for SandboxMetric {
             Some(self.disk_used.to_string()),
             Some("diskTotal".to_string()),
             Some(self.disk_total.to_string()),
+            self.reclaimable_bytes.as_ref().map(|reclaimable_bytes| {
+                [
+                    "reclaimableBytes".to_string(),
+                    reclaimable_bytes.to_string(),
+                ]
+                .join(",")
+            }),
+            self.reclaimable_timestamp_unix
+                .as_ref()
+                .map(|reclaimable_timestamp_unix| {
+                    [
+                        "reclaimableTimestampUnix".to_string(),
+                        reclaimable_timestamp_unix.to_string(),
+                    ]
+                    .join(",")
+                }),
         ];
 
         write!(
@@ -8477,6 +8505,8 @@ impl std::str::FromStr for SandboxMetric {
             pub mem_cache: Vec<i64>,
             pub disk_used: Vec<i64>,
             pub disk_total: Vec<i64>,
+            pub reclaimable_bytes: Vec<i64>,
+            pub reclaimable_timestamp_unix: Vec<i64>,
         }
 
         let mut intermediate_rep = IntermediateRep::default();
@@ -8533,6 +8563,14 @@ impl std::str::FromStr for SandboxMetric {
                     ),
                     #[allow(clippy::redundant_clone)]
                     "diskTotal" => intermediate_rep.disk_total.push(
+                        <i64 as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
+                    ),
+                    #[allow(clippy::redundant_clone)]
+                    "reclaimableBytes" => intermediate_rep.reclaimable_bytes.push(
+                        <i64 as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
+                    ),
+                    #[allow(clippy::redundant_clone)]
+                    "reclaimableTimestampUnix" => intermediate_rep.reclaimable_timestamp_unix.push(
                         <i64 as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
                     ),
                     _ => {
@@ -8594,6 +8632,11 @@ impl std::str::FromStr for SandboxMetric {
                 .into_iter()
                 .next()
                 .ok_or_else(|| "diskTotal missing in SandboxMetric".to_string())?,
+            reclaimable_bytes: intermediate_rep.reclaimable_bytes.into_iter().next(),
+            reclaimable_timestamp_unix: intermediate_rep
+                .reclaimable_timestamp_unix
+                .into_iter()
+                .next(),
         })
     }
 }

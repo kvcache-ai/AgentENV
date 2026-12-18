@@ -370,6 +370,7 @@ impl UblkDeviceManager {
         };
         Ok(OverlaybdRuntimeHandle {
             device,
+            reclaimable: None,
             image_config_path: image_config.to_path_buf(),
             actual_virtual_size: virtual_size,
             layers,
@@ -406,6 +407,7 @@ impl UblkDeviceManager {
         }
         Ok(OverlaybdRuntimeHandle {
             device,
+            reclaimable: None,
             image_config_path: created.runtime_image_config_path,
             actual_virtual_size: created.actual_virtual_size,
             layers,

@@ -41,6 +41,7 @@ fn default_runtime_upper_mode() -> UpperMode {
 
 #[derive(Debug)]
 pub(crate) struct OverlaybdRuntimeHandle {
+    pub(crate) reclaimable: Option<crate::sandbox::ReclaimEstimate>,
     pub(crate) device: UblkDevice,
     pub(crate) image_config_path: PathBuf,
     pub(crate) actual_virtual_size: u64,

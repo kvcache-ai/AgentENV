@@ -2,6 +2,20 @@
 use anyhow::{ensure, Context, Result};
 use envd::http_client::models::Metrics;
 
+/// One point-in-time estimate on the current root filesystem.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ReclaimEstimate {
+    pub bytes: i64,
+    pub measured_at: i64,
+}
+impl ReclaimEstimate {
+    pub(crate) fn new(valid: u64, used: u64) -> Option<Self> {
+        Some(Self {
+            bytes: i64::try_from(valid.saturating_sub(used)).ok()?,
+            measured_at: chrono::Utc::now().timestamp(),
+        })
+    }
+}
 #[derive(Clone, Debug)]
 pub struct SandboxMetric {
     pub timestamp: chrono::DateTime<chrono::Utc>,
@@ -12,6 +26,7 @@ pub struct SandboxMetric {
     pub mem_cache: i64,
     pub disk_used: i64,
     pub disk_total: i64,
+    pub reclaimable: Option<ReclaimEstimate>,
 }
 
 impl TryFrom<Metrics> for SandboxMetric {
@@ -21,6 +36,7 @@ impl TryFrom<Metrics> for SandboxMetric {
         let ts = raw.ts.context("missing envd timestamp")?;
         ensure!(ts >= 0, "negative envd timestamp");
         let sample = Self {
+            reclaimable: None,
             timestamp: chrono::DateTime::from_timestamp(ts, 0).context("invalid envd timestamp")?,
             cpu_count: raw.cpu_count.context("missing cpu_count")?,
             cpu_used_pct: raw.cpu_used_pct.context("missing cpu_used_pct")?,
@@ -66,6 +82,12 @@ mod tests {
         let sample = SandboxMetric::try_from(raw.clone()).unwrap();
         assert_eq!(sample.mem_total, 8589934592);
         assert_eq!(sample.disk_total, 34359738368);
+        let mut measured = sample.clone();
+        measured.reclaimable = super::ReclaimEstimate::new(8_000_000_000, 1_000_000_000);
+        let with_storage: agentenv_http_server::models::SandboxMetric = measured.into();
+        assert_eq!(with_storage.reclaimable_bytes, Some(7_000_000_000));
+        assert!(with_storage.reclaimable_timestamp_unix.is_some());
+        assert_eq!(super::ReclaimEstimate::new(1, 5).unwrap().bytes, 0);
         let response: agentenv_http_server::models::SandboxMetric = sample.into();
         let json = serde_json::to_value(response).unwrap();
         assert_eq!(json.as_object().unwrap().len(), 9);

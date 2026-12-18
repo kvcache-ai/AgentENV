@@ -34,7 +34,7 @@ jobs:
               package["name"]: package["version"] for package in metadata["packages"]
           }
 
-          for package_name in ("agentenv", "aenv"):
+          for package_name in ("agentenv", "aenv-cli"):
               package_version = package_versions[package_name]
               if package_version != release_version:
                   raise SystemExit(
@@ -88,7 +88,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
 
       - name: Build aenv
-        run: cargo build --profile dist --locked -p aenv ${{ matrix.target && format('--target {0}', matrix.target) || '' }}
+        run: cargo build --profile dist --locked -p aenv-cli ${{ matrix.target && format('--target {0}', matrix.target) || '' }}
 
       - uses: actions/setup-go@v6
         with:

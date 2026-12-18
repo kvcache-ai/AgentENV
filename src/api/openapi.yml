@@ -479,6 +479,14 @@ components:
           type: integer
           format: int64
           description: Total disk space in bytes
+        reclaimableBytes:
+          type: integer
+          format: int64
+          description: Estimated rootfs bytes reclaimable by TRIM at the last measured restack of this runtime
+        reclaimableTimestampUnix:
+          type: integer
+          format: int64
+          description: Time of the rootfs space estimate in Unix seconds
 
     SandboxVolumeMount:
       type: object

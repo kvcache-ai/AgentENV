@@ -1,0 +1,237 @@
+//! Browser dashboard served by the node on its API listener.
+pub mod api;
+mod service_logs;
+mod terminal;
+
+use crate::client::Client;
+use anyhow::Result;
+use api::{Reply, Request};
+use axum::{
+    extract::{
+        ws::{Message, WebSocket, WebSocketUpgrade},
+        State,
+    },
+    http::{header, HeaderMap, StatusCode},
+    response::{Html, IntoResponse, Redirect, Response},
+    routing::{get, post},
+    Json, Router,
+};
+use std::{sync::Arc, time::Duration};
+
+type KeyValidator = Arc<dyn Fn(&str) -> bool + Send + Sync>;
+#[derive(Clone)]
+struct Dashboard {
+    upstream: String,
+    validate: KeyValidator,
+}
+
+pub fn node(upstream: String, validate: impl Fn(&str) -> bool + Send + Sync + 'static) -> Router {
+    routes(Dashboard {
+        upstream,
+        validate: Arc::new(validate),
+    })
+}
+fn routes(state: Dashboard) -> Router {
+    Router::new()
+        .route(
+            "/dashboard",
+            get(|| async { Redirect::permanent("/dashboard/") }),
+        )
+        .route(
+            "/dashboard/",
+            get(|| async {
+                (
+                    [
+                        (header::CACHE_CONTROL, "no-store"),
+                        (header::X_FRAME_OPTIONS, "DENY"),
+                        (header::REFERRER_POLICY, "no-referrer"),
+                    ],
+                    Html(include_str!("../../../aenv-dashboard/index.html")),
+                )
+            }),
+        )
+        .route(
+            "/dashboard/aenv-dashboard.js",
+            get(|| async {
+                asset(
+                    "text/javascript",
+                    include_bytes!("assets/aenv-dashboard.js.gz"),
+                )
+            }),
+        )
+        .route(
+            "/dashboard/aenv-dashboard_bg.wasm",
+            get(|| async {
+                asset(
+                    "application/wasm",
+                    include_bytes!("assets/aenv-dashboard_bg.wasm.gz"),
+                )
+            }),
+        )
+        .route("/dashboard/session", post(session))
+        .route("/dashboard/rpc", post(rpc).get(upgrade))
+        .with_state(state)
+}
+fn asset(kind: &'static str, bytes: &'static [u8]) -> impl IntoResponse {
+    (
+        [
+            (header::CONTENT_TYPE, kind),
+            (header::CONTENT_ENCODING, "gzip"),
+            (header::CACHE_CONTROL, "no-cache"),
+        ],
+        bytes,
+    )
+}
+
+fn check_origin(headers: &HeaderMap) -> Result<(), StatusCode> {
+    let host = headers
+        .get(header::HOST)
+        .and_then(|h| h.to_str().ok())
+        .ok_or(StatusCode::FORBIDDEN)?;
+    let origin = headers
+        .get(header::ORIGIN)
+        .and_then(|h| h.to_str().ok())
+        .ok_or(StatusCode::FORBIDDEN)?;
+    if origin == format!("http://{host}") || origin == format!("https://{host}") {
+        Ok(())
+    } else {
+        Err(StatusCode::FORBIDDEN)
+    }
+}
+impl Dashboard {
+    fn authenticate(&self, key: &str) -> Result<Client, StatusCode> {
+        if key.is_empty() || key.len() > 1024 || !key.bytes().all(|b| b.is_ascii_graphic()) {
+            return Err(StatusCode::UNAUTHORIZED);
+        }
+        if !(self.validate)(key) {
+            return Err(StatusCode::UNAUTHORIZED);
+        }
+        Client::new(&self.upstream, key).map_err(|_| StatusCode::BAD_GATEWAY)
+    }
+    fn client(&self, headers: &HeaderMap) -> Result<Client, StatusCode> {
+        check_origin(headers)?;
+        let mut values = headers.get_all("x-api-key").iter();
+        let key = values
+            .next()
+            .and_then(|h| h.to_str().ok())
+            .ok_or(StatusCode::UNAUTHORIZED)?;
+        if values.next().is_some() {
+            return Err(StatusCode::UNAUTHORIZED);
+        }
+        self.authenticate(key)
+    }
+}
+
+async fn session(
+    State(server): State<Dashboard>,
+    headers: HeaderMap,
+) -> Result<StatusCode, StatusCode> {
+    server.client(&headers)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn rpc(
+    State(server): State<Dashboard>,
+    headers: HeaderMap,
+    Json(req): Json<Request>,
+) -> Result<Json<Result<Reply, String>>, StatusCode> {
+    let client = server.client(&headers)?;
+    if matches!(req, Request::ServiceLogs) {
+        return Ok(Json(service_logs::read().await.map_err(|e| e.to_string())));
+    }
+    let result = tokio::task::spawn_blocking(move || api::execute(&client, req))
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(Json(result.map_err(|e| e.to_string())))
+}
+
+async fn upgrade(
+    State(server): State<Dashboard>,
+    headers: HeaderMap,
+    ws: WebSocketUpgrade,
+) -> Result<Response, StatusCode> {
+    check_origin(&headers)?;
+    Ok(ws
+        .max_message_size(65536)
+        .on_upgrade(move |socket| serve(socket, server)))
+}
+async fn serve(mut socket: WebSocket, server: Dashboard) {
+    let Ok(Some(Ok(Message::Text(raw)))) =
+        tokio::time::timeout(Duration::from_secs(15), socket.recv()).await
+    else {
+        return;
+    };
+    let Ok((key, Request::Terminal(id))) = serde_json::from_str::<(String, Request)>(&raw) else {
+        return;
+    };
+    let Ok(client) = server.authenticate(&key) else {
+        let _ = socket
+            .send(Message::Text("Dashboard authentication failed".into()))
+            .await;
+        return;
+    };
+    if let Err(error) = terminal::shell(&mut socket, client, id).await {
+        let _ = socket.send(Message::Text(error.to_string().into())).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn dashboard_requires_a_matching_browser_origin() {
+        let mut headers = super::HeaderMap::new();
+        headers.insert("host", "node.test:8000".parse().unwrap());
+        assert!(super::check_origin(&headers).is_err());
+        for origin in ["http://node.test:8001", "https://other.test:8000", "null"] {
+            headers.insert("origin", origin.parse().unwrap());
+            assert!(super::check_origin(&headers).is_err());
+        }
+        headers.insert("origin", "https://node.test:8000".parse().unwrap());
+        assert!(super::check_origin(&headers).is_ok());
+    }
+
+    #[tokio::test]
+    async fn embedded_auth_and_assets() {
+        crate::install_crypto_provider();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let app = super::node(base.clone(), |key| key == "fixture");
+        let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = reqwest::Client::new();
+        let html = client
+            .get(format!("{base}/dashboard"))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(html.contains("remember-row"));
+        for (origin, key, code) in [
+            ("https://other.test", "fixture", 403),
+            (&base, "wrong", 401),
+            (&base, "fixture", 204),
+        ] {
+            let status = client
+                .post(format!("{base}/dashboard/session"))
+                .header("Origin", origin)
+                .header("X-API-Key", key)
+                .send()
+                .await
+                .unwrap()
+                .status();
+            assert_eq!(status, code);
+        }
+        let rpc = client
+            .post(format!("{base}/dashboard/rpc"))
+            .header("Origin", &base)
+            .header("X-API-Key", "wrong")
+            .header("Content-Type", "application/json")
+            .body(r#""ServiceLogs""#)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(rpc.status(), 401);
+        task.abort();
+    }
+}

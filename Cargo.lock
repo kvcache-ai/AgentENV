@@ -36,10 +36,11 @@ dependencies = [
 ]
 
 [[package]]
-name = "aenv"
+name = "aenv-cli"
 version = "0.3.0-beta"
 dependencies = [
  "anyhow",
+ "axum",
  "bytes",
  "chrono",
  "clap",
@@ -111,6 +112,7 @@ dependencies = [
 name = "agentenv"
 version = "0.3.0-beta"
 dependencies = [
+ "aenv-cli",
  "agentenv-domain",
  "agentenv-metadata",
  "agentenv-observability",

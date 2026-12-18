@@ -97,10 +97,10 @@ build-snapshot-image:
 	$(CARGO) build -p agentenv --bin aenv-snapshot-image
 
 build-aenv:
-	$(CARGO) build -p aenv
+	$(CARGO) build -p aenv-cli
 
 build-aenv-release:
-	$(CARGO) build --release -p aenv
+	$(CARGO) build --release -p aenv-cli
 
 install-aenv: build-aenv-release
 	$(AENV_INSTALL_SUDO) install -d "$(AENV_INSTALL_DIR)"
@@ -131,7 +131,7 @@ test-unit:
 	$(CAPABILITY_TEST_ENV) $(CARGO) test -p agentenv -p envd -p linux-cap -p agentenv-domain -p agentenv-metadata --lib
 	$(CARGO) test -p agentenv-metadata --tests
 	$(CARGO) test -p agentenv --test metadata_cli
-	$(CAPABILITY_TEST_ENV) $(CARGO) test -p aenv --bin aenv
+	$(CAPABILITY_TEST_ENV) $(CARGO) test -p aenv-cli
 	$(MAKE) prepare-agent-test-state build-ublk PROFILE=debug
 	PATH="$(DEBUG_PROFILE_DIR):$$PATH" \
 	AENV_UBLK_DAEMON_BINARY_PATH="$(DEBUG_PROFILE_DIR)/uvm-ublk-daemon" \

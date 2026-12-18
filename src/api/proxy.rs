@@ -3029,6 +3029,37 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn dashboard_respects_sandbox_host_routing() {
+        let api =
+            build_api_with_sandbox_proxy_domains(vec!["sandbox.example.invalid".into()]).await;
+        let app = server::with_dashboard(api, "127.0.0.1:1234".parse().unwrap());
+        let host = format!("8080-{}.sandbox.example.invalid", SandboxId::new());
+        for (host, path, expected) in [
+            ("node.example.invalid", "/dashboard/", StatusCode::OK),
+            (
+                "node.example.invalid",
+                "/v2/sandboxes",
+                StatusCode::UNAUTHORIZED,
+            ),
+            // This host names a missing sandbox. It must reach the sandbox lookup.
+            (host.as_str(), "/dashboard/", StatusCode::NOT_FOUND),
+        ] {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(path)
+                        .header("host", host)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), expected);
+        }
+    }
+
+    #[tokio::test]
     async fn sandbox_proxy_host_routes_control_paths_and_skips_explicit_proxy() {
         let upstream_addr = start_upstream_server().await;
         let sandbox_id = SandboxId::new();

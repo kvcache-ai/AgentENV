@@ -180,13 +180,14 @@ where
                 }
                 let handle = self.sandboxes.read().await.get(&id).cloned();
                 let Some(handle) = handle else { return };
-                let envd = match handle.try_lock() {
-                    Ok(backend) => backend.envd(),
+                let (envd,reclaimable) = match handle.try_lock() {
+                    Ok(backend) => (backend.envd(),backend.rootfs_reclaimable()),
                     Err(_) => return,
                 };
                 let Some(envd) = envd else { return };
                 match tokio::time::timeout(METRICS_REQUEST_TIMEOUT, envd.metrics()).await {
-                    Ok(Ok(metric)) => {
+                    Ok(Ok(mut metric)) => {
+                        metric.reclaimable=reclaimable;
                         if !matches!(self.store.get(&id).await, Ok(Some(metadata)) if metadata.state == SandboxState::Running) {
                             return;
                         }

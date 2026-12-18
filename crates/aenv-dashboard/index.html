@@ -1,0 +1,193 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AENV</title>
+<style>
+html,body{margin:0;height:100%;background:#121316;color:#e9eaf0;font:16px system-ui}
+canvas{display:block}
+main{position:fixed;inset:0;display:grid;place-items:center;background:#121316;z-index:1}
+section{max-width:26rem;margin:1rem;padding:2rem;border-radius:12px;background:#1a1b20}
+h1{margin:0;font-size:1.4rem;color:#aeafff}
+p{line-height:1.5}
+input,button{box-sizing:border-box;border:1px solid #41434e;border-radius:6px;padding:.7rem;font:inherit}
+input{display:block;width:100%;background:#121316;color:inherit;margin:.5rem 0 1rem}
+button{background:#5754ce;color:white;cursor:pointer}
+dialog{background:#1a1b20;color:inherit;border:1px solid #41434e;border-radius:12px;width:min(26rem,85vw)}
+dialog::backdrop{background:#020508ad}
+html.light body,html.light main{background:#f8f9fb;color:#20222c}
+html.light section,html.light dialog{background:white;color:#19283b;border:1px solid #e2e4ea}
+html.light h1{color:#5754ce}
+html.light input{background:white;border-color:#96a6b9}
+html.light button{background:#5754ce;color:white}
+#remember-row {font-size:14px;margin-bottom:1rem}
+#remember {display:inline;width:auto;margin-right:6px;accent-color:#5754ce}
+#remember-row:not([hidden]) {display:block}
+button:hover {filter:brightness(1.1)}
+input:focus-visible,button:focus-visible {outline:2px solid #9894ff;outline-offset:3px}
+form button {width:100%;font-weight:600}
+</style>
+<script>
+const themeKey = 'aenv-dashboard-theme';
+window.aenvLightMode = () => document.documentElement.classList.contains('light');
+window.aenvSetLightMode = light => {
+    document.documentElement.classList.toggle('light', light);
+    try { localStorage.setItem(themeKey, light ? 'light' : 'dark'); } catch {}
+};
+try { document.documentElement.classList.toggle('light', localStorage.getItem(themeKey) === 'light'); } catch {}
+</script>
+<body>
+<main><section>
+<h1>AENV</h1>
+<p role="status" id="status">Checking session…</p>
+<form hidden>
+  <label><span id="key-label">API key</span>
+    <input type="password" required autocomplete="off" spellcheck="false">
+  </label>
+  <label id="remember-row"><input id="remember" type="checkbox"> Remember on this browser</label>
+  <button>Connect</button>
+</form>
+</section></main>
+<template id="manual-copy"><dialog>
+  <form method="dialog">
+    <label>Automatic copy unavailable. Copy this text manually.
+      <input readonly>
+    </label>
+    <button>Close</button>
+  </form>
+</dialog></template>
+<script type="module">
+// Let the browser dispatch a trusted paste even on HTTP, where readText is unavailable.
+let terminal = 0;
+const pastes = [];
+window.aenvFocusTerminal = id => {
+    if (terminal !== id) pastes.length = 0;
+    terminal = id;
+};
+window.aenvTakePaste = id => id === terminal ? pastes.shift() : undefined;
+const terminalFocused = () => terminal && !document.querySelector('dialog[open]');
+window.addEventListener('keydown', event => {
+    if (terminalFocused() && (event.ctrlKey || event.metaKey) && !event.altKey
+        && event.key.toLowerCase() === 'v') {
+        // GPUI cancels native key defaults. Keep the browser's paste action.
+        event.stopImmediatePropagation();
+    }
+}, true);
+window.addEventListener('paste', event => {
+    if (!terminalFocused()) return;
+    event.preventDefault();
+    event.stopImmediatePropagation();
+    const text = event.clipboardData?.getData('text/plain');
+    if (text) pastes.push(text);
+}, true);
+
+// GPUI calls writeText directly, even for built-in text fields. An exception
+// escaping that WASM callback stops all further input and rendering.
+function manualCopy(text) {
+    const dialog = document.querySelector('#manual-copy').content.firstElementChild.cloneNode(true);
+    document.body.append(dialog);
+    dialog.addEventListener('close', () => dialog.remove(), {once: true});
+    const field = dialog.querySelector('input');
+    field.value = text;
+    dialog.showModal();
+    field.select();
+}
+
+// Remote HTTP pages can still copy during a user gesture via the copy event.
+function copyViaEvent(text) {
+    let supplied = false;
+    const copy = event => {
+        if (!event.clipboardData) return;
+        event.clipboardData.setData('text/plain', text);
+        event.preventDefault();
+        supplied = true;
+    };
+    document.addEventListener('copy', copy, {once: true});
+    try {
+        return document.execCommand?.('copy') && supplied;
+    } finally {
+        document.removeEventListener('copy', copy);
+    }
+}
+
+const clipboard = navigator.clipboard;
+const nativeWrite = clipboard?.writeText?.bind(clipboard);
+async function writeText(text) {
+    // Leave GPUI's input callback before dispatching DOM events.
+    await Promise.resolve();
+    try {
+        if (nativeWrite) return await nativeWrite(text);
+        if (copyViaEvent(text)) return;
+    } catch {
+        // The browser can deny clipboard access even on localhost.
+    }
+    manualCopy(text);
+}
+
+if (clipboard) {
+    // Preserve native reads and handle rejected writes that GPUI discards.
+    Object.defineProperty(clipboard, 'writeText', {value: writeText});
+} else {
+    Object.defineProperty(navigator, 'clipboard', {value: {
+        writeText,
+        async read() { throw new DOMException('Clipboard unavailable', 'NotAllowedError'); }
+    }});
+}
+const storageKey = 'aenv.dashboard.api-key';
+let activeKey = '';
+window.aenvCredential = () => activeKey;
+window.aenvSignOut = () => {
+    try { localStorage.removeItem(storageKey); } catch {}
+    activeKey = '';
+    location.replace(location.pathname);
+};
+const remember = document.querySelector('#remember');
+const form = document.querySelector('form');
+const input = form.querySelector('input');
+const status = document.querySelector('#status');
+const prompt = message => {
+    status.textContent = message;
+    form.hidden = false;
+    input.focus();
+};
+async function connect(token) {
+    if (!token) return prompt('Enter your AENV API key to open the dashboard.');
+    form.hidden = true;
+    status.textContent = 'Checking session…';
+    const headers = {'X-API-Key': token};
+    const session = await fetch('./session', {
+        method: 'POST', headers, redirect: 'error'
+    }).catch(() => null);
+    if (!session) return prompt('Cannot reach the dashboard server. Check your connection and try again.');
+    if (session.status === 401) {
+        try { localStorage.removeItem(storageKey); } catch {}
+        input.value = '';
+        return prompt('API key rejected. Enter a valid key to try again.');
+    }
+    if (session.status !== 204) return prompt('Session check failed (HTTP ' + session.status + '). Check the server address and port.');
+    activeKey = token;
+    try {
+        if (remember.checked) localStorage.setItem(storageKey, token);
+        else localStorage.removeItem(storageKey);
+    } catch { /* Keep the key in memory when storage is blocked. */ }
+    input.value = '';
+    status.textContent = 'Loading dashboard…';
+    try {
+        const {default: init} = await import('./aenv-dashboard.js');
+        await init();
+        document.querySelector('main').remove();
+    } catch (error) {
+        status.textContent = 'Could not start AENV. ' + error;
+    }
+}
+form.addEventListener('submit', event => {
+    event.preventDefault();
+    connect(input.value.trim());
+});
+let key = '';
+try { key = localStorage.getItem(storageKey) || ''; } catch {}
+remember.checked = Boolean(key);
+connect(key);
+</script>
+</body>
+</html>
