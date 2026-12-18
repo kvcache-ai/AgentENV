@@ -42,22 +42,30 @@ func TestDiscoveryRetryMarksUnhealthyBeforeConstruction(t *testing.T) {
 }
 
 func TestKubernetesDiscoveryStartsNotServingBeforeRun(t *testing.T) {
+	leadership := scheduler.NewLeadership(zap.NewNop(), config.SchedulerConfig{
+		ReportTTL:      time.Minute,
+		LeaderElection: config.SchedulerLeaderElectionConfig{Enabled: true},
+	})
 	hs := health.NewServer()
+	leadership.RegisterHealth(hs)
 	hs.SetServingStatus("", grpc_health_v1.HealthCheckResponse_SERVING)
+	hs.SetServingStatus(scheduler.LeaderHealthService, grpc_health_v1.HealthCheckResponse_SERVING)
 	var discoveryLive atomic.Bool
 	discoveryLive.Store(true)
 
-	markDiscoveryStarting(hs, &discoveryLive)
+	markDiscoveryStarting(hs, &discoveryLive, leadership)
 
 	if discoveryLive.Load() {
 		t.Fatal("discovery reported live before its goroutine started")
 	}
-	resp, err := hs.Check(context.Background(), &grpc_health_v1.HealthCheckRequest{})
-	if err != nil {
-		t.Fatalf("health check failed: %v", err)
-	}
-	if resp.GetStatus() != grpc_health_v1.HealthCheckResponse_NOT_SERVING {
-		t.Fatalf("gRPC health before discovery starts = %v; want NOT_SERVING", resp.GetStatus())
+	for _, service := range []string{"", scheduler.LeaderHealthService} {
+		resp, err := hs.Check(context.Background(), &grpc_health_v1.HealthCheckRequest{Service: service})
+		if err != nil {
+			t.Fatalf("health check %q failed: %v", service, err)
+		}
+		if resp.GetStatus() != grpc_health_v1.HealthCheckResponse_NOT_SERVING {
+			t.Fatalf("gRPC health %q before discovery starts = %v; want NOT_SERVING", service, resp.GetStatus())
+		}
 	}
 	rec := httptest.NewRecorder()
 	newMetricsHandler(context.Background(), discoveryLive.Load).ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/livez", nil))

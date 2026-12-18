@@ -241,13 +241,16 @@ func (d *KubernetesDiscovery) Run(ctx context.Context) error {
 	}
 	d.syncFromStore()
 
+	// Publish discovery freshness before signaling election readiness, so a
+	// newly acquired leader does not briefly report itself ready ahead of the
+	// first fresh discovery report.
+	d.reportHealth(ctx)
 	// Signal only after the registry reflects the cluster: closing before
 	// syncFromStore lets the election gate fire with an empty registry
 	// (#341 maintainer review, issue ④).
 	if d.ready != nil {
 		close(d.ready)
 	}
-	d.reportHealth(ctx)
 
 	if d.healthCallback != nil {
 		ticker := time.NewTicker(kubernetesDiscoveryHealthCheckPeriod)

@@ -3,6 +3,7 @@ package scheduler
 import (
 	"context"
 	"errors"
+	"net/http"
 	"testing"
 	"time"
 
@@ -19,12 +20,14 @@ func TestInformerHealthTracksSuccessfulListsAndIgnoresBareWatchOpen(t *testing.T
 	now := time.Unix(1_000, 0)
 	health := newInformerHealth(func() time.Time { return now })
 	var watchTimeout *int64
+	var allowBookmarks bool
 	wrapped := health.wrap("endpointslices", &cache.ListWatch{
 		ListFunc: func(metav1.ListOptions) (runtime.Object, error) {
 			return &corev1.PodList{}, nil
 		},
 		WatchFunc: func(options metav1.ListOptions) (watch.Interface, error) {
 			watchTimeout = options.TimeoutSeconds
+			allowBookmarks = options.AllowWatchBookmarks
 			return watch.NewFake(), nil
 		},
 	})
@@ -51,12 +54,15 @@ func TestInformerHealthTracksSuccessfulListsAndIgnoresBareWatchOpen(t *testing.T
 	if watchTimeout == nil || *watchTimeout != int64(kubernetesDiscoveryWatchTimeout/time.Second) {
 		t.Fatalf("watch timeout = %v, want %s", watchTimeout, kubernetesDiscoveryWatchTimeout)
 	}
+	if !allowBookmarks {
+		t.Fatal("watch did not request bookmarks")
+	}
 	if health.Healthy() {
 		t.Fatal("a bare watch open refreshed discovery health without progress")
 	}
 }
 
-func TestInformerHealthQuietWatchRequiresFullDuration(t *testing.T) {
+func TestInformerHealthIgnoresQuietWatchCloseWithoutDeliveredEvent(t *testing.T) {
 	now := time.Unix(2_500, 0)
 	health := newInformerHealth(func() time.Time { return now })
 	var nextWatch watch.Interface
@@ -100,8 +106,8 @@ func TestInformerHealthQuietWatchRequiresFullDuration(t *testing.T) {
 	if _, ok := <-full.ResultChan(); ok {
 		t.Fatal("full watch emitted an unexpected event")
 	}
-	if !health.Healthy() {
-		t.Fatal("a quiet watch closed at its server timeout did not restore health")
+	if health.Healthy() {
+		t.Fatal("a quiet watch close without a delivered event refreshed discovery health")
 	}
 	full.Stop()
 }
@@ -168,9 +174,7 @@ func TestInformerHealthMarksWatchEvents(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("timed out waiting for forwarded watch event")
 	}
-	if !health.Healthy() {
-		t.Fatal("a delivered watch event did not restore health")
-	}
+	waitForInformerHealth(t, health, true)
 
 	now = now.Add(kubernetesDiscoveryMaxStaleness + time.Second)
 	if health.Healthy() {
@@ -182,8 +186,64 @@ func TestInformerHealthMarksWatchEvents(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("timed out waiting for forwarded bookmark event")
 	}
-	if !health.Healthy() {
-		t.Fatal("a delivered bookmark event did not restore health")
+	waitForInformerHealth(t, health, true)
+}
+
+func waitForInformerHealth(t *testing.T, health *informerHealth, want bool) {
+	t.Helper()
+	deadline := time.Now().Add(time.Second)
+	for health.Healthy() != want {
+		if time.Now().After(deadline) {
+			t.Fatalf("discovery Healthy() = %v, want %v", health.Healthy(), want)
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+func TestInformerHealthDoesNotMarkWatchError(t *testing.T) {
+	now := time.Unix(5_000, 0)
+	health := newInformerHealth(func() time.Time { return now })
+	fakeWatch := watch.NewFake()
+	wrapped := health.wrap("endpointslices", &cache.ListWatch{
+		ListFunc: func(metav1.ListOptions) (runtime.Object, error) {
+			return &corev1.PodList{}, nil
+		},
+		WatchFunc: func(metav1.ListOptions) (watch.Interface, error) {
+			return fakeWatch, nil
+		},
+	})
+	if _, err := wrapped.ListFunc(metav1.ListOptions{}); err != nil {
+		t.Fatalf("list: %v", err)
+	}
+	now = now.Add(kubernetesDiscoveryMaxStaleness + time.Second)
+	if health.Healthy() {
+		t.Fatal("discovery stayed healthy without new evidence")
+	}
+
+	watcher, err := wrapped.WatchFunc(metav1.ListOptions{})
+	if err != nil {
+		t.Fatalf("watch: %v", err)
+	}
+	defer watcher.Stop()
+	go fakeWatch.Error(&metav1.Status{Status: metav1.StatusFailure, Code: http.StatusGone})
+	select {
+	case event := <-watcher.ResultChan():
+		if event.Type != watch.Error {
+			t.Fatalf("event type = %v, want %v", event.Type, watch.Error)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for forwarded watch error")
+	}
+	select {
+	case _, ok := <-watcher.ResultChan():
+		if ok {
+			t.Fatal("watch wrapper emitted an event after watch error")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("watch wrapper did not close after watch error")
+	}
+	if health.Healthy() {
+		t.Fatal("a delivered watch error refreshed discovery health")
 	}
 }
 

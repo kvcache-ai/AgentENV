@@ -118,7 +118,8 @@ func main() {
 		registry = scheduler.NewAtomicNodeRegistry(nil, cfg.Scheduler.ReportTTL)
 		switch strings.ToLower(strings.TrimSpace(cfg.Scheduler.Discovery.Mode)) {
 		case "kubernetes":
-			markDiscoveryStarting(hs, &discoveryLive)
+			markDiscoveryStarting(hs, &discoveryLive, leadership)
+			discoveryHealth := newDiscoveryHealthCallback(hs, &discoveryLive)
 			go runKubernetesDiscoveryWithRetry(
 				sigCtx,
 				logger,
@@ -126,7 +127,10 @@ func main() {
 				cfg.Scheduler.AffinityLabelKeys,
 				registry,
 				discoveryReady,
-				newDiscoveryHealthCallback(hs, &discoveryLive),
+				func(serving bool) {
+					discoveryHealth(serving)
+					leadership.SetDiscoveryReady(serving)
+				},
 			)
 		default:
 			nodes := make([]scheduler.Node, 0, len(cfg.Scheduler.Nodes))
@@ -326,9 +330,10 @@ func newMetricsHandler(ctx context.Context, discoveryLive func() bool) http.Hand
 	return mux
 }
 
-func markDiscoveryStarting(hs *health.Server, discoveryLive *atomic.Bool) {
+func markDiscoveryStarting(hs *health.Server, discoveryLive *atomic.Bool, leadership scheduler.Leadership) {
 	discoveryLive.Store(false)
 	hs.SetServingStatus("", grpc_health_v1.HealthCheckResponse_NOT_SERVING)
+	leadership.SetDiscoveryReady(false)
 }
 
 func newDiscoveryHealthCallback(hs *health.Server, discoveryLive *atomic.Bool) func(bool) {
