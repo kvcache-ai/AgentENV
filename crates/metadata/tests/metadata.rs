@@ -6,8 +6,8 @@ use agentenv_domain::{
     ExternalLayer, ImageTag, LayerRef, ManagedLayerRef, NewApiKey, PublishedImage, ResourceKind,
     SandboxResources, Scope, SnapshotAlias, SnapshotConfig, SnapshotId, SnapshotListCursor,
     SnapshotListFilter, SnapshotManifest, SnapshotPlacement, SnapshotRecord, SnapshotSource,
-    SnapshotVolume, TeamBan, TeamId, TeamRecord, TeamRef, TeamSlug, TeamUpdate, VolumeLeaseOp,
-    VolumeMode, VolumeRecord, VolumeStatus, DEFAULT_TEAM_ID,
+    SnapshotVolume, TeamBan, TeamId, TeamLimits, TeamLimitsUpdate, TeamRecord, TeamRef, TeamSlug,
+    TeamUpdate, VolumeLeaseOp, VolumeMode, VolumeRecord, VolumeStatus, DEFAULT_TEAM_ID,
 };
 use agentenv_metadata::{
     transport, DatabaseConfig, GcStorage, MetaClient, MetaError, MetaServer, SnapshotEntry,
@@ -422,10 +422,25 @@ async fn exercise_directory(database: &DatabaseConfig) -> Result<()> {
         ),
         (
             SnapshotListFilter {
-                alias: Some(alias),
+                alias: Some(alias.clone()),
                 ..SnapshotListFilter::default()
             },
             vec![&first.id],
+        ),
+        (
+            SnapshotListFilter::sandbox_snapshots(None, Some(alias)),
+            vec![&first.id],
+        ),
+        (
+            SnapshotListFilter::sandbox_snapshots(None, Some(second.id.to_string())),
+            vec![&second.id],
+        ),
+        (
+            SnapshotListFilter::sandbox_snapshots(
+                None,
+                Some(second.id.as_uuid().simple().to_string()),
+            ),
+            vec![],
         ),
         (source_filter.clone(), vec![&first.id]),
         (
@@ -601,6 +616,10 @@ async fn exercise_lifecycle(
             .id,
         uuid_aliased.id
     );
+    let filter = SnapshotListFilter::sandbox_snapshots(None, Some(late.id.to_string()));
+    let listed = client.list_snapshots(ADMIN, filter).await?;
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].id, uuid_aliased.id);
 
     // Batch retirement marks all active Local rows owned by a node retired in one statement.
     let node_local = local_record();
@@ -1527,6 +1546,27 @@ async fn exercise_tenancy(client: &MetaClient) -> Result<()> {
         .await?
         .is_none());
 
+    let with_email = client
+        .create_team_with_email(
+            TeamSlug::parse(&format!("contact-{suffix}"))?,
+            "Contact".into(),
+            "team@example.com".into(),
+        )
+        .await?;
+    let renamed = client
+        .update_team(
+            with_email.id,
+            TeamUpdate {
+                name: Some("Renamed".into()),
+                ..TeamUpdate::default()
+            },
+        )
+        .await?
+        .context("updated team")?;
+    assert_eq!(renamed.name, "Renamed");
+    assert_eq!(renamed.slug, with_email.slug);
+    assert_eq!(renamed.email, "team@example.com");
+
     // Snapshot aliases are unique per team; a bare alias resolves to the caller's own.
     let alias = SnapshotAlias::parse(&format!("python-{suffix}"))?;
     let a_tpl = template(&alias);
@@ -1831,13 +1871,13 @@ async fn exercise_tenancy(client: &MetaClient) -> Result<()> {
     assert!(client.get_build_job_by_id(job).await?.is_some());
 
     // API keys resolve to their team, follow bans, and are deleted by their team only.
-    let raw = format!("e2b_{suffix}{}", &suffix[..8]);
+    let raw = format!("aenv_{suffix}{}", &suffix[..8]);
     let key = NewApiKey {
         id: Uuid::now_v7(),
         team_id: team_a.id,
         name: "ci".into(),
         hash: ApiKeyHash::of(&raw),
-        mask_prefix: raw[4..6].into(),
+        mask_prefix: suffix[..2].into(),
         mask_suffix: raw[raw.len() - 4..].into(),
         value_length: 40,
     };
@@ -1854,7 +1894,7 @@ async fn exercise_tenancy(client: &MetaClient) -> Result<()> {
         })
     );
     assert!(client
-        .resolve_api_key(ApiKeyHash::of("e2b_unknown"))
+        .resolve_api_key(ApiKeyHash::of("aenv_unknown"))
         .await?
         .is_none());
     client.touch_api_key(key.id, 2_000).await?;
@@ -1957,6 +1997,63 @@ async fn exercise_tenancy(client: &MetaClient) -> Result<()> {
         Err(MetaError::InvalidRequest { .. })
     ));
 
+    // Limits default to unlimited and must be positive.
+    assert_eq!(
+        client.get_team_limits(team_a.id).await?,
+        TeamLimits::default()
+    );
+    let cpu = TeamLimitsUpdate {
+        max_vcpu: Some(4),
+        ..TeamLimitsUpdate::default()
+    };
+    let ram = TeamLimitsUpdate {
+        max_ram_mb: Some(8192),
+        ..TeamLimitsUpdate::default()
+    };
+    let (first, second) = tokio::try_join!(
+        client.update_team_limits(team_a.id, cpu),
+        client.update_team_limits(team_a.id, ram),
+    )?;
+    assert_eq!(first.context("CPU limits")?.max_vcpu, Some(4));
+    assert_eq!(second.context("RAM limits")?.max_ram_mb, Some(8192));
+    let limits = TeamLimits {
+        max_vcpu: Some(4),
+        max_ram_mb: Some(8192),
+        max_length_hours: None,
+    };
+    assert_eq!(client.get_team_limits(team_a.id).await?, limits);
+    let cleared = client
+        .update_team_limits(
+            team_a.id,
+            TeamLimitsUpdate {
+                max_vcpu: Some(0),
+                ..cpu
+            },
+        )
+        .await?;
+    assert_eq!(
+        cleared,
+        Some(TeamLimits {
+            max_vcpu: None,
+            ..limits
+        })
+    );
+    assert!(matches!(
+        client
+            .update_team_limits(
+                team_a.id,
+                TeamLimitsUpdate {
+                    max_vcpu: Some(u64::MAX),
+                    ..cpu
+                }
+            )
+            .await,
+        Err(MetaError::InvalidRequest { .. })
+    ));
+    assert!(client
+        .update_team_limits(TeamId::new(i64::MAX)?, cpu)
+        .await?
+        .is_none());
     Ok(())
 }
 

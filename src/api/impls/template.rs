@@ -551,6 +551,14 @@ impl ApiImpl {
                     "cpuCount and memoryMB must be greater than 0",
                 ));
             }
+            let resources = SandboxResources {
+                cpu_count,
+                memory_mib,
+                disk_size_mib: 0,
+            };
+            // The build boots a VM of this size, as does every sandbox
+            // launched from the template.
+            self.check_template_limits(owner, resources).await?;
             // Aliases are unique within a team; another team's public
             // template with this alias does not conflict.
             if let Some(existing) = self
@@ -567,11 +575,7 @@ impl ApiImpl {
             }
             BuildTarget::Template {
                 alias: Some(alias),
-                resources: SandboxResources {
-                    cpu_count,
-                    memory_mib,
-                    disk_size_mib: 0,
-                },
+                resources,
             }
         };
 
