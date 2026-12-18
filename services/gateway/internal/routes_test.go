@@ -120,6 +120,7 @@ func TestMatchCatalogRequest(t *testing.T) {
 		{name: "list v2 templates trailing slash", method: http.MethodGet, path: "/v2/templates/", want: false},
 		{name: "list templates", method: http.MethodGet, path: "/templates", want: true},
 		{name: "list template builds", method: http.MethodGet, path: "/templates/tmpl-1", want: true},
+		{name: "update template", method: http.MethodPatch, path: "/templates/tmpl-1", want: true},
 		{name: "template delete is snapshot-routed", method: http.MethodDelete, path: "/templates/tmpl-1", want: false},
 		{name: "get template alias", method: http.MethodGet, path: "/templates/aliases/tmpl-1", want: true},
 		{name: "create template build job", method: http.MethodPost, path: "/v3/templates", want: true},

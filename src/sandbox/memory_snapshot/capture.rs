@@ -1364,12 +1364,21 @@ mod tests {
             let handle = Arc::new(crate::snapshot::SnapshotHandle::new(id, manifest, dir));
             published.push(
                 manager
-                    .publish_snapshot(handle, placement, None, sbx_cfg.clone())
+                    .publish_snapshot(
+                        crate::types::DEFAULT_TEAM_ID,
+                        handle,
+                        placement,
+                        None,
+                        sbx_cfg.clone(),
+                    )
                     .await?,
             );
         }
         let local_id = &published[0].id;
-        assert!(manager.promote(&local_id.to_string()).await?.is_some());
+        assert!(manager
+            .promote(crate::types::Scope::DEFAULT_TEAM, &local_id.to_string())
+            .await?
+            .is_some());
         let (_, promoted_manifest) =
             crate::snapshot::store::read_snapshot_content(manager.repository().as_ref(), local_id)
                 .await?

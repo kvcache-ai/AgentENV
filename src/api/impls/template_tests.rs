@@ -34,7 +34,7 @@ use crate::{
     volume::{VolumeLimits, VolumeManager, VolumeMode, VolumeRecord, VolumeStatus},
 };
 
-const TEST_API_KEY: &str = "build-cleanup-test-api-key-0123456789";
+pub(crate) const TEST_API_KEY: &str = "build-cleanup-test-api-key-0123456789";
 
 pub(crate) async fn test_api_without_template(
     limits: VolumeLimits,
@@ -87,6 +87,7 @@ pub(crate) async fn test_api(
     let record = api
         .snapshot_manager
         .publish(
+            crate::types::DEFAULT_TEAM_ID,
             SnapshotId::generate(),
             Some(SnapshotAlias::parse("test-template")?),
             SnapshotConfig::mock(),
@@ -262,7 +263,7 @@ async fn template_list_tracks_same_name_retry_through_publication() -> Result<()
                     .find(|row| row["templateID"] == id.to_string())
                     .unwrap();
                 assert_eq!(row["buildID"], id.to_string());
-                assert_eq!(row["names"], json!(["demo"]));
+                assert_eq!(row["names"], json!(["admin/demo"]));
                 assert_eq!(row["buildStatus"], expected);
                 assert_eq!(row["cpuCount"], 3);
                 assert_eq!(row["memoryMB"], 768);
@@ -274,6 +275,7 @@ async fn template_list_tracks_same_name_retry_through_publication() -> Result<()
     let (_, _, manifest) = write_mock_built_artifacts(&root.path().join("retry"))?;
     api.snapshot_manager
         .publish(
+            crate::types::DEFAULT_TEAM_ID,
             retry.clone(),
             Some(SnapshotAlias::parse("demo")?),
             SnapshotConfig::mock(),
@@ -344,6 +346,7 @@ async fn template_list_keeps_unseen_build_when_it_publishes_between_pages() -> R
     let (_, _, manifest) = write_mock_built_artifacts(&root.path().join("older"))?;
     api.snapshot_manager
         .publish(
+            crate::types::DEFAULT_TEAM_ID,
             older.clone(),
             Some(SnapshotAlias::parse("older")?),
             SnapshotConfig::mock(),
@@ -456,6 +459,7 @@ async fn image_and_template_build_creation_alias_resolution_and_tombstone() -> R
     let (_, _, manifest1) = write_mock_built_artifacts(&root.path().join("win"))?;
     api.snapshot_manager
         .publish(
+            crate::types::DEFAULT_TEAM_ID,
             id1.clone(),
             Some(SnapshotAlias::parse("shared-alias")?),
             SnapshotConfig::mock(),
@@ -478,6 +482,7 @@ async fn image_and_template_build_creation_alias_resolution_and_tombstone() -> R
     assert!(matches!(
         api.snapshot_manager
             .publish(
+                crate::types::DEFAULT_TEAM_ID,
                 id2,
                 Some(SnapshotAlias::parse("shared-alias")?),
                 SnapshotConfig::mock(),
@@ -812,6 +817,7 @@ async fn build_status_projection_active_delete_protection_and_route_disambiguati
     let builds_tpl = api
         .snapshot_manager
         .publish(
+            crate::types::DEFAULT_TEAM_ID,
             SnapshotId::generate(),
             Some(SnapshotAlias::parse("builds")?),
             SnapshotConfig::mock(),
@@ -1152,6 +1158,7 @@ async fn builder_template_respects_delete_and_releases_pin_for_gc() -> Result<()
     let (_, _, manifest_a) = write_mock_built_artifacts(&root.path().join("a"))?;
     let snap_a = manager
         .publish(
+            crate::types::DEFAULT_TEAM_ID,
             SnapshotId::generate(),
             Some(alias.clone()),
             SnapshotConfig::mock(),
@@ -1163,12 +1170,15 @@ async fn builder_template_respects_delete_and_releases_pin_for_gc() -> Result<()
     let handle_a = api.builder_template().await?;
     assert_eq!(handle_a.id, snap_a.id);
 
-    api.delete_template_ref(&alias_str).await.unwrap();
+    api.delete_template_ref(crate::types::Scope::DEFAULT_TEAM, &alias_str)
+        .await
+        .unwrap();
     assert_eq!(server.collect_garbage(64).await?.reaped_snapshots, 0);
 
     let (_, _, manifest_b) = write_mock_built_artifacts(&root.path().join("b"))?;
     let snap_b = manager
         .publish(
+            crate::types::DEFAULT_TEAM_ID,
             SnapshotId::generate(),
             Some(alias),
             SnapshotConfig::mock(),

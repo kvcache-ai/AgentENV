@@ -190,6 +190,7 @@ async fn orchestrator_lifecycle() -> Result<()> {
             let stored = builder
                 .build_and_publish(
                     &snapshot_manager,
+                    agentenv::types::DEFAULT_TEAM_ID,
                     common::default_rootfs_template_build_spec()
                         .alias(alias)
                         .run("mkdir -p /workspace"),
@@ -456,6 +457,7 @@ async fn orchestrator_capture_snapshot_can_be_published_and_relaunched() -> Resu
         let stored = builder
             .build_and_publish(
                 &snapshot_manager,
+                agentenv::types::DEFAULT_TEAM_ID,
                 common::default_rootfs_template_build_spec()
                     .alias(base_alias)
                     .run("mkdir -p /workspace && echo captured-base > /workspace/base.txt")
@@ -529,6 +531,7 @@ async fn orchestrator_capture_snapshot_can_be_published_and_relaunched() -> Resu
         let sandbox_id_str = sandbox_id.to_string();
         let published = snapshot_manager
             .publish_snapshot(
+                agentenv::types::DEFAULT_TEAM_ID,
                 capture.captured_snapshot,
                 agentenv::snapshot::SnapshotPlacement::Distributed,
                 Some(SnapshotAlias::parse(&published_alias)?),
@@ -549,7 +552,10 @@ async fn orchestrator_capture_snapshot_can_be_published_and_relaunched() -> Resu
             )
             .await?;
         let record = snapshot_manager
-            .get(published.id.to_string())
+            .get(
+                agentenv::types::Scope::DEFAULT_TEAM,
+                published.id.to_string(),
+            )
             .await?
             .expect("published snapshot record should exist");
         assert!(matches!(

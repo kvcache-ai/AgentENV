@@ -11,7 +11,7 @@ use crate::snapshot::{
     SnapshotConfig, SnapshotHandle, SnapshotId, SnapshotManager, SnapshotPlacement, SnapshotRecord,
     SnapshotSource,
 };
-use crate::types::SandboxResources;
+use crate::types::{SandboxResources, TeamId};
 
 /// Bakes template snapshots inside an ephemeral Firecracker VM and publishes them.
 #[derive(Clone, Default)]
@@ -36,24 +36,28 @@ impl TemplateBuilder {
         self.cpu_config_arc.as_ref()?.read().unwrap().clone()
     }
 
+    /// Builds a template owned by `owner` and publishes it.
     pub async fn build_and_publish(
         &self,
         snapshot_manager: &SnapshotManager,
+        owner: TeamId,
         spec: TemplateBuildSpec,
     ) -> TemplateBuildResult<SnapshotRecord> {
-        self.build_and_publish_with_id(snapshot_manager, SnapshotId::generate(), spec)
+        self.build_and_publish_with_id(snapshot_manager, owner, SnapshotId::generate(), spec)
             .await
     }
 
     pub async fn build_and_publish_with_id(
         &self,
         snapshot_manager: &SnapshotManager,
+        owner: TeamId,
         snapshot_id: SnapshotId,
         spec: TemplateBuildSpec,
     ) -> TemplateBuildResult<SnapshotRecord> {
         let plan = self.plan_fresh(&spec, snapshot_id)?;
         self.execute_and_publish(
             snapshot_manager,
+            owner,
             plan,
             "build snapshot artifacts from requested base",
         )
@@ -63,6 +67,7 @@ impl TemplateBuilder {
     pub async fn build_from_snapshot_and_publish(
         &self,
         snapshot_manager: &SnapshotManager,
+        owner: TeamId,
         spec: TemplateBuildSpec,
         snapshot_id: SnapshotId,
         base_snapshot: &SnapshotRecord<Arc<SnapshotHandle>>,
@@ -70,6 +75,7 @@ impl TemplateBuilder {
         let plan = self.plan_from_snapshot(&spec, snapshot_id, base_snapshot)?;
         self.execute_and_publish(
             snapshot_manager,
+            owner,
             plan,
             "build snapshot artifacts from committed snapshot",
         )
@@ -77,12 +83,13 @@ impl TemplateBuilder {
     }
 
     #[tracing::instrument(
-        skip(self, snapshot_manager, plan, operation),
+        skip(self, snapshot_manager, owner, plan, operation),
         fields(build_id = %plan.build_snapshot_id)
     )]
     async fn execute_and_publish(
         &self,
         snapshot_manager: &SnapshotManager,
+        owner: TeamId,
         plan: BuildPlan,
         operation: &'static str,
     ) -> TemplateBuildResult<SnapshotRecord> {
@@ -98,7 +105,7 @@ impl TemplateBuilder {
         let output = tokio::task::spawn_blocking(move || {
             tracing::dispatcher::with_default(&dispatcher, || {
                 let _guard = span.enter();
-                runner::execute(&plan)
+                runner::execute(&plan, owner)
             })
         })
         .await
@@ -120,6 +127,7 @@ impl TemplateBuilder {
         info!("publishing template snapshot");
         let record = snapshot_manager
             .publish_snapshot(
+                owner,
                 Arc::clone(&output.snapshot),
                 SnapshotPlacement::Distributed,
                 alias,

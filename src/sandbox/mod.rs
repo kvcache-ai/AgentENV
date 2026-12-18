@@ -124,6 +124,11 @@ impl SandboxLaunchConfig {
         }
     }
 
+    pub(crate) fn with_team(mut self, team_id: crate::types::TeamId) -> Self {
+        self.team_id = team_id;
+        self
+    }
+
     pub(crate) fn with_image_configs(mut self, image_configs: &ImageConfigs) -> Self {
         if !image_configs.is_empty() {
             self.extra_mmds
