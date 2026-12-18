@@ -98,6 +98,7 @@ These variables apply to both the gateway and scheduler processes.
 | `GATEWAY_METRICS_LISTEN_ADDR` | `:9102` | Prometheus metrics listen address |
 | `GATEWAY_SCHEDULER_ADDR` | `127.0.0.1:9090` | Scheduler gRPC address for routing and node lookup |
 | `GATEWAY_QUERY_ONLY_SCHEDULER_ADDR` | unset | Optional secondary scheduler gRPC address used only for sandbox data-plane `LookupNode` queries. When set, creation and control-plane calls still go to `GATEWAY_SCHEDULER_ADDR`. |
+| `GATEWAY_BINDING_CACHE_TTL` | `0s` | Override `gateway.binding_cache_ttl`: request a sandbox binding cache TTL; the effective value is also capped by `scheduler.binding_ttl` and `5m`. Zero disables the cache |
 | `GATEWAY_REQUEST_TIMEOUT` | `30s` | Override `gateway.request_timeout` with a positive duration such as `1m30s`. `0s` does not disable routing deadlines. |
 | `GATEWAY_READ_HEADER_TIMEOUT` | `10s` | Override `gateway.read_header_timeout`: time allowed for the TLS handshake and, separately, for HTTP/1.x request headers |
 | `GATEWAY_IDLE_TIMEOUT` | `120s` | Override `gateway.idle_timeout`: time an idle keep-alive connection stays open |

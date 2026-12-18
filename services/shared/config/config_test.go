@@ -348,6 +348,92 @@ func TestLoadRejectsInvalidGatewayClusterListNodeTimeout(t *testing.T) {
 	}
 }
 
+func TestLoadGatewayBindingCacheTTL(t *testing.T) {
+	t.Setenv("GATEWAY_BINDING_CACHE_TTL", "")
+	for _, tc := range []struct {
+		name, json string
+		want       time.Duration
+	}{
+		{name: "default disabled"},
+		{name: "explicitly disabled", json: `{"gateway": {"binding_cache_ttl": "0s"}}`},
+		{name: "short TTL", json: `{"gateway": {"binding_cache_ttl": "45s"}}`, want: 45 * time.Second},
+		{name: "maximum TTL", json: `{"gateway": {"binding_cache_ttl": "5m"}}`, want: 5 * time.Minute},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := ""
+			if tc.json != "" {
+				path = filepath.Join(t.TempDir(), "config.json")
+				if err := os.WriteFile(path, []byte(tc.json), 0o644); err != nil {
+					t.Fatalf("write config file failed: %v", err)
+				}
+			}
+			cfg, err := Load(path, "gateway")
+			if err != nil || cfg.Gateway.BindingCacheTTL != tc.want {
+				t.Fatalf("load returned binding cache TTL %s, error %v; want %s", cfg.Gateway.BindingCacheTTL, err, tc.want)
+			}
+		})
+	}
+
+	path := filepath.Join(t.TempDir(), "config.json")
+	if err := os.WriteFile(path, []byte(`{"gateway": {"binding_cache_ttl": "45s"}}`), 0o644); err != nil {
+		t.Fatalf("write config file failed: %v", err)
+	}
+	t.Setenv("GATEWAY_BINDING_CACHE_TTL", "2s")
+	cfg, err := Load(path, "gateway")
+	if err != nil || cfg.Gateway.BindingCacheTTL != 2*time.Second {
+		t.Fatalf("env override returned TTL %s, error %v; want 2s", cfg.Gateway.BindingCacheTTL, err)
+	}
+}
+
+func TestEffectiveGatewayBindingCacheTTL(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		gatewayTTL time.Duration
+		bindingTTL time.Duration
+		want       time.Duration
+	}{
+		{name: "disabled", bindingTTL: 30 * time.Second},
+		{name: "gateway below binding TTL", gatewayTTL: 10 * time.Second, bindingTTL: 30 * time.Second, want: 10 * time.Second},
+		{name: "binding TTL caps gateway", gatewayTTL: 45 * time.Second, bindingTTL: 30 * time.Second, want: 30 * time.Second},
+		{name: "longer binding validity", gatewayTTL: 5 * time.Minute, bindingTTL: 105 * time.Second, want: 105 * time.Second},
+		{name: "unknown binding TTL", gatewayTTL: 45 * time.Second, want: 45 * time.Second},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := defaultConfig("gateway")
+			cfg.Gateway.BindingCacheTTL = tc.gatewayTTL
+			cfg.Scheduler.BindingTTL = tc.bindingTTL
+			if got := cfg.EffectiveGatewayBindingCacheTTL(); got != tc.want {
+				t.Fatalf("effective binding cache TTL = %s, want %s", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestLoadRejectsInvalidGatewayBindingCacheTTL(t *testing.T) {
+	for _, tc := range []struct{ name, json, envValue string }{
+		{name: "numeric JSON", json: `{"gateway": {"binding_cache_ttl": 5}}`},
+		{name: "negative JSON", json: `{"gateway": {"binding_cache_ttl": "-1s"}}`},
+		{name: "excessive JSON", json: `{"gateway": {"binding_cache_ttl": "5m1s"}}`},
+		{name: "invalid env", envValue: "5"},
+		{name: "negative env", envValue: "-1s"},
+		{name: "excessive env", envValue: "5m1s"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := ""
+			if tc.json != "" {
+				path = filepath.Join(t.TempDir(), "config.json")
+				if err := os.WriteFile(path, []byte(tc.json), 0o644); err != nil {
+					t.Fatalf("write config file failed: %v", err)
+				}
+			}
+			t.Setenv("GATEWAY_BINDING_CACHE_TTL", tc.envValue)
+			if _, err := Load(path, "gateway"); err == nil {
+				t.Fatal("expected load to fail")
+			}
+		})
+	}
+}
+
 func TestLoadDefaultsSchedulerDiscoveryToStaticWhenUnset(t *testing.T) {
 	tmpDir := t.TempDir()
 	path := filepath.Join(tmpDir, "config.json")
