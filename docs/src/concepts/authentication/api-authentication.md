@@ -70,7 +70,7 @@ team, also through `X-Admin-Token`. Team API keys authenticate as their own
 team. Keys of an admin team have the admin key's rights: both can call the
 operator routes `/nodes` and `/admin/*` and act as another team when the
 request names it in `X-Team-ID`. Other team keys cannot call the operator
-routes, and `X-Team-ID` is ignored for them.
+routes, and `X-Team-ID` is ignored for them. See [Teams](../teams.md).
 
 ## Unauthenticated Endpoints
 
