@@ -3,8 +3,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use agentenv_domain::{
-    is_valid_volume_component, Scope, VolumeLeaseOp, VolumeMode, VolumeRecord, VolumeStatus,
-    ADMIN_TEAM_ID,
+    is_valid_volume_component, Scope, TeamId, VolumeLeaseOp, VolumeMode, VolumeRecord, VolumeStatus,
 };
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use tracing::{debug, info, warn};
@@ -32,6 +31,7 @@ enum VolumeSource<'a> {
 }
 
 struct CreateVolumeSpec<'a> {
+    team_id: TeamId,
     name: String,
     mode: VolumeMode,
     source: VolumeSource<'a>,
@@ -184,10 +184,11 @@ impl VolumeManager {
         self.limits
     }
 
-    pub async fn get(&self, reference: &str) -> Result<VolumeRecord, VolumeError> {
+    /// Finds a volume by ID, or by name within the scope's team.
+    pub async fn get(&self, scope: Scope, reference: &str) -> Result<VolumeRecord, VolumeError> {
         let record = self
             .meta
-            .get_volume(Scope::Team(ADMIN_TEAM_ID), reference.to_owned())
+            .get_volume(scope, reference.to_owned())
             .await
             .map_err(meta_error)?
             .ok_or_else(|| VolumeError::NotFound(reference.to_owned()))?;
@@ -197,6 +198,7 @@ impl VolumeManager {
 
     pub async fn list_page(
         &self,
+        scope: Scope,
         next_token: Option<&str>,
         limit: usize,
     ) -> Result<(Vec<VolumeRecord>, Option<String>), VolumeError> {
@@ -207,7 +209,7 @@ impl VolumeManager {
         let limit = u32::try_from(limit).unwrap_or(u32::MAX);
         let (records, next_volume_id) = self
             .meta
-            .list_volumes(Scope::Team(ADMIN_TEAM_ID), after_volume_id, limit)
+            .list_volumes(scope, after_volume_id, limit)
             .await
             .map_err(meta_error)?;
         for record in &records {
@@ -228,7 +230,7 @@ impl VolumeManager {
         &self,
         reference: &str,
     ) -> Result<Option<PathBuf>, VolumeError> {
-        let record = self.get(reference).await?;
+        let record = self.get(Scope::System, reference).await?;
         self.backings
             .materialize(self.repository.as_ref(), &record)
             .await
@@ -267,6 +269,7 @@ impl VolumeManager {
 
     pub async fn create(
         &self,
+        team_id: TeamId,
         name: String,
         mode: VolumeMode,
         from_volume: Option<String>,
@@ -283,6 +286,7 @@ impl VolumeManager {
             (None, None) => VolumeSource::Empty,
         };
         self.create_volume(CreateVolumeSpec {
+            team_id,
             name,
             mode,
             source,
@@ -318,6 +322,7 @@ impl VolumeManager {
     /// Creates a writable volume pre-reserved to `owner` without uploading an unchanged backing.
     pub(crate) async fn create_reserved(
         &self,
+        team_id: TeamId,
         name: String,
         from_volume: Option<VolumeRecord>,
         size_mb: u64,
@@ -328,6 +333,7 @@ impl VolumeManager {
             None => VolumeSource::Empty,
         };
         self.create_volume(CreateVolumeSpec {
+            team_id,
             name,
             mode: VolumeMode::Exclusive,
             source,
@@ -362,9 +368,14 @@ impl VolumeManager {
         Ok(())
     }
 
-    async fn validate_new_volume(&self, name: &str, size_mb: u64) -> Result<(), VolumeError> {
+    async fn validate_new_volume(
+        &self,
+        team_id: TeamId,
+        name: &str,
+        size_mb: u64,
+    ) -> Result<(), VolumeError> {
         self.validate_volume_params(name, size_mb)?;
-        match self.get(name).await {
+        match self.get(Scope::Team(team_id), name).await {
             Ok(_) => Err(VolumeError::NameConflict(name.to_owned())),
             Err(VolumeError::NotFound(_)) => Ok(()),
             Err(error) => Err(error),
@@ -373,13 +384,14 @@ impl VolumeManager {
 
     async fn create_volume(&self, spec: CreateVolumeSpec<'_>) -> Result<VolumeRecord, VolumeError> {
         let CreateVolumeSpec {
+            team_id,
             name,
             mode,
             source,
             size_mb,
             reserved_owner,
         } = spec;
-        self.validate_new_volume(&name, size_mb).await?;
+        self.validate_new_volume(team_id, &name, size_mb).await?;
 
         let id = format!("vol_{}", Uuid::now_v7().simple());
         let _creating_guard = self.backings.track_creating(&id);
@@ -391,10 +403,13 @@ impl VolumeManager {
                 reference,
                 expected_owner,
             } => {
-                let parent = self.get(&reference).await.map_err(|error| match error {
-                    VolumeError::NotFound(_) => VolumeError::SourceNotFound(reference),
-                    other => other,
-                })?;
+                let parent = self
+                    .get(Scope::Team(team_id), &reference)
+                    .await
+                    .map_err(|error| match error {
+                        VolumeError::NotFound(_) => VolumeError::SourceNotFound(reference),
+                        other => other,
+                    })?;
                 self.prepare_clone_source(
                     &id,
                     parent,
@@ -424,7 +439,7 @@ impl VolumeManager {
 
         let mut record = VolumeRecord {
             id,
-            team_id: ADMIN_TEAM_ID,
+            team_id,
             name,
             mode,
             size_mb,
@@ -509,11 +524,11 @@ impl VolumeManager {
         }
     }
 
-    pub async fn delete(&self, reference: &str) -> Result<(), VolumeError> {
+    pub async fn delete(&self, scope: Scope, reference: &str) -> Result<(), VolumeError> {
         debug!(%reference, "deleting volume");
         let Some(volume_id) = self
             .meta
-            .delete_volume(Scope::Team(ADMIN_TEAM_ID), reference.to_owned())
+            .delete_volume(scope, reference.to_owned())
             .await
             .map_err(meta_error)?
         else {
@@ -524,8 +539,10 @@ impl VolumeManager {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn create_child_for_owner(
         &self,
+        team_id: TeamId,
         reference: &str,
         name: String,
         mode: VolumeMode,
@@ -534,6 +551,7 @@ impl VolumeManager {
         child_owner: &str,
     ) -> Result<VolumeRecord, VolumeError> {
         self.create_volume(CreateVolumeSpec {
+            team_id,
             name,
             mode,
             source: VolumeSource::Clone {
@@ -548,6 +566,7 @@ impl VolumeManager {
 
     pub(crate) async fn create_from_snapshot(
         &self,
+        team_id: TeamId,
         name: String,
         mode: VolumeMode,
         size_mb: u64,
@@ -566,7 +585,7 @@ impl VolumeManager {
         };
         let record = VolumeRecord {
             id: format!("vol_{}", Uuid::now_v7().simple()),
-            team_id: ADMIN_TEAM_ID,
+            team_id,
             name,
             mode,
             size_mb,
@@ -596,7 +615,7 @@ impl VolumeManager {
         &self,
         reference: &str,
     ) -> Result<VolumeRecord, VolumeError> {
-        let mut parent = self.get(reference).await?;
+        let mut parent = self.get(Scope::System, reference).await?;
         // Read-only volumes are immutable; their committed layers are already in SQL.
         if parent.reserved_by_sandbox_id.is_none()
             && parent.mode == VolumeMode::ReadOnly
@@ -627,11 +646,16 @@ impl VolumeManager {
     /// Atomically validates readiness, acquires a lease for `owner`, and returns
     /// the latest locked [`VolumeRecord`] so callers always materialize the
     /// committed backing layers from the previous owner.
-    pub async fn reserve(&self, reference: &str, owner: &str) -> Result<VolumeRecord, VolumeError> {
+    pub async fn reserve(
+        &self,
+        scope: Scope,
+        reference: &str,
+        owner: &str,
+    ) -> Result<VolumeRecord, VolumeError> {
         let record = self
             .meta
             .update_volume_lease(
-                Scope::Team(ADMIN_TEAM_ID),
+                scope,
                 reference.to_owned(),
                 VolumeLeaseOp::Acquire {
                     owner: owner.to_owned(),
@@ -668,7 +692,7 @@ impl VolumeManager {
         volume_ids: &[String],
     ) -> Result<(), VolumeError> {
         for volume_id in volume_ids {
-            let mut record = self.get(volume_id).await?;
+            let mut record = self.get(Scope::System, volume_id).await?;
             if record.reserved_by_sandbox_id.as_deref() == Some(owner) {
                 record.status = VolumeStatus::Failed;
                 self.persist_catalog(&record, &[]).await?;
@@ -720,7 +744,7 @@ impl VolumeManager {
         volume_ids: &[String],
     ) -> Result<(), VolumeError> {
         for volume_id in volume_ids {
-            let mut record = self.get(volume_id).await?;
+            let mut record = self.get(Scope::System, volume_id).await?;
             if record.reserved_by_sandbox_id.as_deref() == Some(owner) {
                 self.recover_backing_record(owner, &mut record).await?;
             }
@@ -735,7 +759,7 @@ impl VolumeManager {
     ) -> Result<(), VolumeError> {
         let mut owned = Vec::with_capacity(volume_ids.len());
         for volume_id in volume_ids {
-            let mut record = self.get(volume_id).await?;
+            let mut record = self.get(Scope::System, volume_id).await?;
             if record.reserved_by_sandbox_id.as_deref() == Some(owner) {
                 self.recover_backing_record(owner, &mut record).await?;
                 owned.push(record);

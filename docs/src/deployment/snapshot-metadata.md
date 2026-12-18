@@ -2,7 +2,7 @@
 
 Starting in v0.3.0, durable catalog metadata lives in SQL (`snapshots`, `volumes`,
 `images`, `image_tags`, `build_jobs`, `layers`, `layer_heads`, `gc_pins`, and the
-team tables `teams` and `team_api_keys`), while
+team tables `teams`, `team_api_keys`, and `team_images`), while
 the artifact repository stores immutable blobs (`snapshot.json`, `vm_state.bin`,
 `memory-startup.pack`, build logs, and `managed-layers/`).
 

@@ -3,9 +3,10 @@
 `agentenv-metadata` stores durable catalog metadata in SQLite or PostgreSQL:
 the resource tables `snapshots`, `volumes`, `images`, `image_tags`, and
 `build_jobs`; the layer substrate `layers`, `layer_heads`, and `gc_pins`; and
-the tenancy tables `teams` and `team_api_keys`. Snapshots,
+the tenancy tables `teams`, `team_api_keys`, and `team_images`. Snapshots,
 volumes, image tags, and build jobs belong to a team; images and layers stay
-global and content-addressed. Runtime nodes and admin
+global and content-addressed, and `team_images` records which teams published
+each image. Runtime nodes and admin
 commands call the same service either in-process or over HTTP
 (`server metadata serve`).
 

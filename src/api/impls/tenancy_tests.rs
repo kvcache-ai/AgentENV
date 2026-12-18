@@ -253,3 +253,46 @@ async fn snapshots_belong_to_one_team() -> Result<()> {
     assert_eq!((status, listed), (StatusCode::OK, json!([])));
     Ok(())
 }
+
+// ---- volumes ----
+
+#[tokio::test]
+async fn volumes_belong_to_one_team() -> Result<()> {
+    let (_root, api) = test_api_without_template(VolumeLimits::default()).await?;
+    let client = Client::new(&api);
+    let key = team_key(&api, "alpha").await?;
+    let new_volume = || Some(json!({ "name": "data", "sizeMB": 1024 }));
+
+    let (status, volume) = client
+        .send(TEST_API_KEY, Method::POST, "/volumes", new_volume())
+        .await?;
+    assert_eq!(status, StatusCode::CREATED, "{volume}");
+    let volume_id = volume["volumeID"].as_str().unwrap().to_owned();
+    let volume_path = format!("/volumes/{volume_id}");
+    for method in [Method::GET, Method::DELETE] {
+        let (status, _) = client
+            .send(&key, method.clone(), &volume_path, None)
+            .await?;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{method}");
+    }
+    let (status, listed) = client.send(&key, Method::GET, "/volumes", None).await?;
+    assert_eq!((status, listed), (StatusCode::OK, json!([])));
+
+    // Volume names are unique within a team, not across teams.
+    let (status, theirs) = client
+        .send(&key, Method::POST, "/volumes", new_volume())
+        .await?;
+    assert_eq!(status, StatusCode::CREATED, "{theirs}");
+    let (status, _) = client
+        .send(TEST_API_KEY, Method::POST, "/volumes", new_volume())
+        .await?;
+    assert_eq!(status, StatusCode::CONFLICT);
+    let (status, ours) = client
+        .send(TEST_API_KEY, Method::GET, "/volumes/data", None)
+        .await?;
+    assert_eq!(
+        (status, &ours["volumeID"]),
+        (StatusCode::OK, &json!(volume_id))
+    );
+    Ok(())
+}

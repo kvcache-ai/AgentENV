@@ -10,6 +10,7 @@ use agentenv_http_server::apis::volumes::*;
 use agentenv_http_server::models;
 
 use crate::sandbox::{normalize_mount_path, ExtraDrive};
+use crate::types::Scope;
 use crate::volume::{
     VolumeError, VolumeManager, VolumeMode, VolumeRecord, VolumeStatus, DEFAULT_VOLUME_PAGE_SIZE,
     DEFAULT_VOLUME_SIZE_MB,
@@ -18,13 +19,15 @@ use crate::volume::{
 use super::error::ApiError;
 use super::ApiImpl;
 
+/// Reserves the volumes `mounts` names, resolving names within `scope`'s team.
 pub(super) async fn resolve_volume_mounts(
     manager: &VolumeManager,
+    scope: Scope,
     mounts: &HashMap<String, String>,
     owner: &str,
 ) -> Result<(Vec<ExtraDrive>, HashMap<String, String>), ApiError> {
     let mut reserved = Vec::with_capacity(mounts.len());
-    let result = resolve_volume_mounts_inner(manager, mounts, owner, &mut reserved).await;
+    let result = resolve_volume_mounts_inner(manager, scope, mounts, owner, &mut reserved).await;
     if result.is_err() {
         if let Err(error) = manager.release_for(owner, &reserved).await {
             tracing::warn!(%owner, %error, "failed to clean up volume reservations after mount resolution failed");
@@ -35,6 +38,7 @@ pub(super) async fn resolve_volume_mounts(
 
 async fn resolve_volume_mounts_inner(
     manager: &VolumeManager,
+    scope: Scope,
     mounts: &HashMap<String, String>,
     owner: &str,
     reserved: &mut Vec<String>,
@@ -64,7 +68,7 @@ async fn resolve_volume_mounts_inner(
             )));
         }
         let volume = manager
-            .reserve(reference, owner)
+            .reserve(scope, reference, owner)
             .await
             .map_err(ApiError::from)?;
         if !volume_ids.insert(volume.id.clone()) {
@@ -121,12 +125,13 @@ impl Volumes<()> for ApiImpl {
         _method: &Method,
         _host: &Host,
         _cookies: &CookieJar,
-        _claims: &Self::Claims,
+        claims: &Self::Claims,
         query_params: &models::VolumesGetQueryParams,
     ) -> Result<VolumesGetResponse, ()> {
         match self
             .volume_manager
             .list_page(
+                claims.scope(),
                 query_params.next_token.as_deref(),
                 query_params
                     .limit
@@ -155,7 +160,7 @@ impl Volumes<()> for ApiImpl {
         _method: &Method,
         _host: &Host,
         _cookies: &CookieJar,
-        _claims: &Self::Claims,
+        claims: &Self::Claims,
         body: &models::NewVolume,
     ) -> Result<VolumesPostResponse, ()> {
         let mode = match body.mode.as_deref() {
@@ -173,7 +178,7 @@ impl Volumes<()> for ApiImpl {
             ));
         }
         let resolved_image = match (body.from_volume.is_none(), body.image.as_deref()) {
-            (true, Some(image)) => match self.image_resolver.resolve(image).await {
+            (true, Some(image)) => match self.image_resolver.resolve(claims.team.id, image).await {
                 Ok(resolved) => Some(resolved.overlaybd_config_path),
                 Err(error) => {
                     let message = format!("resolve volume image: {error:#}");
@@ -194,6 +199,7 @@ impl Volumes<()> for ApiImpl {
         match self
             .volume_manager
             .create(
+                claims.team.id,
                 body.name.clone(),
                 mode,
                 body.from_volume.clone(),
@@ -227,12 +233,12 @@ impl Volumes<()> for ApiImpl {
         _method: &Method,
         _host: &Host,
         _cookies: &CookieJar,
-        _claims: &Self::Claims,
+        claims: &Self::Claims,
         path_params: &models::VolumesVolumeIdDeletePathParams,
     ) -> Result<VolumesVolumeIdDeleteResponse, ()> {
         match self
             .volume_manager
-            .delete(&path_params.volume_id)
+            .delete(claims.scope(), &path_params.volume_id)
             .await
             .map_err(ApiError::from)
         {
@@ -256,12 +262,12 @@ impl Volumes<()> for ApiImpl {
         _method: &Method,
         _host: &Host,
         _cookies: &CookieJar,
-        _claims: &Self::Claims,
+        claims: &Self::Claims,
         path_params: &models::VolumesVolumeIdGetPathParams,
     ) -> Result<VolumesVolumeIdGetResponse, ()> {
         match self
             .volume_manager
-            .get(&path_params.volume_id)
+            .get(claims.scope(), &path_params.volume_id)
             .await
             .map_err(ApiError::from)
         {
@@ -327,7 +333,14 @@ mod tests {
         let (_root, api, _template) = test_api(VolumeLimits::default()).await?;
         let parent = api
             .volume_manager
-            .create("parent".to_owned(), VolumeMode::Exclusive, None, None, 1024)
+            .create(
+                crate::types::ADMIN_TEAM_ID,
+                "parent".to_owned(),
+                VolumeMode::Exclusive,
+                None,
+                None,
+                1024,
+            )
             .await?;
 
         let body = models::NewVolume {
@@ -426,6 +439,7 @@ mod tests {
         let volume = api
             .volume_manager
             .create_from_snapshot(
+                crate::types::ADMIN_TEAM_ID,
                 "disconnect-exclusive".into(),
                 VolumeMode::Exclusive,
                 1024,
@@ -462,7 +476,7 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(5), hit_rx).await??;
         let owner = api
             .volume_manager
-            .get(&volume.id)
+            .get(crate::types::Scope::System, &volume.id)
             .await?
             .reserved_by_sandbox_id
             .expect("volume should be reserved by the launching sandbox");
@@ -475,7 +489,7 @@ mod tests {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
         while api
             .volume_manager
-            .get(&volume.id)
+            .get(crate::types::Scope::System, &volume.id)
             .await?
             .reserved_by_sandbox_id
             .is_some()

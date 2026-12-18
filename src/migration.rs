@@ -1316,7 +1316,7 @@ impl<'a> Importer<'a> {
                 let result = async {
                     let stored = self
                         .meta
-                        .put_image(*image, Vec::new())
+                        .put_image(ADMIN_TEAM_ID, *image, Vec::new())
                         .await
                         .with_context(|| format!("put published image '{digest}'"))?;
                     ensure!(

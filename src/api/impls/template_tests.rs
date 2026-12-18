@@ -543,6 +543,7 @@ async fn build_status_projection_active_delete_protection_and_route_disambiguati
     let digest = api
         .meta()
         .put_image(
+            ADMIN_TEAM_ID,
             PublishedImage::new(
                 "amd64".into(),
                 vec![LayerRef::Managed(ManagedLayerRef {

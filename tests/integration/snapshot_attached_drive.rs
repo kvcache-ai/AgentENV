@@ -237,7 +237,14 @@ async fn frozen_volumes_survive_deletion_without_vm_snapshot() -> Result<()> {
     config.mem_size_mib = 512;
     for name in ["data", "archive"] {
         let volume = volumes
-            .create(name.to_owned(), VolumeMode::Exclusive, None, None, 1024)
+            .create(
+                agentenv::types::ADMIN_TEAM_ID,
+                name.to_owned(),
+                VolumeMode::Exclusive,
+                None,
+                None,
+                1024,
+            )
             .await?;
         let image_config = volumes
             .local_backing(&volume)

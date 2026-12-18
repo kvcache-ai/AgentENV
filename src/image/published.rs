@@ -6,7 +6,7 @@ use std::future::Future;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
-use agentenv_domain::ADMIN_TEAM_ID;
+use agentenv_domain::TeamId;
 use anyhow::{Context, Result};
 use serde_json::Value;
 use tracing::{debug, info, warn};
@@ -22,9 +22,12 @@ use crate::types::ImageTag;
 
 const MAX_PULLED_PUBLICATION_CACHE: usize = 1024;
 
+/// A pulled-image tag within the team that owns it.
+type PulledKey = (TeamId, ImageTag);
+
 struct PulledPublicationLockGuard {
-    locks: Arc<Mutex<HashMap<ImageTag, Arc<tokio::sync::Mutex<()>>>>>,
-    tag: ImageTag,
+    locks: Arc<Mutex<HashMap<PulledKey, Arc<tokio::sync::Mutex<()>>>>>,
+    tag: PulledKey,
     lock: Option<Arc<tokio::sync::Mutex<()>>>,
     _guard: Option<tokio::sync::OwnedMutexGuard<()>>,
 }
@@ -67,10 +70,10 @@ pub(super) struct PublishedImageStore {
     cache: Arc<ImageCacheService>,
     /// The source manifest of each pulled-image tag this node is publishing
     /// or has published, so repeated resolutions skip the repository.
-    pulled_publications: Arc<Mutex<HashMap<ImageTag, String>>>,
+    pulled_publications: Arc<Mutex<HashMap<PulledKey, String>>>,
     /// Orders this node's publications of each pulled-image tag, so an older
     /// source cannot overwrite a newer one.
-    pulled_publication_locks: Arc<Mutex<HashMap<ImageTag, Arc<tokio::sync::Mutex<()>>>>>,
+    pulled_publication_locks: Arc<Mutex<HashMap<PulledKey, Arc<tokio::sync::Mutex<()>>>>>,
 }
 
 impl PublishedImageStore {
@@ -90,6 +93,7 @@ impl PublishedImageStore {
 
     pub(super) async fn publish_image_with_tags(
         &self,
+        team: TeamId,
         image: &ResolvedBlockImage,
         tags: &[ImageTag],
     ) -> Result<String> {
@@ -117,12 +121,17 @@ impl PublishedImageStore {
             layers,
             config,
         );
-        let digest =
-            put_image_with_restore(&self.meta, self.repository.as_ref(), &description, &uploads)
-                .await?;
+        let digest = put_image_with_restore(
+            &self.meta,
+            self.repository.as_ref(),
+            team,
+            &description,
+            &uploads,
+        )
+        .await?;
         for tag in tags {
             self.meta
-                .put_image_tag(ADMIN_TEAM_ID, tag.clone(), digest.clone(), None)
+                .put_image_tag(team, tag.clone(), digest.clone(), None)
                 .await
                 .map_err(|error| anyhow::Error::from(map_meta_error(error)))
                 .context("put image tag in metadata service")?;
@@ -130,11 +139,28 @@ impl PublishedImageStore {
         Ok(digest)
     }
 
-    pub(super) async fn resolve_digest(&self, digest: &str) -> ImageResult<ResolvedBlockImage> {
+    /// Resolves an image digest that `team` published, so a guessed digest of
+    /// another team's image is not found.
+    pub(super) async fn resolve_digest(
+        &self,
+        team: TeamId,
+        digest: &str,
+    ) -> ImageResult<ResolvedBlockImage> {
         if !crate::digest::is_sha256_digest(digest) {
             return Err(ImageError::InvalidReference {
                 reason: "expected a lowercase sha256 image digest".to_owned(),
             });
+        }
+        let not_found = || ImageError::NotFound {
+            reason: format!("published OverlayBD image '{digest}' was not found"),
+        };
+        if !self
+            .meta
+            .image_visible(team, digest.to_owned())
+            .await
+            .map_err(|error| ImageError::Other(anyhow::Error::from(map_meta_error(error))))?
+        {
+            return Err(not_found());
         }
         let image = self
             .meta
@@ -152,13 +178,17 @@ impl PublishedImageStore {
 
     /// Resolves a tag to the digest it points to now. The result carries only
     /// the digest, so moving the tag later never changes this resolution.
-    pub(super) async fn resolve_tag(&self, reference: &str) -> ImageResult<ResolvedBlockImage> {
+    pub(super) async fn resolve_tag(
+        &self,
+        team: TeamId,
+        reference: &str,
+    ) -> ImageResult<ResolvedBlockImage> {
         let tag = ImageTag::parse(reference).map_err(|error| ImageError::InvalidReference {
             reason: error.to_string(),
         })?;
         let (tag_entry, image) = self
             .meta
-            .get_image_tag(ADMIN_TEAM_ID, tag.clone())
+            .get_image_tag(team, tag.clone())
             .await
             .map_err(|error| ImageError::Other(anyhow::Error::from(map_meta_error(error))))?
             .ok_or_else(|| ImageError::NotFound {
@@ -231,8 +261,8 @@ impl PublishedImageStore {
     }
 
     fn record_pulled_publication(
-        publications: &Mutex<HashMap<ImageTag, String>>,
-        tag: ImageTag,
+        publications: &Mutex<HashMap<PulledKey, String>>,
+        tag: PulledKey,
         digest: String,
     ) {
         let mut map = publications
@@ -251,11 +281,13 @@ impl PublishedImageStore {
     /// publish.
     pub(super) fn spawn_pulled_publication(
         &self,
+        team: TeamId,
         tag: ImageTag,
         source_manifest_digest: String,
         image: &ResolvedBlockImage,
     ) -> Option<tokio::task::JoinHandle<()>> {
-        let publication = self.pulled_publication(&tag, &source_manifest_digest, image)?;
+        let publication = self.pulled_publication(team, &tag, &source_manifest_digest, image)?;
+        let tag: PulledKey = (team, tag);
         {
             let mut publications = self
                 .pulled_publications
@@ -299,16 +331,17 @@ impl PublishedImageStore {
     /// even if the caller goes away.
     pub(super) async fn publish_pulled_now(
         &self,
+        team: TeamId,
         tag: &ImageTag,
         source_manifest_digest: &str,
         image: &ResolvedBlockImage,
     ) -> ImageResult<PulledPublication> {
         let publication = self
-            .pulled_publication(tag, source_manifest_digest, image)
+            .pulled_publication(team, tag, source_manifest_digest, image)
             .context("pulled image publication is not configured")?;
         let locks = Arc::clone(&self.pulled_publication_locks);
         let publications = Arc::clone(&self.pulled_publications);
-        let tag_owned = tag.clone();
+        let tag_owned: PulledKey = (team, tag.clone());
         let digest_owned = source_manifest_digest.to_owned();
         let outcome = tokio::spawn(async move {
             let _lock = Self::acquire_pulled_publication_lock(locks, tag_owned.clone()).await;
@@ -329,8 +362,8 @@ impl PublishedImageStore {
     /// Acquires the per-tag lock that orders this node's publications of `tag`
     /// and removes the entry from the map when the last waiter finishes.
     async fn acquire_pulled_publication_lock(
-        locks: Arc<Mutex<HashMap<ImageTag, Arc<tokio::sync::Mutex<()>>>>>,
-        tag: ImageTag,
+        locks: Arc<Mutex<HashMap<PulledKey, Arc<tokio::sync::Mutex<()>>>>>,
+        tag: PulledKey,
     ) -> PulledPublicationLockGuard {
         let lock = {
             let mut map = locks
@@ -352,6 +385,7 @@ impl PublishedImageStore {
     /// run in its own task. `None` without an image config.
     fn pulled_publication(
         &self,
+        team: TeamId,
         tag: &ImageTag,
         source_manifest_digest: &str,
         image: &ResolvedBlockImage,
@@ -363,7 +397,13 @@ impl PublishedImageStore {
         let image_config_path = image.overlaybd_config_path.clone();
         Some(async move {
             let result = published
-                .publish_pulled_image(&tag, &source_manifest_digest, image_config_path, config)
+                .publish_pulled_image(
+                    team,
+                    &tag,
+                    &source_manifest_digest,
+                    image_config_path,
+                    config,
+                )
                 .await;
             let outcome = match &result {
                 Ok(PulledPublication::Published(digest)) => {
@@ -402,6 +442,7 @@ impl PublishedImageStore {
     /// source, and leaves a tag that points to another architecture's image.
     async fn publish_pulled_image(
         &self,
+        team: TeamId,
         tag: &ImageTag,
         source_manifest_digest: &str,
         image_config_path: PathBuf,
@@ -410,7 +451,7 @@ impl PublishedImageStore {
         let architecture = oci_image::host_arch_to_oci(&detect_arch()?)?;
         if let Some((tag_entry, current)) = self
             .meta
-            .get_image_tag(ADMIN_TEAM_ID, tag.clone())
+            .get_image_tag(team, tag.clone())
             .await
             .map_err(map_meta_error)?
         {
@@ -434,10 +475,11 @@ impl PublishedImageStore {
         .await?;
         let image = PublishedImage::new(architecture.into(), layers, config);
         let digest =
-            put_image_with_restore(&self.meta, self.repository.as_ref(), &image, &uploads).await?;
+            put_image_with_restore(&self.meta, self.repository.as_ref(), team, &image, &uploads)
+                .await?;
         self.meta
             .put_image_tag(
-                ADMIN_TEAM_ID,
+                team,
                 tag.clone(),
                 digest.clone(),
                 Some(source_manifest_digest.to_owned()),
@@ -451,6 +493,7 @@ impl PublishedImageStore {
 async fn put_image_with_restore(
     meta: &MetaClient,
     repository: &dyn Repository,
+    owner: TeamId,
     description: &PublishedImage,
     uploads: &[PreparedLayerUpload],
 ) -> Result<String> {
@@ -470,7 +513,7 @@ async fn put_image_with_restore(
         anyhow::Error::from,
         |restored| {
             let description = description.clone();
-            async move { meta.put_image(description, restored).await }
+            async move { meta.put_image(owner, description, restored).await }
         },
     )
     .await

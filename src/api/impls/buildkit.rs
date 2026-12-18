@@ -7,7 +7,7 @@ use std::{
 };
 
 use agentenv_domain::{
-    BuildErrorReason, BuildJobRecord, BuildJobTransition, BuildStatus, BuildTarget, Scope,
+    BuildErrorReason, BuildJobRecord, BuildJobTransition, BuildStatus, BuildTarget, Scope, TeamId,
     ADMIN_TEAM_ID,
 };
 use agentenv_http_server::models;
@@ -582,7 +582,14 @@ impl ApiImpl {
             }
             match job.target {
                 BuildTarget::Image { name, tags } => {
-                    Box::pin(self.publish_built_image(&build_id, &name, &tags, &resolved)).await?;
+                    Box::pin(self.publish_built_image(
+                        job.team_id,
+                        &build_id,
+                        &name,
+                        &tags,
+                        &resolved,
+                    ))
+                    .await?;
                 }
                 BuildTarget::Template { alias, resources } => {
                     let context = resolved.base_context;
@@ -779,6 +786,7 @@ impl ApiImpl {
 
     async fn publish_built_image(
         &self,
+        owner: TeamId,
         build_id: &SnapshotId,
         name: &str,
         tags: &[String],
@@ -791,7 +799,7 @@ impl ApiImpl {
             .collect::<Result<Vec<_>, _>>()?;
         let digest = self
             .image_resolver
-            .publish_image_with_tags(resolved, &image_tags)
+            .publish_image_with_tags(owner, resolved, &image_tags)
             .await?;
         self.meta()
             .update_build_job(
@@ -898,7 +906,7 @@ impl ApiImpl {
         info!("preparing Dockerfile builder template for the first build");
         let resolved = self
             .image_resolver
-            .resolve_unpublished(&builder.builder_image)
+            .resolve_unpublished(ADMIN_TEAM_ID, &builder.builder_image)
             .await?;
         let context = CommandContext::from_env_and_workdir(
             resolved.base_context.env_vars,
@@ -1020,7 +1028,7 @@ impl ApiImpl {
         } else {
             false
         };
-        match self.volume_manager.get(cache).await {
+        match self.volume_manager.get(Scope::ADMIN, cache).await {
             Ok(volume) => {
                 cache_ready &= volume.status == VolumeStatus::Ready;
                 if volume.reserved_by_sandbox_id.as_deref() == Some(id) {
@@ -1034,7 +1042,11 @@ impl ApiImpl {
     }
 
     async fn get_system_build_cache(&self) -> Result<Option<VolumeRecord>, VolumeError> {
-        match self.volume_manager.get(BUILD_CACHE_VOLUME_ID).await {
+        match self
+            .volume_manager
+            .get(Scope::ADMIN, BUILD_CACHE_VOLUME_ID)
+            .await
+        {
             Ok(v) if v.id == BUILD_CACHE_VOLUME_ID => Ok(Some(v)),
             Ok(_) | Err(VolumeError::NotFound(_)) => Ok(None),
             Err(error) => Err(error),
@@ -1061,7 +1073,7 @@ impl ApiImpl {
             let seed_id = seed.id.clone();
             match self
                 .volume_manager
-                .create_reserved(work_name.to_owned(), Some(seed), size, id)
+                .create_reserved(ADMIN_TEAM_ID, work_name.to_owned(), Some(seed), size, id)
                 .await
             {
                 Ok(volume) => {
@@ -1075,12 +1087,12 @@ impl ApiImpl {
         }
         Ok(self
             .volume_manager
-            .create_reserved(work_name.to_owned(), None, size, id)
+            .create_reserved(ADMIN_TEAM_ID, work_name.to_owned(), None, size, id)
             .await?)
     }
 
     async fn publish_build_cache(&self, id: &str, cache: &str) -> Result<()> {
-        let work = self.volume_manager.get(cache).await?;
+        let work = self.volume_manager.get(Scope::ADMIN, cache).await?;
         ensure!(
             work.status == VolumeStatus::Ready && work.reserved_by_sandbox_id.is_none(),
             "builder cache did not finish publication"
@@ -1095,7 +1107,11 @@ impl ApiImpl {
                     info!(build_id = id, cache = %existing.id, "published shared build cache");
                     return Ok(());
                 }
-                match self.volume_manager.delete(&existing.id).await {
+                match self
+                    .volume_manager
+                    .delete(Scope::System, &existing.id)
+                    .await
+                {
                     Ok(()) | Err(VolumeError::NotFound(_)) => {}
                     Err(error) => return Err(error.into()),
                 }
@@ -1126,7 +1142,7 @@ impl ApiImpl {
     }
 
     async fn cleanup_build_cache(&self, cache: &str) -> Result<()> {
-        match self.volume_manager.delete(cache).await {
+        match self.volume_manager.delete(Scope::ADMIN, cache).await {
             Ok(()) | Err(VolumeError::NotFound(_)) => Ok(()),
             Err(error) => Err(error.into()),
         }

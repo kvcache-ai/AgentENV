@@ -21,10 +21,14 @@ impl Images<()> for ApiImpl {
         _method: &Method,
         _host: &Host,
         _cookies: &CookieJar,
-        _claims: &Self::Claims,
+        claims: &Self::Claims,
         body: &models::ImagePullRequest,
     ) -> Result<ImagesPostResponse, ()> {
-        let (tag, publication) = match self.image_resolver.pull_and_publish(&body.image).await {
+        let (tag, publication) = match self
+            .image_resolver
+            .pull_and_publish(claims.team.id, &body.image)
+            .await
+        {
             Ok(published) => published,
             Err(error @ ImageError::NotFound { .. }) => {
                 return Ok(ImagesPostResponse::Status404_NotFound(

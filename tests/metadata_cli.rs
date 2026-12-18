@@ -29,7 +29,7 @@ fn database_cli_is_read_only_until_migrate() -> Result<()> {
     );
     let initial: Value = serde_json::from_slice(&status.stdout)?;
     assert_eq!(initial["initialized"], false);
-    assert_eq!(initial["pending"], json!([1, 2]));
+    assert_eq!(initial["pending"], json!([1, 2, 3]));
     assert!(!path.parent().unwrap().exists());
     let check = database_command(&path, "check")?;
     assert!(!check.status.success());
@@ -52,7 +52,7 @@ fn database_cli_is_read_only_until_migrate() -> Result<()> {
     let ready: Value = serde_json::from_slice(&ready.stdout)?;
     assert_eq!(ready["initialized"], true);
     assert_eq!(ready["pending"], json!([]));
-    assert_eq!(ready["applied"], json!([1, 2]));
+    assert_eq!(ready["applied"], json!([1, 2, 3]));
 
     // `server snapshot import --all --dry-run` keeps the SQLite file unchanged even when read-only.
     let cfg = directory.path().join("config.toml");

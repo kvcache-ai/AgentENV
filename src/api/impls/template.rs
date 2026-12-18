@@ -606,6 +606,7 @@ impl ApiImpl {
                 };
                 let resolved_rootfs = self
                     .resolve_template_rootfs_image(
+                        owner,
                         requested_image.as_deref(),
                         registry_auth.as_ref(),
                     )
@@ -681,6 +682,7 @@ impl ApiImpl {
     #[tracing::instrument(skip(self, registry_auth))]
     async fn resolve_template_rootfs_image(
         &self,
+        owner: TeamId,
         requested_image: Option<&str>,
         registry_auth: Option<&RegistryAuth>,
     ) -> Result<ResolvedBlockImage, ApiError> {
@@ -689,7 +691,7 @@ impl ApiImpl {
             .filter(|value| !value.is_empty())
             .unwrap_or_else(|| self.image_resolver.default_image());
         self.image_resolver
-            .resolve_with_registry_auth(image_ref, registry_auth)
+            .resolve_with_registry_auth(owner, image_ref, registry_auth)
             .await
             .map_err(|err| {
                 if err.is_user_error() {

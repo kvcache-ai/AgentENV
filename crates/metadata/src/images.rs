@@ -20,6 +20,7 @@ fn require_digest(digest: &str) -> MetaResult<()> {
 impl MetaServer {
     pub async fn put_image(
         &self,
+        owner: TeamId,
         image: &PublishedImage,
         restored_layers: &[String],
     ) -> MetaResult<String> {
@@ -41,6 +42,16 @@ impl MetaServer {
             )
             .await
             .meta_err("register published image")?;
+            tx.execute(
+                Sql::new(
+                    "INSERT INTO team_images (team_id, image_digest) VALUES ($1, $2)
+                     ON CONFLICT (team_id, image_digest) DO NOTHING",
+                )
+                .bind(owner)
+                .bind(&digest),
+            )
+            .await
+            .meta_err("record published image owner")?;
             if !attach_layers(
                 &mut tx,
                 ResourceKind::Image,
@@ -73,6 +84,23 @@ impl MetaServer {
         PublishedImage::decode(digest, row.get::<String>(0)?.as_bytes())
             .map(Some)
             .map_err(|e| MetaError::backend("verify published image", e))
+    }
+
+    /// Whether `team` published `digest`. Image content is shared across
+    /// teams, but a team reaches it only by publishing it. The record stays
+    /// when the team's tags move to other images.
+    pub async fn image_visible(&self, team: TeamId, digest: &str) -> MetaResult<bool> {
+        require_digest(digest)?;
+        Ok(self
+            .database
+            .fetch_optional(
+                Sql::new("SELECT 1 FROM team_images WHERE team_id = $1 AND image_digest = $2")
+                    .bind(team)
+                    .bind(digest),
+            )
+            .await
+            .meta_err("check image visibility")?
+            .is_some())
     }
 
     /// Resolves `tag` among the tags `team` owns.

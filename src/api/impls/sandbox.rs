@@ -250,6 +250,7 @@ struct PreparedVolumeMounts {
 
 async fn prepare_volume_mounts(
     api: &ApiImpl,
+    team_id: TeamId,
     sandbox_id: SandboxId,
     mounts: Option<&HashMap<String, String>>,
 ) -> Result<PreparedVolumeMounts, ApiError> {
@@ -257,7 +258,9 @@ async fn prepare_volume_mounts(
         return Ok(PreparedVolumeMounts::default());
     };
     let owner = sandbox_id.to_string();
-    let (drives, mounts) = resolve_volume_mounts(&api.volume_manager, mounts, &owner).await?;
+    // `volumeMounts` may reference only the caller's own volumes.
+    let (drives, mounts) =
+        resolve_volume_mounts(&api.volume_manager, Scope::Team(team_id), mounts, &owner).await?;
     let reserved_ids = mounts.values().cloned().collect();
     Ok(PreparedVolumeMounts {
         drives,
@@ -284,7 +287,7 @@ async fn cleanup_fork_volume_children(
 
 async fn cleanup_volume_ids(manager: &VolumeManager, volume_ids: &[String]) {
     for volume_id in volume_ids {
-        let _ = manager.delete(volume_id).await;
+        let _ = manager.delete(Scope::System, volume_id).await;
     }
 }
 
@@ -303,7 +306,10 @@ async fn prepare_volume_fork_specs(
     let source_owner = source.id.to_string();
     let mut source_volumes = HashMap::with_capacity(source.volume_mounts.len());
     for reference in source.volume_mounts.values() {
-        let volume = manager.get(reference).await.map_err(ApiError::from)?;
+        let volume = manager
+            .get(Scope::System, reference)
+            .await
+            .map_err(ApiError::from)?;
         source_volumes.insert(reference, volume);
     }
     let shared_ro_ids: Vec<String> = source_volumes
@@ -330,6 +336,7 @@ async fn prepare_volume_fork_specs(
                 let child_name = format!("volume-fork-{}", Uuid::now_v7().simple());
                 let child = match manager
                     .create_child_for_owner(
+                        volume.team_id,
                         &volume.id,
                         child_name,
                         VolumeMode::Exclusive,
@@ -355,13 +362,14 @@ async fn prepare_volume_fork_specs(
             }
         }
 
-        let (extra_drives, _) = match resolve_volume_mounts(manager, &child_mounts, &owner).await {
-            Ok(result) => result,
-            Err(error) => {
-                cleanup_fork_volume_children(manager, &children, &shared_ro_ids).await;
-                return Err(error);
-            }
-        };
+        let (extra_drives, _) =
+            match resolve_volume_mounts(manager, Scope::System, &child_mounts, &owner).await {
+                Ok(result) => result,
+                Err(error) => {
+                    cleanup_fork_volume_children(manager, &children, &shared_ro_ids).await;
+                    return Err(error);
+                }
+            };
 
         specs.push(SandboxForkChildSpec {
             sandbox_id: child_id,
@@ -397,6 +405,7 @@ async fn snapshot_sandbox_volumes(
 
 async fn restore_snapshot_volume_mounts(
     api: &ApiImpl,
+    team_id: TeamId,
     sandbox_id: SandboxId,
     snapshot: &crate::snapshot::SnapshotRecord<std::sync::Arc<crate::snapshot::SnapshotHandle>>,
 ) -> Result<PreparedVolumeMounts, ApiError> {
@@ -418,6 +427,7 @@ async fn restore_snapshot_volume_mounts(
             let child = api
                 .volume_manager
                 .create_from_snapshot(
+                    team_id,
                     name,
                     volume_snapshot.mode,
                     volume_snapshot.size_mb,
@@ -873,7 +883,7 @@ impl ApiImpl {
         let attached_drives: Vec<_> = match timer
             .time(
                 "resolve_attached_drives",
-                resolve_attached_drives(attached_drives, image_resolver.as_ref()),
+                resolve_attached_drives(team_id, attached_drives, image_resolver.as_ref()),
             )
             .await
         {
@@ -939,7 +949,7 @@ impl ApiImpl {
                     mounts: volume_mounts,
                     cleanup: volume_cleanup,
                 } = if let Some(mounts) = explicit_volume_mounts {
-                    match prepare_volume_mounts(&api, sandbox_id, mounts.as_ref()).await {
+                    match prepare_volume_mounts(&api, team_id, sandbox_id, mounts.as_ref()).await {
                         Ok(prepared) => prepared,
                         Err(error) => {
                             let _ = response_tx.send(match error {
@@ -959,7 +969,8 @@ impl ApiImpl {
                         }
                     }
                 } else {
-                    match restore_snapshot_volume_mounts(&api, sandbox_id, &snapshot).await {
+                    match restore_snapshot_volume_mounts(&api, team_id, sandbox_id, &snapshot).await
+                    {
                         Ok(restored) => restored,
                         Err(error) => {
                             let _ = response_tx.send(match error {
@@ -1062,7 +1073,10 @@ impl Sandboxes<()> for ApiImpl {
         // TODO: Move cold-start image resolution into an async create operation
         // once the API supports 202 Accepted + status polling.
         let resolved_rootfs = match timer
-            .time("resolve_rootfs", image_resolver.resolve(&body.image))
+            .time(
+                "resolve_rootfs",
+                image_resolver.resolve(team_id, &body.image),
+            )
             .await
         {
             Ok(resolved) => resolved,
@@ -1094,6 +1108,7 @@ impl Sandboxes<()> for ApiImpl {
             .time(
                 "resolve_attached_drives",
                 resolve_attached_drives(
+                    team_id,
                     body.attached_drives.as_deref().unwrap_or_default(),
                     image_resolver.as_ref(),
                 ),
@@ -1164,8 +1179,13 @@ impl Sandboxes<()> for ApiImpl {
                     drives: volume_drives,
                     mounts: volume_mounts,
                     cleanup: volume_cleanup,
-                } = match prepare_volume_mounts(&api, sandbox_id, requested_volume_mounts.as_ref())
-                    .await
+                } = match prepare_volume_mounts(
+                    &api,
+                    team_id,
+                    sandbox_id,
+                    requested_volume_mounts.as_ref(),
+                )
+                .await
                 {
                     Ok(prepared) => prepared,
                     Err(error) => {

@@ -943,7 +943,9 @@ async fn exercise_unified_resources(client: &MetaClient, database: &DatabaseConf
         vec![LayerRef::Managed(img_layer.clone())],
         json!({"Env": ["PATH=/usr/bin"]}),
     );
-    let digest = client.put_image(image.clone(), Vec::new()).await?;
+    let digest = client
+        .put_image(ADMIN_TEAM_ID, image.clone(), Vec::new())
+        .await?;
     assert_eq!(client.get_image(digest.clone()).await?, Some(image.clone()));
     let image_heads = sql_rows(
         database,
@@ -1436,7 +1438,11 @@ async fn exercise_tenancy(client: &MetaClient) -> Result<()> {
         vec![LayerRef::Managed(layer('4'))],
         json!({}),
     );
-    let digest = client.put_image(image, Vec::new()).await?;
+    let digest = client
+        .put_image(team_a.id, image.clone(), Vec::new())
+        .await?;
+    assert!(client.image_visible(team_a.id, digest.clone()).await?);
+    assert!(!client.image_visible(team_b.id, digest.clone()).await?);
     let tag = ImageTag::parse(&format!("app-{suffix}:v1"))?;
     client
         .put_image_tag(team_a.id, tag.clone(), digest.clone(), None)
@@ -1458,18 +1464,33 @@ async fn exercise_tenancy(client: &MetaClient) -> Result<()> {
         .await?
         .context("a tag")?;
     let (b_tag, _) = client
-        .get_image_tag(team_b.id, tag)
+        .get_image_tag(team_b.id, tag.clone())
         .await?
         .context("b tag")?;
     assert_eq!(
         (a_tag.image_digest, b_tag.image_digest),
-        (digest.clone(), digest)
+        (digest.clone(), digest.clone())
     );
     assert_eq!(a_tag.source_manifest_digest, None);
     assert_eq!(
         b_tag.source_manifest_digest.as_deref(),
         Some("sha256:source")
     );
+    // A team owns the images it published. Publishing the same content gives
+    // a second team the shared digest, and a moved tag leaves the old digest
+    // with its publisher.
+    assert_eq!(
+        client
+            .put_image(team_b.id, image.clone(), Vec::new())
+            .await?,
+        digest
+    );
+    assert!(client.image_visible(team_b.id, digest.clone()).await?);
+    let newer = PublishedImage::new("amd64".into(), image.layers, json!({"Cmd": ["v2"]}));
+    let newer = client.put_image(team_a.id, newer, Vec::new()).await?;
+    assert_ne!(newer, digest);
+    client.put_image_tag(team_a.id, tag, newer, None).await?;
+    assert!(client.image_visible(team_a.id, digest).await?);
 
     // Build jobs belong to their creator.
     let job = SnapshotId::generate();
@@ -1705,6 +1726,12 @@ async fn exercise_tenancy_upgrade(database: &DatabaseConfig) -> Result<()> {
         json!({}),
     );
     let (digest, payload) = image.encode()?;
+    let untagged = PublishedImage::new(
+        "amd64".into(),
+        vec![LayerRef::Managed(layer('6'))],
+        json!({}),
+    );
+    let (untagged_digest, untagged_payload) = untagged.encode()?;
     let target = serde_json::to_string(&BuildTarget::Template {
         alias: None,
         resources: SandboxResources::default(),
@@ -1720,6 +1747,10 @@ async fn exercise_tenancy_upgrade(database: &DatabaseConfig) -> Result<()> {
         format!(
             "INSERT INTO images (digest, payload_json) VALUES ('{digest}', '{}')",
             String::from_utf8(payload)?
+        ),
+        format!(
+            "INSERT INTO images (digest, payload_json) VALUES ('{untagged_digest}', '{}')",
+            String::from_utf8(untagged_payload)?
         ),
         format!(
             "INSERT INTO image_tags (name, tag, image_digest) VALUES ('legacy', 'v1', '{digest}')"
@@ -1755,6 +1786,10 @@ async fn exercise_tenancy_upgrade(database: &DatabaseConfig) -> Result<()> {
         .get_image_tag(ADMIN_TEAM_ID, &ImageTag::parse("legacy:v1")?)
         .await?
         .is_some());
+    // Images that predate ownership records belong to admin, tagged or not.
+    for digest in [&digest, &untagged_digest] {
+        assert!(server.image_visible(ADMIN_TEAM_ID, digest).await?);
+    }
     assert_eq!(
         server
             .get_build_job(ADMIN, &build_id)

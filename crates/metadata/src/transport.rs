@@ -261,8 +261,9 @@ define_meta_rpc! {
 
     // Images & Tags
     read fn get_image(digest: String => &digest) -> Option<PublishedImage>;
+    read fn image_visible(team: TeamId => team, digest: String => &digest) -> bool;
     read fn get_image_tag(team: TeamId => team, tag: ImageTag => &tag) -> Option<(ImageTagRecord, PublishedImage)>;
-    write fn put_image(image: PublishedImage => &image, restored_layers: Vec<String> => &restored_layers) -> String;
+    write fn put_image(owner: TeamId => owner, image: PublishedImage => &image, restored_layers: Vec<String> => &restored_layers) -> String;
     write fn put_image_tag(
         owner: TeamId => owner,
         tag: ImageTag => &tag,
