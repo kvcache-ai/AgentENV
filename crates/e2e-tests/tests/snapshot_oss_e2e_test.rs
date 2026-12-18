@@ -325,6 +325,7 @@ async fn snapshot_oss_publish_retains_dense_delta_for_p2p() -> Result<()> {
         let captured = Arc::new(SnapshotHandle::new(snapshot_id, manifest, capture_root));
         let stored = manager
             .publish_snapshot(
+                agentenv::types::ADMIN_TEAM_ID,
                 captured,
                 agentenv::snapshot::SnapshotPlacement::Distributed,
                 None,
@@ -395,6 +396,7 @@ async fn snapshot_oss_publish_and_resolve_remote_managed_layers() -> Result<()> 
 
     let stored = manager
         .publish(
+            agentenv::types::ADMIN_TEAM_ID,
             snapshot_id.clone(),
             Some(SnapshotAlias::parse("oss-e2e").expect("alias should parse")),
             agentenv::snapshot::SnapshotConfig {
@@ -550,6 +552,7 @@ async fn snapshot_oss_publish_compresses_raw_layers_when_enabled() -> Result<()>
 
     let stored = manager
         .publish(
+            agentenv::types::ADMIN_TEAM_ID,
             snapshot_id,
             None,
             agentenv::snapshot::SnapshotConfig {
@@ -675,6 +678,7 @@ async fn snapshot_oss_resolve_reports_missing_managed_layer() -> Result<()> {
 
     let stored = manager
         .publish(
+            agentenv::types::ADMIN_TEAM_ID,
             snapshot_id.clone(),
             None,
             agentenv::snapshot::SnapshotConfig {
@@ -745,6 +749,7 @@ async fn snapshot_oss_delete_by_alias_removes_manifest_and_listing() -> Result<(
 
     let stored = manager
         .publish(
+            agentenv::types::ADMIN_TEAM_ID,
             snapshot_id.clone(),
             Some(alias.clone()),
             agentenv::snapshot::SnapshotConfig {
@@ -763,12 +768,22 @@ async fn snapshot_oss_delete_by_alias_removes_manifest_and_listing() -> Result<(
         )
         .await?;
 
-    manager.delete(alias.as_ref()).await?;
+    manager
+        .delete(agentenv::types::Scope::ADMIN, alias.as_ref())
+        .await?;
 
-    assert!(manager.get(alias.as_ref()).await?.is_none());
-    assert_eq!(manager.resolve_committed_alias(alias.as_ref()).await?, None);
     assert!(manager
-        .list(SnapshotListFilter::default())
+        .get(agentenv::types::Scope::ADMIN, alias.as_ref())
+        .await?
+        .is_none());
+    assert_eq!(
+        manager
+            .resolve_committed_alias(agentenv::types::Scope::ADMIN, alias.as_ref())
+            .await?,
+        None
+    );
+    assert!(manager
+        .list(agentenv::types::Scope::ADMIN, SnapshotListFilter::default())
         .await?
         .is_empty());
     let report = server.collect_garbage(64).await?;

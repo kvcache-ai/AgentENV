@@ -46,6 +46,7 @@ async fn posix_startup_pack_publish_resolve_and_resume() -> Result<()> {
         .await?;
         let record = manager
             .publish_snapshot(
+                agentenv::types::ADMIN_TEAM_ID,
                 captured,
                 agentenv::snapshot::SnapshotPlacement::Distributed,
                 Some(SnapshotAlias::parse(&format!(
@@ -76,7 +77,7 @@ async fn posix_startup_pack_publish_resolve_and_resume() -> Result<()> {
         let attached = tokio::time::timeout(Duration::from_secs(15), async {
             loop {
                 let current = manager
-                    .get(&record.id.to_string())
+                    .get(agentenv::types::Scope::ADMIN, &record.id.to_string())
                     .await?
                     .context("published POSIX snapshot disappeared before descriptor attach")?;
                 if current

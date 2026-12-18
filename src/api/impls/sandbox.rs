@@ -21,7 +21,7 @@ use crate::repository::RepositoryError;
 use crate::sandbox::{normalize_mount_path, CustomExtensionParams, ExtraDrive, ExtraDriveKind};
 use crate::sandbox::{BaseSandboxNetworkPolicy, SandboxNetworkEgressPolicy, SandboxNetworkPolicy};
 use crate::snapshot::{SnapshotAlias, SnapshotId, SnapshotSource, SnapshotVolume};
-use crate::types::{ImageConfigs, SandboxId, SandboxResources, TeamId};
+use crate::types::{ImageConfigs, SandboxId, SandboxResources, Scope, TeamId};
 use crate::volume::{VolumeManager, VolumeMode};
 use agentenv_http_server::apis::sandboxes::*;
 use agentenv_http_server::models;
@@ -795,7 +795,7 @@ impl ApiImpl {
             .time(
                 "load_snapshot",
                 self.snapshot_manager
-                    .load_runnable_distributed(&body.template_id),
+                    .load_runnable_distributed(Scope::Team(team_id), &body.template_id),
             )
             .await
         {
@@ -2152,7 +2152,7 @@ impl Sandboxes<()> for ApiImpl {
         _method: &Method,
         _host: &Host,
         _cookies: &CookieJar,
-        _claims: &Self::Claims,
+        claims: &Self::Claims,
         path_params: &models::SandboxesSandboxIdSnapshotsPostPathParams,
         body: &models::SandboxSnapshotRequest,
     ) -> Result<SandboxesSandboxIdSnapshotsPostResponse, ()> {
@@ -2240,6 +2240,7 @@ impl Sandboxes<()> for ApiImpl {
             .time(
                 "publish",
                 self.snapshot_manager.publish_snapshot(
+                    claims.team.id,
                     capture.captured_snapshot,
                     placement,
                     alias.clone(),
@@ -2293,10 +2294,7 @@ impl Sandboxes<()> for ApiImpl {
         };
 
         let info = super::snapshots::snapshot_info_from_entry(
-            crate::snapshot::SnapshotEntry::from_record(
-                &published,
-                agentenv_domain::TeamRef::admin(),
-            ),
+            crate::snapshot::SnapshotEntry::from_record(&published, claims.team.clone()),
         );
 
         Ok(SandboxesSandboxIdSnapshotsPostResponse::Status201_SnapshotCreatedSuccessfully(info))

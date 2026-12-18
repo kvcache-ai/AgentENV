@@ -139,6 +139,7 @@ async fn verify_cross_node_alias_restore(
     });
     node_a
         .publish(
+            agentenv::types::ADMIN_TEAM_ID,
             snapshot_id.clone(),
             Some(SnapshotAlias::parse(alias)?),
             config,
@@ -147,7 +148,10 @@ async fn verify_cross_node_alias_restore(
         )
         .await?;
 
-    let looked_up = node_b.get(alias).await?.expect("node B resolves alias");
+    let looked_up = node_b
+        .get(agentenv::types::Scope::ADMIN, alias)
+        .await?
+        .expect("node B resolves alias");
     assert_eq!(looked_up.id, snapshot_id);
     let runnable = node_b.resolve_runnable(looked_up).await?;
     let runtime = runnable.manifest.runtime_manifest();
@@ -302,7 +306,7 @@ async fn remote_gc_uses_the_service_repository_and_respects_pins() -> Result<()>
     let (repo_b, res_b) = test_posix_storage(&server_store, node_b_local)?;
     let node_b = SnapshotManager::from_parts(meta_b, repo_b, res_b, None);
     let after_restart = node_b
-        .get("cross-node-tcp-alias")
+        .get(agentenv::types::Scope::ADMIN, "cross-node-tcp-alias")
         .await?
         .expect("existing client must reconnect after metadata restart");
     assert!(node_b

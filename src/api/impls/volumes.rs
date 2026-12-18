@@ -400,6 +400,7 @@ mod tests {
         let record = api
             .snapshot_manager
             .publish(
+                crate::types::ADMIN_TEAM_ID,
                 SnapshotId::generate(),
                 Some(SnapshotAlias::parse("disconnect-template")?),
                 SnapshotConfig::mock(),

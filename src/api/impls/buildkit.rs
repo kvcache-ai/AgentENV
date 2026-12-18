@@ -388,6 +388,7 @@ impl ApiImpl {
 
     pub(super) async fn start_buildkit_build(
         &self,
+        scope: Scope,
         template_id: &str,
         build_id: &str,
         body: &models::TemplateBuilderRequest,
@@ -403,13 +404,15 @@ impl ApiImpl {
         let body = body.clone();
         let (sender, receiver) = oneshot::channel();
         tokio::spawn(async move {
-            let result = api.allocate_buildkit_build(id.clone(), body, session).await;
+            let result = api
+                .allocate_buildkit_build(scope, id.clone(), body, session)
+                .await;
             if result.is_err() {
                 api.builds.remove(&id);
             }
             if let Err(Ok(_)) = sender.send(result) {
                 let id_str = id.to_string();
-                if let Err(error) = api.cancel_buildkit_build(&id_str, &id_str).await {
+                if let Err(error) = api.cancel_buildkit_build(scope, &id_str, &id_str).await {
                     warn!(build_id = %id_str, error = ?error, "disconnected build cleanup will be retried");
                 }
             }
@@ -421,6 +424,7 @@ impl ApiImpl {
 
     async fn allocate_buildkit_build(
         &self,
+        scope: Scope,
         id: SnapshotId,
         request: models::TemplateBuilderRequest,
         session: BuildSession,
@@ -432,7 +436,7 @@ impl ApiImpl {
                 "template_build.cache_size_mb exceeds volume.max_size_mb",
             ));
         }
-        let job = match self.build_lookup_id(&id).await? {
+        let job = match self.build_lookup_id(scope, &id).await? {
             BuildLookup::ReadyTemplate(_) => {
                 return Err(ApiError::conflict("build has already started"));
             }
@@ -463,7 +467,7 @@ impl ApiImpl {
         if !started {
             let exists = self
                 .meta()
-                .get_build_job(Scope::Team(ADMIN_TEAM_ID), id.clone())
+                .get_build_job(scope, id.clone())
                 .await?
                 .is_some();
             return Err(if exists {
@@ -485,6 +489,7 @@ impl ApiImpl {
 
     pub(super) async fn cancel_buildkit_build(
         &self,
+        scope: Scope,
         template_id: &str,
         build_id: &str,
     ) -> Result<(), ApiError> {
@@ -518,7 +523,7 @@ impl ApiImpl {
                 })?
             }
             None => {
-                let lookup = self.build_lookup_id(&id).await?;
+                let lookup = self.build_lookup_id(scope, &id).await?;
                 if let BuildLookup::Job(job) = lookup {
                     let node_id = self.snapshot_manager.node_id();
                     if job.status == BuildStatus::Building
@@ -601,6 +606,7 @@ impl ApiImpl {
                     }
                     Box::pin(self.template_builder.build_and_publish_with_id(
                         self.snapshot_manager.as_ref(),
+                        job.team_id,
                         build_id.clone(),
                         spec,
                     ))
@@ -695,7 +701,7 @@ impl ApiImpl {
         self.cleanup_build_cache(&work_cache).await?;
         let transition = if self
             .snapshot_manager
-            .get_metadata(&id_str)
+            .get_metadata(Scope::System, &id_str)
             .await?
             .is_some_and(|e| e.source_kind == crate::snapshot::SnapshotSourceKind::Template)
         {
@@ -862,7 +868,7 @@ impl ApiImpl {
         let alias = builder_template_alias()?;
         if let Some(snapshot) = self
             .snapshot_manager
-            .load_runnable_distributed(&alias)
+            .load_runnable_distributed(Scope::ADMIN, &alias)
             .await?
         {
             info!(snapshot_id = %snapshot.id, "reusing prepared Dockerfile builder template");
@@ -873,7 +879,7 @@ impl ApiImpl {
             let _init = api.builds.builder_init.lock().await;
             if let Some(snapshot) = api
                 .snapshot_manager
-                .load_runnable_distributed(&alias)
+                .load_runnable_distributed(Scope::ADMIN, &alias)
                 .await?
             {
                 info!(snapshot_id = %snapshot.id, "reusing prepared Dockerfile builder template");
@@ -908,7 +914,7 @@ impl ApiImpl {
             .ready_cmd(BUILDER_READY);
         if let Err(error) = self
             .template_builder
-            .build_and_publish(self.snapshot_manager.as_ref(), spec)
+            .build_and_publish(self.snapshot_manager.as_ref(), ADMIN_TEAM_ID, spec)
             .await
         {
             if !matches!(
@@ -919,7 +925,7 @@ impl ApiImpl {
             }
         }
         self.snapshot_manager
-            .load_runnable_distributed(alias)
+            .load_runnable_distributed(Scope::ADMIN, alias)
             .await?
             .context("prepared builder template is missing")
     }
