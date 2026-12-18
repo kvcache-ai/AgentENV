@@ -834,6 +834,12 @@ pub struct OrchestratorConfig {
     pub default_sandbox_timeout_secs: u64,
     #[config(default = 300u64)]
     pub auto_resume_min_sandbox_timeout_secs: u64,
+    /// Maximum number of pause operations that may run concurrently on this
+    /// node, shared by TTL auto-eviction and explicit pause requests. 0
+    /// (default) means unlimited. Values above the platform semaphore
+    /// capacity are clamped to it.
+    #[config(default = 0u64)]
+    pub pause_concurrency_limit: u64,
     #[config(
         default = "$AENV_HOME/sandboxes",
         env = "AENV_PERSISTED_SANDBOX_STORE_PATH",
@@ -1928,6 +1934,21 @@ mod tests {
         ] {
             assert!(check(invalid).is_err(), "expected error for {invalid:?}");
         }
+        Ok(())
+    }
+
+    #[test]
+    fn pause_shaping_key_loads_from_toml() -> Result<()> {
+        let dir = tempdir()?;
+        let path = dir.path().join("agentenv.toml");
+        std::fs::write(&path, "[orchestrator]\npause_concurrency_limit = 7\n")?;
+
+        let manager = ConfigManager::new_from_path(&path)?;
+        let config = manager.config();
+        assert_eq!(config.orchestrator.pause_concurrency_limit, 7);
+        // The key declares no environment override, so the file is the only
+        // source; the loaded value must still pass validation.
+        config.validate()?;
         Ok(())
     }
 
