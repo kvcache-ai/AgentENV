@@ -56,6 +56,7 @@ services:
       context: ..
       dockerfile: deploy/docker/Dockerfile.agentenv
       args:
+        AENV_GIT_COMMIT: ${AENV_GIT_COMMIT:-}
         APT_MIRROR_BASE: ${APT_MIRROR_BASE:-}
     entrypoint: ["/server"]
     command: ["db", "migrate"]
@@ -122,6 +123,7 @@ services:
       context: ..
       dockerfile: deploy/docker/Dockerfile.agentenv
       args:
+        AENV_GIT_COMMIT: ${AENV_GIT_COMMIT:-}
         APT_MIRROR_BASE: ${APT_MIRROR_BASE:-}
     container_name: agentenv-a
     environment:

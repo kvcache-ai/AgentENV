@@ -34,6 +34,10 @@ make deploy-up
 before starting the stack. The Rust and Go toolchains are installed in the image
 build stages, so they are not required on the host.
 
+When building directly with Compose instead of Make, set
+`AENV_GIT_COMMIT="$(git rev-parse --short HEAD)"` in the build environment
+so `GET /nodes` reports the source revision.
+
 The Compose stack also starts a shared `postgres:17.4` instance and runs a
 one-shot `database-migrate` container (`server db migrate`) before
 starting `agentenv-a` and `agentenv-b`, so both nodes share SQL metadata and the
