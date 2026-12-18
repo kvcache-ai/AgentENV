@@ -1,7 +1,18 @@
 //! Browser dashboard served by the node on its API listener.
-pub mod api;
+mod api;
+mod client;
+mod protocol;
+// Reuse the existing guest transport without linking the CLI binary.
+#[allow(dead_code)]
+#[path = "../../aenv/src/grpc/mod.rs"]
+mod grpc;
+#[allow(dead_code)]
+#[path = "../../aenv/src/progress.rs"]
+mod progress;
 mod service_logs;
 mod terminal;
+#[cfg(test)]
+mod tests;
 
 use crate::client::Client;
 use anyhow::Result;
@@ -46,7 +57,7 @@ fn routes(state: Dashboard) -> Router {
                         (header::X_FRAME_OPTIONS, "DENY"),
                         (header::REFERRER_POLICY, "no-referrer"),
                     ],
-                    Html(include_str!("../../../aenv-dashboard/index.html")),
+                    Html(include_str!("../../aenv-dashboard/index.html")),
                 )
             }),
         )
@@ -176,7 +187,7 @@ async fn serve(mut socket: WebSocket, server: Dashboard) {
 }
 
 #[cfg(test)]
-mod tests {
+mod route_tests {
     #[test]
     fn dashboard_requires_a_matching_browser_origin() {
         let mut headers = super::HeaderMap::new();
@@ -192,7 +203,7 @@ mod tests {
 
     #[tokio::test]
     async fn embedded_auth_and_assets() {
-        crate::install_crypto_provider();
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
         let app = super::node(base.clone(), |key| key == "fixture");

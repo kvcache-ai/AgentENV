@@ -472,22 +472,7 @@ impl Dashboard {
                     .child(pair("Template", text(&r["templateID"])))
                     .child(pair("Memory", format!("{} MiB", text(&r["memoryMB"]))))
                     .child(pair("Disk", format!("{} MiB", text(&r["diskSizeMB"]))))
-                    .child(pair("vCPUs", text(&r["cpuCount"])))
-                    .child(pair(
-                        "Reclaimable · root disk",
-                        bytes(&m["reclaimableBytes"]),
-                    ))
-                    .when_some(
-                        m["reclaimableTimestampUnix"]
-                            .as_i64()
-                            .and_then(|v| chrono::DateTime::from_timestamp(v, 0)),
-                        |panel, at| {
-                            panel.child(pair(
-                                "Estimated",
-                                at.format("%b %d, %Y   %H:%M:%S UTC").to_string(),
-                            ))
-                        },
-                    );
+                    .child(pair("vCPUs", text(&r["cpuCount"])));
                 for (field, title) in [
                     ("startedAt", "Started"),
                     ("endAt", "Timeout"),

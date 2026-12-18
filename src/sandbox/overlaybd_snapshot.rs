@@ -294,12 +294,6 @@ pub(super) async fn capture_disk_snapshot(
     let result = UblkDeviceManager::global()
         .snapshot_device(&runtime.device, compact_from, kind, compute_digest)
         .await?;
-    // Store the sample on this runtime, never on a pooled device ID.
-    runtime.reclaimable = result
-        .data_stat
-        .as_ref()
-        .zip(result.ext4_used_bytes)
-        .and_then(|(data, used)| crate::sandbox::ReclaimEstimate::new(data.valid_data_size, used));
     if let Some(restack) = result.restack {
         let compacted = restack.compacted_lowers.is_some();
         if let Some((range, layer)) = restack.compacted_lowers {

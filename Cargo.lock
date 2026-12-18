@@ -36,11 +36,10 @@ dependencies = [
 ]
 
 [[package]]
-name = "aenv-cli"
+name = "aenv"
 version = "0.3.0-beta"
 dependencies = [
  "anyhow",
- "axum",
  "bytes",
  "chrono",
  "clap",
@@ -69,6 +68,27 @@ dependencies = [
  "ureq",
  "uuid",
  "walkdir",
+]
+
+[[package]]
+name = "aenv-dashboard-server"
+version = "0.3.0-beta"
+dependencies = [
+ "anyhow",
+ "axum",
+ "bytes",
+ "chrono",
+ "envd",
+ "futures",
+ "indicatif",
+ "prost",
+ "reqwest 0.13.5",
+ "rustls",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tokio-util",
+ "ureq",
 ]
 
 [[package]]
@@ -112,7 +132,7 @@ dependencies = [
 name = "agentenv"
 version = "0.3.0-beta"
 dependencies = [
- "aenv-cli",
+ "aenv-dashboard-server",
  "agentenv-domain",
  "agentenv-metadata",
  "agentenv-observability",

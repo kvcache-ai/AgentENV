@@ -1,17 +1,24 @@
 use super::api::valid_id;
 use crate::{
     client::Client,
-    commands::connect,
     grpc::{build_start_request, StartOpts},
 };
 use anyhow::Result;
 use axum::extract::ws::{Message, WebSocket};
 use envd::process::{
-    self, process_event, process_selector, stream_input_request, ProcessSelector, StartResponse,
-    StreamInputRequest,
+    self, process_event, process_input, process_selector, stream_input_request, ProcessInput,
+    ProcessSelector, StartResponse, StreamInputRequest,
 };
 use futures::{channel::mpsc, StreamExt};
 use std::time::Duration;
+
+const INTERACTIVE_SHELL_DISPATCHER: &str = concat!(
+    "if [ -x /bin/bash ] && /bin/bash -c 'exit 0' >/dev/null 2>&1; then ",
+    "exec /bin/bash; fi; ",
+    "if [ -x /bin/sh ] && /bin/sh -c 'exit 0' >/dev/null 2>&1; then ",
+    "exec /bin/sh; fi; ",
+    "exec /agentenv/bin/busybox sh"
+);
 
 #[derive(serde::Deserialize)]
 struct Size {
@@ -23,7 +30,7 @@ struct Size {
 pub(super) async fn shell(socket: &mut WebSocket, client: Client, id: String) -> Result<()> {
     valid_id(&id)?;
     let transport = tokio::task::spawn_blocking(move || {
-        let guest = client.connect_sandbox(&id, crate::commands::DEFAULT_TIMEOUT_SECS)?;
+        let guest = client.connect_sandbox(&id, 300)?;
         client.transport(&id, guest.envd_access_token.as_deref())
     })
     .await??;
@@ -32,7 +39,7 @@ pub(super) async fn shell(socket: &mut WebSocket, client: Client, id: String) ->
         args: vec![
             "sh".into(),
             "-c".into(),
-            connect::INTERACTIVE_SHELL_DISPATCHER.into(),
+            INTERACTIVE_SHELL_DISPATCHER.into(),
         ],
         envs: [
             ("TERM".into(), "xterm-256color".into()),
@@ -45,8 +52,7 @@ pub(super) async fn shell(socket: &mut WebSocket, client: Client, id: String) ->
     let mut output = transport
         .server_stream::<_, StartResponse>("Start", request)
         .await?;
-    let pid =
-        tokio::time::timeout(Duration::from_secs(30), connect::wait_for_pid(&mut output)).await??;
+    let pid = tokio::time::timeout(Duration::from_secs(30), wait_for_pid(&mut output)).await??;
     let selector = ProcessSelector {
         selector: Some(process_selector::Selector::Pid(pid)),
     };
@@ -64,9 +70,9 @@ pub(super) async fn shell(socket: &mut WebSocket, client: Client, id: String) ->
     loop {
         tokio::select! {
             response=&mut input=>{response?;break;}
-            _=tick.tick()=>tx.try_send(connect::keepalive_input())?,
+            _=tick.tick()=>tx.try_send(keepalive_input())?,
             msg=socket.recv()=>match msg{
-                Some(Ok(Message::Binary(bytes)))=>tx.try_send(connect::pty_input(bytes.to_vec()))?,
+                Some(Ok(Message::Binary(bytes)))=>tx.try_send(pty_input(bytes.to_vec()))?,
                 Some(Ok(Message::Text(s)))=>{
                     if let Ok(Size{cols:cols @ 10..=400,rows:rows @ 2..=160})=serde_json::from_str(&s){
                         let req=process::UpdateRequest{process:Some(selector.clone()),pty:Some(process::Pty{size:Some(process::pty::Size{cols,rows})})};
@@ -91,4 +97,37 @@ pub(super) async fn shell(socket: &mut WebSocket, client: Client, id: String) ->
         }
     }
     Ok(())
+}
+
+async fn wait_for_pid<S>(stream: &mut S) -> Result<u32>
+where
+    S: StreamExt<Item = Result<StartResponse>> + Unpin,
+{
+    while let Some(msg) = stream.next().await {
+        let msg = msg?;
+        if let Some(process_event::Event::Start(start)) = msg.event.and_then(|w| w.event) {
+            return Ok(start.pid);
+        }
+    }
+    anyhow::bail!("stream closed before start event")
+}
+
+fn pty_input(payload: Vec<u8>) -> StreamInputRequest {
+    StreamInputRequest {
+        event: Some(stream_input_request::Event::Data(
+            stream_input_request::DataEvent {
+                input: Some(ProcessInput {
+                    input: Some(process_input::Input::Pty(payload)),
+                }),
+            },
+        )),
+    }
+}
+
+fn keepalive_input() -> StreamInputRequest {
+    StreamInputRequest {
+        event: Some(stream_input_request::Event::Keepalive(
+            stream_input_request::KeepAlive {},
+        )),
+    }
 }

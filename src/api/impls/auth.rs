@@ -51,15 +51,7 @@ where
 {
     let proxy_request =
         proxy::is_sandbox_proxy_request(&request, api_impl.as_ref().sandbox_proxy_domains());
-    // The dashboard serves public assets and authenticates RPCs itself, including
-    // a first-message key for browser WebSockets. Proxy hosts always use proxy auth.
-    let dashboard = request
-        .extensions()
-        .get::<axum::extract::MatchedPath>()
-        .is_some_and(|path| {
-            path.as_str() == "/dashboard" || path.as_str().starts_with("/dashboard/")
-        });
-    if !proxy_request && (dashboard || matches!(request.uri().path(), "/health" | "/metrics")) {
+    if matches!(request.uri().path(), "/health" | "/metrics") && !proxy_request {
         return next.run(request).await;
     }
 

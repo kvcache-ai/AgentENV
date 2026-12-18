@@ -3,11 +3,8 @@
 #![cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 
 extern crate gpui_kit as gpui;
-#[cfg(target_arch = "wasm32")]
-#[path = "../../aenv-cli/src/dashboard/api.rs"]
+#[path = "../../dashboard-server/src/protocol.rs"]
 mod api;
-#[cfg(not(target_arch = "wasm32"))]
-use aenv_cli::dashboard::api;
 mod session;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests;

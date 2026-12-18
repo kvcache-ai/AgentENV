@@ -113,9 +113,6 @@ pub trait SandboxBackend: Send + 'static {
     /// it under the runtime lock and call it after releasing the lock, so
     /// guest I/O never blocks lifecycle operations.
     fn envd(&self) -> Option<Arc<dyn EnvdApi>>;
-    fn rootfs_reclaimable(&self) -> Option<super::ReclaimEstimate> {
-        None
-    }
 
     /// Start the sandbox and block until readiness.
     async fn start(&mut self) -> Result<()>;

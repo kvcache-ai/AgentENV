@@ -24,7 +24,7 @@ make -C crates/aenv-dashboard bundle
 make build-server
 ```
 
-Commit the updated compressed assets in `crates/aenv-cli/src/dashboard/assets/`
+Commit the updated compressed assets in `crates/dashboard-server/src/assets/`
 with frontend changes. Ordinary node builds use the bundled files.
 
 The build uses `wasm-bindgen` from your PATH when it matches `Cargo.lock`.
@@ -49,12 +49,8 @@ Set `AENV_FONT_DIR` if the DejaVu fonts are outside `/usr/share/fonts/truetype/d
   is unavailable. The active view refreshes every 15 seconds. A partial
   result warning means the counts omit unreachable nodes.
 - **Sandboxes** shows disk usage alongside CPU and memory when space permits.
-  When estimates are available, click **Reclaimable** to sort largest first.
-  Open the sandbox overview for individual readings on narrow screens.
-  At snapshot time, AENV estimates root disk space recoverable by TRIM from
-  valid OverlayBD data minus used ext4 bytes, with a minimum of zero. Check
-  each measurement's age. A dash means the current runtime has no sample.
-  This estimate excludes attached volumes and does not guarantee host disk savings.
+  Click **Disk used** to sort by usage. Open the sandbox overview for
+  individual readings on narrow screens.
 - Click a sandbox row, press Enter on the selected sandbox or choose
   **Open workspace** from **…**. **Back** or Esc returns to the filtered
   inventory. Click the ID to copy it, or **Shell** for direct terminal access.
@@ -166,5 +162,5 @@ panel or clears the selection and search. The sidebar includes a shortcut
 reference. Input fields and the shell take precedence over list shortcuts.
 
 Run `make -C crates/aenv-dashboard test` for the dashboard tests, formatting
-check and Clippy. The tests use a loopback fixture. Run `cargo test -p aenv-cli --features dashboard`
-separately for the CLI and shared client.
+check and Clippy. The tests use a loopback fixture. Run `cargo test -p aenv-dashboard-server`
+separately for the node dashboard and client fixtures.

@@ -13,7 +13,7 @@ test('embedded login, resource sorting, terminal completion and sign-out', {time
     page.on('pageerror', e => errors.push(e.message));
     const guests = ['sb-unknown', 'sb-zero', 'sb-most'].map((sandboxID, i) => ({
         sandboxID, state: 'running', templateID: 'base',
-        metrics: i ? {reclaimableBytes: (i - 1) * 1048576} : {}
+        metrics: i ? {diskUsed: (i - 1) * 1048576} : {}
     }));
     await page.route('**/*', route => {
         const request = route.request();
@@ -70,7 +70,7 @@ test('embedded login, resource sorting, terminal completion and sign-out', {time
         });
         await page.mouse.click(x, y);
     };
-    await click(1030, 310); // Reclaimable
+    await click(1030, 310); // Disk used
     const history = page.waitForRequest(r => r.url().endsWith('/rpc') && r.postDataJSON().History);
     await click(735, 355);
     assert.equal((await history).postDataJSON().History, 'sb-most');

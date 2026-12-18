@@ -9,6 +9,18 @@ use gpui::{prelude::*, *};
 use serde_json::Value;
 use std::time::Duration;
 
+impl Page {
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Sandboxes => "sandboxID",
+            Self::Templates => "templateID",
+            Self::Snapshots => "snapshotID",
+            Self::Volumes => "volumeID",
+            Self::Nodes => "id",
+        }
+    }
+}
+
 #[cfg(target_arch = "wasm32")]
 pub fn open(host: String, token: String) {
     gpui::platform::web_init();

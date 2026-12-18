@@ -11,30 +11,7 @@ use super::{impls::auth, proxy, ApiImpl};
 use crate::prometheus;
 use agentenv_http_server::apis;
 
-pub fn new(api_impl: std::sync::Arc<ApiImpl>) -> Router {
-    router(api_impl, Router::new())
-}
-
-/// Serve the UI on the node listener, behind the same host routing as the API.
-pub fn with_dashboard(
-    api_impl: std::sync::Arc<ApiImpl>,
-    mut local: std::net::SocketAddr,
-) -> Router {
-    if local.ip().is_unspecified() {
-        local.set_ip(if local.is_ipv4() {
-            std::net::Ipv4Addr::LOCALHOST.into()
-        } else {
-            std::net::Ipv6Addr::LOCALHOST.into()
-        });
-    }
-    let key = api_impl.dashboard_key();
-    let dashboard = aenv_cli::dashboard::node(format!("http://{local}"), move |candidate| {
-        key.matches(candidate.as_bytes())
-    });
-    router(api_impl, dashboard)
-}
-
-fn router<I, A, E, C>(api_impl: I, dashboard: Router) -> Router
+pub fn new<I, A, E, C>(api_impl: I) -> Router
 where
     I: AsRef<A> + AsRef<ApiImpl> + Clone + Send + Sync + 'static,
     A: apis::admin::Admin<E, Claims = C>
@@ -62,7 +39,6 @@ where
         .merge(super::snapshot_placement::router(api_impl.clone()))
         .merge(super::impls::buildkit::router(api_impl.clone()))
         .merge(super::metrics::router(api_impl.clone()))
-        .merge(dashboard)
         .layer(middleware::from_fn_with_state(
             api_impl.clone(),
             proxy::sandbox_proxy_classifier::<I>,

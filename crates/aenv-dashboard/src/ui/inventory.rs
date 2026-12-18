@@ -78,7 +78,6 @@ fn field(page: Page, r: &Value, col: usize) -> &Value {
     let m = &r["metrics"];
     match page {
         Page::Sandboxes if col == 5 => &m["diskUsed"],
-        Page::Sandboxes if col == 6 => &m["reclaimableBytes"],
         Page::Sandboxes => [
             &r["templateID"],
             &r["state"],
@@ -202,16 +201,16 @@ mod tests {
     fn resource_sort_preserves_unknown_and_zero() {
         let rows = [
             json!({"sandboxID":"unknown"}),
-            json!({"sandboxID":"a","metrics":{"diskUsed":3,"reclaimableBytes":0}}),
-            json!({"sandboxID":"b","metrics":{"diskUsed":1,"reclaimableBytes":2}}),
+            json!({"sandboxID":"a","metrics":{"diskUsed":0}}),
+            json!({"sandboxID":"b","metrics":{"diskUsed":2}}),
         ];
         let mut view = Inventory {
-            sort: Some((6, true)),
+            sort: Some((5, true)),
             ..Default::default()
         };
         view.rebuild(Page::Sandboxes, &rows, "");
         assert_eq!(view.visible, [2, 1, 0]);
-        view.sort = Some((5, true));
+        view.sort = Some((5, false));
         view.rebuild(Page::Sandboxes, &rows, "");
         assert_eq!(view.visible, [1, 2, 0]);
     }

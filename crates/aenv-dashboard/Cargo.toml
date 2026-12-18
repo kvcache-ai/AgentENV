@@ -27,6 +27,3 @@ ewebsock = "0.8"
 
 wasm-bindgen = "0.2"
 web-sys = {version = "0.3", features = ["Window","Storage","Location","XmlHttpRequest"]}
-
-[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
-aenv-cli = {path = "../aenv-cli", features = ["dashboard"]}

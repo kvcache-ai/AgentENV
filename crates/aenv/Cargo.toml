@@ -1,5 +1,5 @@
 [package]
-name = "aenv-cli"
+name = "aenv"
 version.workspace = true
 edition = "2021"
 
@@ -7,11 +7,7 @@ edition = "2021"
 name = "aenv"
 path = "src/main.rs"
 
-[features]
-dashboard = ["dep:axum"]
-
 [dependencies]
-axum = { version = "0.8", optional = true, features = ["ws"] }
 anyhow = "1"
 bytes = "1"
 chrono = { version = "0.4", features = ["serde"] }

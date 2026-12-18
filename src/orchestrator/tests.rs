@@ -6313,7 +6313,6 @@ fn sandbox_metric_sample(timestamp: i64) -> SandboxMetric {
         mem_cache: 3_000_000_000,
         disk_used: 9_000_000_000,
         disk_total: 20_000_000_000,
-        reclaimable: None,
     }
 }
 

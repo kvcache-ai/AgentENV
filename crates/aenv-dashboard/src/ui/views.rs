@@ -447,11 +447,7 @@ impl Dashboard {
     }
     fn header(&self, layout: TableLayout, cx: &Context<Self>) -> Div {
         use Page::*;
-        let TableLayout {
-            wide,
-            disk,
-            reclaim,
-        } = layout;
+        let TableLayout { wide, disk } = layout;
         let labels = match self.page {
             Sandboxes => ["Sandbox", "Status", "CPU", "Memory", "Expires"],
             Templates => ["Template", "Build", "vCPUs", "MiB", ""],
@@ -487,7 +483,6 @@ impl Dashboard {
             .into_iter()
             .enumerate()
             .chain(disk.then_some((5, "Disk used")))
-            .chain(reclaim.then_some((6, "Reclaimable")))
         {
             if title.is_empty() {
                 continue;
@@ -510,10 +505,8 @@ impl Dashboard {
                     .child(label(title, color, 12.).font_weight(FontWeight::MEDIUM))
                     .child(icon(glyph, color, 13.))
                     .on_click(cx.listener(move |s, _, w, cx| {
-                        s.inventory.sort = Some((
-                            col,
-                            direction.map_or(matches!(col, 2 | 3 | 5 | 6), |(_, v)| !v),
-                        ));
+                        s.inventory.sort =
+                            Some((col, direction.map_or(matches!(col, 2 | 3 | 5), |(_, v)| !v)));
                         s.rebuild(cx);
                         s.nav.focus(w, cx);
                         cx.notify()
@@ -529,11 +522,7 @@ impl Dashboard {
     fn entry(&self, r: &Value, layout: TableLayout, cx: &Context<Self>) -> Stateful<Div> {
         use Page::*;
         let key = id(self.page, r).to_owned();
-        let TableLayout {
-            wide,
-            disk,
-            reclaim,
-        } = layout;
+        let TableLayout { wide, disk } = layout;
         let sandbox = self.page == Sandboxes;
         let selected = self.inventory.checked.contains(&key);
         let cursor = self.inventory.cursor.as_ref() == Some(&key);
@@ -681,35 +670,6 @@ impl Dashboard {
                         wide,
                     ));
                 }
-                if reclaim {
-                    let measured = m["reclaimableTimestampUnix"].as_i64().map(|at| {
-                        let age = (now() - at).max(0);
-                        if age < 60 {
-                            "Just now".into()
-                        } else if age < 3600 {
-                            format!("{}m ago", age / 60)
-                        } else if age < 86400 {
-                            format!("{}h ago", age / 3600)
-                        } else {
-                            format!("{}d ago", age / 86400)
-                        }
-                    });
-                    line = line.child(
-                        v_flex()
-                            .w(px(width(6, wide)))
-                            .flex_shrink_0()
-                            .child(label(
-                                bytes(&m["reclaimableBytes"]),
-                                if m["reclaimableBytes"].as_u64().unwrap_or(0) > 0 {
-                                    GOLD
-                                } else {
-                                    DIM
-                                },
-                                12.,
-                            ))
-                            .when_some(measured, |d, time| d.child(label(time, DIM, 11.))),
-                    );
-                }
                 actions = actions.child(if state == "paused" {
                     resource_button("Resume", "play", Request::Resume(key.clone()), false, cx)
                 } else {
@@ -792,14 +752,13 @@ impl Dashboard {
 struct TableLayout {
     wide: bool,
     disk: bool,
-    reclaim: bool,
 }
 
 fn width(col: usize, wide: bool) -> f32 {
     if wide {
-        [0., 112., 114., 136., 90., 136., 132.][col]
+        [0., 112., 114., 136., 90., 136.][col]
     } else {
-        [0., 100., 72., 96., 84., 100., 124.][col]
+        [0., 100., 72., 96., 84., 100.][col]
     }
 }
 
@@ -813,24 +772,9 @@ impl Render for Dashboard {
         let small = self.collapsed || w.viewport_size().width < px(1060.);
         let available = f32::from(w.viewport_size().width) - if small { 64. } else { 204. };
         let disk = page == Page::Sandboxes && available >= 830.;
-        let reclaim = disk
-            && available >= 960.
-            && self
-                .data
-                .rows
-                .iter()
-                .any(|row| row["metrics"]["reclaimableBytes"].is_number());
         let layout = TableLayout {
-            wide: available
-                >= if reclaim {
-                    1100.
-                } else if disk {
-                    960.
-                } else {
-                    900.
-                },
+            wide: available >= if disk { 960. } else { 900. },
             disk,
-            reclaim,
         };
         let mut root = h_flex()
             .relative()

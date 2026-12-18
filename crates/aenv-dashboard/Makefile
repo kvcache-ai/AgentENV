@@ -21,7 +21,7 @@ web:
 	cp index.html dist/
 
 bundle: web
-	cp dist/aenv-dashboard_bg.wasm.gz dist/aenv-dashboard.js.gz ../aenv-cli/src/dashboard/assets/
+	cp dist/aenv-dashboard_bg.wasm.gz dist/aenv-dashboard.js.gz ../dashboard-server/src/assets/
 
 test:
 	$(CARGO) test --locked

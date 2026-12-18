@@ -37,7 +37,7 @@ const RECONNECT_PAUSE_JOIN_TIMEOUT: Duration = Duration::from_millis(450);
 const SEND_INPUT_TIMEOUT: Duration = Duration::from_millis(500);
 const RESIZE_POLL_INTERVAL: Duration = Duration::from_millis(250);
 const SANDBOX_LOST_TIMEOUT: Duration = Duration::from_secs(10);
-pub(crate) const INTERACTIVE_SHELL_DISPATCHER: &str = concat!(
+const INTERACTIVE_SHELL_DISPATCHER: &str = concat!(
     "if [ -x /bin/bash ] && /bin/bash -c 'exit 0' >/dev/null 2>&1; then ",
     "exec /bin/bash; fi; ",
     "if [ -x /bin/sh ] && /bin/sh -c 'exit 0' >/dev/null 2>&1; then ",
@@ -244,7 +244,7 @@ impl SessionState {
     }
 }
 
-pub(crate) async fn wait_for_pid<S>(stream: &mut S) -> Result<u32>
+async fn wait_for_pid<S>(stream: &mut S) -> Result<u32>
 where
     S: StreamExt<Item = Result<StartResponse>> + Unpin,
 {
@@ -257,7 +257,7 @@ where
     anyhow::bail!("stream closed before start event")
 }
 
-pub(crate) fn pty_input(payload: Vec<u8>) -> StreamInputRequest {
+fn pty_input(payload: Vec<u8>) -> StreamInputRequest {
     StreamInputRequest {
         event: Some(stream_input_request::Event::Data(
             stream_input_request::DataEvent {
@@ -269,7 +269,7 @@ pub(crate) fn pty_input(payload: Vec<u8>) -> StreamInputRequest {
     }
 }
 
-pub(crate) fn keepalive_input() -> StreamInputRequest {
+fn keepalive_input() -> StreamInputRequest {
     StreamInputRequest {
         event: Some(stream_input_request::Event::Keepalive(
             stream_input_request::KeepAlive {},

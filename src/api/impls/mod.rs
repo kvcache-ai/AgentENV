@@ -103,10 +103,6 @@ impl ApiImpl {
         &self.proxy_client
     }
 
-    pub(crate) fn dashboard_key(&self) -> ApiKey {
-        self.api_key.clone()
-    }
-
     pub(crate) fn sandbox_proxy_domains(&self) -> &[String] {
         &self.sandbox_proxy_domains
     }
