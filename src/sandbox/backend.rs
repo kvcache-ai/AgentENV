@@ -53,6 +53,9 @@ impl dyn PausedSandboxState {
 
 #[derive(thiserror::Error, Debug)]
 pub enum SandboxCaptureError {
+    /// The backend cannot capture this sandbox; it keeps running untouched.
+    #[error("{0} is not supported by this sandbox backend")]
+    Unsupported(&'static str),
     #[error("{0}")]
     Recoverable(#[source] anyhow::Error),
     #[error("{0}")]
@@ -212,6 +215,13 @@ pub trait SandboxBackend: Send + 'static {
 
     /// Obtain the IP address that the sandbox can use to interact with the host.
     fn host_interaction_ip(&self) -> Option<std::net::Ipv4Addr>;
+
+    /// Host-local socket of a VNC server exporting the guest's graphical
+    /// console, when the backend has one. It requires no authentication:
+    /// callers gate access to it.
+    fn vnc_socket(&self) -> Option<PathBuf> {
+        None
+    }
 
     /// Return runtime facts that are only known after the backend has started.
     fn runtime_info(&self) -> SandboxRuntimeInfo;

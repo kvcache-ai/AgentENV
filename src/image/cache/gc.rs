@@ -117,7 +117,7 @@ impl ImageCacheService {
             }) {
                 continue;
             }
-            let config_path = self.config_dir.join(filename);
+            let config_path = self.config_path(filename);
             if let Err(error) = tokio::fs::remove_file(&config_path).await {
                 if error.kind() != std::io::ErrorKind::NotFound {
                     warn!(config = %config_path.display(), error = %error, "failed to evict source image config");

@@ -97,6 +97,65 @@ applies only when creating a fresh writable root filesystem, not to read-only
 images, images with an existing upper layer, or snapshot resume. Sandbox
 responses report the effective size as `diskSizeMB`.
 
+## Boot a disk image on QEMU
+
+With `--backend qemu`, a cold start can also boot a whole-disk image, such as
+a Windows system disk:
+
+```bash
+aenv start --cold --backend qemu registry.example.com/vms/windows:2022 --disk-size-mb 65536
+aenv connect --vnc <sandbox-id>   # open the graphical console
+```
+
+The image can be published as:
+
+| Shape | Recognized by | Loading |
+|---|---|---|
+| containerDisk | One tar layer holding only `disk/<name>.qcow2`, `.img` or `.raw` | Downloaded in full and converted once per node |
+| OCI artifact (e.g. `oras push`) | One blob that is a qcow2 or raw disk, with a non-image config | Downloaded in full and converted once per node |
+| OverlayBD-native image | OverlayBD layers | On demand |
+
+qcow2 disks must not use a backing file, an external data file or encryption.
+A converted qcow2 disk is rounded up to a whole GiB.
+
+QEMU reads the start of each disk once per node to find its guest OS:
+
+- **Linux**: the disk is a single ext4 filesystem. It boots like an OCI root
+  filesystem with the q35 kernel. Partitioned Linux disks are not supported.
+- **Windows**: the disk has a GPT or MBR partition table with an NTFS
+  partition. It boots through UEFI and gets its network address over DHCP.
+  The NTFS partition containing the Windows `SYSTEM` registry hive is used
+  as the system volume.
+
+If a Windows disk does not contain AgentENV's windows-envd, AgentENV installs
+it offline before the first boot. It is installed as the `AgentENV-envd`
+service on port 49983, with an inbound firewall rule for that port. The
+result is stored as a new layer and cached on the node, so later starts reuse
+it. AgentENV skips the installation when the disk already has the same
+windows-envd version, and only replaces the binary when it has an older one.
+If the disk already runs another envd from
+`C:\Program Files\window-envd`, AgentENV uses the disk as is and logs a
+warning. That envd may not read sandbox metadata, so secure sandboxes may not
+work with it. The offline installation fails if Windows was hibernated or shut
+down with Fast Startup. Disable Fast Startup, shut Windows down fully, and
+publish the disk again.
+
+Windows sandboxes:
+
+- do not accept `attachedDrives` or `extraBootArgs`;
+- use `C:\` as the default working directory;
+- grow `C:` to fill the disk when `--disk-size-mb` enlarges it. A partition
+  after `C:`, such as a recovery partition, prevents the growth.
+
+`aenv connect` starts `cmd.exe` in Windows sandboxes.
+
+The graphical console is also available to other clients as a WebSocket at
+`GET /sandboxes/{sandboxID}/vnc`. It uses the same API key authentication as
+the REST API and carries the raw RFB stream in binary messages. The server
+asks for no VNC password; `aenv connect --vnc` adds a random one on its local
+tunnel. A custom extension may handle Windows sandboxes, but its start hook
+must not return boot arguments.
+
 ## Attach image drives
 
 Warm and cold starts can attach image filesystems as drives at guest paths:

@@ -42,7 +42,7 @@ pub(crate) async fn test_api_without_template(
         cfg::AppConfig,
         image::ImageResolver,
         orchestrator::{FileBackedSandboxPersister, InMemoryMetadataStore, Orchestrator},
-        sandbox::FirecrackerSandboxFactory,
+        sandbox::SandboxFactory,
     };
 
     let root = tempfile::tempdir()?;
@@ -50,7 +50,7 @@ pub(crate) async fn test_api_without_template(
     let manager = Arc::new(manager.with_node_id("test-node"));
     let orchestrator = Orchestrator::new(
         InMemoryMetadataStore::new(),
-        FirecrackerSandboxFactory::new(),
+        SandboxFactory::new(),
         FileBackedSandboxPersister::new_for_test(root.path().join("sandboxes")),
     )
     .await?;
@@ -879,7 +879,7 @@ async fn builder_template_respects_delete_and_releases_pin_for_gc() -> Result<()
         cfg::{AppConfig, PosixFsBackendConfig, SnapshotRepositoryBackendKind},
         image::ImageResolver,
         orchestrator::{FileBackedSandboxPersister, InMemoryMetadataStore, Orchestrator},
-        sandbox::FirecrackerSandboxFactory,
+        sandbox::SandboxFactory,
     };
 
     let root = tempfile::tempdir()?;
@@ -895,7 +895,7 @@ async fn builder_template_respects_delete_and_releases_pin_for_gc() -> Result<()
         Arc::new(SnapshotManager::with_metadata(&cfg, "node-a".into(), meta.clone(), None).await?);
     let orchestrator = Orchestrator::new(
         InMemoryMetadataStore::new(),
-        FirecrackerSandboxFactory::new(),
+        SandboxFactory::new(),
         FileBackedSandboxPersister::new_for_test(root.path().join("sandboxes")),
     )
     .await?;
