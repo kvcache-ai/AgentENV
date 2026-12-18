@@ -1,8 +1,8 @@
-//! Teams and their API keys.
+//! Teams, their API keys, and per-team limits.
 
 use agentenv_domain::{
-    ApiKeyHash, ApiKeyIdentity, ApiKeyRecord, NewApiKey, TeamBan, TeamId, TeamRecord, TeamRef,
-    TeamSlug, TeamUpdate,
+    ApiKeyHash, ApiKeyIdentity, ApiKeyRecord, NewApiKey, TeamBan, TeamId, TeamLimits,
+    TeamLimitsUpdate, TeamRecord, TeamRef, TeamSlug, TeamUpdate,
 };
 use uuid::Uuid;
 
@@ -13,7 +13,7 @@ use crate::layers::now_unix_ms;
 use crate::{MetaError, MetaResult, MetaServer};
 
 const TEAM_COLS: &str =
-    "team_id, slug, name, is_admin, is_banned, blocked_reason, created_at, updated_at";
+    "team_id, slug, name, email, is_admin, is_banned, blocked_reason, created_at, updated_at";
 const KEY_COLS: &str =
     "key_id, team_id, name, mask_prefix, mask_suffix, value_length, created_at, last_used_at";
 
@@ -26,11 +26,12 @@ fn decode_team(row: DbRow) -> MetaResult<TeamRecord> {
         id: row.team_id(0)?,
         slug: decode_slug(row.get(1)?)?,
         name: row.get(2)?,
-        is_admin: row.get(3)?,
-        is_banned: row.get(4)?,
-        blocked_reason: row.get(5)?,
-        created_at_unix_ms: row.get(6)?,
-        updated_at_unix_ms: row.get(7)?,
+        email: row.get(3)?,
+        is_admin: row.get(4)?,
+        is_banned: row.get(5)?,
+        blocked_reason: row.get(6)?,
+        created_at_unix_ms: row.get(7)?,
+        updated_at_unix_ms: row.get(8)?,
     })
 }
 
@@ -52,7 +53,40 @@ fn require_name(name: &str) -> MetaResult<()> {
     if name.trim().is_empty() {
         return Err(MetaError::invalid("team name cannot be empty"));
     }
+    if name.chars().count() > 255 {
+        return Err(MetaError::invalid("team name cannot exceed 255 characters"));
+    }
     Ok(())
+}
+
+fn validate_email(email: &str) -> MetaResult<()> {
+    if email.chars().count() > 255 {
+        return Err(MetaError::invalid(
+            "team email cannot exceed 255 characters",
+        ));
+    }
+    Ok(())
+}
+
+fn limit_to_sql(name: &str, value: Option<u64>) -> MetaResult<Option<i64>> {
+    value
+        .map(i64::try_from)
+        .transpose()
+        .map_err(|_| MetaError::invalid(format!("{name} exceeds the signed 64-bit range")))
+}
+
+fn decode_limits(row: DbRow) -> MetaResult<TeamLimits> {
+    Ok(TeamLimits {
+        max_vcpu: limit_from_sql(row.get(0)?)?,
+        max_ram_mb: limit_from_sql(row.get(1)?)?,
+        max_length_hours: limit_from_sql(row.get(2)?)?,
+    })
+}
+
+fn limit_from_sql(value: Option<i64>) -> MetaResult<Option<u64>> {
+    value
+        .map(|limit| u64::try_from(limit).map_err(|e| MetaError::backend("decode team limit", e)))
+        .transpose()
 }
 
 fn missing_team(error: &sqlx::Error, team: TeamId) -> Option<MetaError> {
@@ -76,18 +110,29 @@ impl MetaServer {
     }
 
     pub async fn create_team(&self, slug: TeamSlug, name: String) -> MetaResult<TeamRecord> {
+        self.create_team_with_email(slug, name, String::new()).await
+    }
+
+    pub async fn create_team_with_email(
+        &self,
+        slug: TeamSlug,
+        name: String,
+        email: String,
+    ) -> MetaResult<TeamRecord> {
         require_name(&name)?;
+        validate_email(&email)?;
         let now = now_unix_ms();
         let row = self
             .database
             .fetch_one(
                 Sql::new(
-                    "INSERT INTO teams (slug, name, created_at, updated_at)
-                     VALUES ($1, $2, $3, $3)
+                    "INSERT INTO teams (slug, name, email, created_at, updated_at)
+                     VALUES ($1, $2, $3, $4, $4)
                      RETURNING team_id",
                 )
                 .bind(slug.as_ref())
                 .bind(&name)
+                .bind(&email)
                 .bind(now),
             )
             .await
@@ -105,6 +150,7 @@ impl MetaServer {
             id,
             slug,
             name,
+            email,
             is_admin: false,
             is_banned: false,
             blocked_reason: None,
@@ -146,11 +192,17 @@ impl MetaServer {
         if let Some(name) = &update.name {
             require_name(name)?;
         }
+        if let Some(email) = &update.email {
+            validate_email(email)?;
+        }
         let may_ban_admin =
             matches!(update.ban, Some(TeamBan::Banned { .. })) || update.is_admin == Some(true);
         let mut q = Sql::new("UPDATE teams SET updated_at = $1").bind(now_unix_ms());
         if let Some(name) = update.name {
             q.push(", name = ").push_bind(name);
+        }
+        if let Some(email) = update.email {
+            q.push(", email = ").push_bind(email);
         }
         if let Some(is_admin) = update.is_admin {
             q.push(", is_admin = ").push_bind(is_admin);
@@ -293,5 +345,53 @@ impl MetaServer {
             .await
             .meta_err("touch API key")?;
         Ok(())
+    }
+
+    /// Returns the team's limits. An unset limit, like an unknown team, is unlimited.
+    pub async fn get_team_limits(&self, team: TeamId) -> MetaResult<TeamLimits> {
+        let Some(row) = self
+            .database
+            .fetch_optional(
+                Sql::new(
+                    "SELECT max_vcpu, max_ram_mb, max_length_hours FROM teams WHERE team_id = $1",
+                )
+                .bind(team),
+            )
+            .await
+            .meta_err("get team limits")?
+        else {
+            return Ok(TeamLimits::default());
+        };
+        decode_limits(row)
+    }
+
+    /// Apply the patch and return the new values in one statement so concurrent
+    /// updates to different limits do not overwrite one another.
+    pub async fn update_team_limits(
+        &self,
+        team: TeamId,
+        update: TeamLimitsUpdate,
+    ) -> MetaResult<Option<TeamLimits>> {
+        self.database
+            .fetch_optional(
+                Sql::new(
+                    "UPDATE teams
+                     SET max_vcpu = NULLIF(COALESCE($2, max_vcpu), 0),
+                         max_ram_mb = NULLIF(COALESCE($3, max_ram_mb), 0),
+                         max_length_hours = NULLIF(COALESCE($4, max_length_hours), 0),
+                         updated_at = $5
+                     WHERE team_id = $1
+                     RETURNING max_vcpu, max_ram_mb, max_length_hours",
+                )
+                .bind(team)
+                .bind(limit_to_sql("maxVcpu", update.max_vcpu)?)
+                .bind(limit_to_sql("maxRamMb", update.max_ram_mb)?)
+                .bind(limit_to_sql("maxLengthHours", update.max_length_hours)?)
+                .bind(now_unix_ms()),
+            )
+            .await
+            .meta_err("update team limits")?
+            .map(decode_limits)
+            .transpose()
     }
 }

@@ -64,6 +64,8 @@ enum Cmd {
     Template(commands::template::Args),
     /// Persistent volume operations
     Volume(commands::volume::Args),
+    /// Operator commands: teams and their API keys (admin API key)
+    Admin(commands::admin::Args),
 }
 
 /// Chooses rustls's crypto provider for the process. reqwest and ureq enable
@@ -99,5 +101,6 @@ fn main() -> Result<()> {
         Cmd::Snapshot(a) => commands::snapshot::run(a),
         Cmd::Template(a) => commands::template::run(a),
         Cmd::Volume(a) => commands::volume::run(a),
+        Cmd::Admin(a) => commands::admin::run(a),
     }
 }

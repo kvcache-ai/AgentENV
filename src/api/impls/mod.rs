@@ -1,4 +1,5 @@
 mod admin;
+mod admin_teams;
 mod attached_drives;
 pub(crate) mod auth;
 pub(crate) mod buildkit;
@@ -34,6 +35,7 @@ use agentenv_http_server::models;
 use uuid::Uuid;
 
 use error::ApiError;
+pub(super) use sandbox::sandbox_not_found;
 
 /// The authenticated identity of an API request.
 #[derive(Clone, Debug, PartialEq, Eq)]
