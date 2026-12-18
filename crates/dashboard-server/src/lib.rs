@@ -23,7 +23,7 @@ use axum::{
         State,
     },
     http::{header, HeaderMap, StatusCode},
-    response::{Html, IntoResponse, Redirect, Response},
+    response::{IntoResponse, Redirect, Response},
     routing::{get, post},
     Json, Router,
 };
@@ -48,50 +48,42 @@ fn routes(state: Dashboard) -> Router {
             "/dashboard",
             get(|| async { Redirect::permanent("/dashboard/") }),
         )
-        .route(
-            "/dashboard/",
-            get(|| async {
-                (
-                    [
-                        (header::CACHE_CONTROL, "no-store"),
-                        (header::X_FRAME_OPTIONS, "DENY"),
-                        (header::REFERRER_POLICY, "no-referrer"),
-                    ],
-                    Html(include_str!("../../aenv-dashboard/index.html")),
-                )
-            }),
-        )
-        .route(
-            "/dashboard/aenv-dashboard.js",
-            get(|| async {
-                asset(
-                    "text/javascript",
-                    include_bytes!("assets/aenv-dashboard.js.gz"),
-                )
-            }),
-        )
-        .route(
-            "/dashboard/aenv-dashboard_bg.wasm",
-            get(|| async {
-                asset(
-                    "application/wasm",
-                    include_bytes!("assets/aenv-dashboard_bg.wasm.gz"),
-                )
-            }),
-        )
+        .route("/dashboard/", get(|| async { asset("index.html") }))
+        .route("/dashboard/{*file}", get(|axum::extract::Path(file): axum::extract::Path<String>| async move { asset(&file) }))
         .route("/dashboard/session", post(session))
         .route("/dashboard/rpc", post(rpc).get(upgrade))
         .with_state(state)
 }
-fn asset(kind: &'static str, bytes: &'static [u8]) -> impl IntoResponse {
-    (
+// Only serve paths present in the packaged web manifest. No runtime file access.
+fn asset(file: &str) -> Result<Response, StatusCode> {
+    type Entry = (&'static str, &'static str, usize, usize);
+    static INDEX: std::sync::LazyLock<Vec<Entry>> = std::sync::LazyLock::new(|| {
+        serde_json::from_str(include_str!("assets/web.json")).expect("invalid dashboard manifest")
+    });
+    let &(_, kind, offset, len) = INDEX
+        .iter()
+        .find(|e| e.0 == file)
+        .ok_or(StatusCode::NOT_FOUND)?;
+    let bytes = &include_bytes!("assets/web.bin")[offset..offset + len];
+    Ok((
         [
             (header::CONTENT_TYPE, kind),
             (header::CONTENT_ENCODING, "gzip"),
-            (header::CACHE_CONTROL, "no-cache"),
+            (
+                header::CACHE_CONTROL,
+                if file == "index.html" {
+                    "no-store"
+                } else {
+                    "no-cache"
+                },
+            ),
+            (header::X_FRAME_OPTIONS, "DENY"),
+            (header::REFERRER_POLICY, "no-referrer"),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
         ],
         bytes,
     )
+        .into_response())
 }
 
 fn check_origin(headers: &HeaderMap) -> Result<(), StatusCode> {
@@ -213,11 +205,34 @@ mod route_tests {
             .get(format!("{base}/dashboard"))
             .send()
             .await
-            .unwrap()
-            .text()
-            .await
             .unwrap();
-        assert!(html.contains("remember-row"));
+        assert_eq!(html.status(), 200);
+        assert_eq!(html.headers()["content-type"], "text/html");
+        assert_eq!(html.headers()["x-frame-options"], "DENY");
+        let manifest: Vec<(&str, &str, usize, usize)> =
+            serde_json::from_str(include_str!("assets/web.json")).unwrap();
+        for (path, kind, _, size) in manifest {
+            let response = client
+                .get(format!("{base}/dashboard/{path}"))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), 200, "{path}");
+            assert_eq!(response.headers()["content-type"], kind);
+            assert_eq!(response.headers()["content-encoding"], "gzip");
+            let body = response.bytes().await.unwrap();
+            assert_eq!(body.len(), size);
+            assert!(body.starts_with(&[0x1f, 0x8b]));
+        }
+        assert_eq!(
+            client
+                .get(format!("{base}/dashboard/missing.js"))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            404
+        );
         for (origin, key, code) in [
             ("https://other.test", "fixture", 403),
             (&base, "wrong", 401),

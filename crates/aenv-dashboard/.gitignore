@@ -1,2 +1,4 @@
-/target
-/dist
+/target/
+/dist/
+/.nsh/
+/node_modules/

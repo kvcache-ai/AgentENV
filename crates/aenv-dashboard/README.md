@@ -13,28 +13,31 @@ keeps its dark background and ANSI colors in both themes.
 
 ## Building the browser dashboard
 
-The GPUI frontend builds to WebAssembly in a separate Cargo workspace.
-Install DejaVu fonts (`fonts-dejavu-core` on Ubuntu) and run these commands
-from the repository root.
+Ordinary server builds use the compressed files checked into
+`crates/dashboard-server/src/assets/`. Run `make build-server` from the repository
+root. The resulting binary serves the frontend, including the terminal.
+
+For frontend development install Native Shell (tested with NSH 0.10.0 and
+the matching web runtime), Node.js 20 or newer and npm. From the repository
+root run the commands below. Set `NSH=/path/to/nsh` if needed.
 
 ```sh
-rustup toolchain install 1.100.0 --profile minimal --component rustfmt,clippy
-rustup target add --toolchain 1.100.0 wasm32-unknown-unknown
 make -C crates/aenv-dashboard bundle
 make build-server
 ```
 
-Commit the updated compressed assets in `crates/dashboard-server/src/assets/`
-with frontend changes. Ordinary node builds use the bundled files.
+`bundle` installs the locked npm dependencies, checks TypeScript, packages
+the NSH app and writes the web manifest and compressed assets. Commit
+`web.json` and `web.bin` together with frontend changes. The manifest maps
+relative filenames to MIME types and byte ranges in the bundle. Each range
+is an independent gzip stream. For a local preview with simulated data,
+run `node crates/aenv-dashboard/tests/fixture.js` after building and use
+the key `fixture`. The preview supports a simulated inventory. The PTY needs
+a node or the automated WebSocket fixture.
 
-The build uses `wasm-bindgen` from your PATH when it matches `Cargo.lock`.
-Otherwise Cargo installs the matching CLI under `crates/aenv-dashboard/target/tools`
-and reuses it on subsequent builds. The first install and optimized web build
-can take a few minutes. The build uses `gzip` to compress the browser assets.
-
-The dashboard bundles [Inter](fonts/Inter-LICENSE.txt) for the interface. The web
-build uses DejaVu Sans as a fallback and DejaVu Sans Mono for the terminal.
-Set `AENV_FONT_DIR` if the DejaVu fonts are outside `/usr/share/fonts/truetype/dejavu`.
+The browser loads [Inter](fonts/Inter-LICENSE.txt), the [NSH runtime](NSH-LICENSE.txt)
+and xterm.js from the node. xterm.js and its fit addon load on the first
+shell connection. The package includes their MIT licenses.
 
 ## Using the dashboard
 
@@ -54,6 +57,9 @@ Set `AENV_FONT_DIR` if the DejaVu fonts are outside `/usr/share/fonts/truetype/d
 - Click a sandbox row, press Enter on the selected sandbox or choose
   **Open workspace** from **…**. **Back** or Esc returns to the filtered
   inventory. Click the ID to copy it, or **Shell** for direct terminal access.
+- Use **Pause** or **Snapshot** beside **Shell** on a running sandbox or in its
+  workspace. Snapshot lets you enter an optional name. Paused sandboxes show
+  **Resume**, which starts a five-minute timeout.
 - Select checkboxes to pause, resume, snapshot or delete in bulk. Shift-click
   another checkbox to select a range. The header checkbox selects all matching
   rows, including those outside the viewport. Review the IDs before confirming.
@@ -70,7 +76,9 @@ Set `AENV_FONT_DIR` if the DejaVu fonts are outside `/usr/share/fonts/truetype/d
   immediately with a five-minute timeout. Local snapshots need promotion first.
   On **Sandboxes**, the launch button names the template it will use. It prefers
   `base`, otherwise the first available template alphabetically, and remembers
-  the last template launched by ID during this session.
+  the last template launched by ID during this session. Hover over **Launch**
+  to check the source and timeout. When creation succeeds, the confirmation
+  shows the sandbox ID and **Open workspace** once the sandbox is listed.
 - Choose **Customize…**, press **N**, or use **Launch with options…** in a
   source's row menu to change the timeout, mount a volume, or open a terminal
   after creation. If no template is available, **New sandbox** opens the picker.
@@ -148,7 +156,7 @@ The dashboard samples nodes even while other pages are open. Charts weight
 CPU by cores and memory and disk by bytes on ready and draining nodes.
 Creation failure rates use counter changes between consecutive readings
 from the same node instance. An empty interval has no rate. Action latency
-measures requests made by this dashboard, including transport and polling
+measures requests made by this dashboard, including transport
 time. These statistics cover up to 15 minutes in the current session.
 
 ![Cluster overview with simulated alerts](cluster.png)
@@ -161,6 +169,8 @@ With the list focused, press `/` to search, `N` to create a sandbox, or
 panel or clears the selection and search. The sidebar includes a shortcut
 reference. Input fields and the shell take precedence over list shortcuts.
 
-Run `make -C crates/aenv-dashboard test` for the dashboard tests, formatting
-check and Clippy. The tests use a loopback fixture. Run `cargo test -p aenv-dashboard-server`
-separately for the node dashboard and client fixtures.
+After running `bundle`, set `CHROMIUM_PATH` to a Chromium executable or run
+`crates/aenv-dashboard/node_modules/.bin/playwright install chromium`.
+Run `make -C crates/aenv-dashboard test` for browser tests against loopback
+fixtures and the embedded assets. Run `cargo test -p aenv-dashboard-server`
+for node dashboard and client tests.
