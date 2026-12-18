@@ -8,6 +8,7 @@ resources:
   - serviceaccount.yaml
   - role.yaml
   - rolebinding.yaml
+  - node-affinity-rbac.yaml
   - scheduler-service.yaml
   - scheduler-deployment.yaml
   - gateway-service.yaml
