@@ -161,6 +161,14 @@ peer_discovery_refresh_interval_secs = 5
 # {port}-{sandboxID}.{domain}. The first entry is advertised to clients.
 domains = []
 
+[network]
+# Resolver advertised to guests through the kernel boot arguments.
+# "auto" advertises the first permitted IPv4 node resolver, or 8.8.8.8
+# if none qualifies. Guest DNS fails if that fallback is blocked.
+# A fixed resolver must be a non-loopback, nonzero IPv4 unicast address
+# outside the denied CIDRs, internal pools, and fixed VM link.
+guest_dns_server = "auto"
+
 [network.egress]
 # Destinations denied before per-sandbox allowOut/denyOut rules are evaluated.
 # Remove selected private ranges only when sandbox access to them is required.

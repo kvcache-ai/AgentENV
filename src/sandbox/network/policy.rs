@@ -248,23 +248,7 @@ impl SandboxNetworkPolicy {
     }
 
     fn is_absolutely_denied(&self, ip: Ipv4Addr) -> bool {
-        PLATFORM_DENIED_CIDRS
-            .get_or_init(|| {
-                let config = crate::cfg::ConfigManager::global_config();
-                let address_plan = super::NetworkAddressPlan::from_config(&config.network)
-                    .expect("validated network config should produce an address plan");
-                config
-                    .network
-                    .egress
-                    .always_denied_cidrs
-                    .iter()
-                    .chain(address_plan.internal_egress_denied_cidrs().iter())
-                    .filter_map(|cidr| cidr.parse::<Ipv4Network>().ok())
-                    .collect::<Vec<_>>()
-                    .into_boxed_slice()
-            })
-            .iter()
-            .any(|cidr| cidr.contains(ip))
+        platform_denied_cidrs().iter().any(|cidr| cidr.contains(ip))
     }
 
     fn allows_node_dns(&self, ip: Ipv4Addr) -> bool {
@@ -299,6 +283,25 @@ fn configured_always_denied_cidrs() -> &'static [String] {
         .network
         .egress
         .always_denied_cidrs
+}
+
+/// Destinations the node rejects before any sandbox grant: the configured
+/// always-denied CIDRs plus AgentENV's internal address pools.
+pub(super) fn platform_denied_cidrs() -> &'static [Ipv4Network] {
+    PLATFORM_DENIED_CIDRS.get_or_init(|| {
+        let config = crate::cfg::ConfigManager::global_config();
+        let address_plan = super::NetworkAddressPlan::from_config(&config.network)
+            .expect("validated network config should produce an address plan");
+        config
+            .network
+            .egress
+            .always_denied_cidrs
+            .iter()
+            .chain(address_plan.internal_egress_denied_cidrs().iter())
+            .filter_map(|cidr| cidr.parse::<Ipv4Network>().ok())
+            .collect::<Vec<_>>()
+            .into_boxed_slice()
+    })
 }
 
 fn domain_matches(hostname: &str, pattern: &str) -> bool {
@@ -550,6 +553,7 @@ fn normalize_domain_pattern(pattern: &str) -> Result<String> {
 mod tests {
     use super::*;
     use crate::cfg::NetworkConfig;
+    use crate::sandbox::network::NetworkAddressPlan;
 
     fn append_rule(command: &IptablesRestoreCommand) -> Option<&str> {
         match command {
@@ -809,7 +813,11 @@ mod tests {
         check(&policy, false);
         policy.egress.dns_servers = Some(vec![resolver]);
         check(&policy, false);
-        assert!(!policy.is_ip_allowed(resolver));
+        // Anchor the platform-denial check on an internal pool address: those
+        // stay denied whatever `always_denied_cidrs` is configured to hold.
+        let (internal_ip, _, _) = NetworkAddressPlan::default().slot_ips(9).unwrap();
+        policy.egress.dns_servers = Some(vec![internal_ip]);
+        assert!(!policy.is_ip_allowed(internal_ip));
     }
 
     #[test]

@@ -17,10 +17,10 @@ use overlaybd::virtual_file::VirtualFile;
 use overlaybd::zfile::{is_zfile, zfile_open_ro, CompressOptions};
 
 use crate::common;
+use crate::common::TEST_DNS_SERVER;
 
 const DISK_MARKER: &str = "agentenv-disk-test-ok";
 const DISK_MARKER_PATH: &str = "/tmp/agentenv-test-marker";
-const TEST_DNS_SERVER: &str = "1.1.1.1";
 
 fn lower_file_paths_from_image_config(image_config_path: &Path) -> Result<Vec<PathBuf>> {
     let image_config: ImageConfig = serde_json::from_slice(
@@ -1209,6 +1209,12 @@ async fn guest_hostname_resolves_without_dns() -> Result<()> {
     Ok(())
 }
 
+/// Points the guest resolver at an explicit address.
+///
+/// The node advertises `TEST_DNS_SERVER` through `AENV_NETWORK_GUEST_DNS_SERVER`,
+/// but the guest only picks the `ip=` boot argument up in `/proc/net/pnp`, and
+/// the test rootfs ships its own `/etc/resolv.conf`, so write the same address
+/// where glibc looks for it.
 async fn write_guest_resolv_conf(sandbox: &mut FirecrackerSandbox, contents: &str) -> Result<()> {
     let result = sandbox
         .run_command(
@@ -1274,7 +1280,7 @@ async fn microvm_network_policy_controls_egress() -> Result<()> {
     });
     let mut sandbox = FirecrackerSandbox::new(config, SandboxId::new(), None)?;
     sandbox.start().await?;
-    // Use the same explicit resolver for guest queries and policy grants.
+    // Guest queries, node DNS grants, and policy grants all use this resolver.
     write_guest_resolv_conf(&mut sandbox, &format!("nameserver {TEST_DNS_SERVER}\n")).await?;
     assert_guest_dns(&mut sandbox, false).await?;
 
@@ -1288,13 +1294,13 @@ async fn microvm_network_policy_controls_egress() -> Result<()> {
         )?,
     );
     sandbox.update_network_policy(Some(policy.clone())).await?;
-    assert_tcp_connect(&mut sandbox, "1.1.1.1/53", true).await?;
+    assert_tcp_connect(&mut sandbox, &format!("{TEST_DNS_SERVER}/53"), true).await?;
     assert_guest_dns(&mut sandbox, true).await?;
 
     policy.egress.dns_servers = Some(vec![]);
     sandbox.update_network_policy(Some(policy)).await?;
     assert_guest_dns(&mut sandbox, false).await?;
-    assert_tcp_connect(&mut sandbox, "1.1.1.1/53", false).await?;
+    assert_tcp_connect(&mut sandbox, &format!("{TEST_DNS_SERVER}/53"), false).await?;
     // The domain proxy must still resolve its upstream when guest DNS is denied.
     let output = run_connectivity_probe(
         &mut sandbox,
