@@ -819,9 +819,9 @@ func TestUpstreamTargetPath(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			got := upstreamTargetPath(tc.routeSource, tc.path)
+			got, _ := upstreamTargetPaths(tc.routeSource, tc.path, tc.path)
 			if got != tc.want {
-				t.Fatalf("upstreamTargetPath(%q, %q) = %q, want %q", string(tc.routeSource), tc.path, got, tc.want)
+				t.Fatalf("upstreamTargetPaths(%q, %q) path = %q, want %q", string(tc.routeSource), tc.path, got, tc.want)
 			}
 		})
 	}
@@ -856,9 +856,9 @@ func TestUpstreamTargetEscapedPath(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			got := upstreamTargetEscapedPath(tc.routeSource, tc.path)
+			_, got := upstreamTargetPaths(tc.routeSource, tc.path, tc.path)
 			if got != tc.want {
-				t.Fatalf("upstreamTargetEscapedPath(%q, %q) = %q, want %q", string(tc.routeSource), tc.path, got, tc.want)
+				t.Fatalf("upstreamTargetPaths(%q, %q) escaped = %q, want %q", string(tc.routeSource), tc.path, got, tc.want)
 			}
 		})
 	}

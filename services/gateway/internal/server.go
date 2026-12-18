@@ -344,8 +344,7 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	decodedPath := upstreamTargetPath(routeSource, r.URL.Path)
-	escapedPath := upstreamTargetEscapedPath(routeSource, requestEscapedPath(r))
+	decodedPath, escapedPath := upstreamTargetPaths(routeSource, r.URL.Path, requestEscapedPath(r))
 	upstreamURL, err := joinUpstream(node.GetEndpoint(), decodedPath, escapedPath, r.URL.RawQuery)
 	if err != nil {
 		if ownerBound {
@@ -738,22 +737,40 @@ func isDataPlaneRouteSource(routeSource routeSource) bool {
 	return routeSource == routeSourceHeader || routeSource == routeSourceHost
 }
 
-// upstreamTargetPath returns the path to use when forwarding to the upstream
-// node. Requests routed via sandbox proxy host or routing headers are forwarded
-// to the /proxy sub-tree on the upstream, while control-plane and scheduled
-// requests are forwarded as-is.
-func upstreamTargetPath(routeSource routeSource, originalPath string) string {
-	if isDataPlaneRouteSource(routeSource) {
-		return "/proxy" + originalPath
+// normalizeControlPlanePath trims trailing path separators for exact node API
+// routes.
+func normalizeControlPlanePath(path string) string {
+	if len(path) <= 1 {
+		return path
 	}
-	return originalPath
+	trimmed := strings.TrimRight(path, "/")
+	if trimmed == "" {
+		return "/"
+	}
+	return trimmed
 }
 
-func upstreamTargetEscapedPath(routeSource routeSource, originalEscapedPath string) string {
-	if isDataPlaneRouteSource(routeSource) {
-		return "/proxy" + originalEscapedPath
+// normalizeControlPlanePaths trims trailing path separators from the escaped
+// path before decoding it, so an encoded slash at the end of a segment stays
+// part of that segment.
+func normalizeControlPlanePaths(path, escapedPath string) (string, string) {
+	normalizedEscapedPath := normalizeControlPlanePath(escapedPath)
+	normalizedPath, err := url.PathUnescape(normalizedEscapedPath)
+	if err != nil {
+		return normalizeControlPlanePath(path), normalizedEscapedPath
 	}
-	return originalEscapedPath
+	return normalizedPath, normalizedEscapedPath
+}
+
+// upstreamTargetPaths returns the paths to use when forwarding to the upstream
+// node. Requests routed via sandbox proxy host or routing headers are forwarded
+// to the /proxy sub-tree on the upstream, while control-plane and scheduled
+// requests drop trailing slashes because the node API routes are exact matches.
+func upstreamTargetPaths(routeSource routeSource, originalPath, originalEscapedPath string) (string, string) {
+	if isDataPlaneRouteSource(routeSource) {
+		return "/proxy" + originalPath, "/proxy" + originalEscapedPath
+	}
+	return normalizeControlPlanePaths(originalPath, originalEscapedPath)
 }
 
 func joinUpstream(endpoint string, path string, escapedPath string, rawQuery string) (string, error) {

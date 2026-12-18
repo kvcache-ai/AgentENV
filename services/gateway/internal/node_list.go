@@ -182,10 +182,11 @@ func (s *Server) handleNodeDetail(
 		return
 	}
 
+	decodedPath, escapedPath := normalizeControlPlanePaths(r.URL.Path, requestEscapedPath(r))
 	upstreamURL, err := joinUpstream(
 		resolved.GetEndpoint(),
-		r.URL.Path,
-		requestEscapedPath(r),
+		decodedPath,
+		escapedPath,
 		r.URL.RawQuery,
 	)
 	if err != nil {
