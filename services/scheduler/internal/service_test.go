@@ -826,3 +826,57 @@ func TestSchedulePreservesReportedResourceLimits(t *testing.T) {
 		})
 	}
 }
+
+func TestScheduleDistinguishesFractionalResourceLimitOverage(t *testing.T) {
+	const gib = 1 << 30
+	const extraMemory = 64 << 20
+	for _, tc := range []struct {
+		name  string
+		limit *config.NodeResourceLimit
+		at    *schedulerv1.NodeSnapshot
+		over  *schedulerv1.NodeSnapshot
+	}{
+		{
+			name:  "CPU allocation",
+			limit: &config.NodeResourceLimit{MaxCPUAllocatedPercent: uint32Ptr(150)},
+			at:    &schedulerv1.NodeSnapshot{CpuCount: 256, AllocatedCpu: 384},
+			over:  &schedulerv1.NodeSnapshot{CpuCount: 256, AllocatedCpu: 385},
+		},
+		{
+			name:  "memory use",
+			limit: &config.NodeResourceLimit{MaxMemoryUsedPercent: uint32Ptr(70)},
+			at:    &schedulerv1.NodeSnapshot{MemoryTotalBytes: 10 * gib, MemoryUsedBytes: 7 * gib},
+			over:  &schedulerv1.NodeSnapshot{MemoryTotalBytes: 10 * gib, MemoryUsedBytes: 7*gib + extraMemory},
+		},
+		{
+			name:  "memory allocation",
+			limit: &config.NodeResourceLimit{MaxMemoryAllocatedPercent: uint32Ptr(150)},
+			at:    &schedulerv1.NodeSnapshot{MemoryTotalBytes: 10 * gib, AllocatedMemoryBytes: 15 * gib},
+			over:  &schedulerv1.NodeSnapshot{MemoryTotalBytes: 10 * gib, AllocatedMemoryBytes: 15*gib + extraMemory},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			service := benchmarkScheduleService(1)
+			service.resourceLimit = tc.limit
+			ctx := context.Background()
+			schedule := func(snapshot *schedulerv1.NodeSnapshot) (*schedulerv1.ScheduleResponse, error) {
+				t.Helper()
+				snapshot.Status = schedulerv1.NodeStatus_NODE_STATUS_READY
+				if _, err := service.Heartbeat(ctx, &schedulerv1.HeartbeatRequest{
+					NodeId: "node-00", ServiceInstanceId: "instance-1", Snapshot: snapshot,
+				}); err != nil {
+					t.Fatal(err)
+				}
+				return service.Schedule(ctx, &schedulerv1.ScheduleRequest{})
+			}
+			res, err := schedule(tc.at)
+			if err != nil || res.GetNode().GetNodeId() != "node-00" {
+				t.Fatalf("node at limit: response=%v error=%v", res, err)
+			}
+			res, err = schedule(tc.over)
+			if status.Code(err) != codes.Unavailable {
+				t.Fatalf("node slightly over limit: want Unavailable, got response=%v error=%v", res, err)
+			}
+		})
+	}
+}
