@@ -5,8 +5,8 @@ mod queries;
 use std::fmt;
 
 use agentenv_domain::{
-    SnapshotAlias, SnapshotConfig, SnapshotId, SnapshotManifest, SnapshotPlacement, SnapshotRecord,
-    SnapshotSource, SnapshotSourceKind,
+    BuildStatus, SandboxResources, SnapshotAlias, SnapshotConfig, SnapshotId, SnapshotManifest,
+    SnapshotPlacement, SnapshotRecord, SnapshotSource, SnapshotSourceKind,
 };
 use anyhow::{bail, Result};
 use serde::{Deserialize, Serialize};
@@ -45,6 +45,20 @@ impl fmt::Display for SnapshotState {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.as_str())
     }
+}
+
+/// A published template or a retained attempt that has no published snapshot.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub enum TemplateEntry {
+    Snapshot(SnapshotEntry),
+    Build {
+        id: SnapshotId,
+        alias: Option<SnapshotAlias>,
+        resources: SandboxResources,
+        status: BuildStatus,
+        created_at_unix_ms: i64,
+        updated_at_unix_ms: i64,
+    },
 }
 
 /// Directory state; complete snapshot configuration and manifest live in the artifact repository.

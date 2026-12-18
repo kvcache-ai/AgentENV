@@ -10,7 +10,7 @@ use agentenv_domain::{
 };
 use agentenv_metadata::{
     transport, DatabaseConfig, GcStorage, MetaClient, MetaError, MetaServer, SnapshotEntry,
-    SnapshotState,
+    SnapshotState, TemplateEntry,
 };
 use anyhow::Result;
 use async_trait::async_trait;
@@ -1000,6 +1000,20 @@ async fn exercise_unified_resources(client: &MetaClient, database: &DatabaseConf
             .as_ref()
             .and_then(|r| r.step.as_deref()),
         Some("commit")
+    );
+
+    let templates = client.list_templates(None, None).await?;
+    assert!(templates.iter().any(|entry| matches!(entry,
+        TemplateEntry::Snapshot(snapshot) if snapshot.id == job_a)));
+    assert!(templates.iter().any(|entry| matches!(entry,
+        TemplateEntry::Build { id, status: BuildStatus::Error, .. } if *id == job_b)));
+    assert_eq!(
+        client
+            .get_snapshot(contested_alias.to_string())
+            .await?
+            .unwrap()
+            .id,
+        job_a
     );
 
     // Deleting a waiting build job succeeds, while deleting a building job conflicts.

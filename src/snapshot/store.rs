@@ -26,7 +26,7 @@ use crate::repository::{
     RepositoryLayerWriter, RepositoryResult, SnapshotFile,
 };
 
-const LIST_RECORD_CONCURRENCY: usize = 8;
+pub(crate) const LIST_RECORD_CONCURRENCY: usize = 8;
 
 #[derive(serde::Deserialize, serde::Serialize)]
 struct SnapshotContentWire {

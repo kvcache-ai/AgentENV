@@ -89,21 +89,29 @@ pub(super) async fn paginate_snapshot_metadata(
     }
     filter.cursor = cursor;
     filter.limit = limit.and_then(|value| value.checked_add(1));
-    let mut items = manager.list_metadata(filter).await?;
+    let items = manager.list_metadata(filter).await?;
+    Ok(snapshot_page(items, limit, |entry| {
+        (entry.created_at_unix_ms, &entry.id)
+    }))
+}
+
+pub(super) fn snapshot_page<T>(
+    mut items: Vec<T>,
+    limit: Option<u32>,
+    key: impl Fn(&T) -> (i64, &SnapshotId),
+) -> Paginated<T> {
     let next_token = match limit.and_then(|value| usize::try_from(value).ok()) {
         Some(limit) if items.len() > limit => {
             items.truncate(limit);
             items.last().map(|entry| {
-                PaginationCursor::new_descending(
-                    system_time_from_unix_ms(entry.created_at_unix_ms),
-                    entry.id.clone(),
-                )
-                .encode()
+                let (created_at, id) = key(entry);
+                PaginationCursor::new_descending(system_time_from_unix_ms(created_at), id.clone())
+                    .encode()
             })
         }
         _ => None,
     };
-    Ok(Paginated { items, next_token })
+    Paginated { items, next_token }
 }
 
 #[async_trait]

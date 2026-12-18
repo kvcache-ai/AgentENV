@@ -3,9 +3,11 @@ use agentenv_domain::{
     SnapshotSourceKind,
 };
 use agentenv_http_server::{apis::templates::*, models, types::Nullable};
+use agentenv_metadata::TemplateEntry;
 use async_trait::async_trait;
 use axum_extra::extract::CookieJar;
 use chrono::TimeZone;
+use futures::{stream, StreamExt, TryStreamExt};
 use headers::Host;
 use http::Method;
 use tokio::sync::oneshot;
@@ -14,7 +16,8 @@ use tracing::{info, warn, Instrument};
 use super::{
     buildkit::BuildKind,
     error::ApiError,
-    snapshots::{paginate_snapshot_metadata, parse_descending_snapshot_cursor},
+    pagination::Paginated,
+    snapshots::{parse_descending_snapshot_cursor, snapshot_page},
     template_helpers::{
         template_build_spec_from_start_request, template_build_start_base_source,
         template_registry_auth, TemplateBuildBaseSource,
@@ -26,7 +29,9 @@ use crate::{
     image::{oci_image::RegistryAuth, ResolvedBlockImage},
     logging::LogLevel,
     repository::RepositoryError,
-    snapshot::{SnapshotAlias, SnapshotId, SnapshotListFilter, SnapshotRecord, SnapshotSource},
+    snapshot::{
+        store, SnapshotAlias, SnapshotId, SnapshotListCursor, SnapshotRecord, SnapshotSource,
+    },
     template::{
         logs::{delete_build_logs, read_build_logs, BuildLogEntry},
         TemplateBuildError, TemplateBuildSpec,
@@ -84,28 +89,63 @@ fn build_record_names(record: &SnapshotRecord) -> Vec<String> {
         .unwrap_or_else(|| vec![record.id.to_string()])
 }
 
-fn template_from_record(record: SnapshotRecord) -> models::Template {
-    let envd_version = record
-        .manifest
-        .as_ref()
-        .map(|_| record.config.runtime_versions.envd_version.clone())
-        .unwrap_or_else(|| "unknown".to_string());
-    models::Template::new(
-        record.id.to_string(),
-        record.id.to_string(),
-        record.config.resources.cpu_count,
-        record.config.resources.memory_mib,
-        record.config.resources.disk_size_mib,
+async fn template_from_entry(
+    repository: &dyn crate::repository::Repository,
+    entry: TemplateEntry,
+) -> Result<models::Template, ApiError> {
+    let (id, alias, resources, created, updated, envd_version, status) = match entry {
+        TemplateEntry::Snapshot(entry) => {
+            let record = store::assemble_record(repository, entry)
+                .await
+                .map_err(|err| ApiError::from(&err))?;
+            let envd_version = record
+                .manifest
+                .map(|_| record.config.runtime_versions.envd_version);
+            (
+                record.id,
+                record.alias,
+                record.config.resources,
+                record.created_at_unix_ms,
+                record.updated_at_unix_ms,
+                envd_version,
+                BuildStatus::Ready,
+            )
+        }
+        TemplateEntry::Build {
+            id,
+            alias,
+            resources,
+            status,
+            created_at_unix_ms,
+            updated_at_unix_ms,
+        } => (
+            id,
+            alias,
+            resources,
+            created_at_unix_ms,
+            updated_at_unix_ms,
+            None,
+            status,
+        ),
+    };
+    Ok(models::Template::new(
+        id.to_string(),
+        id.to_string(),
+        resources.cpu_count,
+        resources.memory_mib,
+        resources.disk_size_mib,
         true,
-        build_record_names(&record),
-        datetime_from_unix_ms(record.created_at_unix_ms),
-        datetime_from_unix_ms(record.updated_at_unix_ms),
+        vec![alias
+            .map(|name| name.to_string())
+            .unwrap_or_else(|| id.to_string())],
+        datetime_from_unix_ms(created),
+        datetime_from_unix_ms(updated),
         Nullable::Null,
         0,
         1,
-        envd_version,
-        models::TemplateBuildStatus::Ready,
-    )
+        envd_version.unwrap_or_else(|| "unknown".to_string()),
+        build_status_response(status),
+    ))
 }
 
 fn template_build_from_record(record: &SnapshotRecord) -> models::TemplateBuild {
@@ -170,6 +210,35 @@ fn v2_start_build_error(err: ApiError) -> V2TemplatesTemplateIdBuildsBuildIdPost
 }
 
 impl ApiImpl {
+    async fn list_templates(
+        &self,
+        cursor: Option<SnapshotListCursor>,
+        limit: Option<u32>,
+    ) -> Result<Paginated<models::Template>, ApiError> {
+        let entries = self
+            .meta()
+            .list_templates(cursor, limit.and_then(|n| n.checked_add(1)))
+            .await?;
+        let page = snapshot_page(entries, limit, |entry| match entry {
+            TemplateEntry::Snapshot(record) => (record.created_at_unix_ms, &record.id),
+            TemplateEntry::Build {
+                id,
+                created_at_unix_ms,
+                ..
+            } => (*created_at_unix_ms, id),
+        });
+        let repository = self.snapshot_manager.repository();
+        let items = stream::iter(page.items)
+            .map(|entry| template_from_entry(repository.as_ref(), entry))
+            .buffered(store::LIST_RECORD_CONCURRENCY)
+            .try_collect()
+            .await?;
+        Ok(Paginated {
+            items,
+            next_token: page.next_token,
+        })
+    }
+
     pub(super) async fn build_lookup_id(&self, id: &SnapshotId) -> Result<BuildLookup, ApiError> {
         let id_str = id.to_string();
         if let Some(job) = self.meta().get_build_job(id.clone()).await? {
@@ -753,18 +822,12 @@ impl Templates<()> for ApiImpl {
         _claims: &Self::Claims,
         _query_params: &models::TemplatesGetQueryParams,
     ) -> Result<TemplatesGetResponse, ()> {
-        match self
-            .snapshot_manager
-            .list(SnapshotListFilter::templates())
-            .await
-        {
-            Ok(records) => Ok(
-                TemplatesGetResponse::Status200_SuccessfullyReturnedAllTemplates(
-                    records.into_iter().map(template_from_record).collect(),
-                ),
-            ),
+        match self.list_templates(None, None).await {
+            Ok(page) => {
+                Ok(TemplatesGetResponse::Status200_SuccessfullyReturnedAllTemplates(page.items))
+            }
             Err(err) => Ok(TemplatesGetResponse::Status500_ServerError(
-                ApiError::from_snapshot_manager(&err).into_server_error_model(),
+                err.into_server_error_model(),
             )),
         }
     }
@@ -786,31 +849,15 @@ impl Templates<()> for ApiImpl {
             }
         };
 
-        let page = match paginate_snapshot_metadata(
-            &self.snapshot_manager,
-            SnapshotListFilter::templates(),
-            cursor,
-            query_params.limit,
-        )
-        .await
-        {
-            Ok(page) => page,
-            Err(err) => {
-                return Ok(V2TemplatesGetResponse::Status500_ServerError(
-                    ApiError::from_snapshot_manager(&err).into_server_error_model(),
-                ));
-            }
-        };
-
-        match self.snapshot_manager.assemble_entries(page.items).await {
-            Ok(records) => Ok(
+        match self.list_templates(cursor, query_params.limit).await {
+            Ok(page) => Ok(
                 V2TemplatesGetResponse::Status200_SuccessfullyReturnedAllTemplates {
-                    body: records.into_iter().map(template_from_record).collect(),
+                    body: page.items,
                     x_next_token: page.next_token,
                 },
             ),
             Err(err) => Ok(V2TemplatesGetResponse::Status500_ServerError(
-                ApiError::from_snapshot_manager(&err).into_server_error_model(),
+                err.into_server_error_model(),
             )),
         }
     }
