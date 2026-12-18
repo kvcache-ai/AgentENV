@@ -81,6 +81,7 @@ var catalogRoutes = []catalogRoute{
 	{http.MethodGet, "/templates"},
 	{http.MethodGet, "/templates/aliases/{alias}"},
 	{http.MethodGet, "/templates/{templateID}"},
+	{http.MethodPatch, "/templates/{templateID}"},
 	{http.MethodGet, "/volumes"},
 	{http.MethodPost, "/volumes"},
 	{http.MethodGet, "/volumes/{volumeID}"},

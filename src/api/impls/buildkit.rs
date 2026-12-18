@@ -7,7 +7,8 @@ use std::{
 };
 
 use agentenv_domain::{
-    BuildErrorReason, BuildJobRecord, BuildJobTransition, BuildStatus, BuildTarget,
+    BuildErrorReason, BuildJobRecord, BuildJobTransition, BuildStatus, BuildTarget, Scope, TeamId,
+    ADMIN_TEAM_ID,
 };
 use agentenv_http_server::models;
 use anyhow::{ensure, Context, Result};
@@ -387,6 +388,7 @@ impl ApiImpl {
 
     pub(super) async fn start_buildkit_build(
         &self,
+        scope: Scope,
         template_id: &str,
         build_id: &str,
         body: &models::TemplateBuilderRequest,
@@ -402,13 +404,15 @@ impl ApiImpl {
         let body = body.clone();
         let (sender, receiver) = oneshot::channel();
         tokio::spawn(async move {
-            let result = api.allocate_buildkit_build(id.clone(), body, session).await;
+            let result = api
+                .allocate_buildkit_build(scope, id.clone(), body, session)
+                .await;
             if result.is_err() {
                 api.builds.remove(&id);
             }
             if let Err(Ok(_)) = sender.send(result) {
                 let id_str = id.to_string();
-                if let Err(error) = api.cancel_buildkit_build(&id_str, &id_str).await {
+                if let Err(error) = api.cancel_buildkit_build(scope, &id_str, &id_str).await {
                     warn!(build_id = %id_str, error = ?error, "disconnected build cleanup will be retried");
                 }
             }
@@ -420,6 +424,7 @@ impl ApiImpl {
 
     async fn allocate_buildkit_build(
         &self,
+        scope: Scope,
         id: SnapshotId,
         request: models::TemplateBuilderRequest,
         session: BuildSession,
@@ -431,7 +436,7 @@ impl ApiImpl {
                 "template_build.cache_size_mb exceeds volume.max_size_mb",
             ));
         }
-        let job = match self.build_lookup_id(&id).await? {
+        let job = match self.build_lookup_id(scope, &id).await? {
             BuildLookup::ReadyTemplate(_) => {
                 return Err(ApiError::conflict("build has already started"));
             }
@@ -460,7 +465,11 @@ impl ApiImpl {
             .await?
             .is_some();
         if !started {
-            let exists = self.meta().get_build_job(id.clone()).await?.is_some();
+            let exists = self
+                .meta()
+                .get_build_job(scope, id.clone())
+                .await?
+                .is_some();
             return Err(if exists {
                 ApiError::conflict("build has already started")
             } else {
@@ -480,6 +489,7 @@ impl ApiImpl {
 
     pub(super) async fn cancel_buildkit_build(
         &self,
+        scope: Scope,
         template_id: &str,
         build_id: &str,
     ) -> Result<(), ApiError> {
@@ -513,7 +523,7 @@ impl ApiImpl {
                 })?
             }
             None => {
-                let lookup = self.build_lookup_id(&id).await?;
+                let lookup = self.build_lookup_id(scope, &id).await?;
                 if let BuildLookup::Job(job) = lookup {
                     let node_id = self.snapshot_manager.node_id();
                     if job.status == BuildStatus::Building
@@ -572,7 +582,14 @@ impl ApiImpl {
             }
             match job.target {
                 BuildTarget::Image { name, tags } => {
-                    Box::pin(self.publish_built_image(&build_id, &name, &tags, &resolved)).await?;
+                    Box::pin(self.publish_built_image(
+                        job.team_id,
+                        &build_id,
+                        &name,
+                        &tags,
+                        &resolved,
+                    ))
+                    .await?;
                 }
                 BuildTarget::Template { alias, resources } => {
                     let context = resolved.base_context;
@@ -596,6 +613,7 @@ impl ApiImpl {
                     }
                     Box::pin(self.template_builder.build_and_publish_with_id(
                         self.snapshot_manager.as_ref(),
+                        job.team_id,
                         build_id.clone(),
                         spec,
                     ))
@@ -690,7 +708,7 @@ impl ApiImpl {
         self.cleanup_build_cache(&work_cache).await?;
         let transition = if self
             .snapshot_manager
-            .get_metadata(&id_str)
+            .get_metadata(Scope::System, &id_str)
             .await?
             .is_some_and(|e| e.source_kind == crate::snapshot::SnapshotSourceKind::Template)
         {
@@ -768,6 +786,7 @@ impl ApiImpl {
 
     async fn publish_built_image(
         &self,
+        owner: TeamId,
         build_id: &SnapshotId,
         name: &str,
         tags: &[String],
@@ -780,7 +799,7 @@ impl ApiImpl {
             .collect::<Result<Vec<_>, _>>()?;
         let digest = self
             .image_resolver
-            .publish_image_with_tags(resolved, &image_tags)
+            .publish_image_with_tags(owner, resolved, &image_tags)
             .await?;
         self.meta()
             .update_build_job(
@@ -857,7 +876,7 @@ impl ApiImpl {
         let alias = builder_template_alias()?;
         if let Some(snapshot) = self
             .snapshot_manager
-            .load_runnable_distributed(&alias)
+            .load_runnable_distributed(Scope::ADMIN, &alias)
             .await?
         {
             info!(snapshot_id = %snapshot.id, "reusing prepared Dockerfile builder template");
@@ -868,7 +887,7 @@ impl ApiImpl {
             let _init = api.builds.builder_init.lock().await;
             if let Some(snapshot) = api
                 .snapshot_manager
-                .load_runnable_distributed(&alias)
+                .load_runnable_distributed(Scope::ADMIN, &alias)
                 .await?
             {
                 info!(snapshot_id = %snapshot.id, "reusing prepared Dockerfile builder template");
@@ -887,7 +906,7 @@ impl ApiImpl {
         info!("preparing Dockerfile builder template for the first build");
         let resolved = self
             .image_resolver
-            .resolve_unpublished(&builder.builder_image)
+            .resolve_unpublished(ADMIN_TEAM_ID, &builder.builder_image)
             .await?;
         let context = CommandContext::from_env_and_workdir(
             resolved.base_context.env_vars,
@@ -903,7 +922,7 @@ impl ApiImpl {
             .ready_cmd(BUILDER_READY);
         if let Err(error) = self
             .template_builder
-            .build_and_publish(self.snapshot_manager.as_ref(), spec)
+            .build_and_publish(self.snapshot_manager.as_ref(), ADMIN_TEAM_ID, spec)
             .await
         {
             if !matches!(
@@ -914,7 +933,7 @@ impl ApiImpl {
             }
         }
         self.snapshot_manager
-            .load_runnable_distributed(alias)
+            .load_runnable_distributed(Scope::ADMIN, alias)
             .await?
             .context("prepared builder template is missing")
     }
@@ -959,6 +978,8 @@ impl ApiImpl {
         let metadata = Box::pin(self.orchestrator.create_template_builder(
             SandboxId::parse_str(id)?,
             CreateSandboxRequest {
+                // Builders are server-owned and hidden from every team.
+                team_id: ADMIN_TEAM_ID,
                 source: SandboxLaunchSource::Snapshot(Box::new(snapshot)),
                 extra_drives: vec![drive],
                 extra_drives_in_snapshot: false,
@@ -1007,7 +1028,7 @@ impl ApiImpl {
         } else {
             false
         };
-        match self.volume_manager.get(cache).await {
+        match self.volume_manager.get(Scope::ADMIN, cache).await {
             Ok(volume) => {
                 cache_ready &= volume.status == VolumeStatus::Ready;
                 if volume.reserved_by_sandbox_id.as_deref() == Some(id) {
@@ -1021,7 +1042,11 @@ impl ApiImpl {
     }
 
     async fn get_system_build_cache(&self) -> Result<Option<VolumeRecord>, VolumeError> {
-        match self.volume_manager.get(BUILD_CACHE_VOLUME_ID).await {
+        match self
+            .volume_manager
+            .get(Scope::ADMIN, BUILD_CACHE_VOLUME_ID)
+            .await
+        {
             Ok(v) if v.id == BUILD_CACHE_VOLUME_ID => Ok(Some(v)),
             Ok(_) | Err(VolumeError::NotFound(_)) => Ok(None),
             Err(error) => Err(error),
@@ -1048,7 +1073,7 @@ impl ApiImpl {
             let seed_id = seed.id.clone();
             match self
                 .volume_manager
-                .create_reserved(work_name.to_owned(), Some(seed), size, id)
+                .create_reserved(ADMIN_TEAM_ID, work_name.to_owned(), Some(seed), size, id)
                 .await
             {
                 Ok(volume) => {
@@ -1062,12 +1087,12 @@ impl ApiImpl {
         }
         Ok(self
             .volume_manager
-            .create_reserved(work_name.to_owned(), None, size, id)
+            .create_reserved(ADMIN_TEAM_ID, work_name.to_owned(), None, size, id)
             .await?)
     }
 
     async fn publish_build_cache(&self, id: &str, cache: &str) -> Result<()> {
-        let work = self.volume_manager.get(cache).await?;
+        let work = self.volume_manager.get(Scope::ADMIN, cache).await?;
         ensure!(
             work.status == VolumeStatus::Ready && work.reserved_by_sandbox_id.is_none(),
             "builder cache did not finish publication"
@@ -1082,7 +1107,11 @@ impl ApiImpl {
                     info!(build_id = id, cache = %existing.id, "published shared build cache");
                     return Ok(());
                 }
-                match self.volume_manager.delete(&existing.id).await {
+                match self
+                    .volume_manager
+                    .delete(Scope::System, &existing.id)
+                    .await
+                {
                     Ok(()) | Err(VolumeError::NotFound(_)) => {}
                     Err(error) => return Err(error.into()),
                 }
@@ -1113,7 +1142,7 @@ impl ApiImpl {
     }
 
     async fn cleanup_build_cache(&self, cache: &str) -> Result<()> {
-        match self.volume_manager.delete(cache).await {
+        match self.volume_manager.delete(Scope::ADMIN, cache).await {
             Ok(()) | Err(VolumeError::NotFound(_)) => Ok(()),
             Err(error) => Err(error.into()),
         }

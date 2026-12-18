@@ -21,7 +21,7 @@ use crate::repository::RepositoryError;
 use crate::sandbox::{normalize_mount_path, CustomExtensionParams, ExtraDrive, ExtraDriveKind};
 use crate::sandbox::{BaseSandboxNetworkPolicy, SandboxNetworkEgressPolicy, SandboxNetworkPolicy};
 use crate::snapshot::{SnapshotAlias, SnapshotId, SnapshotSource, SnapshotVolume};
-use crate::types::{ImageConfigs, SandboxId, SandboxResources};
+use crate::types::{ImageConfigs, SandboxId, SandboxResources, Scope, TeamId};
 use crate::volume::{VolumeManager, VolumeMode};
 use agentenv_http_server::apis::sandboxes::*;
 use agentenv_http_server::models;
@@ -250,6 +250,7 @@ struct PreparedVolumeMounts {
 
 async fn prepare_volume_mounts(
     api: &ApiImpl,
+    team_id: TeamId,
     sandbox_id: SandboxId,
     mounts: Option<&HashMap<String, String>>,
 ) -> Result<PreparedVolumeMounts, ApiError> {
@@ -257,7 +258,9 @@ async fn prepare_volume_mounts(
         return Ok(PreparedVolumeMounts::default());
     };
     let owner = sandbox_id.to_string();
-    let (drives, mounts) = resolve_volume_mounts(&api.volume_manager, mounts, &owner).await?;
+    // `volumeMounts` may reference only the caller's own volumes.
+    let (drives, mounts) =
+        resolve_volume_mounts(&api.volume_manager, Scope::Team(team_id), mounts, &owner).await?;
     let reserved_ids = mounts.values().cloned().collect();
     Ok(PreparedVolumeMounts {
         drives,
@@ -284,7 +287,7 @@ async fn cleanup_fork_volume_children(
 
 async fn cleanup_volume_ids(manager: &VolumeManager, volume_ids: &[String]) {
     for volume_id in volume_ids {
-        let _ = manager.delete(volume_id).await;
+        let _ = manager.delete(Scope::System, volume_id).await;
     }
 }
 
@@ -303,7 +306,10 @@ async fn prepare_volume_fork_specs(
     let source_owner = source.id.to_string();
     let mut source_volumes = HashMap::with_capacity(source.volume_mounts.len());
     for reference in source.volume_mounts.values() {
-        let volume = manager.get(reference).await.map_err(ApiError::from)?;
+        let volume = manager
+            .get(Scope::System, reference)
+            .await
+            .map_err(ApiError::from)?;
         source_volumes.insert(reference, volume);
     }
     let shared_ro_ids: Vec<String> = source_volumes
@@ -330,6 +336,7 @@ async fn prepare_volume_fork_specs(
                 let child_name = format!("volume-fork-{}", Uuid::now_v7().simple());
                 let child = match manager
                     .create_child_for_owner(
+                        volume.team_id,
                         &volume.id,
                         child_name,
                         VolumeMode::Exclusive,
@@ -355,13 +362,14 @@ async fn prepare_volume_fork_specs(
             }
         }
 
-        let (extra_drives, _) = match resolve_volume_mounts(manager, &child_mounts, &owner).await {
-            Ok(result) => result,
-            Err(error) => {
-                cleanup_fork_volume_children(manager, &children, &shared_ro_ids).await;
-                return Err(error);
-            }
-        };
+        let (extra_drives, _) =
+            match resolve_volume_mounts(manager, Scope::System, &child_mounts, &owner).await {
+                Ok(result) => result,
+                Err(error) => {
+                    cleanup_fork_volume_children(manager, &children, &shared_ro_ids).await;
+                    return Err(error);
+                }
+            };
 
         specs.push(SandboxForkChildSpec {
             sandbox_id: child_id,
@@ -397,6 +405,7 @@ async fn snapshot_sandbox_volumes(
 
 async fn restore_snapshot_volume_mounts(
     api: &ApiImpl,
+    team_id: TeamId,
     sandbox_id: SandboxId,
     snapshot: &crate::snapshot::SnapshotRecord<std::sync::Arc<crate::snapshot::SnapshotHandle>>,
 ) -> Result<PreparedVolumeMounts, ApiError> {
@@ -418,6 +427,7 @@ async fn restore_snapshot_volume_mounts(
             let child = api
                 .volume_manager
                 .create_from_snapshot(
+                    team_id,
                     name,
                     volume_snapshot.mode,
                     volume_snapshot.size_mb,
@@ -786,6 +796,7 @@ impl ApiImpl {
     /// added at launch and are only accepted by the v2 endpoint.
     async fn create_sandbox_from_snapshot(
         &self,
+        team_id: TeamId,
         body: &models::NewSandbox,
         attached_drives: Option<&[models::AttachedDrive]>,
     ) -> Result<SandboxesPostResponse, ()> {
@@ -794,7 +805,7 @@ impl ApiImpl {
             .time(
                 "load_snapshot",
                 self.snapshot_manager
-                    .load_runnable_distributed(&body.template_id),
+                    .load_runnable_distributed(Scope::Team(team_id), &body.template_id),
             )
             .await
         {
@@ -872,7 +883,7 @@ impl ApiImpl {
         let attached_drives: Vec<_> = match timer
             .time(
                 "resolve_attached_drives",
-                resolve_attached_drives(attached_drives, image_resolver.as_ref()),
+                resolve_attached_drives(team_id, attached_drives, image_resolver.as_ref()),
             )
             .await
         {
@@ -938,7 +949,7 @@ impl ApiImpl {
                     mounts: volume_mounts,
                     cleanup: volume_cleanup,
                 } = if let Some(mounts) = explicit_volume_mounts {
-                    match prepare_volume_mounts(&api, sandbox_id, mounts.as_ref()).await {
+                    match prepare_volume_mounts(&api, team_id, sandbox_id, mounts.as_ref()).await {
                         Ok(prepared) => prepared,
                         Err(error) => {
                             let _ = response_tx.send(match error {
@@ -958,7 +969,8 @@ impl ApiImpl {
                         }
                     }
                 } else {
-                    match restore_snapshot_volume_mounts(&api, sandbox_id, &snapshot).await {
+                    match restore_snapshot_volume_mounts(&api, team_id, sandbox_id, &snapshot).await
+                    {
                         Ok(restored) => restored,
                         Err(error) => {
                             let _ = response_tx.send(match error {
@@ -984,6 +996,7 @@ impl ApiImpl {
                 extra_drives.extend(volume_drives);
 
                 let request = CreateSandboxRequest {
+                    team_id,
                     source: SandboxLaunchSource::Snapshot(Box::new(snapshot)),
                     extra_drives,
                     extra_drives_in_snapshot,
@@ -1051,15 +1064,19 @@ impl Sandboxes<()> for ApiImpl {
         _method: &Method,
         _host: &Host,
         _cookies: &CookieJar,
-        _claims: &Self::Claims,
+        claims: &Self::Claims,
         body: &models::NewColdSandbox,
     ) -> Result<SandboxesColdPostResponse, ()> {
+        let team_id = claims.team.id;
         let image_resolver = self.image_resolver();
         let timer = SandboxStageTimer::new("create_cold");
         // TODO: Move cold-start image resolution into an async create operation
         // once the API supports 202 Accepted + status polling.
         let resolved_rootfs = match timer
-            .time("resolve_rootfs", image_resolver.resolve(&body.image))
+            .time(
+                "resolve_rootfs",
+                image_resolver.resolve(team_id, &body.image),
+            )
             .await
         {
             Ok(resolved) => resolved,
@@ -1091,6 +1108,7 @@ impl Sandboxes<()> for ApiImpl {
             .time(
                 "resolve_attached_drives",
                 resolve_attached_drives(
+                    team_id,
                     body.attached_drives.as_deref().unwrap_or_default(),
                     image_resolver.as_ref(),
                 ),
@@ -1161,8 +1179,13 @@ impl Sandboxes<()> for ApiImpl {
                     drives: volume_drives,
                     mounts: volume_mounts,
                     cleanup: volume_cleanup,
-                } = match prepare_volume_mounts(&api, sandbox_id, requested_volume_mounts.as_ref())
-                    .await
+                } = match prepare_volume_mounts(
+                    &api,
+                    team_id,
+                    sandbox_id,
+                    requested_volume_mounts.as_ref(),
+                )
+                .await
                 {
                     Ok(prepared) => prepared,
                     Err(error) => {
@@ -1195,6 +1218,7 @@ impl Sandboxes<()> for ApiImpl {
                 extra_drives.extend(volume_drives);
 
                 let request = CreateSandboxRequest {
+                    team_id,
                     source: SandboxLaunchSource::Image {
                         image_ref: resolved_rootfs.image_ref,
                         build_spec: Box::new(crate::sandbox::FreshSandboxBuildSpec {
@@ -1279,11 +1303,11 @@ impl Sandboxes<()> for ApiImpl {
         _method: &Method,
         _host: &Host,
         _cookies: &CookieJar,
-        _claims: &Self::Claims,
+        claims: &Self::Claims,
         query: &models::SandboxesMetricsGetQueryParams,
     ) -> Result<SandboxesMetricsGetResponse, ()> {
         use SandboxesMetricsGetResponse::*;
-        let ids = match parse_metrics_ids(&query.sandbox_ids) {
+        let mut ids = match parse_metrics_ids(&query.sandbox_ids) {
             Ok(ids) => ids,
             Err(message) => {
                 return Ok(Status400_BadRequest(
@@ -1291,6 +1315,24 @@ impl Sandboxes<()> for ApiImpl {
                 ));
             }
         };
+        // Report only the caller's own sandboxes among the requested IDs.
+        let mut owned = Vec::with_capacity(ids.len());
+        for id in ids.drain(..) {
+            match self.orchestrator.get_sandbox(&id).await {
+                Ok(Some(metadata))
+                    if metadata.team_id == claims.team.id && !metadata.template_builder =>
+                {
+                    owned.push(id);
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    return Ok(Status500_ServerError(
+                        ApiError::from(error).into_server_error_model(),
+                    ));
+                }
+            }
+        }
+        let ids = owned;
         match self.orchestrator.latest_sandbox_metrics(&ids).await {
             Ok(samples) => Ok(
                 Status200_SuccessfullyReturnedAllRunningSandboxesWithMetrics(
@@ -1406,12 +1448,13 @@ impl Sandboxes<()> for ApiImpl {
         _method: &Method,
         _host: &Host,
         _cookies: &CookieJar,
-        _claims: &Self::Claims,
+        claims: &Self::Claims,
         query_params: &models::SandboxesGetQueryParams,
     ) -> Result<SandboxesGetResponse, ()> {
         let filter = SandboxListFilter {
             states: Some(vec![SandboxState::Running]),
             user_metadata: parse_metadata_filter(&query_params.metadata),
+            team_id: Some(claims.team.id),
             ..SandboxListFilter::matches_all()
         };
 
@@ -1434,10 +1477,11 @@ impl Sandboxes<()> for ApiImpl {
         _method: &Method,
         _host: &Host,
         _cookies: &CookieJar,
-        _claims: &Self::Claims,
+        claims: &Self::Claims,
         body: &models::NewSandbox,
     ) -> Result<SandboxesPostResponse, ()> {
-        self.create_sandbox_from_snapshot(body, None).await
+        self.create_sandbox_from_snapshot(claims.team.id, body, None)
+            .await
     }
 
     async fn v2_sandboxes_post(
@@ -1445,7 +1489,7 @@ impl Sandboxes<()> for ApiImpl {
         _method: &Method,
         _host: &Host,
         _cookies: &CookieJar,
-        _claims: &Self::Claims,
+        claims: &Self::Claims,
         body: &models::NewSandboxV2,
     ) -> Result<V2SandboxesPostResponse, ()> {
         let attached_drives = body.attached_drives.as_deref();
@@ -1466,7 +1510,7 @@ impl Sandboxes<()> for ApiImpl {
         };
         Ok(
             match self
-                .create_sandbox_from_snapshot(&body, attached_drives)
+                .create_sandbox_from_snapshot(claims.team.id, &body, attached_drives)
                 .await?
             {
                 SandboxesPostResponse::Status201_TheSandboxWasCreatedSuccessfully {
@@ -2128,7 +2172,7 @@ impl Sandboxes<()> for ApiImpl {
         _method: &Method,
         _host: &Host,
         _cookies: &CookieJar,
-        _claims: &Self::Claims,
+        claims: &Self::Claims,
         path_params: &models::SandboxesSandboxIdSnapshotsPostPathParams,
         body: &models::SandboxSnapshotRequest,
     ) -> Result<SandboxesSandboxIdSnapshotsPostResponse, ()> {
@@ -2216,6 +2260,7 @@ impl Sandboxes<()> for ApiImpl {
             .time(
                 "publish",
                 self.snapshot_manager.publish_snapshot(
+                    claims.team.id,
                     capture.captured_snapshot,
                     placement,
                     alias.clone(),
@@ -2269,7 +2314,7 @@ impl Sandboxes<()> for ApiImpl {
         };
 
         let info = super::snapshots::snapshot_info_from_entry(
-            crate::snapshot::SnapshotEntry::from_record(&published),
+            crate::snapshot::SnapshotEntry::from_record(&published, claims.team.clone()),
         );
 
         Ok(SandboxesSandboxIdSnapshotsPostResponse::Status201_SnapshotCreatedSuccessfully(info))
@@ -2460,7 +2505,7 @@ impl Sandboxes<()> for ApiImpl {
         _method: &Method,
         _host: &Host,
         _cookies: &CookieJar,
-        _claims: &Self::Claims,
+        claims: &Self::Claims,
         query_params: &models::V2SandboxesGetQueryParams,
     ) -> Result<V2SandboxesGetResponse, ()> {
         let states = if query_params.state.len() == 1 {
@@ -2481,6 +2526,7 @@ impl Sandboxes<()> for ApiImpl {
             user_metadata: parse_metadata_filter(&query_params.metadata),
             started_after: query_params.started_after.map(SystemTime::from),
             template: query_params.template.clone(),
+            team_id: Some(claims.team.id),
         };
 
         let cursor = match query_params.next_token.as_deref() {

@@ -10,7 +10,7 @@ use crate::orchestrator::SandboxState;
 use crate::sandbox::CustomExtensionParams;
 use crate::sandbox::{PausedSandboxState, SandboxNetworkPolicy};
 use crate::snapshot::{CommandContext, SnapshotRuntimeVersions, StartupCommand};
-use crate::types::{ImageConfigs, SandboxId, SandboxResources};
+use crate::types::{ImageConfigs, SandboxId, SandboxResources, TeamId, ADMIN_TEAM_ID};
 use crate::virtualization::VirtualizationMode;
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
@@ -27,9 +27,17 @@ pub enum NewTimeout {
     None,
 }
 
+fn admin_team_id() -> TeamId {
+    ADMIN_TEAM_ID
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SandboxMetadata {
     pub id: SandboxId,
+    /// Team that owns the sandbox. Records persisted before tenancy belong to
+    /// the admin team, so the record version stays unchanged.
+    #[serde(default = "admin_team_id")]
+    pub team_id: TeamId,
     /// Server-owned template builder, excluded from public sandbox APIs.
     pub template_builder: bool,
     pub snapshot_id: String,
@@ -78,6 +86,7 @@ impl Default for SandboxMetadata {
     fn default() -> Self {
         Self {
             id: SandboxId::new(),
+            team_id: ADMIN_TEAM_ID,
             template_builder: false,
             snapshot_id: "unknown".to_string(),
             snapshot_alias: None,

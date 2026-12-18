@@ -5,9 +5,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use agentenv_domain::{
-    posix_layer_path, posix_snapshot_dir, LayerRef, ManagedLayerRef, ResourceKind, SnapshotAlias,
-    SnapshotId, SnapshotManifest, SnapshotPlacement, SnapshotRecord, SnapshotSource,
-    SnapshotVolume, VolumeMode, VolumeRecord, VolumeStatus,
+    posix_layer_path, posix_snapshot_dir, LayerRef, ManagedLayerRef, ResourceKind, Scope,
+    SnapshotAlias, SnapshotId, SnapshotManifest, SnapshotPlacement, SnapshotRecord, SnapshotSource,
+    SnapshotVolume, VolumeMode, VolumeRecord, VolumeStatus, ADMIN_TEAM_ID,
 };
 use anyhow::{Context, Result};
 use async_trait::async_trait;
@@ -69,7 +69,8 @@ fn snap(layers: Vec<ManagedLayerRef>) -> SnapshotRecord {
 }
 
 async fn register(srv: &MetaServer, record: &SnapshotRecord) -> Result<()> {
-    srv.register_snapshot(record.clone(), &[]).await?;
+    srv.register_snapshot(ADMIN_TEAM_ID, record.clone(), &[])
+        .await?;
     Ok(())
 }
 
@@ -138,8 +139,8 @@ async fn insert_layer(
 async fn insert_retired_snap(tx: &mut SqliteConnection, id: &SnapshotId) -> Result<()> {
     sqlx::query(
         "INSERT INTO snapshots \
-         (snapshot_id, source_kind, alias, state, placement, owner_node_id, source_sandbox_id, created_at, updated_at) \
-         VALUES ($1, 'sandbox', NULL, 'retired', 'distributed', NULL, 'sbx', 1, 1)",
+         (snapshot_id, source_kind, alias, state, placement, owner_node_id, source_sandbox_id, created_at, updated_at, team_id) \
+         VALUES ($1, 'sandbox', NULL, 'retired', 'distributed', NULL, 'sbx', 1, 1, 1)",
     )
     .bind(id.to_string())
     .execute(tx)
@@ -226,7 +227,7 @@ async fn reclaims_retired_snapshots_with_shared_layers_pins_and_id_tombstones() 
             layers: vec![LayerRef::Managed(local_vol_layer.clone())],
         });
         register(&srv, &local).await?;
-        srv.retire_snapshot(local.id.clone()).await?;
+        srv.retire_snapshot(Scope::System, local.id.clone()).await?;
         let local_dir = touch_snap(root.path(), &local.id)?;
 
         // Two Distributed snapshots share [base, mid] and diverge at leaf_a / leaf_b;
@@ -257,7 +258,8 @@ async fn reclaims_retired_snapshots_with_shared_layers_pins_and_id_tombstones() 
             Some("node-a".into()),
         )
         .await?;
-        srv.retire_snapshot(snap_a.id.clone()).await?;
+        srv.retire_snapshot(Scope::System, snap_a.id.clone())
+            .await?;
         srv.collect_garbage(u32::MAX).await?;
         assert!(
             !local_dir.exists(),
@@ -288,13 +290,17 @@ async fn reclaims_retired_snapshots_with_shared_layers_pins_and_id_tombstones() 
         assert!(!dir_a.exists() && !leaf_a_f.exists());
         assert!(dir_b.exists() && leaf_b_f.exists() && mid_f.exists() && base_f.exists());
         assert_eq!(snap_state(&srv, &snap_a.id).await?, "reaped");
-        let after_gc = srv.get_snapshot(&snap_a.id.to_string()).await?.unwrap();
+        let after_gc = srv
+            .get_snapshot(Scope::System, &snap_a.id.to_string())
+            .await?
+            .unwrap();
         assert!(after_gc.id == snap_a.id && !after_gc.is_visible());
         assert_eq!(layer_state(&srv, &leaf_a).await?, "deleted");
         assert_eq!(layer_state(&srv, &mid).await?, "available");
 
         // Retiring snap_b frees the remaining chain wave by wave in one sweep.
-        srv.retire_snapshot(snap_b.id.clone()).await?;
+        srv.retire_snapshot(Scope::System, snap_b.id.clone())
+            .await?;
         srv.collect_garbage(u32::MAX).await?;
         assert!(!dir_b.exists() && !leaf_b_f.exists() && !mid_f.exists() && !base_f.exists());
         for l in [&leaf_b, &mid, &base] {
@@ -334,6 +340,7 @@ async fn reclaims_released_volume_heads_and_protects_shared_digests() -> Result<
         ];
         let mut vol = VolumeRecord {
             id: format!("vol_{}", Uuid::now_v7().simple()),
+            team_id: ADMIN_TEAM_ID,
             name: format!("gc_vol_{}", Uuid::now_v7().simple()),
             mode: VolumeMode::Exclusive,
             size_mb: 128,
@@ -374,7 +381,7 @@ async fn reclaims_released_volume_heads_and_protects_shared_digests() -> Result<
         assert!(old_top_f.exists());
         assert_eq!(layer_state(&srv, &old_top).await?, "available");
 
-        srv.delete_volume(&vol2.id).await?;
+        srv.delete_volume(Scope::System, &vol2.id).await?;
         let swept = srv.collect_garbage(u32::MAX).await?;
         assert_eq!(swept.reaped_heads, 1);
         assert_eq!(swept.deleted_layers, 1);
@@ -391,7 +398,7 @@ async fn reclaims_released_volume_heads_and_protects_shared_digests() -> Result<
             Some("node-a".into()),
         )
         .await?;
-        srv.delete_volume(&vol.id).await?;
+        srv.delete_volume(Scope::System, &vol.id).await?;
         let pinned_delete = srv.collect_garbage(u32::MAX).await?;
         assert_eq!(pinned_delete.reaped_heads, 0);
         assert_eq!(pinned_delete.deleted_layers, 0);
@@ -421,7 +428,7 @@ async fn reclaims_released_volume_heads_and_protects_shared_digests() -> Result<
         let s2 = snap(vec![u2.clone()]);
         register(&srv, &s1).await?;
         register(&srv, &s2).await?;
-        srv.retire_snapshot(s1.id.clone()).await?;
+        srv.retire_snapshot(Scope::System, s1.id.clone()).await?;
         let first = srv.collect_garbage(u32::MAX).await?;
         assert_eq!(first.reaped_snapshots, 1);
         assert_eq!(first.deleted_layers, 0);
@@ -432,7 +439,7 @@ async fn reclaims_released_volume_heads_and_protects_shared_digests() -> Result<
             "shared digest blob must survive while another live UUID references it"
         );
 
-        srv.retire_snapshot(s2.id.clone()).await?;
+        srv.retire_snapshot(Scope::System, s2.id.clone()).await?;
         let second = srv.collect_garbage(u32::MAX).await?;
         assert_eq!(second.reaped_snapshots, 1);
         assert_eq!(second.deleted_layers, 1);
@@ -501,7 +508,7 @@ async fn recovers_deleting_layers_across_restart_and_backoffs_on_stalls() -> Res
         let s = snap(vec![bad_l]);
         dirs.push(touch_snap(&root, &s.id)?);
         register(&srv, &s).await?;
-        srv.retire_snapshot(s.id).await?;
+        srv.retire_snapshot(Scope::System, s.id).await?;
     }
     assert!(srv.collect_garbage(u32::MAX).await.is_err());
     assert_eq!(
@@ -559,7 +566,7 @@ async fn advances_cursor_past_stalled_pages_across_sweeps_and_phases() -> Result
     let hs = snap(vec![hl.clone()]);
     let hs_dir = touch_snap(&root, &hs.id)?;
     register(&srv, &hs).await?;
-    srv.retire_snapshot(hs.id.clone()).await?;
+    srv.retire_snapshot(Scope::System, hs.id.clone()).await?;
 
     assert!(srv.collect_garbage(u32::MAX).await.is_err());
     assert!(hs_dir.exists() && snap_state(&srv, &hs.id).await? == "retired");
@@ -618,7 +625,8 @@ async fn postgres_gc_waits_for_concurrent_publisher_and_excludes_second_leader()
     let [parent, leaf, child] = std::array::from_fn(|_| layer(Uuid::now_v7()));
     let retired = snap(vec![parent.clone(), leaf.clone()]);
     register(&srv, &retired).await?;
-    srv.retire_snapshot(retired.id.clone()).await?;
+    srv.retire_snapshot(Scope::System, retired.id.clone())
+        .await?;
     let (parent_f, leaf_f) = (
         touch_layer(root.path(), &parent)?,
         touch_layer(root.path(), &leaf)?,
@@ -663,8 +671,8 @@ async fn postgres_gc_waits_for_concurrent_publisher_and_excludes_second_leader()
     let rescuer = snap(vec![parent.clone(), child.clone()]);
     sqlx::query(
         "INSERT INTO snapshots \
-         (snapshot_id, source_kind, alias, state, placement, owner_node_id, source_sandbox_id, created_at, updated_at) \
-         VALUES ($1::uuid, 'sandbox', NULL, 'active', 'distributed', NULL, 'rescuer-sbx', $2, $3)",
+         (snapshot_id, source_kind, alias, state, placement, owner_node_id, source_sandbox_id, created_at, updated_at, team_id) \
+         VALUES ($1::uuid, 'sandbox', NULL, 'active', 'distributed', NULL, 'rescuer-sbx', $2, $3, 1)",
     )
     .bind(rescuer.id.to_string())
     .bind(rescuer.created_at_unix_ms)
@@ -695,13 +703,14 @@ async fn postgres_gc_waits_for_concurrent_publisher_and_excludes_second_leader()
     assert!(!retired_dir.exists() && !leaf_f.exists() && parent_f.exists());
     assert_eq!(layer_state(&srv, &leaf).await?, "deleted");
     assert_eq!(layer_state(&srv, &parent).await?, "available");
-    srv.retire_snapshot(rescuer.id).await?;
+    srv.retire_snapshot(Scope::System, rescuer.id).await?;
 
     // Part B: Second instance skips GC without moving `cursor` while advisory lock is held.
     let locked_l = layer(Uuid::now_v7());
     let locked_s = snap(vec![locked_l.clone()]);
     register(&srv, &locked_s).await?;
-    srv.retire_snapshot(locked_s.id.clone()).await?;
+    srv.retire_snapshot(Scope::System, locked_s.id.clone())
+        .await?;
     let (locked_dir, locked_f) = (
         touch_snap(root.path(), &locked_s.id)?,
         touch_layer(root.path(), &locked_l)?,

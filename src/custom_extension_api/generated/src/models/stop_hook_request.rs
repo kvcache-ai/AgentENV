@@ -15,15 +15,23 @@ use serde::{Deserialize, Serialize};
 pub struct StopHookRequest {
     #[serde(rename = "sandboxId")]
     pub sandbox_id: String,
+    /// ID of the team that owns the sandbox.
+    #[serde(rename = "teamId")]
+    pub team_id: String,
     /// Identifier of the runtime instance being torn down: the value delivered by that instance's start-fresh / start-resume hook. May arrive after a newer start for the same sandboxId; ignore it when it does not match the latest started instance.
     #[serde(rename = "sandboxInstanceId")]
     pub sandbox_instance_id: String,
 }
 
 impl StopHookRequest {
-    pub fn new(sandbox_id: String, sandbox_instance_id: String) -> StopHookRequest {
+    pub fn new(
+        sandbox_id: String,
+        team_id: String,
+        sandbox_instance_id: String,
+    ) -> StopHookRequest {
         StopHookRequest {
             sandbox_id,
+            team_id,
             sandbox_instance_id,
         }
     }

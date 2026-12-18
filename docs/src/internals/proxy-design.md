@@ -157,8 +157,10 @@ Sandbox credential handling:
 - `e2b-traffic-access-token` is stripped before forwarding.
 - A successfully validated secure-envd `X-Access-Token` is forwarded to envd;
   otherwise that header is stripped.
-- A value matching the platform `X-API-Key` is stripped; other values are
-  forwarded as application headers.
+- An `X-API-Key` or `X-Admin-Token` header that carries the admin key or a
+  team API key is stripped, whether or not the request authenticates; other
+  values are forwarded as application headers. Only values with the team-key
+  prefix `e2b_` are looked up in the catalog.
 
 Hop-by-hop headers are stripped on both request and response paths, including:
 
