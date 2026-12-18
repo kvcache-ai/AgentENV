@@ -275,10 +275,11 @@ func (s *Server) fetchNodeClusterList(ctx context.Context, incoming *http.Reques
 		defer cancel()
 	}
 
+	decodedPath, escapedPath := normalizeControlPlanePaths(incoming.URL.Path, requestEscapedPath(incoming))
 	target, err := joinUpstream(
 		node.GetEndpoint(),
-		normalizeControlPlanePath(incoming.URL.Path),
-		normalizeControlPlanePath(requestEscapedPath(incoming)),
+		decodedPath,
+		escapedPath,
 		clusterListRawQuery(incoming),
 	)
 	if err != nil {
