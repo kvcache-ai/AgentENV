@@ -69,6 +69,39 @@ func TestLoadSchedulerAffinityLabels(t *testing.T) {
 	}
 }
 
+func TestLoadKubernetesAffinityLabelSource(t *testing.T) {
+	for _, tc := range []struct {
+		name, field, want string
+	}{
+		{"omitted", "", "pod"},
+		{"empty", `,"affinity_label_source":""`, "pod"},
+		{"pod", `,"affinity_label_source":"pod"`, "pod"},
+		{"node", `,"affinity_label_source":"node"`, "node"},
+		{"invalid", `,"affinity_label_source":"invalid"`, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "config.json")
+			body := `{"scheduler":{"discovery":{"mode":"kubernetes","kubernetes":{"namespace":"default","service_name":"agentenv-nodes","port":8000` + tc.field + `}}}}`
+			if err := os.WriteFile(path, []byte(body), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			cfg, err := LoadScheduler(path, false)
+			if tc.want == "" {
+				if err == nil || !strings.Contains(err.Error(), "affinity_label_source") {
+					t.Fatalf("invalid source returned %v", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := cfg.Scheduler.Discovery.Kubernetes.AffinityLabelSource; got != tc.want {
+				t.Fatalf("affinity label source = %q; want %q", got, tc.want)
+			}
+		})
+	}
+}
+
 func TestLoadSchedulerAffinityStrict(t *testing.T) {
 	for _, tc := range []struct {
 		name  string

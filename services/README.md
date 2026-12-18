@@ -205,13 +205,49 @@ labels on each entry in `scheduler.nodes`.
 }
 ```
 
-With Kubernetes discovery, use the same `affinity_label_keys` setting and set
+By default, Kubernetes discovery uses the same `affinity_label_keys` setting. Set
 `agentenv.io/pool: gpu` under the AgentENV workload's
 `spec.template.metadata.labels` for GPU Pods. The scheduler reads labels from
 each AgentENV Pod referenced by the discovery Service's EndpointSlices. Pod
 label updates apply to subsequent scheduling decisions. The scheduler needs
 Pod list/watch access in the discovery namespace, which the base deployment
 already grants.
+
+For a DaemonSet whose placement labels belong to the Kubernetes Nodes, set
+`scheduler.discovery.kubernetes.affinity_label_source` to `node` (the default
+is `pod`). The scheduler follows each discovered Pod's `spec.nodeName` and
+reads the configured `affinity_label_keys` from that Node instead. For example:
+
+```json
+{
+  "scheduler": {
+    "affinity_label_keys": ["agentenv.io/pool"],
+    "discovery": {
+      "mode": "kubernetes",
+      "kubernetes": {
+        "namespace": "agentenv-system",
+        "service_name": "agentenv-nodes",
+        "port": 8000,
+        "affinity_label_source": "node"
+      }
+    }
+  }
+}
+```
+
+Label the host with `kubectl label node <node-name> agentenv.io/pool=gpu --overwrite`.
+Node label additions, changes, and removals apply to subsequent scheduling
+decisions; replacement Pods automatically use their host's current labels.
+This mode does not copy labels onto Pods or fall back to Pod labels when the
+Node or a label is missing. Existing sandbox bindings are unaffected.
+`ignore_pod_selector` and `no_schedule_pod_selector` still match Pod labels.
+Node mode requires cluster-wide Node list/watch access, granted by the base
+deployment's `node-affinity-rbac.yaml`. Apply the RBAC before enabling this
+mode and restart the scheduler after changing its configuration. Discovery
+waits for the Node cache to sync before becoming ready. Pod mode does not
+watch Nodes or require those additional permissions. For replacement hosts
+to retain their labels, configure the labels in the node pool or provisioning
+process as well.
 
 Include `"metadata": {"agentenv.io/pool": "gpu"}` in a create request to
 `POST /sandboxes`, `POST /v2/sandboxes`, or `POST /sandboxes-cold`. The
@@ -529,6 +565,7 @@ Kubernetes config keys:
 - `scheduler.discovery.kubernetes.service_name`
 - `scheduler.discovery.kubernetes.port`
 - `scheduler.discovery.kubernetes.scheme` (defaults to `http`)
+- `scheduler.discovery.kubernetes.affinity_label_source` (`pod` by default, or `node` to follow the host's labels)
 - `scheduler.discovery.kubernetes.ignore_pod_selector` (optional Kubernetes label selector; matching Pods are excluded from discovery)
 - `scheduler.discovery.kubernetes.no_schedule_pod_selector` (optional Kubernetes label selector; matching Pods are kept as lingering/no-schedule nodes)
 
@@ -540,7 +577,7 @@ Kubernetes endpoint address handling:
 
 Operational notes:
 
-- The scheduler uses in-cluster Kubernetes config and watches EndpointSlices plus Pods for service discovery.
+- The scheduler uses in-cluster Kubernetes config and watches EndpointSlices plus Pods for service discovery. Node label affinity also watches Nodes when affinity keys are configured.
 - Only serving, non-terminating DaemonSet Pods are schedulable. Use `no_schedule_pod_selector` for drain/no-new-work labels and `ignore_pod_selector` for Pods that should be completely hidden from discovery.
 - For the default `memory` binding store, `scheduler` should stay single-replica because sandbox bindings are process-local.
 - For high availability, run one primary scheduler with `scheduler.redis_addr` set and multiple query-only scheduler replicas started with `--query-only` against the same Redis. Point gateways at the primary with `gateway.scheduler_addr` and at the query-only service with `gateway.query_only_scheduler_addr`. The primary writes sandbox bindings to Redis while query-only replicas continue to serve data-plane `LookupNode` during primary restarts or upgrades. This HA mode is intentionally data-plane only: requests that proxy to existing sandboxes can keep routing, but control-plane operations that need the primary scheduler, such as creating new sandboxes, scheduling, assignment writes, node listing, node detail resolution, and P2P scheduler APIs, still fail while the primary scheduler is unavailable. Artifact store state is still in-memory and is not covered by this HA mode.
