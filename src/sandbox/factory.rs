@@ -17,10 +17,11 @@ use crate::types::SandboxId;
 
 pub use agentenv_domain::SandboxBackendKind;
 
-/// Returns the node's backend factory. Fresh launches use `[sandbox].backend`;
-/// restores use the backend that captured the state.
+/// Returns the node's backend factory. Fresh launches use
+/// `FreshSandboxBuildSpec::backend`; restores use the backend that captured
+/// the state.
 pub fn configured_backend_factory(
-    config: &AppConfig,
+    _config: &AppConfig,
     cpu_config: Option<Arc<RwLock<Option<String>>>>,
 ) -> ConfiguredSandboxFactory {
     let firecracker = match cpu_config {
@@ -28,21 +29,22 @@ pub fn configured_backend_factory(
         None => FirecrackerSandboxFactory::new(),
     };
     ConfiguredSandboxFactory {
-        kind: config.sandbox.backend,
         firecracker,
         lingcore: LingcoreSandboxFactory::new(),
     }
 }
 
 /// Human-readable VMM version recorded in sandbox runtime metadata.
-pub async fn configured_vmm_version(config: &AppConfig) -> String {
-    probe_vmm_version_for(config.sandbox.backend, config)
-        .await
-        .unwrap_or_else(|_| "unknown".to_string())
+pub async fn configured_vmm_version(config: &AppConfig, kind: SandboxBackendKind) -> String {
+    match kind {
+        SandboxBackendKind::Firecracker => config.resolved_firecracker_version().to_string(),
+        SandboxBackendKind::Lingcore => probe_vmm_version_for(kind, config)
+            .await
+            .unwrap_or_else(|_| "unknown".to_string()),
+    }
 }
 
 pub struct ConfiguredSandboxFactory {
-    kind: SandboxBackendKind,
     firecracker: FirecrackerSandboxFactory,
     lingcore: LingcoreSandboxFactory,
 }
@@ -54,7 +56,7 @@ impl SandboxBackendFactory for ConfiguredSandboxFactory {
         launch_config: SandboxLaunchConfig,
         storage_root: &Path,
     ) -> Result<Box<dyn SandboxBackend>> {
-        match self.kind {
+        match build_spec.backend {
             SandboxBackendKind::Firecracker => {
                 self.firecracker
                     .build(build_spec, launch_config, storage_root)
@@ -206,19 +208,74 @@ mod tests {
         let mut config = AppConfig::default();
         config.firecracker.binary_path = Some(fc);
         config.lingcore.binary_path = Some(lc.clone());
-        config.sandbox.backend = SandboxBackendKind::Lingcore;
 
         assert_eq!(
-            probe_vmm_version_for(SandboxBackendKind::Firecracker, &config).await?,
-            "1.8.0"
+            configured_vmm_version(&config, SandboxBackendKind::Firecracker).await,
+            config.resolved_firecracker_version()
         );
-        assert_eq!(configured_vmm_version(&config).await, "0.1.0");
+        assert_eq!(
+            configured_vmm_version(&config, SandboxBackendKind::Lingcore).await,
+            "0.1.0"
+        );
 
         std::fs::remove_file(&lc)?;
-        assert_eq!(configured_vmm_version(&config).await, "unknown");
+        assert_eq!(
+            configured_vmm_version(&config, SandboxBackendKind::Lingcore).await,
+            "unknown"
+        );
         std::fs::write(&lc, "#!/bin/sh\necho \"lingcore v0.2.0\"\n")?;
         std::fs::set_permissions(&lc, std::fs::Permissions::from_mode(0o755))?;
-        assert_eq!(configured_vmm_version(&config).await, "0.2.0");
+        assert_eq!(
+            configured_vmm_version(&config, SandboxBackendKind::Lingcore).await,
+            "0.2.0"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn fresh_build_routes_by_build_spec_backend() -> Result<()> {
+        use crate::sandbox::FreshSandboxBuildSpec;
+
+        let temp = tempfile::tempdir()?;
+        let config = AppConfig::default();
+        let factory = configured_backend_factory(&config, None);
+        let make_spec = |backend| FreshSandboxBuildSpec {
+            backend,
+            layers: None,
+            image_config_path: temp.path().join("rootfs.json"),
+            context: Default::default(),
+            resources: Default::default(),
+            extra_drives: Vec::new(),
+            extra_boot_args: None,
+        };
+        let launch = crate::sandbox::SandboxLaunchConfig::new(
+            crate::types::SandboxId::new(),
+            "test".to_string(),
+        );
+
+        let mut fc = factory.build(
+            make_spec(SandboxBackendKind::Firecracker),
+            launch.clone(),
+            temp.path(),
+        )?;
+        let fc_err = crate::sandbox::SandboxBackend::pause(&mut *fc)
+            .await
+            .unwrap_err();
+        assert!(
+            fc_err.to_string().contains("Failed to pause microVM"),
+            "{fc_err}"
+        );
+
+        let mut lc = factory.build(make_spec(SandboxBackendKind::Lingcore), launch, temp.path())?;
+        let lc_err = crate::sandbox::SandboxBackend::pause(&mut *lc)
+            .await
+            .unwrap_err();
+        assert!(
+            lc_err
+                .to_string()
+                .contains("lingcore snapshot order failed"),
+            "{lc_err}"
+        );
         Ok(())
     }
 }

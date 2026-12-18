@@ -77,6 +77,8 @@ pub use ublk::{OverlaybdConfig, UblkDaemonConfig, UblkDeviceManager};
 
 #[derive(Clone, Debug)]
 pub struct FreshSandboxBuildSpec {
+    /// VMM backend requested for this fresh sandbox.
+    pub backend: SandboxBackendKind,
     pub layers: Option<crate::layer::LayerChain>,
     pub image_config_path: PathBuf,
     pub context: crate::snapshot::CommandContext,

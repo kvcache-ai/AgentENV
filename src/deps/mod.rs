@@ -100,11 +100,9 @@ pub async fn ensure(config: &AppConfig, deps_path: &Path) -> Result<()> {
     std::fs::create_dir_all(deps_path)?;
 
     // Firecracker snapshots may still be scheduled here for recovery even when
-    // fresh sandboxes default to lingcore.
+    // callers cold-start sandboxes with lingcore.
     ensure_firecracker(config, manifest, &arch).await?;
-    if config.sandbox.backend == agentenv_domain::SandboxBackendKind::Lingcore
-        || config.lingcore.binary_path.is_some()
-    {
+    if config.lingcore.binary_path.is_some() {
         ensure_lingcore(config)?;
     }
     ensure_kernel(config, manifest, &arch).await?;

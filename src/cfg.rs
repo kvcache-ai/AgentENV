@@ -309,8 +309,6 @@ pub struct EnvdConfig {
 
 #[derive(Clone, Config)]
 pub struct SandboxConfig {
-    #[config(default = "firecracker", env = "AENV_SANDBOX_BACKEND")]
-    pub backend: agentenv_domain::SandboxBackendKind,
     #[config(
         env = "AENV_SANDBOX_ACCESS_TOKEN_HASH_SEED",
         parse_env = parse_trimmed_string
@@ -321,7 +319,6 @@ pub struct SandboxConfig {
 impl std::fmt::Debug for SandboxConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("SandboxConfig")
-            .field("backend", &self.backend)
             .field(
                 "access_token_hash_seed",
                 &self.access_token_hash_seed.as_ref().map(|_| "<redacted>"),
@@ -2251,7 +2248,6 @@ mod tests {
     #[test]
     fn sandbox_access_token_seed_is_redacted() {
         let config = SandboxConfig {
-            backend: Default::default(),
             access_token_hash_seed: Some("cluster-secret".to_string()),
         };
         assert!(!format!("{config:?}").contains("cluster-secret"));
