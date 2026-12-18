@@ -8,8 +8,8 @@ use std::time::Duration;
 use agentenv_domain::{
     ApiKeyHash, ApiKeyIdentity, ApiKeyRecord, BuildJobRecord, BuildJobTransition, BuildTarget,
     ImageTag, ImageTagRecord, NewApiKey, PublishedImage, ResourceKind, Scope, SnapshotId,
-    SnapshotListFilter, SnapshotRecord, TeamId, TeamRecord, TeamSlug, TeamUpdate, VolumeLeaseOp,
-    VolumeRecord,
+    SnapshotListFilter, SnapshotRecord, TeamId, TeamLimits, TeamRecord, TeamSlug, TeamUpdate,
+    VolumeLeaseOp, VolumeRecord,
 };
 use axum::extract::{DefaultBodyLimit, State};
 use axum::routing::post;
@@ -278,7 +278,7 @@ define_meta_rpc! {
     write fn update_build_job(build_id: SnapshotId => &build_id, transition: BuildJobTransition => transition) -> Option<BuildJobRecord>;
     write fn delete_build_job(build_id: SnapshotId => &build_id) -> bool;
 
-    // Teams and API keys
+    // Teams, API keys & limits
     write fn create_team(slug: TeamSlug => slug, name: String => name) -> TeamRecord;
     read fn get_team(id: TeamId => id) -> Option<TeamRecord>;
     read fn list_teams() -> Vec<TeamRecord>;
@@ -288,6 +288,8 @@ define_meta_rpc! {
     write fn delete_api_key(team: TeamId => team, key_id: Uuid => key_id) -> bool;
     read fn resolve_api_key(hash: ApiKeyHash => &hash) -> Option<ApiKeyIdentity>;
     write fn touch_api_key(key_id: Uuid => key_id, used_at_unix_ms: i64 => used_at_unix_ms) -> ();
+    read fn get_team_limits(team: TeamId => team) -> TeamLimits;
+    write fn put_team_limits(team: TeamId => team, limits: TeamLimits => limits) -> ();
 }
 
 pub fn embedded(server: MetaServer) -> MetaClient {

@@ -1,9 +1,10 @@
-//! API-level tenancy: cross-team isolation of catalog resources.
+//! API-level tenancy: team management, team API keys, and cross-team isolation.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use agentenv_domain::{
-    ApiKeyHash, NewApiKey, SnapshotManifest, SnapshotRecord, SnapshotSource, TeamSlug,
+    ApiKeyHash, NewApiKey, SnapshotManifest, SnapshotRecord, SnapshotSource, TeamLimits, TeamSlug,
 };
 use anyhow::Result;
 use axum::body::{to_bytes, Body};
@@ -12,9 +13,10 @@ use serde_json::{json, Value};
 use tower::ServiceExt;
 use uuid::Uuid;
 
+use super::error::ApiError;
 use super::template::tests::{test_api, test_api_without_template, TEST_API_KEY};
 use super::ApiImpl;
-use crate::types::ADMIN_TEAM_ID;
+use crate::types::{SandboxResources, ADMIN_TEAM_ID};
 use crate::volume::VolumeLimits;
 
 struct Client {
@@ -294,5 +296,299 @@ async fn volumes_belong_to_one_team() -> Result<()> {
         (status, &ours["volumeID"]),
         (StatusCode::OK, &json!(volume_id))
     );
+    Ok(())
+}
+// ---- team management (admin API and limits) ----
+
+/// Issues a key for `team_id` through the admin API and returns the raw key.
+async fn create_key(client: &Client, team_id: &str) -> Result<String> {
+    let (status, key) = client
+        .send(
+            TEST_API_KEY,
+            Method::POST,
+            &format!("/admin/teams/{team_id}/api-keys"),
+            Some(json!({ "name": "ci" })),
+        )
+        .await?;
+    assert_eq!(status, StatusCode::CREATED, "{key}");
+    Ok(key["key"].as_str().unwrap().to_owned())
+}
+#[tokio::test]
+async fn admin_api_manages_teams_keys_and_limits() -> Result<()> {
+    let (_root, api) = test_api_without_template(VolumeLimits::default()).await?;
+    let client = Client::new(&api);
+    let (status, team) = client
+        .send(
+            TEST_API_KEY,
+            Method::POST,
+            "/admin/teams",
+            Some(json!({ "slug": "alpha", "name": "Alpha" })),
+        )
+        .await?;
+    assert_eq!(status, StatusCode::CREATED, "{team}");
+    assert_eq!(team["isAdmin"], json!(false));
+    let team_id = team["teamID"].as_str().unwrap().to_owned();
+    let key = create_key(&client, &team_id).await?;
+    assert!(key.starts_with("e2b_") && key.len() == 44, "{key}");
+
+    // The issued key authenticates as its team, but not on operator routes.
+    let (status, sandboxes) = client.send(&key, Method::GET, "/sandboxes", None).await?;
+    assert_eq!((status, sandboxes), (StatusCode::OK, json!([])));
+    for path in ["/admin/teams", "/nodes"] {
+        let (status, _) = client.send(&key, Method::GET, path, None).await?;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{path}");
+    }
+
+    let (status, teams) = client
+        .send(TEST_API_KEY, Method::GET, "/admin/teams", None)
+        .await?;
+    assert_eq!(status, StatusCode::OK);
+    assert!(has_id(&teams, "slug", "admin") && has_id(&teams, "slug", "alpha"));
+    for (slug, expected) in [
+        ("alpha", StatusCode::CONFLICT),
+        ("Not A Slug", StatusCode::BAD_REQUEST),
+    ] {
+        let (status, body) = client
+            .send(
+                TEST_API_KEY,
+                Method::POST,
+                "/admin/teams",
+                Some(json!({ "slug": slug, "name": "x" })),
+            )
+            .await?;
+        assert_eq!(status, expected, "{slug}: {body}");
+    }
+    let (status, _) = client
+        .send(
+            TEST_API_KEY,
+            Method::GET,
+            &format!("/admin/teams/{}", i64::MAX),
+            None,
+        )
+        .await?;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    // Listed keys are masked and never include the raw value.
+    let keys_path = format!("/admin/teams/{team_id}/api-keys");
+    let (status, keys) = client
+        .send(TEST_API_KEY, Method::GET, &keys_path, None)
+        .await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(keys.as_array().unwrap().len(), 1);
+    assert!(keys[0].get("key").is_none());
+    assert_eq!(keys[0]["mask"]["maskedValuePrefix"], json!(&key[4..6]));
+    assert_eq!(
+        keys[0]["mask"]["maskedValueSuffix"],
+        json!(&key[key.len() - 4..])
+    );
+    let key_id = keys[0]["id"].as_str().unwrap().to_owned();
+    let (status, _) = client
+        .send(
+            TEST_API_KEY,
+            Method::DELETE,
+            &format!("{keys_path}/{key_id}"),
+            None,
+        )
+        .await?;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, _) = client
+        .send(
+            TEST_API_KEY,
+            Method::DELETE,
+            &format!("{keys_path}/{key_id}"),
+            None,
+        )
+        .await?;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    let limits_path = format!("/admin/teams/{team_id}/limits");
+    let limits = json!({ "maxVcpu": 2, "maxRamMb": 4096, "maxLengthHours": 1 });
+    let (status, _) = client
+        .send(
+            TEST_API_KEY,
+            Method::PUT,
+            &limits_path,
+            Some(limits.clone()),
+        )
+        .await?;
+    assert_eq!(status, StatusCode::OK);
+    let (status, stored) = client
+        .send(TEST_API_KEY, Method::GET, &limits_path, None)
+        .await?;
+    assert_eq!((status, stored), (StatusCode::OK, limits));
+    // Limits must be positive; a limit left out of the request no longer applies.
+    for (body, expected) in [
+        (json!({ "maxVcpu": 0 }), StatusCode::BAD_REQUEST),
+        (json!({}), StatusCode::OK),
+    ] {
+        let (status, _) = client
+            .send(TEST_API_KEY, Method::PUT, &limits_path, Some(body))
+            .await?;
+        assert_eq!(status, expected);
+    }
+    let (status, stored) = client
+        .send(TEST_API_KEY, Method::GET, &limits_path, None)
+        .await?;
+    assert_eq!((status, stored), (StatusCode::OK, json!({})));
+
+    // Keys of an admin team have the admin key's rights.
+    let team_path = format!("/admin/teams/{team_id}");
+    let (status, team) = client
+        .send(
+            TEST_API_KEY,
+            Method::PATCH,
+            &team_path,
+            Some(json!({ "isAdmin": true })),
+        )
+        .await?;
+    assert_eq!((status, &team["isAdmin"]), (StatusCode::OK, &json!(true)));
+    let admin_team_key = create_key(&client, &team_id).await?;
+    let (status, _) = client
+        .send(&admin_team_key, Method::GET, "/admin/teams", None)
+        .await?;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _) = client
+        .send(
+            TEST_API_KEY,
+            Method::PATCH,
+            &team_path,
+            Some(json!({ "isAdmin": false })),
+        )
+        .await?;
+    assert_eq!(status, StatusCode::OK);
+
+    // A banned team's keys are rejected; an admin team cannot be banned.
+    let ban = json!({ "isBanned": true, "blockedReason": "billing" });
+    let (status, team) = client
+        .send(
+            TEST_API_KEY,
+            Method::PATCH,
+            &format!("/admin/teams/{team_id}"),
+            Some(ban.clone()),
+        )
+        .await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        (&team["isBanned"], &team["blockedReason"]),
+        (&json!(true), &json!("billing"))
+    );
+    let banned_key = create_key(&client, &team_id).await?;
+    let (status, _) = client
+        .send(&banned_key, Method::GET, "/sandboxes", None)
+        .await?;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, _) = client
+        .send(
+            TEST_API_KEY,
+            Method::PATCH,
+            &format!("/admin/teams/{ADMIN_TEAM_ID}"),
+            Some(ban),
+        )
+        .await?;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    Ok(())
+}
+
+#[tokio::test]
+async fn team_limits_cap_new_sandboxes() -> Result<()> {
+    let (_root, api) = test_api_without_template(VolumeLimits::default()).await?;
+    let team = api
+        .meta()
+        .create_team(TeamSlug::parse("limited")?, "Limited".into())
+        .await?;
+    let resources = |cpu_count, memory_mib| SandboxResources {
+        cpu_count,
+        memory_mib,
+        disk_size_mib: 0,
+    };
+    let hour = Some(Duration::from_secs(3600));
+    // Unset limits do not apply.
+    api.check_team_limits(team.id, resources(64, 1 << 20), None)
+        .await
+        .unwrap();
+
+    api.meta()
+        .put_team_limits(
+            team.id,
+            TeamLimits {
+                max_vcpu: Some(2),
+                max_ram_mb: Some(4096),
+                max_length_hours: Some(1),
+            },
+        )
+        .await?;
+    api.check_team_limits(team.id, resources(2, 4096), hour)
+        .await
+        .unwrap();
+    for (resources, timeout) in [
+        (resources(3, 1024), hour),
+        (resources(1, 4097), hour),
+        (resources(1, 1024), Some(Duration::from_secs(3601))),
+    ] {
+        assert!(matches!(
+            api.check_team_limits(team.id, resources, timeout).await,
+            Err(ApiError::BadRequest(_))
+        ));
+    }
+    // Limits are per team.
+    api.check_team_limits(ADMIN_TEAM_ID, resources(64, 1 << 20), None)
+        .await
+        .unwrap();
+    Ok(())
+}
+
+#[tokio::test]
+async fn team_limits_cap_later_timeouts() -> Result<()> {
+    let (_root, api) = test_api_without_template(VolumeLimits::default()).await?;
+    let two_hours = Some(Duration::from_secs(7200));
+    // Unset limits leave the requested timeout, and the default, unchanged.
+    assert_eq!(
+        api.cap_timeout(ADMIN_TEAM_ID, two_hours).await.unwrap(),
+        two_hours
+    );
+    assert_eq!(api.cap_timeout(ADMIN_TEAM_ID, None).await.unwrap(), None);
+
+    api.meta()
+        .put_team_limits(
+            ADMIN_TEAM_ID,
+            TeamLimits {
+                max_length_hours: Some(1),
+                ..TeamLimits::default()
+            },
+        )
+        .await?;
+    let hour = Some(Duration::from_secs(3600));
+    let minute = Some(Duration::from_secs(60));
+    assert_eq!(
+        api.cap_timeout(ADMIN_TEAM_ID, two_hours).await.unwrap(),
+        hour
+    );
+    assert_eq!(
+        api.cap_timeout(ADMIN_TEAM_ID, minute).await.unwrap(),
+        minute
+    );
+
+    // Setting a running sandbox's timeout beyond the limit stores the limit.
+    let sandbox_id = crate::types::SandboxId::new();
+    api.orchestrator()
+        .set_metadata_state_for_test(sandbox_id, crate::orchestrator::SandboxState::Running)
+        .await
+        .unwrap();
+    let (status, _) = Client::new(&api)
+        .send(
+            TEST_API_KEY,
+            Method::POST,
+            &format!("/sandboxes/{sandbox_id}/timeout"),
+            Some(json!({ "timeout": 7200 })),
+        )
+        .await?;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let metadata = api
+        .orchestrator()
+        .get_sandbox(&sandbox_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(metadata.timeout, hour);
     Ok(())
 }

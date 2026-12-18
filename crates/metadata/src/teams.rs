@@ -1,8 +1,8 @@
-//! Teams and their API keys.
+//! Teams, their API keys, and per-team limits.
 
 use agentenv_domain::{
-    ApiKeyHash, ApiKeyIdentity, ApiKeyRecord, NewApiKey, TeamBan, TeamId, TeamRecord, TeamRef,
-    TeamSlug, TeamUpdate,
+    ApiKeyHash, ApiKeyIdentity, ApiKeyRecord, NewApiKey, TeamBan, TeamId, TeamLimits, TeamRecord,
+    TeamRef, TeamSlug, TeamUpdate,
 };
 use uuid::Uuid;
 
@@ -53,6 +53,23 @@ fn require_name(name: &str) -> MetaResult<()> {
         return Err(MetaError::invalid("team name cannot be empty"));
     }
     Ok(())
+}
+
+fn limit_to_sql(name: &str, value: Option<u64>) -> MetaResult<Option<i64>> {
+    value
+        .map(|limit| match i64::try_from(limit) {
+            Ok(limit) if limit > 0 => Ok(limit),
+            _ => Err(MetaError::invalid(format!(
+                "{name} must be a positive 64-bit integer"
+            ))),
+        })
+        .transpose()
+}
+
+fn limit_from_sql(value: Option<i64>) -> MetaResult<Option<u64>> {
+    value
+        .map(|limit| u64::try_from(limit).map_err(|e| MetaError::backend("decode team limit", e)))
+        .transpose()
 }
 
 fn missing_team(error: &sqlx::Error, team: TeamId) -> Option<MetaError> {
@@ -292,6 +309,52 @@ impl MetaServer {
             )
             .await
             .meta_err("touch API key")?;
+        Ok(())
+    }
+
+    /// Returns the team's limits. An unset limit, like an unknown team, is unlimited.
+    pub async fn get_team_limits(&self, team: TeamId) -> MetaResult<TeamLimits> {
+        let Some(row) = self
+            .database
+            .fetch_optional(
+                Sql::new(
+                    "SELECT max_vcpu, max_ram_mb, max_length_hours FROM teams WHERE team_id = $1",
+                )
+                .bind(team),
+            )
+            .await
+            .meta_err("get team limits")?
+        else {
+            return Ok(TeamLimits::default());
+        };
+        Ok(TeamLimits {
+            max_vcpu: limit_from_sql(row.get(0)?)?,
+            max_ram_mb: limit_from_sql(row.get(1)?)?,
+            max_length_hours: limit_from_sql(row.get(2)?)?,
+        })
+    }
+
+    /// Replaces the team's limits.
+    pub async fn put_team_limits(&self, team: TeamId, limits: TeamLimits) -> MetaResult<()> {
+        let updated = self
+            .database
+            .execute(
+                Sql::new(
+                    "UPDATE teams
+                     SET max_vcpu = $2, max_ram_mb = $3, max_length_hours = $4, updated_at = $5
+                     WHERE team_id = $1",
+                )
+                .bind(team)
+                .bind(limit_to_sql("maxVcpu", limits.max_vcpu)?)
+                .bind(limit_to_sql("maxRamMb", limits.max_ram_mb)?)
+                .bind(limit_to_sql("maxLengthHours", limits.max_length_hours)?)
+                .bind(now_unix_ms()),
+            )
+            .await
+            .meta_err("put team limits")?;
+        if updated == 0 {
+            return Err(MetaError::invalid(format!("team '{team}' does not exist")));
+        }
         Ok(())
     }
 }

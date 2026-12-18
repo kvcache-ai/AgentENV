@@ -96,6 +96,18 @@ components:
       required: true
       schema:
         type: string
+    teamID:
+      name: teamID
+      in: path
+      required: true
+      schema:
+        type: string
+    keyID:
+      name: keyID
+      in: path
+      required: true
+      schema:
+        type: string
 
   headers:
     XNextToken:
@@ -1797,6 +1809,182 @@ components:
         - image
         - imageDigest
 
+    Team:
+      type: object
+      description: AgentENV extension. A team that owns sandboxes and catalog resources.
+      properties:
+        teamID:
+          type: string
+          description: ID of the team
+        slug:
+          type: string
+          description: Immutable namespace of the team's template names (`slug/alias`)
+        name:
+          type: string
+          description: Display name of the team
+        isAdmin:
+          type: boolean
+          description: Whether the team's API keys have the admin key's rights
+        isBanned:
+          type: boolean
+          description: Whether requests with the team's API keys are rejected
+        blockedReason:
+          type: string
+          description: Reason recorded when the team was banned
+        createdAt:
+          type: string
+          format: date-time
+          description: Time when the team was created
+      required:
+        - teamID
+        - slug
+        - name
+        - isAdmin
+        - isBanned
+        - createdAt
+
+    NewTeam:
+      type: object
+      description: AgentENV extension.
+      properties:
+        slug:
+          type: string
+          description: >-
+            Namespace of the team's template names: 1-63 lowercase letters,
+            digits, or inner hyphens. It cannot be changed later.
+        name:
+          type: string
+          description: Display name of the team
+      required:
+        - slug
+        - name
+
+    TeamUpdateRequest:
+      type: object
+      description: AgentENV extension. Omitted fields are left unchanged.
+      properties:
+        name:
+          type: string
+          description: Display name of the team
+        isAdmin:
+          type: boolean
+          description: >-
+            Whether the team's API keys have the admin key's rights. A banned
+            team cannot become an admin team.
+        isBanned:
+          type: boolean
+          description: >-
+            Whether requests with the team's API keys are rejected. An admin
+            team cannot be banned.
+        blockedReason:
+          type: string
+          description: Reason recorded when `isBanned` is true
+
+    TeamApiKeyMask:
+      type: object
+      properties:
+        prefix:
+          type: string
+          description: Prefix that identifies the key type
+        valueLength:
+          type: integer
+          format: int32
+          description: Length of the key value after the prefix
+        maskedValuePrefix:
+          type: string
+          description: First characters of the key value
+        maskedValueSuffix:
+          type: string
+          description: Last characters of the key value
+      required:
+        - prefix
+        - valueLength
+        - maskedValuePrefix
+        - maskedValueSuffix
+
+    TeamApiKey:
+      type: object
+      properties:
+        id:
+          type: string
+          format: uuid
+          description: ID of the API key
+        name:
+          type: string
+          description: Name of the API key
+        mask:
+          $ref: "#/components/schemas/TeamApiKeyMask"
+        createdAt:
+          type: string
+          format: date-time
+          description: Time when the API key was created
+        lastUsed:
+          type: string
+          format: date-time
+          description: Last time the API key was used, if ever
+      required:
+        - id
+        - name
+        - mask
+        - createdAt
+
+    CreatedTeamApiKey:
+      type: object
+      properties:
+        id:
+          type: string
+          format: uuid
+          description: ID of the API key
+        key:
+          type: string
+          description: Raw value of the API key. Only this response contains it.
+        name:
+          type: string
+          description: Name of the API key
+        mask:
+          $ref: "#/components/schemas/TeamApiKeyMask"
+        createdAt:
+          type: string
+          format: date-time
+          description: Time when the API key was created
+      required:
+        - id
+        - key
+        - name
+        - mask
+        - createdAt
+
+    NewTeamApiKey:
+      type: object
+      properties:
+        name:
+          type: string
+          description: Name of the API key
+      required:
+        - name
+
+    TeamLimits:
+      type: object
+      description: >-
+        AgentENV extension. Limits applied to each sandbox a team creates. An
+        omitted limit does not apply.
+      properties:
+        maxVcpu:
+          type: integer
+          format: int64
+          minimum: 1
+          description: Maximum vCPUs of a sandbox
+        maxRamMb:
+          type: integer
+          format: int64
+          minimum: 1
+          description: Maximum memory of a sandbox in MiB
+        maxLengthHours:
+          type: integer
+          format: int64
+          minimum: 1
+          description: Maximum timeout of a sandbox in hours
+
 tags:
   - name: admin
   - name: templates
@@ -1804,6 +1992,7 @@ tags:
   - name: snapshots
   - name: volumes
   - name: images
+  - name: teams
 
 paths:
   /health:
@@ -3460,5 +3649,272 @@ paths:
           $ref: "#/components/responses/404"
         "409":
           $ref: "#/components/responses/409"
+        "500":
+          $ref: "#/components/responses/500"
+
+  /admin/teams:
+    get:
+      summary: List teams
+      description: >-
+        AgentENV extension. Lists every team. The team management API requires
+        the admin key or an API key of an admin team.
+      tags: [teams]
+      security:
+        - AdminApiKeyAuth: []
+        - ApiKeyAuth: []
+      responses:
+        "200":
+          description: Successfully listed teams
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/Team"
+        "401":
+          $ref: "#/components/responses/401"
+        "403":
+          $ref: "#/components/responses/403"
+        "500":
+          $ref: "#/components/responses/500"
+    post:
+      summary: Create team
+      description: AgentENV extension. Creates a team. Its slug must be unique.
+      tags: [teams]
+      security:
+        - AdminApiKeyAuth: []
+        - ApiKeyAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/NewTeam"
+      responses:
+        "201":
+          description: Successfully created a team
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Team"
+        "400":
+          $ref: "#/components/responses/400"
+        "401":
+          $ref: "#/components/responses/401"
+        "403":
+          $ref: "#/components/responses/403"
+        "409":
+          $ref: "#/components/responses/409"
+        "500":
+          $ref: "#/components/responses/500"
+
+  /admin/teams/{teamID}:
+    get:
+      summary: Get team
+      description: AgentENV extension. Returns a team.
+      tags: [teams]
+      security:
+        - AdminApiKeyAuth: []
+        - ApiKeyAuth: []
+      parameters:
+        - $ref: "#/components/parameters/teamID"
+      responses:
+        "200":
+          description: Successfully returned the team
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Team"
+        "401":
+          $ref: "#/components/responses/401"
+        "403":
+          $ref: "#/components/responses/403"
+        "404":
+          $ref: "#/components/responses/404"
+        "500":
+          $ref: "#/components/responses/500"
+    patch:
+      summary: Update team
+      description: >-
+        AgentENV extension. Renames a team, bans or unbans it, or changes
+        whether it is an admin team. A change to a team's keys' rights takes
+        effect within a minute.
+      tags: [teams]
+      security:
+        - AdminApiKeyAuth: []
+        - ApiKeyAuth: []
+      parameters:
+        - $ref: "#/components/parameters/teamID"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/TeamUpdateRequest"
+      responses:
+        "200":
+          description: Successfully updated the team
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Team"
+        "400":
+          $ref: "#/components/responses/400"
+        "401":
+          $ref: "#/components/responses/401"
+        "403":
+          $ref: "#/components/responses/403"
+        "404":
+          $ref: "#/components/responses/404"
+        "500":
+          $ref: "#/components/responses/500"
+
+  /admin/teams/{teamID}/api-keys:
+    get:
+      summary: List team API keys
+      description: >-
+        AgentENV extension. Lists a team's API keys. The raw key values are
+        never returned.
+      tags: [teams]
+      security:
+        - AdminApiKeyAuth: []
+        - ApiKeyAuth: []
+      parameters:
+        - $ref: "#/components/parameters/teamID"
+      responses:
+        "200":
+          description: Successfully listed the team keys
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/TeamApiKey"
+        "401":
+          $ref: "#/components/responses/401"
+        "403":
+          $ref: "#/components/responses/403"
+        "404":
+          $ref: "#/components/responses/404"
+        "500":
+          $ref: "#/components/responses/500"
+    post:
+      summary: Create team API key
+      description: >-
+        AgentENV extension. Issues an API key for a team. The raw key is
+        returned only in this response.
+      tags: [teams]
+      security:
+        - AdminApiKeyAuth: []
+        - ApiKeyAuth: []
+      parameters:
+        - $ref: "#/components/parameters/teamID"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/NewTeamApiKey"
+      responses:
+        "201":
+          description: Successfully created a team key
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CreatedTeamApiKey"
+        "400":
+          $ref: "#/components/responses/400"
+        "401":
+          $ref: "#/components/responses/401"
+        "403":
+          $ref: "#/components/responses/403"
+        "404":
+          $ref: "#/components/responses/404"
+        "500":
+          $ref: "#/components/responses/500"
+
+  /admin/teams/{teamID}/api-keys/{keyID}:
+    delete:
+      summary: Delete team API key
+      description: >-
+        AgentENV extension. Revokes an API key of a team. The key stops
+        working within a minute.
+      tags: [teams]
+      security:
+        - AdminApiKeyAuth: []
+        - ApiKeyAuth: []
+      parameters:
+        - $ref: "#/components/parameters/teamID"
+        - $ref: "#/components/parameters/keyID"
+      responses:
+        "204":
+          description: Successfully deleted the team key
+        "401":
+          $ref: "#/components/responses/401"
+        "403":
+          $ref: "#/components/responses/403"
+        "404":
+          $ref: "#/components/responses/404"
+        "500":
+          $ref: "#/components/responses/500"
+
+  /admin/teams/{teamID}/limits:
+    get:
+      summary: Get team limits
+      description: AgentENV extension. Returns a team's per-sandbox limits.
+      tags: [teams]
+      security:
+        - AdminApiKeyAuth: []
+        - ApiKeyAuth: []
+      parameters:
+        - $ref: "#/components/parameters/teamID"
+      responses:
+        "200":
+          description: Successfully returned the team limits
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TeamLimits"
+        "401":
+          $ref: "#/components/responses/401"
+        "403":
+          $ref: "#/components/responses/403"
+        "404":
+          $ref: "#/components/responses/404"
+        "500":
+          $ref: "#/components/responses/500"
+    put:
+      summary: Replace team limits
+      description: >-
+        AgentENV extension. Replaces a team's per-sandbox limits; a limit left
+        out of the request no longer applies. Limits are checked when a
+        sandbox is created.
+      tags: [teams]
+      security:
+        - AdminApiKeyAuth: []
+        - ApiKeyAuth: []
+      parameters:
+        - $ref: "#/components/parameters/teamID"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/TeamLimits"
+      responses:
+        "200":
+          description: Successfully replaced the team limits
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TeamLimits"
+        "400":
+          $ref: "#/components/responses/400"
+        "401":
+          $ref: "#/components/responses/401"
+        "403":
+          $ref: "#/components/responses/403"
+        "404":
+          $ref: "#/components/responses/404"
         "500":
           $ref: "#/components/responses/500"

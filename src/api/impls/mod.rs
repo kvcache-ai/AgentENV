@@ -1,4 +1,5 @@
 mod admin;
+mod admin_teams;
 mod attached_drives;
 pub(crate) mod auth;
 pub(crate) mod buildkit;

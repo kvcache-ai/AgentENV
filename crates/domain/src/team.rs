@@ -1,4 +1,4 @@
-//! Tenant identity: teams, their API keys, and the visibility scope of catalog reads.
+//! Tenant identity: teams, their API keys and limits, and the visibility scope of catalog reads.
 
 use std::fmt;
 use std::num::NonZeroI64;
@@ -188,6 +188,14 @@ pub struct TeamUpdate {
 pub enum TeamBan {
     Banned { reason: Option<String> },
     Active,
+}
+
+/// Per-sandbox limits enforced on the owning node; `None` means unlimited.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TeamLimits {
+    pub max_vcpu: Option<u64>,
+    pub max_ram_mb: Option<u64>,
+    pub max_length_hours: Option<u64>,
 }
 
 /// Stored digest of a raw API key in E2B's `$sha256$<base64>` form.

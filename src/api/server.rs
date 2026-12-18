@@ -19,6 +19,7 @@ where
         + apis::images::Images<E, Claims = C>
         + apis::sandboxes::Sandboxes<E, Claims = C>
         + apis::snapshots::Snapshots<E, Claims = C>
+        + apis::teams::Teams<E, Claims = C>
         + apis::templates::Templates<E, Claims = C>
         + apis::volumes::Volumes<E, Claims = C>
         + apis::ApiKeyAuthHeader<Claims = C>

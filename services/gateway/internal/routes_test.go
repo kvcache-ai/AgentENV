@@ -134,6 +134,9 @@ func TestMatchCatalogRequest(t *testing.T) {
 		{name: "unknown volume child", method: http.MethodGet, path: "/volumes/vol_123/extra", want: false},
 		{name: "publish image", method: http.MethodPost, path: "/images", want: true},
 		{name: "images wrong method", method: http.MethodGet, path: "/images", want: false},
+		{name: "list teams", method: http.MethodGet, path: "/admin/teams", want: true},
+		{name: "issue team key", method: http.MethodPost, path: "/admin/teams/2/api-keys", want: true},
+		{name: "other admin path", method: http.MethodGet, path: "/admin/other", want: false},
 		{name: "create sandbox needs placement", method: http.MethodPost, path: "/sandboxes", want: false},
 		{name: "unknown path", method: http.MethodGet, path: "/unknown", want: false},
 	}

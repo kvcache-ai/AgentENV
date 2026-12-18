@@ -21,6 +21,47 @@ The admin key also:
 - acts as another team when the request carries that team's ID in `X-Team-ID`.
   Ordinary team keys ignore `X-Team-ID`.
 
+A team can be made an **admin team**. Its API keys then have the admin key's
+rights above, except that `X-Admin-Token` accepts only the admin key. The
+built-in `admin` team is an admin team.
+
+## Manage Teams and Keys
+
+Team management requires the admin key or a key of an admin team. With the CLI:
+
+```bash
+aenv team create research --name "Research"
+aenv team list
+aenv api-key create <team-id> ci          # prints the key once
+aenv api-key list <team-id>
+aenv api-key delete <team-id> <key-id>
+aenv team ban <team-id> --reason "billing"
+aenv team unban <team-id>
+aenv team promote <team-id>               # make it an admin team
+aenv team demote <team-id>
+```
+
+Team IDs are integers assigned when a team is created; `admin` is team `1`.
+
+The same operations are available over HTTP:
+
+| Method and path | Purpose |
+| --- | --- |
+| `GET`/`POST /admin/teams` | List or create teams (`{"slug", "name"}`) |
+| `GET`/`PATCH /admin/teams/{teamID}` | Inspect, or change `{"name", "isBanned", "blockedReason", "isAdmin"}` |
+| `GET`/`POST /admin/teams/{teamID}/api-keys` | List or create keys (`{"name"}`) |
+| `DELETE /admin/teams/{teamID}/api-keys/{keyID}` | Revoke a key |
+| `GET`/`PUT /admin/teams/{teamID}/limits` | Read or replace per-sandbox limits |
+
+A team's slug is permanent; it namespaces the team's template names. An admin
+team cannot be banned, and a banned team cannot become an admin team. Revoked
+keys, bans, and changes to a team's admin status take effect within a minute,
+the lifetime of key lookups cached by nodes and the gateway. A banned team's
+requests return `403 Forbidden`.
+
+AgentENV stores only a SHA-256 hash of each key, in the same format as E2B, and
+shows the raw key only in the response that creates it.
+
 ## Names and Public Templates
 
 Template, snapshot, and volume names are unique within a team, so two teams can
@@ -48,6 +89,29 @@ publish automatically) also belong to a team. A team can use an image by digest
 only if it published that image itself, and the digest stays usable after the
 team's tags move to newer images. Image and layer content is still stored once
 and shared across teams.
+
+## Limits
+
+Per-team limits cap each sandbox at creation: `maxVcpu`, `maxRamMb`, and
+`maxLengthHours` (the requested timeout). A launch that exceeds a limit is
+rejected with `400 Bad Request`. Later requests that set a sandbox's timeout
+(connect, refresh, set timeout, resume, and fork) are capped at
+`maxLengthHours` instead of rejected. Unset limits do not apply.
+
+```bash
+aenv team limits <team-id> --max-vcpu 8 --max-ram-mb 16384 --max-length-hours 24
+```
+
+## Multi-Node Deployments
+
+Runtime nodes enforce ownership themselves; the gateway additionally rejects
+unknown or banned team keys before scheduling. For the gateway to accept team
+keys, give it the shared metadata catalog in `AENV_DATABASE_URL`: the PostgreSQL
+URL, or the `http://` address of `server metadata serve`. Without it, the gateway
+accepts only the admin key. The Docker Compose and Kubernetes manifests set this.
+
+The standalone metadata service authenticates its clients with the admin key, so
+it must receive `AENV_API_KEY` like the nodes and gateway.
 
 ## Upgrading
 

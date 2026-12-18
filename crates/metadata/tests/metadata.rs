@@ -6,8 +6,8 @@ use agentenv_domain::{
     ExternalLayer, ImageTag, LayerRef, ManagedLayerRef, NewApiKey, PublishedImage, ResourceKind,
     SandboxResources, Scope, SnapshotAlias, SnapshotConfig, SnapshotId, SnapshotListCursor,
     SnapshotListFilter, SnapshotManifest, SnapshotPlacement, SnapshotRecord, SnapshotSource,
-    SnapshotVolume, TeamBan, TeamId, TeamRecord, TeamRef, TeamSlug, TeamUpdate, VolumeLeaseOp,
-    VolumeMode, VolumeRecord, VolumeStatus, ADMIN_TEAM_ID,
+    SnapshotVolume, TeamBan, TeamId, TeamLimits, TeamRecord, TeamRef, TeamSlug, TeamUpdate,
+    VolumeLeaseOp, VolumeMode, VolumeRecord, VolumeStatus, ADMIN_TEAM_ID,
 };
 use agentenv_metadata::{
     transport, DatabaseConfig, GcStorage, MetaClient, MetaError, MetaServer, SnapshotEntry,
@@ -1642,6 +1642,34 @@ async fn exercise_tenancy(client: &MetaClient) -> Result<()> {
         Err(MetaError::InvalidRequest { .. })
     ));
 
+    // Limits default to unlimited and must be positive.
+    assert_eq!(
+        client.get_team_limits(team_a.id).await?,
+        TeamLimits::default()
+    );
+    let limits = TeamLimits {
+        max_vcpu: Some(4),
+        max_ram_mb: Some(8192),
+        max_length_hours: None,
+    };
+    client.put_team_limits(team_a.id, limits).await?;
+    assert_eq!(client.get_team_limits(team_a.id).await?, limits);
+    assert!(matches!(
+        client
+            .put_team_limits(
+                team_a.id,
+                TeamLimits {
+                    max_vcpu: Some(0),
+                    ..limits
+                },
+            )
+            .await,
+        Err(MetaError::InvalidRequest { .. })
+    ));
+    assert!(matches!(
+        client.put_team_limits(TeamId::new(i64::MAX)?, limits).await,
+        Err(MetaError::InvalidRequest { .. })
+    ));
     Ok(())
 }
 

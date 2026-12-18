@@ -13,6 +13,7 @@ pub mod pull;
 pub mod resume;
 pub mod snapshot;
 pub mod start;
+pub mod team;
 pub mod template;
 pub mod timeout;
 pub mod upload;
