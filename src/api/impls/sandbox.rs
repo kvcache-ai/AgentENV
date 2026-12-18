@@ -235,9 +235,9 @@ struct VolumeLaunchCleanup {
 }
 
 impl VolumeLaunchCleanup {
-    async fn rollback(&self, manager: &VolumeManager, owner: &str) {
+    async fn rollback(&self, manager: &VolumeManager, scope: Scope, owner: &str) {
         let _ = manager.release_for(owner, &self.reserved_ids).await;
-        cleanup_volume_ids(manager, &self.created_ids).await;
+        cleanup_volume_ids(manager, scope, &self.created_ids).await;
     }
 }
 
@@ -250,6 +250,7 @@ struct PreparedVolumeMounts {
 
 async fn prepare_volume_mounts(
     api: &ApiImpl,
+    team_id: TeamId,
     sandbox_id: SandboxId,
     mounts: Option<&HashMap<String, String>>,
 ) -> Result<PreparedVolumeMounts, ApiError> {
@@ -257,7 +258,14 @@ async fn prepare_volume_mounts(
         return Ok(PreparedVolumeMounts::default());
     };
     let owner = sandbox_id.to_string();
-    let (drives, mounts) = resolve_volume_mounts(&api.volume_manager, mounts, &owner).await?;
+    // `volumeMounts` may reference only the caller's own volumes.
+    let (drives, mounts) = resolve_volume_mounts(
+        &api.volume_manager,
+        Scope::of_owner(team_id),
+        mounts,
+        &owner,
+    )
+    .await?;
     let reserved_ids = mounts.values().cloned().collect();
     Ok(PreparedVolumeMounts {
         drives,
@@ -271,6 +279,7 @@ async fn prepare_volume_mounts(
 
 async fn cleanup_fork_volume_children(
     manager: &VolumeManager,
+    scope: Scope,
     children: &HashMap<SandboxId, Vec<String>>,
     shared_ro_ids: &[String],
 ) {
@@ -278,17 +287,17 @@ async fn cleanup_fork_volume_children(
         let owner = owner.to_string();
         let _ = manager.release_for(&owner, created_ids).await;
         let _ = manager.release_for(&owner, shared_ro_ids).await;
-        cleanup_volume_ids(manager, created_ids).await;
+        cleanup_volume_ids(manager, scope, created_ids).await;
     }
 }
 
-async fn cleanup_volume_ids(manager: &VolumeManager, volume_ids: &[String]) {
+async fn cleanup_volume_ids(manager: &VolumeManager, scope: Scope, volume_ids: &[String]) {
     for volume_id in volume_ids {
-        let _ = manager.delete(volume_id).await;
+        let _ = manager.delete(scope, volume_id).await;
     }
 }
 
-async fn prepare_volume_fork_specs(
+pub(super) async fn prepare_volume_fork_specs(
     manager: &VolumeManager,
     source: &SandboxMetadata,
     count: u32,
@@ -301,9 +310,14 @@ async fn prepare_volume_fork_specs(
     ApiError,
 > {
     let source_owner = source.id.to_string();
+    // A fork mounts volumes of the source sandbox's team, and so do its children.
+    let scope = Scope::of_owner(source.team_id);
     let mut source_volumes = HashMap::with_capacity(source.volume_mounts.len());
     for reference in source.volume_mounts.values() {
-        let volume = manager.get(reference).await.map_err(ApiError::from)?;
+        let volume = manager
+            .get(scope, reference)
+            .await
+            .map_err(ApiError::from)?;
         source_volumes.insert(reference, volume);
     }
     let shared_ro_ids: Vec<String> = source_volumes
@@ -330,6 +344,7 @@ async fn prepare_volume_fork_specs(
                 let child_name = format!("volume-fork-{}", Uuid::now_v7().simple());
                 let child = match manager
                     .create_child_for_owner(
+                        source.team_id,
                         &volume.id,
                         child_name,
                         VolumeMode::Exclusive,
@@ -341,7 +356,8 @@ async fn prepare_volume_fork_specs(
                 {
                     Ok(child) => child,
                     Err(error) => {
-                        cleanup_fork_volume_children(manager, &children, &shared_ro_ids).await;
+                        cleanup_fork_volume_children(manager, scope, &children, &shared_ro_ids)
+                            .await;
                         return Err(ApiError::from(error));
                     }
                 };
@@ -355,13 +371,14 @@ async fn prepare_volume_fork_specs(
             }
         }
 
-        let (extra_drives, _) = match resolve_volume_mounts(manager, &child_mounts, &owner).await {
-            Ok(result) => result,
-            Err(error) => {
-                cleanup_fork_volume_children(manager, &children, &shared_ro_ids).await;
-                return Err(error);
-            }
-        };
+        let (extra_drives, _) =
+            match resolve_volume_mounts(manager, scope, &child_mounts, &owner).await {
+                Ok(result) => result,
+                Err(error) => {
+                    cleanup_fork_volume_children(manager, scope, &children, &shared_ro_ids).await;
+                    return Err(error);
+                }
+            };
 
         specs.push(SandboxForkChildSpec {
             sandbox_id: child_id,
@@ -397,6 +414,7 @@ async fn snapshot_sandbox_volumes(
 
 async fn restore_snapshot_volume_mounts(
     api: &ApiImpl,
+    team_id: TeamId,
     sandbox_id: SandboxId,
     snapshot: &crate::snapshot::SnapshotRecord<std::sync::Arc<crate::snapshot::SnapshotHandle>>,
 ) -> Result<PreparedVolumeMounts, ApiError> {
@@ -418,6 +436,7 @@ async fn restore_snapshot_volume_mounts(
             let child = api
                 .volume_manager
                 .create_from_snapshot(
+                    team_id,
                     name,
                     volume_snapshot.mode,
                     volume_snapshot.size_mb,
@@ -441,7 +460,10 @@ async fn restore_snapshot_volume_mounts(
     }
     .await;
     if let Err(error) = result {
-        prepared.cleanup.rollback(&api.volume_manager, &owner).await;
+        prepared
+            .cleanup
+            .rollback(&api.volume_manager, Scope::of_owner(team_id), &owner)
+            .await;
         return Err(error);
     }
     Ok(prepared)
@@ -882,7 +904,7 @@ impl ApiImpl {
         let attached_drives: Vec<_> = match timer
             .time(
                 "resolve_attached_drives",
-                resolve_attached_drives(attached_drives, image_resolver.as_ref()),
+                resolve_attached_drives(team_id, attached_drives, image_resolver.as_ref()),
             )
             .await
         {
@@ -943,12 +965,13 @@ impl ApiImpl {
         tokio::spawn(
             async move {
                 let sandbox_id = SandboxId::new();
+                let scope = Scope::of_owner(team_id);
                 let PreparedVolumeMounts {
                     drives: volume_drives,
                     mounts: volume_mounts,
                     cleanup: volume_cleanup,
                 } = if let Some(mounts) = explicit_volume_mounts {
-                    match prepare_volume_mounts(&api, sandbox_id, mounts.as_ref()).await {
+                    match prepare_volume_mounts(&api, team_id, sandbox_id, mounts.as_ref()).await {
                         Ok(prepared) => prepared,
                         Err(error) => {
                             let _ = response_tx.send(match error {
@@ -968,7 +991,8 @@ impl ApiImpl {
                         }
                     }
                 } else {
-                    match restore_snapshot_volume_mounts(&api, sandbox_id, &snapshot).await {
+                    match restore_snapshot_volume_mounts(&api, team_id, sandbox_id, &snapshot).await
+                    {
                         Ok(restored) => restored,
                         Err(error) => {
                             let _ = response_tx.send(match error {
@@ -985,7 +1009,7 @@ impl ApiImpl {
                 };
                 if response_tx.is_closed() {
                     volume_cleanup
-                        .rollback(&api.volume_manager, &sandbox_id.to_string())
+                        .rollback(&api.volume_manager, scope, &sandbox_id.to_string())
                         .await;
                     return;
                 }
@@ -1024,7 +1048,7 @@ impl ApiImpl {
                     }
                     Err(err) => {
                         volume_cleanup
-                            .rollback(&api.volume_manager, &sandbox_id.to_string())
+                            .rollback(&api.volume_manager, scope, &sandbox_id.to_string())
                             .await;
                         // The custom extension rejected the start hook with a 4xx
                         // (start-resume for template-based creates).
@@ -1071,7 +1095,10 @@ impl Sandboxes<()> for ApiImpl {
         // TODO: Move cold-start image resolution into an async create operation
         // once the API supports 202 Accepted + status polling.
         let resolved_rootfs = match timer
-            .time("resolve_rootfs", image_resolver.resolve(&body.image))
+            .time(
+                "resolve_rootfs",
+                image_resolver.resolve(team_id, &body.image),
+            )
             .await
         {
             Ok(resolved) => resolved,
@@ -1103,6 +1130,7 @@ impl Sandboxes<()> for ApiImpl {
             .time(
                 "resolve_attached_drives",
                 resolve_attached_drives(
+                    team_id,
                     body.attached_drives.as_deref().unwrap_or_default(),
                     image_resolver.as_ref(),
                 ),
@@ -1169,12 +1197,18 @@ impl Sandboxes<()> for ApiImpl {
         tokio::spawn(
             async move {
                 let sandbox_id = SandboxId::new();
+                let scope = Scope::of_owner(team_id);
                 let PreparedVolumeMounts {
                     drives: volume_drives,
                     mounts: volume_mounts,
                     cleanup: volume_cleanup,
-                } = match prepare_volume_mounts(&api, sandbox_id, requested_volume_mounts.as_ref())
-                    .await
+                } = match prepare_volume_mounts(
+                    &api,
+                    team_id,
+                    sandbox_id,
+                    requested_volume_mounts.as_ref(),
+                )
+                .await
                 {
                     Ok(prepared) => prepared,
                     Err(error) => {
@@ -1196,7 +1230,7 @@ impl Sandboxes<()> for ApiImpl {
                 };
                 if response_tx.is_closed() {
                     volume_cleanup
-                        .rollback(&api.volume_manager, &sandbox_id.to_string())
+                        .rollback(&api.volume_manager, scope, &sandbox_id.to_string())
                         .await;
                     return;
                 }
@@ -1248,7 +1282,7 @@ impl Sandboxes<()> for ApiImpl {
                     }
                     Err(err) => {
                         volume_cleanup
-                            .rollback(&api.volume_manager, &sandbox_id.to_string())
+                            .rollback(&api.volume_manager, scope, &sandbox_id.to_string())
                             .await;
                         let invalid_request = match &err {
                             OrchestratorError::SandboxOperationFailed { source, .. } => {
@@ -1815,6 +1849,7 @@ impl Sandboxes<()> for ApiImpl {
                 NewTimeout::Set(Duration::from_secs(timeout as u64))
             });
         let api = self.clone();
+        let volume_scope = Scope::of_owner(source_metadata.team_id);
         let (response_tx, response_rx) = tokio::sync::oneshot::channel();
         // Keep fork child-volume cleanup attached to the detached fork task so
         // a client disconnect cannot leak reserved child volumes.
@@ -1860,6 +1895,7 @@ impl Sandboxes<()> for ApiImpl {
                     }
                     cleanup_fork_volume_children(
                         &api.volume_manager,
+                        volume_scope,
                         &child_volume_ids,
                         &shared_ro_ids,
                     )

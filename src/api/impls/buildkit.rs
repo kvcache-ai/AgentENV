@@ -7,17 +7,18 @@ use std::{
 };
 
 use agentenv_domain::{
-    BuildErrorReason, BuildJobRecord, BuildJobTransition, BuildStatus, BuildTarget, Scope,
+    BuildErrorReason, BuildJobRecord, BuildJobTransition, BuildStatus, BuildTarget, Scope, TeamId,
     DEFAULT_TEAM_ID,
 };
-use agentenv_http_server::models;
+use agentenv_http_server::{apis::ApiKeyAuthHeader, models};
 use anyhow::{ensure, Context, Result};
 use axum::{
     extract::{
         ws::{Message, WebSocket, WebSocketUpgrade},
         Path, State,
     },
-    response::Response as AxumResponse,
+    http::{HeaderMap, StatusCode},
+    response::{IntoResponse, Response as AxumResponse},
     routing::get,
     Router,
 };
@@ -42,15 +43,15 @@ use crate::{
         buildkit::{build_image_name, BuildkitContent, BuildkitHistory, BUILDKIT_PORT},
         ResolvedBlockImage,
     },
+    metadata::MetaError,
     orchestrator::{
         CreateSandboxRequest, ProxyLookupResult, SandboxLaunchSource, SandboxTimeoutAction,
     },
-    repository::RepositoryError,
     sandbox::{normalize_mount_path, Executor, ExtraDrive, ProcessOpts, SandboxNetworkPolicy},
     snapshot::{CommandContext, SnapshotHandle, SnapshotId, SnapshotRecord},
     template::{
         logs::{BuildLogSession, BuildLogger, BuildLogs},
-        TemplateBuildError, TemplateBuildSpec,
+        TemplateBuildSpec,
     },
     types::{ImageName, ImageTag, SandboxId},
     volume::{VolumeError, VolumeMode, VolumeRecord, VolumeStatus},
@@ -58,14 +59,21 @@ use crate::{
 
 pub(super) const MAX_TUNNEL_CONNECTIONS: u32 = 8;
 const BUILD_CACHE_VOLUME: &str = "aenv-buildkit-cache";
-/// Deterministic volume ID distinguishing the system BuildKit cache volume from
-/// any user-created volume (whose IDs are always `vol_<uuidv7>`).
+/// Prefix of the deterministic volume ID that distinguishes a team's BuildKit
+/// cache volume from any user-created volume (whose IDs are always
+/// `vol_<uuidv7>`).
 const BUILD_CACHE_VOLUME_ID: &str = "vol_aenv_buildkit_cache";
 const BUILDER_READY: &str =
     "command -v buildkitd && command -v buildctl && mkdir -p /var/lib/buildkit /run/aenv-buildkit";
 
 pub(super) fn work_cache_name(id: &SnapshotId) -> String {
     format!("aenv-buildkit-work-{id}")
+}
+
+/// ID of the cache volume that the builds of `team` start from and publish
+/// to. Teams never share a build cache.
+fn build_cache_volume_id(team: TeamId) -> String {
+    format!("{BUILD_CACHE_VOLUME_ID}_{team}")
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -93,19 +101,21 @@ impl SessionState {
 #[derive(Clone)]
 pub(super) struct BuildSession {
     pub(super) kind: BuildKind,
+    pub(super) team: TeamId,
     pub(super) state: watch::Sender<SessionState>,
     pub(super) cleanup: Arc<Mutex<()>>,
     pub(super) connections: Arc<RwLock<()>>,
 }
 
 impl BuildSession {
-    pub(super) fn new(kind: BuildKind) -> Self {
+    pub(super) fn new(kind: BuildKind, team: TeamId) -> Self {
         let initial = match kind {
             BuildKind::Steps => SessionState::Running,
             BuildKind::Buildkit => SessionState::Starting,
         };
         Self {
             kind,
+            team,
             state: watch::channel(initial).0,
             cleanup: Arc::new(Mutex::new(())),
             connections: Arc::new(RwLock::with_max_readers((), MAX_TUNNEL_CONNECTIONS)),
@@ -170,6 +180,7 @@ impl BuildState {
         &self,
         id: SnapshotId,
         kind: BuildKind,
+        team: TeamId,
     ) -> Result<BuildSession, ApiError> {
         let mut entries = self.entries.lock().unwrap();
         if entries.contains_key(&id) {
@@ -193,7 +204,7 @@ impl BuildState {
                 ));
             }
         }
-        let session = BuildSession::new(kind);
+        let session = BuildSession::new(kind, team);
         entries.insert(id, session.clone());
         Ok(session)
     }
@@ -238,12 +249,11 @@ impl BuildState {
             .collect()
     }
 
-    pub(super) fn blocks_delete(&self, id: &SnapshotId) -> bool {
-        self.entries
-            .lock()
-            .unwrap()
-            .get(id)
-            .is_some_and(|session| !matches!(*session.state.borrow(), SessionState::Finished(None)))
+    pub(super) fn blocks_delete(&self, team: TeamId, id: &SnapshotId) -> bool {
+        self.get(id).is_some_and(|session| {
+            let finished = matches!(*session.state.borrow(), SessionState::Finished(None));
+            session.team == team && !finished
+        })
     }
 
     pub(super) fn project_status(
@@ -281,11 +291,19 @@ pub(crate) fn router<I: AsRef<ApiImpl> + Clone + Send + Sync + 'static>(state: I
 async fn connect_builder_tunnel<I: AsRef<ApiImpl>>(
     State(state): State<I>,
     Path((template_id, build_id)): Path<(String, String)>,
+    headers: HeaderMap,
     ws: WebSocketUpgrade,
 ) -> AxumResponse {
+    let Some(claims) = state
+        .as_ref()
+        .extract_claims_from_header(&headers, "X-API-Key")
+        .await
+    else {
+        return StatusCode::UNAUTHORIZED.into_response();
+    };
     match state
         .as_ref()
-        .open_builder_tunnel(&template_id, &build_id)
+        .open_builder_tunnel(claims.team.id, &template_id, &build_id)
         .await
     {
         Ok((stream, session_state, connection)) => ws
@@ -352,6 +370,7 @@ impl ApiImpl {
 
     async fn open_builder_tunnel(
         &self,
+        team: TeamId,
         template_id: &str,
         build_id: &str,
     ) -> Result<
@@ -371,7 +390,7 @@ impl ApiImpl {
         let session = self
             .builds
             .get(&id)
-            .filter(|s| s.kind == BuildKind::Buildkit)
+            .filter(|s| s.kind == BuildKind::Buildkit && s.team == team)
             .ok_or_else(|| ApiError::not_found("active template build not found"))?;
         let SessionState::Ready(address) = *session.state.borrow() else {
             return Err(ApiError::conflict("builder is not ready"));
@@ -399,7 +418,17 @@ impl ApiImpl {
             || ApiError::not_found("template build not found"),
             || ApiError::not_found("template build not found"),
         )?;
-        let session = self.builds.reserve(id.clone(), BuildKind::Buildkit)?;
+        if ConfigManager::global_config().template_build.cache_size_mb
+            > self.volume_manager.limits().max_size_mb
+        {
+            return Err(ApiError::bad_request(
+                "template_build.cache_size_mb exceeds volume.max_size_mb",
+            ));
+        }
+        self.build_lookup_id(scope, &id).await?;
+        let session = self
+            .builds
+            .reserve(id.clone(), BuildKind::Buildkit, scope.team())?;
         let api = self.clone();
         let body = body.clone();
         let (sender, receiver) = oneshot::channel();
@@ -429,13 +458,6 @@ impl ApiImpl {
         request: models::TemplateBuilderRequest,
         session: BuildSession,
     ) -> Result<String, ApiError> {
-        if ConfigManager::global_config().template_build.cache_size_mb
-            > self.volume_manager.limits().max_size_mb
-        {
-            return Err(ApiError::bad_request(
-                "template_build.cache_size_mb exceeds volume.max_size_mb",
-            ));
-        }
         let job = match self.build_lookup_id(scope, &id).await? {
             BuildLookup::ReadyTemplate(_) => {
                 return Err(ApiError::conflict("build has already started"));
@@ -499,7 +521,11 @@ impl ApiImpl {
             || ApiError::not_found("template build not found"),
             || ApiError::not_found("active template build not found"),
         )?;
-        match self.builds.get(&id) {
+        match self
+            .builds
+            .get(&id)
+            .filter(|session| session.team == scope.team())
+        {
             Some(session) if session.kind != BuildKind::Buildkit => {
                 Err(ApiError::not_found("active template build not found"))
             }
@@ -530,7 +556,7 @@ impl ApiImpl {
                         && !node_id.is_empty()
                         && job.owner_node_id.as_deref() == Some(node_id)
                     {
-                        self.recover_interrupted_build(&id).await.map_err(|err| {
+                        self.recover_interrupted_build(&job).await.map_err(|err| {
                             ApiError::internal(format!("builder cleanup failed: {err:#}"))
                         })?;
                     }
@@ -550,6 +576,7 @@ impl ApiImpl {
     ) {
         let id = build_id.to_string();
         let work_cache = work_cache_name(&build_id);
+        let owner = job.team_id;
         let deadline = Instant::now() + Duration::from_secs(request.timeout.unwrap_or(3600).into());
         let logs = self
             .builds
@@ -561,6 +588,7 @@ impl ApiImpl {
         let work = async {
             let (address, digest) = Box::pin(self.wait_for_buildkit_solve(
                 &build_id,
+                owner,
                 &request,
                 &session,
                 &work_cache,
@@ -571,18 +599,27 @@ impl ApiImpl {
             let resolved = Box::pin(self.import_build_image(address, &digest)).await?;
             let _connections =
                 tokio::time::timeout(Duration::from_secs(10), session.connections.write()).await;
-            let cache_ready = Box::pin(self.release_builder(&id, &work_cache)).await?;
+            let cache_ready = Box::pin(self.release_builder(owner, &id, &work_cache)).await?;
             if cache_ready {
-                if let Err(error) = Box::pin(self.publish_build_cache(&id, &work_cache)).await {
-                    warn!(build_id = %id, error = %format_args!("{error:#}"), "cache publication failed; shared build cache not updated");
+                if let Err(error) =
+                    Box::pin(self.publish_build_cache(owner, &id, &work_cache)).await
+                {
+                    warn!(build_id = %id, error = %format_args!("{error:#}"), "cache publication failed; team build cache not updated");
                 }
             }
-            if let Err(error) = self.cleanup_build_cache(&work_cache).await {
+            if let Err(error) = self.cleanup_build_cache(owner, &work_cache).await {
                 warn!(build_id = %id, %error, "work cache cleanup failed; will retry");
             }
             match job.target {
                 BuildTarget::Image { name, tags } => {
-                    Box::pin(self.publish_built_image(&build_id, &name, &tags, &resolved)).await?;
+                    Box::pin(self.publish_built_image(
+                        job.team_id,
+                        &build_id,
+                        &name,
+                        &tags,
+                        &resolved,
+                    ))
+                    .await?;
                 }
                 BuildTarget::Template { alias, resources } => {
                     let context = resolved.base_context;
@@ -678,8 +715,11 @@ impl ApiImpl {
         let id_str = id.to_string();
         let work_cache = work_cache_name(id);
         if session.kind == BuildKind::Buildkit {
-            self.release_builder(&id_str, &work_cache).await?;
-            self.cleanup_build_cache(&work_cache).await?;
+            // The session knows the build's team, so the builder stops even
+            // while the build job cannot be read.
+            self.release_builder(session.team, &id_str, &work_cache)
+                .await?;
+            self.cleanup_build_cache(session.team, &work_cache).await?;
         }
         if let Some(reason) = reason {
             self.meta()
@@ -694,14 +734,16 @@ impl ApiImpl {
         Ok(())
     }
 
-    async fn recover_interrupted_build(&self, id: &SnapshotId) -> Result<()> {
+    async fn recover_interrupted_build(&self, job: &BuildJobRecord) -> Result<()> {
+        let id = &job.build_id;
+        let owner = job.team_id;
         let id_str = id.to_string();
         let work_cache = work_cache_name(id);
-        self.release_builder(&id_str, &work_cache).await?;
-        self.cleanup_build_cache(&work_cache).await?;
+        self.release_builder(owner, &id_str, &work_cache).await?;
+        self.cleanup_build_cache(owner, &work_cache).await?;
         let transition = if self
             .snapshot_manager
-            .get_metadata(Scope::DEFAULT_TEAM, &id_str)
+            .get_metadata(Scope::of_owner(owner), &id_str)
             .await?
             .is_some_and(|e| e.source_kind == crate::snapshot::SnapshotSourceKind::Template)
         {
@@ -738,7 +780,7 @@ impl ApiImpl {
             if self.builds.contains(&job.build_id) {
                 continue;
             }
-            if let Err(error) = self.recover_interrupted_build(&job.build_id).await {
+            if let Err(error) = self.recover_interrupted_build(&job).await {
                 warn!(
                     build_id = %job.build_id,
                     error = %format_args!("{error:#}"),
@@ -779,6 +821,7 @@ impl ApiImpl {
 
     async fn publish_built_image(
         &self,
+        owner: TeamId,
         build_id: &SnapshotId,
         name: &str,
         tags: &[String],
@@ -791,7 +834,7 @@ impl ApiImpl {
             .collect::<Result<Vec<_>, _>>()?;
         let digest = self
             .image_resolver
-            .publish_image_with_tags(resolved, &image_tags)
+            .publish_image_with_tags(owner, resolved, &image_tags)
             .await?;
         self.meta()
             .update_build_job(
@@ -820,9 +863,11 @@ impl ApiImpl {
         .context("image import deadline exceeded")?
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn wait_for_buildkit_solve(
         &self,
         build_id: &SnapshotId,
+        owner: TeamId,
         request: &models::TemplateBuilderRequest,
         session: &BuildSession,
         work_cache: &str,
@@ -839,7 +884,7 @@ impl ApiImpl {
             let work_cache = work_cache.to_owned();
             let (address, executor) = tokio::spawn(async move {
                 let _cleanup = cleanup;
-                Box::pin(api.prepare_builder(&id, timeout, &work_cache, snapshot)).await
+                Box::pin(api.prepare_builder(owner, &id, timeout, &work_cache, snapshot)).await
             })
             .await??;
             worker_command(&executor, START_BUILDKIT, 90).await?;
@@ -866,22 +911,14 @@ impl ApiImpl {
 
     pub(super) async fn builder_template(&self) -> Result<SnapshotRecord<Arc<SnapshotHandle>>> {
         let alias = builder_template_alias()?;
-        if let Some(snapshot) = self
-            .snapshot_manager
-            .load_runnable_distributed(Scope::DEFAULT_TEAM, &alias)
-            .await?
-        {
+        if let Some(snapshot) = self.snapshot_manager.load_runnable_internal(&alias).await? {
             info!(snapshot_id = %snapshot.id, "reusing prepared Dockerfile builder template");
             return Ok(snapshot);
         }
         let api = self.clone();
         tokio::spawn(async move {
             let _init = api.builds.builder_init.lock().await;
-            if let Some(snapshot) = api
-                .snapshot_manager
-                .load_runnable_distributed(Scope::DEFAULT_TEAM, &alias)
-                .await?
-            {
+            if let Some(snapshot) = api.snapshot_manager.load_runnable_internal(&alias).await? {
                 info!(snapshot_id = %snapshot.id, "reusing prepared Dockerfile builder template");
                 return Ok(snapshot);
             }
@@ -898,34 +935,42 @@ impl ApiImpl {
         info!("preparing Dockerfile builder template for the first build");
         let resolved = self
             .image_resolver
-            .resolve_unpublished(&builder.builder_image)
+            .resolve_unpublished(DEFAULT_TEAM_ID, &builder.builder_image)
             .await?;
         let context = CommandContext::from_env_and_workdir(
             resolved.base_context.env_vars,
             Some("/".to_owned()),
         )
         .with_user(Some("root".to_owned()));
+        // The builder is published without an alias and then marked internal
+        // under its alias, so a team's template never stands in for it.
         let spec = TemplateBuildSpec::new()
-            .alias(alias)
             .resources(builder.builder_cpu_count, builder.builder_memory_mb)
             .with_startup_shell("/bin/sh")
             .with_resolved_root_image(resolved.overlaybd_config_path, resolved.raw_config)
             .with_base_context(context)
             .ready_cmd(BUILDER_READY);
-        if let Err(error) = self
+        let built = self
             .template_builder
             .build_and_publish(self.snapshot_manager.as_ref(), DEFAULT_TEAM_ID, spec)
+            .await?;
+        match self
+            .meta()
+            .set_snapshot_internal(DEFAULT_TEAM_ID, built.id.clone(), alias.to_owned())
             .await
         {
-            if !matches!(
-                error,
-                TemplateBuildError::Repository(RepositoryError::AliasConflict { .. })
-            ) {
-                return Err(error.into());
+            Ok(true) => {}
+            Ok(false) => anyhow::bail!("prepared builder template is missing"),
+            // Another node marked its builder first: drop this one and use that.
+            Err(MetaError::AliasConflict { .. }) => {
+                self.snapshot_manager
+                    .delete_id(Scope::DEFAULT_TEAM, built.id.clone())
+                    .await?;
             }
+            Err(error) => return Err(error.into()),
         }
         self.snapshot_manager
-            .load_runnable_distributed(Scope::DEFAULT_TEAM, alias)
+            .load_runnable_internal(alias)
             .await?
             .context("prepared builder template is missing")
     }
@@ -955,12 +1000,13 @@ impl ApiImpl {
 
     async fn prepare_builder(
         &self,
+        owner: TeamId,
         id: &str,
         timeout_secs: Option<u32>,
         work_cache_name: &str,
         snapshot: SnapshotRecord<Arc<SnapshotHandle>>,
     ) -> Result<(SocketAddr, Executor)> {
-        let volume = self.fork_build_cache(id, work_cache_name).await?;
+        let volume = self.fork_build_cache(owner, id, work_cache_name).await?;
         let mount_path = normalize_mount_path(PathBuf::from("/var/lib/buildkit"))?;
         let normalized_path = mount_path.to_string_lossy().into_owned();
         let drive: ExtraDrive = self
@@ -970,8 +1016,9 @@ impl ApiImpl {
         let metadata = Box::pin(self.orchestrator.create_template_builder(
             SandboxId::parse_str(id)?,
             CreateSandboxRequest {
-                // Builders are server-owned and hidden from every team.
-                team_id: DEFAULT_TEAM_ID,
+                // A builder runs as the team that started the build, on that
+                // team's cache, and stays hidden from the sandbox APIs.
+                team_id: owner,
                 source: SandboxLaunchSource::Snapshot(Box::new(snapshot)),
                 extra_drives: vec![drive],
                 extra_drives_in_snapshot: false,
@@ -998,7 +1045,7 @@ impl ApiImpl {
             .context("builder has no route")
     }
 
-    async fn release_builder(&self, id: &str, cache: &str) -> Result<bool> {
+    async fn release_builder(&self, owner: TeamId, id: &str, cache: &str) -> Result<bool> {
         let sandbox_id = SandboxId::parse_str(id)?;
         let mut cache_ready = false;
         let had_sandbox = if let Some(metadata) = self.orchestrator.get_sandbox(&sandbox_id).await?
@@ -1011,7 +1058,7 @@ impl ApiImpl {
                         info!(build_id = %id, elapsed_ms = started.elapsed().as_millis() as u64, "BuildKit daemon stopped");
                     }
                     Err(error) => {
-                        warn!(build_id = %id, %error, "BuildKit shutdown failed; shared build cache will not be updated");
+                        warn!(build_id = %id, %error, "BuildKit shutdown failed; team build cache will not be updated");
                     }
                 }
             }
@@ -1020,7 +1067,7 @@ impl ApiImpl {
         } else {
             false
         };
-        match self.volume_manager.get(cache).await {
+        match self.volume_manager.get(Scope::of_owner(owner), cache).await {
             Ok(volume) => {
                 cache_ready &= volume.status == VolumeStatus::Ready;
                 if volume.reserved_by_sandbox_id.as_deref() == Some(id) {
@@ -1033,17 +1080,31 @@ impl ApiImpl {
         Ok(cache_ready)
     }
 
-    async fn get_system_build_cache(&self) -> Result<Option<VolumeRecord>, VolumeError> {
-        match self.volume_manager.get(BUILD_CACHE_VOLUME_ID).await {
-            Ok(v) if v.id == BUILD_CACHE_VOLUME_ID => Ok(Some(v)),
+    /// The cache volume that the builds of `owner` start from, if one is published.
+    async fn get_team_build_cache(
+        &self,
+        owner: TeamId,
+    ) -> Result<Option<VolumeRecord>, VolumeError> {
+        let cache_id = build_cache_volume_id(owner);
+        match self
+            .volume_manager
+            .get(Scope::of_owner(owner), &cache_id)
+            .await
+        {
+            Ok(v) if v.id == cache_id => Ok(Some(v)),
             Ok(_) | Err(VolumeError::NotFound(_)) => Ok(None),
             Err(error) => Err(error),
         }
     }
 
-    async fn fork_build_cache(&self, id: &str, work_name: &str) -> Result<VolumeRecord> {
+    async fn fork_build_cache(
+        &self,
+        owner: TeamId,
+        id: &str,
+        work_name: &str,
+    ) -> Result<VolumeRecord> {
         let size = ConfigManager::global_config().template_build.cache_size_mb;
-        let source = match self.get_system_build_cache().await {
+        let source = match self.get_team_build_cache(owner).await {
             Ok(Some(seed)) if seed.mode == VolumeMode::ReadOnly && seed.size_mb == size => {
                 Some(seed)
             }
@@ -1061,11 +1122,11 @@ impl ApiImpl {
             let seed_id = seed.id.clone();
             match self
                 .volume_manager
-                .create_reserved(work_name.to_owned(), Some(seed), size, id)
+                .create_reserved(owner, work_name.to_owned(), Some(seed), size, id)
                 .await
             {
                 Ok(volume) => {
-                    info!(build_id = id, seed = %seed_id, cache = %volume.id, "forked shared build cache");
+                    info!(build_id = id, seed = %seed_id, cache = %volume.id, "forked team build cache");
                     return Ok(volume);
                 }
                 Err(error) => {
@@ -1075,48 +1136,50 @@ impl ApiImpl {
         }
         Ok(self
             .volume_manager
-            .create_reserved(work_name.to_owned(), None, size, id)
+            .create_reserved(owner, work_name.to_owned(), None, size, id)
             .await?)
     }
 
-    async fn publish_build_cache(&self, id: &str, cache: &str) -> Result<()> {
-        let work = self.volume_manager.get(cache).await?;
+    async fn publish_build_cache(&self, owner: TeamId, id: &str, cache: &str) -> Result<()> {
+        let scope = Scope::of_owner(owner);
+        let cache_id = build_cache_volume_id(owner);
+        let work = self.volume_manager.get(scope, cache).await?;
         ensure!(
             work.status == VolumeStatus::Ready && work.reserved_by_sandbox_id.is_none(),
             "builder cache did not finish publication"
         );
         let mut cache_name = BUILD_CACHE_VOLUME;
         for _ in 0..3 {
-            if let Some(mut existing) = self.get_system_build_cache().await? {
+            if let Some(mut existing) = self.get_team_build_cache(owner).await? {
                 if existing.mode == VolumeMode::ReadOnly && existing.size_mb == work.size_mb {
                     self.volume_manager
                         .replace_backing_layers(&mut existing, work.backing_layers)
                         .await?;
-                    info!(build_id = id, cache = %existing.id, "published shared build cache");
+                    info!(build_id = id, cache = %existing.id, "published team build cache");
                     return Ok(());
                 }
-                match self.volume_manager.delete(&existing.id).await {
+                match self.volume_manager.delete(scope, &existing.id).await {
                     Ok(()) | Err(VolumeError::NotFound(_)) => {}
                     Err(error) => return Err(error.into()),
                 }
             }
             match self
                 .volume_manager
-                .create_system_readonly_clone(BUILD_CACHE_VOLUME_ID, cache_name.to_owned(), &work)
+                .create_system_readonly_clone(&cache_id, cache_name.to_owned(), &work)
                 .await
             {
                 Ok(seed) => {
-                    info!(build_id = id, cache = %seed.id, "published shared build cache");
+                    info!(build_id = id, cache = %seed.id, "published team build cache");
                     return Ok(());
                 }
                 Err(VolumeError::NameConflict(_))
-                    if self.get_system_build_cache().await?.is_some() =>
+                    if self.get_team_build_cache(owner).await?.is_some() =>
                 {
                     continue;
                 }
-                Err(VolumeError::NameConflict(_)) if cache_name != BUILD_CACHE_VOLUME_ID => {
-                    // Public name is owned by a non-system volume; keep it untouched.
-                    cache_name = BUILD_CACHE_VOLUME_ID;
+                Err(VolumeError::NameConflict(_)) if cache_name != cache_id => {
+                    // The team's own volume holds the cache's name; keep it untouched.
+                    cache_name = &cache_id;
                     continue;
                 }
                 Err(error) => return Err(error.into()),
@@ -1125,8 +1188,9 @@ impl ApiImpl {
         anyhow::bail!("concurrent build cache creation did not converge")
     }
 
-    async fn cleanup_build_cache(&self, cache: &str) -> Result<()> {
-        match self.volume_manager.delete(cache).await {
+    async fn cleanup_build_cache(&self, owner: TeamId, cache: &str) -> Result<()> {
+        let scope = Scope::of_owner(owner);
+        match self.volume_manager.delete(scope, cache).await {
             Ok(()) | Err(VolumeError::NotFound(_)) => Ok(()),
             Err(error) => Err(error.into()),
         }
@@ -1329,20 +1393,25 @@ mod tests {
         let limit = ConfigManager::global_config()
             .template_build
             .max_concurrent_builds;
+        let team = DEFAULT_TEAM_ID;
         let first = SnapshotId::generate();
-        let session = state.reserve(first.clone(), BuildKind::Buildkit).unwrap();
-        assert!(state.reserve(first.clone(), BuildKind::Buildkit).is_err());
+        let session = state
+            .reserve(first.clone(), BuildKind::Buildkit, team)
+            .unwrap();
+        assert!(state
+            .reserve(first.clone(), BuildKind::Buildkit, team)
+            .is_err());
         // Steps builds do not count against `max_concurrent_builds`.
         state
-            .reserve(SnapshotId::generate(), BuildKind::Steps)
+            .reserve(SnapshotId::generate(), BuildKind::Steps, team)
             .unwrap();
         for _ in 1..limit {
             state
-                .reserve(SnapshotId::generate(), BuildKind::Buildkit)
+                .reserve(SnapshotId::generate(), BuildKind::Buildkit, team)
                 .unwrap();
         }
         assert!(matches!(
-            state.reserve(SnapshotId::generate(), BuildKind::Buildkit),
+            state.reserve(SnapshotId::generate(), BuildKind::Buildkit, team),
             Err(ApiError::TooManyRequests(_))
         ));
 
@@ -1357,7 +1426,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn only_failed_image_builds_wait_for_buildctl_to_receive_the_error() {
-        let session = BuildSession::new(BuildKind::Buildkit);
+        let session = BuildSession::new(BuildKind::Buildkit, DEFAULT_TEAM_ID);
         let _tunnel = session.connections.clone().read_owned().await;
         for (image_only, failed, waits) in [
             (true, true, true),

@@ -957,6 +957,7 @@ async fn volume_metadata_and_oss_layer_gc_follow_shared_rules() -> Result<()> {
     )?;
     let uploaded = volumes
         .create(
+            agentenv::types::DEFAULT_TEAM_ID,
             "gc-vol".to_owned(),
             VolumeMode::Exclusive,
             None,
@@ -974,7 +975,9 @@ async fn volume_metadata_and_oss_layer_gc_follow_shared_rules() -> Result<()> {
             .object_exists(&prefixed_key(prefix, &format!("managed-layers/{digest}")))
             .await?
     );
-    volumes.delete(&uploaded.id).await?;
+    volumes
+        .delete(agentenv::types::Scope::DEFAULT_TEAM, &uploaded.id)
+        .await?;
     let report = server.collect_garbage(64).await?;
     assert_eq!(report.deleted_layers, 1);
     assert!(
