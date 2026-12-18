@@ -1,6 +1,8 @@
 use std::{sync::Arc, time::Duration};
 
-use agentenv_domain::{BuildErrorReason, BuildJobTransition, BuildStatus, BuildTarget};
+use agentenv_domain::{
+    BuildErrorReason, BuildJobTransition, BuildStatus, BuildTarget, Scope, ADMIN_TEAM_ID,
+};
 use anyhow::{Context, Result};
 use axum::body::{to_bytes, Body};
 use http::{Method, Request, StatusCode};
@@ -136,6 +138,7 @@ async fn create_work_volume(api: &ApiImpl, build_id: &SnapshotId) -> Result<Stri
         .create_volume(
             VolumeRecord {
                 id: id.clone(),
+                team_id: ADMIN_TEAM_ID,
                 name: work_cache_name(build_id),
                 mode: VolumeMode::Exclusive,
                 size_mb: 1024,
@@ -153,7 +156,9 @@ async fn create_work_volume(api: &ApiImpl, build_id: &SnapshotId) -> Result<Stri
 
 async fn create_job(api: &ApiImpl, target: BuildTarget) -> Result<SnapshotId> {
     let id = SnapshotId::generate();
-    api.meta().create_build_job(id.clone(), target).await?;
+    api.meta()
+        .create_build_job(ADMIN_TEAM_ID, id.clone(), target)
+        .await?;
     Ok(id)
 }
 
@@ -326,7 +331,11 @@ async fn image_and_template_build_creation_alias_resolution_and_tombstone() -> R
         .0,
         StatusCode::NOT_FOUND
     );
-    assert!(api.meta().get_snapshot(id3.to_string()).await?.is_none());
+    assert!(api
+        .meta()
+        .get_snapshot(Scope::System, id3.to_string())
+        .await?
+        .is_none());
     Ok(())
 }
 
@@ -443,7 +452,11 @@ async fn builder_allocation_guards_and_concurrency_cap() -> Result<()> {
         StatusCode::CONFLICT
     );
     assert_eq!(
-        api.meta().get_build_job(waiting_tpl).await?.unwrap().status,
+        api.meta()
+            .get_build_job(Scope::System, waiting_tpl)
+            .await?
+            .unwrap()
+            .status,
         BuildStatus::Waiting
     );
     Ok(())
@@ -540,7 +553,12 @@ async fn build_status_projection_active_delete_protection_and_route_disambiguati
         )
         .await?;
     api.meta()
-        .put_image_tag(ImageTag::parse("web:v1")?, digest.clone(), None)
+        .put_image_tag(
+            ADMIN_TEAM_ID,
+            ImageTag::parse("web:v1")?,
+            digest.clone(),
+            None,
+        )
         .await?;
     let img_id = create_job(
         &api,
@@ -681,13 +699,21 @@ async fn supervision_cleanup_retries_and_sql_restart_recovery() -> Result<()> {
         panic!("injected worker panic");
     })
     .await;
-    let panic_job = api.meta().get_build_job(panic_id.clone()).await?.unwrap();
+    let panic_job = api
+        .meta()
+        .get_build_job(Scope::System, panic_id.clone())
+        .await?
+        .unwrap();
     assert_eq!(panic_job.status, BuildStatus::Error);
     assert_eq!(
         panic_job.error_reason.unwrap().message,
         "build worker panicked"
     );
-    assert!(api.meta().get_volume(panic_vol).await?.is_none());
+    assert!(api
+        .meta()
+        .get_volume(Scope::System, panic_vol)
+        .await?
+        .is_none());
     assert!(api.orchestrator.list_sandbox_ids().await?.is_empty());
     assert_eq!(
         read_build_logs(api.snapshot_manager.repository().as_ref(), &panic_id)
@@ -709,12 +735,13 @@ async fn supervision_cleanup_retries_and_sql_restart_recovery() -> Result<()> {
     let rpc1 = tokio::spawn(transport::serve_tcp(
         listener1,
         server1.clone(),
+        "metadata-test-token",
         async move {
             let _ = stop_rx1.await;
             Ok(())
         },
     ));
-    let tcp_meta = transport::connect(&addr.to_string()).await?;
+    let tcp_meta = transport::connect(&addr.to_string(), "metadata-test-token").await?;
     let (_, resolver) =
         crate::snapshot::mock::test_posix_storage(root.path(), root.path().join("retry-local"))?;
     api.snapshot_manager = Arc::new(
@@ -776,6 +803,7 @@ async fn supervision_cleanup_retries_and_sql_restart_recovery() -> Result<()> {
     let rpc2 = tokio::spawn(transport::serve_tcp(
         listener2,
         server2.clone(),
+        "metadata-test-token",
         async move {
             let _ = stop_rx2.await;
             Ok(())
@@ -784,10 +812,14 @@ async fn supervision_cleanup_retries_and_sql_restart_recovery() -> Result<()> {
 
     api.recover_builds().await?;
     assert!(!api.builds.contains(&retry_id));
-    assert!(api.meta().get_volume(retry_vol).await?.is_none());
+    assert!(api
+        .meta()
+        .get_volume(Scope::System, retry_vol)
+        .await?
+        .is_none());
     assert_eq!(
         api.meta()
-            .get_build_job(retry_id)
+            .get_build_job(Scope::System, retry_id)
             .await?
             .unwrap()
             .error_reason
@@ -846,24 +878,36 @@ async fn supervision_cleanup_retries_and_sql_restart_recovery() -> Result<()> {
     api.recover_builds().await?;
 
     for id in [&interrupted_bk, &interrupted_steps] {
-        let job = api.meta().get_build_job(id.clone()).await?.unwrap();
+        let job = api
+            .meta()
+            .get_build_job(Scope::System, id.clone())
+            .await?
+            .unwrap();
         assert_eq!(job.status, BuildStatus::Error);
         assert_eq!(
             job.error_reason.unwrap().message,
             "build interrupted by server restart"
         );
     }
-    assert!(api.meta().get_volume(interrupted_vol).await?.is_none());
+    assert!(api
+        .meta()
+        .get_volume(Scope::System, interrupted_vol)
+        .await?
+        .is_none());
     assert_eq!(
         api.meta()
-            .get_build_job(remote_running)
+            .get_build_job(Scope::System, remote_running)
             .await?
             .unwrap()
             .status,
         BuildStatus::Building
     );
     assert_eq!(
-        api.meta().get_build_job(live_id).await?.unwrap().status,
+        api.meta()
+            .get_build_job(Scope::System, live_id)
+            .await?
+            .unwrap()
+            .status,
         BuildStatus::Building
     );
     let _ = stop_tx2.send(());

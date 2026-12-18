@@ -1,7 +1,7 @@
 //! Durable snapshot storage over the SQL metadata directory (`MetaClient`),
 //! immutable artifact [`Repository`], and optional source-registry export.
 
-use agentenv_domain::{SnapshotListFilter, SnapshotPlacement};
+use agentenv_domain::{Scope, SnapshotListFilter, SnapshotPlacement, ADMIN_TEAM_ID};
 use agentenv_metadata::{MetaClient, MetaError, SnapshotEntry};
 use futures::{stream, StreamExt, TryStreamExt};
 use tracing::{debug, info, warn};
@@ -116,7 +116,7 @@ async fn prepare_distributed(
 ) -> RepositoryResult<()> {
     if promoting.is_none() {
         if let Some(entry) = meta
-            .get_snapshot(id.to_string())
+            .get_snapshot(Scope::System, id.to_string())
             .await
             .map_err(map_meta_error)?
             .filter(|entry| &entry.id == id)
@@ -136,11 +136,14 @@ async fn prepare_distributed(
     let alias_unchanged = promoting.is_some_and(|entry| entry.alias.as_ref() == alias);
     if let Some(alias) = alias.filter(|_| !alias_unchanged) {
         if let Some(entry) = meta
-            .list_snapshots(SnapshotListFilter {
-                alias: Some(alias.to_string()),
-                limit: Some(1),
-                ..SnapshotListFilter::default()
-            })
+            .list_snapshots(
+                Scope::Team(ADMIN_TEAM_ID),
+                SnapshotListFilter {
+                    alias: Some(alias.to_string()),
+                    limit: Some(1),
+                    ..SnapshotListFilter::default()
+                },
+            )
             .await
             .map_err(map_meta_error)?
             .into_iter()
@@ -169,7 +172,7 @@ pub(crate) async fn commit_local(
         .validate()
         .map_err(|reason| RepositoryError::InvalidRequest { reason })?;
     let entry = meta
-        .register_snapshot(record.clone(), Vec::new())
+        .register_snapshot(ADMIN_TEAM_ID, record.clone(), Vec::new())
         .await
         .map_err(map_meta_error)?;
     entry
@@ -201,13 +204,14 @@ async fn commit_distributed(
             async move {
                 if promoting {
                     let id = record.id.clone();
-                    meta.promote_snapshot(record, restored)
+                    meta.promote_snapshot(Scope::System, record, restored)
                         .await?
                         .ok_or_else(|| MetaError::Unavailable {
                             reason: format!("snapshot '{id}' is not found for promotion"),
                         })
                 } else {
-                    meta.register_snapshot(record, restored).await
+                    meta.register_snapshot(ADMIN_TEAM_ID, record, restored)
+                        .await
                 }
             }
         },
@@ -234,7 +238,7 @@ pub(crate) async fn get_snapshot_metadata(
     reference: &str,
 ) -> RepositoryResult<Option<SnapshotEntry>> {
     Ok(meta
-        .get_snapshot(reference.to_string())
+        .get_snapshot(Scope::Team(ADMIN_TEAM_ID), reference.to_string())
         .await
         .map_err(map_meta_error)?
         .filter(SnapshotEntry::is_visible))
@@ -244,7 +248,9 @@ pub(crate) async fn list_snapshot_metadata(
     meta: &MetaClient,
     filter: SnapshotListFilter,
 ) -> RepositoryResult<Vec<SnapshotEntry>> {
-    meta.list_snapshots(filter).await.map_err(map_meta_error)
+    meta.list_snapshots(Scope::Team(ADMIN_TEAM_ID), filter)
+        .await
+        .map_err(map_meta_error)
 }
 
 pub(crate) async fn assemble_records(
@@ -424,7 +430,7 @@ async fn can_rollback_distributed(
         return false;
     }
     matches!(
-        meta.get_snapshot(id.to_string()).await,
+        meta.get_snapshot(Scope::System, id.to_string()).await,
         Ok(entry)
             if !matches!(
                 entry.as_ref().and_then(|entry| entry.placement),
@@ -744,17 +750,22 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let server_addr = listener.local_addr()?;
         let (stop, stopped) = tokio::sync::oneshot::channel();
-        let serving = tokio::spawn(transport::serve_tcp(listener, server.clone(), async move {
-            let _ = stopped.await;
-            Ok(())
-        }));
+        let serving = tokio::spawn(transport::serve_tcp(
+            listener,
+            server.clone(),
+            "metadata-test-token",
+            async move {
+                let _ = stopped.await;
+                Ok(())
+            },
+        ));
 
         let drop_promote = Arc::new(AtomicBool::new(false));
         let proxy_addr = spawn_drop_response_proxy(server_addr, Arc::clone(&drop_promote)).await;
         let tcp_node_a = node_manager(
             root.path(),
             "node-a",
-            transport::connect(&proxy_addr.to_string()).await?,
+            transport::connect(&proxy_addr.to_string(), "metadata-test-token").await?,
         );
 
         let local_id = SnapshotId::generate();
@@ -1015,7 +1026,7 @@ mod tests {
         );
         write_content(repo.as_ref(), &first_record).await?;
         let first = commit_distributed(&meta, repo.as_ref(), first_record, &[], false).await?;
-        meta.retire_snapshot(first.id).await.unwrap();
+        meta.retire_snapshot(Scope::System, first.id).await.unwrap();
         assert_eq!(meta.collect_garbage(64).await?.deleted_layers, 1);
         assert!(!repo.has_blob(&key).await?);
 

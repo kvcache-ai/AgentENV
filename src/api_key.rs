@@ -53,6 +53,12 @@ impl ApiKey {
         candidate.len() == self.0.len() && bool::from(candidate.ct_eq(self.0.as_bytes()))
     }
 
+    /// The raw key, for authenticating to services that share it (such as the
+    /// metadata service). Never log it.
+    pub fn expose(&self) -> &str {
+        &self.0
+    }
+
     fn resolve_from(
         explicit: Option<&OsStr>,
         external_path: &Path,

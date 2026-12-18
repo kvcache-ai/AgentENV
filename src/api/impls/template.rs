@@ -1,6 +1,6 @@
 use agentenv_domain::{
-    BuildErrorReason, BuildJobRecord, BuildJobTransition, BuildStatus, BuildTarget,
-    SnapshotSourceKind,
+    BuildErrorReason, BuildJobRecord, BuildJobTransition, BuildStatus, BuildTarget, Scope,
+    SnapshotSourceKind, ADMIN_TEAM_ID,
 };
 use agentenv_http_server::{apis::templates::*, models, types::Nullable};
 use async_trait::async_trait;
@@ -172,7 +172,11 @@ fn v2_start_build_error(err: ApiError) -> V2TemplatesTemplateIdBuildsBuildIdPost
 impl ApiImpl {
     pub(super) async fn build_lookup_id(&self, id: &SnapshotId) -> Result<BuildLookup, ApiError> {
         let id_str = id.to_string();
-        if let Some(job) = self.meta().get_build_job(id.clone()).await? {
+        if let Some(job) = self
+            .meta()
+            .get_build_job(Scope::Team(ADMIN_TEAM_ID), id.clone())
+            .await?
+        {
             if job.status == BuildStatus::Building {
                 if let Some(entry) = self
                     .snapshot_manager
@@ -406,7 +410,7 @@ impl ApiImpl {
         let build_id = SnapshotId::generate();
         let job = self
             .meta()
-            .create_build_job(build_id.clone(), target)
+            .create_build_job(ADMIN_TEAM_ID, build_id.clone(), target)
             .await
             .map_err(ApiError::from_meta_create)?;
         if let BuildTarget::Image { name, tags } = &job.target {
@@ -439,7 +443,11 @@ impl ApiImpl {
         let (sender, receiver) = oneshot::channel();
         tokio::spawn(async move {
             let result: Result<(), ApiError> = async {
-                let (alias, resources) = match api.meta().get_build_job(id.clone()).await? {
+                let (alias, resources) = match api
+                    .meta()
+                    .get_build_job(Scope::Team(ADMIN_TEAM_ID), id.clone())
+                    .await?
+                {
                     Some(BuildJobRecord {
                         target: BuildTarget::Template { alias, resources },
                         ..
@@ -1026,7 +1034,12 @@ impl Templates<()> for ApiImpl {
         } else {
             let mut found_job = None;
             if let Ok(id) = SnapshotId::parse(&path_params.template_id) {
-                match self.meta().get_build_job(id).await.map_err(ApiError::from) {
+                match self
+                    .meta()
+                    .get_build_job(Scope::Team(ADMIN_TEAM_ID), id)
+                    .await
+                    .map_err(ApiError::from)
+                {
                     Ok(Some(job)) if matches!(job.target, BuildTarget::Template { .. }) => {
                         found_job = Some(job);
                     }

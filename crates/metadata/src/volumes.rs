@@ -1,20 +1,20 @@
 //! Persistent volume records and lease management.
 
 use agentenv_domain::{
-    is_valid_volume_component, LayerRef, ResourceKind, VolumeLeaseOp, VolumeMode, VolumeRecord,
-    VolumeStatus,
+    is_valid_volume_component, LayerRef, ResourceKind, Scope, VolumeLeaseOp, VolumeMode,
+    VolumeRecord, VolumeStatus,
 };
 
 use crate::db::{is_unique_violation, DbRow, DbTx, MetaSqlExt, Sql};
 use crate::layers::{attach_layers, collect_disk_relations, release_owner_heads, sync_owner_heads};
 use crate::{MetaError, MetaResult, MetaServer};
 
-const COLS: &str =
-    "volume_id, name, mode, size_mb, status, backing_layers_json, reserved_by, ro_mounts_json";
+const COLS: &str = "volume_id, name, mode, size_mb, status, backing_layers_json, reserved_by, ro_mounts_json, team_id";
 
 fn decode_volume(row: DbRow) -> MetaResult<VolumeRecord> {
     Ok(VolumeRecord {
         id: row.get(0)?,
+        team_id: row.team_id(8)?,
         name: row.get(1)?,
         mode: VolumeMode::parse(&row.get::<String>(2)?)
             .map_err(|e| MetaError::backend("decode volume mode", e))?,
@@ -39,40 +39,46 @@ fn require_component(value: &str, kind: &str) -> MetaResult<()> {
     Ok(())
 }
 
-async fn lock_volume_by_ref(
-    tx: &mut DbTx<'_>,
-    reference: &str,
-    context: &str,
-) -> MetaResult<Option<VolumeRecord>> {
-    tx.fetch_optional(
-        Sql::new(format!(
+/// Selects the volume `reference` names in `scope`: an ID in any scope, or a
+/// name within a team. Volume names are only unique within a team.
+fn volume_by_ref_sql(scope: Scope, reference: &str) -> Sql {
+    match scope {
+        Scope::System => {
+            Sql::new(format!("SELECT {COLS} FROM volumes WHERE volume_id = $1")).bind(reference)
+        }
+        Scope::Team(team) => Sql::new(format!(
             "SELECT {COLS} FROM volumes
-             WHERE volume_id = $1 OR name = $1
+             WHERE team_id = $2 AND (volume_id = $1 OR name = $1)
              ORDER BY CASE WHEN volume_id = $1 THEN 0 ELSE 1 END
              LIMIT 1"
         ))
-        .for_update()
-        .bind(reference),
-    )
-    .await
-    .meta_err(context)?
-    .map(decode_volume)
-    .transpose()
+        .bind(reference)
+        .bind(team),
+    }
+}
+
+async fn lock_volume_by_ref(
+    tx: &mut DbTx<'_>,
+    scope: Scope,
+    reference: &str,
+    context: &str,
+) -> MetaResult<Option<VolumeRecord>> {
+    tx.fetch_optional(volume_by_ref_sql(scope, reference).for_update())
+        .await
+        .meta_err(context)?
+        .map(decode_volume)
+        .transpose()
 }
 
 impl MetaServer {
-    pub async fn get_volume(&self, reference: &str) -> MetaResult<Option<VolumeRecord>> {
+    pub async fn get_volume(
+        &self,
+        scope: Scope,
+        reference: &str,
+    ) -> MetaResult<Option<VolumeRecord>> {
         require_component(reference, "reference")?;
         self.database
-            .fetch_optional(
-                Sql::new(format!(
-                    "SELECT {COLS} FROM volumes
-                     WHERE volume_id = $1 OR name = $1
-                     ORDER BY CASE WHEN volume_id = $1 THEN 0 ELSE 1 END
-                     LIMIT 1"
-                ))
-                .bind(reference),
-            )
+            .fetch_optional(volume_by_ref_sql(scope, reference))
             .await
             .meta_err("get volume")?
             .map(decode_volume)
@@ -81,6 +87,7 @@ impl MetaServer {
 
     pub async fn list_volumes(
         &self,
+        scope: Scope,
         after_volume_id: Option<&str>,
         limit: u32,
     ) -> MetaResult<(Vec<VolumeRecord>, Option<String>)> {
@@ -92,9 +99,12 @@ impl MetaServer {
         if let Some(after) = after_volume_id {
             require_component(after, "id")?;
         }
-        let mut q = Sql::new(format!("SELECT {COLS} FROM volumes"));
+        let mut q = Sql::new(format!("SELECT {COLS} FROM volumes WHERE TRUE"));
+        if let Scope::Team(team) = scope {
+            q.push(" AND team_id = ").push_bind(team);
+        }
         if let Some(after) = after_volume_id {
-            q.push(" WHERE volume_id > ").push_bind(after);
+            q.push(" AND volume_id > ").push_bind(after);
         }
         q.push(" ORDER BY volume_id ASC LIMIT ")
             .push_bind(i64::from(limit).saturating_add(1));
@@ -111,6 +121,7 @@ impl MetaServer {
         Ok((records, next_volume_id))
     }
 
+    /// Creates a volume owned by `record.team_id`. A clone source must belong to the same team.
     pub async fn create_volume(
         &self,
         mut record: VolumeRecord,
@@ -147,10 +158,11 @@ impl MetaServer {
                 let Some(row) = tx
                     .fetch_optional(
                         Sql::new(
-                            "SELECT status, backing_layers_json, reserved_by FROM volumes WHERE volume_id = $1",
+                            "SELECT status, backing_layers_json, reserved_by FROM volumes WHERE volume_id = $1 AND team_id = $2",
                         )
                         .for_share()
-                        .bind(source_id),
+                        .bind(source_id)
+                        .bind(record.team_id),
                     )
                     .await
                     .meta_err("lock source volume for clone")?
@@ -185,8 +197,8 @@ impl MetaServer {
             let inserted = tx
                 .execute(
                     Sql::new(
-                        "INSERT INTO volumes (volume_id, name, mode, size_mb, status, backing_layers_json, reserved_by, ro_mounts_json)
-                         VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+                        "INSERT INTO volumes (volume_id, name, mode, size_mb, status, backing_layers_json, reserved_by, ro_mounts_json, team_id)
+                         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
                     )
                     .bind(&record.id)
                     .bind(&record.name)
@@ -195,7 +207,8 @@ impl MetaServer {
                     .bind(record.status.as_str())
                     .bind(&backing_layers_json)
                     .bind(record.reserved_by_sandbox_id.as_deref())
-                    .bind(&ro_mounts_json),
+                    .bind(&ro_mounts_json)
+                    .bind(record.team_id),
                 )
                 .await;
             if let Err(error) = inserted {
@@ -250,13 +263,15 @@ impl MetaServer {
         loop {
             let mut tx = self.database.begin("begin volume update").await?;
             let Some(existing) =
-                lock_volume_by_ref(&mut tx, &record.id, "lock volume for update").await?
+                lock_volume_by_ref(&mut tx, Scope::System, &record.id, "lock volume for update")
+                    .await?
             else {
                 return Err(MetaError::VolumeNotFound {
                     lookup: record.id.clone(),
                 });
             };
-            if existing.name != record.name
+            if existing.team_id != record.team_id
+                || existing.name != record.name
                 || existing.mode != record.mode
                 || existing.size_mb != record.size_mb
             {
@@ -306,11 +321,11 @@ impl MetaServer {
         }
     }
 
-    pub async fn delete_volume(&self, reference: &str) -> MetaResult<Option<String>> {
+    pub async fn delete_volume(&self, scope: Scope, reference: &str) -> MetaResult<Option<String>> {
         require_component(reference, "reference")?;
         let mut tx = self.database.begin("begin volume deletion").await?;
         let Some(existing) =
-            lock_volume_by_ref(&mut tx, reference, "lock volume for deletion").await?
+            lock_volume_by_ref(&mut tx, scope, reference, "lock volume for deletion").await?
         else {
             return Ok(None);
         };
@@ -333,6 +348,7 @@ impl MetaServer {
 
     pub async fn update_volume_lease(
         &self,
+        scope: Scope,
         reference: &str,
         op: VolumeLeaseOp,
     ) -> MetaResult<Option<VolumeRecord>> {
@@ -344,7 +360,7 @@ impl MetaServer {
         }
         let mut tx = self.database.begin("begin volume lease update").await?;
         let Some(mut vol) =
-            lock_volume_by_ref(&mut tx, reference, "lock volume for lease update").await?
+            lock_volume_by_ref(&mut tx, scope, reference, "lock volume for lease update").await?
         else {
             return match op {
                 VolumeLeaseOp::Acquire { .. } => Err(MetaError::VolumeNotFound {

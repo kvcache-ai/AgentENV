@@ -304,7 +304,7 @@ mod tests {
                 &Method::POST,
                 &Host::from(http::uri::Authority::from_static("localhost")),
                 &CookieJar::new(),
-                &super::super::Claims,
+                &super::super::Claims::admin(),
                 &body,
             )
             .await
@@ -342,7 +342,7 @@ mod tests {
                 &Method::POST,
                 &Host::from(http::uri::Authority::from_static("localhost")),
                 &CookieJar::new(),
-                &super::super::Claims,
+                &super::super::Claims::admin(),
                 &body,
             )
             .await
