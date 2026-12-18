@@ -39,6 +39,13 @@ spec:
               containerPort: 9090
             - name: metrics
               containerPort: 9101
+          startupProbe:
+            httpGet:
+              path: /livez
+              port: 9101
+            periodSeconds: 5
+            timeoutSeconds: 2
+            failureThreshold: 60
           readinessProbe:
             exec:
               command:

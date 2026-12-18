@@ -85,6 +85,18 @@ func main() {
 		leadership.GateInterceptor(),
 	}
 	g := grpc.NewServer(grpc.ChainUnaryInterceptor(interceptors...))
+	hs := health.NewServer()
+	hs.SetServingStatus("", grpc_health_v1.HealthCheckResponse_SERVING)
+	hs.SetServingStatus(schedulerv1.Scheduler_ServiceDesc.ServiceName, grpc_health_v1.HealthCheckResponse_SERVING)
+	leadership.RegisterHealth(hs)
+	grpc_health_v1.RegisterHealthServer(g, hs)
+
+	// Kubernetes discovery freshness also gates HTTP /livez, the liveness probe
+	// in the Kubernetes manifests. Other discovery modes keep the process-only
+	// check.
+	var discoveryLive atomic.Bool
+	discoveryLive.Store(true)
+
 	var registry *scheduler.AtomicNodeRegistry
 	var svc *scheduler.Service
 	// Election on kubernetes discovery must not start before the first
@@ -106,7 +118,20 @@ func main() {
 		registry = scheduler.NewAtomicNodeRegistry(nil, cfg.Scheduler.ReportTTL)
 		switch strings.ToLower(strings.TrimSpace(cfg.Scheduler.Discovery.Mode)) {
 		case "kubernetes":
-			go runKubernetesDiscoveryWithRetry(sigCtx, logger, cfg.Scheduler.Discovery.Kubernetes, cfg.Scheduler.AffinityLabelKeys, registry, discoveryReady)
+			markDiscoveryStarting(hs, &discoveryLive, leadership)
+			discoveryHealth := newDiscoveryHealthCallback(hs, &discoveryLive)
+			go runKubernetesDiscoveryWithRetry(
+				sigCtx,
+				logger,
+				cfg.Scheduler.Discovery.Kubernetes,
+				cfg.Scheduler.AffinityLabelKeys,
+				registry,
+				discoveryReady,
+				func(serving bool) {
+					discoveryHealth(serving)
+					leadership.SetDiscoveryReady(serving)
+				},
+			)
 		default:
 			nodes := make([]scheduler.Node, 0, len(cfg.Scheduler.Nodes))
 			labels := make(map[string]map[string]string)
@@ -141,12 +166,6 @@ func main() {
 		schedulerv1.RegisterSchedulerServer(g, svc)
 	}
 
-	hs := health.NewServer()
-	hs.SetServingStatus("", grpc_health_v1.HealthCheckResponse_SERVING)
-	hs.SetServingStatus(schedulerv1.Scheduler_ServiceDesc.ServiceName, grpc_health_v1.HealthCheckResponse_SERVING)
-	leadership.RegisterHealth(hs)
-	grpc_health_v1.RegisterHealthServer(g, hs)
-
 	serveRPC := make(chan struct{})
 	var serveOnce sync.Once
 	startServing := func() {
@@ -171,7 +190,7 @@ func main() {
 
 	metricsServer := &http.Server{
 		Addr:              cfg.Scheduler.MetricsListenAddr,
-		Handler:           newMetricsHandler(sigCtx),
+		Handler:           newMetricsHandler(sigCtx, discoveryLive.Load),
 		ReadHeaderTimeout: config.DefaultHTTPReadHeaderTimeout,
 		IdleTimeout:       config.DefaultHTTPIdleTimeout,
 	}
@@ -298,17 +317,34 @@ func main() {
 	}
 }
 
-func newMetricsHandler(ctx context.Context) http.Handler {
+func newMetricsHandler(ctx context.Context, discoveryLive func() bool) http.Handler {
 	mux := http.NewServeMux()
 	mux.Handle("/", promhttp.Handler())
 	mux.HandleFunc("GET /livez", func(w http.ResponseWriter, _ *http.Request) {
-		if ctx.Err() != nil {
+		if ctx.Err() != nil || !discoveryLive() {
 			w.WriteHeader(http.StatusServiceUnavailable)
 			return
 		}
 		w.WriteHeader(http.StatusOK)
 	})
 	return mux
+}
+
+func markDiscoveryStarting(hs *health.Server, discoveryLive *atomic.Bool, leadership scheduler.Leadership) {
+	discoveryLive.Store(false)
+	hs.SetServingStatus("", grpc_health_v1.HealthCheckResponse_NOT_SERVING)
+	leadership.SetDiscoveryReady(false)
+}
+
+func newDiscoveryHealthCallback(hs *health.Server, discoveryLive *atomic.Bool) func(bool) {
+	return func(serving bool) {
+		discoveryLive.Store(serving)
+		status := grpc_health_v1.HealthCheckResponse_NOT_SERVING
+		if serving {
+			status = grpc_health_v1.HealthCheckResponse_SERVING
+		}
+		hs.SetServingStatus("", status)
+	}
 }
 
 func createBindingStore(logger *zap.Logger, cfg config.Config) (scheduler.BindingStore, func()) {
@@ -348,6 +384,7 @@ func runKubernetesDiscoveryWithRetry(
 	affinityLabelKeys []string,
 	registry *scheduler.AtomicNodeRegistry,
 	ready chan<- struct{},
+	healthCallback func(bool),
 ) {
 	const (
 		initialBackoff = 1 * time.Second
@@ -363,6 +400,9 @@ func runKubernetesDiscoveryWithRetry(
 		}
 
 		attempt++
+		if healthCallback != nil {
+			healthCallback(false)
+		}
 		discovery, err := scheduler.NewKubernetesDiscovery(logger, cfg, affinityLabelKeys, registry, ready)
 		if err != nil {
 			if errors.Is(err, rest.ErrNotInCluster) {
@@ -385,6 +425,7 @@ func runKubernetesDiscoveryWithRetry(
 			continue
 		}
 
+		discovery.SetHealthCallback(healthCallback)
 		err = discovery.Run(ctx)
 		if err == nil || errors.Is(err, context.Canceled) {
 			return

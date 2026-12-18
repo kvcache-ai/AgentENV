@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -58,6 +59,9 @@ type Leadership interface {
 	Run(ctx context.Context, svc *Service, registry NodeRegistry, onServe, onStop func()) error
 	// MarkNotServing flips leader readiness off; no-op when disabled.
 	MarkNotServing()
+	// SetDiscoveryReady records Kubernetes discovery freshness and clears or
+	// restores leader readiness accordingly. No-op when election is disabled.
+	SetDiscoveryReady(bool)
 	// ReleaseAfterDrain shortens this replica's lease after gRPC has drained.
 	// Implementations without a lease are no-ops.
 	ReleaseAfterDrain(ctx context.Context) error
@@ -83,6 +87,7 @@ func (nonLeadership) RecoveryPending(string) bool             { return false }
 func (nonLeadership) ServiceOption() ServiceOption            { return func(*Service) {} }
 func (nonLeadership) RegisterHealth(*health.Server)           {}
 func (nonLeadership) MarkNotServing()                         {}
+func (nonLeadership) SetDiscoveryReady(bool)                  {}
 func (nonLeadership) ReleaseAfterDrain(context.Context) error { return nil }
 func (nonLeadership) GateInterceptor() grpc.UnaryServerInterceptor {
 	return func(ctx context.Context, req any, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
@@ -187,10 +192,12 @@ var LeaderHealthService = schedulerv1.Scheduler_ServiceDesc.ServiceName + "/lead
 //	NewLeadershipManager → ServiceOption / GateInterceptor → (build Service)
 //	→ RegisterHealth → Run(svc, registry, …)
 type leadershipManager struct {
-	logger *zap.Logger
-	cfg    config.SchedulerConfig
-	state  atomic.Pointer[leadershipSnapshot]
-	health *health.Server
+	logger         *zap.Logger
+	cfg            config.SchedulerConfig
+	state          atomic.Pointer[leadershipSnapshot]
+	healthMu       sync.Mutex
+	health         *health.Server
+	discoveryReady atomic.Bool
 	// Populated with the immutable elector before Run starts its event loop.
 	elector atomic.Value
 	runDone chan struct{}
@@ -209,6 +216,7 @@ func newLeadershipManager(logger *zap.Logger, cfg config.SchedulerConfig) *leade
 		runDone: make(chan struct{}),
 	}
 	l.state.Store(newLeadershipSnapshot(cfg.ReportTTL))
+	l.discoveryReady.Store(true)
 	logger.Info("scheduler leader election enabled",
 		zap.String("lease", cfg.LeaderElection.LeaseNamespace+"/"+cfg.LeaderElection.LeaseName),
 	)
@@ -291,9 +299,29 @@ func (l *leadershipManager) isServingLeader() bool {
 // MarkNotServing flips the leader readiness service off; called on
 // leadership loss (before process shutdown) and during graceful shutdown.
 func (l *leadershipManager) MarkNotServing() {
-	if l.health != nil {
-		l.health.SetServingStatus(LeaderHealthService, grpc_health_v1.HealthCheckResponse_NOT_SERVING)
+	if l.health == nil {
+		return
 	}
+	l.healthMu.Lock()
+	defer l.healthMu.Unlock()
+	l.health.SetServingStatus(LeaderHealthService, grpc_health_v1.HealthCheckResponse_NOT_SERVING)
+}
+
+// SetDiscoveryReady records the latest Kubernetes discovery freshness. The
+// leader is ready only while it holds the lease and discovery is fresh, so a
+// stalled informer cannot keep a lease-holding replica in the Service endpoints.
+func (l *leadershipManager) SetDiscoveryReady(ready bool) {
+	l.discoveryReady.Store(ready)
+	if l.health == nil {
+		return
+	}
+	l.healthMu.Lock()
+	defer l.healthMu.Unlock()
+	status := grpc_health_v1.HealthCheckResponse_NOT_SERVING
+	if ready && l.state.Load().IsLeader() {
+		status = grpc_health_v1.HealthCheckResponse_SERVING
+	}
+	l.health.SetServingStatus(LeaderHealthService, status)
 }
 
 // releaseLeaderLease follows client-go's release shape: an empty holder and a
@@ -398,7 +426,13 @@ func (l *leadershipManager) onStartedLeading(ctx context.Context, svc *Service, 
 	snap := acquiredLeadershipSnapshot(l.cfg.ReportTTL, time.Now(), known...)
 	l.state.Store(snap)
 	if l.health != nil {
-		l.health.SetServingStatus(LeaderHealthService, grpc_health_v1.HealthCheckResponse_SERVING)
+		l.healthMu.Lock()
+		status := grpc_health_v1.HealthCheckResponse_NOT_SERVING
+		if l.discoveryReady.Load() {
+			status = grpc_health_v1.HealthCheckResponse_SERVING
+		}
+		l.health.SetServingStatus(LeaderHealthService, status)
+		l.healthMu.Unlock()
 	}
 	ingestor := func(req *schedulerv1.HeartbeatRequest, fetchedAt, now time.Time) error {
 		// Freshness is enforced atomically inside the registry by
