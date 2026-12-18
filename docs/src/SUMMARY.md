@@ -38,6 +38,7 @@
   - [Application Ingress Authentication](./concepts/authentication/application-ingress.md)
   - [Secure Sandbox Authentication](./concepts/authentication/secure-sandbox.md)
   - [Sandbox Access-Token Seed](./concepts/authentication/access-token-seed.md)
+- [Teams](./concepts/teams.md)
 - [Sandboxes](./concepts/sandboxes/index.md)
   - [Starting a Sandbox](./concepts/sandboxes/starting.md)
   - [Working with Sandboxes](./concepts/sandboxes/working.md)
