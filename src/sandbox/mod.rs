@@ -4,9 +4,11 @@ mod config;
 pub(crate) mod custom_extension;
 mod envd;
 mod extra_drive;
+mod factory;
 mod firecracker;
 mod guest_metadata;
 mod guest_volumes;
+mod lingcore;
 pub(crate) mod logs;
 mod memory_snapshot;
 mod metrics;
@@ -30,7 +32,7 @@ pub(crate) use custom_extension::{
 pub use crate::types::RuntimeArtifactSet;
 use crate::types::{ImageConfigs, SandboxId};
 
-pub use crate::snapshot::{SnapshotRuntimeManifest, FIRECRACKER_BACKEND};
+pub use crate::snapshot::{SnapshotRuntimeManifest, FIRECRACKER_BACKEND, LINGCORE_BACKEND};
 pub use crate::types::{
     normalize_mount_path, normalize_mount_path_for_drive, validate_drive_id, validate_mount_path,
     validate_sub_path, ExtraDrive, ExtraDriveKind,
@@ -44,12 +46,22 @@ pub use backend::{
 };
 pub use config::SandboxCommonConfig;
 pub use envd::EnvdApi;
+pub(crate) use factory::probe_vmm_version_for;
+pub use factory::{
+    configured_backend_factory, configured_vmm_version, ConfiguredSandboxFactory,
+    SandboxBackendKind,
+};
+pub(crate) use firecracker::filter_extra_boot_args;
 pub use firecracker::{
     FirecrackerCommonConfig, FirecrackerPausedState, FirecrackerPool, FirecrackerRuntimePolicy,
     FirecrackerSandbox, FirecrackerSandboxConfig, FirecrackerSandboxFactory,
     FirecrackerSnapshotConfig,
 };
 pub use guest_metadata::GuestMetadata;
+pub use lingcore::{
+    LingcoreCommonConfig, LingcorePausedState, LingcoreSandbox, LingcoreSandboxConfig,
+    LingcoreSandboxFactory, LingcoreSnapshotConfig,
+};
 pub use logs::SandboxLogEntry;
 pub use metrics::SandboxMetric;
 pub(crate) use network::{prepare_runtime as prepare_network_runtime, NetworkManager};
@@ -58,12 +70,15 @@ pub use network::{
     ALL_INTERNET_TRAFFIC_CIDR,
 };
 pub use process::{Executor, ProcessHandle, ProcessOpts, ProcessOutput};
+pub(crate) use runtime_versions::probe_guest_versions;
 pub use runtime_versions::probe_runtime_versions;
 pub(crate) use tools_image::resolve_tools_image;
 pub use ublk::{OverlaybdConfig, UblkDaemonConfig, UblkDeviceManager};
 
 #[derive(Clone, Debug)]
 pub struct FreshSandboxBuildSpec {
+    /// VMM backend requested for this fresh sandbox.
+    pub backend: SandboxBackendKind,
     pub layers: Option<crate::layer::LayerChain>,
     pub image_config_path: PathBuf,
     pub context: crate::snapshot::CommandContext,

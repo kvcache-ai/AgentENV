@@ -190,6 +190,14 @@ components:
         - running
         - paused
 
+    SandboxBackend:
+      type: string
+      description: VMM backend used to run a fresh cold-started sandbox.
+      default: firecracker
+      enum:
+        - firecracker
+        - lingcore
+
     OrderDirection:
       type: string
       description: Sort direction
@@ -818,6 +826,8 @@ components:
             configured shared repository.
             Cold starts may pull and convert OCI layers on a cache miss and can
             take tens of seconds.
+        backend:
+          $ref: "#/components/schemas/SandboxBackend"
         timeout:
           type: integer
           format: int32

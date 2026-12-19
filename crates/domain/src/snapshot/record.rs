@@ -155,6 +155,9 @@ impl SnapshotSource {
 /// Default VMM backend name for snapshots.
 pub const FIRECRACKER_BACKEND: &str = "firecracker";
 
+/// lingcore VMM backend name for snapshots.
+pub const LINGCORE_BACKEND: &str = "lingcore";
+
 fn default_backend() -> String {
     FIRECRACKER_BACKEND.to_string()
 }
@@ -172,6 +175,10 @@ pub struct SnapshotManifest {
     pub volume_drive_slots: usize,
     #[serde(default)]
     pub physical_extra_drive_count: usize,
+    /// Whether the guest booted with a balloon device (`lingcore`). `None` for
+    /// snapshots taken before this was recorded or by backends without one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub balloon: Option<bool>,
     pub rootfs_layers: Vec<LayerRef>,
     pub attached_drives: Vec<CommittedAttachedDrive>,
     pub memory_layers: Vec<ManagedLayerRef>,
@@ -189,6 +196,7 @@ impl Default for SnapshotManifest {
             rootfs_virtual_size: 0,
             volume_drive_slots: 0,
             physical_extra_drive_count: 0,
+            balloon: None,
             rootfs_layers: Vec::new(),
             attached_drives: Vec::new(),
             memory_layers: Vec::new(),

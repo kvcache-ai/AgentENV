@@ -20,6 +20,38 @@ impl Default for SandboxResources {
 /// Opaque JSON object passed to custom extension hooks.
 pub type CustomExtensionParams = serde_json::Map<String, serde_json::Value>;
 
+/// VMM implementation which runs fresh sandboxes and captures their state.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SandboxBackendKind {
+    #[default]
+    Firecracker,
+    Lingcore,
+}
+
+impl std::fmt::Display for SandboxBackendKind {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(match self {
+            Self::Firecracker => "firecracker",
+            Self::Lingcore => "lingcore",
+        })
+    }
+}
+
+impl std::str::FromStr for SandboxBackendKind {
+    type Err = String;
+
+    fn from_str(raw: &str) -> std::result::Result<Self, Self::Err> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "firecracker" => Ok(Self::Firecracker),
+            "lingcore" => Ok(Self::Lingcore),
+            other => Err(format!(
+                "unsupported sandbox backend {other:?}; expected \"firecracker\" or \"lingcore\""
+            )),
+        }
+    }
+}
+
 /// Node-wide virtualization backend and snapshot compatibility domain.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]

@@ -50,7 +50,7 @@ pub(crate) fn canonicalized_runtime_owned_roots() -> &'static [PathBuf] {
         .as_slice()
 }
 
-pub(super) fn runtime_owned_roots_for_live_config(
+pub(crate) fn runtime_owned_roots_for_live_config(
     roots: &[PathBuf],
     image_config_path: &Path,
 ) -> Vec<PathBuf> {
@@ -92,12 +92,12 @@ async fn link_or_copy_runtime_layer(source: &Path, destination: &Path) -> Result
         .with_context(|| description)
 }
 
-pub(super) use crate::layer::write_image_config;
+pub(crate) use crate::layer::write_image_config;
 
 /// Record the size of a freshly sealed upper layer produced by a snapshot,
 /// labeled by layer kind and whether capture compacted the runtime-owned
 /// lowers. Best-effort: an unreadable layer file is only logged.
-pub(super) async fn record_sealed_upper_size(
+pub(crate) async fn record_sealed_upper_size(
     kind: &'static str,
     layer_path: &Path,
     compacted: bool,
@@ -207,7 +207,7 @@ pub(super) async fn rewrite_lowers_with_runtime_roots(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) async fn rewrite_lowers_with_prefix(
+pub(crate) async fn rewrite_lowers_with_prefix(
     chain: &LayerChain,
     overlaybd_global_config_path: &Path,
     output_dir: &Path,

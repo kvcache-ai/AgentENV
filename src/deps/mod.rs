@@ -99,7 +99,12 @@ pub async fn ensure(config: &AppConfig, deps_path: &Path) -> Result<()> {
 
     std::fs::create_dir_all(deps_path)?;
 
+    // Firecracker snapshots may still be scheduled here for recovery even when
+    // callers cold-start sandboxes with lingcore.
     ensure_firecracker(config, manifest, &arch).await?;
+    if config.lingcore.binary_path.is_some() {
+        ensure_lingcore(config)?;
+    }
     ensure_kernel(config, manifest, &arch).await?;
 
     // regctl is a runtime dependency for all registry access, not just tools
@@ -117,6 +122,19 @@ pub async fn ensure(config: &AppConfig, deps_path: &Path) -> Result<()> {
 
     info!(path = %deps_path.display(), "dependencies ready");
     Ok(())
+}
+
+fn ensure_lingcore(config: &AppConfig) -> Result<()> {
+    if let Some(path) = config.lingcore.binary_path.as_deref() {
+        return validate_explicit_file("lingcore.binary_path", path, true);
+    }
+    let binary = config.resolved_lingcore_binary_path();
+    validate_explicit_file("lingcore binary", &binary, true).with_context(|| {
+        format!(
+            "install lingcore at {} or set [lingcore].binary_path / AENV_LINGCORE_BINARY",
+            binary.display()
+        )
+    })
 }
 
 async fn ensure_firecracker(

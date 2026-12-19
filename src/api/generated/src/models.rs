@@ -3769,6 +3769,11 @@ pub struct NewColdSandbox {
     #[validate(custom(function = "check_xss_string"))]
     pub image: String,
 
+    #[serde(rename = "backend")]
+    #[validate(nested)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub backend: Option<models::SandboxBackend>,
+
     /// Time to live for the sandbox in seconds.
     #[serde(rename = "timeout")]
     #[validate(range(min = 0u32))]
@@ -3865,6 +3870,7 @@ impl NewColdSandbox {
     pub fn new(image: String) -> NewColdSandbox {
         NewColdSandbox {
             image,
+            backend: None,
             timeout: Some(15),
             auto_pause: Some(true),
             auto_resume: None,
@@ -3893,6 +3899,7 @@ impl std::fmt::Display for NewColdSandbox {
         let params: Vec<Option<String>> = vec![
             Some("image".to_string()),
             Some(self.image.to_string()),
+            // Skipping backend in query parameter serialization
             self.timeout
                 .as_ref()
                 .map(|timeout| ["timeout".to_string(), timeout.to_string()].join(",")),
@@ -3968,6 +3975,7 @@ impl std::str::FromStr for NewColdSandbox {
         #[allow(dead_code)]
         struct IntermediateRep {
             pub image: Vec<String>,
+            pub backend: Vec<models::SandboxBackend>,
             pub timeout: Vec<u32>,
             pub auto_pause: Vec<bool>,
             pub auto_resume: Vec<models::SandboxAutoResumeConfig>,
@@ -4009,6 +4017,11 @@ impl std::str::FromStr for NewColdSandbox {
                     #[allow(clippy::redundant_clone)]
                     "image" => intermediate_rep.image.push(
                         <String as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
+                    ),
+                    #[allow(clippy::redundant_clone)]
+                    "backend" => intermediate_rep.backend.push(
+                        <models::SandboxBackend as std::str::FromStr>::from_str(val)
+                            .map_err(|x| x.to_string())?,
                     ),
                     #[allow(clippy::redundant_clone)]
                     "timeout" => intermediate_rep.timeout.push(
@@ -4105,6 +4118,7 @@ impl std::str::FromStr for NewColdSandbox {
                 .into_iter()
                 .next()
                 .ok_or_else(|| "image missing in NewColdSandbox".to_string())?,
+            backend: intermediate_rep.backend.into_iter().next(),
             timeout: intermediate_rep.timeout.into_iter().next(),
             auto_pause: intermediate_rep.auto_pause.into_iter().next(),
             auto_resume: intermediate_rep.auto_resume.into_iter().next(),
@@ -7080,6 +7094,50 @@ impl std::ops::Deref for SandboxAutoResumeEnabled {
 impl std::ops::DerefMut for SandboxAutoResumeEnabled {
     fn deref_mut(&mut self) -> &mut bool {
         &mut self.0
+    }
+}
+
+/// VMM backend used to run a fresh cold-started sandbox.
+/// Enumeration of values.
+/// Since this enum's variants do not hold data, we can easily define them as `#[repr(C)]`
+/// which helps with FFI.
+#[allow(non_camel_case_types, clippy::large_enum_variant)]
+#[repr(C)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
+#[cfg_attr(feature = "conversion", derive(frunk_enum_derive::LabelledGenericEnum))]
+pub enum SandboxBackend {
+    #[serde(rename = "firecracker")]
+    Firecracker,
+    #[serde(rename = "lingcore")]
+    Lingcore,
+}
+
+impl validator::Validate for SandboxBackend {
+    fn validate(&self) -> std::result::Result<(), validator::ValidationErrors> {
+        std::result::Result::Ok(())
+    }
+}
+
+impl std::fmt::Display for SandboxBackend {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match *self {
+            SandboxBackend::Firecracker => write!(f, "firecracker"),
+            SandboxBackend::Lingcore => write!(f, "lingcore"),
+        }
+    }
+}
+
+impl std::str::FromStr for SandboxBackend {
+    type Err = String;
+
+    fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
+        match s {
+            "firecracker" => std::result::Result::Ok(SandboxBackend::Firecracker),
+            "lingcore" => std::result::Result::Ok(SandboxBackend::Lingcore),
+            _ => std::result::Result::Err(format!(r#"Value not valid: {s}"#)),
+        }
     }
 }
 
