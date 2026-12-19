@@ -1518,10 +1518,6 @@ pub struct ConfigManager {
 static GLOBAL_CONFIG_MANAGER: OnceLock<ConfigManager> = OnceLock::new();
 
 impl ConfigManager {
-    pub fn try_global() -> Option<&'static Self> {
-        GLOBAL_CONFIG_MANAGER.get()
-    }
-
     pub fn global() -> &'static Self {
         if let Some(manager) = GLOBAL_CONFIG_MANAGER.get() {
             return manager;

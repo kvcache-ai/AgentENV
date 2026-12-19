@@ -94,9 +94,9 @@ publish_pulled_images = true
 # registry.
 publish_pulled_registries = []
 
-# Seconds one regctl metadata call (manifest, index, referrers) may take
-# before it is killed and retried, and how long a background image copy may
-# go without progress before it is killed and restarted.
+# Per-attempt timeout in seconds for regctl metadata calls. Also limits how
+# long an image copy may go without progress. Referrer lookup falls back
+# to the source image on timeout.
 regctl_timeout_secs = 60
 
 # Seconds one regctl blob transfer (snapshot image export) may take before

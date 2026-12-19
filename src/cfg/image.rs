@@ -53,9 +53,8 @@ pub struct ImageResolverConfig {
     /// An empty list allows every registry.
     #[config(default = [])]
     pub publish_pulled_registries: Vec<String>,
-    /// Seconds one regctl call for metadata (a manifest, an index, the
-    /// referrers) may take before it is killed and retried, and a background
-    /// image copy may go without progress.
+    /// Timeout in seconds for each regctl metadata attempt and for an image
+    /// copy that stops making progress.
     #[config(default = 60u64)]
     pub regctl_timeout_secs: u64,
     /// Seconds one blob transfer through regctl (an image export) may take.

@@ -8,12 +8,10 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 
-use tokio::io::AsyncWriteExt;
 use tracing::warn;
 
 use crate::image::oci_image::{
-    output_within, regctl_blob_timeout, regctl_command, regctl_retry_delay,
-    regctl_stderr_is_not_found, regctl_timeout, run_regctl_with_timeout,
+    output_within, regctl_command, regctl_retry_delay, regctl_stderr_is_not_found, run_regctl,
 };
 use crate::image::ImageError;
 use crate::repository::{RepositoryError, RepositoryResult};
@@ -29,10 +27,11 @@ pub(crate) struct Regctl {
 
 impl Regctl {
     pub(crate) fn new(binary: impl Into<PathBuf>) -> Self {
+        let defaults = crate::cfg::ImageResolverConfig::default();
         Self {
             binary: binary.into(),
-            metadata_timeout: regctl_timeout(),
-            blob_timeout: regctl_blob_timeout(),
+            metadata_timeout: defaults.regctl_timeout(),
+            blob_timeout: defaults.regctl_blob_timeout(),
         }
     }
 
@@ -46,7 +45,7 @@ impl Regctl {
 
     /// Digest published at `image_ref`, or `None` when the ref does not exist.
     pub(crate) async fn manifest_head(&self, image_ref: &str) -> RepositoryResult<Option<String>> {
-        match run_regctl_with_timeout(
+        match run_regctl(
             &self.binary,
             &["manifest", "head", image_ref],
             None,
@@ -99,7 +98,7 @@ impl Regctl {
             "--format",
             "{{.GetDescriptor.Size}}",
         ];
-        match run_regctl_with_timeout(&self.binary, &args, None, self.metadata_timeout).await {
+        match run_regctl(&self.binary, &args, None, self.metadata_timeout).await {
             Ok(output) => String::from_utf8_lossy(&output.stdout)
                 .trim()
                 .parse::<u64>()
@@ -152,7 +151,7 @@ impl Regctl {
         target: &str,
         digest: &str,
     ) -> RepositoryResult<()> {
-        run_regctl_with_timeout(
+        run_regctl(
             &self.binary,
             &["blob", "copy", source, target, digest],
             None,
@@ -293,15 +292,11 @@ impl Regctl {
         };
         let mut get_stdout = get_child.stdout.take().expect("stdout was piped");
         let mut put_stdin = put_child.stdin.take().expect("stdin was piped");
-        let pump = tokio::spawn(async move {
-            let result = tokio::io::copy(&mut get_stdout, &mut put_stdin).await;
-            let _ = put_stdin.shutdown().await;
-            result
-        });
+        // Keep the copy in this attempt so a timeout also drops both pipe ends.
         let (get_output, put_output, pump) = tokio::join!(
             get_child.wait_with_output(),
             put_child.wait_with_output(),
-            pump
+            async move { tokio::io::copy(&mut get_stdout, &mut put_stdin).await }
         );
         let get_output =
             get_output.map_err(|e| RepositoryError::backend("wait for regctl blob get", e))?;
@@ -314,10 +309,9 @@ impl Regctl {
             .trim()
             .to_string();
         if get_output.status.success() && put_output.status.success() {
-            pump.map_err(|e| RepositoryError::backend("join regctl blob pipe pump", e))?
-                .map_err(|e| {
-                    RepositoryError::backend("stream blob bytes between regctl blob get/put", e)
-                })?;
+            pump.map_err(|e| {
+                RepositoryError::backend("stream blob bytes between regctl blob get/put", e)
+            })?;
             return Ok(Ok(()));
         }
         if !get_output.status.success() && regctl_stderr_is_not_found(&get_stderr) {
@@ -348,7 +342,6 @@ pub(crate) mod fixture {
     //! `{dir}/state`. No registry HTTP server runs.
 
     use std::fs;
-    use std::os::unix::fs::PermissionsExt;
     use std::path::{Path, PathBuf};
 
     use crate::digest;
@@ -371,10 +364,7 @@ esac
 "#;
 
     pub(crate) fn install_fake_regctl(dir: &Path) -> PathBuf {
-        let binary = dir.join("regctl");
-        fs::write(&binary, FAKE_REGCTL_SCRIPT).expect("write fake regctl");
-        fs::set_permissions(&binary, PermissionsExt::from_mode(0o755)).expect("chmod fake regctl");
-        binary
+        crate::image::test_support::write_fake_regctl(dir, FAKE_REGCTL_SCRIPT)
     }
 
     pub(crate) fn external_ref(bytes: &[u8], repo_blob_url: &str) -> LayerRef {
@@ -442,30 +432,28 @@ esac
 mod timeout_tests {
     use std::time::Duration;
 
-    use crate::image::oci_image::tests::{assert_pid_reaped, write_fake_script};
-
     use super::Regctl;
+    use crate::image::test_support::{assert_pid_reaped, write_fake_regctl};
 
     #[tokio::test]
     async fn blob_pipe_kills_children_and_retries_after_timeout() {
         let dir = tempfile::tempdir().unwrap();
-        let count_file = dir.path().join("count");
-        let pid_file = dir.path().join("get_pid");
-        let binary = write_fake_script(
+        let binary = write_fake_regctl(
             dir.path(),
-            &format!(
-                "#!/bin/sh\nif [ \"$1 $2\" = \"blob get\" ]; then\n  c=$(cat {c} 2>/dev/null || echo 0); c=$((c + 1)); echo $c > {c}\n  if [ \"$c\" -eq 1 ]; then echo $$ > {p}; exec sleep 30; fi\n  printf 'streamed-data'; exit 0\nfi\ncat >/dev/null\n",
-                c = count_file.display(),
-                p = pid_file.display(),
-            ),
+            r#"#!/bin/sh
+if [ ! -f "$0.$2" ]; then echo $$ > "$0.$2"; exec sleep 30; fi
+if [ "$2" = get ]; then printf data; else cat > "$0.data"; fi
+"#,
         );
         let mut regctl = Regctl::new(&binary);
         regctl.blob_timeout = Duration::from_millis(250);
-        regctl
-            .blob_pipe("src.example.com/repo", "dst.example.com/repo", "sha256:abc")
-            .await
-            .expect("second pipe attempt should succeed after timeout");
-        assert_eq!(std::fs::read_to_string(&count_file).unwrap().trim(), "2");
-        assert_pid_reaped(&pid_file);
+        regctl.blob_pipe("src", "dst", "sha256:abc").await.unwrap();
+        assert_eq!(
+            std::fs::read(binary.with_extension("data")).unwrap(),
+            b"data"
+        );
+        for side in ["get", "put"] {
+            assert_pid_reaped(&binary.with_extension(side)).await;
+        }
     }
 }

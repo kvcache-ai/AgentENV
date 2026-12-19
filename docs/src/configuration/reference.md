@@ -121,8 +121,8 @@ User-visible rootfs images are selected at the template API layer.
 | `try_referrers_overlaybd_prefixes` | array of strings | `[]` | Image reference prefixes for which AgentENV tries OCI Referrers API via `regctl` for an overlaybd-native artifact before converting a standard OCI image locally. Prefixes are matched with simple `starts_with`; include the trailing slash yourself, for example `registry.example.com/` or `registry.example.com/team/`. Requires `regctl` on `PATH`; lookup failures fall back to the source image. |
 | `publish_pulled_images` | boolean | `true` | Publish pulled standard OCI images to the shared repository in the background, as `aenv/<host>/<path>:<tag>`. See [Published copies of pulled images](../concepts/sandboxes/starting.md#published-copies-of-pulled-images). |
 | `publish_pulled_registries` | array of strings | `[]` | Registry hosts whose pulled images `publish_pulled_images` publishes. An empty list allows every registry. `aenv pull --image` publishes regardless of both keys. |
-| `regctl_timeout_secs` | integer | `60` | Seconds one `regctl` metadata call (manifest, index, referrers) may take before it is killed and retried within the retry budget; also how long a background image copy may go without writing anything before it is killed and restarted |
-| `regctl_blob_timeout_secs` | integer | `1800` | Seconds one `regctl` blob transfer of an image export may take before it is killed and retried |
+| `regctl_timeout_secs` | integer | `60` | Per-attempt timeout in seconds for `regctl` metadata calls and maximum time without progress for an image copy. A timed-out `artifact list` falls back to the source image without retrying. |
+| `regctl_blob_timeout_secs` | integer | `1800` | Per-attempt timeout in seconds for `regctl` blob transfers during snapshot image export. |
 
 ### How the three registry settings interact
 
