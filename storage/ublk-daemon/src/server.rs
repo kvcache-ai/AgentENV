@@ -504,6 +504,9 @@ impl UblkDaemonServer {
         // atomic, so a concurrent handle_delete and stop_all_devices on the same
         // device ID will race on `devices.remove()`, and only one will get the
         // device while the other silently skips it. No data corruption is possible.
+        // A release handler waiting in clear_page_cache_async() is between the
+        // active maps and the idle pool, so stop_all_devices does not drain it;
+        // process exit closes its /dev/ublkcN handle, as in detach_all_devices.
         loop {
             tokio::select! {
                 accept = listener.accept() => {
@@ -3088,16 +3091,19 @@ mod tests {
 
         let active = Arc::new(AtomicUsize::new(0));
         let peak = Arc::new(AtomicUsize::new(0));
+        let completed = Arc::new(AtomicUsize::new(0));
         let mut tasks = JoinSet::new();
         for _ in 0..(PAGE_CACHE_FLUSH_CONCURRENCY * 3) {
             let active = Arc::clone(&active);
             let peak = Arc::clone(&peak);
+            let completed = Arc::clone(&completed);
             tasks.spawn(async move {
                 clear_page_cache_with(PathBuf::from("/dev/null"), move |_| {
                     let current = active.fetch_add(1, Ordering::SeqCst) + 1;
                     peak.fetch_max(current, Ordering::SeqCst);
                     std::thread::sleep(Duration::from_millis(20));
                     active.fetch_sub(1, Ordering::SeqCst);
+                    completed.fetch_add(1, Ordering::SeqCst);
                 })
                 .await;
             });
@@ -3107,5 +3113,9 @@ mod tests {
         }
         assert!(peak.load(Ordering::SeqCst) <= PAGE_CACHE_FLUSH_CONCURRENCY);
         assert!(peak.load(Ordering::SeqCst) >= 1);
+        assert_eq!(
+            completed.load(Ordering::SeqCst),
+            PAGE_CACHE_FLUSH_CONCURRENCY * 3
+        );
     }
 }
