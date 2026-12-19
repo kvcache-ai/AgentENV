@@ -61,7 +61,7 @@ impl SnapshotImageService {
             meta,
             repository,
             pins,
-            regctl: Regctl::new(config.resolved_regctl_binary()),
+            regctl: Regctl::from_config(config),
         })
     }
 

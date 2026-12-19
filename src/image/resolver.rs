@@ -1,5 +1,6 @@
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::{anyhow, bail, Context, Result};
 use serde::Deserialize;
@@ -65,6 +66,7 @@ pub struct ImageResolver {
     overlaybd_convert_global_config: PathBuf,
     overlaybd_oci_converter_id: String,
     regctl_binary: PathBuf,
+    regctl_timeout: Duration,
     default_image: String,
     search_registries: Vec<String>,
     allowed_registries: Option<Vec<String>>,
@@ -90,6 +92,7 @@ impl ImageResolver {
             overlaybd_convert_global_config: config.resolved_overlaybd_convert_global_config_path(),
             overlaybd_oci_converter_id: config.resolved_overlaybd_oci_converter_id(),
             regctl_binary: config.resolved_regctl_binary(),
+            regctl_timeout: config.image.resolver.regctl_timeout(),
             default_image: config.image.resolver.default_image.clone(),
             search_registries: config.image.resolver.search_registries.clone(),
             allowed_registries: config.image.resolver.allowed_registries.clone(),
@@ -145,6 +148,7 @@ impl ImageResolver {
                 global_config: &self.overlaybd_convert_global_config,
                 converter_id: &self.overlaybd_oci_converter_id,
                 regctl_binary: &self.regctl_binary,
+                regctl_timeout: self.regctl_timeout,
                 registry_config: None,
             },
             &mut conversion,
@@ -172,11 +176,18 @@ impl ImageResolver {
         // System dependencies use their configured release source, independently
         // of the admission policy and conversion settings for user images.
         let arch = detect_arch()?;
-        let mut fetched =
-            oci_image::fetch_oci_manifest(&self.regctl_binary, image_ref, &arch, None).await?;
+        let mut fetched = oci_image::fetch_oci_manifest(
+            &self.regctl_binary,
+            self.regctl_timeout,
+            image_ref,
+            &arch,
+            None,
+        )
+        .await?;
         if fetched.format() != ImageFormat::OverlaybdNative {
             let metadata = oci_image::fetch_oci_image_config_metadata(
                 &self.regctl_binary,
+                self.regctl_timeout,
                 &fetched.selected_image_ref,
                 fetched.config_digest(),
                 None,
@@ -406,9 +417,14 @@ impl ImageResolver {
             // stage. Once a manifest is fetched, any later failure is fatal and
             // aborts the whole resolve.
             let mut metric = MetricGuard::stage(IMAGE_RESOLVE_STAGE_DURATION, "manifest_fetch");
-            let fetched =
-                oci_image::fetch_oci_manifest(&self.regctl_binary, &candidate, &arch, config_path)
-                    .await;
+            let fetched = oci_image::fetch_oci_manifest(
+                &self.regctl_binary,
+                self.regctl_timeout,
+                &candidate,
+                &arch,
+                config_path,
+            )
+            .await;
             metric.finish(&fetched);
             let fetched = match fetched {
                 Ok(fetched) => fetched,
@@ -489,6 +505,7 @@ impl ImageResolver {
         {
             match try_resolve_overlaybd_referrer(
                 &self.regctl_binary,
+                self.regctl_timeout,
                 &source_image_ref,
                 arch,
                 registry_config,
@@ -576,6 +593,7 @@ impl ImageResolver {
         let mut metric = MetricGuard::stage(IMAGE_RESOLVE_STAGE_DURATION, "config_fetch");
         let image_config_metadata = oci_image::fetch_oci_image_config_metadata(
             &self.regctl_binary,
+            self.regctl_timeout,
             &source_image_ref,
             &source_config_digest,
             registry_config,
@@ -594,6 +612,7 @@ impl ImageResolver {
                 global_config: &self.overlaybd_convert_global_config,
                 converter_id: &self.overlaybd_oci_converter_id,
                 regctl_binary: &self.regctl_binary,
+                regctl_timeout: self.regctl_timeout,
                 registry_config,
             },
             &mut conversion,
@@ -662,19 +681,20 @@ fn should_try_overlaybd_referrers(image_ref: &str, prefixes: &[String]) -> bool 
 
 async fn try_resolve_overlaybd_referrer(
     regctl_binary: &std::path::Path,
+    timeout: Duration,
     subject_ref: &str,
     arch: &str,
     registry_config: Option<&std::path::Path>,
 ) -> Result<Option<(oci_image::FetchedManifest, &'static str)>> {
     let Some((referrer_digest, artifact_type)) =
-        discover_overlaybd_referrer(regctl_binary, subject_ref, registry_config).await?
+        discover_overlaybd_referrer(regctl_binary, timeout, subject_ref, registry_config).await?
     else {
         return Ok(None);
     };
     let referrer_ref = oci_image::image_ref_with_digest(subject_ref, &referrer_digest)
         .with_context(|| format!("build overlaybd referrer reference for {subject_ref}"))?;
     let referrer =
-        oci_image::fetch_oci_manifest(regctl_binary, &referrer_ref, arch, registry_config)
+        oci_image::fetch_oci_manifest(regctl_binary, timeout, &referrer_ref, arch, registry_config)
             .await
             .with_context(|| format!("fetch overlaybd referrer manifest for {referrer_ref}"))?;
     if referrer.format() != ImageFormat::OverlaybdNative {
@@ -687,6 +707,7 @@ async fn try_resolve_overlaybd_referrer(
 
 async fn discover_overlaybd_referrer(
     regctl_binary: &std::path::Path,
+    timeout: Duration,
     subject_ref: &str,
     registry_config: Option<&std::path::Path>,
 ) -> Result<Option<(String, &'static str)>> {
@@ -697,15 +718,14 @@ async fn discover_overlaybd_referrer(
     // OVERLAYBD_REFERRER_ARTIFACT_TYPES: `regctl artifact list` takes a single
     // `--filter-artifact-type`, which cannot express "any of these types" in
     // one call.
-    let output = oci_image::regctl_command(regctl_binary, registry_config)
-        .arg("artifact")
-        .arg("list")
-        .arg("--format")
-        .arg("body")
-        .arg(subject_ref)
-        .output()
+    let mut command = oci_image::regctl_command(regctl_binary, registry_config);
+    command.args(["artifact", "list", "--format", "body", subject_ref]);
+    let output = oci_image::output_within(&mut command, timeout)
         .await
-        .context("spawn regctl artifact list")?;
+        .context("spawn regctl artifact list")?
+        .with_context(|| {
+            format!("regctl artifact list for {subject_ref} timed out after {timeout:?}")
+        })?;
 
     if !output.status.success() {
         bail!(
@@ -806,6 +826,7 @@ mod tests {
     use super::*;
     use crate::cfg::{ImageConfig, ImageResolverConfig};
     use crate::image::cache::ImageCacheService;
+    use crate::image::test_support::{assert_pid_reaped, write_fake_regctl};
     use serde_json::json;
     use tempfile::TempDir;
 
@@ -1272,6 +1293,36 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn resolver_retries_hung_regctl_at_configured_deadline() {
+        let dir = TempDir::new().unwrap();
+        let mut config = AppConfig {
+            deps_path: dir.path().into(),
+            ..Default::default()
+        };
+        config.image.cache.root_dir = dir.path().join("cache");
+        config.image.resolver.regctl_timeout_secs = 1;
+        let path = config.resolved_regctl_binary();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        write_fake_regctl(
+            path.parent().unwrap(),
+            r#"#!/bin/sh
+if [ ! -f "$0.pid" ]; then echo $$ > "$0.pid"; exec sleep 30; fi
+echo 'missing [http 404]' >&2
+exit 1
+"#,
+        );
+        let resolver = ImageResolver::new(&config);
+        let result = tokio::time::timeout(
+            Duration::from_secs(5),
+            resolver.resolve("example.org/repo:test"),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(result, Err(ImageError::NotFound { .. })));
+        assert_pid_reaped(&path.with_extension("pid")).await;
+    }
+
     /// Install a fake `regctl` that records its argv (one entry per line) into
     /// `<dir>/argv`, replays `stdout`/`stderr`, and exits with `exit_code`.
     ///
@@ -1296,20 +1347,7 @@ mod tests {
             "#!/bin/sh\ndir=\"$(cd \"$(dirname \"$0\")\" && pwd)\"\nprintf '%s\\n' \"$@\" > \"$dir/argv\"\ncat \"$dir/stdout\"\ncat \"$dir/stderr\" >&2\nexit {exit_code}\n",
         );
 
-        // Write in a child and wait for it to exit. Writing in this test process
-        // lets concurrent forks inherit the writable fd and cause ETXTBSY even
-        // after we close it and rename the file; CLOEXEC only closes it at exec.
-        let binary = dir.join("regctl");
-        let status = std::process::Command::new("/bin/sh")
-            .arg("-c")
-            .arg("printf '%s' \"$2\" > \"$1\" && chmod 755 \"$1\"")
-            .arg("install-fake-regctl")
-            .arg(&binary)
-            .arg(script)
-            .status()
-            .expect("install fake regctl");
-        assert!(status.success(), "install fake regctl: {status}");
-        binary
+        write_fake_regctl(dir, &script)
     }
 
     #[cfg(unix)]
@@ -1348,9 +1386,10 @@ mod tests {
         });
         let regctl = fake_regctl(temp.path(), &body.to_string(), "", 0);
 
-        let discovered = discover_overlaybd_referrer(&regctl, subject, None)
-            .await
-            .expect("discover referrer");
+        let discovered =
+            discover_overlaybd_referrer(&regctl, Duration::from_secs(5), subject, None)
+                .await
+                .expect("discover referrer");
 
         assert_eq!(
             discovered,
@@ -1388,9 +1427,14 @@ mod tests {
             1,
         );
 
-        let error = discover_overlaybd_referrer(&regctl, "demo.azurecr.io/python:3.11-slim", None)
-            .await
-            .expect_err("regctl failure must not be reported as 'no referrer'");
+        let error = discover_overlaybd_referrer(
+            &regctl,
+            Duration::from_secs(5),
+            "demo.azurecr.io/python:3.11-slim",
+            None,
+        )
+        .await
+        .expect_err("regctl failure must not be reported as 'no referrer'");
 
         // A registry error has to fail loudly: swallowing it into `Ok(None)`
         // would silently downgrade to a local pull-and-convert.
