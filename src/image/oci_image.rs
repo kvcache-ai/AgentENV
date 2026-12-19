@@ -1975,6 +1975,46 @@ echo ok
     }
 
     #[tokio::test]
+    async fn image_copy_keeps_running_while_the_partial_blob_grows() {
+        let dir = tempfile::tempdir().unwrap();
+        let payload = b"0123456789";
+        let hex = digest::sha256_hex(payload);
+        let binary = write_fake_regctl(
+            dir.path(),
+            &format!(
+                r#"#!/bin/sh
+set -e
+blobs="$(dirname "$0")/layout/blobs/sha256"
+mkdir -p "$blobs"
+for chunk in 0 1 2 3 4 5 6 7 8 9; do
+    printf '%s' "$chunk" >> "$blobs/layer.tmp"
+    sleep 0.1
+done
+mv "$blobs/layer.tmp" "$blobs/{hex}"
+"#,
+            ),
+        );
+        // The copy takes at least a second, but makes progress every 100 ms.
+        let mut producer = RegctlImageCopyProducer::start(
+            &binary,
+            Duration::from_millis(250),
+            "example.com/repo:tag",
+            dir.path().join("layout"),
+            None,
+        )
+        .await
+        .unwrap();
+        let mut layer = layer(
+            "application/vnd.oci.image.layer.v1.tar",
+            &format!("sha256:{hex}"),
+        );
+        layer.size = payload.len() as u64;
+        let path = producer.wait_layer_blob(0, &layer).await.unwrap();
+        assert_eq!(std::fs::read(path).unwrap(), payload);
+        assert_eq!(producer.attempts_started, 1);
+    }
+
+    #[tokio::test]
     async fn stalled_image_copy_is_killed_and_retried() {
         let temp = tempfile::tempdir().unwrap();
         let layout_dir = temp.path().join("layout");
