@@ -3,7 +3,7 @@ use std::ops::Deref;
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
@@ -299,6 +299,13 @@ impl PoolState {
 
 /// Maximum number of devices torn down at the same time during shutdown.
 const SHUTDOWN_STOP_CONCURRENCY: usize = 16;
+
+/// Maximum number of page-cache flushes overlapping across released devices.
+const PAGE_CACHE_FLUSH_CONCURRENCY: usize = 4;
+
+/// Bounds concurrent `BLKFLSBUF` flushes so a burst of idle releases cannot
+/// occupy the blocking pool.
+static PAGE_CACHE_FLUSH_PERMITS: OnceLock<Semaphore> = OnceLock::new();
 
 pub struct UblkDaemonServer {
     socket_path: PathBuf,
@@ -2443,7 +2450,7 @@ async fn idle_released_device(
     business_image: Arc<ImageFile>,
 ) {
     // Clear page cache before returning to pool.
-    clear_page_cache(&dev.device_path());
+    clear_page_cache_async(dev.device_path().to_path_buf()).await;
 
     let virtual_size = business_image.size_bytes();
     let (placeholder_config, placeholder_image) = match pool.placeholder_for(virtual_size).await {
@@ -2696,6 +2703,28 @@ fn update_device_size(
     new_sectors: u64,
 ) -> impl std::future::Future<Output = Result<()>> + Send + 'static {
     dev.ctrl.update_size(new_sectors)
+}
+
+/// Run the blocking `BLKFLSBUF` flush off the runtime worker threads and bound
+/// how many flushes overlap; a burst of release requests must not occupy the
+/// blocking pool or stall unrelated tasks on this runtime.
+async fn clear_page_cache_async(device_path: PathBuf) {
+    clear_page_cache_with(device_path, clear_page_cache).await;
+}
+
+async fn clear_page_cache_with<F>(device_path: PathBuf, clear: F)
+where
+    F: FnOnce(&Path) + Send + 'static,
+{
+    let permits =
+        PAGE_CACHE_FLUSH_PERMITS.get_or_init(|| Semaphore::new(PAGE_CACHE_FLUSH_CONCURRENCY));
+    let _permit = match permits.acquire().await {
+        Ok(permit) => permit,
+        Err(_) => return,
+    };
+    if let Err(error) = tokio::task::spawn_blocking(move || clear(&device_path)).await {
+        tracing::warn!(?error, "page cache clear task failed");
+    }
 }
 
 /// Best-effort page cache clear for a block device using BLKFLSBUF ioctl.
@@ -3036,5 +3065,47 @@ mod tests {
 
         assert!(!deliver_device_handoff(&mut daemon, &test_handoff(), 7).await);
         client.await.unwrap();
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn clear_page_cache_flushes_on_a_blocking_thread() {
+        let worker_thread = std::thread::current().id();
+        let ran_on_worker = Arc::new(AtomicBool::new(true));
+        let flag = Arc::clone(&ran_on_worker);
+        clear_page_cache_with(PathBuf::from("/dev/null"), move |_| {
+            flag.store(
+                std::thread::current().id() == worker_thread,
+                Ordering::SeqCst,
+            );
+        })
+        .await;
+        assert!(!ran_on_worker.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+    async fn clear_page_cache_flushes_are_bounded() {
+        use std::sync::atomic::AtomicUsize;
+
+        let active = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+        let mut tasks = JoinSet::new();
+        for _ in 0..(PAGE_CACHE_FLUSH_CONCURRENCY * 3) {
+            let active = Arc::clone(&active);
+            let peak = Arc::clone(&peak);
+            tasks.spawn(async move {
+                clear_page_cache_with(PathBuf::from("/dev/null"), move |_| {
+                    let current = active.fetch_add(1, Ordering::SeqCst) + 1;
+                    peak.fetch_max(current, Ordering::SeqCst);
+                    std::thread::sleep(Duration::from_millis(20));
+                    active.fetch_sub(1, Ordering::SeqCst);
+                })
+                .await;
+            });
+        }
+        while let Some(joined) = tasks.join_next().await {
+            joined.unwrap();
+        }
+        assert!(peak.load(Ordering::SeqCst) <= PAGE_CACHE_FLUSH_CONCURRENCY);
+        assert!(peak.load(Ordering::SeqCst) >= 1);
     }
 }
