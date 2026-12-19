@@ -131,13 +131,15 @@ func (s *Server) Handler() http.Handler {
 	// forwarding of percent-encoded path segments such as /files/%2F.
 	core := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if isExplicitProxyPath(r.URL.Path) && !hasCompleteProxyRouteHeaders(r.Header) {
-			setGatewayRouteSource(w, routeSourceHeader)
-			if _, hasSandbox := sandboxIDFromHeaders(r.Header); !hasSandbox {
-				http.Error(w, "sandbox id header required", http.StatusBadRequest)
+			if hostRoute, _ := s.hostRouteForRequest(r); hostRoute == nil {
+				setGatewayRouteSource(w, routeSourceHeader)
+				if _, hasSandbox := sandboxIDFromHeaders(r.Header); !hasSandbox {
+					http.Error(w, "sandbox id header required", http.StatusBadRequest)
+					return
+				}
+				http.Error(w, "target port header required", http.StatusBadRequest)
 				return
 			}
-			http.Error(w, "target port header required", http.StatusBadRequest)
-			return
 		}
 		if r.URL.Path == "/health" || r.URL.Path == "/metrics" {
 			hostRoute, hostRouteErr := s.hostRouteForRequest(r)
@@ -345,7 +347,7 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request) {
 	}
 
 	decodedPath := upstreamTargetPath(routeSource, r.URL.Path)
-	escapedPath := upstreamTargetEscapedPath(routeSource, requestEscapedPath(r))
+	escapedPath := upstreamTargetEscapedPath(routeSource, r.URL.Path, requestEscapedPath(r))
 	upstreamURL, err := joinUpstream(node.GetEndpoint(), decodedPath, escapedPath, r.URL.RawQuery)
 	if err != nil {
 		if ownerBound {
@@ -744,13 +746,19 @@ func isDataPlaneRouteSource(routeSource routeSource) bool {
 // requests are forwarded as-is.
 func upstreamTargetPath(routeSource routeSource, originalPath string) string {
 	if isDataPlaneRouteSource(routeSource) {
+		if isExplicitProxyPath(originalPath) {
+			return originalPath
+		}
 		return "/proxy" + originalPath
 	}
 	return originalPath
 }
 
-func upstreamTargetEscapedPath(routeSource routeSource, originalEscapedPath string) string {
+func upstreamTargetEscapedPath(routeSource routeSource, originalPath, originalEscapedPath string) string {
 	if isDataPlaneRouteSource(routeSource) {
+		if isExplicitProxyPath(originalPath) {
+			return originalEscapedPath
+		}
 		return "/proxy" + originalEscapedPath
 	}
 	return originalEscapedPath
