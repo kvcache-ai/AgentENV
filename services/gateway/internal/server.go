@@ -131,13 +131,15 @@ func (s *Server) Handler() http.Handler {
 	// forwarding of percent-encoded path segments such as /files/%2F.
 	core := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if isExplicitProxyPath(r.URL.Path) && !hasCompleteProxyRouteHeaders(r.Header) {
-			setGatewayRouteSource(w, routeSourceHeader)
-			if _, hasSandbox := sandboxIDFromHeaders(r.Header); !hasSandbox {
-				http.Error(w, "sandbox id header required", http.StatusBadRequest)
+			if hostRoute, _ := s.hostRouteForRequest(r); hostRoute == nil {
+				setGatewayRouteSource(w, routeSourceHeader)
+				if _, hasSandbox := sandboxIDFromHeaders(r.Header); !hasSandbox {
+					http.Error(w, "sandbox id header required", http.StatusBadRequest)
+					return
+				}
+				http.Error(w, "target port header required", http.StatusBadRequest)
 				return
 			}
-			http.Error(w, "target port header required", http.StatusBadRequest)
-			return
 		}
 		if r.URL.Path == "/health" || r.URL.Path == "/metrics" {
 			hostRoute, hostRouteErr := s.hostRouteForRequest(r)

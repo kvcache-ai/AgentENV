@@ -2007,6 +2007,81 @@ func TestExplicitProxyPrefixWithRoutingHeadersForwardsSinglePrefix(t *testing.T)
 	}
 }
 
+func TestExplicitProxyPrefixWithHostRoutingForwardsSinglePrefix(t *testing.T) {
+	const sandboxID = "018ff4b7-8c0d-7f7c-9a99-123456789abc"
+
+	type upstreamRequestSnapshot struct {
+		path         string
+		query        string
+		sandboxID    string
+		targetPort   string
+		forwardedURI string
+	}
+
+	requests := make(chan upstreamRequestSnapshot, 1)
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests <- upstreamRequestSnapshot{
+			path:         r.URL.Path,
+			query:        r.URL.RawQuery,
+			sandboxID:    r.Header.Get(headerSandboxID),
+			targetPort:   r.Header.Get(headerTargetPort),
+			forwardedURI: r.Header.Get("X-Forwarded-URI"),
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer upstream.Close()
+
+	server := newTestServer(t, stubSchedulerClient{
+		lookupNodeFunc: func(_ context.Context, req *schedulerv1.LookupNodeRequest, _ ...grpc.CallOption) (*schedulerv1.LookupNodeResponse, error) {
+			if req.GetSandboxId() != sandboxID {
+				return nil, fmt.Errorf("unexpected sandbox id lookup: %q", req.GetSandboxId())
+			}
+			return &schedulerv1.LookupNodeResponse{
+				Node: &schedulerv1.Node{
+					NodeId:   "node-1",
+					Endpoint: upstream.URL,
+				},
+			}, nil
+		},
+	}, time.Second, 1024, withSandboxProxyDomains("sandbox-proxy.example.invalid"))
+
+	gatewayServer := httptest.NewServer(authenticatedTestHandler(server))
+	defer gatewayServer.Close()
+
+	req, err := http.NewRequest(http.MethodGet, gatewayServer.URL+"/proxy/readyz?x=1", nil)
+	if err != nil {
+		t.Fatalf("build host-routed proxy request failed: %v", err)
+	}
+	req.Host = "40988-" + sandboxID + ".sandbox-proxy.example.invalid"
+
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("host-routed proxy request failed: %v", err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusNoContent {
+		t.Fatalf("proxy status = %d, want %d", resp.StatusCode, http.StatusNoContent)
+	}
+
+	upstreamReq := <-requests
+	if upstreamReq.path != "/proxy/readyz" {
+		t.Fatalf("upstream path = %q, want %q", upstreamReq.path, "/proxy/readyz")
+	}
+	if upstreamReq.query != "x=1" {
+		t.Fatalf("upstream query = %q, want %q", upstreamReq.query, "x=1")
+	}
+	if upstreamReq.sandboxID != sandboxID {
+		t.Fatalf("sandbox routing header = %q, want %q", upstreamReq.sandboxID, sandboxID)
+	}
+	if upstreamReq.targetPort != "40988" {
+		t.Fatalf("target port header = %q, want %q", upstreamReq.targetPort, "40988")
+	}
+	if upstreamReq.forwardedURI != "/proxy/readyz?x=1" {
+		t.Fatalf("X-Forwarded-URI = %q, want %q", upstreamReq.forwardedURI, "/proxy/readyz?x=1")
+	}
+}
+
 func TestHealthAndMetricsEndpointsWithProxyHeadersMissingSandboxIDReturnBadRequest(t *testing.T) {
 	server := newTestServer(t, stubSchedulerClient{}, time.Second, 1024)
 	gatewayServer := httptest.NewServer(authenticatedTestHandler(server))
