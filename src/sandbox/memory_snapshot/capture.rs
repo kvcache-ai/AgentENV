@@ -1,7 +1,7 @@
 //! Save paused memory and capture independent OverlayBD memory snapshots.
 use super::{
     commit_memory_upper, prepare_sparse_memory_upper, remove_replaced_memory_layers,
-    write_virtual_file_memory_layer, DirtyMemoryRanges, OVERLAYBD_ALIGNMENT,
+    write_virtual_file_memory_layer, DirtyMemoryRange, DirtyMemoryRanges, OVERLAYBD_ALIGNMENT,
 };
 use crate::cfg::SnapshotPublishCompressionConfig;
 use crate::layer::{LayerChain, LayerSource};
@@ -17,8 +17,9 @@ use anyhow::{ensure, Context, Result};
 use nix::unistd::Pid;
 use overlaybd::backend::local::LocalFile;
 use overlaybd::config::{load_image_config, OverlaybdCompactOutput, UpperConfig, UpperMode};
+use overlaybd::format::NO_PHYSICAL_OFFSET;
 use overlaybd::index::{Segment, SegmentMapping};
-use overlaybd::index_file::{checkpoint_sparse_index, open_file_rw};
+use overlaybd::index_file::{checkpoint_sparse_index_with_zeros, open_file_rw};
 use overlaybd::layer::{export_sparse_layer, LayerFile};
 use overlaybd::virtual_file::VirtualFile;
 use std::path::{Path, PathBuf};
@@ -27,6 +28,220 @@ use tempfile::NamedTempFile;
 
 const DIRTY_PAGE_SIZE: u64 = 4096;
 const SPARSE_MEMORY_WRITE_CHUNK_SIZE: usize = 4 * 1024 * 1024;
+const PAGEMAP_PRESENT_OR_SWAPPED: u64 = (1 << 63) | (1 << 62);
+const PAGEMAP_BATCH_PAGES: usize = 4096;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum VmaKind {
+    /// Private anonymous mapping: `!present && !swapped` reads back as zeros.
+    AnonPrivate,
+    /// Private file/device-backed mapping (e.g. `rw-p /dev/ublkbN`):
+    /// `!present && !swapped` reverts to the backing lower layer.
+    FilePrivate,
+    /// Anything else (shared, unreadable, or unmapped): fail safe and read.
+    Other,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct VmaEntry {
+    start: u64,
+    end: u64,
+    kind: VmaKind,
+}
+
+fn parse_proc_maps(pid: Pid) -> Option<Vec<VmaEntry>> {
+    let text = std::fs::read_to_string(format!("/proc/{}/maps", pid.as_raw())).ok()?;
+    let mut entries = Vec::new();
+    for line in text.lines() {
+        let mut fields = line.split_whitespace();
+        let Some(addr_range) = fields.next() else {
+            continue;
+        };
+        let Some(perms) = fields.next() else {
+            continue;
+        };
+        let _offset = fields.next();
+        let Some(dev) = fields.next() else {
+            continue;
+        };
+        let Some(inode) = fields.next() else {
+            continue;
+        };
+        let path = fields.next().unwrap_or("");
+        let Some((s, e)) = addr_range.split_once('-') else {
+            continue;
+        };
+        let (Ok(start), Ok(end)) = (u64::from_str_radix(s, 16), u64::from_str_radix(e, 16)) else {
+            continue;
+        };
+        let readable = perms.starts_with('r');
+        let private = perms.ends_with('p');
+        let kind = if !readable || !private {
+            VmaKind::Other
+        } else if dev == "00:00"
+            && inode == "0"
+            && (path.is_empty() || path.starts_with("[anon:"))
+        {
+            VmaKind::AnonPrivate
+        } else if dev != "00:00" && !path.is_empty() && !path.starts_with('[') {
+            VmaKind::FilePrivate
+        } else {
+            VmaKind::Other
+        };
+        entries.push(VmaEntry { start, end, kind });
+    }
+    entries.sort_unstable_by_key(|entry| entry.start);
+    Some(entries)
+}
+
+fn classify_vma(vmas: &[VmaEntry], addr: u64) -> VmaKind {
+    let idx = vmas.partition_point(|entry| entry.end <= addr);
+    vmas.get(idx)
+        .filter(|entry| entry.start <= addr && addr < entry.end)
+        .map(|entry| entry.kind)
+        .unwrap_or(VmaKind::Other)
+}
+
+fn push_coalesced_range(out: &mut Vec<DirtyMemoryRange>, next: DirtyMemoryRange) {
+    if let Some(last) = out.last_mut() {
+        if last.base_host_virt_addr + last.length == next.base_host_virt_addr
+            && last.image_offset + last.length == next.image_offset
+        {
+            last.length += next.length;
+            return;
+        }
+    }
+    out.push(next);
+}
+
+/// Partition KVM dirty ranges using `/proc/<pid>/maps` + `/proc/<pid>/pagemap`
+/// so pages reclaimed by `free_page_reporting` (`MADV_DONTNEED`) are never
+/// re-faulted as zeros by `process_vm_readv` and persisted to disk:
+/// - resident or swapped pages stay in `resident_dirty` (copied normally);
+/// - non-present pages in `AnonPrivate` VMAs go to `zero_ranges` (emitted as
+///   unbacked `SegmentMapping::zeroed` so lower-layer data is masked by zeros);
+/// - non-present pages in `FilePrivate` VMAs (e.g. `/dev/ublkb*`) are skipped
+///   because `MADV_DONTNEED` reverts them to the backing lower layer;
+/// - unmapped or unreadable VMAs stay in `resident_dirty` (fail safe / preserve `EFAULT`).
+fn split_resident_and_zero_ranges(
+    vmm_pid: Pid,
+    dirty_ranges: &DirtyMemoryRanges,
+) -> (DirtyMemoryRanges, Vec<DirtyMemoryRange>) {
+    use std::os::unix::fs::FileExt;
+
+    if dirty_ranges.page_size != DIRTY_PAGE_SIZE || dirty_ranges.ranges.is_empty() {
+        return (dirty_ranges.clone(), Vec::new());
+    }
+    let Some(vmas) = parse_proc_maps(vmm_pid) else {
+        return (dirty_ranges.clone(), Vec::new());
+    };
+    let Ok(pagemap) = std::fs::File::open(format!("/proc/{}/pagemap", vmm_pid.as_raw())) else {
+        return (dirty_ranges.clone(), Vec::new());
+    };
+
+    let mut resident = Vec::with_capacity(dirty_ranges.ranges.len());
+    let mut zeros = Vec::new();
+    let mut buf = vec![0u8; PAGEMAP_BATCH_PAGES * 8];
+
+    for range in &dirty_ranges.ranges {
+        if range.length == 0
+            || range.base_host_virt_addr % DIRTY_PAGE_SIZE != 0
+            || range.image_offset % DIRTY_PAGE_SIZE != 0
+            || range.length % DIRTY_PAGE_SIZE != 0
+        {
+            resident.push(range.clone());
+            continue;
+        }
+        let total_pages = (range.length / DIRTY_PAGE_SIZE) as usize;
+        let mut page_idx = 0usize;
+        while page_idx < total_pages {
+            let chunk_pages = (total_pages - page_idx).min(PAGEMAP_BATCH_PAGES);
+            let chunk_hva = range.base_host_virt_addr + page_idx as u64 * DIRTY_PAGE_SIZE;
+            let chunk_off = range.image_offset + page_idx as u64 * DIRTY_PAGE_SIZE;
+            let pm_off = (chunk_hva / DIRTY_PAGE_SIZE) * 8;
+            let bytes = &mut buf[..chunk_pages * 8];
+            if pagemap.read_exact_at(bytes, pm_off).is_err() {
+                push_coalesced_range(
+                    &mut resident,
+                    DirtyMemoryRange {
+                        base_host_virt_addr: chunk_hva,
+                        image_offset: chunk_off,
+                        length: chunk_pages as u64 * DIRTY_PAGE_SIZE,
+                    },
+                );
+                page_idx += chunk_pages;
+                continue;
+            }
+            for (i, entry_bytes) in bytes.chunks_exact(8).enumerate() {
+                let entry = u64::from_ne_bytes(entry_bytes.try_into().unwrap());
+                let hva = chunk_hva + i as u64 * DIRTY_PAGE_SIZE;
+                let off = chunk_off + i as u64 * DIRTY_PAGE_SIZE;
+                if (entry & PAGEMAP_PRESENT_OR_SWAPPED) != 0 {
+                    push_coalesced_range(
+                        &mut resident,
+                        DirtyMemoryRange {
+                            base_host_virt_addr: hva,
+                            image_offset: off,
+                            length: DIRTY_PAGE_SIZE,
+                        },
+                    );
+                } else {
+                    match classify_vma(&vmas, hva) {
+                        VmaKind::AnonPrivate => push_coalesced_range(
+                            &mut zeros,
+                            DirtyMemoryRange {
+                                base_host_virt_addr: hva,
+                                image_offset: off,
+                                length: DIRTY_PAGE_SIZE,
+                            },
+                        ),
+                        VmaKind::FilePrivate => {
+                            // Discarded back to the backing lower layer; omit from delta.
+                        }
+                        VmaKind::Other => push_coalesced_range(
+                            &mut resident,
+                            DirtyMemoryRange {
+                                base_host_virt_addr: hva,
+                                image_offset: off,
+                                length: DIRTY_PAGE_SIZE,
+                            },
+                        ),
+                    }
+                }
+            }
+            page_idx += chunk_pages;
+        }
+    }
+
+    (
+        DirtyMemoryRanges {
+            page_size: dirty_ranges.page_size,
+            memory_size: dirty_ranges.memory_size,
+            ranges: resident,
+        },
+        zeros,
+    )
+}
+
+fn ranges_to_segments(ranges: &[DirtyMemoryRange]) -> Vec<Segment> {
+    ranges
+        .iter()
+        .flat_map(|range| {
+            let mut offset = range.image_offset / OVERLAYBD_ALIGNMENT;
+            let mut remaining = range.length / OVERLAYBD_ALIGNMENT;
+            std::iter::from_fn(move || {
+                if remaining == 0 {
+                    return None;
+                }
+                let length = remaining.min(u64::from(Segment::MAX_LENGTH));
+                let segment = Segment::new(offset, length as u32);
+                offset += length;
+                remaining -= length;
+                Some(segment)
+            })
+        })
+        .collect()
+}
 
 pub(crate) async fn save_paused_memory(
     pid: Pid,
@@ -591,10 +806,21 @@ async fn write_dirty_memory_layer(
     mode: OverlaybdCompactOutput,
     compute_digest: bool,
 ) -> Result<Option<LayerFile>> {
-    let (mappings, memory_size) = dirty_ranges_to_segment_mappings(dirty_ranges)?;
+    let (resident_dirty, zero_ranges) = split_resident_and_zero_ranges(vmm_pid, dirty_ranges);
+    let (mut mappings, memory_size) = dirty_ranges_to_segment_mappings(&resident_dirty)?;
+    for seg in ranges_to_segments(&zero_ranges) {
+        mappings.push(SegmentMapping::new(
+            seg.offset,
+            seg.length,
+            NO_PHYSICAL_OFFSET,
+            true,
+            0,
+        ));
+    }
     if mappings.is_empty() {
         return Ok(None);
     }
+    mappings.sort_unstable();
 
     let source_file: Arc<dyn VirtualFile> = Arc::new(ProcessVmReader::new(vmm_pid));
     write_virtual_file_memory_layer(
@@ -650,30 +876,16 @@ async fn write_dirty_memory_to_sparse_upper(
     dirty_ranges: &DirtyMemoryRanges,
     upper_path: &Path,
 ) -> SandboxCaptureResult<()> {
+    let (resident_dirty, zero_ranges) = split_resident_and_zero_ranges(vmm_pid, dirty_ranges);
+    let zero_segments = ranges_to_segments(&zero_ranges);
+    let sparse_ranges = ranges_to_segments(&resident_dirty.ranges);
+    let dirty_ranges = &resident_dirty;
     let buffer_size = dirty_ranges
         .ranges
         .iter()
         .map(|range| range.length)
         .sum::<u64>()
         .min(SPARSE_MEMORY_WRITE_CHUNK_SIZE as u64) as usize;
-    let sparse_ranges: Vec<Segment> = dirty_ranges
-        .ranges
-        .iter()
-        .flat_map(|range| {
-            let mut offset = range.image_offset / OVERLAYBD_ALIGNMENT;
-            let mut remaining = range.length / OVERLAYBD_ALIGNMENT;
-            std::iter::from_fn(move || {
-                if remaining == 0 {
-                    return None;
-                }
-                let length = remaining.min(u64::from(Segment::MAX_LENGTH));
-                let segment = Segment::new(offset, length as u32);
-                offset += length;
-                remaining -= length;
-                Some(segment)
-            })
-        })
-        .collect();
     let mut chunks = dirty_ranges
         .ranges
         .iter()
@@ -704,6 +916,15 @@ async fn write_dirty_memory_to_sparse_upper(
         (!batch.is_empty()).then_some(batch)
     };
     let Some(first) = next_batch() else {
+        if !zero_segments.is_empty() {
+            checkpoint_sparse_index_with_zeros(
+                &upper_path.with_extension("index"),
+                Vec::new(),
+                zero_segments,
+            )
+            .await
+            .map_err(SandboxCaptureError::terminal)?;
+        }
         return Ok(());
     };
     let file = LocalFile::open_rw(upper_path, false)
@@ -717,9 +938,13 @@ async fn write_dirty_memory_to_sparse_upper(
         write_memory_batch(&file, &first, &buffer)
             .await
             .map_err(SandboxCaptureError::terminal)?;
-        checkpoint_sparse_index(&upper_path.with_extension("index"), sparse_ranges)
-            .await
-            .map_err(SandboxCaptureError::terminal)?;
+        checkpoint_sparse_index_with_zeros(
+            &upper_path.with_extension("index"),
+            sparse_ranges,
+            zero_segments,
+        )
+        .await
+        .map_err(SandboxCaptureError::terminal)?;
         return Ok(());
     }
     let read_batch = |batch: Vec<MemoryCopyRange>, mut buffer: Vec<u8>| {
@@ -767,9 +992,13 @@ async fn write_dirty_memory_to_sparse_upper(
     write_memory_batch(&file, &batch, &buffer)
         .await
         .map_err(SandboxCaptureError::terminal)?;
-    checkpoint_sparse_index(&upper_path.with_extension("index"), sparse_ranges)
-        .await
-        .map_err(SandboxCaptureError::terminal)?;
+    checkpoint_sparse_index_with_zeros(
+        &upper_path.with_extension("index"),
+        sparse_ranges,
+        zero_segments,
+    )
+    .await
+    .map_err(SandboxCaptureError::terminal)?;
     Ok(())
 }
 
@@ -1470,9 +1699,10 @@ mod tests {
         let file = LocalFile::open_rw(path, false)?;
         overlaybd::index_file::write_sparse_upper(&file, 0, &[byte; 4096]).await?;
         let index_path = path.with_extension("index");
-        checkpoint_sparse_index(
+        checkpoint_sparse_index_with_zeros(
             &index_path,
             vec![Segment::new(0, (4096 / OVERLAYBD_ALIGNMENT) as u32)],
+            Vec::new(),
         )
         .await?;
         let rw = open_file_rw(
@@ -1758,6 +1988,143 @@ mod tests {
                 "mark_upper_for_sealing={mark_upper_for_sealing}"
             );
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn pagemap_filter_records_dontneed_anon_pages_as_unbacked_zeros() -> Result<()> {
+        const MAP_PRIVATE: i32 = 0x02;
+        const MAP_ANONYMOUS: i32 = 0x20;
+        const PROT_READ: i32 = 0x1;
+        const PROT_WRITE: i32 = 0x2;
+        const MADV_DONTNEED: i32 = 4;
+        const MAP_FAILED: *mut std::ffi::c_void = !0usize as *mut std::ffi::c_void;
+
+        extern "C" {
+            fn mmap(
+                addr: *mut std::ffi::c_void,
+                length: usize,
+                prot: i32,
+                flags: i32,
+                fd: i32,
+                offset: i64,
+            ) -> *mut std::ffi::c_void;
+            fn madvise(addr: *mut std::ffi::c_void, length: usize, advice: i32) -> i32;
+            fn munmap(addr: *mut std::ffi::c_void, length: usize) -> i32;
+        }
+
+        let len = 1024 * 1024usize; // 1 MiB
+        let quarter = len / 4; // 256 KiB
+        let ptr = unsafe {
+            mmap(
+                std::ptr::null_mut(),
+                len,
+                PROT_READ | PROT_WRITE,
+                MAP_PRIVATE | MAP_ANONYMOUS,
+                -1,
+                0,
+            )
+        };
+        assert_ne!(ptr, MAP_FAILED, "anonymous mmap failed");
+        struct UnmapGuard(*mut std::ffi::c_void, usize);
+        impl Drop for UnmapGuard {
+            fn drop(&mut self) {
+                unsafe {
+                    let _ = munmap(self.0, self.1);
+                }
+            }
+        }
+        let _guard = UnmapGuard(ptr, len);
+
+        // Fault all 1 MiB with 0xAB, then release the middle 512 KiB like free_page_reporting.
+        unsafe {
+            std::ptr::write_bytes(ptr as *mut u8, 0xAB, len);
+            let rc = madvise((ptr as *mut u8).add(quarter) as *mut _, 2 * quarter, MADV_DONTNEED);
+            assert_eq!(rc, 0, "madvise(MADV_DONTNEED) failed");
+        }
+
+        let dirty = DirtyMemoryRanges {
+            page_size: 4096,
+            memory_size: len as u64,
+            ranges: vec![DirtyMemoryRange {
+                base_host_virt_addr: ptr as u64,
+                image_offset: 0,
+                length: len as u64,
+            }],
+        };
+        let (resident, zeros) = split_resident_and_zero_ranges(Pid::this(), &dirty);
+        let resident_bytes: u64 = resident.ranges.iter().map(|r| r.length).sum();
+        let zero_bytes: u64 = zeros.iter().map(|r| r.length).sum();
+        assert_eq!(resident_bytes, 2 * quarter as u64);
+        assert_eq!(zero_bytes, 2 * quarter as u64);
+
+        // Verify sparse path writes unbacked zero mappings and masks a non-zero lower layer.
+        let temp = tempfile::tempdir()?;
+        let lower_path = temp.path().join("lower.commit");
+        prepare_sparse_memory_upper(&lower_path, len as u64)?;
+        let lower_file = LocalFile::open_rw(&lower_path, false)?;
+        let fill = vec![0x77u8; len];
+        overlaybd::index_file::write_sparse_upper(&lower_file, 0, &fill).await?;
+        let lower_idx = lower_path.with_extension("index");
+        checkpoint_sparse_index_with_zeros(
+            &lower_idx,
+            vec![Segment::new(0, (len as u64 / OVERLAYBD_ALIGNMENT) as u32)],
+            Vec::new(),
+        )
+        .await?;
+        let lower_rw = open_file_rw(
+            Arc::new(lower_file),
+            Some(Arc::new(LocalFile::open_rw(&lower_idx, false)?)),
+        )
+        .await?;
+        let lower_uuid = lower_rw.get_uuid(0)?;
+        lower_rw.close_seal().await?;
+        fs::remove_file(&lower_idx)?;
+
+        let upper_path = temp.path().join("upper.data");
+        prepare_sparse_memory_upper(&upper_path, len as u64)?;
+        write_dirty_memory_to_sparse_upper(Pid::this(), &dirty, &upper_path).await?;
+        let upper_idx = upper_path.with_extension("index");
+        let upper_rw = open_file_rw(
+            Arc::new(LocalFile::open_rw(&upper_path, false)?),
+            Some(Arc::new(LocalFile::open_rw(&upper_idx, false)?)),
+        )
+        .await?;
+        let upper_uuid = upper_rw.get_uuid(0)?;
+        upper_rw.close_seal().await?;
+        fs::remove_file(&upper_idx)?;
+
+        let mut chain = LayerChain::default();
+        chain.layers.push(LayerSource::File(LayerFile::sealed_sparse(
+            lower_path, lower_uuid,
+        )));
+        chain.layers.push(LayerSource::File(LayerFile::sealed_sparse(
+            upper_path.clone(),
+            upper_uuid,
+        )));
+        let ro = open_chain_ro(&chain).await?;
+        let out = ro.read_at(0, len).await?;
+        assert!(out[..quarter].iter().all(|&b| b == 0xAB));
+        assert!(out[quarter..3 * quarter].iter().all(|&b| b == 0x00));
+        assert!(out[3 * quarter..].iter().all(|&b| b == 0xAB));
+
+        // Verify the dense layer path also keeps released pages as zeroed (unbacked) mappings.
+        let dense_dir = temp.path().join("dense");
+        let dense = write_dirty_memory_layer(
+            Pid::this(),
+            &dirty,
+            &dense_dir,
+            OverlaybdCompactOutput::Raw,
+            false,
+        )
+        .await?
+        .expect("dense layer");
+        let dense_meta = fs::metadata(&dense.path)?;
+        assert!(
+            dense_meta.len() < (len as u64) - (quarter as u64),
+            "expected unbacked zero pages to shrink dense raw layer, got {} bytes",
+            dense_meta.len()
+        );
         Ok(())
     }
 }

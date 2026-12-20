@@ -865,6 +865,16 @@ pub(crate) fn initialize_file_rw_paths(
 /// Record externally-written sparse ranges after the owning VM has stopped writing.
 /// Small indexes use buffered local I/O; large mapping merges run off the async workers.
 pub async fn checkpoint_sparse_index(path: &Path, ranges: Vec<Segment>) -> Result<()> {
+    checkpoint_sparse_index_with_zeros(path, ranges, Vec::new()).await
+}
+
+/// Record externally-written sparse data ranges and unbacked zero ranges after
+/// the owning VM has stopped writing.
+pub async fn checkpoint_sparse_index_with_zeros(
+    path: &Path,
+    ranges: Vec<Segment>,
+    zero_ranges: Vec<Segment>,
+) -> Result<()> {
     let file = OpenOptions::new().read(true).write(true).open(path)?;
     let size = file.metadata()?.len();
     let stride = size_of::<DiskSegmentMapping>();
@@ -872,7 +882,7 @@ pub async fn checkpoint_sparse_index(path: &Path, ranges: Vec<Segment>) -> Resul
         size >= HEADER_SIZE && (size - HEADER_SIZE).is_multiple_of(stride as u64),
         "invalid sparse index size"
     );
-    let inline = size <= 64 * 1024 && ranges.len() <= 4096;
+    let inline = size <= 64 * 1024 && ranges.len() + zero_ranges.len() <= 4096;
     let checkpoint = move || {
         let mut raw = vec![0u8; (size - HEADER_SIZE) as usize];
         file.read_exact_at(&mut raw, HEADER_SIZE)?;
@@ -889,6 +899,15 @@ pub async fn checkpoint_sparse_index(path: &Path, ranges: Vec<Segment>) -> Resul
                 range.length,
                 range.offset + HEADER_SIZE / ALIGNMENT,
                 false,
+                0,
+            ));
+        }
+        for range in zero_ranges {
+            index.insert(SegmentMapping::new(
+                range.offset,
+                range.length,
+                NO_PHYSICAL_OFFSET,
+                true,
                 0,
             ));
         }

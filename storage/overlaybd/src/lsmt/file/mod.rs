@@ -8,7 +8,8 @@ mod types;
 pub(crate) use format::load_native_layer_metadata;
 pub(crate) use helper::initialize_file_rw_paths;
 pub use helper::{
-    checkpoint_sparse_index, compact_to, create_mappings_from_sparse, validate_rw_header_pair_paths,
+    checkpoint_sparse_index, checkpoint_sparse_index_with_zeros, compact_to,
+    create_mappings_from_sparse, validate_rw_header_pair_paths,
 };
 pub use readonly::LSMTReadOnlyFile;
 pub use readwrite::{write_sparse_upper, LSMTFile};
