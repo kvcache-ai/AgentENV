@@ -209,6 +209,10 @@ pub struct FirecrackerSandbox {
     initial_guest_drive_mounts: Vec<(usize, ExtraDrive)>,
     // The paused upper must be sealed once before this runtime exports a snapshot.
     memory_upper_needs_sealing: bool,
+    // True while the running VM's read-only file-backed memory device still matches
+    // `memory_layers`; cleared once `advance_runtime_memory_baseline` appends a delta
+    // without remapping the running VM.
+    memory_backing_matches_baseline: bool,
     pause_memory_clear_state: PauseMemoryClearState,
     clear_policy: ClearPolicy,
     // Set once `start_resume` begins opening writable persisted storage.
@@ -1008,6 +1012,7 @@ impl FirecrackerSandbox {
                     Some(&mut self.pending_memory_layer_reclaims),
                 )
                 .await?;
+                self.memory_backing_matches_baseline = false;
             }
             self.clear_policy.commit(&dirty, pending_clear);
             if pending_clear {
@@ -1080,6 +1085,7 @@ impl FirecrackerSandbox {
             .as_ref()
             .map(crate::sandbox::ublk::SharedReadOnlyDevice::opened_image_config_path);
         let memory_layers = &mut self.memory_layers;
+        let memory_backing_matches_baseline = self.memory_backing_matches_baseline;
         let memory = async {
             let (pid, dirty, mem_virtual_size) = match pre_captured {
                 Some(captured) => captured,
@@ -1095,6 +1101,7 @@ impl FirecrackerSandbox {
                     .overlaybd_global_config_path,
                 canonicalized_runtime_owned_roots(),
                 memory_layers,
+                memory_backing_matches_baseline,
             )
             .await?;
             Ok::<_, SandboxCaptureError>((mem_config, mem_virtual_size))
@@ -1232,6 +1239,7 @@ impl FirecrackerSandbox {
                 canonicalized_runtime_owned_roots(),
                 &mut self.memory_layers,
                 &self.storage_root,
+                self.memory_backing_matches_baseline,
             )
             .await?;
             let rootfs = capture_disk_snapshot(
@@ -1386,6 +1394,7 @@ impl FirecrackerSandbox {
             }
             self.frozen_volume_mounts.clear();
             self.memory_upper_needs_sealing = false;
+            self.memory_backing_matches_baseline = true;
             self.reset_memory_clear_state();
             // On failure keep the killed process and devices here, so a retried
             // stop waits for exit and releases them through the normal path.
@@ -1403,6 +1412,7 @@ impl FirecrackerSandbox {
         self.frozen_volume_mounts.clear();
 
         self.memory_upper_needs_sealing = false;
+        self.memory_backing_matches_baseline = true;
         self.reset_memory_clear_state();
         self.resources.release(timeout).await?;
         self.drain_memory_layer_reclaims().await;
@@ -1741,6 +1751,7 @@ impl FirecrackerSandbox {
             frozen_volume_mounts: Vec::new(),
             initial_guest_drive_mounts: Vec::new(),
             memory_upper_needs_sealing: false,
+            memory_backing_matches_baseline: true,
             pause_memory_clear_state: PauseMemoryClearState::Idle,
             clear_policy: ClearPolicy::new(clear_enabled, clear_max_overlap_ratio),
             paused_state_consumed: false,
@@ -1964,6 +1975,7 @@ impl FirecrackerSandbox {
             self.acquire_shared_mem_device(&config, is_paused).await?
         };
         self.memory_upper_needs_sealing = is_paused;
+        self.memory_backing_matches_baseline = true;
         self.reset_memory_clear_state();
 
         // ── Load snapshot and resume ──

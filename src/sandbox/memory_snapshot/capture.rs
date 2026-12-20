@@ -121,11 +121,14 @@ fn push_coalesced_range(out: &mut Vec<DirtyMemoryRange>, next: DirtyMemoryRange)
 /// - non-present pages in `AnonPrivate` VMAs go to `zero_ranges` (emitted as
 ///   unbacked `SegmentMapping::zeroed` so lower-layer data is masked by zeros);
 /// - non-present pages in `FilePrivate` VMAs (e.g. `/dev/ublkb*`) are skipped
-///   because `MADV_DONTNEED` reverts them to the backing lower layer;
+///   only when `allow_skip_file_backed` guarantees the live backing still
+///   matches the destination baseline; otherwise they stay in `resident_dirty`
+///   so we re-read the backing page rather than exposing a newer snapshot delta;
 /// - unmapped or unreadable VMAs stay in `resident_dirty` (fail safe / preserve `EFAULT`).
 fn split_resident_and_zero_ranges(
     vmm_pid: Pid,
     dirty_ranges: &DirtyMemoryRanges,
+    allow_skip_file_backed: bool,
 ) -> (DirtyMemoryRanges, Vec<DirtyMemoryRange>) {
     use std::os::unix::fs::FileExt;
 
@@ -195,10 +198,10 @@ fn split_resident_and_zero_ranges(
                                 length: DIRTY_PAGE_SIZE,
                             },
                         ),
-                        VmaKind::FilePrivate => {
-                            // Discarded back to the backing lower layer; omit from delta.
+                        VmaKind::FilePrivate if allow_skip_file_backed => {
+                            // Live backing matches the destination baseline; omit from delta.
                         }
-                        VmaKind::Other => push_coalesced_range(
+                        VmaKind::FilePrivate | VmaKind::Other => push_coalesced_range(
                             &mut resident,
                             DirtyMemoryRange {
                                 base_host_virt_addr: hva,
@@ -223,6 +226,22 @@ fn split_resident_and_zero_ranges(
     )
 }
 
+async fn split_dirty_ranges_blocking(
+    vmm_pid: Pid,
+    dirty_ranges: &DirtyMemoryRanges,
+    allow_skip_file_backed: bool,
+) -> Result<(DirtyMemoryRanges, Vec<DirtyMemoryRange>)> {
+    if dirty_ranges.ranges.is_empty() {
+        return Ok((dirty_ranges.clone(), Vec::new()));
+    }
+    let input = dirty_ranges.clone();
+    tokio::task::spawn_blocking(move || {
+        split_resident_and_zero_ranges(vmm_pid, &input, allow_skip_file_backed)
+    })
+    .await
+    .context("join dirty memory pagemap scan task")
+}
+
 fn ranges_to_segments(ranges: &[DirtyMemoryRange]) -> Vec<Segment> {
     ranges
         .iter()
@@ -243,6 +262,7 @@ fn ranges_to_segments(ranges: &[DirtyMemoryRange]) -> Vec<Segment> {
         .collect()
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn save_paused_memory(
     pid: Pid,
     dirty: &DirtyMemoryRanges,
@@ -251,6 +271,7 @@ pub(crate) async fn save_paused_memory(
     overlaybd_global_config_path: &Path,
     owned_roots: &[PathBuf],
     base_layers: &mut LayerChain,
+    file_backing_matches_baseline: bool,
 ) -> SandboxCaptureResult<crate::sandbox::OverlaybdConfig> {
     let config_path = runtime_dir.join("mem_image.json");
     if config_path.exists() {
@@ -260,7 +281,8 @@ pub(crate) async fn save_paused_memory(
         } else {
             PathBuf::from(&image.upper.data)
         };
-        write_dirty_memory_to_sparse_upper(pid, dirty, &upper).await?;
+        write_dirty_memory_to_sparse_upper(pid, dirty, &upper, file_backing_matches_baseline)
+            .await?;
     } else {
         let upper = runtime_dir.join("mem_overlaybd/upper.data");
         tokio::fs::create_dir_all(upper.parent().unwrap())
@@ -268,7 +290,7 @@ pub(crate) async fn save_paused_memory(
             .context("prepare memory upper")?;
         prepare_sparse_memory_upper(&upper, dirty.memory_size)?;
         // This new file is not backing the running VM.
-        write_dirty_memory_to_sparse_upper(pid, dirty, &upper)
+        write_dirty_memory_to_sparse_upper(pid, dirty, &upper, file_backing_matches_baseline)
             .await
             .map_err(|error| SandboxCaptureError::recoverable(error.into()))?;
         let roots = base_image_config_path
@@ -553,6 +575,7 @@ pub(crate) async fn capture_memory_snapshot(
     owned_roots: &[PathBuf],
     base_layers: &mut LayerChain,
     runtime_dir: &Path,
+    file_backing_matches_baseline: bool,
 ) -> Result<(SnapshotImageArtifacts, Option<usize>)> {
     let export_paused_lowers = mode == MemoryCaptureMode::Distributed;
     let prepare_for_publication = mode != MemoryCaptureMode::Sparse;
@@ -565,7 +588,13 @@ pub(crate) async fn capture_memory_snapshot(
     let mut image = if sealed_paused_upper {
         let config_path = base_image_config_path.context("paused memory config path missing")?;
         let image = load_image_config(config_path)?;
-        write_dirty_memory_to_sparse_upper(pid, dirty, Path::new(&image.upper.data)).await?;
+        write_dirty_memory_to_sparse_upper(
+            pid,
+            dirty,
+            Path::new(&image.upper.data),
+            file_backing_matches_baseline,
+        )
+        .await?;
         image
     } else if export_paused_lowers {
         base_image_config_path
@@ -669,7 +698,7 @@ pub(crate) async fn capture_memory_snapshot(
         tokio::fs::create_dir_all(&directory).await?;
         let path = directory.join("overlaybd.commit");
         prepare_sparse_memory_upper(&path, dirty.memory_size)?;
-        write_dirty_memory_to_sparse_upper(pid, dirty, &path)
+        write_dirty_memory_to_sparse_upper(pid, dirty, &path, file_backing_matches_baseline)
             .await
             .map_err(|error| SandboxCaptureError::recoverable(error.into()))?;
         let file: Arc<dyn VirtualFile> = Arc::new(LocalFile::open_rw(&path, false)?);
@@ -688,6 +717,7 @@ pub(crate) async fn capture_memory_snapshot(
             &snapshot_dir.join("mem_overlaybd"),
             memory_encoding,
             prepare_for_publication,
+            file_backing_matches_baseline,
         )
         .await?
     };
@@ -805,9 +835,15 @@ async fn write_dirty_memory_layer(
     output_dir: &Path,
     mode: OverlaybdCompactOutput,
     compute_digest: bool,
+    allow_skip_file_backed: bool,
 ) -> Result<Option<LayerFile>> {
-    let (resident_dirty, zero_ranges) = split_resident_and_zero_ranges(vmm_pid, dirty_ranges);
-    let (mut mappings, memory_size) = dirty_ranges_to_segment_mappings(&resident_dirty)?;
+    // Validate bounds and non-overlap on the original ranges before splitting
+    // so zeroed or omitted pages cannot bypass validation.
+    let (_, validated_memory_size) = dirty_ranges_to_segment_mappings(dirty_ranges)?;
+    let (resident_dirty, zero_ranges) =
+        split_dirty_ranges_blocking(vmm_pid, dirty_ranges, allow_skip_file_backed).await?;
+    let (mut mappings, _) = dirty_ranges_to_segment_mappings(&resident_dirty)?;
+    let memory_size = validated_memory_size;
     for seg in ranges_to_segments(&zero_ranges) {
         mappings.push(SegmentMapping::new(
             seg.offset,
@@ -875,8 +911,15 @@ async fn write_dirty_memory_to_sparse_upper(
     vmm_pid: Pid,
     dirty_ranges: &DirtyMemoryRanges,
     upper_path: &Path,
+    allow_skip_file_backed: bool,
 ) -> SandboxCaptureResult<()> {
-    let (resident_dirty, zero_ranges) = split_resident_and_zero_ranges(vmm_pid, dirty_ranges);
+    // Validate bounds and non-overlap on the original ranges before splitting
+    // so zeroed or omitted pages cannot bypass validation.
+    dirty_ranges_to_segment_mappings(dirty_ranges).map_err(SandboxCaptureError::recoverable)?;
+    let (resident_dirty, zero_ranges) =
+        split_dirty_ranges_blocking(vmm_pid, dirty_ranges, allow_skip_file_backed)
+            .await
+            .map_err(SandboxCaptureError::recoverable)?;
     let zero_segments = ranges_to_segments(&zero_ranges);
     let sparse_ranges = ranges_to_segments(&resident_dirty.ranges);
     let dirty_ranges = &resident_dirty;
@@ -1062,6 +1105,7 @@ mod tests {
             &[],
             &mut layers,
             temp.path(),
+            true,
         )
         .await?
         .0;
@@ -1078,6 +1122,7 @@ mod tests {
             global_config_path,
             &[],
             &mut layers,
+            true,
         )
         .await?;
         let paused_image = load_image_config(&paused.image_config_path)?;
@@ -1202,7 +1247,7 @@ mod tests {
                 length: 4096,
             }],
         };
-        let error = write_dirty_memory_to_sparse_upper(Pid::this(), &ranges, &path)
+        let error = write_dirty_memory_to_sparse_upper(Pid::this(), &ranges, &path, true)
             .await
             .unwrap_err();
         assert!(!error.is_terminal());
@@ -1214,7 +1259,7 @@ mod tests {
                 length: size as u64,
             },
         );
-        let error = write_dirty_memory_to_sparse_upper(Pid::this(), &ranges, &path)
+        let error = write_dirty_memory_to_sparse_upper(Pid::this(), &ranges, &path, true)
             .await
             .unwrap_err();
         assert!(error.is_terminal());
@@ -1249,7 +1294,7 @@ mod tests {
                 },
             ],
         };
-        write_dirty_memory_to_sparse_upper(Pid::this(), &ranges, &path)
+        write_dirty_memory_to_sparse_upper(Pid::this(), &ranges, &path, true)
             .await
             .unwrap();
         let output = std::fs::read(&path).unwrap();
@@ -1272,7 +1317,7 @@ mod tests {
             }],
             ..ranges
         };
-        write_dirty_memory_to_sparse_upper(Pid::this(), &overwrite, &path)
+        write_dirty_memory_to_sparse_upper(Pid::this(), &overwrite, &path, true)
             .await
             .unwrap();
         let updated = std::fs::read(&path).unwrap();
@@ -1323,6 +1368,7 @@ mod tests {
             global_config_path,
             &[],
             &mut layers,
+            true,
         )
         .await?;
         let clean = DirtyMemoryRanges {
@@ -1343,6 +1389,7 @@ mod tests {
             &[],
             &mut layers,
             &runtime,
+            true,
         )
         .await?
         .0
@@ -1362,6 +1409,7 @@ mod tests {
             &[],
             &mut layers,
             &runtime,
+            true,
         )
         .await?
         .0
@@ -1406,6 +1454,7 @@ mod tests {
                 &[],
                 &mut layers,
                 &runtime,
+                true,
             )
             .await?
             .0;
@@ -1463,6 +1512,7 @@ mod tests {
                 global_config_path,
                 &[],
                 &mut layers,
+                true,
             )
             .await?;
             upper_needs_sealing = true;
@@ -1484,6 +1534,7 @@ mod tests {
                 &[],
                 &mut layers,
                 &runtime,
+                true,
             )
             .await?;
             fs::remove_dir_all(output)?;
@@ -1556,6 +1607,7 @@ mod tests {
             global_config_path,
             &[],
             &mut posix_layers,
+            true,
         )
         .await?;
         let mut posix_needs_seal = true;
@@ -1586,6 +1638,7 @@ mod tests {
                 &[],
                 &mut posix_layers,
                 dir.path(),
+                true,
             )
             .await?
             .0;
@@ -1754,6 +1807,7 @@ mod tests {
             &[],
             layers,
             runtime_dir,
+            true,
         )
         .await?;
         if let Some(kept_prefix_len) = advance.then_some(pending_kept).flatten() {
@@ -1925,7 +1979,16 @@ mod tests {
                 .memory_snapshot
                 .overlaybd_global_config_path;
             Ok(
-                save_paused_memory(Pid::this(), dirty, base, runtime, global_cfg, &[], layers)
+                save_paused_memory(
+                    Pid::this(),
+                    dirty,
+                    base,
+                    runtime,
+                    global_cfg,
+                    &[],
+                    layers,
+                    true,
+                )
                     .await?
                     .image_config_path,
             )
@@ -2052,7 +2115,7 @@ mod tests {
                 length: len as u64,
             }],
         };
-        let (resident, zeros) = split_resident_and_zero_ranges(Pid::this(), &dirty);
+        let (resident, zeros) = split_resident_and_zero_ranges(Pid::this(), &dirty, true);
         let resident_bytes: u64 = resident.ranges.iter().map(|r| r.length).sum();
         let zero_bytes: u64 = zeros.iter().map(|r| r.length).sum();
         assert_eq!(resident_bytes, 2 * quarter as u64);
@@ -2083,7 +2146,7 @@ mod tests {
 
         let upper_path = temp.path().join("upper.data");
         prepare_sparse_memory_upper(&upper_path, len as u64)?;
-        write_dirty_memory_to_sparse_upper(Pid::this(), &dirty, &upper_path).await?;
+        write_dirty_memory_to_sparse_upper(Pid::this(), &dirty, &upper_path, true).await?;
         let upper_idx = upper_path.with_extension("index");
         let upper_rw = open_file_rw(
             Arc::new(LocalFile::open_rw(&upper_path, false)?),
@@ -2116,6 +2179,7 @@ mod tests {
             &dense_dir,
             OverlaybdCompactOutput::Raw,
             false,
+            true,
         )
         .await?
         .expect("dense layer");
@@ -2125,6 +2189,283 @@ mod tests {
             "expected unbacked zero pages to shrink dense raw layer, got {} bytes",
             dense_meta.len()
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn capture_keeps_discarded_file_backed_page_when_backing_diverges() -> Result<()> {
+        use std::os::unix::io::AsRawFd;
+
+        const MAP_PRIVATE: i32 = 0x02;
+        const PROT_READ: i32 = 0x1;
+        const PROT_WRITE: i32 = 0x2;
+        const MADV_DONTNEED: i32 = 4;
+        const MAP_FAILED: *mut std::ffi::c_void = !0usize as *mut std::ffi::c_void;
+
+        extern "C" {
+            fn mmap(
+                addr: *mut std::ffi::c_void,
+                length: usize,
+                prot: i32,
+                flags: i32,
+                fd: i32,
+                offset: i64,
+            ) -> *mut std::ffi::c_void;
+            fn madvise(addr: *mut std::ffi::c_void, length: usize, advice: i32) -> i32;
+            fn munmap(addr: *mut std::ffi::c_void, length: usize) -> i32;
+        }
+
+        let temp = tempfile::tempdir()?;
+        let runtime = temp.path().join("runtime");
+        let runtime_mem = runtime.join("mem_overlaybd");
+        fs::create_dir_all(&runtime_mem)?;
+
+        // Backing file holds A (0xAA) and stays read-only / unremapped across captures,
+        // mirroring a live VM's read-only ublk memory device.
+        let mem_size = 4096usize * 2;
+        let backing_path = temp.path().join("backing.bin");
+        fs::write(&backing_path, vec![0xAAu8; mem_size])?;
+        let backing_file = fs::File::open(&backing_path)?;
+        let ptr = unsafe {
+            mmap(
+                std::ptr::null_mut(),
+                mem_size,
+                PROT_READ | PROT_WRITE,
+                MAP_PRIVATE,
+                backing_file.as_raw_fd(),
+                0,
+            )
+        };
+        assert_ne!(ptr, MAP_FAILED, "file-backed private mmap failed");
+        struct UnmapGuard(*mut std::ffi::c_void, usize);
+        impl Drop for UnmapGuard {
+            fn drop(&mut self) {
+                unsafe {
+                    let _ = munmap(self.0, self.1);
+                }
+            }
+        }
+        let _guard = UnmapGuard(ptr, mem_size);
+
+        // Initial baseline layer matches backing file (0xAA).
+        let base_path = runtime_mem.join("base.commit");
+        seal_sparse_test_layer(&base_path, mem_size as u64, 0xAA).await?;
+        let base_uuid = LocalFile::open_ro(&base_path)
+            .map(Arc::new)
+            .unwrap();
+        let base_ro = overlaybd::index_file::open_files_ro(&[base_uuid as Arc<dyn VirtualFile>])
+            .await?;
+        let base_layer_uuid = base_ro.get_uuid(0)?;
+        drop(base_ro);
+        let mut layers = LayerChain::from(vec![LayerSource::File(LayerFile::sealed_sparse(
+            base_path,
+            base_layer_uuid,
+        ))]);
+
+        let global_cfg = crate::cfg::ConfigManager::global_config()
+            .memory_snapshot
+            .overlaybd_global_config_path
+            .clone();
+        let page0_dirty = DirtyMemoryRanges {
+            page_size: 4096,
+            memory_size: mem_size as u64,
+            ranges: vec![DirtyMemoryRange {
+                base_host_virt_addr: ptr as u64,
+                image_offset: 0,
+                length: 4096,
+            }],
+        };
+
+        // Capture 1: guest writes B (0xBB) on page 0 while live backing still matches baseline (A).
+        unsafe {
+            std::ptr::write_bytes(ptr as *mut u8, 0xBB, 4096);
+        }
+        let snap1 = temp.path().join("snap1");
+        let mut upper_needs_sealing = false;
+        let (art1, kept1) = capture_memory_snapshot(
+            Pid::this(),
+            &page0_dirty,
+            None,
+            &snap1,
+            &global_cfg,
+            OverlaybdCompactOutput::Raw,
+            &mut upper_needs_sealing,
+            MemoryCaptureMode::Sparse,
+            &[],
+            &mut layers,
+            &runtime,
+            true,
+        )
+        .await?;
+        let kept1 = kept1.expect("capture 1 must advance baseline with delta B");
+        advance_runtime_memory_baseline(
+            &runtime,
+            None,
+            &snap1,
+            &art1.layers,
+            kept1,
+            &mut layers,
+            Some(art1.virtual_size),
+            None,
+        )
+        .await?;
+
+        // After resume: guest dirties page 0 to C (0xCC) and discards it via MADV_DONTNEED.
+        // Live backing still holds A (0xAA), whereas `layers` now contains delta B (0xBB).
+        unsafe {
+            std::ptr::write_bytes(ptr as *mut u8, 0xCC, 4096);
+            assert_eq!(madvise(ptr, 4096, MADV_DONTNEED), 0);
+        }
+        let (skipped_resident, _) = split_resident_and_zero_ranges(Pid::this(), &page0_dirty, true);
+        assert!(
+            skipped_resident.ranges.is_empty(),
+            "test setup must exercise non-present FilePrivate classification"
+        );
+        let (kept_resident, kept_zeros) =
+            split_resident_and_zero_ranges(Pid::this(), &page0_dirty, false);
+        assert_eq!(kept_resident.ranges.len(), 1);
+        assert!(kept_zeros.is_empty());
+
+        // Capture 2: backing has diverged from `layers`, so page 0 must be re-read (A)
+        // instead of omitted (which would erroneously restore B).
+        let snap2 = temp.path().join("snap2");
+        let (art2, _) = capture_memory_snapshot(
+            Pid::this(),
+            &page0_dirty,
+            None,
+            &snap2,
+            &global_cfg,
+            OverlaybdCompactOutput::Raw,
+            &mut upper_needs_sealing,
+            MemoryCaptureMode::Sparse,
+            &[],
+            &mut layers,
+            &runtime,
+            false,
+        )
+        .await?;
+        let ro2 = open_chain_ro(&art2.layers).await?;
+        let page0 = ro2.read_at(0, 4096).await?;
+        assert!(
+            page0.iter().all(|&b| b == 0xAA),
+            "expected discarded page to restore backing value 0xAA, got 0x{:02x}",
+            page0[0]
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn validation_rejects_out_of_bounds_and_overlapping_discarded_pages() -> Result<()> {
+        const MAP_PRIVATE: i32 = 0x02;
+        const MAP_ANONYMOUS: i32 = 0x20;
+        const PROT_READ: i32 = 0x1;
+        const PROT_WRITE: i32 = 0x2;
+        const MADV_DONTNEED: i32 = 4;
+        const MAP_FAILED: *mut std::ffi::c_void = !0usize as *mut std::ffi::c_void;
+
+        extern "C" {
+            fn mmap(
+                addr: *mut std::ffi::c_void,
+                length: usize,
+                prot: i32,
+                flags: i32,
+                fd: i32,
+                offset: i64,
+            ) -> *mut std::ffi::c_void;
+            fn madvise(addr: *mut std::ffi::c_void, length: usize, advice: i32) -> i32;
+            fn munmap(addr: *mut std::ffi::c_void, length: usize) -> i32;
+        }
+
+        let len = 8192usize;
+        let ptr = unsafe {
+            mmap(
+                std::ptr::null_mut(),
+                len,
+                PROT_READ | PROT_WRITE,
+                MAP_PRIVATE | MAP_ANONYMOUS,
+                -1,
+                0,
+            )
+        };
+        assert_ne!(ptr, MAP_FAILED);
+        struct UnmapGuard(*mut std::ffi::c_void, usize);
+        impl Drop for UnmapGuard {
+            fn drop(&mut self) {
+                unsafe {
+                    let _ = munmap(self.0, self.1);
+                }
+            }
+        }
+        let _guard = UnmapGuard(ptr, len);
+
+        // Keep page 0 resident and discard page 1 via MADV_DONTNEED.
+        unsafe {
+            std::ptr::write_bytes(ptr as *mut u8, 0x5A, len);
+            assert_eq!(
+                madvise((ptr as *mut u8).add(4096) as *mut _, 4096, MADV_DONTNEED),
+                0
+            );
+        }
+
+        let temp = tempfile::tempdir()?;
+        let upper_path = temp.path().join("upper.data");
+        prepare_sparse_memory_upper(&upper_path, 4096)?;
+        let dense_dir = temp.path().join("dense");
+
+        // Case A: discarded anonymous page past `memory_size` (image_offset == memory_size).
+        let oob = DirtyMemoryRanges {
+            page_size: 4096,
+            memory_size: 4096,
+            ranges: vec![DirtyMemoryRange {
+                base_host_virt_addr: (ptr as u64) + 4096,
+                image_offset: 4096,
+                length: 4096,
+            }],
+        };
+        assert!(write_dirty_memory_to_sparse_upper(Pid::this(), &oob, &upper_path, true)
+            .await
+            .is_err());
+        assert!(write_dirty_memory_layer(
+            Pid::this(),
+            &oob,
+            &dense_dir,
+            OverlaybdCompactOutput::Raw,
+            false,
+            true,
+        )
+        .await
+        .is_err());
+
+        // Case B: discarded anonymous page overlapping a resident page at image_offset 0.
+        let overlap = DirtyMemoryRanges {
+            page_size: 4096,
+            memory_size: 4096,
+            ranges: vec![
+                DirtyMemoryRange {
+                    base_host_virt_addr: ptr as u64,
+                    image_offset: 0,
+                    length: 4096,
+                },
+                DirtyMemoryRange {
+                    base_host_virt_addr: (ptr as u64) + 4096,
+                    image_offset: 0,
+                    length: 4096,
+                },
+            ],
+        };
+        assert!(write_dirty_memory_to_sparse_upper(Pid::this(), &overlap, &upper_path, true)
+            .await
+            .is_err());
+        assert!(write_dirty_memory_layer(
+            Pid::this(),
+            &overlap,
+            &dense_dir,
+            OverlaybdCompactOutput::Raw,
+            false,
+            true,
+        )
+        .await
+        .is_err());
         Ok(())
     }
 }
