@@ -28,10 +28,42 @@ impl Qcow2File {
         let size = self.cluster as usize;
         // The final sector can contain the beginning of another stream.
         if self.zstd {
-            let n = zstd::zstd_safe::find_frame_compressed_size(&input)
-                .map_err(|_| anyhow::anyhow!("invalid QCOW2 zstd frame"))?;
-            let data = zstd::bulk::decompress(&input[..n], size)?;
-            ensure!(data.len() == size, "invalid QCOW2 zstd cluster size");
+            let mut data = vec![0u8; size];
+            let mut dctx = zstd::zstd_safe::DCtx::try_create()
+                .ok_or_else(|| anyhow::anyhow!("failed to allocate QCOW2 zstd decoder"))?;
+            let mut src = zstd::zstd_safe::InBuffer::around(&input);
+            let mut dst = zstd::zstd_safe::OutBuffer::around(data.as_mut_slice());
+            let mut ret = 0usize;
+            // A QCOW2 compressed cluster may span multiple ZSTD frames. Decode
+            // frames until the cluster buffer is filled, stopping at the exact
+            // frame boundary so trailing bytes from another cluster are untouched.
+            while dst.pos() < size {
+                let prev_in = src.pos();
+                let prev_out = dst.pos();
+                ret = dctx.decompress_stream(&mut dst, &mut src).map_err(|code| {
+                    anyhow::anyhow!(
+                        "invalid QCOW2 zstd cluster: {}",
+                        zstd::zstd_safe::get_error_name(code)
+                    )
+                })?;
+                ensure!(
+                    src.pos() > prev_in || dst.pos() > prev_out,
+                    "invalid QCOW2 zstd cluster size"
+                );
+            }
+            while ret > 0 {
+                let prev_in = src.pos();
+                ret = dctx.decompress_stream(&mut dst, &mut src).map_err(|code| {
+                    anyhow::anyhow!(
+                        "invalid QCOW2 zstd cluster: {}",
+                        zstd::zstd_safe::get_error_name(code)
+                    )
+                })?;
+                if src.pos() == prev_in {
+                    break;
+                }
+            }
+            ensure!(ret == 0, "invalid QCOW2 zstd cluster size");
             Ok(data)
         } else {
             let mut data = vec![0; size];
