@@ -92,6 +92,14 @@ fn states_for_api_state(state: models::SandboxState) -> Vec<SandboxState> {
     }
 }
 
+fn v1_sandbox_list_filter(metadata: &Option<String>) -> SandboxListFilter {
+    SandboxListFilter {
+        states: Some(states_for_api_state(models::SandboxState::Running)),
+        user_metadata: parse_metadata_filter(metadata),
+        ..SandboxListFilter::matches_all()
+    }
+}
+
 /// The number of sandboxes that the API reports as running.
 fn running_sandbox_count(list: &[SandboxMetadata]) -> i32 {
     list.iter()
@@ -1409,11 +1417,7 @@ impl Sandboxes<()> for ApiImpl {
         _claims: &Self::Claims,
         query_params: &models::SandboxesGetQueryParams,
     ) -> Result<SandboxesGetResponse, ()> {
-        let filter = SandboxListFilter {
-            states: Some(vec![SandboxState::Running]),
-            user_metadata: parse_metadata_filter(&query_params.metadata),
-            ..SandboxListFilter::matches_all()
-        };
+        let filter = v1_sandbox_list_filter(&query_params.metadata);
 
         let list = match self.orchestrator.list_sandboxes_filtered(filter).await {
             Ok(list) => list,
@@ -2597,6 +2601,37 @@ mod tests {
             states.len(),
             "the state filters must cover every internal state exactly once"
         );
+    }
+
+    #[test]
+    fn v1_list_filter_uses_every_state_the_api_reports_as_running() {
+        let filter = v1_sandbox_list_filter(&None);
+        let states = filter.states.expect("v1 list must filter by state");
+
+        assert_eq!(
+            states,
+            states_for_api_state(models::SandboxState::Running),
+            "v1 list must use the same reported-state mapping as v2"
+        );
+        for state in [
+            SandboxState::Creating,
+            SandboxState::Resuming,
+            SandboxState::Running,
+            SandboxState::Killing,
+        ] {
+            assert!(
+                states.contains(&state),
+                "{state:?} is reported as running but omitted by the v1 list"
+            );
+        }
+        for state in [
+            SandboxState::Pausing,
+            SandboxState::Paused,
+            SandboxState::Snapshotting,
+            SandboxState::Forking,
+        ] {
+            assert!(!states.contains(&state), "{state:?} is reported as paused");
+        }
     }
 
     #[test]
