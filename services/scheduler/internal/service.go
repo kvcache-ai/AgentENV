@@ -54,6 +54,12 @@ func NewService(logger *zap.Logger, nodes NodeRegistry, strategy Strategy, store
 	for _, opt := range opts {
 		opt(s)
 	}
+	if registry, ok := nodes.(*AtomicNodeRegistry); ok {
+		// Discovery-driven removal must invalidate the node's artifact index
+		// too; otherwise a node re-registered under the same ID is offered
+		// for artifacts its previous incarnation reported.
+		registry.SetNodeRemovedCallback(s.artifacts.ForgetNode)
+	}
 	return s
 }
 
