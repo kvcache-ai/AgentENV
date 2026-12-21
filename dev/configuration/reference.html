@@ -36,7 +36,7 @@
             const path_to_root = "../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../searchindex-d56928d2.js";
+            window.path_to_searchindex_js = "../searchindex-b8d35fba.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../toc-70b4035f.js"></script>
@@ -456,6 +456,22 @@ preserved because <code>domains[0]</code> is the advertised sandbox domain.</p>
 <p>Environment variable override:</p>
 <ul>
 <li><code>AENV_SANDBOX_PROXY_DOMAINS</code></li>
+</ul>
+<h2 id="network"><a class="header" href="#network"><code>[network]</code></a></h2>
+<p>Guest-facing network settings.</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Key</th><th>Type</th><th>Default</th><th>Description</th></tr>
+</thead>
+<tbody>
+<tr><td><code>guest_dns_server</code></td><td><code>"auto"</code> or IPv4 address</td><td><code>"auto"</code></td><td>Resolver advertised to guests through the kernel <code>ip=</code> boot argument. <code>"auto"</code> selects the first node resolver that node egress policy permits, skipping candidates inside <code>always_denied_cidrs</code> or the internal pools; if none qualifies, AgentENV logs the skipped candidates and falls back to <code>8.8.8.8</code>. An explicit address is always advertised, and the server refuses to start when it falls inside a denied destination.</td></tr>
+</tbody>
+</table>
+</div>
+<p>Environment variable override:</p>
+<ul>
+<li><code>AENV_NETWORK_GUEST_DNS_SERVER</code></li>
 </ul>
 <h2 id="networkegress"><a class="header" href="#networkegress"><code>[network.egress]</code></a></h2>
 <p>Node-level sandbox egress guardrails. These rules are installed before

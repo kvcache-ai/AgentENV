@@ -36,7 +36,7 @@
             const path_to_root = "../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../searchindex-d56928d2.js";
+            window.path_to_searchindex_js = "../searchindex-b8d35fba.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../toc-70b4035f.js"></script>
@@ -227,8 +227,9 @@ This page explains how that contract is implemented.</p>
 </thead>
 <tbody>
 <tr><td><code>NetworkManager</code></td><td><code>src/sandbox/network/manager.rs</code></td><td>Process-wide slot bitmap, warm pool, global host iptables, proxy registry, shutdown</td></tr>
-<tr><td><code>Slot</code></td><td><code>src/sandbox/network/slot.rs</code></td><td>One namespace, veth/TAP setup, address plan, namespace iptables, policy application, cleanup</td></tr>
+<tr><td><code>Slot</code></td><td><code>src/sandbox/network/slot.rs</code></td><td>One namespace, veth/TAP setup, per-slot addresses, namespace iptables, policy application, cleanup</td></tr>
 <tr><td>Address plan</td><td><code>src/sandbox/network/address_plan.rs</code></td><td>Slot-derived host interaction, veth, and VM-link addresses and internal deny ranges</td></tr>
+<tr><td>Host DNS configuration</td><td><code>src/sandbox/network/host_dns.rs</code></td><td>Resolves the guest DNS address from <code>network.guest_dns_server</code> or the node resolver configuration</td></tr>
 <tr><td>Policy</td><td><code>src/sandbox/network/policy.rs</code></td><td>API-normalized base/allow/deny semantics, absolute deny checks, proxy interception ports</td></tr>
 <tr><td>Egress proxy</td><td><code>src/sandbox/network/egress_proxy.rs</code></td><td>Namespace-local listener, original-destination inspection, Host/SNI parsing, relay, staged policy state</td></tr>
 <tr><td>Host resolver</td><td><code>src/sandbox/network/resolver.rs</code></td><td>Process-wide long-lived host-netns DNS worker used for trusted domain resolution</td></tr>
@@ -238,13 +239,15 @@ This page explains how that contract is implemented.</p>
 </table>
 </div>
 <h2 id="address-plan"><a class="header" href="#address-plan">Address Plan</a></h2>
+<p><code>NetworkManager</code> creates one shared <code>SlotConfig</code> containing the parsed address plan, guest DNS address, and namespace root directory. <code>SlotConfig</code> is defined in <code>slot.rs</code>; the manager resolves the guest DNS address through <code>host_dns.rs</code> once during initialization and injects it as <code>guest_dns_ip</code>. Slots and namespace setup threads hold an <code>Arc</code> to that configuration.</p>
+<p><code>network.guest_dns_server</code> selects that address. <code>"auto"</code> reads the nameserver entries of <code>/run/systemd/resolve/resolv.conf</code> and <code>/etc/resolv.conf</code> in order and takes the first IPv4 address that is neither loopback nor inside a node-denied destination, because the static chain rejects those before the DNS grant. When no candidate qualifies, the manager logs the skipped addresses and falls back to <code>8.8.8.8</code>, raising the log to <code>error</code> when that fallback is denied as well. A fixed address is used verbatim; configuration validation rejects one inside a denied destination, so the server fails to start instead of booting guests with an unreachable resolver.</p>
 <p><code>NetworkAddressPlan</code> derives addresses from <code>[network.internal]</code> and allocates them from the slot index:</p>
 <ul>
 <li><code>host_interaction_ip</code>: one address per slot from <code>host_interaction_cidr</code>. Host routes use this address to reach the VM through the namespace.</li>
 <li><code>veth_host_ip</code> and <code>veth_vm_ip</code>: the two endpoints of the slot’s <code>/31</code> veth link. The host endpoint is assigned to <code>veth-{slot}</code> and the namespace endpoint is assigned to <code>vpeer</code>.</li>
 <li><code>vm_ip</code> and <code>tap_ip</code>: fixed endpoints of the VM link on <code>vm_link_cidr</code>. The VM receives <code>vm_ip</code>; the namespace TAP interface receives <code>tap_ip</code>.</li>
 </ul>
-<p>The namespace adds a default route through <code>veth_host_ip</code>. Firecracker receives an <code>ip=</code> boot argument containing the VM address, TAP link, netmask, guest hostname (<code>instance</code>), and the guest DNS server selected from the host resolver configuration. The tools drive’s <code>pivot-init</code> maps the hostname to <code>vm_ip</code> in the guest’s <code>/etc/hosts</code> on every cold boot, as a container runtime does, so self-lookups do not depend on DNS.</p>
+<p>The namespace adds a default route through <code>veth_host_ip</code>. Firecracker receives an <code>ip=</code> boot argument containing the VM address, TAP link, netmask, guest hostname (<code>instance</code>), and the guest DNS server resolved above. The tools drive’s <code>pivot-init</code> maps the hostname to <code>vm_ip</code> in the guest’s <code>/etc/hosts</code> on every cold boot, as a container runtime does, so self-lookups do not depend on DNS.</p>
 <p>Cold boots also append <code>sysctl.net.ipv4.conf.all.arp_notify=1</code>. The guest NIC has no configured MAC, and guest userspace may change it after boot (for example systemd-udevd’s <code>MACAddressPolicy=persistent</code> rewrites the random boot MAC). With <code>arp_notify</code> the guest kernel sends a gratuitous ARP on each change, so the namespace’s <code>tap0</code> neighbour entry for <code>vm_ip</code> follows the new MAC instead of going stale. The argument is appended in code, so it also applies when <code>firecracker.boot_args</code> is overridden.</p>
 <p>The complete internal pools are denied before user egress rules. This prevents a sandbox from reaching another slot’s host-interaction address, veth link, or VM link even when a user policy otherwise allows the destination.</p>
 <h2 id="namespace-setup"><a class="header" href="#namespace-setup">Namespace Setup</a></h2>
@@ -299,22 +302,30 @@ POSTROUTING -s &lt;host_interaction_cidr&gt; -j MASQUERADE
 <p>The <code>INPUT</code> pair prevents guest-originated new connections from reaching arbitrary host services while preserving established host-originated traffic. The <code>FORWARD</code> and <code>MASQUERADE</code> rules handle namespace-to-internet forwarding after namespace SNAT.</p>
 <h2 id="namespace-firewall"><a class="header" href="#namespace-firewall">Namespace Firewall</a></h2>
 <p>Guest packets on <code>tap0</code> whose source is not the VM’s assigned address are dropped in <code>raw/PREROUTING</code>, before routing or NAT. Without this, a spoofed source would bypass the namespace SNAT and leave the node unchanged; strict reverse-path filtering is a second layer for the same check.</p>
-<p>Each namespace has three managed chains:</p>
+<p>Each namespace has four managed chains:</p>
 <ul>
 <li><code>AGENTENV-EGRESS</code> is the static chain reached from <code>FORWARD</code> for guest traffic.</li>
+<li><code>AGENTENV-NODE-DNS</code> holds the replaceable port 53 grant for the node-selected resolver.</li>
 <li><code>AGENTENV-USER-EGRESS</code> contains the replaceable user policy.</li>
 <li><code>AGENTENV-EGRESS-PROXY</code> is the replaceable NAT chain reached from <code>nat/PREROUTING</code> for proxy-backed traffic.</li>
 </ul>
 <p>The static filter chain is ordered as follows:</p>
 <ol>
 <li>Accept <code>ESTABLISHED,RELATED</code> traffic from <code>tap0</code> to <code>vpeer</code>.</li>
-<li>Allow UDP/TCP DNS traffic to the configured guest DNS address on port 53.</li>
 <li>Reject the complete internal address pools and configured <code>always_denied_cidrs</code>.</li>
+<li>Jump to <code>AGENTENV-NODE-DNS</code>.</li>
 <li>Jump to <code>AGENTENV-USER-EGRESS</code>.</li>
 </ol>
+<p>The slot uses the same resolver address for both the boot argument and the
+firewall, and that address is never one the node denies. The DNS chain accepts
+UDP/TCP port 53 to that address only, after internal and platform denies. It
+cannot override a node-level deny. It is empty when the base policy denies
+internet access or a user deny covers the resolver. With a domain allowlist,
+the grant instead depends on whether <code>dnsServers</code> was omitted. An explicit
+list, including <code>[]</code>, clears it.</p>
 <p>The user chain is rendered in this order:</p>
 <ol>
-<li>Explicit <code>allowOut</code> CIDR/IP rules (<code>ACCEPT</code>).</li>
+<li>Explicit <code>allowOut</code> CIDR/IP rules and, for domain policies, explicit <code>dnsServers</code> IPv4 addresses on all ports (<code>ACCEPT</code>).</li>
 <li>Explicit <code>denyOut</code> CIDR/IP rules (<code>REJECT</code>).</li>
 <li>A <code>0.0.0.0/0</code> reject when the base policy is <code>Deny</code>.</li>
 </ol>
@@ -326,9 +337,9 @@ POSTROUTING -s &lt;host_interaction_cidr&gt; -j MASQUERADE
 <li><code>EgressProxy::ensure_listener()</code> enters the target namespace with <code>setns</code>, binds the listener, and starts a nonblocking accept loop.</li>
 <li>The listener accepts a connection and copies the active policy for that connection.</li>
 <li>The connection handler reads <code>SO_ORIGINAL_DST</code> to recover the destination altered by <code>REDIRECT</code>.</li>
-<li>It buffers the initial request/handshake up to 64 KiB and extracts HTTP <code>Host</code> or TLS ClientHello SNI. TLS handshake bytes are accumulated across record boundaries.</li>
-<li>A domain match is sent to the process-wide resolver worker, which remains in the host network namespace. Each candidate IPv4 address is checked by <code>SandboxNetworkPolicy::is_domain_allowed</code>, including absolute platform and internal-range denies, before it is selected.</li>
-<li>A domain connection is dialed to the selected trusted address. An IP/CIDR connection uses the original destination after <code>is_ip_allowed</code>.</li>
+<li>If <code>is_ip_allowed</code> grants the original destination through an IP/CIDR or active <code>dnsServers</code> rule, the proxy connects directly to it.</li>
+<li>Otherwise it buffers up to 64 KiB to extract HTTP <code>Host</code> or TLS ClientHello SNI. TLS handshake bytes are accumulated across record boundaries.</li>
+<li>For an allowed domain, the host network namespace resolver supplies candidate IPv4 addresses. The proxy checks each one against platform and internal-range denies via <code>SandboxNetworkPolicy::is_domain_allowed</code> before connecting.</li>
 <li>The buffered preface is written to the upstream and both directions are relayed with half-close handling.</li>
 </ol>
 <p>An empty or unrecognized hostname cannot fall back to the base allow policy when a domain allowlist is present. This keeps domain policies fail-closed. Domain allow rules require the API request to include an explicit <code>denyOut: ["0.0.0.0/0"]</code>.</p>
@@ -337,7 +348,7 @@ POSTROUTING -s &lt;host_interaction_cidr&gt; -j MASQUERADE
 <ol>
 <li>Stage the new policy in the proxy’s <code>pending</code> map.</li>
 <li>Ensure the namespace listener exists when proxy mediation is required.</li>
-<li>Apply the filter and NAT chain replacement as one <code>iptables-restore</code> batch.</li>
+<li>Replace the node DNS, user egress, and proxy NAT rules in one <code>iptables-restore</code> batch.</li>
 <li>When an active proxy policy already exists, activate the pending policy only after the namespace batch succeeds.</li>
 <li>When proxy mediation is being enabled for a namespace with no active proxy policy, activate the prepared policy before installing the redirect. This preserves the namespace’s previous default-allow behavior until the atomic iptables batch has completed; no connection can reach the listener through <code>REDIRECT</code> before that batch succeeds.</li>
 <li>If an update fails while an active proxy policy exists, discard the pending policy and retain the previous active policy.</li>
@@ -347,7 +358,7 @@ POSTROUTING -s &lt;host_interaction_cidr&gt; -j MASQUERADE
 <p>The process-global registry is keyed by <code>host_interaction_ip</code>, but listeners are not shared between namespaces. Every namespace has its own listener thread and socket. When a policy no longer requires proxy mediation, the listener and active/pending policy are removed. Full slot cleanup stops the listener before deleting the veth and unmounting the namespace.</p>
 <h2 id="lifecycle-and-warm-pool"><a class="header" href="#lifecycle-and-warm-pool">Lifecycle and Warm Pool</a></h2>
 <p><code>NetworkManager::allocate_any()</code> first acquires a warm <code>Slot</code>. If none is available it allocates a new slot index and creates the namespace/veth/TAP resources. The Firecracker backend then applies the launch policy before boot or resume continues.</p>
-<p>On stop, a slot may return to the warm pool. The namespace and baseline networking remain available for reuse; <code>user_egress_rules_present</code> tracks whether the next tenant needs a user-chain replacement. The next policy application clears or replaces stale user rules and removes stale proxy policy as appropriate. Slots drained from the pool are fully cleaned up.</p>
+<p>On stop, a slot may return to the warm pool. The namespace and baseline networking remain available for reuse; <code>user_egress_rules_present</code> tracks whether the next tenant needs a user-chain replacement. The next policy application restores or replaces the DNS grant, clears or replaces stale user rules and removes stale proxy policy as appropriate. Slots drained from the pool are fully cleaned up.</p>
 <p>On shutdown, the manager stops pool maintenance, drains warm slots, stops all proxy listeners, removes global host rules, and removes namespace/veth state. An <code>atexit</code> hook and <code>Drop</code> path provide best-effort cleanup for abnormal exits.</p>
 
                     </main>

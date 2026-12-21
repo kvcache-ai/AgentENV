@@ -36,7 +36,7 @@
             const path_to_root = "../../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../../searchindex-d56928d2.js";
+            window.path_to_searchindex_js = "../../searchindex-b8d35fba.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../../toc-70b4035f.js"></script>
@@ -198,9 +198,10 @@ policy can be set at creation and replaced later with an update request.</p>
 <tr><th>Scope</th><th>Field</th><th>Default</th><th>Meaning</th></tr>
 </thead>
 <tbody>
-<tr><td>Sandbox</td><td><code>allow_internet_access</code> (warm)<br><code>allowInternetAccess</code> (cold)</td><td><code>true</code></td><td>Base egress policy. <code>false</code> rejects destinations not explicitly allowed.</td></tr>
+<tr><td>Sandbox</td><td><code>allow_internet_access</code> (warm)<br><code>allowInternetAccess</code> (cold)</td><td><code>true</code></td><td>Base egress policy. <code>false</code> rejects destinations without a matching grant, including DNS.</td></tr>
 <tr><td>Sandbox</td><td><code>network.allowOut</code></td><td>Empty</td><td>Allowed IPv4 CIDRs, IPs, or domain patterns.</td></tr>
 <tr><td>Sandbox</td><td><code>network.denyOut</code></td><td>Empty</td><td>Denied IPv4 CIDRs or IPs. Domains are not supported.</td></tr>
+<tr><td>Sandbox</td><td><code>network.dnsServers</code></td><td>Node resolver</td><td>Additional access for domain allowlists. See <a href="#dns-access">DNS access</a>.</td></tr>
 <tr><td>Sandbox</td><td><code>network.</code><br><code>allowPublicTraffic</code></td><td><code>true</code></td><td>Whether proxied services are public. When <code>false</code>, requests require a traffic access token.</td></tr>
 <tr><td>Node</td><td><code>[network.egress].</code><br><code>always_denied_cidrs</code></td><td>Configured in AgentENV config file</td><td>CIDRs denied before sandbox policy. Sandbox <code>allowOut</code> cannot override them.</td></tr>
 </tbody>
@@ -211,8 +212,10 @@ policy can be set at creation and replaced later with an update request.</p>
 <pre class="mermaid">flowchart LR
     A[Destination&lt;br/&gt;packet] --&gt; N{Node-level&lt;br/&gt;deny?}
     N --&gt;|Yes| E[Reject&lt;br/&gt;traffic]
-    N --&gt;|No| B{Matches&lt;br/&gt;allowOut?}
-    B --&gt;|Yes| C[Allow&lt;br/&gt;traffic]
+    N --&gt;|No| R{Node DNS&lt;br/&gt;grant?}
+    R --&gt;|Yes| C[Allow&lt;br/&gt;traffic]
+    R --&gt;|No| B{Matches allowOut&lt;br/&gt;or active dnsServers?}
+    B --&gt;|Yes| C
     B --&gt;|No| D{Matches&lt;br/&gt;denyOut?}
     D --&gt;|Yes| E
     D --&gt;|No| F{"allow_internet_access?"}
@@ -226,8 +229,45 @@ override node-level internal/reserved-network deny rules. Setting
 explicit rules.</p>
 <p>Domain names can be used only in <code>allowOut</code> for HTTP/HTTPS connections. Exact
 names and wildcard forms such as <code>*.example.com</code> are supported. If <code>allowOut</code>
-contains a domain, also set <code>denyOut</code> to <code>["0.0.0.0/0"]</code>; this blocks other
-destinations and leaves the listed domains as the allowed exceptions.</p>
+contains a domain, also set <code>denyOut</code> to <code>["0.0.0.0/0"]</code> to block destinations
+outside the domain, IP, and DNS grants.</p>
+<h2 id="dns-access"><a class="header" href="#dns-access">DNS Access</a></h2>
+<p>AgentENV configures the guest with an IPv4 resolver on cold boot. By default it
+is the first node resolver that node egress policy permits, falling back to
+<code>8.8.8.8</code>. Ordinary internet-enabled sandboxes can reach that resolver subject
+to node-level and sandbox egress rules. With internet access disabled or all
+traffic denied, an IP-only allowlist grants no additional DNS access.</p>
+<blockquote class="blockquote-tag blockquote-tag-note">
+<p class="blockquote-tag-title"><svg viewbox="0 0 16 16" width="18" height="18"><path d="M0 8a8 8 0 1 1 16 0A8 8 0 0 1 0 8Zm8-6.5a6.5 6.5 0 1 0 0 13 6.5 6.5 0 0 0 0-13ZM6.5 7.75A.75.75 0 0 1 7.25 7h1a.75.75 0 0 1 .75.75v2.75h.25a.75.75 0 0 1 0 1.5h-2a.75.75 0 0 1 0-1.5h.25v-2h-.25a.75.75 0 0 1-.75-.75ZM8 6a1 1 0 1 1 0-2 1 1 0 0 1 0 2Z"></path></svg>Note</p>
+<p>All DNS grants, including the default node resolver, remain subject to internal network denies and <code>always_denied_cidrs</code>. Resolvers inside those ranges are skipped during selection, so a node whose resolvers are all denied needs <code>network.guest_dns_server</code> set to a permitted address, or the range allowed in the node policy.</p>
+</blockquote>
+<p>When <code>allowOut</code> includes a domain, <code>dnsServers</code> (<code>dns_servers</code> in the E2B
+Python SDK) controls additional access.</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th><code>dnsServers</code></th><th>Access</th></tr>
+</thead>
+<tbody>
+<tr><td>Omitted</td><td>UDP and TCP port 53 on the node-selected resolver, subject to node restrictions, including with <code>denyOut: ["0.0.0.0/0"]</code>.</td></tr>
+<tr><td><code>[]</code></td><td>No additional access. Explicit IP and CIDR grants still apply.</td></tr>
+<tr><td>Up to 10 IPv4 addresses</td><td><strong>All ports</strong> on those addresses, subject to node restrictions. This replaces the node resolver grant.</td></tr>
+</tbody>
+</table>
+</div>
+<p>Without a domain in <code>allowOut</code>, <code>dnsServers</code> has no effect. The field only
+changes the firewall. To use a custom resolver, configure it in the guest’s
+<code>/etc/resolv.conf</code> as well.</p>
+<p>A reachable resolver can answer queries for any name. To allow HTTPS to a
+domain without granting guest DNS access, use the following network settings
+and supply an address with <code>curl --resolve example.com:443:203.0.113.1 https://example.com/</code>.
+The proxy reads the TLS server name and resolves it on the host.</p>
+<pre><code class="language-json">{
+  "allowOut": ["example.com"],
+  "denyOut": ["0.0.0.0/0"],
+  "dnsServers": []
+}
+</code></pre>
 <h2 id="configure-at-creation"><a class="header" href="#configure-at-creation">Configure at Creation</a></h2>
 <p>Both warm and cold sandbox creation support network policy.</p>
 <p>Warm start from a template or snapshot:</p>
@@ -244,16 +284,13 @@ destinations and leaves the listed domains as the allowed exceptions.</p>
   }' \
   http://127.0.0.1:8000/sandboxes
 </code></pre>
-<p>Cold start from an OCI image:</p>
+<p>Cold start from an OCI image with all outbound access disabled, including DNS:</p>
 <pre><code class="language-bash">curl -X POST \
   -H 'X-API-Key: test-key' \
   -H 'Content-Type: application/json' \
   -d '{
     "image": "ubuntu:24.04",
-    "allowInternetAccess": false,
-    "network": {
-      "allowOut": ["8.8.8.8/32"]
-    }
+    "allowInternetAccess": false
   }' \
   http://127.0.0.1:8000/sandboxes-cold
 </code></pre>
@@ -265,9 +302,9 @@ destinations and leaves the listed domains as the allowed exceptions.</p>
   -d '{"allowOut": ["8.8.8.8/32"], "denyOut": ["0.0.0.0/0"]}' \
   http://127.0.0.1:8000/sandboxes/&lt;sandbox-id&gt;/network
 </code></pre>
-<p>The update replaces the current egress rules. Omitting both <code>allowOut</code> and
-<code>denyOut</code> clears the per-sandbox lists; omit <code>allow_internet_access</code> as well to
-restore the default base policy.</p>
+<p>The update replaces the current egress rules. Omitted fields return to their
+defaults. Repeat <code>dnsServers</code> on each update to keep a custom list or an empty
+list. Sandbox details show the list only when it was explicitly set.</p>
 <p>In the current implementation, updates primarily affect new connections and do
 not actively terminate existing ones. For domain-policy replacement, the old
 policy remains active until the new namespace rules are installed and the new
