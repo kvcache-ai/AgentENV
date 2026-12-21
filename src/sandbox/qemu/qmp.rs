@@ -10,7 +10,7 @@ use tokio::time::{timeout, Duration};
 /// Bound on one QMP session, from connect to the command's reply.
 const QMP_TIMEOUT: Duration = Duration::from_secs(5);
 /// Bound on one QMP message.
-const MAX_MESSAGE_BYTES: usize = 1024 * 1024;
+const MAX_MESSAGE_BYTES: usize = 64 * 1024 * 1024;
 
 /// QEMU is not listening on the socket yet: it does not exist or refuses
 /// connections. Every other failure means QEMU answered, or is stuck.
@@ -18,9 +18,10 @@ const MAX_MESSAGE_BYTES: usize = 1024 * 1024;
 #[error("QMP socket is not accepting connections: {0}")]
 pub(super) struct QmpUnavailable(std::io::Error);
 
-/// Run `command` in a new QMP session on `path` and return its reply.
-pub(super) async fn execute(path: &Path, command: &str) -> Result<Value> {
-    execute_with_timeout(path, command, QMP_TIMEOUT).await
+/// Run `command` with `arguments` in a new QMP session on `path` and return
+/// its reply.
+pub(super) async fn execute(path: &Path, command: &str, arguments: Option<Value>) -> Result<Value> {
+    execute_with_timeout(path, command, arguments, QMP_TIMEOUT).await
 }
 
 /// Run `command` in a new QMP session bounded by `session_timeout`, for
@@ -28,6 +29,7 @@ pub(super) async fn execute(path: &Path, command: &str) -> Result<Value> {
 pub(super) async fn execute_with_timeout(
     path: &Path,
     command: &str,
+    arguments: Option<Value>,
     session_timeout: Duration,
 ) -> Result<Value> {
     timeout(session_timeout, async {
@@ -43,12 +45,17 @@ pub(super) async fn execute_with_timeout(
         let greeting = read_message(&mut io).await?;
         anyhow::ensure!(greeting.get("QMP").is_some(), "invalid QMP greeting");
         let mut result = Value::Null;
-        for (id, name) in ["qmp_capabilities", command].iter().enumerate() {
-            let mut request = serde_json::to_vec(&json!({"execute": name, "id": id}))?;
+        let requests = [("qmp_capabilities", None), (command, arguments)];
+        for (id, (name, arguments)) in requests.into_iter().enumerate() {
+            let mut request = json!({"execute": name, "id": id});
+            if let Some(arguments) = arguments {
+                request["arguments"] = arguments;
+            }
+            let mut request = serde_json::to_vec(&request)?;
             request.push(b'\n');
             io.write_all(&request).await?;
             loop {
-                let message = read_message(&mut io).await?;
+                let mut message = read_message(&mut io).await?;
                 if message.get("id") != Some(&json!(id)) {
                     continue;
                 }
@@ -56,9 +63,9 @@ pub(super) async fn execute_with_timeout(
                     bail!("QMP {name}: {error}");
                 }
                 result = message
-                    .get("return")
+                    .get_mut("return")
                     .context("QMP reply has no return value")?
-                    .clone();
+                    .take();
                 break;
             }
         }
@@ -109,9 +116,32 @@ mod tests {
             }
         });
         assert_eq!(
-            execute(&path, "query-status").await.unwrap()["status"],
+            execute(&path, "query-status", None).await.unwrap()["status"],
             "running"
         );
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn qmp_sends_arguments_with_the_command_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("qmp.socket");
+        let listener = UnixListener::bind(&path).unwrap();
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut io = BufReader::new(socket);
+            io.write_all(b"{\"QMP\":{}}\n").await.unwrap();
+            let negotiation = read_message(&mut io).await.unwrap();
+            assert!(negotiation.get("arguments").is_none());
+            io.write_all(b"{\"return\":{},\"id\":0}\n").await.unwrap();
+            let request = read_message(&mut io).await.unwrap();
+            assert_eq!(request["execute"], "restore");
+            assert_eq!(request["arguments"], json!({"vm-state": "/state.mig"}));
+            io.write_all(b"{\"return\":{},\"id\":1}\n").await.unwrap();
+        });
+        execute(&path, "restore", Some(json!({"vm-state": "/state.mig"})))
+            .await
+            .unwrap();
         server.await.unwrap();
     }
 
@@ -131,7 +161,7 @@ mod tests {
                 .await
                 .unwrap();
         });
-        assert!(execute(&path, "bad")
+        assert!(execute(&path, "bad", None)
             .await
             .unwrap_err()
             .to_string()
@@ -147,7 +177,7 @@ mod tests {
         let server = tokio::spawn(async move {
             let _ = listener.accept().await.unwrap();
         });
-        let error = execute(&path, "quit").await.unwrap_err();
+        let error = execute(&path, "quit", None).await.unwrap_err();
         assert!(!error.is::<QmpUnavailable>(), "{error:#}");
         server.await.unwrap();
     }
@@ -155,7 +185,7 @@ mod tests {
     #[tokio::test]
     async fn missing_socket_is_unavailable() {
         let dir = tempfile::tempdir().unwrap();
-        let error = execute(&dir.path().join("qmp.socket"), "query-status")
+        let error = execute(&dir.path().join("qmp.socket"), "query-status", None)
             .await
             .unwrap_err();
         assert!(error.is::<QmpUnavailable>(), "{error:#}");
