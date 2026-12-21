@@ -1,4 +1,4 @@
-use super::local::LocalFile;
+use super::local::LocalLower;
 use super::tar::new_tar_file_adaptor;
 use crate::compression::zfile::{is_zfile, zfile_open_ro_vfile};
 use crate::io::virtual_file::VirtualFile;
@@ -82,7 +82,8 @@ impl SwitchFile {
         *self.m_filepath.write() = Some(display.clone());
 
         let file: Arc<dyn VirtualFile> = Arc::new(
-            LocalFile::open_ro(path).context(format!("open commit file `{display}` failed"))?,
+            LocalLower::open(path, false)
+                .context(format!("open commit file `{display}` failed"))?,
         );
         let file = new_tar_file_adaptor(file)
             .await
@@ -531,13 +532,15 @@ mod tests {
             .await
             .expect("create tar zfile");
 
-        let local: Arc<dyn VirtualFile> =
-            Arc::new(LocalFile::open_ro(&local_path).expect("open local"));
-        let local = new_tar_file_adaptor(local).await.expect("adapt local tar");
+        let lower = Arc::new(LocalLower::open(&local_path, false).expect("open local"));
+        let local = new_tar_file_adaptor(lower.clone())
+            .await
+            .expect("adapt local tar");
         let switch = new_switch_file(local, true, Some(local_path.to_string_lossy().as_ref()))
             .await
             .expect("open local switch file");
 
+        lower.set_read_errno(libc::ENOTCONN);
         assert_eq!(switch.size().await.expect("size"), local_data.len() as u64);
         assert_eq!(
             read_all(switch.as_ref()).await.expect("read local mode"),
