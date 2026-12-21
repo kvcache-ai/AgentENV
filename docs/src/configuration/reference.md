@@ -54,7 +54,10 @@ Firecracker VM binary and boot configuration.
 Optional QEMU (q35 + KVM) backend for Linux x86_64 KVM hosts, selected per
 cold start with `backend: "qemu"`. The runtime and q35 kernel are downloaded
 from `config/deps_manifest.toml` when a QEMU sandbox first starts, not at server
-startup.
+startup. Pausing a QEMU sandbox needs the AgentENV QEMU patch that the
+manifest's runtime carries; with an unpatched `binary_path`, a pause fails and
+the sandbox keeps running. Like Firecracker's, a paused QEMU guest keeps its
+RAM in a memory image under the sandbox's storage directory.
 
 Windows guests boot with the runtime's `share/qemu` UEFI firmware. The first
 start of a Windows disk that lacks windows-envd also downloads windows-envd

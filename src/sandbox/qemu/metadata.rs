@@ -18,13 +18,13 @@ use nix::libc;
 use serde_json::Value;
 use std::{
     convert::Infallible,
-    net::{Ipv4Addr, TcpListener},
+    net::{Ipv4Addr, SocketAddr, TcpListener},
     os::fd::AsRawFd,
     path::Path,
     sync::Arc,
     time::{Duration, Instant},
 };
-use tokio::task::JoinHandle;
+use tokio::{net::TcpSocket, task::JoinHandle};
 
 const METADATA_IP: Ipv4Addr = Ipv4Addr::new(169, 254, 169, 254);
 /// Longest session token lifetime, as in Firecracker's MMDS.
@@ -234,6 +234,48 @@ async fn serve_connection(
         .serve_connection(TokioIo::new(stream), service)
         .await
         .context("serve QEMU metadata request")
+}
+
+pub(super) async fn refresh_guest_neighbor(
+    netns: &Path,
+    guest: Ipv4Addr,
+    envd_port: u16,
+) -> Result<()> {
+    let ns = std::fs::File::open(netns)?;
+    let socket = tokio::task::spawn_blocking(move || {
+        crate::privileges::run_with_scoped_capabilities(
+            &[
+                crate::privileges::CAP_SYS_ADMIN,
+                crate::privileges::CAP_NET_ADMIN,
+            ],
+            move || {
+                if unsafe { libc::setns(ns.as_raw_fd(), libc::CLONE_NEWNET) } != 0 {
+                    return Err(std::io::Error::last_os_error().into());
+                }
+                let status = std::process::Command::new("ip")
+                    .args(["neigh", "flush", "to", &guest.to_string(), "dev", "tap0"])
+                    .status()
+                    .context("flush the guest's neighbor entry")?;
+                anyhow::ensure!(
+                    status.success(),
+                    "flush the guest's neighbor entry: {status}"
+                );
+                let socket = TcpSocket::new_v4()?;
+                socket.bind(SocketAddr::from((METADATA_IP, 0)))?;
+                Ok(socket)
+            },
+        )
+    })
+    .await
+    .context("join guest neighbor refresh")??;
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        socket.connect(SocketAddr::from((guest, envd_port))),
+    )
+    .await
+    .context("timed out refreshing the guest's metadata neighbor")?
+    .context("connect to guest envd from the metadata address")?;
+    Ok(())
 }
 
 async fn handler(State(state): State<Metadata>, request: Request) -> Response {

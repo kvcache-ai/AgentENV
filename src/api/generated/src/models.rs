@@ -3764,7 +3764,7 @@ impl std::convert::TryFrom<HeaderValue> for header::IntoHeaderValue<MemoryMb> {
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, validator::Validate)]
 #[cfg_attr(feature = "conversion", derive(frunk::LabelledGeneric))]
 pub struct NewColdSandbox {
-    /// VMM that runs the sandbox. Defaults to firecracker. qemu requires a Linux x86_64 KVM node and boots the image cold; QEMU sandboxes cannot be paused, snapshotted or forked, and do not support volumeMounts.
+    /// VMM that runs the sandbox. Defaults to firecracker. qemu requires a Linux x86_64 KVM node and boots the image cold; QEMU sandboxes can be paused and resumed but not snapshotted or forked, and do not support volumeMounts.
     /// Note: inline enums are not fully supported by openapi-generator
     #[serde(rename = "backend")]
     #[validate(custom(function = "check_xss_string"))]
@@ -3782,7 +3782,7 @@ pub struct NewColdSandbox {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub timeout: Option<u32>,
 
-    /// Automatically pauses the sandbox after the timeout. Defaults to true, or false for QEMU sandboxes, which reject true.
+    /// Automatically pauses the sandbox after the timeout
     #[serde(rename = "autoPause")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub auto_pause: Option<bool>,
@@ -3874,7 +3874,7 @@ impl NewColdSandbox {
             backend: None,
             image,
             timeout: Some(15),
-            auto_pause: None,
+            auto_pause: Some(true),
             auto_resume: None,
             paused_retention_seconds: None,
             secure: None,

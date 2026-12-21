@@ -27,7 +27,7 @@ pub struct Args {
     /// Start directly from an external OCI image instead of a template/snapshot
     #[arg(long)]
     cold: bool,
-    /// VMM for a cold start; qemu sandboxes cannot be paused, snapshotted or forked
+    /// VMM for a cold start
     #[arg(long, requires = "cold", value_parser = ["firecracker", "qemu"])]
     backend: Option<String>,
     /// Sandbox TTL in seconds

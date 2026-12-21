@@ -62,7 +62,8 @@ pub use network::{
 };
 pub use process::{Executor, ProcessHandle, ProcessOpts, ProcessOutput};
 pub use qemu::{
-    prepare_disk as prepare_qemu_disk, PreparedDisk, QemuSandboxFactory, UnsupportedDisk,
+    prepare_disk as prepare_qemu_disk, PreparedDisk, QemuPausedState, QemuSandboxFactory,
+    UnsupportedDisk,
 };
 pub use runtime_versions::probe_runtime_versions;
 pub(crate) use tools_image::resolve_tools_image;

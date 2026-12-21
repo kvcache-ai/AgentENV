@@ -13,6 +13,8 @@ pub(super) const VNC_SOCKET_FILE_NAME: &str = "vnc.socket";
 /// UEFI firmware, read-only, and this guest's copy of its variable store.
 pub(super) const UEFI_CODE_FILE_NAME: &str = "uefi-code.fd";
 pub(super) const UEFI_VARS_FILE_NAME: &str = "uefi-vars.fd";
+/// QEMU object of guest RAM mapped from a memory image.
+const MEMORY_BACKEND_ID: &str = "mem";
 
 /// A virtio-blk disk, in guest order (`/dev/vda`, `/dev/vdb`, ...).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -82,7 +84,8 @@ pub(super) fn linux_args(
         "stdio".to_owned(),
     ]);
     for (index, disk) in disks.iter().enumerate() {
-        add_disk(&mut args, disk, index);
+        let aio = if index == 0 { "threads" } else { "io_uring" };
+        add_disk(&mut args, disk, index, aio);
     }
     args
 }
@@ -114,15 +117,42 @@ pub(super) fn windows_args(vcpu_count: u32, mem_size_mib: u32, disk: &Disk) -> V
         ]
         .map(str::to_owned),
     );
-    add_disk(&mut args, disk, 0);
+    add_disk(&mut args, disk, 0, "io_uring");
     if let Some(device) = args.last_mut() {
         device.push_str(",bootindex=1");
     }
     args
 }
 
+/// Restore a paused guest: its RAM privately maps the memory image at
+/// `memory_image` (`size` bytes), and it starts stopped (`-S`) until its
+/// state is restored. `share=off` keeps guest writes copy-on-write in
+/// QEMU's memory, so the image is only read.
+pub(super) fn add_memory_image(args: &mut Vec<String>, memory_image: &Path, size: u64) {
+    let machine = args
+        .iter()
+        .position(|arg| arg == "-machine")
+        .expect("machine_args sets -machine")
+        + 1;
+    args[machine].push_str(&format!(",memory-backend={MEMORY_BACKEND_ID}"));
+    args.extend([
+        "-object".to_owned(),
+        json!({
+            "qom-type": "memory-backend-file",
+            "id": MEMORY_BACKEND_ID,
+            "size": size,
+            "mem-path": memory_image,
+            "share": false,
+            "readonly": true,
+            "rom": "off",
+        })
+        .to_string(),
+        "-S".to_owned(),
+    ]);
+}
+
 /// JSON `-blockdev` options avoid QEMU's comma-delimited path escaping.
-fn add_disk(args: &mut Vec<String>, disk: &Disk, index: usize) {
+fn add_disk(args: &mut Vec<String>, disk: &Disk, index: usize, aio: &str) {
     let node_name = format!("disk{index}");
     let driver = if disk.block_device {
         "host_device"
@@ -135,7 +165,7 @@ fn add_disk(args: &mut Vec<String>, disk: &Disk, index: usize) {
             "driver": "raw",
             "node-name": node_name,
             "read-only": disk.read_only,
-            "file": {"driver": driver, "filename": disk.path},
+            "file": {"driver": driver, "filename": disk.path, "aio": aio},
         })
         .to_string(),
         "-device".to_owned(),
@@ -203,6 +233,9 @@ mod tests {
         assert_eq!(blocks[0]["file"]["driver"], "file");
         assert_eq!(blocks[1]["read-only"], false);
         assert_eq!(blocks[1]["file"]["driver"], "host_device");
+        assert_eq!(blocks[0]["file"]["aio"], "threads");
+        assert_eq!(blocks[1]["file"]["aio"], "io_uring");
+        assert_eq!(blocks[2]["file"]["aio"], "io_uring");
         let devices: Vec<_> = args
             .windows(2)
             .filter(|pair| pair[0] == "-device" && pair[1].starts_with("virtio-blk"))
@@ -244,6 +277,7 @@ mod tests {
         assert!(args.iter().any(|arg| arg == "usb-tablet"));
         let block: serde_json::Value = serde_json::from_str(option(&args, "-blockdev")).unwrap();
         assert_eq!(block["read-only"], false);
+        assert_eq!(block["file"]["aio"], "io_uring");
         assert_eq!(block["file"]["driver"], "host_device");
         assert_eq!(
             args.last().unwrap(),
@@ -252,9 +286,35 @@ mod tests {
     }
 
     #[test]
+    fn memory_image_backs_guest_ram_privately_and_starts_stopped() {
+        for mut args in [
+            linux_args(2, 1024, Path::new("/kernel"), "", &[]),
+            windows_args(2, 1024, &disk("user-rootfs", false, true)),
+        ] {
+            add_memory_image(&mut args, Path::new("/dev/ublkb7"), 1 << 30);
+            assert_eq!(option(&args, "-machine"), "q35,memory-backend=mem");
+            assert_eq!(option(&args, "-m"), "1024");
+            let object: serde_json::Value = serde_json::from_str(option(&args, "-object")).unwrap();
+            assert_eq!(
+                object,
+                json!({
+                    "qom-type": "memory-backend-file",
+                    "id": "mem",
+                    "size": 1u64 << 30,
+                    "mem-path": "/dev/ublkb7",
+                    "share": false,
+                    "readonly": true,
+                    "rom": "off",
+                })
+            );
+            assert!(args.iter().any(|arg| arg == "-S"));
+        }
+    }
+
+    #[test]
     fn disk_paths_are_json_encoded() {
         let mut args = vec![];
-        add_disk(&mut args, &disk("a,b\"c", true, false), 0);
+        add_disk(&mut args, &disk("a,b\"c", true, false), 0, "threads");
         let block: serde_json::Value = serde_json::from_str(&args[1]).unwrap();
         assert_eq!(block["file"]["filename"], "a,b\"c");
     }

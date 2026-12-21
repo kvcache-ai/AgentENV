@@ -3,19 +3,24 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
+use serde::Deserialize;
 use serde_json::Value;
 
 use crate::sandbox::backend::{PausedSandboxState, SandboxBackend, SandboxBackendFactory};
 use crate::sandbox::{
-    EnvdAccessToken, FirecrackerSandboxFactory, FreshSandboxBuildSpec, QemuSandboxFactory,
-    SandboxBackendKind, SandboxLaunchConfig,
+    EnvdAccessToken, FirecrackerSandboxFactory, FreshSandboxBuildSpec, QemuPausedState,
+    QemuSandboxFactory, SandboxBackendKind, SandboxLaunchConfig,
 };
 use crate::snapshot::{SnapshotHandle, SnapshotRecord};
 use crate::types::SandboxId;
 
+/// Field of an encoded paused state naming its backend. Firecracker paused
+/// states predate it and carry none.
+pub(crate) const PAUSED_STATE_BACKEND_KEY: &str = "backend";
+
 /// Builds Firecracker sandboxes, and QEMU sandboxes for cold starts that
-/// request them. Snapshots and paused states are Firecracker's.
+/// request them and for their paused states. Snapshots are Firecracker's.
 #[derive(Default)]
 pub struct SandboxFactory {
     firecracker: FirecrackerSandboxFactory,
@@ -64,7 +69,13 @@ impl SandboxBackendFactory for SandboxFactory {
     }
 
     fn decode_paused_state(&self, state: Value) -> Result<Arc<dyn PausedSandboxState>> {
-        self.firecracker.decode_paused_state(state)
+        let backend = match state.get(PAUSED_STATE_BACKEND_KEY) {
+            Some(backend) => {
+                SandboxBackendKind::deserialize(backend).context("decode paused state backend")?
+            }
+            None => SandboxBackendKind::Firecracker,
+        };
+        self.backend(backend).decode_paused_state(state)
     }
 
     fn build_from_paused_state(
@@ -74,8 +85,17 @@ impl SandboxBackendFactory for SandboxFactory {
         envd_access_token: Option<EnvdAccessToken>,
         storage_root: &Path,
     ) -> Result<Box<dyn SandboxBackend>> {
-        self.firecracker
-            .build_from_paused_state(sandbox_id, state, envd_access_token, storage_root)
+        let backend = if state.downcast_ref::<QemuPausedState>().is_some() {
+            SandboxBackendKind::Qemu
+        } else {
+            SandboxBackendKind::Firecracker
+        };
+        self.backend(backend).build_from_paused_state(
+            sandbox_id,
+            state,
+            envd_access_token,
+            storage_root,
+        )
     }
 }
 
@@ -149,16 +169,40 @@ mod tests {
             )
             .unwrap();
         assert!(matches!(
-            qemu.pause().await,
-            Err(SandboxCaptureError::Unsupported("pause"))
+            qemu.snapshot(
+                crate::snapshot::SnapshotId::generate(),
+                crate::snapshot::SnapshotPlacement::Local
+            )
+            .await,
+            Err(SandboxCaptureError::Unsupported("snapshot"))
         ));
 
-        // Paused states are Firecracker's.
+        // States that are not QEMU's are Firecracker's.
         let error = factory
             .build_from_paused_state(SandboxId::new(), &UnknownPausedState, None, root.path())
             .err()
             .unwrap();
         assert!(error.to_string().contains("Firecracker"), "{error}");
+    }
+
+    #[test]
+    fn paused_states_decode_by_their_backend_tag() {
+        let factory = SandboxFactory::new();
+        let error = |state: Value| {
+            format!(
+                "{:#}",
+                factory
+                    .decode_paused_state(state)
+                    .expect_err("invalid state")
+            )
+        };
+        // Untagged states predate QEMU and are Firecracker's.
+        assert!(error(serde_json::json!({})).contains("Firecracker"));
+        assert!(error(serde_json::json!({ PAUSED_STATE_BACKEND_KEY: "qemu" })).contains("QEMU"));
+        assert!(
+            error(serde_json::json!({ PAUSED_STATE_BACKEND_KEY: "bhyve" }))
+                .contains("paused state backend")
+        );
     }
 
     #[test]

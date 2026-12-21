@@ -794,15 +794,7 @@ fn cold_start_backend(
             "the qemu backend requires a Linux x86_64 node in KVM mode",
         ));
     }
-    let unsupported = if body.auto_pause == Some(true) {
-        Some("autoPause")
-    } else if body
-        .auto_resume
-        .as_ref()
-        .is_some_and(|resume| resume.enabled)
-    {
-        Some("autoResume")
-    } else if body
+    let unsupported = if body
         .volume_mounts
         .as_ref()
         .is_some_and(|mounts| !mounts.is_empty())
@@ -1391,9 +1383,8 @@ impl Sandboxes<()> for ApiImpl {
         };
         let extra_boot_args = body.extra_boot_args.clone();
         let timeout = duration_from_secs(body.timeout);
-        // TODO (qemu): enable QEMU auto-pause once the backend supports it.
-        let timeout_action = match (body.auto_pause, backend) {
-            (Some(false), _) | (None, SandboxBackendKind::Qemu) => SandboxTimeoutAction::Delete,
+        let timeout_action = match body.auto_pause {
+            Some(false) => SandboxTimeoutAction::Delete,
             _ => SandboxTimeoutAction::Pause,
         };
         let paused_retention = paused_retention_from_model(body.paused_retention_seconds.as_ref());
@@ -3336,14 +3327,9 @@ mod tests {
         rate_limited.machine.disk_rate_limit.enabled = true;
         rejects(&body, &rate_limited, "disk rate limit");
 
-        body.auto_pause = Some(false);
-        assert!(cold_start_backend(&body, &config).is_ok());
         body.auto_pause = Some(true);
-        rejects(&body, &config, "autoPause");
-        body.auto_pause = None;
         body.auto_resume = Some(models::SandboxAutoResumeConfig { enabled: true });
-        rejects(&body, &config, "autoResume");
-        body.auto_resume = None;
+        assert!(cold_start_backend(&body, &config).is_ok());
         body.volume_mounts = Some(vec![models::SandboxVolumeMount::new(
             "data".into(),
             "/data".into(),

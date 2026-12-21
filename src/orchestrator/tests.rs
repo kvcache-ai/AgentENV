@@ -7148,7 +7148,7 @@ fn qemu_create_request(
 }
 
 #[tokio::test]
-async fn qemu_sandbox_rejects_capture_and_is_deleted_on_shutdown() -> Result<()> {
+async fn qemu_sandbox_pauses_but_rejects_snapshot_and_fork() -> Result<()> {
     setup();
     let persister = RecordingPersister::default();
     let orchestrator = make_orchestrator_without_background_with_factory_and_persister(
@@ -7156,21 +7156,8 @@ async fn qemu_sandbox_rejects_capture_and_is_deleted_on_shutdown() -> Result<()>
         MockBackendFactory::new(),
         persister.clone(),
     );
-    for (timeout_action, auto_resume) in [
-        (SandboxTimeoutAction::Pause, false),
-        (SandboxTimeoutAction::Delete, true),
-    ] {
-        assert!(matches!(
-            orchestrator
-                .create_sandbox(qemu_create_request(timeout_action, auto_resume))
-                .await,
-            Err(OrchestratorError::UnsupportedBackendOperation { .. })
-        ));
-    }
-    assert_eq!(orchestrator.counters.create_fails(), 2);
-
     let created = orchestrator
-        .create_sandbox(qemu_create_request(SandboxTimeoutAction::Delete, false))
+        .create_sandbox(qemu_create_request(SandboxTimeoutAction::Pause, true))
         .await?;
     assert_eq!(created.backend, crate::sandbox::SandboxBackendKind::Qemu);
     let config = ConfigManager::global_config();
@@ -7190,10 +7177,6 @@ async fn qemu_sandbox_rejects_capture_and_is_deleted_on_shutdown() -> Result<()>
         Ok(_) => panic!("{operation} should be rejected"),
     };
     unsupported(
-        orchestrator.pause_sandbox(created.id).await.map(|_| ()),
-        "pause",
-    );
-    unsupported(
         orchestrator
             .capture_snapshot(
                 created.id,
@@ -7211,15 +7194,26 @@ async fn qemu_sandbox_rejects_capture_and_is_deleted_on_shutdown() -> Result<()>
             .map(|_| ()),
         "fork",
     );
-    assert_eq!(
-        orchestrator.get_sandbox(&created.id).await?.unwrap().state,
-        SandboxState::Running
-    );
     assert_proxy_ready(&orchestrator, &created.id).await?;
 
-    // A QEMU sandbox cannot be paused, so shutdown deletes it.
+    orchestrator.pause_sandbox(created.id).await?;
+    assert_eq!(
+        orchestrator.get_sandbox(&created.id).await?.unwrap().state,
+        SandboxState::Paused
+    );
+    let resumed = orchestrator
+        .resume_sandbox(created.id, NewTimeout::UseExisting)
+        .await?;
+    assert_eq!(resumed.state, SandboxState::Running);
+    assert_eq!(resumed.backend, crate::sandbox::SandboxBackendKind::Qemu);
+
+    // Shutdown saves a running QEMU sandbox as it does a Firecracker one.
+    let persisted = persister.calls().len();
     orchestrator.shutdown().await?;
-    assert!(orchestrator.get_sandbox(&created.id).await?.is_none());
-    assert!(!persister.calls().contains(&RecordingCall::PersistPaused));
+    assert_eq!(
+        orchestrator.get_sandbox(&created.id).await?.unwrap().state,
+        SandboxState::Paused
+    );
+    assert!(persister.calls()[persisted..].contains(&RecordingCall::PersistPaused));
     Ok(())
 }

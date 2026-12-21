@@ -582,24 +582,7 @@ where
                 image_configs,
             } => {
                 let mut build_spec = *build_spec;
-                // TODO (qemu): enable QEMU auto-pause and auto-resume once the backend supports it.
                 let backend = build_spec.backend;
-                if backend == SandboxBackendKind::Qemu {
-                    if matches!(timeout_action, SandboxTimeoutAction::Pause) {
-                        self.counters.record_create_fail(1);
-                        return Err(OrchestratorError::UnsupportedBackendOperation {
-                            backend,
-                            operation: "autoPause",
-                        });
-                    }
-                    if auto_resume {
-                        self.counters.record_create_fail(1);
-                        return Err(OrchestratorError::UnsupportedBackendOperation {
-                            backend,
-                            operation: "autoResume",
-                        });
-                    }
-                }
                 build_spec.extra_drives.extend(launch_extra_drives);
                 let guest_os = build_spec.guest_os;
                 let resources = build_spec.resources;
@@ -970,7 +953,7 @@ where
         });
     }
 
-    /// TODO (qemu): remove this once QEMU supports fork, pause/resume and snapshot.
+    /// TODO (qemu): remove this once QEMU supports fork and snapshot.
     async fn ensure_backend_supports(
         &self,
         sandbox_id: SandboxId,
@@ -1713,7 +1696,6 @@ where
         sandbox_id: SandboxId,
         force: bool,
     ) -> Result<()> {
-        self.ensure_backend_supports(sandbox_id, "pause").await?;
         info!("pausing sandbox");
         match self
             .store
@@ -3294,10 +3276,7 @@ where
                 // If an operation finishes during the last shutdown pass, this
                 // is the final chance to save the sandbox.
                 if metadata.state == SandboxState::Running {
-                    // TODO (qemu): remove the QEMU special case once the backend supports pause/resume.
-                    let result = if metadata.template_builder
-                        || metadata.backend == SandboxBackendKind::Qemu
-                    {
+                    let result = if metadata.template_builder {
                         self.delete_sandbox_inner(sandbox_id, force).await
                     } else {
                         self.pause_sandbox_inner(sandbox_id, force).await

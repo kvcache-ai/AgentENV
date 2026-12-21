@@ -830,8 +830,8 @@ components:
           description: >
             VMM that runs the sandbox. Defaults to firecracker. qemu requires a
             Linux x86_64 KVM node and boots the image cold; QEMU sandboxes
-            cannot be paused, snapshotted or forked, and do not support
-            volumeMounts.
+            can be paused and resumed but not snapshotted or forked, and do
+            not support volumeMounts.
         image:
           type: string
           description: >
@@ -849,9 +849,8 @@ components:
           description: Time to live for the sandbox in seconds.
         autoPause:
           type: boolean
-          description: >
-            Automatically pauses the sandbox after the timeout. Defaults to
-            true, or false for QEMU sandboxes, which reject true.
+          default: true
+          description: Automatically pauses the sandbox after the timeout
         autoResume:
           $ref: "#/components/schemas/SandboxAutoResumeConfig"
         pausedRetentionSeconds:

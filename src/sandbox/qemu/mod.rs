@@ -19,3 +19,4 @@ mod sandbox;
 
 pub use disk_image::{prepare_disk, PreparedDisk, UnsupportedDisk};
 pub use factory::QemuSandboxFactory;
+pub use sandbox::QemuPausedState;
