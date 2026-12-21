@@ -189,6 +189,12 @@ pub struct ResizeToolSpec {
     pub binary: PathBuf,
     #[serde(default = "default_resize_timeout_secs")]
     pub timeout_secs: u64,
+    /// Budget for waiting on the daemon-wide resize permit, in seconds.
+    /// `None` reuses `timeout_secs`; `Some(0)` restores the legacy unbounded
+    /// wait. The child execution timeout is unchanged and starts after the
+    /// permit is acquired.
+    #[serde(default)]
+    pub queue_timeout_secs: Option<u64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -347,6 +353,14 @@ mod tests {
         let tool: ResizeToolSpec =
             serde_json::from_str(r#"{"binary":"/opt/overlaybd-resize"}"#).unwrap();
         assert_eq!(tool.timeout_secs, 120);
+        assert_eq!(tool.queue_timeout_secs, None);
+
+        let tool: ResizeToolSpec = serde_json::from_str(
+            r#"{"binary":"/opt/overlaybd-resize","timeout_secs":5,"queue_timeout_secs":0}"#,
+        )
+        .unwrap();
+        assert_eq!(tool.timeout_secs, 5);
+        assert_eq!(tool.queue_timeout_secs, Some(0));
     }
 
     #[test]

@@ -289,7 +289,33 @@ async fn materialize_runtime_contents(
         // exit, timeout, spawn/read errors) when it drops below or during
         // error propagation; verification reopens through the Rust
         // ImageService with the request's normal global config.
-        let resize_guard = resize_permit.lock().await;
+        //
+        // Waiting for the permit has its own budget so a queued cold start
+        // fails with a retryable error instead of inheriting every preceding
+        // child's execution timeout. No child is spawned and no storage
+        // mutation is started by this request when the budget elapses.
+        let queue_budget = tool.queue_timeout_secs.unwrap_or(tool.timeout_secs);
+        let queue_started = std::time::Instant::now();
+        let resize_guard = if queue_budget == 0 {
+            resize_permit.lock().await
+        } else {
+            match tokio::time::timeout(Duration::from_secs(queue_budget), resize_permit.lock())
+                .await
+            {
+                Ok(guard) => guard,
+                Err(_) => {
+                    let waited = queue_started.elapsed();
+                    anyhow::bail!(
+                        "overlaybd-resize queue wait exceeded {queue_budget} seconds after {waited:?}; no resize was started, retry the request"
+                    );
+                }
+            }
+        };
+        tracing::debug!(
+            queue_wait_ms = queue_started.elapsed().as_millis(),
+            queue_budget_secs = queue_budget,
+            "acquired overlaybd-resize permit"
+        );
         run_resize_tool(
             tool,
             &runtime_image_config_path,
@@ -978,6 +1004,7 @@ mod tests {
         let resize_tool = ResizeToolSpec {
             binary: script,
             timeout_secs: 60,
+            queue_timeout_secs: None,
         };
         let resize_permit = Arc::new(tokio::sync::Mutex::new(()));
         let mut request = materialize_test_request(&cache, &source, &global_config, &runtime);
@@ -1018,6 +1045,7 @@ mod tests {
             let tool = ResizeToolSpec {
                 binary: fake_resize_tool(temp.path(), script),
                 timeout_secs: 1,
+                queue_timeout_secs: None,
             };
             let failed_runtime = temp.path().join(name);
             let mut request =
@@ -1215,6 +1243,166 @@ mod tests {
                 index.map(|p| p.display().to_string()).unwrap_or_default()
             );
         }
+    }
+
+    #[tokio::test]
+    async fn resize_queue_budget_bounds_wait_and_zero_restores_legacy_wait() {
+        let temp = tempfile::tempdir().unwrap();
+        let (cache, global_config) = test_cache(temp.path()).await;
+        let source = write_source(temp.path(), json!({ "lowers": [], "upper": {} }));
+        let templates = temp.path().join("templates");
+        fs::create_dir(&templates).unwrap();
+        prepare_runtime_upper(
+            &templates.join("upper.data"),
+            Some(&templates.join("upper.index")),
+            2 * GIB,
+            UpperMode::LogStructured,
+        )
+        .unwrap();
+        let resize_global_config = temp.path().join("resize-global.json");
+        fs::write(
+            &resize_global_config,
+            serde_json::to_vec_pretty(&GlobalConfig::default()).unwrap(),
+        )
+        .unwrap();
+        let tool_dir = temp.path().join("fast-tool");
+        fs::create_dir(&tool_dir).unwrap();
+        let fast_script = fake_resize_tool(
+            &tool_dir,
+            &format!(
+                "cp '{}' upper.data; cp '{}' upper.index",
+                templates.join("upper.data").display(),
+                templates.join("upper.index").display()
+            ),
+        );
+        let permit = Arc::new(tokio::sync::Mutex::new(()));
+
+        async fn launch<'a>(
+            cache: &'a ImageServiceCache,
+            source: &'a Path,
+            global_config: &'a Path,
+            resize_global_config: &'a Path,
+            permit: &'a Arc<tokio::sync::Mutex<()>>,
+            dir: &'a Path,
+            tool: &'a ResizeToolSpec,
+        ) -> Result<MaterializedOverlaybdRuntime> {
+            let mut request = materialize_test_request(cache, source, global_config, dir);
+            request.known_source_virtual_size = Some(GIB);
+            request.requested_virtual_size = Some(2 * GIB);
+            request.resize_tool = Some(tool);
+            request.resize_global_config = resize_global_config;
+            request.resize_permit = Arc::clone(permit);
+            materialize_overlaybd_runtime(request).await
+        }
+
+        let slow_dir = temp.path().join("slow-tool");
+        fs::create_dir(&slow_dir).unwrap();
+        let slow = ResizeToolSpec {
+            binary: fake_resize_tool(&slow_dir, "exec sleep 30"),
+            timeout_secs: 1,
+            queue_timeout_secs: Some(0),
+        };
+        let bounded = ResizeToolSpec {
+            binary: fast_script.clone(),
+            timeout_secs: 1,
+            queue_timeout_secs: None,
+        };
+        let slow_a_dir = temp.path().join("slow-a-runtime");
+        let slow_b_dir = temp.path().join("slow-b-runtime");
+        let bounded_dir = temp.path().join("bounded-runtime");
+
+        // Default budget (the child timeout): two slow children ahead hold
+        // the permit for about two seconds; the queued request fails after
+        // its own one-second budget instead of inheriting their timeouts.
+        let (slow_a, slow_b, (queued, bounded_elapsed)) = tokio::join!(
+            launch(
+                &cache,
+                &source,
+                &global_config,
+                &resize_global_config,
+                &permit,
+                &slow_a_dir,
+                &slow,
+            ),
+            launch(
+                &cache,
+                &source,
+                &global_config,
+                &resize_global_config,
+                &permit,
+                &slow_b_dir,
+                &slow,
+            ),
+            async {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                let started = std::time::Instant::now();
+                let result = launch(
+                    &cache,
+                    &source,
+                    &global_config,
+                    &resize_global_config,
+                    &permit,
+                    &bounded_dir,
+                    &bounded,
+                )
+                .await;
+                (result, started.elapsed())
+            }
+        );
+        for result in [slow_a, slow_b] {
+            let message = format!("{:#}", result.unwrap_err());
+            assert!(message.contains("timed out after 1 seconds"), "{message}");
+        }
+        let message = format!("{:#}", queued.unwrap_err());
+        assert!(
+            message.contains("overlaybd-resize queue wait exceeded 1 seconds"),
+            "{message}"
+        );
+        assert!(
+            bounded_elapsed >= Duration::from_millis(900)
+                && bounded_elapsed < Duration::from_secs(3),
+            "queue budget must bound only the permit wait: {bounded_elapsed:?}"
+        );
+        assert!(
+            !bounded_dir.exists(),
+            "queue-budget failure must clean its runtime"
+        );
+        assert!(permit.try_lock().is_ok(), "permit must be released");
+
+        // Opting out with Some(0) restores the legacy unbounded wait: the
+        // request stays queued while the permit is held and then succeeds.
+        let legacy = ResizeToolSpec {
+            binary: fast_script,
+            timeout_secs: 60,
+            queue_timeout_secs: Some(0),
+        };
+        let legacy_dir = temp.path().join("legacy-runtime");
+        let held = permit.lock().await;
+        let legacy_started = std::time::Instant::now();
+        let legacy_request = launch(
+            &cache,
+            &source,
+            &global_config,
+            &resize_global_config,
+            &permit,
+            &legacy_dir,
+            &legacy,
+        );
+        tokio::pin!(legacy_request);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(300), &mut legacy_request)
+                .await
+                .is_err(),
+            "unbounded wait must stay queued while the permit is held"
+        );
+        drop(held);
+        let resized = legacy_request.await.unwrap();
+        assert_eq!(resized.actual_virtual_size, 2 * GIB);
+        assert!(
+            legacy_started.elapsed() >= Duration::from_millis(300),
+            "legacy request should have waited behind the held permit"
+        );
+        assert!(permit.try_lock().is_ok(), "permit must be released");
     }
 
     #[test]
