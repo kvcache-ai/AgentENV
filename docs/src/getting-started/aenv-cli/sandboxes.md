@@ -17,7 +17,7 @@ CLI obtains and manages the access token automatically.
 | Flag | Description |
 |------|-------------|
 | `--cold` | Start directly from an external OCI image instead of a template or snapshot |
-| `--backend <firecracker\|qemu>` | VMM for a cold start; only valid with `--cold`. Defaults to `firecracker`. `qemu` needs a Linux x86_64 KVM server; QEMU sandboxes cannot be paused, snapshotted or forked, and are deleted at their timeout. |
+| `--backend <firecracker\|qemu>` | VMM for a cold start; only valid with `--cold`. Defaults to `firecracker`. `qemu` needs a Linux x86_64 KVM server; QEMU sandboxes can be paused and resumed but not snapshotted or forked. |
 | `--timeout <secs>` | Sandbox TTL in seconds (default: 300) |
 | `--cpu <count>` | CPU cores; only valid with `--cold`. Defaults to `[machine].vcpu_count` on the server. Alias: `--cpu-count`. |
 | `--memory <MiB>` | Memory in MiB; only valid with `--cold`. Defaults to `[machine].mem_size_mib` on the server. Aliases: `--memory-mb`, `--mem`. |

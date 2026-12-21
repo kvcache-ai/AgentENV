@@ -1,14 +1,14 @@
-//! Factory for QEMU sandboxes. QEMU sandboxes only cold boot: they cannot
-//! be captured, so there are no snapshots or paused states to restore.
+//! Factory for QEMU sandboxes: cold boots, and resumes of their own paused
+//! states. QEMU sandboxes cannot launch snapshots yet.
 
 use std::path::Path;
 use std::sync::Arc;
 
-use anyhow::{bail, Result};
+use anyhow::{bail, Context, Result};
 use serde_json::Value;
 
 use super::config::QemuSandboxConfig;
-use super::sandbox::QemuSandbox;
+use super::sandbox::{QemuPausedState, QemuSandbox};
 use crate::cfg::ConfigManager;
 use crate::sandbox::backend::{PausedSandboxState, SandboxBackend, SandboxBackendFactory};
 use crate::sandbox::{EnvdAccessToken, FreshSandboxBuildSpec, SandboxLaunchConfig};
@@ -44,17 +44,25 @@ impl SandboxBackendFactory for QemuSandboxFactory {
         bail!("QEMU sandboxes cannot launch snapshots yet")
     }
 
-    fn decode_paused_state(&self, _state: Value) -> Result<Arc<dyn PausedSandboxState>> {
-        bail!("QEMU sandboxes cannot be paused yet")
+    fn decode_paused_state(&self, state: Value) -> Result<Arc<dyn PausedSandboxState>> {
+        Ok(Arc::new(QemuPausedState::decode(state)?))
     }
 
     fn build_from_paused_state(
         &self,
-        _sandbox_id: SandboxId,
-        _state: &dyn PausedSandboxState,
-        _envd_access_token: Option<EnvdAccessToken>,
-        _storage_root: &Path,
+        sandbox_id: SandboxId,
+        state: &dyn PausedSandboxState,
+        envd_access_token: Option<EnvdAccessToken>,
+        storage_root: &Path,
     ) -> Result<Box<dyn SandboxBackend>> {
-        bail!("QEMU sandboxes cannot be paused yet")
+        let paused_state = state
+            .downcast_ref::<QemuPausedState>()
+            .context("The provided PausedSandboxState is not a QEMU paused state")?;
+        Ok(Box::new(QemuSandbox::from_paused_state(
+            paused_state,
+            sandbox_id,
+            envd_access_token,
+            storage_root,
+        )?))
     }
 }

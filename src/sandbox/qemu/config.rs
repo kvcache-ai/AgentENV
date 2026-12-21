@@ -1,9 +1,11 @@
-//! QEMU sandbox launch config.
+//! QEMU sandbox launch configs: a fresh boot's, and the paused state that
+//! a resume restores.
 
 use std::path::PathBuf;
 use std::time::Duration;
 
 use anyhow::{ensure, Context, Result};
+use serde::{Deserialize, Serialize};
 
 use crate::cfg::AppConfig;
 use crate::sandbox::factory::filter_extra_boot_args;
@@ -72,21 +74,52 @@ impl QemuSandboxConfig {
         ) {
             boot_args = format!("{boot_args} {extra}");
         }
-        Ok(Self {
+        Ok(Self::on_node(
+            config,
             common,
-            guest_os: build_spec.guest_os,
+            build_spec.guest_os,
+            Some(boot_args),
+            build_spec.resources.cpu_count,
+            build_spec.resources.memory_mib,
+        ))
+    }
+
+    /// Settings to resume the paused guest `snapshot` on this node: the
+    /// captured guest and machine with this node's QEMU runtime.
+    pub fn from_snapshot_config(config: &AppConfig, snapshot: &QemuSnapshotConfig) -> Result<Self> {
+        Ok(Self::on_node(
+            config,
+            snapshot.common.clone(),
+            snapshot.guest_os,
+            snapshot.boot_args.clone(),
+            snapshot.vcpu_count,
+            snapshot.mem_size_mib()?,
+        ))
+    }
+
+    fn on_node(
+        config: &AppConfig,
+        common: SandboxCommonConfig,
+        guest_os: GuestOs,
+        boot_args: Option<String>,
+        vcpu_count: u32,
+        mem_size_mib: u32,
+    ) -> Self {
+        Self {
+            common,
+            guest_os,
             qemu_binary: config.resolved_qemu_binary_path(),
             kernel_image: config.resolved_qemu_kernel_image_path(),
-            boot_args: Some(boot_args),
-            vcpu_count: build_spec.resources.cpu_count,
-            mem_size_mib: build_spec.resources.memory_mib,
+            boot_args,
+            vcpu_count,
+            mem_size_mib,
             runtime_policy: QemuRuntimePolicy::from_app_config(config),
             persist_logs: config
                 .qemu
                 .log_level
                 .as_deref()
                 .is_some_and(|level| !level.trim().is_empty()),
-        })
+        }
     }
 
     pub fn apply_launch_config(mut self, launch_config: &SandboxLaunchConfig) -> Self {
@@ -129,6 +162,91 @@ impl QemuSandboxConfig {
             rootfs.image_config_path.display()
         );
         self.common.validate_persisted_artifacts()
+    }
+}
+
+// ── QemuSnapshotConfig ──────────────────────────────────────────────────────
+
+/// A paused QEMU guest: its settings and the artifacts a resume restores.
+///
+/// Unlike Firecracker's VM state, QEMU's state-only migration stream does not
+/// describe the machine, so the guest OS and the machine are kept here.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct QemuSnapshotConfig {
+    pub common: SandboxCommonConfig,
+    pub guest_os: GuestOs,
+    pub boot_args: Option<String>,
+    pub vcpu_count: u32,
+    /// The state-only QEMU migration stream, without guest RAM.
+    pub vm_state_path: PathBuf,
+    /// The memory overlaybd image config; the guest RAM image.
+    pub mem_overlaybd_config: OverlaybdConfig,
+    /// Virtual size of the memory image in bytes.
+    pub mem_virtual_size: u64,
+}
+
+impl QemuSnapshotConfig {
+    pub(super) fn mem_size_mib(&self) -> Result<u32> {
+        ensure!(
+            self.mem_virtual_size > 0 && self.mem_virtual_size.is_multiple_of(1 << 20),
+            "memory image size must be a positive whole number of MiB"
+        );
+        u32::try_from(self.mem_virtual_size >> 20).context("memory image size exceeds u32 MiB")
+    }
+
+    pub(super) fn validate_persisted(&self) -> Result<()> {
+        self.common.validate_persisted_artifacts()?;
+        self.mem_size_mib()?;
+        ensure!(
+            self.common.rootfs_virtual_size.is_some(),
+            "rootfs virtual size is missing"
+        );
+        let rootfs = self
+            .common
+            .rootfs_image_config
+            .as_ref()
+            .context("rootfs image config is missing")?;
+        for (name, path) in [
+            ("vm state", &self.vm_state_path),
+            (
+                "memory image config",
+                &self.mem_overlaybd_config.image_config_path,
+            ),
+            ("rootfs image config", &rootfs.image_config_path),
+        ] {
+            ensure!(path.is_file(), "{name} not found at {}", path.display());
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+impl QemuSnapshotConfig {
+    /// A paused 1 GiB Windows guest whose artifacts live in `dir`; the VM
+    /// state file is left for the caller to create.
+    pub(super) fn for_test(dir: &std::path::Path) -> Result<Self> {
+        let image_config = |name: &str| -> Result<OverlaybdConfig> {
+            let path = dir.join(name);
+            std::fs::write(&path, b"{}")?;
+            Ok(OverlaybdConfig {
+                image_config_path: path,
+                read_only: false,
+                runtime_upper_mode: overlaybd::config::UpperMode::Sparse,
+                layers: None,
+            })
+        };
+        let mut common = SandboxCommonConfig::new("test".into());
+        common.rootfs_image_config = Some(image_config("image.json")?);
+        common.rootfs_virtual_size = Some(64 << 30);
+        Ok(Self {
+            common,
+            guest_os: GuestOs::Windows,
+            boot_args: Some("console=ttyS0".into()),
+            vcpu_count: 3,
+            vm_state_path: dir.join("vm_state.mig"),
+            mem_overlaybd_config: image_config("mem_image.json")?,
+            mem_virtual_size: 1 << 30,
+        })
     }
 }
 
@@ -192,6 +310,44 @@ mod tests {
         config.qemu.log_level = None;
         let sandbox = QemuSandboxConfig::from_build_spec(&config, &build_spec(root.path()))?;
         assert!(!sandbox.persist_logs);
+        Ok(())
+    }
+
+    #[test]
+    fn resume_config_keeps_the_captured_guest_on_this_node() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let snapshot = QemuSnapshotConfig::for_test(dir.path())?;
+        let app_config = AppConfig::default();
+        let config = QemuSandboxConfig::from_snapshot_config(&app_config, &snapshot)?;
+        assert_eq!(config.guest_os, GuestOs::Windows);
+        assert_eq!(config.boot_args.as_deref(), Some("console=ttyS0"));
+        assert_eq!((config.vcpu_count, config.mem_size_mib), (3, 1024));
+        assert_eq!(config.common.rootfs_virtual_size, Some(64 << 30));
+        assert_eq!(config.qemu_binary, app_config.resolved_qemu_binary_path());
+        assert_eq!(
+            config.kernel_image,
+            app_config.resolved_qemu_kernel_image_path()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn paused_config_requires_its_artifacts_and_valid_memory_size() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut snapshot = QemuSnapshotConfig::for_test(dir.path())?;
+        let error = snapshot.validate_persisted().unwrap_err().to_string();
+        assert!(error.contains("vm state not found"), "{error}");
+        std::fs::write(&snapshot.vm_state_path, b"")?;
+        snapshot.validate_persisted()?;
+
+        for size in [0, (1 << 30) + 1, 1_u64 << 52] {
+            snapshot.mem_virtual_size = size;
+            assert!(snapshot.validate_persisted().is_err());
+        }
+        snapshot.mem_virtual_size = 1 << 30;
+
+        snapshot.common.rootfs_virtual_size = None;
+        assert!(snapshot.validate_persisted().is_err());
         Ok(())
     }
 }
