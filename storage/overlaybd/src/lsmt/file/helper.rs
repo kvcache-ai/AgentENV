@@ -1027,7 +1027,7 @@ pub(super) fn check_alignment(offset: u64, len: usize) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn parse_native_header(bytes: &[u8]) -> Result<HeaderTrailer> {
+pub(crate) fn parse_native_header(bytes: &[u8]) -> Result<HeaderTrailer> {
     ensure!(
         bytes.len() >= size_of::<HeaderTrailer>(),
         "failed to read file header."
