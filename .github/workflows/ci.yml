@@ -16,6 +16,8 @@ on:
       - "scripts/tests/verify-install-service.sh"
       - ".github/actions/**"
       - ".github/workflows/ci.yml"
+      - ".github/workflows/dashboard.yml"
+      - "crates/aenv-dashboard/**"
   push:
     paths:
       - "**.rs"
@@ -30,6 +32,8 @@ on:
       - "scripts/tests/verify-install-service.sh"
       - ".github/actions/**"
       - ".github/workflows/ci.yml"
+      - ".github/workflows/dashboard.yml"
+      - "crates/aenv-dashboard/**"
 
 jobs:
   fmt:
@@ -43,15 +47,30 @@ jobs:
       - name: Formatting
         run: make fmt
 
+  build-dashboard:
+    uses: ./.github/workflows/dashboard.yml
+
   clippy:
+    needs: build-dashboard
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
       - uses: ./.github/actions/rust-ci-setup
         with:
           components: clippy
+      - uses: actions/download-artifact@v7
+        with:
+          name: dashboard-web
+          path: crates/dashboard-server/src/assets
       - name: Clippy
         run: make clippy
+      - name: Test dashboard and node routing
+        run: |
+          AENV_TEST_STATE_DIR="$(mktemp -d)"
+          export AENV_TEST_STATE_DIR
+          export AENV_TEST_DEPS_PATH="$AENV_TEST_STATE_DIR/deps"
+          cargo test --locked -p aenv-dashboard-server --features embed
+          cargo test --locked -p agentenv --features dashboard --lib dashboard_preserves_node_and_guest_routes
 
   unit-tests:
     runs-on: ubuntu-latest

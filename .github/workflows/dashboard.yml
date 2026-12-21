@@ -1,0 +1,52 @@
+name: Build dashboard
+
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  bundle:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: "22.24.0"
+          cache: npm
+          cache-dependency-path: crates/aenv-dashboard/package-lock.json
+
+      - name: Install Native Shell and the matching web runtime
+        working-directory: ${{ runner.temp }}
+        run: |
+          set -euo pipefail
+          for file in nsh-linux-x86_64.tar.gz nsh-web.tar.gz; do
+            curl -fsSL --retry 3 -O "https://github.com/longbridge/nsh/releases/download/v0.10.0/$file"
+          done
+          sha256sum --check <<'SUMS'
+          e3cf02629ba3efc781f76a60a29b7a85d89c5fba700dc868f346136f987e7f01  nsh-linux-x86_64.tar.gz
+          5039efe523c81afe4ced9e407de7b3404e8dc139c2ec9114d5721743d23bf603  nsh-web.tar.gz
+          SUMS
+          tar -xzf nsh-linux-x86_64.tar.gz
+          tar -xzf nsh-web.tar.gz
+          echo "$RUNNER_TEMP/nsh/bin" >> "$GITHUB_PATH"
+
+      - name: Build dashboard
+        run: make -C crates/aenv-dashboard bundle
+
+      - name: Test browser workflows and packaged assets
+        working-directory: crates/aenv-dashboard
+        run: |
+          node_modules/.bin/playwright install --with-deps --only-shell chromium
+          node --test tests/*.cjs
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: dashboard-web
+          path: |
+            crates/dashboard-server/src/assets/web.bin
+            crates/dashboard-server/src/assets/web.json
+          if-no-files-found: error
+          compression-level: 0

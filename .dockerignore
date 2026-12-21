@@ -23,6 +23,9 @@
 /env-*/**
 **/.cache
 **/.tmp
+crates/aenv-dashboard/node_modules
+crates/aenv-dashboard/.nsh
+crates/aenv-dashboard/dist
 
 # Local caches and transient outputs.
 **/__pycache__

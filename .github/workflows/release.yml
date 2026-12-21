@@ -124,9 +124,13 @@ jobs:
           name: ${{ matrix.asset_name }}
           path: dist/${{ matrix.asset_name }}.tar.gz
 
+  build-dashboard:
+    needs: validate-version
+    uses: ./.github/workflows/dashboard.yml
+
   build-server:
     name: Build server (linux-${{ matrix.arch }})
-    needs: validate-version
+    needs: build-dashboard
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -141,6 +145,10 @@ jobs:
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v6
+      - uses: actions/download-artifact@v7
+        with:
+          name: dashboard-web
+          path: crates/dashboard-server/src/assets
 
       - name: Install system dependencies
         run: |
@@ -158,7 +166,7 @@ jobs:
       - name: Build server binaries
         run: |
           cargo build --profile dist --locked \
-            -p agentenv --bin server \
+            -p agentenv --features dashboard --bin server \
             -p uvm-ublk-daemon --bin uvm-ublk-daemon
 
       - name: Stage artifacts
@@ -228,9 +236,10 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Download all artifacts
+      - name: Download release archives
         uses: actions/download-artifact@v7
         with:
+          pattern: "{aenv-*,server-bundles-*}"
           path: dist/
           merge-multiple: true
 
@@ -331,6 +340,10 @@ jobs:
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@v6
+      - uses: actions/download-artifact@v7
+        with:
+          name: dashboard-web
+          path: crates/dashboard-server/src/assets
 
       - name: Set lowercase owner
         run: echo "OWNER=${GITHUB_REPOSITORY_OWNER,,}" >> "$GITHUB_ENV"
@@ -362,6 +375,7 @@ jobs:
             AENV_VIRTUALIZATION_MODE=kvm
             AENV_GIT_COMMIT=${{ steps.revision.outputs.commit }}
             CARGO_PROFILE=dist
+            AENV_SERVER_FEATURES=dashboard
           tags: |
             ghcr.io/${{ env.OWNER }}/aenv-server:${{ github.ref_name }}-${{ matrix.arch }}
 
@@ -416,6 +430,10 @@ jobs:
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@v6
+      - uses: actions/download-artifact@v7
+        with:
+          name: dashboard-web
+          path: crates/dashboard-server/src/assets
 
       - name: Set lowercase owner
         run: echo "OWNER=${GITHUB_REPOSITORY_OWNER,,}" >> "$GITHUB_ENV"
@@ -448,4 +466,5 @@ jobs:
             AENV_VIRTUALIZATION_MODE=pvm
             AENV_GIT_COMMIT=${{ steps.revision.outputs.commit }}
             CARGO_PROFILE=dist
+            AENV_SERVER_FEATURES=dashboard
           tags: ${{ contains(github.ref_name, '-') && format('ghcr.io/{0}/aenv-server:{1}-pvm', env.OWNER, github.ref_name) || format('ghcr.io/{0}/aenv-server:{1}-pvm,ghcr.io/{0}/aenv-server:latest-pvm', env.OWNER, github.ref_name) }}

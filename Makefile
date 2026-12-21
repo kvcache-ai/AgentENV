@@ -61,7 +61,7 @@ QPL ?= 0
 CARGO_QPL_FLAG = $(if $(filter 1,$(QPL)),--features qpl,)
 
 .PHONY: all build release \
-	build-server build-server-release \
+	build-server build-server-dashboard build-server-release \
 	build-snapshot-image \
 	build-aenv build-aenv-release install-aenv uninstall-aenv \
 	build-ublk install-ublk \
@@ -90,6 +90,10 @@ release:
 build-server:
 	$(CARGO) build -p agentenv --bin server $(CARGO_QPL_FLAG)
 
+build-server-dashboard:
+	$(MAKE) -C crates/aenv-dashboard bundle
+	$(CARGO) build -p agentenv --bin server --features dashboard $(CARGO_QPL_FLAG)
+
 build-server-release:
 	$(CARGO) build --release -p agentenv --bin server $(CARGO_QPL_FLAG)
 
@@ -115,6 +119,10 @@ fmt:
 	$(CARGO) fmt --all -- --check
 
 clippy:
+	@# All features include the dashboard. CI supplies the same files as release builds.
+	@if [[ ! -f crates/dashboard-server/src/assets/web.bin || ! -f crates/dashboard-server/src/assets/web.json ]]; then \
+		$(MAKE) -C crates/aenv-dashboard bundle; \
+	fi
 	$(CARGO) clippy --workspace --all-targets --all-features -- -D warnings
 
 mutants:

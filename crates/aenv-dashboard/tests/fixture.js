@@ -1,0 +1,181 @@
+const fs = require("node:fs"),
+  http = require("node:http"),
+  path = require("node:path"),
+  z = require("node:zlib")
+const fixture = () =>
+  Array.from({ length: 100 }, (_, i) => ({
+    sandboxID: "sb-" + String(i).padStart(3, "0"),
+    templateID: "python",
+    metadata: {
+      name: ["python-lab", "evaluation", "api-tests", "notebook", "training", "data-prep", "worker"][i % 7],
+    },
+    state: i % 5 === 4 ? "paused" : "running",
+    endAt: new Date(Date.now() + 60000 * (i === 2 ? 4 : 30 + i)).toISOString(),
+    cpuCount: 2,
+    memoryMB: 1024,
+    diskSizeMB: 2048,
+    startedAt: new Date(Date.now() - 180000).toISOString(),
+    metrics: {
+      cpuUsedPct: (3 * i) % 100,
+      memUsed: (56 + (i % 90)) * 1048576,
+      memTotal: 1073741824,
+      diskUsed: (i + 1) * 1048576,
+      diskTotal: 2147483648,
+    },
+  }))
+const site = async () => {
+  const guests = fixture(),
+    failures = new Set()
+  const templates = [
+    { templateID: "tpl-base", names: ["base"] },
+    { templateID: "tpl-dev", names: ["dev"] },
+    { templateID: "tpl-pending", buildStatus: "building", names: ["pending"] },
+  ]
+  const snapshots = [
+    { snapshotID: "snap-1", names: ["backup"], snapshotType: "distributed" },
+    { snapshotID: "snap-2", snapshotType: "local" },
+  ]
+  const root = path.join(__dirname, "../dist/AENV"),
+    assets = new Map(),
+    calls = []
+  const server = http.createServer(async (req, res) => {
+    const url = new URL(req.url, "http://localhost"),
+      file = url.pathname.replace(/^\/(dashboard\/)?/, "") || "index.html"
+    res.setHeader("Cache-Control", "no-store")
+    res.setHeader("X-Frame-Options", "DENY")
+    res.setHeader("X-Content-Type-Options", "nosniff")
+    if (["session", "rpc"].includes(file) && req.headers["x-api-key"] !== "fixture") {
+      res.writeHead(401)
+      return res.end()
+    }
+    if (file === "session") {
+      res.writeHead(204)
+      return res.end()
+    }
+    if (file === "rpc") {
+      let body = ""
+      for await (let part of req) body += part
+      let query = JSON.parse(body)
+      calls.push(query)
+      res.setHeader("Content-Type", "application/json")
+      if (failures.delete(JSON.stringify(query))) return res.end(JSON.stringify({ Err: "test failure" }))
+      const guest = guests.find((g) => g.sandboxID === (query.Pause || query.Resume || query.Delete?.[1]))
+      if (guest && query.Delete) guests.splice(guests.indexOf(guest), 1)
+      else if (guest) guest.state = query.Pause ? "paused" : "running"
+      const created_id = query.Start ? "sb-" + guests.length : null
+      if (created_id)
+        guests.unshift({ sandboxID: created_id, templateID: query.Start.template, state: "running" })
+      const nodes = [
+        {
+          id: "node-east",
+          version: "1.0",
+          status: "ready",
+          sandboxCount: 45,
+          metrics: {
+            cpuPercent: 33,
+            cpuCount: 16,
+            allocatedCPU: 12,
+            memoryUsedBytes: 14 * 2 ** 30,
+            memoryTotalBytes: 32 * 2 ** 30,
+            allocatedMemoryBytes: 18 * 2 ** 30,
+            pausedAllocatedCPU: 2,
+            pausedAllocatedMemoryBytes: 2 ** 30,
+            disks: [
+              { device: "sda", mountPoint: "/", usedBytes: 93 * 2 ** 30, totalBytes: 100 * 2 ** 30 },
+              { device: "sda", mountPoint: "/other", usedBytes: 93 * 2 ** 30, totalBytes: 100 * 2 ** 30 },
+            ],
+          },
+        },
+        {
+          id: "node-west",
+          version: "1.0",
+          status: "draining",
+          sandboxCount: 35,
+          metrics: {
+            cpuPercent: 81,
+            cpuCount: 8,
+            allocatedCPU: 8,
+            memoryUsedBytes: 8 * 2 ** 30,
+            memoryTotalBytes: 16 * 2 ** 30,
+            allocatedMemoryBytes: 11 * 2 ** 30,
+          },
+        },
+      ]
+      let rows =
+        {
+          Sandboxes: guests,
+          Templates: templates,
+          Snapshots: snapshots,
+          Nodes: nodes,
+          Volumes: [{ name: "shared", volumeID: "v1", sizeMB: 2048, mode: "rw", status: "ready" }],
+        }[query.List] || []
+      if (query.History)
+        rows = Array.from({ length: 60 }, (_, i) => ({
+          timestampUnix: Math.floor(Date.now() / 1000) - (60 - i) * 15,
+          cpuUsedPct: (Math.sin(i / 5) + 1) * 24 + 8 + (i % 7),
+          memUsed: (20 + i / 2) * 1048576,
+          memTotal: 128 * 1048576,
+          diskUsed: 100 + i,
+          diskTotal: 900,
+        }))
+      if (query.Processes) rows = [{ pid: 50, command: "python3" }]
+      if (query.Network) rows = [{ domain: "lab.example", allowInternetAccess: true, denyOut: ["private"] }]
+      if (query === "ServiceLogs" || query.Logs)
+        rows = [
+          {
+            timestamp: new Date().toISOString(),
+            level: "info",
+            message: query.Logs ? "guest alive" : "node alive",
+            fields: { component: "watcher" },
+          },
+          { level: "error", message: "test error", fields: { code: 503 } },
+        ]
+      if (query.Files)
+        rows =
+          query.Files.path === "/"
+            ? [{ name: "home", kind: "dir" }]
+            : query.Files.preview
+              ? []
+              : [{ name: "sample.txt", kind: "file" }]
+      return res.end(
+        JSON.stringify({
+          Ok: { endpoint: "fixture", notice: query.Files?.preview ? "sample text" : "", rows, created_id },
+        }),
+      )
+    }
+    if (!assets.has(file)) {
+      const p = path.resolve(root, file)
+      if (!p.startsWith(root + "/") || !fs.existsSync(p) || !fs.statSync(p).isFile()) {
+        res.writeHead(404)
+        return res.end()
+      }
+      assets.set(file, z.gzipSync(fs.readFileSync(p), { level: 6 }))
+    }
+    let bytes = assets.get(file)
+    res.writeHead(200, {
+      "Content-Type":
+        {
+          js: "text/javascript",
+          mjs: "text/javascript",
+          wasm: "application/wasm",
+          html: "text/html",
+          json: "application/json",
+          css: "text/css",
+        }[file.split(".").pop()] || "application/octet-stream",
+      "Content-Encoding": "gzip",
+      "Content-Length": bytes.length,
+    })
+    res.end(bytes)
+  })
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve))
+  return {
+    base: "http://127.0.0.1:" + server.address().port + "/dashboard/",
+    server,
+    calls,
+    assets,
+    failures,
+  }
+}
+const launch = () => require("playwright").chromium.launch({ executablePath: process.env.CHROMIUM_PATH })
+if (require.main === module) site().then((s) => console.log(s.base, "  API key = fixture"))
+module.exports = { site, launch }
