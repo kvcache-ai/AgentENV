@@ -12,6 +12,7 @@ scheduler and forwards data-plane requests to the owning node's proxy surface.
 Current entrypoints:
 
 - `ANY /proxy`
+- `ANY /proxy/`
 - `ANY /proxy/{*proxy_path}`
 - Any otherwise unmatched path that carries sandbox routing headers
 - Host-based sandbox proxy requests when `[sandbox_proxy].domains` is configured:
@@ -128,7 +129,7 @@ Race protections:
 
 ### Path and Query
 
-- `/proxy` forwards to upstream `/`
+- `/proxy` and `/proxy/` both forward to upstream `/`
 - `/proxy/{*proxy_path}` forwards raw URI path suffix after `/proxy`
 - Header-routed fallback requests forward the original request path
 - Host-based requests forward the original request path

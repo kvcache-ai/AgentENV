@@ -4,7 +4,7 @@ The reverse proxy lets you reach services running inside a sandbox from outside.
 
 ## Endpoints
 
-- `ANY /proxy` forwards to `/` inside the sandbox
+- `ANY /proxy` and `ANY /proxy/` both forward to `/` inside the sandbox
 - `ANY /proxy/{path}` forwards to `/{path}` inside the sandbox
 - Header-routed requests on otherwise unmatched paths forward the original path
   unchanged. This lets clients use the same base URL for API and sandbox data
@@ -13,6 +13,9 @@ The reverse proxy lets you reach services running inside a sandbox from outside.
   `{port}-{sandboxID}.{domain}` forward the original path without routing
   headers.
 
+The gateway accepts the explicit `/proxy` prefix with either routing headers
+or a configured sandbox host. It adds the prefix only when absent. For example,
+both `/files` and `/proxy/files` reach `/files` in the sandbox.
 Query strings are forwarded unchanged.
 
 For example, start an HTTP server on port `8080` inside a running sandbox:

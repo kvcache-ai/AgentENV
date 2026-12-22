@@ -144,15 +144,6 @@ func (s *Server) Handler() http.Handler {
 	// decoding %2F → / and issuing 301 redirects), which breaks proxy
 	// forwarding of percent-encoded path segments such as /files/%2F.
 	core := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if isExplicitProxyPath(r.URL.Path) && !hasCompleteProxyRouteHeaders(r.Header) {
-			setGatewayRouteSource(w, routeSourceHeader)
-			if _, hasSandbox := sandboxIDFromHeaders(r.Header); !hasSandbox {
-				http.Error(w, "sandbox id header required", http.StatusBadRequest)
-				return
-			}
-			http.Error(w, "target port header required", http.StatusBadRequest)
-			return
-		}
 		if r.URL.Path == "/health" || r.URL.Path == "/metrics" {
 			hostRoute, hostRouteErr := s.hostRouteForRequest(r)
 			if hostRoute != nil || hostRouteErr != nil {
@@ -221,6 +212,16 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request) {
 			zap.Int("status", http.StatusBadRequest),
 		)
 		http.Error(w, hostRouteErr.Error(), http.StatusBadRequest)
+		return
+	}
+
+	if hostRoute == nil && isExplicitProxyPath(r.URL.Path) && !hasCompleteProxyRouteHeaders(r.Header) {
+		setGatewayRouteSource(w, routeSourceHeader)
+		if _, hasSandbox := sandboxIDFromHeaders(r.Header); !hasSandbox {
+			http.Error(w, "sandbox id header required", http.StatusBadRequest)
+			return
+		}
+		http.Error(w, "target port header required", http.StatusBadRequest)
 		return
 	}
 
@@ -361,8 +362,7 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	decodedPath := upstreamTargetPath(routeSource, r.URL.Path)
-	escapedPath := upstreamTargetEscapedPath(routeSource, requestEscapedPath(r))
+	decodedPath, escapedPath := upstreamTargetPaths(routeSource, r.URL.Path, requestEscapedPath(r))
 	upstreamURL, err := joinUpstream(node.GetEndpoint(), decodedPath, escapedPath, r.URL.RawQuery)
 	if err != nil {
 		if ownerBound {
@@ -755,22 +755,13 @@ func isDataPlaneRouteSource(routeSource routeSource) bool {
 	return routeSource == routeSourceHeader || routeSource == routeSourceHost
 }
 
-// upstreamTargetPath returns the path to use when forwarding to the upstream
-// node. Requests routed via sandbox proxy host or routing headers are forwarded
-// to the /proxy sub-tree on the upstream, while control-plane and scheduled
-// requests are forwarded as-is.
-func upstreamTargetPath(routeSource routeSource, originalPath string) string {
-	if isDataPlaneRouteSource(routeSource) {
-		return "/proxy" + originalPath
+// The node strips one /proxy prefix. Decide once on the decoded path so
+// the escaped path keeps its original encoding, including encoded slashes.
+func upstreamTargetPaths(source routeSource, path, escapedPath string) (string, string) {
+	if isDataPlaneRouteSource(source) && !isExplicitProxyPath(path) {
+		return "/proxy" + path, "/proxy" + escapedPath
 	}
-	return originalPath
-}
-
-func upstreamTargetEscapedPath(routeSource routeSource, originalEscapedPath string) string {
-	if isDataPlaneRouteSource(routeSource) {
-		return "/proxy" + originalEscapedPath
-	}
-	return originalEscapedPath
+	return path, escapedPath
 }
 
 func joinUpstream(endpoint string, path string, escapedPath string, rawQuery string) (string, error) {
