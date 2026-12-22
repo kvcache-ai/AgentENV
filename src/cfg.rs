@@ -660,6 +660,11 @@ pub struct UblkOverlaybdTomlConfig {
     /// Timeout for the OverlayBD resize tool. Default: `120`.
     #[config(default = 120u64)]
     pub resize_timeout_secs: u64,
+    /// Budget for waiting on the daemon-wide resize permit before a cold
+    /// start fails with a retryable error. Unset reuses
+    /// `resize_timeout_secs`; `0` restores the previous unbounded wait.
+    /// Default: unset.
+    pub resize_queue_timeout_secs: Option<u64>,
     /// Worker threads of the overlaybd runtime's dedicated remote-I/O
     /// runtime (OSS/registry downloads); written as `remoteIoWorkers` into
     /// generated overlaybd global configs. Default: `4`.
