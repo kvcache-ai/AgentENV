@@ -494,30 +494,70 @@ func TestNewServerRejectsInvalidScheduleHintBodyLimit(t *testing.T) {
 }
 
 func TestGatewayRejectsIncompleteProxyRouteBeforeScheduling(t *testing.T) {
-	scheduleCalls := 0
 	server := newTestServer(t, stubSchedulerClient{
 		scheduleFunc: func(context.Context, *schedulerv1.ScheduleRequest, ...grpc.CallOption) (*schedulerv1.ScheduleResponse, error) {
-			scheduleCalls++
-			return nil, fmt.Errorf("schedule reached")
+			t.Fatal("unexpected Schedule")
+			return nil, nil
+		},
+		lookupNodeFunc: func(context.Context, *schedulerv1.LookupNodeRequest, ...grpc.CallOption) (*schedulerv1.LookupNodeResponse, error) {
+			t.Fatal("unexpected LookupNode")
+			return nil, nil
 		},
 	}, time.Second, 1024)
 	handler := server.Handler()
 
-	for _, headers := range []http.Header{
-		{},
-		{headerE2BSandboxID: []string{"sandbox-only"}},
-		{headerE2BTargetPort: []string{"8080"}},
-	} {
-		req := httptest.NewRequest(http.MethodGet, "/proxy", nil)
-		req.Header = headers
-		recorder := httptest.NewRecorder()
-		handler.ServeHTTP(recorder, req)
-		if recorder.Code != http.StatusBadRequest {
-			t.Fatalf("status = %d, want %d", recorder.Code, http.StatusBadRequest)
+	check := func(path string, headers map[string]string) {
+		t.Helper()
+		for _, key := range []string{"", "wrong-key", testAPIKey} {
+			req := httptest.NewRequest(http.MethodGet, path, nil)
+			for name, value := range headers {
+				req.Header.Set(name, value)
+			}
+			if key != "" {
+				req.Header.Set(headerAPIKey, key)
+			}
+			rec := httptest.NewRecorder()
+			handler.ServeHTTP(rec, req)
+			if rec.Code != http.StatusBadRequest {
+				t.Fatalf("%s with %v: status = %d, want 400", path, headers, rec.Code)
+			}
 		}
 	}
-	if scheduleCalls != 0 {
-		t.Fatalf("schedule calls = %d, want 0", scheduleCalls)
+	check("/proxy", nil)
+	for _, path := range []string{"/files", "/proxy", "/proxy/files", "/health", "/metrics"} {
+		check(path, map[string]string{headerSandboxID: "sbx-only"})
+		check(path, map[string]string{headerE2BSandboxID: "sbx-only"})
+		check(path, map[string]string{headerTargetPort: "8080"})
+		check(path, map[string]string{headerE2BTargetPort: "8080"})
+		check(path, map[string]string{headerTargetPort: ""})
+	}
+	for _, port := range []string{"", "0", "65536", "invalid"} {
+		check("/files", map[string]string{headerSandboxID: "sbx-only", headerTargetPort: port})
+	}
+}
+
+func TestGatewayRoutingHeadersDoNotOverrideControlPlaneAuth(t *testing.T) {
+	handler := newTestServer(t, stubSchedulerClient{}, time.Second, 1024).Handler()
+	for _, tc := range []struct{ method, path string }{
+		{http.MethodGet, "/sandboxes"},
+		{http.MethodPost, "/sandboxes"},
+		{http.MethodPost, "/sandboxes/sbx-1/pause"},
+		{http.MethodGet, "/snapshots/snap-1"},
+		{http.MethodGet, "/nodes"},
+		{http.MethodGet, "/volumes"},
+	} {
+		for _, complete := range []bool{false, true} {
+			req := httptest.NewRequest(tc.method, tc.path, nil)
+			req.Header.Set(headerSandboxID, "sbx-1")
+			if complete {
+				req.Header.Set(headerTargetPort, "8080")
+			}
+			rec := httptest.NewRecorder()
+			handler.ServeHTTP(rec, req)
+			if rec.Code != http.StatusUnauthorized {
+				t.Errorf("%s %s: status = %d, want 401", tc.method, tc.path, rec.Code)
+			}
+		}
 	}
 }
 
@@ -791,6 +831,7 @@ func TestLookupNodeUsesQueryOnlySchedulerClient(t *testing.T) {
 		t.Fatalf("build request failed: %v", err)
 	}
 	req.Header.Set(headerSandboxID, "sbx-1")
+	req.Header.Set(headerTargetPort, "8080")
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
 		t.Fatalf("request failed: %v", err)
@@ -905,6 +946,7 @@ func TestShouldRecordAssignment(t *testing.T) {
 		{name: "fork sandbox records child assignment", method: http.MethodPost, path: "/sandboxes/sbx-1/fork", route: routeSourcePath, hasSandbox: true, want: true},
 		{name: "fork-shaped host route is data plane", method: http.MethodPost, path: "/sandboxes/sbx-1/fork", route: routeSourceHost, hasSandbox: true, want: false},
 		{name: "fork-shaped header route is data plane", method: http.MethodPost, path: "/sandboxes/sbx-1/fork", route: routeSourceHeader, hasSandbox: true, want: false},
+		{name: "build-shaped header route is data plane", method: http.MethodPost, path: "/v2/templates/t/builds/b", route: routeSourceHeader, hasSandbox: true, want: false},
 		{name: "list sandboxes", method: http.MethodGet, path: "/sandboxes", route: routeSourceSchedule, hasSandbox: false, want: false},
 		{name: "get cold sandbox path", method: http.MethodGet, path: "/sandboxes-cold", route: routeSourceSchedule, hasSandbox: false, want: false},
 		{name: "control plane path", method: http.MethodPost, path: "/sandboxes/sbx-1/pause", route: routeSourcePath, hasSandbox: true, want: false},
@@ -966,10 +1008,10 @@ func TestUpstreamTargetPaths(t *testing.T) {
 			want:        "/proxy/sandboxes/sbx-1/files",
 		},
 		{
-			name:        "host route prefixes /proxy",
+			name:        "host route preserves path",
 			routeSource: routeSourceHost,
 			path:        "/readyz",
-			want:        "/proxy/readyz",
+			want:        "/readyz",
 		},
 		{
 			name:        "header route root path",
@@ -999,7 +1041,7 @@ func TestUpstreamTargetPaths(t *testing.T) {
 			name:        "host route preserves escaping",
 			routeSource: routeSourceHost,
 			path:        "/api/foo%2Fbar",
-			want:        "/proxy/api/foo%2Fbar",
+			want:        "/api/foo%2Fbar",
 		},
 		{
 			name:        "path route preserves escaping",
@@ -1808,8 +1850,10 @@ func TestTemplateBuilderRoutingAndAssignment(t *testing.T) {
 		req := httptest.NewRequest(tc.method, tc.path, strings.NewReader(`{}`))
 		req.Header.Set(headerSandboxID, "unrelated-sandbox")
 		req.Header.Set(headerTargetPort, "1234")
-		if server.isSandboxDataPlaneRequest(req) {
-			t.Fatal("template builder must require API authentication")
+		unauthenticated := httptest.NewRecorder()
+		server.Handler().ServeHTTP(unauthenticated, req)
+		if unauthenticated.Code != http.StatusUnauthorized {
+			t.Fatalf("template builder status = %d, want 401", unauthenticated.Code)
 		}
 		response := httptest.NewRecorder()
 		authenticatedTestHandler(server).ServeHTTP(response, req)
@@ -2131,8 +2175,8 @@ func TestHealthAndMetricsEndpointsWithHostRoutingProxyToSandbox(t *testing.T) {
 			}
 
 			upstreamReq := <-requests
-			if upstreamReq.path != "/proxy"+path {
-				t.Fatalf("upstream path = %q, want %q", upstreamReq.path, "/proxy"+path)
+			if upstreamReq.path != path {
+				t.Fatalf("upstream path = %q, want %q", upstreamReq.path, path)
 			}
 			if upstreamReq.sandboxID != "sbx-service" {
 				t.Fatalf("sandbox routing header = %q, want %q", upstreamReq.sandboxID, "sbx-service")
@@ -2154,6 +2198,10 @@ func TestGatewayProxyPaths(t *testing.T) {
 	defer upstream.Close()
 
 	server := newTestServer(t, stubSchedulerClient{
+		recordAssignmentFunc: func(_ context.Context, req *schedulerv1.RecordAssignmentRequest, _ ...grpc.CallOption) (*schedulerv1.RecordAssignmentResponse, error) {
+			t.Errorf("unexpected assignment for data-plane request: %s", req.GetSandboxId())
+			return &schedulerv1.RecordAssignmentResponse{}, nil
+		},
 		lookupNodeFunc: func(_ context.Context, req *schedulerv1.LookupNodeRequest, _ ...grpc.CallOption) (*schedulerv1.LookupNodeResponse, error) {
 			if req.GetSandboxId() != sandboxID {
 				return nil, fmt.Errorf("unexpected sandbox id lookup: %q", req.GetSandboxId())
@@ -2165,9 +2213,25 @@ func TestGatewayProxyPaths(t *testing.T) {
 	}, time.Second, 1024, withSandboxProxyDomains("sandbox.example"))
 	handler := server.Handler()
 
+	for _, tc := range []struct{ method, path string }{
+		{http.MethodPost, "/v2/templates/t/builds/b"},
+		{http.MethodPut, "/templates/t/builds/b/builder"},
+	} {
+		req := httptest.NewRequest(tc.method, tc.path, nil)
+		req.Host = "8080-" + sandboxID + ".sandbox.example"
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusNoContent || rec.Header().Get("X-Node-URI") != tc.path {
+			t.Errorf("%s %s: status = %d, node URI = %q", tc.method, tc.path, rec.Code, rec.Header().Get("X-Node-URI"))
+		}
+	}
+
 	for _, route := range []routeSource{routeSourceHeader, routeSourceHost} {
-		for _, tc := range []struct{ uri, want string }{
+		for _, tc := range []struct{ uri, headerURI string }{
 			{"/", "/proxy/"},
+			{"/v0/files/a%2Fb?x=1", "/proxy/v0/files/a%2Fb?x=1"},
+			{"/proxy/foo", "/proxy/foo"},
+			{"/proxy/proxy/foo", "/proxy/proxy/foo"},
 			{"/proxy", "/proxy"},
 			{"/proxy/", "/proxy/"},
 			{"/proxy/v0/files/a%2Fb?x=1", "/proxy/v0/files/a%2Fb?x=1"},
@@ -2177,7 +2241,9 @@ func TestGatewayProxyPaths(t *testing.T) {
 		} {
 			t.Run(string(route)+tc.uri, func(t *testing.T) {
 				req := httptest.NewRequest(http.MethodGet, tc.uri, nil)
+				want := tc.headerURI
 				if route == routeSourceHost {
+					want = tc.uri
 					req.Host = "8080-" + sandboxID + ".sandbox.example"
 				} else {
 					req.Header.Set(headerSandboxID, sandboxID)
@@ -2188,8 +2254,8 @@ func TestGatewayProxyPaths(t *testing.T) {
 				if rec.Code != http.StatusNoContent {
 					t.Fatalf("status = %d, body = %s", rec.Code, rec.Body)
 				}
-				if got := rec.Header().Get("X-Node-URI"); got != tc.want {
-					t.Errorf("node URI = %q, want %q", got, tc.want)
+				if got := rec.Header().Get("X-Node-URI"); got != want {
+					t.Errorf("node URI = %q, want %q", got, want)
 				}
 				if got := rec.Header().Get("X-Node-Port"); got != "8080" {
 					t.Errorf("node target port = %q, want 8080", got)
@@ -2246,7 +2312,7 @@ func TestHandleProxyHostBasedRoutingForwardsToSandboxProxy(t *testing.T) {
 	gatewayServer := httptest.NewServer(authenticatedTestHandler(server))
 	defer gatewayServer.Close()
 
-	req, err := http.NewRequest(http.MethodGet, gatewayServer.URL+"/readyz?x=1", nil)
+	req, err := http.NewRequest(http.MethodGet, gatewayServer.URL+"/sandboxes/other?x=1", nil)
 	if err != nil {
 		t.Fatalf("build host-routed request failed: %v", err)
 	}
@@ -2266,8 +2332,8 @@ func TestHandleProxyHostBasedRoutingForwardsToSandboxProxy(t *testing.T) {
 	}
 
 	upstreamReq := <-requests
-	if upstreamReq.path != "/proxy/readyz" {
-		t.Fatalf("upstream path = %q, want %q", upstreamReq.path, "/proxy/readyz")
+	if upstreamReq.path != "/sandboxes/other" {
+		t.Fatalf("upstream path = %q, want %q", upstreamReq.path, "/sandboxes/other")
 	}
 	if upstreamReq.rawQuery != "x=1" {
 		t.Fatalf("raw query = %q, want x=1", upstreamReq.rawQuery)
@@ -2284,8 +2350,8 @@ func TestHandleProxyHostBasedRoutingForwardsToSandboxProxy(t *testing.T) {
 	if upstreamReq.forwardedHost != req.Host {
 		t.Fatalf("X-Forwarded-Host = %q, want %q", upstreamReq.forwardedHost, req.Host)
 	}
-	if upstreamReq.forwardedURI != "/readyz?x=1" {
-		t.Fatalf("X-Forwarded-URI = %q, want %q", upstreamReq.forwardedURI, "/readyz?x=1")
+	if upstreamReq.forwardedURI != "/sandboxes/other?x=1" {
+		t.Fatalf("X-Forwarded-URI = %q, want %q", upstreamReq.forwardedURI, "/sandboxes/other?x=1")
 	}
 }
 
@@ -2656,7 +2722,7 @@ func TestHandleProxyWebSocketForwarding(t *testing.T) {
 	}
 	defer conn.Close()
 
-	if _, err := fmt.Fprintf(conn, "GET /socket?token=abc HTTP/1.1\r\nHost: gateway.test\r\nConnection: keep-alive, Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Key: %s\r\nSec-WebSocket-Version: 13\r\n%s: sbx-1\r\n\r\n", websocketKey, headerSandboxID); err != nil {
+	if _, err := fmt.Fprintf(conn, "GET /socket?token=abc HTTP/1.1\r\nHost: gateway.test\r\nConnection: keep-alive, Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Key: %s\r\nSec-WebSocket-Version: 13\r\n%s: sbx-1\r\n%s: 8080\r\n\r\n", websocketKey, headerSandboxID, headerTargetPort); err != nil {
 		t.Fatalf("write websocket handshake failed: %v", err)
 	}
 
@@ -2803,9 +2869,10 @@ func TestHandleProxyPreservesEncodedPathSegments(t *testing.T) {
 			defer conn.Close()
 
 			rawHTTP := fmt.Sprintf(
-				"GET %s HTTP/1.1\r\nHost: gateway.test\r\n%s: sbx-enc\r\nConnection: close\r\n\r\n",
+				"GET %s HTTP/1.1\r\nHost: gateway.test\r\n%s: sbx-enc\r\n%s: 8080\r\nConnection: close\r\n\r\n",
 				tc.rawRequestURI,
 				headerSandboxID,
+				headerTargetPort,
 			)
 			if _, err := conn.Write([]byte(rawHTTP)); err != nil {
 				t.Fatalf("write request: %v", err)

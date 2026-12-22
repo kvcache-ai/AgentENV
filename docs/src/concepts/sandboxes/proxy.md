@@ -4,19 +4,27 @@ The reverse proxy lets you reach services running inside a sandbox from outside.
 
 ## Endpoints
 
-- `ANY /proxy` and `ANY /proxy/` both forward to `/` inside the sandbox
-- `ANY /proxy/{path}` forwards to `/{path}` inside the sandbox
-- Header-routed requests on otherwise unmatched paths forward the original path
-  unchanged. This lets clients use the same base URL for API and sandbox data
-  traffic when they send routing headers.
-- When sandbox proxy domains are configured, host-based URLs shaped like
-  `{port}-{sandboxID}.{domain}` forward the original path without routing
-  headers.
+The gateway and runtime use the same routing rules. A configured sandbox host
+(`{port}-{sandboxID}.{domain}`) takes precedence over routing headers and
+preserves the entire path. Header routing on the base API host strips one
+explicit `/proxy` prefix.
 
-The gateway accepts the explicit `/proxy` prefix with either routing headers
-or a configured sandbox host. It adds the prefix only when absent. For example,
-both `/files` and `/proxy/files` reach `/files` in the sandbox.
-Query strings are forwarded unchanged.
+| Client path | Sandbox path with Host routing | Sandbox path with header routing |
+| --- | --- | --- |
+| `/` | `/` | `/` |
+| `/proxy` | `/proxy` | `/` |
+| `/proxy/` | `/proxy/` | `/` |
+| `/files` | `/files` | `/files` |
+| `/proxy/files` | `/proxy/files` | `/files` |
+| `/proxy/proxy/files` | `/proxy/proxy/files` | `/proxy/files` |
+| `/health` | `/health` | `/health` |
+| `/metrics` | `/metrics` | `/metrics` |
+
+Query strings are forwarded unchanged. With header routing, use the explicit
+`/proxy` prefix if the sandbox path overlaps a control-plane API. For example,
+`/proxy/sandboxes` reaches the sandbox's `/sandboxes` endpoint.
+Health and metrics requests with a sandbox host or routing headers use sandbox
+authentication. Omit both when checking the node itself.
 
 For example, start an HTTP server on port `8080` inside a running sandbox:
 
@@ -35,8 +43,7 @@ curl http://127.0.0.1:8000/proxy/index.html \
 
 ## Header-Based Routing
 
-When using `/proxy` or routing an otherwise unmatched path with headers,
-identify the target sandbox and port with these headers:
+When using the base API host, identify the target sandbox and port with these headers:
 
 | Header | Description |
 |--------|-------------|
@@ -50,6 +57,7 @@ E2B-compatible aliases are also accepted:
 | `e2b-sandbox-id` | `x-agentenv-sandbox-id` |
 | `e2b-sandbox-port` | `x-agentenv-target-port` |
 
+Header routing requires both the sandbox ID and the port. If either is missing, the gateway and runtime return HTTP 400.
 These routing headers are stripped before the request is forwarded to the sandbox.
 
 ## Access Control
@@ -68,9 +76,9 @@ is stripped on proxy requests; other `X-API-Key` values remain available to
 sandbox applications. AgentENV also strips the traffic token, and forwards
 `X-Access-Token` only to the matching secure envd port.
 
-Host-based proxy requests derive both values from `Host`, for example
+Host-based proxy requests derive the sandbox ID and port from `Host`. For example,
 `http://8080-<sandbox-uuid>.sandbox.example.com/health` targets port `8080`.
 The configured domain must route to the AgentENV server in single-node mode or
-to the gateway in multi-node mode. Host-based proxy traffic is always treated as
-data-plane traffic; lifecycle and other control-plane APIs should use the base
-API host.
+to the gateway in multi-node mode. Configure the same proxy domains on the
+gateway and runtime nodes. Use the base API host for lifecycle and other
+control-plane APIs.
