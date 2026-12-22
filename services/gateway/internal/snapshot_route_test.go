@@ -44,6 +44,7 @@ func TestLocalSnapshotMutationsRouteToOwner(t *testing.T) {
 		{http.MethodPost, "/snapshots/snap-1/promote", "snap-1"},
 		{http.MethodDelete, "/templates/team%2Fbase%3Av1", "team/base:v1"},
 		{http.MethodDelete, "/snapshots/team%2Fbase%3Av1", "team/base:v1"},
+		{http.MethodDelete, "/snapshots/foo%2F", "foo/"},
 	} {
 		t.Run(test.method, func(t *testing.T) {
 			metadataNode := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

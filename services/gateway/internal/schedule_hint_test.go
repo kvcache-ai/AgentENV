@@ -88,25 +88,6 @@ func TestBuildScheduleHintNewColdSandbox(t *testing.T) {
 	}
 }
 
-func TestBuildScheduleHintTrailingSlash(t *testing.T) {
-
-	hint, err := buildScheduleHint(newHintRequest(t, http.MethodPost, "/sandboxes/", `{"templateID":"tmpl"}`), config.DefaultGatewayScheduleHintMaxBodyBytes, false)
-	if err != nil {
-		t.Fatalf("buildScheduleHint returned error: %v", err)
-	}
-	if hint.GetNewSandbox() == nil {
-		t.Fatalf("expected new_sandbox hint for trailing slash, got %v", hint)
-	}
-
-	hint, err = buildScheduleHint(newHintRequest(t, http.MethodPost, "/sandboxes-cold/", `{"image":"img"}`), config.DefaultGatewayScheduleHintMaxBodyBytes, false)
-	if err != nil {
-		t.Fatalf("buildScheduleHint returned error: %v", err)
-	}
-	if hint.GetNewColdSandbox() == nil {
-		t.Fatalf("expected cold sandbox hint for trailing slash, got %v", hint)
-	}
-}
-
 func TestBuildScheduleHintNoHint(t *testing.T) {
 
 	cases := []struct {
@@ -114,6 +95,9 @@ func TestBuildScheduleHintNoHint(t *testing.T) {
 		method string
 		target string
 	}{
+		{"trailing slash", http.MethodPost, "/sandboxes/"},
+		{"v2 trailing slash", http.MethodPost, "/v2/sandboxes/"},
+		{"cold trailing slash", http.MethodPost, "/sandboxes-cold/"},
 		{"get sandboxes", http.MethodGet, "/sandboxes"},
 		{"get cold", http.MethodGet, "/sandboxes-cold"},
 		{"unrelated path", http.MethodPost, "/snapshots"},
