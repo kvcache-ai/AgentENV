@@ -3753,15 +3753,10 @@ mod tests {
     #[tokio::test]
     async fn test_public_blob_fallback_when_v2_ping_requires_token_and_token_endpoint_rejects_anonymous(
     ) {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        use tokio::net::TcpListener;
+        use axum::extract::RawQuery;
+        use axum::response::IntoResponse;
 
-        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
-        let addr = listener.local_addr().expect("local addr");
-        let payload = b"hello-public-overlaybd-blob!".to_vec();
-        let payload_srv = payload.clone();
-
+        let payload = Arc::new(b"hello-public-overlaybd-blob!".to_vec());
         let pub_token_reqs = Arc::new(AtomicUsize::new(0));
         let pub_lookup_reqs = Arc::new(AtomicUsize::new(0));
         let priv_token_reqs = Arc::new(AtomicUsize::new(0));
@@ -3769,108 +3764,115 @@ mod tests {
         let authed_unauth_blob_reqs = Arc::new(AtomicUsize::new(0));
 
         let c_pub_tok = Arc::clone(&pub_token_reqs);
-        let c_pub_lkp = Arc::clone(&pub_lookup_reqs);
         let c_priv_tok = Arc::clone(&priv_token_reqs);
+        let c_pub_lkp = Arc::clone(&pub_lookup_reqs);
         let c_busy_blob = Arc::clone(&busy_blob_reqs);
         let c_authed_unauth = Arc::clone(&authed_unauth_blob_reqs);
+        let p_pub = Arc::clone(&payload);
+        let p_authed = Arc::clone(&payload);
 
-        let server = tokio::spawn(async move {
-            loop {
-                let Ok((mut sock, _)) = listener.accept().await else {
-                    break;
-                };
-                let data = payload_srv.clone();
-                let host = addr.to_string();
-                let c_pub_tok = Arc::clone(&c_pub_tok);
-                let c_pub_lkp = Arc::clone(&c_pub_lkp);
-                let c_priv_tok = Arc::clone(&c_priv_tok);
-                let c_busy_blob = Arc::clone(&c_busy_blob);
-                let c_authed_unauth = Arc::clone(&c_authed_unauth);
-                tokio::spawn(async move {
-                    let mut buf = [0u8; 4096];
-                    let Ok(n) = sock.read(&mut buf).await else {
-                        return;
-                    };
-                    if n == 0 {
-                        return;
+        let serve_range = |blob: &[u8], headers: &HttpHeaderMap| -> Response<Body> {
+            let (start, end) = parse_request_range(headers).expect("range header");
+            let len = blob.len() as u64;
+            let start = start.min(len.saturating_sub(1));
+            let end = end.min(len.saturating_sub(1));
+            let body = blob[start as usize..=end as usize].to_vec();
+            Response::builder()
+                .status(HttpStatusCode::PARTIAL_CONTENT)
+                .header(CONTENT_RANGE_RAW, format!("bytes {start}-{end}/{len}"))
+                .header(CONTENT_LENGTH, body.len().to_string())
+                .body(Body::from(body))
+                .expect("206 response")
+        };
+
+        let app = Router::new()
+            .route(
+                "/v2/",
+                get(|headers: HttpHeaderMap| async move {
+                    let host = headers
+                        .get("host")
+                        .and_then(|x| x.to_str().ok())
+                        .unwrap_or_default();
+                    let challenge =
+                        format!(r#"Bearer realm="http://{host}/token",service="registry""#);
+                    Response::builder()
+                        .status(HttpStatusCode::UNAUTHORIZED)
+                        .header(WWW_AUTHENTICATE, challenge)
+                        .body(Body::empty())
+                        .expect("401 ping response")
+                }),
+            )
+            .route(
+                "/token",
+                get(move |RawQuery(query): RawQuery| {
+                    let c_pub_tok = Arc::clone(&c_pub_tok);
+                    let c_priv_tok = Arc::clone(&c_priv_tok);
+                    async move {
+                        let q = query.unwrap_or_default();
+                        if q.contains("pub%2Frepo") {
+                            c_pub_tok.fetch_add(1, Ordering::SeqCst);
+                            HttpStatusCode::UNAUTHORIZED.into_response()
+                        } else if q.contains("priv%2Frepo") {
+                            c_priv_tok.fetch_add(1, Ordering::SeqCst);
+                            HttpStatusCode::UNAUTHORIZED.into_response()
+                        } else if q.contains("busy%2Frepo") {
+                            HttpStatusCode::SERVICE_UNAVAILABLE.into_response()
+                        } else if q.contains("authed%2Frepo") {
+                            Json(json!({"token": "ok-tok"})).into_response()
+                        } else {
+                            HttpStatusCode::UNAUTHORIZED.into_response()
+                        }
                     }
-                    let req = String::from_utf8_lossy(&buf[..n]);
-                    let first_line = req.lines().next().unwrap_or("");
-                    let path = first_line.split_whitespace().nth(1).unwrap_or("");
-                    let has_bearer = req
-                        .lines()
-                        .any(|l| l.to_ascii_lowercase().starts_with("authorization: bearer "));
-                    let is_probe = req
-                        .lines()
-                        .any(|l| l.eq_ignore_ascii_case("range: bytes=0-0"));
-
-                    let resp = if path == "/v2/" {
-                        format!(
-                            "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Bearer realm=\"http://{host}/token\",service=\"registry\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-                        )
-                        .into_bytes()
-                    } else if path.starts_with("/token") && path.contains("pub%2Frepo") {
-                        c_pub_tok.fetch_add(1, Ordering::SeqCst);
-                        b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-                            .to_vec()
-                    } else if path.starts_with("/token") && path.contains("priv%2Frepo") {
-                        c_priv_tok.fetch_add(1, Ordering::SeqCst);
-                        b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-                            .to_vec()
-                    } else if path.starts_with("/token") && path.contains("busy%2Frepo") {
-                        b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-                            .to_vec()
-                    } else if path.starts_with("/token") && path.contains("authed%2Frepo") {
-                        let body = r#"{"token":"ok-tok"}"#;
-                        format!(
-                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                            body.len()
-                        )
-                        .into_bytes()
-                    } else if path == "/v2/pub/repo/blobs/sha256:1111" {
-                        if is_probe {
+                }),
+            )
+            .route(
+                "/v2/pub/repo/blobs/sha256:1111",
+                get(move |headers: HttpHeaderMap| {
+                    let c_pub_lkp = Arc::clone(&c_pub_lkp);
+                    let blob = Arc::clone(&p_pub);
+                    async move {
+                        if parse_request_range(&headers) == Some((0, 0)) {
                             c_pub_lkp.fetch_add(1, Ordering::SeqCst);
                         }
-                        let slice = if is_probe { &data[..1] } else { &data[..] };
-                        let mut out = format!(
-                            "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-{}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                            slice.len() - 1,
-                            data.len(),
-                            slice.len()
-                        )
-                        .into_bytes();
-                        out.extend_from_slice(slice);
-                        out
-                    } else if path == "/v2/busy/repo/blobs/sha256:3333" {
+                        serve_range(&blob, &headers)
+                    }
+                }),
+            )
+            .route(
+                "/v2/priv/repo/blobs/sha256:2222",
+                get(|| async { HttpStatusCode::UNAUTHORIZED }),
+            )
+            .route(
+                "/v2/busy/repo/blobs/sha256:3333",
+                get(move || {
+                    let c_busy_blob = Arc::clone(&c_busy_blob);
+                    async move {
                         c_busy_blob.fetch_add(1, Ordering::SeqCst);
-                        b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-                            .to_vec()
-                    } else if path == "/v2/authed/repo/blobs/sha256:4444" {
+                        HttpStatusCode::INTERNAL_SERVER_ERROR
+                    }
+                }),
+            )
+            .route(
+                "/v2/authed/repo/blobs/sha256:4444",
+                get(move |headers: HttpHeaderMap| {
+                    let c_authed_unauth = Arc::clone(&c_authed_unauth);
+                    let blob = Arc::clone(&p_authed);
+                    async move {
+                        let has_bearer = headers
+                            .get(AUTHORIZATION_RAW)
+                            .and_then(|x| x.to_str().ok())
+                            .is_some_and(|v| v == "Bearer ok-tok");
                         if !has_bearer {
                             c_authed_unauth.fetch_add(1, Ordering::SeqCst);
-                            b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-                                .to_vec()
+                            HttpStatusCode::UNAUTHORIZED.into_response()
                         } else {
-                            let slice = if is_probe { &data[..1] } else { &data[..] };
-                            let mut out = format!(
-                                "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-{}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                                slice.len() - 1,
-                                data.len(),
-                                slice.len()
-                            )
-                            .into_bytes();
-                            out.extend_from_slice(slice);
-                            out
+                            serve_range(&blob, &headers)
                         }
-                    } else {
-                        b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-                            .to_vec()
-                    };
-                    let _ = sock.write_all(&resp).await;
-                });
-            }
-        });
+                    }
+                }),
+            );
 
+        let (base, server) = spawn_server(app).await;
         let opts = RegistryFsV2Options {
             retry_count: 0,
             ..Default::default()
@@ -3878,7 +3880,7 @@ mod tests {
         let fs = RegistryFsV2::with_options(opts).expect("create fs");
 
         // 1. Public blob succeeds directly with a single lookup probe (no duplicate GET bytes=0-0).
-        let pub_url = format!("http://{addr}/v2/pub/repo/blobs/sha256:1111");
+        let pub_url = format!("{base}/v2/pub/repo/blobs/sha256:1111");
         let vf = fs.open_with_size_hint(&pub_url, Some(payload.len() as u64));
         let got = vf
             .read_at(0, payload.len())
@@ -3889,7 +3891,7 @@ mod tests {
         assert_eq!(pub_lookup_reqs.load(Ordering::SeqCst), 1);
 
         // 2. Private blob fails with the original token 401 and hits /token only once.
-        let priv_url = format!("http://{addr}/v2/priv/repo/blobs/sha256:2222");
+        let priv_url = format!("{base}/v2/priv/repo/blobs/sha256:2222");
         let priv_vf = fs.open_with_size_hint(&priv_url, Some(payload.len() as u64));
         let err = priv_vf
             .read_at(0, payload.len())
@@ -3902,7 +3904,7 @@ mod tests {
         assert_eq!(priv_token_reqs.load(Ordering::SeqCst), 1);
 
         // 3. Transient token server 503 does not fall back to an unauthenticated blob probe.
-        let busy_url = format!("http://{addr}/v2/busy/repo/blobs/sha256:3333");
+        let busy_url = format!("{base}/v2/busy/repo/blobs/sha256:3333");
         let busy_vf = fs.open_with_size_hint(&busy_url, Some(payload.len() as u64));
         let busy_err = busy_vf
             .read_at(0, payload.len())
@@ -3915,7 +3917,7 @@ mod tests {
         assert_eq!(busy_blob_reqs.load(Ordering::SeqCst), 0);
 
         // 4. Origin's cached /v2/ Bearer challenge was NOT poisoned for other repos on the same host.
-        let authed_url = format!("http://{addr}/v2/authed/repo/blobs/sha256:4444");
+        let authed_url = format!("{base}/v2/authed/repo/blobs/sha256:4444");
         let authed_vf = fs.open_with_size_hint(&authed_url, Some(payload.len() as u64));
         let authed_got = authed_vf
             .read_at(0, payload.len())
