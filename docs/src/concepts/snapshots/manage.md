@@ -37,9 +37,24 @@ curl -X DELETE -H 'X-API-Key: test-key' \
 Success returns `204`. Missing snapshots, already deleted snapshots, and
 template builds return `404`; delete template builds through the template API.
 
-Snapshots and templates share the same catalog. Delete a snapshot by passing
-its required ID or alias to the template delete command:
+The template delete command also accepts a snapshot ID or alias.
 
 ```bash
 aenv template delete <snapshot-id-or-name>
 ```
+
+## Collect and Migrate Stored Snapshots
+
+Use `server snapshot` with the Node's metadata and repository configuration:
+
+```bash
+server snapshot gc --limit 64
+server snapshot import --all --dry-run
+server snapshot import --all --skip-local
+```
+
+Deleting a snapshot retires it in SQL and releases its alias; `gc` reclaims
+unpinned retired artifacts and unreferenced `managed-layers/`. For standalone
+OCI disk export, use `aenv-snapshot-image` ([Use a Snapshot Rootfs as an OCI Image](use.md));
+for full upgrade and GC details, see
+[Snapshot Metadata & Multi-Node Storage](../../deployment/snapshot-metadata.md).

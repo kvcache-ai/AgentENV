@@ -5,9 +5,7 @@ mod facade;
 use std::{sync::Arc, time::Duration};
 use tracing::{info, warn};
 
-use crate::{
-    cfg::AppConfig, image::cache::local_image_services_from_app_config, p2p::P2pTransport,
-};
+use crate::{cfg::AppConfig, p2p::P2pTransport};
 pub(crate) use artifact::{layer_key_from_digest, layer_key_from_uuid, LayerMetadata};
 use facade::{start_http_facade_with_config, P2pHttpFacadeConfig, P2pHttpFacadeHandle};
 
@@ -34,9 +32,7 @@ impl OverlaybdP2pRuntime {
 
         let overlaybd_config = &config.ublk.overlaybd;
         let mut facade_config = P2pHttpFacadeConfig {
-            allowed_publish_roots: local_image_services_from_app_config(config)
-                .overlaybd_layers
-                .publishable_roots(),
+            allowed_publish_roots: vec![config.image_cache_layout().commit_store],
             ..Default::default()
         };
         facade_config.lookup_timeout =

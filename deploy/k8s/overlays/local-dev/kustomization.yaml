@@ -6,24 +6,47 @@ namespace: agentenv-system
 resources:
   - ../../base
 
+# Single-node local k3s development leaves AENV_DATABASE_URL unset so the node
+# uses its default local SQLite catalog without requiring PostgreSQL. Multi-node
+# clusters must use the default (external PostgreSQL), postgres, or metadata
+# overlay instead.
 secretGenerator:
   - name: agentenv-runtime-secrets
     literals:
       - sandbox-access-token-hash-seed=agentenv-local-dev-access-token-hash-seed
+  - name: agentenv-database
+    behavior: replace
+    literals: []
 
 generatorOptions:
   disableNameSuffixHash: true
 
 patches:
+  # Local development reads dependencies from the mounted repository env/.
+  - patch: |-
+      apiVersion: apps/v1
+      kind: DaemonSet
+      metadata:
+        name: agentenv-node
+      spec:
+        template:
+          spec:
+            containers:
+              - name: agentenv
+                env:
+                  - name: AENV_DEPS_PATH
+                    value: /workspace/env/deps
   - target:
       kind: DaemonSet
       name: agentenv-node
     patch: |-
-      - op: replace
-        path: /spec/template/spec/volumes/0/hostPath/path
-        value: /var/lib/aenv
       - op: add
         path: /spec/template/spec/containers/0/volumeMounts/-
+        value:
+          name: repo-env
+          mountPath: /workspace/env
+      - op: add
+        path: /spec/template/spec/initContainers/0/volumeMounts/-
         value:
           name: repo-env
           mountPath: /workspace/env

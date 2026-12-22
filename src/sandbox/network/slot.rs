@@ -50,6 +50,28 @@ pub(super) fn host_ns_fd() -> BorrowedFd<'static> {
         .as_fd()
 }
 
+/// Immutable node configuration shared by all slots owned by a network manager.
+#[derive(Debug)]
+pub(super) struct SlotConfig {
+    pub(super) address_plan: NetworkAddressPlan,
+    guest_dns_ip: Ipv4Addr,
+    netns_dir: PathBuf,
+}
+
+impl SlotConfig {
+    pub(super) fn new(
+        address_plan: NetworkAddressPlan,
+        guest_dns_ip: Ipv4Addr,
+        netns_dir: PathBuf,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            address_plan,
+            guest_dns_ip,
+            netns_dir,
+        })
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct Slot {
     pub idx: u32,
@@ -57,8 +79,7 @@ pub(crate) struct Slot {
     pub host_interaction_ip: Ipv4Addr,
     pub veth_host_ip: Ipv4Addr, // The IP on the Host side interface
     pub veth_vm_ip: Ipv4Addr,   // The IP on the VM/NS side interface (vpeer)
-    address_plan: NetworkAddressPlan,
-    netns_dir: PathBuf,
+    config: Arc<SlotConfig>,
     egress_proxy: Arc<EgressProxy>,
     cleanup_armed: bool,
     /// Whether this namespace's user egress chain currently contains rules.
@@ -73,8 +94,7 @@ struct NamespaceSetup {
     veth_vm_ip: Ipv4Addr,
     veth_host_ip: Ipv4Addr,
     host_interaction_ip: Ipv4Addr,
-    address_plan: NetworkAddressPlan,
-    netns_dir: PathBuf,
+    config: Arc<SlotConfig>,
 }
 
 impl Slot {
@@ -84,8 +104,7 @@ impl Slot {
 
     pub(super) fn new(
         idx: u32,
-        address_plan: NetworkAddressPlan,
-        netns_dir: PathBuf,
+        config: Arc<SlotConfig>,
         egress_proxy: Arc<EgressProxy>,
     ) -> Result<Self, NetworkError> {
         // Validation for zero and overflow.
@@ -97,7 +116,8 @@ impl Slot {
         }
 
         let namespace_id = format!("{}{}", NETNS_PREFIX, uuid::Uuid::now_v7());
-        let (host_interaction_ip, veth_host_ip, veth_vm_ip) = address_plan
+        let (host_interaction_ip, veth_host_ip, veth_vm_ip) = config
+            .address_plan
             .slot_ips(idx)
             .map_err(NetworkError::NamespaceError)?;
 
@@ -107,8 +127,7 @@ impl Slot {
             host_interaction_ip,
             veth_host_ip,
             veth_vm_ip,
-            address_plan,
-            netns_dir,
+            config,
             egress_proxy,
             cleanup_armed: false,
             user_egress_rules_present: false,
@@ -140,8 +159,7 @@ impl Slot {
             veth_vm_ip: self.veth_vm_ip,
             veth_host_ip: self.veth_host_ip,
             host_interaction_ip: self.host_interaction_ip,
-            address_plan: self.address_plan,
-            netns_dir: self.netns_dir.clone(),
+            config: Arc::clone(&self.config),
         };
         let idx = setup.idx;
         let veth_host_ip = setup.veth_host_ip;
@@ -204,13 +222,14 @@ impl Slot {
             veth_vm_ip,
             veth_host_ip,
             host_interaction_ip,
-            address_plan,
-            netns_dir,
+            config,
         } = setup;
+        let address_plan = &config.address_plan;
+        let netns_dir = &config.netns_dir;
 
         // 1. Create/Open Target Network Namespace
         if !netns_dir.exists() {
-            fs::create_dir_all(&netns_dir).with_context(|| {
+            fs::create_dir_all(netns_dir).with_context(|| {
                 format!(
                     "Failed to create AENV network namespace directory {}",
                     netns_dir.display()
@@ -275,6 +294,7 @@ impl Slot {
             host_interaction_ip,
             veth_vm_ip,
             address_plan.vm_ip(),
+            config.guest_dns_ip,
             &address_plan.internal_egress_denied_cidrs(),
         )
     }
@@ -374,12 +394,15 @@ impl Slot {
                 .context("Failed to set vpeer up")?;
         }
 
-        // Create tap0 interface (Tun/Tap)
+        // Create tap0 owned by the runtime user. Firecracker runs without
+        // CAP_NET_ADMIN, and some kernels refuse to attach an unprivileged
+        // process to a persistent tap device that has no owner.
+        let owner = nix::unistd::Uid::effective().to_string();
         let status = crate::privileges::run_with_scoped_capabilities(
             &[crate::privileges::CAP_NET_ADMIN],
             || {
                 Command::new("ip")
-                    .args(["tuntap", "add", "tap0", "mode", "tap"])
+                    .args(["tuntap", "add", "tap0", "mode", "tap", "user", &owner])
                     .status()
                     .context("Failed to execute ip tuntap")
             },
@@ -429,22 +452,17 @@ impl Slot {
     ///
     /// Format: `ip=<vm_ip>::<tap_ip>:<netmask>:<hostname>:<iface>:<autoconf>:<dns>`
     pub(crate) fn build_ip_boot_arg(&self) -> String {
-        let dns_ip = self.guest_dns_server();
         format!(
             "ip={}::{}:{}:instance:eth0:off:{}",
-            self.address_plan.vm_ip(),
-            self.address_plan.tap_ip(),
-            self.address_plan.vm_link_mask(),
-            dns_ip
+            self.config.address_plan.vm_ip(),
+            self.config.address_plan.tap_ip(),
+            self.config.address_plan.vm_link_mask(),
+            self.config.guest_dns_ip
         )
     }
 
-    pub(crate) fn guest_dns_server(&self) -> Ipv4Addr {
-        resolve_guest_dns_server()
-    }
-
     pub(crate) fn namespace_path(&self) -> std::path::PathBuf {
-        self.netns_dir.join(&self.namespace_id)
+        self.config.netns_dir.join(&self.namespace_id)
     }
 
     pub(crate) fn set_egress_policy(
@@ -477,6 +495,7 @@ impl Slot {
         }
 
         let netns_path = self.namespace_path();
+        let guest_dns_ip = self.config.guest_dns_ip;
         let egress_proxy_port = self.egress_proxy.port();
         let policy = policy.cloned();
         let handle = thread::spawn(move || -> Result<()> {
@@ -485,7 +504,7 @@ impl Slot {
             })?;
             nix::sched::setns(netns.as_fd(), CloneFlags::CLONE_NEWNET)
                 .context("failed to enter sandbox network namespace")?;
-            set_namespace_egress_policy(policy.as_ref(), egress_proxy_port)
+            set_namespace_egress_policy(policy.as_ref(), guest_dns_ip, egress_proxy_port)
         });
 
         let result = match handle.join() {
@@ -520,6 +539,7 @@ impl Slot {
         host_interaction_ip: Ipv4Addr,
         veth_vm_ip: Ipv4Addr,
         vm_ip: Ipv4Addr,
+        guest_dns_ip: Ipv4Addr,
         internal_egress_denied_cidrs: &[String],
     ) -> Result<()> {
         let commands = [
@@ -568,7 +588,7 @@ impl Slot {
         ];
 
         apply_iptables_commands(&commands, OpenFailurePolicy::ReturnErr)?;
-        initialize_namespace_egress_chain(resolve_guest_dns_server(), internal_egress_denied_cidrs)
+        initialize_namespace_egress_chain(guest_dns_ip, internal_egress_denied_cidrs)
     }
 
     fn tune_neigh_retrans_time_ms(interface: &str) {
@@ -931,53 +951,6 @@ impl Drop for Slot {
     }
 }
 
-fn resolve_guest_dns_server() -> Ipv4Addr {
-    for path in ["/run/systemd/resolve/resolv.conf", "/etc/resolv.conf"] {
-        if let Ok(contents) = fs::read_to_string(path) {
-            if let Some(ip) = parse_nameserver_ipv4(&contents) {
-                return ip;
-            }
-        }
-    }
-
-    let fallback = Ipv4Addr::new(8, 8, 8, 8);
-    warn!(dns = %fallback, "falling back to public DNS for guest network");
-    fallback
-}
-
-fn parse_nameserver_ipv4(contents: &str) -> Option<Ipv4Addr> {
-    for line in contents.lines() {
-        let line = line.trim();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-
-        let mut parts = line.split_whitespace();
-        let Some(directive) = parts.next() else {
-            continue;
-        };
-        if directive != "nameserver" {
-            continue;
-        }
-
-        let Some(candidate) = parts.next() else {
-            continue;
-        };
-        let ip = match candidate.parse::<Ipv4Addr>() {
-            Ok(ip) => ip,
-            Err(_) => continue,
-        };
-
-        if ip.is_loopback() || ip.is_unspecified() {
-            continue;
-        }
-
-        return Some(ip);
-    }
-
-    None
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -985,8 +958,11 @@ mod tests {
     fn test_slot(idx: u32, address_plan: NetworkAddressPlan) -> Result<Slot, NetworkError> {
         Slot::new(
             idx,
-            address_plan,
-            std::env::temp_dir().join("aenv-network-tests/netns"),
+            SlotConfig::new(
+                address_plan,
+                Ipv4Addr::new(192, 0, 2, 53),
+                std::env::temp_dir().join("aenv-network-tests/netns"),
+            ),
             EgressProxy::new(),
         )
     }
@@ -1043,6 +1019,7 @@ mod tests {
     #[test]
     fn custom_address_plan_calculates_slot_ips_and_boot_arg() {
         let config = crate::cfg::NetworkConfig {
+            guest_dns_server: "auto".to_string(),
             egress: crate::cfg::NetworkEgressConfig::default(),
             internal: crate::cfg::NetworkInternalConfig {
                 host_interaction_cidr: "100.64.0.0/16".to_string(),
@@ -1055,9 +1032,10 @@ mod tests {
         assert_eq!(slot.host_interaction_ip.to_string(), "100.64.0.2");
         assert_eq!(slot.veth_host_ip.to_string(), "100.65.0.4");
         assert_eq!(slot.veth_vm_ip.to_string(), "100.65.0.5");
-        assert!(slot
-            .build_ip_boot_arg()
-            .starts_with("ip=169.254.0.21::169.254.0.22:255.255.255.252:"));
+        assert_eq!(
+            slot.build_ip_boot_arg(),
+            "ip=169.254.0.21::169.254.0.22:255.255.255.252:instance:eth0:off:192.0.2.53"
+        );
     }
 
     #[test]
@@ -1079,51 +1057,6 @@ mod tests {
             }
             _ => panic!("Expected SlotOutOfRange error"),
         }
-    }
-
-    #[test]
-    fn parse_nameserver_ipv4_prefers_non_loopback_ipv4() {
-        let conf = r#"
-            # generated by systemd-resolved
-            nameserver 127.0.0.53
-            nameserver 10.0.0.2
-            nameserver 8.8.8.8
-        "#;
-        assert_eq!(
-            parse_nameserver_ipv4(conf),
-            Some(Ipv4Addr::new(10, 0, 0, 2))
-        );
-    }
-
-    #[test]
-    fn parse_nameserver_ipv4_ignores_non_ipv4_entries() {
-        let conf = r#"
-            nameserver ::1
-            nameserver not_an_ip
-            search example.com
-        "#;
-        assert_eq!(parse_nameserver_ipv4(conf), None);
-    }
-
-    #[test]
-    fn parse_nameserver_ipv4_accepts_link_local_dns() {
-        let conf = "nameserver 169.254.169.253\n";
-        assert_eq!(
-            parse_nameserver_ipv4(conf),
-            Some(Ipv4Addr::new(169, 254, 169, 253))
-        );
-    }
-
-    #[test]
-    fn parse_nameserver_ipv4_skips_malformed_nameserver_lines() {
-        let conf = r#"
-            nameserver
-            nameserver 10.1.2.1
-        "#;
-        assert_eq!(
-            parse_nameserver_ipv4(conf),
-            Some(Ipv4Addr::new(10, 1, 2, 1))
-        );
     }
 
     #[test]
@@ -1159,6 +1092,54 @@ mod tests {
         assert!(slot.set_egress_policy(Some(&policy)).is_err());
 
         assert!(!slot.user_egress_rules_present);
+    }
+
+    #[test]
+    #[ignore = "requires CAP_NET_ADMIN/CAP_SYS_ADMIN and affects system configuration"]
+    fn reused_slot_restores_node_dns_and_clears_custom_dns() {
+        crate::logging::init_for_tests();
+        let mut slot = unused_test_slot();
+        slot.create_network().unwrap();
+        let filter = |slot: &Slot| {
+            let namespace = File::open(slot.namespace_path()).unwrap();
+            thread::spawn(move || {
+                nix::sched::setns(namespace.as_fd(), CloneFlags::CLONE_NEWNET).unwrap();
+                command_stdout("iptables-save", &["-t", "filter"]).unwrap()
+            })
+            .join()
+            .unwrap()
+        };
+        let baseline = filter(&slot);
+        let mut policy = SandboxNetworkPolicy::default();
+        policy.egress.allowed_domains.push("example.com".into());
+        policy
+            .egress
+            .denied_cidrs
+            .push(crate::sandbox::ALL_INTERNET_TRAFFIC_CIDR);
+        policy.egress.dns_servers = Some(vec![Ipv4Addr::new(203, 0, 113, 53)]);
+        slot.set_egress_policy(Some(&policy)).unwrap();
+        let custom = filter(&slot);
+        assert!(!custom.contains("--dport 53"));
+        assert!(custom.contains("-d 203.0.113.53/32 "));
+        slot.set_egress_policy(None).unwrap();
+        let restored = filter(&slot);
+        let expected_node_dns = ["udp", "tcp"].map(|protocol| {
+            format!(
+                "-A AGENTENV-NODE-DNS -d {}/32 -p {protocol} -m {protocol} --dport 53 -j ACCEPT",
+                slot.config.guest_dns_ip
+            )
+        });
+        for rules in [&baseline, &restored] {
+            assert_eq!(
+                rules
+                    .lines()
+                    .filter(|line| line.starts_with("-A AGENTENV-NODE-DNS "))
+                    .collect::<Vec<_>>(),
+                expected_node_dns
+            );
+        }
+        assert!(!restored.contains("-d 203.0.113.53/32 "));
+        slot.cleanup(false).unwrap();
     }
 
     #[test]
@@ -1252,6 +1233,19 @@ mod tests {
                     "1"
                 );
             });
+            // Firecracker attaches to tap0 without CAP_NET_ADMIN, so the
+            // runtime user must own it. `ip` prints the owner by name.
+            let euid = nix::unistd::Uid::effective();
+            let owner = nix::unistd::User::from_uid(euid)
+                .ok()
+                .flatten()
+                .map_or_else(|| euid.to_string(), |user| user.name);
+            let details = command_stdout("ip", &["-d", "link", "show", "tap0"])
+                .expect("ip -d link show tap0");
+            assert!(
+                details.contains(&format!("persist on user {owner} ")),
+                "tap0 should be owned by {owner}: {details}"
+            );
         })
         .join();
 
@@ -1356,6 +1350,62 @@ mod tests {
 
     #[test]
     #[ignore = "requires CAP_NET_ADMIN/CAP_SYS_ADMIN and affects system configuration"]
+    fn node_dns_cannot_bypass_platform_denies() {
+        use std::io::Write as _;
+
+        crate::logging::init_for_tests();
+        for (dns_ip, denied_cidr) in [
+            (Ipv4Addr::new(169, 254, 1, 1), "169.254.0.0/16"),
+            (Ipv4Addr::new(10, 11, 0, 9), "10.11.0.0/16"),
+        ] {
+            let mut slot = unused_test_slot();
+            Arc::get_mut(&mut slot.config).unwrap().guest_dns_ip = dns_ip;
+            slot.create_network().unwrap();
+            let netns_path = slot.namespace_path();
+            let vm_ip = slot.config.address_plan.vm_ip();
+            let result = thread::spawn(move || {
+                let netns = File::open(netns_path).unwrap();
+                nix::sched::setns(netns.as_fd(), CloneFlags::CLONE_NEWNET).unwrap();
+                // Keep even a mistakenly accepted probe inside this namespace.
+                apply_iptables_commands(
+                    &[IptablesRestoreCommand::Append {
+                        table: "mangle",
+                        chain: "POSTROUTING",
+                        rule: "-o vpeer -j DROP".to_string(),
+                    }],
+                    OpenFailurePolicy::ReturnErr,
+                )
+                .unwrap();
+                let mut tap = open_tap0();
+                tap.write_all(&udp_frame(&tap0_mac(), vm_ip, dns_ip, 53))
+                    .unwrap();
+                let destination = format!("-d {denied_cidr} ");
+                for _ in 0..100 {
+                    let rules = command_stdout("iptables-save", &["-c", "-t", "filter"])
+                        .expect("read firewall counters");
+                    if rules.lines().any(|line| {
+                        line.starts_with("[1:")
+                            && line.contains("-A AGENTENV-EGRESS ")
+                            && line.contains(&destination)
+                            && line.contains("-j REJECT")
+                    }) {
+                        return;
+                    }
+                    thread::sleep(Duration::from_millis(10));
+                }
+                panic!(
+                    "DNS to {dns_ip} must hit the platform deny for {denied_cidr}:\n{}",
+                    command_stdout("iptables-save", &["-c", "-t", "filter"]).unwrap()
+                );
+            })
+            .join();
+            slot.cleanup(false).unwrap();
+            result.expect("DNS probe thread panicked");
+        }
+    }
+
+    #[test]
+    #[ignore = "requires CAP_NET_ADMIN/CAP_SYS_ADMIN and affects system configuration"]
     fn guest_packets_with_foreign_source_are_dropped() {
         use std::io::Write as _;
 
@@ -1371,7 +1421,7 @@ mod tests {
         }
 
         let netns_path = slot.namespace_path();
-        let vm_ip = slot.address_plan.vm_ip();
+        let vm_ip = slot.config.address_plan.vm_ip();
         let local_ip = slot.veth_vm_ip;
         // Another slot's routable identity and an arbitrary public address.
         let foreign_sources = [Ipv4Addr::new(10, 11, 0, 9), Ipv4Addr::new(203, 0, 113, 7)];

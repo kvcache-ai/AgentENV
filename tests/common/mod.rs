@@ -5,7 +5,7 @@ use agentenv::cfg::ConfigManager;
 use agentenv::image::ImageResolver;
 use agentenv::repository::Repository;
 use agentenv::sandbox::{FirecrackerSandboxConfig, OverlaybdConfig, UblkDeviceManager};
-use agentenv::snapshot::backends::{PosixFsBackend, PosixFsBackendConfig};
+use agentenv::snapshot::mock::test_snapshot_manager;
 use agentenv::snapshot::SnapshotManager;
 use agentenv::template::{TemplateBuildSpec, TemplateBuilder};
 use anyhow::Result;
@@ -13,6 +13,11 @@ use tokio::sync::OnceCell;
 
 const TEST_ROOTFS_IMAGE: &str = "ghcr.io/linuxserver/baseimage-ubuntu:noble";
 static DEFAULT_ROOTFS_IMAGE_CONFIG: OnceCell<PathBuf> = OnceCell::const_new();
+
+/// Resolver the integration test node advertises to guests, so DNS assertions
+/// do not depend on whichever resolver the host happens to use.
+#[allow(dead_code)]
+pub const TEST_DNS_SERVER: &str = "1.1.1.1";
 
 /// Standard setup for integration tests.
 ///
@@ -40,6 +45,7 @@ pub async fn setup_runtime_only() -> &'static agentenv::cfg::AppConfig {
         "AENV_SANDBOX_ACCESS_TOKEN_HASH_SEED",
         "integration-test-seed",
     );
+    std::env::set_var("AENV_NETWORK_GUEST_DNS_SERVER", TEST_DNS_SERVER);
     let config = ConfigManager::init_global()
         .expect("config manager")
         .config();
@@ -77,6 +83,8 @@ pub fn default_sandbox_config() -> Result<FirecrackerSandboxConfig> {
         .expect("common::setup() must run before using the default rootfs image config")
         .clone();
     FirecrackerSandboxConfig::from_global_config_with_user_image(OverlaybdConfig {
+        layers: None,
+
         image_config_path,
         read_only: false,
         runtime_upper_mode: overlaybd::config::UpperMode::LogStructured,
@@ -84,23 +92,10 @@ pub fn default_sandbox_config() -> Result<FirecrackerSandboxConfig> {
 }
 
 #[allow(dead_code)]
-pub fn snapshot_test_parts(root: &Path) -> (TemplateBuilder, SnapshotManager, Arc<dyn Repository>) {
-    let backend = PosixFsBackend::new(PosixFsBackendConfig {
-        root: root.join("repository"),
-        cache_root: Some(root.join("runtime-cache")),
-        runtime_cache_root: Some(root.join("runtime-cache").join("runtime")),
-    })
-    .expect("posix backend");
-    let repository = backend.repository();
-    let runtime_resolver = backend.runtime_resolver();
-    let snapshot_manager = Arc::new(SnapshotManager::from_parts(
-        Arc::clone(&repository),
-        Arc::clone(&runtime_resolver),
-        None,
-    ));
-    (
-        TemplateBuilder::new(),
-        snapshot_manager.as_ref().clone(),
-        repository,
-    )
+pub async fn snapshot_test_parts(
+    root: &Path,
+) -> (TemplateBuilder, SnapshotManager, Arc<dyn Repository>) {
+    let (_server, snapshot_manager) = test_snapshot_manager(root).await;
+    let repository = snapshot_manager.repository();
+    (TemplateBuilder::new(), snapshot_manager, repository)
 }

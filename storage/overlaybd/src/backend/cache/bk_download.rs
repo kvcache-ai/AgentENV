@@ -511,28 +511,30 @@ impl BkDownloadScheduler {
         if *closed {
             return Err(BkDownloadSubmitError::Closed);
         }
-        match self.startup_tasks.entry(task_key.clone()) {
+        let task = match self.startup_tasks.entry(task_key.clone()) {
             dashmap::mapref::entry::Entry::Occupied(mut slot) => {
-                if !slot.get().is_terminal() {
-                    slot.get().retain();
+                if slot.get().try_retain() {
+                    slot.get().clone()
                 } else {
                     let task = StartupPackTask::new(submission);
                     slot.insert(task.clone());
-                    self.startup_ready.lock().unwrap().push_back(task);
+                    self.startup_ready.lock().unwrap().push_back(task.clone());
                     self.ready_notify.notify_one();
+                    task
                 }
             }
             dashmap::mapref::entry::Entry::Vacant(slot) => {
                 let task = StartupPackTask::new(submission);
                 slot.insert(task.clone());
-                self.startup_ready.lock().unwrap().push_back(task);
+                self.startup_ready.lock().unwrap().push_back(task.clone());
                 self.ready_notify.notify_one();
+                task
             }
-        }
+        };
         drop(closed);
         Ok(StartupPackHandle {
             scheduler: self.clone(),
-            task_key,
+            task,
         })
     }
 
@@ -610,6 +612,7 @@ impl BkDownloadScheduler {
     /// to leave the running state. Every caller performs the same idempotent
     /// wait, so cancellation of one shutdown future cannot strand later
     /// callers behind an abandoned leader.
+    #[cfg(test)]
     pub(crate) async fn shutdown(&self) {
         self.stop();
         while self.active.load(Ordering::Acquire) != 0 {
@@ -623,6 +626,22 @@ impl BkDownloadScheduler {
         }
         self.ready.lock().unwrap().groups.clear();
         self.tasks.clear();
+        self.cancel_queued_startup_packs();
+        self.startup_tasks.clear();
+    }
+
+    /// Drain all queued startup packs that will never be dispatched and mark
+    /// them canceled so existing handles observe a terminal phase instead of
+    /// waiting forever in `Queued`.
+    fn cancel_queued_startup_packs(&self) {
+        let remaining: Vec<Arc<StartupPackTask>> =
+            self.startup_ready.lock().unwrap().drain(..).collect();
+        for task in remaining {
+            task.cancel();
+            task.mark_terminal_if_unfinished(StartupPackPhase::Canceled);
+            self.startup_tasks
+                .remove_if(&task.task_key, |_, existing| Arc::ptr_eq(existing, &task));
+        }
     }
 
     /// Atomically close submission and signal every scheduled future to wind
@@ -639,6 +658,8 @@ impl BkDownloadScheduler {
         self.ready_notify.notify_waiters();
         self.pending_notify.notify_waiters();
         self.shutdown_notify.notify_waiters();
+        drop(closed);
+        self.cancel_queued_startup_packs();
     }
 
     #[cfg(test)]
@@ -674,80 +695,75 @@ fn remove_task(tasks: &DashMap<String, Arc<BkDownloadTask>>, task: &Arc<BkDownlo
 /// task cancels and deregisters it.
 pub struct StartupPackHandle {
     scheduler: Arc<BkDownloadScheduler>,
-    task_key: String,
+    task: Arc<StartupPackTask>,
 }
 
 impl StartupPackHandle {
-    fn task(&self) -> Option<Arc<StartupPackTask>> {
-        self.scheduler
-            .startup_tasks
-            .get(&self.task_key)
-            .map(|slot| slot.clone())
-    }
-
     pub fn phase(&self) -> StartupPackPhase {
-        self.task()
-            .map(|task| task.phase())
-            .unwrap_or(StartupPackPhase::Failed)
+        self.task.phase()
     }
 
     pub fn stats(&self) -> Option<StartupPackStatsSnapshot> {
-        self.task().map(|task| task.stats.snapshot())
+        Some(self.task.stats.snapshot())
     }
 
     /// Wait for the task to reach a terminal phase. Test/A-B helper; resume
     /// never blocks on it.
     #[cfg(test)]
     pub(crate) async fn wait_terminal(&self) -> StartupPackPhase {
-        let Some(task) = self.task() else {
-            return StartupPackPhase::Failed;
-        };
         loop {
-            let phase = task.phase();
-            if task.is_terminal() {
+            let notified = self.task.phase_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            let phase = self.task.phase();
+            if matches!(
+                phase,
+                StartupPackPhase::Done | StartupPackPhase::Failed | StartupPackPhase::Canceled
+            ) {
                 return phase;
             }
-            task.phase_notify.notified().await;
+            notified.await;
         }
     }
 }
 
 impl Clone for StartupPackHandle {
     fn clone(&self) -> Self {
-        if let Some(task) = self.task() {
-            task.retain();
-        }
+        self.task.retain();
         Self {
             scheduler: self.scheduler.clone(),
-            task_key: self.task_key.clone(),
+            task: self.task.clone(),
         }
     }
 }
 
 impl Drop for StartupPackHandle {
     fn drop(&mut self) {
-        let Some(task) = self.task() else {
-            return;
-        };
-        if task.is_terminal() {
+        let is_last = self.task.release();
+        if self.task.is_terminal() {
             // Terminal tasks are never re-attached (a new submission for the
             // same key spawns a fresh task), so deregister this one instead
-            // of letting it sit in the registry forever.
+            // of letting it sit in the registry forever. Only remove if the
+            // map still points to this exact task instance.
             self.scheduler
                 .startup_tasks
-                .remove_if(&self.task_key, |_, existing| Arc::ptr_eq(existing, &task));
+                .remove_if(&self.task.task_key, |_, existing| {
+                    Arc::ptr_eq(existing, &self.task)
+                });
             return;
         }
-        if task.release() {
-            // Last holder: cancel a live task and always deregister.
-            if !task.is_terminal() {
-                task.cancel();
+        if is_last {
+            // Last holder: cancel a live task and deregister only this instance.
+            if !self.task.is_terminal() {
+                self.task.cancel();
                 let mut ready = self.scheduler.startup_ready.lock().unwrap();
-                ready.retain(|queued| !Arc::ptr_eq(queued, &task));
+                ready.retain(|queued| !Arc::ptr_eq(queued, &self.task));
             }
             self.scheduler
                 .startup_tasks
-                .remove_if(&self.task_key, |_, existing| Arc::ptr_eq(existing, &task));
+                .remove_if(&self.task.task_key, |_, existing| {
+                    Arc::ptr_eq(existing, &self.task)
+                });
             self.scheduler.pending_notify.notify_waiters();
         }
     }
@@ -786,6 +802,35 @@ impl Drop for RunGuard {
             return;
         }
         remove_task(&self.scheduler.tasks, &self.task);
+        self.scheduler.active.fetch_sub(1, Ordering::AcqRel);
+        self.scheduler.idle_notify.notify_waiters();
+    }
+}
+
+/// RAII guard for one dispatched startup pack run: ensures an unfinished run
+/// (aborted when `dispatch_loop` drops its `JoinSet` during shutdown, or
+/// unwound by a panic) reaches a terminal phase and is deregistered before
+/// balancing `active` and notifying `idle_notify`.
+struct StartupRunGuard {
+    scheduler: Arc<BkDownloadScheduler>,
+    task: Arc<StartupPackTask>,
+}
+
+impl Drop for StartupRunGuard {
+    fn drop(&mut self) {
+        let fallback_phase =
+            if self.task.is_canceled() || !self.scheduler.running.load(Ordering::Acquire) {
+                self.task.cancel();
+                StartupPackPhase::Canceled
+            } else {
+                StartupPackPhase::Failed
+            };
+        self.task.mark_terminal_if_unfinished(fallback_phase);
+        self.scheduler
+            .startup_tasks
+            .remove_if(&self.task.task_key, |_, existing| {
+                Arc::ptr_eq(existing, &self.task)
+            });
         self.scheduler.active.fetch_sub(1, Ordering::AcqRel);
         self.scheduler.idle_notify.notify_waiters();
     }
@@ -850,6 +895,13 @@ async fn dispatch_loop(scheduler: Arc<BkDownloadScheduler>) {
                 drop(startup_permit);
                 break;
             };
+            if task.is_canceled() {
+                if !task.is_terminal() {
+                    task.mark_canceled();
+                }
+                drop(startup_permit);
+                continue;
+            }
             if task.fail_if_past_deadline() {
                 drop(startup_permit);
                 continue;
@@ -860,11 +912,14 @@ async fn dispatch_loop(scheduler: Arc<BkDownloadScheduler>) {
                 permit: Some(startup_permit),
                 scheduler: runner.clone(),
             };
+            let run_guard = StartupRunGuard {
+                scheduler: runner.clone(),
+                task: task.clone(),
+            };
             runs.spawn(async move {
                 let _slot_guard = slot_guard;
+                let _run_guard = run_guard;
                 run_startup_pack_task(&task, &runner).await;
-                runner.active.fetch_sub(1, Ordering::AcqRel);
-                runner.idle_notify.notify_waiters();
             });
             dispatched = true;
         }
@@ -939,6 +994,9 @@ async fn dispatch_loop(scheduler: Arc<BkDownloadScheduler>) {
             _ = scheduler.shutdown_notify.notified() => break,
         }
     }
+    // Drain any queued startup packs that will never be dispatched now that
+    // dispatch_loop is exiting.
+    scheduler.cancel_queued_startup_packs();
     // Dropping the JoinSet aborts any live run futures; cancellation lands at
     // a block boundary (an await point), where refill guards unwind safely.
     scheduler.active.fetch_sub(1, Ordering::AcqRel);

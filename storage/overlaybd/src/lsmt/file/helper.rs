@@ -20,9 +20,11 @@ use zerocopy::{FromBytes, IntoBytes};
 use crate::backend::local::LocalFile;
 use crate::backend::switch::SwitchFile;
 use crate::backend::tar::TarFile;
-use crate::io::virtual_file::{VirtualFile, VirtualFileWriter};
+use crate::io::virtual_file::{BlockingRead, VirtualFile, VirtualFileWriter};
 use crate::lsmt::format::{DiskSegmentMapping, HeaderTrailer, NO_PHYSICAL_OFFSET};
-use crate::lsmt::index::{compress_raw_index, ReadOnlyIndex, Segment, SegmentMapping};
+use crate::lsmt::index::{
+    compress_raw_index, MutableIndex, ReadOnlyIndex, Segment, SegmentMapping,
+};
 use storage_util::{AlignedBuffer, CompactBuffer, CompactWriter};
 
 pub(super) const MAX_LOCAL_COMPACT_READ_CONCURRENCY: usize = 16;
@@ -94,10 +96,6 @@ pub fn validate_rw_header_pair_paths(
     match expected_layout {
         RwLayout::Sparse => {
             ensure!(
-                index_path.is_none(),
-                "sparse RW layer must not have an index file"
-            );
-            ensure!(
                 data_size == HEADER_SIZE + expected_virtual_size,
                 "sparse RW data size mismatch: expected {}, got {}",
                 HEADER_SIZE + expected_virtual_size,
@@ -105,37 +103,41 @@ pub fn validate_rw_header_pair_paths(
             );
         }
         RwLayout::LogStructured | RwLayout::HybridLogStructured => {
-            let index_path =
-                index_path.context("log-structured RW layer requires an index file")?;
-            let (index_header, index_size) = read_header(index_path, expected_virtual_size)?;
             ensure!(
-                !index_header.is_data_file(),
-                "RW index header has data-file type: {}",
-                index_path.display()
-            );
-            let data_uuid = data_header.uuid;
-            let index_uuid = index_header.uuid;
-            ensure!(index_uuid == data_uuid, "RW data/index UUID mismatch");
-            ensure!(
-                index_header.index_offset.get() == HEADER_SIZE,
-                "RW index header has invalid unsealed index offset: {}",
-                index_header.index_offset.get()
-            );
-            ensure!(
-                index_header.is_hybrid_rw() == data_header.is_hybrid_rw(),
-                "RW data/index hybrid flag mismatch"
-            );
-            ensure!(
-                data_size.is_multiple_of(ALIGNMENT),
-                "RW data file size is not {ALIGNMENT}-byte aligned: {data_size}"
-            );
-            ensure!(
-                index_size >= HEADER_SIZE
-                    && (index_size - HEADER_SIZE)
-                        .is_multiple_of(size_of::<DiskSegmentMapping>() as u64),
-                "RW index mapping area is misaligned: {index_size}"
+                index_path.is_some(),
+                "log-structured RW layer requires an index file"
             );
         }
+    }
+    if let Some(index_path) = index_path {
+        let (index_header, index_size) = read_header(index_path, expected_virtual_size)?;
+        ensure!(
+            !index_header.is_data_file(),
+            "RW index header has data-file type: {}",
+            index_path.display()
+        );
+        let data_uuid = data_header.uuid;
+        let index_uuid = index_header.uuid;
+        ensure!(index_uuid == data_uuid, "RW data/index UUID mismatch");
+        ensure!(
+            index_header.index_offset.get() == HEADER_SIZE,
+            "RW index header has invalid unsealed index offset: {}",
+            index_header.index_offset.get()
+        );
+        ensure!(
+            index_header.is_hybrid_rw() == data_header.is_hybrid_rw(),
+            "RW data/index hybrid flag mismatch"
+        );
+        ensure!(
+            data_size.is_multiple_of(ALIGNMENT),
+            "RW data file size is not {ALIGNMENT}-byte aligned: {data_size}"
+        );
+        ensure!(
+            index_size >= HEADER_SIZE
+                && (index_size - HEADER_SIZE)
+                    .is_multiple_of(size_of::<DiskSegmentMapping>() as u64),
+            "RW index mapping area is misaligned: {index_size}"
+        );
     }
     Ok(())
 }
@@ -251,7 +253,7 @@ fn hex_lower(bytes: &[u8]) -> String {
 }
 
 impl PremergedIndexCacheKey {
-    pub(super) fn from_metadata(metadata: &[ReadOnlyLayerMetadata]) -> Option<Self> {
+    pub(super) fn from_metadata(metadata: &[NativeLayerMetadata]) -> Option<Self> {
         if metadata.is_empty() || metadata.iter().any(|m| m.uuid.is_nil()) {
             return None;
         }
@@ -837,29 +839,73 @@ pub(crate) fn initialize_file_rw_paths(
     write_header_block_sync(&data_file, &header)
         .with_context(|| format!("initialize overlaybd upper data {}", data_path.display()))?;
 
-    match rw_layout {
-        RwLayout::Sparse => {
-            let sparse_size = virtual_size
-                .checked_add(HEADER_SIZE)
-                .context("sparse overlaybd upper size overflow")?;
-            data_file.set_len(sparse_size).with_context(|| {
-                format!("truncate sparse overlaybd upper {}", data_path.display())
-            })?;
-            Ok(())
+    if rw_layout == RwLayout::Sparse {
+        let sparse_size = virtual_size
+            .checked_add(HEADER_SIZE)
+            .context("sparse overlaybd upper size overflow")?;
+        data_file.set_len(sparse_size)?;
+    } else {
+        ensure!(
+            index_path.is_some(),
+            "log-structured overlaybd upper requires an index path during initialization"
+        );
+    }
+    if let Some(index_path) = index_path {
+        let index_file = open_truncated_rw_file(index_path)?;
+        let mut index_header = header;
+        index_header.set_index_file();
+        index_header.set_unsealed_index_offset();
+        write_header_block_sync(&index_file, &index_header).with_context(|| {
+            format!("initialize overlaybd upper index {}", index_path.display())
+        })?;
+    }
+    Ok(())
+}
+
+/// Record externally-written sparse ranges after the owning VM has stopped writing.
+/// Small indexes use buffered local I/O; large mapping merges run off the async workers.
+pub async fn checkpoint_sparse_index(path: &Path, ranges: Vec<Segment>) -> Result<()> {
+    let file = OpenOptions::new().read(true).write(true).open(path)?;
+    let size = file.metadata()?.len();
+    let stride = size_of::<DiskSegmentMapping>();
+    ensure!(
+        size >= HEADER_SIZE && (size - HEADER_SIZE).is_multiple_of(stride as u64),
+        "invalid sparse index size"
+    );
+    let inline = size <= 64 * 1024 && ranges.len() <= 4096;
+    let checkpoint = move || {
+        let mut raw = vec![0u8; (size - HEADER_SIZE) as usize];
+        file.read_exact_at(&mut raw, HEADER_SIZE)?;
+        let mut index = MutableIndex::new();
+        for bytes in raw.chunks_exact(stride) {
+            let mapping = DiskSegmentMapping::read_from_bytes(bytes)
+                .map_err(|_| anyhow!("invalid sparse index mapping"))?
+                .to_memory();
+            index.insert(mapping);
         }
-        RwLayout::LogStructured | RwLayout::HybridLogStructured => {
-            let index_path = index_path.context(
-                "log-structured overlaybd upper requires an index path during initialization",
-            )?;
-            let index_file = open_truncated_rw_file(index_path)?;
-            let mut index_header = header;
-            index_header.set_index_file();
-            index_header.set_unsealed_index_offset();
-            write_header_block_sync(&index_file, &index_header).with_context(|| {
-                format!("initialize overlaybd upper index {}", index_path.display())
-            })?;
-            Ok(())
+        for range in ranges {
+            index.insert(SegmentMapping::new(
+                range.offset,
+                range.length,
+                range.offset + HEADER_SIZE / ALIGNMENT,
+                false,
+                0,
+            ));
         }
+        raw.clear();
+        for mapping in index.dump() {
+            raw.extend_from_slice(DiskSegmentMapping::from_memory(&mapping).as_bytes());
+        }
+        write_all_at(&file, HEADER_SIZE, &raw)?;
+        file.set_len(HEADER_SIZE + raw.len() as u64)?;
+        Ok(())
+    };
+    if inline {
+        checkpoint()
+    } else {
+        tokio::task::spawn_blocking(checkpoint)
+            .await
+            .context("join sparse index checkpoint")?
     }
 }
 
@@ -981,6 +1027,20 @@ pub(super) fn check_alignment(offset: u64, len: usize) -> Result<()> {
     Ok(())
 }
 
+pub(crate) fn parse_native_header(bytes: &[u8]) -> Result<HeaderTrailer> {
+    ensure!(
+        bytes.len() >= size_of::<HeaderTrailer>(),
+        "failed to read file header."
+    );
+    let ht = HeaderTrailer::read_from_bytes(&bytes[..size_of::<HeaderTrailer>()])
+        .map_err(|_| anyhow!("Invalid header"))?;
+    ensure!(
+        ht.verify_magic() && ht.is_header(),
+        "header magic/type don't match"
+    );
+    Ok(ht)
+}
+
 pub(super) async fn verify_ht(
     file: &Arc<dyn VirtualFile>,
     is_trailer: bool,
@@ -989,17 +1049,7 @@ pub(super) async fn verify_ht(
     if !is_trailer {
         let mut bytes = vec![0u8; HEADER_SIZE as usize];
         let read = file.read_at_into(0, &mut bytes).await?;
-        ensure!(
-            read >= size_of::<HeaderTrailer>(),
-            "failed to read file header."
-        );
-        let ht = HeaderTrailer::read_from_bytes(&bytes[..size_of::<HeaderTrailer>()])
-            .map_err(|_| anyhow!("Invalid header"))?;
-        ensure!(
-            ht.verify_magic() && ht.is_header(),
-            "header magic/type don't match"
-        );
-        Ok(ht)
+        parse_native_header(&bytes[..read])
     } else {
         ensure!(file_size >= HEADER_SIZE, "File too small for trailer");
         let trailer_offset = file_size - HEADER_SIZE;
@@ -1019,10 +1069,11 @@ pub(super) async fn verify_ht(
     }
 }
 
-impl ReadOnlyLayerMetadata {
+impl NativeLayerMetadata {
     pub(super) fn new(file_size: u64, header: &HeaderTrailer, trailer: &HeaderTrailer) -> Self {
         Self {
             uuid: parse_uuid_field(&trailer.uuid).unwrap_or_else(Uuid::nil),
+            parent_uuid: parse_uuid_field(&header.parent_uuid),
             file_size,
             virtual_size: trailer.virtual_size.get(),
             index_offset: trailer.index_offset.get(),
@@ -1033,43 +1084,6 @@ impl ReadOnlyLayerMetadata {
             trailer_sub_version: trailer.sub_version,
         }
     }
-}
-
-async fn load_readonly_layer_metadata(file: Arc<dyn VirtualFile>) -> Result<ReadOnlyLayerMetadata> {
-    let file_size = file.size().await?;
-    let header = verify_ht(&file, false, file_size).await?;
-    let trailer = verify_ht(&file, true, file_size).await?;
-    Ok(ReadOnlyLayerMetadata::new(file_size, &header, &trailer))
-}
-
-pub(crate) async fn load_readonly_layers_metadata(
-    files: &[Arc<dyn VirtualFile>],
-) -> Result<Vec<ReadOnlyLayerMetadata>> {
-    let s = stream::iter(files.iter().cloned().enumerate())
-        .map(|(layer_index, file)| async move {
-            (layer_index, load_readonly_layer_metadata(file).await)
-        })
-        .buffer_unordered(files.len().min(PARALLEL_LOAD_INDEX))
-        .collect::<Vec<_>>();
-    let results = storage_util::AlwaysSend::new(s).await;
-
-    let mut ordered: Vec<Option<ReadOnlyLayerMetadata>> =
-        std::iter::repeat_with(|| None).take(files.len()).collect();
-    for (layer_index, result) in results {
-        ordered[layer_index] = Some(result.context(format!(
-            "failed to read readonly layer {layer_index} metadata"
-        ))?);
-    }
-
-    ordered
-        .into_iter()
-        .enumerate()
-        .map(|(layer_index, entry)| {
-            entry.ok_or_else(|| {
-                anyhow!("parallel readonly metadata read returned missing layer slot {layer_index}")
-            })
-        })
-        .collect()
 }
 
 async fn load_index(
@@ -1232,9 +1246,12 @@ struct PreparedCompactChunk {
 }
 
 pub(super) struct LocalCompactLayer {
-    file: LocalFile,
+    reader: Arc<dyn BlockingRead>,
     base_offset: u64,
     limit: Option<u64>,
+    /// The path of a [`LocalFile`], which the read hook of the tests reports.
+    #[cfg(test)]
+    path: Option<PathBuf>,
 }
 
 impl LocalCompactLayer {
@@ -1248,7 +1265,7 @@ impl LocalCompactLayer {
             .base_offset
             .checked_add(offset)
             .context("local compact layer offset overflow")?;
-        self.file
+        self.reader
             .read_at_into_sync(physical_offset, &mut dst[..max_len])
     }
 }
@@ -1256,7 +1273,8 @@ impl LocalCompactLayer {
 /// Unwrap transparent local wrappers (`SwitchFile`, `TarFile`) down to the
 /// underlying [`LocalFile`] slice so local compaction keeps its blocking-pool
 /// parallel read path even when layers are opened through `ImageFile` or the
-/// tar adaptor.
+/// tar adaptor. Any other file that offers a [`BlockingRead`] takes the same
+/// path.
 pub(super) async fn resolve_local_compact_layer(
     layer: &Arc<dyn VirtualFile>,
 ) -> Option<LocalCompactLayer> {
@@ -1265,14 +1283,16 @@ pub(super) async fn resolve_local_compact_layer(
     let mut limit: Option<u64> = None;
 
     loop {
-        if let Some(local) = current
-            .as_any()
-            .and_then(|any| any.downcast_ref::<LocalFile>())
-        {
+        if let Some(reader) = Arc::clone(&current).into_blocking_read() {
             return Some(LocalCompactLayer {
-                file: local.clone_handle(),
+                reader,
                 base_offset,
                 limit,
+                #[cfg(test)]
+                path: current
+                    .as_any()
+                    .and_then(|any| any.downcast_ref::<LocalFile>())
+                    .map(|local| local.path().to_path_buf()),
             });
         }
         if let Some(tar) = current
@@ -1354,10 +1374,7 @@ fn compact_read_chunk_local(
             let path = local_layers
                 .iter()
                 .flatten()
-                .next()?
-                .file
-                .path()
-                .to_path_buf();
+                .find_map(|layer| layer.path.clone())?;
             hook(&path, true);
             Some(LocalReadHookExit(Some((hook, path))))
         });
@@ -1429,7 +1446,7 @@ fn compact_read_chunk_local(
 
 /// Read all entries in `chunk` into a single writer-provided buffer.
 ///
-/// When every referenced source layer is a [`LocalFile`], the whole chunk read
+/// When every referenced source layer has a [`BlockingRead`], the whole chunk read
 /// runs in one `spawn_blocking` task so `buffer_unordered`/`buffered` executes
 /// reads across multiple OS threads instead of blocking the async worker.
 async fn compact_read_chunk(

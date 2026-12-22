@@ -49,20 +49,8 @@ components:
       required: true
       schema:
         type: string
-    teamID:
-      name: teamID
-      in: path
-      required: true
-      schema:
-        type: string
     nodeID:
       name: nodeID
-      in: path
-      required: true
-      schema:
-        type: string
-    apiKeyID:
-      name: apiKeyID
       in: path
       required: true
       schema:
@@ -74,13 +62,16 @@ components:
       schema:
         type: string
         description: Identifier of the snapshot (template ID)
-    tag:
-      name: tag
-      in: path
-      required: true
+    snapshotTypeHint:
+      name: type
+      in: query
+      required: false
       schema:
-        type: string
-        description: Tag name
+        $ref: "#/components/schemas/SnapshotType"
+      description: >-
+        Optional hint declaring the snapshot's storage type, used only as an
+        optimization. Behavior is undefined if the given type differs from
+        the snapshot's actual type.
     paginationLimit:
       name: limit
       in: query
@@ -157,6 +148,13 @@ components:
           schema:
             $ref: "#/components/schemas/Error"
 
+    "503":
+      description: Service unavailable
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+
   schemas:
     CPUCount:
       type: integer
@@ -200,14 +198,21 @@ components:
         - asc
         - desc
 
+    SnapshotType:
+      type: string
+      enum:
+        - local
+        - distributed
+      description: >-
+        Storage availability of a reusable snapshot. Local snapshots are
+        retained only by the publishing owner process and must be promoted before
+        starting a sandbox; distributed snapshots are published to the primary repository.
+
     SnapshotInfo:
       type: object
       required:
         - snapshotID
         - names
-        - cpuCount
-        - memoryMB
-        - diskSizeMB
         - createdAt
         - updatedAt
       properties:
@@ -219,12 +224,6 @@ components:
           items:
             type: string
           description: User-provided aliases for the snapshot. Empty if no alias was assigned during snapshot creation.
-        cpuCount:
-          $ref: "#/components/schemas/CPUCount"
-        memoryMB:
-          $ref: "#/components/schemas/MemoryMB"
-        diskSizeMB:
-          $ref: "#/components/schemas/DiskSizeMB"
         createdAt:
           type: string
           format: date-time
@@ -233,12 +232,9 @@ components:
           type: string
           format: date-time
           description: Time when the snapshot was last updated
-        imageRef:
-          type: string
-          description: >
-            OverlayBD-native OCI image reference for the snapshot rootfs when
-            source-registry image publication was enabled and succeeded.
-            Omitted when no rootfs image was published.
+        snapshotType:
+          $ref: "#/components/schemas/SnapshotType"
+          description: Storage availability of this reusable snapshot.
 
     EnvVars:
       additionalProperties:
@@ -323,12 +319,18 @@ components:
           description: Specify if the sandbox URLs should be accessible only with authentication.
         allowOut:
           type: array
-          description: List of allowed destinations for egress traffic. Each entry can be a CIDR block (e.g. "8.8.8.8/32"), a bare IP address (e.g. "8.8.8.8"), or a domain name (e.g. "example.com", "*.example.com"). Allowed entries always take precedence over denied entries.
+          description: List of allowed destinations for egress traffic. Each entry can be a CIDR block (e.g. "8.8.8.8/32"), a bare IP address (e.g. "8.8.8.8"), or a domain name (e.g. "example.com", "*.example.com"). Allowed entries always take precedence over denied entries. When allowOut contains a domain, see dnsServers for additional DNS access.
           items:
             type: string
         denyOut:
           type: array
           description: List of denied CIDR blocks or IP addresses for egress traffic. Domain names are not supported for deny rules.
+          items:
+            type: string
+        dnsServers:
+          type: array
+          maxItems: 10
+          description: Only applies when allowOut contains a domain. Omit to allow UDP/TCP port 53 on the node-selected resolver (fallback 8.8.8.8). An explicit list instead allows all ports on the listed IPv4 addresses, subject to node restrictions. An empty list grants no additional access. This does not change the sandbox's /etc/resolv.conf.
           items:
             type: string
         maskRequestHost:
@@ -341,12 +343,18 @@ components:
       properties:
         allowOut:
           type: array
-          description: List of allowed destinations for egress traffic. Each entry can be a CIDR block (e.g. "8.8.8.8/32"), a bare IP address (e.g. "8.8.8.8"), or a domain name (e.g. "example.com", "*.example.com"). Allowed entries always take precedence over denied entries.
+          description: List of allowed destinations for egress traffic. Each entry can be a CIDR block (e.g. "8.8.8.8/32"), a bare IP address (e.g. "8.8.8.8"), or a domain name (e.g. "example.com", "*.example.com"). Allowed entries always take precedence over denied entries. When allowOut contains a domain, see dnsServers for additional DNS access.
           items:
             type: string
         denyOut:
           type: array
           description: List of denied CIDR blocks or IP addresses for egress traffic. Domain names are not supported for deny rules.
+          items:
+            type: string
+        dnsServers:
+          type: array
+          maxItems: 10
+          description: Only applies when allowOut contains a domain. Omit to reset to UDP/TCP port 53 on the node-selected resolver (fallback 8.8.8.8). An explicit list instead allows all ports on the listed IPv4 addresses, subject to node restrictions. An empty list grants no additional access. This does not change the sandbox's /etc/resolv.conf.
           items:
             type: string
         allow_internet_access:
@@ -368,6 +376,18 @@ components:
       properties:
         enabled:
           $ref: "#/components/schemas/SandboxAutoResumeEnabled"
+
+    SandboxPausedRetentionSeconds:
+      type: integer
+      format: int64
+      nullable: true
+      minimum: 3600
+      maximum: 3153600000
+      description: >-
+        Seconds a paused sandbox may stay unused before it is deleted, from 1
+        hour to 100 years. The clock restarts every time the sandbox is
+        paused. Null means the sandbox is never deleted automatically for
+        being paused.
 
     SandboxOnTimeout:
       type: string
@@ -588,19 +608,16 @@ components:
           nullable: true
           description: >-
             Seconds the sandbox may stay paused and unused before it is
-            deleted. Always null, because AgentENV does not implement paused
-            retention. A paused sandbox can still be deleted at its timeout
-            deadline, see expiresAt.
+            deleted. Null when no retention is set.
         expiresAt:
           type: string
           format: date-time
           nullable: true
           description: >-
-            Deadline after which AgentENV deletes the paused sandbox. Set only
-            for a paused sandbox that is deleted on timeout (autoPause false)
-            and has a deadline. It is the timeout deadline of the sandbox, the
-            same value as endAt, and a pause does not restart it. Null for
-            every other sandbox.
+            When the paused sandbox will be deleted. Null while the sandbox is
+            not paused. For a paused sandbox it is the earlier of the paused
+            retention deadline and, when the timeout action is kill (autoPause
+            false), the timeout deadline (endAt); null when neither applies.
         volumeMounts:
           type: array
           items:
@@ -660,19 +677,16 @@ components:
           nullable: true
           description: >-
             Seconds the sandbox may stay paused and unused before it is
-            deleted. Always null, because AgentENV does not implement paused
-            retention. A paused sandbox can still be deleted at its timeout
-            deadline, see expiresAt.
+            deleted. Null when no retention is set.
         expiresAt:
           type: string
           format: date-time
           nullable: true
           description: >-
-            Deadline after which AgentENV deletes the paused sandbox. Set only
-            for a paused sandbox that is deleted on timeout (autoPause false)
-            and has a deadline. It is the timeout deadline of the sandbox, the
-            same value as endAt, and a pause does not restart it. Null for
-            every other sandbox.
+            When the paused sandbox will be deleted. Null while the sandbox is
+            not paused. For a paused sandbox it is the earlier of the paused
+            retention deadline and, when the timeout action is kill (autoPause
+            false), the timeout deadline (endAt); null when neither applies.
         volumeMounts:
           type: array
           items:
@@ -693,7 +707,7 @@ components:
         templateID:
           type: string
           description: >
-            Identifier of the required template/snapshot. Use
+            Identifier of the required Distributed template/snapshot. Local snapshots must be promoted first. Use
             POST /sandboxes-cold to create a sandbox directly from an external
             OCI image.
         timeout:
@@ -708,6 +722,8 @@ components:
           description: Automatically pauses the sandbox after the timeout
         autoResume:
           $ref: "#/components/schemas/SandboxAutoResumeConfig"
+        pausedRetentionSeconds:
+          $ref: "#/components/schemas/SandboxPausedRetentionSeconds"
         secure:
           type: boolean
           description: Secure all system communication with sandbox
@@ -757,6 +773,8 @@ components:
           description: Automatically pauses the sandbox after the timeout
         autoResume:
           $ref: "#/components/schemas/SandboxAutoResumeConfig"
+        pausedRetentionSeconds:
+          $ref: "#/components/schemas/SandboxPausedRetentionSeconds"
         allow_internet_access:
           type: boolean
           description:
@@ -824,6 +842,8 @@ components:
           description: Automatically pauses the sandbox after the timeout
         autoResume:
           $ref: "#/components/schemas/SandboxAutoResumeConfig"
+        pausedRetentionSeconds:
+          $ref: "#/components/schemas/SandboxPausedRetentionSeconds"
         secure:
           type: boolean
           description: Secure all system communication with sandbox
@@ -883,6 +903,14 @@ components:
           minimum: 1
           default: 300
 
+    SandboxPausedRetentionRequest:
+      type: object
+      required:
+        - pausedRetentionSeconds
+      properties:
+        pausedRetentionSeconds:
+          $ref: "#/components/schemas/SandboxPausedRetentionSeconds"
+
     SandboxTimeoutRequest:
       type: object
       required:
@@ -906,6 +934,10 @@ components:
     SandboxSnapshotRequest:
       type: object
       properties:
+        snapshotType:
+          $ref: "#/components/schemas/SnapshotType"
+          default: distributed
+          description: Local captures skip artifact publication and do not support a name.
         name:
           type: string
           description: Optional name for the snapshot template. If a snapshot template with this name already exists, a new build will be assigned to the existing template instead of creating a new one.
@@ -954,12 +986,10 @@ components:
         - public
         - createdAt
         - updatedAt
-        - createdBy
         - lastSpawnedAt
         - spawnCount
         - buildCount
         - envdVersion
-        - aliases
         - names
         - buildStatus
       properties:
@@ -1084,7 +1114,6 @@ components:
       required:
         - templateID
         - public
-        - aliases
         - names
         - createdAt
         - updatedAt
@@ -1821,7 +1850,7 @@ paths:
     post:
       summary: Create sandbox
       description: >
-        Create a sandbox from an existing template/snapshot. Use POST /v2/sandboxes instead or
+        Create a sandbox from an existing Distributed template/snapshot. Local snapshots must first be promoted through POST /snapshots/{snapshotID}/promote. Use POST /v2/sandboxes instead or
         POST /sandboxes-cold to create a sandbox directly from an external OCI
         image.
       deprecated: true
@@ -1858,6 +1887,8 @@ paths:
           $ref: "#/components/responses/409"
         "500":
           $ref: "#/components/responses/500"
+        "503":
+          $ref: "#/components/responses/503"
 
   /sandboxes-cold:
     post:
@@ -2008,6 +2039,9 @@ paths:
           $ref: "#/components/responses/409"
         "500":
           $ref: "#/components/responses/500"
+        "503":
+          $ref: "#/components/responses/503"
+
     get:
       summary: List sandboxes (v2)
       x-api-group: list
@@ -2261,7 +2295,6 @@ paths:
         '500':
           $ref: '#/components/responses/500'
 
-  # TODO: Pause and resume might be exposed as POST /sandboxes/{sandboxID}/snapshot and then POST /sandboxes with specified snapshotting setup
   /sandboxes/{sandboxID}/pause:
     post:
       summary: Pause sandbox
@@ -2491,6 +2524,44 @@ paths:
         "500":
           $ref: "#/components/responses/500"
 
+  /sandboxes/{sandboxID}/paused-retention:
+    put:
+      summary: Set the paused sandbox retention
+      description: >-
+        Replace the sandbox's paused retention (pausedRetentionSeconds); null
+        removes it. For a paused sandbox the clock restarts: the retention
+        deadline becomes the time of the request plus the new retention, or
+        is removed when the retention is removed. A running sandbox keeps the
+        new retention for when it is next paused.
+      security:
+        - ApiKeyAuth: []
+        - AuthProviderBearerAuth: []
+          AuthProviderTeamAuth: []
+        - AdminApiKeyAuth: []
+          AdminTeamAuth: []
+      tags: [sandboxes]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/SandboxPausedRetentionRequest"
+      parameters:
+        - $ref: "#/components/parameters/sandboxID"
+      responses:
+        "204":
+          description: Successfully set the paused sandbox retention
+        "400":
+          $ref: "#/components/responses/400"
+        "401":
+          $ref: "#/components/responses/401"
+        "404":
+          $ref: "#/components/responses/404"
+        "409":
+          $ref: "#/components/responses/409"
+        "500":
+          $ref: "#/components/responses/500"
+
   /sandboxes/{sandboxID}/network:
     put:
       summary: Update sandbox network
@@ -2630,7 +2701,7 @@ paths:
   /sandboxes/{sandboxID}/snapshots:
     post:
       summary: Create snapshot
-      description: Create a persistent snapshot from the sandbox's current state. Snapshots can be used to create new sandboxes and persist beyond the original sandbox's lifetime.
+      description: Create a reusable snapshot from the sandbox's current state. Distributed snapshots persist in the repository; local snapshots remain available only in the publishing owner process and must be promoted before starting a sandbox.
       tags: [sandboxes]
       security:
         - ApiKeyAuth: []
@@ -2661,6 +2732,8 @@ paths:
           $ref: "#/components/responses/404"
         "500":
           $ref: "#/components/responses/500"
+        "503":
+          $ref: "#/components/responses/503"
 
   /snapshots:
     get:
@@ -2707,6 +2780,8 @@ paths:
           $ref: "#/components/responses/401"
         "500":
           $ref: "#/components/responses/500"
+        "503":
+          $ref: "#/components/responses/503"
 
   /snapshots/{snapshotID}:
     get:
@@ -2733,6 +2808,11 @@ paths:
           $ref: "#/components/responses/404"
         "500":
           $ref: "#/components/responses/500"
+        "400":
+          $ref: "#/components/responses/400"
+        "503":
+          $ref: "#/components/responses/503"
+
     delete:
       description: Delete a single snapshot by its ID or alias. Only sandbox-sourced snapshots can be deleted through this endpoint; template builds must be deleted through the template APIs.
       tags: [snapshots]
@@ -2744,6 +2824,7 @@ paths:
           AdminTeamAuth: []
       parameters:
         - $ref: "#/components/parameters/snapshotID"
+        - $ref: "#/components/parameters/snapshotTypeHint"
       responses:
         "204":
           description: The snapshot was deleted successfully
@@ -2751,6 +2832,35 @@ paths:
           $ref: "#/components/responses/401"
         "404":
           $ref: "#/components/responses/404"
+        "500":
+          $ref: "#/components/responses/500"
+        "503":
+          $ref: "#/components/responses/503"
+
+  /snapshots/{snapshotID}/promote:
+    post:
+      summary: Promote a Local snapshot
+      description: Promote a Local reusable snapshot to Distributed availability without recapturing the source sandbox. Repeating the request after promotion is idempotent.
+      tags: [snapshots]
+      security:
+        - ApiKeyAuth: []
+      parameters:
+        - $ref: "#/components/parameters/snapshotID"
+      responses:
+        "200":
+          description: Snapshot is available as Distributed
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SnapshotInfo"
+        "401":
+          $ref: "#/components/responses/401"
+        "404":
+          $ref: "#/components/responses/404"
+        "409":
+          $ref: "#/components/responses/409"
+        "503":
+          $ref: "#/components/responses/503"
         "500":
           $ref: "#/components/responses/500"
 
@@ -2906,6 +3016,7 @@ paths:
           AdminTeamAuth: []
       parameters:
         - $ref: "#/components/parameters/templateID"
+        - $ref: "#/components/parameters/snapshotTypeHint"
       responses:
         "204":
           description: The template was deleted successfully
@@ -2915,6 +3026,8 @@ paths:
           $ref: "#/components/responses/409"
         "500":
           $ref: "#/components/responses/500"
+        "503":
+          $ref: "#/components/responses/503"
 
   /v2/templates/{templateID}/builds/{buildID}:
     post:

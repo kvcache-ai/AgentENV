@@ -55,15 +55,7 @@ pub fn sha256_digest(bytes: &[u8]) -> String {
     format!("sha256:{}", sha256_hex(bytes))
 }
 
-/// Whether `value` is a lowercase OCI-style SHA-256 digest (`sha256:<64 hex>`).
-pub fn is_sha256_digest(value: &str) -> bool {
-    value.strip_prefix("sha256:").is_some_and(|hex| {
-        hex.len() == 64
-            && hex
-                .bytes()
-                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-    })
-}
+pub use agentenv_domain::is_sha256_digest;
 
 /// Copies all bytes from `source` to `destination` while returning the source SHA-256 hex digest and byte count.
 pub fn copy_with_sha256_hex(
@@ -121,5 +113,29 @@ mod tests {
         let described_blocking =
             FileDigest::describe_blocking(temp.path()).expect("describe_blocking");
         assert_eq!(described_blocking, described);
+    }
+    #[tokio::test]
+    async fn content_identity_matches_sha256_across_read_boundaries() {
+        use sha2::{Digest, Sha256};
+        let data = (0..2 * DIGEST_BUFFER_SIZE + 17)
+            .map(|index| (index % 251) as u8)
+            .collect::<Vec<_>>();
+        let expected = format!("{:x}", Sha256::digest(&data));
+        let file = tempfile::NamedTempFile::new().unwrap();
+        fs::write(file.path(), &data).unwrap();
+        assert_eq!(sha256_hex(&data), expected);
+        assert_eq!(hex::encode(sha256_bytes(&data)), expected);
+        let described = FileDigest::describe(file.path()).await.unwrap();
+        assert_eq!(described.sha256, format!("sha256:{expected}"));
+        assert_eq!(described.size, data.len() as u64);
+        assert_eq!(
+            described,
+            FileDigest::describe_blocking(file.path()).unwrap()
+        );
+        let mut copied = Vec::new();
+        let (digest, size) = copy_with_sha256_hex(data.as_slice(), &mut copied).unwrap();
+        assert_eq!(digest, expected);
+        assert_eq!(size, data.len() as u64);
+        assert_eq!(copied, data);
     }
 }

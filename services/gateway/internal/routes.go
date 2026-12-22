@@ -18,7 +18,7 @@ const (
 	// ownerBuild routes to the node that runs the {id} template build.
 	ownerBuild
 	// ownerBuildRead routes like ownerBuild, but a build without a binding is
-	// finished and is read from the shared template repository instead.
+	// finished and is read from the shared metadata catalog instead.
 	ownerBuildRead
 	// ownerNewBuild schedules a builder and binds the {id} build to it.
 	ownerNewBuild
@@ -45,6 +45,7 @@ var pathRoutes = []pathRoute{
 	{http.MethodPost, "/sandboxes/{id}/fork", ownerSandboxFork},
 	{http.MethodPost, "/sandboxes/{id}/connect", ownerSandbox},
 	{http.MethodPost, "/sandboxes/{id}/timeout", ownerSandbox},
+	{http.MethodPut, "/sandboxes/{id}/paused-retention", ownerSandbox},
 	{http.MethodPost, "/sandboxes/{id}/refreshes", ownerSandbox},
 	{http.MethodPost, "/sandboxes/{id}/snapshots", ownerSandbox},
 	{http.MethodPut, "/sandboxes/{id}/network", ownerSandbox},
@@ -60,6 +61,44 @@ var pathRoutes = []pathRoute{
 	{"", "/templates/{templateID}/builds/{id}/builder", ownerBuild},
 	{"", "/templates/{templateID}/builds/{id}/status", ownerBuild},
 	{"", "/templates/{templateID}/builds/{id}/logs", ownerBuild},
+}
+
+// catalogRoute matches a control-plane API whose owning node does not matter
+// because its state lives in the shared metadata catalog or shared repository.
+type catalogRoute struct {
+	method  string
+	pattern string
+}
+
+// catalogRoutes lists every API that any active node can serve. Gateway
+// schedules these requests sandbox-agnostically so node_resource_limit filters
+// for sandbox placement cannot reject catalog reads or writes while every node
+// is at capacity. TestCatalogRoutesCoverOpenAPI keeps this list in step with
+// src/api/openapi.yml.
+var catalogRoutes = []catalogRoute{
+	{http.MethodPost, "/v3/templates"},
+	{http.MethodGet, "/v2/templates"},
+	{http.MethodGet, "/templates"},
+	{http.MethodGet, "/templates/aliases/{alias}"},
+	{http.MethodGet, "/templates/{templateID}"},
+	{http.MethodGet, "/volumes"},
+	{http.MethodPost, "/volumes"},
+	{http.MethodGet, "/volumes/{volumeID}"},
+	{http.MethodDelete, "/volumes/{volumeID}"},
+	{http.MethodPost, "/images"},
+}
+
+func isCatalogRequest(r *http.Request) bool {
+	parts := strings.Split(strings.Trim(r.URL.Path, "/"), "/")
+	for _, route := range catalogRoutes {
+		if route.method != r.Method {
+			continue
+		}
+		if _, ok := matchPathPattern(route.pattern, parts); ok {
+			return true
+		}
+	}
+	return false
 }
 
 type pathRouteMatch struct {

@@ -21,6 +21,31 @@ pub struct LayerConfig {
     pub size: u64,
 }
 
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CompressionAlgorithm {
+    #[default]
+    Lz4,
+    Zstd,
+    /// Intel QPL (IAA); requires a build with the `qpl` feature on x86_64.
+    Qpl,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OverlaybdCompactOutput {
+    Raw,
+    ZFile {
+        algorithm: CompressionAlgorithm,
+        workers: usize,
+    },
+}
+
+impl OverlaybdCompactOutput {
+    /// Maximum persistent compression threads during a snapshot.
+    pub const MAX_COMPRESSION_WORKERS: usize = 64;
+}
+
 impl LayerConfig {
     pub fn effective_repo_blob_url<'a>(&'a self, image_repo_blob_url: &'a str) -> &'a str {
         if self.repo_blob_url.is_empty() {
@@ -290,6 +315,10 @@ pub struct CacheConfig {
     /// than this many seconds may have their cached blocks reclaimed. The entry
     /// itself is kept and refills on demand. 0 disables open-entry eviction.
     pub open_evict_idle_secs: u64,
+    /// Enable per-subblock (16 KiB) CRC32C checksums for full-file cache
+    /// entries. When false (default), no checksum file is created or read and
+    /// behavior is identical to the unverified cache path.
+    pub checksum: bool,
 }
 
 impl Default for CacheConfig {
@@ -300,6 +329,7 @@ impl Default for CacheConfig {
             cache_size_gb: 4,
             refill_size: 262_144,
             open_evict_idle_secs: 600,
+            checksum: false,
         }
     }
 }
@@ -384,6 +414,16 @@ pub struct GlobalConfig {
     /// the `ImageService` — adequate for tests and ad-hoc users; `> 0`
     /// creates a dedicated runtime with that many worker threads.
     pub remote_io_workers: usize,
+
+    /// Open writable OverlayBD `upper.data` files with `O_DIRECT` (paired with
+    /// chunked preallocation on hybrid uppers) to bypass host page-cache
+    /// writeback stalls and io_uring worker-thread offload.
+    pub upper_direct_io: bool,
+
+    /// Worker threads for offloading ZFile (LZ4/ZSTD) decompression off the
+    /// single-threaded ublk queue worker (`0` decodes inline on the queue
+    /// thread).
+    pub decompress_workers: usize,
 }
 
 impl Default for GlobalConfig {
@@ -414,6 +454,8 @@ impl Default for GlobalConfig {
 
             nr_io_rings: 4,
             remote_io_workers: 0,
+            upper_direct_io: false,
+            decompress_workers: 0,
         }
     }
 }
@@ -1271,5 +1313,19 @@ mod tests {
         assert_eq!(cfg.upper.mode, Some(UpperMode::LogStructured));
         assert_eq!(cfg.result_file, "/tmp/agentenv/overlaybd/result.txt");
         assert_eq!(cfg.record_trace_path, "/tmp/agentenv/overlaybd/trace.log");
+    }
+
+    #[test]
+    fn test_cache_config_checksum_default_and_explicit() {
+        let default_cfg: CacheConfig = serde_json::from_str("{}").expect("parse default");
+        assert!(!default_cfg.checksum);
+
+        let enabled: CacheConfig =
+            serde_json::from_str(r#"{"checksum": true}"#).expect("parse enabled");
+        assert!(enabled.checksum);
+
+        let disabled: CacheConfig =
+            serde_json::from_str(r#"{"checksum": false}"#).expect("parse disabled");
+        assert!(!disabled.checksum);
     }
 }

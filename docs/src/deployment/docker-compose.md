@@ -34,6 +34,18 @@ make deploy-up
 before starting the stack. The Rust and Go toolchains are installed in the image
 build stages, so they are not required on the host.
 
+When building directly with Compose instead of Make, set
+`AENV_GIT_COMMIT="$(git rev-parse --short HEAD)"` in the build environment
+so `GET /nodes` reports the source revision.
+
+The Compose stack also starts a shared `postgres:17.4` instance and runs a
+one-shot `database-migrate` container (`server db migrate`) before
+starting `agentenv-a` and `agentenv-b`, so both nodes share SQL metadata and the
+POSIX `agentenv-snapshot-store` volume (with background snapshot GC enabled by
+default via `AENV_SNAPSHOT_GC_ENABLED=true`). See
+[Snapshot Metadata & Multi-Node Storage](./snapshot-metadata.md) for deployment
+modes, migrations, and legacy repository import.
+
 Runtime nodes mount the host's upstream DNS configuration read-only for guest
 networks, including template builders. The `make deploy-*` targets select
 `/run/systemd/resolve/resolv.conf` when available, otherwise `/etc/resolv.conf`.

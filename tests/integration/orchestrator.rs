@@ -6,10 +6,7 @@ use agentenv::orchestrator::{
     Orchestrator, ProxyLookupResult, SandboxLaunchSource, SandboxState, SandboxTimeoutAction,
 };
 use agentenv::sandbox::{FirecrackerSandboxFactory, SandboxNetworkPolicy};
-use agentenv::snapshot::{
-    SnapshotAlias, SnapshotId, SnapshotPublishMetadata, SnapshotPublishSource, SnapshotSource,
-    StartupCommand,
-};
+use agentenv::snapshot::{SnapshotAlias, SnapshotPlacement, SnapshotSource, StartupCommand};
 
 use anyhow::Result;
 use envd::process::{ListRequest, ProcessClient};
@@ -187,7 +184,7 @@ async fn orchestrator_lifecycle() -> Result<()> {
         let phase = std::env::var(PHASE_ENV)?;
         let upgrade = std::env::var_os("AENV_ORCHESTRATOR_UPGRADE_TEST").is_some();
         if phase == "pause" {
-            let (builder, snapshot_manager, _) = common::snapshot_test_parts(&root);
+            let (builder, snapshot_manager, _) = common::snapshot_test_parts(&root).await;
             let alias = format!("orchestrator-test-shared-{}", Uuid::now_v7());
 
             let stored = builder
@@ -213,6 +210,7 @@ async fn orchestrator_lifecycle() -> Result<()> {
                 extra_drives_in_snapshot: false,
                 timeout: Some(Duration::from_secs(30)),
                 timeout_action: SandboxTimeoutAction::Pause,
+                paused_retention: None,
                 user_metadata: Some(
                     [
                         ("team".to_string(), "alpha".to_string()),
@@ -237,6 +235,8 @@ async fn orchestrator_lifecycle() -> Result<()> {
                 .expect("secure sandbox access token");
 
             let sandbox_id = created.id;
+            assert!(paused_store.join(sandbox_id.to_string()).is_dir());
+            assert!(!paused_store.join("artifacts").exists());
             let lookup = orchestrator.proxy_lookup_for(&sandbox_id).await?;
             assert!(
                 matches!(lookup, ProxyLookupResult::Ready(_)),
@@ -285,6 +285,32 @@ async fn orchestrator_lifecycle() -> Result<()> {
             assert_eq!(fetched.id, sandbox_id);
             assert_eq!(fetched.state, SandboxState::Running);
 
+            if !upgrade {
+                for _ in 0..3 {
+                    drop(
+                        orchestrator
+                            .capture_snapshot(
+                                sandbox_id,
+                                agentenv::snapshot::SnapshotId::generate(),
+                                SnapshotPlacement::Distributed,
+                            )
+                            .await?,
+                    );
+                    orchestrator.pause_sandbox(sandbox_id).await?;
+                    orchestrator
+                        .resume_sandbox(sandbox_id, NewTimeout::UseExisting)
+                        .await?;
+                }
+                let child = orchestrator
+                    .fork_sandbox(sandbox_id, 1, NewTimeout::UseExisting)
+                    .await?
+                    .remove(0)?;
+                orchestrator.pause_sandbox(child.id).await?;
+                orchestrator
+                    .resume_sandbox(child.id, NewTimeout::UseExisting)
+                    .await?;
+                orchestrator.delete_sandbox(child.id).await?;
+            }
             orchestrator.pause_sandbox(sandbox_id).await?;
             let paused = orchestrator
                 .get_sandbox(&sandbox_id)
@@ -384,8 +410,8 @@ async fn orchestrator_lifecycle() -> Result<()> {
         assert!(deleted.is_none(), "sandbox should be removed after delete");
         let lookup = restarted.proxy_lookup_for(&sandbox_id).await?;
         assert_eq!(lookup, ProxyLookupResult::NotFound);
+        restarted.shutdown().await?;
         std::fs::write(root.join("resume-complete"), b"ok")?;
-
         Ok(())
     })
     .await
@@ -423,7 +449,7 @@ async fn orchestrator_capture_snapshot_can_be_published_and_relaunched() -> Resu
     common::setup().await;
     timeout(TEST_TIMEOUT, async {
         let root = tempdir()?;
-        let (builder, snapshot_manager, _) = common::snapshot_test_parts(root.path());
+        let (builder, snapshot_manager, _) = common::snapshot_test_parts(root.path()).await;
         let base_alias = format!("orchestrator-capture-base-{}", Uuid::now_v7());
 
         let stored = builder
@@ -448,6 +474,7 @@ async fn orchestrator_capture_snapshot_can_be_published_and_relaunched() -> Resu
                 extra_drives_in_snapshot: false,
                 timeout: Some(Duration::from_secs(30)),
                 timeout_action: SandboxTimeoutAction::Pause,
+                paused_retention: None,
                 user_metadata: Some(std::collections::HashMap::from([(
                     "team".to_string(),
                     "capture-test".to_string(),
@@ -461,7 +488,17 @@ async fn orchestrator_capture_snapshot_can_be_published_and_relaunched() -> Resu
             })
             .await?;
         let sandbox_id = created.id;
-        let capture = orchestrator.capture_snapshot(sandbox_id).await?;
+        orchestrator.pause_sandbox(sandbox_id).await?;
+        orchestrator
+            .resume_sandbox(sandbox_id, NewTimeout::UseExisting)
+            .await?;
+        let capture = orchestrator
+            .capture_snapshot(
+                sandbox_id,
+                agentenv::snapshot::SnapshotId::generate(),
+                SnapshotPlacement::Distributed,
+            )
+            .await?;
         assert_eq!(capture.metadata.id, sandbox_id);
         assert_eq!(capture.metadata.state, SandboxState::Running);
         assert_eq!(capture.metadata.context.workdir, "/workspace");
@@ -488,43 +525,44 @@ async fn orchestrator_capture_snapshot_can_be_published_and_relaunched() -> Resu
 
         let published_alias = format!("orchestrator-captured-{}", Uuid::now_v7());
         let sandbox_id_str = sandbox_id.to_string();
-        let published = agentenv::sandbox::publish_captured(
-            &snapshot_manager,
-            SnapshotPublishMetadata {
-                id: SnapshotId::generate(),
-                alias: Some(SnapshotAlias::parse(&published_alias)?),
-                source: SnapshotPublishSource::Sandbox {
-                    source_sandbox_id: sandbox_id_str.clone(),
-                    source_sandbox_metadata: capture.metadata.user_metadata.clone(),
+        let published = snapshot_manager
+            .publish_snapshot(
+                capture.captured_snapshot,
+                agentenv::snapshot::SnapshotPlacement::Distributed,
+                Some(SnapshotAlias::parse(&published_alias)?),
+                agentenv::snapshot::SnapshotConfig {
+                    source: SnapshotSource::Sandbox {
+                        source_sandbox_id: sandbox_id_str.clone(),
+                        source_sandbox_metadata: capture.metadata.user_metadata.clone(),
+                    },
+                    context: capture.metadata.context.clone(),
+                    startup: capture.metadata.startup.clone(),
+                    resources: capture.metadata.resources,
+                    runtime_versions: capture.metadata.runtime_versions.clone(),
+                    virtualization_mode: capture.metadata.virtualization_mode,
+                    image_configs: capture.metadata.image_configs.clone(),
+                    volume_snapshots: Vec::new(),
+                    custom_extension_params: None,
                 },
-                context: capture.metadata.context.clone(),
-                startup: capture.metadata.startup.clone(),
-                resources: capture.metadata.resources,
-                runtime_versions: capture.metadata.runtime_versions.clone(),
-                virtualization_mode: capture.metadata.virtualization_mode,
-                image_configs: capture.metadata.image_configs.clone(),
-                volume_snapshots: Vec::new(),
-                custom_extension_params: None,
-            },
-            capture.captured_snapshot,
-        )
-        .await?;
+            )
+            .await?;
         let record = snapshot_manager
             .get(published.id.to_string())
             .await?
             .expect("published snapshot record should exist");
         assert!(matches!(
-            &record.source,
+            &record.config.source,
             SnapshotSource::Sandbox {
                 source_sandbox_id,
                 source_sandbox_metadata: Some(metadata),
             } if source_sandbox_id == &sandbox_id_str
                 && metadata.get("team").map(String::as_str) == Some("capture-test")
         ));
-        let committed = record
-            .committed
-            .as_ref()
-            .expect("published snapshot should be committed");
+        assert!(
+            record.manifest.is_some(),
+            "published snapshot should be committed"
+        );
+        let committed = &record.config;
         assert_eq!(committed.context.workdir, "/workspace");
         assert_eq!(
             committed
@@ -554,6 +592,7 @@ async fn orchestrator_capture_snapshot_can_be_published_and_relaunched() -> Resu
                 extra_drives_in_snapshot: false,
                 timeout: Some(Duration::from_secs(30)),
                 timeout_action: SandboxTimeoutAction::Pause,
+                paused_retention: None,
                 user_metadata: None,
                 env_vars: None,
                 network_policy: SandboxNetworkPolicy::default(),

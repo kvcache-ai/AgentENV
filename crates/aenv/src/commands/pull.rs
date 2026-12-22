@@ -92,7 +92,7 @@ pub fn run(args: Args) -> Result<()> {
     }
     if args.detach {
         println!("Build started.");
-        println!("Watch with: aenv template watch {}", name);
+        println!("Watch with: aenv template watch {}", resp.template_id);
         return Ok(());
     }
     let deadline = args
@@ -102,7 +102,6 @@ pub fn run(args: Args) -> Result<()> {
         &client,
         &resp.template_id,
         &resp.build_id,
-        &name,
         deadline,
         progress.as_ref().expect("attached pull has progress"),
         Some(started),

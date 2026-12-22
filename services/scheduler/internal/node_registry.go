@@ -2,6 +2,8 @@ package scheduler
 
 import (
 	"errors"
+	"iter"
+	"maps"
 	"sort"
 	"strings"
 	"sync"
@@ -14,6 +16,7 @@ import (
 
 type NodeRegistry interface {
 	Snapshot(allowLingering bool) []Node
+	SchedulingCandidates(requiredLabels map[string]string) []Node
 	Contains(node Node) bool
 	Resolve(nodeID string) (Node, bool)
 	// Ingest applies a heartbeat or pulled report only when it was captured
@@ -29,7 +32,7 @@ type NodeRegistry interface {
 	Ingest(req *schedulerv1.HeartbeatRequest, fetchedAt time.Time, now time.Time, deliverIntersection bool) (node Node, cpuConfigJSON string, applied bool, err error)
 	ListObserved(clusterID string, now time.Time) []*schedulerv1.ObservedNode
 	ListP2pPeers(clusterID string, backend string, excludeNodeID string, now time.Time) []*schedulerv1.P2PPeer
-	FilterP2pPeers(clusterID string, backend string, nodeIDs []string, excludeNodeID string, now time.Time) []*schedulerv1.P2PPeer
+	FilterP2pPeers(clusterID string, backend string, nodeIDs iter.Seq[string], limit int, excludeNodeID string, now time.Time) []*schedulerv1.P2PPeer
 	GetObserved(nodeID string, clusterID string, now time.Time) (*schedulerv1.ObservedNode, bool)
 	// SchedulingSnapshot returns a copy of the resource counters from the latest
 	// heartbeat-reported NodeSnapshot for a node.
@@ -58,6 +61,7 @@ type observedNodeRecord struct {
 type AtomicNodeRegistry struct {
 	mu               sync.RWMutex
 	nodesByID        map[string]Node
+	labelsByID       map[string]map[string]string
 	lingeringIDs     map[string]bool
 	observedTTL      time.Duration
 	observed         map[string]observedNodeRecord
@@ -96,16 +100,36 @@ func NewAtomicNodeRegistry(nodes []Node, observedTTL time.Duration) *AtomicNodeR
 // lingering nodes unless allowLingering is true. Round robin depends on this
 // stable order.
 func (r *AtomicNodeRegistry) Snapshot(allowLingering bool) []Node {
+	return r.snapshot(allowLingering, nil)
+}
+
+func (r *AtomicNodeRegistry) SchedulingCandidates(requiredLabels map[string]string) []Node {
+	return r.snapshot(false, requiredLabels)
+}
+
+func (r *AtomicNodeRegistry) snapshot(allowLingering bool, requiredLabels map[string]string) []Node {
 	r.mu.RLock()
 	result := make([]Node, 0, len(r.sortedNodes))
 	for _, node := range r.sortedNodes {
 		if r.lingeringIDs[node.ID] && !allowLingering {
 			continue
 		}
+		if len(requiredLabels) != 0 && !matchesLabels(r.labelsByID[node.ID], requiredLabels) {
+			continue
+		}
 		result = append(result, node)
 	}
 	r.mu.RUnlock()
 	return result
+}
+
+func matchesLabels(nodeLabels, requiredLabels map[string]string) bool {
+	for key, want := range requiredLabels {
+		if value, exists := nodeLabels[key]; !exists || value != want {
+			return false
+		}
+	}
+	return true
 }
 
 func (r *AtomicNodeRegistry) Contains(node Node) bool {
@@ -125,6 +149,11 @@ func (r *AtomicNodeRegistry) Resolve(nodeID string) (Node, bool) {
 // Set replaces the discovered node list. active nodes are serving and not
 // terminating; lingering nodes are serving but terminating (graceful shutdown).
 func (r *AtomicNodeRegistry) Set(active []Node, lingering []Node) {
+	r.SetWithLabels(active, lingering, nil)
+}
+
+// SetWithLabels publishes discovery and its scheduling labels in one snapshot.
+func (r *AtomicNodeRegistry) SetWithLabels(active, lingering []Node, nodeLabels map[string]map[string]string) {
 	byID := make(map[string]Node, len(active)+len(lingering))
 	for _, node := range active {
 		byID[node.ID] = node
@@ -146,9 +175,18 @@ func (r *AtomicNodeRegistry) Set(active []Node, lingering []Node) {
 		lIDs[node.ID] = true
 	}
 
+	var labelsByID map[string]map[string]string
+	if len(nodeLabels) != 0 {
+		labelsByID = make(map[string]map[string]string, len(nodeLabels))
+		for id, labels := range nodeLabels {
+			labelsByID[id] = maps.Clone(labels)
+		}
+	}
+
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.nodesByID = byID
+	r.labelsByID = labelsByID
 	r.sortedNodes = sorted
 	r.lingeringIDs = lIDs
 	affectedClusters := make(map[string]struct{})
@@ -354,21 +392,6 @@ func (r *AtomicNodeRegistry) ListObserved(clusterID string, now time.Time) []*sc
 }
 
 func (r *AtomicNodeRegistry) ListP2pPeers(clusterID string, backend string, excludeNodeID string, now time.Time) []*schedulerv1.P2PPeer {
-	return r.filterP2pPeers(clusterID, backend, nil, excludeNodeID, now)
-}
-
-func (r *AtomicNodeRegistry) FilterP2pPeers(clusterID string, backend string, nodeIDs []string, excludeNodeID string, now time.Time) []*schedulerv1.P2PPeer {
-	allowed := make(map[string]struct{}, len(nodeIDs))
-	for _, nodeID := range nodeIDs {
-		allowed[nodeID] = struct{}{}
-	}
-	if len(allowed) == 0 {
-		return nil
-	}
-	return r.filterP2pPeers(clusterID, backend, allowed, excludeNodeID, now)
-}
-
-func (r *AtomicNodeRegistry) filterP2pPeers(clusterID string, backend string, allowed map[string]struct{}, excludeNodeID string, now time.Time) []*schedulerv1.P2PPeer {
 	nowMs := now.UTC().UnixMilli()
 	trimmedCluster := strings.TrimSpace(clusterID)
 	trimmedBackend := strings.TrimSpace(backend)
@@ -378,35 +401,67 @@ func (r *AtomicNodeRegistry) filterP2pPeers(clusterID string, backend string, al
 	defer r.mu.RUnlock()
 	peers := make([]*schedulerv1.P2PPeer, 0, len(r.observed))
 	for _, record := range r.observed {
-		if trimmedCluster != "" && record.node.GetClusterId() != trimmedCluster {
-			continue
+		if peer := r.eligibleP2pPeerLocked(record, trimmedCluster, trimmedBackend, trimmedExcludeNodeID, nowMs); peer != nil {
+			peers = append(peers, peer)
 		}
-		node := r.deriveObservedNodeViewLocked(record, nowMs)
-		if len(allowed) > 0 {
-			if _, ok := allowed[node.GetNodeId()]; !ok {
-				continue
-			}
-		}
-		if node.GetNodeId() == trimmedExcludeNodeID {
-			continue
-		}
-		if node.GetSnapshot().GetStatus() != schedulerv1.NodeStatus_NODE_STATUS_READY {
-			continue
-		}
-		endpoint := record.p2pEndpoint
-		if endpoint.GetBackend() == "" || endpoint.GetAddress() == "" {
-			continue
-		}
-		if trimmedBackend != "" && endpoint.GetBackend() != trimmedBackend {
-			continue
-		}
-		peers = append(peers, &schedulerv1.P2PPeer{
-			NodeId:   node.GetNodeId(),
-			Endpoint: cloneP2PEndpoint(endpoint),
-		})
 	}
-
 	return peers
+}
+
+func (r *AtomicNodeRegistry) FilterP2pPeers(clusterID string, backend string, nodeIDs iter.Seq[string], limit int, excludeNodeID string, now time.Time) []*schedulerv1.P2PPeer {
+	if nodeIDs == nil {
+		return nil
+	}
+	nowMs := now.UTC().UnixMilli()
+	trimmedCluster := strings.TrimSpace(clusterID)
+	trimmedBackend := strings.TrimSpace(backend)
+	trimmedExcludeNodeID := strings.TrimSpace(excludeNodeID)
+
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	var peers []*schedulerv1.P2PPeer
+	// The artifact iterator takes its read lock under the registry lock.
+	for nodeID := range nodeIDs {
+		record, ok := r.observed[nodeID]
+		if !ok {
+			continue
+		}
+		peer := r.eligibleP2pPeerLocked(record, trimmedCluster, trimmedBackend, trimmedExcludeNodeID, nowMs)
+		if peer == nil {
+			continue
+		}
+		peers = append(peers, peer)
+		if limit > 0 && len(peers) == limit {
+			break
+		}
+	}
+	return peers
+}
+
+// eligibleP2pPeerLocked applies the per-node eligibility checks shared by
+// ListP2pPeers and FilterP2pPeers. Filter arguments must already be trimmed.
+func (r *AtomicNodeRegistry) eligibleP2pPeerLocked(record observedNodeRecord, trimmedCluster string, trimmedBackend string, trimmedExcludeNodeID string, nowMs int64) *schedulerv1.P2PPeer {
+	if trimmedCluster != "" && record.node.GetClusterId() != trimmedCluster {
+		return nil
+	}
+	nodeID := record.node.GetNodeId()
+	if nodeID == trimmedExcludeNodeID {
+		return nil
+	}
+	if r.effectiveObservedStatusLocked(record, nowMs) != schedulerv1.NodeStatus_NODE_STATUS_READY {
+		return nil
+	}
+	endpoint := record.p2pEndpoint
+	if endpoint.GetBackend() == "" || endpoint.GetAddress() == "" {
+		return nil
+	}
+	if trimmedBackend != "" && endpoint.GetBackend() != trimmedBackend {
+		return nil
+	}
+	return &schedulerv1.P2PPeer{
+		NodeId:   nodeID,
+		Endpoint: cloneP2PEndpoint(endpoint),
+	}
 }
 
 func (r *AtomicNodeRegistry) GetObserved(nodeID string, clusterID string, now time.Time) (*schedulerv1.ObservedNode, bool) {
@@ -471,6 +526,35 @@ func (r *AtomicNodeRegistry) UnregisterObserved(nodeID string, serviceInstanceID
 	return nil
 }
 
+// effectiveObservedStatusLocked derives the status from the stored record and
+// current discovery state without cloning the ObservedNode. See NodeStatus in
+// scheduler.proto for the derivation table. r.mu must be held by the caller.
+func (r *AtomicNodeRegistry) effectiveObservedStatusLocked(record observedNodeRecord, nowMs int64) schedulerv1.NodeStatus {
+	nodeID := record.node.GetNodeId()
+	_, inDiscovery := r.nodesByID[nodeID]
+	isLingering := r.lingeringIDs[nodeID]
+
+	ttl := record.reportTTL
+	if ttl <= 0 {
+		ttl = defaultObservedReportTTL
+	}
+
+	if lastSeen := record.node.GetLastSeenUnixMs(); lastSeen > 0 && nowMs-lastSeen > ttl.Milliseconds() {
+		return schedulerv1.NodeStatus_NODE_STATUS_UNHEALTHY
+	}
+	if !inDiscovery {
+		return schedulerv1.NodeStatus_NODE_STATUS_CONNECTING
+	}
+	if isLingering {
+		return schedulerv1.NodeStatus_NODE_STATUS_LINGERING
+	}
+	status := record.node.GetSnapshot().GetStatus()
+	if status == schedulerv1.NodeStatus_NODE_STATUS_UNSPECIFIED {
+		return schedulerv1.NodeStatus_NODE_STATUS_CONNECTING
+	}
+	return status
+}
+
 // deriveObservedNodeViewLocked builds the external ObservedNode view for a
 // heartbeat record, overriding the endpoint and status based on the current
 // discovery state. See NodeStatus in scheduler.proto for the full derivation
@@ -484,29 +568,10 @@ func (r *AtomicNodeRegistry) deriveObservedNodeViewLocked(record observedNodeRec
 	nodeID := out.GetNodeId()
 
 	knownNode, inDiscovery := r.nodesByID[nodeID]
-	isLingering := r.lingeringIDs[nodeID]
-
 	if inDiscovery && strings.TrimSpace(knownNode.Endpoint) != "" {
 		out.Endpoint = knownNode.Endpoint
 	}
-
-	ttl := record.reportTTL
-	if ttl <= 0 {
-		ttl = defaultObservedReportTTL
-	}
-
-	if out.GetLastSeenUnixMs() > 0 && nowMs-out.GetLastSeenUnixMs() > ttl.Milliseconds() {
-		out.Snapshot.Status = schedulerv1.NodeStatus_NODE_STATUS_UNHEALTHY
-	} else if !inDiscovery {
-		out.Snapshot.Status = schedulerv1.NodeStatus_NODE_STATUS_CONNECTING
-	} else if isLingering {
-		out.Snapshot.Status = schedulerv1.NodeStatus_NODE_STATUS_LINGERING
-	} else {
-		// Active — keep the status reported by the node.
-		if out.Snapshot.GetStatus() == schedulerv1.NodeStatus_NODE_STATUS_UNSPECIFIED {
-			out.Snapshot.Status = schedulerv1.NodeStatus_NODE_STATUS_CONNECTING
-		}
-	}
+	out.Snapshot.Status = r.effectiveObservedStatusLocked(record, nowMs)
 
 	return out
 }

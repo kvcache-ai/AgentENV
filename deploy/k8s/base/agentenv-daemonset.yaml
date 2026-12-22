@@ -16,6 +16,27 @@ spec:
       terminationGracePeriodSeconds: 3600
       nodeSelector:
         kubernetes.io/os: linux
+      initContainers:
+        - name: database-migrate
+          image: agentenv-runtime:latest
+          imagePullPolicy: IfNotPresent
+          command: ["/server", "db", "migrate"]
+          env:
+            - name: AENV_CONFIG_PATH
+              value: /workspace/config/agentenv.toml
+            - name: AENV_DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: agentenv-database
+                  key: AENV_DATABASE_URL
+                  optional: true
+          volumeMounts:
+            - name: workspace
+              mountPath: /workspace
+            - name: agentenv-config
+              mountPath: /workspace/config/agentenv.toml
+              subPath: agentenv.toml
+              readOnly: true
       containers:
         - name: agentenv
           image: agentenv-runtime:latest
@@ -28,6 +49,18 @@ spec:
                   key: AENV_API_KEY
             - name: AENV_CONFIG_PATH
               value: /workspace/config/agentenv.toml
+            - name: AENV_HOME_PATH
+              value: /workspace/env
+            - name: AENV_DEPS_PATH
+              value: /opt/aenv/deps
+            - name: DOCKER_CONFIG
+              value: /etc/agentenv/docker
+            - name: AENV_DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: agentenv-database
+                  key: AENV_DATABASE_URL
+                  optional: true
             - name: AENV_SANDBOX_ACCESS_TOKEN_HASH_SEED
               valueFrom:
                 secretKeyRef:
@@ -138,6 +171,9 @@ spec:
               readOnly: true
             - name: host-dev
               mountPath: /dev
+            - name: registry-auth
+              mountPath: /etc/agentenv/docker
+              readOnly: true
       volumes:
         - name: workspace
           hostPath:
@@ -150,3 +186,10 @@ spec:
           hostPath:
             path: /dev
             type: Directory
+        - name: registry-auth
+          secret:
+            secretName: agentenv-registry-auth
+            optional: true
+            items:
+              - key: config.json
+                path: config.json

@@ -93,27 +93,6 @@ impl<T> PaginationCursor<T> {
         mut items: Vec<Item>,
         limit: Option<u32>,
         mut sort: impl FnMut(&Item, &Item) -> Ordering,
-        compare_cursor: impl FnMut(&Item, &Self) -> Ordering,
-        to_cursor: impl FnMut(&Item) -> Self,
-    ) -> Paginated<Item>
-    where
-        T: Display,
-    {
-        if matches!(limit, Some(0)) {
-            return Paginated {
-                items: Vec::new(),
-                next_token: None,
-            };
-        }
-
-        items.sort_by(|a, b| sort(a, b));
-        self.paginate_sorted(items, limit, compare_cursor, to_cursor)
-    }
-
-    pub fn paginate_sorted<Item>(
-        &self,
-        mut items: Vec<Item>,
-        limit: Option<u32>,
         mut compare_cursor: impl FnMut(&Item, &Self) -> Ordering,
         mut to_cursor: impl FnMut(&Item) -> Self,
     ) -> Paginated<Item>
@@ -127,6 +106,7 @@ impl<T> PaginationCursor<T> {
             };
         }
 
+        items.sort_by(|a, b| sort(a, b));
         items.retain(|item| compare_cursor(item, self) == Ordering::Greater);
 
         let next_token = match limit.and_then(|l| usize::try_from(l).ok()) {
@@ -184,15 +164,6 @@ where
             }
         })
     }
-
-    pub fn compare_desc(
-        a_time: SystemTime,
-        a_value: &T,
-        b_time: SystemTime,
-        b_value: &T,
-    ) -> Ordering {
-        Self::compare(true, a_time, a_value, b_time, b_value)
-    }
 }
 
 #[cfg(test)]
@@ -231,11 +202,17 @@ mod tests {
     }
 
     fn sort_test_items(a: &TestItem, b: &TestItem) -> Ordering {
-        PaginationCursor::compare_desc(a.created_at, &a.id, b.created_at, &b.id)
+        PaginationCursor::compare(true, a.created_at, &a.id, b.created_at, &b.id)
     }
 
     fn compare_test_item_cursor(item: &TestItem, cursor: &PaginationCursor<TestId>) -> Ordering {
-        PaginationCursor::compare_desc(item.created_at, &item.id, cursor.time(), cursor.value())
+        PaginationCursor::compare(
+            true,
+            item.created_at,
+            &item.id,
+            cursor.time(),
+            cursor.value(),
+        )
     }
 
     fn cursor_for_test_item(item: &TestItem) -> PaginationCursor<TestId> {
@@ -443,10 +420,6 @@ mod tests {
         );
         assert_eq!(
             PaginationCursor::compare(true, t1, &id1, t1, &id2),
-            Ordering::Less
-        );
-        assert_eq!(
-            PaginationCursor::compare_desc(t2, &id1, t1, &id2),
             Ordering::Less
         );
         assert_eq!(

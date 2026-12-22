@@ -119,6 +119,8 @@ pub enum TemplatesTemplateIdDeleteResponse {
     Status409_Conflict(models::Error),
     /// Server error
     Status500_ServerError(models::Error),
+    /// Service unavailable
+    Status503_ServiceUnavailable(models::Error),
 }
 
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
@@ -287,6 +289,7 @@ pub trait Templates<E: std::fmt::Debug + Send + Sync + 'static = ()>:
         cookies: &CookieJar,
         claims: &Self::Claims,
         path_params: &models::TemplatesTemplateIdDeletePathParams,
+        query_params: &models::TemplatesTemplateIdDeleteQueryParams,
     ) -> Result<TemplatesTemplateIdDeleteResponse, E>;
 
     /// List template builds.

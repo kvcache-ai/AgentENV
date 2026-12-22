@@ -23,6 +23,10 @@ var defaultDiscoveryCfg = config.SchedulerDiscoveryKubernetesConfig{
 	Scheme:      "http",
 }
 
+func nodesFromEndpointSlices(slices []*discoveryv1.EndpointSlice, cfg config.SchedulerDiscoveryKubernetesConfig) ([]Node, []Node) {
+	return collectEndpointSliceNodes(slices, cfg, nil)
+}
+
 func TestNodesFromEndpointSlicesServingEndpointIsActive(t *testing.T) {
 	active, lingering := nodesFromEndpointSlices([]*discoveryv1.EndpointSlice{
 		newEndpointSlice(8000, servingEndpoint("agentenv-node-a", "10.0.0.1")),
@@ -108,13 +112,13 @@ func TestFilterNodesByPodLabelsIgnoreIsExcluded(t *testing.T) {
 }
 
 func TestValidateOptionalPodSelector(t *testing.T) {
-	if err := validateOptionalPodSelector("", "ignore_pod_selector"); err != nil {
+	if _, err := parseOptionalPodSelector("", "ignore_pod_selector"); err != nil {
 		t.Fatalf("expected empty selector to be valid, got %v", err)
 	}
-	if err := validateOptionalPodSelector("agentenv.io/scheduler-state in (draining,no-schedule)", "no_schedule_pod_selector"); err != nil {
+	if _, err := parseOptionalPodSelector("agentenv.io/scheduler-state in (draining,no-schedule)", "no_schedule_pod_selector"); err != nil {
 		t.Fatalf("expected selector to be valid, got %v", err)
 	}
-	if err := validateOptionalPodSelector("agentenv.io/scheduler-state in (", "no_schedule_pod_selector"); err == nil {
+	if _, err := parseOptionalPodSelector("agentenv.io/scheduler-state in (", "no_schedule_pod_selector"); err == nil {
 		t.Fatal("expected invalid selector to be rejected")
 	}
 }

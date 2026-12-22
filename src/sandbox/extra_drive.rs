@@ -1,9 +1,7 @@
-use std::fs;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use overlaybd::config::UpperMode;
-use tracing::warn;
 use uvm_ublk_daemon::CreateOverlaybdRuntimeDeviceRequest;
 
 use crate::sandbox::ublk::{OverlaybdRuntimeHandle, UblkDeviceManager};
@@ -16,16 +14,14 @@ pub(crate) struct DriveMount {
     pub(crate) read_only: bool,
 }
 
-pub(crate) struct PreparedDrives {
-    mounts: Vec<DriveMount>,
-    cleanup_paths: Vec<PathBuf>,
-    runtimes: Vec<OverlaybdRuntimeHandle>,
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ExtraDrivePrepareMode {
-    Fresh { allow_shrink: bool },
-    Resume,
+    Fresh {
+        allow_shrink: bool,
+    },
+    Snapshot,
+    /// Reopen a paused sandbox's existing upper instead of building a runtime copy.
+    Paused,
 }
 
 impl ExtraDrivePrepareMode {
@@ -37,9 +33,9 @@ impl ExtraDrivePrepareMode {
                 // size is intentionally left unknown so the daemon can read it.
                 (drive.virtual_size(), None)
             }
-            Self::Resume => {
-                // For resume/snapshot-backed launches, virtual_size is the
-                // known actual block-device size recorded in snapshot metadata.
+            Self::Snapshot | Self::Paused => {
+                // Snapshot and paused launches use the actual block-device
+                // size recorded in the saved state.
                 (drive.virtual_size(), drive.virtual_size())
             }
         }
@@ -48,144 +44,93 @@ impl ExtraDrivePrepareMode {
     fn allow_shrink(self) -> bool {
         match self {
             Self::Fresh { allow_shrink } => allow_shrink,
-            Self::Resume => false,
+            Self::Snapshot | Self::Paused => false,
         }
     }
 }
 
-impl PreparedDrives {
-    pub(crate) fn into_parts(self) -> (Vec<DriveMount>, Vec<OverlaybdRuntimeHandle>) {
-        (self.mounts, self.runtimes)
-    }
-
-    async fn cleanup(self) {
-        for runtime in self.runtimes {
-            if let Err(err) = UblkDeviceManager::global()
-                .release_device(&runtime.device)
-                .await
-            {
-                warn!(
-                    error = %err,
-                    "failed to delete prepared extra drive device during rollback"
-                );
-            }
-        }
-
-        for path in self.cleanup_paths {
-            if let Err(err) = fs::remove_file(&path) {
-                if err.kind() != std::io::ErrorKind::NotFound {
-                    warn!(
-                        path = %path.display(),
-                        error = %err,
-                        "failed to remove prepared extra drive attachment during rollback"
-                    );
-                }
-            }
-        }
-    }
-}
-
-/// Prepares each drive with the mode `mode` returns for its index.
+/// Append devices as soon as they are acquired so sandbox stop owns rollback,
+/// including failures that occur before the attachment is ready.
 pub(crate) async fn prepare_extra_drives(
     extra_drives: &[ExtraDrive],
     global_config_path: &Path,
     sandbox_work_dir: &Path,
+    storage_root: &Path,
     runtime_upper_mode: UpperMode,
     mode: impl Fn(usize) -> ExtraDrivePrepareMode,
-) -> Result<PreparedDrives> {
+    runtimes: &mut Vec<OverlaybdRuntimeHandle>,
+) -> Result<Vec<DriveMount>> {
     let mut mounts = Vec::with_capacity(extra_drives.len());
-    let mut cleanup_paths = Vec::with_capacity(extra_drives.len());
-    let mut runtimes = Vec::with_capacity(extra_drives.len());
-
     for (index, drive) in extra_drives.iter().enumerate() {
         let mode = mode(index);
-        let result = async {
-            let runtime_dir = drive.runtime_dir(sandbox_work_dir);
-            let (requested_virtual_size, known_source_virtual_size) = mode.device_sizes(drive);
-            let allow_shrink = mode.allow_shrink();
-            let runtime_device = UblkDeviceManager::global()
-                .create_overlaybd_runtime_device(CreateOverlaybdRuntimeDeviceRequest {
-                    source_image_config: drive.image_config_path(),
-                    global_config: global_config_path,
-                    runtime_dir: &runtime_dir,
-                    read_only: drive.read_only(),
-                    runtime_upper_mode,
-                    requested_virtual_size,
-                    known_source_virtual_size,
-                    allow_shrink,
-                })
-                .await
-                .context("create overlaybd extra drive runtime device")?;
-            let symlink_name = drive.attachment_symlink_name();
-            let symlink_path = sandbox_work_dir.join(&symlink_name);
-            let device_path = runtime_device.device.device_path().to_path_buf();
-            let symlink_result = std::os::unix::fs::symlink(&device_path, &symlink_path)
-                .with_context(|| {
-                    format!(
-                        "symlink extra drive {} -> {}",
-                        symlink_path.display(),
-                        device_path.display()
-                    )
-                });
-            if let Err(err) = symlink_result {
-                if let Err(release_err) = UblkDeviceManager::global()
-                    .release_device(&runtime_device.device)
-                    .await
-                {
-                    warn!(
-                        error = %release_err,
-                        "failed to release extra drive ublk device after symlink failure"
-                    );
+        let layers =
+            crate::sandbox::ublk::resolve_layer_chain(drive.image_config_path(), drive.layers())
+                .await?;
+        let runtime_dir = drive.runtime_dir(storage_root);
+        let (requested_virtual_size, known_source_virtual_size) = mode.device_sizes(drive);
+        let allow_shrink = mode.allow_shrink();
+        let (image, source_root) =
+            crate::sandbox::ublk::load_runtime_source(drive.image_config_path())?;
+        let reuse_paused_runtime = matches!(mode, ExtraDrivePrepareMode::Paused)
+            && (drive.read_only() || !image.upper.data.is_empty());
+        let manager = UblkDeviceManager::global();
+        let runtime_device = if reuse_paused_runtime {
+            manager
+                .open_overlaybd_runtime(
+                    drive.image_config_path(),
+                    global_config_path,
+                    drive.virtual_size().context("paused drive size")?,
+                    layers,
+                )
+                .await?
+        } else {
+            if matches!(
+                mode,
+                ExtraDrivePrepareMode::Snapshot | ExtraDrivePrepareMode::Paused
+            ) && runtime_dir != source_root
+            {
+                match tokio::fs::remove_dir_all(&runtime_dir).await {
+                    Ok(()) => {}
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => return Err(error.into()),
                 }
-                return Err(err);
             }
-            Ok::<_, anyhow::Error>((
-                runtime_device.device,
-                runtime_device.image_config_path,
-                runtime_device.actual_virtual_size,
-                symlink_name,
-                symlink_path,
-            ))
-        }
-        .await;
-
-        match result {
-            Ok((
-                device,
-                runtime_image_config_path,
-                actual_virtual_size,
-                symlink_name,
-                symlink_path,
-            )) => {
-                mounts.push(DriveMount {
-                    drive_id: drive.drive_id().to_string(),
-                    attachment_path: PathBuf::from(symlink_name),
-                    read_only: drive.read_only(),
-                });
-                cleanup_paths.push(symlink_path);
-                runtimes.push(OverlaybdRuntimeHandle {
-                    device,
-                    image_config_path: runtime_image_config_path,
-                    actual_virtual_size,
-                });
-            }
-            Err(err) => {
-                let prepared = PreparedDrives {
-                    mounts,
-                    cleanup_paths,
-                    runtimes,
-                };
-                prepared.cleanup().await;
-                return Err(err);
-            }
-        }
+            manager
+                .create_overlaybd_runtime_device(
+                    CreateOverlaybdRuntimeDeviceRequest {
+                        image,
+                        source_root: &source_root,
+                        global_config: global_config_path,
+                        runtime_dir: &runtime_dir,
+                        read_only: drive.read_only(),
+                        runtime_upper_mode,
+                        requested_virtual_size,
+                        known_source_virtual_size,
+                        allow_shrink,
+                    },
+                    layers,
+                )
+                .await
+                .context("create overlaybd extra drive runtime device")?
+        };
+        let symlink_name = drive.attachment_symlink_name();
+        let symlink_path = sandbox_work_dir.join(&symlink_name);
+        let device_path = runtime_device.device.device_path().to_path_buf();
+        runtimes.push(runtime_device);
+        std::os::unix::fs::symlink(&device_path, &symlink_path).with_context(|| {
+            format!(
+                "symlink extra drive {} -> {}",
+                symlink_path.display(),
+                device_path.display()
+            )
+        })?;
+        mounts.push(DriveMount {
+            drive_id: drive.drive_id().to_string(),
+            attachment_path: PathBuf::from(symlink_name),
+            read_only: drive.read_only(),
+        });
     }
-
-    Ok(PreparedDrives {
-        mounts,
-        cleanup_paths,
-        runtimes,
-    })
+    Ok(mounts)
 }
 
 #[cfg(test)]
@@ -204,7 +149,7 @@ mod tests {
             (None, None)
         );
         assert_eq!(
-            ExtraDrivePrepareMode::Resume.device_sizes(&drive_without_size),
+            ExtraDrivePrepareMode::Snapshot.device_sizes(&drive_without_size),
             (None, None)
         );
 
@@ -217,7 +162,7 @@ mod tests {
             (Some(2 * 1024 * 1024 * 1024), None)
         );
         assert_eq!(
-            ExtraDrivePrepareMode::Resume.device_sizes(&sized),
+            ExtraDrivePrepareMode::Snapshot.device_sizes(&sized),
             (Some(2 * 1024 * 1024 * 1024), Some(2 * 1024 * 1024 * 1024))
         );
     }

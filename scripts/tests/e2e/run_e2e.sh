@@ -89,6 +89,7 @@ fi
 
 cleanup() {
   local status=$?
+  trap - ERR
   if [[ "${status}" -ne 0 ]]; then
     (dump_test_runtime_diagnostics) || true
   fi
@@ -153,6 +154,12 @@ for suite in "${SUITES_DIR}"/${suite_filter}; do
     continue
   fi
 
+  if [[ "$suite_name" == "19_compose" && -z "${AENV_COMPOSE_BASE_IMAGE:-}" && "${AENV_COMPOSE_BUILD_TEST:-}" != "1" && "${AENV_COMPOSE_TERMINAL_BENCH_TEST:-}" != "1" ]]; then
+    log "[SKIP] ${suite_name}: AENV_COMPOSE_BASE_IMAGE not set and no Compose build test enabled"
+    ((skipped_suites++)) || true
+    continue
+  fi
+
   _E2E_PHASE="suite ${suite_name}"
   log "Running suite: ${suite_name}"
   if bash "$suite"; then
@@ -165,6 +172,7 @@ done
 
 # ---- Summary -----------------------------------------------------------------
 
+_E2E_PHASE="summary"
 echo ""
 echo "========================================"
 log "E2E Test Summary"
@@ -181,5 +189,6 @@ fi
 echo "========================================"
 
 if [[ "$failed_suites" -gt 0 ]]; then
+  trap - ERR
   exit 1
 fi

@@ -48,6 +48,14 @@ impl<'a> IoCtx<'a> {
     }
 }
 
+/// A synchronous positional read that needs no async runtime. Calls may run
+/// on several threads at the same time.
+pub trait BlockingRead: Send + Sync {
+    /// Reads at `offset` into `dst` and returns the number of bytes read. A
+    /// count below `dst.len()` means that the source ends there.
+    fn read_at_into_sync(&self, offset: u64, dst: &mut [u8]) -> Result<usize>;
+}
+
 #[async_trait]
 pub trait VirtualFile: Send + Sync {
     async fn read_at(&self, offset: u64, len: usize) -> Result<Bytes>;
@@ -73,6 +81,11 @@ pub trait VirtualFile: Send + Sync {
     /// type (e.g. `LocalFile` for the zfile sync-pwrite fast path) override
     /// this to return `Some(self)`.
     fn as_any(&self) -> Option<&dyn std::any::Any> {
+        None
+    }
+
+    /// This file as a [`BlockingRead`], when it has a synchronous read.
+    fn into_blocking_read(self: Arc<Self>) -> Option<Arc<dyn BlockingRead>> {
         None
     }
 
@@ -169,6 +182,21 @@ pub trait VirtualFile: Send + Sync {
     /// while preserving logical file size.
     async fn discard(&self, _offset: u64, _len: u64) -> Result<()> {
         bail!("discard is not supported")
+    }
+
+    /// Preallocate storage for `[offset, offset + len)` and extend logical size
+    /// if needed so subsequent concurrent writes avoid extending-write
+    /// serialization. Returns `Ok(true)` if storage was preallocated and
+    /// `Ok(false)` when preallocation is unsupported by the backend or platform.
+    async fn preallocate(&self, _offset: u64, _len: u64) -> Result<bool> {
+        Ok(false)
+    }
+
+    /// Initiate non-blocking background writeback for `[offset, offset + len)`.
+    /// Returns `Ok(true)` if writeback was initiated and `Ok(false)` when
+    /// unsupported or unnecessary (e.g. `O_DIRECT`, non-Linux, in-memory).
+    async fn start_writeback(&self, _offset: u64, _len: u64) -> Result<bool> {
+        Ok(false)
     }
 
     /// Hint that underlying cache/page-cache for a range can be evicted.
@@ -313,7 +341,7 @@ impl CompactWriter for VirtualFileWriter {
 
 // Index coalescing depends on chunk boundaries; keep the existing raw output layout.
 #[cfg(any(feature = "full", all(test, target_os = "linux")))]
-pub const DIGEST_COMPACT_WRITER_BUFFER_SIZE: usize = 1024 * 1024;
+pub(crate) const DIGEST_COMPACT_WRITER_BUFFER_SIZE: usize = 1024 * 1024;
 
 /// Tracks the digest and size of a contiguous output byte stream.
 ///
@@ -360,7 +388,7 @@ impl OutputDigest {
 }
 
 #[cfg(any(feature = "full", all(test, target_os = "linux")))]
-pub struct DigestCompactWriter {
+pub(crate) struct DigestCompactWriter {
     buf_size: usize,
     state: Mutex<OutputDigest>,
     output: Arc<dyn VirtualFile>,
@@ -369,7 +397,7 @@ pub struct DigestCompactWriter {
 
 #[cfg(any(feature = "full", all(test, target_os = "linux")))]
 impl DigestCompactWriter {
-    pub fn new(buf_size: usize, output: Arc<dyn VirtualFile>) -> Arc<Self> {
+    pub(crate) fn new(buf_size: usize, output: Arc<dyn VirtualFile>) -> Arc<Self> {
         Arc::new(Self {
             buf_size,
             state: Mutex::new(OutputDigest::default()),

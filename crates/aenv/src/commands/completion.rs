@@ -345,11 +345,15 @@ impl CandidateSet {
         self.extend_sorted(names, ids);
     }
 
-    /// Add every snapshot's names, then their IDs. See `extend_templates`.
+    /// Add every launchable snapshot's names, then their IDs. See `extend_templates`.
+    /// Local snapshots cannot be started directly until promoted to Distributed.
     fn extend_snapshots(&mut self, snapshots: Vec<SnapshotInfo>) {
         let mut names = Vec::new();
         let mut ids = Vec::new();
         for snapshot in snapshots {
+            if snapshot.snapshot_type.as_deref() == Some("local") {
+                continue;
+            }
             for name in &snapshot.names {
                 if !self.matches_prefix(name) {
                     continue;
@@ -509,7 +513,7 @@ mod tests {
         SnapshotInfo {
             snapshot_id: id.to_string(),
             names: names.iter().map(|n| n.to_string()).collect(),
-            image_ref: None,
+            snapshot_type: None,
         }
     }
 

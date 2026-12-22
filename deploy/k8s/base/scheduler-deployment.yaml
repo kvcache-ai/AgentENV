@@ -6,6 +6,9 @@ metadata:
     app.kubernetes.io/name: agentenv-scheduler
 spec:
   replicas: 1
+  # Without leader election, a rolling update would serve two schedulers.
+  strategy:
+    type: Recreate
   selector:
     matchLabels:
       app.kubernetes.io/name: agentenv-scheduler
@@ -24,9 +27,18 @@ spec:
           args:
             - -config
             - /config/scheduler.json
+          env:
+            - name: SCHEDULER_REDIS_ADDR
+              valueFrom:
+                secretKeyRef:
+                  name: agentenv-scheduler-redis
+                  key: redis_addr
+                  optional: true
           ports:
             - name: grpc
               containerPort: 9090
+            - name: metrics
+              containerPort: 9101
           readinessProbe:
             exec:
               command:
@@ -35,10 +47,9 @@ spec:
             initialDelaySeconds: 3
             periodSeconds: 10
           livenessProbe:
-            exec:
-              command:
-                - /grpc_health_probe
-                - -addr=127.0.0.1:9090
+            httpGet:
+              path: /livez
+              port: 9101
             initialDelaySeconds: 10
             periodSeconds: 20
           volumeMounts:

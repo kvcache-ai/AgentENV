@@ -151,14 +151,16 @@ func main() {
 	}
 
 	s, err := gateway.NewServer(logger, schedulerClient, gateway.ServerOptions{
-		RequestTimeout:           cfg.Gateway.RequestTimeout,
-		ClusterListNodeTimeout:   cfg.Gateway.ClusterListNodeTimeout,
-		MaxResponseSize:          cfg.Gateway.ForwardResponseSize,
-		APIKey:                   apiKey,
-		DebugMode:                cfg.Gateway.DebugMode,
-		SandboxProxyDomains:      cfg.Gateway.SandboxProxyDomains,
-		QueryOnlySchedulerClient: queryOnlySchedulerClient,
-		BindingCacheTTL:          cfg.EffectiveGatewayBindingCacheTTL(),
+		RequestTimeout:              cfg.Gateway.RequestTimeout,
+		ClusterListNodeTimeout:      cfg.Gateway.ClusterListNodeTimeout,
+		MaxResponseSize:             cfg.Gateway.ForwardResponseSize,
+		ScheduleHintMaxBodyBytes:    cfg.Gateway.ScheduleHintMaxBodyBytes,
+		ScheduleHintRejectOversized: cfg.Gateway.ScheduleHintRejectOversized,
+		APIKey:                      apiKey,
+		DebugMode:                   cfg.Gateway.DebugMode,
+		SandboxProxyDomains:         cfg.Gateway.SandboxProxyDomains,
+		QueryOnlySchedulerClient:    queryOnlySchedulerClient,
+		BindingCacheTTL:             cfg.EffectiveGatewayBindingCacheTTL(),
 	})
 	if err != nil {
 		logger.Fatal("init gateway server failed", zap.Error(err))

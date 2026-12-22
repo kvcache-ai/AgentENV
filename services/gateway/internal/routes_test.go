@@ -4,6 +4,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"regexp"
 	"strings"
 	"testing"
 
@@ -32,6 +33,7 @@ func TestMatchPathRoute(t *testing.T) {
 		{name: "sandbox fork", method: http.MethodPost, path: "/sandboxes/sbx-123/fork", owner: ownerSandboxFork, id: "sbx-123"},
 		{name: "sandbox network update", method: http.MethodPut, path: "/sandboxes/sbx-123/network", owner: ownerSandbox, id: "sbx-123"},
 		{name: "network update wrong method", method: http.MethodPost, path: "/sandboxes/sbx-123/network"},
+		{name: "sandbox paused retention update", method: http.MethodPut, path: "/sandboxes/sbx-123/paused-retention", owner: ownerSandbox, id: "sbx-123"},
 		{name: "custom extension params get", method: http.MethodGet, path: "/sandboxes/sbx-123/custom-extension-params", owner: ownerSandbox, id: "sbx-123"},
 		{name: "custom extension params patch", method: http.MethodPatch, path: "/sandboxes/sbx-123/custom-extension-params", owner: ownerSandbox, id: "sbx-123"},
 		{name: "custom extension params post", method: http.MethodPost, path: "/sandboxes/sbx-123/custom-extension-params"},
@@ -103,6 +105,123 @@ func TestPathRoutesCoverOpenAPI(t *testing.T) {
 	for i, route := range pathRoutes {
 		if !used[i] {
 			t.Errorf("pathRoutes entry %q %s matches no OpenAPI operation", route.method, route.pattern)
+		}
+	}
+}
+
+func TestMatchCatalogRequest(t *testing.T) {
+	tests := []struct {
+		name   string
+		method string
+		path   string
+		want   bool
+	}{
+		{name: "list v2 templates", method: http.MethodGet, path: "/v2/templates", want: true},
+		{name: "list v2 templates trailing slash", method: http.MethodGet, path: "/v2/templates/", want: true},
+		{name: "list templates", method: http.MethodGet, path: "/templates", want: true},
+		{name: "list template builds", method: http.MethodGet, path: "/templates/tmpl-1", want: true},
+		{name: "template delete is snapshot-routed", method: http.MethodDelete, path: "/templates/tmpl-1", want: false},
+		{name: "get template alias", method: http.MethodGet, path: "/templates/aliases/tmpl-1", want: true},
+		{name: "create template build job", method: http.MethodPost, path: "/v3/templates", want: true},
+		{name: "allocate template build", method: http.MethodPost, path: "/v2/templates/tmpl-1/builds/build-1", want: false},
+		{name: "allocate builder", method: http.MethodPut, path: "/templates/tmpl-1/builds/build-1/builder", want: false},
+		{name: "read build status", method: http.MethodGet, path: "/templates/tmpl-1/builds/build-1/status", want: false},
+		{name: "list volumes", method: http.MethodGet, path: "/volumes", want: true},
+		{name: "create volume", method: http.MethodPost, path: "/volumes", want: true},
+		{name: "get volume", method: http.MethodGet, path: "/volumes/vol_123", want: true},
+		{name: "delete volume", method: http.MethodDelete, path: "/volumes/vol_123", want: true},
+		{name: "unknown volume child", method: http.MethodGet, path: "/volumes/vol_123/extra", want: false},
+		{name: "publish image", method: http.MethodPost, path: "/images", want: true},
+		{name: "images wrong method", method: http.MethodGet, path: "/images", want: false},
+		{name: "create sandbox needs placement", method: http.MethodPost, path: "/sandboxes", want: false},
+		{name: "unknown path", method: http.MethodGet, path: "/unknown", want: false},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(tc.method, tc.path, nil)
+			if got := isCatalogRequest(req); got != tc.want {
+				t.Fatalf("isCatalogRequest(%s %s) = %v, want %v", tc.method, tc.path, got, tc.want)
+			}
+		})
+	}
+}
+
+// Every API operation must be handled by exactly one gateway route category:
+// a path route, a snapshot route, a gateway handler, a sandbox placement
+// request, or a shared-catalog request. Catalog operations must not fall
+// through to the resource-filtered placement schedule.
+func TestCatalogRoutesCoverOpenAPI(t *testing.T) {
+	raw, err := os.ReadFile("../../../src/api/openapi.yml")
+	if err != nil {
+		t.Fatalf("read OpenAPI spec: %v", err)
+	}
+	var spec struct {
+		Paths map[string]map[string]any `yaml:"paths"`
+	}
+	if err := yaml.Unmarshal(raw, &spec); err != nil {
+		t.Fatalf("parse OpenAPI spec: %v", err)
+	}
+
+	placeholder := regexp.MustCompile(`\{[^}]+\}`)
+	used := make([]bool, len(catalogRoutes))
+	for path, operations := range spec.Paths {
+		concrete := placeholder.ReplaceAllString(path, "x")
+		for method := range operations {
+			method = strings.ToUpper(method)
+			switch method {
+			case http.MethodGet, http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete:
+			default:
+				continue
+			}
+			req := httptest.NewRequest(method, concrete, nil)
+			// Gateway handlers run before path matching, and
+			// GET /sandboxes/metrics also matches /sandboxes/{id}.
+			_, nodeDetail := isNodeDetailRequest(req)
+			special := concrete == "/health" ||
+				isClusterListRequest(req) ||
+				isSandboxMetricsListRequest(req) ||
+				isNodeListRequest(req) ||
+				nodeDetail
+			catalog := isCatalogRequest(req)
+			if special && catalog {
+				t.Errorf("%s %s: classified as both a gateway special route and a catalog route", method, path)
+			}
+			categories := 0
+			if special {
+				categories++
+			} else {
+				if _, ok := matchPathRoute(method, concrete); ok {
+					categories++
+				}
+				if operation, _ := snapshotRequestOperation(req); operation != snapshotOperationNone {
+					categories++
+				}
+				if method == http.MethodPost && (concrete == "/sandboxes" || concrete == "/sandboxes-cold" || concrete == "/v2/sandboxes") {
+					categories++
+				}
+				if catalog {
+					categories++
+				}
+			}
+			if catalog {
+				parts := strings.Split(strings.Trim(concrete, "/"), "/")
+				for i, route := range catalogRoutes {
+					if route.method != method {
+						continue
+					}
+					if _, matched := matchPathPattern(route.pattern, parts); matched {
+						used[i] = true
+					}
+				}
+			}
+			if categories != 1 {
+				t.Errorf("%s %s: classified by %d gateway route categories, want exactly 1", method, path, categories)
+			}
+		}
+	}
+	for i, route := range catalogRoutes {
+		if !used[i] {
+			t.Errorf("catalogRoutes entry %q %s matches no OpenAPI operation", route.method, route.pattern)
 		}
 	}
 }

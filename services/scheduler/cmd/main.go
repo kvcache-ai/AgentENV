@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/signal"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -53,10 +54,12 @@ func main() {
 	//     kubernetes discovery, election waits for the first informer sync.
 	//  3. Service + gate: the gRPC server chains metrics, then the
 	//     leader-only gate; a dedicated leader health service keeps Service
-	//     endpoints to the leader only.
+	//     endpoints to the leader only. The metrics HTTP server also serves
+	//     GET /livez from startup on every replica.
 	//  4. Election: the elector runs with the service and registry for the
 	//     post-acquisition rebuild (sync-node-snapshots) — acquisition
-	//     rebuilds observations, loss drives step 1.
+	//     rebuilds observations and opens the gRPC listener, loss drives
+	//     step 1.
 
 	// rootCancel lets a leadership loss drive the shutdown path as a signal,
 	// but with an important difference (#341 review): on leadership loss the
@@ -103,21 +106,29 @@ func main() {
 		registry = scheduler.NewAtomicNodeRegistry(nil, cfg.Scheduler.ReportTTL)
 		switch strings.ToLower(strings.TrimSpace(cfg.Scheduler.Discovery.Mode)) {
 		case "kubernetes":
-			go runKubernetesDiscoveryWithRetry(sigCtx, logger, cfg.Scheduler.Discovery.Kubernetes, registry, discoveryReady)
+			go runKubernetesDiscoveryWithRetry(sigCtx, logger, cfg.Scheduler.Discovery.Kubernetes, cfg.Scheduler.AffinityLabelKeys, registry, discoveryReady)
 		default:
 			nodes := make([]scheduler.Node, 0, len(cfg.Scheduler.Nodes))
+			labels := make(map[string]map[string]string)
 			for _, n := range cfg.Scheduler.Nodes {
 				nodes = append(nodes, scheduler.Node{ID: n.ID, Endpoint: n.Endpoint})
+				if len(n.Labels) != 0 {
+					labels[n.ID] = n.Labels
+				} else {
+					delete(labels, n.ID)
+				}
 			}
-			registry.Set(nodes, nil)
+			registry.SetWithLabels(nodes, nil, labels)
 		}
 
 		svcOpts := []scheduler.ServiceOption{
 			scheduler.WithArtifactStore(scheduler.NewInMemoryArtifactStore(
 				cfg.Scheduler.ArtifactStoreCapacity,
-				cfg.Scheduler.ArtifactLookupNodeLimit,
 			)),
+			scheduler.WithArtifactLookupNodeLimit(cfg.Scheduler.ArtifactLookupNodeLimit),
 			scheduler.WithNodeResourceLimit(cfg.Scheduler.NodeResourceLimit),
+			scheduler.WithAffinityLabelKeys(cfg.Scheduler.AffinityLabelKeys),
+			scheduler.WithAffinityStrict(cfg.Scheduler.AffinityStrict),
 		}
 		svcOpts = append(svcOpts, leadership.ServiceOption())
 		svc = scheduler.NewService(
@@ -137,34 +148,31 @@ func main() {
 	leadership.RegisterHealth(hs)
 	grpc_health_v1.RegisterHealthServer(g, hs)
 
-	if waitForDiscoverySync {
-		select {
-		case <-discoveryReady:
-		case <-time.After(30 * time.Second):
-			logger.Fatal("kubernetes discovery initial sync timed out before leader election")
-		case <-sigCtx.Done():
-		}
+	serveRPC := make(chan struct{})
+	var serveOnce sync.Once
+	startServing := func() {
+		serveOnce.Do(func() {
+			close(serveRPC)
+		})
 	}
 	go func() {
-		if err := leadership.Run(sigCtx, svc, registry, leadershipLossStop); err != nil {
+		if waitForDiscoverySync {
+			select {
+			case <-discoveryReady:
+			case <-time.After(30 * time.Second):
+				logger.Fatal("kubernetes discovery initial sync timed out before leader election")
+			case <-sigCtx.Done():
+				return
+			}
+		}
+		if err := leadership.Run(sigCtx, svc, registry, startServing, leadershipLossStop); err != nil {
 			logger.Fatal("leader election failed", zap.Error(err))
 		}
 	}()
 
-	lis, err := net.Listen("tcp", cfg.Scheduler.GRPCListenAddr)
-	if err != nil {
-		logger.Fatal("listen failed", zap.Error(err), zap.String("addr", cfg.Scheduler.GRPCListenAddr))
-	}
-	logger.Info("scheduler gRPC server listening",
-		zap.String("addr", cfg.Scheduler.GRPCListenAddr),
-		zap.String("strategy", cfg.Scheduler.Strategy),
-		zap.String("binding_store", bindingStoreName(cfg)),
-		zap.Bool("query_only", *queryOnly),
-	)
-
 	metricsServer := &http.Server{
 		Addr:              cfg.Scheduler.MetricsListenAddr,
-		Handler:           promhttp.Handler(),
+		Handler:           newMetricsHandler(sigCtx),
 		ReadHeaderTimeout: config.DefaultHTTPReadHeaderTimeout,
 		IdleTimeout:       config.DefaultHTTPIdleTimeout,
 	}
@@ -177,7 +185,31 @@ func main() {
 
 	serveErrCh := make(chan error, 1)
 	go func() {
-		err := g.Serve(lis)
+		defer close(serveErrCh)
+		// A standby serves probes on the metrics port, but must never accept a
+		// scheduler connection while the Service endpoints are converging.
+		select {
+		case <-serveRPC:
+		case <-sigCtx.Done():
+			serveErrCh <- nil
+			return
+		}
+		if sigCtx.Err() != nil {
+			serveErrCh <- nil
+			return
+		}
+		lis, err := net.Listen("tcp", cfg.Scheduler.GRPCListenAddr)
+		if err != nil {
+			serveErrCh <- err
+			return
+		}
+		logger.Info("scheduler gRPC server listening",
+			zap.String("addr", cfg.Scheduler.GRPCListenAddr),
+			zap.String("strategy", cfg.Scheduler.Strategy),
+			zap.String("binding_store", bindingStoreName(cfg)),
+			zap.Bool("query_only", *queryOnly),
+		)
+		err = g.Serve(lis)
 		if err != nil && !errors.Is(err, grpc.ErrServerStopped) {
 			serveErrCh <- err
 			return
@@ -190,7 +222,9 @@ func main() {
 		if err != nil {
 			logger.Fatal("serve failed", zap.Error(err))
 		}
-		return
+		if sigCtx.Err() == nil {
+			return
+		}
 	case <-sigCtx.Done():
 	}
 
@@ -265,6 +299,19 @@ func main() {
 	}
 }
 
+func newMetricsHandler(ctx context.Context) http.Handler {
+	mux := http.NewServeMux()
+	mux.Handle("/", promhttp.Handler())
+	mux.HandleFunc("GET /livez", func(w http.ResponseWriter, _ *http.Request) {
+		if ctx.Err() != nil {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	})
+	return mux
+}
+
 func createBindingStore(logger *zap.Logger, cfg config.Config) (scheduler.BindingStore, func()) {
 	ttl := cfg.Scheduler.EffectiveBindingTTL()
 	if ttl != cfg.Scheduler.BindingTTL {
@@ -299,6 +346,7 @@ func runKubernetesDiscoveryWithRetry(
 	ctx context.Context,
 	logger *zap.Logger,
 	cfg config.SchedulerDiscoveryKubernetesConfig,
+	affinityLabelKeys []string,
 	registry *scheduler.AtomicNodeRegistry,
 	ready chan<- struct{},
 ) {
@@ -316,7 +364,7 @@ func runKubernetesDiscoveryWithRetry(
 		}
 
 		attempt++
-		discovery, err := scheduler.NewKubernetesDiscovery(logger, cfg, registry, ready)
+		discovery, err := scheduler.NewKubernetesDiscovery(logger, cfg, affinityLabelKeys, registry, ready)
 		if err != nil {
 			if errors.Is(err, rest.ErrNotInCluster) {
 				logger.Error("kubernetes discovery initialization failed with non-retryable error; stopping discovery loop",

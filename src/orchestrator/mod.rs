@@ -45,9 +45,6 @@ pub enum SandboxOperation {
 
 #[derive(thiserror::Error, Debug)]
 pub enum OrchestratorError {
-    #[error("failed to load sandbox config")]
-    ConfigLoadFailed(#[from] anyhow::Error),
-
     #[error(
         "{resource} uses virtualization mode '{resource_mode}', but this node runs in mode '{node_mode}'"
     )]
@@ -88,12 +85,6 @@ pub enum OrchestratorError {
 
     #[error("sandbox persistence failed: {0}")]
     SandboxPersistenceFailed(#[from] SandboxPersistenceError),
-
-    #[error("invalid timeout for {sandbox_id}: {timeout}")]
-    InvalidTimeout {
-        sandbox_id: SandboxId,
-        timeout: String,
-    },
 
     #[error("internal error: {0}")]
     InternalError(String),

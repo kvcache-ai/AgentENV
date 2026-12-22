@@ -1,10 +1,12 @@
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
+mod database;
 pub(crate) mod image;
 pub(crate) mod network;
 use anyhow::{anyhow, bail, Context, Result};
-use confique::Config;
+use confique::{Config, Layer};
+pub use database::{DatabaseConfig, MetadataStoreConfig};
 pub use image::{
     ImageCacheConfig, ImageConfig, ImageRemoteBlocksCacheConfig, ImageResolverConfig,
     ResolvedImageCacheConfig, ResolvedImageCacheGcConfig,
@@ -119,6 +121,8 @@ pub struct AppConfig {
     pub snapshot: SnapshotConfig,
     #[config(nested)]
     pub qpl: QplConfig,
+    #[config(nested)]
+    pub database: DatabaseConfig,
     #[config(nested)]
     pub ublk: UblkTomlConfig,
     #[config(nested)]
@@ -371,11 +375,19 @@ pub struct DiskRateLimitConfig {
 #[derive(Debug, Config, Clone)]
 pub struct SnapshotConfig {
     #[config(
-        env = "AENV_SNAPSHOT_LOCAL_CACHE_PATH",
+        env = "AENV_SNAPSHOT_LOCAL_ROOT",
         parse_env = parse_required_path,
-        default = "$AENV_HOME/snapshot-local-cache"
+        default = "$AENV_HOME/snapshots"
     )]
-    pub local_cache_path: PathBuf,
+    pub local_root: PathBuf,
+    /// Legacy v0.2.6 alias for `local_root`, honored when `local_root` is left at its default.
+    #[config(env = "AENV_SNAPSHOT_LOCAL_CACHE_PATH", parse_env = parse_required_path)]
+    pub local_cache_path: Option<PathBuf>,
+    /// Soft admission limit on retained snapshot artifacts, excluding cache.
+    /// Capture requests check allocated bytes, deduplicated by inode, at most
+    /// once per minute. Concurrent captures can exceed it; unset is unlimited.
+    #[config(env = "AENV_SNAPSHOT_MAX_LOCAL_ARTIFACT_BYTES")]
+    pub max_local_artifact_bytes: Option<u64>,
     #[config(default = "posix_fs")]
     pub repository_backend: SnapshotRepositoryBackendKind,
     /// When true, snapshot artifacts are published to and fetched from the P2P
@@ -388,6 +400,35 @@ pub struct SnapshotConfig {
     pub publish_compression: SnapshotPublishCompressionConfig,
     #[config(nested)]
     pub memory_startup_pack: SnapshotStartupPackConfig,
+    #[config(nested)]
+    pub gc: SnapshotGcConfig,
+}
+
+/// Periodic background garbage collection for retired snapshots and unreferenced
+/// shared layers. Runs only on processes hosting an embedded metadata server.
+#[derive(Debug, Config, Clone)]
+pub struct SnapshotGcConfig {
+    #[config(default = false, env = "AENV_SNAPSHOT_GC_ENABLED")]
+    pub enabled: bool,
+    #[config(default = 300u64, env = "AENV_SNAPSHOT_GC_INTERVAL_SECS")]
+    pub interval_secs: u64,
+    #[config(default = 64u32, env = "AENV_SNAPSHOT_GC_BATCH_LIMIT")]
+    pub batch_limit: u32,
+}
+
+impl SnapshotGcConfig {
+    pub fn validate(&self) -> Result<()> {
+        if !self.enabled {
+            return Ok(());
+        }
+        if self.interval_secs == 0 {
+            bail!("snapshot.gc.interval_secs must be greater than 0");
+        }
+        if self.batch_limit == 0 {
+            bail!("snapshot.gc.batch_limit must be greater than 0");
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Config, Clone)]
@@ -396,10 +437,12 @@ pub struct SnapshotImagePublishConfig {
     pub enabled: bool,
 }
 
-/// Publish-time compression for snapshot layers uploaded to OSS/ACR. Local
-/// layers always stay raw so local resume pays no decompression cost; when
-/// enabled, memory layers and incremental read-write layers are compressed
-/// once as they are uploaded, cutting network bytes for cross-node resume.
+/// Compression for snapshot layers uploaded to OSS/ACR. Local snapshot memory
+/// layers stay uncompressed sparse by default so local resume pays no
+/// decompression cost, unless `precompress_local` opts into capture-time
+/// encoding; Distributed snapshot memory layers are written in the configured
+/// format at capture time, and incremental read-write disk layers are
+/// compressed once as they are uploaded.
 #[derive(Debug, Config, Clone)]
 pub struct SnapshotPublishCompressionConfig {
     #[config(default = true)]
@@ -408,8 +451,14 @@ pub struct SnapshotPublishCompressionConfig {
     pub algorithm: OverlaybdCompressionAlgorithm,
     /// Number of blocking threads used to compress 4KiB blocks within a
     /// layer. 1 = sequential (identical output layout at any value).
-    #[config(default = 1)]
+    #[config(default = 4)]
     pub workers: usize,
+    /// Precompress reusable Local snapshot memory layers with digests at
+    /// capture time so promotion skips re-encoding and staging writes.
+    /// Ephemeral forks remain uncompressed sparse; ignored when `enabled` is
+    /// `false`.
+    #[config(default = false)]
+    pub precompress_local: bool,
 }
 
 /// Intel QPL (IAA) codec settings; only builds with the `qpl` feature use them.
@@ -447,7 +496,7 @@ pub enum OssAddressingStyle {
 
 /// Publish-time startup memory manifest (OSS backend only). Records the
 /// pages touched during a short local re-resume at capture, uploads a tiny
-/// v3 page manifest in first-touch order, and prefetches the listed
+/// v4 page manifest in first-touch order, and prefetches the listed
 /// positions concurrently on cold resume. Pages not yet prefetched fall back
 /// to the normal OverlayBD demand path immediately.
 #[derive(Debug, Config, Clone)]
@@ -483,7 +532,7 @@ pub struct SnapshotStartupPackConfig {
     pub consume_timeout_secs: u64,
 }
 
-#[derive(Debug, Deserialize, Clone)]
+#[derive(Deserialize, Clone)]
 pub struct OssBackendConfig {
     pub endpoint: String,
     pub bucket: String,
@@ -497,6 +546,33 @@ pub struct OssBackendConfig {
     #[serde(alias = "addressingStyle", alias = "addressing-style")]
     pub addressing_style: Option<OssAddressingStyle>,
     pub cache_max_size_gb: Option<u64>,
+    /// Parts of one file upload in flight at once, from 1 to 32. Default 8.
+    /// The server holds about 64 MiB in memory for each part in flight.
+    pub upload_concurrency: Option<usize>,
+}
+
+impl std::fmt::Debug for OssBackendConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OssBackendConfig")
+            .field("endpoint", &self.endpoint)
+            .field("bucket", &self.bucket)
+            .field("prefix", &self.prefix)
+            .field("credential_process", &self.credential_process)
+            .field("access_key_id", &self.access_key_id)
+            .field(
+                "access_key_secret",
+                &self.access_key_secret.as_ref().map(|_| "<redacted>"),
+            )
+            .field(
+                "security_token",
+                &self.security_token.as_ref().map(|_| "<redacted>"),
+            )
+            .field("region", &self.region)
+            .field("addressing_style", &self.addressing_style)
+            .field("cache_max_size_gb", &self.cache_max_size_gb)
+            .field("upload_concurrency", &self.upload_concurrency)
+            .finish()
+    }
 }
 
 #[derive(Debug, Deserialize, Clone, Copy, Default, PartialEq, Eq)]
@@ -512,6 +588,32 @@ pub enum SnapshotImageStoragePolicy {
 pub enum SnapshotRepositoryBackendKind {
     PosixFs,
     Oss,
+}
+
+impl AppConfig {
+    pub fn image_storage_policy(&self) -> SnapshotImageStoragePolicy {
+        if self.snapshot.image_publish.enabled {
+            SnapshotImageStoragePolicy::SourceRegistry
+        } else {
+            SnapshotImageStoragePolicy::ObjectStorage
+        }
+    }
+
+    /// Effective layer compression policy for snapshots published to the
+    /// configured repository (`repository_backend`).
+    ///
+    /// `PosixFsRepository` stores uncompressed `Raw` layers
+    /// (`PublishPolicy::default`), whereas `OssRepository` applies
+    /// `snapshot.publish_compression`.
+    pub fn effective_snapshot_publish_compression(&self) -> SnapshotPublishCompressionConfig {
+        match self.snapshot.repository_backend {
+            SnapshotRepositoryBackendKind::PosixFs => SnapshotPublishCompressionConfig {
+                enabled: false,
+                ..self.snapshot.publish_compression.clone()
+            },
+            SnapshotRepositoryBackendKind::Oss => self.snapshot.publish_compression.clone(),
+        }
+    }
 }
 
 #[derive(Debug, Config, Clone)]
@@ -535,6 +637,9 @@ pub struct UblkTomlConfig {
     /// How many devices a replacement daemon recovers at the same time.
     /// Unset or `0` uses one per CPU.
     pub recovery_concurrency: Option<usize>,
+    /// Queue depth (maximum concurrent requests) per ublk queue. Default: `16`.
+    #[config(env = "AENV_UBLK_QUEUE_DEPTH", default = 16u16)]
+    pub queue_depth: u16,
     #[config(nested)]
     pub overlaybd: UblkOverlaybdTomlConfig,
 }
@@ -569,17 +674,18 @@ pub struct UblkOverlaybdTomlConfig {
     /// Timeout for overlaybd P2P foreground range fetches. Default: `2000`.
     #[config(default = 2000u64)]
     pub p2p_fetch_range_timeout_ms: u64,
+    /// Open writable OverlayBD `upper.data` files with `O_DIRECT` (paired with
+    /// chunked preallocation on hybrid uppers) to bypass host page-cache
+    /// writeback stalls and io_uring worker-thread offload. Default: `false`.
+    #[config(env = "AENV_UBLK_OVERLAYBD_UPPER_DIRECT_IO", default = false)]
+    pub upper_direct_io: bool,
+    /// Shared worker threads for offloading ZFile (LZ4/ZSTD) decompression off
+    /// ublk queue threads (`0` decodes inline on the queue thread). Default: `0`.
+    #[config(env = "AENV_UBLK_OVERLAYBD_DECOMPRESS_WORKERS", default = 0usize)]
+    pub decompress_workers: usize,
 }
 
-#[derive(Debug, Deserialize, Clone, Copy, Default, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum OverlaybdCompressionAlgorithm {
-    #[default]
-    Lz4,
-    Zstd,
-    /// Intel QPL (IAA); requires a build with the `qpl` feature on x86_64.
-    Qpl,
-}
+pub use overlaybd::config::CompressionAlgorithm as OverlaybdCompressionAlgorithm;
 
 #[derive(Debug, Config, Clone)]
 pub struct MemorySnapshotConfig {
@@ -589,6 +695,24 @@ pub struct MemorySnapshotConfig {
     /// Default: true; set the environment variable to false to use mincore.
     #[config(env = "AGENTENV_MEMORY_SNAPSHOT_TRACK_DIRTY_PAGES", default = true)]
     pub track_dirty_pages: bool,
+    /// Chunk reads of guest memory in flight while the capture of a
+    /// Distributed snapshot copies dirty memory into a new layer. Pauses,
+    /// Local snapshots and a capture that seals the upper of a resumed
+    /// pause write a sparse upper and do not use it.
+    #[config(default = 4usize)]
+    pub capture_concurrency: usize,
+    /// Enable opt-in incremental dirty-memory CLEAR (`PUT /vm/dirty-memory-ranges/clear`)
+    /// for memory snapshots when `track_dirty_pages` is enabled.
+    /// Default: false; set the environment variable to true to enable.
+    #[config(env = "AGENTENV_MEMORY_SNAPSHOT_CLEAR_DIRTY_PAGES", default = false)]
+    pub clear_dirty_pages: bool,
+    /// Maximum overlap fraction in `(0.0, 1.0]` with the previous cleared
+    /// capture before skipping one incremental CLEAR.
+    #[config(
+        env = "AGENTENV_MEMORY_SNAPSHOT_CLEAR_DIRTY_PAGES_MAX_OVERLAP_RATIO",
+        default = 0.75f64
+    )]
+    pub clear_dirty_pages_max_overlap_ratio: f64,
     #[config(nested)]
     pub background_download: MemorySnapshotBackgroundDownloadConfig,
 }
@@ -711,7 +835,7 @@ pub struct OrchestratorConfig {
     #[config(default = 300u64)]
     pub auto_resume_min_sandbox_timeout_secs: u64,
     #[config(
-        default = "$AENV_HOME/persisted-sandboxes",
+        default = "$AENV_HOME/sandboxes",
         env = "AENV_PERSISTED_SANDBOX_STORE_PATH",
         parse_env = parse_required_path
     )]
@@ -790,6 +914,7 @@ impl_config_default!(
     VolumeConfig,
     MachineConfig,
     SnapshotConfig,
+    SnapshotGcConfig,
     SnapshotImagePublishConfig,
     SnapshotPublishCompressionConfig,
     UblkTomlConfig,
@@ -819,30 +944,34 @@ impl AppConfig {
             .for_mode(self.virtualization_mode)
     }
 
+    pub fn resolved_firecracker_version(&self) -> &str {
+        self.firecracker
+            .version
+            .as_deref()
+            .unwrap_or(&self.manifest_firecracker().version)
+    }
+
+    pub fn resolved_kernel_version(&self) -> &str {
+        self.kernel
+            .version
+            .as_deref()
+            .unwrap_or(&self.manifest_kernel().version)
+    }
+
     pub fn resolved_firecracker_binary_path(&self) -> PathBuf {
         self.firecracker.binary_path.clone().unwrap_or_else(|| {
-            let version = self
-                .firecracker
-                .version
-                .as_deref()
-                .unwrap_or(&self.manifest_firecracker().version);
             self.deps_path
                 .join("firecracker")
-                .join(version)
+                .join(self.resolved_firecracker_version())
                 .join("firecracker")
         })
     }
 
     pub fn resolved_kernel_image_path(&self) -> PathBuf {
         self.kernel.image_path.clone().unwrap_or_else(|| {
-            let version = self
-                .kernel
-                .version
-                .as_deref()
-                .unwrap_or(&self.manifest_kernel().version);
             self.deps_path
                 .join("kernel")
-                .join(version)
+                .join(self.resolved_kernel_version())
                 .join("vmlinux.bin")
         })
     }
@@ -874,7 +1003,7 @@ impl AppConfig {
         self.resolved_tools_drive_path_for_version(self.resolved_tools_version())
     }
 
-    pub(crate) fn resolved_overlaybd_oci_converter_id(&self) -> String {
+    pub fn resolved_overlaybd_oci_converter_id(&self) -> String {
         let version = self
             .overlaybd
             .as_ref()
@@ -990,6 +1119,7 @@ impl AppConfig {
         self.home_path = resolve_relative_to(config_dir, &self.home_path);
         self.runtime_path = resolve_path(&self.home_path, config_dir, &self.runtime_path);
         self.deps_path = resolve_path(&self.home_path, config_dir, &self.deps_path);
+        self.database.normalize(&self.home_path, config_dir)?;
 
         self.normalize_dependency_override_paths(config_dir);
         resolve_optional_config_path_or(
@@ -1043,8 +1173,18 @@ impl AppConfig {
             &self.orchestrator.persisted_sandbox_store_path,
         );
 
-        self.snapshot.local_cache_path =
-            resolve_path(&self.home_path, config_dir, &self.snapshot.local_cache_path);
+        if self.snapshot.local_root == Path::new("$AENV_HOME/snapshots") {
+            if let Some(legacy) = self
+                .snapshot
+                .local_cache_path
+                .as_ref()
+                .filter(|p| !p.as_os_str().is_empty())
+            {
+                self.snapshot.local_root = legacy.clone();
+            }
+        }
+        self.snapshot.local_root =
+            resolve_path(&self.home_path, config_dir, &self.snapshot.local_root);
 
         if self.snapshot.repository_backend == SnapshotRepositoryBackendKind::PosixFs {
             let posix_fs = self
@@ -1053,15 +1193,12 @@ impl AppConfig {
                 .get_or_insert_with(PosixFsBackendConfig::default);
             posix_fs.snapshot_store =
                 resolve_path(&self.home_path, config_dir, &posix_fs.snapshot_store);
+        } else if let Some(posix_fs) = self.backend.posix_fs.as_mut() {
+            posix_fs.snapshot_store =
+                resolve_path(&self.home_path, config_dir, &posix_fs.snapshot_store);
         }
 
         self.p2p.store_dir = resolve_path(&self.home_path, config_dir, &self.p2p.store_dir);
-
-        // Dirty-page tracking is a KVM-only default. Disable it before
-        // validation so an existing PVM configuration needs no new override.
-        if self.virtualization_mode == VirtualizationMode::Pvm {
-            self.memory_snapshot.track_dirty_pages = false;
-        }
 
         self.cluster.normalize();
         self.sandbox_proxy.normalize()?;
@@ -1086,9 +1223,18 @@ impl AppConfig {
     }
 
     fn validate(&self) -> Result<()> {
+        self.database.validate()?;
+        self.snapshot.gc.validate()?;
         self.validate_pool_config()?;
         self.image.cache.gc.validate()?;
+        self.image.cache.remote_blocks.validate()?;
         NetworkConfig::validate(&self.network)?;
+        if self.ublk.queue_depth == 0 || self.ublk.queue_depth > 1024 {
+            bail!(
+                "invalid ublk config: queue_depth must be in 1..=1024, got {}",
+                self.ublk.queue_depth
+            );
+        }
         if self.ublk.overlaybd.resize_timeout_secs == 0 {
             bail!("invalid ublk.overlaybd config: resize_timeout_secs must be > 0");
         }
@@ -1226,8 +1372,13 @@ impl AppConfig {
     }
 
     fn validate_memory_snapshot_options(&self) -> Result<()> {
-        let memory = &self.memory_snapshot;
-        if !memory.track_dirty_pages {
+        let ratio = self.memory_snapshot.clear_dirty_pages_max_overlap_ratio;
+        if !ratio.is_finite() || ratio <= 0.0 || ratio > 1.0 {
+            bail!(
+                "memory_snapshot.clear_dirty_pages_max_overlap_ratio must be in (0.0, 1.0], got {ratio}"
+            );
+        }
+        if !self.memory_snapshot.track_dirty_pages {
             return Ok(());
         }
         if self.virtualization_mode == VirtualizationMode::Pvm {
@@ -1417,16 +1568,19 @@ impl ConfigManager {
     }
 
     pub fn new() -> Result<Self> {
-        let config_path = Self::env_path(ENV_CONFIG_PATH).unwrap_or_else(Self::default_config_path);
-        let config = Self::load_config_file(&config_path)?;
+        let (config_path, required) = match Self::env_path(ENV_CONFIG_PATH) {
+            Some(path) => (path, true),
+            None => (Self::default_config_path(), false),
+        };
+        let (config, loaded) = Self::load_config_file(&config_path, required)?;
         Ok(Self {
             config,
-            config_path: Some(config_path),
+            config_path: loaded.then_some(config_path),
         })
     }
 
     pub fn new_from_path(path: &Path) -> Result<Self> {
-        let config = Self::load_config_file(path)?;
+        let (config, _) = Self::load_config_file(path, true)?;
         Ok(Self {
             config,
             config_path: Some(path.to_path_buf()),
@@ -1451,17 +1605,111 @@ impl ConfigManager {
             .join("default.toml")
     }
 
-    fn load_config_file(path: &Path) -> Result<AppConfig> {
-        let config_dir = path.parent().unwrap_or_else(|| Path::new("."));
-        let mut config = AppConfig::builder()
-            .env()
-            .file(path)
+    /// Loads and path-normalizes [`AppConfig`] without running node-runtime validation
+    /// so administrative subcommands (such as `server metadata serve`) can share a node config file.
+    pub fn load_unvalidated(explicit_path: Option<&Path>) -> Result<AppConfig> {
+        let (path, required) = match explicit_path {
+            Some(path) => (path.to_path_buf(), true),
+            None => match Self::env_path(ENV_CONFIG_PATH) {
+                Some(path) => (path, true),
+                None => (Self::default_config_path(), false),
+            },
+        };
+        Self::load_unvalidated_with_env(
+            &path,
+            required,
+            Some(<AppConfig as Config>::Layer::from_env()?),
+        )
+    }
+
+    fn build_config(
+        environment: Option<<AppConfig as Config>::Layer>,
+        file_layer: Option<<AppConfig as Config>::Layer>,
+        config_dir: &Path,
+        path: &Path,
+    ) -> Result<AppConfig> {
+        let mut builder = AppConfig::builder();
+        if let Some(environment) = environment {
+            builder = builder.preloaded(environment);
+        }
+        if let Some(file_layer) = file_layer {
+            builder = builder.preloaded(file_layer);
+        }
+        let mut config = builder
             .load()
             .with_context(|| format!("load config {}", path.display()))?;
         config.normalize(config_dir)?;
-        config.validate()?;
-
         Ok(config)
+    }
+
+    fn load_unvalidated_with_env(
+        path: &Path,
+        required: bool,
+        environment: Option<<AppConfig as Config>::Layer>,
+    ) -> Result<AppConfig> {
+        let file_layer = Self::config_file_layer(path, required)?;
+        let config_dir = file_layer
+            .as_ref()
+            .and_then(|_| path.parent())
+            .unwrap_or_else(|| Path::new("."));
+        Self::build_config(environment, file_layer, config_dir, path)
+    }
+
+    fn load_config_file(path: &Path, required: bool) -> Result<(AppConfig, bool)> {
+        let environment = <AppConfig as Config>::Layer::from_env()?;
+        let file_layer = Self::config_file_layer(path, required)?;
+        let loaded = file_layer.is_some();
+        let config_dir = loaded
+            .then(|| path.parent())
+            .flatten()
+            .unwrap_or_else(|| Path::new("."));
+        let config = Self::load_config_from_layers(environment, file_layer, config_dir, path)?;
+        Ok((config, loaded))
+    }
+
+    fn load_config_from_layers(
+        environment: <AppConfig as Config>::Layer,
+        file_layer: Option<<AppConfig as Config>::Layer>,
+        config_dir: &Path,
+        path: &Path,
+    ) -> Result<AppConfig> {
+        // Auto-disable dirty-page tracking under PVM unless explicitly enabled via env,
+        // warning on legacy v0.2.6 config files that still set `track_dirty_pages = true`.
+        let env_dirty_pages_true = environment.memory_snapshot.track_dirty_pages == Some(true);
+        let file_dirty_pages_true = file_layer
+            .as_ref()
+            .is_some_and(|l| l.memory_snapshot.track_dirty_pages == Some(true));
+        let mut config = Self::build_config(Some(environment), file_layer, config_dir, path)?;
+        if config.virtualization_mode == VirtualizationMode::Pvm && !env_dirty_pages_true {
+            if file_dirty_pages_true {
+                tracing::warn!(
+                    path = %path.display(),
+                    "disabling memory_snapshot.track_dirty_pages=true in PVM mode"
+                );
+            }
+            config.memory_snapshot.track_dirty_pages = false;
+        }
+        config.validate()?;
+        Ok(config)
+    }
+
+    fn config_file_layer(
+        path: &Path,
+        required: bool,
+    ) -> Result<Option<<AppConfig as Config>::Layer>> {
+        confique::File::new(path)?;
+        let contents = match std::fs::read_to_string(path) {
+            Ok(contents) => contents,
+            Err(error) if !required && error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(None);
+            }
+            Err(error) => {
+                return Err(error).with_context(|| format!("read config {}", path.display()))
+            }
+        };
+        let layer =
+            toml::from_str(&contents).with_context(|| format!("load config {}", path.display()))?;
+        Ok(Some(layer))
     }
 
     fn env_path(name: &str) -> Option<PathBuf> {
@@ -1588,6 +1836,98 @@ mod tests {
     fn bundled_default_config_loads() -> Result<()> {
         let workspace = Path::new(env!("CARGO_MANIFEST_DIR"));
         ConfigManager::new_from_path(&workspace.join("config/default.toml"))?;
+
+        // `[database].url` routes SQLite, PostgreSQL, and remote metadata URLs cleanly.
+        let check = |raw: &str| -> Result<DatabaseConfig> {
+            let mut db = DatabaseConfig {
+                url: raw.to_owned(),
+            };
+            db.normalize(Path::new("/var/lib/aenv"), Path::new("/etc/aenv"))?;
+            db.validate()?;
+            Ok(db)
+        };
+        assert_eq!(
+            check("")?.embedded_sqlite_path(),
+            Some(Path::new("/var/lib/aenv/metadata.sqlite3"))
+        );
+        assert_eq!(
+            check("   ")?.embedded_sqlite_path(),
+            Some(Path::new("/var/lib/aenv/metadata.sqlite3"))
+        );
+        assert_eq!(
+            check("sqlite://nested/meta.sqlite3")?.embedded_sqlite_path(),
+            Some(Path::new("/etc/aenv/nested/meta.sqlite3"))
+        );
+        assert_eq!(
+            check("sqlite:///tmp/meta.sqlite3")?.embedded_sqlite_path(),
+            Some(Path::new("/tmp/meta.sqlite3"))
+        );
+        let pg_db = check(" postgresql://agentenv:super-secret@db/a ")?;
+        assert!(matches!(
+            pg_db.store_config()?,
+            MetadataStoreConfig::Embedded(agentenv_metadata::DatabaseConfig::Postgres { url })
+                if url == "postgresql://agentenv:super-secret@db/a"
+        ));
+        assert!(!format!("{pg_db:?}").contains("super-secret"));
+        let remote_db = check(" http://agentenv-metadata:9230/ ")?;
+        assert!(matches!(
+            remote_db.store_config()?,
+            MetadataStoreConfig::Remote { address } if address == "http://agentenv-metadata:9230"
+        ));
+        assert!(matches!(
+            check("https://meta.example.internal:9230")?.store_config()?,
+            MetadataStoreConfig::Remote { address } if address == "https://meta.example.internal:9230"
+        ));
+
+        // `ConfigManager::load_unvalidated` skips node-runtime validation
+        // while still normalizing paths and synthesizing default POSIX storage.
+        let temp = tempdir()?;
+        let node_cfg = temp.path().join("node.toml");
+        std::fs::write(
+            &node_cfg,
+            "home_path = \"./state\"\n\
+             [database]\nurl = \"http://agentenv-metadata:9230\"\n\
+             [backend.posix_fs]\nsnapshot_store = \"$AENV_HOME/store\"\n",
+        )?;
+        let storage_cfg = ConfigManager::load_unvalidated_with_env(&node_cfg, true, None)?;
+        assert_eq!(
+            storage_cfg
+                .backend
+                .posix_fs
+                .as_ref()
+                .map(|p| p.snapshot_store.as_path()),
+            Some(temp.path().join("state/store").as_path())
+        );
+
+        let minimal_posix_cfg = temp.path().join("minimal-posix.toml");
+        std::fs::write(&minimal_posix_cfg, "home_path = \"./state\"\n")?;
+        let minimal_storage =
+            ConfigManager::load_unvalidated_with_env(&minimal_posix_cfg, true, None)?;
+        assert_eq!(
+            minimal_storage
+                .backend
+                .posix_fs
+                .as_ref()
+                .map(|p| p.snapshot_store.as_path()),
+            Some(temp.path().join("state/snapshot-store").as_path())
+        );
+
+        let bad_snapshot_cfg = temp.path().join("bad-snapshot.toml");
+        std::fs::write(
+            &bad_snapshot_cfg,
+            "[[snapshot]]\nrepository_backend = \"oss\"\n",
+        )?;
+        assert!(ConfigManager::load_unvalidated_with_env(&bad_snapshot_cfg, true, None).is_err());
+
+        for invalid in [
+            "sqlite://",
+            "agentenv-metadata:9230",
+            "mysql://db/a",
+            "postgresql:///no-host",
+            "http://",
+        ] {
+            assert!(check(invalid).is_err(), "expected error for {invalid:?}");
+        }
         Ok(())
     }
 
@@ -1787,6 +2127,59 @@ mod tests {
         let config = ConfigManager::new_from_path(&path)?;
         assert_eq!(config.config().virtualization_mode, VirtualizationMode::Pvm);
         assert!(!config.config().memory_snapshot.track_dirty_pages);
+
+        let explicit_pvm = temp.path().join("pvm-dirty.toml");
+        std::fs::write(
+            &explicit_pvm,
+            "virtualization_mode = \"pvm\"\n[memory_snapshot]\ntrack_dirty_pages = true\n",
+        )?;
+        let downgraded = ConfigManager::new_from_path(&explicit_pvm)?;
+        assert_eq!(
+            downgraded.config().virtualization_mode,
+            VirtualizationMode::Pvm
+        );
+        assert!(!downgraded.config().memory_snapshot.track_dirty_pages);
+
+        let missing = temp.path().join("does-not-exist.toml");
+        assert!(ConfigManager::new_from_path(&missing).is_err());
+
+        // Stock `config/default.toml` leaves `track_dirty_pages` at its mode
+        // default so mounting it explicitly with `AENV_VIRTUALIZATION_MODE=pvm`
+        // auto-disables dirty-page tracking, while KVM keeps it enabled.
+        let workspace = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let stock_path = workspace.join("config/default.toml");
+        let pvm_env = |track_dirty_pages: Option<bool>| {
+            let mut env = <<AppConfig as Config>::Layer as confique::Layer>::empty();
+            env.virtualization_mode = Some(VirtualizationMode::Pvm);
+            env.memory_snapshot.track_dirty_pages = track_dirty_pages;
+            env
+        };
+        let stock_pvm = ConfigManager::load_config_from_layers(
+            pvm_env(None),
+            ConfigManager::config_file_layer(&stock_path, true)?,
+            stock_path.parent().unwrap(),
+            &stock_path,
+        )?;
+        assert_eq!(stock_pvm.virtualization_mode, VirtualizationMode::Pvm);
+        assert!(!stock_pvm.memory_snapshot.track_dirty_pages);
+
+        let stock_kvm = ConfigManager::load_config_from_layers(
+            <<AppConfig as Config>::Layer as confique::Layer>::empty(),
+            ConfigManager::config_file_layer(&stock_path, true)?,
+            stock_path.parent().unwrap(),
+            &stock_path,
+        )?;
+        assert_eq!(stock_kvm.virtualization_mode, VirtualizationMode::Kvm);
+        assert!(stock_kvm.memory_snapshot.track_dirty_pages);
+
+        let env_true_err = ConfigManager::load_config_from_layers(
+            pvm_env(Some(true)),
+            ConfigManager::config_file_layer(&stock_path, true)?,
+            stock_path.parent().unwrap(),
+            &stock_path,
+        )
+        .expect_err("explicit env track_dirty_pages=true in PVM must be rejected");
+        assert!(env_true_err.to_string().contains("is disabled in PVM mode"));
         Ok(())
     }
 
@@ -1796,6 +2189,24 @@ mod tests {
             access_token_hash_seed: Some("cluster-secret".to_string()),
         };
         assert!(!format!("{config:?}").contains("cluster-secret"));
+
+        let oss = OssBackendConfig {
+            endpoint: "https://oss.example.com".into(),
+            bucket: "bucket".into(),
+            prefix: None,
+            credential_process: None,
+            access_key_id: Some("ak-id".into()),
+            access_key_secret: Some("super-secret-key".into()),
+            security_token: Some("sts-secret-token".into()),
+            region: None,
+            addressing_style: None,
+            cache_max_size_gb: None,
+            upload_concurrency: None,
+        };
+        let rendered = format!("{oss:?}");
+        assert!(!rendered.contains("super-secret-key"));
+        assert!(!rendered.contains("sts-secret-token"));
+        assert!(rendered.contains("<redacted>"));
     }
 
     #[test]
@@ -1869,6 +2280,27 @@ mod tests {
                 }
                 None => result.expect("supported memory snapshot options should be valid"),
             }
+        }
+    }
+
+    #[test]
+    fn validate_accepts_only_refill_sizes_that_overlaybd_accepts() {
+        for refill_size in [0, 2048, 3 * 4096] {
+            let mut config = AppConfig::default();
+            config.image.cache.remote_blocks.refill_size = refill_size;
+            let err = config.validate().unwrap_err();
+            assert!(
+                err.to_string()
+                    .contains("image.cache.remote_blocks.refill_size"),
+                "expected a refill_size error for {refill_size}, got: {err}"
+            );
+        }
+        for refill_size in [4096, 262144, 4 * 1024 * 1024] {
+            let mut config = AppConfig::default();
+            config.image.cache.remote_blocks.refill_size = refill_size;
+            config
+                .validate()
+                .unwrap_or_else(|err| panic!("refill_size {refill_size} must be valid: {err}"));
         }
     }
 
@@ -2099,7 +2531,7 @@ mod tests {
         config.kernel.image_path = Some("./kernel/vmlinux.bin".into());
         config.tools.drive_path = Some("./tools.ext4".into());
         config.image.cache.root_dir = "./custom-image-cache".into();
-        config.snapshot.local_cache_path = "./snapshot-local-cache".into();
+        config.snapshot.local_root = "./custom-snapshots".into();
         config.backend.posix_fs = Some(PosixFsBackendConfig {
             snapshot_store: "./snapshot-store".into(),
         });
@@ -2109,7 +2541,7 @@ mod tests {
         config.ublk.daemon_log_path = Some("./logs/uvm-ublk-daemon.log".into());
         config.ublk.overlaybd.global_config_path = "./overlaybd-global.json".into();
         config.memory_snapshot.overlaybd_global_config_path = "./mem-overlaybd-global.json".into();
-        config.orchestrator.persisted_sandbox_store_path = "./persisted-sandboxes".into();
+        config.orchestrator.persisted_sandbox_store_path = "./custom-sandboxes".into();
         config.normalize(&config_dir)?;
 
         assert_eq!(config.deps_path, config_dir.join("env"));
@@ -2135,8 +2567,8 @@ mod tests {
             config_dir.join("custom-image-cache")
         );
         assert_eq!(
-            config.snapshot.local_cache_path,
-            config_dir.join("snapshot-local-cache")
+            config.snapshot.local_root,
+            config_dir.join("custom-snapshots")
         );
         assert_eq!(config.p2p.store_dir, config_dir.join("p2p-store"));
         assert_eq!(
@@ -2165,7 +2597,7 @@ mod tests {
         );
         assert_eq!(
             config.orchestrator.persisted_sandbox_store_path,
-            config_dir.join("persisted-sandboxes")
+            config_dir.join("custom-sandboxes")
         );
 
         Ok(())
@@ -2261,7 +2693,7 @@ mod tests {
         config.ublk.daemon_socket_path = "$AENV_RUNTIME/ublk-daemon.sock".into();
         config.firecracker.serial_dir = Some("$AENV_HOME/logs/serial".into());
         config.image.cache.root_dir = "$AENV_HOME/image-cache".into();
-        config.snapshot.local_cache_path = "$AENV_HOME/snapshot-local-cache".into();
+        config.snapshot.local_root = "$AENV_HOME/snapshots".into();
         config.p2p.store_dir = "$AENV_HOME/p2p/store".into();
         config.ublk.overlaybd.global_config_path =
             "$AENV_HOME/overlaybd/overlaybd-global.json".into();
@@ -2281,10 +2713,7 @@ mod tests {
         );
         assert_eq!(config.deps_path, home_path.join("deps"));
         assert_eq!(config.image.cache.root_dir, home_path.join("image-cache"));
-        assert_eq!(
-            config.snapshot.local_cache_path,
-            home_path.join("snapshot-local-cache")
-        );
+        assert_eq!(config.snapshot.local_root, home_path.join("snapshots"));
         assert_eq!(config.p2p.store_dir, home_path.join("p2p").join("store"));
         assert_eq!(
             config.ublk.overlaybd.global_config_path,
@@ -2322,10 +2751,7 @@ mod tests {
             Some(home_path.join("logs/serial"))
         );
         assert_eq!(config.image.cache.root_dir, home_path.join("image-cache"));
-        assert_eq!(
-            config.snapshot.local_cache_path,
-            home_path.join("snapshot-local-cache")
-        );
+        assert_eq!(config.snapshot.local_root, home_path.join("snapshots"));
         assert_eq!(config.p2p.store_dir, home_path.join("p2p/store"));
         assert_eq!(
             config.ublk.overlaybd.global_config_path,
@@ -2337,7 +2763,7 @@ mod tests {
         );
         assert_eq!(
             config.orchestrator.persisted_sandbox_store_path,
-            home_path.join("persisted-sandboxes")
+            home_path.join("sandboxes")
         );
         assert_eq!(
             config.backend.posix_fs.as_ref().unwrap().snapshot_store,
@@ -2492,6 +2918,7 @@ mod tests {
     #[test]
     fn validate_checks_qpl_publish_compression_against_build() {
         let mut config = AppConfig::default();
+        assert_eq!(config.snapshot.publish_compression.workers, 4);
         config.snapshot.publish_compression.algorithm = OverlaybdCompressionAlgorithm::Qpl;
         let result = config.validate();
         if cfg!(all(feature = "qpl", target_arch = "x86_64")) {
@@ -2509,6 +2936,12 @@ mod tests {
         config
             .validate()
             .expect("disabled publish compression is not validated");
+
+        config.snapshot.publish_compression.enabled = true;
+        config.snapshot.repository_backend = SnapshotRepositoryBackendKind::PosixFs;
+        assert!(!config.effective_snapshot_publish_compression().enabled);
+        config.snapshot.repository_backend = SnapshotRepositoryBackendKind::Oss;
+        assert!(config.effective_snapshot_publish_compression().enabled);
     }
 
     #[test]

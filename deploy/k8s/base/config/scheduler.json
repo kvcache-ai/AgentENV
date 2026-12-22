@@ -3,6 +3,7 @@
   "log_format": "json",
   "scheduler": {
     "grpc_listen_addr": ":9090",
+    "metrics_listen_addr": ":9101",
     "strategy": "round_robin",
     "discovery": {
       "mode": "kubernetes",

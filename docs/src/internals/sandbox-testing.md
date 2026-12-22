@@ -53,7 +53,7 @@ This policy does not remove `no-kvmapf` from existing guest command lines.
     - `from_global_config_with_user_image(...)` builds a config from an already
       resolved overlaybd image config.
     - Runtime launches from committed snapshots are built through
-      `FirecrackerSandbox::from_snapshot(&RunnableSnapshot, &SandboxLaunchConfig)`.
+      `FirecrackerSandbox::from_snapshot(&RunnableSnapshot, &SandboxLaunchConfig, Option<&Path>)`.
     - `uid`/`gid`: File ownership (default `0`).
 
 - `ProcessOpts` (`AgentENV/src/sandbox/process.rs`)
@@ -101,19 +101,19 @@ This policy does not remove `no-kvmapf` from existing guest command lines.
 - `FirecrackerSandbox` (`AgentENV/src/sandbox/firecracker/sandbox.rs`)
   - **Purpose**: lifecycle controller for a single Firecracker instance.
   - **Main methods (detailed)**
-    - `FirecrackerSandbox::new(FirecrackerSandboxConfig)`
+    - `FirecrackerSandbox::new(FirecrackerSandboxConfig, SandboxId, Option<&Path>)`
       - Creates a sandbox handle for a fresh boot.
       - Does not start Firecracker; it only prepares the object.
       - Each sandbox gets its own temporary work directory.
-    - `FirecrackerSandbox::resume_from_snapshot_config(&FirecrackerSnapshotConfig)`
-      - Creates a new sandbox handle and immediately starts it from a snapshot config.
+    - `FirecrackerSandbox::from_snapshot_config(&FirecrackerSnapshotConfig, SandboxId, Option<&Path>)`
+      - Creates a new sandbox handle from a snapshot config; call `start()` to launch it.
       - Uses the node's currently configured Firecracker, whether taking a prewarmed
         process or starting a new one. Cross-version snapshot compatibility is
         provided by that Firecracker runtime.
       - Uses `vm_state_path`, the memory overlay image config, and
         `base_rootfs_path` from the config.
-      - Returns a running sandbox after Firecracker and envd are ready.
-    - `FirecrackerSandbox::from_snapshot(&RunnableSnapshot, &SandboxLaunchConfig)`
+      - `start()` returns after Firecracker and envd are ready.
+    - `FirecrackerSandbox::from_snapshot(&RunnableSnapshot, &SandboxLaunchConfig, Option<&Path>)`
       - Creates a sandbox handle from committed snapshot state resolved for a node.
       - Uses snapshot `vm_state.bin` plus node-local materialized
         `memory/image.json` and `rootfs/image.json`.
@@ -174,7 +174,7 @@ let mut cfg = FirecrackerSandboxConfig::new(
 );
 cfg.boot_args = Some("console=ttyS0 reboot=k panic=1 pci=off init=/init".into());
 
-let mut sandbox = FirecrackerSandbox::new(cfg)?;
+let mut sandbox = FirecrackerSandbox::new(cfg, agentenv::types::SandboxId::new(), None)?;
 sandbox.start().await?;
 
 // Run a command inside the VM
@@ -182,10 +182,13 @@ let output = sandbox.run_command("echo", &["hello"]).await?;
 assert_eq!(output.exit_code, 0);
 println!("{}", output.stdout);
 
-let snapshot = sandbox.pause().await?;
+let snapshot = sandbox.capture_snapshot(agentenv::snapshot::SnapshotPlacement::Distributed).await?;
 sandbox.stop().await?;
 
-let mut resumed_sandbox = FirecrackerSandbox::resume_from_snapshot_config(&snapshot).await?;
+let mut resumed_sandbox = FirecrackerSandbox::from_snapshot_config(
+    &snapshot, agentenv::types::SandboxId::new(), None,
+)?;
+resumed_sandbox.start().await?;
 resumed_sandbox.stop().await?;
 ```
 
@@ -240,7 +243,7 @@ default_sandbox_timeout_secs = 15
 
 [snapshot]
 repository_backend = "posix_fs"
-local_cache_path = "$AENV_HOME/snapshot-local-cache"
+local_root = "$AENV_HOME/snapshots"
 
 [backend.posix_fs]
 snapshot_store = "$AENV_HOME/snapshot-store"
@@ -285,7 +288,7 @@ enabled = false
     are normalized before image resolution.
   - Resolved image configs are cached under
     `<image-cache-root>/configs/<slug>-<hash>-image.json`; local layer
-    products are cached under `<image-cache-root>/layers/`; overlaybd-native
+    products are cached under `<image-cache-root>/commits/`; overlaybd-native
     remote block reads are cached under `<image-cache-root>/remote-blocks/`.
   - Registry authentication uses docker credentials from
     `~/.docker/config.json` or `$DOCKER_CONFIG/config.json`.
@@ -312,7 +315,7 @@ enabled = false
   - `[pool.firecracker].enabled`: Enables pre-spawned Firecracker processes for snapshot resume.
 
 - `[snapshot]`
-  - `local_cache_path`: Manager-owned node-local snapshot artifact/cache root. Defaults to `$AENV_HOME/snapshot-local-cache`.
+  - `local_root`: Manager-owned node-local snapshot artifact/cache root. Defaults to `$AENV_HOME/snapshots`.
   - `repository_backend`: Snapshot repository backend. Defaults to `posix_fs`.
 
 - `[backend.posix_fs]`
@@ -394,7 +397,7 @@ config), it returns an error and the test fails.
   - Returns orchestrator settings when configured.
 - `AppConfig::resolved_snapshot_store()` -> `PathBuf`
   - Resolves the effective committed snapshot store root.
-- `AppConfig::resolved_snapshot_local_cache_path()` -> `PathBuf`
+- `AppConfig::snapshot.local_root` -> `PathBuf`
   - Resolves the effective manager-owned node-local snapshot cache root.
 
 ### Typical test setup flow
@@ -411,10 +414,13 @@ sandbox.start().await?;
 let output = sandbox.run_command("echo", &["hello"]).await?;
 assert_eq!(output.exit_code, 0);
 
-let snapshot = sandbox.pause().await?;
+let snapshot = sandbox.capture_snapshot(agentenv::snapshot::SnapshotPlacement::Distributed).await?;
 sandbox.stop().await?;
 
-let mut resumed_sandbox = FirecrackerSandbox::resume_from_snapshot_config(&snapshot).await?;
+let mut resumed_sandbox = FirecrackerSandbox::from_snapshot_config(
+    &snapshot, agentenv::types::SandboxId::new(), None,
+)?;
+resumed_sandbox.start().await?;
 resumed_sandbox.stop().await?;
 ```
 
@@ -458,7 +464,6 @@ resumed_sandbox.stop().await?;
   - Creating a snapshot, resuming, creating a second snapshot.
   - Dropping the first snapshot handle.
   - Resuming from the second snapshot and verifying disk state.
-  - Also tests `pause_to_dir` with snapshot-owned inherited layer adoption.
 
 - `microvm_can_access_internet`
   Confirms guest networking works before and after snapshot resume.
@@ -691,19 +696,12 @@ let output = handle.wait().await?;
 The process API uses envd's gRPC `ProcessClient` under the hood. It requires
 the envd daemon to be running inside the guest VM.
 
-### Run different scripts for multiple snapshot resumes
+### Guest execution after snapshot launch
 
-`/init` is not re-executed after resume, so per-instance behavior must come
-from per-instance disk contents.
-
-A typical pattern:
-1) Start a base VM and `pause()` to create a snapshot.
-2) For each instance, copy the snapshot rootfs and write a per-instance file
-   into it (for example using `debugfs`).
-3) Create a `FirecrackerSnapshotConfig` that points to that per-instance rootfs and resume.
-
-The guest must keep a long-running dispatcher (started during the initial
-boot) that watches for these per-instance files and executes them after resume.
+A restored VM does not rerun its original kernel boot or `/init`. Apply per-instance
+work through `SandboxExecutor`/envd after readiness, or through a guest dispatcher
+already running in the captured VM. Each child owns its writable disk state;
+shared source artifacts remain immutable.
 
 ## 6) Fresh Sandbox Throughput Benchmarks
 

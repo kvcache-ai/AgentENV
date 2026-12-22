@@ -1,5 +1,3 @@
-use std::path::PathBuf;
-
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     #[error("P2P artifact transport is disabled")]
@@ -7,9 +5,6 @@ pub enum Error {
 
     #[error("invalid P2P artifact descriptor: {reason}")]
     InvalidDescriptor { reason: String },
-
-    #[error("invalid P2P artifact catalog at {path:?}: {reason}")]
-    InvalidCatalog { path: PathBuf, reason: String },
 
     #[error("P2P operation timed out: {operation}")]
     Timeout { operation: &'static str },

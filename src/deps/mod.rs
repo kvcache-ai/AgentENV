@@ -20,6 +20,12 @@ use crate::virtualization::VirtualizationMode;
 
 pub(crate) mod overlaybd_tools;
 
+/// Refill size of the memory-blocks cache, which memory snapshot restores
+/// read. `[image.cache.remote_blocks].refill_size` sets only the image cache,
+/// so a larger value for images does not make every restore page fault fetch
+/// more bytes.
+const MEMORY_BLOCKS_REFILL_SIZE: u32 = 262144;
+
 #[derive(Debug, Deserialize)]
 struct SetupDependencyManifest {
     firecracker: ManifestVirtualizationDownloads,
@@ -454,6 +460,7 @@ pub(crate) fn write_generated_overlaybd_global_configs(
 
     let mut memory_cache = image_cache.clone();
     memory_cache.remote_blocks_dir = image_cache.root_dir.join("memory-blocks");
+    memory_cache.remote_blocks_refill_size = MEMORY_BLOCKS_REFILL_SIZE;
     write_generated_overlaybd_global_config(
         &config.memory_snapshot.overlaybd_global_config_path,
         config,
@@ -601,25 +608,26 @@ pub(super) fn set_executable(path: &Path) -> Result<()> {
     set_file_mode(path, 0o755)
 }
 fn extract_firecracker(tgz_path: &Path, fc_path: &Path, cth_path: &Path) -> Result<()> {
-    let tmp_dir = std::env::temp_dir().join(format!("agentenv-fc-{}", std::process::id()));
-    std::fs::create_dir_all(&tmp_dir)?;
+    let tmp_dir = tempfile::Builder::new()
+        .prefix("agentenv-fc-")
+        .tempdir()
+        .context("create temporary directory for firecracker extraction")?;
 
     let file = std::fs::File::open(tgz_path)?;
     let gz = flate2::read::GzDecoder::new(file);
     let mut archive = tar::Archive::new(gz);
-    archive.unpack(&tmp_dir)?;
+    archive.unpack(tmp_dir.path())?;
 
-    let fc_candidate = find_firecracker_binary(&tmp_dir)?;
+    let fc_candidate = find_firecracker_binary(tmp_dir.path())?;
     copy_file(&fc_candidate, fc_path, true)?;
 
     // cpu-template-helper is optional; skip silently if not in the tarball.
-    if let Some(cth_candidate) = find_cpu_template_helper(&tmp_dir) {
+    if let Some(cth_candidate) = find_cpu_template_helper(tmp_dir.path()) {
         if copy_file(&cth_candidate, cth_path, true).is_ok() {
             info!(path = %cth_path.display(), "cpu-template-helper extracted");
         }
     }
 
-    std::fs::remove_dir_all(&tmp_dir).ok();
     Ok(())
 }
 
@@ -805,7 +813,7 @@ fn write_generated_overlaybd_global_config(
             "cacheDir": image_cache.remote_blocks_dir,
             "cacheSizeGB": image_cache.remote_blocks_size_gb,
             "openEvictIdleSecs": image_cache.open_evict_idle_secs,
-            "refillSize": 262144,
+            "refillSize": image_cache.remote_blocks_refill_size,
             "blockSize": 65536
         },
         "credentialFilePath": credential_file_path,
@@ -816,6 +824,8 @@ fn write_generated_overlaybd_global_config(
         "enableAudit": false,
         "registryFsVersion": "v2",
         "remoteIoWorkers": app_config.ublk.overlaybd.remote_io_workers,
+        "upperDirectIo": app_config.ublk.overlaybd.upper_direct_io,
+        "decompressWorkers": app_config.ublk.overlaybd.decompress_workers,
     });
 
     if app_config.snapshot.repository_backend == SnapshotRepositoryBackendKind::Oss {
@@ -958,6 +968,7 @@ mod tests {
             region: Some(" cn-hangzhou ".to_string()),
             addressing_style: None,
             cache_max_size_gb: Some(4),
+            upload_concurrency: None,
         }
     }
 
@@ -1580,5 +1591,28 @@ mod tests {
                 "generated cacheConfig must carry the open-entry idle threshold"
             );
         }
+    }
+
+    #[test]
+    fn generated_overlaybd_cache_config_sets_refill_size_for_images_only() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let rootfs = temp.path().join("overlaybd-global.json");
+        let mem = temp.path().join("mem-overlaybd-global.json");
+        let mut config =
+            app_config_with_overlaybd_global_configs(temp.path(), rootfs.clone(), mem.clone());
+        config.image.cache.remote_blocks.refill_size = 1024 * 1024;
+
+        write_generated_overlaybd_global_configs(&config, None).expect("write global configs");
+
+        assert_eq!(
+            read_global_config_value(&rootfs)["cacheConfig"]["refillSize"].as_u64(),
+            Some(1024 * 1024),
+            "the image cache must fetch the configured refill size"
+        );
+        assert_eq!(
+            read_global_config_value(&mem)["cacheConfig"]["refillSize"].as_u64(),
+            Some(262144),
+            "the memory-blocks cache must keep 256 KiB"
+        );
     }
 }

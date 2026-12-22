@@ -31,7 +31,12 @@ case "${0##*/}" in
   uname) case "$1" in -s) echo "$INSTALL_TEST_OS";; -m) echo "$INSTALL_TEST_ARCH";; esac;;
   getent) echo 'aenv:x:1234:';;
   id) echo 1234;;
-  systemctl) exit 1;;
+  systemctl)
+    case "$1" in
+      is-active) exit 0;;
+      stop) touch "$INSTALL_TEST_ROOT/service-stopped";;
+      *) exit 1;;
+    esac;;
   mv)
     if [[ "${INSTALL_TEST_FAIL_CLI:-0}" == 1 && "${@: -1}" == */aenv ]]; then
       echo 'injected aenv rename failure' >&2
@@ -40,6 +45,11 @@ case "${0##*/}" in
     exec "$INSTALL_TEST_MV" "$@";;
   sudo)
     [[ "${1:-}" == -v ]] && exit 0
+    # End the full-installer test after the CLI swap, before host provisioning.
+    if [[ "$1" == install && "${@: -1}" == /usr/local/bin/server ]]; then
+      echo 'reached server installation' >&2
+      exit 1
+    fi
     args=()
     for arg in "$@"; do args+=("${arg//\/usr\/local\/bin/$INSTALL_TEST_ROOT/full-install}"); done
     exec "${args[@]}";;
@@ -137,16 +147,34 @@ for INSTALL_TEST_OS in Linux Darwin; do
   done
 done
 
-# Only exercise the CLI stage of the full installer. The missing server asset
-# stops it before any server files or services can be changed.
+# A missing server bundle must leave the existing service and CLI untouched.
 export INSTALL_TEST_OS=Linux INSTALL_TEST_ARCH=x86_64
 mkdir -p "$work/full-install"
 printf 'system buildctl\n' >"$work/full-install/buildctl"
+for binary in aenv aenv-buildctl aenv-compose-plan; do
+  printf 'existing %s\n' "$binary" >"$work/full-install/$binary"
+done
 if AENV_HOME_PATH="$work/data" SKIP_SETUP=1 bash "$repo_root/scripts/install.sh" >"$work/full.log" 2>&1; then
   echo 'Expected the deliberately absent server asset to stop installation' >&2
   exit 1
 fi
 grep -q 'aenv-server-linux-x86_64.tar.gz' "$work/full.log"
+[[ ! -e "$work/service-stopped" ]]
+for binary in aenv aenv-buildctl aenv-compose-plan; do
+  [[ $(cat "$work/full-install/$binary") == "existing $binary" ]]
+done
+
+# Supply both verified bundles so the full installer reaches the CLI swap.
+mkdir -p "$work/server-bundle/ublk"
+printf 'server\n' >"$work/server-bundle/server"
+printf 'daemon\n' >"$work/server-bundle/ublk/uvm-ublk-daemon"
+tar -czf "$work/assets/aenv-server-linux-x86_64.tar.gz" -C "$work/server-bundle" server ublk
+write_release_metadata
+if AENV_HOME_PATH="$work/data" SKIP_SETUP=1 bash "$repo_root/scripts/install.sh" >"$work/full.log" 2>&1; then
+  echo 'Expected the test to stop at server installation' >&2
+  exit 1
+fi
+grep -q 'reached server installation' "$work/full.log"
 [[ $("$work/full-install/aenv") == aenv-test ]]
 [[ $("$work/full-install/aenv-buildctl") == "buildctl-${version}-linux-amd64" ]]
 [[ $("$work/full-install/aenv-compose-plan") == compose-plan-test ]]

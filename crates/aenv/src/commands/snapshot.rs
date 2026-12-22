@@ -52,18 +52,15 @@ pub fn run(args: Args) -> Result<()> {
 struct Row {
     #[tabled(rename = "SNAPSHOT ID")]
     snapshot_id: String,
+    #[tabled(rename = "TYPE")]
+    snapshot_type: String,
     #[tabled(rename = "NAMES")]
     names: String,
-    #[tabled(rename = "IMAGE REF")]
-    image_ref: String,
 }
 
 fn create(client: &Client, sandbox_id: &str, name: Option<&str>) -> Result<()> {
     let snapshot = client.create_snapshot(sandbox_id, name)?;
     println!("Created snapshot {}", snapshot.snapshot_id);
-    if let Some(image_ref) = &snapshot.image_ref {
-        println!("Image: {image_ref}");
-    }
     Ok(())
 }
 
@@ -71,14 +68,14 @@ fn list(client: &Client, sandbox_id: Option<&str>, format: Format) -> Result<()>
     let snapshots = client.list_snapshots(sandbox_id)?;
     output::render(format, &snapshots, |snapshot: &SnapshotInfo| Row {
         snapshot_id: snapshot.snapshot_id.clone(),
+        snapshot_type: snapshot
+            .snapshot_type
+            .clone()
+            .unwrap_or_else(|| "-".to_string()),
         names: if snapshot.names.is_empty() {
             "-".to_string()
         } else {
             snapshot.names.join(",")
         },
-        image_ref: snapshot
-            .image_ref
-            .clone()
-            .unwrap_or_else(|| "-".to_string()),
     })
 }

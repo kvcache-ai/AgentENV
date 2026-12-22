@@ -15,6 +15,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"testing/iotest"
 	"time"
 
 	schedulerv1 "agentenv/services/api/proto"
@@ -316,6 +317,179 @@ func TestGatewayLeavesDataPlaneAuthorizationToRuntime(t *testing.T) {
 
 	if recorder.Code != http.StatusUnauthorized || lookupCalls != 4 {
 		t.Fatalf("scoped token reached control plane: status=%d lookup calls=%d", recorder.Code, lookupCalls)
+	}
+}
+
+func TestGatewayReturnsLabelAffinitySchedulingError(t *testing.T) {
+	const message = "no eligible nodes match label affinity"
+	for _, path := range []string{"/sandboxes", "/v2/sandboxes", "/sandboxes-cold"} {
+		t.Run(path, func(t *testing.T) {
+			upstreamCalls := 0
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				upstreamCalls++
+				w.WriteHeader(http.StatusCreated)
+			}))
+			defer upstream.Close()
+			scheduleCalls := 0
+			server := newTestServer(t, stubSchedulerClient{
+				scheduleFunc: func(_ context.Context, req *schedulerv1.ScheduleRequest, _ ...grpc.CallOption) (*schedulerv1.ScheduleResponse, error) {
+					scheduleCalls++
+					metadata := req.GetHint().GetNewSandbox().GetMetadata()
+					if path == "/sandboxes-cold" {
+						metadata = req.GetHint().GetNewColdSandbox().GetMetadata()
+					}
+					if metadata["pool"] != "gpu" {
+						t.Fatalf("scheduling metadata = %v; want pool=gpu", metadata)
+					}
+					return &schedulerv1.ScheduleResponse{Node: &schedulerv1.Node{NodeId: "fallback", Endpoint: upstream.URL}},
+						status.Error(codes.Unavailable, message)
+				},
+			}, time.Second, 1024)
+			response := httptest.NewRecorder()
+			request := httptest.NewRequest(http.MethodPost, path, strings.NewReader(`{"metadata":{"pool":"gpu"}}`))
+			authenticatedTestHandler(server).ServeHTTP(response, request)
+			if response.Code != http.StatusServiceUnavailable || strings.TrimSpace(response.Body.String()) != message {
+				t.Fatalf("response = %d %q; want 503 with affinity error", response.Code, response.Body.String())
+			}
+			if scheduleCalls != 1 || upstreamCalls != 0 {
+				t.Fatalf("schedule calls = %d, upstream calls = %d; want 1, 0", scheduleCalls, upstreamCalls)
+			}
+		})
+	}
+}
+
+func TestGatewayConfiguredScheduleHintBodyLimit(t *testing.T) {
+	const base = `{"metadata":{"pool":"gpu"}}`
+	body := base + strings.Repeat(" ", 65537-len(base))
+	for _, tc := range []struct {
+		name     string
+		limit    int64
+		wantPool string
+	}{
+		{"default", 0, ""},
+		{"increased", 131072, "gpu"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, path := range []string{"/sandboxes", "/v2/sandboxes", "/sandboxes-cold"} {
+				scheduled := false
+				server := newTestServer(t, stubSchedulerClient{
+					scheduleFunc: func(_ context.Context, req *schedulerv1.ScheduleRequest, _ ...grpc.CallOption) (*schedulerv1.ScheduleResponse, error) {
+						scheduled = true
+						metadata := req.GetHint().GetNewSandbox().GetMetadata()
+						if path == "/sandboxes-cold" {
+							metadata = req.GetHint().GetNewColdSandbox().GetMetadata()
+						}
+						if metadata["pool"] != tc.wantPool {
+							t.Fatalf("%s: pool = %q; want %q", path, metadata["pool"], tc.wantPool)
+						}
+						return nil, status.Error(codes.Unavailable, "no nodes available")
+					},
+				}, time.Second, 1024, func(options *ServerOptions) {
+					options.ScheduleHintMaxBodyBytes = tc.limit
+				})
+				response := httptest.NewRecorder()
+				authenticatedTestHandler(server).ServeHTTP(response, httptest.NewRequest(http.MethodPost, path, strings.NewReader(body)))
+				if !scheduled || response.Code != http.StatusServiceUnavailable {
+					t.Fatalf("%s: scheduled = %v, status = %d; want true, 503", path, scheduled, response.Code)
+				}
+			}
+		})
+	}
+}
+
+func TestGatewayOversizedScheduleHintPolicy(t *testing.T) {
+	for _, path := range []string{"/sandboxes", "/v2/sandboxes", "/sandboxes-cold"} {
+		t.Run(path, func(t *testing.T) {
+			for _, tc := range []struct {
+				name          string
+				reject        bool
+				size          int
+				unknownLength bool
+				wantStatus    int
+				wantPool      string
+			}{
+				{"skip", false, 129, false, http.StatusNoContent, ""},
+				{"skip unknown length", false, 129, true, http.StatusNoContent, ""},
+				{"reject", true, 129, false, http.StatusRequestEntityTooLarge, ""},
+				{"reject unknown length", true, 129, true, http.StatusRequestEntityTooLarge, ""},
+				{"at limit", true, 128, false, http.StatusNoContent, "gpu"},
+				{"at limit unknown length", true, 128, true, http.StatusNoContent, "gpu"},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					const base = `{"metadata":{"pool":"gpu"}}`
+					body := base + strings.Repeat(" ", tc.size-len(base))
+					forwarded := make(chan string, 1)
+					upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+						data, err := io.ReadAll(r.Body)
+						if err != nil {
+							t.Error(err)
+						}
+						forwarded <- string(data)
+						w.WriteHeader(http.StatusNoContent)
+					}))
+					defer upstream.Close()
+					scheduled := false
+					server := newTestServer(t, stubSchedulerClient{
+						scheduleFunc: func(_ context.Context, req *schedulerv1.ScheduleRequest, _ ...grpc.CallOption) (*schedulerv1.ScheduleResponse, error) {
+							scheduled = true
+							metadata := req.GetHint().GetNewSandbox().GetMetadata()
+							if path == "/sandboxes-cold" {
+								metadata = req.GetHint().GetNewColdSandbox().GetMetadata()
+							}
+							if metadata["pool"] != tc.wantPool {
+								t.Fatalf("pool = %q; want %q", metadata["pool"], tc.wantPool)
+							}
+							return &schedulerv1.ScheduleResponse{Node: &schedulerv1.Node{NodeId: "node", Endpoint: upstream.URL}}, nil
+						},
+					}, time.Second, 1024, func(options *ServerOptions) {
+						options.ScheduleHintMaxBodyBytes = 128
+						options.ScheduleHintRejectOversized = tc.reject
+					})
+					request := httptest.NewRequest(http.MethodPost, path, strings.NewReader(body))
+					if tc.unknownLength {
+						request.ContentLength = -1
+						request.TransferEncoding = []string{"chunked"}
+					}
+					response := httptest.NewRecorder()
+					authenticatedTestHandler(server).ServeHTTP(response, request)
+					if response.Code != tc.wantStatus {
+						t.Fatalf("status = %d, body = %q; want %d", response.Code, response.Body.String(), tc.wantStatus)
+					}
+					if tc.wantStatus == http.StatusRequestEntityTooLarge {
+						if scheduled || len(forwarded) != 0 || strings.TrimSpace(response.Body.String()) != "request body exceeds scheduling hint size limit" {
+							t.Fatalf("oversized request was scheduled or forwarded, or returned an incorrect error: %s", response.Body.String())
+						}
+					} else if !scheduled || len(forwarded) != 1 || <-forwarded != body {
+						t.Fatal("request was not scheduled and forwarded with its full body")
+					}
+				})
+			}
+		})
+	}
+}
+
+func TestGatewayScheduleHintReadErrorStillReturnsBadRequest(t *testing.T) {
+	server := newTestServer(t, stubSchedulerClient{}, time.Second, 1024, func(options *ServerOptions) {
+		options.ScheduleHintRejectOversized = true
+	})
+	request := httptest.NewRequest(http.MethodPost, "/sandboxes", nil)
+	request.Body = io.NopCloser(iotest.ErrReader(io.ErrUnexpectedEOF))
+	response := httptest.NewRecorder()
+	authenticatedTestHandler(server).ServeHTTP(response, request)
+	if response.Code != http.StatusBadRequest || strings.TrimSpace(response.Body.String()) != "failed to read request body" {
+		t.Fatalf("read error response = %d %q; want 400", response.Code, response.Body.String())
+	}
+}
+
+func TestNewServerRejectsInvalidScheduleHintBodyLimit(t *testing.T) {
+	for _, limit := range []int64{-1, 1<<63 - 1} {
+		_, err := NewServer(zap.NewNop(), stubSchedulerClient{}, ServerOptions{
+			APIKey:                   testAPIKey,
+			ScheduleHintMaxBodyBytes: limit,
+		})
+		if err == nil {
+			t.Fatalf("NewServer accepted invalid schedule hint body limit %d", limit)
+		}
 	}
 }
 
@@ -761,11 +935,11 @@ func TestSandboxIDFromHeadersOnResponse(t *testing.T) {
 }
 
 func TestExtractSandboxIDFromResponse(t *testing.T) {
-	id, ok := extractSandboxIDFromResponse([]byte(`{"sandboxID":"sbx-123"}`))
-	if !ok || id != "sbx-123" {
-		t.Fatalf("expected sandbox id to be extracted, got %q (ok=%v)", id, ok)
+	ids := extractSandboxIDsFromResponse([]byte(`{"sandboxID":"sbx-123"}`))
+	if !equalStrings(ids, []string{"sbx-123"}) {
+		t.Fatalf("expected sandbox id to be extracted, got %#v", ids)
 	}
-	ids := extractSandboxIDsFromResponse([]byte(`{"sandboxes":[{"sandboxID":"sbx-1"},{"sandboxID":"sbx-2"}]}`))
+	ids = extractSandboxIDsFromResponse([]byte(`{"sandboxes":[{"sandboxID":"sbx-1"},{"sandboxID":"sbx-2"}]}`))
 	if !equalStrings(ids, []string{"sbx-1", "sbx-2"}) {
 		t.Fatalf("expected batch sandbox ids, got %#v", ids)
 	}
@@ -1688,20 +1862,22 @@ func TestTemplateBuildStatusFallsBackOnlyForMissingBindings(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			scheduled := false
+			sandboxAgnostic := false
 			server := newTestServer(t, stubSchedulerClient{
 				lookupNodeFunc: func(context.Context, *schedulerv1.LookupNodeRequest, ...grpc.CallOption) (*schedulerv1.LookupNodeResponse, error) {
 					return nil, status.Error(tc.lookupCode, "lookup failed")
 				},
-				scheduleFunc: func(context.Context, *schedulerv1.ScheduleRequest, ...grpc.CallOption) (*schedulerv1.ScheduleResponse, error) {
+				scheduleFunc: func(_ context.Context, req *schedulerv1.ScheduleRequest, _ ...grpc.CallOption) (*schedulerv1.ScheduleResponse, error) {
 					scheduled = true
+					sandboxAgnostic = req.GetSandboxAgnostic()
 					return &schedulerv1.ScheduleResponse{Node: &schedulerv1.Node{NodeId: "repository-node", Endpoint: upstream.URL}}, nil
 				},
 			}, time.Second, 1024)
 			response := httptest.NewRecorder()
 			request := httptest.NewRequest(http.MethodGet, "/templates/template-123/builds/build-123/"+tc.resource, nil)
 			authenticatedTestHandler(server).ServeHTTP(response, request)
-			if response.Code != tc.wantStatus || scheduled != tc.wantSchedule {
-				t.Fatalf("status=%d scheduled=%t, want status=%d scheduled=%t", response.Code, scheduled, tc.wantStatus, tc.wantSchedule)
+			if response.Code != tc.wantStatus || scheduled != tc.wantSchedule || (tc.wantSchedule && !sandboxAgnostic) {
+				t.Fatalf("status=%d scheduled=%t sandboxAgnostic=%t, want status=%d scheduled=%t", response.Code, scheduled, sandboxAgnostic, tc.wantStatus, tc.wantSchedule)
 			}
 		})
 	}
@@ -2120,6 +2296,7 @@ func TestHandleProxyHTTPForwardingAndRecordAssignment(t *testing.T) {
 
 	requests := make(chan upstreamRequestSnapshot, 1)
 	recorded := make(chan *schedulerv1.RecordAssignmentRequest, 1)
+	schedules := 0
 
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		payload, err := io.ReadAll(r.Body)
@@ -2146,7 +2323,12 @@ func TestHandleProxyHTTPForwardingAndRecordAssignment(t *testing.T) {
 	defer upstream.Close()
 
 	server := newTestServer(t, stubSchedulerClient{
+		listNodesFunc: func(context.Context, *schedulerv1.ListNodesRequest, ...grpc.CallOption) (*schedulerv1.ListNodesResponse, error) {
+			t.Error("snapshot launch must not discover metadata nodes")
+			return nil, fmt.Errorf("unexpected ListNodes call")
+		},
 		scheduleFunc: func(_ context.Context, req *schedulerv1.ScheduleRequest, _ ...grpc.CallOption) (*schedulerv1.ScheduleResponse, error) {
+			schedules++
 			if req.GetHint().GetNewSandbox() == nil {
 				return nil, fmt.Errorf("unexpected schedule hint: %v", req.GetHint())
 			}
@@ -2166,7 +2348,7 @@ func TestHandleProxyHTTPForwardingAndRecordAssignment(t *testing.T) {
 	gatewayServer := httptest.NewServer(authenticatedTestHandler(server))
 	defer gatewayServer.Close()
 
-	req, err := http.NewRequest(http.MethodPost, gatewayServer.URL+"/sandboxes", strings.NewReader(`{"template":"base"}`))
+	req, err := http.NewRequest(http.MethodPost, gatewayServer.URL+"/sandboxes", strings.NewReader(`{"templateID":"base"}`))
 	if err != nil {
 		t.Fatalf("build request failed: %v", err)
 	}
@@ -2210,8 +2392,8 @@ func TestHandleProxyHTTPForwardingAndRecordAssignment(t *testing.T) {
 	if upstreamReq.contentType != "application/json" {
 		t.Fatalf("upstream content type = %q, want %q", upstreamReq.contentType, "application/json")
 	}
-	if upstreamReq.body != `{"template":"base"}` {
-		t.Fatalf("upstream body = %q, want %q", upstreamReq.body, `{"template":"base"}`)
+	if upstreamReq.body != `{"templateID":"base"}` {
+		t.Fatalf("upstream body = %q, want %q", upstreamReq.body, `{"templateID":"base"}`)
 	}
 	if upstreamReq.forwardedHost != "gateway.test" {
 		t.Fatalf("X-Forwarded-Host = %q, want %q", upstreamReq.forwardedHost, "gateway.test")
@@ -2227,6 +2409,9 @@ func TestHandleProxyHTTPForwardingAndRecordAssignment(t *testing.T) {
 	}
 
 	recordReq := <-recorded
+	if schedules != 1 {
+		t.Fatalf("Schedule calls = %d, want 1", schedules)
+	}
 	if recordReq.GetSandboxId() != "sbx-created" {
 		t.Fatalf("recorded sandbox id = %q, want %q", recordReq.GetSandboxId(), "sbx-created")
 	}

@@ -5,12 +5,6 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
-use crate::repository::SnapshotFile;
-
-/// File name of the per-snapshot startup memory pack, stored as
-/// `BlobKey::Snapshot(id, SnapshotFile::StartupManifest)`.
-pub const MEMORY_STARTUP_PACK_ARTIFACT: &str = SnapshotFile::StartupManifest.name();
-
 /// File name of the local first-touch trace the recorder emits next to the
 /// snapshot artifacts. The publisher expands it into the v4 startup manifest
 /// (exact-order prefix plus merged ranges); it never leaves the node as-is.
@@ -43,9 +37,11 @@ impl StartupRecording {
         F: std::future::Future<Output = Option<PathBuf>> + Send + 'static,
         T: std::any::Any + Send + Sync + 'static,
     {
+        let recorder_guard = startup_manifest_shutdown().try_register_recorder();
         let task_lease = std::sync::Arc::clone(&lease);
         Self {
             trace: tokio::spawn(async move {
+                let _recorder_guard = recorder_guard?;
                 let _task_lease = task_lease;
                 recorder.await
             }),
@@ -58,15 +54,13 @@ impl StartupRecording {
 
 use std::sync::{Arc, Mutex, OnceLock};
 
-/// Process-global coordination for detached startup-manifest work. Graceful
-/// shutdown first stops NEW continuations from spawning, then drains the
-/// in-flight ones (bounded): their recordings complete and manifests land
-/// when possible. A drain timeout sends an abort notification; tasks still
-/// own their leases until their own recorder and continuation cleanup ends.
+/// Shutdown gives publications a grace period and waits for recorder VMs to stop
+/// before their ublk devices can be shut down.
 struct StartupManifestShutdown {
     state: Mutex<StartupManifestShutdownState>,
     abort: tokio::sync::watch::Sender<bool>,
     in_flight: tokio::sync::watch::Sender<usize>,
+    recorders: tokio::sync::watch::Sender<()>,
 }
 
 #[derive(Default)]
@@ -82,6 +76,7 @@ impl StartupManifestShutdown {
             state: Mutex::new(StartupManifestShutdownState::default()),
             abort: tokio::sync::watch::channel(false).0,
             in_flight: tokio::sync::watch::channel(0).0,
+            recorders: tokio::sync::watch::channel(()).0,
         }
     }
 
@@ -103,6 +98,11 @@ impl StartupManifestShutdown {
         })
     }
 
+    fn try_register_recorder(&self) -> Option<tokio::sync::watch::Receiver<()>> {
+        let state = self.lock();
+        (!state.stop_new).then(|| self.recorders.subscribe())
+    }
+
     async fn drain(&self, timeout: std::time::Duration) {
         let mut receiver = self.in_flight.subscribe();
         self.lock().stop_new = true;
@@ -112,13 +112,12 @@ impl StartupManifestShutdown {
                     break;
                 }
             }
+            self.recorders.closed().await;
         };
         if tokio::time::timeout(timeout, drained).await.is_err() {
-            let mut inner = self.lock();
-            if inner.in_flight != 0 {
-                inner.abort = true;
-                self.abort.send_replace(true);
-            }
+            self.lock().abort = true;
+            self.abort.send_replace(true);
+            self.recorders.closed().await;
         }
     }
 }
@@ -143,10 +142,8 @@ pub async fn startup_manifest_abort_notify() {
     }
 }
 
-/// Request shutdown: stop spawning new startup-manifest continuations, then
-/// wait (bounded by `timeout`) for the in-flight ones to drain so their
-/// manifests still land. A timeout requests cancellation but does not
-/// synchronously revoke resources still owned by those tasks.
+/// Stop admitting recordings and publications. After the grace period expires,
+/// ask recordings to abort and wait for their VM cleanup to finish.
 pub async fn drain_startup_manifest_tasks(timeout: std::time::Duration) {
     startup_manifest_shutdown().drain(timeout).await;
 }
@@ -170,17 +167,7 @@ impl Drop for StartupManifestTaskGuard {
     }
 }
 
-/// Startup pack descriptor persisted in the committed record when — and only
-/// when — the pack was recorded and its repository backend saved the manifest.
-/// It is absent for older snapshots and best-effort recording failures.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct MemoryStartupPackInfo {
-    pub pack_size: u64,
-    pub mem_virtual_size: u64,
-    /// Hex-encoded SHA-256 of the complete encoded startup manifest.
-    /// The field name is retained for committed-record compatibility.
-    pub index_sha256: String,
-}
+pub use agentenv_domain::MemoryStartupPackInfo;
 
 /// Runtime-only startup pack reference handed from a repository resolver to
 /// sandbox start. The source explicitly distinguishes OSS URLs from local
@@ -207,47 +194,18 @@ pub struct ResolvedStartupPack {
 pub fn resolve_startup_pack_ref(
     info: Option<&MemoryStartupPackInfo>,
     consume_enabled: bool,
-    url: impl FnOnce() -> String,
+    source: impl FnOnce() -> ResolvedStartupPackSource,
 ) -> Option<ResolvedStartupPack> {
     if !consume_enabled {
         return None;
     }
     let info = info?;
     Some(ResolvedStartupPack {
-        source: ResolvedStartupPackSource::OssUrl(url()),
+        source: source(),
         pack_size: info.pack_size,
         index_sha256: info.index_sha256.clone(),
         mem_virtual_size: info.mem_virtual_size,
     })
-}
-
-/// Resolve a POSIX repository manifest to an explicit local source.
-pub fn resolve_local_startup_pack_ref(
-    info: Option<&MemoryStartupPackInfo>,
-    consume_enabled: bool,
-    path: PathBuf,
-) -> Option<ResolvedStartupPack> {
-    if !consume_enabled {
-        return None;
-    }
-    let info = info?;
-    Some(ResolvedStartupPack {
-        source: ResolvedStartupPackSource::LocalPath(path),
-        pack_size: info.pack_size,
-        index_sha256: info.index_sha256.clone(),
-        mem_virtual_size: info.mem_virtual_size,
-    })
-}
-
-pub(crate) fn hex_sha256(bytes: &[u8]) -> String {
-    use sha2::{Digest, Sha256};
-    let digest = Sha256::digest(bytes);
-    let mut out = String::with_capacity(64);
-    for byte in digest {
-        use std::fmt::Write;
-        let _ = write!(out, "{byte:02x}");
-    }
-    out
 }
 
 /// Build the shared manifest artifact; backends own its persistence/attachment.
@@ -272,7 +230,7 @@ pub(crate) async fn build_startup_manifest(
         let info = MemoryStartupPackInfo {
             pack_size: bytes.len() as u64,
             mem_virtual_size,
-            index_sha256: hex_sha256(&bytes),
+            index_sha256: crate::digest::sha256_hex(&bytes),
         };
         Ok((info, bytes))
     })
@@ -324,7 +282,7 @@ mod tests {
         let manifest = overlaybd::startup_manifest::decode_manifest(&bytes)?;
         assert_eq!(info.mem_virtual_size, 16384);
         assert_eq!(info.pack_size, bytes.len() as u64);
-        assert_eq!(info.index_sha256, hex_sha256(&bytes));
+        assert_eq!(info.index_sha256, crate::digest::sha256_hex(&bytes));
         assert_eq!(manifest.mem_virtual_size, 16384);
         assert_eq!(manifest.ranges, vec![(0, 12288)]);
         assert!(manifest.prefix_pages.is_empty());
@@ -369,6 +327,23 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn shutdown_waits_for_recorder_cleanup_without_a_publication() {
+        let coordinator = StartupManifestShutdown::new();
+        let recorder = coordinator.try_register_recorder().expect("admit recorder");
+        let mut abort = coordinator.abort.subscribe();
+        let drain = coordinator.drain(std::time::Duration::ZERO);
+        tokio::pin!(drain);
+        tokio::select! {
+            _ = &mut drain => panic!("shutdown finished before recorder cleanup"),
+            result = abort.wait_for(|requested| *requested) => { result.expect("abort requested"); }
+        }
+        assert!(coordinator.try_register_recorder().is_none());
+        assert!(futures::poll!(&mut drain).is_pending());
+        drop(recorder);
+        drain.await;
+    }
+
+    #[tokio::test]
     async fn drain_observes_last_guard_release_without_lost_notification() {
         let coordinator = Arc::new(StartupManifestShutdown::new());
         let guard = coordinator.try_register().expect("admitted");
@@ -390,24 +365,24 @@ mod tests {
     fn committed_snapshot_without_memory_startup_deserializes() {
         // A record written before the field existed (mock() skips it) must
         // still parse, with the field defaulting to None.
-        let json = serde_json::to_value(crate::snapshot::CommittedSnapshot::mock())
+        let json = serde_json::to_value(crate::snapshot::SnapshotManifest::mock())
             .expect("serialize mock");
         assert!(json.get("memory_startup").is_none());
-        let committed: crate::snapshot::CommittedSnapshot =
+        let committed: crate::snapshot::SnapshotManifest =
             serde_json::from_value(json).expect("old record must parse");
         assert!(committed.memory_startup.is_none());
     }
 
     #[test]
     fn committed_snapshot_with_memory_startup_roundtrips() {
-        let mut committed = crate::snapshot::CommittedSnapshot::mock();
+        let mut committed = crate::snapshot::SnapshotManifest::mock();
         committed.memory_startup = Some(MemoryStartupPackInfo {
             pack_size: 1024,
             mem_virtual_size: 1 << 30,
             index_sha256: "ab".repeat(32),
         });
         let json = serde_json::to_value(&committed).expect("serialize");
-        let back: crate::snapshot::CommittedSnapshot = serde_json::from_value(json).expect("parse");
+        let back: crate::snapshot::SnapshotManifest = serde_json::from_value(json).expect("parse");
         assert_eq!(back.memory_startup, committed.memory_startup);
     }
 
@@ -419,53 +394,38 @@ mod tests {
             index_sha256: "ab".repeat(32),
         };
         // Consumption disabled → no reference.
-        assert!(crate::snapshot::startup_pack::resolve_startup_pack_ref(
-            Some(&info),
-            false,
-            || "s3://b/k".to_string()
-        )
+        assert!(resolve_startup_pack_ref(Some(&info), false, || {
+            ResolvedStartupPackSource::OssUrl("s3://b/k".to_string())
+        })
         .is_none());
         // No descriptor → no reference.
-        assert!(
-            crate::snapshot::startup_pack::resolve_startup_pack_ref(None, true, || "s3://b/k"
-                .to_string())
-            .is_none()
-        );
+        assert!(resolve_startup_pack_ref(None, true, || {
+            ResolvedStartupPackSource::OssUrl("s3://b/k".to_string())
+        })
+        .is_none());
         // Any descriptor with consumption enabled resolves; the daemon
         // rejects non-manifest objects by magic instead.
-        let resolved =
-            crate::snapshot::startup_pack::resolve_startup_pack_ref(Some(&info), true, || {
-                "s3://bucket/aenv-bk/artifacts/id/memory-startup.pack".to_string()
-            })
-            .expect("a descriptor with consumption enabled must resolve");
+        let resolved = resolve_startup_pack_ref(Some(&info), true, || {
+            ResolvedStartupPackSource::OssUrl(
+                "s3://bucket/aenv-bk/artifacts/id/memory-startup.pack".to_string(),
+            )
+        })
+        .expect("a descriptor with consumption enabled must resolve");
         assert_eq!(resolved.pack_size, 4096);
         assert_eq!(resolved.mem_virtual_size, 1 << 30);
         assert_eq!(resolved.index_sha256, "ab".repeat(32));
         assert!(
             matches!(resolved.source, ResolvedStartupPackSource::OssUrl(ref url) if url.ends_with("memory-startup.pack"))
         );
-    }
 
-    #[test]
-    fn resolve_local_startup_pack_gates_consumption_and_marks_local_source() {
-        let info = MemoryStartupPackInfo {
-            pack_size: 4096,
-            mem_virtual_size: 1 << 30,
-            index_sha256: "ab".repeat(32),
-        };
-        assert!(
-            resolve_local_startup_pack_ref(Some(&info), false, PathBuf::from("/repo/pack"))
-                .is_none()
-        );
-        assert!(resolve_local_startup_pack_ref(None, true, PathBuf::from("/repo/pack")).is_none());
-        let resolved = resolve_local_startup_pack_ref(
-            Some(&info),
-            true,
-            PathBuf::from("/repo/artifacts/id/memory-startup.pack"),
-        )
+        let local = resolve_startup_pack_ref(Some(&info), true, || {
+            ResolvedStartupPackSource::LocalPath(PathBuf::from(
+                "/repo/artifacts/id/memory-startup.pack",
+            ))
+        })
         .expect("local descriptor must resolve when consumption is enabled");
         assert!(matches!(
-            resolved.source,
+            local.source,
             ResolvedStartupPackSource::LocalPath(ref path)
                 if path.ends_with("memory-startup.pack")
         ));

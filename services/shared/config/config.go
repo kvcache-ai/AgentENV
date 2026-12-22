@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"net"
 	"net/netip"
 	"net/url"
@@ -12,9 +13,14 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"k8s.io/apimachinery/pkg/util/validation"
 )
 
 const defaultSchedulerArtifactStoreCapacity = 1_000_000
+
+// DefaultGatewayScheduleHintMaxBodyBytes bounds request buffering for scheduling hints.
+const DefaultGatewayScheduleHintMaxBodyBytes = 64 * 1024
 
 // Connection limits for the Go HTTP listeners. There is deliberately no read
 // or write timeout: proxied SSE, WebSocket and streaming responses may last
@@ -30,8 +36,9 @@ const (
 )
 
 type Node struct {
-	ID       string `json:"id"`
-	Endpoint string `json:"endpoint"`
+	ID       string            `json:"id"`
+	Endpoint string            `json:"endpoint"`
+	Labels   map[string]string `json:"labels,omitempty"`
 }
 
 type SchedulerDiscoveryKubernetesConfig struct {
@@ -41,6 +48,7 @@ type SchedulerDiscoveryKubernetesConfig struct {
 	Scheme                string `json:"scheme"`
 	IgnorePodSelector     string `json:"ignore_pod_selector"`
 	NoSchedulePodSelector string `json:"no_schedule_pod_selector"`
+	AffinityLabelSource   string `json:"affinity_label_source,omitempty"`
 }
 
 type SchedulerDiscoveryConfig struct {
@@ -98,7 +106,7 @@ type SchedulerConfig struct {
 	BindingTTL        time.Duration `json:"binding_ttl"`
 	RedisAddr         string        `json:"redis_addr"`
 	// NodeAdminAPIKey authenticates the scheduler against each node's admin
-	// API (X-Admin-Token header, OpenAPI AdminApiKeyAuth) for
+	// API (X-API-Key header, OpenAPI ApiKeyAuth) for
 	// sync-node-snapshots pulls (#259). It is a credential: prefer the
 	// SCHEDULER_NODE_ADMIN_API_KEY env (mounted from the agentenv-auth
 	// Secret) over this JSON field. Optional; without it, pulls fail auth
@@ -107,6 +115,8 @@ type SchedulerConfig struct {
 	ArtifactStoreCapacity   int                           `json:"artifact_store_capacity"`
 	ArtifactLookupNodeLimit int                           `json:"artifact_lookup_node_limit"`
 	Nodes                   []Node                        `json:"nodes"`
+	AffinityLabelKeys       []string                      `json:"affinity_label_keys,omitempty"`
+	AffinityStrict          bool                          `json:"affinity_strict,omitempty"`
 	Discovery               SchedulerDiscoveryConfig      `json:"discovery"`
 	NodeResourceLimit       *NodeResourceLimit            `json:"node_resource_limit"`
 	LeaderElection          SchedulerLeaderElectionConfig `json:"leader_election"`
@@ -140,6 +150,8 @@ func (s *SchedulerConfig) UnmarshalJSON(data []byte) error {
 		ArtifactStoreCapacity   *int                      `json:"artifact_store_capacity"`
 		ArtifactLookupNodeLimit *int                      `json:"artifact_lookup_node_limit"`
 		Nodes                   *[]Node                   `json:"nodes"`
+		AffinityLabelKeys       *[]string                 `json:"affinity_label_keys"`
+		AffinityStrict          *bool                     `json:"affinity_strict"`
 		Discovery               *SchedulerDiscoveryConfig `json:"discovery"`
 		NodeResourceLimit       *NodeResourceLimit        `json:"node_resource_limit"`
 		LeaderElection          *leaderElectionWire       `json:"leader_election"`
@@ -161,6 +173,12 @@ func (s *SchedulerConfig) UnmarshalJSON(data []byte) error {
 	}
 	if parsed.Nodes != nil {
 		s.Nodes = *parsed.Nodes
+	}
+	if parsed.AffinityLabelKeys != nil {
+		s.AffinityLabelKeys = *parsed.AffinityLabelKeys
+	}
+	if parsed.AffinityStrict != nil {
+		s.AffinityStrict = *parsed.AffinityStrict
 	}
 	if parsed.Discovery != nil {
 		s.Discovery = *parsed.Discovery
@@ -295,19 +313,21 @@ func (t GatewayTLSConfig) MarshalJSON() ([]byte, error) {
 }
 
 type GatewayConfig struct {
-	HTTPSListenAddr        string           `json:"https_listen_addr"`
-	TLS                    GatewayTLSConfig `json:"tls"`
-	HTTPListenAddr         string           `json:"http_listen_addr"`
-	MetricsListenAddr      string           `json:"metrics_listen_addr"`
-	SchedulerAddr          string           `json:"scheduler_addr"`
-	QueryOnlySchedulerAddr string           `json:"query_only_scheduler_addr"`
-	RequestTimeout         time.Duration    `json:"request_timeout"`
-	BindingCacheTTL        time.Duration    `json:"binding_cache_ttl"`
-	ReadHeaderTimeout      time.Duration    `json:"read_header_timeout"`
-	IdleTimeout            time.Duration    `json:"idle_timeout"`
-	ClusterListNodeTimeout time.Duration    `json:"cluster_list_node_timeout"`
-	ForwardResponseSize    int64            `json:"forward_response_size"`
-	SandboxProxyDomains    []string         `json:"sandbox_proxy_domains"`
+	HTTPSListenAddr             string           `json:"https_listen_addr"`
+	TLS                         GatewayTLSConfig `json:"tls"`
+	HTTPListenAddr              string           `json:"http_listen_addr"`
+	MetricsListenAddr           string           `json:"metrics_listen_addr"`
+	SchedulerAddr               string           `json:"scheduler_addr"`
+	QueryOnlySchedulerAddr      string           `json:"query_only_scheduler_addr"`
+	RequestTimeout              time.Duration    `json:"request_timeout"`
+	BindingCacheTTL             time.Duration    `json:"binding_cache_ttl"`
+	ReadHeaderTimeout           time.Duration    `json:"read_header_timeout"`
+	IdleTimeout                 time.Duration    `json:"idle_timeout"`
+	ClusterListNodeTimeout      time.Duration    `json:"cluster_list_node_timeout"`
+	ForwardResponseSize         int64            `json:"forward_response_size"`
+	ScheduleHintMaxBodyBytes    int64            `json:"schedule_hint_max_body_bytes"`
+	ScheduleHintRejectOversized bool             `json:"schedule_hint_reject_oversized"`
+	SandboxProxyDomains         []string         `json:"sandbox_proxy_domains"`
 	// DebugMode enables debug-only behaviors in the gateway such as exposing
 	// the backend node id on proxied responses. It is off by default.
 	DebugMode bool `json:"debug_mode"`
@@ -315,20 +335,22 @@ type GatewayConfig struct {
 
 func (g *GatewayConfig) UnmarshalJSON(data []byte) error {
 	type wire struct {
-		HTTPSListenAddr        *string           `json:"https_listen_addr"`
-		TLS                    *GatewayTLSConfig `json:"tls"`
-		HTTPListenAddr         *string           `json:"http_listen_addr"`
-		MetricsListenAddr      *string           `json:"metrics_listen_addr"`
-		SchedulerAddr          *string           `json:"scheduler_addr"`
-		QueryOnlySchedulerAddr *string           `json:"query_only_scheduler_addr"`
-		RequestTimeout         json.RawMessage   `json:"request_timeout"`
-		BindingCacheTTL        json.RawMessage   `json:"binding_cache_ttl"`
-		ReadHeaderTimeout      json.RawMessage   `json:"read_header_timeout"`
-		IdleTimeout            json.RawMessage   `json:"idle_timeout"`
-		ClusterListNodeTimeout json.RawMessage   `json:"cluster_list_node_timeout"`
-		ForwardResponseSize    *int64            `json:"forward_response_size"`
-		SandboxProxyDomains    *[]string         `json:"sandbox_proxy_domains"`
-		DebugMode              *bool             `json:"debug_mode"`
+		HTTPSListenAddr             *string           `json:"https_listen_addr"`
+		TLS                         *GatewayTLSConfig `json:"tls"`
+		HTTPListenAddr              *string           `json:"http_listen_addr"`
+		MetricsListenAddr           *string           `json:"metrics_listen_addr"`
+		SchedulerAddr               *string           `json:"scheduler_addr"`
+		QueryOnlySchedulerAddr      *string           `json:"query_only_scheduler_addr"`
+		RequestTimeout              json.RawMessage   `json:"request_timeout"`
+		BindingCacheTTL             json.RawMessage   `json:"binding_cache_ttl"`
+		ReadHeaderTimeout           json.RawMessage   `json:"read_header_timeout"`
+		IdleTimeout                 json.RawMessage   `json:"idle_timeout"`
+		ClusterListNodeTimeout      json.RawMessage   `json:"cluster_list_node_timeout"`
+		ForwardResponseSize         *int64            `json:"forward_response_size"`
+		ScheduleHintMaxBodyBytes    *int64            `json:"schedule_hint_max_body_bytes"`
+		ScheduleHintRejectOversized *bool             `json:"schedule_hint_reject_oversized"`
+		SandboxProxyDomains         *[]string         `json:"sandbox_proxy_domains"`
+		DebugMode                   *bool             `json:"debug_mode"`
 	}
 
 	parsed := wire{}
@@ -356,6 +378,12 @@ func (g *GatewayConfig) UnmarshalJSON(data []byte) error {
 	}
 	if parsed.ForwardResponseSize != nil {
 		g.ForwardResponseSize = *parsed.ForwardResponseSize
+	}
+	if parsed.ScheduleHintMaxBodyBytes != nil {
+		g.ScheduleHintMaxBodyBytes = *parsed.ScheduleHintMaxBodyBytes
+	}
+	if parsed.ScheduleHintRejectOversized != nil {
+		g.ScheduleHintRejectOversized = *parsed.ScheduleHintRejectOversized
 	}
 	if parsed.SandboxProxyDomains != nil {
 		g.SandboxProxyDomains = *parsed.SandboxProxyDomains
@@ -489,22 +517,24 @@ func defaultConfig(service string) Config {
 			Discovery: SchedulerDiscoveryConfig{
 				Mode: "static",
 				Kubernetes: SchedulerDiscoveryKubernetesConfig{
-					Scheme: "http",
+					Scheme:              "http",
+					AffinityLabelSource: "pod",
 				},
 			},
 		},
 		Gateway: GatewayConfig{
-			HTTPSListenAddr:        ":8080",
-			TLS:                    GatewayTLSConfig{Mode: "off"},
-			HTTPListenAddr:         ":8080",
-			MetricsListenAddr:      ":9102",
-			SchedulerAddr:          "127.0.0.1:9090",
-			RequestTimeout:         30 * time.Second,
-			ReadHeaderTimeout:      DefaultHTTPReadHeaderTimeout,
-			IdleTimeout:            DefaultHTTPIdleTimeout,
-			ClusterListNodeTimeout: DefaultGatewayClusterListNodeTimeout,
-			ForwardResponseSize:    4 << 20,
-			SandboxProxyDomains:    []string{},
+			HTTPSListenAddr:          ":8080",
+			TLS:                      GatewayTLSConfig{Mode: "off"},
+			HTTPListenAddr:           ":8080",
+			MetricsListenAddr:        ":9102",
+			SchedulerAddr:            "127.0.0.1:9090",
+			RequestTimeout:           30 * time.Second,
+			ReadHeaderTimeout:        DefaultHTTPReadHeaderTimeout,
+			IdleTimeout:              DefaultHTTPIdleTimeout,
+			ClusterListNodeTimeout:   DefaultGatewayClusterListNodeTimeout,
+			ForwardResponseSize:      4 << 20,
+			ScheduleHintMaxBodyBytes: DefaultGatewayScheduleHintMaxBodyBytes,
+			SandboxProxyDomains:      []string{},
 		},
 	}
 }
@@ -644,6 +674,9 @@ func (c *Config) applyDefaults() {
 	if strings.TrimSpace(c.Scheduler.Discovery.Kubernetes.Scheme) == "" {
 		c.Scheduler.Discovery.Kubernetes.Scheme = "http"
 	}
+	if c.Scheduler.Discovery.Kubernetes.AffinityLabelSource == "" {
+		c.Scheduler.Discovery.Kubernetes.AffinityLabelSource = "pod"
+	}
 	if strings.TrimSpace(c.Gateway.MetricsListenAddr) == "" {
 		c.Gateway.MetricsListenAddr = ":9102"
 	}
@@ -714,6 +747,11 @@ func (c Config) validate(schedulerQueryOnly bool) error {
 		if c.Scheduler.ArtifactStoreCapacity <= 0 {
 			return errors.New("scheduler.artifact_store_capacity must be greater than zero")
 		}
+		for _, key := range c.Scheduler.AffinityLabelKeys {
+			if problems := validation.IsQualifiedName(key); len(problems) != 0 {
+				return fmt.Errorf("scheduler.affinity_label_keys contains invalid label key %q: %s", key, strings.Join(problems, ", "))
+			}
+		}
 		switch strings.ToLower(strings.TrimSpace(c.Scheduler.Discovery.Mode)) {
 		case "static":
 			if len(c.Scheduler.Nodes) == 0 {
@@ -737,6 +775,9 @@ func (c Config) validate(schedulerQueryOnly bool) error {
 			}
 			if strings.TrimSpace(kube.Scheme) == "" {
 				return errors.New("scheduler.discovery.kubernetes.scheme is required")
+			}
+			if kube.AffinityLabelSource != "pod" && kube.AffinityLabelSource != "node" {
+				return errors.New("scheduler.discovery.kubernetes.affinity_label_source must be one of pod, node")
 			}
 		default:
 			return errors.New("scheduler.discovery.mode must be one of static, kubernetes")
@@ -780,6 +821,9 @@ func (c Config) validate(schedulerQueryOnly bool) error {
 		}
 		if c.Gateway.RequestTimeout <= 0 {
 			return errors.New("gateway.request_timeout must be greater than zero")
+		}
+		if c.Gateway.ScheduleHintMaxBodyBytes <= 0 || c.Gateway.ScheduleHintMaxBodyBytes == math.MaxInt64 {
+			return errors.New("gateway.schedule_hint_max_body_bytes must be greater than zero and less than 9223372036854775807")
 		}
 		// Zero disables the limit in net/http, so it is rejected rather than
 		// silently reopening slow-client connection exhaustion.

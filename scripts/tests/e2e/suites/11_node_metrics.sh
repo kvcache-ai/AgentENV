@@ -199,8 +199,11 @@ baseline_nodes_json="${HTTP_BODY}"
 node_count="$(echo "${baseline_nodes_json}" | jq 'length')"
 assert_eq "${node_count}" "${expected_nodes}" "admin /nodes exposes expected node count"
 
-while IFS=$'\t' read -r node_id sandbox_count allocated_cpu allocated_memory create_successes; do
+while IFS=$'\t' read -r node_id sandbox_count allocated_cpu allocated_memory create_successes commit; do
   [[ -n "${node_id}" ]] || continue
+  if [[ -n "${E2E_EXPECTED_GIT_COMMIT:-}" ]]; then
+    assert_eq "${commit}" "${E2E_EXPECTED_GIT_COMMIT}" "admin /nodes exposes the build commit for ${node_id}"
+  fi
   BASELINE_SANDBOX_COUNT["${node_id}"]="${sandbox_count}"
   BASELINE_ALLOCATED_CPU["${node_id}"]="${allocated_cpu}"
   BASELINE_ALLOCATED_MEMORY["${node_id}"]="${allocated_memory}"
@@ -214,7 +217,8 @@ done < <(echo "${baseline_nodes_json}" | jq -r '.[] | [
   (.sandboxCount | tostring),
   (.metrics.allocatedCPU | tostring),
   (.metrics.allocatedMemoryBytes | tostring),
-  (.createSuccesses | tostring)
+  (.createSuccesses | tostring),
+  (.commit // "")
 ] | @tsv')
 
 if e2e_mode_is_clustered; then
