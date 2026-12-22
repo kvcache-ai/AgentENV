@@ -801,12 +801,30 @@ func TestUpstreamTargetPath(t *testing.T) {
 			name:        "header route root path",
 			routeSource: routeSourceHeader,
 			path:        "/",
-			want:        "/proxy/",
+			want:        "/proxy",
+		},
+		{
+			name:        "host route root path",
+			routeSource: routeSourceHost,
+			path:        "/",
+			want:        "/proxy",
 		},
 		{
 			name:        "header route explicit proxy root",
 			routeSource: routeSourceHeader,
 			path:        "/proxy",
+			want:        "/proxy",
+		},
+		{
+			name:        "header route explicit proxy trailing slash",
+			routeSource: routeSourceHeader,
+			path:        "/proxy/",
+			want:        "/proxy",
+		},
+		{
+			name:        "host route explicit proxy trailing slash",
+			routeSource: routeSourceHost,
+			path:        "/proxy/",
 			want:        "/proxy",
 		},
 		{
@@ -880,6 +898,27 @@ func TestUpstreamTargetEscapedPath(t *testing.T) {
 			decodedPath: "/proxy/a/b",
 			path:        "/proxy/a%2Fb",
 			want:        "/proxy/a%2Fb",
+		},
+		{
+			name:        "header route root path drops trailing slash",
+			routeSource: routeSourceHeader,
+			decodedPath: "/",
+			path:        "/",
+			want:        "/proxy",
+		},
+		{
+			name:        "header route explicit proxy trailing slash",
+			routeSource: routeSourceHeader,
+			decodedPath: "/proxy/",
+			path:        "/proxy/",
+			want:        "/proxy",
+		},
+		{
+			name:        "host route explicit proxy trailing slash",
+			routeSource: routeSourceHost,
+			decodedPath: "/proxy/",
+			path:        "/proxy/",
+			want:        "/proxy",
 		},
 		{
 			name:        "header route explicit proxy with encoded slash keeps escaped path",
@@ -2079,6 +2118,87 @@ func TestExplicitProxyPrefixWithHostRoutingForwardsSinglePrefix(t *testing.T) {
 	}
 	if upstreamReq.forwardedURI != "/proxy/readyz?x=1" {
 		t.Fatalf("X-Forwarded-URI = %q, want %q", upstreamReq.forwardedURI, "/proxy/readyz?x=1")
+	}
+}
+
+func TestDataPlaneRootPathsForwardExactProxyRoute(t *testing.T) {
+	const sandboxID = "018ff4b7-8c0d-7f7c-9a99-123456789abc"
+
+	type upstreamRequestSnapshot struct {
+		path         string
+		query        string
+		forwardedURI string
+	}
+
+	upstreamRequests := make(chan upstreamRequestSnapshot, 6)
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		upstreamRequests <- upstreamRequestSnapshot{
+			path:         r.URL.EscapedPath(),
+			query:        r.URL.RawQuery,
+			forwardedURI: r.Header.Get("X-Forwarded-URI"),
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer upstream.Close()
+
+	server := newTestServer(t, stubSchedulerClient{
+		lookupNodeFunc: func(_ context.Context, req *schedulerv1.LookupNodeRequest, _ ...grpc.CallOption) (*schedulerv1.LookupNodeResponse, error) {
+			if req.GetSandboxId() != sandboxID {
+				return nil, fmt.Errorf("unexpected sandbox id lookup: %q", req.GetSandboxId())
+			}
+			return &schedulerv1.LookupNodeResponse{
+				Node: &schedulerv1.Node{
+					NodeId:   "node-1",
+					Endpoint: upstream.URL,
+				},
+			}, nil
+		},
+	}, time.Second, 1024, withSandboxProxyDomains("sandbox-proxy.example.invalid"))
+
+	gatewayServer := httptest.NewServer(authenticatedTestHandler(server))
+	defer gatewayServer.Close()
+
+	for _, path := range []string{"/", "/proxy", "/proxy/"} {
+		for _, hostRouted := range []bool{false, true} {
+			name := "header"
+			if hostRouted {
+				name = "host"
+			}
+			t.Run(name+path, func(t *testing.T) {
+				req, err := http.NewRequest(http.MethodGet, gatewayServer.URL+path+"?x=1", nil)
+				if err != nil {
+					t.Fatalf("build proxy request failed: %v", err)
+				}
+				if hostRouted {
+					req.Host = "40988-" + sandboxID + ".sandbox-proxy.example.invalid"
+				} else {
+					req.Header.Set(headerSandboxID, sandboxID)
+					req.Header.Set(headerTargetPort, "49983")
+				}
+
+				resp, err := http.DefaultClient.Do(req)
+				if err != nil {
+					t.Fatalf("proxy request failed: %v", err)
+				}
+				defer resp.Body.Close()
+
+				if resp.StatusCode != http.StatusNoContent {
+					t.Fatalf("proxy status = %d, want %d", resp.StatusCode, http.StatusNoContent)
+				}
+
+				upstreamReq := <-upstreamRequests
+				if upstreamReq.path != "/proxy" {
+					t.Fatalf("upstream path = %q, want %q", upstreamReq.path, "/proxy")
+				}
+				if upstreamReq.query != "x=1" {
+					t.Fatalf("upstream query = %q, want %q", upstreamReq.query, "x=1")
+				}
+				wantForwardedURI := path + "?x=1"
+				if upstreamReq.forwardedURI != wantForwardedURI {
+					t.Fatalf("X-Forwarded-URI = %q, want %q", upstreamReq.forwardedURI, wantForwardedURI)
+				}
+			})
+		}
 	}
 }
 
