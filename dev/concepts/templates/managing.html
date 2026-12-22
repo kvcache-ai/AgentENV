@@ -36,7 +36,7 @@
             const path_to_root = "../../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../../searchindex-b8d35fba.js";
+            window.path_to_searchindex_js = "../../searchindex-a34a6af1.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../../toc-70b4035f.js"></script>
@@ -191,6 +191,14 @@ aenv template list --output json
 size, and last-updated timestamp. <code>--output</code> accepts <code>table</code> or <code>json</code>. It
 defaults to <code>table</code> in an interactive terminal and <code>json</code> when output is piped
 or redirected.</p>
+<p>If you lose the output of a detached build, find its ID in the list and run
+<code>aenv template watch &lt;template-id&gt;</code>. The list includes waiting, building,
+and failed template attempts while the server retains them. Image-only builds
+are excluded.</p>
+<p>After a failure, correct the input and rerun the build with the same name.
+Each attempt has its own ID, so you can still inspect the earlier error.
+The name resolves to a runnable template only after publication, when the
+successful attempt appears as <code>ready</code>.</p>
 <h2 id="list-template-builds"><a class="header" href="#list-template-builds">List template builds</a></h2>
 <p>List the complete build history for one template:</p>
 <pre><code class="language-bash">curl -H 'X-API-Key: test-key' \
