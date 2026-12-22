@@ -21,25 +21,27 @@ Go implementation of a distributed Gateway and pluggable Scheduler for AgentENV.
 
 ## Header compatibility
 
-Gateway treats these headers as sandbox-routing markers:
-
-- x-agentenv-sandbox-id
-- e2b-sandbox-id
-
-If one of them exists, gateway resolves node from scheduler binding and forwards request there.
+Header routing requires both a sandbox ID (`x-agentenv-sandbox-id` or
+`e2b-sandbox-id`) and a target port (`x-agentenv-target-port` or
+`e2b-sandbox-port`). An incomplete proxy request returns HTTP 400.
 
 When `gateway.sandbox_proxy_domains` is configured, gateway also accepts host-based sandbox
 data-plane URLs in the form `{port}-{sandboxID}.{proxy_domain}`. The host-derived
 sandbox ID and port take precedence over conflicting routing headers; the gateway logs
-that conflict at debug level and forwards the request to the backend node's `/proxy`
-endpoint. Host-based routing requires the sandbox ID to be RFC 952/1123 DNS-label compatible
+that conflict at debug level and forwards the original host and path to the backend
+node. Configure the same proxy domains in `gateway.sandbox_proxy_domains` and
+the runtime's `[sandbox_proxy].domains` so both recognize the host. On a sandbox
+host, `/proxy/files` reaches the application as `/proxy/files`. With header routing
+on the base API host, it reaches the application as `/files`.
+
+Host-based routing requires the sandbox ID to be RFC 952/1123 DNS-label compatible
 (`[a-z0-9]([a-z0-9-]*[a-z0-9])?`), and the full `{port}-{sandboxID}` label must fit
 within the 63-character DNS label limit.
 
-Sandbox data-plane routing is host- or header-based. Path-derived sandbox IDs are
-only used for sandbox control-plane APIs such as `/sandboxes/{id}/pause`; clients
-that proxy sandbox traffic through the gateway must use a sandbox proxy host or a
-sandbox routing header.
+On the base API host, matched control-plane routes still require an API key
+even when sandbox routing headers are present. To reach an application path
+that overlaps a control-plane API, use a sandbox host or prefix the path
+with `/proxy` when using routing headers.
 
 HTTP CONNECT data-plane requests are supported as raw TCP tunnels into the sandbox.
 The CONNECT authority's host (`CONNECT host:port`) is the routing source for these
