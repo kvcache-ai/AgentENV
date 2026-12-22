@@ -952,7 +952,7 @@ func TestExtractSandboxIDFromResponse(t *testing.T) {
 	}
 }
 
-func TestUpstreamTargetPath(t *testing.T) {
+func TestUpstreamTargetPaths(t *testing.T) {
 	tests := []struct {
 		name        string
 		routeSource routeSource
@@ -989,39 +989,20 @@ func TestUpstreamTargetPath(t *testing.T) {
 			path:        "/sandboxes",
 			want:        "/sandboxes",
 		},
-	}
-
-	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
-			got := upstreamTargetPath(tc.routeSource, tc.path)
-			if got != tc.want {
-				t.Fatalf("upstreamTargetPath(%q, %q) = %q, want %q", string(tc.routeSource), tc.path, got, tc.want)
-			}
-		})
-	}
-}
-
-func TestUpstreamTargetEscapedPath(t *testing.T) {
-	tests := []struct {
-		name        string
-		routeSource routeSource
-		path        string
-		want        string
-	}{
 		{
-			name:        "header route prefixes /proxy",
+			name:        "header route preserves escaping",
 			routeSource: routeSourceHeader,
 			path:        "/sandboxes/a%2Fb/%2525",
 			want:        "/proxy/sandboxes/a%2Fb/%2525",
 		},
 		{
-			name:        "host route prefixes /proxy",
+			name:        "host route preserves escaping",
 			routeSource: routeSourceHost,
 			path:        "/api/foo%2Fbar",
 			want:        "/proxy/api/foo%2Fbar",
 		},
 		{
-			name:        "path route unchanged",
+			name:        "path route preserves escaping",
 			routeSource: routeSourcePath,
 			path:        "/sandboxes/a%2Fb/%2525",
 			want:        "/sandboxes/a%2Fb/%2525",
@@ -1030,9 +1011,11 @@ func TestUpstreamTargetEscapedPath(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			got := upstreamTargetEscapedPath(tc.routeSource, tc.path)
-			if got != tc.want {
-				t.Fatalf("upstreamTargetEscapedPath(%q, %q) = %q, want %q", string(tc.routeSource), tc.path, got, tc.want)
+			req := httptest.NewRequest(http.MethodGet, tc.path, nil)
+			want := httptest.NewRequest(http.MethodGet, tc.want, nil)
+			path, escaped := upstreamTargetPaths(tc.routeSource, req.URL.Path, req.URL.EscapedPath())
+			if path != want.URL.Path || escaped != tc.want {
+				t.Fatalf("upstream paths = (%q, %q), want (%q, %q)", path, escaped, want.URL.Path, tc.want)
 			}
 		})
 	}
@@ -2158,6 +2141,61 @@ func TestHealthAndMetricsEndpointsWithHostRoutingProxyToSandbox(t *testing.T) {
 				t.Fatalf("target port header = %q, want 40988", upstreamReq.targetPort)
 			}
 		})
+	}
+}
+
+func TestGatewayProxyPaths(t *testing.T) {
+	const sandboxID = "018ff4b7-8c0d-7f7c-9a99-123456789abc"
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Node-URI", r.RequestURI)
+		w.Header().Set("X-Node-Port", r.Header.Get(headerTargetPort))
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer upstream.Close()
+
+	server := newTestServer(t, stubSchedulerClient{
+		lookupNodeFunc: func(_ context.Context, req *schedulerv1.LookupNodeRequest, _ ...grpc.CallOption) (*schedulerv1.LookupNodeResponse, error) {
+			if req.GetSandboxId() != sandboxID {
+				return nil, fmt.Errorf("unexpected sandbox id lookup: %q", req.GetSandboxId())
+			}
+			return &schedulerv1.LookupNodeResponse{
+				Node: &schedulerv1.Node{NodeId: "node-1", Endpoint: upstream.URL},
+			}, nil
+		},
+	}, time.Second, 1024, withSandboxProxyDomains("sandbox.example"))
+	handler := server.Handler()
+
+	for _, route := range []routeSource{routeSourceHeader, routeSourceHost} {
+		for _, tc := range []struct{ uri, want string }{
+			{"/", "/proxy/"},
+			{"/proxy", "/proxy"},
+			{"/proxy/", "/proxy/"},
+			{"/proxy/v0/files/a%2Fb?x=1", "/proxy/v0/files/a%2Fb?x=1"},
+			{"/proxy%2Ffoo", "/proxy%2Ffoo"},
+			{"/proxy//api", "/proxy//api"},
+			{"/proxyish", "/proxy/proxyish"},
+		} {
+			t.Run(string(route)+tc.uri, func(t *testing.T) {
+				req := httptest.NewRequest(http.MethodGet, tc.uri, nil)
+				if route == routeSourceHost {
+					req.Host = "8080-" + sandboxID + ".sandbox.example"
+				} else {
+					req.Header.Set(headerSandboxID, sandboxID)
+					req.Header.Set(headerTargetPort, "8080")
+				}
+				rec := httptest.NewRecorder()
+				handler.ServeHTTP(rec, req)
+				if rec.Code != http.StatusNoContent {
+					t.Fatalf("status = %d, body = %s", rec.Code, rec.Body)
+				}
+				if got := rec.Header().Get("X-Node-URI"); got != tc.want {
+					t.Errorf("node URI = %q, want %q", got, tc.want)
+				}
+				if got := rec.Header().Get("X-Node-Port"); got != "8080" {
+					t.Errorf("node target port = %q, want 8080", got)
+				}
+			})
+		}
 	}
 }
 

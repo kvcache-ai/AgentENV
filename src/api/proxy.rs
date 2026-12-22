@@ -150,6 +150,8 @@ where
 {
     Router::new()
         .route(PROXY_ROUTE, any(proxy_via_prefix::<I>))
+        // Axum's wildcard requires a non-empty suffix after the slash.
+        .route("/proxy/", any(proxy_via_prefix::<I>))
         .route("/proxy/{*proxy_path}", any(proxy_via_prefix::<I>))
         .fallback(proxy_via_fallback::<I>)
         .with_state(api_impl)
@@ -1637,7 +1639,12 @@ mod tests {
             response
         }
 
-        spawn_upstream(axum::Router::new().route("/ws/{*path}", get(websocket_handler))).await
+        spawn_upstream(
+            axum::Router::new()
+                .route("/", get(websocket_handler))
+                .route("/ws/{*path}", get(websocket_handler)),
+        )
+        .await
     }
 
     async fn start_rejecting_websocket_upstream_server() -> SocketAddr {
@@ -2757,25 +2764,28 @@ mod tests {
         let sandbox_id = SandboxId::new();
         let app = proxy_app_for_sandbox(&sandbox_id).await;
 
-        let response = app
-            .oneshot(
-                Request::builder()
-                    .method(Method::GET)
-                    .uri("/proxy?foo=bar")
-                    .header(SANDBOX_ID_HEADER, sandbox_id.to_string())
-                    .header(TARGET_PORT_HEADER, upstream_addr.port().to_string())
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
+        for uri in ["/proxy?foo=bar", "/proxy/?foo=bar"] {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(Method::GET)
+                        .uri(uri)
+                        .header(SANDBOX_ID_HEADER, sandbox_id.to_string())
+                        .header(TARGET_PORT_HEADER, upstream_addr.port().to_string())
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
 
-        assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(response.status(), StatusCode::OK);
 
-        let body = response.into_body().collect().await.unwrap().to_bytes();
-        let payload: Value = serde_json::from_slice(&body).unwrap();
-        assert_eq!(payload["path"], "/");
-        assert_eq!(payload["query"], "foo=bar");
+            let body = response.into_body().collect().await.unwrap().to_bytes();
+            let payload: Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(payload["path"], "/");
+            assert_eq!(payload["query"], "foo=bar");
+        }
     }
 
     #[tokio::test]
@@ -3512,11 +3522,20 @@ mod tests {
 
     #[tokio::test]
     async fn proxy_bridges_websocket_upgrade_and_bidirectional_messages() {
+        check_websocket_proxy("/proxy/ws/echo", "/ws/echo").await;
+    }
+
+    #[tokio::test]
+    async fn proxy_root_with_trailing_slash_upgrades_websocket() {
+        check_websocket_proxy("/proxy/", "/").await;
+    }
+
+    async fn check_websocket_proxy(path: &str, expected_path: &str) {
         let upstream_addr = start_websocket_upstream_server().await;
         let sandbox_id = SandboxId::new();
         let proxy_addr = start_proxy_server(&sandbox_id).await;
 
-        let mut request = format!("ws://{proxy_addr}/proxy/ws/echo?foo=bar")
+        let mut request = format!("ws://{proxy_addr}{path}?foo=bar")
             .into_client_request()
             .unwrap();
         request
@@ -3563,7 +3582,7 @@ mod tests {
         let initial_message = websocket.next().await.unwrap().unwrap();
         let initial_payload: Value =
             serde_json::from_str(initial_message.to_text().unwrap()).unwrap();
-        assert_eq!(initial_payload["path"], "/ws/echo");
+        assert_eq!(initial_payload["path"], expected_path);
         assert_eq!(initial_payload["query"], "foo=bar");
         assert_eq!(initial_payload["sandbox_header_seen"], false);
         assert_eq!(initial_payload["e2b_sandbox_header_seen"], false);
