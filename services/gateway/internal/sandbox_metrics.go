@@ -16,7 +16,7 @@ import (
 )
 
 func isSandboxMetricsListRequest(r *http.Request) bool {
-	return r.Method == http.MethodGet && r.URL.Path == "/sandboxes/metrics"
+	return r.Method == http.MethodGet && strings.TrimRight(strings.TrimSpace(r.URL.Path), "/") == "/sandboxes/metrics"
 }
 
 func parseSandboxMetricsIDs(r *http.Request) ([]string, error) {

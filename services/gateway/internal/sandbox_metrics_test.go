@@ -116,3 +116,48 @@ func TestSandboxMetricsGatewaySingleRouteAndNodeFailure(t *testing.T) {
 		}
 	}
 }
+
+func TestSandboxMetricsGatewayAcceptsTrailingSlash(t *testing.T) {
+	const idA = "00000000-0000-0000-0000-00000000000a"
+	const idB = "00000000-0000-0000-0000-00000000000b"
+	var requests atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		if r.URL.Path != "/sandboxes/metrics" {
+			t.Errorf("upstream path %q", r.URL.Path)
+			w.WriteHeader(404)
+			return
+		}
+		ids, err := parseSandboxMetricsIDs(r)
+		if err != nil {
+			t.Error(err)
+			w.WriteHeader(400)
+			return
+		}
+		metrics := make(map[string]any, len(ids))
+		for _, id := range ids {
+			metrics[id] = map[string]any{"memTotal": int64(1)}
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"sandboxes": metrics})
+	}))
+	defer upstream.Close()
+	scheduler := stubSchedulerClient{lookupNodeFunc: func(_ context.Context, req *schedulerv1.LookupNodeRequest, _ ...grpc.CallOption) (*schedulerv1.LookupNodeResponse, error) {
+		if req.SandboxId != idA && req.SandboxId != idB {
+			return nil, status.Errorf(codes.NotFound, "unexpected lookup %q", req.SandboxId)
+		}
+		return &schedulerv1.LookupNodeResponse{Node: &schedulerv1.Node{NodeId: "node", Endpoint: upstream.URL}}, nil
+	}}
+	server := newTestServer(t, scheduler, time.Second, 1024)
+	w := httptest.NewRecorder()
+	authenticatedTestHandler(server).ServeHTTP(w, httptest.NewRequest("GET", "/sandboxes/metrics/?sandbox_ids="+idA+","+idB, nil))
+	if w.Code != http.StatusOK {
+		t.Fatalf("status %d: %s", w.Code, w.Body)
+	}
+	var result sandboxMetricsResponse
+	if err := json.Unmarshal(w.Body.Bytes(), &result); err != nil {
+		t.Fatal(err)
+	}
+	if len(result.Sandboxes) != 2 || requests.Load() != 1 {
+		t.Fatalf("result %s requests %d", w.Body, requests.Load())
+	}
+}
