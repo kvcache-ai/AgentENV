@@ -14,6 +14,11 @@ use tokio::sync::OnceCell;
 const TEST_ROOTFS_IMAGE: &str = "ghcr.io/linuxserver/baseimage-ubuntu:noble";
 static DEFAULT_ROOTFS_IMAGE_CONFIG: OnceCell<PathBuf> = OnceCell::const_new();
 
+/// Resolver the integration test node advertises to guests, so DNS assertions
+/// do not depend on whichever resolver the host happens to use.
+#[allow(dead_code)]
+pub const TEST_DNS_SERVER: &str = "1.1.1.1";
+
 /// Standard setup for integration tests.
 ///
 /// Initializes logging, resolves the default template rootfs image, and
@@ -40,6 +45,7 @@ pub async fn setup_runtime_only() -> &'static agentenv::cfg::AppConfig {
         "AENV_SANDBOX_ACCESS_TOKEN_HASH_SEED",
         "integration-test-seed",
     );
+    std::env::set_var("AENV_NETWORK_GUEST_DNS_SERVER", TEST_DNS_SERVER);
     let config = ConfigManager::init_global()
         .expect("config manager")
         .config();

@@ -14,6 +14,16 @@ size, and last-updated timestamp. `--output` accepts `table` or `json`. It
 defaults to `table` in an interactive terminal and `json` when output is piped
 or redirected.
 
+If you lose the output of a detached build, find its ID in the list and run
+`aenv template watch <template-id>`. The list includes waiting, building,
+and failed template attempts while the server retains them. Image-only builds
+are excluded.
+
+After a failure, correct the input and rerun the build with the same name.
+Each attempt has its own ID, so you can still inspect the earlier error.
+The name resolves to a runnable template only after publication, when the
+successful attempt appears as `ready`.
+
 ## List template builds
 
 List the complete build history for one template:

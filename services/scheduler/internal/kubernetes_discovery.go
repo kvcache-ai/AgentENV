@@ -37,6 +37,7 @@ type KubernetesDiscovery struct {
 	ignorePodInformer     cache.SharedIndexInformer
 	noSchedulePodInformer cache.SharedIndexInformer
 	affinityPodInformer   cache.SharedIndexInformer
+	affinityNodeInformer  cache.SharedIndexInformer
 	health                *informerHealth
 	healthCallback        func(bool)
 	affinityLabelKeys     []string
@@ -131,11 +132,24 @@ func newKubernetesDiscoveryWithClient(
 			DeleteFunc: func(_ interface{}) { discovery.syncFromStore() },
 			UpdateFunc: func(oldObj, newObj interface{}) {
 				oldPod, newPod := oldObj.(*corev1.Pod), newObj.(*corev1.Pod)
-				if oldPod.UID != newPod.UID || !maps.Equal(oldPod.Labels, newPod.Labels) {
+				if oldPod.UID != newPod.UID || oldPod.Spec.NodeName != newPod.Spec.NodeName || !maps.Equal(oldPod.Labels, newPod.Labels) {
 					discovery.syncFromStore()
 				}
 			},
 		})
+		if cfg.AffinityLabelSource == "node" {
+			discovery.affinityNodeInformer = newNodeInformer(clientset, health, "affinity-nodes")
+			discovery.affinityNodeInformer.AddEventHandler(cache.ResourceEventHandlerFuncs{
+				AddFunc:    func(_ interface{}) { discovery.syncFromStore() },
+				DeleteFunc: func(_ interface{}) { discovery.syncFromStore() },
+				UpdateFunc: func(oldObj, newObj interface{}) {
+					oldNode, newNode := oldObj.(*corev1.Node), newObj.(*corev1.Node)
+					if !maps.Equal(oldNode.Labels, newNode.Labels) {
+						discovery.syncFromStore()
+					}
+				},
+			})
+		}
 	} else {
 		if ignorePodSelector != nil {
 			discovery.ignorePodInformer = newPodSelectorInformer(clientset, cfg.Namespace, cfg.IgnorePodSelector, health, "ignore-pods")
@@ -161,6 +175,26 @@ func parseOptionalPodSelector(raw string, field string) (labels.Selector, error)
 		return nil, fmt.Errorf("scheduler.discovery.kubernetes.%s is invalid: %w", field, err)
 	}
 	return parsed, nil
+}
+
+func newNodeInformer(
+	clientset kubernetes.Interface,
+	health *informerHealth,
+	name string,
+) cache.SharedIndexInformer {
+	return cache.NewSharedIndexInformer(
+		health.wrap(name, &cache.ListWatch{
+			ListFunc: func(options metav1.ListOptions) (runtime.Object, error) {
+				return clientset.CoreV1().Nodes().List(context.TODO(), options)
+			},
+			WatchFunc: func(options metav1.ListOptions) (watch.Interface, error) {
+				return clientset.CoreV1().Nodes().Watch(context.TODO(), options)
+			},
+		}),
+		&corev1.Node{},
+		0,
+		cache.Indexers{},
+	)
 }
 
 func newPodSelectorInformer(
@@ -291,7 +325,7 @@ func (d *KubernetesDiscovery) syncFromStore() {
 			if d.ignorePodSelector != nil && d.ignorePodSelector.Matches(podLabels) {
 				return true, false
 			}
-			labelsByID[ref.Name] = selectLabelKeys(pod.Labels, d.affinityLabelKeys)
+			labelsByID[ref.Name] = d.affinityLabelsForPod(pod)
 			return false, d.noSchedulePodSelector != nil && d.noSchedulePodSelector.Matches(podLabels)
 		}
 	}
@@ -321,10 +355,22 @@ func (d *KubernetesDiscovery) cacheSynced() bool {
 	return true
 }
 
-func (d *KubernetesDiscovery) informers() [4]cache.SharedIndexInformer {
-	return [4]cache.SharedIndexInformer{
-		d.endpointSliceInformer, d.ignorePodInformer, d.noSchedulePodInformer, d.affinityPodInformer,
+func (d *KubernetesDiscovery) informers() [5]cache.SharedIndexInformer {
+	return [5]cache.SharedIndexInformer{
+		d.endpointSliceInformer, d.ignorePodInformer, d.noSchedulePodInformer, d.affinityPodInformer, d.affinityNodeInformer,
 	}
+}
+
+func (d *KubernetesDiscovery) affinityLabelsForPod(pod *corev1.Pod) map[string]string {
+	if d.affinityNodeInformer == nil {
+		return selectLabelKeys(pod.Labels, d.affinityLabelKeys)
+	}
+	obj, _, err := d.affinityNodeInformer.GetStore().GetByKey(pod.Spec.NodeName)
+	node, ok := obj.(*corev1.Node)
+	if err != nil || !ok {
+		return nil
+	}
+	return selectLabelKeys(node.Labels, d.affinityLabelKeys)
 }
 
 func (d *KubernetesDiscovery) podForEndpoint(ref *corev1.ObjectReference) *corev1.Pod {

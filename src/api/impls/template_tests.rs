@@ -111,6 +111,17 @@ async fn send_auth(
     body: Option<Value>,
     authenticated: bool,
 ) -> Result<(StatusCode, Value)> {
+    let (status, _, body) = send_with_headers(api, method, uri, body, authenticated).await?;
+    Ok((status, body))
+}
+
+async fn send_with_headers(
+    api: &ApiImpl,
+    method: Method,
+    uri: &str,
+    body: Option<Value>,
+    authenticated: bool,
+) -> Result<(StatusCode, http::HeaderMap, Value)> {
     let mut req = Request::builder()
         .method(method)
         .uri(uri)
@@ -122,10 +133,11 @@ async fn send_auth(
     let response = crate::api::server::new(Arc::new(api.clone()))
         .oneshot(req.body(body.map_or_else(Body::empty, |b| Body::from(b.to_string())))?)
         .await?;
-    let status = response.status();
-    let bytes = to_bytes(response.into_body(), 4 * 1024 * 1024).await?;
+    let (parts, body) = response.into_parts();
+    let bytes = to_bytes(body, 4 * 1024 * 1024).await?;
     Ok((
-        status,
+        parts.status,
+        parts.headers,
         serde_json::from_slice(&bytes).unwrap_or(Value::Null),
     ))
 }
@@ -168,6 +180,189 @@ async fn start_job(api: &ApiImpl, id: &SnapshotId, owner: Option<&str>) -> Resul
         )
         .await?
         .is_some());
+    Ok(())
+}
+
+#[tokio::test]
+async fn template_list_tracks_same_name_retry_through_publication() -> Result<()> {
+    async fn request(api: &ApiImpl) -> Result<SnapshotId> {
+        let (status, body) = send(
+            api,
+            Method::POST,
+            "/v3/templates",
+            Some(json!({"name": "demo", "cpuCount": 3, "memoryMB": 768})),
+        )
+        .await?;
+        assert_eq!(status, StatusCode::ACCEPTED);
+        assert_eq!(body["templateID"], body["buildID"]);
+        SnapshotId::parse(body["templateID"].as_str().unwrap())
+    }
+
+    let (root, api) = test_api_without_template(VolumeLimits::default()).await?;
+    let first = request(&api).await?;
+    start_job(&api, &first, Some("test-node")).await?;
+    api.meta()
+        .update_build_job(
+            first.clone(),
+            BuildJobTransition::Fail {
+                reason: BuildErrorReason {
+                    message: "bad Dockerfile".into(),
+                    step: None,
+                },
+            },
+        )
+        .await?;
+    let alias = "/templates/aliases/demo";
+    assert_eq!(
+        send(&api, Method::GET, alias, None).await?.0,
+        StatusCode::NOT_FOUND
+    );
+
+    let retry = request(&api).await?;
+    assert_ne!(first, retry);
+    let image = create_job(
+        &api,
+        BuildTarget::Image {
+            name: "demo".into(),
+            tags: vec!["latest".into()],
+        },
+    )
+    .await?;
+    start_job(&api, &image, Some("test-node")).await?;
+    for status in ["waiting", "building"] {
+        if status == "building" {
+            start_job(&api, &retry, Some("remote-node")).await?;
+        }
+        assert_eq!(
+            send(&api, Method::GET, alias, None).await?.0,
+            StatusCode::NOT_FOUND
+        );
+        let (_, failed) = send(
+            &api,
+            Method::GET,
+            &format!("/templates/{first}/builds/{first}/status"),
+            None,
+        )
+        .await?;
+        assert_eq!(failed["status"], "error");
+        assert_eq!(failed["reason"]["message"], "bad Dockerfile");
+        for path in ["/v2/templates", "/templates"] {
+            let (code, rows) = send(&api, Method::GET, path, None).await?;
+            assert_eq!(code, StatusCode::OK);
+            let rows = rows.as_array().unwrap();
+            assert_eq!(rows.len(), 2);
+            for (id, expected) in [(&first, "error"), (&retry, status)] {
+                let row = rows
+                    .iter()
+                    .find(|row| row["templateID"] == id.to_string())
+                    .unwrap();
+                assert_eq!(row["buildID"], id.to_string());
+                assert_eq!(row["names"], json!(["demo"]));
+                assert_eq!(row["buildStatus"], expected);
+                assert_eq!(row["cpuCount"], 3);
+                assert_eq!(row["memoryMB"], 768);
+            }
+        }
+    }
+
+    // Publish while the job still says building. Even a later page must suppress it.
+    let (_, _, manifest) = write_mock_built_artifacts(&root.path().join("retry"))?;
+    api.snapshot_manager
+        .publish(
+            retry.clone(),
+            Some(SnapshotAlias::parse("demo")?),
+            SnapshotConfig::mock(),
+            manifest,
+            None,
+        )
+        .await?;
+    assert_eq!(
+        send(&api, Method::GET, alias, None).await?.1["templateID"],
+        retry.to_string()
+    );
+    let (_, all) = send(&api, Method::GET, "/templates", None).await?;
+    assert_eq!(all.as_array().unwrap().len(), 2);
+    let mut uri = "/v2/templates?limit=1".to_owned();
+    for (index, expected) in all.as_array().unwrap().iter().enumerate() {
+        let (code, headers, page) = send_with_headers(&api, Method::GET, &uri, None, true).await?;
+        assert_eq!(code, StatusCode::OK);
+        assert_eq!(page, json!([expected]));
+        if index == 0 {
+            uri = format!(
+                "/v2/templates?limit=1&nextToken={}",
+                headers["x-next-token"].to_str()?
+            );
+        } else {
+            assert!(!headers.contains_key("x-next-token"));
+        }
+    }
+    let ready = all
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["templateID"] == retry.to_string())
+        .unwrap();
+    assert_eq!(ready["buildStatus"], "ready");
+    assert_eq!(ready["buildID"], retry.to_string());
+    Ok(())
+}
+
+#[tokio::test]
+async fn template_list_keeps_unseen_build_when_it_publishes_between_pages() -> Result<()> {
+    async fn request(api: &ApiImpl, name: &str) -> Result<SnapshotId> {
+        let (status, body) = send(
+            api,
+            Method::POST,
+            "/v3/templates",
+            Some(json!({"name": name, "cpuCount": 3, "memoryMB": 768})),
+        )
+        .await?;
+        assert_eq!(status, StatusCode::ACCEPTED);
+        SnapshotId::parse(body["templateID"].as_str().unwrap())
+    }
+
+    let (root, api) = test_api_without_template(VolumeLimits::default()).await?;
+    let older = request(&api, "older").await?;
+    start_job(&api, &older, Some("test-node")).await?;
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    let newer = request(&api, "newer").await?;
+    start_job(&api, &newer, Some("test-node")).await?;
+
+    let (code, headers, page) =
+        send_with_headers(&api, Method::GET, "/v2/templates?limit=1", None, true).await?;
+    assert_eq!(code, StatusCode::OK);
+    assert_eq!(page[0]["templateID"], newer.to_string());
+    assert_eq!(page[0]["buildStatus"], "building");
+    let token = headers["x-next-token"].to_str()?;
+
+    // The pending build on page two publishes before that page is requested.
+    let (_, _, manifest) = write_mock_built_artifacts(&root.path().join("older"))?;
+    api.snapshot_manager
+        .publish(
+            older.clone(),
+            Some(SnapshotAlias::parse("older")?),
+            SnapshotConfig::mock(),
+            manifest,
+            None,
+        )
+        .await?;
+
+    let url = format!("/v2/templates?limit=1&nextToken={token}");
+    let (code, headers, page) = send_with_headers(&api, Method::GET, &url, None, true).await?;
+    assert_eq!(code, StatusCode::OK);
+    let rows = page.as_array().unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["templateID"], older.to_string());
+    assert_eq!(rows[0]["buildID"], older.to_string());
+    assert_eq!(rows[0]["buildStatus"], "ready");
+    assert!(!headers.contains_key("x-next-token"));
+
+    let (_, all) = send(&api, Method::GET, "/templates", None).await?;
+    let all = all.as_array().unwrap();
+    assert_eq!(all.len(), 2);
+    assert_eq!(all[0]["templateID"], newer.to_string());
+    assert_eq!(all[1]["templateID"], older.to_string());
+    assert_eq!(all[1]["buildStatus"], "ready");
     Ok(())
 }
 

@@ -1,4 +1,4 @@
-use crate::backend::local::LocalFile;
+use crate::backend::local::{LocalFile, LocalLower};
 use crate::backend::switch::new_switch_file;
 use crate::backend::tar::new_tar_file_adaptor;
 use crate::config::{
@@ -808,13 +808,7 @@ impl ImageFile {
     ) -> Result<Arc<dyn VirtualFile>> {
         let path_display = path.to_string_lossy().into_owned();
         let direct_io = image_service.io_engine() == IO_ENGINE_LIBAIO;
-        let file: Arc<dyn VirtualFile> = Arc::new(
-            LocalFile::builder()
-                .write(false)
-                .create(false)
-                .direct_io(direct_io)
-                .open(path)?,
-        );
+        let file = Arc::new(LocalLower::open(path, direct_io)?);
         let tar_file = new_tar_file_adaptor(file).await?;
         let switch = new_switch_file(tar_file, true, Some(path_display.as_str())).await?;
         Ok(switch)

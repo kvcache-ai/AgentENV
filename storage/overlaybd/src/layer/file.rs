@@ -9,7 +9,7 @@ use tokio::io::AsyncReadExt;
 use uuid::Uuid;
 use zerocopy::FromBytes;
 
-use crate::backend::local::LocalFile;
+use crate::backend::local::{LocalFile, LocalLower};
 use crate::backend::switch::new_switch_file;
 use crate::backend::tar::new_tar_file_adaptor;
 use crate::config::{LayerConfig, OverlaybdCompactOutput};
@@ -103,7 +103,7 @@ async fn open_layer_vfile(
 }
 
 async fn open_layer_file(path: &Path) -> Result<Arc<dyn VirtualFile>> {
-    open_layer_vfile(Arc::new(LocalFile::open_ro(path)?), path.to_str()).await
+    open_layer_vfile(Arc::new(LocalLower::open(path, false)?), path.to_str()).await
 }
 
 /// Read the logical layer UUID and optional parent UUID from a sealed layer's trailer
@@ -148,7 +148,7 @@ pub async fn read_sealed_layer_uuids_from_file(
 /// transparently handling raw, ZFile-compressed, and tar-wrapped layers.
 pub async fn read_sealed_layer_uuids(path: &Path) -> Result<(Uuid, Option<Uuid>)> {
     let label = path.display().to_string();
-    read_sealed_layer_uuids_from_file(Arc::new(LocalFile::open_ro(path)?), &label).await
+    read_sealed_layer_uuids_from_file(Arc::new(LocalLower::open(path, false)?), &label).await
 }
 
 /// Re-encode one sealed layer without changing its logical identity.

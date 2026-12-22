@@ -418,3 +418,122 @@ async fn compact_last_physical_cluster_followed_by_compressed_data() -> Result<(
     assert!(data[CLUSTER as usize..].iter().all(|&b| b == 0x22));
     Ok(())
 }
+
+#[tokio::test]
+async fn standard_l2_allows_partial_tail_cluster_and_sparse_preallocated_zero() -> Result<()> {
+    // 1. Standard L2 image with a non-cluster-aligned virtual_size whose final
+    // host cluster ends right at the mapped 512-byte tail.
+    let mut tail_only = Image::new(3, VSIZE, None);
+    tail_only.l2(0, COPIED | (4 * CLUSTER));
+    tail_only.put(4 * CLUSTER, vec![0xaa; CLUSTER as usize]);
+    tail_only.l2(3, COPIED | (5 * CLUSTER));
+    tail_only.bytes.truncate(5 * CLUSTER as usize + 512);
+    tail_only.put(5 * CLUSTER, vec![0x77; 512]);
+
+    let view = open_file_ro(tail_only.file()).await?;
+    assert_eq!(view.read_at(0, 512).await?[..], [0xaa; 512]);
+    assert_eq!(view.read_at(3 * CLUSTER, 512).await?[..], [0x77; 512]);
+
+    // 2. QCOW2 v3 preallocated zero cluster (offset != 0, bit 0 set) at sparse
+    // EOF maps to NO_PHYSICAL_OFFSET and masks lower-layer data without reading
+    // the physical offset.
+    let mut zero_child = Image::new(3, VSIZE, Some("base.qcow2"));
+    zero_child.l2(1, COPIED | (9 * CLUSTER) | 1);
+    zero_child.bytes.truncate(4 * CLUSTER as usize);
+    let stacked = open_files_ro(&[base_image().file(), zero_child.file()]).await?;
+    assert_eq!(stacked.read_at(0, 512).await?[..], [0xaa; 512]);
+    assert_eq!(stacked.read_at(CLUSTER, 512).await?[..], [0; 512]);
+
+    // 3. Truncating before the mapped tail length must still fail.
+    let mut short_tail = Image::new(3, VSIZE, None);
+    short_tail.l2(3, COPIED | (5 * CLUSTER));
+    short_tail.bytes.truncate(5 * CLUSTER as usize + 256);
+    assert!(open_file_ro(short_tail.file()).await.is_err());
+
+    // 4. Non-tail data cluster truncated mid-cluster must still fail.
+    let mut short_full = Image::new(3, VSIZE, None);
+    short_full.l2(0, COPIED | (4 * CLUSTER));
+    short_full.bytes.truncate(4 * CLUSTER as usize + 512);
+    assert!(open_file_ro(short_full.file()).await.is_err());
+    Ok(())
+}
+
+#[tokio::test]
+async fn rejects_copied_flag_without_cluster_offset() {
+    // Standard L2 unbacked zero cluster with COPIED set.
+    let mut std_zero = Image::new(3, CLUSTER, None);
+    std_zero.l2(0, COPIED | 1);
+    assert!(open_file_ro(std_zero.file()).await.is_err());
+
+    // Extended L2 unallocated / unbacked-zero entries with COPIED set.
+    for bitmap in [0u64, 1 << 32] {
+        let mut ext = Image::new(3, CLUSTER, None);
+        ext.bytes[72..80].copy_from_slice(&EXTENDED_L2.to_be_bytes());
+        ext.l2(0, COPIED);
+        ext.l2(1, bitmap);
+        assert!(open_file_ro(ext.file()).await.is_err());
+    }
+}
+
+#[tokio::test]
+async fn compressed_zstd_supports_multiple_frames_and_bounds_output() -> Result<()> {
+    let mut img = Image::new(3, 2 * CLUSTER, None);
+    img.bytes[72..80].copy_from_slice(&COMPRESSION_TYPE.to_be_bytes());
+    img.bytes[100..104].copy_from_slice(&112u32.to_be_bytes());
+    img.bytes[104] = 1;
+    img.bytes.truncate(4 * CLUSTER as usize);
+
+    // Cluster 0: two concatenated ZSTD frames summing to CLUSTER bytes.
+    let off0 = img.bytes.len() as u64;
+    let mut stream0 = zstd::bulk::compress(&vec![0x33; (CLUSTER / 2) as usize], 1)?;
+    stream0.extend(zstd::bulk::compress(
+        &vec![0x44; (CLUSTER / 2) as usize],
+        1,
+    )?);
+    let sectors0 = ((off0 + stream0.len() as u64 - 1) / 512) - (off0 / 512);
+    img.l2(0, COMPRESSED | (sectors0 << 54) | off0);
+    img.bytes.extend_from_slice(&stream0);
+
+    // Cluster 1 shares the same 512-byte sector and uses a frame with checksum.
+    let off1 = img.bytes.len() as u64;
+    let mut enc = zstd::stream::write::Encoder::new(Vec::new(), 1)?;
+    enc.include_checksum(true)?;
+    std::io::Write::write_all(&mut enc, &vec![0x55; CLUSTER as usize])?;
+    let stream1 = enc.finish()?;
+    let sectors1 = ((off1 + stream1.len() as u64 - 1) / 512) - (off1 / 512);
+    img.l2(1, COMPRESSED | (sectors1 << 54) | off1);
+    img.bytes.extend_from_slice(&stream1);
+
+    let view = open_file_ro(img.file()).await?;
+    let c0 = view.read_at(0, CLUSTER as usize).await?;
+    assert!(c0[..(CLUSTER / 2) as usize].iter().all(|&b| b == 0x33));
+    assert!(c0[(CLUSTER / 2) as usize..].iter().all(|&b| b == 0x44));
+    let c1 = view.read_at(CLUSTER, CLUSTER as usize).await?;
+    assert!(c1.iter().all(|&b| b == 0x55));
+
+    // Short, oversized, truncated, and corrupt-checksum ZSTD clusters must fail on read.
+    let mut bad_checksum = stream1.clone();
+    *bad_checksum.last_mut().unwrap() ^= 0xff;
+    for payload in [
+        zstd::bulk::compress(&vec![0x11; CLUSTER as usize - 1], 1)?,
+        zstd::bulk::compress(&vec![0x11; CLUSTER as usize + 1], 1)?,
+        {
+            let full = zstd::bulk::compress(&vec![0x11; CLUSTER as usize], 1)?;
+            full[..full.len() / 2].to_vec()
+        },
+        bad_checksum,
+    ] {
+        let mut bad = Image::new(3, CLUSTER, None);
+        bad.bytes[72..80].copy_from_slice(&COMPRESSION_TYPE.to_be_bytes());
+        bad.bytes[100..104].copy_from_slice(&112u32.to_be_bytes());
+        bad.bytes[104] = 1;
+        bad.bytes.truncate(4 * CLUSTER as usize);
+        let off = bad.bytes.len() as u64;
+        let sectors = ((off + payload.len() as u64 - 1) / 512) - (off / 512);
+        bad.l2(0, COMPRESSED | (sectors << 54) | off);
+        bad.bytes.extend_from_slice(&payload);
+        let view = open_file_ro(bad.file()).await?;
+        assert!(view.read_at(0, 512).await.is_err());
+    }
+    Ok(())
+}

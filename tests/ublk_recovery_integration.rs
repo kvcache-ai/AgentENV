@@ -305,6 +305,14 @@ async fn run_crash_sequence(
     rounds: u64,
 ) -> Result<()> {
     let mut rng = Rng(seed);
+    // Like the daemon recovery stress test, only interrupt recovery on Linux
+    // 6.15+: older kernels can lose a device if its recovering server dies
+    // before the queues are ready. They still exercise two completed recoveries.
+    let release = std::fs::read_to_string("/proc/sys/kernel/osrelease")?;
+    let mut version = release
+        .split(|c: char| !c.is_ascii_digit())
+        .map(|part| part.parse::<u32>().unwrap_or(0));
+    let kill_recovering = (version.next().unwrap_or(0), version.next().unwrap_or(0)) >= (6, 15);
     let new_sandbox = || {
         let config = SandboxLaunchConfig::default();
         // Paused artifacts must outlive the instance that wrote them.
@@ -341,7 +349,13 @@ async fn run_crash_sequence(
             Chaos::Kill => killer.kill()?,
             Chaos::KillTwice => {
                 killer.kill()?;
-                killer.kill_next(rng.millis(0, 500)).await?;
+                let window = rng.millis(0, 500);
+                if kill_recovering {
+                    killer.kill_next(window).await?;
+                } else {
+                    wait_all_progress(sandboxes).await?;
+                    killer.kill()?;
+                }
             }
             Chaos::KillDuringLaunch => {
                 let delay = rng.millis(0, 1500);
