@@ -235,10 +235,19 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request) {
 		sandboxID = id
 	}
 
-	// Authenticate the request if it is not a data-plane route source.
-	if !isDataPlaneRouteSource(routeSource) && !singleHeaderMatches(r.Header, headerAPIKey, s.apiKey) {
-		w.WriteHeader(http.StatusUnauthorized)
-		return
+	if !isDataPlaneRouteSource(routeSource) {
+		if !singleHeaderMatches(r.Header, headerAPIKey, s.apiKey) {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		// A control-plane request must never trigger the node's header fallback.
+		if hasProxyRoutingHeaders(r.Header) {
+			r = r.Clone(r.Context())
+			r.Header.Del(headerSandboxID)
+			r.Header.Del(headerE2BSandboxID)
+			r.Header.Del(headerTargetPort)
+			r.Header.Del(headerE2BTargetPort)
+		}
 	}
 
 	if listHandler != nil {
@@ -652,7 +661,7 @@ func flushInterval(flushImmediately bool) time.Duration {
 }
 
 func isSandboxCreateRequest(r *http.Request) bool {
-	path := strings.TrimRight(r.URL.Path, "/")
+	path := r.URL.Path
 	return r.Method == http.MethodPost && (path == "/sandboxes" || path == "/v2/sandboxes" || path == "/sandboxes-cold")
 }
 

@@ -36,7 +36,7 @@ type snapshotPlacement struct {
 // Classify explicit snapshot control-plane routes before considering sandbox
 // routing headers. Decode after splitting so escaped slashes stay in the reference.
 func snapshotRequestOperation(r *http.Request) (snapshotOperation, string) {
-	parts := strings.Split(strings.Trim(requestEscapedPath(r), "/"), "/")
+	parts := strings.Split(strings.TrimPrefix(requestEscapedPath(r), "/"), "/")
 	for index, raw := range parts {
 		segment, err := url.PathUnescape(raw)
 		if err != nil {

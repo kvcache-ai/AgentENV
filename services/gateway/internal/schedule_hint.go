@@ -6,7 +6,6 @@ import (
 	"errors"
 	"io"
 	"net/http"
-	"strings"
 
 	schedulerv1 "agentenv/services/api/proto"
 )
@@ -19,7 +18,7 @@ func buildScheduleHint(r *http.Request, maxBodyBytes int64, rejectOversized bool
 	if r.Method != http.MethodPost {
 		return nil, nil
 	}
-	switch strings.TrimRight(r.URL.Path, "/") {
+	switch r.URL.Path {
 	case "/sandboxes-cold":
 		body, err := captureRequestBody(r, maxBodyBytes, rejectOversized)
 		if err != nil {
