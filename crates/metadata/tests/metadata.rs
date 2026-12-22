@@ -140,6 +140,130 @@ fn promoted_record(local: &SnapshotRecord, committed: SnapshotManifest) -> Snaps
 }
 
 #[tokio::test]
+async fn list_templates_pages_builds_and_published_snapshots() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let sqlite = DatabaseConfig::Sqlite {
+        path: root.path().join("metadata.sqlite3"),
+    };
+    Box::pin(exercise_list_templates(&sqlite)).await?;
+    if let Ok(url) = std::env::var("AENV_TEST_DATABASE_URL") {
+        Box::pin(exercise_list_templates(&DatabaseConfig::Postgres { url })).await?;
+    }
+    Ok(())
+}
+
+async fn exercise_list_templates(database: &DatabaseConfig) -> Result<()> {
+    database.migrate().await?;
+    let client = transport::embedded(MetaServer::open(database).await?);
+    let target = BuildTarget::Template {
+        alias: Some(SnapshotAlias::parse("demo")?),
+        resources: SandboxResources::default(),
+    };
+
+    let failed = SnapshotId::generate();
+    let failed_record = client
+        .create_build_job(failed.clone(), target.clone())
+        .await?;
+    client
+        .update_build_job(
+            failed.clone(),
+            BuildJobTransition::Start {
+                owner_node_id: Some("node-a".into()),
+            },
+        )
+        .await?;
+    client
+        .update_build_job(
+            failed.clone(),
+            BuildJobTransition::Fail {
+                reason: BuildErrorReason::new("bad Dockerfile"),
+            },
+        )
+        .await?;
+
+    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    let published = SnapshotId::generate();
+    let published_record = client
+        .create_build_job(published.clone(), target.clone())
+        .await?;
+    client
+        .update_build_job(
+            published.clone(),
+            BuildJobTransition::Start {
+                owner_node_id: Some("node-a".into()),
+            },
+        )
+        .await?;
+    // Publication lands before the job reports ready.
+    client
+        .register_snapshot(
+            SnapshotRecord::new(
+                published.clone(),
+                SnapshotPlacement::Distributed,
+                Some(SnapshotAlias::parse("demo")?),
+                SnapshotConfig {
+                    source: SnapshotSource::Template,
+                    ..SnapshotConfig::mock()
+                },
+                Some(SnapshotManifest::mock()),
+                now_unix_ms(),
+            ),
+            Vec::new(),
+        )
+        .await?;
+
+    // Image jobs never appear in the template list.
+    client
+        .create_build_job(
+            SnapshotId::generate(),
+            BuildTarget::Image {
+                name: "app".into(),
+                tags: vec!["latest".into()],
+            },
+        )
+        .await?;
+
+    let all = client.list_templates(None, None).await?;
+    assert_eq!(all.len(), 2);
+    assert!(matches!(&all[0], TemplateEntry::Snapshot(entry)
+        if entry.id == published
+            && entry.created_at_unix_ms == published_record.created_at_unix_ms));
+    assert!(
+        matches!(&all[1], TemplateEntry::Build { id, status: BuildStatus::Error, created_at_unix_ms, .. }
+        if *id == failed && *created_at_unix_ms == failed_record.created_at_unix_ms)
+    );
+
+    let first = client.list_templates(None, Some(1)).await?;
+    assert_eq!(first.len(), 1);
+    let cursor = match &first[0] {
+        TemplateEntry::Snapshot(entry) => SnapshotListCursor {
+            created_at_unix_ms: entry.created_at_unix_ms,
+            snapshot_id: entry.id.clone(),
+        },
+        TemplateEntry::Build {
+            id,
+            created_at_unix_ms,
+            ..
+        } => SnapshotListCursor {
+            created_at_unix_ms: *created_at_unix_ms,
+            snapshot_id: id.clone(),
+        },
+    };
+    let second = client.list_templates(Some(cursor), Some(1)).await?;
+    assert_eq!(second.len(), 1);
+    assert!(matches!(&second[0], TemplateEntry::Build { id, .. } if *id == failed));
+
+    client
+        .update_build_job(
+            published.clone(),
+            BuildJobTransition::Finish { image_digest: None },
+        )
+        .await?;
+    assert_eq!(client.list_templates(None, None).await?.len(), 2);
+    Ok(())
+}
+
+#[tokio::test]
 async fn published_snapshots_and_unified_resources_survive_reopen() -> Result<()> {
     let root = tempfile::tempdir()?;
     let sqlite = DatabaseConfig::Sqlite {
@@ -953,6 +1077,7 @@ async fn exercise_unified_resources(client: &MetaClient, database: &DatabaseConf
         vec![job_a.clone()]
     );
 
+    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
     let tpl_record_a = SnapshotRecord::new(
         job_a.clone(),
         SnapshotPlacement::Distributed,
@@ -1004,9 +1129,11 @@ async fn exercise_unified_resources(client: &MetaClient, database: &DatabaseConf
 
     let templates = client.list_templates(None, None).await?;
     assert!(templates.iter().any(|entry| matches!(entry,
-        TemplateEntry::Snapshot(snapshot) if snapshot.id == job_a)));
+        TemplateEntry::Snapshot(snapshot) if snapshot.id == job_a
+            && snapshot.created_at_unix_ms == rec_a.created_at_unix_ms)));
     assert!(templates.iter().any(|entry| matches!(entry,
-        TemplateEntry::Build { id, status: BuildStatus::Error, .. } if *id == job_b)));
+        TemplateEntry::Build { id, status: BuildStatus::Error, created_at_unix_ms, .. }
+            if *id == job_b && *created_at_unix_ms == rec_b.created_at_unix_ms)));
     assert_eq!(
         client
             .get_snapshot(contested_alias.to_string())
