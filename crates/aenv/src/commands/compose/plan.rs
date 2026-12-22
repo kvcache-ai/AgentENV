@@ -128,6 +128,14 @@ impl ProjectArgs {
         args
     }
 
+    /// Whether the planner may need the caller's stdin. An explicit `-f -`
+    /// always qualifies; without `-f`, the config paths come from the
+    /// environment, where `COMPOSE_FILE=-` (from the process environment or
+    /// the project's `.env`) selects stdin too.
+    fn reads_stdin(&self) -> bool {
+        self.files.is_empty() || self.files.iter().any(|file| file == Path::new("-"))
+    }
+
     /// Loads the project and checks that the sandbox can run it.
     pub(super) async fn plan(&self) -> Result<Plan> {
         self.run_planner(false).await
@@ -145,11 +153,10 @@ impl ProjectArgs {
             Some(planner) => planner.clone(),
             None => std::env::current_exe()?.with_file_name(PLANNER),
         };
-        let reads_stdin = self.files.iter().any(|file| file == Path::new("-"));
         let child = tokio::process::Command::new(&planner)
             .args(self.planner_args(build))
             .envs(self.environment.iter().cloned())
-            .stdin(if reads_stdin {
+            .stdin(if self.reads_stdin() {
                 Stdio::inherit()
             } else {
                 Stdio::null()
@@ -246,6 +253,17 @@ mod tests {
     }
 
     #[test]
+    fn env_selected_stdin_also_reaches_the_planner() {
+        // `aenv compose up` and `aenv compose build` share `run_planner`, so
+        // `COMPOSE_FILE=-` works there as well as in `aenv-compose-plan`.
+        assert!(parse(&[]).reads_stdin());
+        assert!(parse(&["-p", "task"]).reads_stdin());
+        assert!(parse(&["-f", "-"]).reads_stdin());
+        assert!(parse(&["-f", "compose.yaml", "-f", "-"]).reads_stdin());
+        assert!(!parse(&["-f", "compose.yaml"]).reads_stdin());
+    }
+
+    #[test]
     fn plan_matches_go_plan_json() {
         let plan: Plan = serde_json::from_value(json!({
             "projectName": "app",
@@ -334,5 +352,38 @@ mod tests {
         )
         .unwrap();
         assert!(plan_written(&project).await.unwrap().services.is_empty());
+    }
+
+    /// `COMPOSE_FILE=-` without `-f` must reach the planner's stdin too, while
+    /// an explicit file list without `-` keeps stdin closed.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn env_selected_stdin_reaches_the_planner() {
+        use std::os::unix::fs::PermissionsExt;
+
+        if std::fs::read_link("/proc/self/fd/0").ok().as_deref() == Some(Path::new("/dev/null")) {
+            eprintln!("skipping: this test needs a non-null stdin");
+            return;
+        }
+        let directory = tempfile::tempdir().unwrap();
+        let planner = directory.path().join(PLANNER);
+        std::fs::write(
+            &planner,
+            "#!/bin/sh\nif [ \"$(readlink /proc/self/fd/0)\" = \"/dev/null\" ]; then echo 'planner got no stdin' >&2; exit 66; fi\necho '{\"projectName\":\"p\",\"projectDirectory\":\"/p\",\"compose\":{},\"services\":[]}'\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&planner, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut project = parse(&[]);
+        project.planner = Some(planner.clone());
+        assert!(plan_written(&project).await.unwrap().services.is_empty());
+
+        let mut explicit_file = parse(&["-f", "compose.yaml"]);
+        explicit_file.planner = Some(planner);
+        let error = plan_written(&explicit_file).await.unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "Compose planner failed: planner got no stdin"
+        );
     }
 }
