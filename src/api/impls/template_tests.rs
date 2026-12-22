@@ -308,6 +308,65 @@ async fn template_list_tracks_same_name_retry_through_publication() -> Result<()
 }
 
 #[tokio::test]
+async fn template_list_keeps_unseen_build_when_it_publishes_between_pages() -> Result<()> {
+    async fn request(api: &ApiImpl, name: &str) -> Result<SnapshotId> {
+        let (status, body) = send(
+            api,
+            Method::POST,
+            "/v3/templates",
+            Some(json!({"name": name, "cpuCount": 3, "memoryMB": 768})),
+        )
+        .await?;
+        assert_eq!(status, StatusCode::ACCEPTED);
+        SnapshotId::parse(body["templateID"].as_str().unwrap())
+    }
+
+    let (root, api) = test_api_without_template(VolumeLimits::default()).await?;
+    let older = request(&api, "older").await?;
+    start_job(&api, &older, Some("test-node")).await?;
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    let newer = request(&api, "newer").await?;
+    start_job(&api, &newer, Some("test-node")).await?;
+
+    let (code, headers, page) =
+        send_with_headers(&api, Method::GET, "/v2/templates?limit=1", None, true).await?;
+    assert_eq!(code, StatusCode::OK);
+    assert_eq!(page[0]["templateID"], newer.to_string());
+    assert_eq!(page[0]["buildStatus"], "building");
+    let token = headers["x-next-token"].to_str()?;
+
+    // The pending build on page two publishes before that page is requested.
+    let (_, _, manifest) = write_mock_built_artifacts(&root.path().join("older"))?;
+    api.snapshot_manager
+        .publish(
+            older.clone(),
+            Some(SnapshotAlias::parse("older")?),
+            SnapshotConfig::mock(),
+            manifest,
+            None,
+        )
+        .await?;
+
+    let url = format!("/v2/templates?limit=1&nextToken={token}");
+    let (code, headers, page) = send_with_headers(&api, Method::GET, &url, None, true).await?;
+    assert_eq!(code, StatusCode::OK);
+    let rows = page.as_array().unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["templateID"], older.to_string());
+    assert_eq!(rows[0]["buildID"], older.to_string());
+    assert_eq!(rows[0]["buildStatus"], "ready");
+    assert!(!headers.contains_key("x-next-token"));
+
+    let (_, all) = send(&api, Method::GET, "/templates", None).await?;
+    let all = all.as_array().unwrap();
+    assert_eq!(all.len(), 2);
+    assert_eq!(all[0]["templateID"], newer.to_string());
+    assert_eq!(all[1]["templateID"], older.to_string());
+    assert_eq!(all[1]["buildStatus"], "ready");
+    Ok(())
+}
+
+#[tokio::test]
 async fn image_and_template_build_creation_alias_resolution_and_tombstone() -> Result<()> {
     let (root, api, _) = test_api(VolumeLimits::default()).await?;
 

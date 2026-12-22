@@ -58,7 +58,7 @@ impl MetaServer {
         restored_layers: &[String],
     ) -> MetaResult<SnapshotEntry> {
         record.validate().map_err(MetaError::invalid)?;
-        let metadata = SnapshotEntry::from_record(&record);
+        let mut metadata = SnapshotEntry::from_record(&record);
         let relations = collect_snapshot_relations(&record)?;
         let snapshot_id = metadata.id.to_string();
         let placement = metadata
@@ -67,6 +67,18 @@ impl MetaServer {
             .as_str();
         loop {
             let mut tx = self.database.begin("begin snapshot registration").await?;
+            if metadata.source_kind == SnapshotSourceKind::Template {
+                if let Some(row) = tx
+                    .fetch_optional(
+                        Sql::new("SELECT created_at FROM build_jobs WHERE build_id = $1")
+                            .bind(&metadata.id),
+                    )
+                    .await
+                    .meta_err("read template build creation time")?
+                {
+                    metadata.created_at_unix_ms = row.get(0)?;
+                }
+            }
             let inserted = tx
                 .execute(
                     Sql::new(
@@ -294,6 +306,8 @@ impl MetaServer {
         };
         // Publication can precede the job's final status update. Suppress that job
         // against the whole directory, even if its snapshot is on an earlier page.
+        // Template snapshots inherit their build job's creation time on
+        // registration, so publishing does not move a row past a pagination cursor.
         let mut q = Sql::new(format!(
             "SELECT * FROM (
                 SELECT {COLS}, NULL AS status, NULL AS target_json
@@ -383,23 +397,27 @@ fn apply_list_order(q: &mut Sql, cursor: Option<SnapshotListCursor>, limit: Opti
 }
 
 fn decode_template(row: DbRow) -> MetaResult<TemplateEntry> {
-    let Some(status) = row.get::<Option<String>>(9)? else {
+    // `list_templates` selects the snapshot columns followed by `status` and
+    // `target_json`; a NULL status marks a published snapshot row. Decode by
+    // name so adding snapshot columns does not shift these fields.
+    let Some(status) = row.get_named::<Option<String>>("status")? else {
         return decode_snapshot(row).map(TemplateEntry::Snapshot);
     };
-    let target = serde_json::from_str(&row.get::<String>(10)?)
+    let target = serde_json::from_str(&row.get_named::<String>("target_json")?)
         .map_err(|e| MetaError::backend("decode build target", e))?;
     let BuildTarget::Template { alias, resources } = target else {
-        return Err(MetaError::unavailable(
-            "unexpected image job in template list",
+        return Err(MetaError::backend(
+            "decode template list",
+            "image build job matched the template target filter",
         ));
     };
     Ok(TemplateEntry::Build {
-        id: row.snapshot_id(0)?,
+        id: row.snapshot_id_named("snapshot_id")?,
         alias,
         resources,
         status: BuildStatus::parse(&status)
             .map_err(|e| MetaError::backend("decode build status", e))?,
-        created_at_unix_ms: row.get(7)?,
-        updated_at_unix_ms: row.get(8)?,
+        created_at_unix_ms: row.get_named("created_at")?,
+        updated_at_unix_ms: row.get_named("updated_at")?,
     })
 }
