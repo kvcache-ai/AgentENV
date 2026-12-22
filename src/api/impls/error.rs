@@ -6,6 +6,7 @@ use axum::{
     Json,
 };
 use http::StatusCode;
+use uvm_ublk_daemon::{RegistryReadError, RegistryReadFailure};
 
 use crate::orchestrator::OrchestratorError;
 use crate::repository::RepositoryError;
@@ -23,7 +24,34 @@ pub(super) enum ApiError {
     BadGateway(String),
     ServiceUnavailable(String),
     GatewayTimeout(String),
-    Internal(String),
+    Internal(InternalError),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct InternalError {
+    message: String,
+    registry: Option<RegistryReadFailure>,
+}
+
+impl InternalError {
+    fn from_source(mut err: &(dyn std::error::Error + 'static)) -> Self {
+        let mut message = err.to_string();
+        let mut registry = None;
+        loop {
+            registry = registry.or_else(|| err.downcast_ref::<RegistryReadError>());
+            let Some(source) = err.source() else { break };
+            let cause = source.to_string();
+            if cause != message {
+                message.push_str(": ");
+                message.push_str(&cause);
+            }
+            err = source;
+        }
+        Self {
+            message,
+            registry: registry.map(|error| error.failure.clone()),
+        }
+    }
 }
 
 impl ApiError {
@@ -40,21 +68,14 @@ impl ApiError {
     }
 
     pub(super) fn internal(message: impl Into<String>) -> Self {
-        Self::Internal(message.into())
+        Self::Internal(InternalError {
+            message: message.into(),
+            registry: None,
+        })
     }
 
-    pub(super) fn internal_from(err: &dyn std::error::Error) -> Self {
-        let mut message = err.to_string();
-        let mut current = err.source();
-        while let Some(source) = current {
-            let cause = source.to_string();
-            if cause != message {
-                message.push_str(": ");
-                message.push_str(&cause);
-            }
-            current = source.source();
-        }
-        Self::Internal(message)
+    pub(super) fn internal_from(err: &(dyn std::error::Error + 'static)) -> Self {
+        Self::Internal(InternalError::from_source(err))
     }
 
     pub(super) fn from_meta_create(err: MetaError) -> Self {
@@ -102,7 +123,7 @@ impl ApiError {
             | Self::BadGateway(msg)
             | Self::ServiceUnavailable(msg)
             | Self::GatewayTimeout(msg)
-            | Self::Internal(msg) => msg,
+            | Self::Internal(InternalError { message: msg, .. }) => msg,
         }
     }
 
@@ -115,19 +136,30 @@ impl ApiError {
             | Self::BadGateway(msg)
             | Self::ServiceUnavailable(msg)
             | Self::GatewayTimeout(msg)
-            | Self::Internal(msg) => msg,
+            | Self::Internal(InternalError { message: msg, .. }) => msg,
         }
     }
 
     pub(super) fn into_model(self) -> models::Error {
         let code = self.status_code();
-        models::Error::new(code, self.into_message())
+        self.into_model_with_code(code)
     }
 
     /// Converts into a `models::Error` whose JSON `code` matches the exact HTTP
     /// status variant chosen by an OpenAPI response enum.
     pub(super) fn into_model_with_code(self, code: i32) -> models::Error {
-        models::Error::new(code, self.into_message())
+        match self {
+            Self::Internal(InternalError {
+                message,
+                registry: Some(failure),
+            }) if code == 500 => {
+                let mut model = models::Error::new(code, message);
+                model.reason = Some(failure.reason);
+                model.upstream_status = failure.upstream_status.map(i32::from);
+                model
+            }
+            other => models::Error::new(code, other.into_message()),
+        }
     }
 
     pub(super) fn into_server_error_model(self) -> models::Error {
@@ -229,7 +261,7 @@ impl From<&RepositoryError> for ApiError {
                 Self::Conflict(err.to_string())
             }
             RepositoryError::Unavailable { .. } => Self::ServiceUnavailable(err.to_string()),
-            RepositoryError::Unsupported { .. } => Self::Internal(err.to_string()),
+            RepositoryError::Unsupported { .. } => Self::internal(err.to_string()),
             RepositoryError::Backend { .. } => Self::internal_from(err),
         }
     }
@@ -254,7 +286,7 @@ impl From<VolumeError> for ApiError {
             | VolumeError::Reserved(_)
             | VolumeError::Uploading(_)
             | VolumeError::Failed(_) => Self::Conflict(error.to_string()),
-            VolumeError::Storage(_) => Self::Internal(error.to_string()),
+            VolumeError::Storage(_) => Self::internal(error.to_string()),
         }
     }
 }
@@ -295,12 +327,14 @@ impl From<OrchestratorError> for ApiError {
                 sandbox_id,
                 operation,
                 source,
-            } => Self::Internal(format!(
-                "sandbox {} operation {:?} failed: {}",
-                sandbox_id,
-                operation,
-                Self::internal_from(source.as_ref()).into_message()
-            )),
+            } => {
+                let mut error = InternalError::from_source(source.as_ref());
+                error.message = format!(
+                    "sandbox {sandbox_id} operation {operation:?} failed: {}",
+                    error.message
+                );
+                Self::Internal(error)
+            }
             OrchestratorError::SandboxOperationConflict { .. } => Self::Conflict(err.to_string()),
             other => Self::internal_from(&other),
         }
