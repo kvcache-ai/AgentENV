@@ -1403,6 +1403,50 @@ mod tests {
             "legacy request should have waited behind the held permit"
         );
         assert!(permit.try_lock().is_ok(), "permit must be released");
+
+        // A positive override bounds only the permit wait: with the permit
+        // held directly, the queued request fails inside its own budget as a
+        // retryable daemon error, not InvalidRequest.
+        let overridden = ResizeToolSpec {
+            binary: legacy.binary.clone(),
+            timeout_secs: 60,
+            queue_timeout_secs: Some(1),
+        };
+        let override_dir = temp.path().join("override-runtime");
+        let held = permit.lock().await;
+        let override_request = launch(
+            &cache,
+            &source,
+            &global_config,
+            &resize_global_config,
+            &permit,
+            &override_dir,
+            &overridden,
+        );
+        tokio::pin!(override_request);
+        let result = tokio::time::timeout(Duration::from_secs(5), &mut override_request)
+            .await
+            .expect("bounded override must finish within its own budget");
+        let error = result.expect_err("queued request must fail while the permit is held");
+        assert!(
+            error.downcast_ref::<InvalidRequest>().is_none(),
+            "queue budget expiry must stay a retryable daemon error: {error:#}"
+        );
+        let message = format!("{error:#}");
+        assert!(
+            message.contains("overlaybd-resize queue wait exceeded 1 seconds"),
+            "{message}"
+        );
+        assert!(
+            !override_dir.exists(),
+            "queue-budget failure must clean its runtime"
+        );
+        assert!(
+            permit.try_lock().is_err(),
+            "permit must still be held by this test"
+        );
+        drop(held);
+        assert!(permit.try_lock().is_ok(), "permit must be released");
     }
 
     #[test]

@@ -394,7 +394,8 @@ resize_timeout_secs = 120
 # Budget for waiting on the daemon-wide resize permit before a cold start
 # fails with a retryable error; the child timeout above still applies only
 # after the permit is acquired. Defaults to resize_timeout_secs when unset.
-# Must be positive when set.
+# 0 restores the legacy unbounded wait, matching queue_timeout_secs: 0 on the
+# resize RPC.
 # resize_queue_timeout_secs = 120
 remote_io_workers = 4
 # Enable layer-level background download for remote rootfs layers.

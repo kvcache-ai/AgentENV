@@ -212,12 +212,8 @@ fn load_resize_tool_config(
         .as_ref()
         .and_then(|ublk| ublk.overlaybd.as_ref())
         .and_then(|overlaybd| overlaybd.resize_queue_timeout_secs);
-    if let Some(queue_timeout) = resize_queue_timeout_secs {
-        anyhow::ensure!(
-            queue_timeout > 0,
-            "invalid ublk.overlaybd config: resize_queue_timeout_secs must be > 0"
-        );
-    }
+    // 0 opts out of the queue budget, matching `queue_timeout_secs: 0` on the
+    // resize RPC (legacy unbounded wait).
     Ok(Some(ResizeToolSpec {
         binary: deps_path.join("overlaybd/bin/overlaybd-resize"),
         timeout_secs: resize_timeout_secs,
@@ -493,4 +489,25 @@ fn pidfd_open(pid: nix::unistd::Pid) -> Result<OwnedFd> {
         return Err(err).context("pidfd_open");
     }
     Ok(unsafe { OwnedFd::from_raw_fd(ret as i32) })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resize_queue_timeout_zero_matches_rpc_opt_out() {
+        let config: DaemonTomlConfig = toml::from_str(
+            "home_path = '/tmp/aenv-home'\n[ublk.overlaybd]\nresize_queue_timeout_secs = 0\n",
+        )
+        .unwrap();
+        let tool = load_resize_tool_config(
+            Some(&PathBuf::from("/tmp/aenv-home/daemon.toml")),
+            Some(&config),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(tool.queue_timeout_secs, Some(0));
+        assert_eq!(tool.timeout_secs, DEFAULT_RESIZE_TIMEOUT_SECS);
+    }
 }
