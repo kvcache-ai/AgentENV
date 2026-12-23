@@ -125,10 +125,19 @@ pub fn init() {
             metadata.target().starts_with("agentenv::")
                 && *metadata.level() <= tracing::Level::DEBUG
         });
-        let _ = tracing_subscriber::registry()
-            .with(fmt_layer.with_filter(filter))
-            .with(BuildLogLayer.with_filter(build_filter))
-            .try_init();
+        let _ = {
+            let registry = tracing_subscriber::registry()
+                .with(fmt_layer.with_filter(filter))
+                .with(BuildLogLayer.with_filter(build_filter));
+            #[cfg(feature = "dashboard")]
+            let registry = registry.with(
+                aenv_dashboard_server::LogLayer.with_filter(
+                    EnvFilter::try_from_default_env()
+                        .unwrap_or_else(|_| EnvFilter::new(DEFAULT_FILTER)),
+                ),
+            );
+            registry.try_init()
+        };
     });
 }
 
@@ -157,10 +166,19 @@ pub fn init_for_tests() {
             metadata.target().starts_with("agentenv::")
                 && *metadata.level() <= tracing::Level::DEBUG
         });
-        let _ = tracing_subscriber::registry()
-            .with(fmt_layer.with_filter(filter))
-            .with(BuildLogLayer.with_filter(build_filter))
-            .try_init();
+        let _ = {
+            let registry = tracing_subscriber::registry()
+                .with(fmt_layer.with_filter(filter))
+                .with(BuildLogLayer.with_filter(build_filter));
+            #[cfg(feature = "dashboard")]
+            let registry = registry.with(
+                aenv_dashboard_server::LogLayer.with_filter(
+                    EnvFilter::try_from_default_env()
+                        .unwrap_or_else(|_| EnvFilter::new(DEFAULT_FILTER)),
+                ),
+            );
+            registry.try_init()
+        };
     });
 }
 

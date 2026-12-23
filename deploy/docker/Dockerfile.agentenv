@@ -47,13 +47,14 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
 
 FROM build-deps AS builder
 ARG CARGO_PROFILE
+ARG AENV_SERVER_FEATURES=""
 
 COPY . .
 # Only the final compilation depends on the source revision, not cargo chef cook.
 ARG AENV_GIT_COMMIT
 RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
     --mount=type=cache,target=/usr/local/cargo/git,sharing=locked \
-    cargo build --profile "${CARGO_PROFILE}" \
+    cargo build --profile "${CARGO_PROFILE}" --features "${AENV_SERVER_FEATURES}" \
         -p agentenv --bin server -p uvm-ublk-daemon --bin uvm-ublk-daemon \
     && cp "/build/target/${CARGO_PROFILE}/server" /out-server \
     && cp "/build/target/${CARGO_PROFILE}/uvm-ublk-daemon" /out-uvm-ublk-daemon

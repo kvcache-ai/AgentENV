@@ -71,6 +71,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "aenv-dashboard-server"
+version = "0.3.0-beta"
+dependencies = [
+ "anyhow",
+ "axum",
+ "bytes",
+ "chrono",
+ "envd",
+ "futures",
+ "indicatif",
+ "prost",
+ "reqwest 0.13.5",
+ "rustls",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "tracing-subscriber",
+ "ureq",
+]
+
+[[package]]
 name = "aes"
 version = "0.8.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -111,6 +134,7 @@ dependencies = [
 name = "agentenv"
 version = "0.3.0-beta"
 dependencies = [
+ "aenv-dashboard-server",
  "agentenv-domain",
  "agentenv-metadata",
  "agentenv-observability",

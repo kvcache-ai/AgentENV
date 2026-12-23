@@ -1,0 +1,11 @@
+{
+  "name": "aenv-dashboard",
+  "private": true,
+  "dependencies": {
+    "@xterm/xterm": "6.0.0",
+    "@xterm/addon-fit": "0.11.0"
+  },
+  "devDependencies": {
+    "playwright": "1.66.0"
+  }
+}
