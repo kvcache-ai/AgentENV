@@ -149,8 +149,12 @@ func (h *informerHealth) needsRelist(name string) bool {
 	h.mu.RLock()
 	defer h.mu.RUnlock()
 	lastSuccess := h.lastSuccess[name]
+	// Reserve one health-check period for the relist itself: a watch can
+	// close up to a full watch timeout after the threshold, so waiting until
+	// maxStaleness-watchTimeout leaves no time for reconnect backoff and the
+	// LIST before the next health check reports staleness.
 	return lastSuccess.IsZero() ||
-		h.now().Sub(lastSuccess) >= kubernetesDiscoveryMaxStaleness-kubernetesDiscoveryWatchTimeout
+		h.now().Sub(lastSuccess) >= kubernetesDiscoveryMaxStaleness-kubernetesDiscoveryWatchTimeout-kubernetesDiscoveryHealthCheckPeriod
 }
 
 func (h *informerHealth) mark(name string) {

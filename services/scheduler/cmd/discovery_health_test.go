@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	schedulerv1 "agentenv/services/api/proto"
 	scheduler "agentenv/services/scheduler/internal"
 	"agentenv/services/shared/config"
 
@@ -71,6 +72,36 @@ func TestKubernetesDiscoveryStartsNotServingBeforeRun(t *testing.T) {
 	newMetricsHandler(context.Background(), discoveryLive.Load).ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/livez", nil))
 	if rec.Code != http.StatusServiceUnavailable {
 		t.Fatalf("GET /livez before discovery starts = %d; want %d", rec.Code, http.StatusServiceUnavailable)
+	}
+}
+
+func TestShutdownHealthIsTerminalForLateDiscoveryReport(t *testing.T) {
+	leadership := scheduler.NewLeadership(zap.NewNop(), config.SchedulerConfig{
+		ReportTTL:      time.Minute,
+		LeaderElection: config.SchedulerLeaderElectionConfig{Enabled: true},
+	})
+	hs := health.NewServer()
+	hs.SetServingStatus("", grpc_health_v1.HealthCheckResponse_SERVING)
+	hs.SetServingStatus(schedulerv1.Scheduler_ServiceDesc.ServiceName, grpc_health_v1.HealthCheckResponse_SERVING)
+	leadership.RegisterHealth(hs)
+	hs.SetServingStatus(scheduler.LeaderHealthService, grpc_health_v1.HealthCheckResponse_SERVING)
+	var discoveryLive atomic.Bool
+	discoveryLive.Store(true)
+	report := newDiscoveryHealthCallback(hs, &discoveryLive)
+
+	scheduler.ShutdownHealth(hs, leadership)
+
+	// A discovery report that was already in flight can run after main has
+	// withdrawn health; it must not restore SERVING.
+	report(true)
+	for _, service := range []string{"", schedulerv1.Scheduler_ServiceDesc.ServiceName, scheduler.LeaderHealthService} {
+		resp, err := hs.Check(context.Background(), &grpc_health_v1.HealthCheckRequest{Service: service})
+		if err != nil {
+			t.Fatalf("health check %q failed: %v", service, err)
+		}
+		if resp.GetStatus() != grpc_health_v1.HealthCheckResponse_NOT_SERVING {
+			t.Fatalf("gRPC health %q after shutdown and late discovery report = %v; want NOT_SERVING", service, resp.GetStatus())
+		}
 	}
 }
 

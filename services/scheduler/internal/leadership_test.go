@@ -154,6 +154,28 @@ func TestLeadershipManagerHealthTransitions(t *testing.T) {
 	}
 }
 
+func TestShutdownHealthBlocksLateLeaderReadinessRestore(t *testing.T) {
+	lifecycle := newTestManager()
+	hs := health.NewServer()
+	lifecycle.RegisterHealth(hs)
+	lifecycle.SetDiscoveryReady(true)
+	svc, registry, _ := newTestService(t, nil)
+	lifecycle.onStartedLeading(context.Background(), svc, registry, nil)
+
+	ShutdownHealth(hs, lifecycle)
+
+	// A discovery callback racing shutdown must not republish the leader as
+	// SERVING once the health server is terminal.
+	lifecycle.SetDiscoveryReady(true)
+	resp, err := hs.Check(context.Background(), &grpc_health_v1.HealthCheckRequest{Service: LeaderHealthService})
+	if err != nil {
+		t.Fatalf("leader health check failed: %v", err)
+	}
+	if resp.GetStatus() != grpc_health_v1.HealthCheckResponse_NOT_SERVING {
+		t.Fatalf("leader health after shutdown and late discovery recovery = %v; want NOT_SERVING", resp.GetStatus())
+	}
+}
+
 func TestLeadershipManagerLeaderReadinessRequiresDiscoveryFreshness(t *testing.T) {
 	lifecycle := newTestManager()
 	hs := health.NewServer()

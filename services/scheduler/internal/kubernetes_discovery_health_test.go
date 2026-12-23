@@ -136,6 +136,75 @@ func TestInformerHealthQuietWatchTimeoutsRequestRelist(t *testing.T) {
 	}
 }
 
+func TestInformerHealthQuietWatchRelistsWithMarginBeforeStaleness(t *testing.T) {
+	now := time.Unix(2_700, 0)
+	health := newInformerHealth(func() time.Time { return now })
+	var nextWatch *watch.FakeWatcher
+	wrapped := health.wrap("endpointslices", &cache.ListWatch{
+		ListFunc: func(metav1.ListOptions) (runtime.Object, error) {
+			return &corev1.PodList{}, nil
+		},
+		WatchFunc: func(metav1.ListOptions) (watch.Interface, error) {
+			return nextWatch, nil
+		},
+	})
+	if _, err := wrapped.ListFunc(metav1.ListOptions{}); err != nil {
+		t.Fatalf("list: %v", err)
+	}
+
+	openWatch := func() watch.Interface {
+		t.Helper()
+		nextWatch = watch.NewFake()
+		watcher, err := wrapped.WatchFunc(metav1.ListOptions{})
+		if err != nil {
+			t.Fatalf("watch: %v", err)
+		}
+		return watcher
+	}
+
+	// Last evidence is a watch event at t=1s. The first quiet timeout at
+	// t=60s (age 59s) is below the relist threshold. The second at t=120s
+	// (age 119s) is still under maxStaleness-watchTimeout, but it must already
+	// request a relist so a health-check period remains for the list.
+	now = now.Add(time.Second)
+	watcher := openWatch()
+	go nextWatch.Add(&corev1.Pod{})
+	select {
+	case event, ok := <-watcher.ResultChan():
+		if !ok || event.Type == watch.Error {
+			t.Fatalf("watch event delivery = (%v, %v), want a non-error event", event.Type, ok)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for forwarded watch event")
+	}
+	now = now.Add(kubernetesDiscoveryWatchTimeout - time.Second)
+	nextWatch.Stop()
+	if _, ok := <-watcher.ResultChan(); ok {
+		t.Fatal("quiet watch before the relist threshold emitted an unexpected event")
+	}
+	watcher.Stop()
+
+	watcher = openWatch()
+	now = now.Add(kubernetesDiscoveryWatchTimeout)
+	nextWatch.Stop()
+	select {
+	case event, ok := <-watcher.ResultChan():
+		if !ok || event.Type != watch.Error {
+			t.Fatalf("watch close event = (%v, %v), want watch.Error", event.Type, ok)
+		}
+		status, ok := event.Object.(*metav1.Status)
+		if !ok || status.Reason != metav1.StatusReasonExpired {
+			t.Fatalf("relist status = %#v, want Expired", event.Object)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("watch closing just before the freshness threshold did not request a relist")
+	}
+	if _, ok := <-watcher.ResultChan(); ok {
+		t.Fatal("watch emitted an unexpected event after its relist request")
+	}
+	watcher.Stop()
+}
+
 func TestInformerHealthRequiresCompleteList(t *testing.T) {
 	now := time.Unix(2_600, 0)
 	health := newInformerHealth(func() time.Time { return now })

@@ -307,6 +307,14 @@ func (l *leadershipManager) MarkNotServing() {
 	l.health.SetServingStatus(LeaderHealthService, grpc_health_v1.HealthCheckResponse_NOT_SERVING)
 }
 
+// ShutdownHealth withdraws every gRPC health service and makes the health
+// server terminal, so a discovery or leader-readiness callback that raced
+// shutdown cannot restore SERVING.
+func ShutdownHealth(hs *health.Server, leadership Leadership) {
+	leadership.MarkNotServing()
+	hs.Shutdown()
+}
+
 // SetDiscoveryReady records the latest Kubernetes discovery freshness. The
 // leader is ready only while it holds the lease and discovery is fresh, so a
 // stalled informer cannot keep a lease-holding replica in the Service endpoints.

@@ -248,9 +248,7 @@ func main() {
 	}
 
 	logger.Info("scheduler shutdown signal received")
-	hs.SetServingStatus("", grpc_health_v1.HealthCheckResponse_NOT_SERVING)
-	hs.SetServingStatus(schedulerv1.Scheduler_ServiceDesc.ServiceName, grpc_health_v1.HealthCheckResponse_NOT_SERVING)
-	leadership.MarkNotServing()
+	scheduler.ShutdownHealth(hs, leadership)
 
 	if leadershipLost.Load() {
 		// Leadership loss: stop immediately. In-flight RPCs fail and clients
