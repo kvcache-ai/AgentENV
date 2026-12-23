@@ -11,7 +11,11 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::db::{DatabasePool, DbConn};
 use crate::MetaServer;
+
+// Held between scheduled sweeps. Manual GC only competes for the per-sweep lock.
+const SCHEDULER_LOCK_KEY: i64 = 0x6165_6e76_6763_0002;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GcReport {
@@ -46,6 +50,23 @@ fn gc_jitter(interval: Duration) -> Duration {
 }
 
 impl MetaServer {
+    async fn wait_for_gc_turn(&self, interval: Duration, scheduler: &mut Option<DbConn>) {
+        let postgres = matches!(self.database, DatabasePool::Postgres(_));
+        loop {
+            if postgres && scheduler.is_none() {
+                match self.database.try_gc_scheduler(SCHEDULER_LOCK_KEY).await {
+                    Ok(conn) => *scheduler = conn,
+                    Err(error) => tracing::warn!(%error, "snapshot GC scheduler election failed"),
+                }
+            }
+            // A new scheduler also waits a full interval before its first sweep.
+            tokio::time::sleep(interval.saturating_add(gc_jitter(interval))).await;
+            if !postgres || scheduler.is_some() {
+                return;
+            }
+        }
+    }
+
     /// Spawns a periodic background GC loop that exits cleanly once `stop` becomes `true`.
     pub fn spawn_background_gc(
         &self,
@@ -60,17 +81,17 @@ impl MetaServer {
             "background snapshot GC enabled"
         );
         tokio::spawn(async move {
+            let mut scheduler = None;
             loop {
-                let wait = interval.saturating_add(gc_jitter(interval));
                 tokio::select! {
                     biased;
                     _ = stop.wait_for(|stopped| *stopped) => break,
-                    _ = tokio::time::sleep(wait) => {}
+                    _ = server.wait_for_gc_turn(interval, &mut scheduler) => {}
                 }
                 if *stop.borrow() {
                     break;
                 }
-                match server.collect_garbage(limit).await {
+                match server.collect_garbage_on(limit, scheduler.as_mut()).await {
                     Ok(report) if report != GcReport::default() => {
                         tracing::info!(
                             reaped_snapshots = report.reaped_snapshots,
@@ -81,6 +102,7 @@ impl MetaServer {
                     }
                     Ok(_) => {}
                     Err(error) => {
+                        scheduler = None;
                         tracing::warn!(error = %error, "background snapshot GC sweep failed");
                     }
                 }

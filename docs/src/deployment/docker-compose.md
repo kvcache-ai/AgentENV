@@ -25,6 +25,10 @@ cd AgentENV
 
 ## Start the Cluster
 
+When upgrading an existing file catalog, [finish the offline import](./snapshot-metadata.md#schema-migrations-vs-legacy-repository-import)
+first. The Compose migration job only prepares the SQL schema. Snapshot GC
+runs by default once the nodes start.
+
 ```bash
 sudo bash scripts/docker-setup.sh
 make deploy-up
@@ -41,10 +45,10 @@ so `GET /nodes` reports the source revision.
 The Compose stack also starts a shared `postgres:17.4` instance and runs a
 one-shot `database-migrate` container (`server db migrate`) before
 starting `agentenv-a` and `agentenv-b`, so both nodes share SQL metadata and the
-POSIX `agentenv-snapshot-store` volume (with background snapshot GC enabled by
-default via `AENV_SNAPSHOT_GC_ENABLED=true`). See
-[Snapshot Metadata & Multi-Node Storage](./snapshot-metadata.md) for deployment
-modes, migrations, and legacy repository import.
+POSIX `agentenv-snapshot-store` volume. The nodes elect one GC scheduler.
+Both use the mounted [GC settings](../configuration/reference.md#snapshotgc)
+unless you override them with `AENV_SNAPSHOT_GC_ENABLED`,
+`AENV_SNAPSHOT_GC_INTERVAL_SECS` or `AENV_SNAPSHOT_GC_BATCH_LIMIT`.
 
 Runtime nodes mount the host's upstream DNS configuration read-only for guest
 networks, including template builders. The `make deploy-*` targets select

@@ -25,7 +25,10 @@ Deploy AgentENV across a Kubernetes cluster with a gateway, scheduler, and runti
 - Docker
 - `build-essential` (`sudo apt install -y build-essential`)
 - `kubectl` with Kustomize support
-- shared storage across all runtime nodes, using either POSIXFS or OSS
+- shared storage across runtime nodes and metadata replicas, using either
+  POSIXFS or OSS. For the default POSIX path, mount the same shared
+  filesystem at `/var/lib/aenv/env/snapshot-store` on each host. A
+  Kubernetes `hostPath` alone does not share data across hosts.
 - shared PostgreSQL metadata for multi-node overlays (external PostgreSQL for `default` / `ha`, or the optional in-cluster `postgres` / `metadata` overlays; see [Snapshot Metadata & Multi-Node Storage](./snapshot-metadata.md))
 
 The provided manifests use standard KVM. To prepare a separate PVM node pool
@@ -77,6 +80,10 @@ K8S_OVERLAY=metadata bash deploy/k8s/run.sh apply
 See [Snapshot Metadata & Multi-Node Storage](./snapshot-metadata.md) for
 overlay details, secret reuse behavior, schema migrations, and upgrading
 pre-0.3.0 repositories.
+
+Snapshot GC runs by default. The deployment helper forwards any explicit
+`AENV_SNAPSHOT_GC_ENABLED`, `AENV_SNAPSHOT_GC_INTERVAL_SECS` and
+`AENV_SNAPSHOT_GC_BATCH_LIMIT` values to the runtime and metadata containers.
 
 `make k8s-apply` generates a 256-bit API key on the first deployment and stores
 it in `Secret/agentenv-auth`. Later applies reuse it. Read the key locally when

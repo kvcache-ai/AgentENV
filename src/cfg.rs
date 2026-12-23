@@ -408,7 +408,7 @@ pub struct SnapshotConfig {
 /// shared layers. Runs only on processes hosting an embedded metadata server.
 #[derive(Debug, Config, Clone)]
 pub struct SnapshotGcConfig {
-    #[config(default = false, env = "AENV_SNAPSHOT_GC_ENABLED")]
+    #[config(default = true, env = "AENV_SNAPSHOT_GC_ENABLED")]
     pub enabled: bool,
     #[config(default = 300u64, env = "AENV_SNAPSHOT_GC_INTERVAL_SECS")]
     pub interval_secs: u64,
@@ -1903,6 +1903,7 @@ mod tests {
         std::fs::write(&minimal_posix_cfg, "home_path = \"./state\"\n")?;
         let minimal_storage =
             ConfigManager::load_unvalidated_with_env(&minimal_posix_cfg, true, None)?;
+        assert!(minimal_storage.snapshot.gc.enabled);
         assert_eq!(
             minimal_storage
                 .backend

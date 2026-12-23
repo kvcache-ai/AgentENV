@@ -41,6 +41,9 @@ spec:
         - name: agentenv
           image: agentenv-runtime:latest
           imagePullPolicy: IfNotPresent
+          envFrom:
+            - configMapRef:
+                name: agentenv-snapshot-gc
           env:
             - name: AENV_API_KEY
               valueFrom:

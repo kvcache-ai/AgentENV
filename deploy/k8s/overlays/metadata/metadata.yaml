@@ -2,10 +2,8 @@
 # The HTTP JSON RPC endpoint has no built-in authentication or TLS; keep the
 # Service cluster-internal (ClusterIP) and restrict network access accordingly.
 #
-# When using `snapshot.repository_backend = "posix_fs"` (the default), mount
-# the shared POSIX snapshot store into the `metadata` container at the same
-# path configured in `agentenv.toml` so GC can reclaim physical blobs. OSS
-# repositories only require credentials/config.
+# For POSIX GC the host path below must be the same shared filesystem on
+# every worker. Match any custom snapshot-store mount on the runtime nodes.
 apiVersion: v1
 kind: Service
 metadata:
@@ -60,6 +58,9 @@ spec:
             - "0.0.0.0:9230"
             - "--config"
             - "/workspace/config/agentenv.toml"
+          envFrom:
+            - configMapRef:
+                name: agentenv-snapshot-gc
           env:
             - name: AENV_DATABASE_URL
               valueFrom:
@@ -84,10 +85,13 @@ spec:
               mountPath: /workspace/config/agentenv.toml
               subPath: agentenv.toml
               readOnly: true
-            # For posix_fs deployments, also mount the shared snapshot store here:
-            # - name: shared-snapshot-store
-            #   mountPath: /mnt/aenv-snapshots
+            - name: snapshot-store
+              mountPath: /workspace/env/snapshot-store
       volumes:
         - name: agentenv-config
           configMap:
             name: agentenv-k8s-config
+        - name: snapshot-store
+          hostPath:
+            path: /var/lib/aenv/env/snapshot-store
+            type: DirectoryOrCreate

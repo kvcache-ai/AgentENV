@@ -21,6 +21,9 @@ configMapGenerator:
   - name: agentenv-k8s-config
     files:
       - config/agentenv.toml
+  - name: agentenv-snapshot-gc
+    envs:
+      - config/snapshot-gc.env
   - name: scheduler-k8s-config
     files:
       - config/scheduler.json
