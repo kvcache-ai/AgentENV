@@ -45,16 +45,14 @@ aenv template delete <snapshot-id-or-name>
 
 ## Collect and Migrate Stored Snapshots
 
-Use `server snapshot` with the Node's metadata and repository configuration:
+Deleting a snapshot retires it in SQL and releases its alias. Background GC
+automatically reclaims unpinned retired artifacts and unreferenced layers.
+To run one sweep immediately, use `server snapshot gc --limit 64` with the
+same database and repository as the nodes.
 
-```bash
-server snapshot gc --limit 64
-server snapshot import --all --dry-run
-server snapshot import --all --skip-local
-```
+Finish [offline import](../../deployment/snapshot-metadata.md#schema-migrations-vs-legacy-repository-import)
+before starting GC. A layer shared with a snapshot still outside SQL can
+otherwise be deleted.
 
-Deleting a snapshot retires it in SQL and releases its alias; `gc` reclaims
-unpinned retired artifacts and unreferenced `managed-layers/`. For standalone
-OCI disk export, use `aenv-snapshot-image` ([Use a Snapshot Rootfs as an OCI Image](use.md));
-for full upgrade and GC details, see
-[Snapshot Metadata & Multi-Node Storage](../../deployment/snapshot-metadata.md).
+For standalone OCI disk export, use `aenv-snapshot-image`
+([Use a Snapshot Rootfs as an OCI Image](use.md)).

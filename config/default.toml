@@ -322,8 +322,9 @@ direct_decompress = true
 # Periodically reclaim retired snapshots and unreferenced shared layers in the
 # background on processes hosting an embedded metadata server (single-node
 # server, direct-PostgreSQL nodes, or standalone `server metadata serve`).
-# Multi-node PostgreSQL deployments coordinate via a PostgreSQL advisory lock.
-enabled = false
+# PostgreSQL elects one scheduler per database, including across service replicas.
+# Keep GC off during partial legacy imports until every shared reference is in SQL.
+enabled = true
 # Seconds between background GC sweeps (300 = 5 minutes).
 interval_secs = 300
 # Maximum retired snapshots / released heads processed per sweep.
