@@ -11,6 +11,9 @@
     <a href="https://github.com/kvcache-ai/AgentENV/blob/coverage-data/coverage/coverage.json">
       <img src="https://github.com/kvcache-ai/AgentENV/blob/coverage-data/coverage/badge.svg?raw=1" alt="Latest coverage report">
     </a>
+    <a href="https://arxiv.org/abs/2612.35218">
+      <img src="https://img.shields.io/badge/arXiv-2612.35218-b31b1b.svg" alt="arXiv: 2612.35218">
+    </a>
   </p>
   <p>
     📖 Full documentation:
@@ -170,3 +173,21 @@ outputs a table on TTY and JSON when piped; override with `--output table|json`.
 Bug reports, feature proposals, documentation fixes, and pull requests are welcome. Please read [CONTRIBUTING.md](CONTRIBUTING.md) before opening an issue or submitting a change.
 
 Follow [SECURITY.md](SECURITY.md) to report security vulnerabilities privately; do not disclose them in a public issue.
+
+---
+
+## 📚 Citation
+
+If you use AgentENV in your research, please consider citing our paper.
+
+```bibtex
+@misc{lin2026agentenv,
+  title={{AgentENV}: Scaling Execution Environments for {AI} Agents},
+  author={Sixing Lin and Jinqi Hua and Zhengyan Guo and Jialiang Huang and Linzhi Zheng and Yongwei Wu and Yingdi Shan and Mingxing Zhang},
+  year={2026},
+  eprint={2612.35218},
+  archivePrefix={arXiv},
+  primaryClass={cs.DC},
+  url={https://arxiv.org/abs/2612.35218},
+}
+```
