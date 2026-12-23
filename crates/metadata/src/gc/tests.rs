@@ -17,7 +17,7 @@ use tokio::sync::Mutex;
 use uuid::Uuid;
 
 use super::sweep::{ADVISORY_LOCK_KEY, LAYER_BATCH_SIZE, MAX_STALLED_BATCHES, SNAPSHOT_BATCH_SIZE};
-use super::{GcCursor, GcStorage};
+use super::{GcCursor, GcStorage, SCHEDULER_LOCK_KEY};
 use crate::db::DatabasePool;
 use crate::{DatabaseConfig, MetaServer};
 
@@ -597,6 +597,52 @@ async fn advances_cursor_past_stalled_pages_across_sweeps_and_phases() -> Result
     srv.collect_garbage(u32::MAX).await?;
     assert_eq!(count(&srv, "snapshots WHERE state = 'retired'").await?, 0);
     srv.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn postgres_standby_allows_manual_gc_and_takes_over_after_disconnect() -> Result<()> {
+    let Ok(url) = std::env::var("AENV_TEST_DATABASE_URL") else {
+        return Ok(());
+    };
+    let _guard = PG_GC_TEST_LOCK.lock().await;
+    let db = DatabaseConfig::Postgres { url };
+    db.migrate().await?;
+    let root = tempfile::tempdir()?;
+    let server = MetaServer::open(&db)
+        .await?
+        .with_gc_storage(Arc::new(PosixTestGcStorage(root.path().to_owned())));
+    let mut owner = server.database.acquire_for_gc().await?;
+    assert!(owner.try_advisory_lock(SCHEDULER_LOCK_KEY).await?);
+
+    let retire = || async {
+        let record = snap(vec![]);
+        register(&server, &record).await?;
+        let dir = touch_snap(root.path(), &record.id)?;
+        server.retire_snapshot(record.id).await?;
+        Ok::<_, anyhow::Error>(dir)
+    };
+    let manual = retire().await?;
+    let (stop, rx) = tokio::sync::watch::channel(false);
+    let worker = server.spawn_background_gc(Duration::from_millis(50), 1, rx);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(manual.exists(), "standby ran an extra sweep");
+    assert_eq!(server.collect_garbage(1).await?.reaped_snapshots, 1);
+
+    let pending = retire().await?;
+    drop(owner);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while pending.exists() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await?;
+    let mut standby = server.database.acquire_for_gc().await?;
+    assert!(!standby.try_advisory_lock(SCHEDULER_LOCK_KEY).await?);
+    drop(standby);
+    stop.send(true)?;
+    worker.await?;
+    server.close().await;
     Ok(())
 }
 

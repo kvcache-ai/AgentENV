@@ -353,6 +353,21 @@ impl DatabasePool {
                 .meta_err("acquire GC database connection"),
         }
     }
+
+    pub(crate) async fn try_gc_scheduler(&self, key: i64) -> MetaResult<Option<DbConn>> {
+        let mut conn = self.acquire_for_gc().await?;
+        if !conn.try_advisory_lock(key).await? {
+            return Ok(None);
+        }
+        if let DbConn::Postgres(pg) = &mut conn {
+            // Only this close-on-drop session must outlive the sleep between sweeps.
+            sqlx::query("SET idle_session_timeout = 0")
+                .execute(&mut **pg)
+                .await
+                .meta_err("keep GC scheduler session open")?;
+        }
+        Ok(Some(conn))
+    }
 }
 
 impl DbConn {
@@ -385,14 +400,15 @@ impl DbConn {
         }
     }
 
-    pub(crate) async fn unlock_and_close(self, key: i64) {
-        if let Self::Postgres(mut conn) = self {
-            let _ = sqlx::query("SELECT pg_advisory_unlock($1)")
+    pub(crate) async fn advisory_unlock(&mut self, key: i64) -> MetaResult<()> {
+        if let Self::Postgres(conn) = self {
+            sqlx::query("SELECT pg_advisory_unlock($1)")
                 .bind(key)
-                .execute(&mut *conn)
-                .await;
-            let _ = conn.close().await;
+                .execute(&mut **conn)
+                .await
+                .meta_err("release GC advisory lock")?;
         }
+        Ok(())
     }
 }
 

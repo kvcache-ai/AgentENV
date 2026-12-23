@@ -92,6 +92,14 @@ impl MetaServer {
     /// PostgreSQL runs every query on one dedicated connection holding a session advisory lock;
     /// if another leader holds the lock, this returns an empty report without mutating state.
     pub async fn collect_garbage(&self, limit: u32) -> MetaResult<GcReport> {
+        self.collect_garbage_on(limit, None).await
+    }
+
+    pub(super) async fn collect_garbage_on(
+        &self,
+        limit: u32,
+        scheduler: Option<&mut DbConn>,
+    ) -> MetaResult<GcReport> {
         let storage = self.storage.as_ref().ok_or_else(|| {
             MetaError::unavailable("snapshot repository is not configured for collection")
         })?;
@@ -99,13 +107,15 @@ impl MetaServer {
             return Ok(GcReport::default());
         }
         let mut cursor = self.gc_cursor.lock().await;
-        let mut conn = self.database.acquire_for_gc().await?;
+        let conn = match scheduler {
+            Some(conn) => conn,
+            None => &mut self.database.acquire_for_gc().await?,
+        };
         if !conn.try_advisory_lock(ADVISORY_LOCK_KEY).await? {
-            conn.unlock_and_close(ADVISORY_LOCK_KEY).await;
             return Ok(GcReport::default());
         }
-        let result = Sweep::run(&mut conn, storage.as_ref(), &mut cursor, limit as usize).await;
-        conn.unlock_and_close(ADVISORY_LOCK_KEY).await;
+        let result = Sweep::run(conn, storage.as_ref(), &mut cursor, limit as usize).await;
+        conn.advisory_unlock(ADVISORY_LOCK_KEY).await?;
         result.map_err(|error| MetaError::backend("collect storage", error))
     }
 }
