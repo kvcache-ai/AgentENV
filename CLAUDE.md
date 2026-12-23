@@ -6,6 +6,20 @@ AgentENV runs Firecracker microVMs. The Rust workspace contains the node
 server and `aenv` CLI. The gateway, scheduler and local Compose planner
 share a [Go module](services/README.md).
 
+## Automated contributions
+
+Follow the [contribution policy](CONTRIBUTING.md#human-review-and-automation)
+even when running with full autonomy or using a contributor's account.
+
+- Keep unsolicited findings local. Do not scan for contributions to file,
+  submit in bulk, send automated reminders, or request reviews on your own.
+  For audit findings, open a PR only if a maintainer has invited the fix.
+- When drafting or posting issues and PRs, disclose who produced the work
+  under **Content origin**. Use `Agent-generated` if you independently found
+  the issue and produced most of the report or patch.
+- Never check the **Human review** box, even with permission to submit.
+  Preserve the existing checkbox state when editing an issue or PR.
+
 ## Validation
 
 Run commands from the repository root as a non-root user. Start with the

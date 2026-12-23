@@ -2,13 +2,32 @@
 
 Thank you for contributing to AgentENV. The project spans Rust and Go services, Firecracker, KVM, Linux networking, ublk, OverlayBD, snapshots, and distributed control-plane components. Focused reports and changes are essential for safe review.
 
+## Human review and automation
+
+AI assistance is welcome. Disclose who prepared the work, who posted it, and whether a person reviewed it. Use the same fields when submitting through the CLI or API.
+
+**Content origin** covers the report and any proposed changes. Choose the last applicable option.
+
+- **Human-written** — A person prepared the contribution without AI.
+- **AI-assisted** — A person led the work, using AI for tasks such as editing, debugging, or drafting tests.
+- **Agent-generated** — An agent independently found the issue and produced most of the report or patch. Keep this designation after human review.
+
+**Human review** is crucial. Check the box yourself only if you reviewed the issue for accuracy or read the full PR diff and checked the reported validation results. An unchecked or missing box means human review is unconfirmed.
+
+### Submission limits
+
+- Keep unsolicited agent findings local. Do not scan for contributions to file, submit in bulk, or automate review requests or reminders.
+- For findings from automated analysis or a repository audit, get a maintainer's invitation to fix the problem before opening a PR. Filing your own issue does not count as agreement.
+
+Maintainers may close speculative, low-impact, bulk, or insufficiently reviewed submissions without a detailed technical review, even when the behavior is reproducible. Repeated violations may lead to contribution restrictions.
+
 ## Before opening an issue
 
 Search open and closed issues and GitHub Discussions first.
 
 Use the issue form that best matches the request:
 
-- **Bug report** for a reproducible failure.
+- **Bug report** for an observed failure or a verified risk of serious harm.
 - **Performance regression** for a measured comparison between exact versions.
 - **Feature request** for a concrete user problem with acceptance criteria.
 - **Documentation issue** for incorrect, missing, outdated, or unclear documentation.
@@ -28,6 +47,10 @@ Maintainers may close issues that:
 
 ## Bug reports
 
+Describe what you were trying to do when you encountered the problem while using, deploying, developing, or testing AgentENV. Explain what failed and how it affected that work. A synthetic reproducer alone does not establish practical impact.
+
+For serious risks such as data corruption, resource exhaustion, or lost updates from a race, you can report a verified failure path before an incident occurs. Explain the triggering conditions and consequences, cite the evidence, and distinguish observations from predictions. Report suspected vulnerabilities privately through [SECURITY.md](SECURITY.md).
+
 A useful bug report includes:
 
 - an exact release or commit;
@@ -35,7 +58,7 @@ A useful bug report includes:
 - Linux distribution, kernel, architecture, and whether the host is bare metal or virtualized;
 - KVM, ublk, filesystem, and storage details when relevant;
 - the exact command, request, and redacted configuration;
-- minimal numbered reproduction steps;
+- minimal numbered reproduction steps or an explanation of why reproduction is unsafe or impractical;
 - expected and actual behavior;
 - complete relevant logs with timestamps; and
 - regression range and reproduction frequency when known.
@@ -57,7 +80,7 @@ Large changes to APIs, sandbox lifecycle, snapshot or storage formats, distribut
 
 ## Pull requests
 
-Before writing a substantial change, open or find an issue and align on the approach. Small fixes and documentation improvements may be submitted directly when their scope is obvious.
+Before writing a substantial change, open or find an issue and align on the approach. You can submit straightforward small fixes and documentation improvements directly, subject to the [prior agreement rule for audit findings](#human-review-and-automation).
 
 Keep each pull request focused on one coherent change:
 

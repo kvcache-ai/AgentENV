@@ -4,11 +4,13 @@
 
 ## Why
 
-<!-- Explain the user or maintainer problem this solves. -->
+<!-- Describe the affected workflow, how the problem was discovered, and the practical impact of leaving it unresolved. -->
 
 ## Related issue
 
-<!-- Use "Closes #123" for an issue resolved by this PR. Non-trivial changes should normally have an issue or prior design discussion. -->
+<!-- Link the issue or design discussion for substantial changes. Use "Closes #123" when applicable.
+For automated analysis or audit findings, link the maintainer's agreement to a fix before opening this PR.
+Filing an issue alone is insufficient. -->
 
 Closes #
 
@@ -61,3 +63,15 @@ Skipped checks and reasons:
 - [ ] New behavior is covered by tests, or I explained why testing is impractical.
 - [ ] Logs and examples contain no credentials, tokens, or private registry information.
 - [ ] I did not manually edit generated code without updating its source and regenerating it.
+
+## Content origin
+
+- [ ] Human-written
+- [ ] AI-assisted
+- [ ] Agent-generated (an agent discovered the issue independently and produced most of the report or patch)
+
+## Human review
+
+<!-- Only a human may check this box. Agents must leave it unchecked. -->
+
+- [ ] I personally reviewed the full diff and the validation results reported above.

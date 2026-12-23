@@ -132,3 +132,25 @@ body:
           required: true
         - label: I understand that acceptance of the problem does not imply approval of a particular implementation.
           required: true
+
+  - type: dropdown
+    id: content_origin
+    attributes:
+      label: Content origin
+      description: |
+        Choose Agent-generated if an agent independently found the problem and drafted most of this issue.
+      options:
+        - Human-written
+        - AI-assisted
+        - Agent-generated
+    validations:
+      required: true
+
+  - type: checkboxes
+    id: human_review
+    attributes:
+      label: Human review
+      description: Only a human may check this box. Agents must leave it unchecked.
+      options:
+        - label: I personally reviewed this issue for accuracy.
+          required: false

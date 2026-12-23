@@ -7,9 +7,9 @@ body:
   - type: markdown
     attributes:
       value: |
-        Thanks for taking the time to report a bug.
+        Search existing issues before filing. Report suspected vulnerabilities [privately](https://github.com/kvcache-ai/AgentENV/security/advisories/new).
 
-        Search existing issues before filing a new one. Please do not report security vulnerabilities here; use the private security advisory link in the issue chooser instead.
+        For findings from automated analysis or a repository audit, wait for maintainer agreement before opening a PR.
 
   - type: dropdown
     id: component
@@ -75,7 +75,7 @@ body:
     id: reproduction
     attributes:
       label: Steps to reproduce
-      description: Provide a minimal, numbered procedure that maintainers can run.
+      description: Provide minimal numbered steps. If reproduction is unsafe or impractical, explain why and trace the failure path.
       placeholder: |
         1. Start AgentENV with ...
         2. Create a sandbox with ...
@@ -96,7 +96,7 @@ body:
     id: actual
     attributes:
       label: Actual behavior
-      description: What happened instead? Include the complete error message.
+      description: What did you observe? Include any error message. Clearly separate verified observations from predicted outcomes.
     validations:
       required: true
 
@@ -117,6 +117,7 @@ body:
         - Often
         - Intermittently
         - Once
+        - Verified risk without reproduction
     validations:
       required: true
 
@@ -148,3 +149,25 @@ body:
           required: true
         - label: This is not a security vulnerability.
           required: true
+
+  - type: dropdown
+    id: content_origin
+    attributes:
+      label: Content origin
+      description: |
+        Choose Agent-generated if an agent independently found the problem and drafted most of this issue.
+      options:
+        - Human-written
+        - AI-assisted
+        - Agent-generated
+    validations:
+      required: true
+
+  - type: checkboxes
+    id: human_review
+    attributes:
+      label: Human review
+      description: Only a human may check this box. Agents must leave it unchecked.
+      options:
+        - label: I personally reviewed this issue for accuracy.
+          required: false

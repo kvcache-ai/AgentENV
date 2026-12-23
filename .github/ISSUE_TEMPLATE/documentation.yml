@@ -30,7 +30,7 @@ body:
     id: current
     attributes:
       label: Current content or problem
-      description: Quote only the minimum necessary text and explain what is wrong or confusing.
+      description: What were you trying to do? Identify the missing or misleading information and explain how it affected that task.
     validations:
       required: true
 
@@ -66,3 +66,25 @@ body:
       options:
         - label: I searched existing issues and did not find a duplicate.
           required: true
+
+  - type: dropdown
+    id: content_origin
+    attributes:
+      label: Content origin
+      description: |
+        Choose Agent-generated if an agent independently found the problem and drafted most of this issue.
+      options:
+        - Human-written
+        - AI-assisted
+        - Agent-generated
+    validations:
+      required: true
+
+  - type: checkboxes
+    id: human_review
+    attributes:
+      label: Human review
+      description: Only a human may check this box. Agents must leave it unchecked.
+      options:
+        - label: I personally reviewed this issue for accuracy.
+          required: false
