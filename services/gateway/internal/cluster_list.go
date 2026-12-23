@@ -90,23 +90,7 @@ func (e *clusterListStatusError) Error() string {
 }
 
 func isClusterListRequest(r *http.Request) bool {
-	if r.Method != http.MethodGet {
-		return false
-	}
-	switch canonicalClusterListPath(r.URL.Path) {
-	case "/sandboxes", "/v2/sandboxes":
-		return true
-	default:
-		return false
-	}
-}
-
-func canonicalClusterListPath(path string) string {
-	trimmed := strings.TrimRight(strings.TrimSpace(path), "/")
-	if trimmed == "" {
-		return "/"
-	}
-	return trimmed
+	return r.Method == http.MethodGet && (r.URL.Path == "/sandboxes" || r.URL.Path == "/v2/sandboxes")
 }
 
 func (s *Server) handleClusterList(w http.ResponseWriter, r *http.Request, routingCtx context.Context) {
@@ -119,7 +103,7 @@ func (s *Server) handleClusterList(w http.ResponseWriter, r *http.Request, routi
 	descending := true
 	var limit *int
 	var nextToken string
-	if canonicalClusterListPath(r.URL.Path) == "/v2/sandboxes" {
+	if r.URL.Path == "/v2/sandboxes" {
 		var err error
 		descending, err = parseClusterListOrder(r)
 		if err != nil {
@@ -175,7 +159,7 @@ func (s *Server) handleClusterList(w http.ResponseWriter, r *http.Request, routi
 	}
 
 	w.Header().Set("Content-Type", "application/json")
-	if canonicalClusterListPath(r.URL.Path) != "/v2/sandboxes" {
+	if r.URL.Path != "/v2/sandboxes" {
 		setUnreachableNodeHeaders(w.Header(), unreachableIDs)
 		s.writeJSON(w, http.StatusOK, items)
 		return
@@ -369,7 +353,7 @@ func setUnreachableNodeHeaders(h http.Header, nodeIDs []string) {
 }
 
 func clusterListRawQuery(r *http.Request) string {
-	if canonicalClusterListPath(r.URL.Path) != "/v2/sandboxes" {
+	if r.URL.Path != "/v2/sandboxes" {
 		return r.URL.RawQuery
 	}
 

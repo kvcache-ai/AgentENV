@@ -6,7 +6,8 @@ use std::time::Duration;
 
 use agentenv_domain::{
     BuildJobRecord, BuildJobTransition, BuildTarget, ImageTag, ImageTagRecord, PublishedImage,
-    ResourceKind, SnapshotId, SnapshotListFilter, SnapshotRecord, VolumeLeaseOp, VolumeRecord,
+    ResourceKind, SnapshotId, SnapshotListCursor, SnapshotListFilter, SnapshotRecord,
+    VolumeLeaseOp, VolumeRecord,
 };
 use axum::extract::{DefaultBodyLimit, State};
 use axum::routing::post;
@@ -16,7 +17,7 @@ use serde::Serialize;
 use tokio::net::TcpListener;
 use uuid::Uuid;
 
-use crate::{GcReport, MetaError, MetaResult, MetaServer, SnapshotEntry};
+use crate::{GcReport, MetaError, MetaResult, MetaServer, SnapshotEntry, TemplateEntry};
 
 const DEFAULT_RPC_TIMEOUT: Duration = Duration::from_secs(60);
 const GC_RPC_TIMEOUT: Duration = Duration::from_secs(3600);
@@ -220,6 +221,7 @@ define_meta_rpc! {
 
     // Snapshots
     read fn get_snapshot(reference: String => &reference) -> Option<SnapshotEntry>;
+    read fn list_templates(cursor: Option<SnapshotListCursor> => cursor, limit: Option<u32> => limit) -> Vec<TemplateEntry>;
     read fn list_snapshots(filter: SnapshotListFilter => filter) -> Vec<SnapshotEntry>;
     write fn register_snapshot(record: SnapshotRecord => record, restored_layers: Vec<String> => &restored_layers) -> SnapshotEntry;
     write fn promote_snapshot(record: SnapshotRecord => record, restored_layers: Vec<String> => &restored_layers) -> Option<SnapshotEntry>;

@@ -3,17 +3,16 @@ use std::{error::Error as StdError, future::Future, time::Duration};
 use axum::{
     body::Body,
     extract::{
+        rejection::RawPathParamsRejection,
         ws::{
             rejection::WebSocketUpgradeRejection, CloseFrame, Message as WebSocketMessage,
             WebSocket, WebSocketUpgrade,
         },
-        FromRequestParts, MatchedPath, Request, State,
+        FromRequestParts, MatchedPath, RawPathParams, Request, State,
     },
     http::{header, HeaderMap, HeaderName, HeaderValue, Method, Response, StatusCode, Uri},
     middleware::Next,
     response::IntoResponse,
-    routing::any,
-    Router,
 };
 use futures::{SinkExt, StreamExt};
 use http_body_util::BodyExt;
@@ -35,18 +34,17 @@ use tokio_tungstenite::{
 use tracing::{debug, info, trace, warn};
 
 use crate::{
-    api::{impls::auth::TRAFFIC_ACCESS_TOKEN_HEADER, ApiImpl},
+    api::{impls::auth, ApiImpl},
     cfg::ConfigManager,
-    orchestrator::{
-        NewTimeout, OrchestratorError, ProxyLookupResult, ProxyTarget, SandboxMetadata,
-        SandboxState,
-    },
+    orchestrator::{NewTimeout, OrchestratorError, ProxyLookupResult, ProxyTarget, SandboxState},
     prometheus::HttpRouteSource,
     types::SandboxId,
 };
 
 #[cfg(test)]
-use crate::api::impls::auth::{API_KEY_HEADER, ENVD_ACCESS_TOKEN_HEADER};
+use crate::api::impls::auth::{
+    API_KEY_HEADER, ENVD_ACCESS_TOKEN_HEADER, TRAFFIC_ACCESS_TOKEN_HEADER,
+};
 
 /// Shared outbound HTTP client for the client-facing reverse proxy.
 pub(crate) type ProxyClient = Client<HttpConnector, Body>;
@@ -59,9 +57,29 @@ struct ResolvedProxyRequest {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct HostProxyRoute {
-    sandbox_id: SandboxId,
-    target_port: u16,
+pub(super) struct ProxyDestination {
+    pub(super) sandbox_id: SandboxId,
+    pub(super) target_port: u16,
+}
+
+struct ProxyRoute {
+    destination: ProxyDestination,
+    source: HttpRouteSource,
+}
+
+/// Classification of an incoming request by its intended destination.
+enum RequestRoute {
+    /// A request to the AgentENV control-plane API.
+    ControlPlane,
+    /// A request for the node's own `/health` or `/metrics` endpoint.
+    LocalProbe,
+    /// A request to a service on a specific port inside a sandbox.
+    Sandbox(ProxyRoute),
+    /// A request with invalid or incomplete sandbox routing information.
+    Rejected {
+        error: ProxyRequestError,
+        source: HttpRouteSource,
+    },
 }
 
 #[derive(Debug)]
@@ -144,44 +162,84 @@ pub(crate) fn build_proxy_client() -> ProxyClient {
         .build(connector)
 }
 
-pub(crate) fn router<I>(api_impl: I) -> Router
+pub(super) async fn route_request<I>(
+    State(api): State<I>,
+    params: Result<RawPathParams, RawPathParamsRejection>,
+    mut request: Request,
+    next: Next,
+) -> Result<Response<Body>, StatusCode>
 where
     I: AsRef<ApiImpl> + Clone + Send + Sync + 'static,
 {
-    Router::new()
-        .route(PROXY_ROUTE, any(proxy_via_prefix::<I>))
-        .route("/proxy/{*proxy_path}", any(proxy_via_prefix::<I>))
-        .fallback(proxy_via_fallback::<I>)
-        .with_state(api_impl)
-}
-
-pub(crate) fn route_for_auth(request: &Request, domains: &[String]) -> Option<(SandboxId, u16)> {
-    if !has_proxy_prefix(request.uri().path()) {
-        match parse_host_proxy_route(request_host(request), domains) {
-            Ok(Some(route)) => return Some((route.sandbox_id, route.target_port)),
-            Ok(None) => {}
-            Err(_) => return None,
+    let api = api.as_ref();
+    match classify_request(&request, api.sandbox_proxy_domains()) {
+        RequestRoute::LocalProbe => Ok(next.run(request).await),
+        RequestRoute::ControlPlane => {
+            let sandbox_id = params
+                .as_ref()
+                .ok()
+                .and_then(|params| params.iter().find(|(key, _)| *key == "sandbox_id"))
+                .and_then(|(_, value)| SandboxId::parse_str(value).ok());
+            auth::authorize_control_plane(api, request.headers(), sandbox_id).await?;
+            Ok(next.run(request).await)
+        }
+        RequestRoute::Sandbox(route) => {
+            let response = match auth::authorize_sandbox(
+                api,
+                request.headers_mut(),
+                route.destination,
+            )
+            .await
+            {
+                Ok(()) => proxy_request(api, request, &route).await,
+                Err(StatusCode::NOT_FOUND) => proxy_error_response(
+                    &ProxyRequestError::SandboxNotFound(route.destination.sandbox_id),
+                ),
+                Err(status) => status.into_response(),
+            };
+            Ok(with_route_source(response, route.source))
+        }
+        RequestRoute::Rejected { error, source } => {
+            Ok(with_route_source(proxy_error_response(&error), source))
         }
     }
-
-    Some((
-        parse_sandbox_id_header(request.headers()).ok()?,
-        parse_target_port_header(request.headers()).ok()?,
-    ))
 }
 
-pub(crate) fn is_sandbox_proxy_request(request: &Request, domains: &[String]) -> bool {
+/// Select the destination once, before authentication. The same destination
+/// is passed to the upstream lookup even if routing headers conflict with Host.
+fn classify_request(request: &Request, domains: &[String]) -> RequestRoute {
     let path = request.uri().path();
-    if has_proxy_prefix(path) {
-        return true;
-    }
+    let headers = request.headers();
 
-    match parse_host_proxy_route(request_host(request), domains) {
-        Ok(Some(_)) | Err(_) => true,
-        Ok(None) => {
-            request.extensions().get::<MatchedPath>().is_none()
-                && has_routing_header(request.headers())
-        }
+    let host = ProxyDestination::from_host(request_host(request), domains);
+    let (destination, source) = if let Some(destination) = host.transpose() {
+        (destination, HttpRouteSource::ProxyHost)
+    } else {
+        let source = if proxy_suffix(path).is_some() {
+            HttpRouteSource::ProxyPrefix
+        } else if matches!(path, "/health" | "/metrics") {
+            // A partial route must not accidentally reach the node's own endpoints.
+            if !has_proxy_routing_headers(headers) {
+                return RequestRoute::LocalProbe;
+            }
+            HttpRouteSource::ProxyHeader
+        } else if request.extensions().get::<MatchedPath>().is_none()
+            && has_proxy_routing_headers(headers)
+        {
+            HttpRouteSource::ProxyHeader
+        } else {
+            return RequestRoute::ControlPlane;
+        };
+
+        (ProxyDestination::from_headers(headers), source)
+    };
+
+    match destination {
+        Ok(destination) => RequestRoute::Sandbox(ProxyRoute {
+            destination,
+            source,
+        }),
+        Err(error) => RequestRoute::Rejected { error, source },
     }
 }
 
@@ -198,206 +256,112 @@ fn request_host(request: &Request) -> Option<&str> {
         })
 }
 
-pub(crate) async fn sandbox_proxy_classifier<I>(
-    State(api_impl): State<I>,
-    request: Request,
-    next: Next,
-) -> Response<Body>
-where
-    I: AsRef<ApiImpl> + Clone + Send + Sync + 'static,
-{
-    let path = request.uri().path();
-    if has_proxy_prefix(path) {
-        return next.run(request).await;
-    }
-
-    let host_route = match parse_host_proxy_route(
-        request_host(&request),
-        api_impl.as_ref().sandbox_proxy_domains(),
-    ) {
-        Ok(Some(route)) => route,
-        Ok(None) => {
-            return next.run(request).await;
-        }
-        Err(err) => {
-            return with_route_source(proxy_error_response(&err), HttpRouteSource::ProxyHost);
-        }
-    };
-
-    let (mut parts, body) = request.into_parts();
-    parts.headers.insert(
-        HeaderName::from_static(SANDBOX_ID_HEADER),
-        HeaderValue::from_str(&host_route.sandbox_id.to_string())
-            .expect("sandbox ids are valid header values"),
-    );
-    parts.headers.insert(
-        HeaderName::from_static(TARGET_PORT_HEADER),
-        HeaderValue::from_str(&host_route.target_port.to_string())
-            .expect("ports are valid header values"),
-    );
-    // Middleware cannot receive extractor params like Axum handlers do, so pull
-    // the WebSocket upgrade out of request parts before rebuilding the request.
-    let websocket_upgrade = WebSocketUpgrade::from_request_parts(&mut parts, &api_impl).await;
-    let request = Request::from_parts(parts, body);
-    let forward_path = request.uri().path().to_owned();
-
-    with_route_source(
-        proxy_request(api_impl.as_ref(), websocket_upgrade, request, forward_path).await,
-        HttpRouteSource::ProxyHost,
-    )
-}
-
-/// Handler for the explicit `/proxy` and `/proxy/*` routes. The `/proxy`
-/// prefix is stripped before the request is forwarded to the upstream
-/// sandbox.
-async fn proxy_via_prefix<I>(
-    State(api_impl): State<I>,
-    websocket_upgrade: Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
-    request: Request,
-) -> Response<Body>
-where
-    I: AsRef<ApiImpl> + Send + Sync,
-{
-    let forward_path = strip_proxy_prefix(request.uri().path()).to_owned();
-    with_route_source(
-        proxy_request(api_impl.as_ref(), websocket_upgrade, request, forward_path).await,
-        HttpRouteSource::ProxyPrefix,
-    )
-}
-
-/// Fallback handler that triggers when no other route matches. If the request
-/// carries a sandbox-id routing header, it is dispatched to the proxy handler
-/// using the original path unmodified. This mirrors the distributed gateway's
-/// header-based dispatch so clients can use `E2B_SANDBOX_URL=${E2B_API_URL}`
-/// in both standalone and multi-node deployments without appending `/proxy`.
-async fn proxy_via_fallback<I>(
-    State(api_impl): State<I>,
-    websocket_upgrade: Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
-    request: Request,
-) -> Response<Body>
-where
-    I: AsRef<ApiImpl> + Send + Sync,
-{
-    if !has_routing_header(request.headers()) {
-        // Unmatched control-plane route: return the API error envelope so
-        // JSON clients surface "route not found" instead of failing to parse
-        // an empty 404 body.
-        let error = agentenv_http_server::models::Error::new(
-            404,
-            format!(
-                "route not found: {} {}",
-                request.method(),
-                request.uri().path()
-            ),
-        );
-        return (StatusCode::NOT_FOUND, axum::Json(error)).into_response();
-    }
-    let forward_path = request.uri().path().to_owned();
-    with_route_source(
-        proxy_request(api_impl.as_ref(), websocket_upgrade, request, forward_path).await,
-        HttpRouteSource::ProxyHeader,
-    )
-}
-
+/// Tag the response for `http_metrics_middleware`, which otherwise records
+/// `route_source` as `control_plane`. Response extensions stay in-process,
+/// so the client receives no extra HTTP header.
 fn with_route_source(mut response: Response<Body>, source: HttpRouteSource) -> Response<Body> {
     response.extensions_mut().insert(source);
     response
 }
 
-async fn proxy_request(
-    api_impl: &ApiImpl,
-    websocket_upgrade: Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
-    request: Request,
-    forward_path: String,
-) -> Response<Body> {
+async fn proxy_request(api_impl: &ApiImpl, request: Request, route: &ProxyRoute) -> Response<Body> {
     let is_websocket_request = is_websocket_upgrade_request(request.headers());
     let is_connect_request = request.method() == Method::CONNECT;
-    let (parts, body) = request.into_parts();
-    let resolved =
-        match resolve_proxy_request(api_impl, &forward_path, &parts, is_websocket_request).await {
-            Ok(resolved) => resolved,
-            Err(error) => return proxy_error_response(&error),
-        };
+    let (mut parts, body) = request.into_parts();
+    let resolved = match resolve_proxy_request(api_impl, route, &parts, is_websocket_request).await
+    {
+        Ok(resolved) => resolved,
+        Err(error) => return proxy_error_response(&error),
+    };
 
     if is_connect_request {
         return proxy_connect_request(parts, resolved).await;
     }
 
     if is_websocket_request {
+        let websocket_upgrade = WebSocketUpgrade::from_request_parts(&mut parts, &()).await;
         return proxy_websocket_request(websocket_upgrade, parts, resolved).await;
     }
 
     proxy_http_request(api_impl, parts, body, resolved).await
 }
 
-fn strip_proxy_prefix(path: &str) -> &str {
-    path.strip_prefix(PROXY_ROUTE).unwrap_or("")
+fn proxy_suffix(path: &str) -> Option<&str> {
+    path.strip_prefix(PROXY_ROUTE)
+        .filter(|suffix| suffix.is_empty() || suffix.starts_with('/'))
 }
 
-pub(crate) fn has_proxy_prefix(path: &str) -> bool {
-    path == PROXY_ROUTE || path.starts_with("/proxy/")
-}
-
-fn parse_host_proxy_route(
-    raw_host: Option<&str>,
-    domains: &[String],
-) -> Result<Option<HostProxyRoute>, ProxyRequestError> {
-    if domains.is_empty() {
-        return Ok(None);
-    }
-
-    let host = raw_host
-        .map(|host| {
-            strip_host_port(host.trim())
-                .trim_end_matches('.')
-                .to_ascii_lowercase()
-        })
-        .unwrap_or_default();
-    if host.is_empty() {
-        return Ok(None);
-    }
-
-    for domain in domains {
-        let domain = domain.as_str();
-        if host == domain {
+impl ProxyDestination {
+    fn from_host(
+        raw_host: Option<&str>,
+        domains: &[String],
+    ) -> Result<Option<Self>, ProxyRequestError> {
+        if domains.is_empty() {
             return Ok(None);
         }
 
-        let Some(prefix) = host.strip_suffix(domain) else {
-            continue;
-        };
-        let Some(label) = prefix.strip_suffix('.') else {
-            continue;
-        };
-        if label.is_empty() || label.contains('.') {
-            continue;
+        let host = raw_host
+            .map(|host| {
+                strip_host_port(host.trim())
+                    .trim_end_matches('.')
+                    .to_ascii_lowercase()
+            })
+            .unwrap_or_default();
+        if host.is_empty() {
+            return Ok(None);
         }
 
-        let Some((port, sandbox_id)) = label.split_once('-') else {
-            continue;
-        };
-        if sandbox_id.is_empty() {
-            return Err(ProxyRequestError::InvalidHostRoute(
-                "invalid sandbox data-plane host: sandbox id is empty",
-            ));
+        for domain in domains {
+            let domain = domain.as_str();
+            if host == domain {
+                return Ok(None);
+            }
+
+            let Some(prefix) = host.strip_suffix(domain) else {
+                continue;
+            };
+            let Some(label) = prefix.strip_suffix('.') else {
+                continue;
+            };
+            if label.is_empty() || label.contains('.') {
+                continue;
+            }
+
+            let Some((port, sandbox_id)) = label.split_once('-') else {
+                continue;
+            };
+            if sandbox_id.is_empty() {
+                return Err(ProxyRequestError::InvalidHostRoute(
+                    "invalid sandbox data-plane host: sandbox id is empty",
+                ));
+            }
+
+            let target_port = port.parse::<u16>().ok().filter(|port| *port > 0).ok_or(
+                ProxyRequestError::InvalidHostRoute(
+                    "invalid sandbox data-plane host: port is invalid",
+                ),
+            )?;
+            let sandbox_id = SandboxId::parse_str(sandbox_id).map_err(|_| {
+                ProxyRequestError::InvalidHostRoute(
+                    "invalid sandbox data-plane host: sandbox id is invalid",
+                )
+            })?;
+
+            return Ok(Some(Self {
+                sandbox_id,
+                target_port,
+            }));
         }
 
-        let target_port = port.parse::<u16>().ok().filter(|port| *port > 0).ok_or(
-            ProxyRequestError::InvalidHostRoute("invalid sandbox data-plane host: port is invalid"),
-        )?;
-        let sandbox_id = SandboxId::parse_str(sandbox_id).map_err(|_| {
-            ProxyRequestError::InvalidHostRoute(
-                "invalid sandbox data-plane host: sandbox id is invalid",
-            )
-        })?;
-
-        return Ok(Some(HostProxyRoute {
-            sandbox_id,
-            target_port,
-        }));
+        Ok(None)
     }
 
-    Ok(None)
+    fn from_headers(headers: &HeaderMap) -> Result<Self, ProxyRequestError> {
+        Ok(Self {
+            sandbox_id: parse_sandbox_id_header(headers)?,
+            target_port: parse_target_port_header(headers)?,
+        })
+    }
 }
 
 fn strip_host_port(host: &str) -> &str {
@@ -414,16 +378,11 @@ fn strip_host_port(host: &str) -> &str {
     }
 }
 
-fn has_routing_header(headers: &HeaderMap) -> bool {
-    headers.get(SANDBOX_ID_HEADER).is_some() || headers.get(E2B_SANDBOX_ID_HEADER).is_some()
-}
-
-pub(crate) fn effective_envd_port(metadata: &SandboxMetadata) -> u16 {
-    metadata
-        .paused_state
-        .as_ref()
-        .and_then(|state| state.control_plane_port())
-        .unwrap_or_else(|| ConfigManager::global_config().tools.control_plane_port)
+fn has_proxy_routing_headers(headers: &HeaderMap) -> bool {
+    headers.contains_key(SANDBOX_ID_HEADER)
+        || headers.contains_key(E2B_SANDBOX_ID_HEADER)
+        || headers.contains_key(TARGET_PORT_HEADER)
+        || headers.contains_key(E2B_TARGET_PORT_HEADER)
 }
 
 /// Proxies a standard HTTP request to the resolved upstream URI and returns the response.
@@ -808,18 +767,23 @@ fn map_websocket_handshake_rejection_response(
     Response::from_parts(parts, body)
 }
 
-/// Resolves the proxy request by:
-/// - Determining the target sandbox from the request headers.
-/// - Looking up the sandbox's proxy target from the orchestrator.
-/// - Constructing the upstream URI based on the target and the incoming request path and query.
+/// Resolve the authorized destination without consulting client headers again.
 async fn resolve_proxy_request(
     api_impl: &ApiImpl,
-    proxy_path: &str,
+    route: &ProxyRoute,
     parts: &http::request::Parts,
     is_websocket_request: bool,
 ) -> Result<ResolvedProxyRequest, ProxyRequestError> {
-    let sandbox_id = parse_sandbox_id_header(&parts.headers)?;
-    let target_port = parse_target_port_header(&parts.headers)?;
+    let ProxyDestination {
+        sandbox_id,
+        target_port,
+    } = route.destination;
+    let path = parts.uri.path();
+    // On a sandbox host even a literal /proxy belongs to the application.
+    let proxy_path = match route.source {
+        HttpRouteSource::ProxyPrefix => proxy_suffix(path).unwrap_or(path),
+        _ => path,
+    };
 
     let mut auto_resume_attempted = false;
     let target = loop {
@@ -933,10 +897,6 @@ fn parse_target_port_header(headers: &HeaderMap) -> Result<u16, ProxyRequestErro
         .ok()
         .filter(|port| *port > 0)
         .ok_or(ProxyRequestError::InvalidTargetPort)
-}
-
-pub(crate) fn sandbox_not_found_response(sandbox_id: SandboxId) -> Response<Body> {
-    proxy_error_response(&ProxyRequestError::SandboxNotFound(sandbox_id))
 }
 
 fn proxy_error_response(error: &ProxyRequestError) -> Response<Body> {
@@ -1078,7 +1038,6 @@ fn sanitize_request_headers(headers: &mut HeaderMap) {
     headers.remove(E2B_SANDBOX_ID_HEADER);
     headers.remove(TARGET_PORT_HEADER);
     headers.remove(E2B_TARGET_PORT_HEADER);
-    headers.remove(TRAFFIC_ACCESS_TOKEN_HEADER);
     headers.remove(header::HOST);
     remove_hop_by_hop_headers(headers);
 }
@@ -1353,17 +1312,17 @@ mod tests {
     }
 
     #[test]
-    fn parse_host_proxy_route_matches_configured_domain() {
+    fn destination_from_host_matches_configured_domain() {
         let sandbox_id = SandboxId::new();
         let domains = vec!["sandbox.example.invalid".to_string()];
         let host = format!("8080-{sandbox_id}.sandbox.example.invalid");
 
-        let route = parse_host_proxy_route(Some(&host), &domains)
+        let route = ProxyDestination::from_host(Some(&host), &domains)
             .unwrap()
             .expect("host route should match");
         assert_eq!(
             route,
-            HostProxyRoute {
+            ProxyDestination {
                 sandbox_id,
                 target_port: 8080,
             }
@@ -1371,15 +1330,15 @@ mod tests {
 
         let bare_domain = "sandbox.example.invalid";
         assert_eq!(
-            parse_host_proxy_route(Some(bare_domain), &domains).unwrap(),
+            ProxyDestination::from_host(Some(bare_domain), &domains).unwrap(),
             None
         );
 
         let bad_port = format!("0-{sandbox_id}.sandbox.example.invalid");
-        assert!(parse_host_proxy_route(Some(&bad_port), &domains).is_err());
+        assert!(ProxyDestination::from_host(Some(&bad_port), &domains).is_err());
 
         let bad_sandbox = "8080-not-a-sandbox.sandbox.example.invalid";
-        assert!(parse_host_proxy_route(Some(bad_sandbox), &domains).is_err());
+        assert!(ProxyDestination::from_host(Some(bad_sandbox), &domains).is_err());
     }
 
     async fn read_http_request_head(stream: &mut tokio::net::TcpStream) {
@@ -1637,7 +1596,13 @@ mod tests {
             response
         }
 
-        spawn_upstream(axum::Router::new().route("/ws/{*path}", get(websocket_handler))).await
+        spawn_upstream(
+            axum::Router::new()
+                .route("/", get(websocket_handler))
+                .route("/proxy/ws/echo", get(websocket_handler))
+                .route("/ws/{*path}", get(websocket_handler)),
+        )
+        .await
     }
 
     async fn start_rejecting_websocket_upstream_server() -> SocketAddr {
@@ -2009,11 +1974,9 @@ mod tests {
         );
         headers.insert(TARGET_PORT_HEADER, HeaderValue::from_static("8080"));
 
-        assert_eq!(
-            parse_sandbox_id_header(&headers).unwrap().to_string(),
-            sandbox_id
-        );
-        assert_eq!(parse_target_port_header(&headers).unwrap(), 8080);
+        let destination = ProxyDestination::from_headers(&headers).unwrap();
+        assert_eq!(destination.sandbox_id.to_string(), sandbox_id);
+        assert_eq!(destination.target_port, 8080);
     }
 
     #[test]
@@ -2026,11 +1989,9 @@ mod tests {
         );
         headers.insert(E2B_TARGET_PORT_HEADER, HeaderValue::from_static("8080"));
 
-        assert_eq!(
-            parse_sandbox_id_header(&headers).unwrap().to_string(),
-            sandbox_id
-        );
-        assert_eq!(parse_target_port_header(&headers).unwrap(), 8080);
+        let destination = ProxyDestination::from_headers(&headers).unwrap();
+        assert_eq!(destination.sandbox_id.to_string(), sandbox_id);
+        assert_eq!(destination.target_port, 8080);
     }
 
     #[test]
@@ -2044,10 +2005,6 @@ mod tests {
         headers.insert(TARGET_PORT_HEADER, HeaderValue::from_static("8080"));
         headers.insert(E2B_TARGET_PORT_HEADER, HeaderValue::from_static("8080"));
         headers.insert(API_KEY_HEADER, HeaderValue::from_static("application-key"));
-        headers.insert(
-            TRAFFIC_ACCESS_TOKEN_HEADER,
-            HeaderValue::from_static("traffic-token"),
-        );
         headers.insert(HOST, HeaderValue::from_static("client.example"));
         headers.insert(header::CONNECTION, HeaderValue::from_static("keep-alive"));
         headers.insert(
@@ -2062,7 +2019,6 @@ mod tests {
         assert!(headers.get(TARGET_PORT_HEADER).is_none());
         assert!(headers.get(E2B_TARGET_PORT_HEADER).is_none());
         assert_eq!(headers.get(API_KEY_HEADER).unwrap(), "application-key");
-        assert!(headers.get(TRAFFIC_ACCESS_TOKEN_HEADER).is_none());
         assert!(headers.get(HOST).is_none());
         assert!(headers.get(header::CONNECTION).is_none());
         assert_eq!(headers.get("x-extra").unwrap(), "keep");
@@ -2335,6 +2291,37 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn incomplete_proxy_routes_fail_before_authentication() {
+        let app = server::new(build_api().await);
+        let id = SandboxId::new().to_string();
+        for partial in [
+            (SANDBOX_ID_HEADER, id.as_str()),
+            (TARGET_PORT_HEADER, "8080"),
+            (E2B_SANDBOX_ID_HEADER, id.as_str()),
+            (E2B_TARGET_PORT_HEADER, "8080"),
+        ] {
+            for path in ["/files", "/proxy/files", "/health", "/metrics"] {
+                for api_key in [None, Some("wrong-key"), Some(TEST_API_KEY)] {
+                    let mut headers = vec![partial];
+                    if let Some(key) = api_key {
+                        headers.push((API_KEY_HEADER, key));
+                    }
+                    assert_eq!(
+                        get_status(&app, path, &headers).await,
+                        StatusCode::BAD_REQUEST,
+                        "{path} with {}",
+                        partial.0
+                    );
+                }
+            }
+            assert_eq!(
+                get_status(&app, "/sandboxes", &[partial]).await,
+                StatusCode::UNAUTHORIZED
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn volume_child_lifecycle_routes_are_omitted() {
         let app = server::new(build_api().await);
         for operation in ["fork", "snapshot", "restore"] {
@@ -2442,7 +2429,7 @@ mod tests {
             (SANDBOX_ID_HEADER, sandbox_id_text.as_str()),
             (TARGET_PORT_HEADER, target_port.as_str()),
         ];
-        let envd_paths = ["/proxy/health", "/proxy/metrics"];
+        let envd_paths = ["/health", "/metrics", "/proxy/health", "/proxy/metrics"];
         for path in envd_paths {
             assert_ne!(
                 get_status(&app, path, &route).await,
@@ -2757,25 +2744,28 @@ mod tests {
         let sandbox_id = SandboxId::new();
         let app = proxy_app_for_sandbox(&sandbox_id).await;
 
-        let response = app
-            .oneshot(
-                Request::builder()
-                    .method(Method::GET)
-                    .uri("/proxy?foo=bar")
-                    .header(SANDBOX_ID_HEADER, sandbox_id.to_string())
-                    .header(TARGET_PORT_HEADER, upstream_addr.port().to_string())
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
+        for uri in ["/proxy?foo=bar", "/proxy/?foo=bar"] {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(Method::GET)
+                        .uri(uri)
+                        .header(SANDBOX_ID_HEADER, sandbox_id.to_string())
+                        .header(TARGET_PORT_HEADER, upstream_addr.port().to_string())
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
 
-        assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(response.status(), StatusCode::OK);
 
-        let body = response.into_body().collect().await.unwrap().to_bytes();
-        let payload: Value = serde_json::from_slice(&body).unwrap();
-        assert_eq!(payload["path"], "/");
-        assert_eq!(payload["query"], "foo=bar");
+            let body = response.into_body().collect().await.unwrap().to_bytes();
+            let payload: Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(payload["path"], "/");
+            assert_eq!(payload["query"], "foo=bar");
+        }
     }
 
     #[tokio::test]
@@ -3029,7 +3019,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn sandbox_proxy_host_routes_control_paths_and_skips_explicit_proxy() {
+    async fn sandbox_proxy_host_routes_control_paths_and_authority() {
         let upstream_addr = start_upstream_server().await;
         let sandbox_id = SandboxId::new();
         let (app, access_token) = proxy_app_for_sandbox_with_domains(
@@ -3109,61 +3099,152 @@ mod tests {
         let body = response.into_body().collect().await.unwrap().to_bytes();
         let payload: Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(payload["path"], "/authority");
+    }
 
-        let (app, access_token) = proxy_app_for_sandbox_with_domains(
+    #[tokio::test]
+    async fn host_route_preserves_paths_and_takes_precedence_over_headers() {
+        let upstream = start_upstream_server().await;
+        let sandbox_id = SandboxId::new();
+        let host = format!("{}-{sandbox_id}.sandbox.example.invalid", upstream.port());
+        let (app, token) = proxy_app_for_sandbox_with_domains(
             &sandbox_id,
             vec!["sandbox.example.invalid".to_string()],
         )
         .await;
+
+        for uri in [
+            "/",
+            "/health",
+            "/metrics",
+            "/sandboxes",
+            "/proxy",
+            "/proxy/",
+            "/proxy/foo",
+            "/proxy/health",
+            "/proxy/metrics",
+            "/proxy/proxy/a%2Fb",
+            "/proxy//api",
+            "/proxyish",
+        ] {
+            for conflicting_headers in [false, true] {
+                let mut request = Request::builder()
+                    .uri(format!("{uri}?x=1"))
+                    .header(HOST, &host)
+                    .header(TRAFFIC_ACCESS_TOKEN_HEADER, &token);
+                if conflicting_headers {
+                    request = request
+                        .header(SANDBOX_ID_HEADER, SandboxId::new().to_string())
+                        .header(TARGET_PORT_HEADER, "1");
+                }
+                let response = app
+                    .clone()
+                    .oneshot(request.body(Body::empty()).unwrap())
+                    .await
+                    .unwrap();
+                assert_eq!(response.status(), StatusCode::OK, "{uri}");
+                let body = response.into_body().collect().await.unwrap().to_bytes();
+                let payload: Value = serde_json::from_slice(&body).unwrap();
+                assert_eq!(payload["path"], uri);
+                assert_eq!(payload["query"], "x=1");
+                assert_eq!(payload["sandbox_header_seen"], false);
+                assert_eq!(payload["target_port_header_seen"], false);
+            }
+        }
+
         let response = app
+            .oneshot(
+                Request::builder()
+                    .uri("/proxy/health")
+                    .header(HOST, host)
+                    .header(SANDBOX_ID_HEADER, SandboxId::new().to_string())
+                    .header(TARGET_PORT_HEADER, "1")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn sandbox_auth_failures_keep_the_proxy_route_source() {
+        let sandbox_id = SandboxId::new();
+        let (app, _) = proxy_app_with_access_token_for_sandbox(&sandbox_id).await;
+        let request = |uri: &str, id: SandboxId| {
+            Request::builder()
+                .uri(uri)
+                .header(SANDBOX_ID_HEADER, id.to_string())
+                .header(TARGET_PORT_HEADER, "8080")
+                .body(Body::empty())
+                .unwrap()
+        };
+
+        let denied = app
             .clone()
-            .oneshot(
-                Request::builder()
-                    .method(Method::GET)
-                    .uri("/proxy/health")
-                    .header(TRAFFIC_ACCESS_TOKEN_HEADER, &access_token)
-                    .header(
-                        "host",
-                        format!(
-                            "{}-{}.sandbox.example.invalid",
-                            upstream_addr.port(),
-                            sandbox_id
-                        ),
-                    )
-                    .body(Body::empty())
-                    .unwrap(),
-            )
+            .oneshot(request("/health", sandbox_id))
             .await
             .unwrap();
+        assert_eq!(denied.status(), StatusCode::UNAUTHORIZED);
+        assert!(matches!(
+            denied.extensions().get::<HttpRouteSource>(),
+            Some(HttpRouteSource::ProxyHeader)
+        ));
 
-        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-
-        let response = app
-            .oneshot(
-                Request::builder()
-                    .method(Method::GET)
-                    .uri("/proxy/health")
-                    .header(TRAFFIC_ACCESS_TOKEN_HEADER, access_token)
-                    .header(
-                        "host",
-                        format!(
-                            "{}-{}.sandbox.example.invalid",
-                            upstream_addr.port(),
-                            sandbox_id
-                        ),
-                    )
-                    .header(SANDBOX_ID_HEADER, sandbox_id.to_string())
-                    .header(TARGET_PORT_HEADER, upstream_addr.port().to_string())
-                    .body(Body::empty())
-                    .unwrap(),
-            )
+        let missing = app
+            .oneshot(request("/proxy/health", SandboxId::new()))
             .await
             .unwrap();
+        assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+        assert!(matches!(
+            missing.extensions().get::<HttpRouteSource>(),
+            Some(HttpRouteSource::ProxyPrefix)
+        ));
+    }
 
-        assert_eq!(response.status(), StatusCode::OK);
-        let body = response.into_body().collect().await.unwrap().to_bytes();
-        let payload: Value = serde_json::from_slice(&body).unwrap();
-        assert_eq!(payload["path"], "/health");
+    #[tokio::test]
+    async fn health_and_metrics_with_routing_headers_use_sandbox_auth_and_forwarding() {
+        let upstream = start_upstream_server().await;
+        let sandbox_id = SandboxId::new();
+        let (app, token) = proxy_app_with_access_token_for_sandbox(&sandbox_id).await;
+        let id = sandbox_id.to_string();
+        let port = upstream.port().to_string();
+        for path in ["/health", "/metrics"] {
+            for (id_header, port_header) in [
+                (SANDBOX_ID_HEADER, TARGET_PORT_HEADER),
+                (E2B_SANDBOX_ID_HEADER, E2B_TARGET_PORT_HEADER),
+            ] {
+                let route = [(id_header, id.as_str()), (port_header, port.as_str())];
+                for header in route {
+                    assert_eq!(
+                        get_status(&app, path, &[header]).await,
+                        StatusCode::BAD_REQUEST
+                    );
+                }
+                assert_eq!(
+                    get_status(&app, path, &route).await,
+                    StatusCode::UNAUTHORIZED
+                );
+                let response = app
+                    .clone()
+                    .oneshot(
+                        Request::builder()
+                            .uri(format!("{path}?x=1"))
+                            .header(id_header, &id)
+                            .header(port_header, &port)
+                            .header(TRAFFIC_ACCESS_TOKEN_HEADER, &token)
+                            .body(Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(response.status(), StatusCode::OK);
+                let body = response.into_body().collect().await.unwrap().to_bytes();
+                let payload: Value = serde_json::from_slice(&body).unwrap();
+                assert_eq!(payload["path"], path);
+                assert_eq!(payload["query"], "x=1");
+                assert_eq!(payload["traffic_token_header_seen"], false);
+            }
+        }
     }
 
     #[tokio::test]
@@ -3177,6 +3258,8 @@ mod tests {
                 Request::builder()
                     .method(Method::GET)
                     .uri("/proxy/e2b/health")
+                    .header(API_KEY_HEADER, TEST_API_KEY)
+                    .header(ENVD_ACCESS_TOKEN_HEADER, "envd-token")
                     .header(TRAFFIC_ACCESS_TOKEN_HEADER, access_token)
                     .header(E2B_SANDBOX_ID_HEADER, sandbox_id.to_string())
                     .header(E2B_TARGET_PORT_HEADER, upstream_addr.port().to_string())
@@ -3191,6 +3274,8 @@ mod tests {
         let body = response.into_body().collect().await.unwrap().to_bytes();
         let payload: Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(payload["path"], "/e2b/health");
+        assert_eq!(payload["api_key_header_seen"], false);
+        assert_eq!(payload["traffic_token_header_seen"], false);
         assert_eq!(payload["sandbox_header_seen"], false);
         assert_eq!(payload["e2b_sandbox_header_seen"], false);
         assert_eq!(payload["target_port_header_seen"], false);
@@ -3511,12 +3596,48 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn host_route_preserves_proxy_prefix_on_websocket_upgrade() {
+        let upstream = start_websocket_upstream_server().await;
+        let sandbox_id = SandboxId::new();
+        let (app, token) = proxy_app_for_sandbox_with_domains(
+            &sandbox_id,
+            vec!["sandbox.example.invalid".to_string()],
+        )
+        .await;
+        let proxy = spawn_upstream(app).await;
+        let mut request = format!("ws://{proxy}/proxy/ws/echo?x=1")
+            .into_client_request()
+            .unwrap();
+        let host = format!("{}-{sandbox_id}.sandbox.example.invalid", upstream.port());
+        request.headers_mut().insert(HOST, host.parse().unwrap());
+        request
+            .headers_mut()
+            .insert(TRAFFIC_ACCESS_TOKEN_HEADER, token.parse().unwrap());
+
+        let (mut websocket, _) = connect_async(request).await.unwrap();
+        let message = websocket.next().await.unwrap().unwrap();
+        let payload: Value = serde_json::from_str(message.to_text().unwrap()).unwrap();
+        assert_eq!(payload["path"], "/proxy/ws/echo");
+        assert_eq!(payload["query"], "x=1");
+        websocket.close(None).await.unwrap();
+    }
+
+    #[tokio::test]
     async fn proxy_bridges_websocket_upgrade_and_bidirectional_messages() {
+        check_websocket_proxy("/proxy/ws/echo", "/ws/echo").await;
+    }
+
+    #[tokio::test]
+    async fn proxy_root_with_trailing_slash_upgrades_websocket() {
+        check_websocket_proxy("/proxy/", "/").await;
+    }
+
+    async fn check_websocket_proxy(path: &str, expected_path: &str) {
         let upstream_addr = start_websocket_upstream_server().await;
         let sandbox_id = SandboxId::new();
         let proxy_addr = start_proxy_server(&sandbox_id).await;
 
-        let mut request = format!("ws://{proxy_addr}/proxy/ws/echo?foo=bar")
+        let mut request = format!("ws://{proxy_addr}{path}?foo=bar")
             .into_client_request()
             .unwrap();
         request
@@ -3563,7 +3684,7 @@ mod tests {
         let initial_message = websocket.next().await.unwrap().unwrap();
         let initial_payload: Value =
             serde_json::from_str(initial_message.to_text().unwrap()).unwrap();
-        assert_eq!(initial_payload["path"], "/ws/echo");
+        assert_eq!(initial_payload["path"], expected_path);
         assert_eq!(initial_payload["query"], "foo=bar");
         assert_eq!(initial_payload["sandbox_header_seen"], false);
         assert_eq!(initial_payload["e2b_sandbox_header_seen"], false);

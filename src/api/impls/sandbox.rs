@@ -516,6 +516,10 @@ impl From<&SandboxNetworkPolicy> for models::SandboxNetworkConfig {
                     .map(ToString::to_string)
                     .collect()
             }),
+            dns_servers: egress
+                .dns_servers
+                .as_ref()
+                .map(|ips| ips.iter().map(ToString::to_string).collect()),
             mask_request_host: None,
         }
     }
@@ -726,7 +730,8 @@ fn network_policy_from_create(
     let base_policy = base_policy_from_allow_internet_access(allow_internet_access);
     let allow_out = network.and_then(|network| network.allow_out.clone());
     let deny_out = network.and_then(|network| network.deny_out.clone());
-    let egress = SandboxNetworkEgressPolicy::new(allow_out, deny_out)?;
+    let dns_servers = network.and_then(|network| network.dns_servers.as_deref());
+    let egress = SandboxNetworkEgressPolicy::new(allow_out, deny_out, dns_servers)?;
     let allow_public_traffic = network
         .and_then(|network| network.allow_public_traffic)
         .unwrap_or(true);
@@ -739,7 +744,11 @@ fn network_policy_from_create(
 fn network_policy_from_update(
     body: &models::SandboxNetworkUpdateConfig,
 ) -> anyhow::Result<SandboxNetworkPolicy> {
-    let policy = SandboxNetworkEgressPolicy::new(body.allow_out.clone(), body.deny_out.clone())?;
+    let policy = SandboxNetworkEgressPolicy::new(
+        body.allow_out.clone(),
+        body.deny_out.clone(),
+        body.dns_servers.as_deref(),
+    )?;
     let policy = SandboxNetworkPolicy::new(
         true,
         base_policy_from_allow_internet_access(body.allow_internet_access),
@@ -3067,10 +3076,64 @@ mod tests {
     }
 
     #[test]
+    fn network_dns_servers_round_trip_and_omission_on_update() {
+        for servers in [vec![], vec!["1.1.1.1"], vec!["8.8.8.8"; 10]] {
+            let network = serde_json::json!({"dnsServers": servers});
+            let create = serde_json::from_value(network.clone()).unwrap();
+            let update = serde_json::from_value(network).unwrap();
+            let policy = network_policy_from_create(None, Some(&create)).unwrap();
+            assert_eq!(network_policy_from_update(&update).unwrap(), policy);
+            assert!(policy.runtime_policy().is_none());
+            let saved = serde_json::to_value(&policy).unwrap();
+            let detail = models::SandboxDetail::from(SandboxMetadata {
+                network_policy: serde_json::from_value(saved).unwrap(),
+                ..Default::default()
+            });
+            assert_eq!(
+                serde_json::to_value(detail).unwrap()["network"]["dnsServers"],
+                serde_json::json!(servers)
+            );
+        }
+
+        let update = serde_json::from_value(serde_json::json!({
+            "allowOut": ["example.com"], "denyOut": ["0.0.0.0/0"]
+        }))
+        .unwrap();
+        let policy = network_policy_from_update(&update).unwrap();
+        assert_eq!(policy.egress.dns_servers, None);
+        let network = serde_json::to_value(models::SandboxNetworkConfig::from(&policy)).unwrap();
+        assert!(network.get("dnsServers").is_none());
+        assert_eq!(network["allowOut"], serde_json::json!(["example.com"]));
+    }
+
+    #[test]
+    fn network_rejects_invalid_dns_servers_on_create_and_update() {
+        for servers in [
+            vec!["0.0.0.0"],
+            vec!["::1"],
+            vec!["1.1.1.1/32"],
+            vec!["example.com"],
+            vec![""],
+            vec!["1.1.1.1"; 11],
+        ] {
+            let network = serde_json::json!({"dnsServers": servers});
+            let create = serde_json::from_value(network.clone()).unwrap();
+            let update = serde_json::from_value(network).unwrap();
+            for error in [
+                network_policy_from_create(None, Some(&create)).unwrap_err(),
+                network_policy_from_update(&update).unwrap_err(),
+            ] {
+                assert!(error.to_string().contains("dnsServers"));
+            }
+        }
+    }
+
+    #[test]
     fn network_update_replaces_base_policy_and_egress() {
         let body = models::SandboxNetworkUpdateConfig {
             allow_out: Some(vec!["8.8.8.8".to_string()]),
             deny_out: Some(vec!["203.0.113.0/24".to_string()]),
+            dns_servers: None,
             allow_internet_access: Some(false),
         };
 
@@ -3152,6 +3215,7 @@ mod tests {
         let body = models::SandboxNetworkUpdateConfig {
             allow_out: Some(vec!["example.com".to_string()]),
             deny_out: Some(vec!["0.0.0.0/0".to_string()]),
+            dns_servers: None,
             allow_internet_access: None,
         };
         let policy = network_policy_from_update(&body).unwrap();
@@ -3167,6 +3231,7 @@ mod tests {
         let body = models::SandboxNetworkUpdateConfig {
             allow_out: Some(vec!["2001:db8::/32".to_string()]),
             deny_out: None,
+            dns_servers: None,
             allow_internet_access: None,
         };
 
@@ -3179,6 +3244,7 @@ mod tests {
         let body = models::SandboxNetworkUpdateConfig {
             allow_out: Some(vec!["example.com".to_string()]),
             deny_out: None,
+            dns_servers: None,
             allow_internet_access: None,
         };
         let error = network_policy_from_update(&body).unwrap_err();

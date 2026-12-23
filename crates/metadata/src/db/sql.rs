@@ -166,8 +166,31 @@ impl DbRow {
         .meta_err("decode optional uuid column")
     }
 
+    pub(crate) fn get_named<T>(&self, name: &str) -> MetaResult<T>
+    where
+        T: for<'r> Decode<'r, Postgres>
+            + Type<Postgres>
+            + for<'r> Decode<'r, Sqlite>
+            + Type<Sqlite>,
+    {
+        match self {
+            Self::Postgres(row) => row.try_get(name),
+            Self::Sqlite(row) => row.try_get(name),
+        }
+        .meta_err("decode named column")
+    }
+
     pub(crate) fn snapshot_id(&self, idx: usize) -> MetaResult<SnapshotId> {
         self.uuid(idx).map(SnapshotId::from_uuid)
+    }
+
+    pub(crate) fn snapshot_id_named(&self, name: &str) -> MetaResult<SnapshotId> {
+        match self {
+            Self::Postgres(row) => row.try_get::<Uuid, _>(name),
+            Self::Sqlite(row) => row.try_get::<Hyphenated, _>(name).map(Into::into),
+        }
+        .meta_err("decode named uuid column")
+        .map(SnapshotId::from_uuid)
     }
 }
 

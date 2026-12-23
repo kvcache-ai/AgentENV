@@ -1,14 +1,11 @@
 use super::{ApiImpl, Claims};
-use crate::{api::proxy, types::SandboxId};
+use crate::{
+    api::proxy::ProxyDestination, cfg::ConfigManager, orchestrator::SandboxMetadata,
+    types::SandboxId,
+};
 use agentenv_http_server::apis;
 use async_trait::async_trait;
-use axum::{
-    body::Body,
-    extract::{rejection::RawPathParamsRejection, RawPathParams, Request, State},
-    http::{header::HeaderMap, HeaderValue, StatusCode},
-    middleware::Next,
-    response::{IntoResponse, Response},
-};
+use axum::http::{HeaderMap, HeaderValue, StatusCode};
 
 pub(crate) const API_KEY_HEADER: &str = "x-api-key";
 pub(crate) const TRAFFIC_ACCESS_TOKEN_HEADER: &str = "e2b-traffic-access-token";
@@ -21,7 +18,7 @@ fn single_header<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a HeaderVal
 }
 
 impl ApiImpl {
-    pub(crate) fn has_valid_api_key(&self, headers: &HeaderMap) -> bool {
+    fn has_valid_api_key(&self, headers: &HeaderMap) -> bool {
         single_header(headers, API_KEY_HEADER)
             .is_some_and(|value| self.api_key.matches(value.as_bytes()))
     }
@@ -40,98 +37,79 @@ impl ApiImpl {
     }
 }
 
-pub(crate) async fn require_auth<I>(
-    State(api_impl): State<I>,
-    params: Result<RawPathParams, RawPathParamsRejection>,
-    mut request: Request,
-    next: Next,
-) -> Response<Body>
-where
-    I: AsRef<ApiImpl> + Clone + Send + Sync + 'static,
-{
-    let proxy_request =
-        proxy::is_sandbox_proxy_request(&request, api_impl.as_ref().sandbox_proxy_domains());
-    if matches!(request.uri().path(), "/health" | "/metrics") && !proxy_request {
-        return next.run(request).await;
+pub(in crate::api) async fn authorize_control_plane(
+    api: &ApiImpl,
+    headers: &HeaderMap,
+    sandbox_id: Option<SandboxId>,
+) -> Result<(), StatusCode> {
+    if !api.has_valid_api_key(headers) {
+        return Err(StatusCode::UNAUTHORIZED);
     }
 
-    let api_impl = api_impl.as_ref();
-    if !proxy_request {
-        return if api_impl.has_valid_api_key(request.headers()) {
-            if let Some(id) = params
-                .as_ref()
-                .ok()
-                .and_then(|params| params.iter().find(|(key, _)| *key == "sandbox_id"))
-                .map(|(_, value)| value)
-                .and_then(|id| SandboxId::parse_str(id).ok())
-            {
-                match api_impl.orchestrator().get_sandbox(&id).await {
-                    Ok(Some(metadata)) if metadata.template_builder => {
-                        return StatusCode::NOT_FOUND.into_response();
-                    }
-                    Ok(_) => {}
-                    Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
-                }
-            }
-            next.run(request).await
-        } else {
-            StatusCode::UNAUTHORIZED.into_response()
-        };
-    }
-
-    let has_api_key = api_impl.has_valid_api_key(request.headers());
-
-    let Some((sandbox_id, target_port)) =
-        proxy::route_for_auth(&request, api_impl.sandbox_proxy_domains())
-    else {
-        request.headers_mut().remove(ENVD_ACCESS_TOKEN_HEADER);
-        return if proxy::has_proxy_prefix(request.uri().path()) || has_api_key {
-            next.run(request).await
-        } else {
-            StatusCode::UNAUTHORIZED.into_response()
-        };
-    };
-    if has_api_key {
-        request.headers_mut().remove(API_KEY_HEADER);
-    }
-    let metadata = match api_impl.orchestrator().get_sandbox(&sandbox_id).await {
-        Ok(Some(metadata)) => metadata,
-        Ok(None) => {
-            request.headers_mut().remove(ENVD_ACCESS_TOKEN_HEADER);
-            return proxy::sandbox_not_found_response(sandbox_id);
+    if let Some(id) = sandbox_id {
+        let metadata = api
+            .orchestrator()
+            .get_sandbox(&id)
+            .await
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        if metadata.is_some_and(|metadata| metadata.template_builder) {
+            return Err(StatusCode::NOT_FOUND);
         }
-        Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
-    };
-
-    if metadata.template_builder {
-        return proxy::sandbox_not_found_response(sandbox_id);
     }
+    Ok(())
+}
 
-    let envd_request = target_port == proxy::effective_envd_port(&metadata);
-    let envd_authorized = envd_request
-        && metadata.secure
-        && single_header(request.headers(), ENVD_ACCESS_TOKEN_HEADER)
+/// Authorize the selected sandbox service and retain only credentials it may receive.
+pub(in crate::api) async fn authorize_sandbox(
+    api: &ApiImpl,
+    headers: &mut HeaderMap,
+    destination: ProxyDestination,
+) -> Result<(), StatusCode> {
+    let ProxyDestination {
+        sandbox_id,
+        target_port,
+    } = destination;
+    let metadata = api
+        .orchestrator()
+        .get_sandbox(&sandbox_id)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        .filter(|metadata| !metadata.template_builder)
+        .ok_or(StatusCode::NOT_FOUND)?;
+
+    let envd = target_port == effective_envd_port(&metadata);
+    if envd && metadata.secure {
+        let token = single_header(headers, ENVD_ACCESS_TOKEN_HEADER)
             .and_then(|value| value.to_str().ok())
-            .is_some_and(|candidate| {
-                api_impl
-                    .orchestrator()
-                    .validate_envd_access_token(sandbox_id, candidate)
-            });
-    let authorized = if envd_request {
-        !metadata.secure || envd_authorized
+            .ok_or(StatusCode::UNAUTHORIZED)?;
+        if !api
+            .orchestrator()
+            .validate_envd_access_token(sandbox_id, token)
+        {
+            return Err(StatusCode::UNAUTHORIZED);
+        }
     } else {
-        metadata.network_policy.allow_public_traffic
-            || api_impl.has_valid_traffic_access_token(request.headers(), sandbox_id)
-    };
-
-    if !authorized {
-        return StatusCode::UNAUTHORIZED.into_response();
+        if !envd
+            && !metadata.network_policy.allow_public_traffic
+            && !api.has_valid_traffic_access_token(headers, sandbox_id)
+        {
+            return Err(StatusCode::UNAUTHORIZED);
+        }
+        headers.remove(ENVD_ACCESS_TOKEN_HEADER);
     }
-    if !envd_authorized {
-        request.headers_mut().remove(ENVD_ACCESS_TOKEN_HEADER);
+    if api.has_valid_api_key(headers) {
+        headers.remove(API_KEY_HEADER);
     }
+    headers.remove(TRAFFIC_ACCESS_TOKEN_HEADER);
+    Ok(())
+}
 
-    next.run(request).await
+fn effective_envd_port(metadata: &SandboxMetadata) -> u16 {
+    metadata
+        .paused_state
+        .as_ref()
+        .and_then(|state| state.control_plane_port())
+        .unwrap_or_else(|| ConfigManager::global_config().tools.control_plane_port)
 }
 
 #[async_trait]

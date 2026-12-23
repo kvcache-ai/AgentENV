@@ -240,6 +240,18 @@ Environment variable override:
 
 - `AENV_SANDBOX_PROXY_DOMAINS`
 
+## `[network]`
+
+Guest-facing network settings.
+
+| Key | Type | Default | Description |
+|-----|------|---------|-------------|
+| `guest_dns_server` | `"auto"` or IPv4 address | `"auto"` | Resolver advertised to guests through the kernel `ip=` boot argument. `"auto"` selects the first node resolver that node egress policy permits, skipping candidates inside `always_denied_cidrs` or the internal pools; if none qualifies, AgentENV logs the skipped candidates and falls back to `8.8.8.8`. An explicit address is always advertised, and the server refuses to start when it falls inside a denied destination. |
+
+Environment variable override:
+
+- `AENV_NETWORK_GUEST_DNS_SERVER`
+
 ## `[network.egress]`
 
 Node-level sandbox egress guardrails. These rules are installed before

@@ -608,6 +608,80 @@ func TestStdinProject(t *testing.T) {
 	rejects(t, Options{ConfigPaths: []string{"-"}}, "bind mount of local path "+filepath.Join(dir, "data"))
 }
 
+// Docker Compose resolves COMPOSE_FILE from the process environment and .env,
+// including the "-" entry that names stdin.
+func TestStdinProjectFromComposeFile(t *testing.T) {
+	for _, test := range []struct {
+		name    string
+		files   map[string]string
+		env     string
+		options Options
+		compose string
+		check   func(*testing.T, *Plan)
+	}{
+		{
+			name:    "process environment",
+			env:     "-",
+			options: Options{},
+			compose: "services: {app: {image: busybox}}\n",
+			check: func(t *testing.T, plan *Plan) {
+				if len(plan.Services) != 1 || plan.Services[0].Name != "app" {
+					t.Fatalf("services: %+v", plan.Services)
+				}
+			},
+		},
+		{
+			name:    "dotenv file",
+			files:   map[string]string{".env": "COMPOSE_FILE=-\n"},
+			options: Options{},
+			compose: "services: {app: {image: busybox}}\n",
+			check: func(t *testing.T, plan *Plan) {
+				if len(plan.Services) != 1 || plan.Services[0].Name != "app" {
+					t.Fatalf("services: %+v", plan.Services)
+				}
+			},
+		},
+		{
+			name:    "build source",
+			env:     "-",
+			options: Options{Build: true},
+			compose: "services: {app: {build: .}}\n",
+			check: func(t *testing.T, plan *Plan) {
+				if len(plan.Services) != 1 || plan.Services[0].Build == nil {
+					t.Fatalf("services: %+v", plan.Services)
+				}
+				if !bytes.Contains(plan.Source, []byte(`"build":{"context":"."}`)) {
+					t.Fatalf("source: %s", plan.Source)
+				}
+			},
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			project(t, test.files)
+			if test.env != "" {
+				t.Setenv("COMPOSE_FILE", test.env)
+			}
+			reader, writer, err := os.Pipe()
+			if err != nil {
+				t.Fatal(err)
+			}
+			saved := os.Stdin
+			os.Stdin = reader
+			t.Cleanup(func() { os.Stdin = saved })
+			go func() {
+				writer.WriteString(test.compose)
+				writer.Close()
+			}()
+			plan, err := Prepare(context.Background(), test.options)
+			reader.Close()
+			if err != nil {
+				t.Fatal(err)
+			}
+			test.check(t, plan)
+		})
+	}
+}
+
 func TestRejectUnsupportedProjects(t *testing.T) {
 	var many strings.Builder
 	many.WriteString("services:\n")

@@ -65,7 +65,7 @@ export E2B_API_KEY="<paste-api-key-here>"
 
 ## Unauthenticated Endpoints
 
-`GET /health` and node `GET /metrics` are outside API-key authentication. The
+`GET /health` and node `GET /metrics` without a sandbox host or routing headers are outside API-key authentication. The
 gateway exposes Prometheus metrics on a separate metrics listener. Protect
 these endpoints with the network and authentication controls used by your
 monitoring deployment.

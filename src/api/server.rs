@@ -7,7 +7,7 @@ use axum::{
     Router,
 };
 
-use super::{impls::auth, proxy, ApiImpl};
+use super::{proxy, ApiImpl};
 use crate::prometheus;
 use agentenv_http_server::apis;
 
@@ -29,25 +29,30 @@ where
     E: std::fmt::Debug + Send + Sync + 'static,
     C: Send + Sync + 'static,
 {
-    // Keep the generated control-plane API as the primary router, then merge in
-    // the hand-written `/proxy/*` entrypoints needed for the temporary reverse
-    // proxy contract.
     agentenv_http_server::server::new::<I, A, E, C>(api_impl.clone())
         .route_layer(middleware::from_fn(optional_connect_body))
         .route_layer(middleware::from_fn(sandbox_logs_cursor))
-        .merge(proxy::router(api_impl.clone()))
         .merge(super::snapshot_placement::router(api_impl.clone()))
         .merge(super::impls::buildkit::router(api_impl.clone()))
         .merge(super::metrics::router(api_impl.clone()))
-        .layer(middleware::from_fn_with_state(
-            api_impl.clone(),
-            proxy::sandbox_proxy_classifier::<I>,
-        ))
+        .fallback(route_not_found)
         .layer(middleware::from_fn_with_state(
             api_impl,
-            auth::require_auth::<I>,
+            proxy::route_request::<I>,
         ))
         .layer(middleware::from_fn(prometheus::http_metrics_middleware))
+}
+
+async fn route_not_found(request: Request) -> Response {
+    let error = agentenv_http_server::models::Error::new(
+        404,
+        format!(
+            "route not found: {} {}",
+            request.method(),
+            request.uri().path()
+        ),
+    );
+    (http::StatusCode::NOT_FOUND, axum::Json(error)).into_response()
 }
 
 async fn sandbox_logs_cursor(request: Request, next: Next) -> Response {

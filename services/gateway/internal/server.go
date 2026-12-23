@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"math"
 	"net"
 	"net/http"
 	"net/http/httputil"
@@ -16,6 +17,7 @@ import (
 	"time"
 
 	schedulerv1 "agentenv/services/api/proto"
+	"agentenv/services/shared/config"
 
 	"go.uber.org/zap"
 	"google.golang.org/grpc/codes"
@@ -45,12 +47,14 @@ const (
 )
 
 type ServerOptions struct {
-	APIKey                   string
-	RequestTimeout           time.Duration
-	MaxResponseSize          int64
-	DebugMode                bool
-	SandboxProxyDomains      []string
-	QueryOnlySchedulerClient schedulerv1.SchedulerClient
+	APIKey                      string
+	RequestTimeout              time.Duration
+	MaxResponseSize             int64
+	ScheduleHintMaxBodyBytes    int64
+	ScheduleHintRejectOversized bool
+	DebugMode                   bool
+	SandboxProxyDomains         []string
+	QueryOnlySchedulerClient    schedulerv1.SchedulerClient
 	// ClusterListNodeTimeout bounds each node call of a cluster sandbox list.
 	// Zero sets no limit per node, and only RequestTimeout bounds the list.
 	ClusterListNodeTimeout time.Duration
@@ -71,12 +75,20 @@ type Server struct {
 	debugMode           bool
 	sandboxProxyDomains []string
 	// clusterListNodeTimeout is ServerOptions.ClusterListNodeTimeout.
-	clusterListNodeTimeout time.Duration
+	clusterListNodeTimeout      time.Duration
+	scheduleHintMaxBodyBytes    int64
+	scheduleHintRejectOversized bool
 }
 
 func NewServer(logger *zap.Logger, schedulerClient schedulerv1.SchedulerClient, options ServerOptions) (*Server, error) {
 	if options.APIKey == "" {
 		return nil, errors.New("API key is required")
+	}
+	if options.ScheduleHintMaxBodyBytes == 0 {
+		options.ScheduleHintMaxBodyBytes = config.DefaultGatewayScheduleHintMaxBodyBytes
+	}
+	if options.ScheduleHintMaxBodyBytes < 0 || options.ScheduleHintMaxBodyBytes == math.MaxInt64 {
+		return nil, errors.New("schedule hint max body bytes must be greater than zero and less than 9223372036854775807")
 	}
 	sandboxProxyDomains, err := normalizeProxyDomains(options.SandboxProxyDomains)
 	if err != nil {
@@ -100,7 +112,9 @@ func NewServer(logger *zap.Logger, schedulerClient schedulerv1.SchedulerClient, 
 		debugMode:           options.DebugMode,
 		sandboxProxyDomains: sandboxProxyDomains,
 
-		clusterListNodeTimeout: options.ClusterListNodeTimeout,
+		clusterListNodeTimeout:      options.ClusterListNodeTimeout,
+		scheduleHintMaxBodyBytes:    options.ScheduleHintMaxBodyBytes,
+		scheduleHintRejectOversized: options.ScheduleHintRejectOversized,
 	}, nil
 }
 
@@ -129,31 +143,8 @@ func (s *Server) Handler() http.Handler {
 	// We avoid http.ServeMux because it normalizes request paths (e.g.
 	// decoding %2F → / and issuing 301 redirects), which breaks proxy
 	// forwarding of percent-encoded path segments such as /files/%2F.
-	core := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if isExplicitProxyPath(r.URL.Path) && !hasCompleteProxyRouteHeaders(r.Header) {
-			setGatewayRouteSource(w, routeSourceHeader)
-			if _, hasSandbox := sandboxIDFromHeaders(r.Header); !hasSandbox {
-				http.Error(w, "sandbox id header required", http.StatusBadRequest)
-				return
-			}
-			http.Error(w, "target port header required", http.StatusBadRequest)
-			return
-		}
-		if r.URL.Path == "/health" || r.URL.Path == "/metrics" {
-			hostRoute, hostRouteErr := s.hostRouteForRequest(r)
-			if hostRoute != nil || hostRouteErr != nil {
-				s.handleProxy(w, r)
-				return
-			}
-			if hasProxyRoutingHeaders(r.Header) {
-				if _, hasSandbox := sandboxIDFromHeaders(r.Header); !hasSandbox {
-					setGatewayRouteSource(w, routeSourceHeader)
-					http.Error(w, "sandbox id header required", http.StatusBadRequest)
-					return
-				}
-				s.handleProxy(w, r)
-				return
-			}
+	return s.instrumentGatewayHTTP(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if s.isLocalGatewayEndpointRequest(r) {
 			if r.URL.Path == "/health" {
 				// Keep load balancer health checks local when they are not sandbox-routed.
 				w.WriteHeader(http.StatusNoContent)
@@ -166,8 +157,7 @@ func (s *Server) Handler() http.Handler {
 			return
 		}
 		s.handleProxy(w, r)
-	})
-	return s.instrumentGatewayHTTP(s.authenticate(core))
+	}))
 }
 
 func (s *Server) writeJSON(w http.ResponseWriter, status int, value any) {
@@ -192,9 +182,7 @@ func (s *Server) writeJSON(w http.ResponseWriter, status int, value any) {
 }
 
 func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request) {
-	websocket := isWebSocketRequest(r)
-	streaming := isStreamingRequest(r)
-	longLived := streaming || websocket
+	longLived := isWebSocketRequest(r) || isStreamingRequest(r)
 	routingCtx, cancelRouting := context.WithTimeout(r.Context(), s.requestTimeout)
 	defer cancelRouting()
 
@@ -210,53 +198,71 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if hostRoute == nil && !hasProxyRoutingHeaders(r.Header) {
-		if isSandboxMetricsListRequest(r) {
-			setGatewayRouteSource(w, routeSourceGateway)
-			s.handleSandboxMetricsList(w, r, routingCtx)
+	operation, snapshotRef := snapshotRequestOperation(r)
+	route, pathRouted := matchPathRoute(r.Method, r.URL.Path)
+	nodeID, nodeDetail := isNodeDetailRequest(r)
+	var listHandler func(http.ResponseWriter, *http.Request, context.Context)
+	var sandboxID string
+	routeSource := routeSourceSchedule
+
+	// A sandbox host owns its entire path. On the API host, only unmatched
+	// paths can fall back to routing headers.
+	switch {
+	case hostRoute != nil:
+		s.logHostRoutingHeaderConflicts(r, hostRoute)
+		routeSource, sandboxID = routeSourceHost, hostRoute.sandboxID
+	case isSandboxMetricsListRequest(r):
+		listHandler = s.handleSandboxMetricsList
+	case isClusterListRequest(r):
+		listHandler = s.handleClusterList
+	case isNodeListRequest(r):
+		listHandler = s.handleNodeList
+	case nodeDetail:
+		routeSource = routeSourcePath
+	case pathRouted && !route.allocatesBuild():
+		routeSource, sandboxID = routeSourcePath, route.id
+	case route.allocatesBuild(), operation != snapshotOperationNone,
+		isCatalogRequest(r), isSandboxCreateRequest(r), r.URL.Path == snapshotPlacementPath:
+		// Keep control-plane requests on the scheduler even with routing headers.
+	case isExplicitProxyPath(r.URL.Path) || hasProxyRoutingHeaders(r.Header):
+		routeSource = routeSourceHeader
+		id, err := headerRouteSandboxID(r.Header)
+		if err != nil {
+			setGatewayRouteSource(w, routeSourceHeader)
+			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
 		}
-		if isClusterListRequest(r) {
-			setGatewayRouteSource(w, routeSourceGateway)
-			s.handleClusterList(w, r, routingCtx)
+		sandboxID = id
+	}
+
+	if !isDataPlaneRouteSource(routeSource) {
+		if !singleHeaderMatches(r.Header, headerAPIKey, s.apiKey) {
+			w.WriteHeader(http.StatusUnauthorized)
 			return
-		} else if isNodeListRequest(r) {
-			setGatewayRouteSource(w, routeSourceGateway)
-			s.handleNodeList(w, r, routingCtx)
-			return
-		} else if nodeID, ok := isNodeDetailRequest(r); ok {
-			setGatewayRouteSource(w, routeSourcePath)
-			s.handleNodeDetail(w, r, routingCtx, nodeID, longLived)
-			return
+		}
+		// A control-plane request must never trigger the node's header fallback.
+		if hasProxyRoutingHeaders(r.Header) {
+			r = r.Clone(r.Context())
+			r.Header.Del(headerSandboxID)
+			r.Header.Del(headerE2BSandboxID)
+			r.Header.Del(headerTargetPort)
+			r.Header.Del(headerE2BTargetPort)
 		}
 	}
 
-	operation, snapshotRef := snapshotRequestOperation(r)
-	sandboxID, hasSandbox := "", false
-	buildReadRequest := false
-	routeSource := routeSourceHeader
-	if hostRoute != nil {
-		s.logHostRoutingHeaderConflicts(r, hostRoute)
-		sandboxID = hostRoute.sandboxID
-		hasSandbox = true
-		routeSource = routeSourceHost
-	} else if route, ok := matchPathRoute(r.Method, r.URL.Path); ok {
-		if route.allocatesBuild() {
-			routeSource = routeSourceSchedule
-		} else {
-			sandboxID, hasSandbox = route.id, true
-			buildReadRequest = route.owner == ownerBuildRead
-			routeSource = routeSourcePath
-		}
-	} else if operation != snapshotOperationNone {
-		routeSource = routeSourceSchedule
-	} else {
-		sandboxID, hasSandbox = sandboxIDFromHeaders(r.Header)
-	}
-	if !hasSandbox {
-		routeSource = routeSourceSchedule
+	if listHandler != nil {
+		setGatewayRouteSource(w, routeSourceGateway)
+		listHandler(w, r, routingCtx)
+		return
 	}
 	setGatewayRouteSource(w, routeSource)
+	if nodeDetail && routeSource == routeSourcePath {
+		s.handleNodeDetail(w, r, routingCtx, nodeID, longLived)
+		return
+	}
+
+	hasSandbox := sandboxID != ""
+	buildReadRequest := routeSource == routeSourcePath && route.owner == ownerBuildRead
 	var node *schedulerv1.Node
 	ownerBound := false
 	buildReadFallback := false
@@ -306,9 +312,12 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request) {
 			if buildReadFallback || isCatalogRequest(r) {
 				scheduleReq.SandboxAgnostic = true
 			} else {
-				hint, err := buildScheduleHint(r)
+				hint, err := buildScheduleHint(r, s.scheduleHintMaxBodyBytes, s.scheduleHintRejectOversized)
 				if err != nil {
-					// this only happens it cannot read request body, so the request cannot continue
+					if errors.Is(err, errScheduleHintBodyTooLarge) {
+						http.Error(w, err.Error(), http.StatusRequestEntityTooLarge)
+						return
+					}
 					s.logger.Warn("Fatal error when building schedule hint",
 						zap.String("method", r.Method),
 						zap.String("path", r.URL.Path),
@@ -344,8 +353,7 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	decodedPath := upstreamTargetPath(routeSource, r.URL.Path)
-	escapedPath := upstreamTargetEscapedPath(routeSource, requestEscapedPath(r))
+	decodedPath, escapedPath := upstreamTargetPaths(routeSource, r.URL.Path, requestEscapedPath(r))
 	upstreamURL, err := joinUpstream(node.GetEndpoint(), decodedPath, escapedPath, r.URL.RawQuery)
 	if err != nil {
 		if ownerBound {
@@ -652,24 +660,44 @@ func flushInterval(flushImmediately bool) time.Duration {
 	return 0
 }
 
+func isSandboxCreateRequest(r *http.Request) bool {
+	path := r.URL.Path
+	return r.Method == http.MethodPost && (path == "/sandboxes" || path == "/v2/sandboxes" || path == "/sandboxes-cold")
+}
+
 func shouldRecordAssignment(r *http.Request, routeSource routeSource, hasSandbox bool) bool {
+	if isDataPlaneRouteSource(routeSource) {
+		return false
+	}
 	route, _ := matchPathRoute(r.Method, r.URL.Path)
 	if route.allocatesBuild() {
 		return true
 	}
-	if r.Method != http.MethodPost {
-		return false
-	}
-	path := strings.TrimRight(r.URL.Path, "/")
 	if !hasSandbox {
-		return path == "/sandboxes" || path == "/v2/sandboxes" || path == "/sandboxes-cold"
+		return isSandboxCreateRequest(r)
 	}
-	if routeSource != routeSourcePath {
+	if r.Method != http.MethodPost || routeSource != routeSourcePath {
 		return false
 	}
 
 	// Fork is routed by the source sandbox but creates child sandbox assignments.
 	return route.owner == ownerSandboxFork
+}
+
+// Validate both routing headers before looking up the sandbox.
+func headerRouteSandboxID(h http.Header) (string, error) {
+	id, ok := sandboxIDFromHeaders(h)
+	if !ok {
+		return "", errors.New("sandbox id header required")
+	}
+	port, ok := targetPortFromHeaders(h)
+	if !ok {
+		return "", errors.New("target port header required")
+	}
+	if n, err := strconv.ParseUint(port, 10, 16); err != nil || n == 0 {
+		return "", errors.New("invalid target port routing header")
+	}
+	return id, nil
 }
 
 func sandboxIDFromHeaders(h http.Header) (string, bool) {
@@ -683,23 +711,8 @@ func sandboxIDFromHeaders(h http.Header) (string, bool) {
 }
 
 func hasProxyRoutingHeaders(h http.Header) bool {
-	for _, name := range []string{
-		headerSandboxID,
-		headerE2BSandboxID,
-		headerTargetPort,
-		headerE2BTargetPort,
-	} {
-		if strings.TrimSpace(h.Get(name)) != "" {
-			return true
-		}
-	}
-	return false
-}
-
-func hasCompleteProxyRouteHeaders(h http.Header) bool {
-	_, hasSandbox := sandboxIDFromHeaders(h)
-	_, hasTargetPort := targetPortFromHeaders(h)
-	return hasSandbox && hasTargetPort
+	return h.Values(headerSandboxID) != nil || h.Values(headerE2BSandboxID) != nil ||
+		h.Values(headerTargetPort) != nil || h.Values(headerE2BTargetPort) != nil
 }
 
 func targetPortFromHeaders(h http.Header) (string, bool) {
@@ -738,22 +751,13 @@ func isDataPlaneRouteSource(routeSource routeSource) bool {
 	return routeSource == routeSourceHeader || routeSource == routeSourceHost
 }
 
-// upstreamTargetPath returns the path to use when forwarding to the upstream
-// node. Requests routed via sandbox proxy host or routing headers are forwarded
-// to the /proxy sub-tree on the upstream, while control-plane and scheduled
-// requests are forwarded as-is.
-func upstreamTargetPath(routeSource routeSource, originalPath string) string {
-	if isDataPlaneRouteSource(routeSource) {
-		return "/proxy" + originalPath
+// A sandbox host already selects the data plane, so its entire path belongs
+// to the application. Only header routes use the node's /proxy prefix.
+func upstreamTargetPaths(source routeSource, path, escapedPath string) (string, string) {
+	if source == routeSourceHeader && !isExplicitProxyPath(path) {
+		return "/proxy" + path, "/proxy" + escapedPath
 	}
-	return originalPath
-}
-
-func upstreamTargetEscapedPath(routeSource routeSource, originalEscapedPath string) string {
-	if isDataPlaneRouteSource(routeSource) {
-		return "/proxy" + originalEscapedPath
-	}
-	return originalEscapedPath
+	return path, escapedPath
 }
 
 func joinUpstream(endpoint string, path string, escapedPath string, rawQuery string) (string, error) {
@@ -965,45 +969,6 @@ func singleHeaderMatches(headers http.Header, name string, expected []byte) bool
 	return subtle.ConstantTimeCompare([]byte(values[0]), expected) == 1
 }
 
-func (s *Server) isSandboxDataPlaneRequest(r *http.Request) bool {
-	if isExplicitProxyPath(r.URL.Path) {
-		// The explicit proxy prefix cannot dispatch to a control-plane handler.
-		// Let the core handler return a stable 400 for incomplete routing data.
-		return true
-	}
-
-	hostRoute, err := s.hostRouteForRequest(r)
-	if hostRoute != nil {
-		return true
-	}
-	if err != nil {
-		return false
-	}
-
-	_, pathRouted := matchPathRoute(r.Method, r.URL.Path)
-	operation, _ := snapshotRequestOperation(r)
-	return !pathRouted && operation == snapshotOperationNone && hasCompleteProxyRouteHeaders(r.Header)
-}
-
 func isExplicitProxyPath(path string) bool {
 	return path == "/proxy" || strings.HasPrefix(path, "/proxy/")
-}
-
-func (s *Server) authenticate(next http.Handler) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		dataPlane := s.isSandboxDataPlaneRequest(r)
-		if dataPlane || r.URL.Path == "/health" || r.URL.Path == "/metrics" {
-			// Sandbox-scoped ingress and envd authorization depend on runtime
-			// metadata and are enforced by the owning runtime node.
-			next.ServeHTTP(w, r)
-			return
-		}
-
-		if !singleHeaderMatches(r.Header, headerAPIKey, s.apiKey) {
-			w.WriteHeader(http.StatusUnauthorized)
-			return
-		}
-
-		next.ServeHTTP(w, r)
-	})
 }

@@ -1,5 +1,6 @@
 mod address_plan;
 mod egress_proxy;
+mod host_dns;
 mod iptables_util;
 mod manager;
 mod policy;

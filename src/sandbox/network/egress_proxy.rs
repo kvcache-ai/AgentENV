@@ -982,6 +982,7 @@ mod tests {
             SandboxNetworkEgressPolicy::new(
                 Some(vec!["old.example.com".to_string()]),
                 Some(vec!["0.0.0.0/0".to_string()]),
+                None,
             )
             .unwrap(),
         );
@@ -991,6 +992,7 @@ mod tests {
             SandboxNetworkEgressPolicy::new(
                 Some(vec!["new.example.com".to_string()]),
                 Some(vec!["0.0.0.0/0".to_string()]),
+                None,
             )
             .unwrap(),
         );
@@ -1051,13 +1053,14 @@ mod tests {
     }
 
     #[test]
-    fn domain_policy_denies_connections_without_a_hostname() {
-        let policy = SandboxNetworkPolicy::new(
+    fn domain_policy_requires_hostname_except_for_explicit_dns_ips() {
+        let mut policy = SandboxNetworkPolicy::new(
             true,
             BaseSandboxNetworkPolicy::Allow,
             SandboxNetworkEgressPolicy::new(
                 Some(vec!["example.com".to_string()]),
                 Some(vec!["0.0.0.0/0".to_string()]),
+                None,
             )
             .unwrap(),
         );
@@ -1073,6 +1076,15 @@ mod tests {
             ),
             UpstreamDecision::Deny
         ));
+        let dns = Ipv4Addr::new(203, 0, 113, 10);
+        policy.egress.dns_servers = Some(vec![dns]);
+        for port in [80, 443] {
+            let addr = SocketAddr::from((dns, port));
+            assert!(matches!(
+                select_upstream(&policy, &resolver, "", addr, None),
+                UpstreamDecision::Forward(destinations) if destinations == [addr]
+            ));
+        }
     }
 
     #[test]
@@ -1083,6 +1095,7 @@ mod tests {
             SandboxNetworkEgressPolicy::new(
                 Some(vec!["example.com".to_string(), "8.8.8.8".to_string()]),
                 Some(vec!["0.0.0.0/0".to_string()]),
+                None,
             )
             .unwrap(),
         );
