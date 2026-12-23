@@ -10,6 +10,7 @@ mod grpc;
 #[path = "../../aenv/src/progress.rs"]
 mod progress;
 mod service_logs;
+pub use service_logs::LogLayer;
 mod terminal;
 #[cfg(test)]
 mod tests;

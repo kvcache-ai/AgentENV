@@ -188,7 +188,7 @@ function Summary() {
 function clear() {
   query.set("")
   filter.set("All")
-  selection.set(new Set())
+  model.selectNone()
   cursor.set("")
   message.set("")
 }
@@ -227,7 +227,14 @@ function Header() {
       <Checkbox
         title="Select all"
         checked={allSelected()}
-        act={() => selection.set(new Set(allSelected() ? [] : visible().map((g) => g.sandboxID)))}
+        act={() => {
+          if (allSelected()) model.selectNone()
+          else {
+            const rows = visible()
+            model.resetSelection(rows.map((g) => g.sandboxID))
+            if (rows.length) model.cursor.set(rows[0].sandboxID)
+          }
+        }}
       />
       {columns.map(
         (title, i) =>
@@ -352,7 +359,7 @@ function GuestRow(p: { guest: Guest }) {
         />
       )}
       <View class={row + "justify-end gap-[6px]"} style={{ width: actionWidth() }}>
-        {!paused() && (
+        {p.guest.state === "running" && (
           <Button title="Shell" icon="terminal" only={room() < 790} act={() => openPage("Shell", id())} />
         )}
         <SandboxActions
@@ -379,9 +386,15 @@ const pending = signal<Job[]>([]),
   snapshots = signal<Source[]>([]),
   snapshot = signal(false)
 const active = () => guests().find((g) => g.sandboxID === target())
-let search: any, editor: any
+let search: any, editor: any, snapshotTicket = 0, dialogVersion = 0
+function closeModal() {
+  dialogVersion++
+  modal.set("")
+}
 function show(title: string, id = ""): void {
   if (title === "Delete") return review([{ id, request: { Delete: ["Sandboxes", id] } }], "Delete")
+  snapshotTicket++
+  dialogVersion++
   host.aenvFold()
   target.set(id)
   problem.set("")
@@ -400,10 +413,16 @@ function show(title: string, id = ""): void {
   snapshot.set(false)
   if (title === "New sandbox") {
     snapshots.set([])
+    const ticket = snapshotTicket
     void model
       .rpc<Source>({ List: "Snapshots" })
-      .then((r) => snapshots.set(r.rows.filter(model.usable)))
-      .catch((e) => problem.set(String(e)))
+      .then((r) => {
+        if (ticket === snapshotTicket && modal() === "New sandbox")
+          snapshots.set(r.rows.filter(model.usable))
+      })
+      .catch((e) => {
+        if (ticket === snapshotTicket && modal() === "New sandbox") problem.set(String(e))
+      })
   }
   if (["Rename locally", "Create snapshot", "Set timeout"].includes(title))
     host.setTimeout(() => editor?.focus(), 40)
@@ -421,7 +440,8 @@ function review(items: Job[], action: string) {
 async function submit(reset = false) {
   if (busy()) return
   const id = target(),
-    title = modal()
+    title = modal(),
+    version = dialogVersion
   problem.set("")
   try {
     if (title === "Rename locally") {
@@ -440,9 +460,9 @@ async function submit(reset = false) {
         },
       ])
     } else if (title.startsWith("Confirm")) void model.execute(pending())
-    modal.set("")
+    if (version === dialogVersion && modal() === title) closeModal()
   } catch (e) {
-    problem.set(String(e))
+    if (version === dialogVersion && modal() === title) problem.set(String(e))
   }
 }
 function Field(p: { title: string; state: typeof draft; secret?: boolean; focus?: (ref: any) => void }) {
@@ -513,7 +533,7 @@ function Dialog() {
   const confirm = () => modal().startsWith("Confirm")
   return (
     <View class="absolute inset-0 items-center justify-center" style={{ backgroundColor: "#08091199" }}>
-      <View class="absolute inset-0" onPress={() => modal.set("")} />
+      <View class="absolute inset-0" onPress={closeModal} />
       <View
         role="dialog"
         class="p-5 gap-3"
@@ -525,7 +545,7 @@ function Dialog() {
       >
         <View class={row}>
           <Label value={modal()} size={19} bold flex />
-          <Button title="Close" plain only icon="close" act={() => modal.set("")} />
+          <Button title="Close" plain only icon="close" act={closeModal} />
         </View>
         {target() !== "" && (
           <View selectable>
@@ -565,7 +585,7 @@ function Dialog() {
               value={
                 pending().length +
                 (pending().length === 1 ? " sandbox" : " sandboxes") +
-                (modal() === "Confirm delete" ? " · Deletion is permanent" : "")
+                (pending().some((job) => "Delete" in job.request) ? " · Deletion is permanent" : "")
               }
               bold
             />
@@ -582,7 +602,7 @@ function Dialog() {
         {!["Shortcuts", "Copy ID"].includes(modal()) && (
           <View class={row + "justify-end gap-2"}>
             {modal() === "Rename locally" && <Button title="Reset" plain act={() => submit(true)} />}
-            <Button title="Cancel" act={() => modal.set("")} />
+            <Button title="Cancel" act={closeModal} />
             <Button
               title={
                 busy()
@@ -694,7 +714,7 @@ function Inventory() {
         {selection().size > 0 && (
           <View class={row + "gap-2"}>
             <Label color="green" value={selection().size + " selected"} />
-            <Button title="Clear selection" only plain icon="close" act={() => selection.set(new Set())} />
+            <Button title="Clear selection" only plain icon="close" act={() => model.selectNone()} />
             <View class="flex-1" />
             {actions.map(
               (action) =>
@@ -785,18 +805,17 @@ function shortcut(e: any) {
   }
   if (
     (k === "enter" || k === " ") &&
-    e.target.closest("[role=button],[role=checkbox]") &&
-    e.target.matches(":focus-visible") &&
-    (!cursor() || e.target.closest("[aria-haspopup]"))
+    e.target.closest("[role=button],[role=checkbox],[role=menuitem]") &&
+    e.target.matches(":focus-visible")
   )
     return
   if (k === "escape") {
-    if (modal()) modal.set("")
+    if (modal()) closeModal()
     else if (model.detail()) model.detail.set("")
     else if (page() === "Workspace") openPage("Sandboxes")
     else if (page() !== "Sandboxes") resourceShortcut(k)
     else {
-      selection.set(new Set())
+      model.selectNone()
       query.set("")
       search?.blur()
     }

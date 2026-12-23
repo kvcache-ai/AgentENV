@@ -187,8 +187,11 @@ export async function refresh() {
     } catch {
       labels.set({})
     }
+    const previousState = guests().find((g) => g.sandboxID === guestID())?.state
     guests.set(data.rows)
     monitor.observe(data.rows)
+    if (page() === "Workspace" && previousState && previousState !== selectedGuest()?.state)
+      void loadContent()
     if (page() === "Workspace" && !data.unreachable && !data.rows.some((g) => g.sandboxID === guestID())) {
       openPage("Sandboxes")
       message.set("Sandbox is no longer listed")
@@ -197,7 +200,7 @@ export async function refresh() {
       data.notice || (data.unreachable ? "Partial results · " + data.unreachable + " unreachable" : ""),
     )
     error.set("")
-    prune()
+    if (!data.unreachable) prune()
   } catch (e) {
     if (current === revision) error.set("Refresh failed · " + String(e))
   } finally {
@@ -244,6 +247,13 @@ export const visible = computed(() => {
 })
 export function sort(column: number) {
   order.set({ column, desc: order().column === column ? !order().desc : [2, 3, 5].includes(column) })
+}
+export function resetSelection(ids: Iterable<string> = []) {
+  selection.set(new Set(ids))
+  anchor = ""
+}
+export function selectNone() {
+  resetSelection()
 }
 export function prune() {
   const ids = new Set(visible().map((g) => g.sandboxID))
@@ -336,7 +346,7 @@ export async function execute(queue: Job[]) {
       }
     }
     retry.set(failed)
-    selection.set(new Set(failed.map((j) => j.id)))
+    resetSelection(failed.map((j) => j.id))
     if (failed.length)
       report(
         "failure",
@@ -418,8 +428,12 @@ export async function mutate(request: object) {
 }
 function shellFor(id: string, files: boolean) {
   const g = guests().find((g) => g.sandboxID === id)
+  if (!g || g.state !== "running") {
+    message.set("Resume this sandbox to open a shell")
+    return
+  }
   monitor.event(id, "Terminal requested")
-  host.aenvShell(id, credential, g ? display(g) : id, rpc, files).catch((e: Error) => message.set(String(e)))
+  host.aenvShell(id, credential, display(g), rpc, files).catch((e: Error) => message.set(String(e)))
 }
 export function openPage(next: string, id = "") {
   if (next === "Shell" || next === "Files") {

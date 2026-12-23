@@ -4,7 +4,7 @@ use crate::{
     grpc::{build_start_request, StartOpts},
 };
 use anyhow::Result;
-use axum::extract::ws::{Message, WebSocket};
+use axum::extract::ws::{close_code, CloseFrame, Message, WebSocket};
 use envd::process::{
     self, process_event, process_input, process_selector, stream_input_request, ProcessInput,
     ProcessSelector, StartResponse, StreamInputRequest,
@@ -90,7 +90,13 @@ pub(super) async fn shell(socket: &mut WebSocket, client: Client, id: String) ->
                             socket.send(Message::Binary(bytes.into())).await?;
                         }
                     }
-                    Some(process_event::Event::End(_))=>break,
+                    Some(process_event::Event::End(_)) => {
+                        socket.send(Message::Close(Some(CloseFrame {
+                            code: close_code::NORMAL,
+                            reason: "shell exited".into(),
+                        }))).await?;
+                        break;
+                    }
                     _=>{}
                 }
             },

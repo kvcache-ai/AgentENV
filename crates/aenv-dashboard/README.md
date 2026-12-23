@@ -1,12 +1,22 @@
 # AENV dashboard
 
-Open `/dashboard/` on your AENV node. The node serves the app on its API
-listener. Enter your AENV API key to connect. The key stays in memory by
-default. **Remember on this browser** saves it in localStorage for this
+Open `/dashboard/` on your AENV node or cluster gateway. The gateway forwards
+`/dashboard` requests to an active node, which serves the app and enforces
+dashboard sign-in. Enter your AENV API key to connect. The key stays in memory
+by default. **Remember on this browser** saves it in localStorage for this
 origin, where scripts running on the same origin can read it. Use this
 option only on trusted devices. **Sign out** clears the stored key.
 For remote access, use HTTPS on a dedicated host, preserve the Host header
 and forward WebSocket upgrades for `/dashboard/rpc`.
+
+## Multi-node deployments
+
+The gateway forwards dashboard requests and terminal connections to the
+active node with the lowest ID in the scheduler's list. The dashboard calls
+that node's local API, so the sandbox inventory, shells and node logs are
+scoped to the serving node. To inspect a specific node, open its
+`/dashboard/` directly. If the gateway switches nodes, refresh the dashboard
+to see the new node's inventory.
 
 The browser saves the selected theme for the current origin. The terminal
 keeps its dark background and ANSI colors in both themes.
@@ -92,8 +102,8 @@ shell connection. The package includes their MIT licenses.
 - Choose **Customize…**, press **N**, or use **Launch with options…** in a
   source's row menu to change the timeout, mount a volume, or open a terminal
   after creation. If no template is available, **New sandbox** opens the picker.
-- **Shell** opens a maximized terminal with a tab for each sandbox. Connecting can resume a paused
-  sandbox. Select a tab to switch sessions, drag the top edge to resize, or
+- **Shell** opens a maximized terminal with a tab for each running sandbox.
+  Select a tab to switch sessions, drag the top edge to resize, or
   collapse the panel to keep the shells connected while you use the table.
   Drag to select text, double-click a word or triple-click a line. For keyboard
   selection, hold Shift and use the arrow keys, Home or End. Copy with
@@ -106,7 +116,8 @@ shell connection. The package includes their MIT licenses.
   Ctrl+=, Ctrl+− and Ctrl+0 to zoom in, zoom out and reset.
   **Dock** restores the dashboard view and **Maximize** fills the window. Press
   Ctrl+Shift+Enter in the shell to switch between these layouts. Esc is
-  sent to the guest. Closing the last tab returns to the dashboard.
+  sent to the guest. Exiting the shell closes its tab. Closing the last tab
+  returns to the dashboard. If the connection drops, choose **Reconnect**.
   Shell output supports ANSI colors, the xterm 256-color palette and RGB
   foregrounds and backgrounds. Scroll up for up to 1,000 lines of history.
   Typing returns to live output.
@@ -147,12 +158,18 @@ rules. **Files** opens the guest's shell and read-only file browser.
 
 ## AENV service logs
 
-Choose **Cluster → AENV logs** to read the node's system journal for
-`aenv.service`, `agentenv-gateway.service` and `agentenv-scheduler.service`.
-Anyone with a valid node API key can read these entries. The node runs
-`journalctl` with its service permissions. Each refresh reads up to
-200 entries and 2 MiB. Both log views support searching, filtering by level and pausing updates.
-Drag over a message or field and press Ctrl+C or Cmd+C to copy it.
+Choose **Cluster → AENV logs** to read recent service logs. The node captures
+its own tracing events in a bounded in-memory buffer (200 entries and 2 MiB),
+so the view works in systemd, Docker and Kubernetes without host journal
+access. To include other services, set `AENV_SERVICE_LOG_FILES` to
+comma-separated `name=/path/to/file` entries and mount those files into the
+node container or pod, for example
+`gateway=/var/log/agentenv/gateway.log,scheduler=/var/log/agentenv/scheduler.log`.
+The node reads the last 2 MiB across those files and accepts JSON lines
+(tracing or zap) and plain-text lines. Anyone with a valid node API key can
+read these entries. Both log views support searching, filtering by level and
+pausing updates. Drag over a message or field and press Ctrl+C or Cmd+C to
+copy it.
 
 ## Cluster overview
 

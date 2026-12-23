@@ -52,6 +52,7 @@
     nav.querySelector('[aria-pressed="true"]')?.scrollIntoView({ block: "nearest", inline: "nearest" })
     const status = find(".status")
     status.title = status.textContent = active.status
+    status.dataset.state = active.status
     const tool = (title, fn, label) => button(controls, title, fn, label)
     if (mode !== "fold") {
       tool("Files", () => {
@@ -156,9 +157,9 @@
       t.socket.send(JSON.stringify({ cols: t.term.cols, rows: t.term.rows }))
   }
   function connect(t) {
-    const ws = (t.socket = new WebSocket(
-      (location.protocol === "https:" ? "wss://" : "ws://") + location.host + "/dashboard/rpc",
-    ))
+    const endpoint = new URL("./rpc", location.href)
+    endpoint.protocol = endpoint.protocol === "https:" ? "wss:" : "ws:"
+    const ws = (t.socket = new WebSocket(endpoint))
     ws.binaryType = "arraybuffer"
     t.closed = false
     t.status = "Connecting…"
@@ -175,8 +176,9 @@
         t.term.writeln("\r\n" + e.data.replace(/[\x00-\x1f\x7f]/g, " "))
       } else t.term.write(new Uint8Array(e.data))
     }
-    ws.onclose = () => {
+    ws.onclose = (event) => {
       if (t.socket !== ws || tabs.get(t.id) !== t) return
+      if (event.code === 1000 && event.reason === "shell exited") return close(t)
       t.closed = true
       t.status = "Disconnected"
       if (active === t) layout(false)
@@ -264,7 +266,7 @@
     mode = "max"
     let t = tabs.get(id)
     if (t) {
-      if (show) t.show = true
+      t.show = !!show
       select(t)
       if (t.closed) connect(t)
     } else {
@@ -306,6 +308,11 @@
       term.onData((data) => {
         if (t.socket?.readyState !== WebSocket.OPEN) return
         const bytes = new TextEncoder().encode(data)
+        for (let i = 0; i < bytes.length; i += 16384) t.socket.send(bytes.subarray(i, i + 16384))
+      })
+      term.onBinary((data) => {
+        if (t.socket?.readyState !== WebSocket.OPEN) return
+        const bytes = Uint8Array.from(data, (char) => char.charCodeAt(0) & 255)
         for (let i = 0; i < bytes.length; i += 16384) t.socket.send(bytes.subarray(i, i + 16384))
       })
       term.onResize(() => resize(t))

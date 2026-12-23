@@ -68,11 +68,18 @@
 }
 #shells .status {
   font-size: 12px;
-  color: #a7a9b5;
+  font-weight: 600;
+  color: #ebbc78;
   overflow: hidden;
   max-width: 19vw;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+#shells .status[data-state="Connected"] {
+  color: #70d6a6;
+}
+#shells .status[data-state="Disconnected"] {
+  color: #ff948f;
 }
 #shells main {
   display: flex;

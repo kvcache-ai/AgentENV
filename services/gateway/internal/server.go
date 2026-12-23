@@ -211,6 +211,11 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if hostRoute == nil && !hasProxyRoutingHeaders(r.Header) {
+		if isDashboardRequest(r) {
+			setGatewayRouteSource(w, routeSourceGateway)
+			s.handleDashboard(w, r, routingCtx)
+			return
+		}
 		if isSandboxMetricsListRequest(r) {
 			setGatewayRouteSource(w, routeSourceGateway)
 			s.handleSandboxMetricsList(w, r, routingCtx)
@@ -992,7 +997,7 @@ func isExplicitProxyPath(path string) bool {
 func (s *Server) authenticate(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		dataPlane := s.isSandboxDataPlaneRequest(r)
-		if dataPlane || r.URL.Path == "/health" || r.URL.Path == "/metrics" {
+		if dataPlane || r.URL.Path == "/health" || r.URL.Path == "/metrics" || isDashboardRequest(r) {
 			// Sandbox-scoped ingress and envd authorization depend on runtime
 			// metadata and are enforced by the owning runtime node.
 			next.ServeHTTP(w, r)

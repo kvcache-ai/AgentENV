@@ -23,9 +23,50 @@ const fixture = () =>
       diskTotal: 2147483648,
     },
   }))
-const site = async () => {
-  const guests = fixture(),
-    failures = new Set()
+const site = async (options = {}) => {
+  const guests = options.guests ?? fixture(),
+    failures = new Set(),
+    prefix = options.prefix ?? "/dashboard/"
+  let unreachable = options.unreachable ?? 0
+  const nodes = options.nodes ?? [
+      {
+        id: "node-east",
+        version: "1.0",
+        status: "ready",
+        sandboxCount: 45,
+        metrics: {
+          cpuPercent: 33,
+          cpuCount: 16,
+          allocatedCPU: 12,
+          memoryUsedBytes: 14 * 2 ** 30,
+          memoryTotalBytes: 32 * 2 ** 30,
+          allocatedMemoryBytes: 18 * 2 ** 30,
+          pausedAllocatedCPU: 2,
+          pausedAllocatedMemoryBytes: 2 ** 30,
+          disks: [
+            { device: "sda", mountPoint: "/", usedBytes: 93 * 2 ** 30, totalBytes: 100 * 2 ** 30 },
+            { device: "sda", mountPoint: "/other", usedBytes: 93 * 2 ** 30, totalBytes: 100 * 2 ** 30 },
+          ],
+        },
+      },
+      {
+        id: "node-west",
+        version: "1.0",
+        status: "draining",
+        sandboxCount: 35,
+        metrics: {
+          cpuPercent: 81,
+          cpuCount: 8,
+          allocatedCPU: 8,
+          memoryUsedBytes: 8 * 2 ** 30,
+          memoryTotalBytes: 16 * 2 ** 30,
+          allocatedMemoryBytes: 11 * 2 ** 30,
+        },
+      },
+    ]
+  const volumes = options.volumes ?? [
+    { name: "shared", volumeID: "v1", sizeMB: 2048, mode: "rw", status: "ready" },
+  ]
   const templates = [
     { templateID: "tpl-base", names: ["base"] },
     { templateID: "tpl-dev", names: ["dev"] },
@@ -40,7 +81,10 @@ const site = async () => {
     calls = []
   const server = http.createServer(async (req, res) => {
     const url = new URL(req.url, "http://localhost"),
-      file = url.pathname.replace(/^\/(dashboard\/)?/, "") || "index.html"
+      rest = url.pathname.startsWith(prefix)
+        ? url.pathname.slice(prefix.length)
+        : url.pathname.replace(/^\/(dashboard\/)?/, ""),
+      file = decodeURIComponent(rest) || "index.html"
     res.setHeader("Cache-Control", "no-store")
     res.setHeader("X-Frame-Options", "DENY")
     res.setHeader("X-Content-Type-Options", "nosniff")
@@ -65,52 +109,16 @@ const site = async () => {
       const created_id = query.Start ? "sb-" + guests.length : null
       if (created_id)
         guests.unshift({ sandboxID: created_id, templateID: query.Start.template, state: "running" })
-      const nodes = [
-        {
-          id: "node-east",
-          version: "1.0",
-          status: "ready",
-          sandboxCount: 45,
-          metrics: {
-            cpuPercent: 33,
-            cpuCount: 16,
-            allocatedCPU: 12,
-            memoryUsedBytes: 14 * 2 ** 30,
-            memoryTotalBytes: 32 * 2 ** 30,
-            allocatedMemoryBytes: 18 * 2 ** 30,
-            pausedAllocatedCPU: 2,
-            pausedAllocatedMemoryBytes: 2 ** 30,
-            disks: [
-              { device: "sda", mountPoint: "/", usedBytes: 93 * 2 ** 30, totalBytes: 100 * 2 ** 30 },
-              { device: "sda", mountPoint: "/other", usedBytes: 93 * 2 ** 30, totalBytes: 100 * 2 ** 30 },
-            ],
-          },
-        },
-        {
-          id: "node-west",
-          version: "1.0",
-          status: "draining",
-          sandboxCount: 35,
-          metrics: {
-            cpuPercent: 81,
-            cpuCount: 8,
-            allocatedCPU: 8,
-            memoryUsedBytes: 8 * 2 ** 30,
-            memoryTotalBytes: 16 * 2 ** 30,
-            allocatedMemoryBytes: 11 * 2 ** 30,
-          },
-        },
-      ]
       let rows =
         {
           Sandboxes: guests,
           Templates: templates,
           Snapshots: snapshots,
           Nodes: nodes,
-          Volumes: [{ name: "shared", volumeID: "v1", sizeMB: 2048, mode: "rw", status: "ready" }],
+          Volumes: volumes,
         }[query.List] || []
       if (query.History)
-        rows = Array.from({ length: 60 }, (_, i) => ({
+        rows = (typeof options.history === "function" ? options.history() : options.history) ?? Array.from({ length: 60 }, (_, i) => ({
           timestampUnix: Math.floor(Date.now() / 1000) - (60 - i) * 15,
           cpuUsedPct: (Math.sin(i / 5) + 1) * 24 + 8 + (i % 7),
           memUsed: (20 + i / 2) * 1048576,
@@ -121,7 +129,7 @@ const site = async () => {
       if (query.Processes) rows = [{ pid: 50, command: "python3" }]
       if (query.Network) rows = [{ domain: "lab.example", allowInternetAccess: true, denyOut: ["private"] }]
       if (query === "ServiceLogs" || query.Logs)
-        rows = [
+        rows = options.logs ?? [
           {
             timestamp: new Date().toISOString(),
             level: "info",
@@ -139,7 +147,13 @@ const site = async () => {
               : [{ name: "sample.txt", kind: "file" }]
       return res.end(
         JSON.stringify({
-          Ok: { endpoint: "fixture", notice: query.Files?.preview ? "sample text" : "", rows, created_id },
+          Ok: {
+            endpoint: "fixture",
+            notice: query.Files?.preview ? "sample text" : "",
+            rows,
+            created_id,
+            unreachable: query.List === "Sandboxes" ? unreachable : 0,
+          },
         }),
       )
     }
@@ -169,11 +183,20 @@ const site = async () => {
   })
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve))
   return {
-    base: "http://127.0.0.1:" + server.address().port + "/dashboard/",
+    base: "http://127.0.0.1:" + server.address().port + prefix,
     server,
     calls,
     assets,
     failures,
+    nodes,
+    guests,
+    volumes,
+    get unreachable() {
+      return unreachable
+    },
+    set unreachable(value) {
+      unreachable = value
+    },
   }
 }
 const launch = () => require("playwright").chromium.launch({ executablePath: process.env.CHROMIUM_PATH })

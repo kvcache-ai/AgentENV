@@ -78,7 +78,7 @@ function chart(h: History | undefined, index: number, color: string) {
     const x = ((at - start) * 296) / monitor.windowSeconds + 2,
       y = 77 - Math.min(100, Math.max(v, 0)) * 0.74
     path += (at - last <= 45 ? "L" : "M") + x + " " + y + " "
-    points = '<circle fill="' + color + '" cx="' + x + '" cy="' + y + '" r="2.5"/>'
+    points += '<circle fill="' + color + '" cx="' + x + '" cy="' + y + '" r="2.5"/>'
     last = at
   }
   return (
@@ -141,24 +141,37 @@ function Charts(p: { cluster?: boolean }) {
   )
 }
 let search: any, list: any
-const logs = computed(() =>
-  output()
-    .map(
-      (r) =>
-        ({
-          ...r,
-          fields: Object.entries(r.fields ?? {})
-            .map(([k, v]) => k + "=" + text(v))
-            .join("   "),
-        }) as Row,
-    )
-    .filter(
-      (r) =>
-        (level() === "All" || level().toLowerCase() === r.level?.toLowerCase()) &&
-        (r.message + " " + r.fields).toLowerCase().includes(logQuery().trim().toLowerCase()),
-    )
-    .sort((a, b) => Date.parse(b.timestamp) - Date.parse(a.timestamp)),
-)
+function logTime(value: string) {
+  if (!value) return "—"
+  const ms = Date.parse(value)
+  if (!Number.isFinite(ms)) return value
+  // Date only stores milliseconds. Keep the original fractional seconds.
+  const fraction = value.match(/\.\d+/)?.[0] || ""
+  return new Date(ms).toISOString().slice(0, 19) + fraction + "Z"
+}
+function logLine(r: Row) {
+  const { service, target, ...fields } = r.fields ?? {}
+  const severity = String(r.level || "info").toUpperCase()
+  const tone: Tone =
+    severity === "ERROR" ? "red" : severity === "WARN" ? "amber" : severity === "INFO" ? "green" : "blue"
+  const label = service && service !== "node" && service !== target ? "[" + service + "] " : ""
+  const source = label + (target ? target + ": " : "")
+  const details = Object.entries(fields)
+    .map(([k, v]) => " " + k + "=" + text(v))
+    .join("")
+  const message = text(r.message)
+  const timestamp = logTime(r.timestamp)
+  const search = [timestamp, severity, source + message + details, service && "service=" + service, target && "target=" + target]
+    .join(" ")
+    .toLowerCase()
+  return { timestamp, severity, tone, source, message, details, search, at: Date.parse(r.timestamp) }
+}
+const logLines = computed(() => output().map(logLine).sort((a, b) => b.at - a.at))
+const logs = computed(() => {
+  const query = logQuery().trim().toLowerCase()
+  const filter = level().toUpperCase()
+  return logLines().filter((r) => (filter === "ALL" || filter === r.severity) && r.search.includes(query))
+})
 function Logs() {
   return (
     <View class="flex-1 gap-3">
@@ -188,7 +201,7 @@ function Logs() {
         <List
           class="flex-1"
           each={logs()}
-          estimatedItemSize={85}
+          estimatedItemSize={36}
           empty={
             <View class="p-4">
               <Label color="dim" value={m.outputLoading() ? "Loading…" : "No matching log entries"} />
@@ -196,17 +209,14 @@ function Logs() {
           }
         >
           {(item) => (
-            <View selectable class="p-3 border-b gap-1" style={{ borderColor: c("line") }}>
-              <View class={row + "gap-3"}>
-                <Label value={stamp(item().timestamp)} color="dim" size={12} />
-                <Label
-                  value={text(item().level)}
-                  bold
-                  color={item().level === "error" ? "red" : item().level === "warn" ? "amber" : "blue"}
-                />
-              </View>
-              <Note value={text(item().message)} tone="text" />
-              {!!item().fields && <Note value={item().fields} />}
+            <View selectable class="px-3 py-1 border-b" style={{ borderColor: c("line") }}>
+              <Text style={{ fontFamily: "monospace", fontSize: 13, lineHeight: 20, color: c("text") }}>
+                <Text style={{ color: c("dim") }}>{item().timestamp + " "}</Text>
+                <Text style={{ color: c(item().tone), fontWeight: "bold" }}>{item().severity.padStart(5) + " "}</Text>
+                <Text style={{ color: c("lilac") }}>{item().source}</Text>
+                {item().message}
+                <Text style={{ color: c("dim") }}>{item().details}</Text>
+              </Text>
             </View>
           )}
         </List>
@@ -258,8 +268,14 @@ function Workspace(p: { controls: Controls }) {
           snapshot={() => p.controls.show("Create snapshot", id())}
         />
         <SandboxMenu workspace id={id()} state={guest()?.state || ""} show={p.controls.show} />
-        <Button title="Files" icon="folder" act={() => openPage("Files", id())} />
-        <Button primary title="Shell" icon="terminal" act={() => openPage("Shell", id())} />
+        <Button title="Files" icon="folder" disabled={!running()} act={() => openPage("Files", id())} />
+        <Button
+          primary
+          title="Shell"
+          icon="terminal"
+          disabled={!running()}
+          act={() => openPage("Shell", id())}
+        />
       </View>
       <View class={row + "gap-2"}>
         {["Overview", "Processes", "Network", "Events", "Logs"].map((name) => (
@@ -418,6 +434,7 @@ const needle = signal(""),
   cursor = signal(""),
   order = signal({ column: -1, desc: false }),
   dialog = signal(""),
+  dialogToken = signal(0),
   first = signal(""),
   second = signal(""),
   problem = signal("")
@@ -442,7 +459,13 @@ const rows = computed(() => {
       const x = fields(a)[column],
         y = fields(b)[column]
       if (x == null || y == null) return Number(x == null) - Number(y == null)
-      return (desc ? -1 : 1) * String(x).localeCompare(String(y), undefined, { numeric: true })
+      const nx = typeof x === "number" ? x : x === "" ? NaN : Number(x),
+        ny = typeof y === "number" ? y : y === "" ? NaN : Number(y)
+      const cmp =
+        Number.isFinite(nx) && Number.isFinite(ny)
+          ? nx - ny
+          : String(x).localeCompare(String(y), undefined, { numeric: true })
+      return (desc ? -1 : 1) * cmp
     })
   return items
 })
@@ -452,11 +475,17 @@ function create(title: string) {
   problem.set("")
   first.set("")
   second.set(title === "New volume" ? "65536" : "")
+  dialogToken.set(dialogToken() + 1)
   dialog.set(title)
+}
+function closeDialog() {
+  dialogToken.set(dialogToken() + 1)
+  dialog.set("")
 }
 async function save() {
   if (m.busy()) return
   const title = dialog(),
+    token = dialogToken(),
     value = first().trim(),
     other = second().trim(),
     key = detail()
@@ -476,11 +505,13 @@ async function save() {
   try {
     const reply = await m.mutate(request)
     m.report("success", reply.notice || title + " completed")
-    dialog.set("")
-    detail.set("")
+    if (token === dialogToken() && dialog() === title) {
+      closeDialog()
+      detail.set("")
+    }
     await m.refresh()
   } catch (e) {
-    problem.set(String(e))
+    if (token === dialogToken() && dialog() === title) problem.set(String(e))
   } finally {
     m.busy.set(false)
   }
@@ -516,7 +547,7 @@ function ResourceDialog() {
         )}
         {!!problem() && <Note value={problem()} tone="red" />}
         <View class={row + "justify-end gap-2"}>
-          <Button title="Cancel" act={() => dialog.set("")} />
+          <Button title="Cancel" act={closeDialog} />
           <Button primary disabled={m.busy()} title={m.busy() ? "Working…" : "Confirm"} act={save} />
         </View>
       </View>
@@ -756,7 +787,7 @@ function Resources(p: { controls: Controls }) {
 }
 export function resourceShortcut(k: string) {
   if (dialog()) {
-    if (k === "escape") dialog.set("")
+    if (k === "escape") closeDialog()
     return true
   }
   if (k === "escape") {
@@ -782,7 +813,7 @@ export function resetPage() {
   needle.set("")
   cursor.set("")
   order.set({ column: -1, desc: false })
-  dialog.set("")
+  closeDialog()
 }
 export const inDialog = () => !!dialog()
 export function Content(p: Controls) {
