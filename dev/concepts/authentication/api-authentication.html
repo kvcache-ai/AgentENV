@@ -36,7 +36,7 @@
             const path_to_root = "../../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../../searchindex-a34a6af1.js";
+            window.path_to_searchindex_js = "../../searchindex-2fe34446.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../../toc-70b4035f.js"></script>
@@ -226,7 +226,7 @@ Credentials saved.
 <pre><code class="language-bash">export E2B_API_KEY="&lt;paste-api-key-here&gt;"
 </code></pre>
 <h2 id="unauthenticated-endpoints"><a class="header" href="#unauthenticated-endpoints">Unauthenticated Endpoints</a></h2>
-<p><code>GET /health</code> and node <code>GET /metrics</code> are outside API-key authentication. The
+<p><code>GET /health</code> and node <code>GET /metrics</code> without a sandbox host or routing headers are outside API-key authentication. The
 gateway exposes Prometheus metrics on a separate metrics listener. Protect
 these endpoints with the network and authentication controls used by your
 monitoring deployment.</p>

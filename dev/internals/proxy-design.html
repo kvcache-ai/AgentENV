@@ -36,7 +36,7 @@
             const path_to_root = "../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../searchindex-a34a6af1.js";
+            window.path_to_searchindex_js = "../searchindex-2fe34446.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../toc-70b4035f.js"></script>
@@ -191,7 +191,9 @@ scheduler and forwards data-plane requests to the owning node’s proxy surface.
 <p>Current entrypoints:</p>
 <ul>
 <li><code>ANY /proxy</code></li>
+<li><code>ANY /proxy/</code></li>
 <li><code>ANY /proxy/{*proxy_path}</code></li>
+<li><code>/health</code> and <code>/metrics</code> with sandbox routing headers</li>
 <li>Any otherwise unmatched path that carries sandbox routing headers</li>
 <li>Host-based sandbox proxy requests when <code>[sandbox_proxy].domains</code> is configured:
 <code>{port}-{sandboxID}.{domain}</code></li>
@@ -223,6 +225,7 @@ scheduler and forwards data-plane requests to the owning node’s proxy surface.
 <ul>
 <li>Sandbox ID must be a valid UUID format.</li>
 <li>Target port must parse as <code>u16</code> and be greater than <code>0</code>.</li>
+<li>A partial header route returns HTTP 400.</li>
 </ul>
 <p>Authorization is evaluated by the owning runtime after route parsing:</p>
 <ul>
@@ -240,7 +243,9 @@ decisions. It routes data-plane requests, including public ingress and insecure
 envd requests with no credential, to the owning runtime. The runtime has the
 sandbox metadata needed to apply the policy and performs the authoritative
 token validation.</p>
-<p>Host-based routing derives both fields from <code>Host</code>. The configured domain must
+<p>The runtime selects a single sandbox ID and port for authentication and
+forwarding. A matching sandbox <code>Host</code> takes precedence over routing headers,
+including on explicit <code>/proxy</code> paths. The configured domain must
 match exactly after lowercase normalization and optional trailing-dot removal.
 Sandbox IDs in host routes must be valid UUIDs and the target port must fit in
 <code>u16</code>.</p>
@@ -317,23 +322,26 @@ Sandbox IDs in host routes must be valid UUIDs and the target port must fit in
 <h2 id="http-forwarding-semantics"><a class="header" href="#http-forwarding-semantics">HTTP Forwarding Semantics</a></h2>
 <h3 id="path-and-query"><a class="header" href="#path-and-query">Path and Query</a></h3>
 <ul>
-<li><code>/proxy</code> forwards to upstream <code>/</code></li>
-<li><code>/proxy/{*proxy_path}</code> forwards raw URI path suffix after <code>/proxy</code></li>
-<li>Header-routed fallback requests forward the original request path</li>
-<li>Host-based requests forward the original request path</li>
-<li>Query string is forwarded unchanged</li>
+<li>Host routing preserves the entire path through the gateway and runtime,
+including a leading <code>/proxy</code> segment.</li>
+<li>For header routing, the gateway adds <code>/proxy</code> only when absent. The runtime
+strips one explicit <code>/proxy</code> segment and forwards the raw suffix. Both
+<code>/proxy</code> and <code>/proxy/</code> reach <code>/</code>. Unprefixed requests sent directly to
+the runtime’s header fallback keep their original path.</li>
+<li>Both modes preserve the query string.</li>
 </ul>
 <p>Important details:</p>
 <ul>
 <li>Percent-encoded path segments are preserved.</li>
 <li>Repeated leading slashes are preserved.
 <ul>
-<li>Example: <code>/proxy//api</code> forwards as <code>//api</code></li>
+<li>With header routing, <code>/proxy//api</code> forwards as <code>//api</code>.</li>
 </ul>
 </li>
-<li>Host-based proxy routing runs before Axum route matching. When a configured
-sandbox proxy host is used, the request is data-plane traffic even if its path
-resembles a control-plane API.</li>
+<li>A configured sandbox host selects the data plane even when the path matches
+a control-plane API. Header routing preserves matched control-plane routes.</li>
+<li>Without a sandbox host, <code>/health</code> and <code>/metrics</code> are local only when no
+routing headers are present.</li>
 </ul>
 <h3 id="header-handling"><a class="header" href="#header-handling">Header Handling</a></h3>
 <p>Control-plane routing headers are stripped before forwarding upstream:</p>

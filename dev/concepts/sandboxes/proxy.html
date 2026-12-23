@@ -36,7 +36,7 @@
             const path_to_root = "../../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../../searchindex-a34a6af1.js";
+            window.path_to_searchindex_js = "../../searchindex-2fe34446.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../../toc-70b4035f.js"></script>
@@ -184,17 +184,32 @@
                         <h1 id="proxy"><a class="header" href="#proxy">Proxy</a></h1>
 <p>The reverse proxy lets you reach services running inside a sandbox from outside. It supports HTTP requests, SSE streams, and WebSocket connections.</p>
 <h2 id="endpoints"><a class="header" href="#endpoints">Endpoints</a></h2>
-<ul>
-<li><code>ANY /proxy</code> forwards to <code>/</code> inside the sandbox</li>
-<li><code>ANY /proxy/{path}</code> forwards to <code>/{path}</code> inside the sandbox</li>
-<li>Header-routed requests on otherwise unmatched paths forward the original path
-unchanged. This lets clients use the same base URL for API and sandbox data
-traffic when they send routing headers.</li>
-<li>When sandbox proxy domains are configured, host-based URLs shaped like
-<code>{port}-{sandboxID}.{domain}</code> forward the original path without routing
-headers.</li>
-</ul>
-<p>Query strings are forwarded unchanged.</p>
+<p>The gateway and runtime use the same routing rules. A configured sandbox host
+(<code>{port}-{sandboxID}.{domain}</code>) takes precedence over routing headers and
+preserves the entire path. Header routing on the base API host strips one
+explicit <code>/proxy</code> prefix.</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Client path</th><th>Sandbox path with Host routing</th><th>Sandbox path with header routing</th></tr>
+</thead>
+<tbody>
+<tr><td><code>/</code></td><td><code>/</code></td><td><code>/</code></td></tr>
+<tr><td><code>/proxy</code></td><td><code>/proxy</code></td><td><code>/</code></td></tr>
+<tr><td><code>/proxy/</code></td><td><code>/proxy/</code></td><td><code>/</code></td></tr>
+<tr><td><code>/files</code></td><td><code>/files</code></td><td><code>/files</code></td></tr>
+<tr><td><code>/proxy/files</code></td><td><code>/proxy/files</code></td><td><code>/files</code></td></tr>
+<tr><td><code>/proxy/proxy/files</code></td><td><code>/proxy/proxy/files</code></td><td><code>/proxy/files</code></td></tr>
+<tr><td><code>/health</code></td><td><code>/health</code></td><td><code>/health</code></td></tr>
+<tr><td><code>/metrics</code></td><td><code>/metrics</code></td><td><code>/metrics</code></td></tr>
+</tbody>
+</table>
+</div>
+<p>Query strings are forwarded unchanged. With header routing, use the explicit
+<code>/proxy</code> prefix if the sandbox path overlaps a control-plane API. For example,
+<code>/proxy/sandboxes</code> reaches the sandbox’s <code>/sandboxes</code> endpoint.
+Health and metrics requests with a sandbox host or routing headers use sandbox
+authentication. Omit both when checking the node itself.</p>
 <p>For example, start an HTTP server on port <code>8080</code> inside a running sandbox:</p>
 <pre><code class="language-bash">aenv exec &lt;sandbox-id&gt; sh -c 'echo "Hello from AgentENV" &gt; /tmp/index.html'
 aenv exec &lt;sandbox-id&gt; python3 -m http.server 8080 --directory /tmp
@@ -205,8 +220,7 @@ aenv exec &lt;sandbox-id&gt; python3 -m http.server 8080 --directory /tmp
   -H "x-agentenv-target-port: 8080"
 </code></pre>
 <h2 id="header-based-routing"><a class="header" href="#header-based-routing">Header-Based Routing</a></h2>
-<p>When using <code>/proxy</code> or routing an otherwise unmatched path with headers,
-identify the target sandbox and port with these headers:</p>
+<p>When using the base API host, identify the target sandbox and port with these headers:</p>
 <div class="table-wrapper">
 <table>
 <thead>
@@ -230,7 +244,8 @@ identify the target sandbox and port with these headers:</p>
 </tbody>
 </table>
 </div>
-<p>These routing headers are stripped before the request is forwarded to the sandbox.</p>
+<p>Header routing requires both the sandbox ID and the port. If either is missing, the gateway and runtime return HTTP 400.
+These routing headers are stripped before the request is forwarded to the sandbox.</p>
 <h2 id="access-control"><a class="header" href="#access-control">Access Control</a></h2>
 <p>Proxy authentication is independent from AgentENV API authentication:</p>
 <div class="table-wrapper">
@@ -250,12 +265,12 @@ access to private application ingress or secure envd. A matching platform key
 is stripped on proxy requests; other <code>X-API-Key</code> values remain available to
 sandbox applications. AgentENV also strips the traffic token, and forwards
 <code>X-Access-Token</code> only to the matching secure envd port.</p>
-<p>Host-based proxy requests derive both values from <code>Host</code>, for example
+<p>Host-based proxy requests derive the sandbox ID and port from <code>Host</code>. For example,
 <code>http://8080-&lt;sandbox-uuid&gt;.sandbox.example.com/health</code> targets port <code>8080</code>.
 The configured domain must route to the AgentENV server in single-node mode or
-to the gateway in multi-node mode. Host-based proxy traffic is always treated as
-data-plane traffic; lifecycle and other control-plane APIs should use the base
-API host.</p>
+to the gateway in multi-node mode. Configure the same proxy domains on the
+gateway and runtime nodes. Use the base API host for lifecycle and other
+control-plane APIs.</p>
 
                     </main>
 
