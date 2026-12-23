@@ -11,13 +11,13 @@ use agentenv_domain::{
 };
 use anyhow::{Context, Result};
 use async_trait::async_trait;
-use sqlx::{AssertSqlSafe, Connection, SqliteConnection, SqlitePool};
+use sqlx::{AssertSqlSafe, SqliteConnection, SqlitePool};
 use tempfile::TempDir;
 use tokio::sync::Mutex;
 use uuid::Uuid;
 
-use super::sweep::{ADVISORY_LOCK_KEY, LAYER_BATCH_SIZE, MAX_STALLED_BATCHES, SNAPSHOT_BATCH_SIZE};
-use super::{GcCursor, GcStorage, SCHEDULER_LOCK_KEY};
+use super::sweep::{LAYER_BATCH_SIZE, MAX_STALLED_BATCHES, SNAPSHOT_BATCH_SIZE};
+use super::{GcCursor, GcReport, GcStorage, SCHEDULER_LOCK_KEY};
 use crate::db::DatabasePool;
 use crate::{DatabaseConfig, MetaServer};
 
@@ -601,7 +601,7 @@ async fn advances_cursor_past_stalled_pages_across_sweeps_and_phases() -> Result
 }
 
 #[tokio::test]
-async fn postgres_standby_allows_manual_gc_and_takes_over_after_disconnect() -> Result<()> {
+async fn postgres_gc_waits_for_concurrent_publisher_and_excludes_second_leader() -> Result<()> {
     let Ok(url) = std::env::var("AENV_TEST_DATABASE_URL") else {
         return Ok(());
     };
@@ -609,58 +609,13 @@ async fn postgres_standby_allows_manual_gc_and_takes_over_after_disconnect() -> 
     let db = DatabaseConfig::Postgres { url };
     db.migrate().await?;
     let root = tempfile::tempdir()?;
-    let server = MetaServer::open(&db)
-        .await?
-        .with_gc_storage(Arc::new(PosixTestGcStorage(root.path().to_owned())));
-    let mut owner = server.database.acquire_for_gc().await?;
-    assert!(owner.try_advisory_lock(SCHEDULER_LOCK_KEY).await?);
-
-    let retire = || async {
-        let record = snap(vec![]);
-        register(&server, &record).await?;
-        let dir = touch_snap(root.path(), &record.id)?;
-        server.retire_snapshot(record.id).await?;
-        Ok::<_, anyhow::Error>(dir)
-    };
-    let manual = retire().await?;
-    let (stop, rx) = tokio::sync::watch::channel(false);
-    let worker = server.spawn_background_gc(Duration::from_millis(50), 1, rx);
-    tokio::time::sleep(Duration::from_millis(200)).await;
-    assert!(manual.exists(), "standby ran an extra sweep");
-    assert_eq!(server.collect_garbage(1).await?.reaped_snapshots, 1);
-
-    let pending = retire().await?;
-    drop(owner);
-    tokio::time::timeout(Duration::from_secs(5), async {
-        while pending.exists() {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await?;
-    let mut standby = server.database.acquire_for_gc().await?;
-    assert!(!standby.try_advisory_lock(SCHEDULER_LOCK_KEY).await?);
-    drop(standby);
-    stop.send(true)?;
-    worker.await?;
-    server.close().await;
-    Ok(())
-}
-
-#[tokio::test]
-async fn postgres_gc_waits_for_concurrent_publisher_and_excludes_second_leader() -> Result<()> {
-    let Ok(url) = std::env::var("AENV_TEST_DATABASE_URL") else {
-        return Ok(());
-    };
-    let _guard = PG_GC_TEST_LOCK.lock().await;
-    let db = DatabaseConfig::Postgres { url: url.clone() };
-    db.migrate().await?;
-    let root = tempfile::tempdir()?;
+    let storage = Arc::new(PosixTestGcStorage(root.path().to_owned()));
     let srv = MetaServer::open(&db)
         .await?
-        .with_gc_storage(Arc::new(PosixTestGcStorage(root.path().to_owned())));
+        .with_gc_storage(storage.clone());
+    let standby = MetaServer::open(&db).await?.with_gc_storage(storage);
 
-    // Part A: Publisher holds `FOR SHARE` on `parent` while GC deletes `leaf` and blocks on
-    // `FOR UPDATE` for `parent`; committing a child under `parent` rescues `parent`.
+    // Publishing a child while GC waits for the parent lock must save the parent.
     let [parent, leaf, child] = std::array::from_fn(|_| layer(Uuid::now_v7()));
     let retired = snap(vec![parent.clone(), leaf.clone()]);
     register(&srv, &retired).await?;
@@ -674,21 +629,18 @@ async fn postgres_gc_waits_for_concurrent_publisher_and_excludes_second_leader()
     let DatabasePool::Postgres(pool) = &srv.database else {
         unreachable!()
     };
-    let mut pub_conn = pool.acquire().await?;
-    let pub_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
-        .fetch_one(&mut *pub_conn)
-        .await?;
-    let mut pub_tx = pub_conn.begin().await?;
+    let mut pub_tx = pool.begin().await?;
     let parent_id = parent.uuid.as_deref().unwrap();
-    let state: String =
-        sqlx::query_scalar("SELECT state FROM layers WHERE uuid = $1::uuid FOR SHARE")
-            .bind(parent_id)
-            .fetch_one(&mut *pub_tx)
-            .await?;
+    let (pub_pid, state): (i32, String) = sqlx::query_as(
+        "SELECT pg_backend_pid(), state FROM layers WHERE uuid = $1::uuid FOR SHARE",
+    )
+    .bind(parent_id)
+    .fetch_one(&mut *pub_tx)
+    .await?;
     assert_eq!(state, "available");
 
-    let gc_srv = srv.clone();
-    let gc_task = tokio::spawn(async move { gc_srv.collect_garbage(u32::MAX).await });
+    let (stop, rx) = tokio::sync::watch::channel(false);
+    let worker = srv.spawn_background_gc(Duration::from_millis(10), u32::MAX, rx);
 
     let mut blocked = false;
     for _ in 0..500 {
@@ -705,6 +657,18 @@ async fn postgres_gc_waits_for_concurrent_publisher_and_excludes_second_leader()
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     assert!(blocked, "GC did not block on publisher's FOR SHARE lock");
+
+    // A competing sweep must skip without advancing its cursor.
+    let expected = GcCursor {
+        after_layer: Some(Uuid::nil()),
+        after_snapshot: Some(Uuid::nil()),
+        after_head: Some(("volume".to_owned(), "vol_0".to_owned(), Uuid::nil())),
+    };
+    *standby.gc_cursor.lock().await = expected.clone();
+    let skipped =
+        tokio::time::timeout(Duration::from_secs(5), standby.collect_garbage(u32::MAX)).await??;
+    assert_eq!(skipped, GcReport::default());
+    assert_eq!(*standby.gc_cursor.lock().await, expected);
 
     let rescuer = snap(vec![parent.clone(), child.clone()]);
     sqlx::query(
@@ -735,61 +699,26 @@ async fn postgres_gc_waits_for_concurrent_publisher_and_excludes_second_leader()
     .execute(&mut *pub_tx)
     .await?;
     pub_tx.commit().await?;
-    drop(pub_conn);
 
-    gc_task.await??;
+    // Wait for the sweep to finish and keep the next one from racing manual GC.
+    let idle = srv.gc_cursor.lock().await;
     assert!(!retired_dir.exists() && !leaf_f.exists() && parent_f.exists());
     assert_eq!(layer_state(&srv, &leaf).await?, "deleted");
     assert_eq!(layer_state(&srv, &parent).await?, "available");
+
+    // Between sweeps only the scheduling lock remains held.
+    let try_takeover = || standby.database.try_gc_scheduler(SCHEDULER_LOCK_KEY);
+    assert!(try_takeover().await?.is_none());
     srv.retire_snapshot(rescuer.id).await?;
+    standby.collect_garbage(u32::MAX).await?;
+    assert!(!parent_f.exists());
+    assert_eq!(layer_state(&standby, &parent).await?, "deleted");
 
-    // Part B: Second instance skips GC without moving `cursor` while advisory lock is held.
-    let locked_l = layer(Uuid::now_v7());
-    let locked_s = snap(vec![locked_l.clone()]);
-    register(&srv, &locked_s).await?;
-    srv.retire_snapshot(locked_s.id.clone()).await?;
-    let (locked_dir, locked_f) = (
-        touch_snap(root.path(), &locked_s.id)?,
-        touch_layer(root.path(), &locked_l)?,
-    );
-
-    let mut leader = pool.acquire().await?;
-    leader.close_on_drop();
-    assert!(
-        sqlx::query_scalar::<_, bool>("SELECT pg_try_advisory_lock($1)")
-            .bind(ADVISORY_LOCK_KEY)
-            .fetch_one(&mut *leader)
-            .await?
-    );
-
-    let srv2 = MetaServer::open(&DatabaseConfig::Postgres { url })
-        .await?
-        .with_gc_storage(Arc::new(PosixTestGcStorage(root.path().to_owned())));
-    let expected = GcCursor {
-        after_layer: Some(Uuid::nil()),
-        after_snapshot: Some(Uuid::nil()),
-        after_head: Some(("volume".to_owned(), "vol_0".to_owned(), Uuid::nil())),
-    };
-    *srv2.gc_cursor.lock().await = expected.clone();
-    let skipped = srv2.collect_garbage(u32::MAX).await?;
-    assert_eq!(skipped.reaped_snapshots, 0);
-    assert_eq!(skipped.deleted_layers, 0);
-    assert!(locked_dir.exists() && locked_f.exists());
-    assert_eq!(*srv2.gc_cursor.lock().await, expected);
-
-    sqlx::query("SELECT pg_advisory_unlock($1)")
-        .bind(ADVISORY_LOCK_KEY)
-        .execute(&mut *leader)
-        .await?;
-    leader.close().await?;
-
-    srv2.collect_garbage(u32::MAX).await?;
-    assert!(
-        !locked_dir.exists()
-            && !locked_f.exists()
-            && layer_state(&srv2, &locked_l).await? == "deleted"
-    );
-    srv2.close().await;
+    stop.send(true)?;
+    drop(idle);
+    worker.await?;
     srv.close().await;
+    assert!(try_takeover().await?.is_some());
+    standby.close().await;
     Ok(())
 }
