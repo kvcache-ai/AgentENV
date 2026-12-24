@@ -77,7 +77,7 @@ func main() {
 	defer closeStore()
 
 	// Leadership facade (#259): the factory picks the election manager (election
-	// on) or a no-op (election off); all wiring below is unconditional.
+	// on) or single-writer mode (election off); all wiring below is unconditional.
 	leadership := scheduler.NewLeadership(logger, cfg.Scheduler)
 
 	interceptors := []grpc.UnaryServerInterceptor{
@@ -238,16 +238,10 @@ func main() {
 		// retry onto the new leader — better than a dual-writer overlap
 		// (#341 review).
 		//
-		// Accepted residual (#341 review, yingdi-shan): g.Stop() closes
-		// transports, but a handler that already passed the gate
-		// (RecordAssignment, Heartbeat reconcile) can still commit its Redis
-		// write after the new leader takes over — there is no store-level
-		// fencing token. Accepted, not fixed: the window is bounded by the
-		// process exit right below, every binding write is idempotent and
-		// TTL-bound, and the next heartbeat roster re-reconciles any wrongly
-		// deleted binding within one report interval. A store-level fencing
-		// token (epoch-checked conditional writes) is the tracked follow-up
-		// if this ever becomes observable; see services/README.md.
+		// The binding store fences writes by its issued leader epoch, so
+		// an already-admitted handler cannot overwrite or delete bindings
+		// written by the next leader. Stop gRPC immediately anyway so clients
+		// retry onto that leader instead of waiting for a fenced response.
 		logger.Warn("leadership lost; forcing immediate stop to avoid dual-writer overlap")
 		g.Stop()
 	} else {

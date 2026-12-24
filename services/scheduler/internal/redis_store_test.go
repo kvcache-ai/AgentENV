@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"net"
 	"os"
 	"os/exec"
@@ -57,26 +58,37 @@ func TestRedisBindingStoreGetCases(t *testing.T) {
 
 func TestRedisBindingStoreRecordCases(t *testing.T) {
 	store := newRedisBindingStoreForTest(t, 5*time.Second)
+	epoch := allocateRedisEpochForTest(t, store)
 	nodeA := Node{ID: "node-a", Endpoint: "http://node-a"}
 	nodeATrimmed := Node{ID: " node-a ", Endpoint: " http://node-a "}
 	nodeB := Node{ID: "node-b", Endpoint: "http://node-b"}
 
-	store.Record("  sbx-1  ", nodeATrimmed, time.Now())
+	if err := store.Record("  sbx-1  ", nodeATrimmed, time.Now(), epoch); err != nil {
+		t.Fatalf("record sbx-1 failed: %v", err)
+	}
 	assertRedisBinding(t, store, "sbx-1", nodeA)
 	assertRedisSetEqual(t, store, store.nodeKey("node-a"), []string{"sbx-1"})
 	assertRedisBindingJSON(t, store, "sbx-1", nodeA)
 	assertRedisBindingHasPositiveTTL(t, store, "sbx-1")
 	assertRedisKeyHasPositiveTTL(t, store, store.nodeKey("node-a"))
 
-	store.Record("sbx-1", nodeB, time.Now())
+	if err := store.Record("sbx-1", nodeB, time.Now(), epoch); err != nil {
+		t.Fatalf("move sbx-1 failed: %v", err)
+	}
 	assertRedisBinding(t, store, "sbx-1", nodeB)
 	assertRedisSetEqual(t, store, store.nodeKey("node-a"), nil)
 	assertRedisSetEqual(t, store, store.nodeKey("node-b"), []string{"sbx-1"})
 	assertRedisKeyHasPositiveTTL(t, store, store.nodeKey("node-b"))
 
-	store.Record("", Node{ID: "node-c", Endpoint: "http://node-c"}, time.Now())
-	store.Record("sbx-blank-node", Node{Endpoint: "http://node-c"}, time.Now())
-	store.Record("sbx-blank-endpoint", Node{ID: "node-c"}, time.Now())
+	if err := store.Record("", Node{ID: "node-c", Endpoint: "http://node-c"}, time.Now(), epoch); err != nil {
+		t.Fatalf("record blank sandbox failed: %v", err)
+	}
+	if err := store.Record("sbx-blank-node", Node{Endpoint: "http://node-c"}, time.Now(), epoch); err != nil {
+		t.Fatalf("record blank node failed: %v", err)
+	}
+	if err := store.Record("sbx-blank-endpoint", Node{ID: "node-c"}, time.Now(), epoch); err != nil {
+		t.Fatalf("record blank endpoint failed: %v", err)
+	}
 	assertRedisMissing(t, store, "sbx-blank-node")
 	assertRedisMissing(t, store, "sbx-blank-endpoint")
 	assertRedisSetEqual(t, store, store.nodeKey("node-c"), nil)
@@ -85,25 +97,31 @@ func TestRedisBindingStoreRecordCases(t *testing.T) {
 	if err := store.client.Set(context.Background(), store.bindingKey("malformed"), "not-json", time.Minute).Err(); err != nil {
 		t.Fatalf("write malformed binding failed: %v", err)
 	}
-	store.Record("malformed", nodeA, time.Now())
+	if err := store.Record("malformed", nodeA, time.Now(), epoch); err != nil {
+		t.Fatalf("record over malformed binding failed: %v", err)
+	}
 	assertRedisBinding(t, store, "malformed", nodeA)
 	assertRedisSetEqual(t, store, store.nodeKey("node-a"), []string{"malformed"})
 }
 
 func TestRedisBindingStoreReconcileCases(t *testing.T) {
 	store := newRedisBindingStoreForTest(t, 5*time.Second)
+	epoch := allocateRedisEpochForTest(t, store)
 	nodeA := Node{ID: "node-a", Endpoint: "http://node-a"}
 	nodeB := Node{ID: "node-b", Endpoint: "http://node-b"}
 	nodeC := Node{ID: "node-c", Endpoint: "http://node-c"}
 
 	// Build initial state with a stale binding for node-a, two active node-b bindings,
 	// and one node-c binding that will be moved by ReconcileNode.
-	store.Record("stale-a", nodeA, time.Now())
-	store.Record("keep-b", nodeB, time.Now())
-	store.Record("drop-b", nodeB, time.Now())
-	store.Record("move-c-to-b", nodeC, time.Now())
+	for sandboxID, node := range map[string]Node{"stale-a": nodeA, "keep-b": nodeB, "drop-b": nodeB, "move-c-to-b": nodeC} {
+		if err := store.Record(sandboxID, node, time.Now(), epoch); err != nil {
+			t.Fatalf("seed record %s failed: %v", sandboxID, err)
+		}
+	}
 
-	store.ReconcileNode(Node{ID: " node-b ", Endpoint: " http://node-b "}, []string{"keep-b", "new-b", "move-c-to-b", "keep-b", ""}, time.Now())
+	if err := store.ReconcileNode(Node{ID: " node-b ", Endpoint: " http://node-b "}, []string{"keep-b", "new-b", "move-c-to-b", "keep-b", ""}, time.Now(), epoch); err != nil {
+		t.Fatalf("reconcile node-b failed: %v", err)
+	}
 
 	assertRedisBinding(t, store, "keep-b", nodeB)
 	assertRedisBinding(t, store, "new-b", nodeB)
@@ -120,24 +138,142 @@ func TestRedisBindingStoreReconcileCases(t *testing.T) {
 
 	// If a node reverse index has a stale sandbox whose binding now points to another node,
 	// empty reconcile should remove only the reverse-index entry and must not delete that binding.
-	store.Record("foreign", nodeB, time.Now())
+	if err := store.Record("foreign", nodeB, time.Now(), epoch); err != nil {
+		t.Fatalf("record foreign failed: %v", err)
+	}
 	if err := store.client.SAdd(context.Background(), store.nodeKey("node-a"), "foreign").Err(); err != nil {
 		t.Fatalf("inject stale reverse-index entry failed: %v", err)
 	}
-	store.ReconcileNode(nodeA, nil, time.Now())
+	if err := store.ReconcileNode(nodeA, nil, time.Now(), epoch); err != nil {
+		t.Fatalf("reconcile node-a failed: %v", err)
+	}
 	assertRedisMissing(t, store, "stale-a")
 	assertRedisBinding(t, store, "foreign", nodeB)
 	assertRedisSetEqual(t, store, store.nodeKey("node-a"), nil)
 	assertRedisSetEqual(t, store, store.nodeKey("node-b"), []string{"keep-b", "new-b", "move-c-to-b", "foreign"})
 
 	// Invalid node inputs should be ignored.
-	store.ReconcileNode(Node{Endpoint: "http://missing-id"}, []string{"ignored"}, time.Now())
+	if err := store.ReconcileNode(Node{Endpoint: "http://missing-id"}, []string{"ignored"}, time.Now(), epoch); err != nil {
+		t.Fatalf("reconcile missing id failed: %v", err)
+	}
 	assertRedisMissing(t, store, "ignored")
-	store.ReconcileNode(Node{ID: "node-no-endpoint"}, []string{"ignored-no-endpoint"}, time.Now())
+	if err := store.ReconcileNode(Node{ID: "node-no-endpoint"}, []string{"ignored-no-endpoint"}, time.Now(), epoch); err != nil {
+		t.Fatalf("reconcile missing endpoint failed: %v", err)
+	}
 	assertRedisMissing(t, store, "ignored-no-endpoint")
 	if redisExists(t, store, store.bindingKey("ignored-no-endpoint")) {
 		t.Fatal("expected reconcile with non-empty desired list and empty endpoint not to write a phantom binding key")
 	}
+}
+
+func TestRedisBindingStoreFencesStaleWrites(t *testing.T) {
+	storeA := newRedisBindingStoreForTest(t, 5*time.Second)
+	storeB, err := NewRedisBindingStore(storeA.client.Options().Addr, 5*time.Second)
+	if err != nil {
+		t.Fatalf("create second redis binding store failed: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = storeB.Close()
+	})
+	nodeA := Node{ID: "node-a", Endpoint: "http://node-a"}
+	nodeB := Node{ID: "node-b", Endpoint: "http://node-b"}
+	now := time.Now()
+
+	epoch1, err := storeA.NextEpoch()
+	if err != nil || epoch1 != 1 {
+		t.Fatalf("first epoch = (%d, %v); want (1, nil)", epoch1, err)
+	}
+	if err := storeA.Record("sbx-1", nodeA, now, epoch1); err != nil {
+		t.Fatalf("record at epoch 1 failed: %v", err)
+	}
+	epoch2, err := storeB.NextEpoch()
+	if err != nil || epoch2 != 2 {
+		t.Fatalf("second epoch = (%d, %v); want (2, nil)", epoch2, err)
+	}
+
+	if err := storeA.Record("sbx-1", nodeB, now, epoch1); !errors.Is(err, ErrStaleBindingEpoch) {
+		t.Fatalf("stale record error = %v; want ErrStaleBindingEpoch", err)
+	}
+	assertRedisBinding(t, storeB, "sbx-1", nodeA)
+	if err := storeA.Record("sbx-stale", nodeB, now, epoch1); !errors.Is(err, ErrStaleBindingEpoch) {
+		t.Fatalf("stale insert error = %v; want ErrStaleBindingEpoch", err)
+	}
+	assertRedisMissing(t, storeB, "sbx-stale")
+
+	if err := storeA.ReconcileNode(nodeA, nil, now, epoch1); !errors.Is(err, ErrStaleBindingEpoch) {
+		t.Fatalf("stale reconcile error = %v; want ErrStaleBindingEpoch", err)
+	}
+	assertRedisBinding(t, storeB, "sbx-1", nodeA)
+	assertRedisSetEqual(t, storeB, storeB.nodeKey("node-a"), []string{"sbx-1"})
+	if err := storeA.ReconcileNode(nodeB, []string{"sbx-stale-reconcile"}, now, epoch1); !errors.Is(err, ErrStaleBindingEpoch) {
+		t.Fatalf("stale reconcile insert error = %v; want ErrStaleBindingEpoch", err)
+	}
+	assertRedisMissing(t, storeB, "sbx-stale-reconcile")
+
+	if err := storeB.Record("sbx-current", nodeB, now, epoch2); err != nil {
+		t.Fatalf("current epoch record failed: %v", err)
+	}
+	assertRedisBinding(t, storeB, "sbx-current", nodeB)
+	if err := storeB.ReconcileNode(nodeA, []string{"sbx-1", "sbx-3"}, now, epoch2); err != nil {
+		t.Fatalf("current epoch reconcile failed: %v", err)
+	}
+	assertRedisBinding(t, storeB, "sbx-3", nodeA)
+
+	raw, err := storeB.client.Get(context.Background(), storeB.bindingKey("sbx-current")).Bytes()
+	if err != nil {
+		t.Fatalf("read fenced binding failed: %v", err)
+	}
+	var record redisBindingRecord
+	if err := json.Unmarshal(raw, &record); err != nil {
+		t.Fatalf("decode fenced binding failed: %v", err)
+	}
+	if record.Epoch != epoch2 {
+		t.Fatalf("binding epoch = %d; want %d", record.Epoch, epoch2)
+	}
+
+	if err := storeB.client.Del(context.Background(), storeB.epochKey()).Err(); err != nil {
+		t.Fatalf("delete epoch key failed: %v", err)
+	}
+	if err := storeB.Record("sbx-missing-fence", nodeB, now, epoch2); err == nil {
+		t.Fatal("write without an installed fence must fail")
+	}
+	assertRedisMissing(t, storeB, "sbx-missing-fence")
+	if err := storeB.ReconcileNode(nodeA, nil, now, epoch2); err == nil {
+		t.Fatal("reconcile without an installed fence must fail")
+	}
+	assertRedisBinding(t, storeB, "sbx-1", nodeA)
+
+	epoch3, err := storeB.NextEpoch()
+	if err != nil || epoch3 != 3 {
+		t.Fatalf("recovered epoch = (%d, %v); want (3, nil)", epoch3, err)
+	}
+	fenceRaw, err := storeB.client.Get(context.Background(), storeB.epochKey()).Int64()
+	if err != nil || fenceRaw != 3 {
+		t.Fatalf("installed fence = (%d, %v); want (3, nil)", fenceRaw, err)
+	}
+	if err := storeA.Record("sbx-old-epoch", nodeB, now, epoch2); !errors.Is(err, ErrStaleBindingEpoch) {
+		t.Fatalf("old epoch after recovery error = %v; want ErrStaleBindingEpoch", err)
+	}
+	assertRedisMissing(t, storeB, "sbx-old-epoch")
+	if err := storeB.Record("sbx-new-epoch", nodeB, now, epoch3); err != nil {
+		t.Fatalf("record at recovered epoch failed: %v", err)
+	}
+	assertRedisBinding(t, storeB, "sbx-new-epoch", nodeB)
+
+	legacy := `{"node":{"node_id":"node-a","endpoint":"http://node-a"}}`
+	if err := storeB.client.Set(context.Background(), storeB.bindingKey("legacy"), legacy, time.Minute).Err(); err != nil {
+		t.Fatalf("write legacy binding failed: %v", err)
+	}
+	assertRedisBinding(t, storeB, "legacy", nodeA)
+}
+
+func allocateRedisEpochForTest(t *testing.T, store *RedisBindingStore) int64 {
+	t.Helper()
+	epoch, err := store.NextEpoch()
+	if err != nil || epoch <= 0 {
+		t.Fatalf("allocate redis epoch = (%d, %v)", epoch, err)
+	}
+	return epoch
 }
 
 func newRedisBindingStoreForTest(t *testing.T, ttl time.Duration) *RedisBindingStore {
@@ -224,7 +360,7 @@ func startRedisServerForTest(t *testing.T) string {
 
 func writeRawRedisBinding(t *testing.T, store *RedisBindingStore, sandboxID string, node Node) {
 	t.Helper()
-	value, err := marshalRedisBindingRecord(node)
+	value, err := marshalRedisBindingRecord(node, 0)
 	if err != nil {
 		t.Fatalf("marshal binding record failed: %v", err)
 	}

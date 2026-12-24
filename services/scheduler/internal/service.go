@@ -302,6 +302,20 @@ func lookupNode(logger *zap.Logger, store BindingStore, req *schedulerv1.LookupN
 	return &schedulerv1.LookupNodeResponse{Node: node.ToProto()}, nil
 }
 
+func (s *Service) nextBindingEpoch() (int64, error) {
+	if s.store == nil {
+		return 0, fmt.Errorf("binding store is required")
+	}
+	return s.store.NextEpoch()
+}
+
+func (s *Service) bindingEpoch() int64 {
+	if s.leadership == nil {
+		return 0
+	}
+	return s.leadership.Epoch()
+}
+
 func (s *Service) RecordAssignment(_ context.Context, req *schedulerv1.RecordAssignmentRequest) (*schedulerv1.RecordAssignmentResponse, error) {
 	if strings.TrimSpace(req.GetSandboxId()) == "" {
 		return nil, status.Error(codes.InvalidArgument, "sandbox_id is required")
@@ -318,7 +332,14 @@ func (s *Service) RecordAssignment(_ context.Context, req *schedulerv1.RecordAss
 		)
 		return nil, status.Error(codes.InvalidArgument, "node is not in scheduler node list")
 	}
-	if err := s.store.Record(req.GetSandboxId(), node, time.Now()); err != nil {
+	if err := s.store.Record(req.GetSandboxId(), node, time.Now(), s.bindingEpoch()); err != nil {
+		if errors.Is(err, ErrStaleBindingEpoch) {
+			s.logger.Info("scheduler fenced stale assignment write",
+				zap.String("sandbox_id", req.GetSandboxId()),
+				zap.String("node_id", node.ID),
+			)
+			return nil, status.Error(codes.Unavailable, "binding write fenced by newer leader")
+		}
 		s.logger.Warn("scheduler record assignment binding store failed",
 			zap.String("sandbox_id", req.GetSandboxId()),
 			zap.String("node_id", node.ID),
@@ -386,7 +407,13 @@ func (s *Service) ingestNodeReport(req *schedulerv1.HeartbeatRequest, fetchedAt 
 		return &schedulerv1.HeartbeatResponse{}, nil
 	}
 	if fetchedAt.IsZero() {
-		if err := s.store.ReconcileNode(node, req.GetSandboxIds(), now); err != nil {
+		if err := s.store.ReconcileNode(node, req.GetSandboxIds(), now, s.bindingEpoch()); err != nil {
+			if errors.Is(err, ErrStaleBindingEpoch) {
+				s.logger.Info("scheduler fenced stale heartbeat reconcile",
+					zap.String("node_id", req.GetNodeId()),
+				)
+				return nil, status.Error(codes.Unavailable, "binding write fenced by newer leader")
+			}
 			s.logger.Warn("scheduler heartbeat binding reconcile failed",
 				zap.String("node_id", req.GetNodeId()),
 				zap.Error(err),
@@ -529,7 +556,11 @@ func (s *Service) UnregisterNode(_ context.Context, req *schedulerv1.UnregisterN
 	}
 
 	now := time.Now()
-	if err := s.store.ReconcileNode(Node{ID: nodeID}, nil, now); err != nil {
+	if err := s.store.ReconcileNode(Node{ID: nodeID}, nil, now, s.bindingEpoch()); err != nil {
+		if errors.Is(err, ErrStaleBindingEpoch) {
+			s.logger.Info("scheduler fenced stale unregister reconcile", zap.String("node_id", nodeID))
+			return nil, status.Error(codes.Unavailable, "binding write fenced by newer leader")
+		}
 		s.logger.Warn("scheduler unregister binding reconcile failed",
 			zap.String("node_id", nodeID),
 			zap.Error(err),

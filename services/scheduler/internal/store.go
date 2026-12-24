@@ -1,6 +1,8 @@
 package scheduler
 
 import (
+	"errors"
+	"fmt"
 	"iter"
 	"strings"
 	"sync"
@@ -9,13 +11,16 @@ import (
 	lru "github.com/hashicorp/golang-lru/v2"
 )
 
+var ErrStaleBindingEpoch = errors.New("binding write fenced by a newer leader epoch")
+
 const defaultBindingTTL = 30 * time.Second
 const defaultArtifactStoreCapacity = 1_000_000
 
 type BindingStore interface {
 	Get(sandboxID string, now time.Time) (Node, bool, error)
-	Record(sandboxID string, node Node, now time.Time) error
-	ReconcileNode(node Node, sandboxIDs []string, now time.Time) error
+	Record(sandboxID string, node Node, now time.Time, epoch int64) error
+	ReconcileNode(node Node, sandboxIDs []string, now time.Time, epoch int64) error
+	NextEpoch() (int64, error)
 }
 
 type ArtifactStore interface {
@@ -33,6 +38,7 @@ type bindingRecord struct {
 type InMemoryBindingStore struct {
 	mu          sync.Mutex
 	bindingTTL  time.Duration
+	maxEpoch    int64
 	bindings    map[string]bindingRecord
 	nodeBinding map[string]map[string]struct{}
 }
@@ -63,7 +69,14 @@ func (s *InMemoryBindingStore) Get(sandboxID string, now time.Time) (Node, bool,
 	return record.node, true, nil
 }
 
-func (s *InMemoryBindingStore) Record(sandboxID string, node Node, now time.Time) error {
+func (s *InMemoryBindingStore) NextEpoch() (int64, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.maxEpoch++
+	return s.maxEpoch, nil
+}
+
+func (s *InMemoryBindingStore) Record(sandboxID string, node Node, now time.Time, epoch int64) error {
 	sandboxID = strings.TrimSpace(sandboxID)
 	if sandboxID == "" {
 		return nil
@@ -71,11 +84,17 @@ func (s *InMemoryBindingStore) Record(sandboxID string, node Node, now time.Time
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if epoch != s.maxEpoch {
+		if epoch < s.maxEpoch {
+			return ErrStaleBindingEpoch
+		}
+		return fmt.Errorf("binding store epoch %d is ahead of current fence %d", epoch, s.maxEpoch)
+	}
 	s.upsertLocked(sandboxID, node, now)
 	return nil
 }
 
-func (s *InMemoryBindingStore) ReconcileNode(node Node, sandboxIDs []string, now time.Time) error {
+func (s *InMemoryBindingStore) ReconcileNode(node Node, sandboxIDs []string, now time.Time, epoch int64) error {
 	normalized := make(map[string]struct{}, len(sandboxIDs))
 	for _, sandboxID := range sandboxIDs {
 		sandboxID = strings.TrimSpace(sandboxID)
@@ -87,6 +106,12 @@ func (s *InMemoryBindingStore) ReconcileNode(node Node, sandboxIDs []string, now
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if epoch != s.maxEpoch {
+		if epoch < s.maxEpoch {
+			return ErrStaleBindingEpoch
+		}
+		return fmt.Errorf("binding store epoch %d is ahead of current fence %d", epoch, s.maxEpoch)
+	}
 
 	if len(normalized) == 0 {
 		if bindings, ok := s.nodeBinding[node.ID]; ok {
