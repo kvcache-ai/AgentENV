@@ -153,7 +153,7 @@ func TestBindingStoreGuardsAllocationByElectionTerm(t *testing.T) {
 	}
 
 	standalone, err := store.NextEpoch("")
-	if err != nil || standalone.Epoch != 3 || standalone.Token == next.Token {
+	if err != nil || standalone.Epoch != 3 || standalone.Token == next.Token || standalone.Term != formatElectionTerm(6) {
 		t.Fatalf("single-writer allocation = (%+v, %v); want epoch 3 with a fresh token", standalone, err)
 	}
 	if _, err := store.NextEpoch(formatElectionTerm(5)); !errors.Is(err, ErrStaleElectionTerm) {
@@ -161,6 +161,40 @@ func TestBindingStoreGuardsAllocationByElectionTerm(t *testing.T) {
 	}
 	if _, err := store.NextEpoch(formatElectionTerm(7)); err != nil {
 		t.Fatalf("term newer than single-writer fence failed: %v", err)
+	}
+}
+
+func TestBindingStoreElectionAllocationRejectsStandaloneTransition(t *testing.T) {
+	store := NewInMemoryBindingStore(10 * time.Second)
+	nodeA := Node{ID: "node-a", Endpoint: "http://node-a"}
+	base := time.Unix(600, 0)
+	term10 := formatElectionTerm(10)
+	term11 := formatElectionTerm(11)
+	term12 := formatElectionTerm(12)
+
+	token10, err := store.NextEpoch(term10)
+	if err != nil || token10.Epoch != 1 || token10.Term != term10 {
+		t.Fatalf("term 10 token = (%+v, %v); want epoch 1 term 10", token10, err)
+	}
+	observedModeEpoch := store.observedModeEpoch()
+
+	standalone, err := store.NextEpoch("")
+	if err != nil || standalone.Epoch != 2 || standalone.Term != term10 {
+		t.Fatalf("single-writer token = (%+v, %v); want epoch 2 term %s", standalone, err, term10)
+	}
+	if _, err := store.nextEpochObserved(term11, observedModeEpoch); !errors.Is(err, ErrBindingModeChanged) {
+		t.Fatalf("delayed term 11 error = %v; want ErrBindingModeChanged", err)
+	}
+	if err := store.Record("sbx-standalone", nodeA, base, standalone); err != nil {
+		t.Fatalf("single-writer record after delayed allocation failed: %v", err)
+	}
+
+	token12, err := store.NextEpoch(term12)
+	if err != nil || token12.Epoch != 3 || token12.Term != term12 || token12.Token == standalone.Token {
+		t.Fatalf("term 12 token = (%+v, %v); want epoch 3 term 12", token12, err)
+	}
+	if err := store.Record("sbx-election", nodeA, base, standalone); !errors.Is(err, ErrStaleBindingEpoch) {
+		t.Fatalf("old single-writer write error = %v; want ErrStaleBindingEpoch", err)
 	}
 }
 

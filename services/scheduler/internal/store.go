@@ -15,6 +15,7 @@ import (
 
 var ErrStaleBindingEpoch = errors.New("binding write fenced by a newer leader epoch")
 var ErrStaleElectionTerm = errors.New("binding epoch allocation fenced by a newer election term")
+var ErrBindingModeChanged = errors.New("binding epoch allocation raced a mode transition")
 
 const defaultBindingTTL = 30 * time.Second
 const defaultArtifactStoreCapacity = 1_000_000
@@ -80,6 +81,8 @@ type InMemoryBindingStore struct {
 	fence       FenceToken
 	fenceTerm   string
 	maxTerm     string
+	mode        string
+	modeEpoch   int64
 	bindings    map[string]bindingRecord
 	nodeBinding map[string]map[string]struct{}
 }
@@ -111,11 +114,29 @@ func (s *InMemoryBindingStore) Get(sandboxID string, now time.Time) (Node, bool,
 }
 
 func (s *InMemoryBindingStore) NextEpoch(term string) (FenceToken, error) {
+	expectedModeEpoch := s.observedModeEpoch()
+	return s.nextEpochObserved(term, expectedModeEpoch)
+}
+
+func (s *InMemoryBindingStore) observedModeEpoch() int64 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.modeEpoch
+}
+
+func (s *InMemoryBindingStore) nextEpochObserved(term string, expectedModeEpoch int64) (FenceToken, error) {
 	if term != "" && !validElectionTerm(term) {
 		return FenceToken{}, fmt.Errorf("invalid election term %q", term)
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.modeEpoch != expectedModeEpoch {
+		return FenceToken{}, ErrBindingModeChanged
+	}
+	callerMode := "standalone"
+	if term != "" {
+		callerMode = "election"
+	}
 	if term != "" && s.maxTerm != "" {
 		if term < s.maxTerm {
 			return FenceToken{}, ErrStaleElectionTerm
@@ -124,6 +145,9 @@ func (s *InMemoryBindingStore) NextEpoch(term string) (FenceToken, error) {
 			if s.fenceTerm != term {
 				return FenceToken{}, ErrStaleElectionTerm
 			}
+			if s.mode != "" && s.mode != callerMode {
+				return FenceToken{}, ErrBindingModeChanged
+			}
 			return s.fence, nil
 		}
 	}
@@ -131,6 +155,10 @@ func (s *InMemoryBindingStore) NextEpoch(term string) (FenceToken, error) {
 	if err != nil {
 		return FenceToken{}, err
 	}
+	if s.mode != "" && s.mode != callerMode {
+		s.modeEpoch++
+	}
+	s.mode = callerMode
 	s.fence = FenceToken{Epoch: s.fence.Epoch + 1, Token: token}
 	if term != "" {
 		s.fenceTerm = term
