@@ -294,6 +294,7 @@ fn dynamic_route_label(path: &str) -> &'static str {
         }
         (Some("sandboxes"), Some(_), Some("fork"), None, None) => "/sandboxes/{sandbox_id}/fork",
         (Some("nodes"), Some(_), None, None, None) => "/nodes/{node_id}",
+        (Some("nodes"), Some(_), Some("sandboxes"), None, None) => "/nodes/{node_id}/sandboxes",
         (Some("proxy"), _, _, _, _) => "/proxy/*",
         _ => "unmatched",
     }
@@ -310,6 +311,10 @@ mod tests {
             "/sandboxes/{sandbox_id}/snapshots"
         );
         assert_eq!(http_route_label("/nodes/node-a"), "/nodes/{node_id}");
+        assert_eq!(
+            http_route_label("/nodes/node-a/sandboxes"),
+            "/nodes/{node_id}/sandboxes"
+        );
         assert_eq!(http_route_label("/templates"), "/templates");
         assert_eq!(http_route_label("/snapshots"), "/snapshots");
         assert_eq!(http_route_label("/v3/templates"), "/v3/templates");

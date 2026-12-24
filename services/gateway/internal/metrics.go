@@ -243,6 +243,9 @@ func gatewayRouteLabel(path string) string {
 		if len(parts) == 2 {
 			return "/nodes/{node_id}"
 		}
+		if len(parts) == 3 && parts[2] == "sandboxes" {
+			return "/nodes/{node_id}/sandboxes"
+		}
 	case "snapshots":
 		if len(parts) == 2 {
 			return "/snapshots/{snapshot_id}"
