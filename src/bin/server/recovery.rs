@@ -50,6 +50,7 @@ pub(super) async fn cleanup_previous_runtime(
             .work_dir
             .as_deref()
             .context("Firecracker work root")?;
+        let qemu_work = config.qemu.work_dir.as_deref().context("QEMU work root")?;
         for id in stale_snapshots {
             let path = snapshots.join(id.to_string());
             if fs::symlink_metadata(&path).is_ok_and(|meta| meta.file_type().is_dir()) {
@@ -61,7 +62,8 @@ pub(super) async fn cleanup_previous_runtime(
         }
         remove_stale_directories(work, |name| {
             name.starts_with("agentenv-fc-") || name.starts_with("agentenv-sandboxes-")
-        })
+        })?;
+        remove_stale_directories(qemu_work, |name| name.starts_with("agentenv-qemu-"))
     })
     .await
     .context("finish previous runtime cleanup")?
@@ -75,7 +77,8 @@ fn validate_and_scan_stale_snapshots(config: &AppConfig) -> Result<Vec<SnapshotI
         .work_dir
         .as_deref()
         .context("Firecracker work root")?;
-    let roots = [sandboxes.as_path(), snapshots.as_path(), work]
+    let qemu_work = config.qemu.work_dir.as_deref().context("QEMU work root")?;
+    let roots = [sandboxes.as_path(), snapshots.as_path(), work, qemu_work]
         .map(resolve_root)
         .into_iter()
         .collect::<Result<Vec<_>>>()?;
@@ -89,6 +92,7 @@ fn validate_and_scan_stale_snapshots(config: &AppConfig) -> Result<Vec<SnapshotI
         Some(volume_state.as_path()),
         Some(config.image.cache.root_dir.as_path()),
         config.firecracker.serial_dir.as_deref(),
+        config.qemu.serial_dir.as_deref(),
         config
             .backend
             .posix_fs

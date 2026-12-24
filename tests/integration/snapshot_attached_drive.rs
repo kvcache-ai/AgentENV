@@ -197,7 +197,7 @@ async fn publish_capture(
         },
         runtime_versions: SnapshotRuntimeVersions {
             kernel_version: "test-kernel".to_string(),
-            firecracker_version: "test-firecracker".to_string(),
+            vmm_version: "test-firecracker".to_string(),
             envd_version: "test-envd".to_string(),
             tools_drive_version: ConfigManager::global_config()
                 .resolved_tools_version()

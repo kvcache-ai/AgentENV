@@ -131,7 +131,7 @@ impl SnapshotConfig {
             startup: None,
             runtime_versions: SnapshotRuntimeVersions {
                 kernel_version: "kernel".into(),
-                firecracker_version: "firecracker".into(),
+                vmm_version: "firecracker".into(),
                 envd_version: "envd".into(),
                 tools_drive_version: "0.1.0".into(),
             },
