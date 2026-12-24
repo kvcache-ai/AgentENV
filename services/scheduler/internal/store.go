@@ -86,6 +86,9 @@ type InMemoryBindingStore struct {
 	bindingTTL  time.Duration
 	fence       FenceToken
 	fenceTerm   string
+	lastToken   string
+	prevEpoch   int64
+	prevToken   string
 	maxTerm     string
 	mode        string
 	modeEpoch   int64
@@ -181,6 +184,9 @@ func (s *InMemoryBindingStore) nextEpochObserved(term string, expectedMode strin
 	}
 	s.fence = FenceToken{Epoch: nextEpoch, Token: token}
 	s.maxEpoch = nextEpoch
+	s.lastToken = token
+	s.prevEpoch = 0
+	s.prevToken = ""
 	if term != "" {
 		s.fenceTerm = term
 		s.maxTerm = term
@@ -198,9 +204,15 @@ func (s *InMemoryBindingStore) RecoverEpoch(failed FenceToken) (FenceToken, erro
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.fence.Epoch != 0 || s.fence.Token != "" {
+		if s.fence.Epoch == failed.Epoch+1 && s.prevEpoch == failed.Epoch && s.prevToken == failed.Token {
+			return s.fence, nil
+		}
 		return FenceToken{}, ErrStaleBindingEpoch
 	}
-	if s.maxEpoch > failed.Epoch {
+	// Recovery replaces a missing fence only for the writer that last owned
+	// the durable generation and token; a different token at the same epoch
+	// belongs to another writer and must not be fenced out.
+	if s.maxEpoch != failed.Epoch || s.lastToken != failed.Token {
 		return FenceToken{}, ErrStaleBindingEpoch
 	}
 	if s.maxTerm != "" && (failed.Term == "" || s.maxTerm > failed.Term) {
@@ -213,11 +225,7 @@ func (s *InMemoryBindingStore) RecoverEpoch(failed FenceToken) (FenceToken, erro
 	if err != nil {
 		return FenceToken{}, err
 	}
-	nextEpoch := s.maxEpoch
-	if failed.Epoch > nextEpoch {
-		nextEpoch = failed.Epoch
-	}
-	nextEpoch++
+	nextEpoch := s.maxEpoch + 1
 	nextMaxTerm := s.maxTerm
 	if failed.Term > nextMaxTerm {
 		nextMaxTerm = failed.Term
@@ -226,6 +234,9 @@ func (s *InMemoryBindingStore) RecoverEpoch(failed FenceToken) (FenceToken, erro
 	s.fenceTerm = ""
 	s.maxTerm = nextMaxTerm
 	s.maxEpoch = nextEpoch
+	s.lastToken = token
+	s.prevEpoch = failed.Epoch
+	s.prevToken = failed.Token
 	s.fence = FenceToken{Epoch: nextEpoch, Token: token, Term: nextMaxTerm}
 	return s.fence, nil
 }

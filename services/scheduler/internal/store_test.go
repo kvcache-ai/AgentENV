@@ -260,6 +260,10 @@ func TestBindingStoreRecoveryRequiresMissingFenceAndCurrentGeneration(t *testing
 	if err != nil || recovered.Epoch != 2 || recovered.Token == "" || recovered.Token == token1.Token {
 		t.Fatalf("recovery token = (%+v, %v); want epoch 2 with a fresh token", recovered, err)
 	}
+	retried, err := store.RecoverEpoch(token1)
+	if err != nil || retried != recovered {
+		t.Fatalf("retried recovery = (%+v, %v); want existing replacement %+v", retried, err, recovered)
+	}
 	if err := store.Record("sbx-old", node, base, token1); !errors.Is(err, ErrStaleBindingEpoch) {
 		t.Fatalf("failed token write error = %v; want ErrStaleBindingEpoch", err)
 	}
@@ -278,6 +282,35 @@ func TestBindingStoreRecoveryRequiresMissingFenceAndCurrentGeneration(t *testing
 	}
 	if store.fence != (FenceToken{}) {
 		t.Fatalf("delayed recovery installed a fence: %+v", store.fence)
+	}
+}
+
+func TestBindingStoreRecoveryRejectsSameEpochDifferentToken(t *testing.T) {
+	store := NewInMemoryBindingStore(10 * time.Second)
+	tokenA, err := store.NextEpoch("")
+	if err != nil || tokenA.Epoch != 1 || tokenA.Token == "" {
+		t.Fatalf("initial token A = (%+v, %v); want epoch 1 with a token", tokenA, err)
+	}
+	// Simulate both durable keys disappearing, then a new standalone writer
+	// bootstrapping the same epoch number with its own token.
+	store.fence = FenceToken{}
+	store.maxEpoch = 0
+	store.lastToken = ""
+	tokenB, err := store.NextEpoch("")
+	if err != nil || tokenB.Epoch != 1 || tokenB.Token == "" || tokenB.Token == tokenA.Token {
+		t.Fatalf("replacement token B = (%+v, %v); want epoch 1 with a fresh token", tokenB, err)
+	}
+	// Only the fence disappears while B's durable state remains.
+	store.fence = FenceToken{}
+	if _, err := store.RecoverEpoch(tokenA); !errors.Is(err, ErrStaleBindingEpoch) {
+		t.Fatalf("old writer recovery error = %v; want ErrStaleBindingEpoch", err)
+	}
+	if store.fence != (FenceToken{}) {
+		t.Fatalf("old writer installed a fence: %+v", store.fence)
+	}
+	recoveredB, err := store.RecoverEpoch(tokenB)
+	if err != nil || recoveredB.Epoch != 2 || recoveredB.Token == "" || recoveredB.Token == tokenB.Token {
+		t.Fatalf("current writer recovery = (%+v, %v); want epoch 2 with a fresh token", recoveredB, err)
 	}
 }
 

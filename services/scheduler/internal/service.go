@@ -320,12 +320,19 @@ func (s *Service) bindingToken() FenceToken {
 // the store reports that the fence key disappeared, single-writer mode
 // recovers a replacement token in place and retries once; concurrent
 // recoveries share one replacement, and recovery requires the fence to still
-// be absent with the failed generation current in durable state. Election
-// leaders step down so a new lease acquisition can allocate a newer term.
+// be absent (or already hold this failed token's replacement) with the failed
+// generation current in durable state. A stale-epoch write uses the same
+// recovery path, which makes a recovery whose reply was lost idempotent: the
+// retry returns the already-installed replacement only when the fence records
+// the matching failed token, and is rejected otherwise. Election leaders step
+// down so a new lease acquisition can allocate a newer term.
 func (s *Service) withBindingFence(write func(FenceToken) error) error {
 	failed := s.bindingToken()
 	err := write(failed)
-	if !errors.Is(err, ErrBindingFenceMissing) || s.leadership == nil {
+	if s.leadership == nil || failed.Token == "" {
+		return err
+	}
+	if !errors.Is(err, ErrBindingFenceMissing) && !errors.Is(err, ErrStaleBindingEpoch) {
 		return err
 	}
 	recovered, recoverErr := s.leadership.RecoverBindingFence(failed, func(failed FenceToken) (FenceToken, error) {
@@ -335,6 +342,13 @@ func (s *Service) withBindingFence(write func(FenceToken) error) error {
 		return s.store.RecoverEpoch(failed)
 	})
 	if recoverErr != nil {
+		if errors.Is(recoverErr, ErrBindingFenceMissing) || errors.Is(recoverErr, ErrStaleBindingEpoch) ||
+			errors.Is(recoverErr, ErrStaleElectionTerm) || errors.Is(recoverErr, ErrBindingModeChanged) {
+			return recoverErr
+		}
+		if errors.Is(err, ErrStaleBindingEpoch) {
+			return fmt.Errorf("%w: %w", ErrStaleBindingEpoch, recoverErr)
+		}
 		return fmt.Errorf("%w: %w", ErrBindingFenceMissing, recoverErr)
 	}
 	return write(recovered)

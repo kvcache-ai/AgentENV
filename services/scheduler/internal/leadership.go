@@ -40,11 +40,11 @@ type leadershipView interface {
 	// as leader.
 	FenceToken() FenceToken
 	// RecoverBindingFence is called when a binding write using failed reports
-	// that the fence key disappeared while this replica is serving.
-	// Single-writer mode serializes recoveries, reuses a token another handler
-	// already installed, or installs a replacement from recover and keeps
-	// serving; election leaders step down so a fresh acquisition allocates a
-	// newer term.
+	// that the fence key disappeared or was replaced by a recovery whose reply
+	// was lost. Single-writer mode serializes recoveries, reuses a token
+	// another handler already installed, or installs a replacement from
+	// recover and keeps serving; election leaders step down so a fresh
+	// acquisition allocates a newer term.
 	RecoverBindingFence(failed FenceToken, recover func(FenceToken) (FenceToken, error)) (FenceToken, error)
 }
 
