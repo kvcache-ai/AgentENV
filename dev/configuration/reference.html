@@ -36,10 +36,10 @@
             const path_to_root = "../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../searchindex-2fe34446.js";
+            window.path_to_searchindex_js = "../searchindex-280b10c7.js";
         </script>
         <!-- Start loading toc.js asap -->
-        <script src="../toc-70b4035f.js"></script>
+        <script src="../toc-cef4960d.js"></script>
     </head>
     <body>
     <div id="mdbook-help-container">
@@ -729,7 +729,7 @@ snapshot publication/runtime resolution as an optional acceleration path.</p>
 </div>
 <h2 id="database"><a class="header" href="#database"><code>[database]</code></a></h2>
 <p>Unified SQL metadata catalog settings (<code>snapshots</code>, <code>volumes</code>, <code>images</code>,
-<code>image_tags</code>, <code>build_jobs</code>, <code>layers</code>, <code>layer_heads</code>, <code>gc_pins</code>). Use a shared
+<code>build_jobs</code>, <code>layers</code>, <code>layer_heads</code>, <code>gc_pins</code>). Use a shared
 PostgreSQL database or standalone <code>server metadata serve</code> service for nodes
 sharing a repository.</p>
 <div class="table-wrapper">
@@ -1122,10 +1122,11 @@ and are then re-fetched on demand.</p>
 </div>
 <h2 id="template_build"><a class="header" href="#template_build"><code>[template_build]</code></a></h2>
 <p>Managed Dockerfile builder resources. The first Dockerfile
-build on a node prepares a reusable builder template (<code>aenv-builder-&lt;hash&gt;</code>). Each build mounts
-a separate clone of the repository’s shared cache volume (<code>aenv-buildkit-cache</code>); concurrent builds do not
-queue for cache ownership. The last successfully published cache updates the shared
-cache volume, with best-effort reuse of concurrent branches.
+build on a node prepares a reusable builder template (<code>aenv-builder-&lt;hash&gt;</code>), which every team’s
+builds share. Each build mounts a separate clone of its team’s cache volume (<code>aenv-buildkit-cache</code>);
+teams never share a build cache, and concurrent builds do not queue for cache ownership. The last
+successfully published cache updates the team’s cache volume, with best-effort reuse of concurrent
+branches.
 Builder resources do not change the resulting template’s CPU or memory.</p>
 <div class="table-wrapper">
 <table>

@@ -36,10 +36,10 @@
             const path_to_root = "../../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../../searchindex-2fe34446.js";
+            window.path_to_searchindex_js = "../../searchindex-280b10c7.js";
         </script>
         <!-- Start loading toc.js asap -->
-        <script src="../../toc-70b4035f.js"></script>
+        <script src="../../toc-cef4960d.js"></script>
     </head>
     <body>
     <div id="mdbook-help-container">
@@ -261,10 +261,11 @@ These routing headers are stripped before the request is forwarded to the sandbo
 </table>
 </div>
 <p><code>X-API-Key</code> authenticates AgentENV control-plane APIs only. It does not grant
-access to private application ingress or secure envd. A matching platform key
-is stripped on proxy requests; other <code>X-API-Key</code> values remain available to
-sandbox applications. AgentENV also strips the traffic token, and forwards
-<code>X-Access-Token</code> only to the matching secure envd port.</p>
+access to private application ingress or secure envd. An <code>X-API-Key</code> or
+<code>X-Admin-Token</code> header that carries the admin key or a team API key is stripped
+on proxy requests; other values remain available to sandbox applications.
+AgentENV also strips the traffic token, and forwards <code>X-Access-Token</code> only to
+the matching secure envd port.</p>
 <p>Host-based proxy requests derive the sandbox ID and port from <code>Host</code>. For example,
 <code>http://8080-&lt;sandbox-uuid&gt;.sandbox.example.com/health</code> targets port <code>8080</code>.
 The configured domain must route to the AgentENV server in single-node mode or

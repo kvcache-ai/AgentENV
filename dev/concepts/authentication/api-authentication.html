@@ -36,10 +36,10 @@
             const path_to_root = "../../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../../searchindex-2fe34446.js";
+            window.path_to_searchindex_js = "../../searchindex-280b10c7.js";
         </script>
         <!-- Start loading toc.js asap -->
-        <script src="../../toc-70b4035f.js"></script>
+        <script src="../../toc-cef4960d.js"></script>
     </head>
     <body>
     <div id="mdbook-help-container">
@@ -225,14 +225,23 @@ Credentials saved.
 <p>E2B-compatible SDKs read the same AgentENV API key from <code>E2B_API_KEY</code>:</p>
 <pre><code class="language-bash">export E2B_API_KEY="&lt;paste-api-key-here&gt;"
 </code></pre>
+<h2 id="team-api-keys"><a class="header" href="#team-api-keys">Team API Keys</a></h2>
+<p>The key above is the deployment’s admin key. It acts as the built-in <code>admin</code>
+team, also through <code>X-Admin-Token</code>. Team API keys authenticate as their own
+team. Keys of an admin team have the admin key’s rights: both can call the
+operator routes <code>/nodes</code> and <code>/admin/*</code> and act as another team when the
+request names it in <code>X-Team-ID</code>. Other team keys cannot call the operator
+routes, and <code>X-Team-ID</code> is ignored for them. See <a href="../teams.html">Teams</a>.</p>
 <h2 id="unauthenticated-endpoints"><a class="header" href="#unauthenticated-endpoints">Unauthenticated Endpoints</a></h2>
 <p><code>GET /health</code> and node <code>GET /metrics</code> without a sandbox host or routing headers are outside API-key authentication. The
 gateway exposes Prometheus metrics on a separate metrics listener. Protect
 these endpoints with the network and authentication controls used by your
 monitoring deployment.</p>
 <h2 id="rotate-the-api-key"><a class="header" href="#rotate-the-api-key">Rotate the API Key</a></h2>
-<p>Changing <code>AENV_API_KEY</code> invalidates existing API clients but does not change
-the credentials of existing sandboxes.</p>
+<p>Changing <code>AENV_API_KEY</code> invalidates existing admin-key clients but does not
+change team API keys or the credentials of existing sandboxes. The gateway,
+every runtime node, and any standalone metadata service must change it
+together.</p>
 
                     </main>
 

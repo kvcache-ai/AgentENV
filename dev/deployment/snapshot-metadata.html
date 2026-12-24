@@ -36,10 +36,10 @@
             const path_to_root = "../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../searchindex-2fe34446.js";
+            window.path_to_searchindex_js = "../searchindex-280b10c7.js";
         </script>
         <!-- Start loading toc.js asap -->
-        <script src="../toc-70b4035f.js"></script>
+        <script src="../toc-cef4960d.js"></script>
     </head>
     <body>
     <div id="mdbook-help-container">
@@ -183,7 +183,8 @@
                     <main>
                         <h1 id="snapshot-metadata--multi-node-storage"><a class="header" href="#snapshot-metadata--multi-node-storage">Snapshot Metadata &amp; Multi-Node Storage</a></h1>
 <p>Starting in v0.3.0, durable catalog metadata lives in SQL (<code>snapshots</code>, <code>volumes</code>,
-<code>images</code>, <code>image_tags</code>, <code>build_jobs</code>, <code>layers</code>, <code>layer_heads</code>, <code>gc_pins</code>), while
+<code>images</code>, <code>build_jobs</code>, <code>layers</code>, <code>layer_heads</code>, <code>gc_pins</code>, and the
+<a href="../concepts/teams.html">team</a> tables <code>teams</code> and <code>team_api_keys</code>), while
 the artifact repository stores immutable blobs (<code>snapshot.json</code>, <code>vm_state.bin</code>,
 <code>memory-startup.pack</code>, build logs, and <code>managed-layers/</code>).</p>
 <p>Multi-node clusters must share <strong>both</strong> one metadata database (PostgreSQL or
@@ -215,7 +216,8 @@ on first apply (later applies reuse <code>Secret/agentenv-database</code>); init
 run <code>/server db migrate</code>.</li>
 <li><code>K8S_OVERLAY=postgres</code>: deploys in-cluster <code>postgres:17.4</code> (<code>10Gi</code> PVC).</li>
 <li><code>K8S_OVERLAY=metadata</code>: adds <code>Deployment/agentenv-metadata</code> (<code>server metadata serve</code>)
-on <code>agentenv-metadata:9230</code> (plain HTTP, trusted cluster network only; mount
+on <code>agentenv-metadata:9230</code> (plain HTTP authenticated with the admin API key
+from <code>Secret/agentenv-auth</code>; keep it cluster-internal; mount
 the shared POSIX store if running POSIX GC through it).</li>
 <li><code>K8S_OVERLAY=local-dev</code>: single-node SQLite for local k3s development.</li>
 </ul>

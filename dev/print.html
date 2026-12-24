@@ -37,10 +37,10 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-2fe34446.js";
+            window.path_to_searchindex_js = "searchindex-280b10c7.js";
         </script>
         <!-- Start loading toc.js asap -->
-        <script src="toc-70b4035f.js"></script>
+        <script src="toc-cef4960d.js"></script>
     </head>
     <body>
     <div id="mdbook-help-container">
@@ -1432,7 +1432,8 @@ as well so Pod discovery continues to find the correct endpoint.</p>
 <div style="break-before: page; page-break-before: always;"></div>
 <h1 id="snapshot-metadata--multi-node-storage"><a class="header" href="#snapshot-metadata--multi-node-storage">Snapshot Metadata &amp; Multi-Node Storage</a></h1>
 <p>Starting in v0.3.0, durable catalog metadata lives in SQL (<code>snapshots</code>, <code>volumes</code>,
-<code>images</code>, <code>image_tags</code>, <code>build_jobs</code>, <code>layers</code>, <code>layer_heads</code>, <code>gc_pins</code>), while
+<code>images</code>, <code>build_jobs</code>, <code>layers</code>, <code>layer_heads</code>, <code>gc_pins</code>, and the
+<a href="#teams">team</a> tables <code>teams</code> and <code>team_api_keys</code>), while
 the artifact repository stores immutable blobs (<code>snapshot.json</code>, <code>vm_state.bin</code>,
 <code>memory-startup.pack</code>, build logs, and <code>managed-layers/</code>).</p>
 <p>Multi-node clusters must share <strong>both</strong> one metadata database (PostgreSQL or
@@ -1464,7 +1465,8 @@ on first apply (later applies reuse <code>Secret/agentenv-database</code>); init
 run <code>/server db migrate</code>.</li>
 <li><code>K8S_OVERLAY=postgres</code>: deploys in-cluster <code>postgres:17.4</code> (<code>10Gi</code> PVC).</li>
 <li><code>K8S_OVERLAY=metadata</code>: adds <code>Deployment/agentenv-metadata</code> (<code>server metadata serve</code>)
-on <code>agentenv-metadata:9230</code> (plain HTTP, trusted cluster network only; mount
+on <code>agentenv-metadata:9230</code> (plain HTTP authenticated with the admin API key
+from <code>Secret/agentenv-auth</code>; keep it cluster-internal; mount
 the shared POSIX store if running POSIX GC through it).</li>
 <li><code>K8S_OVERLAY=local-dev</code>: single-node SQLite for local k3s development.</li>
 </ul>
@@ -2337,14 +2339,23 @@ Credentials saved.
 <p>E2B-compatible SDKs read the same AgentENV API key from <code>E2B_API_KEY</code>:</p>
 <pre><code class="language-bash">export E2B_API_KEY="&lt;paste-api-key-here&gt;"
 </code></pre>
+<h2 id="team-api-keys"><a class="header" href="#team-api-keys">Team API Keys</a></h2>
+<p>The key above is the deployment’s admin key. It acts as the built-in <code>admin</code>
+team, also through <code>X-Admin-Token</code>. Team API keys authenticate as their own
+team. Keys of an admin team have the admin key’s rights: both can call the
+operator routes <code>/nodes</code> and <code>/admin/*</code> and act as another team when the
+request names it in <code>X-Team-ID</code>. Other team keys cannot call the operator
+routes, and <code>X-Team-ID</code> is ignored for them. See <a href="#teams">Teams</a>.</p>
 <h2 id="unauthenticated-endpoints"><a class="header" href="#unauthenticated-endpoints">Unauthenticated Endpoints</a></h2>
 <p><code>GET /health</code> and node <code>GET /metrics</code> without a sandbox host or routing headers are outside API-key authentication. The
 gateway exposes Prometheus metrics on a separate metrics listener. Protect
 these endpoints with the network and authentication controls used by your
 monitoring deployment.</p>
 <h2 id="rotate-the-api-key"><a class="header" href="#rotate-the-api-key">Rotate the API Key</a></h2>
-<p>Changing <code>AENV_API_KEY</code> invalidates existing API clients but does not change
-the credentials of existing sandboxes.</p>
+<p>Changing <code>AENV_API_KEY</code> invalidates existing admin-key clients but does not
+change team API keys or the credentials of existing sandboxes. The gateway,
+every runtime node, and any standalone metadata service must change it
+together.</p>
 <div style="break-before: page; page-break-before: always;"></div>
 <h1 id="application-ingress-authentication"><a class="header" href="#application-ingress-authentication">Application Ingress Authentication</a></h1>
 <p>Application ingress is traffic sent through the AgentENV proxy to a service
@@ -2449,6 +2460,67 @@ access_token_hash_seed = "&lt;generated-seed&gt;"
 <code>sandbox-access-token-hash-seed</code> key in <code>Secret/agentenv-runtime-secrets</code>.</p>
 <p>Preserve the seed across upgrades. Changing it rotates both sandbox token types
 and requires all runtime nodes to be updated together.</p>
+<div style="break-before: page; page-break-before: always;"></div>
+<h1 id="teams"><a class="header" href="#teams">Teams</a></h1>
+<p>One AgentENV deployment can serve several teams. Each team has its own API
+keys and sees only its own sandboxes, templates, snapshots, volumes, images,
+and builds. Another team’s resource is indistinguishable from a missing one:
+requests for it return <code>404 Not Found</code>.</p>
+<h2 id="the-admin-team-and-key"><a class="header" href="#the-admin-team-and-key">The Admin Team and Key</a></h2>
+<p>Every deployment has a built-in <code>admin</code> team. The deployment’s existing API key
+(see <a href="#api-authentication">API Authentication</a>) is the admin
+key: it acts as the <code>admin</code> team, so a single-team deployment keeps working
+unchanged after an upgrade, and resources created before teams existed belong to
+<code>admin</code>.</p>
+<p>The admin key also:</p>
+<ul>
+<li>calls the operator routes <code>/nodes*</code> and <code>/admin/*</code>, which reject ordinary
+team keys with <code>403 Forbidden</code>;</li>
+<li>is accepted in <code>X-Admin-Token</code> as well as <code>X-API-Key</code>;</li>
+<li>acts as another team when the request carries that team’s ID in <code>X-Team-ID</code>.
+Ordinary team keys ignore <code>X-Team-ID</code>.</li>
+</ul>
+<h2 id="names-and-public-templates"><a class="header" href="#names-and-public-templates">Names and Public Templates</a></h2>
+<p>Template, snapshot, and volume names are unique within a team, so two teams can
+each have a template named <code>python</code>. Responses list template and snapshot names
+as <code>team-slug/alias</code>.</p>
+<p>A team that owns a template can make it public, letting every team launch it:</p>
+<pre><code class="language-bash">curl -X PATCH http://127.0.0.1:8000/templates/&lt;template-id&gt; \
+  -H "X-API-Key: &lt;api-key&gt;" -H "Content-Type: application/json" \
+  -d '{"public": true}'
+</code></pre>
+<p>A bare alias resolves to the caller’s own template first and then to a public
+template, so <code>python</code> published publicly by <code>admin</code> works for every team that has
+no <code>python</code> of its own. <code>team-slug/alias</code> names one team’s template exactly. A
+public alias must be unique across teams; publishing a second public <code>python</code>
+returns <code>409 Conflict</code>. Only templates can be public, not sandbox snapshots.
+Template lists show only the caller’s own templates, as in E2B; use a public
+template by its alias, <code>team-slug/alias</code> name, or ID.</p>
+<p>Images and their tags (<code>aenv pull --image</code>, imageOnly builds, and images that
+cold starts publish automatically) also belong to a team. A team can use an
+image by digest only if it published that image itself, and the digest stays
+usable after the team’s tags move to newer images. Layer content is still
+stored once and shared across teams.</p>
+<p>Dockerfile builds keep teams apart as well. Each team builds from its own
+BuildKit cache volume (<code>aenv-buildkit-cache</code>), which appears in its volume
+list, and the worker that runs a build belongs to the team that started it.
+Only the builder template is shared: it is an internal template that every
+team’s builds launch, but that no team can resolve, list, or launch.</p>
+<h2 id="upgrading"><a class="header" href="#upgrading">Upgrading</a></h2>
+<ul>
+<li>The existing API key keeps full access as the admin key, and existing
+resources belong to <code>admin</code>. Run <code>server db migrate</code> to add the team tables.</li>
+<li>Template and snapshot <code>names</code> change from <code>alias</code> to <code>admin/alias</code>.</li>
+<li><code>GET /sandboxes</code> lists only the caller’s team’s sandboxes, including for the
+admin key. Use <code>GET /nodes</code> for node-wide counts.</li>
+<li>Custom extension hooks receive <code>teamId</code>
+(<a href="#lifecycle-hooks">Lifecycle Hooks</a>).</li>
+<li>Each team builds from its own BuildKit cache, so the first build after the
+upgrade starts with an empty cache and prepares a new internal builder
+template. The previous <code>aenv-buildkit-cache</code> volume and <code>aenv-builder-&lt;hash&gt;</code>
+template stay in <code>admin</code> as an ordinary volume and template; delete them
+once they are no longer needed.</li>
+</ul>
 <div style="break-before: page; page-break-before: always;"></div>
 <h1 id="sandboxes-1"><a class="header" href="#sandboxes-1">Sandboxes</a></h1>
 <p>A sandbox is an isolated Firecracker microVM with its own Linux kernel,
@@ -2624,7 +2696,7 @@ image description (<code>sha256:...</code>), rather than its original OCI manife
 The description binds the ordered layer digests, platform, and OCI runtime
 configuration, including entrypoint, command, environment, and healthcheck.
 Image descriptions and tags are stored in the shared SQL metadata database
-(<code>images</code> and <code>image_tags</code>), while layer data uses the same content-addressed
+(<code>images</code>), while layer data uses the same content-addressed
 managed-layer storage as snapshots. Node-local paths are materialized on
 resolution and are not part of the image identity.</p>
 <p>Builders and runtime nodes must use the same repository. Every compatible node
@@ -2653,7 +2725,7 @@ start with <code>.</code> or <code>-</code>. Each is at most 128 characters. Sho
 namespace by its full name, such as <code>docker.io/aenv/app:v1</code>.</p>
 <p>Tags belong to their image name, like template tags. A build points the tag in
 <code>--name NAME:TAG</code> and every <code>--tag TAG</code> at its image, or <code>latest</code> if neither is
-given. Tags are stored in the shared SQL <code>image_tags</code> table.</p>
+given. Tags are stored with their images in the shared SQL <code>images</code> table.</p>
 <p>A tag resolves to its digest when a sandbox, volume, or template build uses it.
 Sandboxes, snapshots, and node caches record only the digest, so moving a tag
 later does not change existing workloads. Each tag resolution performs a SQL
@@ -3501,10 +3573,11 @@ These routing headers are stripped before the request is forwarded to the sandbo
 </table>
 </div>
 <p><code>X-API-Key</code> authenticates AgentENV control-plane APIs only. It does not grant
-access to private application ingress or secure envd. A matching platform key
-is stripped on proxy requests; other <code>X-API-Key</code> values remain available to
-sandbox applications. AgentENV also strips the traffic token, and forwards
-<code>X-Access-Token</code> only to the matching secure envd port.</p>
+access to private application ingress or secure envd. An <code>X-API-Key</code> or
+<code>X-Admin-Token</code> header that carries the admin key or a team API key is stripped
+on proxy requests; other values remain available to sandbox applications.
+AgentENV also strips the traffic token, and forwards <code>X-Access-Token</code> only to
+the matching secure envd port.</p>
 <p>Host-based proxy requests derive the sandbox ID and port from <code>Host</code>. For example,
 <code>http://8080-&lt;sandbox-uuid&gt;.sandbox.example.com/health</code> targets port <code>8080</code>.
 The configured domain must route to the AgentENV server in single-node mode or
@@ -4128,10 +4201,10 @@ and 5xx for extension-internal failures.</p>
 <tr><th>Hook</th><th>When</th><th>Request</th><th>Response</th></tr>
 </thead>
 <tbody>
-<tr><td><code>start-fresh</code></td><td>Before a fresh sandbox boots, after its network slot is allocated</td><td><code>sandboxId</code>, <code>sandboxInstanceId</code>, <code>networkNamespacePath</code>, <code>hostInteractionIp</code>, <code>customExtensionParams</code>, <code>metadata</code></td><td>optional <code>extraBootArgs</code> appended to the kernel cmdline</td></tr>
+<tr><td><code>start-fresh</code></td><td>Before a fresh sandbox boots, after its network slot is allocated</td><td><code>sandboxId</code>, <code>teamId</code>, <code>sandboxInstanceId</code>, <code>networkNamespacePath</code>, <code>hostInteractionIp</code>, <code>customExtensionParams</code>, <code>metadata</code></td><td>optional <code>extraBootArgs</code> appended to the kernel cmdline</td></tr>
 <tr><td><code>start-resume</code></td><td>Before a sandbox resumes from a snapshot (template launch, resume after pause, fork child)</td><td>same as above</td><td>none</td></tr>
-<tr><td><code>patch-params</code></td><td>When a user PATCHes the sandbox’s params</td><td><code>sandboxId</code>, <code>patch</code> (verbatim user body), <code>metadata</code></td><td>updated <strong>full</strong> <code>customExtensionParams</code></td></tr>
-<tr><td><code>stop</code></td><td>When the sandbox runtime is torn down, before the network slot is released</td><td><code>sandboxId</code>, <code>sandboxInstanceId</code></td><td>none</td></tr>
+<tr><td><code>patch-params</code></td><td>When a user PATCHes the sandbox’s params</td><td><code>sandboxId</code>, <code>teamId</code>, <code>patch</code> (verbatim user body), <code>metadata</code></td><td>updated <strong>full</strong> <code>customExtensionParams</code></td></tr>
+<tr><td><code>stop</code></td><td>When the sandbox runtime is torn down, before the network slot is released</td><td><code>sandboxId</code>, <code>teamId</code>, <code>sandboxInstanceId</code></td><td>none</td></tr>
 </tbody>
 </table>
 </div>
@@ -5292,7 +5365,7 @@ snapshot publication/runtime resolution as an optional acceleration path.</p>
 </div>
 <h2 id="database"><a class="header" href="#database"><code>[database]</code></a></h2>
 <p>Unified SQL metadata catalog settings (<code>snapshots</code>, <code>volumes</code>, <code>images</code>,
-<code>image_tags</code>, <code>build_jobs</code>, <code>layers</code>, <code>layer_heads</code>, <code>gc_pins</code>). Use a shared
+<code>build_jobs</code>, <code>layers</code>, <code>layer_heads</code>, <code>gc_pins</code>). Use a shared
 PostgreSQL database or standalone <code>server metadata serve</code> service for nodes
 sharing a repository.</p>
 <div class="table-wrapper">
@@ -5685,10 +5758,11 @@ and are then re-fetched on demand.</p>
 </div>
 <h2 id="template_build"><a class="header" href="#template_build"><code>[template_build]</code></a></h2>
 <p>Managed Dockerfile builder resources. The first Dockerfile
-build on a node prepares a reusable builder template (<code>aenv-builder-&lt;hash&gt;</code>). Each build mounts
-a separate clone of the repository’s shared cache volume (<code>aenv-buildkit-cache</code>); concurrent builds do not
-queue for cache ownership. The last successfully published cache updates the shared
-cache volume, with best-effort reuse of concurrent branches.
+build on a node prepares a reusable builder template (<code>aenv-builder-&lt;hash&gt;</code>), which every team’s
+builds share. Each build mounts a separate clone of its team’s cache volume (<code>aenv-buildkit-cache</code>);
+teams never share a build cache, and concurrent builds do not queue for cache ownership. The last
+successfully published cache updates the team’s cache volume, with best-effort reuse of concurrent
+branches.
 Builder resources do not change the resulting template’s CPU or memory.</p>
 <div class="table-wrapper">
 <table>
@@ -7487,25 +7561,34 @@ see <a href="#aenv-build">Create Your Template</a>.</p>
 The first build prepares a reusable builder template snapshot (<code>aenv-builder-&lt;hash&gt;</code>)
 in the configured snapshot repository. Nodes sharing that repository restore the
 same builder template and attach a new cache volume before starting BuildKit.</p>
+<p>The builder template is internal: every team’s builds launch it, but it never
+resolves or lists for a team, so a team’s template with the same alias cannot
+stand in for it. Only an admin request can inspect or delete it, by ID or alias.
+A worker runs as the team that started the build, and custom extension hooks
+receive that team’s <code>teamId</code>.</p>
 <p>Concurrent first requests on one node share initialization. Simultaneous first
 builds on different nodes may both prepare a builder; subsequent builds reuse
 the published snapshot. Builder image, CPU, memory, virtualization mode, and
 readiness setup identify that snapshot, so changing those inputs prepares a new
-one. Deleting the builder template lets the next build recreate it while active
-workers finish cleanly. Workers are internal and do not appear in public sandbox
-listings or endpoints.</p>
+one. Deleting the builder template with an admin request lets the next build
+recreate it while active workers finish cleanly. Workers are internal and do not
+appear in public sandbox listings or endpoints.</p>
 <h2 id="build-cache-lifecycle"><a class="header" href="#build-cache-lifecycle">Build Cache Lifecycle</a></h2>
-<p>Each build clones the shared read-only cache volume (<code>aenv-buildkit-cache</code>) into
-its own writable work volume (<code>aenv-buildkit-work-&lt;build-id&gt;</code>). Sequential builds
-inherit the preceding build’s instruction cache and <code>RUN --mount=type=cache</code> data.
-Concurrent builds fork the same shared volume without waiting; their additions are
-not merged, and the last successfully published cache updates <code>aenv-buildkit-cache</code>
-in place.</p>
+<p>Each team has its own read-only cache volume (<code>aenv-buildkit-cache</code>), so one
+team’s builds never read or change another team’s cache. Each build clones its
+team’s cache volume into its own writable work volume
+(<code>aenv-buildkit-work-&lt;build-id&gt;</code>). A team’s sequential builds inherit the
+preceding build’s instruction cache and <code>RUN --mount=type=cache</code> data. Its
+concurrent builds fork the same cache volume without waiting; their additions
+are not merged, and the last successfully published cache updates
+<code>aenv-buildkit-cache</code> in place. Both volumes belong to the team and appear in
+its volume list; deleting the cache volume makes the next build start from an
+empty cache.</p>
 <p>After image import, the node stops BuildKit, checkpoints and publishes its work
 volume through the normal volume capture path, and stops the VM without saving
 its memory, rootfs, or device state. A failed shutdown or cache capture leaves
-the shared cache unchanged. Volume ownership remains held until the VM stops.</p>
-<p>Cache publication uploads only missing layers and atomically swaps the shared
+the team’s cache unchanged. Volume ownership remains held until the VM stops.</p>
+<p>Cache publication uploads only missing layers and atomically swaps the cache
 volume’s backing layers so superseded layers become eligible for SQL layer GC
 once active clones release them. Failure to publish the cache does not fail an
 otherwise successful build. BuildKit’s garbage collector manages the cache contents.</p>
@@ -7557,7 +7640,7 @@ durable snapshots, templates, builders, volumes, and published images via
 <tr><td><code>persisted_sandbox_store_path</code></td><td><code>$AENV_HOME/sandboxes</code></td><td><code>src/orchestrator/persistence/*</code></td><td>Durable paused sandbox records and artifacts.</td></tr>
 <tr><td><code>snapshot_store</code></td><td><code>$AENV_HOME/snapshot-store</code></td><td><code>src/repository/*</code></td><td>Durable committed snapshot repository root. The configured backend uses <code>&lt;snapshot_store&gt;/repository</code>. Relative explicit paths are resolved against the config file directory.</td></tr>
 <tr><td><code>snapshot.local_root</code></td><td><code>$AENV_HOME/snapshots</code></td><td><code>src/snapshot/local.rs</code>, <code>src/snapshot/artifact_cache.rs</code>, <code>src/metadata.rs</code></td><td>Node-local root for process-local snapshots (<code>&lt;snapshot-id&gt;/</code>), materialized runtime cache (<code>cache/</code>), and durable node-local RocksDB pin ledger (<code>pins.db/</code>). Relative explicit paths are resolved against the config file directory.</td></tr>
-<tr><td><code>database.url</code></td><td><code>sqlite://$AENV_HOME/metadata.sqlite3</code></td><td><code>crates/metadata/*</code>, <code>src/cfg/database.rs</code></td><td>Default single-node embedded SQLite metadata catalog (<code>snapshots</code>, <code>volumes</code>, <code>images</code>, <code>image_tags</code>, <code>build_jobs</code>, <code>layers</code>, <code>layer_heads</code>, <code>gc_pins</code>). Multi-node clusters use shared PostgreSQL (<code>postgresql://...</code>) or a standalone <code>server metadata serve</code> service (<code>http://...</code>) instead.</td></tr>
+<tr><td><code>database.url</code></td><td><code>sqlite://$AENV_HOME/metadata.sqlite3</code></td><td><code>crates/metadata/*</code>, <code>src/cfg/database.rs</code></td><td>Default single-node embedded SQLite metadata catalog (<code>snapshots</code>, <code>volumes</code>, <code>images</code>, <code>build_jobs</code>, <code>layers</code>, <code>layer_heads</code>, <code>gc_pins</code>, <code>teams</code>, <code>team_api_keys</code>). Multi-node clusters use shared PostgreSQL (<code>postgresql://...</code>) or a standalone <code>server metadata serve</code> service (<code>http://...</code>) instead.</td></tr>
 <tr><td><code>image.cache.root_dir</code></td><td><code>$AENV_HOME/image-cache</code></td><td><code>src/image/*</code>, overlaybd runtime</td><td>Node-local image cache root. Contains <code>configs/</code>, <code>indexes/</code>, <code>commits/</code>, and <code>remote-blocks/</code>. The offline C++ tools own isolated sibling cache roots: <code>convert-blocks/</code> (<code>overlaybd-apply</code>) and <code>resize-blocks/</code> (<code>overlaybd-resize</code>).</td></tr>
 <tr><td><code>p2p.store_dir</code></td><td><code>$AENV_HOME/p2p/store</code></td><td><code>src/p2p/*</code>, <code>src/cfg.rs</code></td><td>Local store for P2P artifact transport backends. Relative explicit paths are resolved against the config file directory.</td></tr>
 <tr><td><code>image.cache.remote_blocks</code></td><td><code>&lt;image.cache.root_dir&gt;/remote-blocks</code></td><td>overlaybd runtime config</td><td>Remote block cache root. Overlaybd also stores <code>premerged-index/</code> under this cache dir. Its size limit comes from <code>image.cache.remote_blocks.max_size_gb</code>.</td></tr>
@@ -7687,7 +7770,7 @@ committed <code>vm_state.bin</code> into a runnable path.</p>
 <tr><th>Artifact</th><th>Location</th><th>Contents</th><th>Purpose</th><th>Lifecycle</th><th>Rebuildable</th></tr>
 </thead>
 <tbody>
-<tr><td>Legacy file-catalog documents (pre-0.3.0 read-only migration inputs)</td><td>POSIX/OSS paths under <code>catalog/</code>, <code>volumes/</code>, <code>images/</code> (including <code>images/builds/</code>), and <code>template-build/cache-head.json</code> (<code>src/migration.rs</code>)</td><td>Pre-SQL snapshot, template, volume, build-cache, published image, image tag, and imageOnly build JSON documents</td><td>Offline upgrade source read solely by <code>server snapshot import</code></td><td>Never read or written by v0.3.0 runtime paths; all active metadata lives in the SQL metadata catalog (<code>snapshots</code>, <code>volumes</code>, <code>images</code>, <code>image_tags</code>, <code>build_jobs</code>, <code>layers</code>, <code>layer_heads</code>, <code>gc_pins</code>).</td><td>No.</td></tr>
+<tr><td>Legacy file-catalog documents (pre-0.3.0 read-only migration inputs)</td><td>POSIX/OSS paths under <code>catalog/</code>, <code>volumes/</code>, <code>images/</code> (including <code>images/builds/</code>), and <code>template-build/cache-head.json</code> (<code>src/migration.rs</code>)</td><td>Pre-SQL snapshot, template, volume, build-cache, published image, image tag, and imageOnly build JSON documents</td><td>Offline upgrade source read solely by <code>server snapshot import</code></td><td>Never read or written by v0.3.0 runtime paths; all active metadata lives in the SQL metadata catalog (<code>snapshots</code>, <code>volumes</code>, <code>images</code>, <code>build_jobs</code>, <code>layers</code>, <code>layer_heads</code>, <code>gc_pins</code>, <code>teams</code>, <code>team_api_keys</code>).</td><td>No.</td></tr>
 <tr><td>Snapshot content document</td><td>POSIX: <code>&lt;snapshot_store&gt;/repository/snapshots/{id}/snapshot.json</code>; OSS: <code>artifacts/{id}/snapshot.json</code></td><td>Committed snapshot configuration, VMM launch metadata (backend, virtual sizes, drive slots), and layer manifest for SQL-indexed snapshots and templates</td><td>Portable payload paired with the SQL <code>snapshots</code> directory row</td><td>Written during Distributed publish or <code>server snapshot import</code>. Removed by GC after the snapshot is retired and unpinned.</td><td>No.</td></tr>
 <tr><td>Template build logs</td><td>POSIX: <code>&lt;snapshot_store&gt;/repository/snapshots/build-logs/{id}.json</code>; OSS: <code>snapshots/build-logs/{id}.json</code></td><td>Persisted build output log lines</td><td>Durable log retrieval for template and image builds</td><td>Written as an immutable blob when a build finishes or fails.</td><td>No.</td></tr>
 <tr><td>VM state</td><td>POSIX: <code>&lt;snapshot_store&gt;/repository/snapshots/{id}/vm_state.bin</code>; OSS: <code>artifacts/{id}/vm_state.bin</code></td><td>Firecracker VM state snapshot</td><td>Required to resume committed snapshots</td><td>Copied/uploaded during publish. Removed with per-snapshot artifacts.</td><td>No.</td></tr>
@@ -7969,8 +8052,10 @@ routing headers are present.</li>
 <li><code>e2b-traffic-access-token</code> is stripped before forwarding.</li>
 <li>A successfully validated secure-envd <code>X-Access-Token</code> is forwarded to envd;
 otherwise that header is stripped.</li>
-<li>A value matching the platform <code>X-API-Key</code> is stripped; other values are
-forwarded as application headers.</li>
+<li>An <code>X-API-Key</code> or <code>X-Admin-Token</code> header that carries the admin key or a
+team API key is stripped, whether or not the request authenticates; other
+values are forwarded as application headers. Only values with the team-key
+prefix <code>e2b_</code> are looked up in the catalog.</li>
 </ul>
 <p>Hop-by-hop headers are stripped on both request and response paths, including:</p>
 <ul>

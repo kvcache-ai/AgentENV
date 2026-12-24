@@ -36,10 +36,10 @@
             const path_to_root = "../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../searchindex-2fe34446.js";
+            window.path_to_searchindex_js = "../searchindex-280b10c7.js";
         </script>
         <!-- Start loading toc.js asap -->
-        <script src="../toc-70b4035f.js"></script>
+        <script src="../toc-cef4960d.js"></script>
     </head>
     <body>
     <div id="mdbook-help-container">
@@ -356,8 +356,10 @@ routing headers are present.</li>
 <li><code>e2b-traffic-access-token</code> is stripped before forwarding.</li>
 <li>A successfully validated secure-envd <code>X-Access-Token</code> is forwarded to envd;
 otherwise that header is stripped.</li>
-<li>A value matching the platform <code>X-API-Key</code> is stripped; other values are
-forwarded as application headers.</li>
+<li>An <code>X-API-Key</code> or <code>X-Admin-Token</code> header that carries the admin key or a
+team API key is stripped, whether or not the request authenticates; other
+values are forwarded as application headers. Only values with the team-key
+prefix <code>e2b_</code> are looked up in the catalog.</li>
 </ul>
 <p>Hop-by-hop headers are stripped on both request and response paths, including:</p>
 <ul>

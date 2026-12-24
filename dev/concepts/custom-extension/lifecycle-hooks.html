@@ -36,10 +36,10 @@
             const path_to_root = "../../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../../searchindex-2fe34446.js";
+            window.path_to_searchindex_js = "../../searchindex-280b10c7.js";
         </script>
         <!-- Start loading toc.js asap -->
-        <script src="../../toc-70b4035f.js"></script>
+        <script src="../../toc-cef4960d.js"></script>
     </head>
     <body>
     <div id="mdbook-help-container">
@@ -196,10 +196,10 @@ and 5xx for extension-internal failures.</p>
 <tr><th>Hook</th><th>When</th><th>Request</th><th>Response</th></tr>
 </thead>
 <tbody>
-<tr><td><code>start-fresh</code></td><td>Before a fresh sandbox boots, after its network slot is allocated</td><td><code>sandboxId</code>, <code>sandboxInstanceId</code>, <code>networkNamespacePath</code>, <code>hostInteractionIp</code>, <code>customExtensionParams</code>, <code>metadata</code></td><td>optional <code>extraBootArgs</code> appended to the kernel cmdline</td></tr>
+<tr><td><code>start-fresh</code></td><td>Before a fresh sandbox boots, after its network slot is allocated</td><td><code>sandboxId</code>, <code>teamId</code>, <code>sandboxInstanceId</code>, <code>networkNamespacePath</code>, <code>hostInteractionIp</code>, <code>customExtensionParams</code>, <code>metadata</code></td><td>optional <code>extraBootArgs</code> appended to the kernel cmdline</td></tr>
 <tr><td><code>start-resume</code></td><td>Before a sandbox resumes from a snapshot (template launch, resume after pause, fork child)</td><td>same as above</td><td>none</td></tr>
-<tr><td><code>patch-params</code></td><td>When a user PATCHes the sandbox’s params</td><td><code>sandboxId</code>, <code>patch</code> (verbatim user body), <code>metadata</code></td><td>updated <strong>full</strong> <code>customExtensionParams</code></td></tr>
-<tr><td><code>stop</code></td><td>When the sandbox runtime is torn down, before the network slot is released</td><td><code>sandboxId</code>, <code>sandboxInstanceId</code></td><td>none</td></tr>
+<tr><td><code>patch-params</code></td><td>When a user PATCHes the sandbox’s params</td><td><code>sandboxId</code>, <code>teamId</code>, <code>patch</code> (verbatim user body), <code>metadata</code></td><td>updated <strong>full</strong> <code>customExtensionParams</code></td></tr>
+<tr><td><code>stop</code></td><td>When the sandbox runtime is torn down, before the network slot is released</td><td><code>sandboxId</code>, <code>teamId</code>, <code>sandboxInstanceId</code></td><td>none</td></tr>
 </tbody>
 </table>
 </div>
