@@ -285,6 +285,50 @@ func TestBindingStoreRecoveryRequiresMissingFenceAndCurrentGeneration(t *testing
 	}
 }
 
+func TestBindingStoreRecoveryRestoresPredecessorAfterFenceLoss(t *testing.T) {
+	store := NewInMemoryBindingStore(10 * time.Second)
+	node := Node{ID: "node-a", Endpoint: "http://node-a"}
+	base := time.Unix(700, 0)
+
+	token1, err := store.NextEpoch("")
+	if err != nil || token1.Epoch != 1 || token1.Token == "" {
+		t.Fatalf("initial token = (%+v, %v); want epoch 1 with a token", token1, err)
+	}
+	store.fence = FenceToken{}
+	recovered, err := store.RecoverEpoch(token1)
+	if err != nil || recovered.Epoch != 2 || recovered.Token == "" || recovered.Token == token1.Token {
+		t.Fatalf("first recovery = (%+v, %v); want epoch 2 with a fresh token", recovered, err)
+	}
+	// The reply was lost and the replacement fence was evicted; durable state
+	// still identifies the recovery so the retry restores the same replacement.
+	store.fence = FenceToken{}
+	restored, err := store.RecoverEpoch(token1)
+	if err != nil || restored != recovered {
+		t.Fatalf("recovery after fence loss = (%+v, %v); want replacement %+v", restored, err, recovered)
+	}
+	if err := store.Record("sbx-restored", node, base, recovered); err != nil {
+		t.Fatalf("record after restored recovery failed: %v", err)
+	}
+	if err := store.Record("sbx-old", node, base, token1); !errors.Is(err, ErrStaleBindingEpoch) {
+		t.Fatalf("old token write error = %v; want ErrStaleBindingEpoch", err)
+	}
+
+	next, err := store.NextEpoch("")
+	if err != nil || next.Epoch != 3 || next.Token == recovered.Token {
+		t.Fatalf("ordinary allocation after recovery = (%+v, %v); want epoch 3", next, err)
+	}
+	if store.prevEpoch != 0 || store.prevToken != "" {
+		t.Fatalf("predecessor after ordinary allocation = (%d, %q); want cleared", store.prevEpoch, store.prevToken)
+	}
+	store.fence = FenceToken{}
+	if _, err := store.RecoverEpoch(token1); !errors.Is(err, ErrStaleBindingEpoch) {
+		t.Fatalf("delayed recovery after ordinary allocation error = %v; want ErrStaleBindingEpoch", err)
+	}
+	if store.fence != (FenceToken{}) {
+		t.Fatalf("delayed recovery installed a fence: %+v", store.fence)
+	}
+}
+
 func TestBindingStoreRecoveryRejectsSameEpochDifferentToken(t *testing.T) {
 	store := NewInMemoryBindingStore(10 * time.Second)
 	tokenA, err := store.NextEpoch("")

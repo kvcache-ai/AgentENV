@@ -64,8 +64,11 @@ type BindingStore interface {
 	// mode, which advances without a term guard.
 	NextEpoch(term string) (FenceToken, error)
 	// RecoverEpoch installs a replacement token after a write with failed
-	// reported a missing fence. It requires the fence to still be absent and
-	// rejects recovery when durable state has advanced past failed.
+	// reported a missing fence. It requires the fence to still be absent (or
+	// to hold this failed token's installed replacement) and durable state to
+	// identify the failed token or its recorded recovery predecessor. Missing
+	// durable state fails closed, and ordinary allocations clear the recorded
+	// predecessor.
 	RecoverEpoch(failed FenceToken) (FenceToken, error)
 }
 
@@ -165,6 +168,8 @@ func (s *InMemoryBindingStore) nextEpochObserved(term string, expectedMode strin
 			if s.mode != "" && s.mode != callerMode {
 				return FenceToken{}, ErrBindingModeChanged
 			}
+			s.prevEpoch = 0
+			s.prevToken = ""
 			return s.fence, nil
 		}
 	}
@@ -212,33 +217,47 @@ func (s *InMemoryBindingStore) RecoverEpoch(failed FenceToken) (FenceToken, erro
 	// Recovery replaces a missing fence only for the writer that last owned
 	// the durable generation and token; a different token at the same epoch
 	// belongs to another writer and must not be fenced out.
-	if s.maxEpoch != failed.Epoch || s.lastToken != failed.Token {
-		return FenceToken{}, ErrStaleBindingEpoch
+	if s.maxEpoch == failed.Epoch && s.lastToken == failed.Token {
+		if s.maxTerm != "" && (failed.Term == "" || s.maxTerm > failed.Term) {
+			return FenceToken{}, ErrStaleElectionTerm
+		}
+		if s.mode != "" && s.mode != "standalone" {
+			return FenceToken{}, ErrBindingModeChanged
+		}
+		token, err := newFenceToken()
+		if err != nil {
+			return FenceToken{}, err
+		}
+		nextEpoch := s.maxEpoch + 1
+		nextMaxTerm := s.maxTerm
+		if failed.Term > nextMaxTerm {
+			nextMaxTerm = failed.Term
+		}
+		s.mode = "standalone"
+		s.fenceTerm = ""
+		s.maxTerm = nextMaxTerm
+		s.maxEpoch = nextEpoch
+		s.lastToken = token
+		s.prevEpoch = failed.Epoch
+		s.prevToken = failed.Token
+		s.fence = FenceToken{Epoch: nextEpoch, Token: token, Term: nextMaxTerm}
+		return s.fence, nil
 	}
-	if s.maxTerm != "" && (failed.Term == "" || s.maxTerm > failed.Term) {
-		return FenceToken{}, ErrStaleElectionTerm
+	// The committed recovery's reply was lost and its replacement fence was
+	// lost too. Durable state still records this failed token as the
+	// predecessor of the installed replacement, so restore it until an ordinary
+	// allocation clears the predecessor.
+	if s.maxEpoch == failed.Epoch+1 && s.prevEpoch == failed.Epoch && s.prevToken == failed.Token && s.lastToken != "" {
+		if s.maxTerm != failed.Term {
+			return FenceToken{}, ErrStaleElectionTerm
+		}
+		if s.mode != "" && s.mode != "standalone" {
+			return FenceToken{}, ErrBindingModeChanged
+		}
+		s.fence = FenceToken{Epoch: s.maxEpoch, Token: s.lastToken, Term: s.maxTerm}
+		return s.fence, nil
 	}
-	if s.mode != "" && s.mode != "standalone" {
-		return FenceToken{}, ErrBindingModeChanged
-	}
-	token, err := newFenceToken()
-	if err != nil {
-		return FenceToken{}, err
-	}
-	nextEpoch := s.maxEpoch + 1
-	nextMaxTerm := s.maxTerm
-	if failed.Term > nextMaxTerm {
-		nextMaxTerm = failed.Term
-	}
-	s.mode = "standalone"
-	s.fenceTerm = ""
-	s.maxTerm = nextMaxTerm
-	s.maxEpoch = nextEpoch
-	s.lastToken = token
-	s.prevEpoch = failed.Epoch
-	s.prevToken = failed.Token
-	s.fence = FenceToken{Epoch: nextEpoch, Token: token, Term: nextMaxTerm}
-	return s.fence, nil
+	return FenceToken{}, ErrStaleBindingEpoch
 }
 
 // checkFenceLocked verifies a write token against the current acquisition.

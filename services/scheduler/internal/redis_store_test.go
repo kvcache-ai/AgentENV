@@ -838,8 +838,9 @@ func TestRedisBindingStoreRecoveryRejectsNewerLiveBindings(t *testing.T) {
 	}
 	assertRedisMissing(t, storeB, "sbx-delayed")
 
-	// When the live-binding high-water mark does not exceed the failed writer,
-	// recovery rebuilds the durable state from the scan.
+	// When durable state is missing, live bindings cannot prove which writer
+	// owns the failed generation: recovery fails closed and leaves metadata
+	// untouched until a fresh acquisition installs a new fence.
 	storeC := newRedisBindingStoreForTest(t, 5*time.Second)
 	tokenC, err := storeC.NextEpoch("")
 	if err != nil || tokenC.Epoch != 1 {
@@ -853,16 +854,124 @@ func TestRedisBindingStoreRecoveryRejectsNewerLiveBindings(t *testing.T) {
 			t.Fatalf("delete %s failed: %v", key, err)
 		}
 	}
-	recoveredC, err := storeC.RecoverEpoch(tokenC)
-	if err != nil || recoveredC.Epoch != 2 || recoveredC.Token == "" || recoveredC.Token == tokenC.Token {
-		t.Fatalf("state-missing recovery = (%+v, %v); want epoch 2 with a fresh token", recoveredC, err)
+	if _, err := storeC.RecoverEpoch(tokenC); !errors.Is(err, ErrStaleBindingEpoch) {
+		t.Fatalf("state-missing recovery error = %v; want ErrStaleBindingEpoch", err)
 	}
-	stateC := readRedisEpochStateForTest(t, storeC)
-	if stateC.MaxEpoch != 2 || stateC.Token != recoveredC.Token || stateC.Mode != "standalone" {
-		t.Fatalf("state after scan recovery = %+v; want max epoch 2 standalone token %q", stateC, recoveredC.Token)
+	if redisExists(t, storeC, storeC.epochKey()) || redisExists(t, storeC, storeC.epochStateKey()) {
+		t.Fatal("state-missing recovery installed metadata")
 	}
-	if err := storeC.Record("sbx-c-recovered", nodeA, now, recoveredC); err != nil {
-		t.Fatalf("record after scan recovery failed: %v", err)
+	nextC, err := storeC.NextEpoch("")
+	if err != nil || nextC.Epoch != 2 || nextC.Token == "" || nextC.Token == tokenC.Token {
+		t.Fatalf("fresh acquisition after state loss = (%+v, %v); want epoch 2 with a fresh token", nextC, err)
+	}
+	if err := storeC.Record("sbx-c-recovered", nodeA, now, nextC); err != nil {
+		t.Fatalf("record after state loss failed: %v", err)
+	}
+}
+
+func TestRedisBindingStoreRecoveryFailsClosedWhenMetadataLost(t *testing.T) {
+	storeA := newRedisBindingStoreForTest(t, 5*time.Second)
+	storeB := connectRedisBindingStoreForTest(t, storeA, 5*time.Second)
+	nodeA := Node{ID: "node-a", Endpoint: "http://node-a"}
+	nodeB := Node{ID: "node-b", Endpoint: "http://node-b"}
+	now := time.Now()
+
+	tokenA, err := storeA.NextEpoch("")
+	if err != nil || tokenA.Epoch != 1 || tokenA.Token == "" {
+		t.Fatalf("standalone token A = (%+v, %v); want epoch 1 with a token", tokenA, err)
+	}
+	// Both metadata keys are lost while no bindings exist; B starts at the same
+	// epoch number with its own token and records a live binding.
+	for _, key := range []string{storeA.epochKey(), storeA.epochStateKey()} {
+		if err := storeA.client.Del(context.Background(), key).Err(); err != nil {
+			t.Fatalf("delete %s failed: %v", key, err)
+		}
+	}
+	tokenB, err := storeB.NextEpoch("")
+	if err != nil || tokenB.Epoch != 1 || tokenB.Token == "" || tokenB.Token == tokenA.Token {
+		t.Fatalf("replacement token B = (%+v, %v); want epoch 1 with a fresh token", tokenB, err)
+	}
+	if err := storeB.Record("sbx-b", nodeB, now, tokenB); err != nil {
+		t.Fatalf("record under B failed: %v", err)
+	}
+	// Both keys disappear again; A's delayed recovery cannot prove ownership
+	// from live bindings alone because B owns the same epoch under another token.
+	for _, key := range []string{storeA.epochKey(), storeA.epochStateKey()} {
+		if err := storeA.client.Del(context.Background(), key).Err(); err != nil {
+			t.Fatalf("delete %s failed: %v", key, err)
+		}
+	}
+	if _, err := storeA.RecoverEpoch(tokenA); !errors.Is(err, ErrStaleBindingEpoch) {
+		t.Fatalf("delayed recovery after metadata loss error = %v; want ErrStaleBindingEpoch", err)
+	}
+	if redisExists(t, storeA, storeA.epochKey()) || redisExists(t, storeA, storeA.epochStateKey()) {
+		t.Fatal("delayed recovery installed metadata after metadata loss")
+	}
+	assertRedisBinding(t, storeA, "sbx-b", nodeB)
+	if err := storeA.Record("sbx-a", nodeA, now, tokenA); !errors.Is(err, ErrBindingFenceMissing) {
+		t.Fatalf("write after metadata loss error = %v; want ErrBindingFenceMissing", err)
+	}
+}
+
+func TestRedisBindingStoreRecoveryRestoresPredecessorAfterFenceEviction(t *testing.T) {
+	store := newRedisBindingStoreForTest(t, 5*time.Second)
+	node := Node{ID: "node-a", Endpoint: "http://node-a"}
+	now := time.Now()
+
+	token1, err := store.NextEpoch("")
+	if err != nil || token1.Epoch != 1 || token1.Token == "" {
+		t.Fatalf("initial token = (%+v, %v); want epoch 1 with a token", token1, err)
+	}
+	if err := store.client.Del(context.Background(), store.epochKey()).Err(); err != nil {
+		t.Fatalf("delete epoch key failed: %v", err)
+	}
+	replacement, err := store.RecoverEpoch(token1)
+	if err != nil || replacement.Epoch != 2 || replacement.Token == "" || replacement.Token == token1.Token {
+		t.Fatalf("first recovery = (%+v, %v); want epoch 2 with a fresh token", replacement, err)
+	}
+	state := readRedisEpochStateForTest(t, store)
+	if state.MaxEpoch != replacement.Epoch || state.Token != replacement.Token ||
+		state.PrevEpoch != token1.Epoch || state.PrevToken != token1.Token {
+		t.Fatalf("state after recovery = %+v; want epoch %d token %q predecessor (%d, %q)",
+			state, replacement.Epoch, replacement.Token, token1.Epoch, token1.Token)
+	}
+	fenceBefore := readRedisFenceForTest(t, store)
+	// The recovery reply was lost and the replacement fence key was evicted
+	// before the retry; durable state still identifies that recovery.
+	if err := store.client.Del(context.Background(), store.epochKey()).Err(); err != nil {
+		t.Fatalf("delete replacement epoch key failed: %v", err)
+	}
+	restored, err := store.RecoverEpoch(token1)
+	if err != nil || restored != replacement {
+		t.Fatalf("recovery after fence eviction = (%+v, %v); want replacement %+v", restored, err, replacement)
+	}
+	if after := readRedisFenceForTest(t, store); after != fenceBefore {
+		t.Fatalf("restored fence = %+v; want %+v", after, fenceBefore)
+	}
+	if err := store.Record("sbx-restored", node, now, replacement); err != nil {
+		t.Fatalf("record after restored recovery failed: %v", err)
+	}
+	if err := store.Record("sbx-old", node, now, token1); !errors.Is(err, ErrStaleBindingEpoch) {
+		t.Fatalf("old token record error = %v; want ErrStaleBindingEpoch", err)
+	}
+
+	// An ordinary allocation clears the predecessor, so an old failed token can
+	// no longer restore a fence after that allocation.
+	next, err := store.NextEpoch("")
+	if err != nil || next.Epoch != 3 || next.Token == "" || next.Token == replacement.Token {
+		t.Fatalf("ordinary allocation after recovery = (%+v, %v); want epoch 3 with a fresh token", next, err)
+	}
+	if state = readRedisEpochStateForTest(t, store); state.PrevEpoch != 0 || state.PrevToken != "" {
+		t.Fatalf("state after ordinary allocation = %+v; want predecessor cleared", state)
+	}
+	if err := store.client.Del(context.Background(), store.epochKey()).Err(); err != nil {
+		t.Fatalf("delete epoch key failed: %v", err)
+	}
+	if _, err := store.RecoverEpoch(token1); !errors.Is(err, ErrStaleBindingEpoch) {
+		t.Fatalf("delayed recovery after ordinary allocation error = %v; want ErrStaleBindingEpoch", err)
+	}
+	if redisExists(t, store, store.epochKey()) {
+		t.Fatal("delayed recovery installed a fence after ordinary allocation")
 	}
 }
 
@@ -925,6 +1034,71 @@ func TestServiceRecoversAfterDroppedRecoveryReply(t *testing.T) {
 	got, ok, err := redisStore.Get("sbx-second", time.Now())
 	if err != nil || !ok || got.ID != "node-a" {
 		t.Fatalf("binding after recovery retry = (%+v, %v, %v); want node-a", got, ok, err)
+	}
+	cancel()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("single-writer run returned error: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("single-writer run did not stop")
+	}
+}
+
+func TestServiceRestoresReplacementAfterLostReplyAndFenceEviction(t *testing.T) {
+	redisStore := newRedisBindingStoreForTest(t, 30*time.Second)
+	store := &dropFirstRecoveryBindingStore{BindingStore: redisStore}
+	registry := NewAtomicNodeRegistry([]Node{{ID: "node-a", Endpoint: "http://node-a"}}, 30*time.Second)
+	leader := &nonLeadership{}
+	svc := NewService(nil, registry, NewStrategy("round_robin"), store, leader.ServiceOption())
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	served := make(chan struct{})
+	done := make(chan error, 1)
+	go func() {
+		done <- leader.Run(ctx, svc, registry, func() { close(served) }, nil)
+	}()
+	select {
+	case <-served:
+	case <-time.After(2 * time.Second):
+		t.Fatal("single-writer scheduler did not start serving")
+	}
+	initial := leader.FenceToken()
+	if initial.Epoch != 1 || initial.Token == "" {
+		t.Fatalf("initial single-writer fence = %+v; want epoch 1 with a token", initial)
+	}
+	if err := redisStore.client.Del(context.Background(), redisStore.epochKey()).Err(); err != nil {
+		t.Fatalf("delete epoch key failed: %v", err)
+	}
+	req := &schedulerv1.RecordAssignmentRequest{
+		SandboxId: "sbx-first",
+		Node:      (&Node{ID: "node-a", Endpoint: "http://node-a"}).ToProto(),
+	}
+	if _, err := svc.RecordAssignment(context.Background(), req); status.Code(err) != codes.Unavailable {
+		t.Fatalf("first record after dropped recovery reply error = %v; want Unavailable", err)
+	}
+	// The recovery committed a replacement fence whose reply was lost, then the
+	// fence key was evicted before the retry. Durable state still records the
+	// failed token as the predecessor, so the retry restores the replacement.
+	state := readRedisEpochStateForTest(t, redisStore)
+	if state.PrevEpoch != initial.Epoch || state.PrevToken != initial.Token || state.Token == "" {
+		t.Fatalf("state after dropped recovery reply = %+v; want predecessor (%d, %q)", state, initial.Epoch, initial.Token)
+	}
+	if err := redisStore.client.Del(context.Background(), redisStore.epochKey()).Err(); err != nil {
+		t.Fatalf("delete replacement epoch key failed: %v", err)
+	}
+	req.SandboxId = "sbx-second"
+	if _, err := svc.RecordAssignment(context.Background(), req); err != nil {
+		t.Fatalf("record after fence eviction failed: %v", err)
+	}
+	restored := leader.FenceToken()
+	if restored.Epoch != state.MaxEpoch || restored.Token != state.Token || restored.Token == initial.Token {
+		t.Fatalf("restored single-writer fence = %+v; want state replacement epoch %d token %q", restored, state.MaxEpoch, state.Token)
+	}
+	got, ok, err := redisStore.Get("sbx-second", time.Now())
+	if err != nil || !ok || got.ID != "node-a" {
+		t.Fatalf("binding after restored recovery = (%+v, %v, %v); want node-a", got, ok, err)
 	}
 	cancel()
 	select {

@@ -43,6 +43,8 @@ type redisEpochState struct {
 	Mode      string `json:"mode,omitempty"`
 	ModeEpoch int64  `json:"mode_epoch"`
 	Token     string `json:"token,omitempty"`
+	PrevEpoch int64  `json:"prev_epoch,omitempty"`
+	PrevToken string `json:"prev_token,omitempty"`
 }
 
 type RedisBindingStore struct {
@@ -138,29 +140,10 @@ func (s *RedisBindingStore) RecoverEpoch(failed FenceToken) (FenceToken, error) 
 		return FenceToken{}, err
 	}
 	ctx, cancel := s.context()
-	res, err := s.runRecoverEpoch(ctx, failed, candidateToken, 0, "", false)
-	cancel()
+	defer cancel()
+	res, err := s.runRecoverEpoch(ctx, failed, candidateToken)
 	if err != nil {
 		return FenceToken{}, fmt.Errorf("redis recover binding epoch: %w", err)
-	}
-	if res.Status == "state_missing" {
-		// Durable state is gone; live binding records are the only remaining
-		// high-water mark. Scan them under the bounded recovery budget and
-		// re-run the script with those floors. The script re-checks the fence
-		// and state keys atomically, so a concurrent allocation or recovery
-		// still wins over the scan.
-		recoveryCtx, cancelRecovery := context.WithTimeout(context.Background(), defaultRedisRecoveryTimeout)
-		defer cancelRecovery()
-		maxEpoch, maxTerm, err := s.recoverBindingState(recoveryCtx)
-		if err != nil {
-			return FenceToken{}, fmt.Errorf("redis recover binding epoch: %w", err)
-		}
-		opCtx, cancelOp := s.context()
-		defer cancelOp()
-		res, err = s.runRecoverEpoch(opCtx, failed, candidateToken, maxEpoch, maxTerm, true)
-		if err != nil {
-			return FenceToken{}, fmt.Errorf("redis recover binding epoch: %w", err)
-		}
 	}
 	switch res.Status {
 	case "recovered":
@@ -171,7 +154,10 @@ func (s *RedisBindingStore) RecoverEpoch(failed FenceToken) (FenceToken, error) 
 			return FenceToken{}, fmt.Errorf("binding epoch recovery returned an invalid term %q", res.MaxTerm)
 		}
 		return FenceToken{Epoch: res.Epoch, Token: res.Token, Term: res.MaxTerm}, nil
-	case "fence_present", "stale_epoch":
+	case "fence_present", "stale_epoch", "state_missing":
+		// Missing durable state means ownership cannot be established from
+		// surviving metadata; fail closed until a fresh acquisition installs a
+		// new fence.
 		return FenceToken{}, ErrStaleBindingEpoch
 	case "stale_term":
 		return FenceToken{}, ErrStaleElectionTerm
@@ -182,15 +168,10 @@ func (s *RedisBindingStore) RecoverEpoch(failed FenceToken) (FenceToken, error) 
 	}
 }
 
-func (s *RedisBindingStore) runRecoverEpoch(ctx context.Context, failed FenceToken, candidateToken string, scannedEpoch int64, scannedTerm string, includeScan bool) (redisAllocationResult, error) {
-	haveScan := "0"
-	if includeScan {
-		haveScan = "1"
-	}
+func (s *RedisBindingStore) runRecoverEpoch(ctx context.Context, failed FenceToken, candidateToken string) (redisAllocationResult, error) {
 	raw, err := redisRecoverEpochScript.Run(ctx, s.client,
 		[]string{s.epochKey(), s.epochStateKey()},
 		failed.Epoch, failed.Token, failed.Term, candidateToken,
-		scannedEpoch, scannedTerm, haveScan,
 	).Text()
 	if err != nil {
 		return redisAllocationResult{}, err
@@ -294,10 +275,11 @@ func allocationFenceToken(res redisAllocationResult) (FenceToken, error) {
 }
 
 // recoverBindingState scans live bindings for the highest epoch and election
-// term they carry. It runs only when the fence key is absent and durable state
-// is uninitialized or missing, so both the monotonic epoch and the election
-// term high-water mark survive key loss as long as any binding written under
-// the newer term remains.
+// term they carry. It runs only when an allocation finds an absent fence with
+// uninitialized durable state, so the monotonic epoch and the election term
+// high-water mark survive a metadata reset as long as any binding written
+// under the newer term remains. Recovery never uses the scan: durable state
+// must identify the failed token.
 func (s *RedisBindingStore) recoverBindingState(ctx context.Context) (int64, string, error) {
 	var cursor uint64
 	var maxEpoch int64
@@ -455,10 +437,12 @@ func (s *RedisBindingStore) epochKey() string {
 
 // epochStateKey holds durable allocation state: the election-term high-water
 // mark, the token of the installed fence, the current mode and its transition
-// epoch. The allocate script reads and advances it atomically with the fence
-// key, so losing the fence cannot let a delayed allocator reinstall an older
-// term or a pending allocation cross a mode transition, and recovery can
-// require the failed token to match the last installed generation and token.
+// epoch, and the predecessor token recorded by a recovery until the next
+// ordinary allocation. The allocate script reads and advances it atomically
+// with the fence key, so losing the fence cannot let a delayed allocator
+// reinstall an older term or a pending allocation cross a mode transition, and
+// recovery can require the failed token to match the last installed generation
+// and token or the recorded predecessor.
 func (s *RedisBindingStore) epochStateKey() string {
 	return s.keyPrefix + ":epoch:state"
 }
@@ -554,16 +538,10 @@ const redisRecoverEpochScriptSource = `
 -- ARGV[2]: token of the failed writer
 -- ARGV[3]: highest election term recorded in the failed writer's token ("" if none)
 -- ARGV[4]: unique fence token for this recovery
--- ARGV[5]: highest epoch recovered from live bindings (0 when not scanned)
--- ARGV[6]: highest election term recovered from live bindings ("" when none)
--- ARGV[7]: "1" when ARGV[5..6] carry a live-binding scan for a missing state key
 local failed_epoch = tonumber(ARGV[1]) or 0
 local failed_token = ARGV[2] or ""
 local failed_term = ARGV[3] or ""
 local candidate_token = ARGV[4]
-local scanned_epoch = tonumber(ARGV[5]) or 0
-local scanned_term = ARGV[6] or ""
-local have_scan = ARGV[7] == "1"
 if failed_epoch <= 0 or failed_token == "" then
   return redis.error_reply("recovery requires the failed fence token")
 end
@@ -588,90 +566,96 @@ if raw_fence then
   end
   return cjson.encode({status = "fence_present"})
 end
-local state = { max_epoch = 0, max_term = "", mode = "", mode_epoch = 0, token = "" }
 local state_present = redis.call("EXISTS", KEYS[2]) == 1
-local base_epoch = 0
-local base_term = ""
-local next_mode_epoch = 0
-if state_present then
-  local raw_state = redis.call("GET", KEYS[2])
-  local ok_state, decoded_state = pcall(cjson.decode, raw_state)
-  if not ok_state or type(decoded_state) ~= "table" then
-    return redis.error_reply("binding epoch state is invalid")
-  end
-  state.max_epoch = tonumber(decoded_state["max_epoch"]) or 0
-  state.max_term = decoded_state["max_term"] or ""
-  state.mode = decoded_state["mode"] or ""
-  state.mode_epoch = tonumber(decoded_state["mode_epoch"]) or 0
-  state.token = decoded_state["token"] or ""
-  if state.max_epoch < 0 or (state.max_term ~= "" and #state.max_term ~= 20) then
-    return redis.error_reply("binding epoch state is invalid")
-  end
-  if state.mode ~= "" and state.mode ~= "election" and state.mode ~= "standalone" then
-    return redis.error_reply("binding epoch state is invalid")
-  end
-  if type(state.token) ~= "string" then
-    return redis.error_reply("binding epoch state is invalid")
-  end
-  -- The failed writer must be the token durable state last installed: both
-  -- the generation and the token have to match, so another writer that owns
-  -- the same epoch under a different token cannot be fenced out by an old one.
-  if state.max_epoch ~= failed_epoch or state.token ~= failed_token then
-    return cjson.encode({status = "stale_epoch"})
-  end
-  if state.max_term ~= "" and (failed_term == "" or state.max_term > failed_term) then
+if not state_present then
+  -- Durable state is gone, so ownership cannot be established from surviving
+  -- metadata: live bindings do not identify the writer that owned the failed
+  -- generation. Fail closed; a fresh acquisition installs a new fence.
+  return cjson.encode({status = "state_missing"})
+end
+local raw_state = redis.call("GET", KEYS[2])
+local ok_state, decoded_state = pcall(cjson.decode, raw_state)
+if not ok_state or type(decoded_state) ~= "table" then
+  return redis.error_reply("binding epoch state is invalid")
+end
+local state_max_epoch = tonumber(decoded_state["max_epoch"]) or 0
+local state_max_term = decoded_state["max_term"] or ""
+local state_mode = decoded_state["mode"] or ""
+local state_mode_epoch = tonumber(decoded_state["mode_epoch"]) or 0
+local state_token = decoded_state["token"] or ""
+local state_prev_epoch = tonumber(decoded_state["prev_epoch"]) or 0
+local state_prev_token = decoded_state["prev_token"] or ""
+if state_max_epoch < 0 or (state_max_term ~= "" and #state_max_term ~= 20) then
+  return redis.error_reply("binding epoch state is invalid")
+end
+if state_mode ~= "" and state_mode ~= "election" and state_mode ~= "standalone" then
+  return redis.error_reply("binding epoch state is invalid")
+end
+if type(state_token) ~= "string" or type(state_prev_token) ~= "string" or state_prev_epoch < 0 then
+  return redis.error_reply("binding epoch state is invalid")
+end
+-- The failed writer must be the token durable state last installed: both the
+-- generation and the token have to match, so another writer that owns the
+-- same epoch under a different token cannot be fenced out by an old one.
+if state_max_epoch == failed_epoch and state_token == failed_token then
+  if state_max_term ~= "" and (failed_term == "" or state_max_term > failed_term) then
     return cjson.encode({status = "stale_term"})
   end
-  if state.mode ~= "" and state.mode ~= "standalone" then
+  if state_mode ~= "" and state_mode ~= "standalone" then
     return cjson.encode({status = "mode_changed"})
   end
-  base_epoch = state.max_epoch
-  base_term = state.max_term
-  next_mode_epoch = state.mode_epoch
-else
-  -- Durable state is gone. Without it the high-water mark can only come from
-  -- live binding records; fail closed until the caller supplies that scan.
-  if not have_scan then
-    return cjson.encode({status = "state_missing"})
+  local stored_max_term = state_max_term
+  if failed_term > stored_max_term then
+    stored_max_term = failed_term
   end
-  if scanned_epoch < 0 or (scanned_term ~= "" and #scanned_term ~= 20) then
-    return redis.error_reply("binding epoch scan result is invalid")
+  local stored_epoch = state_max_epoch + 1
+  local record = {
+    epoch = stored_epoch,
+    token = candidate_token,
+    term = "",
+    max_term = stored_max_term,
+    prev_epoch = failed_epoch,
+    prev_token = failed_token,
+  }
+  redis.call("SET", KEYS[1], cjson.encode(record))
+  redis.call("SET", KEYS[2], cjson.encode({
+    max_epoch = stored_epoch,
+    max_term = stored_max_term,
+    mode = "standalone",
+    mode_epoch = state_mode_epoch,
+    token = candidate_token,
+    prev_epoch = failed_epoch,
+    prev_token = failed_token,
+  }))
+  return cjson.encode({status = "recovered", epoch = stored_epoch, token = candidate_token, max_term = stored_max_term})
+end
+-- A committed recovery whose fence key was evicted before the reply reached
+-- the caller: durable state still records this failed token as the predecessor
+-- of the replacement it installed. Restore that replacement instead of
+-- advancing past it; an ordinary allocation clears the predecessor.
+if state_max_epoch == failed_epoch + 1 and
+   state_prev_epoch == failed_epoch and state_prev_token == failed_token then
+  if state_token == "" then
+    return redis.error_reply("binding epoch state is invalid")
   end
-  if scanned_epoch > failed_epoch then
-    return cjson.encode({status = "stale_epoch"})
-  end
-  if scanned_term ~= "" and (failed_term == "" or scanned_term > failed_term) then
+  if state_max_term ~= failed_term then
     return cjson.encode({status = "stale_term"})
   end
-  base_epoch = scanned_epoch
-  if failed_epoch > base_epoch then
-    base_epoch = failed_epoch
+  if state_mode ~= "" and state_mode ~= "standalone" then
+    return cjson.encode({status = "mode_changed"})
   end
-  base_term = scanned_term
-  next_mode_epoch = 0
+  local record = {
+    epoch = state_max_epoch,
+    token = state_token,
+    term = "",
+    max_term = state_max_term,
+    prev_epoch = state_prev_epoch,
+    prev_token = state_prev_token,
+  }
+  redis.call("SET", KEYS[1], cjson.encode(record))
+  return cjson.encode({status = "recovered", epoch = state_max_epoch, token = state_token, max_term = state_max_term})
 end
-local stored_max_term = base_term
-if failed_term > stored_max_term then
-  stored_max_term = failed_term
-end
-local stored_epoch = base_epoch + 1
-local record = {
-  epoch = stored_epoch,
-  token = candidate_token,
-  term = "",
-  max_term = stored_max_term,
-  prev_epoch = failed_epoch,
-  prev_token = failed_token,
-}
-redis.call("SET", KEYS[1], cjson.encode(record))
-redis.call("SET", KEYS[2], cjson.encode({
-  max_epoch = stored_epoch,
-  max_term = stored_max_term,
-  mode = "standalone",
-  mode_epoch = next_mode_epoch,
-  token = candidate_token,
-}))
-return cjson.encode({status = "recovered", epoch = stored_epoch, token = candidate_token, max_term = stored_max_term})
+return cjson.encode({status = "stale_epoch"})
 `
 
 const redisAllocateEpochScriptSource = `

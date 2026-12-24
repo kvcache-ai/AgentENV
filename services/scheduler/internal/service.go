@@ -319,13 +319,15 @@ func (s *Service) bindingToken() FenceToken {
 // withBindingFence runs a binding write with the current fence token. When
 // the store reports that the fence key disappeared, single-writer mode
 // recovers a replacement token in place and retries once; concurrent
-// recoveries share one replacement, and recovery requires the fence to still
-// be absent (or already hold this failed token's replacement) with the failed
-// generation current in durable state. A stale-epoch write uses the same
-// recovery path, which makes a recovery whose reply was lost idempotent: the
-// retry returns the already-installed replacement only when the fence records
-// the matching failed token, and is rejected otherwise. Election leaders step
-// down so a new lease acquisition can allocate a newer term.
+// recoveries share one replacement, and recovery requires durable state to
+// identify the failed token or its recorded predecessor while the fence is
+// absent or holds this failed token's replacement. Missing durable state fails
+// closed. A stale-epoch write uses the same recovery path, which makes a
+// recovery whose reply was lost idempotent: the retry returns the
+// already-installed replacement when the fence records the matching failed
+// token or durable state records it as the predecessor, and is rejected
+// otherwise. Election leaders step down so a new lease acquisition can
+// allocate a newer term.
 func (s *Service) withBindingFence(write func(FenceToken) error) error {
 	failed := s.bindingToken()
 	err := write(failed)
