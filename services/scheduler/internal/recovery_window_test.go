@@ -67,7 +67,7 @@ func newLeaderTestService(t *testing.T, nodeIDs []string, recoveryTTL time.Durat
 	store := NewInMemoryBindingStore(30 * time.Second)
 	clock := &fixedClock{now: at}
 	svc := NewService(nil, registry, NewStrategy("round_robin"), store,
-		WithLeadership(acquiredLeadershipSnapshot(recoveryTTL, acquireAt, nodeIDs...)),
+		WithLeadership(acquiredLeadershipSnapshot(recoveryTTL, acquireAt, FenceToken{}, nodeIDs...)),
 		WithClock(clock.Now),
 	)
 	return svc, registry, clock
@@ -239,7 +239,7 @@ func TestPullIngestPreservesBindings(t *testing.T) {
 	svc, registry, store := newTestService(t, []string{"node-a"})
 
 	// A binding exists, e.g. for a paused sandbox.
-	if err := store.Record("sbx-paused", Node{ID: "node-a", Endpoint: "http://node-a:8080"}, time.Now()); err != nil {
+	if err := store.Record("sbx-paused", Node{ID: "node-a", Endpoint: "http://node-a:8080"}, time.Now(), FenceToken{}); err != nil {
 		t.Fatalf("seed binding failed: %v", err)
 	}
 

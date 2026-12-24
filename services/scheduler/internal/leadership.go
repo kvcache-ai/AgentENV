@@ -4,7 +4,9 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -33,13 +35,24 @@ type leadershipView interface {
 	// RecoveryPending reports whether nodeID was known at acquisition; a
 	// known node stays excluded from scheduling until its first observation.
 	RecoveryPending(nodeID string) bool
+	// FenceToken is the binding-store fencing token of the current
+	// leadership term, or the zero value while this replica is not serving
+	// as leader.
+	FenceToken() FenceToken
+	// RecoverBindingFence is called when a binding write using failed reports
+	// that the fence key disappeared or was replaced by a recovery whose reply
+	// was lost. Single-writer mode serializes recoveries, reuses a token
+	// another handler already installed, or installs a replacement from
+	// recover and keeps serving; election leaders step down so a fresh
+	// acquisition allocates a newer term.
+	RecoverBindingFence(failed FenceToken, recover func(FenceToken) (FenceToken, error)) (FenceToken, error)
 }
 
 // Leadership is the single external contract for the scheduler's
 // leader-election behavior (#259). Callers (main, the Service) depend only
 // on this interface and never on a concrete implementation. Two
 // implementations exist: LeadershipManager (election enabled) and
-// nonLeadership (a no-op for election disabled), chosen by NewLeadership.
+// nonLeadership (single-writer mode), chosen by NewLeadership.
 type Leadership interface {
 	leadershipView
 
@@ -64,32 +77,67 @@ type Leadership interface {
 }
 
 // NewLeadership builds the Leadership implementation for the given config:
-// LeadershipManager when leader election is enabled, a no-op otherwise.
-// Callers never branch on the config themselves.
+// LeadershipManager when leader election is enabled, single-writer
+// nonLeadership otherwise. Callers never branch on the config themselves.
 func NewLeadership(logger *zap.Logger, cfg config.SchedulerConfig) Leadership {
 	if !cfg.LeaderElection.Enabled {
-		return nonLeadership{}
+		return &nonLeadership{}
 	}
 	return newLeadershipManager(logger, cfg)
 }
 
-// nonLeadership is the null-object Leadership: election disabled. Every
-// method is a no-op or a conservative default, so callers behave exactly as
-// a single-writer scheduler without any conditional wiring.
-type nonLeadership struct{}
+// nonLeadership is the single-writer mode: election disabled. Recovery and
+// readiness methods take conservative defaults; Run allocates a fresh binding
+// epoch before opening gRPC so stale writes from previous leaders stay fenced.
+type nonLeadership struct {
+	fence     atomic.Pointer[FenceToken]
+	recoverMu sync.Mutex
+}
 
-func (nonLeadership) InRecoveryWindow(time.Time) bool         { return false }
-func (nonLeadership) RecoveryPending(string) bool             { return false }
-func (nonLeadership) ServiceOption() ServiceOption            { return func(*Service) {} }
-func (nonLeadership) RegisterHealth(*health.Server)           {}
-func (nonLeadership) MarkNotServing()                         {}
-func (nonLeadership) ReleaseAfterDrain(context.Context) error { return nil }
-func (nonLeadership) GateInterceptor() grpc.UnaryServerInterceptor {
+func (*nonLeadership) InRecoveryWindow(time.Time) bool { return false }
+func (*nonLeadership) RecoveryPending(string) bool     { return false }
+func (n *nonLeadership) FenceToken() FenceToken {
+	if token := n.fence.Load(); token != nil {
+		return *token
+	}
+	return FenceToken{}
+}
+func (n *nonLeadership) RecoverBindingFence(failed FenceToken, recover func(FenceToken) (FenceToken, error)) (FenceToken, error) {
+	if recover == nil {
+		return FenceToken{}, fmt.Errorf("binding fence allocator is required")
+	}
+	n.recoverMu.Lock()
+	defer n.recoverMu.Unlock()
+	if current := n.FenceToken(); current != failed {
+		if current.Token == "" {
+			return FenceToken{}, fmt.Errorf("binding fence recovery requires a failed fence token")
+		}
+		return current, nil
+	}
+	token, err := recover(failed)
+	if err != nil {
+		return FenceToken{}, err
+	}
+	n.fence.Store(&token)
+	return token, nil
+}
+func (n *nonLeadership) ServiceOption() ServiceOption          { return WithLeadership(n) }
+func (*nonLeadership) RegisterHealth(*health.Server)           {}
+func (*nonLeadership) MarkNotServing()                         {}
+func (*nonLeadership) ReleaseAfterDrain(context.Context) error { return nil }
+func (*nonLeadership) GateInterceptor() grpc.UnaryServerInterceptor {
 	return func(ctx context.Context, req any, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
 		return handler(ctx, req)
 	}
 }
-func (nonLeadership) Run(ctx context.Context, _ *Service, _ NodeRegistry, onServe, _ func()) error {
+func (n *nonLeadership) Run(ctx context.Context, svc *Service, _ NodeRegistry, onServe, _ func()) error {
+	if svc != nil {
+		token, err := svc.nextFenceToken("")
+		if err != nil {
+			return fmt.Errorf("allocate single-writer binding epoch: %w", err)
+		}
+		n.fence.Store(&token)
+	}
 	if onServe != nil {
 		onServe()
 	}
@@ -111,6 +159,7 @@ func (nonLeadership) Run(ctx context.Context, _ *Service, _ NodeRegistry, onServ
 type leadershipSnapshot struct {
 	leader      bool
 	since       time.Time
+	fence       FenceToken
 	recoveryTTL time.Duration
 	// knownNodes is the node set known at acquisition. A known node with no
 	// post-acquisition report stays excluded from scheduling until it
@@ -129,13 +178,14 @@ func newLeadershipSnapshot(recoveryTTL time.Duration) *leadershipSnapshot {
 }
 
 // acquiredLeadershipSnapshot is the leading state, acquired at now, with the
-// node set known at that moment (the recovery-pending set).
-func acquiredLeadershipSnapshot(recoveryTTL time.Duration, now time.Time, knownNodes ...string) *leadershipSnapshot {
+// node set known at that moment (the recovery-pending set) and the store-issued
+// fencing token for binding writes.
+func acquiredLeadershipSnapshot(recoveryTTL time.Duration, now time.Time, fence FenceToken, knownNodes ...string) *leadershipSnapshot {
 	known := make(map[string]bool, len(knownNodes))
 	for _, id := range knownNodes {
 		known[id] = true
 	}
-	return &leadershipSnapshot{leader: true, since: now, recoveryTTL: recoveryTTL, knownNodes: known}
+	return &leadershipSnapshot{leader: true, since: now, fence: fence, recoveryTTL: recoveryTTL, knownNodes: known}
 }
 
 // RecoveryPending reports whether nodeID was known at acquisition. A
@@ -161,6 +211,14 @@ func (l *leadershipSnapshot) InRecoveryWindow(now time.Time) bool {
 
 func (l *leadershipSnapshot) IsLeader() bool {
 	return l.leader
+}
+
+func (l *leadershipSnapshot) FenceToken() FenceToken {
+	return l.fence
+}
+
+func (l *leadershipSnapshot) RecoverBindingFence(FenceToken, func(FenceToken) (FenceToken, error)) (FenceToken, error) {
+	return FenceToken{}, fmt.Errorf("binding fence recovery requires a leadership manager")
 }
 
 // ============================================================
@@ -192,8 +250,10 @@ type leadershipManager struct {
 	state  atomic.Pointer[leadershipSnapshot]
 	health *health.Server
 	// Populated with the immutable elector before Run starts its event loop.
-	elector atomic.Value
-	runDone chan struct{}
+	elector  atomic.Value
+	runDone  chan struct{}
+	onStop   func()
+	stopOnce sync.Once
 }
 
 // NewLeadershipManager builds the manager and its Leadership state. It must
@@ -234,6 +294,27 @@ func (l *leadershipManager) InRecoveryWindow(now time.Time) bool {
 // RecoveryPending delegates to the internal leadership state.
 func (l *leadershipManager) RecoveryPending(nodeID string) bool {
 	return l.state.Load().RecoveryPending(nodeID)
+}
+
+func (l *leadershipManager) FenceToken() FenceToken {
+	return l.state.Load().FenceToken()
+}
+
+func (l *leadershipManager) RecoverBindingFence(FenceToken, func(FenceToken) (FenceToken, error)) (FenceToken, error) {
+	l.stopServing()
+	return FenceToken{}, fmt.Errorf("binding fence lost; leadership is stepping down")
+}
+
+// stopServing performs the unexpected-leadership-loss transition once:
+// clear the local snapshot, flip readiness off, and invoke the stop hook.
+func (l *leadershipManager) stopServing() {
+	l.stopOnce.Do(func() {
+		l.state.Store(newLeadershipSnapshot(l.cfg.ReportTTL))
+		l.MarkNotServing()
+		if l.onStop != nil {
+			l.onStop()
+		}
+	})
 }
 
 // GateInterceptor returns the leader gate to chain into the gRPC server
@@ -367,35 +448,74 @@ func (l *leadershipManager) Run(ctx context.Context, svc *Service, registry Node
 	if err != nil {
 		return fmt.Errorf("leader election identity failed: %w", err)
 	}
+	l.onStop = onStop
 
 	elector := newLeaderElector(l.logger, l.cfg.LeaderElection,
 		clientset, hostname,
-		func(ctx context.Context) {
-			l.onStartedLeading(ctx, svc, registry, onServe)
+		func(ctx context.Context) error {
+			term, err := readElectionTerm(ctx, clientset, l.cfg.LeaderElection, hostname)
+			if err != nil {
+				return fmt.Errorf("read election term: %w", err)
+			}
+			return l.onStartedLeading(ctx, svc, registry, term, onServe)
 		},
 		func() {
-			l.state.Store(newLeadershipSnapshot(l.cfg.ReportTTL))
-			l.MarkNotServing()
-			if onStop != nil {
-				onStop()
-			}
+			l.stopServing()
 		},
 	)
 	l.elector.Store(elector)
 	return elector.Run(ctx)
 }
 
+// readElectionTerm reads the acquired Lease and returns its resourceVersion as
+// the ordered election term. The API server assigns resourceVersion, so it
+// strictly increases across acquisitions, renewals, and even Lease deletion and
+// recreation; a delayed allocator from an older acquisition can therefore not
+// advance a fence allocated by a newer one. The holder check rejects a stale
+// callback that races a takeover before it reaches the binding store.
+func readElectionTerm(ctx context.Context, clientset kubernetes.Interface, cfg config.SchedulerLeaderElectionConfig, identity string) (string, error) {
+	lease, err := clientset.CoordinationV1().Leases(cfg.LeaseNamespace).Get(ctx, cfg.LeaseName, metav1.GetOptions{})
+	if err != nil {
+		return "", fmt.Errorf("read leader lease: %w", err)
+	}
+	holder := ""
+	if lease.Spec.HolderIdentity != nil {
+		holder = *lease.Spec.HolderIdentity
+	}
+	if holder != identity {
+		return "", fmt.Errorf("leader lease is held by %q, not %q", holder, identity)
+	}
+	version, err := strconv.ParseUint(lease.ResourceVersion, 10, 64)
+	if err != nil {
+		return "", fmt.Errorf("leader lease resourceVersion %q is not a numeric election term: %w", lease.ResourceVersion, err)
+	}
+	return formatElectionTerm(version), nil
+}
+
 // onStartedLeading is the elector's OnStartedLeading hook: readiness
 // SERVING, then kick off sync-node-snapshots — refresh observations by
 // pulling every node's admin snapshot instead of waiting for the next
 // reporter backoff (#259).
-func (l *leadershipManager) onStartedLeading(ctx context.Context, svc *Service, registry NodeRegistry, onServe func()) {
+func (l *leadershipManager) onStartedLeading(ctx context.Context, svc *Service, registry NodeRegistry, term string, onServe func()) error {
+	if svc == nil {
+		return fmt.Errorf("scheduler service is required before serving leadership")
+	}
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("leadership context ended before allocating binding epoch: %w", err)
+	}
+	token, err := svc.nextFenceToken(term)
+	if err != nil {
+		return fmt.Errorf("allocate binding epoch: %w", err)
+	}
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("leadership context ended before publishing epoch %d: %w", token.Epoch, err)
+	}
 	// Capture the acquisition-time node set for recovery-pending semantics.
 	known := make([]string, 0)
 	for _, n := range registry.Snapshot(false) {
 		known = append(known, n.ID)
 	}
-	snap := acquiredLeadershipSnapshot(l.cfg.ReportTTL, time.Now(), known...)
+	snap := acquiredLeadershipSnapshot(l.cfg.ReportTTL, time.Now(), token, known...)
 	l.state.Store(snap)
 	if l.health != nil {
 		l.health.SetServingStatus(LeaderHealthService, grpc_health_v1.HealthCheckResponse_SERVING)
@@ -413,6 +533,7 @@ func (l *leadershipManager) onStartedLeading(ctx context.Context, svc *Service, 
 	if onServe != nil {
 		onServe()
 	}
+	return nil
 }
 
 // ============================================================
@@ -428,8 +549,17 @@ type leaderElector struct {
 	cfg       config.SchedulerLeaderElectionConfig
 	clientset kubernetes.Interface
 	identity  string
-	onStarted func(ctx context.Context)
+	onStarted func(ctx context.Context) error
 	onStopped func()
+	stopOnce  sync.Once
+}
+
+func (r *leaderElector) notifyStopped() {
+	r.stopOnce.Do(func() {
+		if r.onStopped != nil {
+			r.onStopped()
+		}
+	})
 }
 
 // NewLeaderElector builds a runner. The clientset and identity are
@@ -440,7 +570,7 @@ func newLeaderElector(
 	cfg config.SchedulerLeaderElectionConfig,
 	clientset kubernetes.Interface,
 	identity string,
-	onStarted func(ctx context.Context),
+	onStarted func(ctx context.Context) error,
 	onStopped func(),
 ) *leaderElector {
 	if logger == nil {
@@ -479,14 +609,15 @@ func (r *leaderElector) Run(ctx context.Context) error {
 					zap.String("lease", r.cfg.LeaseNamespace+"/"+r.cfg.LeaseName),
 				)
 				if r.onStarted != nil {
-					r.onStarted(leaderCtx)
+					if err := r.onStarted(leaderCtx); err != nil {
+						r.logger.Error("scheduler leadership start failed", zap.Error(err))
+						r.notifyStopped()
+					}
 				}
 			},
 			OnStoppedLeading: func() {
 				r.logger.Warn("scheduler lost leadership; shutting down for fencing")
-				if r.onStopped != nil {
-					r.onStopped()
-				}
+				r.notifyStopped()
 			},
 			OnNewLeader: func(identity string) {
 				r.logger.Info("scheduler leader changed", zap.String("leader", identity))

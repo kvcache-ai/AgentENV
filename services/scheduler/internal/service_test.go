@@ -20,12 +20,20 @@ func (failingBindingStore) Get(string, time.Time) (Node, bool, error) {
 	return Node{}, false, errors.New("binding store failed")
 }
 
-func (failingBindingStore) Record(string, Node, time.Time) error {
+func (failingBindingStore) Record(string, Node, time.Time, FenceToken) error {
 	return errors.New("binding store failed")
 }
 
-func (failingBindingStore) ReconcileNode(Node, []string, time.Time) error {
+func (failingBindingStore) ReconcileNode(Node, []string, time.Time, FenceToken) error {
 	return errors.New("binding store failed")
+}
+
+func (failingBindingStore) NextEpoch(string) (FenceToken, error) {
+	return FenceToken{}, errors.New("binding store failed")
+}
+
+func (failingBindingStore) RecoverEpoch(FenceToken) (FenceToken, error) {
+	return FenceToken{}, errors.New("binding store failed")
 }
 
 func registerObservedNodeForTest(t *testing.T, service *Service, nodeID string, serviceInstanceID string) {
@@ -111,9 +119,51 @@ func TestListNodesReturnsActiveAndLingeringNodes(t *testing.T) {
 	}
 }
 
+func TestServiceUsesLeadershipEpochForBindingWrites(t *testing.T) {
+	registry := NewAtomicNodeRegistry([]Node{{ID: "node-a", Endpoint: "http://node-a"}}, defaultObservedReportTTL)
+	store := NewInMemoryBindingStore(defaultObservedReportTTL)
+	var token FenceToken
+	for term := uint64(1); term <= 3; term++ {
+		got, err := store.NextEpoch(formatElectionTerm(term))
+		if err != nil || got.Epoch != int64(term) || got.Token == "" {
+			t.Fatalf("allocate token = (%+v, %v); want epoch %d with a token", got, err, term)
+		}
+		if term == 3 {
+			token = got
+		}
+	}
+	service := NewService(
+		zap.NewNop(),
+		registry,
+		NewStrategy("round_robin"),
+		store,
+		WithLeadership(acquiredLeadershipSnapshot(30*time.Second, time.Now(), token)),
+	)
+
+	req := &schedulerv1.RecordAssignmentRequest{
+		SandboxId: "sbx-current",
+		Node:      (&Node{ID: "node-a", Endpoint: "http://node-a"}).ToProto(),
+	}
+	if _, err := service.RecordAssignment(context.Background(), req); err != nil {
+		t.Fatalf("current leader record assignment failed: %v", err)
+	}
+	if _, err := service.LookupNode(context.Background(), &schedulerv1.LookupNodeRequest{SandboxId: "sbx-current"}); err != nil {
+		t.Fatalf("current leader binding missing: %v", err)
+	}
+
+	stale := NewService(zap.NewNop(), registry, NewStrategy("round_robin"), store, WithLeadership(&nonLeadership{}))
+	req.SandboxId = "sbx-stale"
+	if _, err := stale.RecordAssignment(context.Background(), req); status.Code(err) != codes.Unavailable {
+		t.Fatalf("stale assignment error = %v; want Unavailable fenced error", err)
+	}
+	if _, err := stale.LookupNode(context.Background(), &schedulerv1.LookupNodeRequest{SandboxId: "sbx-stale"}); status.Code(err) != codes.NotFound {
+		t.Fatalf("stale assignment wrote a binding: %v", err)
+	}
+}
+
 func TestQueryOnlyServiceOnlySupportsLookupNode(t *testing.T) {
 	store := NewInMemoryBindingStore(defaultObservedReportTTL)
-	store.Record("sbx-1", Node{ID: "node-a", Endpoint: "http://node-a"}, time.Now())
+	store.Record("sbx-1", Node{ID: "node-a", Endpoint: "http://node-a"}, time.Now(), FenceToken{})
 	service := NewQueryOnlyService(zap.NewNop(), store)
 
 	resp, err := service.LookupNode(context.Background(), &schedulerv1.LookupNodeRequest{SandboxId: "sbx-1"})
