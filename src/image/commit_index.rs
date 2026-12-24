@@ -12,6 +12,7 @@ const INDEX_SCHEMA_VERSION: u32 = 1;
 const OCI_SOURCE_KIND: &str = "oci-layer";
 const MAX_DIGEST_SLUG_LEN: usize = 160;
 pub(crate) const OVERLAYBD_COMMIT_FILE: &str = "overlaybd.commit";
+pub(crate) const QCOW2_CACHE_FILE: &str = "disk.qcow2";
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -104,8 +105,16 @@ pub(crate) fn commit_dir(commit_store: &Path, digest: &str) -> PathBuf {
     commit_store.join(digest_slug(digest))
 }
 
-pub(crate) fn commit_file(commit_store: &Path, digest: &str) -> PathBuf {
-    commit_dir(commit_store, digest).join(OVERLAYBD_COMMIT_FILE)
+pub(crate) fn cached_payload_metadata(dir: &Path) -> std::io::Result<(PathBuf, fs::Metadata)> {
+    let native = dir.join(OVERLAYBD_COMMIT_FILE);
+    match fs::symlink_metadata(&native) {
+        Ok(metadata) => Ok((native, metadata)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            let qcow2 = dir.join(QCOW2_CACHE_FILE);
+            fs::symlink_metadata(&qcow2).map(|metadata| (qcow2, metadata))
+        }
+        Err(error) => Err(error),
+    }
 }
 
 pub(crate) fn cached_commit_file_if_usable(
@@ -117,8 +126,7 @@ pub(crate) fn cached_commit_file_if_usable(
     if !fs::symlink_metadata(&dir).is_ok_and(|m| m.file_type().is_dir()) {
         return None;
     }
-    let path = dir.join(OVERLAYBD_COMMIT_FILE);
-    let metadata = fs::symlink_metadata(&path).ok()?;
+    let (path, metadata) = cached_payload_metadata(&dir).ok()?;
     if metadata.file_type().is_file() && metadata.len() == size {
         Some(path)
     } else {
@@ -150,8 +158,9 @@ pub(crate) fn seed_commit_file_trusted_descriptor(
     source: &Path,
     digest: &str,
     size: u64,
+    filename: &str,
 ) -> Result<PathBuf> {
-    let destination = commit_file(commit_store, digest);
+    let destination = commit_dir(commit_store, digest).join(filename);
     if let Some(existing) = cached_commit_file_if_usable(commit_store, digest, size) {
         return Ok(existing);
     }
@@ -315,6 +324,7 @@ mod tests {
             &source,
             "sha256:trusted",
             12,
+            OVERLAYBD_COMMIT_FILE,
         )
         .expect("trusted seed");
 
@@ -348,6 +358,7 @@ mod tests {
             &source,
             "sha256:trusted",
             11,
+            OVERLAYBD_COMMIT_FILE,
         )
         .expect_err("size mismatch should fail");
 

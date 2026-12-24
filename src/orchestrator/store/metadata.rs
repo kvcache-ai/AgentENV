@@ -8,9 +8,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::orchestrator::SandboxState;
 use crate::sandbox::CustomExtensionParams;
-use crate::sandbox::{PausedSandboxState, SandboxNetworkPolicy};
+use crate::sandbox::{PausedSandboxState, SandboxBackendKind, SandboxNetworkPolicy};
 use crate::snapshot::{CommandContext, SnapshotRuntimeVersions, StartupCommand};
-use crate::types::{ImageConfigs, SandboxId, SandboxResources};
+use crate::types::{GuestOs, ImageConfigs, SandboxId, SandboxResources};
 use crate::virtualization::VirtualizationMode;
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
@@ -29,6 +29,13 @@ pub enum NewTimeout {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SandboxMetadata {
+    /// VMM running this sandbox. Records written before QEMU support are
+    /// Firecracker's.
+    #[serde(default)]
+    pub backend: SandboxBackendKind,
+    /// Guest operating system, used by clients to pick the shell.
+    #[serde(default)]
+    pub guest_os: GuestOs,
     pub id: SandboxId,
     /// Server-owned template builder, excluded from public sandbox APIs.
     pub template_builder: bool,
@@ -77,6 +84,8 @@ pub struct SandboxMetadata {
 impl Default for SandboxMetadata {
     fn default() -> Self {
         Self {
+            backend: SandboxBackendKind::default(),
+            guest_os: GuestOs::default(),
             id: SandboxId::new(),
             template_builder: false,
             snapshot_id: "unknown".to_string(),

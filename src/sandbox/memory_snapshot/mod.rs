@@ -32,7 +32,7 @@ pub(crate) const OVERLAYBD_ALIGNMENT: u64 = 512;
 
 /// Guest RAM a VMM reports as written, in the layout of the contiguous memory
 /// image that snapshots store.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Deserialize)]
 pub(crate) struct DirtyMemoryRanges {
     /// Page size used to interpret dirty bits.
     pub page_size: u64,
@@ -42,7 +42,7 @@ pub(crate) struct DirtyMemoryRanges {
 }
 
 /// A contiguous dirty range of guest RAM.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Deserialize)]
 pub(crate) struct DirtyMemoryRange {
     /// Address of the range in the VMM process's virtual memory.
     pub base_host_virt_addr: u64,

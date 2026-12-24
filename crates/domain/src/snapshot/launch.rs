@@ -158,7 +158,10 @@ impl StartupCommand {
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct SnapshotRuntimeVersions {
     pub kernel_version: String,
-    pub firecracker_version: String,
+    /// Version of the VMM named by the record's `backend`. The persisted key
+    /// predates other backends and is kept so mixed-version nodes interoperate.
+    #[serde(rename = "firecracker_version")]
+    pub vmm_version: String,
     pub envd_version: String,
     #[serde(default)]
     pub tools_drive_version: String,
@@ -167,13 +170,13 @@ pub struct SnapshotRuntimeVersions {
 impl SnapshotRuntimeVersions {
     pub fn new(
         kernel_version: String,
-        firecracker_version: String,
+        vmm_version: String,
         envd_version: String,
         tools_drive_version: String,
     ) -> Self {
         Self {
             kernel_version,
-            firecracker_version,
+            vmm_version,
             envd_version,
             tools_drive_version,
         }

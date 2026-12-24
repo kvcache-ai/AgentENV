@@ -29,6 +29,7 @@ use agentenv_http_server::apis;
 use agentenv_http_server::models;
 
 use error::ApiError;
+pub(crate) use sandbox::vnc_router;
 
 #[derive(Clone, Debug)]
 pub struct Claims;
