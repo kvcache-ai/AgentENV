@@ -316,6 +316,24 @@ func (s *Service) bindingToken() FenceToken {
 	return s.leadership.FenceToken()
 }
 
+// withBindingFence runs a binding write with the current fence token. When
+// the store reports that the fence key disappeared, single-writer mode
+// allocates and installs a fresh token in place and retries once; election
+// leaders step down so a new lease acquisition can allocate a newer term.
+func (s *Service) withBindingFence(write func(FenceToken) error) error {
+	err := write(s.bindingToken())
+	if !errors.Is(err, ErrBindingFenceMissing) || s.leadership == nil {
+		return err
+	}
+	recovered, recoverErr := s.leadership.RecoverBindingFence(func() (FenceToken, error) {
+		return s.nextFenceToken("")
+	})
+	if recoverErr != nil {
+		return fmt.Errorf("%w: %w", ErrBindingFenceMissing, recoverErr)
+	}
+	return write(recovered)
+}
+
 func (s *Service) RecordAssignment(_ context.Context, req *schedulerv1.RecordAssignmentRequest) (*schedulerv1.RecordAssignmentResponse, error) {
 	if strings.TrimSpace(req.GetSandboxId()) == "" {
 		return nil, status.Error(codes.InvalidArgument, "sandbox_id is required")
@@ -332,7 +350,17 @@ func (s *Service) RecordAssignment(_ context.Context, req *schedulerv1.RecordAss
 		)
 		return nil, status.Error(codes.InvalidArgument, "node is not in scheduler node list")
 	}
-	if err := s.store.Record(req.GetSandboxId(), node, time.Now(), s.bindingToken()); err != nil {
+	if err := s.withBindingFence(func(token FenceToken) error {
+		return s.store.Record(req.GetSandboxId(), node, time.Now(), token)
+	}); err != nil {
+		if errors.Is(err, ErrBindingFenceMissing) {
+			s.logger.Warn("scheduler assignment write found missing binding fence",
+				zap.String("sandbox_id", req.GetSandboxId()),
+				zap.String("node_id", node.ID),
+				zap.Error(err),
+			)
+			return nil, status.Error(codes.Unavailable, "binding fence lost")
+		}
 		if errors.Is(err, ErrStaleBindingEpoch) {
 			s.logger.Info("scheduler fenced stale assignment write",
 				zap.String("sandbox_id", req.GetSandboxId()),
@@ -407,7 +435,16 @@ func (s *Service) ingestNodeReport(req *schedulerv1.HeartbeatRequest, fetchedAt 
 		return &schedulerv1.HeartbeatResponse{}, nil
 	}
 	if fetchedAt.IsZero() {
-		if err := s.store.ReconcileNode(node, req.GetSandboxIds(), now, s.bindingToken()); err != nil {
+		if err := s.withBindingFence(func(token FenceToken) error {
+			return s.store.ReconcileNode(node, req.GetSandboxIds(), now, token)
+		}); err != nil {
+			if errors.Is(err, ErrBindingFenceMissing) {
+				s.logger.Warn("scheduler heartbeat reconcile found missing binding fence",
+					zap.String("node_id", req.GetNodeId()),
+					zap.Error(err),
+				)
+				return nil, status.Error(codes.Unavailable, "binding fence lost")
+			}
 			if errors.Is(err, ErrStaleBindingEpoch) {
 				s.logger.Info("scheduler fenced stale heartbeat reconcile",
 					zap.String("node_id", req.GetNodeId()),
@@ -556,7 +593,16 @@ func (s *Service) UnregisterNode(_ context.Context, req *schedulerv1.UnregisterN
 	}
 
 	now := time.Now()
-	if err := s.store.ReconcileNode(Node{ID: nodeID}, nil, now, s.bindingToken()); err != nil {
+	if err := s.withBindingFence(func(token FenceToken) error {
+		return s.store.ReconcileNode(Node{ID: nodeID}, nil, now, token)
+	}); err != nil {
+		if errors.Is(err, ErrBindingFenceMissing) {
+			s.logger.Warn("scheduler unregister reconcile found missing binding fence",
+				zap.String("node_id", nodeID),
+				zap.Error(err),
+			)
+			return nil, status.Error(codes.Unavailable, "binding fence lost")
+		}
 		if errors.Is(err, ErrStaleBindingEpoch) {
 			s.logger.Info("scheduler fenced stale unregister reconcile", zap.String("node_id", nodeID))
 			return nil, status.Error(codes.Unavailable, "binding write fenced by newer leader")

@@ -39,6 +39,11 @@ type leadershipView interface {
 	// leadership term, or the zero value while this replica is not serving
 	// as leader.
 	FenceToken() FenceToken
+	// RecoverBindingFence is called when the binding store reports that the
+	// fence key disappeared while this replica is serving. Single-writer
+	// mode installs a fresh token from allocate and keeps serving; election
+	// leaders step down so a fresh acquisition allocates a newer term.
+	RecoverBindingFence(allocate func() (FenceToken, error)) (FenceToken, error)
 }
 
 // Leadership is the single external contract for the scheduler's
@@ -93,6 +98,17 @@ func (n *nonLeadership) FenceToken() FenceToken {
 		return *token
 	}
 	return FenceToken{}
+}
+func (n *nonLeadership) RecoverBindingFence(allocate func() (FenceToken, error)) (FenceToken, error) {
+	if allocate == nil {
+		return FenceToken{}, fmt.Errorf("binding fence allocator is required")
+	}
+	token, err := allocate()
+	if err != nil {
+		return FenceToken{}, err
+	}
+	n.fence.Store(&token)
+	return token, nil
 }
 func (n *nonLeadership) ServiceOption() ServiceOption          { return WithLeadership(n) }
 func (*nonLeadership) RegisterHealth(*health.Server)           {}
@@ -190,6 +206,10 @@ func (l *leadershipSnapshot) FenceToken() FenceToken {
 	return l.fence
 }
 
+func (l *leadershipSnapshot) RecoverBindingFence(func() (FenceToken, error)) (FenceToken, error) {
+	return FenceToken{}, fmt.Errorf("binding fence recovery requires a leadership manager")
+}
+
 // ============================================================
 
 // LeaderHealthService is the readiness health service name for leader
@@ -219,8 +239,10 @@ type leadershipManager struct {
 	state  atomic.Pointer[leadershipSnapshot]
 	health *health.Server
 	// Populated with the immutable elector before Run starts its event loop.
-	elector atomic.Value
-	runDone chan struct{}
+	elector  atomic.Value
+	runDone  chan struct{}
+	onStop   func()
+	stopOnce sync.Once
 }
 
 // NewLeadershipManager builds the manager and its Leadership state. It must
@@ -265,6 +287,23 @@ func (l *leadershipManager) RecoveryPending(nodeID string) bool {
 
 func (l *leadershipManager) FenceToken() FenceToken {
 	return l.state.Load().FenceToken()
+}
+
+func (l *leadershipManager) RecoverBindingFence(func() (FenceToken, error)) (FenceToken, error) {
+	l.stopServing()
+	return FenceToken{}, fmt.Errorf("binding fence lost; leadership is stepping down")
+}
+
+// stopServing performs the unexpected-leadership-loss transition once:
+// clear the local snapshot, flip readiness off, and invoke the stop hook.
+func (l *leadershipManager) stopServing() {
+	l.stopOnce.Do(func() {
+		l.state.Store(newLeadershipSnapshot(l.cfg.ReportTTL))
+		l.MarkNotServing()
+		if l.onStop != nil {
+			l.onStop()
+		}
+	})
 }
 
 // GateInterceptor returns the leader gate to chain into the gRPC server
@@ -398,6 +437,7 @@ func (l *leadershipManager) Run(ctx context.Context, svc *Service, registry Node
 	if err != nil {
 		return fmt.Errorf("leader election identity failed: %w", err)
 	}
+	l.onStop = onStop
 
 	elector := newLeaderElector(l.logger, l.cfg.LeaderElection,
 		clientset, hostname,
@@ -409,11 +449,7 @@ func (l *leadershipManager) Run(ctx context.Context, svc *Service, registry Node
 			return l.onStartedLeading(ctx, svc, registry, term, onServe)
 		},
 		func() {
-			l.state.Store(newLeadershipSnapshot(l.cfg.ReportTTL))
-			l.MarkNotServing()
-			if onStop != nil {
-				onStop()
-			}
+			l.stopServing()
 		},
 	)
 	l.elector.Store(elector)

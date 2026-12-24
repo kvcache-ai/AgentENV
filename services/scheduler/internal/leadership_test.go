@@ -353,6 +353,41 @@ func TestLeadershipManagerHealthTransitions(t *testing.T) {
 	}
 }
 
+func TestLeadershipManagerFenceLossStepsDownOnce(t *testing.T) {
+	lifecycle := newTestManager()
+	hs := health.NewServer()
+	lifecycle.RegisterHealth(hs)
+	lifecycle.state.Store(acquiredLeadershipSnapshot(30*time.Second, time.Now(), FenceToken{Epoch: 3, Token: "token-3"}))
+	stopped := 0
+	lifecycle.onStop = func() { stopped++ }
+	allocateCalled := false
+	if _, err := lifecycle.RecoverBindingFence(func() (FenceToken, error) {
+		allocateCalled = true
+		return FenceToken{Epoch: 4, Token: "token-4"}, nil
+	}); err == nil {
+		t.Fatal("election leader must step down when the binding fence is lost")
+	}
+	if allocateCalled {
+		t.Fatal("election fence recovery must not allocate with the same term")
+	}
+	if lifecycle.isServingLeader() || lifecycle.FenceToken() != (FenceToken{}) {
+		t.Fatalf("leadership still published after fence loss: serving=%v fence=%+v", lifecycle.isServingLeader(), lifecycle.FenceToken())
+	}
+	resp, err := hs.Check(context.Background(), &grpc_health_v1.HealthCheckRequest{Service: LeaderHealthService})
+	if err != nil {
+		t.Fatalf("leader health check failed: %v", err)
+	}
+	if got := resp.GetStatus(); got != grpc_health_v1.HealthCheckResponse_NOT_SERVING {
+		t.Fatalf("leader health after fence loss = %v; want NOT_SERVING", got)
+	}
+	if _, err := lifecycle.RecoverBindingFence(nil); err == nil {
+		t.Fatal("repeated fence loss recovery must still report failure")
+	}
+	if stopped != 1 {
+		t.Fatalf("stop hook count = %d; want 1", stopped)
+	}
+}
+
 func TestLeadershipEpochAllocationFailureDoesNotServe(t *testing.T) {
 	lifecycle := newTestManager()
 	hs := health.NewServer()

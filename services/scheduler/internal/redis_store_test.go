@@ -15,6 +15,8 @@ import (
 	"testing"
 	"time"
 
+	schedulerv1 "agentenv/services/api/proto"
+
 	"github.com/redis/go-redis/v9"
 )
 
@@ -236,12 +238,12 @@ func TestRedisBindingStoreFencesStaleWrites(t *testing.T) {
 	if err := storeB.client.Del(context.Background(), storeB.epochKey()).Err(); err != nil {
 		t.Fatalf("delete epoch key failed: %v", err)
 	}
-	if err := storeB.Record("sbx-missing-fence", nodeB, now, token2); err == nil {
-		t.Fatal("write without an installed fence must fail")
+	if err := storeB.Record("sbx-missing-fence", nodeB, now, token2); !errors.Is(err, ErrBindingFenceMissing) {
+		t.Fatalf("write without an installed fence error = %v; want ErrBindingFenceMissing", err)
 	}
 	assertRedisMissing(t, storeB, "sbx-missing-fence")
-	if err := storeB.ReconcileNode(nodeA, nil, now, token2); err == nil {
-		t.Fatal("reconcile without an installed fence must fail")
+	if err := storeB.ReconcileNode(nodeA, nil, now, token2); !errors.Is(err, ErrBindingFenceMissing) {
+		t.Fatalf("reconcile without an installed fence error = %v; want ErrBindingFenceMissing", err)
 	}
 	assertRedisBinding(t, storeB, "sbx-1", nodeA)
 
@@ -282,8 +284,10 @@ func TestRedisBindingStoreFenceLossDoesNotReissueToken(t *testing.T) {
 	if err != nil || tokenA.Epoch != 1 || tokenA.Token == "" {
 		t.Fatalf("first token = (%+v, %v); want epoch 1 with a token", tokenA, err)
 	}
-	if err := storeA.client.Del(context.Background(), storeA.epochKey()).Err(); err != nil {
-		t.Fatalf("delete epoch key failed: %v", err)
+	for _, key := range []string{storeA.epochKey(), storeA.epochStateKey()} {
+		if err := storeA.client.Del(context.Background(), key).Err(); err != nil {
+			t.Fatalf("delete %s failed: %v", key, err)
+		}
 	}
 
 	// The next leader recovers the same epoch number from the empty binding
@@ -389,14 +393,14 @@ func TestRedisBindingStoreFenceLossKeepsElectionTermHighWater(t *testing.T) {
 		}
 	}
 	state := readRedisEpochStateForTest(t, storeB)
-	if state.MaxTerm != term12 || state.Mode != "election" || state.ModeEpoch != 1 {
-		t.Fatalf("epoch state = %+v; want max term %s election epoch 1", state, term12)
+	if state.MaxEpoch != 1 || state.MaxTerm != term12 || state.Mode != "election" || state.ModeEpoch != 0 {
+		t.Fatalf("epoch state = %+v; want max epoch 1 max term %s election epoch 0", state, term12)
 	}
 
 	// A strictly newer term can install over the recovered state.
 	reinstalled, err := storeB.NextEpoch(term13)
-	if err != nil || reinstalled.Epoch != 1 || reinstalled.Term != term13 || reinstalled.Token == token12.Token {
-		t.Fatalf("term 13 install = (%+v, %v); want epoch 1 term 13 with a fresh token", reinstalled, err)
+	if err != nil || reinstalled.Epoch != 2 || reinstalled.Term != term13 || reinstalled.Token == token12.Token {
+		t.Fatalf("term 13 install = (%+v, %v); want epoch 2 term 13 with a fresh token", reinstalled, err)
 	}
 	if err := storeB.Record("sbx-13", nodeA, now, reinstalled); err != nil {
 		t.Fatalf("record after fence reinstall failed: %v", err)
@@ -418,8 +422,8 @@ func TestRedisBindingStoreFenceLossKeepsElectionTermHighWater(t *testing.T) {
 		}
 	}
 	recovered, err := storeA.NextEpoch(term14)
-	if err != nil || recovered.Epoch != 2 || recovered.Term != term14 || recovered.Token == reinstalled.Token {
-		t.Fatalf("term 14 recovery = (%+v, %v); want epoch 2 term 14 with a fresh token", recovered, err)
+	if err != nil || recovered.Epoch != 3 || recovered.Term != term14 || recovered.Token == reinstalled.Token {
+		t.Fatalf("term 14 recovery = (%+v, %v); want epoch 3 term 14 with a fresh token", recovered, err)
 	}
 }
 
@@ -428,15 +432,15 @@ func TestRedisBindingStoreFreshInitializeRejectsOppositePendingMode(t *testing.T
 		store := newRedisBindingStoreForTest(t, 5*time.Second)
 		ctx, cancel := store.context()
 		defer cancel()
-		observed, err := store.readModeEpoch(ctx)
-		if err != nil || observed != 0 {
-			t.Fatalf("fresh observed mode epoch = (%d, %v); want 0", observed, err)
+		observed, err := store.readModeState(ctx)
+		if err != nil || observed.Mode != "" || observed.ModeEpoch != 0 {
+			t.Fatalf("fresh observed mode = (%+v, %v); want empty mode 0", observed, err)
 		}
 		standalone, err := store.NextEpoch("")
 		if err != nil || standalone.Epoch != 1 {
 			t.Fatalf("standalone token = (%+v, %v); want epoch 1", standalone, err)
 		}
-		if _, err := store.nextEpochObserved(ctx, formatElectionTerm(5), observed); !errors.Is(err, ErrBindingModeChanged) {
+		if _, err := store.nextEpochObserved(ctx, formatElectionTerm(5), observed.Mode, observed.ModeEpoch); !errors.Is(err, ErrBindingModeChanged) {
 			t.Fatalf("delayed election error = %v; want ErrBindingModeChanged", err)
 		}
 		if fence := readRedisFenceForTest(t, store); fence.Token != standalone.Token || fence.Term != "" {
@@ -448,19 +452,36 @@ func TestRedisBindingStoreFreshInitializeRejectsOppositePendingMode(t *testing.T
 		store := newRedisBindingStoreForTest(t, 5*time.Second)
 		ctx, cancel := store.context()
 		defer cancel()
-		observed, err := store.readModeEpoch(ctx)
-		if err != nil || observed != 0 {
-			t.Fatalf("fresh observed mode epoch = (%d, %v); want 0", observed, err)
+		observed, err := store.readModeState(ctx)
+		if err != nil || observed.Mode != "" || observed.ModeEpoch != 0 {
+			t.Fatalf("fresh observed mode = (%+v, %v); want empty mode 0", observed, err)
 		}
 		election, err := store.NextEpoch(formatElectionTerm(5))
 		if err != nil || election.Epoch != 1 {
 			t.Fatalf("election token = (%+v, %v); want epoch 1", election, err)
 		}
-		if _, err := store.nextEpochObserved(ctx, "", observed); !errors.Is(err, ErrBindingModeChanged) {
+		if _, err := store.nextEpochObserved(ctx, "", observed.Mode, observed.ModeEpoch); !errors.Is(err, ErrBindingModeChanged) {
 			t.Fatalf("delayed standalone error = %v; want ErrBindingModeChanged", err)
 		}
 		if fence := readRedisFenceForTest(t, store); fence.Token != election.Token || fence.Term != formatElectionTerm(5) {
 			t.Fatalf("delayed standalone changed fence: %+v", fence)
+		}
+	})
+	t.Run("two same-mode fresh election callers use term ordering", func(t *testing.T) {
+		store := newRedisBindingStoreForTest(t, 5*time.Second)
+		ctx, cancel := store.context()
+		defer cancel()
+		observed, err := store.readModeState(ctx)
+		if err != nil || observed.Mode != "" || observed.ModeEpoch != 0 {
+			t.Fatalf("fresh observed mode = (%+v, %v); want empty mode 0", observed, err)
+		}
+		token10, err := store.nextEpochObserved(ctx, formatElectionTerm(10), observed.Mode, observed.ModeEpoch)
+		if err != nil || token10.Epoch != 1 || token10.Term != formatElectionTerm(10) {
+			t.Fatalf("term 10 token = (%+v, %v); want epoch 1 term 10", token10, err)
+		}
+		token11, err := store.nextEpochObserved(ctx, formatElectionTerm(11), observed.Mode, observed.ModeEpoch)
+		if err != nil || token11.Epoch != 2 || token11.Term != formatElectionTerm(11) || token11.Token == token10.Token {
+			t.Fatalf("term 11 token = (%+v, %v); want epoch 2 term 11", token11, err)
 		}
 	})
 }
@@ -483,15 +504,15 @@ func TestRedisBindingStoreElectionAllocationRejectsStandaloneTransition(t *testi
 	// allocate script runs while single-writer mode takes over.
 	ctx, cancel := storeA.context()
 	defer cancel()
-	observedModeEpoch, err := storeA.readModeEpoch(ctx)
-	if err != nil || observedModeEpoch != 1 {
-		t.Fatalf("observed mode epoch = (%d, %v); want 1", observedModeEpoch, err)
+	observed, err := storeA.readModeState(ctx)
+	if err != nil || observed.Mode != "election" || observed.ModeEpoch != 0 {
+		t.Fatalf("observed mode = (%+v, %v); want election epoch 0", observed, err)
 	}
 	standalone, err := storeB.NextEpoch("")
 	if err != nil || standalone.Epoch != 2 || standalone.Term != term10 {
 		t.Fatalf("single-writer token = (%+v, %v); want epoch 2 term %s", standalone, err, term10)
 	}
-	if _, err := storeB.nextEpochObserved(ctx, term11, observedModeEpoch); !errors.Is(err, ErrBindingModeChanged) {
+	if _, err := storeB.nextEpochObserved(ctx, term11, observed.Mode, observed.ModeEpoch); !errors.Is(err, ErrBindingModeChanged) {
 		t.Fatalf("delayed term 11 error = %v; want ErrBindingModeChanged", err)
 	}
 	if fence := readRedisFenceForTest(t, storeB); fence.Token != standalone.Token || fence.Term != "" {
@@ -512,6 +533,55 @@ func TestRedisBindingStoreElectionAllocationRejectsStandaloneTransition(t *testi
 	}
 }
 
+func TestServiceRecoversSingleWriterFenceAfterKeyDeletion(t *testing.T) {
+	store := newRedisBindingStoreForTest(t, 30*time.Second)
+	registry := NewAtomicNodeRegistry([]Node{{ID: "node-a", Endpoint: "http://node-a"}}, 30*time.Second)
+	leader := &nonLeadership{}
+	svc := NewService(nil, registry, NewStrategy("round_robin"), store, leader.ServiceOption())
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	served := make(chan struct{})
+	done := make(chan error, 1)
+	go func() {
+		done <- leader.Run(ctx, svc, registry, func() { close(served) }, nil)
+	}()
+	select {
+	case <-served:
+	case <-time.After(2 * time.Second):
+		t.Fatal("single-writer scheduler did not start serving")
+	}
+	initial := leader.FenceToken()
+	if initial.Epoch != 1 || initial.Token == "" {
+		t.Fatalf("initial single-writer fence = %+v; want epoch 1 with a token", initial)
+	}
+	if err := store.client.Del(context.Background(), store.epochKey()).Err(); err != nil {
+		t.Fatalf("delete epoch key failed: %v", err)
+	}
+	if _, err := svc.RecordAssignment(context.Background(), &schedulerv1.RecordAssignmentRequest{
+		SandboxId: "sbx-recovered",
+		Node:      (&Node{ID: "node-a", Endpoint: "http://node-a"}).ToProto(),
+	}); err != nil {
+		t.Fatalf("record assignment after fence deletion failed: %v", err)
+	}
+	got, ok, err := store.Get("sbx-recovered", time.Now())
+	if err != nil || !ok || got.ID != "node-a" {
+		t.Fatalf("binding after fence recovery = (%+v, %v, %v); want node-a", got, ok, err)
+	}
+	recovered := leader.FenceToken()
+	if recovered.Epoch != 2 || recovered.Token == "" || recovered.Token == initial.Token {
+		t.Fatalf("recovered single-writer fence = %+v; want epoch 2 with a fresh token", recovered)
+	}
+	cancel()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("single-writer run returned error: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("single-writer run did not stop")
+	}
+}
+
 func TestRedisBindingStoreDelayedInstallerDoesNotAdvanceFence(t *testing.T) {
 	storeA := newRedisBindingStoreForTest(t, 5*time.Second)
 	storeB := connectRedisBindingStoreForTest(t, storeA, 5*time.Second)
@@ -520,7 +590,7 @@ func TestRedisBindingStoreDelayedInstallerDoesNotAdvanceFence(t *testing.T) {
 
 	// A starts installing over an absent fence, then pauses before its
 	// install step runs.
-	res, err := storeA.runAllocateEpoch(context.Background(), formatElectionTerm(4), 0, "delayed-token", "", 0)
+	res, err := storeA.runAllocateEpoch(context.Background(), formatElectionTerm(4), 0, "delayed-token", "", "", 0)
 	if err != nil || res.Status != "absent" {
 		t.Fatalf("initial probe = (%+v, %v); want absent", res, err)
 	}
@@ -532,11 +602,10 @@ func TestRedisBindingStoreDelayedInstallerDoesNotAdvanceFence(t *testing.T) {
 	}
 
 	// A resumes its install step with a recovered candidate epoch. The fence
-	// already belongs to a newer term and a new mode epoch, so A's install
-	// must not advance it.
-	res, err = storeA.runAllocateEpoch(context.Background(), formatElectionTerm(4), 1, "delayed-token", "", 0)
-	if err != nil || res.Status != "mode_changed" {
-		t.Fatalf("resumed install = (%+v, %v); want mode_changed", res, err)
+	// already belongs to a newer term, so A's install must not advance it.
+	res, err = storeA.runAllocateEpoch(context.Background(), formatElectionTerm(4), 1, "delayed-token", "", "", 0)
+	if err != nil || res.Status != "stale_term" {
+		t.Fatalf("resumed install = (%+v, %v); want stale_term", res, err)
 	}
 	fence := readRedisFenceForTest(t, storeA)
 	if fence.Epoch != 1 || fence.Token != tokenB.Token || fence.Term != formatElectionTerm(5) {

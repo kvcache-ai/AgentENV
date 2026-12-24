@@ -16,6 +16,7 @@ import (
 var ErrStaleBindingEpoch = errors.New("binding write fenced by a newer leader epoch")
 var ErrStaleElectionTerm = errors.New("binding epoch allocation fenced by a newer election term")
 var ErrBindingModeChanged = errors.New("binding epoch allocation raced a mode transition")
+var ErrBindingFenceMissing = errors.New("binding epoch fence missing")
 
 const defaultBindingTTL = 30 * time.Second
 const defaultArtifactStoreCapacity = 1_000_000
@@ -114,28 +115,35 @@ func (s *InMemoryBindingStore) Get(sandboxID string, now time.Time) (Node, bool,
 }
 
 func (s *InMemoryBindingStore) NextEpoch(term string) (FenceToken, error) {
-	expectedModeEpoch := s.observedModeEpoch()
-	return s.nextEpochObserved(term, expectedModeEpoch)
+	expectedMode, expectedModeEpoch := s.observedMode()
+	return s.nextEpochObserved(term, expectedMode, expectedModeEpoch)
 }
 
-func (s *InMemoryBindingStore) observedModeEpoch() int64 {
+func (s *InMemoryBindingStore) observedMode() (string, int64) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.modeEpoch
+	return s.mode, s.modeEpoch
 }
 
-func (s *InMemoryBindingStore) nextEpochObserved(term string, expectedModeEpoch int64) (FenceToken, error) {
+func (s *InMemoryBindingStore) nextEpochObserved(term string, expectedMode string, expectedModeEpoch int64) (FenceToken, error) {
 	if term != "" && !validElectionTerm(term) {
 		return FenceToken{}, fmt.Errorf("invalid election term %q", term)
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.modeEpoch != expectedModeEpoch {
-		return FenceToken{}, ErrBindingModeChanged
-	}
 	callerMode := "standalone"
 	if term != "" {
 		callerMode = "election"
+	}
+	if expectedMode != s.mode || (expectedMode != "" && expectedModeEpoch != s.modeEpoch) {
+		// Two same-mode callers may both observe an empty store; term
+		// ordering decides between them. An opposite-mode caller observed
+		// before initialization is rejected.
+		sameModeInitialization := expectedMode == "" && expectedModeEpoch == 0 &&
+			s.mode == callerMode && s.modeEpoch == 0
+		if !sameModeInitialization {
+			return FenceToken{}, ErrBindingModeChanged
+		}
 	}
 	if term != "" && s.maxTerm != "" {
 		if term < s.maxTerm {
@@ -155,10 +163,12 @@ func (s *InMemoryBindingStore) nextEpochObserved(term string, expectedModeEpoch 
 	if err != nil {
 		return FenceToken{}, err
 	}
-	if s.mode != callerMode {
+	if s.mode == "" {
+		s.mode = callerMode
+	} else if s.mode != callerMode {
 		s.modeEpoch++
+		s.mode = callerMode
 	}
-	s.mode = callerMode
 	s.fence = FenceToken{Epoch: s.fence.Epoch + 1, Token: token}
 	if term != "" {
 		s.fenceTerm = term

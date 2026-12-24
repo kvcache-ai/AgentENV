@@ -11,6 +11,7 @@ import (
 )
 
 const defaultRedisOperationTimeout = 2 * time.Second
+const defaultRedisRecoveryTimeout = 30 * time.Second
 const defaultRedisBindingKeyPrefix = "agentenv:scheduler:bindings"
 const defaultRedisNodeIndexTTL = time.Hour
 
@@ -35,6 +36,7 @@ type redisAllocationResult struct {
 }
 
 type redisEpochState struct {
+	MaxEpoch  int64  `json:"max_epoch,omitempty"`
 	MaxTerm   string `json:"max_term,omitempty"`
 	Mode      string `json:"mode,omitempty"`
 	ModeEpoch int64  `json:"mode_epoch"`
@@ -114,28 +116,36 @@ func (s *RedisBindingStore) NextEpoch(term string) (FenceToken, error) {
 	}
 	ctx, cancel := s.context()
 	defer cancel()
-	modeEpoch, err := s.readModeEpoch(ctx)
+	state, err := s.readModeState(ctx)
 	if err != nil {
 		return FenceToken{}, fmt.Errorf("redis read binding epoch state: %w", err)
 	}
-	return s.nextEpochObserved(ctx, term, modeEpoch)
+	return s.nextEpochObserved(ctx, term, state.Mode, state.ModeEpoch)
 }
 
-func (s *RedisBindingStore) nextEpochObserved(ctx context.Context, term string, expectedModeEpoch int64) (FenceToken, error) {
+func (s *RedisBindingStore) nextEpochObserved(ctx context.Context, term string, expectedMode string, expectedModeEpoch int64) (FenceToken, error) {
 	candidateToken, err := newFenceToken()
 	if err != nil {
 		return FenceToken{}, err
 	}
-	res, err := s.runAllocateEpoch(ctx, term, 0, candidateToken, "", expectedModeEpoch)
+	res, err := s.runAllocateEpoch(ctx, term, 0, candidateToken, "", expectedMode, expectedModeEpoch)
 	if err != nil {
 		return FenceToken{}, fmt.Errorf("redis allocate binding epoch: %w", err)
 	}
 	if res.Status == "absent" {
-		maxEpoch, maxTerm, err := s.recoverBindingState(ctx)
+		// Only reached when the durable epoch state is uninitialized (fresh
+		// store, first rollout, or state loss). Use a separate bounded
+		// recovery budget with per-command deadlines instead of sharing the
+		// operation timeout of the allocation scripts.
+		recoveryCtx, cancelRecovery := context.WithTimeout(context.Background(), defaultRedisRecoveryTimeout)
+		defer cancelRecovery()
+		maxEpoch, maxTerm, err := s.recoverBindingState(recoveryCtx)
 		if err != nil {
 			return FenceToken{}, fmt.Errorf("redis recover binding epoch: %w", err)
 		}
-		res, err = s.runAllocateEpoch(ctx, term, maxEpoch+1, candidateToken, maxTerm, expectedModeEpoch)
+		opCtx, cancelOp := s.context()
+		defer cancelOp()
+		res, err = s.runAllocateEpoch(opCtx, term, maxEpoch+1, candidateToken, maxTerm, expectedMode, expectedModeEpoch)
 		if err != nil {
 			return FenceToken{}, fmt.Errorf("redis install binding epoch: %w", err)
 		}
@@ -143,34 +153,37 @@ func (s *RedisBindingStore) nextEpochObserved(ctx context.Context, term string, 
 	return allocationFenceToken(res)
 }
 
-func (s *RedisBindingStore) readModeEpoch(ctx context.Context) (int64, error) {
+func (s *RedisBindingStore) readModeState(ctx context.Context) (redisEpochState, error) {
 	raw, err := s.client.Get(ctx, s.epochStateKey()).Bytes()
 	if err == redis.Nil {
-		return 0, nil
+		return redisEpochState{}, nil
 	}
 	if err != nil {
-		return 0, err
+		return redisEpochState{}, err
 	}
 	var state redisEpochState
 	if err := json.Unmarshal(raw, &state); err != nil {
-		return 0, fmt.Errorf("decode binding epoch state: %w", err)
+		return redisEpochState{}, fmt.Errorf("decode binding epoch state: %w", err)
+	}
+	if state.MaxEpoch < 0 {
+		return redisEpochState{}, fmt.Errorf("binding epoch state has invalid max epoch %d", state.MaxEpoch)
 	}
 	if state.MaxTerm != "" && !validElectionTerm(state.MaxTerm) {
-		return 0, fmt.Errorf("binding epoch state has invalid max term %q", state.MaxTerm)
+		return redisEpochState{}, fmt.Errorf("binding epoch state has invalid max term %q", state.MaxTerm)
 	}
 	if state.Mode != "" && state.Mode != "election" && state.Mode != "standalone" {
-		return 0, fmt.Errorf("binding epoch state has invalid mode %q", state.Mode)
+		return redisEpochState{}, fmt.Errorf("binding epoch state has invalid mode %q", state.Mode)
 	}
 	if state.ModeEpoch < 0 {
-		return 0, fmt.Errorf("binding epoch state has invalid mode epoch %d", state.ModeEpoch)
+		return redisEpochState{}, fmt.Errorf("binding epoch state has invalid mode epoch %d", state.ModeEpoch)
 	}
-	return state.ModeEpoch, nil
+	return state, nil
 }
 
-func (s *RedisBindingStore) runAllocateEpoch(ctx context.Context, term string, candidateEpoch int64, candidateToken string, recoveredTerm string, expectedModeEpoch int64) (redisAllocationResult, error) {
+func (s *RedisBindingStore) runAllocateEpoch(ctx context.Context, term string, candidateEpoch int64, candidateToken string, recoveredTerm string, expectedMode string, expectedModeEpoch int64) (redisAllocationResult, error) {
 	raw, err := redisAllocateEpochScript.Run(ctx, s.client,
 		[]string{s.epochKey(), s.epochStateKey()},
-		term, candidateEpoch, candidateToken, recoveredTerm, expectedModeEpoch,
+		term, candidateEpoch, candidateToken, recoveredTerm, expectedModeEpoch, expectedMode,
 	).Text()
 	if err != nil {
 		return redisAllocationResult{}, err
@@ -211,12 +224,16 @@ func (s *RedisBindingStore) recoverBindingState(ctx context.Context) (int64, str
 	var maxTerm string
 	pattern := s.keyPrefix + ":sandbox:*"
 	for {
-		keys, next, err := s.client.Scan(ctx, cursor, pattern, 1000).Result()
+		scanCtx, cancelScan := context.WithTimeout(ctx, s.operationTimeout)
+		keys, next, err := s.client.Scan(scanCtx, cursor, pattern, 1000).Result()
+		cancelScan()
 		if err != nil {
 			return 0, "", err
 		}
 		if len(keys) > 0 {
-			values, err := s.client.MGet(ctx, keys...).Result()
+			mgetCtx, cancelMGet := context.WithTimeout(ctx, s.operationTimeout)
+			values, err := s.client.MGet(mgetCtx, keys...).Result()
+			cancelMGet()
 			if err != nil {
 				return 0, "", err
 			}
@@ -275,7 +292,7 @@ func (s *RedisBindingStore) Record(sandboxID string, node Node, _ time.Time, tok
 		token.Token,
 	).Int()
 	if err != nil {
-		return fmt.Errorf("redis record binding: %w", err)
+		return wrapRedisBindingWriteError("redis record binding", err)
 	}
 	if result == 0 {
 		return ErrStaleBindingEpoch
@@ -322,7 +339,7 @@ func (s *RedisBindingStore) ReconcileNode(node Node, sandboxIDs []string, _ time
 	defer cancel()
 	result, err := redisReconcileNodeScript.Run(ctx, s.client, []string{s.nodeKey(node.ID), s.epochKey()}, args...).Int()
 	if err != nil {
-		return fmt.Errorf("redis reconcile node bindings: %w", err)
+		return wrapRedisBindingWriteError("redis reconcile node bindings", err)
 	}
 	if result == 0 {
 		return ErrStaleBindingEpoch
@@ -332,6 +349,16 @@ func (s *RedisBindingStore) ReconcileNode(node Node, sandboxIDs []string, _ time
 
 func (s *RedisBindingStore) context() (context.Context, context.CancelFunc) {
 	return context.WithTimeout(context.Background(), s.operationTimeout)
+}
+
+func wrapRedisBindingWriteError(operation string, err error) error {
+	if err == nil {
+		return nil
+	}
+	if strings.Contains(err.Error(), ErrBindingFenceMissing.Error()) {
+		return fmt.Errorf("%w: %v", ErrBindingFenceMissing, err)
+	}
+	return fmt.Errorf("%s: %w", operation, err)
 }
 
 func (s *RedisBindingStore) bindingKey(sandboxID string) string {
@@ -443,42 +470,54 @@ const redisAllocateEpochScriptSource = `
 -- KEYS[1]: leader epoch fence key, e.g. {prefix}:epoch
 -- KEYS[2]: durable epoch state, e.g. {prefix}:epoch:state
 -- ARGV[1]: ordered election term (fixed-width decimal string); empty in single-writer mode
--- ARGV[2]: candidate epoch for installing over an absent fence (0 asks the caller to scan bindings)
+-- ARGV[2]: candidate epoch for installing over an absent fence (0 when not scanning)
 -- ARGV[3]: unique fence token for this allocation
 -- ARGV[4]: highest election term recovered from live bindings ("" if none)
 -- ARGV[5]: mode epoch observed before this allocation started
+-- ARGV[6]: mode observed before this allocation started ("" when the state was empty)
 local raw = redis.call("GET", KEYS[1])
 local term = ARGV[1]
 local candidate_epoch = tonumber(ARGV[2]) or 0
 local candidate_token = ARGV[3]
 local recovered_term = ARGV[4] or ""
 local expected_mode_epoch = tonumber(ARGV[5]) or 0
-local state = { max_term = "", mode = "", mode_epoch = 0 }
+local expected_mode = ARGV[6] or ""
+local state = { max_epoch = 0, max_term = "", mode = "", mode_epoch = 0 }
 local raw_state = redis.call("GET", KEYS[2])
 if raw_state then
   local ok_state, decoded_state = pcall(cjson.decode, raw_state)
   if not ok_state or type(decoded_state) ~= "table" then
     return redis.error_reply("binding epoch state is invalid")
   end
+  state.max_epoch = tonumber(decoded_state["max_epoch"]) or 0
   state.max_term = decoded_state["max_term"] or ""
   state.mode = decoded_state["mode"] or ""
   state.mode_epoch = tonumber(decoded_state["mode_epoch"]) or 0
-  if state.max_term ~= "" and #state.max_term ~= 20 then
+  if state.max_epoch < 0 or (state.max_term ~= "" and #state.max_term ~= 20) then
     return redis.error_reply("binding epoch state is invalid")
   end
   if state.mode ~= "" and state.mode ~= "election" and state.mode ~= "standalone" then
     return redis.error_reply("binding epoch state is invalid")
   end
 end
-if expected_mode_epoch ~= state.mode_epoch then
-  return cjson.encode({status = "mode_changed"})
-end
 local caller_mode = "standalone"
 if term ~= "" then
   caller_mode = "election"
 end
+local observed_changed = expected_mode ~= state.mode or
+  (expected_mode ~= "" and expected_mode_epoch ~= state.mode_epoch)
+if observed_changed then
+  -- Two same-mode callers may observe an empty store before either installs;
+  -- term ordering decides between them. An opposite-mode caller observed
+  -- before initialization is rejected.
+  local same_mode_initialization = expected_mode == "" and expected_mode_epoch == 0 and
+    state.mode == caller_mode and state.mode_epoch == 0
+  if not same_mode_initialization then
+    return cjson.encode({status = "mode_changed"})
+  end
+end
 local next_mode_epoch = state.mode_epoch
-if state.mode ~= caller_mode then
+if state.mode ~= "" and state.mode ~= caller_mode then
   next_mode_epoch = state.mode_epoch + 1
 end
 local function max_term(a, b)
@@ -493,8 +532,15 @@ local function max_term(a, b)
   end
   return b
 end
-local function save_state(max_term_value)
+local function max_epoch_value(a, b)
+  if a > b then
+    return a
+  end
+  return b
+end
+local function save_state(max_epoch_value_arg, max_term_value)
   local encoded = cjson.encode({
+    max_epoch = max_epoch_value_arg,
     max_term = max_term_value,
     mode = caller_mode,
     mode_epoch = next_mode_epoch,
@@ -502,26 +548,33 @@ local function save_state(max_term_value)
   redis.call("SET", KEYS[2], encoded)
 end
 local function reply(status, epoch, token, max_term_value)
-  save_state(max_term_value)
+  save_state(max_epoch_value(state.max_epoch, epoch), max_term_value)
   return cjson.encode({status = status, epoch = epoch, token = token, max_term = max_term_value})
 end
 if not raw then
+  local state_initialized = state.max_epoch > 0 or state.max_term ~= "" or
+    state.mode ~= "" or state.mode_epoch > 0
   if candidate_epoch <= 0 then
-    return cjson.encode({status = "absent"})
+    if not state_initialized then
+      return cjson.encode({status = "absent"})
+    end
+    candidate_epoch = state.max_epoch + 1
+    recovered_term = max_term(state.max_term, recovered_term)
   end
   local effective_max = max_term(state.max_term, recovered_term)
   if term ~= "" and effective_max ~= "" and term <= effective_max then
     return cjson.encode({status = "stale_term"})
   end
   local stored_max = max_term(effective_max, term)
+  local stored_epoch = max_epoch_value(candidate_epoch, state.max_epoch)
   local record = {
-    epoch = candidate_epoch,
+    epoch = stored_epoch,
     token = candidate_token,
     term = term,
     max_term = stored_max,
   }
   redis.call("SET", KEYS[1], cjson.encode(record))
-  return reply("installed", candidate_epoch, candidate_token, stored_max)
+  return reply("installed", stored_epoch, candidate_token, stored_max)
 end
 local ok, fence = pcall(cjson.decode, raw)
 if not ok or type(fence) ~= "table" then
