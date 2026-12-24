@@ -1642,6 +1642,45 @@ components:
           format: uint32
           description: Number of sandboxes currently in the Paused state
 
+    NodeSandboxes:
+      description: Sandboxes the node's orchestrator reports as running, excluding internal template builders.
+      required:
+        - nodeID
+        - observedAt
+        - items
+      properties:
+        nodeID:
+          type: string
+          description: Identifier of the node
+        observedAt:
+          type: string
+          format: date-time
+          description: Time the node's sandboxes were read
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/NodeSandbox"
+
+    NodeSandbox:
+      required:
+        - sandboxID
+        - networkMode
+        - volumesAttached
+      properties:
+        sandboxID:
+          type: string
+          description: Identifier of the sandbox
+        lifecycleHoldUntil:
+          type: string
+          format: date-time
+          description: Deadline of the operation holding the sandbox's lifecycle, absent when it is not held
+        networkMode:
+          type: string
+          description: Network the execution runs on, legacy, egress-router or full-router
+        volumesAttached:
+          type: boolean
+          description: Whether the sandbox runs with managed volumes attached
+
     NodeDetail:
       required:
         - id
@@ -3257,6 +3296,36 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/NodeDetail"
+        "401":
+          $ref: "#/components/responses/401"
+        "404":
+          $ref: "#/components/responses/404"
+        "500":
+          $ref: "#/components/responses/500"
+
+  /nodes/{nodeID}/sandboxes:
+    get:
+      summary: Node sandboxes
+      description: List the sandboxes the API confirms are running on the node
+      tags: [admin]
+      security:
+        - AdminApiKeyAuth: []
+      parameters:
+        - $ref: "#/components/parameters/nodeID"
+        - in: query
+          name: clusterID
+          description: Identifier of the cluster
+          required: false
+          schema:
+            type: string
+            format: uuid
+      responses:
+        "200":
+          description: Successfully returned the node sandboxes
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/NodeSandboxes"
         "401":
           $ref: "#/components/responses/401"
         "404":

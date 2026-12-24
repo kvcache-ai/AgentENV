@@ -73,6 +73,7 @@ func isNodeListRequest(r *http.Request) bool {
 
 func nodeIDFromPath(path string) (string, bool) {
 	id, ok := strings.CutPrefix(path, "/nodes/")
+	id = strings.TrimSuffix(id, "/sandboxes")
 	if !ok || strings.TrimSpace(id) == "" || strings.Contains(id, "/") {
 		return "", false
 	}

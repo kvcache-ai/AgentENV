@@ -104,7 +104,7 @@ async fn send(
     send_auth(api, method, uri, body, true).await
 }
 
-async fn send_auth(
+pub(in crate::api::impls) async fn send_auth(
     api: &ApiImpl,
     method: Method,
     uri: &str,
