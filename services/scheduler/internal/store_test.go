@@ -164,6 +164,38 @@ func TestBindingStoreGuardsAllocationByElectionTerm(t *testing.T) {
 	}
 }
 
+func TestBindingStoreFreshInitializeRejectsOppositePendingMode(t *testing.T) {
+	t.Run("standalone installs before pending election", func(t *testing.T) {
+		store := NewInMemoryBindingStore(10 * time.Second)
+		observed := store.observedModeEpoch()
+		standalone, err := store.NextEpoch("")
+		if err != nil || standalone.Epoch != 1 {
+			t.Fatalf("standalone token = (%+v, %v); want epoch 1", standalone, err)
+		}
+		if _, err := store.nextEpochObserved(formatElectionTerm(5), observed); !errors.Is(err, ErrBindingModeChanged) {
+			t.Fatalf("delayed election error = %v; want ErrBindingModeChanged", err)
+		}
+		if store.fence.Token != standalone.Token || store.fenceTerm != "" {
+			t.Fatalf("delayed election changed fence: %+v term %q", store.fence, store.fenceTerm)
+		}
+	})
+
+	t.Run("election installs before pending standalone", func(t *testing.T) {
+		store := NewInMemoryBindingStore(10 * time.Second)
+		observed := store.observedModeEpoch()
+		election, err := store.NextEpoch(formatElectionTerm(5))
+		if err != nil || election.Epoch != 1 {
+			t.Fatalf("election token = (%+v, %v); want epoch 1", election, err)
+		}
+		if _, err := store.nextEpochObserved("", observed); !errors.Is(err, ErrBindingModeChanged) {
+			t.Fatalf("delayed standalone error = %v; want ErrBindingModeChanged", err)
+		}
+		if store.fence.Token != election.Token || store.fenceTerm != formatElectionTerm(5) {
+			t.Fatalf("delayed standalone changed fence: %+v term %q", store.fence, store.fenceTerm)
+		}
+	})
+}
+
 func TestBindingStoreElectionAllocationRejectsStandaloneTransition(t *testing.T) {
 	store := NewInMemoryBindingStore(10 * time.Second)
 	nodeA := Node{ID: "node-a", Endpoint: "http://node-a"}

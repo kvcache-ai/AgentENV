@@ -478,7 +478,7 @@ if term ~= "" then
   caller_mode = "election"
 end
 local next_mode_epoch = state.mode_epoch
-if state.mode ~= "" and state.mode ~= caller_mode then
+if state.mode ~= caller_mode then
   next_mode_epoch = state.mode_epoch + 1
 end
 local function max_term(a, b)

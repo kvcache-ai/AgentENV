@@ -389,8 +389,8 @@ func TestRedisBindingStoreFenceLossKeepsElectionTermHighWater(t *testing.T) {
 		}
 	}
 	state := readRedisEpochStateForTest(t, storeB)
-	if state.MaxTerm != term12 || state.Mode != "election" || state.ModeEpoch != 0 {
-		t.Fatalf("epoch state = %+v; want max term %s election epoch 0", state, term12)
+	if state.MaxTerm != term12 || state.Mode != "election" || state.ModeEpoch != 1 {
+		t.Fatalf("epoch state = %+v; want max term %s election epoch 1", state, term12)
 	}
 
 	// A strictly newer term can install over the recovered state.
@@ -423,6 +423,48 @@ func TestRedisBindingStoreFenceLossKeepsElectionTermHighWater(t *testing.T) {
 	}
 }
 
+func TestRedisBindingStoreFreshInitializeRejectsOppositePendingMode(t *testing.T) {
+	t.Run("standalone installs before pending election", func(t *testing.T) {
+		store := newRedisBindingStoreForTest(t, 5*time.Second)
+		ctx, cancel := store.context()
+		defer cancel()
+		observed, err := store.readModeEpoch(ctx)
+		if err != nil || observed != 0 {
+			t.Fatalf("fresh observed mode epoch = (%d, %v); want 0", observed, err)
+		}
+		standalone, err := store.NextEpoch("")
+		if err != nil || standalone.Epoch != 1 {
+			t.Fatalf("standalone token = (%+v, %v); want epoch 1", standalone, err)
+		}
+		if _, err := store.nextEpochObserved(ctx, formatElectionTerm(5), observed); !errors.Is(err, ErrBindingModeChanged) {
+			t.Fatalf("delayed election error = %v; want ErrBindingModeChanged", err)
+		}
+		if fence := readRedisFenceForTest(t, store); fence.Token != standalone.Token || fence.Term != "" {
+			t.Fatalf("delayed election changed fence: %+v", fence)
+		}
+	})
+
+	t.Run("election installs before pending standalone", func(t *testing.T) {
+		store := newRedisBindingStoreForTest(t, 5*time.Second)
+		ctx, cancel := store.context()
+		defer cancel()
+		observed, err := store.readModeEpoch(ctx)
+		if err != nil || observed != 0 {
+			t.Fatalf("fresh observed mode epoch = (%d, %v); want 0", observed, err)
+		}
+		election, err := store.NextEpoch(formatElectionTerm(5))
+		if err != nil || election.Epoch != 1 {
+			t.Fatalf("election token = (%+v, %v); want epoch 1", election, err)
+		}
+		if _, err := store.nextEpochObserved(ctx, "", observed); !errors.Is(err, ErrBindingModeChanged) {
+			t.Fatalf("delayed standalone error = %v; want ErrBindingModeChanged", err)
+		}
+		if fence := readRedisFenceForTest(t, store); fence.Token != election.Token || fence.Term != formatElectionTerm(5) {
+			t.Fatalf("delayed standalone changed fence: %+v", fence)
+		}
+	})
+}
+
 func TestRedisBindingStoreElectionAllocationRejectsStandaloneTransition(t *testing.T) {
 	storeA := newRedisBindingStoreForTest(t, 5*time.Second)
 	storeB := connectRedisBindingStoreForTest(t, storeA, 5*time.Second)
@@ -442,8 +484,8 @@ func TestRedisBindingStoreElectionAllocationRejectsStandaloneTransition(t *testi
 	ctx, cancel := storeA.context()
 	defer cancel()
 	observedModeEpoch, err := storeA.readModeEpoch(ctx)
-	if err != nil || observedModeEpoch != 0 {
-		t.Fatalf("observed mode epoch = (%d, %v); want 0", observedModeEpoch, err)
+	if err != nil || observedModeEpoch != 1 {
+		t.Fatalf("observed mode epoch = (%d, %v); want 1", observedModeEpoch, err)
 	}
 	standalone, err := storeB.NextEpoch("")
 	if err != nil || standalone.Epoch != 2 || standalone.Term != term10 {
@@ -490,10 +532,11 @@ func TestRedisBindingStoreDelayedInstallerDoesNotAdvanceFence(t *testing.T) {
 	}
 
 	// A resumes its install step with a recovered candidate epoch. The fence
-	// already belongs to a newer term, so A's install must not advance it.
+	// already belongs to a newer term and a new mode epoch, so A's install
+	// must not advance it.
 	res, err = storeA.runAllocateEpoch(context.Background(), formatElectionTerm(4), 1, "delayed-token", "", 0)
-	if err != nil || res.Status != "stale_term" {
-		t.Fatalf("resumed install = (%+v, %v); want stale_term", res, err)
+	if err != nil || res.Status != "mode_changed" {
+		t.Fatalf("resumed install = (%+v, %v); want mode_changed", res, err)
 	}
 	fence := readRedisFenceForTest(t, storeA)
 	if fence.Epoch != 1 || fence.Token != tokenB.Token || fence.Term != formatElectionTerm(5) {

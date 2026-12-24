@@ -155,7 +155,7 @@ func (s *InMemoryBindingStore) nextEpochObserved(term string, expectedModeEpoch 
 	if err != nil {
 		return FenceToken{}, err
 	}
-	if s.mode != "" && s.mode != callerMode {
+	if s.mode != callerMode {
 		s.modeEpoch++
 	}
 	s.mode = callerMode
