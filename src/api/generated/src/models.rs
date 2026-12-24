@@ -3770,7 +3770,7 @@ impl std::convert::TryFrom<HeaderValue> for header::IntoHeaderValue<MemoryMb> {
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, validator::Validate)]
 #[cfg_attr(feature = "conversion", derive(frunk::LabelledGeneric))]
 pub struct NewColdSandbox {
-    /// VMM that runs the sandbox. Defaults to firecracker. qemu requires a Linux x86_64 KVM node and boots the image cold; QEMU sandboxes can be paused and resumed but not snapshotted or forked, and do not support volumeMounts.
+    /// VMM that runs the sandbox. Defaults to firecracker.
     /// Note: inline enums are not fully supported by openapi-generator
     #[serde(rename = "backend")]
     #[validate(custom(function = "check_xss_string"))]

@@ -154,9 +154,14 @@ impl SnapshotSource {
 
 /// Default VMM backend name for snapshots.
 pub const FIRECRACKER_BACKEND: &str = "firecracker";
+pub const QEMU_BACKEND: &str = "qemu";
 
 fn default_backend() -> String {
     FIRECRACKER_BACKEND.to_string()
+}
+
+fn guest_os_is_default(guest_os: &crate::sandbox::GuestOs) -> bool {
+    *guest_os == crate::sandbox::GuestOs::default()
 }
 
 /// Published artifact inventory. Captured settings belong to SnapshotConfig.
@@ -179,6 +184,10 @@ pub struct SnapshotManifest {
     pub disk_publications: Vec<PersistedDiskImagePublication>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub memory_startup: Option<MemoryStartupPackInfo>,
+    #[serde(default, skip_serializing_if = "guest_os_is_default")]
+    pub guest_os: crate::sandbox::GuestOs,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub boot_args: Option<String>,
 }
 
 impl Default for SnapshotManifest {
@@ -194,6 +203,8 @@ impl Default for SnapshotManifest {
             memory_layers: Vec::new(),
             disk_publications: Vec::new(),
             memory_startup: None,
+            guest_os: crate::sandbox::GuestOs::Linux,
+            boot_args: None,
         }
     }
 }
@@ -545,6 +556,38 @@ mod tests {
         let restored: StartupCommand =
             serde_json::from_value(serde_json::to_value(&startup).unwrap()).unwrap();
         assert_eq!(restored.shell_command(), ("/bin/sh", "-c"));
+    }
+
+    #[test]
+    fn guest_os_and_boot_args_are_optional_and_round_trip() {
+        let legacy: SnapshotManifest = serde_json::from_value(serde_json::json!({
+            "rootfs_layers": [],
+            "attached_drives": [],
+            "memory_layers": []
+        }))
+        .expect("parse legacy manifest");
+        assert_eq!(legacy.backend, FIRECRACKER_BACKEND);
+        assert_eq!(legacy.guest_os, crate::sandbox::GuestOs::Linux);
+        assert!(legacy.boot_args.is_none());
+        let legacy_value = serde_json::to_value(&legacy).expect("serialize legacy manifest");
+        assert!(legacy_value.get("guest_os").is_none());
+        assert!(legacy_value.get("boot_args").is_none());
+
+        let manifest = SnapshotManifest {
+            backend: QEMU_BACKEND.to_string(),
+            boot_args: Some("console=ttyS0".to_string()),
+            guest_os: crate::sandbox::GuestOs::Windows,
+            ..Default::default()
+        };
+        let value = serde_json::to_value(&manifest).expect("serialize qemu manifest");
+        assert_eq!(value["backend"], "qemu");
+        assert_eq!(value["boot_args"], "console=ttyS0");
+        assert_eq!(value["guest_os"], "windows");
+        let restored: SnapshotManifest =
+            serde_json::from_value(value).expect("parse qemu manifest");
+        assert_eq!(restored.backend, QEMU_BACKEND);
+        assert_eq!(restored.guest_os, manifest.guest_os);
+        assert_eq!(restored.boot_args, manifest.boot_args);
     }
 
     #[test]

@@ -548,6 +548,8 @@ where
                 };
 
                 let transitional_metadata = SandboxMetadata {
+                    backend: crate::sandbox::SandboxBackendKind::of_snapshot(record),
+                    guest_os: record.manifest.runtime_manifest().guest_os,
                     id: sandbox_id,
                     team_id,
                     template_builder,
@@ -732,8 +734,6 @@ where
         new_timeout: NewTimeout,
     ) -> Result<Vec<SandboxForkOutcome>> {
         self.ensure_accepting_lifecycle_operations()?;
-        self.ensure_backend_supports(source_sandbox_id, "fork")
-            .await?;
         info!("forking sandboxes");
 
         let source_handle = {
@@ -834,6 +834,12 @@ where
                             &[SandboxState::Forking],
                         )
                         .await;
+                }
+                if matches!(&err, crate::sandbox::SandboxCaptureError::Unsupported(_)) {
+                    return Err(OrchestratorError::UnsupportedBackendOperation {
+                        backend: source_metadata.backend,
+                        operation: "fork",
+                    });
                 }
                 return Err(OrchestratorError::SandboxOperationFailed {
                     sandbox_id: source_sandbox_id,
@@ -956,26 +962,6 @@ where
                 "failed fork {sandbox_id} teardown failed: {error:#}"
             ))
         });
-    }
-
-    /// TODO (qemu): remove this once QEMU supports fork and snapshot.
-    async fn ensure_backend_supports(
-        &self,
-        sandbox_id: SandboxId,
-        operation: &'static str,
-    ) -> Result<()> {
-        let backend = self
-            .store
-            .get(&sandbox_id)
-            .await?
-            .ok_or(OrchestratorError::SandboxNotFound(sandbox_id))?
-            .backend;
-        match backend {
-            SandboxBackendKind::Firecracker => Ok(()),
-            SandboxBackendKind::Qemu => {
-                Err(OrchestratorError::UnsupportedBackendOperation { backend, operation })
-            }
-        }
     }
 
     /// Retrieves the metadata for a sandbox by its ID.
@@ -2145,7 +2131,6 @@ where
         placement: crate::snapshot::SnapshotPlacement,
     ) -> Result<SnapshotCaptureResult> {
         info!("capturing sandbox snapshot");
-        self.ensure_backend_supports(sandbox_id, "snapshot").await?;
         let handle = self.begin_snapshot_operation(sandbox_id).await?;
         let result = {
             let mut sandbox = handle.lock().await;

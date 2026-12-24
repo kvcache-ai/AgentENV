@@ -221,6 +221,8 @@ impl RepositoryRuntimeResolver {
             volume_drive_slots: committed.volume_drive_slots,
             physical_extra_drive_count: committed.physical_extra_drive_count,
             memory_startup_pack: self.startup_pack(id, committed).await,
+            guest_os: committed.guest_os,
+            boot_args: committed.boot_args.clone(),
         };
         runtime_manifest
             .validate_attached_drives()

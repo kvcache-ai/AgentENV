@@ -1,13 +1,7 @@
-//! Startup pack recording orchestration.
-//!
-//! After a snapshot is captured (and the source sandbox is running again),
-//! boot one throwaway VM from the captured snapshot with a dedicated memory
-//! device so the daemon-side recorder sees every first-touch read while all
-//! memory layers are still node-local. The recorder emits a first-touch trace
-//! file; the publisher expands it into the v4 startup manifest (exact-order
-//! prefix plus merged ranges) and uploads just that list. The whole flow is
-//! best-effort: any failure returns `None` and the publish continues without
-//! a manifest.
+//! Shared helpers for recording the first memory reads during snapshot restore.
+//! Each backend boots and stops its own temporary VM. The publisher converts
+//! the resulting trace into a startup manifest, or proceeds without one if
+//! recording fails.
 
 use anyhow::{Context, Result};
 use std::path::{Path, PathBuf};
@@ -15,111 +9,58 @@ use std::time::Duration;
 use tracing::{debug, info, warn};
 use uvm_ublk_daemon::protocol::PackRecordingState;
 
-use super::{FirecrackerSandbox, FirecrackerSnapshotConfig};
 use crate::cfg::ConfigManager;
 use crate::sandbox::ublk::UblkDeviceManager;
 use crate::snapshot::MEMORY_STARTUP_TRACE_ARTIFACT;
 
 /// Recording is opt-in for every repository backend. The publisher selects
 /// the durable manifest destination appropriate to its backend.
-fn recording_enabled_for(config: &crate::cfg::SnapshotConfig) -> bool {
+pub(crate) fn recording_enabled_for(config: &crate::cfg::SnapshotConfig) -> bool {
     config.memory_startup_pack.enabled
 }
 
-fn recording_enabled() -> bool {
-    recording_enabled_for(&ConfigManager::global_config().snapshot)
-}
-
-/// Record the first-touch trace for a just-captured snapshot.
-///
-/// Returns the trace path (`{snapshot_dir}/memory-startup.trace`) on success,
-/// `None` on any failure or timeout. Cleanup (abort, VM stop, partial files)
-/// always completes and is never bounded by the recording budget.
-pub(crate) async fn record_startup_pack(
-    mut config: FirecrackerSnapshotConfig,
-    snapshot_dir: PathBuf,
-) -> Option<PathBuf> {
-    if !recording_enabled() {
+/// Prepare a private memory image config before the backend boots its recording VM.
+pub(super) async fn prepare_recording(src: &Path, snapshot_dir: &Path) -> Option<PathBuf> {
+    if !recording_enabled_for(&ConfigManager::global_config().snapshot) {
         return None;
     }
     info!(dir = %snapshot_dir.display(), "startup pack recording started");
-    let budget_secs = ConfigManager::global_config()
-        .snapshot
-        .memory_startup_pack
-        .record_budget_secs;
-    let trace_path = snapshot_dir.join(MEMORY_STARTUP_TRACE_ARTIFACT);
-
-    let recording_config = match derive_recording_mem_config(
-        &config.mem_overlaybd_config.image_config_path,
-        &snapshot_dir,
-    )
-    .await
-    {
-        Ok(path) => path,
+    match derive_recording_mem_config(src, snapshot_dir).await {
+        Ok(path) => Some(path),
         Err(error) => {
             warn!(%error, "startup pack: derive recording mem config failed");
-            return None;
+            None
         }
-    };
-    config.mem_overlaybd_config.image_config_path = recording_config.clone();
-    config.pack_recording = true;
+    }
+}
 
-    let outcome = boot_and_wait(config, &trace_path, budget_secs).await;
-
-    if outcome.is_none() {
-        cleanup_pack_files(&trace_path, &recording_config).await;
+/// Called after the backend has stopped the VM, including on startup failure.
+pub(super) async fn finish_recording(
+    snapshot_dir: &Path,
+    recording_config: &Path,
+    succeeded: bool,
+) -> Option<PathBuf> {
+    let trace_path = snapshot_dir.join(MEMORY_STARTUP_TRACE_ARTIFACT);
+    if !succeeded {
+        cleanup_pack_files(&trace_path, recording_config).await;
         return None;
     }
-    // Success: the derived recording config is no longer needed (the trace
-    // stays next to the snapshot artifacts for the publisher).
-    if let Err(error) = tokio::fs::remove_file(&recording_config).await {
+    if let Err(error) = tokio::fs::remove_file(recording_config).await {
         debug!(%error, "startup pack: remove derived recording config failed");
     }
     info!(path = %trace_path.display(), "startup trace recorded");
     Some(trace_path)
 }
 
-/// Boot the recording VM, wait (bounded) for the daemon-side window, then
-/// clean up (unbounded). The VM handle and device id live outside the
-/// timeout scope so the cleanup path always runs to completion.
-async fn boot_and_wait(
-    config: FirecrackerSnapshotConfig,
-    trace_path: &Path,
-    budget_secs: u64,
-) -> Option<PathBuf> {
+/// Only the daemon status wait is bounded by the recording budget. The caller
+/// owns the VM and stops it after this returns, even on timeout or shutdown.
+pub(super) async fn wait_for_recording(dev_id: u32) -> bool {
+    let budget_secs = ConfigManager::global_config()
+        .snapshot
+        .memory_startup_pack
+        .record_budget_secs;
     let phase_t0 = std::time::Instant::now();
-    let mut recording_vm = match FirecrackerSandbox::from_snapshot_config(
-        &config,
-        crate::types::SandboxId::new(),
-        None,
-    ) {
-        Ok(vm) => vm,
-        Err(error) => {
-            warn!(%error, "startup pack: build recording VM failed");
-            return None;
-        }
-    };
-    if let Err(error) = recording_vm.start_nowait().await {
-        warn!(%error, "startup pack: recording VM start failed");
-        // Best-effort teardown of whatever start_nowait managed to create.
-        if let Err(stop_error) = recording_vm.stop_and_wait().await {
-            warn!(%stop_error, "startup pack: recording VM stop after start failure failed");
-        }
-        return None;
-    }
-    let Some(dev_id) = recording_vm.dedicated_mem_device_id() else {
-        warn!("startup pack: recording VM has no dedicated memory device");
-        if let Err(stop_error) = recording_vm.stop_and_wait().await {
-            warn!(%stop_error, "startup pack: recording VM stop failed");
-        }
-        return None;
-    };
-
-    info!(
-        elapsed_ms = phase_t0.elapsed().as_millis() as u64,
-        "startup pack: recording VM started; status wait begins"
-    );
-    // Only this wait is bounded by the budget.
+    info!("startup pack: recording VM started; status wait begins");
     let wait = async {
         loop {
             match UblkDeviceManager::global()
@@ -158,10 +99,7 @@ async fn boot_and_wait(
         "startup pack: status wait ended"
     );
 
-    // Cleanup is never truncated by the budget on the normal paths — except
-    // the daemon abort RPC, which is always time-boxed: it is best-effort
-    // (stopping the VM deletes the device and makes the daemon abort the
-    // recording anyway), and a dying daemon must never hang this task.
+    // Bound the abort RPC so an unresponsive daemon cannot prevent VM teardown.
     let succeeded = matches!(outcome, WaitOutcome::Done(Some(_)));
     if !succeeded {
         let abort = async {
@@ -174,26 +112,17 @@ async fn boot_and_wait(
         };
         let _ = tokio::time::timeout(Duration::from_secs(3), abort).await;
     }
-    if let Err(error) = recording_vm.stop_and_wait().await {
-        warn!(%error, "startup pack: recording VM stop failed");
-    }
-    info!(
-        elapsed_ms = phase_t0.elapsed().as_millis() as u64,
-        "startup pack: recording VM stopped"
-    );
-
     match outcome {
         WaitOutcome::Done(Some((pages, bytes))) => {
             debug!(pages, bytes, "startup pack recording finished");
-
-            Some(trace_path.to_path_buf())
+            true
         }
-        WaitOutcome::Done(None) => None,
+        WaitOutcome::Done(None) => false,
         WaitOutcome::Timeout => {
             warn!(budget_secs, "startup pack: recording budget exceeded");
-            None
+            false
         }
-        WaitOutcome::Shutdown => None,
+        WaitOutcome::Shutdown => false,
     }
 }
 
@@ -240,6 +169,29 @@ async fn derive_recording_mem_config(src: &Path, snapshot_dir: &Path) -> Result<
 mod tests {
     use super::*;
     use crate::cfg::SnapshotRepositoryBackendKind;
+
+    #[tokio::test]
+    async fn finish_recording_keeps_only_successful_traces() -> Result<()> {
+        let tmp = tempfile::TempDir::new()?;
+        let config = tmp.path().join("mem_image.pack-rec.json");
+        let trace = tmp.path().join(MEMORY_STARTUP_TRACE_ARTIFACT);
+        let partial = tmp
+            .path()
+            .join(format!("{MEMORY_STARTUP_TRACE_ARTIFACT}.tmp"));
+        for success in [true, false] {
+            tokio::fs::write(&config, b"{}").await?;
+            tokio::fs::write(&trace, b"trace").await?;
+            if !success {
+                tokio::fs::write(&partial, b"partial").await?;
+            }
+            let result = finish_recording(tmp.path(), &config, success).await;
+            assert_eq!(result.as_ref(), success.then_some(&trace));
+            assert_eq!(trace.exists(), success);
+            assert!(!config.exists());
+            assert!(!partial.exists());
+        }
+        Ok(())
+    }
 
     #[tokio::test]
     async fn recording_mem_config_disables_background_download() -> Result<()> {

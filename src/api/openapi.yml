@@ -840,10 +840,7 @@ components:
           type: string
           enum: [firecracker, qemu]
           description: >
-            VMM that runs the sandbox. Defaults to firecracker. qemu requires a
-            Linux x86_64 KVM node and boots the image cold; QEMU sandboxes
-            can be paused and resumed but not snapshotted or forked, and do
-            not support volumeMounts.
+            VMM that runs the sandbox. Defaults to firecracker.
         image:
           type: string
           description: >

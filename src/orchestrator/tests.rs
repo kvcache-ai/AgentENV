@@ -7167,7 +7167,7 @@ fn qemu_create_request(
 }
 
 #[tokio::test]
-async fn qemu_sandbox_pauses_but_rejects_snapshot_and_fork() -> Result<()> {
+async fn qemu_sandbox_pauses_and_supports_snapshot_and_fork() -> Result<()> {
     setup();
     let persister = RecordingPersister::default();
     let orchestrator = make_orchestrator_without_background_with_factory_and_persister(
@@ -7188,31 +7188,23 @@ async fn qemu_sandbox_pauses_but_rejects_snapshot_and_fork() -> Result<()> {
         created.runtime_versions.vmm_version,
         config.resolved_qemu_version()
     );
-    let unsupported = |result: Result<_>, operation: &str| match result {
-        Err(OrchestratorError::UnsupportedBackendOperation {
-            operation: actual, ..
-        }) => assert_eq!(actual, operation),
-        Err(error) => panic!("{operation}: unexpected error {error}"),
-        Ok(_) => panic!("{operation} should be rejected"),
-    };
-    unsupported(
-        orchestrator
-            .capture_snapshot(
-                created.id,
-                crate::snapshot::SnapshotId::generate(),
-                crate::snapshot::SnapshotPlacement::Distributed,
-            )
-            .await
-            .map(|_| ()),
-        "snapshot",
-    );
-    unsupported(
-        orchestrator
-            .fork_sandbox(created.id, 1, NewTimeout::UseExisting)
-            .await
-            .map(|_| ()),
-        "fork",
-    );
+    orchestrator
+        .capture_snapshot(
+            created.id,
+            crate::snapshot::SnapshotId::generate(),
+            crate::snapshot::SnapshotPlacement::Distributed,
+        )
+        .await?;
+    let outcomes = orchestrator
+        .fork_sandbox(created.id, 1, NewTimeout::UseExisting)
+        .await?;
+    assert_eq!(outcomes.len(), 1);
+    let child = outcomes.into_iter().next().expect("one fork result")?;
+    assert_ne!(child.id, created.id);
+    assert_eq!(child.backend, crate::sandbox::SandboxBackendKind::Qemu);
+    assert_eq!(child.state, SandboxState::Running);
+    assert_proxy_ready(&orchestrator, &child.id).await?;
+    orchestrator.delete_sandbox(child.id).await?;
     assert_proxy_ready(&orchestrator, &created.id).await?;
 
     orchestrator.pause_sandbox(created.id).await?;

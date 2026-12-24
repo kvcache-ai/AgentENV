@@ -19,8 +19,7 @@ use crate::types::SandboxId;
 /// states predate it and carry none.
 pub(crate) const PAUSED_STATE_BACKEND_KEY: &str = "backend";
 
-/// Builds Firecracker sandboxes, and QEMU sandboxes for cold starts that
-/// request them and for their paused states. Snapshots are Firecracker's.
+/// Dispatch cold starts, snapshot launches, and paused states to their VMM.
 #[derive(Default)]
 pub struct SandboxFactory {
     firecracker: FirecrackerSandboxFactory,
@@ -64,7 +63,8 @@ impl SandboxBackendFactory for SandboxFactory {
         launch_config: SandboxLaunchConfig,
         storage_root: &Path,
     ) -> Result<Box<dyn SandboxBackend>> {
-        self.firecracker
+        let backend = SandboxBackendKind::of_snapshot(snapshot);
+        self.backend(backend)
             .build_from_snapshot(snapshot, launch_config, storage_root)
     }
 
@@ -133,7 +133,7 @@ fn is_allowed_extra_boot_arg(arg: &str, allowed_prefixes: &[String]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::sandbox::{RuntimeArtifactSet, SandboxCaptureError};
+    use crate::sandbox::RuntimeArtifactSet;
 
     #[derive(Debug)]
     struct UnknownPausedState;
@@ -152,7 +152,7 @@ mod tests {
     async fn builds_dispatch_on_the_requested_backend() {
         let root = tempfile::tempdir().unwrap();
         let factory = SandboxFactory::new();
-        let mut qemu = factory
+        factory
             .build(
                 FreshSandboxBuildSpec {
                     backend: SandboxBackendKind::Qemu,
@@ -168,14 +168,32 @@ mod tests {
                 root.path(),
             )
             .unwrap();
-        assert!(matches!(
-            qemu.snapshot(
-                crate::snapshot::SnapshotId::generate(),
-                crate::snapshot::SnapshotPlacement::Local
+        // The QEMU factory rejects a Firecracker snapshot.
+        let mut snapshot = SnapshotHandle::mock_record();
+        let error = factory
+            .qemu
+            .build_from_snapshot(
+                &snapshot,
+                SandboxLaunchConfig::new(SandboxId::new(), snapshot.id.to_string()),
+                root.path(),
             )
-            .await,
-            Err(SandboxCaptureError::Unsupported("snapshot"))
-        ));
+            .err()
+            .unwrap();
+        assert!(error.to_string().contains("firecracker backend"), "{error}");
+
+        // A QEMU snapshot must also reach that factory through the dispatcher.
+        let (_, _, mut manifest) =
+            crate::snapshot::mock::write_mock_built_artifacts(root.path()).unwrap();
+        manifest.backend = crate::snapshot::QEMU_BACKEND.into();
+        manifest.memory.virtual_size = 1 << 30;
+        snapshot.manifest = Arc::new(SnapshotHandle::new(snapshot.id.clone(), manifest, ()));
+        factory
+            .build_from_snapshot(
+                &snapshot,
+                SandboxLaunchConfig::new(SandboxId::new(), snapshot.id.to_string()),
+                root.path(),
+            )
+            .unwrap();
 
         // States that are not QEMU's are Firecracker's.
         let error = factory
