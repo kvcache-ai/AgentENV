@@ -13,9 +13,10 @@ use std::sync::Arc;
 use anyhow::{bail, Context, Result};
 use async_trait::async_trait;
 use nix::unistd::Pid;
+use overlaybd::config::OverlaybdCompactOutput;
 use serde_json::Value;
 use tempfile::TempDir;
-use tracing::debug;
+use tracing::{debug, info, warn};
 use uvm_ublk_daemon::CreateOverlaybdRuntimeDeviceRequest;
 
 use super::args::{self, Disk};
@@ -38,16 +39,28 @@ use crate::sandbox::extra_drive::{
     build_drives_boot_arg, prepare_extra_drives, ExtraDrivePrepareMode,
 };
 use crate::sandbox::factory::PAUSED_STATE_BACKEND_KEY;
-use crate::sandbox::memory_snapshot::{save_paused_memory, DirtyMemoryRanges};
+use crate::sandbox::memory_snapshot::{
+    capture_memory_snapshot, save_paused_memory, DirtyMemoryRanges, MemoryCaptureMode,
+};
 use crate::sandbox::network::{NetworkManager, SandboxNetworkPolicy, SlotLease};
-use crate::sandbox::overlaybd_snapshot::canonicalized_runtime_owned_roots;
+use crate::sandbox::overlaybd_snapshot::{
+    canonicalized_runtime_owned_roots, capture_disk_snapshot,
+};
 use crate::sandbox::process::Executor;
 use crate::sandbox::resources::SandboxResources;
-use crate::sandbox::ublk::{SharedReadOnlyDevice, UblkCreateSpec, UblkDeviceManager};
+use crate::sandbox::startup_pack::{finish_recording, prepare_recording, wait_for_recording};
+use crate::sandbox::ublk::{
+    PackRecordingWindow, SharedReadOnlyDevice, UblkCreateSpec, UblkDeviceManager,
+};
 use crate::sandbox::{
     EnvdAccessToken, EnvdApi, GuestMetadata, OverlaybdConfig, SandboxBackendKind,
+    SandboxLaunchConfig,
 };
-use crate::snapshot::{SnapshotHandle, SnapshotId, SnapshotPlacement};
+use crate::snapshot::{
+    create_snapshot_dir, finish_snapshot, SnapshotAttachedDriveArtifacts, SnapshotHandle,
+    SnapshotId, SnapshotPlacement, SnapshotRecord, SnapshotRuntimeManifest, StartupRecording,
+    MEMORY_STARTUP_TRACE_ARTIFACT, QEMU_BACKEND,
+};
 use crate::types::{GuestOs, RuntimeArtifactSet, SandboxId};
 use storage_util::{abort_on_drop, fatal_exit};
 
@@ -88,6 +101,8 @@ pub struct QemuSandbox {
     current_custom_extension_params: Option<CustomExtensionParams>,
     envd_instance: Option<EnvdInstance>,
     paused_state_consumed: bool,
+    /// The paused upper must be sealed once before this runtime exports a snapshot.
+    memory_upper_needs_sealing: bool,
     memory_layers: LayerChain,
     current_rootfs_virtual_size: Option<u64>,
 }
@@ -153,7 +168,7 @@ impl QemuSandbox {
             kernel_image = %config.kernel_image.display(),
             "creating fresh QEMU sandbox"
         );
-        Self::build(id, LaunchMode::Fresh(config), storage_root)
+        Self::build(id, LaunchMode::Fresh(config), Some(storage_root))
     }
 
     /// Create a sandbox handle that resumes `state` in place. Like `new`,
@@ -171,10 +186,48 @@ impl QemuSandbox {
             mem_image_config_path = %snapshot.mem_overlaybd_config.image_config_path.display(),
             "creating QEMU sandbox from paused state"
         );
-        Self::build(id, LaunchMode::Paused(snapshot), storage_root)
+        Self::build(id, LaunchMode::Paused(snapshot), Some(storage_root))
     }
 
-    fn build(id: SandboxId, launch: LaunchMode, storage_root: &Path) -> Result<Self> {
+    /// Create a sandbox handle that boots from a resolved runnable committed
+    /// snapshot. Call `start` to boot it.
+    pub(super) fn from_snapshot(
+        snapshot: &SnapshotRecord<Arc<SnapshotHandle>>,
+        launch_config: &SandboxLaunchConfig,
+        storage_root: &Path,
+    ) -> Result<Self> {
+        let config = QemuSnapshotConfig::for_launch(snapshot, launch_config)?;
+        config.validate_persisted()?;
+        let mut sandbox = Self::build(
+            launch_config.sandbox_id,
+            LaunchMode::Snapshot(config),
+            Some(storage_root),
+        )?;
+        sandbox.resources.source_snapshot = Some(snapshot.manifest.clone());
+        Ok(sandbox)
+    }
+
+    /// Create a sandbox handle from a snapshot config, such as a fork child
+    /// or a startup-pack recording VM.
+    fn from_snapshot_config(
+        mut snapshot: QemuSnapshotConfig,
+        id: SandboxId,
+        envd_access_token: Option<EnvdAccessToken>,
+        storage_root: Option<&Path>,
+    ) -> Result<Self> {
+        snapshot.common.set_runtime_identity(id, envd_access_token);
+        snapshot
+            .validate_persisted()
+            .context("validate QEMU snapshot artifacts")?;
+        debug!(
+            vm_state_path = %snapshot.vm_state_path.display(),
+            mem_image_config_path = %snapshot.mem_overlaybd_config.image_config_path.display(),
+            "creating QEMU sandbox from snapshot config"
+        );
+        Self::build(id, LaunchMode::Snapshot(snapshot), storage_root)
+    }
+
+    fn build(id: SandboxId, launch: LaunchMode, storage_root: Option<&Path>) -> Result<Self> {
         let config = launch.runtime_config()?;
         let work_dir = Arc::new(create_sandbox_work_dir(
             config.common.work_base_dir.as_deref(),
@@ -185,6 +238,9 @@ impl QemuSandbox {
             _ => work_dir.path().join("logs"),
         };
         debug!(work_dir = %work_dir.path().display(), "sandbox work directory prepared");
+        let storage_root = storage_root
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| work_dir.path().to_path_buf());
         Ok(Self {
             id,
             instance: QemuInstance::new(work_dir.path(), &log_dir, config.persist_logs),
@@ -193,16 +249,19 @@ impl QemuSandbox {
             current_custom_extension_params: config.common.custom_extension_params.clone(),
             current_rootfs_virtual_size: match launch {
                 LaunchMode::Fresh(_) => None,
-                LaunchMode::Paused(_) => config.common.rootfs_virtual_size,
+                LaunchMode::Snapshot(_) | LaunchMode::Paused(_) => {
+                    config.common.rootfs_virtual_size
+                }
             },
             launch,
-            storage_root: storage_root.to_owned(),
+            storage_root,
             work_dir,
             resources: SandboxResources::default(),
             metadata_server: None,
             dhcp_server: None,
             envd_instance: None,
             paused_state_consumed: false,
+            memory_upper_needs_sealing: false,
             memory_layers: LayerChain::default(),
         })
     }
@@ -243,6 +302,7 @@ impl QemuSandbox {
             LaunchMode::Fresh(_) => ExtraDrivePrepareMode::Fresh {
                 allow_shrink: common.rootfs_allow_shrink,
             },
+            LaunchMode::Snapshot(_) => ExtraDrivePrepareMode::Snapshot,
             LaunchMode::Paused(_) => ExtraDrivePrepareMode::Paused,
         };
         let extra_drives = prepare_extra_drives(
@@ -273,8 +333,8 @@ impl QemuSandbox {
         // ── Custom extension hook: start-fresh may contribute boot args ──
         boot_args.extend(self.start_custom_extension(&netns, interaction_ip).await?);
 
-        // ── Memory image of a paused guest ──
-        let memory = self.acquire_shared_mem_device().await?;
+        // ── Memory image of a restored guest ──
+        let memory = self.prepare_memory_device().await?;
 
         let mut disks = vec![
             Disk {
@@ -340,8 +400,8 @@ impl QemuSandbox {
             );
         }
 
-        // ── Memory image of a paused guest ──
-        let memory = self.acquire_shared_mem_device().await?;
+        // ── Memory image of a restored guest ──
+        let memory = self.prepare_memory_device().await?;
 
         let mut args = args::windows_args(
             config.vcpu_count,
@@ -369,6 +429,9 @@ impl QemuSandbox {
         netns: &Path,
         interaction_ip: std::net::Ipv4Addr,
     ) -> Result<Option<String>> {
+        if self.launch.pack_recording() {
+            return Ok(None);
+        }
         let Some(client) = CustomExtensionClient::global() else {
             return Ok(None);
         };
@@ -383,7 +446,7 @@ impl QemuSandbox {
                     .start_fresh(&netns, interaction_ip, params, user_metadata)
                     .await?
             }
-            LaunchMode::Paused(_) => {
+            LaunchMode::Snapshot(_) | LaunchMode::Paused(_) => {
                 guard
                     .start_resume(&netns, interaction_ip, params, user_metadata)
                     .await?;
@@ -433,7 +496,7 @@ impl QemuSandbox {
                 .await;
         }
         let common = self.launch.common();
-        if matches!(self.launch, LaunchMode::Paused(_))
+        if !matches!(self.launch, LaunchMode::Fresh(_))
             && (self.launch.guest_os() == GuestOs::Windows || common.envd_access_token.is_some())
         {
             let slot = self
@@ -482,6 +545,7 @@ impl QemuSandbox {
     /// Stop QEMU and release every host resource. Idempotent.
     pub(crate) async fn stop(&mut self) -> Result<()> {
         debug!("stopping QEMU sandbox");
+        self.resources.cancel_startup_prefetch();
         self.instance.stop(STOP_TIMEOUT).await?;
         if let Some(envd) = self.envd_instance.take() {
             envd.invalidate();
@@ -495,6 +559,243 @@ impl QemuSandbox {
         self.resources.release(STOP_TIMEOUT).await?;
         debug!("QEMU sandbox stopped");
         Ok(())
+    }
+
+    /// Build a QEMU snapshot config from a captured runtime manifest.
+    fn snapshot_config_from_manifest(
+        manifest: &SnapshotRuntimeManifest,
+        mut common: SandboxCommonConfig,
+        vcpu_count: u32,
+    ) -> Result<QemuSnapshotConfig> {
+        common.apply_snapshot_manifest(manifest);
+        Ok(QemuSnapshotConfig::from_manifest(
+            manifest, common, vcpu_count,
+        ))
+    }
+
+    /// Capture a reusable snapshot and leave the VM paused. Recoverable
+    /// failures resume the source VM.
+    async fn capture_snapshot_with_mode(
+        &mut self,
+        snapshot_id: SnapshotId,
+        mode: MemoryCaptureMode,
+    ) -> SandboxCaptureResult<Arc<SnapshotHandle>> {
+        let extra_drives = &self.launch.common().extra_drives;
+        if extra_drives.iter().any(|drive| drive.is_volume()) {
+            return Err(SandboxCaptureError::recoverable(anyhow::anyhow!(
+                "QEMU snapshots do not support persistent volumes yet"
+            )));
+        }
+        if self.launch.guest_os() != GuestOs::Linux && !extra_drives.is_empty() {
+            return Err(SandboxCaptureError::recoverable(anyhow::anyhow!(
+                "QEMU snapshots support attached drives only for Linux guests"
+            )));
+        }
+        let directory = Arc::new(create_snapshot_dir(&snapshot_id).await?);
+        // QEMU may have stopped the guest even if the QMP reply was lost.
+        if let Err(error) = self.instance.pause().await {
+            return Err(self.recover_capture_error(error).await);
+        }
+        self.resources.cancel_startup_prefetch();
+        let capture = async {
+            let mut manifest = self.write_snapshot(directory.path(), mode).await?;
+            let source = self.resources.source_snapshot.clone();
+            let work_dir = Arc::clone(&self.work_dir);
+            let capture_directory = Arc::clone(&directory);
+            let snapshot = tokio::task::spawn_blocking(move || {
+                let _source = (source, work_dir);
+                finish_snapshot(&mut manifest, capture_directory.path())?;
+                Ok::<_, anyhow::Error>(Arc::new(SnapshotHandle::new(
+                    snapshot_id,
+                    manifest,
+                    capture_directory,
+                )))
+            })
+            .await
+            .context("finish snapshot task failed")??;
+            if mode == MemoryCaptureMode::Distributed {
+                let mut common = self.launch.common().clone();
+                common.network_policy = self.current_network_policy.clone();
+                common.custom_extension_params = self.current_custom_extension_params.clone();
+                let config = Self::snapshot_config_from_manifest(
+                    snapshot.runtime_manifest(),
+                    common,
+                    self.launch.vcpu_count(),
+                )?;
+                snapshot.set_startup_recording(StartupRecording::spawn_with_capture_lease(
+                    Self::record_startup_pack(config, directory.path().to_path_buf()),
+                    directory,
+                ));
+            }
+            Ok::<_, anyhow::Error>(snapshot)
+        }
+        .await;
+        match capture {
+            Ok(snapshot) => Ok(snapshot),
+            Err(error) => Err(self.recover_capture_error(error).await),
+        }
+    }
+
+    async fn record_startup_pack(
+        mut config: QemuSnapshotConfig,
+        snapshot_dir: PathBuf,
+    ) -> Option<PathBuf> {
+        let recording_config = prepare_recording(
+            &config.mem_overlaybd_config.image_config_path,
+            &snapshot_dir,
+        )
+        .await?;
+        config.mem_overlaybd_config.image_config_path = recording_config.clone();
+        config.pack_recording = true;
+
+        let succeeded = Self::run_recording_vm(config).await;
+        finish_recording(&snapshot_dir, &recording_config, succeeded).await
+    }
+
+    async fn run_recording_vm(mut config: QemuSnapshotConfig) -> bool {
+        let envd_access_token = config.common.envd_access_token.take();
+        let mut vm =
+            match Self::from_snapshot_config(config, SandboxId::new(), envd_access_token, None) {
+                Ok(vm) => vm,
+                Err(error) => {
+                    warn!(%error, "startup pack: build recording VM failed");
+                    return false;
+                }
+            };
+        let succeeded = if let Err(error) = vm.start_nowait().await {
+            warn!(%error, "startup pack: recording VM start failed");
+            false
+        } else if let Some(device) = &vm.resources.mem_dedicated_device {
+            wait_for_recording(device.dev_id()).await
+        } else {
+            warn!("startup pack: recording VM has no dedicated memory device");
+            false
+        };
+        // Even a failed start can leave a process or dedicated device to reclaim.
+        match vm.stop().await {
+            Ok(()) => info!("startup pack: recording VM stopped"),
+            Err(error) => {
+                warn!(%error, "startup pack: recording VM stop failed");
+                // Wait for remaining devices before finish_recording removes their config.
+                if let Some(cleanup) = vm.spawn_teardown() {
+                    if let Err(error) = cleanup.await {
+                        warn!(%error, "startup pack: recording VM teardown failed");
+                    }
+                }
+            }
+        }
+        succeeded
+    }
+
+    async fn write_snapshot(
+        &mut self,
+        snapshot_dir: &Path,
+        mode: MemoryCaptureMode,
+    ) -> Result<SnapshotRuntimeManifest> {
+        let vm_state_path = snapshot_dir.join(VM_STATE_FILE_NAME);
+        let (pid, dirty) =
+            Self::capture_state_and_dirty_memory(&self.instance, &vm_state_path).await?;
+        let source = self
+            .resources
+            .mem_ublk_device
+            .as_ref()
+            .map(SharedReadOnlyDevice::opened_image_config_path);
+        let config = ConfigManager::global_config();
+        let publish_compression = config.effective_snapshot_publish_compression();
+        let memory_encoding = OverlaybdCompactOutput::from(&publish_compression);
+        let compute_disk_digest = mode == MemoryCaptureMode::Distributed
+            && matches!(memory_encoding, OverlaybdCompactOutput::Raw);
+        // QEMU has no incremental dirty-clear policy, so the kept-prefix
+        // length reported by the memory capture is unused.
+        let (memory, _) = capture_memory_snapshot(
+            pid,
+            &dirty,
+            source,
+            snapshot_dir,
+            &config.memory_snapshot.overlaybd_global_config_path,
+            memory_encoding,
+            &mut self.memory_upper_needs_sealing,
+            mode,
+            canonicalized_runtime_owned_roots(),
+            &mut self.memory_layers,
+            &self.storage_root,
+        )
+        .await?;
+        // Sealing the rootfs upper is the step a pause skips.
+        let rootfs = capture_disk_snapshot(
+            self.resources
+                .rootfs_runtime
+                .as_mut()
+                .context("snapshot rootfs device")?,
+            &snapshot_dir.join("rootfs"),
+            "rootfs",
+            canonicalized_runtime_owned_roots(),
+            compute_disk_digest,
+        )
+        .await
+        .context("snapshot overlaybd runtime state to persistent dir")?;
+        let attached_drives = self
+            .snapshot_extra_drives(snapshot_dir, compute_disk_digest)
+            .await?;
+        let physical_extra_drive_count = self
+            .launch
+            .common()
+            .extra_drives
+            .iter()
+            .filter(|drive| !drive.is_volume() && !drive.uses_reserved_slot())
+            .count();
+        Ok(SnapshotRuntimeManifest {
+            backend: QEMU_BACKEND.to_string(),
+            vm_state_path,
+            memory,
+            rootfs,
+            attached_drives,
+            volume_drive_slots: 0,
+            physical_extra_drive_count,
+            memory_startup_pack: None,
+            guest_os: self.launch.guest_os(),
+            boot_args: self.launch.boot_args().map(str::to_owned),
+        })
+    }
+
+    async fn snapshot_extra_drives(
+        &mut self,
+        snapshot_dir: &Path,
+        compute_digest: bool,
+    ) -> Result<Vec<SnapshotAttachedDriveArtifacts>> {
+        let extra_drives = self.launch.common().extra_drives.clone();
+        anyhow::ensure!(
+            extra_drives.len() == self.resources.extra_drive_runtimes.len(),
+            "extra drive bookkeeping mismatch: {} configured drives but {} prepared devices",
+            extra_drives.len(),
+            self.resources.extra_drive_runtimes.len()
+        );
+        let mut attached_drives = Vec::with_capacity(extra_drives.len());
+        for (drive, runtime) in extra_drives
+            .iter()
+            .zip(self.resources.extra_drive_runtimes.iter_mut())
+        {
+            let output_dir = snapshot_dir.join("drives").join(drive.drive_id());
+            let image = capture_disk_snapshot(
+                runtime,
+                &output_dir,
+                "drive",
+                canonicalized_runtime_owned_roots(),
+                compute_digest,
+            )
+            .await
+            .with_context(|| format!("snapshot extra drive '{}'", drive.drive_id()))?;
+            attached_drives.push(SnapshotAttachedDriveArtifacts {
+                drive_id: drive.drive_id().to_string(),
+                read_only: drive.read_only(),
+                mount_path: drive.mount_path().to_path_buf(),
+                sub_path: drive.sub_path().map(Path::to_path_buf),
+                virtual_size: image.virtual_size,
+                image_config_path: image.image_config_path,
+                layers: image.layers,
+            });
+        }
+        Ok(attached_drives)
     }
 
     /// Run the guest again after a capture failed before changing it.
@@ -526,7 +827,9 @@ impl QemuSandbox {
         }
         let (mem_size_mib, vcpu_count, boot_args) = match &self.launch {
             LaunchMode::Fresh(c) => (c.mem_size_mib, c.vcpu_count, &c.boot_args),
-            LaunchMode::Paused(c) => (c.mem_size_mib()?, c.vcpu_count, &c.boot_args),
+            LaunchMode::Snapshot(c) | LaunchMode::Paused(c) => {
+                (c.mem_size_mib()?, c.vcpu_count, &c.boot_args)
+            }
         };
         let common = self.launch.common();
         let source = common
@@ -628,6 +931,8 @@ impl QemuSandbox {
             vm_state_path,
             mem_overlaybd_config,
             mem_virtual_size,
+            pack_recording: false,
+            memory_startup_pack: None,
         })
     }
 
@@ -680,6 +985,33 @@ impl QemuSandbox {
                     .await
                     .context("create user image overlaybd runtime device")?
             }
+            LaunchMode::Snapshot(_) => {
+                // Once writable storage is opened, a failed launch must
+                // discard the snapshot launch record.
+                self.paused_state_consumed = true;
+                let source_virtual_size = common
+                    .rootfs_virtual_size
+                    .context("snapshot rootfs virtual size is missing")?;
+                let (source, source_root) =
+                    crate::sandbox::ublk::load_runtime_source(&image.image_config_path)?;
+                manager
+                    .create_overlaybd_runtime_device(
+                        CreateOverlaybdRuntimeDeviceRequest {
+                            image: source,
+                            source_root: &source_root,
+                            global_config,
+                            runtime_dir: &self.storage_root.join("overlaybd"),
+                            read_only: image.read_only,
+                            runtime_upper_mode: image.runtime_upper_mode,
+                            requested_virtual_size: Some(source_virtual_size),
+                            known_source_virtual_size: Some(source_virtual_size),
+                            allow_shrink: false,
+                        },
+                        layers,
+                    )
+                    .await
+                    .context("create user image overlaybd runtime device from snapshot")?
+            }
             LaunchMode::Paused(_) => {
                 // Once writable storage is opened, a failed resume must
                 // discard the paused record.
@@ -708,38 +1040,148 @@ impl QemuSandbox {
         .context("symlink user-rootfs to ublk device")
     }
 
-    async fn acquire_shared_mem_device(&mut self) -> Result<Option<(PathBuf, u64)>> {
-        let LaunchMode::Paused(snapshot) = &self.launch else {
-            return Ok(None);
+    /// Acquire the guest RAM device for a resumed or snapshot-launched guest
+    /// (or the dedicated recording device), and start any startup-pack prefetch.
+    async fn prepare_memory_device(&mut self) -> Result<Option<(PathBuf, u64)>> {
+        let snapshot = match &self.launch {
+            LaunchMode::Fresh(_) => return Ok(None),
+            LaunchMode::Snapshot(config) | LaunchMode::Paused(config) => config.clone(),
         };
+        let is_paused = matches!(self.launch, LaunchMode::Paused(_));
+        let device_path = if snapshot.pack_recording {
+            self.create_pack_recording_mem_device(&snapshot).await?
+        } else {
+            self.acquire_shared_mem_device(&snapshot, is_paused).await?
+        };
+        self.memory_upper_needs_sealing = is_paused;
+        Ok(Some((device_path, snapshot.mem_virtual_size)))
+    }
+
+    /// Pack-recording VMs get a dedicated, non-shared memory device: sharing
+    /// one (or the block-device page cache behind it) would hide first-touch
+    /// reads from the recorder.
+    async fn create_pack_recording_mem_device(
+        &mut self,
+        snapshot: &QemuSnapshotConfig,
+    ) -> Result<PathBuf> {
+        let global_config = ConfigManager::global_config();
+        let device = UblkDeviceManager::global()
+            .create_dedicated_mem_device(&UblkCreateSpec {
+                image_config: snapshot.mem_overlaybd_config.image_config_path.clone(),
+                global_config: global_config
+                    .memory_snapshot
+                    .overlaybd_global_config_path
+                    .clone(),
+                read_only_upper: false,
+            })
+            .await
+            .context("create dedicated memory ublk device for pack recording")?;
+        let device_path = device.device_path().to_path_buf();
+        let device_id = device.dev_id();
+        // Store the device BEFORE any fallible step below: `stop()` owns
+        // its deletion, so an arming failure cannot leak the device.
+        self.resources.mem_dedicated_device = Some(device);
+
+        // Arm the first-touch recorder BEFORE the snapshot loads so QEMU's
+        // restore-time reads and the guest's first faults are all recorded.
+        let pack_config = &global_config.snapshot.memory_startup_pack;
+        let output = snapshot
+            .vm_state_path
+            .parent()
+            .map(|dir| dir.join(MEMORY_STARTUP_TRACE_ARTIFACT))
+            .context("pack recording requires a snapshot artifact dir")?;
+        UblkDeviceManager::global()
+            .start_pack_recording(
+                device_id,
+                &output,
+                PackRecordingWindow {
+                    max_pages: u32::try_from(
+                        (pack_config.max_pack_bytes / overlaybd::startup_pack::PACK_PAGE_BYTES)
+                            .min(u64::from(overlaybd::startup_pack::MAX_PACK_PAGES)),
+                    )
+                    .unwrap_or(overlaybd::startup_pack::MAX_PACK_PAGES),
+                    min_window_ms: pack_config.record_min_window_ms,
+                    quiet_ms: pack_config.record_quiet_ms,
+                    max_window_ms: pack_config.record_max_window_ms,
+                },
+            )
+            .await
+            .context("arm startup pack recorder")?;
+        Ok(device_path)
+    }
+
+    /// Create or reuse the shared memory device for this snapshot and start
+    /// any configured startup-pack prefetch.
+    async fn acquire_shared_mem_device(
+        &mut self,
+        snapshot: &QemuSnapshotConfig,
+        read_only_upper: bool,
+    ) -> Result<PathBuf> {
         let mem_overlaybd_config = &snapshot.mem_overlaybd_config;
         let mem_virtual_size = snapshot.mem_virtual_size;
         self.memory_layers = mem_overlaybd_config.resolve_layers().await?;
+        let mem_global_config = ConfigManager::global_config()
+            .memory_snapshot
+            .overlaybd_global_config_path
+            .clone();
+        if let Some(pack) = &snapshot.memory_startup_pack {
+            match &pack.source {
+                crate::snapshot::ResolvedStartupPackSource::OssUrl(_) => {
+                    UblkDeviceManager::global()
+                        .prefetch_startup_pack(
+                            &mem_overlaybd_config.image_config_path,
+                            &mem_global_config,
+                            pack,
+                        )
+                        .await;
+                }
+                crate::snapshot::ResolvedStartupPackSource::LocalPath(_) => {
+                    // Local prefetch needs the actual shared memory device,
+                    // acquired below. Warming lower files is insufficient.
+                }
+            }
+        }
         let device = UblkDeviceManager::global()
             .get_or_create_shared_mem(
                 &UblkCreateSpec {
                     image_config: mem_overlaybd_config.image_config_path.clone(),
-                    global_config: ConfigManager::global_config()
-                        .memory_snapshot
-                        .overlaybd_global_config_path
-                        .clone(),
-                    read_only_upper: true,
+                    global_config: mem_global_config.clone(),
+                    read_only_upper,
                 },
                 mem_virtual_size,
-                None,
+                self.resources.source_snapshot.clone(),
             )
             .await
             .context("create or reuse shared memory ublk device for resume")?;
         let device_path = device.device_path().to_path_buf();
+
+        if let Some(pack) = &snapshot.memory_startup_pack {
+            if matches!(
+                &pack.source,
+                crate::snapshot::ResolvedStartupPackSource::LocalPath(_)
+            ) {
+                self.resources
+                    .stop_startup_prefetch(self.runtime_policy.qmp_timeout)
+                    .await;
+                self.resources.startup_prefetch_task =
+                    Some(crate::sandbox::ublk::submit_local_startup_prefetch(
+                        device.clone(),
+                        mem_global_config.clone(),
+                        pack.clone(),
+                    ));
+            }
+        }
+
         self.resources.mem_ublk_device = Some(device);
-        Ok(Some((device_path, mem_virtual_size)))
+        Ok(device_path)
     }
 
-    /// Load a paused guest's state into QEMU, started stopped, run it, and
+    /// Load a restored guest's state into QEMU, started stopped, run it, and
     /// wait for it to report a running guest.
     async fn restore_vm_state(&mut self) -> Result<()> {
-        let LaunchMode::Paused(snapshot) = &self.launch else {
-            return Ok(());
+        let snapshot = match &self.launch {
+            LaunchMode::Snapshot(snapshot) | LaunchMode::Paused(snapshot) => snapshot,
+            LaunchMode::Fresh(_) => return Ok(()),
         };
         let vm_state_path = snapshot.vm_state_path.clone();
         self.instance.load_state(&vm_state_path).await?;
@@ -779,8 +1221,8 @@ impl QemuSandbox {
     /// wait for its QMP socket.
     async fn spawn_qemu(&mut self, binary: &Path, args: &[String], netns: &Path) -> Result<()> {
         self.instance.spawn(binary, args, netns).await?;
-        if matches!(self.launch, LaunchMode::Paused(_)) {
-            // A resumed guest starts stopped (`-S`) as `prelaunch`; restore
+        if matches!(self.launch, LaunchMode::Paused(_) | LaunchMode::Snapshot(_)) {
+            // A restored guest starts stopped (`-S`) as `prelaunch`; restore
             // its state before waiting for it to run.
             self.instance
                 .wait_for_qmp(
@@ -838,12 +1280,15 @@ impl QemuSandbox {
             && resources.rootfs_runtime.is_none()
             && resources.tools_ublk_device.is_none()
             && resources.mem_ublk_device.is_none()
+            && resources.mem_dedicated_device.is_none()
             && resources.extra_drive_runtimes.is_empty()
             && resources.network_slot.is_none()
+            && resources.startup_prefetch_task.is_none()
             && resources.custom_extension_hook_guard.is_none()
         {
             return None;
         }
+        resources.cancel_startup_prefetch();
         let mut retained = abort_on_drop(
             (
                 child,
@@ -916,6 +1361,7 @@ impl SandboxBackend for QemuSandbox {
         if let Err(error) = self.instance.pause().await {
             return Err(self.recover_capture_error(error).await);
         }
+        self.resources.cancel_startup_prefetch();
         let snapshot_config = match self.save_paused_state().await {
             Ok(config) => config,
             Err(error) => return Err(self.recover_capture_error(error).await),
@@ -929,17 +1375,83 @@ impl SandboxBackend for QemuSandbox {
 
     async fn snapshot(
         &mut self,
-        _snapshot_id: SnapshotId,
-        _placement: SnapshotPlacement,
+        snapshot_id: SnapshotId,
+        placement: SnapshotPlacement,
     ) -> SandboxCaptureResult<Arc<SnapshotHandle>> {
-        Err(SandboxCaptureError::Unsupported("snapshot"))
+        let compression = ConfigManager::global_config().effective_snapshot_publish_compression();
+        let mode = MemoryCaptureMode::for_snapshot(placement, &compression);
+        let snapshot = self.capture_snapshot_with_mode(snapshot_id, mode).await?;
+        self.instance
+            .resume()
+            .await
+            .map_err(SandboxCaptureError::terminal)?;
+        Ok(snapshot)
     }
 
     async fn fork(
         &mut self,
-        _specs: SandboxForkSpecs<'_>,
+        specs: SandboxForkSpecs<'_>,
     ) -> SandboxCaptureResult<Vec<SandboxForkResult>> {
-        Err(SandboxCaptureError::Unsupported("fork"))
+        if self.launch.guest_os() != GuestOs::Linux && !self.launch.common().extra_drives.is_empty()
+        {
+            return Err(SandboxCaptureError::Unsupported(
+                "QEMU fork with attached drives is only supported for Linux guests",
+            ));
+        }
+        let vcpu_count = self.launch.vcpu_count();
+        let snapshot = self
+            .capture_snapshot_with_mode(SnapshotId::generate(), MemoryCaptureMode::Sparse)
+            .await?;
+        self.instance
+            .resume()
+            .await
+            .map_err(SandboxCaptureError::terminal)?;
+        let mut common = self.launch.common().clone();
+        common.network_policy = self.current_network_policy.clone();
+        common.custom_extension_params = self.current_custom_extension_params.clone();
+        let snapshot_config =
+            Self::snapshot_config_from_manifest(snapshot.runtime_manifest(), common, vcpu_count)?;
+
+        let children = specs.await.map_err(SandboxCaptureError::recoverable)?;
+        let children = children
+            .iter()
+            .map(|child| {
+                if !child.extra_drives.is_empty() || !child.replace_drive_ids.is_empty() {
+                    return Err(anyhow::anyhow!(
+                        "QEMU fork children do not support attached drives"
+                    ));
+                }
+                Self::from_snapshot_config(
+                    snapshot_config.clone(),
+                    child.sandbox_id,
+                    child.envd_access_token.clone(),
+                    Some(&child.storage_root),
+                )
+                .map(|mut sandbox| {
+                    sandbox.storage_root = child.storage_root.clone();
+                    sandbox.resources.source_snapshot = Some(Arc::clone(&snapshot));
+                    Box::new(sandbox) as Box<dyn SandboxBackend>
+                })
+                .context("build QEMU fork child")
+            })
+            .collect::<Vec<_>>();
+
+        let start_results = futures::future::join_all(children.into_iter().map(|child| {
+            async move {
+                let mut child = child?;
+                match child.start().await {
+                    Ok(()) => Ok(child),
+                    Err(err) => {
+                        if let Err(stop_err) = child.stop().await {
+                            warn!(error = ?stop_err, "failed to stop QEMU fork child after start failure");
+                        }
+                        Err(err.context("start QEMU fork child"))
+                    }
+                }
+            }
+        }))
+        .await;
+        Ok(start_results)
     }
 
     async fn stop(&mut self) -> Result<()> {
@@ -1053,10 +1565,11 @@ impl Drop for QemuSandbox {
     }
 }
 
-/// How a [`QemuSandbox`] starts: a cold boot, or a resume of its own paused
-/// state from the storage root.
+/// How a [`QemuSandbox`] starts: a cold boot, a launch from a committed
+/// snapshot, or a resume of its own paused state from the storage root.
 enum LaunchMode {
     Fresh(QemuSandboxConfig),
+    Snapshot(QemuSnapshotConfig),
     Paused(QemuSnapshotConfig),
 }
 
@@ -1064,21 +1577,42 @@ impl LaunchMode {
     fn common(&self) -> &SandboxCommonConfig {
         match self {
             Self::Fresh(config) => &config.common,
-            Self::Paused(config) => &config.common,
+            Self::Snapshot(config) | Self::Paused(config) => &config.common,
         }
     }
 
     fn guest_os(&self) -> GuestOs {
         match self {
             Self::Fresh(config) => config.guest_os,
-            Self::Paused(config) => config.guest_os,
+            Self::Snapshot(config) | Self::Paused(config) => config.guest_os,
+        }
+    }
+
+    fn boot_args(&self) -> Option<&str> {
+        match self {
+            Self::Fresh(config) => config.boot_args.as_deref(),
+            Self::Snapshot(config) | Self::Paused(config) => config.boot_args.as_deref(),
+        }
+    }
+
+    fn vcpu_count(&self) -> u32 {
+        match self {
+            Self::Fresh(config) => config.vcpu_count,
+            Self::Snapshot(config) | Self::Paused(config) => config.vcpu_count,
+        }
+    }
+
+    fn pack_recording(&self) -> bool {
+        match self {
+            Self::Fresh(_) => false,
+            Self::Snapshot(config) | Self::Paused(config) => config.pack_recording,
         }
     }
 
     fn runtime_config(&self) -> Result<QemuSandboxConfig> {
         match self {
             Self::Fresh(config) => Ok(config.clone()),
-            Self::Paused(snapshot) => {
+            Self::Snapshot(snapshot) | Self::Paused(snapshot) => {
                 QemuSandboxConfig::from_snapshot_config(ConfigManager::global_config(), snapshot)
             }
         }
@@ -1177,21 +1711,90 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn stop_before_start_is_idempotent_and_snapshot_is_unsupported() -> Result<()> {
+    async fn stop_before_start_is_idempotent() -> Result<()> {
         let root = tempfile::tempdir()?;
         let mut sandbox = sandbox(root.path())?;
         sandbox.stop().await?;
         sandbox.stop().await?;
         assert!(SandboxBackend::envd(&sandbox).is_none());
-        assert!(matches!(
-            SandboxBackend::snapshot(
-                &mut sandbox,
-                SnapshotId::generate(),
-                SnapshotPlacement::Local
-            )
-            .await,
-            Err(SandboxCaptureError::Unsupported("snapshot"))
-        ));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn fork_with_linux_attached_drives_enters_capture() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let drive_config = root.path().join("drive.json");
+        std::fs::write(&drive_config, b"{}")?;
+        let mut config = QemuSandboxConfig::from_build_spec(
+            &crate::cfg::AppConfig::default(),
+            &FreshSandboxBuildSpec {
+                backend: crate::sandbox::SandboxBackendKind::Qemu,
+                guest_os: GuestOs::Linux,
+                layers: None,
+                image_config_path: root.path().join("image.json"),
+                context: Default::default(),
+                resources: Default::default(),
+                extra_drives: vec![crate::sandbox::ExtraDrive::try_new_overlaybd(
+                    "data",
+                    &drive_config,
+                    false,
+                )?],
+                extra_boot_args: None,
+            },
+        )?;
+        config.common.work_base_dir = Some(root.path().join("work"));
+        let mut sandbox = QemuSandbox::new(config, SandboxId::new(), root.path())?;
+
+        // The unstarted guest reaches capture, where both stop and recovery fail.
+        let error =
+            match SandboxBackend::fork(&mut sandbox, Box::pin(async { Ok(Vec::new()) })).await {
+                Err(error) => error,
+                Ok(_) => panic!("fork before start should fail"),
+            };
+        assert!(error.is_terminal(), "{error}");
+        assert!(error.to_string().contains("resume failed"), "{error}");
+        Ok(())
+    }
+
+    #[test]
+    fn snapshot_config_from_manifest_keeps_attached_drive_layers() -> Result<()> {
+        let drive =
+            crate::sandbox::ExtraDrive::try_new_overlaybd("data", "/tmp/data/image.json", false)?
+                .try_with_virtual_size(4096)?;
+        let mut manifest = SnapshotRuntimeManifest::for_test(4096, &[drive]);
+        manifest.backend = QEMU_BACKEND.to_string();
+        manifest.volume_drive_slots = 0;
+        manifest.physical_extra_drive_count = 1;
+        let config = QemuSandbox::snapshot_config_from_manifest(
+            &manifest,
+            SandboxCommonConfig::new("test".into()),
+            2,
+        )?;
+        assert_eq!(config.common.extra_drives.len(), 1);
+        let drive = &config.common.extra_drives[0];
+        assert_eq!(drive.drive_id(), "data");
+        assert_eq!(drive.virtual_size(), Some(4096));
+        assert_eq!(
+            drive.image_config_path(),
+            Path::new("drives/data/image.json")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn snapshot_config_from_manifest_records_guest_machine() -> Result<()> {
+        let mut manifest = SnapshotRuntimeManifest::for_test(4096, &[]);
+        manifest.boot_args = Some("console=ttyS0".into());
+        manifest.guest_os = GuestOs::Windows;
+        let common = SandboxCommonConfig::new("test".into());
+        let config = QemuSandbox::snapshot_config_from_manifest(&manifest, common, 2)?;
+        assert_eq!(config.guest_os, GuestOs::Windows);
+        assert_eq!(config.boot_args.as_deref(), Some("console=ttyS0"));
+        assert_eq!(config.vcpu_count, 2);
+        assert_eq!(config.vm_state_path, manifest.vm_state_path);
+        assert_eq!(config.mem_virtual_size, manifest.memory.virtual_size);
+        assert!(!config.pack_recording);
+        assert!(config.memory_startup_pack.is_none());
         Ok(())
     }
 

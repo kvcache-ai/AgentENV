@@ -1,10 +1,10 @@
-//! Factory for QEMU sandboxes: cold boots, and resumes of their own paused
-//! states. QEMU sandboxes cannot launch snapshots yet.
+//! Factory for QEMU sandboxes: cold boots, launches from committed snapshots,
+//! and resumes of their own paused states.
 
 use std::path::Path;
 use std::sync::Arc;
 
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result};
 use serde_json::Value;
 
 use super::config::QemuSandboxConfig;
@@ -37,11 +37,15 @@ impl SandboxBackendFactory for QemuSandboxFactory {
 
     fn build_from_snapshot(
         &self,
-        _snapshot: &SnapshotRecord<Arc<SnapshotHandle>>,
-        _launch_config: SandboxLaunchConfig,
-        _storage_root: &Path,
+        snapshot: &SnapshotRecord<Arc<SnapshotHandle>>,
+        launch_config: SandboxLaunchConfig,
+        storage_root: &Path,
     ) -> Result<Box<dyn SandboxBackend>> {
-        bail!("QEMU sandboxes cannot launch snapshots yet")
+        Ok(Box::new(QemuSandbox::from_snapshot(
+            snapshot,
+            &launch_config,
+            storage_root,
+        )?))
     }
 
     fn decode_paused_state(&self, state: Value) -> Result<Arc<dyn PausedSandboxState>> {

@@ -218,15 +218,15 @@ impl QemuInstance {
         vm_state_path: &Path,
         timeout: Duration,
     ) -> Result<()> {
-        qmp::execute(
-            &self.socket_path,
-            "migrate",
-            Some(json!({"uri": format!("file:{}", vm_state_path.display())})),
-        )
-        .await
-        .context("write QEMU guest state; QEMU needs the AgentENV patch")?;
         let deadline = tokio::time::Instant::now() + timeout;
         let wait = async {
+            qmp::execute(
+                &self.socket_path,
+                "migrate",
+                Some(json!({"uri": format!("file:{}", vm_state_path.display())})),
+            )
+            .await
+            .context("write QEMU guest state; QEMU needs the AgentENV patch")?;
             loop {
                 if migration_completed(&self.qmp("query-migrate").await?)? {
                     return Ok(());
@@ -588,48 +588,53 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn state_only_snapshot_times_out_while_a_poll_is_in_flight() {
+    async fn state_only_snapshot_times_out_during_migrate_or_poll() {
         use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-        let dir = tempfile::tempdir().unwrap();
-        let instance = QemuInstance::new(dir.path(), dir.path(), false);
-        let listener = tokio::net::UnixListener::bind(&instance.socket_path).unwrap();
-        tokio::spawn(async move {
-            let (socket, _) = listener.accept().await.unwrap();
-            let mut io = BufReader::new(socket);
-            io.write_all(b"{\"QMP\":{}}\n").await.unwrap();
-            for id in 0..2 {
-                let mut line = String::new();
-                io.read_line(&mut line).await.unwrap();
-                let reply = format!("{{\"return\":{{}},\"id\":{id}}}\n");
-                io.write_all(reply.as_bytes()).await.unwrap();
-            }
-            let (socket, _) = listener.accept().await.unwrap();
-            let mut io = BufReader::new(socket);
-            io.write_all(b"{\"QMP\":{}}\n").await.unwrap();
-            let mut line = String::new();
-            io.read_line(&mut line).await.unwrap();
-            io.write_all(b"{\"return\":{},\"id\":0}\n").await.unwrap();
-            line.clear();
-            io.read_line(&mut line).await.unwrap();
-            tokio::time::sleep(Duration::from_millis(500)).await;
-            let _ = io
-                .write_all(b"{\"return\":{\"status\":\"completed\"},\"id\":1}\n")
-                .await;
-        });
-        let started = tokio::time::Instant::now();
-        let error = instance
-            .create_state_only_snapshot(&dir.path().join("vm_state.mig"), Duration::from_millis(50))
-            .await
-            .unwrap_err();
-        assert!(
-            error.to_string().contains("not written within"),
-            "{error:#}"
-        );
-        assert!(
-            started.elapsed() < Duration::from_millis(300),
-            "timed out late: {:?}",
-            started.elapsed()
-        );
+        for stall in ["migrate", "query-migrate"] {
+            let dir = tempfile::tempdir().unwrap();
+            let instance = QemuInstance::new(dir.path(), dir.path(), false);
+            let listener = tokio::net::UnixListener::bind(&instance.socket_path).unwrap();
+            let peer = tokio::spawn(async move {
+                loop {
+                    let (socket, _) = listener.accept().await.unwrap();
+                    let mut io = BufReader::new(socket);
+                    io.write_all(b"{\"QMP\":{}}\n").await.unwrap();
+                    for id in 0..2 {
+                        let mut line = String::new();
+                        io.read_line(&mut line).await.unwrap();
+                        let request: Value = serde_json::from_str(&line).unwrap();
+                        if request["execute"] == stall {
+                            // Withhold the reply until the client's deadline closes the socket.
+                            assert_eq!(io.read_line(&mut line).await.unwrap(), 0);
+                            return;
+                        }
+                        let reply = format!("{{\"return\":{{}},\"id\":{id}}}\n");
+                        io.write_all(reply.as_bytes()).await.unwrap();
+                    }
+                }
+            });
+            let started = tokio::time::Instant::now();
+            let error = instance
+                .create_state_only_snapshot(
+                    &dir.path().join("vm_state.mig"),
+                    Duration::from_millis(50),
+                )
+                .await
+                .unwrap_err();
+            assert!(
+                error.to_string().contains("not written within"),
+                "{stall}: {error:#}"
+            );
+            assert!(
+                started.elapsed() < Duration::from_millis(300),
+                "{stall} timed out late: {:?}",
+                started.elapsed()
+            );
+            tokio::time::timeout(Duration::from_secs(1), peer)
+                .await
+                .unwrap()
+                .unwrap();
+        }
     }
 
     #[tokio::test]

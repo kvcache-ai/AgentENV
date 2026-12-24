@@ -2,16 +2,18 @@
 //! a resume restores.
 
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 
-use crate::cfg::AppConfig;
+use crate::cfg::{AppConfig, ConfigManager};
 use crate::sandbox::factory::filter_extra_boot_args;
 use crate::sandbox::{
     ExtraDrive, FreshSandboxBuildSpec, OverlaybdConfig, SandboxCommonConfig, SandboxLaunchConfig,
 };
+use crate::snapshot::{SnapshotHandle, SnapshotRecord, SnapshotRuntimeManifest, QEMU_BACKEND};
 use crate::types::GuestOs;
 use crate::virtualization::VirtualizationMode;
 
@@ -183,9 +185,69 @@ pub struct QemuSnapshotConfig {
     pub mem_overlaybd_config: OverlaybdConfig,
     /// Virtual size of the memory image in bytes.
     pub mem_virtual_size: u64,
+    /// Marks a throwaway VM booted only to record the startup memory pack at
+    /// publish time: the memory device becomes dedicated (never shared or
+    /// pooled), the pack recorder is armed before the snapshot loads, and
+    /// custom-extension hooks are suppressed. Runtime-only, never persisted.
+    #[serde(skip)]
+    pub pack_recording: bool,
+    /// Startup manifest to prefetch for this resume (resolved by the OSS
+    /// resolver when consumption is enabled and the committed record carries
+    /// a manifest). Runtime-only, never persisted.
+    #[serde(skip)]
+    pub memory_startup_pack: Option<crate::snapshot::ResolvedStartupPack>,
 }
 
 impl QemuSnapshotConfig {
+    /// Restore the config of a QEMU-captured snapshot for `launch_config`.
+    /// Shared launch settings follow Firecracker's snapshot launch; the
+    /// machine comes from the capture, the q35 kernel from this node.
+    pub(super) fn for_launch(
+        snapshot: &SnapshotRecord<Arc<SnapshotHandle>>,
+        launch_config: &SandboxLaunchConfig,
+    ) -> Result<Self> {
+        let app_config = ConfigManager::global_config();
+        let mut common = SandboxCommonConfig::from_app_config_with_paths(
+            app_config,
+            app_config.qemu.work_dir.clone(),
+            app_config.qemu.serial_dir.clone(),
+        )?
+        .for_runnable_snapshot(snapshot, QEMU_BACKEND)?;
+        let manifest = snapshot.manifest.runtime_manifest();
+        common.apply_snapshot_launch(snapshot, launch_config)?;
+        Ok(Self::from_manifest(
+            manifest,
+            common,
+            snapshot.config.resources.cpu_count,
+        ))
+    }
+
+    /// Build a snapshot config from a captured runtime manifest and the
+    /// already-applied common settings.
+    pub(super) fn from_manifest(
+        manifest: &SnapshotRuntimeManifest,
+        common: SandboxCommonConfig,
+        vcpu_count: u32,
+    ) -> Self {
+        let mem_overlaybd_config = OverlaybdConfig {
+            layers: Some(manifest.memory.layers.clone()),
+            image_config_path: manifest.memory.image_config_path.clone(),
+            read_only: true,
+            runtime_upper_mode: overlaybd::config::UpperMode::LogStructured,
+        };
+        Self {
+            common,
+            guest_os: manifest.guest_os,
+            boot_args: manifest.boot_args.clone(),
+            vcpu_count,
+            vm_state_path: manifest.vm_state_path.clone(),
+            mem_overlaybd_config,
+            mem_virtual_size: manifest.memory.virtual_size,
+            pack_recording: false,
+            memory_startup_pack: manifest.memory_startup_pack.clone(),
+        }
+    }
+
     pub(super) fn mem_size_mib(&self) -> Result<u32> {
         ensure!(
             self.mem_virtual_size > 0 && self.mem_virtual_size.is_multiple_of(1 << 20),
@@ -246,6 +308,8 @@ impl QemuSnapshotConfig {
             vm_state_path: dir.join("vm_state.mig"),
             mem_overlaybd_config: image_config("mem_image.json")?,
             mem_virtual_size: 1 << 30,
+            pack_recording: false,
+            memory_startup_pack: None,
         })
     }
 }
@@ -253,6 +317,7 @@ impl QemuSnapshotConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::types::SandboxId;
 
     fn build_spec(root: &std::path::Path) -> FreshSandboxBuildSpec {
         FreshSandboxBuildSpec {
@@ -328,6 +393,87 @@ mod tests {
             config.kernel_image,
             app_config.resolved_qemu_kernel_image_path()
         );
+        Ok(())
+    }
+
+    fn qemu_snapshot(
+        backend: &str,
+        guest_os: GuestOs,
+        boot_args: Option<&str>,
+    ) -> SnapshotRecord<Arc<SnapshotHandle>> {
+        let mut record = SnapshotRecord::mock_ready(crate::snapshot::SnapshotManifest::mock());
+        record.config.resources.cpu_count = 3;
+        let mut runnable = SnapshotHandle::record_from_test_manifest(record, &[]);
+        let mut manifest = runnable.manifest.runtime_manifest().clone();
+        manifest.backend = backend.into();
+        manifest.guest_os = guest_os;
+        manifest.boot_args = boot_args.map(str::to_owned);
+        runnable.manifest = Arc::new(SnapshotHandle::new(runnable.id.clone(), manifest, ()));
+        runnable
+    }
+
+    #[test]
+    fn launch_restores_captured_machine_on_local_kernel() -> Result<()> {
+        let snapshot = qemu_snapshot(QEMU_BACKEND, GuestOs::Windows, Some("console=ttyS0"));
+        let mut launch = SandboxLaunchConfig::new(SandboxId::new(), snapshot.id.to_string());
+        launch.network = Some(Default::default());
+
+        let config = QemuSnapshotConfig::for_launch(&snapshot, &launch)?;
+
+        assert_eq!(config.boot_args.as_deref(), Some("console=ttyS0"));
+        assert_eq!(config.guest_os, GuestOs::Windows);
+        assert_eq!(config.vcpu_count, 3);
+        assert_eq!(
+            config.common.guest_metadata.as_ref().unwrap().sandbox_id,
+            launch.sandbox_id.to_string()
+        );
+        assert_eq!(config.common.network_policy, launch.network);
+        assert_eq!(
+            config.mem_overlaybd_config.image_config_path,
+            snapshot
+                .manifest
+                .runtime_manifest()
+                .memory
+                .image_config_path
+        );
+        assert!(!config.pack_recording);
+        assert!(config.memory_startup_pack.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn launch_requires_matching_backend() {
+        let snapshot = qemu_snapshot(QEMU_BACKEND, GuestOs::Linux, None);
+        assert_eq!(
+            crate::sandbox::SandboxBackendKind::of_snapshot(&snapshot),
+            crate::sandbox::SandboxBackendKind::Qemu
+        );
+        assert!(
+            crate::sandbox::FirecrackerSnapshotConfig::from_runnable_snapshot(&snapshot)
+                .unwrap_err()
+                .to_string()
+                .contains("captured by the qemu backend")
+        );
+
+        let snapshot = qemu_snapshot(crate::snapshot::FIRECRACKER_BACKEND, GuestOs::Linux, None);
+        let launch = SandboxLaunchConfig::new(SandboxId::new(), snapshot.id.to_string());
+        assert!(QemuSnapshotConfig::for_launch(&snapshot, &launch)
+            .unwrap_err()
+            .to_string()
+            .contains("captured by the firecracker backend"));
+    }
+
+    #[test]
+    fn runtime_startup_pack_fields_are_not_serialized() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut snapshot = QemuSnapshotConfig::for_test(dir.path())?;
+        snapshot.pack_recording = true;
+        let value = serde_json::to_value(&snapshot)?;
+        assert!(value.get("pack_recording").is_none());
+        assert!(value.get("memory_startup_pack").is_none());
+        let decoded: QemuSnapshotConfig = serde_json::from_value(value)?;
+        assert!(!decoded.pack_recording);
+        assert!(decoded.memory_startup_pack.is_none());
         Ok(())
     }
 

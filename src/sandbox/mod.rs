@@ -20,6 +20,7 @@ mod process_vm_reader;
 mod qemu;
 mod resources;
 mod runtime_versions;
+pub(crate) mod startup_pack;
 mod tools_image;
 mod ublk;
 
@@ -32,7 +33,7 @@ pub(crate) use custom_extension::{
 pub use crate::types::RuntimeArtifactSet;
 use crate::types::{ImageConfigs, SandboxId};
 
-pub use crate::snapshot::{SnapshotRuntimeManifest, FIRECRACKER_BACKEND};
+pub use crate::snapshot::{SnapshotRuntimeManifest, FIRECRACKER_BACKEND, QEMU_BACKEND};
 pub use crate::types::{
     normalize_mount_path, normalize_mount_path_for_drive, validate_drive_id, validate_mount_path,
     validate_sub_path, ExtraDrive, ExtraDriveKind,
@@ -76,6 +77,19 @@ pub enum SandboxBackendKind {
     #[default]
     Firecracker,
     Qemu,
+}
+
+impl SandboxBackendKind {
+    /// The backend that restores `snapshot`: the VMM which captured it.
+    pub fn of_snapshot(
+        snapshot: &crate::snapshot::SnapshotRecord<std::sync::Arc<crate::snapshot::SnapshotHandle>>,
+    ) -> Self {
+        if snapshot.manifest.runtime_manifest().backend == QEMU_BACKEND {
+            Self::Qemu
+        } else {
+            Self::Firecracker
+        }
+    }
 }
 
 #[derive(Clone, Debug)]

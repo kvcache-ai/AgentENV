@@ -10,7 +10,7 @@ use nix::libc;
 use nix::unistd::Pid;
 use overlaybd::config::OverlaybdCompactOutput;
 use tempfile::TempDir;
-use tracing::{debug, trace, warn};
+use tracing::{debug, info, trace, warn};
 use uvm_ublk_daemon::CreateOverlaybdRuntimeDeviceRequest;
 
 use super::clear_policy::ClearPolicy;
@@ -28,6 +28,7 @@ use crate::sandbox::custom_extension::{
 use crate::sandbox::overlaybd_snapshot::{
     canonicalized_runtime_owned_roots, capture_disk_snapshot,
 };
+use crate::sandbox::startup_pack::{finish_recording, prepare_recording, wait_for_recording};
 use crate::snapshot::{
     SnapshotAttachedDriveArtifacts, SnapshotRuntimeManifest, FIRECRACKER_BACKEND,
 };
@@ -1005,10 +1006,7 @@ impl FirecrackerSandbox {
                 let config =
                     Self::snapshot_config_from_manifest(snapshot.runtime_manifest(), common);
                 snapshot.set_startup_recording(StartupRecording::spawn_with_capture_lease(
-                    super::startup_pack::record_startup_pack(
-                        config,
-                        directory.path().to_path_buf(),
-                    ),
+                    Self::record_startup_pack(config, directory.path().to_path_buf()),
                     directory,
                 ));
             }
@@ -1019,6 +1017,47 @@ impl FirecrackerSandbox {
             Ok(snapshot) => Ok(snapshot),
             Err(error) => Err(self.recover_capture_error(error).await),
         }
+    }
+
+    async fn record_startup_pack(
+        mut config: FirecrackerSnapshotConfig,
+        snapshot_dir: PathBuf,
+    ) -> Option<PathBuf> {
+        let recording_config = prepare_recording(
+            &config.mem_overlaybd_config.image_config_path,
+            &snapshot_dir,
+        )
+        .await?;
+        config.mem_overlaybd_config.image_config_path = recording_config.clone();
+        config.pack_recording = true;
+
+        let succeeded = Self::run_recording_vm(&config).await;
+        finish_recording(&snapshot_dir, &recording_config, succeeded).await
+    }
+
+    async fn run_recording_vm(config: &FirecrackerSnapshotConfig) -> bool {
+        let mut vm = match Self::from_snapshot_config(config, SandboxId::new(), None) {
+            Ok(vm) => vm,
+            Err(error) => {
+                warn!(%error, "startup pack: build recording VM failed");
+                return false;
+            }
+        };
+        let succeeded = if let Err(error) = vm.start_nowait().await {
+            warn!(%error, "startup pack: recording VM start failed");
+            false
+        } else if let Some(dev_id) = vm.dedicated_mem_device_id() {
+            wait_for_recording(dev_id).await
+        } else {
+            warn!("startup pack: recording VM has no dedicated memory device");
+            false
+        };
+        // Even a failed start can leave a process or dedicated device to reclaim.
+        match vm.stop_and_wait().await {
+            Ok(()) => info!("startup pack: recording VM stopped"),
+            Err(error) => warn!(%error, "startup pack: recording VM stop failed"),
+        }
+        succeeded
     }
 
     fn snapshot_common_with_storage(
@@ -1250,6 +1289,8 @@ impl FirecrackerSandbox {
                 volume_drive_slots: self.launch.common().volume_drive_slots,
                 physical_extra_drive_count,
                 memory_startup_pack: None,
+                guest_os: crate::types::GuestOs::default(),
+                boot_args: None,
             };
             Ok((
                 manifest,
