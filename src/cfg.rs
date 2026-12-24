@@ -25,6 +25,7 @@ const TEST_ACCESS_TOKEN_HASH_SEED: &str = "agentenv-unit-test-access-token-seed"
 #[derive(Debug, Deserialize)]
 struct SetupDependencyManifest {
     firecracker: ManifestVirtualizationDownloads,
+    qemu: ManifestDownload,
     kernel: ManifestVirtualizationDownloads,
     tools: ManifestTools,
     overlaybd: ManifestDownload,
@@ -41,6 +42,8 @@ struct ManifestDownload {
 struct ManifestVirtualizationDownloads {
     kvm: ManifestDownload,
     pvm: ManifestDownload,
+    /// The q35 guest kernel; present only under `[kernel]`.
+    qemu: Option<ManifestDownload>,
 }
 
 impl ManifestVirtualizationDownloads {
@@ -100,6 +103,8 @@ pub struct AppConfig {
     pub virtualization_mode: VirtualizationMode,
     #[config(nested)]
     pub firecracker: FirecrackerConfig,
+    #[config(nested)]
+    pub qemu: QemuConfig,
     #[config(nested)]
     pub kernel: KernelConfig,
     #[config(nested)]
@@ -163,6 +168,43 @@ pub struct PosixFsBackendConfig {
         parse_env = parse_required_path
     )]
     pub snapshot_store: PathBuf,
+}
+
+/// The optional QEMU backend, selected per cold start. Its runtime and q35
+/// kernel are downloaded on first use unless these paths are set.
+#[derive(Debug, Clone, Config)]
+pub struct QemuConfig {
+    /// `qemu-system-x86_64` of a runtime whose `../share/qemu` holds firmware.
+    pub binary_path: Option<PathBuf>,
+    /// Linux kernel with built-in PCI and virtio-pci drivers.
+    pub kernel_image_path: Option<PathBuf>,
+    /// Complete kernel command line. Keep defaults in sync with `config/default.toml`.
+    #[config(default = "\
+        console=ttyS0 reboot=k panic=1 mitigations=off \
+        page_reporting.page_reporting_order=6")]
+    pub boot_args: String,
+    /// Prefix allowlist for cold-start request extraBootArgs. Empty means none.
+    pub allowed_extra_boot_args_prefixes: Option<Vec<String>>,
+    /// Maximum QMP-socket wait in seconds.
+    #[config(default = 10u64)]
+    pub socket_timeout_secs: u64,
+    /// QMP-socket polling interval in milliseconds.
+    #[config(default = 10u64)]
+    pub socket_poll_ms: u64,
+    /// Optional override for the per-sandbox QEMU work root.
+    /// Defaults to `$AENV_HOME/qemu-work` after normalization.
+    #[config(env = "AENV_QEMU_WORK_DIR", parse_env = parse_required_path)]
+    pub work_dir: Option<PathBuf>,
+    /// Optional override for the persistent QEMU log directory.
+    /// Defaults to `$AENV_HOME/logs/serial` after normalization.
+    /// Files are grouped under `{serial_dir}/{sandbox_id}/` when logging is enabled.
+    #[config(env = "AENV_QEMU_SERIAL_DIR", parse_env = parse_required_path)]
+    pub serial_dir: Option<PathBuf>,
+    /// Optional QEMU log level (e.g. "Error", "Warning", "Info", "Debug", "Trace").
+    /// When set (non-empty), keeps QEMU's console and error logs under
+    /// `serial_dir` after the sandbox stops. Unset/empty keeps them in the
+    /// ephemeral per-sandbox work directory.
+    pub log_level: Option<String>,
 }
 
 #[derive(Debug, Clone, Config)]
@@ -903,6 +945,7 @@ impl_config_default!(
     BackendConfig,
     PosixFsBackendConfig,
     FirecrackerConfig,
+    QemuConfig,
     PoolTomlConfig,
     PoolComponentConfig,
     FirecrackerProcessPoolConfig,
@@ -964,6 +1007,47 @@ impl AppConfig {
                 .join("firecracker")
                 .join(self.resolved_firecracker_version())
                 .join("firecracker")
+        })
+    }
+
+    pub fn resolved_qemu_binary_path(&self) -> PathBuf {
+        self.qemu.binary_path.clone().unwrap_or_else(|| {
+            self.deps_path
+                .join("qemu")
+                .join(self.resolved_qemu_version())
+                .join("bin/qemu-system-x86_64")
+        })
+    }
+
+    /// Version of the managed QEMU runtime; `unknown` for a configured binary.
+    pub fn resolved_qemu_version(&self) -> &str {
+        match self.qemu.binary_path {
+            Some(_) => "unknown",
+            None => &SetupDependencyManifest::get().qemu.version,
+        }
+    }
+
+    /// Version of the managed q35 kernel; `unknown` for a configured image.
+    pub fn resolved_qemu_kernel_version(&self) -> &str {
+        match self.qemu.kernel_image_path {
+            Some(_) => "unknown",
+            None => {
+                &SetupDependencyManifest::get()
+                    .kernel
+                    .qemu
+                    .as_ref()
+                    .expect("bundled manifest has [kernel.qemu]")
+                    .version
+            }
+        }
+    }
+
+    pub fn resolved_qemu_kernel_image_path(&self) -> PathBuf {
+        self.qemu.kernel_image_path.clone().unwrap_or_else(|| {
+            self.deps_path
+                .join("kernel")
+                .join(self.resolved_qemu_kernel_version())
+                .join("vmlinux.bin")
         })
     }
 
@@ -1134,6 +1218,18 @@ impl AppConfig {
             config_dir,
             "logs/serial",
         );
+        resolve_optional_config_path_or(
+            &mut self.qemu.work_dir,
+            &self.home_path,
+            config_dir,
+            "qemu-work",
+        );
+        resolve_optional_config_path_or(
+            &mut self.qemu.serial_dir,
+            &self.home_path,
+            config_dir,
+            "logs/serial",
+        );
 
         resolve_optional_config_path_or(
             &mut self.ublk.daemon_binary_path,
@@ -1211,6 +1307,16 @@ impl AppConfig {
 
         if let Some(binary_path) = self.firecracker.binary_path.as_mut() {
             *binary_path = resolve_path(&home_path, config_dir, binary_path);
+        }
+
+        for path in [
+            self.qemu.binary_path.as_mut(),
+            self.qemu.kernel_image_path.as_mut(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            *path = resolve_path(&home_path, config_dir, path);
         }
 
         if let Some(image_path) = self.kernel.image_path.as_mut() {
@@ -2528,6 +2634,8 @@ mod tests {
         config.firecracker.binary_path = Some("./bin/firecracker".into());
         config.firecracker.work_dir = Some("./firecracker-work".into());
         config.firecracker.serial_dir = Some("./firecracker-serial".into());
+        config.qemu.work_dir = Some("./qemu-work".into());
+        config.qemu.serial_dir = Some("./qemu-serial".into());
         config.kernel.image_path = Some("./kernel/vmlinux.bin".into());
         config.tools.drive_path = Some("./tools.ext4".into());
         config.image.cache.root_dir = "./custom-image-cache".into();
@@ -2557,6 +2665,8 @@ mod tests {
             config.firecracker.serial_dir,
             Some(config_dir.join("firecracker-serial"))
         );
+        assert_eq!(config.qemu.work_dir, Some(config_dir.join("qemu-work")));
+        assert_eq!(config.qemu.serial_dir, Some(config_dir.join("qemu-serial")));
         assert_eq!(
             config.kernel.image_path,
             Some(config_dir.join("kernel/vmlinux.bin"))
@@ -2641,6 +2751,48 @@ mod tests {
             .resolved_tools_drive_path_for_version("1.2.3+rebuilt")
             .is_err());
 
+        Ok(())
+    }
+
+    #[test]
+    fn qemu_dependency_paths_are_separate_and_overridable() -> Result<()> {
+        let root = tempdir()?;
+        let mut config = AppConfig {
+            deps_path: root.path().join("deps"),
+            ..Default::default()
+        };
+        let manifest = SetupDependencyManifest::get();
+        assert_eq!(
+            config.resolved_qemu_binary_path(),
+            root.path()
+                .join("deps/qemu")
+                .join(&manifest.qemu.version)
+                .join("bin/qemu-system-x86_64")
+        );
+        assert_eq!(
+            config.resolved_qemu_kernel_image_path(),
+            root.path()
+                .join("deps/kernel")
+                .join(&manifest.kernel.qemu.as_ref().unwrap().version)
+                .join("vmlinux.bin")
+        );
+        // The Firecracker kernel override does not apply to QEMU.
+        config.kernel.image_path = Some(root.path().join("fc-kernel"));
+        assert_ne!(
+            config.resolved_qemu_kernel_image_path(),
+            config.resolved_kernel_image_path()
+        );
+        config.qemu.binary_path = Some("./qemu/bin/qemu-system-x86_64".into());
+        config.qemu.kernel_image_path = Some("./q35-kernel".into());
+        config.normalize(root.path())?;
+        assert_eq!(
+            config.resolved_qemu_binary_path(),
+            root.path().join("qemu/bin/qemu-system-x86_64")
+        );
+        assert_eq!(
+            config.resolved_qemu_kernel_image_path(),
+            root.path().join("q35-kernel")
+        );
         Ok(())
     }
 
@@ -2750,6 +2902,8 @@ mod tests {
             config.firecracker.serial_dir,
             Some(home_path.join("logs/serial"))
         );
+        assert_eq!(config.qemu.work_dir, Some(home_path.join("qemu-work")));
+        assert_eq!(config.qemu.serial_dir, Some(home_path.join("logs/serial")));
         assert_eq!(config.image.cache.root_dir, home_path.join("image-cache"));
         assert_eq!(config.snapshot.local_root, home_path.join("snapshots"));
         assert_eq!(config.p2p.store_dir, home_path.join("p2p/store"));

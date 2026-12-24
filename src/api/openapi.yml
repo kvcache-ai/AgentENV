@@ -538,6 +538,9 @@ components:
           type: string
           nullable: true
           description: Base domain where the sandbox traffic is accessible
+        guestOS:
+          type: string
+          description: Guest operating system of the sandbox (linux or windows)
 
     SandboxDetail:
       required:
@@ -821,6 +824,14 @@ components:
       required:
         - image
       properties:
+        backend:
+          type: string
+          enum: [firecracker, qemu]
+          description: >
+            VMM that runs the sandbox. Defaults to firecracker. qemu requires a
+            Linux x86_64 KVM node and boots the image cold; QEMU sandboxes
+            cannot be paused, snapshotted or forked, and do not support
+            volumeMounts.
         image:
           type: string
           description: >
@@ -838,8 +849,9 @@ components:
           description: Time to live for the sandbox in seconds.
         autoPause:
           type: boolean
-          default: true
-          description: Automatically pauses the sandbox after the timeout
+          description: >
+            Automatically pauses the sandbox after the timeout. Defaults to
+            true, or false for QEMU sandboxes, which reject true.
         autoResume:
           $ref: "#/components/schemas/SandboxAutoResumeConfig"
         pausedRetentionSeconds:
@@ -880,7 +892,7 @@ components:
           description: Attached drives for the cold-start sandbox. If the sandbox is later snapshotted, current drive state is captured into the snapshot.
         extraBootArgs:
           type: string
-          description: Additional kernel command-line arguments appended to the Firecracker boot args for this cold-start sandbox. Arguments are whitespace-separated and may contain only 0-9, a-z, A-Z, underscore, hyphen, dot, slash, plus, or equals sign, so base64 values are allowed. The server also applies the firecracker.allowed_extra_boot_args_prefixes allowlist; non-matching or invalid arguments are silently ignored.
+          description: Additional kernel command-line arguments appended to the selected backend's boot args for this cold-start sandbox. Arguments are whitespace-separated and may contain only 0-9, a-z, A-Z, underscore, hyphen, dot, slash, plus, or equals sign, so base64 values are allowed. The server also applies the backend's allowed_extra_boot_args_prefixes allowlist; non-matching or invalid arguments are silently ignored.
 
     ConnectSandbox:
       type: object

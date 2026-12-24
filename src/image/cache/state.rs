@@ -58,7 +58,7 @@ impl Drop for RuntimeImagePin {
 }
 
 /// Authoritative in-memory reference table keyed by commit-store directory slug
-/// (`<commit_store>/<slug>/overlaybd.commit`) and source config filename.
+/// (`<commit_store>/<slug>/<payload>`) and source config filename.
 #[derive(Debug, Default)]
 pub(super) struct ImageCacheState {
     pub(super) commits: HashMap<String, CommitEntry>,

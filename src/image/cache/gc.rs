@@ -6,7 +6,7 @@ use tracing::{debug, info, warn};
 
 use super::service::{unix_now_secs, ImageCacheService};
 use super::state::ImageCacheState;
-use crate::image::commit_index::{self, CommitIndex, OVERLAYBD_COMMIT_FILE};
+use crate::image::commit_index::{self, CommitIndex, OVERLAYBD_COMMIT_FILE, QCOW2_CACHE_FILE};
 
 impl ImageCacheState {
     pub(super) fn plan_capacity_eviction(
@@ -117,7 +117,7 @@ impl ImageCacheService {
             }) {
                 continue;
             }
-            let config_path = self.config_dir.join(filename);
+            let config_path = self.config_path(filename);
             if let Err(error) = tokio::fs::remove_file(&config_path).await {
                 if error.kind() != std::io::ErrorKind::NotFound {
                     warn!(config = %config_path.display(), error = %error, "failed to evict source image config");
@@ -157,8 +157,16 @@ impl ImageCacheService {
                 }
             }
 
-            let file = dir.join(OVERLAYBD_COMMIT_FILE);
-            let size = match (tokio::fs::symlink_metadata(&file).await, expected_size) {
+            let mut file = dir.join(OVERLAYBD_COMMIT_FILE);
+            let mut metadata = tokio::fs::symlink_metadata(&file).await;
+            if metadata
+                .as_ref()
+                .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+            {
+                file = dir.join(QCOW2_CACHE_FILE);
+                metadata = tokio::fs::symlink_metadata(&file).await;
+            }
+            let size = match (metadata, expected_size) {
                 (Err(err), _) if err.kind() == std::io::ErrorKind::NotFound => {
                     let _ = tokio::fs::remove_dir(&dir).await;
                     self.lock_state().complete_delete(&slug);

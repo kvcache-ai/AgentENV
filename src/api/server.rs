@@ -34,6 +34,7 @@ where
         .route_layer(middleware::from_fn(sandbox_logs_cursor))
         .merge(super::snapshot_placement::router(api_impl.clone()))
         .merge(super::impls::buildkit::router(api_impl.clone()))
+        .merge(super::impls::vnc_router(api_impl.clone()))
         .merge(super::metrics::router(api_impl.clone()))
         .fallback(route_not_found)
         .layer(middleware::from_fn_with_state(
