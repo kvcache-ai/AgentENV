@@ -1,6 +1,8 @@
 package scheduler
 
 import (
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"iter"
@@ -12,15 +14,49 @@ import (
 )
 
 var ErrStaleBindingEpoch = errors.New("binding write fenced by a newer leader epoch")
+var ErrStaleElectionTerm = errors.New("binding epoch allocation fenced by a newer election term")
 
 const defaultBindingTTL = 30 * time.Second
 const defaultArtifactStoreCapacity = 1_000_000
 
+// FenceToken identifies one binding-store leadership acquisition. Epoch is a
+// monotonic counter; Token is unique per acquisition so a delayed write cannot
+// match a reissued epoch after the fence key is lost and recovered from live
+// bindings that do not include the previous acquisition.
+type FenceToken struct {
+	Epoch int64
+	Token string
+}
+
+// electionTermWidth is the fixed-width decimal rendering of a Lease
+// resourceVersion used as the ordered election term, so Redis scripts can
+// compare terms lexicographically.
+const electionTermWidth = 20
+
+func formatElectionTerm(version uint64) string {
+	return fmt.Sprintf("%0*d", electionTermWidth, version)
+}
+
+func validElectionTerm(term string) bool {
+	if len(term) != electionTermWidth {
+		return false
+	}
+	for i := 0; i < len(term); i++ {
+		if term[i] < '0' || term[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
 type BindingStore interface {
 	Get(sandboxID string, now time.Time) (Node, bool, error)
-	Record(sandboxID string, node Node, now time.Time, epoch int64) error
-	ReconcileNode(node Node, sandboxIDs []string, now time.Time, epoch int64) error
-	NextEpoch() (int64, error)
+	Record(sandboxID string, node Node, now time.Time, token FenceToken) error
+	ReconcileNode(node Node, sandboxIDs []string, now time.Time, token FenceToken) error
+	// NextEpoch allocates the next fence token. Elections pass the ordered
+	// election term observed at acquisition; an empty term is single-writer
+	// mode, which advances without a term guard.
+	NextEpoch(term string) (FenceToken, error)
 }
 
 type ArtifactStore interface {
@@ -38,7 +74,9 @@ type bindingRecord struct {
 type InMemoryBindingStore struct {
 	mu          sync.Mutex
 	bindingTTL  time.Duration
-	maxEpoch    int64
+	fence       FenceToken
+	fenceTerm   string
+	maxTerm     string
 	bindings    map[string]bindingRecord
 	nodeBinding map[string]map[string]struct{}
 }
@@ -69,14 +107,59 @@ func (s *InMemoryBindingStore) Get(sandboxID string, now time.Time) (Node, bool,
 	return record.node, true, nil
 }
 
-func (s *InMemoryBindingStore) NextEpoch() (int64, error) {
+func (s *InMemoryBindingStore) NextEpoch(term string) (FenceToken, error) {
+	if term != "" && !validElectionTerm(term) {
+		return FenceToken{}, fmt.Errorf("invalid election term %q", term)
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.maxEpoch++
-	return s.maxEpoch, nil
+	if term != "" && s.maxTerm != "" {
+		if term < s.maxTerm {
+			return FenceToken{}, ErrStaleElectionTerm
+		}
+		if term == s.maxTerm {
+			if s.fenceTerm != term {
+				return FenceToken{}, ErrStaleElectionTerm
+			}
+			return s.fence, nil
+		}
+	}
+	token, err := newFenceToken()
+	if err != nil {
+		return FenceToken{}, err
+	}
+	s.fence = FenceToken{Epoch: s.fence.Epoch + 1, Token: token}
+	if term != "" {
+		s.fenceTerm = term
+		s.maxTerm = term
+	} else {
+		s.fenceTerm = ""
+	}
+	return s.fence, nil
 }
 
-func (s *InMemoryBindingStore) Record(sandboxID string, node Node, now time.Time, epoch int64) error {
+// checkFenceLocked verifies a write token against the current acquisition.
+// The zero token matches the zero fence so a store that never allocated a
+// token keeps its pre-fencing behavior.
+func (s *InMemoryBindingStore) checkFenceLocked(token FenceToken) error {
+	if token == s.fence {
+		return nil
+	}
+	if token.Epoch > s.fence.Epoch {
+		return fmt.Errorf("binding store epoch %d is ahead of current fence %d", token.Epoch, s.fence.Epoch)
+	}
+	return ErrStaleBindingEpoch
+}
+
+func newFenceToken() (string, error) {
+	raw := make([]byte, 16)
+	if _, err := rand.Read(raw); err != nil {
+		return "", fmt.Errorf("generate binding fence token: %w", err)
+	}
+	return hex.EncodeToString(raw), nil
+}
+
+func (s *InMemoryBindingStore) Record(sandboxID string, node Node, now time.Time, token FenceToken) error {
 	sandboxID = strings.TrimSpace(sandboxID)
 	if sandboxID == "" {
 		return nil
@@ -84,17 +167,14 @@ func (s *InMemoryBindingStore) Record(sandboxID string, node Node, now time.Time
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if epoch != s.maxEpoch {
-		if epoch < s.maxEpoch {
-			return ErrStaleBindingEpoch
-		}
-		return fmt.Errorf("binding store epoch %d is ahead of current fence %d", epoch, s.maxEpoch)
+	if err := s.checkFenceLocked(token); err != nil {
+		return err
 	}
 	s.upsertLocked(sandboxID, node, now)
 	return nil
 }
 
-func (s *InMemoryBindingStore) ReconcileNode(node Node, sandboxIDs []string, now time.Time, epoch int64) error {
+func (s *InMemoryBindingStore) ReconcileNode(node Node, sandboxIDs []string, now time.Time, token FenceToken) error {
 	normalized := make(map[string]struct{}, len(sandboxIDs))
 	for _, sandboxID := range sandboxIDs {
 		sandboxID = strings.TrimSpace(sandboxID)
@@ -106,11 +186,8 @@ func (s *InMemoryBindingStore) ReconcileNode(node Node, sandboxIDs []string, now
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if epoch != s.maxEpoch {
-		if epoch < s.maxEpoch {
-			return ErrStaleBindingEpoch
-		}
-		return fmt.Errorf("binding store epoch %d is ahead of current fence %d", epoch, s.maxEpoch)
+	if err := s.checkFenceLocked(token); err != nil {
+		return err
 	}
 
 	if len(normalized) == 0 {

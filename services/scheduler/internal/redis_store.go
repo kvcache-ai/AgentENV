@@ -19,6 +19,19 @@ type redisBindingRecord struct {
 	Epoch int64 `json:"epoch,omitempty"`
 }
 
+type redisFenceRecord struct {
+	Epoch   int64  `json:"epoch"`
+	Token   string `json:"token"`
+	Term    string `json:"term,omitempty"`
+	MaxTerm string `json:"max_term,omitempty"`
+}
+
+type redisAllocationResult struct {
+	Status string `json:"status"`
+	Epoch  int64  `json:"epoch"`
+	Token  string `json:"token"`
+}
+
 type RedisBindingStore struct {
 	client           *redis.Client
 	bindingTTL       time.Duration
@@ -87,27 +100,59 @@ func (s *RedisBindingStore) Get(sandboxID string, _ time.Time) (Node, bool, erro
 	return node, ok, nil
 }
 
-func (s *RedisBindingStore) NextEpoch() (int64, error) {
+func (s *RedisBindingStore) NextEpoch(term string) (FenceToken, error) {
+	if term != "" && !validElectionTerm(term) {
+		return FenceToken{}, fmt.Errorf("invalid election term %q", term)
+	}
 	ctx, cancel := s.context()
 	defer cancel()
-	next, err := redisNextEpochScript.Run(ctx, s.client, []string{s.epochKey()}).Int64()
+	candidateToken, err := newFenceToken()
 	if err != nil {
-		return 0, fmt.Errorf("redis allocate binding epoch: %w", err)
+		return FenceToken{}, err
 	}
-	if next != 0 {
-		return next, nil
-	}
-	maxEpoch, err := s.maxStoredBindingEpoch(ctx)
+	res, err := s.runAllocateEpoch(ctx, term, 0, candidateToken)
 	if err != nil {
-		return 0, fmt.Errorf("redis recover binding epoch: %w", err)
+		return FenceToken{}, fmt.Errorf("redis allocate binding epoch: %w", err)
 	}
-	installed, err := redisInstallEpochScript.Run(ctx, s.client,
-		[]string{s.epochKey()}, maxEpoch,
-	).Int64()
+	if res.Status == "absent" {
+		maxEpoch, err := s.maxStoredBindingEpoch(ctx)
+		if err != nil {
+			return FenceToken{}, fmt.Errorf("redis recover binding epoch: %w", err)
+		}
+		res, err = s.runAllocateEpoch(ctx, term, maxEpoch+1, candidateToken)
+		if err != nil {
+			return FenceToken{}, fmt.Errorf("redis install binding epoch: %w", err)
+		}
+	}
+	return allocationFenceToken(res)
+}
+
+func (s *RedisBindingStore) runAllocateEpoch(ctx context.Context, term string, candidateEpoch int64, candidateToken string) (redisAllocationResult, error) {
+	raw, err := redisAllocateEpochScript.Run(ctx, s.client, []string{s.epochKey()},
+		term, candidateEpoch, candidateToken,
+	).Text()
 	if err != nil {
-		return 0, fmt.Errorf("redis install binding epoch: %w", err)
+		return redisAllocationResult{}, err
 	}
-	return installed, nil
+	var res redisAllocationResult
+	if err := json.Unmarshal([]byte(raw), &res); err != nil {
+		return redisAllocationResult{}, fmt.Errorf("decode binding epoch allocation: %w", err)
+	}
+	return res, nil
+}
+
+func allocationFenceToken(res redisAllocationResult) (FenceToken, error) {
+	switch res.Status {
+	case "existing", "installed", "advanced":
+		if res.Epoch <= 0 || res.Token == "" {
+			return FenceToken{}, fmt.Errorf("binding epoch allocation returned an incomplete fence")
+		}
+		return FenceToken{Epoch: res.Epoch, Token: res.Token}, nil
+	case "stale_term":
+		return FenceToken{}, ErrStaleElectionTerm
+	default:
+		return FenceToken{}, fmt.Errorf("unexpected binding epoch allocation status %q", res.Status)
+	}
 }
 
 func (s *RedisBindingStore) maxStoredBindingEpoch(ctx context.Context) (int64, error) {
@@ -147,14 +192,14 @@ func (s *RedisBindingStore) maxStoredBindingEpoch(ctx context.Context) (int64, e
 	}
 }
 
-func (s *RedisBindingStore) Record(sandboxID string, node Node, _ time.Time, epoch int64) error {
+func (s *RedisBindingStore) Record(sandboxID string, node Node, _ time.Time, token FenceToken) error {
 	sandboxID = strings.TrimSpace(sandboxID)
 	node.ID = strings.TrimSpace(node.ID)
 	node.Endpoint = strings.TrimSpace(node.Endpoint)
 	if sandboxID == "" || node.ID == "" || node.Endpoint == "" {
 		return nil
 	}
-	value, err := marshalRedisBindingRecord(node, epoch)
+	value, err := marshalRedisBindingRecord(node, token.Epoch)
 	if err != nil {
 		return err
 	}
@@ -169,7 +214,8 @@ func (s *RedisBindingStore) Record(sandboxID string, node Node, _ time.Time, epo
 		int64(s.bindingTTL/time.Millisecond),
 		s.keyPrefix,
 		s.nodeIndexTTLMillis(),
-		epoch,
+		token.Epoch,
+		token.Token,
 	).Int()
 	if err != nil {
 		return fmt.Errorf("redis record binding: %w", err)
@@ -180,7 +226,7 @@ func (s *RedisBindingStore) Record(sandboxID string, node Node, _ time.Time, epo
 	return nil
 }
 
-func (s *RedisBindingStore) ReconcileNode(node Node, sandboxIDs []string, _ time.Time, epoch int64) error {
+func (s *RedisBindingStore) ReconcileNode(node Node, sandboxIDs []string, _ time.Time, token FenceToken) error {
 	node.ID = strings.TrimSpace(node.ID)
 	node.Endpoint = strings.TrimSpace(node.Endpoint)
 	if node.ID == "" {
@@ -194,13 +240,13 @@ func (s *RedisBindingStore) ReconcileNode(node Node, sandboxIDs []string, _ time
 			return nil
 		}
 		var err error
-		value, err = marshalRedisBindingRecord(node, epoch)
+		value, err = marshalRedisBindingRecord(node, token.Epoch)
 		if err != nil {
 			return err
 		}
 	}
 
-	args := make([]any, 0, 7+len(desired))
+	args := make([]any, 0, 8+len(desired))
 	args = append(args,
 		node.ID,
 		value,
@@ -208,7 +254,8 @@ func (s *RedisBindingStore) ReconcileNode(node Node, sandboxIDs []string, _ time
 		s.keyPrefix,
 		s.nodeIndexTTLMillis(),
 		len(desired),
-		epoch,
+		token.Epoch,
+		token.Token,
 	)
 	for _, sandboxID := range desired {
 		args = append(args, sandboxID)
@@ -301,40 +348,90 @@ local function parse_node_id(raw)
   end
   return node_id
 end
+
+local function check_fence(raw_fence, write_epoch_raw, write_token)
+  if not raw_fence then
+    return nil, "binding epoch fence missing"
+  end
+  local ok, fence = pcall(cjson.decode, raw_fence)
+  if not ok or type(fence) ~= "table" then
+    return nil, "binding epoch fence is invalid"
+  end
+  local fence_epoch = tonumber(fence["epoch"])
+  local fence_token = fence["token"]
+  if not fence_epoch or not fence_token or fence_token == "" then
+    return nil, "binding epoch fence is invalid"
+  end
+  local write_epoch = tonumber(write_epoch_raw)
+  if not write_epoch or not write_token or write_token == "" then
+    return false, nil
+  end
+  if write_epoch ~= fence_epoch or write_token ~= fence_token then
+    return false, nil
+  end
+  return true, nil
+end
 `
 
-const redisNextEpochScriptSource = `
+const redisAllocateEpochScriptSource = `
+-- KEYS[1]: leader epoch fence key, e.g. {prefix}:epoch
+-- ARGV[1]: ordered election term (fixed-width decimal string); empty in single-writer mode
+-- ARGV[2]: candidate epoch for installing over an absent fence (0 asks the caller to scan bindings)
+-- ARGV[3]: unique fence token for this allocation
 local raw = redis.call("GET", KEYS[1])
+local term = ARGV[1]
+local candidate_epoch = tonumber(ARGV[2]) or 0
+local candidate_token = ARGV[3]
 if not raw then
-  return 0
+  if candidate_epoch <= 0 then
+    return cjson.encode({status = "absent"})
+  end
+  local record = {
+    epoch = candidate_epoch,
+    token = candidate_token,
+    term = term,
+    max_term = term,
+  }
+  redis.call("SET", KEYS[1], cjson.encode(record))
+  return cjson.encode({status = "installed", epoch = candidate_epoch, token = candidate_token})
 end
-local current = tonumber(raw)
-if not current then
+local ok, fence = pcall(cjson.decode, raw)
+if not ok or type(fence) ~= "table" then
   return redis.error_reply("binding epoch fence is invalid")
 end
-local next = current + 1
-redis.call("SET", KEYS[1], next)
-return next
-`
-
-const redisInstallEpochScriptSource = `
-local raw = redis.call("GET", KEYS[1])
-if raw then
-  local current = tonumber(raw)
-  if not current then
-    return redis.error_reply("binding epoch fence is invalid")
+local fence_epoch = tonumber(fence["epoch"])
+local fence_token = fence["token"]
+local fence_term = fence["term"] or ""
+local fence_max_term = fence["max_term"] or ""
+if not fence_epoch or not fence_token or fence_token == "" then
+  return redis.error_reply("binding epoch fence is invalid")
+end
+if term ~= "" and fence_max_term ~= "" then
+  if term < fence_max_term then
+    return cjson.encode({status = "stale_term"})
   end
-  local next = current + 1
-  redis.call("SET", KEYS[1], next)
-  return next
+  if term == fence_max_term then
+    if fence_term ~= term then
+      return cjson.encode({status = "stale_term"})
+    end
+    return cjson.encode({status = "existing", epoch = fence_epoch, token = fence_token})
+  end
 end
-local candidate = tonumber(ARGV[1]) or 0
-if candidate < 0 then
-  candidate = 0
+local next_epoch = fence_epoch + 1
+local next_term = ""
+local next_max_term = fence_max_term
+if term ~= "" then
+  next_term = term
+  next_max_term = term
 end
-local next = candidate + 1
-redis.call("SET", KEYS[1], next)
-return next
+local record = {
+  epoch = next_epoch,
+  token = candidate_token,
+  term = next_term,
+  max_term = next_max_term,
+}
+redis.call("SET", KEYS[1], cjson.encode(record))
+return cjson.encode({status = "advanced", epoch = next_epoch, token = candidate_token})
 `
 
 const redisRecordBindingScriptSource = redisLuaHelpers + `
@@ -348,23 +445,13 @@ const redisRecordBindingScriptSource = redisLuaHelpers + `
 -- ARGV[5]: redis binding key prefix, used to remove stale reverse-index entries from old nodes
 -- ARGV[6]: node reverse-index set TTL in milliseconds
 -- ARGV[7]: leader epoch carried by this write
-local raw_fence = redis.call("GET", KEYS[3])
-if not raw_fence then
-  return redis.error_reply("binding epoch fence missing")
+-- ARGV[8]: unique fence token carried by this write
+local allowed, fence_err = check_fence(redis.call("GET", KEYS[3]), ARGV[7], ARGV[8])
+if fence_err then
+  return redis.error_reply(fence_err)
 end
-local fence = tonumber(raw_fence)
-if not fence then
-  return redis.error_reply("binding epoch fence is invalid")
-end
-local epoch = tonumber(ARGV[7])
-if not epoch then
-  return redis.error_reply("binding epoch is invalid")
-end
-if epoch ~= fence then
-  if epoch < fence then
-    return 0
-  end
-  return redis.error_reply("binding epoch is ahead of fence")
+if not allowed then
+  return 0
 end
 local raw = redis.call("GET", KEYS[1])
 local old_node_id = parse_node_id(raw)
@@ -387,7 +474,8 @@ const redisReconcileNodeScriptSource = redisLuaHelpers + `
 -- ARGV[5]: node reverse-index set TTL in milliseconds
 -- ARGV[6]: desired sandbox ID count (N)
 -- ARGV[7]: leader epoch carried by this write
--- ARGV[8..7+N]: desired sandbox IDs reported by the node heartbeat
+-- ARGV[8]: unique fence token carried by this write
+-- ARGV[9..8+N]: desired sandbox IDs reported by the node heartbeat
 local node_key = KEYS[1]
 local node_id = ARGV[1]
 local value = ARGV[2]
@@ -395,23 +483,12 @@ local ttl_ms = ARGV[3]
 local key_prefix = ARGV[4]
 local node_index_ttl_ms = ARGV[5]
 local desired_count = tonumber(ARGV[6]) or 0
-local epoch = tonumber(ARGV[7])
-local raw_fence = redis.call("GET", KEYS[2])
-if not raw_fence then
-  return redis.error_reply("binding epoch fence missing")
+local allowed, fence_err = check_fence(redis.call("GET", KEYS[2]), ARGV[7], ARGV[8])
+if fence_err then
+  return redis.error_reply(fence_err)
 end
-local fence = tonumber(raw_fence)
-if not fence then
-  return redis.error_reply("binding epoch fence is invalid")
-end
-if not epoch then
-  return redis.error_reply("binding epoch is invalid")
-end
-if epoch ~= fence then
-  if epoch < fence then
-    return 0
-  end
-  return redis.error_reply("binding epoch is ahead of fence")
+if not allowed then
+  return 0
 end
 
 local function binding_key(sandbox_id)
@@ -424,7 +501,7 @@ end
 
 local desired = {}
 for i = 1, desired_count do
-  local sandbox_id = ARGV[7 + i]
+  local sandbox_id = ARGV[8 + i]
   desired[sandbox_id] = true
 end
 
@@ -458,7 +535,6 @@ end
 return 1
 `
 
-var redisNextEpochScript = redis.NewScript(redisNextEpochScriptSource)
-var redisInstallEpochScript = redis.NewScript(redisInstallEpochScriptSource)
+var redisAllocateEpochScript = redis.NewScript(redisAllocateEpochScriptSource)
 var redisRecordBindingScript = redis.NewScript(redisRecordBindingScriptSource)
 var redisReconcileNodeScript = redis.NewScript(redisReconcileNodeScriptSource)

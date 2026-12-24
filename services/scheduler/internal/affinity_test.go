@@ -185,7 +185,7 @@ func TestStrictAffinityRespectsLeadershipRecovery(t *testing.T) {
 	svc := NewService(nil, registry, NewStrategy("round_robin"), NewInMemoryBindingStore(defaultBindingTTL),
 		WithAffinityLabelKeys([]string{"pool"}),
 		WithAffinityStrict(true),
-		WithLeadership(acquiredLeadershipSnapshot(30*time.Second, time.Now(), 0, preferred.ID)),
+		WithLeadership(acquiredLeadershipSnapshot(30*time.Second, time.Now(), FenceToken{}, preferred.ID)),
 	)
 	req := affinityScheduleRequest(map[string]string{"pool": "gpu"}, false)
 	resp, err := svc.Schedule(context.Background(), req)
@@ -207,7 +207,7 @@ func TestAffinityFallbackRespectsLeadershipRecovery(t *testing.T) {
 	registry.SetWithLabels([]Node{preferred, fallback}, nil, labels)
 	svc := NewService(nil, registry, NewStrategy("round_robin"), nil,
 		WithAffinityLabelKeys([]string{"pool"}),
-		WithLeadership(acquiredLeadershipSnapshot(30*time.Second, time.Now(), 0, preferred.ID)),
+		WithLeadership(acquiredLeadershipSnapshot(30*time.Second, time.Now(), FenceToken{}, preferred.ID)),
 	)
 	req := affinityScheduleRequest(map[string]string{"pool": "gpu"}, false)
 	resp, err := svc.Schedule(context.Background(), req)

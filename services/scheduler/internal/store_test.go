@@ -12,7 +12,7 @@ func TestBindingStoreExpiresBindingsOnLookup(t *testing.T) {
 	node := Node{ID: "node-a", Endpoint: "http://node-a"}
 	base := time.Unix(100, 0)
 
-	store.Record("sbx-1", node, base, 0)
+	store.Record("sbx-1", node, base, FenceToken{})
 
 	if got, ok, err := store.Get("sbx-1", base.Add(500*time.Millisecond)); err != nil || !ok || got.ID != node.ID {
 		t.Fatalf("expected binding before ttl expiry, got (%+v, %v, %v)", got, ok, err)
@@ -30,10 +30,10 @@ func TestBindingStoreReconcileNodeRefreshesAndRemovesBindings(t *testing.T) {
 	node := Node{ID: "node-a", Endpoint: "http://node-a"}
 	base := time.Unix(200, 0)
 
-	store.Record("sbx-1", node, base, 0)
-	store.Record("sbx-2", node, base, 0)
+	store.Record("sbx-1", node, base, FenceToken{})
+	store.Record("sbx-2", node, base, FenceToken{})
 
-	store.ReconcileNode(node, []string{"sbx-2", "sbx-3", "sbx-3", ""}, base.Add(time.Second), 0)
+	store.ReconcileNode(node, []string{"sbx-2", "sbx-3", "sbx-3", ""}, base.Add(time.Second), FenceToken{})
 
 	if _, ok, err := store.Get("sbx-1", base.Add(2*time.Second)); err != nil || ok {
 		t.Fatalf("expected reconcile to remove sandbox missing from heartbeat roster, got ok=%v err=%v", ok, err)
@@ -53,9 +53,9 @@ func TestBindingStoreMovesBindingBetweenNodes(t *testing.T) {
 	store := NewInMemoryBindingStore(10 * time.Second)
 	base := time.Unix(300, 0)
 
-	store.Record("sbx-1", Node{ID: "node-a", Endpoint: "http://node-a"}, base, 0)
-	store.Record("sbx-1", Node{ID: "node-b", Endpoint: "http://node-b"}, base.Add(time.Second), 0)
-	store.ReconcileNode(Node{ID: "node-a", Endpoint: "http://node-a"}, nil, base.Add(2*time.Second), 0)
+	store.Record("sbx-1", Node{ID: "node-a", Endpoint: "http://node-a"}, base, FenceToken{})
+	store.Record("sbx-1", Node{ID: "node-b", Endpoint: "http://node-b"}, base.Add(time.Second), FenceToken{})
+	store.ReconcileNode(Node{ID: "node-a", Endpoint: "http://node-a"}, nil, base.Add(2*time.Second), FenceToken{})
 
 	got, ok, err := store.Get("sbx-1", base.Add(3*time.Second))
 	if err != nil || !ok {
@@ -72,53 +72,95 @@ func TestBindingStoreFencesStaleEpochWrites(t *testing.T) {
 	nodeB := Node{ID: "node-b", Endpoint: "http://node-b"}
 	base := time.Unix(400, 0)
 
-	epoch1, err := store.NextEpoch()
-	if err != nil || epoch1 != 1 {
-		t.Fatalf("first epoch = (%d, %v); want (1, nil)", epoch1, err)
+	token1, err := store.NextEpoch(formatElectionTerm(1))
+	if err != nil || token1.Epoch != 1 || token1.Token == "" {
+		t.Fatalf("first token = (%+v, %v); want epoch 1 with a non-empty token", token1, err)
 	}
-	if err := store.Record("sbx-1", nodeA, base, epoch1); err != nil {
+	if err := store.Record("sbx-1", nodeA, base, token1); err != nil {
 		t.Fatalf("record at epoch 1 failed: %v", err)
 	}
-	epoch2, err := store.NextEpoch()
-	if err != nil || epoch2 != 2 {
-		t.Fatalf("second epoch = (%d, %v); want (2, nil)", epoch2, err)
+	token2, err := store.NextEpoch(formatElectionTerm(2))
+	if err != nil || token2.Epoch != 2 || token2.Token == "" || token2.Token == token1.Token {
+		t.Fatalf("second token = (%+v, %v); want epoch 2 with a fresh token", token2, err)
 	}
 
-	if err := store.Record("sbx-1", nodeB, base.Add(time.Second), epoch1); !errors.Is(err, ErrStaleBindingEpoch) {
+	if err := store.Record("sbx-1", nodeB, base.Add(time.Second), token1); !errors.Is(err, ErrStaleBindingEpoch) {
 		t.Fatalf("stale record error = %v; want ErrStaleBindingEpoch", err)
 	}
 	got, ok, err := store.Get("sbx-1", base.Add(2*time.Second))
 	if err != nil || !ok || got.ID != nodeA.ID {
 		t.Fatalf("stale record changed current binding: got (%+v, %v, %v)", got, ok, err)
 	}
-	if err := store.Record("sbx-stale", nodeB, base, epoch1); !errors.Is(err, ErrStaleBindingEpoch) {
+	if err := store.Record("sbx-stale", nodeB, base, token1); !errors.Is(err, ErrStaleBindingEpoch) {
 		t.Fatalf("stale insert error = %v; want ErrStaleBindingEpoch", err)
 	}
 	if _, ok, err := store.Get("sbx-stale", base); err != nil || ok {
 		t.Fatalf("stale record created a binding: ok=%v err=%v", ok, err)
 	}
-	if err := store.Record("sbx-ahead", nodeB, base, epoch2+1); err == nil {
+	if err := store.Record("sbx-token-mismatch", nodeB, base, FenceToken{Epoch: token2.Epoch, Token: token1.Token}); !errors.Is(err, ErrStaleBindingEpoch) {
+		t.Fatalf("token mismatch error = %v; want ErrStaleBindingEpoch", err)
+	}
+	if _, ok, err := store.Get("sbx-token-mismatch", base); err != nil || ok {
+		t.Fatalf("token mismatch created a binding: ok=%v err=%v", ok, err)
+	}
+	if err := store.Record("sbx-ahead", nodeB, base, FenceToken{Epoch: token2.Epoch + 1, Token: token2.Token}); err == nil {
 		t.Fatal("record ahead of the current fence must fail")
 	}
 
-	if err := store.ReconcileNode(nodeA, nil, base.Add(3*time.Second), epoch1); !errors.Is(err, ErrStaleBindingEpoch) {
+	if err := store.ReconcileNode(nodeA, nil, base.Add(3*time.Second), token1); !errors.Is(err, ErrStaleBindingEpoch) {
 		t.Fatalf("stale reconcile error = %v; want ErrStaleBindingEpoch", err)
 	}
 	if got, ok, err := store.Get("sbx-1", base.Add(4*time.Second)); err != nil || !ok || got.ID != nodeA.ID {
 		t.Fatalf("stale reconcile changed current binding: got (%+v, %v, %v)", got, ok, err)
 	}
-	if err := store.ReconcileNode(nodeB, []string{"sbx-stale-reconcile"}, base, epoch1); !errors.Is(err, ErrStaleBindingEpoch) {
+	if err := store.ReconcileNode(nodeB, []string{"sbx-stale-reconcile"}, base, token1); !errors.Is(err, ErrStaleBindingEpoch) {
 		t.Fatalf("stale reconcile insert error = %v; want ErrStaleBindingEpoch", err)
 	}
 	if _, ok, err := store.Get("sbx-stale-reconcile", base); err != nil || ok {
 		t.Fatalf("stale reconcile created a binding: ok=%v err=%v", ok, err)
 	}
 
-	if err := store.Record("sbx-current", nodeB, base, epoch2); err != nil {
+	if err := store.Record("sbx-current", nodeB, base, token2); err != nil {
 		t.Fatalf("current epoch write failed: %v", err)
 	}
 	if got, ok, err := store.Get("sbx-current", base); err != nil || !ok || got.ID != nodeB.ID {
 		t.Fatalf("current epoch binding missing: got (%+v, %v, %v)", got, ok, err)
+	}
+}
+
+func TestBindingStoreGuardsAllocationByElectionTerm(t *testing.T) {
+	store := NewInMemoryBindingStore(10 * time.Second)
+	term5 := formatElectionTerm(5)
+
+	token, err := store.NextEpoch(term5)
+	if err != nil || token.Epoch != 1 || token.Token == "" {
+		t.Fatalf("acquire term 5 = (%+v, %v); want epoch 1 with a token", token, err)
+	}
+	same, err := store.NextEpoch(term5)
+	if err != nil || same != token {
+		t.Fatalf("retry of term 5 = (%+v, %v); want %+v", same, err, token)
+	}
+	if _, err := store.NextEpoch(formatElectionTerm(3)); !errors.Is(err, ErrStaleElectionTerm) {
+		t.Fatalf("older term error = %v; want ErrStaleElectionTerm", err)
+	}
+	if err := store.Record("sbx-current", Node{ID: "node-a", Endpoint: "http://node-a"}, time.Unix(500, 0), token); err != nil {
+		t.Fatalf("current term write failed: %v", err)
+	}
+
+	next, err := store.NextEpoch(formatElectionTerm(6))
+	if err != nil || next.Epoch != 2 || next.Token == token.Token {
+		t.Fatalf("newer term = (%+v, %v); want epoch 2 with a fresh token", next, err)
+	}
+
+	standalone, err := store.NextEpoch("")
+	if err != nil || standalone.Epoch != 3 || standalone.Token == next.Token {
+		t.Fatalf("single-writer allocation = (%+v, %v); want epoch 3 with a fresh token", standalone, err)
+	}
+	if _, err := store.NextEpoch(formatElectionTerm(5)); !errors.Is(err, ErrStaleElectionTerm) {
+		t.Fatalf("pre-standalone term error = %v; want ErrStaleElectionTerm", err)
+	}
+	if _, err := store.NextEpoch(formatElectionTerm(7)); err != nil {
+		t.Fatalf("term newer than single-writer fence failed: %v", err)
 	}
 }
 

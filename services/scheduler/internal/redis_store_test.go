@@ -168,53 +168,55 @@ func TestRedisBindingStoreReconcileCases(t *testing.T) {
 
 func TestRedisBindingStoreFencesStaleWrites(t *testing.T) {
 	storeA := newRedisBindingStoreForTest(t, 5*time.Second)
-	storeB, err := NewRedisBindingStore(storeA.client.Options().Addr, 5*time.Second)
-	if err != nil {
-		t.Fatalf("create second redis binding store failed: %v", err)
-	}
-	t.Cleanup(func() {
-		_ = storeB.Close()
-	})
+	storeB := connectRedisBindingStoreForTest(t, storeA, 5*time.Second)
 	nodeA := Node{ID: "node-a", Endpoint: "http://node-a"}
 	nodeB := Node{ID: "node-b", Endpoint: "http://node-b"}
 	now := time.Now()
 
-	epoch1, err := storeA.NextEpoch()
-	if err != nil || epoch1 != 1 {
-		t.Fatalf("first epoch = (%d, %v); want (1, nil)", epoch1, err)
+	token1, err := storeA.NextEpoch(formatElectionTerm(1))
+	if err != nil || token1.Epoch != 1 || token1.Token == "" {
+		t.Fatalf("first token = (%+v, %v); want epoch 1 with a token", token1, err)
 	}
-	if err := storeA.Record("sbx-1", nodeA, now, epoch1); err != nil {
+	if err := storeA.Record("sbx-1", nodeA, now, token1); err != nil {
 		t.Fatalf("record at epoch 1 failed: %v", err)
 	}
-	epoch2, err := storeB.NextEpoch()
-	if err != nil || epoch2 != 2 {
-		t.Fatalf("second epoch = (%d, %v); want (2, nil)", epoch2, err)
+	token2, err := storeB.NextEpoch(formatElectionTerm(2))
+	if err != nil || token2.Epoch != 2 || token2.Token == "" || token2.Token == token1.Token {
+		t.Fatalf("second token = (%+v, %v); want epoch 2 with a fresh token", token2, err)
 	}
 
-	if err := storeA.Record("sbx-1", nodeB, now, epoch1); !errors.Is(err, ErrStaleBindingEpoch) {
+	if err := storeA.Record("sbx-1", nodeB, now, token1); !errors.Is(err, ErrStaleBindingEpoch) {
 		t.Fatalf("stale record error = %v; want ErrStaleBindingEpoch", err)
 	}
 	assertRedisBinding(t, storeB, "sbx-1", nodeA)
-	if err := storeA.Record("sbx-stale", nodeB, now, epoch1); !errors.Is(err, ErrStaleBindingEpoch) {
+	if err := storeA.Record("sbx-stale", nodeB, now, token1); !errors.Is(err, ErrStaleBindingEpoch) {
 		t.Fatalf("stale insert error = %v; want ErrStaleBindingEpoch", err)
 	}
 	assertRedisMissing(t, storeB, "sbx-stale")
+	if err := storeA.Record("sbx-token-mismatch", nodeB, now, FenceToken{Epoch: token2.Epoch, Token: token1.Token}); !errors.Is(err, ErrStaleBindingEpoch) {
+		t.Fatalf("token mismatch error = %v; want ErrStaleBindingEpoch", err)
+	}
+	assertRedisMissing(t, storeB, "sbx-token-mismatch")
+	if err := storeA.Record("sbx-zero-token", nodeB, now, FenceToken{}); !errors.Is(err, ErrStaleBindingEpoch) {
+		t.Fatalf("zero token error = %v; want ErrStaleBindingEpoch", err)
+	}
+	assertRedisMissing(t, storeB, "sbx-zero-token")
 
-	if err := storeA.ReconcileNode(nodeA, nil, now, epoch1); !errors.Is(err, ErrStaleBindingEpoch) {
+	if err := storeA.ReconcileNode(nodeA, nil, now, token1); !errors.Is(err, ErrStaleBindingEpoch) {
 		t.Fatalf("stale reconcile error = %v; want ErrStaleBindingEpoch", err)
 	}
 	assertRedisBinding(t, storeB, "sbx-1", nodeA)
 	assertRedisSetEqual(t, storeB, storeB.nodeKey("node-a"), []string{"sbx-1"})
-	if err := storeA.ReconcileNode(nodeB, []string{"sbx-stale-reconcile"}, now, epoch1); !errors.Is(err, ErrStaleBindingEpoch) {
+	if err := storeA.ReconcileNode(nodeB, []string{"sbx-stale-reconcile"}, now, token1); !errors.Is(err, ErrStaleBindingEpoch) {
 		t.Fatalf("stale reconcile insert error = %v; want ErrStaleBindingEpoch", err)
 	}
 	assertRedisMissing(t, storeB, "sbx-stale-reconcile")
 
-	if err := storeB.Record("sbx-current", nodeB, now, epoch2); err != nil {
+	if err := storeB.Record("sbx-current", nodeB, now, token2); err != nil {
 		t.Fatalf("current epoch record failed: %v", err)
 	}
 	assertRedisBinding(t, storeB, "sbx-current", nodeB)
-	if err := storeB.ReconcileNode(nodeA, []string{"sbx-1", "sbx-3"}, now, epoch2); err != nil {
+	if err := storeB.ReconcileNode(nodeA, []string{"sbx-1", "sbx-3"}, now, token2); err != nil {
 		t.Fatalf("current epoch reconcile failed: %v", err)
 	}
 	assertRedisBinding(t, storeB, "sbx-3", nodeA)
@@ -227,35 +229,35 @@ func TestRedisBindingStoreFencesStaleWrites(t *testing.T) {
 	if err := json.Unmarshal(raw, &record); err != nil {
 		t.Fatalf("decode fenced binding failed: %v", err)
 	}
-	if record.Epoch != epoch2 {
-		t.Fatalf("binding epoch = %d; want %d", record.Epoch, epoch2)
+	if record.Epoch != token2.Epoch {
+		t.Fatalf("binding epoch = %d; want %d", record.Epoch, token2.Epoch)
 	}
 
 	if err := storeB.client.Del(context.Background(), storeB.epochKey()).Err(); err != nil {
 		t.Fatalf("delete epoch key failed: %v", err)
 	}
-	if err := storeB.Record("sbx-missing-fence", nodeB, now, epoch2); err == nil {
+	if err := storeB.Record("sbx-missing-fence", nodeB, now, token2); err == nil {
 		t.Fatal("write without an installed fence must fail")
 	}
 	assertRedisMissing(t, storeB, "sbx-missing-fence")
-	if err := storeB.ReconcileNode(nodeA, nil, now, epoch2); err == nil {
+	if err := storeB.ReconcileNode(nodeA, nil, now, token2); err == nil {
 		t.Fatal("reconcile without an installed fence must fail")
 	}
 	assertRedisBinding(t, storeB, "sbx-1", nodeA)
 
-	epoch3, err := storeB.NextEpoch()
-	if err != nil || epoch3 != 3 {
-		t.Fatalf("recovered epoch = (%d, %v); want (3, nil)", epoch3, err)
+	token3, err := storeB.NextEpoch(formatElectionTerm(3))
+	if err != nil || token3.Epoch != 3 || token3.Token == "" || token3.Token == token2.Token {
+		t.Fatalf("recovered token = (%+v, %v); want epoch 3 with a fresh token", token3, err)
 	}
-	fenceRaw, err := storeB.client.Get(context.Background(), storeB.epochKey()).Int64()
-	if err != nil || fenceRaw != 3 {
-		t.Fatalf("installed fence = (%d, %v); want (3, nil)", fenceRaw, err)
+	fence := readRedisFenceForTest(t, storeB)
+	if fence.Epoch != 3 || fence.Token != token3.Token || fence.Term != formatElectionTerm(3) || fence.MaxTerm != formatElectionTerm(3) {
+		t.Fatalf("installed fence = %+v; want epoch 3 term %s", fence, formatElectionTerm(3))
 	}
-	if err := storeA.Record("sbx-old-epoch", nodeB, now, epoch2); !errors.Is(err, ErrStaleBindingEpoch) {
+	if err := storeA.Record("sbx-old-epoch", nodeB, now, token2); !errors.Is(err, ErrStaleBindingEpoch) {
 		t.Fatalf("old epoch after recovery error = %v; want ErrStaleBindingEpoch", err)
 	}
 	assertRedisMissing(t, storeB, "sbx-old-epoch")
-	if err := storeB.Record("sbx-new-epoch", nodeB, now, epoch3); err != nil {
+	if err := storeB.Record("sbx-new-epoch", nodeB, now, token3); err != nil {
 		t.Fatalf("record at recovered epoch failed: %v", err)
 	}
 	assertRedisBinding(t, storeB, "sbx-new-epoch", nodeB)
@@ -267,13 +269,164 @@ func TestRedisBindingStoreFencesStaleWrites(t *testing.T) {
 	assertRedisBinding(t, storeB, "legacy", nodeA)
 }
 
-func allocateRedisEpochForTest(t *testing.T, store *RedisBindingStore) int64 {
-	t.Helper()
-	epoch, err := store.NextEpoch()
-	if err != nil || epoch <= 0 {
-		t.Fatalf("allocate redis epoch = (%d, %v)", epoch, err)
+func TestRedisBindingStoreFenceLossDoesNotReissueToken(t *testing.T) {
+	storeA := newRedisBindingStoreForTest(t, 5*time.Second)
+	storeB := connectRedisBindingStoreForTest(t, storeA, 5*time.Second)
+	nodeA := Node{ID: "node-a", Endpoint: "http://node-a"}
+	nodeB := Node{ID: "node-b", Endpoint: "http://node-b"}
+	now := time.Now()
+
+	// The first leader allocates epoch 1 while its first Record is still in
+	// flight, so no binding carries the acquisition yet.
+	tokenA, err := storeA.NextEpoch(formatElectionTerm(1))
+	if err != nil || tokenA.Epoch != 1 || tokenA.Token == "" {
+		t.Fatalf("first token = (%+v, %v); want epoch 1 with a token", tokenA, err)
 	}
-	return epoch
+	if err := storeA.client.Del(context.Background(), storeA.epochKey()).Err(); err != nil {
+		t.Fatalf("delete epoch key failed: %v", err)
+	}
+
+	// The next leader recovers the same epoch number from the empty binding
+	// set, but its acquisition gets a fresh unique token.
+	tokenB, err := storeB.NextEpoch(formatElectionTerm(2))
+	if err != nil || tokenB.Epoch != 1 || tokenB.Token == "" || tokenB.Token == tokenA.Token {
+		t.Fatalf("recovered token = (%+v, %v); want epoch 1 with a fresh token", tokenB, err)
+	}
+	if err := storeA.Record("sbx-delayed", nodeA, now, tokenA); !errors.Is(err, ErrStaleBindingEpoch) {
+		t.Fatalf("delayed record error = %v; want ErrStaleBindingEpoch", err)
+	}
+	assertRedisMissing(t, storeB, "sbx-delayed")
+	if err := storeA.ReconcileNode(nodeA, []string{"sbx-delayed-reconcile"}, now, tokenA); !errors.Is(err, ErrStaleBindingEpoch) {
+		t.Fatalf("delayed reconcile error = %v; want ErrStaleBindingEpoch", err)
+	}
+	assertRedisMissing(t, storeB, "sbx-delayed-reconcile")
+	assertRedisSetEqual(t, storeB, storeB.nodeKey("node-a"), nil)
+	if err := storeB.Record("sbx-current", nodeB, now, tokenB); err != nil {
+		t.Fatalf("current token record failed: %v", err)
+	}
+	assertRedisBinding(t, storeB, "sbx-current", nodeB)
+}
+
+func TestRedisBindingStoreGuardsAllocationByElectionTerm(t *testing.T) {
+	storeA := newRedisBindingStoreForTest(t, 5*time.Second)
+	storeB := connectRedisBindingStoreForTest(t, storeA, 5*time.Second)
+	nodeA := Node{ID: "node-a", Endpoint: "http://node-a"}
+	now := time.Now()
+	term5 := formatElectionTerm(5)
+	term6 := formatElectionTerm(6)
+
+	token5, err := storeA.NextEpoch(term5)
+	if err != nil || token5.Epoch != 1 || token5.Token == "" {
+		t.Fatalf("acquire term 5 = (%+v, %v); want epoch 1 with a token", token5, err)
+	}
+	retry, err := storeB.NextEpoch(term5)
+	if err != nil || retry != token5 {
+		t.Fatalf("retry of term 5 = (%+v, %v); want %+v", retry, err, token5)
+	}
+	fence5 := readRedisFenceForTest(t, storeA)
+	if fence5.Epoch != 1 || fence5.Token != token5.Token || fence5.Term != term5 || fence5.MaxTerm != term5 {
+		t.Fatalf("term 5 fence = %+v", fence5)
+	}
+
+	if _, err := storeB.NextEpoch(formatElectionTerm(3)); !errors.Is(err, ErrStaleElectionTerm) {
+		t.Fatalf("older term error = %v; want ErrStaleElectionTerm", err)
+	}
+	if after := readRedisFenceForTest(t, storeA); after != fence5 {
+		t.Fatalf("stale term changed fence: got %+v want %+v", after, fence5)
+	}
+	if err := storeA.Record("sbx-current", nodeA, now, token5); err != nil {
+		t.Fatalf("current term record after stale allocation failed: %v", err)
+	}
+
+	token6, err := storeB.NextEpoch(term6)
+	if err != nil || token6.Epoch != 2 || token6.Token == token5.Token {
+		t.Fatalf("newer term = (%+v, %v); want epoch 2 with a fresh token", token6, err)
+	}
+
+	standalone, err := storeA.NextEpoch("")
+	if err != nil || standalone.Epoch != 3 || standalone.Token == token6.Token {
+		t.Fatalf("single-writer allocation = (%+v, %v); want epoch 3 with a fresh token", standalone, err)
+	}
+	fenceAfterStandalone := readRedisFenceForTest(t, storeA)
+	if fenceAfterStandalone.Term != "" || fenceAfterStandalone.MaxTerm != term6 {
+		t.Fatalf("single-writer fence = %+v; want empty term and max term %s", fenceAfterStandalone, term6)
+	}
+	if _, err := storeB.NextEpoch(term6); !errors.Is(err, ErrStaleElectionTerm) {
+		t.Fatalf("term superseded by single-writer error = %v; want ErrStaleElectionTerm", err)
+	}
+	token7, err := storeB.NextEpoch(formatElectionTerm(7))
+	if err != nil || token7.Epoch != 4 {
+		t.Fatalf("term newer than single-writer fence = (%+v, %v); want epoch 4", token7, err)
+	}
+}
+
+func TestRedisBindingStoreDelayedInstallerDoesNotAdvanceFence(t *testing.T) {
+	storeA := newRedisBindingStoreForTest(t, 5*time.Second)
+	storeB := connectRedisBindingStoreForTest(t, storeA, 5*time.Second)
+	nodeB := Node{ID: "node-b", Endpoint: "http://node-b"}
+	now := time.Now()
+
+	// A starts installing over an absent fence, then pauses before its
+	// install step runs.
+	res, err := storeA.runAllocateEpoch(context.Background(), formatElectionTerm(4), 0, "delayed-token")
+	if err != nil || res.Status != "absent" {
+		t.Fatalf("initial probe = (%+v, %v); want absent", res, err)
+	}
+
+	// B takes over and installs epoch 1 while A is paused.
+	tokenB, err := storeB.NextEpoch(formatElectionTerm(5))
+	if err != nil || tokenB.Epoch != 1 || tokenB.Token == "" {
+		t.Fatalf("B token = (%+v, %v); want epoch 1", tokenB, err)
+	}
+
+	// A resumes its install step with a recovered candidate epoch. The fence
+	// already belongs to a newer term, so A's install must not advance it.
+	res, err = storeA.runAllocateEpoch(context.Background(), formatElectionTerm(4), 1, "delayed-token")
+	if err != nil || res.Status != "stale_term" {
+		t.Fatalf("resumed install = (%+v, %v); want stale_term", res, err)
+	}
+	fence := readRedisFenceForTest(t, storeA)
+	if fence.Epoch != 1 || fence.Token != tokenB.Token || fence.Term != formatElectionTerm(5) {
+		t.Fatalf("fence after delayed installer = %+v; want B's epoch 1", fence)
+	}
+	if err := storeB.Record("sbx-b", nodeB, now, tokenB); err != nil {
+		t.Fatalf("B record after delayed installer failed: %v", err)
+	}
+	assertRedisBinding(t, storeB, "sbx-b", nodeB)
+}
+
+func allocateRedisEpochForTest(t *testing.T, store *RedisBindingStore) FenceToken {
+	t.Helper()
+	token, err := store.NextEpoch(formatElectionTerm(1))
+	if err != nil || token.Epoch <= 0 || token.Token == "" {
+		t.Fatalf("allocate redis epoch = (%+v, %v)", token, err)
+	}
+	return token
+}
+
+func connectRedisBindingStoreForTest(t *testing.T, base *RedisBindingStore, ttl time.Duration) *RedisBindingStore {
+	t.Helper()
+	store, err := NewRedisBindingStore(base.client.Options().Addr, ttl)
+	if err != nil {
+		t.Fatalf("create second redis binding store failed: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = store.Close()
+	})
+	return store
+}
+
+func readRedisFenceForTest(t *testing.T, store *RedisBindingStore) redisFenceRecord {
+	t.Helper()
+	raw, err := store.client.Get(context.Background(), store.epochKey()).Bytes()
+	if err != nil {
+		t.Fatalf("read epoch fence failed: %v", err)
+	}
+	var fence redisFenceRecord
+	if err := json.Unmarshal(raw, &fence); err != nil {
+		t.Fatalf("decode epoch fence failed: %v", err)
+	}
+	return fence
 }
 
 func newRedisBindingStoreForTest(t *testing.T, ttl time.Duration) *RedisBindingStore {

@@ -36,12 +36,12 @@ func TestLeadershipStates(t *testing.T) {
 	}
 
 	t0 := time.Date(2026, 9, 29, 12, 0, 0, 0, time.UTC)
-	leader := acquiredLeadershipSnapshot(30*time.Second, t0, 1)
+	leader := acquiredLeadershipSnapshot(30*time.Second, t0, FenceToken{Epoch: 1, Token: "token-1"})
 	if !leader.IsLeader() {
 		t.Fatal("acquiredLeadership must be the leader")
 	}
-	if leader.Epoch() != 1 {
-		t.Fatalf("acquired leadership epoch = %d; want 1", leader.Epoch())
+	if got := leader.FenceToken(); got.Epoch != 1 || got.Token != "token-1" {
+		t.Fatalf("acquired leadership fence = %+v; want epoch 1 token-1", got)
 	}
 }
 
@@ -53,7 +53,7 @@ func TestLeadershipRecoveryWindowBoundaries(t *testing.T) {
 	}
 
 	t0 := time.Date(2026, 9, 29, 12, 0, 0, 0, time.UTC)
-	l := acquiredLeadershipSnapshot(ttl, t0, 2)
+	l := acquiredLeadershipSnapshot(ttl, t0, FenceToken{Epoch: 2, Token: "token-2"})
 
 	if !l.InRecoveryWindow(t0.Add(time.Second)) {
 		t.Fatal("the window must be open right after acquisition")
@@ -89,10 +89,10 @@ type blockingFenceBindingStore struct {
 	release chan struct{}
 }
 
-func (s *blockingFenceBindingStore) NextEpoch() (int64, error) {
+func (s *blockingFenceBindingStore) NextEpoch(term string) (FenceToken, error) {
 	close(s.entered)
 	<-s.release
-	return s.InMemoryBindingStore.NextEpoch()
+	return s.InMemoryBindingStore.NextEpoch(term)
 }
 
 func TestLeadershipDoesNotServeAfterFenceContextCanceled(t *testing.T) {
@@ -110,7 +110,7 @@ func TestLeadershipDoesNotServeAfterFenceContextCanceled(t *testing.T) {
 	var onServeCalled atomic.Bool
 	done := make(chan error, 1)
 	go func() {
-		done <- lifecycle.onStartedLeading(ctx, svc, registry, func() {
+		done <- lifecycle.onStartedLeading(ctx, svc, registry, formatElectionTerm(1), func() {
 			onServeCalled.Store(true)
 		})
 	}()
@@ -133,8 +133,8 @@ func TestLeadershipDoesNotServeAfterFenceContextCanceled(t *testing.T) {
 	if onServeCalled.Load() {
 		t.Fatal("onServe must not run after leadership context cancellation")
 	}
-	if lifecycle.isServingLeader() || lifecycle.Epoch() != 0 {
-		t.Fatalf("canceled leadership was published: serving=%v epoch=%d", lifecycle.isServingLeader(), lifecycle.Epoch())
+	if lifecycle.isServingLeader() || lifecycle.FenceToken() != (FenceToken{}) {
+		t.Fatalf("canceled leadership was published: serving=%v fence=%+v", lifecycle.isServingLeader(), lifecycle.FenceToken())
 	}
 	resp, err := hs.Check(context.Background(), &grpc_health_v1.HealthCheckRequest{Service: LeaderHealthService})
 	if err != nil {
@@ -179,11 +179,65 @@ func TestLeaderElectorReportsStopOnceAfterStartFailure(t *testing.T) {
 	}
 }
 
+func TestReadElectionTermUsesLeaseResourceVersion(t *testing.T) {
+	newLease := func(resourceVersion string, holder string) *coordinationv1.Lease {
+		return &coordinationv1.Lease{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:            electionTiming.LeaseName,
+				Namespace:       electionTiming.LeaseNamespace,
+				ResourceVersion: resourceVersion,
+			},
+			Spec: coordinationv1.LeaseSpec{HolderIdentity: ptr.To(holder)},
+		}
+	}
+
+	clientset := fake.NewSimpleClientset(newLease("42", "replica-a"))
+	term, err := readElectionTerm(context.Background(), clientset, electionTiming, "replica-a")
+	if err != nil || term != formatElectionTerm(42) {
+		t.Fatalf("election term = (%q, %v); want %q", term, err, formatElectionTerm(42))
+	}
+	if _, err := readElectionTerm(context.Background(), clientset, electionTiming, "replica-b"); err == nil {
+		t.Fatal("another holder identity must not read an election term")
+	}
+
+	nonNumeric := fake.NewSimpleClientset(newLease("not-a-number", "replica-a"))
+	if _, err := readElectionTerm(context.Background(), nonNumeric, electionTiming, "replica-a"); err == nil {
+		t.Fatal("non-numeric lease resourceVersion must be rejected")
+	}
+	missing := fake.NewSimpleClientset()
+	if _, err := readElectionTerm(context.Background(), missing, electionTiming, "replica-a"); err == nil {
+		t.Fatal("missing lease must not produce an election term")
+	}
+}
+
+func TestLeadershipStartRejectsOlderElectionTerm(t *testing.T) {
+	lifecycle := newTestManager()
+	svc, registry, store := newTestService(t, nil)
+	if err := lifecycle.onStartedLeading(context.Background(), svc, registry, formatElectionTerm(5), nil); err != nil {
+		t.Fatalf("current term start failed: %v", err)
+	}
+	token := lifecycle.FenceToken()
+	if token.Epoch != 1 || token.Token == "" {
+		t.Fatalf("current term fence = %+v; want epoch 1 with a token", token)
+	}
+
+	stale := newTestManager()
+	if err := stale.onStartedLeading(context.Background(), svc, registry, formatElectionTerm(4), nil); !errors.Is(err, ErrStaleElectionTerm) {
+		t.Fatalf("older term start error = %v; want ErrStaleElectionTerm", err)
+	}
+	if stale.isServingLeader() || stale.FenceToken() != (FenceToken{}) {
+		t.Fatalf("stale leadership was published: serving=%v fence=%+v", stale.isServingLeader(), stale.FenceToken())
+	}
+	if err := store.Record("sbx-live", Node{ID: "node-a", Endpoint: "http://node-a"}, time.Now(), token); err != nil {
+		t.Fatalf("current leader record after stale start failed: %v", err)
+	}
+}
+
 func TestNonLeadershipRunAllocatesFreshEpoch(t *testing.T) {
 	store := NewInMemoryBindingStore(0)
-	prior, err := store.NextEpoch()
-	if err != nil || prior != 1 {
-		t.Fatalf("prior epoch = (%d, %v); want (1, nil)", prior, err)
+	prior, err := store.NextEpoch("")
+	if err != nil || prior.Epoch != 1 || prior.Token == "" {
+		t.Fatalf("prior token = (%+v, %v); want epoch 1 with a token", prior, err)
 	}
 	leader := &nonLeadership{}
 	svc := NewService(nil, nil, NewRandomStrategy(), store, leader.ServiceOption())
@@ -193,8 +247,8 @@ func TestNonLeadershipRunAllocatesFreshEpoch(t *testing.T) {
 	done := make(chan error, 1)
 	go func() {
 		done <- leader.Run(ctx, svc, nil, func() {
-			if got := svc.bindingEpoch(); got != 2 {
-				t.Errorf("single-writer epoch = %d; want 2", got)
+			if got := svc.bindingToken(); got.Epoch != 2 || got.Token == "" || got.Token == prior.Token {
+				t.Errorf("single-writer fence = %+v; want epoch 2 with a fresh token", got)
 			}
 			close(served)
 		}, nil)
@@ -208,8 +262,8 @@ func TestNonLeadershipRunAllocatesFreshEpoch(t *testing.T) {
 	if err := <-done; err != nil {
 		t.Fatalf("nonLeadership.Run returned error: %v", err)
 	}
-	if got := leader.Epoch(); got != 2 {
-		t.Fatalf("nonLeadership epoch = %d; want 2", got)
+	if got := leader.FenceToken(); got.Epoch != 2 || got.Token == "" {
+		t.Fatalf("nonLeadership fence = %+v; want epoch 2 with a token", got)
 	}
 }
 
@@ -264,7 +318,7 @@ func TestLeadershipManagerHealthTransitions(t *testing.T) {
 
 	svc, registry, _ := newTestService(t, nil)
 	onServeCalled := false
-	if err := lifecycle.onStartedLeading(context.Background(), svc, registry, func() {
+	if err := lifecycle.onStartedLeading(context.Background(), svc, registry, formatElectionTerm(1), func() {
 		onServeCalled = true
 		if got := check(); got != grpc_health_v1.HealthCheckResponse_SERVING {
 			t.Fatalf("leader health inside onServe = %v; want SERVING", got)
@@ -281,15 +335,16 @@ func TestLeadershipManagerHealthTransitions(t *testing.T) {
 	if got := check(); got != grpc_health_v1.HealthCheckResponse_SERVING {
 		t.Fatalf("leader health after acquisition = %v; want SERVING", got)
 	}
-	if got := lifecycle.Epoch(); got != 1 {
-		t.Fatalf("leadership epoch = %d; want 1", got)
+	if got := lifecycle.FenceToken(); got.Epoch != 1 || got.Token == "" {
+		t.Fatalf("leadership fence = %+v; want epoch 1 with a token", got)
 	}
+	firstToken := lifecycle.FenceToken()
 
-	if err := lifecycle.onStartedLeading(context.Background(), svc, registry, nil); err != nil {
+	if err := lifecycle.onStartedLeading(context.Background(), svc, registry, formatElectionTerm(2), nil); err != nil {
 		t.Fatalf("second onStartedLeading failed: %v", err)
 	}
-	if got := lifecycle.Epoch(); got != 2 {
-		t.Fatalf("second leadership epoch = %d; want 2", got)
+	if got := lifecycle.FenceToken(); got.Epoch != 2 || got.Token == "" || got.Token == firstToken.Token {
+		t.Fatalf("second leadership fence = %+v; want epoch 2 with a fresh token", got)
 	}
 
 	lifecycle.MarkNotServing()
@@ -306,7 +361,7 @@ func TestLeadershipEpochAllocationFailureDoesNotServe(t *testing.T) {
 	svc := NewService(nil, registry, NewRandomStrategy(), failingBindingStore{})
 
 	onServeCalled := false
-	err := lifecycle.onStartedLeading(context.Background(), svc, registry, func() {
+	err := lifecycle.onStartedLeading(context.Background(), svc, registry, formatElectionTerm(1), func() {
 		onServeCalled = true
 	})
 	if err == nil {
@@ -318,8 +373,8 @@ func TestLeadershipEpochAllocationFailureDoesNotServe(t *testing.T) {
 	if lifecycle.isServingLeader() {
 		t.Fatal("scheduler must remain not serving after a fencing failure")
 	}
-	if got := lifecycle.Epoch(); got != 0 {
-		t.Fatalf("leadership epoch after rejected start = %d; want 0", got)
+	if got := lifecycle.FenceToken(); got != (FenceToken{}) {
+		t.Fatalf("leadership fence after rejected start = %+v; want zero", got)
 	}
 	resp, checkErr := hs.Check(context.Background(), &grpc_health_v1.HealthCheckRequest{Service: LeaderHealthService})
 	if checkErr != nil {
@@ -349,7 +404,7 @@ func invokeGate(t *testing.T, isLeader bool, method string) (bool, error) {
 	l := &leadershipManager{}
 	l.state.Store(newLeadershipSnapshot(30 * time.Second))
 	if isLeader {
-		l.state.Store(acquiredLeadershipSnapshot(30*time.Second, time.Now(), 1))
+		l.state.Store(acquiredLeadershipSnapshot(30*time.Second, time.Now(), FenceToken{Epoch: 1, Token: "token-1"}))
 	}
 	interceptor := l.GateInterceptor()
 	handlerCalled := false
@@ -443,7 +498,7 @@ func startRunner(t *testing.T, clientset *fake.Clientset, identity string) *runn
 	h.cancel = cancel
 	runner := newLeaderElector(nil, electionTiming, clientset, identity,
 		func(context.Context) error {
-			h.state.Store(acquiredLeadershipSnapshot(30*time.Second, time.Now(), 1))
+			h.state.Store(acquiredLeadershipSnapshot(30*time.Second, time.Now(), FenceToken{Epoch: 1, Token: "token-1"}))
 			h.started.Add(1)
 			return nil
 		},
@@ -729,7 +784,7 @@ func TestElectionCallbackOrderNoDualPrimary(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
 		runner := newLeaderElector(nil, electionTiming, clientset, id,
 			func(context.Context) error {
-				state.Store(acquiredLeadershipSnapshot(30*time.Second, time.Now(), 1))
+				state.Store(acquiredLeadershipSnapshot(30*time.Second, time.Now(), FenceToken{Epoch: 1, Token: "token-1"}))
 				record("start", id)
 				return nil
 			},
