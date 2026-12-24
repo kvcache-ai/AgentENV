@@ -22,10 +22,13 @@ const defaultArtifactStoreCapacity = 1_000_000
 // FenceToken identifies one binding-store leadership acquisition. Epoch is a
 // monotonic counter; Token is unique per acquisition so a delayed write cannot
 // match a reissued epoch after the fence key is lost and recovered from live
-// bindings that do not include the previous acquisition.
+// bindings that do not include the previous acquisition. Term is the highest
+// election term installed at this store (empty for standalone-only stores) and
+// is recorded with each binding so term recovery survives a lost fence key.
 type FenceToken struct {
 	Epoch int64
 	Token string
+	Term  string
 }
 
 // electionTermWidth is the fixed-width decimal rendering of a Lease
@@ -135,6 +138,7 @@ func (s *InMemoryBindingStore) NextEpoch(term string) (FenceToken, error) {
 	} else {
 		s.fenceTerm = ""
 	}
+	s.fence.Term = s.maxTerm
 	return s.fence, nil
 }
 

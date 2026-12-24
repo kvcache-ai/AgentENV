@@ -15,8 +15,9 @@ const defaultRedisBindingKeyPrefix = "agentenv:scheduler:bindings"
 const defaultRedisNodeIndexTTL = time.Hour
 
 type redisBindingRecord struct {
-	Node  Node  `json:"node"`
-	Epoch int64 `json:"epoch,omitempty"`
+	Node  Node   `json:"node"`
+	Epoch int64  `json:"epoch,omitempty"`
+	Term  string `json:"term,omitempty"`
 }
 
 type redisFenceRecord struct {
@@ -27,9 +28,10 @@ type redisFenceRecord struct {
 }
 
 type redisAllocationResult struct {
-	Status string `json:"status"`
-	Epoch  int64  `json:"epoch"`
-	Token  string `json:"token"`
+	Status  string `json:"status"`
+	Epoch   int64  `json:"epoch"`
+	Token   string `json:"token"`
+	MaxTerm string `json:"max_term"`
 }
 
 type RedisBindingStore struct {
@@ -110,16 +112,16 @@ func (s *RedisBindingStore) NextEpoch(term string) (FenceToken, error) {
 	if err != nil {
 		return FenceToken{}, err
 	}
-	res, err := s.runAllocateEpoch(ctx, term, 0, candidateToken)
+	res, err := s.runAllocateEpoch(ctx, term, 0, candidateToken, "")
 	if err != nil {
 		return FenceToken{}, fmt.Errorf("redis allocate binding epoch: %w", err)
 	}
 	if res.Status == "absent" {
-		maxEpoch, err := s.maxStoredBindingEpoch(ctx)
+		maxEpoch, maxTerm, err := s.recoverBindingState(ctx)
 		if err != nil {
 			return FenceToken{}, fmt.Errorf("redis recover binding epoch: %w", err)
 		}
-		res, err = s.runAllocateEpoch(ctx, term, maxEpoch+1, candidateToken)
+		res, err = s.runAllocateEpoch(ctx, term, maxEpoch+1, candidateToken, maxTerm)
 		if err != nil {
 			return FenceToken{}, fmt.Errorf("redis install binding epoch: %w", err)
 		}
@@ -127,9 +129,10 @@ func (s *RedisBindingStore) NextEpoch(term string) (FenceToken, error) {
 	return allocationFenceToken(res)
 }
 
-func (s *RedisBindingStore) runAllocateEpoch(ctx context.Context, term string, candidateEpoch int64, candidateToken string) (redisAllocationResult, error) {
-	raw, err := redisAllocateEpochScript.Run(ctx, s.client, []string{s.epochKey()},
-		term, candidateEpoch, candidateToken,
+func (s *RedisBindingStore) runAllocateEpoch(ctx context.Context, term string, candidateEpoch int64, candidateToken string, recoveredTerm string) (redisAllocationResult, error) {
+	raw, err := redisAllocateEpochScript.Run(ctx, s.client,
+		[]string{s.epochKey(), s.epochTermKey()},
+		term, candidateEpoch, candidateToken, recoveredTerm,
 	).Text()
 	if err != nil {
 		return redisAllocationResult{}, err
@@ -147,7 +150,10 @@ func allocationFenceToken(res redisAllocationResult) (FenceToken, error) {
 		if res.Epoch <= 0 || res.Token == "" {
 			return FenceToken{}, fmt.Errorf("binding epoch allocation returned an incomplete fence")
 		}
-		return FenceToken{Epoch: res.Epoch, Token: res.Token}, nil
+		if res.MaxTerm != "" && !validElectionTerm(res.MaxTerm) {
+			return FenceToken{}, fmt.Errorf("binding epoch allocation returned an invalid term %q", res.MaxTerm)
+		}
+		return FenceToken{Epoch: res.Epoch, Token: res.Token, Term: res.MaxTerm}, nil
 	case "stale_term":
 		return FenceToken{}, ErrStaleElectionTerm
 	default:
@@ -155,19 +161,24 @@ func allocationFenceToken(res redisAllocationResult) (FenceToken, error) {
 	}
 }
 
-func (s *RedisBindingStore) maxStoredBindingEpoch(ctx context.Context) (int64, error) {
+// recoverBindingState scans live bindings for the highest epoch and election
+// term they carry. It runs only when the fence key is absent, so both the
+// monotonic epoch and the election term high-water mark survive key loss as
+// long as any binding written under the newer term remains.
+func (s *RedisBindingStore) recoverBindingState(ctx context.Context) (int64, string, error) {
 	var cursor uint64
 	var maxEpoch int64
+	var maxTerm string
 	pattern := s.keyPrefix + ":sandbox:*"
 	for {
 		keys, next, err := s.client.Scan(ctx, cursor, pattern, 1000).Result()
 		if err != nil {
-			return 0, err
+			return 0, "", err
 		}
 		if len(keys) > 0 {
 			values, err := s.client.MGet(ctx, keys...).Result()
 			if err != nil {
-				return 0, err
+				return 0, "", err
 			}
 			for _, value := range values {
 				var raw []byte
@@ -180,14 +191,20 @@ func (s *RedisBindingStore) maxStoredBindingEpoch(ctx context.Context) (int64, e
 					continue
 				}
 				var record redisBindingRecord
-				if err := json.Unmarshal(raw, &record); err == nil && record.Epoch > maxEpoch {
+				if err := json.Unmarshal(raw, &record); err != nil {
+					continue
+				}
+				if record.Epoch > maxEpoch {
 					maxEpoch = record.Epoch
+				}
+				if record.Term != "" && validElectionTerm(record.Term) && record.Term > maxTerm {
+					maxTerm = record.Term
 				}
 			}
 		}
 		cursor = next
 		if cursor == 0 {
-			return maxEpoch, nil
+			return maxEpoch, maxTerm, nil
 		}
 	}
 }
@@ -199,7 +216,7 @@ func (s *RedisBindingStore) Record(sandboxID string, node Node, _ time.Time, tok
 	if sandboxID == "" || node.ID == "" || node.Endpoint == "" {
 		return nil
 	}
-	value, err := marshalRedisBindingRecord(node, token.Epoch)
+	value, err := marshalRedisBindingRecord(node, token.Epoch, token.Term)
 	if err != nil {
 		return err
 	}
@@ -240,7 +257,7 @@ func (s *RedisBindingStore) ReconcileNode(node Node, sandboxIDs []string, _ time
 			return nil
 		}
 		var err error
-		value, err = marshalRedisBindingRecord(node, token.Epoch)
+		value, err = marshalRedisBindingRecord(node, token.Epoch, token.Term)
 		if err != nil {
 			return err
 		}
@@ -289,6 +306,13 @@ func (s *RedisBindingStore) epochKey() string {
 	return s.keyPrefix + ":epoch"
 }
 
+// epochTermKey is the durable election-term high-water mark. The allocate
+// script reads and advances it atomically with the fence key, so losing the
+// fence cannot let a delayed allocator from an older term reinstall itself.
+func (s *RedisBindingStore) epochTermKey() string {
+	return s.keyPrefix + ":epoch:max_term"
+}
+
 func (s *RedisBindingStore) nodeIndexTTLMillis() int64 {
 	return int64(defaultRedisNodeIndexTTL / time.Millisecond)
 }
@@ -310,8 +334,8 @@ func normalizeSandboxIDs(sandboxIDs []string) []string {
 	return result
 }
 
-func marshalRedisBindingRecord(node Node, epoch int64) (string, error) {
-	data, err := json.Marshal(redisBindingRecord{Node: node, Epoch: epoch})
+func marshalRedisBindingRecord(node Node, epoch int64, term string) (string, error) {
+	data, err := json.Marshal(redisBindingRecord{Node: node, Epoch: epoch, Term: term})
 	if err != nil {
 		return "", err
 	}
@@ -375,25 +399,56 @@ end
 
 const redisAllocateEpochScriptSource = `
 -- KEYS[1]: leader epoch fence key, e.g. {prefix}:epoch
+-- KEYS[2]: durable election-term high-water mark, e.g. {prefix}:epoch:max_term
 -- ARGV[1]: ordered election term (fixed-width decimal string); empty in single-writer mode
 -- ARGV[2]: candidate epoch for installing over an absent fence (0 asks the caller to scan bindings)
 -- ARGV[3]: unique fence token for this allocation
+-- ARGV[4]: highest election term recovered from live bindings ("" if none)
 local raw = redis.call("GET", KEYS[1])
 local term = ARGV[1]
 local candidate_epoch = tonumber(ARGV[2]) or 0
 local candidate_token = ARGV[3]
+local recovered_term = ARGV[4] or ""
+local high_term = ""
+local raw_high = redis.call("GET", KEYS[2])
+if raw_high then
+  if type(raw_high) ~= "string" or #raw_high ~= 20 then
+    return redis.error_reply("binding epoch term high-water mark is invalid")
+  end
+  high_term = raw_high
+end
+local function max_term(a, b)
+  if a == "" then
+    return b
+  end
+  if b == "" then
+    return a
+  end
+  if a > b then
+    return a
+  end
+  return b
+end
 if not raw then
   if candidate_epoch <= 0 then
     return cjson.encode({status = "absent"})
   end
+  local effective_max = max_term(high_term, recovered_term)
+  if term ~= "" and effective_max ~= "" and term < effective_max then
+    return cjson.encode({status = "stale_term"})
+  end
+  local stored_max = max_term(effective_max, term)
   local record = {
     epoch = candidate_epoch,
     token = candidate_token,
     term = term,
-    max_term = term,
+    max_term = stored_max,
   }
   redis.call("SET", KEYS[1], cjson.encode(record))
-  return cjson.encode({status = "installed", epoch = candidate_epoch, token = candidate_token})
+  if stored_max ~= "" and stored_max ~= high_term then
+    redis.call("SET", KEYS[2], stored_max)
+  end
+  return cjson.encode({status = "installed", epoch = candidate_epoch, token = candidate_token, max_term = stored_max})
 end
 local ok, fence = pcall(cjson.decode, raw)
 if not ok or type(fence) ~= "table" then
@@ -406,20 +461,24 @@ local fence_max_term = fence["max_term"] or ""
 if not fence_epoch or not fence_token or fence_token == "" then
   return redis.error_reply("binding epoch fence is invalid")
 end
-if term ~= "" and fence_max_term ~= "" then
-  if term < fence_max_term then
+local effective_max = max_term(max_term(fence_max_term, high_term), recovered_term)
+if effective_max ~= "" and effective_max ~= high_term then
+  redis.call("SET", KEYS[2], effective_max)
+end
+if term ~= "" and effective_max ~= "" then
+  if term < effective_max then
     return cjson.encode({status = "stale_term"})
   end
-  if term == fence_max_term then
+  if term == effective_max then
     if fence_term ~= term then
       return cjson.encode({status = "stale_term"})
     end
-    return cjson.encode({status = "existing", epoch = fence_epoch, token = fence_token})
+    return cjson.encode({status = "existing", epoch = fence_epoch, token = fence_token, max_term = effective_max})
   end
 end
 local next_epoch = fence_epoch + 1
 local next_term = ""
-local next_max_term = fence_max_term
+local next_max_term = effective_max
 if term ~= "" then
   next_term = term
   next_max_term = term
@@ -431,7 +490,10 @@ local record = {
   max_term = next_max_term,
 }
 redis.call("SET", KEYS[1], cjson.encode(record))
-return cjson.encode({status = "advanced", epoch = next_epoch, token = candidate_token})
+if next_max_term ~= "" and next_max_term ~= high_term then
+  redis.call("SET", KEYS[2], next_max_term)
+end
+return cjson.encode({status = "advanced", epoch = next_epoch, token = candidate_token, max_term = next_max_term})
 `
 
 const redisRecordBindingScriptSource = redisLuaHelpers + `

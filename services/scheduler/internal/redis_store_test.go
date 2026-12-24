@@ -360,6 +360,63 @@ func TestRedisBindingStoreGuardsAllocationByElectionTerm(t *testing.T) {
 	}
 }
 
+func TestRedisBindingStoreFenceLossKeepsElectionTermHighWater(t *testing.T) {
+	storeA := newRedisBindingStoreForTest(t, 5*time.Second)
+	storeB := connectRedisBindingStoreForTest(t, storeA, 5*time.Second)
+	nodeA := Node{ID: "node-a", Endpoint: "http://node-a"}
+	now := time.Now()
+	term12 := formatElectionTerm(12)
+	term11 := formatElectionTerm(11)
+
+	token12, err := storeA.NextEpoch(term12)
+	if err != nil || token12.Epoch != 1 || token12.Term != term12 {
+		t.Fatalf("term 12 token = (%+v, %v); want epoch 1 term 12", token12, err)
+	}
+	if err := storeA.client.Del(context.Background(), storeA.epochKey()).Err(); err != nil {
+		t.Fatalf("delete epoch key failed: %v", err)
+	}
+
+	// The high-water term survives losing the fence key: a delayed allocator
+	// from an older term is rejected instead of installing itself.
+	if _, err := storeB.NextEpoch(term11); !errors.Is(err, ErrStaleElectionTerm) {
+		t.Fatalf("older term after fence loss error = %v; want ErrStaleElectionTerm", err)
+	}
+	if redisExists(t, storeB, storeB.epochKey()) {
+		t.Fatal("stale allocator installed a fence after fence loss")
+	}
+	if high, err := storeB.client.Get(context.Background(), storeB.epochTermKey()).Result(); err != nil || high != term12 {
+		t.Fatalf("high-water term = (%q, %v); want %q", high, err, term12)
+	}
+
+	// The current term may still reinstall the fence and advances the epoch
+	// recovered from live bindings with a fresh token.
+	reinstalled, err := storeB.NextEpoch(term12)
+	if err != nil || reinstalled.Epoch != 1 || reinstalled.Term != term12 || reinstalled.Token == token12.Token {
+		t.Fatalf("term 12 reinstall = (%+v, %v); want epoch 1 term 12 with a fresh token", reinstalled, err)
+	}
+	if err := storeB.Record("sbx-12", nodeA, now, reinstalled); err != nil {
+		t.Fatalf("record after fence reinstall failed: %v", err)
+	}
+
+	// Losing both fence and high-water keys still recovers term 12 from the
+	// bindings written under it.
+	for _, key := range []string{storeB.epochKey(), storeB.epochTermKey()} {
+		if err := storeB.client.Del(context.Background(), key).Err(); err != nil {
+			t.Fatalf("delete %s failed: %v", key, err)
+		}
+	}
+	if _, err := storeA.NextEpoch(term11); !errors.Is(err, ErrStaleElectionTerm) {
+		t.Fatalf("older term after binding-only recovery error = %v; want ErrStaleElectionTerm", err)
+	}
+	if redisExists(t, storeA, storeA.epochKey()) {
+		t.Fatal("stale allocator installed a fence after binding-only recovery")
+	}
+	recovered, err := storeA.NextEpoch(term12)
+	if err != nil || recovered.Epoch != 2 || recovered.Term != term12 || recovered.Token == reinstalled.Token {
+		t.Fatalf("term 12 recovery = (%+v, %v); want epoch 2 term 12 with a fresh token", recovered, err)
+	}
+}
+
 func TestRedisBindingStoreDelayedInstallerDoesNotAdvanceFence(t *testing.T) {
 	storeA := newRedisBindingStoreForTest(t, 5*time.Second)
 	storeB := connectRedisBindingStoreForTest(t, storeA, 5*time.Second)
@@ -368,7 +425,7 @@ func TestRedisBindingStoreDelayedInstallerDoesNotAdvanceFence(t *testing.T) {
 
 	// A starts installing over an absent fence, then pauses before its
 	// install step runs.
-	res, err := storeA.runAllocateEpoch(context.Background(), formatElectionTerm(4), 0, "delayed-token")
+	res, err := storeA.runAllocateEpoch(context.Background(), formatElectionTerm(4), 0, "delayed-token", "")
 	if err != nil || res.Status != "absent" {
 		t.Fatalf("initial probe = (%+v, %v); want absent", res, err)
 	}
@@ -381,7 +438,7 @@ func TestRedisBindingStoreDelayedInstallerDoesNotAdvanceFence(t *testing.T) {
 
 	// A resumes its install step with a recovered candidate epoch. The fence
 	// already belongs to a newer term, so A's install must not advance it.
-	res, err = storeA.runAllocateEpoch(context.Background(), formatElectionTerm(4), 1, "delayed-token")
+	res, err = storeA.runAllocateEpoch(context.Background(), formatElectionTerm(4), 1, "delayed-token", "")
 	if err != nil || res.Status != "stale_term" {
 		t.Fatalf("resumed install = (%+v, %v); want stale_term", res, err)
 	}
@@ -513,7 +570,7 @@ func startRedisServerForTest(t *testing.T) string {
 
 func writeRawRedisBinding(t *testing.T, store *RedisBindingStore, sandboxID string, node Node) {
 	t.Helper()
-	value, err := marshalRedisBindingRecord(node, 0)
+	value, err := marshalRedisBindingRecord(node, 0, "")
 	if err != nil {
 		t.Fatalf("marshal binding record failed: %v", err)
 	}
