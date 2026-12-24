@@ -13,8 +13,8 @@ use uuid::Uuid;
 use crate::cfg::ConfigManager;
 use crate::image::ResolvedBlockImage;
 use crate::orchestrator::{
-    CreateSandboxRequest, NewTimeout, OrchestratorError, SandboxForkChildSpec, SandboxLaunchSource,
-    SandboxListFilter, SandboxMetadata, SandboxState, SandboxTimeoutAction,
+    CreateReservation, CreateSandboxRequest, NewTimeout, OrchestratorError, SandboxForkChildSpec,
+    SandboxLaunchSource, SandboxListFilter, SandboxMetadata, SandboxState, SandboxTimeoutAction,
 };
 use crate::prometheus::SandboxStageTimer;
 use crate::repository::RepositoryError;
@@ -47,6 +47,96 @@ fn default_sandbox_timeout() -> Duration {
                 .default_sandbox_timeout_secs,
         )
     })
+}
+
+/// Canonical fingerprint of an idempotent creation request.
+///
+/// The request serializes to a JSON value whose object entries are sorted by
+/// key at every level before hashing, so two requests with the same
+/// parameters produce the same fingerprint regardless of JSON field order
+/// (the workspace enables serde_json's `preserve_order`, so object order
+/// would otherwise follow the request document).
+fn create_request_fingerprint(body: impl serde::Serialize) -> anyhow::Result<String> {
+    let value = canonicalize(&serde_json::to_value(body)?);
+    Ok(crate::digest::sha256_hex(&serde_json::to_vec(&value)?))
+}
+
+/// Sorts object entries by key at every level, so serialization order follows
+/// content instead of the request document or map iteration order.
+fn canonicalize(value: &serde_json::Value) -> serde_json::Value {
+    use serde_json::Value;
+    match value {
+        Value::Object(entries) => {
+            let mut sorted: Vec<(&String, &Value)> = entries.iter().collect();
+            sorted.sort_by_key(|(key, _)| *key);
+            let mut object = serde_json::Map::new();
+            for (key, value) in sorted {
+                object.insert(key.clone(), canonicalize(value));
+            }
+            Value::Object(object)
+        }
+        Value::Array(items) => Value::Array(items.iter().map(canonicalize).collect()),
+        other => other.clone(),
+    }
+}
+
+/// Outcome of reserving an idempotency key before a creation task spawns.
+enum CreateReservationOutcome {
+    /// The key is reserved and the creation may proceed.
+    Reserved(String),
+    /// The key completed earlier; the caller replays this answer.
+    Completed {
+        sandbox_id: String,
+        body: models::Sandbox,
+    },
+    /// The same key and parameters are currently in flight.
+    InProgress,
+    /// The key was already used with different parameters.
+    FingerprintMismatch { sandbox_id: Option<String> },
+    /// The stored answer of a completed key cannot be decoded.
+    StoredAnswerInvalid(String),
+    /// The reservation could not be persisted.
+    ReserveFailed(String),
+}
+
+fn idempotency_in_progress_error(key: &str) -> models::Error {
+    ApiError::conflict(format!(
+        "a sandbox creation with idempotency key '{key}' is still in progress"
+    ))
+    .into_model()
+}
+
+fn idempotency_mismatch_error(key: &str, sandbox_id: &Option<String>) -> models::Error {
+    match sandbox_id {
+        Some(sandbox_id) => ApiError::conflict(format!(
+            "idempotency key '{key}' was already used with different parameters for sandbox {sandbox_id}"
+        ))
+        .into_model(),
+        None => ApiError::conflict(format!(
+            "idempotency key '{key}' was already used with different parameters"
+        ))
+        .into_model(),
+    }
+}
+
+/// An `Idempotency-Key` header that is present but empty is treated as absent.
+fn idempotency_key(key: Option<&str>) -> Option<&str> {
+    key.filter(|key| !key.is_empty())
+}
+
+/// Mark the creation attempt behind a reserved idempotency key as failed so a
+/// retry with the same key and parameters is allowed.
+async fn fail_idempotency_if_reserved(api: &ApiImpl, task_idempotency: &Option<String>) {
+    if let Some(key) = task_idempotency {
+        if let Err(error) = api
+            .orchestrator
+            .idempotency_records()
+            .fail(key, SystemTime::now())
+            .await
+        {
+            warn!(%error, key, "failed to mark idempotency record as failed");
+        }
+    }
 }
 
 impl From<OrchestratorError> for models::Error {
@@ -791,12 +881,58 @@ fn validate_domain_allowlist(policy: &SandboxNetworkPolicy) -> anyhow::Result<()
 }
 
 impl ApiImpl {
+    /// Reserve `key` for a sandbox creation whose parameters serialize to the
+    /// fingerprint of `body`. A replayed request answers from the reservation
+    /// instead of spawning a second creation task.
+    async fn reserve_create_key(
+        &self,
+        key: &str,
+        body: impl serde::Serialize,
+    ) -> CreateReservationOutcome {
+        let fingerprint = match create_request_fingerprint(body) {
+            Ok(fingerprint) => fingerprint,
+            Err(error) => {
+                warn!(%error, key, "failed to fingerprint idempotent creation request");
+                return CreateReservationOutcome::ReserveFailed(format!(
+                    "failed to fingerprint idempotent creation request: {error}"
+                ));
+            }
+        };
+        match self
+            .orchestrator
+            .idempotency_records()
+            .reserve(key, &fingerprint, SystemTime::now())
+            .await
+        {
+            Ok(CreateReservation::Reserved) => CreateReservationOutcome::Reserved(key.to_string()),
+            Ok(CreateReservation::Completed {
+                sandbox_id,
+                response,
+            }) => match serde_json::from_value::<models::Sandbox>(response) {
+                Ok(body) => CreateReservationOutcome::Completed { sandbox_id, body },
+                Err(error) => {
+                    warn!(%error, key, "stored idempotency answer is invalid");
+                    CreateReservationOutcome::StoredAnswerInvalid(error.to_string())
+                }
+            },
+            Ok(CreateReservation::InProgress) => CreateReservationOutcome::InProgress,
+            Ok(CreateReservation::FingerprintMismatch { sandbox_id }) => {
+                CreateReservationOutcome::FingerprintMismatch { sandbox_id }
+            }
+            Err(error) => {
+                warn!(%error, key, "failed to reserve idempotency key");
+                CreateReservationOutcome::ReserveFailed(error.to_string())
+            }
+        }
+    }
+
     /// Creates a sandbox from a template or snapshot. `attached_drives` are
     /// added at launch and are only accepted by the v2 endpoint.
     async fn create_sandbox_from_snapshot(
         &self,
         body: &models::NewSandbox,
         attached_drives: Option<&[models::AttachedDrive]>,
+        idempotency_key: Option<&str>,
     ) -> Result<SandboxesPostResponse, ()> {
         let timer = SandboxStageTimer::new("create_warm");
         let snapshot = match timer
@@ -934,7 +1070,52 @@ impl ApiImpl {
             .clone()
             .filter(|env_vars| !env_vars.is_empty());
         let secure = body.secure == Some(true);
+        // Reserve the idempotency key before spawning the creation task. The
+        // SandboxId is generated inside the task, so a replayed request would
+        // otherwise start a second task with a fresh ID that the key can no
+        // longer detect.
+        let idempotency = match idempotency_key {
+            None => None,
+            Some(key) => match self.reserve_create_key(key, body).await {
+                CreateReservationOutcome::Reserved(idempotency) => Some(idempotency),
+                CreateReservationOutcome::Completed { sandbox_id, body } => {
+                    return Ok(
+                        SandboxesPostResponse::Status201_TheSandboxWasCreatedSuccessfully {
+                            body,
+                            x_agentenv_sandbox_id: Some(sandbox_id),
+                        },
+                    );
+                }
+                CreateReservationOutcome::InProgress => {
+                    return Ok(SandboxesPostResponse::Status409_Conflict(
+                        idempotency_in_progress_error(key),
+                    ));
+                }
+                CreateReservationOutcome::FingerprintMismatch { sandbox_id } => {
+                    return Ok(SandboxesPostResponse::Status409_Conflict(
+                        idempotency_mismatch_error(key, &sandbox_id),
+                    ));
+                }
+                CreateReservationOutcome::StoredAnswerInvalid(error) => {
+                    return Ok(SandboxesPostResponse::Status500_ServerError(
+                        ApiError::internal(format!(
+                            "stored idempotency answer for key '{key}' is invalid: {error}"
+                        ))
+                        .into_model(),
+                    ));
+                }
+                CreateReservationOutcome::ReserveFailed(error) => {
+                    return Ok(SandboxesPostResponse::Status500_ServerError(
+                        ApiError::internal(format!(
+                            "failed to reserve idempotency key '{key}': {error}"
+                        ))
+                        .into_model(),
+                    ));
+                }
+            },
+        };
         let api = self.clone();
+        let task_idempotency = idempotency.clone();
         let (response_tx, response_rx) = tokio::sync::oneshot::channel();
         // Run volume restoration, lease acquisition, sandbox launch, and failure
         // cleanup in a detached task so an HTTP client disconnect cannot strand
@@ -950,6 +1131,7 @@ impl ApiImpl {
                     match prepare_volume_mounts(&api, sandbox_id, mounts.as_ref()).await {
                         Ok(prepared) => prepared,
                         Err(error) => {
+                            fail_idempotency_if_reserved(&api, &task_idempotency).await;
                             let _ = response_tx.send(match error {
                                 ApiError::Conflict(_) => {
                                     SandboxesPostResponse::Status409_Conflict(error.into_model())
@@ -970,6 +1152,7 @@ impl ApiImpl {
                     match restore_snapshot_volume_mounts(&api, sandbox_id, &snapshot).await {
                         Ok(restored) => restored,
                         Err(error) => {
+                            fail_idempotency_if_reserved(&api, &task_idempotency).await;
                             let _ = response_tx.send(match error {
                                 ApiError::Internal(_) => {
                                     SandboxesPostResponse::Status500_ServerError(error.into_model())
@@ -986,6 +1169,7 @@ impl ApiImpl {
                     volume_cleanup
                         .rollback(&api.volume_manager, &sandbox_id.to_string())
                         .await;
+                    fail_idempotency_if_reserved(&api, &task_idempotency).await;
                     return;
                 }
                 // Attached drives take the first free slots, before volumes.
@@ -1015,8 +1199,27 @@ impl ApiImpl {
                 {
                     Ok(metadata) => {
                         let sandbox_id = metadata.id.to_string();
+                        let body = api.sandbox_model(metadata);
+                        if let Some(key) = &task_idempotency {
+                            match serde_json::to_value(body.clone()) {
+                                Ok(response) => {
+                                    if let Err(error) = api
+                                        .orchestrator
+                                        .idempotency_records()
+                                        .complete(key, &sandbox_id, response, SystemTime::now())
+                                        .await
+                                    {
+                                        warn!(%error, key, "failed to store completed idempotency record");
+                                    }
+                                }
+                                Err(error) => {
+                                    warn!(%error, key, "failed to serialize the idempotency answer");
+                                    fail_idempotency_if_reserved(&api, &task_idempotency).await;
+                                }
+                            }
+                        }
                         SandboxesPostResponse::Status201_TheSandboxWasCreatedSuccessfully {
-                            body: api.sandbox_model(metadata),
+                            body,
                             x_agentenv_sandbox_id: Some(sandbox_id),
                         }
                     }
@@ -1024,6 +1227,7 @@ impl ApiImpl {
                         volume_cleanup
                             .rollback(&api.volume_manager, &sandbox_id.to_string())
                             .await;
+                        fail_idempotency_if_reserved(&api, &task_idempotency).await;
                         // The custom extension rejected the start hook with a 4xx
                         // (start-resume for template-based creates).
                         if let Some(message) = hook_client_error_message(&err) {
@@ -1044,9 +1248,13 @@ impl ApiImpl {
 
         match response_rx.await {
             Ok(response) => Ok(response),
-            Err(_) => Ok(SandboxesPostResponse::Status500_ServerError(
-                ApiError::internal("sandbox creation task terminated unexpectedly").into_model(),
-            )),
+            Err(_) => {
+                fail_idempotency_if_reserved(self, &idempotency).await;
+                Ok(SandboxesPostResponse::Status500_ServerError(
+                    ApiError::internal("sandbox creation task terminated unexpectedly")
+                        .into_model(),
+                ))
+            }
         }
     }
 }
@@ -1061,6 +1269,7 @@ impl Sandboxes<()> for ApiImpl {
         _host: &Host,
         _cookies: &CookieJar,
         _claims: &Self::Claims,
+        header_params: &models::SandboxesColdPostHeaderParams,
         body: &models::NewColdSandbox,
     ) -> Result<SandboxesColdPostResponse, ()> {
         let image_resolver = self.image_resolver();
@@ -1159,7 +1368,50 @@ impl Sandboxes<()> for ApiImpl {
             .clone()
             .filter(|env_vars| !env_vars.is_empty());
         let secure = body.secure == Some(true);
+        // Reserve the idempotency key before spawning the creation task, for
+        // the same reason as in the warm path.
+        let idempotency = match idempotency_key(header_params.idempotency_key.as_deref()) {
+            None => None,
+            Some(key) => match self.reserve_create_key(key, body).await {
+                CreateReservationOutcome::Reserved(idempotency) => Some(idempotency),
+                CreateReservationOutcome::Completed { sandbox_id, body } => {
+                    return Ok(
+                        SandboxesColdPostResponse::Status201_TheSandboxWasCreatedSuccessfully {
+                            body,
+                            x_agentenv_sandbox_id: Some(sandbox_id),
+                        },
+                    );
+                }
+                CreateReservationOutcome::InProgress => {
+                    return Ok(SandboxesColdPostResponse::Status409_Conflict(
+                        idempotency_in_progress_error(key),
+                    ));
+                }
+                CreateReservationOutcome::FingerprintMismatch { sandbox_id } => {
+                    return Ok(SandboxesColdPostResponse::Status409_Conflict(
+                        idempotency_mismatch_error(key, &sandbox_id),
+                    ));
+                }
+                CreateReservationOutcome::StoredAnswerInvalid(error) => {
+                    return Ok(SandboxesColdPostResponse::Status500_ServerError(
+                        ApiError::internal(format!(
+                            "stored idempotency answer for key '{key}' is invalid: {error}"
+                        ))
+                        .into_model(),
+                    ));
+                }
+                CreateReservationOutcome::ReserveFailed(error) => {
+                    return Ok(SandboxesColdPostResponse::Status500_ServerError(
+                        ApiError::internal(format!(
+                            "failed to reserve idempotency key '{key}': {error}"
+                        ))
+                        .into_model(),
+                    ));
+                }
+            },
+        };
         let api = self.clone();
+        let task_idempotency = idempotency.clone();
         let (response_tx, response_rx) = tokio::sync::oneshot::channel();
         // Run volume lease acquisition, cold launch, and failure cleanup in a
         // detached task so an HTTP client disconnect cannot strand a lease.
@@ -1175,6 +1427,7 @@ impl Sandboxes<()> for ApiImpl {
                 {
                     Ok(prepared) => prepared,
                     Err(error) => {
+                        fail_idempotency_if_reserved(&api, &task_idempotency).await;
                         let _ = response_tx.send(match error {
                             ApiError::Conflict(_) => {
                                 SandboxesColdPostResponse::Status409_Conflict(error.into_model())
@@ -1195,6 +1448,7 @@ impl Sandboxes<()> for ApiImpl {
                     volume_cleanup
                         .rollback(&api.volume_manager, &sandbox_id.to_string())
                         .await;
+                    fail_idempotency_if_reserved(&api, &task_idempotency).await;
                     return;
                 }
 
@@ -1237,8 +1491,27 @@ impl Sandboxes<()> for ApiImpl {
                 {
                     Ok(metadata) => {
                         let sandbox_id = metadata.id.to_string();
+                        let body = api.sandbox_model(metadata);
+                        if let Some(key) = &task_idempotency {
+                            match serde_json::to_value(body.clone()) {
+                                Ok(response) => {
+                                    if let Err(error) = api
+                                        .orchestrator
+                                        .idempotency_records()
+                                        .complete(key, &sandbox_id, response, SystemTime::now())
+                                        .await
+                                    {
+                                        warn!(%error, key, "failed to store completed idempotency record");
+                                    }
+                                }
+                                Err(error) => {
+                                    warn!(%error, key, "failed to serialize the idempotency answer");
+                                    fail_idempotency_if_reserved(&api, &task_idempotency).await;
+                                }
+                            }
+                        }
                         SandboxesColdPostResponse::Status201_TheSandboxWasCreatedSuccessfully {
-                            body: api.sandbox_model(metadata),
+                            body,
                             x_agentenv_sandbox_id: Some(sandbox_id),
                         }
                     }
@@ -1246,6 +1519,7 @@ impl Sandboxes<()> for ApiImpl {
                         volume_cleanup
                             .rollback(&api.volume_manager, &sandbox_id.to_string())
                             .await;
+                        fail_idempotency_if_reserved(&api, &task_idempotency).await;
                         let invalid_request = match &err {
                             OrchestratorError::SandboxOperationFailed { source, .. } => {
                                 source.chain().find_map(|cause| {
@@ -1277,9 +1551,13 @@ impl Sandboxes<()> for ApiImpl {
 
         match response_rx.await {
             Ok(response) => Ok(response),
-            Err(_) => Ok(SandboxesColdPostResponse::Status500_ServerError(
-                ApiError::internal("sandbox creation task terminated unexpectedly").into_model(),
-            )),
+            Err(_) => {
+                fail_idempotency_if_reserved(self, &idempotency).await;
+                Ok(SandboxesColdPostResponse::Status500_ServerError(
+                    ApiError::internal("sandbox creation task terminated unexpectedly")
+                        .into_model(),
+                ))
+            }
         }
     }
 
@@ -1444,9 +1722,15 @@ impl Sandboxes<()> for ApiImpl {
         _host: &Host,
         _cookies: &CookieJar,
         _claims: &Self::Claims,
+        header_params: &models::SandboxesPostHeaderParams,
         body: &models::NewSandbox,
     ) -> Result<SandboxesPostResponse, ()> {
-        self.create_sandbox_from_snapshot(body, None).await
+        self.create_sandbox_from_snapshot(
+            body,
+            None,
+            idempotency_key(header_params.idempotency_key.as_deref()),
+        )
+        .await
     }
 
     async fn v2_sandboxes_post(
@@ -1455,6 +1739,7 @@ impl Sandboxes<()> for ApiImpl {
         _host: &Host,
         _cookies: &CookieJar,
         _claims: &Self::Claims,
+        header_params: &models::V2SandboxesPostHeaderParams,
         body: &models::NewSandboxV2,
     ) -> Result<V2SandboxesPostResponse, ()> {
         let attached_drives = body.attached_drives.as_deref();
@@ -1475,7 +1760,11 @@ impl Sandboxes<()> for ApiImpl {
         };
         Ok(
             match self
-                .create_sandbox_from_snapshot(&body, attached_drives)
+                .create_sandbox_from_snapshot(
+                    &body,
+                    attached_drives,
+                    idempotency_key(header_params.idempotency_key.as_deref()),
+                )
                 .await?
             {
                 SandboxesPostResponse::Status201_TheSandboxWasCreatedSuccessfully {
@@ -2563,6 +2852,146 @@ mod tests {
     use crate::sandbox::custom_extension::HookStatusError;
     use crate::sandbox::SandboxCaptureError;
     use crate::snapshot::SnapshotManifest;
+
+    #[test]
+    fn create_fingerprint_ignores_field_order_and_distinguishes_parameters() -> anyhow::Result<()> {
+        use serde_json::json;
+
+        let first = json!({
+            "templateID": "tpl",
+            "metadata": {"app": "worker", "task": "42"},
+            "timeout": 300,
+        });
+        // The same parameters with object keys in a different order.
+        let reordered = json!({
+            "timeout": 300,
+            "metadata": {"task": "42", "app": "worker"},
+            "templateID": "tpl",
+        });
+        let different = json!({
+            "templateID": "tpl",
+            "metadata": {"app": "worker", "task": "43"},
+            "timeout": 300,
+        });
+
+        assert_eq!(
+            create_request_fingerprint(first.clone())?,
+            create_request_fingerprint(reordered)?
+        );
+        assert_ne!(
+            create_request_fingerprint(first)?,
+            create_request_fingerprint(different)?
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn empty_idempotency_header_is_treated_as_absent() {
+        assert!(idempotency_key(Some("")).is_none());
+        assert_eq!(idempotency_key(Some("key")), Some("key"));
+        assert!(idempotency_key(None).is_none());
+    }
+
+    async fn post_sandbox_with_idempotency_key(
+        api: &ApiImpl,
+        body: &models::NewSandbox,
+        key: &str,
+    ) -> SandboxesPostResponse {
+        api.sandboxes_post(
+            &Method::POST,
+            &Host::from(http::uri::Authority::from_static("localhost")),
+            &CookieJar::new(),
+            &super::super::Claims,
+            &models::SandboxesPostHeaderParams {
+                idempotency_key: Some(key.to_string()),
+            },
+            body,
+        )
+        .await
+        .expect("handler should not fail")
+    }
+
+    #[tokio::test]
+    async fn idempotent_create_conflicts_then_replays_the_stored_answer() -> anyhow::Result<()> {
+        use crate::api::impls::template::tests::test_api;
+
+        let (_root, api, record) = test_api(crate::volume::VolumeLimits::default()).await?;
+        let template_id = record
+            .alias
+            .as_ref()
+            .expect("published template alias")
+            .to_string();
+        let body = models::NewSandbox {
+            template_id,
+            timeout: None,
+            auto_pause: None,
+            auto_resume: None,
+            paused_retention_seconds: None,
+            secure: None,
+            allow_internet_access: None,
+            network: None,
+            metadata: None,
+            env_vars: None,
+            custom_extension_params: None,
+            mcp: None,
+            volume_mounts: None,
+        };
+        let mut other_body = body.clone();
+        other_body.metadata = Some({
+            let mut metadata = HashMap::new();
+            metadata.insert("task".to_string(), "42".to_string());
+            metadata
+        });
+        let key = format!("attempt-{}", uuid::Uuid::now_v7());
+        let records = api.orchestrator.idempotency_records();
+        let fingerprint = create_request_fingerprint(&body)?;
+        let now = SystemTime::now();
+
+        // A key whose first creation is still in progress answers 409 instead
+        // of starting a second creation.
+        let reservation = records.reserve(&key, &fingerprint, now).await?;
+        assert!(
+            matches!(reservation, CreateReservation::Reserved),
+            "fresh key must reserve, got: {reservation:?}"
+        );
+        let response = post_sandbox_with_idempotency_key(&api, &body, &key).await;
+        assert!(
+            matches!(response, SandboxesPostResponse::Status409_Conflict(_)),
+            "in-progress key must conflict, got: {response:?}"
+        );
+        // The same key with different parameters is a conflict too.
+        let response = post_sandbox_with_idempotency_key(&api, &other_body, &key).await;
+        assert!(
+            matches!(response, SandboxesPostResponse::Status409_Conflict(_)),
+            "parameter mismatch must conflict, got: {response:?}"
+        );
+
+        // A completed key replays the answer of the first creation.
+        let sandbox_id = SandboxId::new();
+        let answer = models::Sandbox::from(SandboxMetadata {
+            id: sandbox_id,
+            ..Default::default()
+        });
+        records
+            .complete(
+                &key,
+                &sandbox_id.to_string(),
+                serde_json::to_value(answer)?,
+                now,
+            )
+            .await?;
+        match post_sandbox_with_idempotency_key(&api, &body, &key).await {
+            SandboxesPostResponse::Status201_TheSandboxWasCreatedSuccessfully {
+                body,
+                x_agentenv_sandbox_id,
+            } => {
+                assert_eq!(x_agentenv_sandbox_id, Some(sandbox_id.to_string()));
+                assert_eq!(body.sandbox_id, sandbox_id.to_string());
+            }
+            response => panic!("expected the stored answer, got: {response:?}"),
+        }
+        Ok(())
+    }
 
     /// A listed sandbox and the sandbox detail, as the API serializes them.
     fn sandbox_answers(m: &SandboxMetadata) -> anyhow::Result<[serde_json::Value; 2]> {

@@ -233,6 +233,9 @@ metrics_retention_secs = 3600
 metrics_prometheus_enabled = false
 # Stop exporting resource values once the cached sample reaches this age.
 metrics_prometheus_max_age_secs = 60
+# Retention period in seconds for idempotent sandbox creation records (the
+# Idempotency-Key header). 86400 = 24 hours.
+idempotency_record_ttl_secs = 86400
 # Expired-sandbox eviction interval in milliseconds (1000 = 1 second).
 auto_evict_interval_ms = 1000
 # Default sandbox lifetime in seconds when a request omits it.

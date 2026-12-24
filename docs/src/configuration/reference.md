@@ -339,6 +339,7 @@ Sandbox lifecycle management.
 | `metrics_prometheus_max_age_secs` | integer | `60` | Stop exporting resource values at this local sample age; also bounded by `metrics_retention_secs`. Zero makes every sample unavailable. |
 | `default_sandbox_timeout_secs` | integer | `15` | Default keep-alive timeout for sandboxes |
 | `auto_resume_min_sandbox_timeout_secs` | integer | `300` | When a data-plane request targets a non-running sandbox, automatically resume it (if auto-resume is enabled) and refresh its timeout for no-less than this duration |
+| `idempotency_record_ttl_secs` | integer | `86400` | Retention period in seconds for `Idempotency-Key` records of sandbox creation requests; expired records are purged and their keys become reusable |
 | `persisted_sandbox_store_path` | string | `"$AENV_HOME/sandboxes"` | Directory for persisted sandbox state |
 
 ## `[pool]`

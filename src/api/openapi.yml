@@ -1861,6 +1861,17 @@ paths:
           AuthProviderTeamAuth: []
         - AdminApiKeyAuth: []
           AdminTeamAuth: []
+      parameters:
+        - name: Idempotency-Key
+          in: header
+          required: false
+          description: >
+            Optional key for opt-in idempotency. Repeated requests with the
+            same key and parameters return the first sandbox; concurrent
+            requests return 409 while the first is in progress; reusing the key
+            with different parameters returns 409.
+          schema:
+            type: string
       requestBody:
         required: true
         content:
@@ -1904,6 +1915,17 @@ paths:
           AuthProviderTeamAuth: []
         - AdminApiKeyAuth: []
           AdminTeamAuth: []
+      parameters:
+        - name: Idempotency-Key
+          in: header
+          required: false
+          description: >
+            Optional key for opt-in idempotency. Repeated requests with the
+            same key and parameters return the first sandbox; concurrent
+            requests return 409 while the first is in progress; reusing the key
+            with different parameters returns 409.
+          schema:
+            type: string
       requestBody:
         required: true
         content:
@@ -2013,6 +2035,17 @@ paths:
           AuthProviderTeamAuth: []
         - AdminApiKeyAuth: []
           AdminTeamAuth: []
+      parameters:
+        - name: Idempotency-Key
+          in: header
+          required: false
+          description: >
+            Optional key for opt-in idempotency. Repeated requests with the
+            same key and parameters return the first sandbox; concurrent
+            requests return 409 while the first is in progress; reusing the key
+            with different parameters returns 409.
+          schema:
+            type: string
       requestBody:
         required: true
         content:

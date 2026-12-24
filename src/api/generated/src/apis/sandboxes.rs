@@ -399,6 +399,7 @@ pub trait Sandboxes<E: std::fmt::Debug + Send + Sync + 'static = ()>:
         host: &Host,
         cookies: &CookieJar,
         claims: &Self::Claims,
+        header_params: &models::SandboxesColdPostHeaderParams,
         body: &models::NewColdSandbox,
     ) -> Result<SandboxesColdPostResponse, E>;
 
@@ -438,6 +439,7 @@ pub trait Sandboxes<E: std::fmt::Debug + Send + Sync + 'static = ()>:
         host: &Host,
         cookies: &CookieJar,
         claims: &Self::Claims,
+        header_params: &models::SandboxesPostHeaderParams,
         body: &models::NewSandbox,
     ) -> Result<SandboxesPostResponse, E>;
 
@@ -652,6 +654,7 @@ pub trait Sandboxes<E: std::fmt::Debug + Send + Sync + 'static = ()>:
         host: &Host,
         cookies: &CookieJar,
         claims: &Self::Claims,
+        header_params: &models::V2SandboxesPostHeaderParams,
         body: &models::NewSandboxV2,
     ) -> Result<V2SandboxesPostResponse, E>;
 

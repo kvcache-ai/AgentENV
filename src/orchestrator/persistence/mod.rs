@@ -1,4 +1,5 @@
 mod file_backed;
+mod idempotency;
 #[cfg(test)]
 mod mock;
 
@@ -11,6 +12,7 @@ use crate::sandbox::{PausedSandboxState, SandboxBackendFactory};
 use crate::types::SandboxId;
 
 pub use file_backed::FileBackedSandboxPersister;
+pub use idempotency::{CreateReservation, IdempotencyRecordStore};
 #[cfg(test)]
 pub(crate) use mock::{RecordingCall, RecordingPersister};
 

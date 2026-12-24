@@ -106,6 +106,16 @@ fn make_orchestrator_without_background_with_factory_and_persister<
         store,
         factory,
         persister,
+        idempotency_records: super::super::persistence::IdempotencyRecordStore::new(
+            crate::cfg::ConfigManager::global_config()
+                .home_path
+                .join("idempotency"),
+            Duration::from_secs(
+                crate::cfg::ConfigManager::global_config()
+                    .orchestrator
+                    .idempotency_record_ttl_secs,
+            ),
+        ),
         sandboxes: RwLock::new(HashMap::new()),
         template_build_ids: RwLock::new(HashSet::new()),
         deletions: tokio::sync::Mutex::new(HashMap::new()),
