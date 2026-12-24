@@ -1,8 +1,7 @@
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 
 use anyhow::{anyhow, bail, Context, Result};
-use overlaybd::config::UpperMode;
 use tracing::{debug, info};
 
 use super::build_spec::TemplateBuildStep;
@@ -10,8 +9,8 @@ use super::guest;
 use super::logs::BuildLogger;
 use crate::cfg::ConfigManager;
 use crate::sandbox::{
-    FirecrackerSandbox, FirecrackerSandboxConfig, SandboxBackend, SandboxExecutor,
-    SandboxLaunchConfig,
+    configured_backend_factory, probe_guest_versions, probe_vmm_version_for, FreshSandboxBuildSpec,
+    SandboxBackend, SandboxBackendFactory, SandboxBackendKind, SandboxLaunchConfig,
 };
 use crate::snapshot::{
     CommandContext, SnapshotAlias, SnapshotHandle, SnapshotId, SnapshotPlacement, SnapshotRecord,
@@ -89,26 +88,20 @@ fn build_from_rootfs(
 
     let sandbox_id = SandboxId::new();
     let global = ConfigManager::global_config();
-    let user_image_config = crate::sandbox::OverlaybdConfig {
+    let build_spec = FreshSandboxBuildSpec {
+        backend: SandboxBackendKind::Firecracker,
         layers: None,
         image_config_path: launch_rootfs_path.to_path_buf(),
-        read_only: false,
-        runtime_upper_mode: UpperMode::LogStructured,
+        context: plan.initial_context.clone(),
+        resources: plan.resources,
+        extra_drives: Vec::new(),
+        extra_boot_args: None,
     };
-    let mut config =
-        FirecrackerSandboxConfig::from_global_config_with_user_image(user_image_config)
-            .context("load sandbox config for snapshot build")?;
-    config.vcpu_count = plan.resources.cpu_count;
-    config.mem_size_mib = plan.resources.memory_mib;
-    config.common.cpu_config_json = plan.cpu_config_json.clone();
-    config.common.sandbox.env_vars = (!plan.initial_context.env_vars.is_empty())
-        .then_some(plan.initial_context.env_vars.clone());
-    config.common.sandbox.default_user = plan.initial_context.user.clone();
-    config.common.sandbox.default_workdir = Some(plan.initial_context.workdir.clone());
     let image_configs = image_configs.clone();
     let launch_config = SandboxLaunchConfig::new(sandbox_id, plan.build_snapshot_id.to_string())
         .with_image_configs(&image_configs);
-    config = config.apply_launch_config(&launch_config);
+    let cpu_config = Arc::new(RwLock::new(plan.cpu_config_json.clone()));
+    let factory = configured_backend_factory(global, Some(cpu_config));
 
     let tools_drive_version = global.resolved_tools_version().to_string();
     run_in_sandbox(
@@ -116,7 +109,8 @@ fn build_from_rootfs(
         sandbox_id,
         image_configs,
         tools_drive_version,
-        move || FirecrackerSandbox::new(config, sandbox_id, None),
+        SandboxBackendKind::Firecracker,
+        move |runtime_dir| factory.build(build_spec, launch_config, runtime_dir),
     )
 }
 
@@ -135,32 +129,60 @@ fn build_from_snapshot(
         .runtime_versions
         .tools_drive_version
         .clone();
+    let cpu_config = Arc::new(RwLock::new(plan.cpu_config_json.clone()));
+    let global = ConfigManager::global_config();
+    let factory = configured_backend_factory(global, Some(cpu_config));
+    let backend = base_snapshot
+        .manifest
+        .runtime_manifest()
+        .backend
+        .parse::<SandboxBackendKind>()
+        .map_err(anyhow::Error::msg)?;
     run_in_sandbox(
         plan,
         sandbox_id,
         image_configs,
         tools_drive_version,
-        move || FirecrackerSandbox::from_snapshot(&base_snapshot, &launch_config, None),
+        backend,
+        move |runtime_dir| factory.build_from_snapshot(&base_snapshot, launch_config, runtime_dir),
     )
 }
 
-fn run_in_sandbox<F, S>(
+/// Place template build runtime layers under the selected backend's work root
+/// rather than the system temporary directory, which may be a small tmpfs.
+fn template_build_work_root(
+    global: &crate::cfg::AppConfig,
+    backend: SandboxBackendKind,
+) -> PathBuf {
+    match backend {
+        SandboxBackendKind::Firecracker => global.firecracker.work_dir.clone(),
+        SandboxBackendKind::Lingcore => global.lingcore.work_dir.clone(),
+    }
+    .unwrap_or_else(|| global.home_path.clone())
+}
+
+fn run_in_sandbox<F>(
     plan: &BuildPlan,
     sandbox_id: SandboxId,
     image_configs: ImageConfigs,
     tools_drive_version: String,
+    backend: SandboxBackendKind,
     create_sandbox: F,
 ) -> Result<BuildOutput>
 where
-    F: FnOnce() -> Result<S> + Send + 'static,
-    S: SandboxBackend + SandboxExecutor + 'static,
+    F: FnOnce(&Path) -> Result<Box<dyn SandboxBackend>> + Send + 'static,
 {
-    let vmm_binary = ConfigManager::global_config().resolved_firecracker_binary_path();
+    let global = ConfigManager::global_config();
+    let vmm_version = probe_vmm_version_for(backend, global);
     let resources = plan.resources;
     let worker_span = tracing::debug_span!("template_build_sandbox", sandbox_id = %sandbox_id);
     let _worker_guard = worker_span.enter();
+    let work_root = template_build_work_root(global, backend);
     run_on_worker_runtime(async move {
-        let mut sandbox = create_sandbox()?;
+        std::fs::create_dir_all(&work_root).context("create template build work root")?;
+        let runtime_dir =
+            tempfile::tempdir_in(&work_root).context("create template build runtime dir")?;
+        let mut sandbox = create_sandbox(runtime_dir.path())?;
         let run_result = async {
             debug!(
                 cpu_count = resources.cpu_count,
@@ -170,20 +192,20 @@ where
             sandbox.start().await?;
             info!("template build sandbox started");
 
+            let executor = sandbox.process_executor()?;
             let build_context = guest::execute_steps(
-                &sandbox,
+                &executor,
                 &plan.steps,
                 plan.initial_context.clone(),
                 &plan.logger,
             )
             .await?;
-            guest::ensure_default_user(&sandbox, &build_context).await?;
+            guest::ensure_default_user(&executor, &build_context).await?;
             let startup =
                 guest::prepare_startup(plan.startup.clone(), plan.override_startup, &build_context);
-            guest::run_startup_commands(&sandbox, startup.as_ref(), &plan.logger).await?;
+            guest::run_startup_commands(&executor, startup.as_ref(), &plan.logger).await?;
             let runtime_versions =
-                crate::sandbox::probe_runtime_versions(&sandbox, vmm_binary, tools_drive_version)
-                    .await?;
+                probe_guest_versions(&executor, vmm_version, tools_drive_version).await?;
 
             info!("capturing template snapshot");
             let snapshot = sandbox
@@ -238,6 +260,32 @@ where
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    #[test]
+    fn template_build_work_root_uses_backend_work_dir() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut config = crate::cfg::AppConfig {
+            home_path: temp.path().to_path_buf(),
+            ..Default::default()
+        };
+        config.firecracker.work_dir = Some(temp.path().join("fc-work"));
+        config.lingcore.work_dir = Some(temp.path().join("lc-work"));
+
+        assert_eq!(
+            template_build_work_root(&config, SandboxBackendKind::Firecracker),
+            temp.path().join("fc-work")
+        );
+        assert_eq!(
+            template_build_work_root(&config, SandboxBackendKind::Lingcore),
+            temp.path().join("lc-work")
+        );
+
+        config.lingcore.work_dir = None;
+        assert_eq!(
+            template_build_work_root(&config, SandboxBackendKind::Lingcore),
+            temp.path()
+        );
+    }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn worker_runtime_drives_non_send_futures_and_preserves_spawned_tasks() {

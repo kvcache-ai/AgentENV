@@ -218,6 +218,24 @@ poll_ms = 3
 # AgentENV creates a node-local seed under $AENV_HOME/secrets. Configure the
 # same explicit value on every node when cross-node sandbox recovery is required.
 # access_token_hash_seed = "replace-with-a-secret"
+
+[lingcore]
+# Use an existing lingcore executable. Defaults to $AENV_DEPS_PATH/lingcore/lingcore.
+# AENV_LINGCORE_BINARY overrides this value.
+# binary_path = "/opt/agentenv/bin/lingcore"
+# Per-sandbox work directory and persistent serial output directory.
+# work_dir = "$AENV_HOME/lingcore-work"
+# serial_dir = "$AENV_HOME/logs/serial"
+# Set a non-empty level (e.g. "Info") to capture guest serial and VMM diagnostics.
+# log_level = "Info"
+# Maximum control-socket wait in seconds and polling interval in milliseconds.
+socket_timeout_secs = 3
+socket_poll_ms = 1
+# Attach a virtio-balloon device for guest free-page reporting.
+balloon = true
+# Pass --seccomp errno to confine VMM threads.
+confine = false
+
 [volume]
 # Maximum persistent volume size in MiB (256 GiB by default).
 max_size_mb = 262144

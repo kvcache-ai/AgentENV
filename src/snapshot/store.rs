@@ -511,6 +511,7 @@ where
                 rootfs_virtual_size: manifest.rootfs.virtual_size,
                 volume_drive_slots: manifest.volume_drive_slots,
                 physical_extra_drive_count: manifest.physical_extra_drive_count,
+                balloon: manifest.balloon,
                 rootfs_layers,
                 attached_drives,
                 memory_layers,

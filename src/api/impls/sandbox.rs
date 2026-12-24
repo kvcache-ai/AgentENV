@@ -633,6 +633,15 @@ fn duration_from_secs(secs: Option<u32>) -> Option<Duration> {
     secs.map(|s| Duration::from_secs(s as u64))
 }
 
+fn cold_start_backend(body: &models::NewColdSandbox) -> crate::sandbox::SandboxBackendKind {
+    match body.backend {
+        Some(models::SandboxBackend::Lingcore) => crate::sandbox::SandboxBackendKind::Lingcore,
+        Some(models::SandboxBackend::Firecracker) | None => {
+            crate::sandbox::SandboxBackendKind::Firecracker
+        }
+    }
+}
+
 fn cold_start_resources(body: &models::NewColdSandbox) -> Result<SandboxResources, ApiError> {
     let config = ConfigManager::global_config();
     let default_cpu = config.machine.vcpu_count;
@@ -1146,6 +1155,7 @@ impl Sandboxes<()> for ApiImpl {
             }
         };
         let extra_boot_args = body.extra_boot_args.clone();
+        let backend = cold_start_backend(body);
         let timeout = duration_from_secs(body.timeout);
         let timeout_action = match body.auto_pause {
             Some(false) => SandboxTimeoutAction::Delete,
@@ -1207,6 +1217,7 @@ impl Sandboxes<()> for ApiImpl {
                     source: SandboxLaunchSource::Image {
                         image_ref: resolved_rootfs.image_ref,
                         build_spec: Box::new(crate::sandbox::FreshSandboxBuildSpec {
+                            backend,
                             image_config_path: resolved_rootfs.overlaybd_config_path,
                             layers: Some(resolved_rootfs.layers),
                             context: resolved_rootfs.base_context,
@@ -3009,6 +3020,30 @@ mod tests {
                 "value with spaces".to_string()
             )]))
         );
+    }
+
+    #[test]
+    fn cold_start_backend_defaults_to_firecracker_and_validates_enum() {
+        let mut body = models::NewColdSandbox::new("ubuntu:24.04".to_string());
+        assert_eq!(
+            cold_start_backend(&body),
+            crate::sandbox::SandboxBackendKind::Firecracker
+        );
+
+        body.backend = Some(models::SandboxBackend::Lingcore);
+        assert_eq!(
+            cold_start_backend(&body),
+            crate::sandbox::SandboxBackendKind::Lingcore
+        );
+
+        assert!(serde_json::from_str::<models::NewColdSandbox>(
+            r#"{"image":"ubuntu:24.04","backend":"lingcore"}"#
+        )
+        .is_ok());
+        assert!(serde_json::from_str::<models::NewColdSandbox>(
+            r#"{"image":"ubuntu:24.04","backend":"qemu"}"#
+        )
+        .is_err());
     }
 
     #[test]

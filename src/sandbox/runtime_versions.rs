@@ -16,9 +16,17 @@ pub async fn probe_runtime_versions(
     vmm_binary: PathBuf,
     tools_drive_version: String,
 ) -> Result<SnapshotRuntimeVersions> {
+    probe_guest_versions(sandbox, probe_vmm_version(vmm_binary), tools_drive_version).await
+}
+
+pub(crate) async fn probe_guest_versions(
+    sandbox: &impl SandboxExecutor,
+    vmm_version: impl std::future::Future<Output = Result<String>> + Send,
+    tools_drive_version: String,
+) -> Result<SnapshotRuntimeVersions> {
     let (kernel_version, firecracker_version, envd_version) = tokio::join!(
         probe_kernel_version(sandbox),
-        probe_vmm_version(vmm_binary),
+        vmm_version,
         probe_envd_version(sandbox),
     );
 
@@ -75,24 +83,19 @@ async fn probe_kernel_version(sandbox: &impl SandboxExecutor) -> Result<String> 
     parse_kernel_version(&output.stdout)
 }
 
-async fn probe_vmm_version(vmm_binary: PathBuf) -> Result<String> {
+pub(crate) async fn probe_vmm_version(vmm_binary: PathBuf) -> Result<String> {
     let output = tokio::time::timeout(
         Duration::from_secs(5),
         tokio::task::spawn_blocking(move || {
             std::process::Command::new(&vmm_binary)
                 .arg("--version")
                 .output()
-                .with_context(|| {
-                    format!(
-                        "run firecracker version probe using {}",
-                        vmm_binary.display()
-                    )
-                })
+                .with_context(|| format!("run VMM version probe using {}", vmm_binary.display()))
         }),
     )
     .await
-    .context("timed out waiting for firecracker version probe task")?
-    .context("join firecracker version probe task")??;
+    .context("timed out waiting for VMM version probe task")?
+    .context("join VMM version probe task")??;
 
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
@@ -106,7 +109,7 @@ async fn probe_vmm_version(vmm_binary: PathBuf) -> Result<String> {
 
     if !output.status.success() {
         bail!(
-            "firecracker version probe failed: status={}, output='{}'",
+            "VMM version probe failed: status={}, output='{}'",
             output.status.code().map_or_else(
                 || "terminated by signal".to_string(),
                 |code| code.to_string()
@@ -115,7 +118,7 @@ async fn probe_vmm_version(vmm_binary: PathBuf) -> Result<String> {
         );
     }
 
-    parse_firecracker_version(&combined)
+    parse_vmm_version(&combined)
 }
 
 fn parse_envd_version(output: &str) -> Result<String> {
@@ -130,11 +133,11 @@ fn parse_kernel_version(output: &str) -> Result<String> {
     Ok(version.to_string())
 }
 
-fn parse_firecracker_version(output: &str) -> Result<String> {
-    parse_runtime_component_version(output, "firecracker")
+fn parse_vmm_version(output: &str) -> Result<String> {
+    parse_runtime_component_version(output, "VMM")
 }
 
-fn parse_runtime_component_version(output: &str, component: &str) -> Result<String> {
+pub(crate) fn parse_runtime_component_version(output: &str, component: &str) -> Result<String> {
     for token in output
         .split(|c: char| !(c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == '_'))
         .filter(|token| !token.is_empty())
@@ -220,11 +223,18 @@ mod tests {
     }
 
     #[test]
-    fn parse_firecracker_version_with_prefix() {
-        assert_eq!(
-            parse_firecracker_version("Firecracker v1.8.0").unwrap(),
-            "1.8.0"
-        );
+    fn parse_vmm_version_with_prefix() {
+        assert_eq!(parse_vmm_version("Firecracker v1.8.0").unwrap(), "1.8.0");
+        assert_eq!(parse_vmm_version("lingcore 0.2.0").unwrap(), "0.2.0");
+    }
+
+    #[tokio::test]
+    async fn vmm_version_probe_errors_are_backend_neutral() {
+        let missing = std::env::temp_dir().join("aenv-missing-vmm-binary-for-test");
+        let err = probe_vmm_version(missing).await.unwrap_err();
+        let text = format!("{err:#}");
+        assert!(text.contains("VMM"), "{text}");
+        assert!(!text.contains("firecracker"), "{text}");
     }
 
     #[test]

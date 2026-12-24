@@ -220,6 +220,7 @@ impl RepositoryRuntimeResolver {
             attached_drives,
             volume_drive_slots: committed.volume_drive_slots,
             physical_extra_drive_count: committed.physical_extra_drive_count,
+            balloon: committed.balloon,
             memory_startup_pack: self.startup_pack(id, committed).await,
         };
         runtime_manifest

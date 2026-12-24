@@ -1206,6 +1206,7 @@ async fn create_sandbox_from_image_uses_fresh_launch_metadata() -> Result<()> {
             source: SandboxLaunchSource::Image {
                 image_ref: "ubuntu:24.04".to_string(),
                 build_spec: Box::new(crate::sandbox::FreshSandboxBuildSpec {
+                    backend: Default::default(),
                     layers: Some(Default::default()),
                     image_config_path: PathBuf::from("/tmp/ubuntu-image.json"),
                     context: Default::default(),

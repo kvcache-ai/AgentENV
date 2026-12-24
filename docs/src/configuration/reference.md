@@ -309,7 +309,7 @@ In-guest `envd` daemon settings.
 
 ## `[sandbox]`
 
-Sandbox control communication settings.
+Sandbox runtime and control communication settings.
 
 | Key | Type | Default | Description |
 |-----|------|---------|-------------|
@@ -318,6 +318,21 @@ Sandbox control communication settings.
 The managed seed is node-local persistent state and must be included in backups of `$AENV_HOME`. AgentENV refuses to generate a replacement when persisted secure or private-ingress sandboxes exist. An explicit environment or TOML value takes precedence over the managed file; changing that effective value invalidates existing sandbox access tokens.
 
 Configure `AENV_SANDBOX_ACCESS_TOKEN_HASH_SEED` with the same value on every runtime node in a clustered deployment. Standalone runtime nodes use their managed seed when it is unset.
+
+## `[lingcore]`
+
+Settings for the `lingcore` process backend, selected per sandbox with `"backend": "lingcore"` on `POST /sandboxes-cold` (omitting `backend` defaults to `"firecracker"`). Snapshots and paused sandboxes are always restored by the backend that captured them.
+
+| Key | Type | Default | Description |
+|-----|------|---------|-------------|
+| `binary_path` | string | `$AENV_DEPS_PATH/lingcore/lingcore` | Path to the `lingcore` VMM executable (built with the `cli` feature). Overridden by `AENV_LINGCORE_BINARY`. |
+| `work_dir` | string | `$AENV_HOME/lingcore-work` | Parent directory for per-sandbox `lingcore` work directories. Overridden by `AENV_LINGCORE_WORK_DIR`. |
+| `serial_dir` | string | `$AENV_HOME/logs/serial` | Directory for persistent guest serial output, grouped by sandbox ID. Overridden by `AENV_LINGCORE_SERIAL_DIR`. |
+| `log_level` | string | unset | When non-empty, captures guest serial output and `lingcore` diagnostics under the log directory. |
+| `socket_timeout_secs` | integer | `3` | Maximum seconds to wait for the `lingcore` control socket to accept connections. |
+| `socket_poll_ms` | integer | `1` | Poll interval (ms) while waiting for the `lingcore` control socket. |
+| `balloon` | boolean | `true` | Attach a virtio-balloon device for guest free-page reporting. |
+| `confine` | boolean | `false` | Pass `--seccomp errno` to confine VMM threads with per-thread seccomp filters. |
 
 ## `[volume]`
 

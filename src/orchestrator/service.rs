@@ -96,7 +96,7 @@ enum FailedLaunchStage {
 
 pub struct Orchestrator<
     S: MetadataStore = InMemoryMetadataStore,
-    F: SandboxBackendFactory = FirecrackerSandboxFactory,
+    F: SandboxBackendFactory = crate::sandbox::ConfiguredSandboxFactory,
     P: SandboxPersister = FileBackedSandboxPersister,
 > {
     store: S,
@@ -582,6 +582,7 @@ where
                 image_configs,
             } => {
                 let mut build_spec = *build_spec;
+                let backend = build_spec.backend;
                 build_spec.extra_drives.extend(launch_extra_drives);
                 let resources = build_spec.resources;
                 let context = build_spec.context.clone();
@@ -610,7 +611,7 @@ where
                     snapshot_id: image_ref,
                     snapshot_alias: None,
                     virtualization_mode: ConfigManager::global_config().virtualization_mode,
-                    runtime_versions: configured_runtime_versions(),
+                    runtime_versions: configured_runtime_versions(backend).await,
                     resources,
                     context,
                     image_configs: launch_image_configs,
@@ -3479,11 +3480,13 @@ fn resources_with_runtime_info(
     resources
 }
 
-fn configured_runtime_versions() -> SnapshotRuntimeVersions {
+async fn configured_runtime_versions(
+    backend: crate::sandbox::SandboxBackendKind,
+) -> SnapshotRuntimeVersions {
     let config = ConfigManager::global_config();
     SnapshotRuntimeVersions::new(
         config.resolved_kernel_version().to_string(),
-        config.resolved_firecracker_version().to_string(),
+        crate::sandbox::configured_vmm_version(config, backend).await,
         config.envd.version.clone(),
         config.resolved_tools_version().to_string(),
     )

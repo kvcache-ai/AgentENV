@@ -114,6 +114,13 @@ pub trait SandboxBackend: Send + 'static {
     /// guest I/O never blocks lifecycle operations.
     fn envd(&self) -> Option<Arc<dyn EnvdApi>>;
 
+    /// Process executor backed by this sandbox's guest agent.
+    ///
+    /// Returns an error if the sandbox is not running.
+    fn process_executor(&self) -> Result<Executor> {
+        anyhow::bail!("sandbox guest agent is not connected")
+    }
+
     /// Start the sandbox and block until readiness.
     async fn start(&mut self) -> Result<()>;
 
