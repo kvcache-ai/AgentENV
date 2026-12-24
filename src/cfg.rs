@@ -828,6 +828,10 @@ pub struct OrchestratorConfig {
     #[config(default = 60u64)]
     pub metrics_prometheus_max_age_secs: u64,
 
+    /// Retention window for sandbox-creation idempotency records, in seconds.
+    #[config(default = 86400u64)]
+    pub idempotency_record_ttl_secs: u64,
+
     #[config(default = 1000u64)]
     pub auto_evict_interval_ms: u64,
     #[config(default = 15u64)]

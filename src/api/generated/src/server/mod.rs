@@ -733,12 +733,20 @@ struct SandboxesColdPostBodyValidator<'a> {
 
 #[tracing::instrument(skip_all)]
 fn sandboxes_cold_post_validation(
+    header_params: models::SandboxesColdPostHeaderParams,
     body: models::NewColdSandbox,
-) -> std::result::Result<(models::NewColdSandbox,), ValidationErrors> {
+) -> std::result::Result<
+    (
+        models::SandboxesColdPostHeaderParams,
+        models::NewColdSandbox,
+    ),
+    ValidationErrors,
+> {
+    header_params.validate()?;
     let b = SandboxesColdPostBodyValidator { body: &body };
     b.validate()?;
 
-    Ok((body,))
+    Ok((header_params, body))
 }
 /// SandboxesColdPost - POST /sandboxes-cold
 #[tracing::instrument(skip_all)]
@@ -773,12 +781,40 @@ where
         return response_with_status_code_only(StatusCode::UNAUTHORIZED);
     };
 
-    #[allow(clippy::redundant_closure)]
-    let validation = tokio::task::spawn_blocking(move || sandboxes_cold_post_validation(body))
-        .await
-        .unwrap();
+    // Header parameters
+    let header_params = {
+        let header_idempotency_key = headers.get(HeaderName::from_static("idempotency-key"));
 
-    let Ok((body,)) = validation else {
+        let header_idempotency_key = match header_idempotency_key {
+            Some(v) => match header::IntoHeaderValue::<String>::try_from((*v).clone()) {
+                Ok(result) => Some(result.0),
+                Err(err) => {
+                    return Response::builder()
+                        .status(StatusCode::BAD_REQUEST)
+                        .body(Body::from(format!(
+                            "Invalid header Idempotency-Key - {err}"
+                        )))
+                        .map_err(|e| {
+                            error!(error = ?e);
+                            StatusCode::INTERNAL_SERVER_ERROR
+                        });
+                }
+            },
+            None => None,
+        };
+
+        models::SandboxesColdPostHeaderParams {
+            idempotency_key: header_idempotency_key,
+        }
+    };
+
+    #[allow(clippy::redundant_closure)]
+    let validation =
+        tokio::task::spawn_blocking(move || sandboxes_cold_post_validation(header_params, body))
+            .await
+            .unwrap();
+
+    let Ok((header_params, body)) = validation else {
         return Response::builder()
             .status(StatusCode::BAD_REQUEST)
             .body(Body::from(validation.unwrap_err().to_string()))
@@ -787,7 +823,7 @@ where
 
     let result = api_impl
         .as_ref()
-        .sandboxes_cold_post(&method, &host, &cookies, &claims, &body)
+        .sandboxes_cold_post(&method, &host, &cookies, &claims, &header_params, &body)
         .await;
 
     let mut response = Response::builder();
@@ -1218,12 +1254,15 @@ struct SandboxesPostBodyValidator<'a> {
 
 #[tracing::instrument(skip_all)]
 fn sandboxes_post_validation(
+    header_params: models::SandboxesPostHeaderParams,
     body: models::NewSandbox,
-) -> std::result::Result<(models::NewSandbox,), ValidationErrors> {
+) -> std::result::Result<(models::SandboxesPostHeaderParams, models::NewSandbox), ValidationErrors>
+{
+    header_params.validate()?;
     let b = SandboxesPostBodyValidator { body: &body };
     b.validate()?;
 
-    Ok((body,))
+    Ok((header_params, body))
 }
 /// SandboxesPost - POST /sandboxes
 #[tracing::instrument(skip_all)]
@@ -1258,12 +1297,40 @@ where
         return response_with_status_code_only(StatusCode::UNAUTHORIZED);
     };
 
-    #[allow(clippy::redundant_closure)]
-    let validation = tokio::task::spawn_blocking(move || sandboxes_post_validation(body))
-        .await
-        .unwrap();
+    // Header parameters
+    let header_params = {
+        let header_idempotency_key = headers.get(HeaderName::from_static("idempotency-key"));
 
-    let Ok((body,)) = validation else {
+        let header_idempotency_key = match header_idempotency_key {
+            Some(v) => match header::IntoHeaderValue::<String>::try_from((*v).clone()) {
+                Ok(result) => Some(result.0),
+                Err(err) => {
+                    return Response::builder()
+                        .status(StatusCode::BAD_REQUEST)
+                        .body(Body::from(format!(
+                            "Invalid header Idempotency-Key - {err}"
+                        )))
+                        .map_err(|e| {
+                            error!(error = ?e);
+                            StatusCode::INTERNAL_SERVER_ERROR
+                        });
+                }
+            },
+            None => None,
+        };
+
+        models::SandboxesPostHeaderParams {
+            idempotency_key: header_idempotency_key,
+        }
+    };
+
+    #[allow(clippy::redundant_closure)]
+    let validation =
+        tokio::task::spawn_blocking(move || sandboxes_post_validation(header_params, body))
+            .await
+            .unwrap();
+
+    let Ok((header_params, body)) = validation else {
         return Response::builder()
             .status(StatusCode::BAD_REQUEST)
             .body(Body::from(validation.unwrap_err().to_string()))
@@ -1272,7 +1339,7 @@ where
 
     let result = api_impl
         .as_ref()
-        .sandboxes_post(&method, &host, &cookies, &claims, &body)
+        .sandboxes_post(&method, &host, &cookies, &claims, &header_params, &body)
         .await;
 
     let mut response = Response::builder();
@@ -4138,12 +4205,17 @@ struct V2SandboxesPostBodyValidator<'a> {
 
 #[tracing::instrument(skip_all)]
 fn v2_sandboxes_post_validation(
+    header_params: models::V2SandboxesPostHeaderParams,
     body: models::NewSandboxV2,
-) -> std::result::Result<(models::NewSandboxV2,), ValidationErrors> {
+) -> std::result::Result<
+    (models::V2SandboxesPostHeaderParams, models::NewSandboxV2),
+    ValidationErrors,
+> {
+    header_params.validate()?;
     let b = V2SandboxesPostBodyValidator { body: &body };
     b.validate()?;
 
-    Ok((body,))
+    Ok((header_params, body))
 }
 /// V2SandboxesPost - POST /v2/sandboxes
 #[tracing::instrument(skip_all)]
@@ -4178,12 +4250,40 @@ where
         return response_with_status_code_only(StatusCode::UNAUTHORIZED);
     };
 
-    #[allow(clippy::redundant_closure)]
-    let validation = tokio::task::spawn_blocking(move || v2_sandboxes_post_validation(body))
-        .await
-        .unwrap();
+    // Header parameters
+    let header_params = {
+        let header_idempotency_key = headers.get(HeaderName::from_static("idempotency-key"));
 
-    let Ok((body,)) = validation else {
+        let header_idempotency_key = match header_idempotency_key {
+            Some(v) => match header::IntoHeaderValue::<String>::try_from((*v).clone()) {
+                Ok(result) => Some(result.0),
+                Err(err) => {
+                    return Response::builder()
+                        .status(StatusCode::BAD_REQUEST)
+                        .body(Body::from(format!(
+                            "Invalid header Idempotency-Key - {err}"
+                        )))
+                        .map_err(|e| {
+                            error!(error = ?e);
+                            StatusCode::INTERNAL_SERVER_ERROR
+                        });
+                }
+            },
+            None => None,
+        };
+
+        models::V2SandboxesPostHeaderParams {
+            idempotency_key: header_idempotency_key,
+        }
+    };
+
+    #[allow(clippy::redundant_closure)]
+    let validation =
+        tokio::task::spawn_blocking(move || v2_sandboxes_post_validation(header_params, body))
+            .await
+            .unwrap();
+
+    let Ok((header_params, body)) = validation else {
         return Response::builder()
             .status(StatusCode::BAD_REQUEST)
             .body(Body::from(validation.unwrap_err().to_string()))
@@ -4192,7 +4292,7 @@ where
 
     let result = api_impl
         .as_ref()
-        .v2_sandboxes_post(&method, &host, &cookies, &claims, &body)
+        .v2_sandboxes_post(&method, &host, &cookies, &claims, &header_params, &body)
         .await;
 
     let mut response = Response::builder();

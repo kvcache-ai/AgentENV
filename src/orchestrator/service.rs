@@ -28,7 +28,9 @@ use super::launch_plan::{CreateLaunchSource, LaunchPlan};
 use super::metrics::{
     aggregate_resource_metrics, OrchestratorCounters, OrchestratorMetrics, SandboxContribution,
 };
-use super::persistence::{DisabledSandboxPersister, FileBackedSandboxPersister, SandboxPersister};
+use super::persistence::{
+    DisabledSandboxPersister, FileBackedSandboxPersister, IdempotencyRecordStore, SandboxPersister,
+};
 use super::proxy::{ProxyLookupResult, ProxyRoute, ProxyRouteTable, ProxyTarget};
 use super::store::*;
 use super::types::{
@@ -102,6 +104,7 @@ pub struct Orchestrator<
     store: S,
     factory: F,
     persister: P,
+    idempotency_records: IdempotencyRecordStore,
     sandboxes: RwLock<HashMap<SandboxId, SandboxHandle>>,
     template_build_ids: RwLock<HashSet<SandboxId>>,
     deletions: Mutex<HashMap<SandboxId, Arc<Mutex<DeleteProgress>>>>,
@@ -257,6 +260,10 @@ where
             store,
             factory,
             persister,
+            idempotency_records: IdempotencyRecordStore::new(
+                app_config.home_path.join("idempotency"),
+                Duration::from_secs(config.idempotency_record_ttl_secs),
+            ),
             sandboxes: RwLock::new(HashMap::new()),
             template_build_ids: RwLock::new(HashSet::new()),
             deletions: Mutex::new(HashMap::new()),
@@ -2355,6 +2362,11 @@ where
         metrics.create_successes = self.counters.create_successes();
         metrics.create_fails = self.counters.create_fails();
         Ok(metrics)
+    }
+
+    /// Durable idempotency records for sandbox creation requests.
+    pub fn idempotency_records(&self) -> &IdempotencyRecordStore {
+        &self.idempotency_records
     }
 
     pub fn subscribe_sandbox_events(&self) -> broadcast::Receiver<SandboxLifecycleEvent> {

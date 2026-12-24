@@ -49,6 +49,38 @@ curl -H 'X-API-Key: test-key' \
   http://127.0.0.1:8000/sandboxes/<sandbox-id>
 ```
 
+### Idempotent creation
+
+Clients that retry sandbox creation (for example, a coordinator whose create
+request timed out before it could record the sandbox ID) can send an optional
+`Idempotency-Key` header on POST `/sandboxes`, POST `/v2/sandboxes`, and POST
+`/sandboxes-cold`:
+
+```bash
+curl -X POST -H 'X-API-Key: test-key' \
+  -H 'Idempotency-Key: attempt-42' \
+  -H 'Content-Type: application/json' \
+  -d '{"templateID": "my-python-template"}' \
+  http://127.0.0.1:8000/v2/sandboxes
+```
+
+Without the header, creation behaves exactly as before. With the header, the
+node keeps a durable record per key for `orchestrator.idempotency_record_ttl_secs`
+(24 hours by default):
+
+- A retry with the same key and the same request parameters returns the answer
+  of the first creation, including the original sandbox ID.
+- A retry that arrives while the first creation is still in progress answers
+  `409 Conflict` instead of starting a second sandbox.
+- Reusing a key with different request parameters answers `409 Conflict`.
+- If the first creation failed, the key becomes reusable for a retry.
+
+The records live on the node that served the creation (`$AENV_HOME/idempotency`).
+In a clustered deployment the gateway schedules each create request
+independently, so a retry can be routed to a different node; route retries to
+the same node (for example by retrying through the same gateway with node
+affinity) when the guarantee must hold across attempts.
+
 ## Cold Start from an OCI Image
 
 A cold start resolves an OCI image directly and prepares a fresh writable root filesystem at runtime:
