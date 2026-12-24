@@ -6,7 +6,7 @@ mod published;
 mod reference;
 mod resolver;
 #[cfg(test)]
-mod test_support;
+pub(crate) mod test_support;
 
 use thiserror::Error;
 
