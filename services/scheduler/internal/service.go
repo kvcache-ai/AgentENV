@@ -318,15 +318,21 @@ func (s *Service) bindingToken() FenceToken {
 
 // withBindingFence runs a binding write with the current fence token. When
 // the store reports that the fence key disappeared, single-writer mode
-// allocates and installs a fresh token in place and retries once; election
+// recovers a replacement token in place and retries once; concurrent
+// recoveries share one replacement, and recovery requires the fence to still
+// be absent with the failed generation current in durable state. Election
 // leaders step down so a new lease acquisition can allocate a newer term.
 func (s *Service) withBindingFence(write func(FenceToken) error) error {
-	err := write(s.bindingToken())
+	failed := s.bindingToken()
+	err := write(failed)
 	if !errors.Is(err, ErrBindingFenceMissing) || s.leadership == nil {
 		return err
 	}
-	recovered, recoverErr := s.leadership.RecoverBindingFence(func() (FenceToken, error) {
-		return s.nextFenceToken("")
+	recovered, recoverErr := s.leadership.RecoverBindingFence(failed, func(failed FenceToken) (FenceToken, error) {
+		if s.store == nil {
+			return FenceToken{}, fmt.Errorf("binding store is required")
+		}
+		return s.store.RecoverEpoch(failed)
 	})
 	if recoverErr != nil {
 		return fmt.Errorf("%w: %w", ErrBindingFenceMissing, recoverErr)

@@ -243,6 +243,44 @@ func TestBindingStoreElectionAllocationRejectsStandaloneTransition(t *testing.T)
 	}
 }
 
+func TestBindingStoreRecoveryRequiresMissingFenceAndCurrentGeneration(t *testing.T) {
+	store := NewInMemoryBindingStore(10 * time.Second)
+	node := Node{ID: "node-a", Endpoint: "http://node-a"}
+	base := time.Unix(700, 0)
+
+	token1, err := store.NextEpoch("")
+	if err != nil || token1.Epoch != 1 {
+		t.Fatalf("initial token = (%+v, %v); want epoch 1", token1, err)
+	}
+	if _, err := store.RecoverEpoch(token1); !errors.Is(err, ErrStaleBindingEpoch) {
+		t.Fatalf("recovery with fence present error = %v; want ErrStaleBindingEpoch", err)
+	}
+	store.fence = FenceToken{}
+	recovered, err := store.RecoverEpoch(token1)
+	if err != nil || recovered.Epoch != 2 || recovered.Token == "" || recovered.Token == token1.Token {
+		t.Fatalf("recovery token = (%+v, %v); want epoch 2 with a fresh token", recovered, err)
+	}
+	if err := store.Record("sbx-old", node, base, token1); !errors.Is(err, ErrStaleBindingEpoch) {
+		t.Fatalf("failed token write error = %v; want ErrStaleBindingEpoch", err)
+	}
+	if err := store.Record("sbx-recovered", node, base, recovered); err != nil {
+		t.Fatalf("recovered token write failed: %v", err)
+	}
+
+	store.fence = FenceToken{}
+	replacement, err := store.NextEpoch("")
+	if err != nil || replacement.Epoch != 3 {
+		t.Fatalf("replacement token = (%+v, %v); want epoch 3", replacement, err)
+	}
+	store.fence = FenceToken{}
+	if _, err := store.RecoverEpoch(token1); !errors.Is(err, ErrStaleBindingEpoch) {
+		t.Fatalf("delayed recovery error = %v; want ErrStaleBindingEpoch", err)
+	}
+	if store.fence != (FenceToken{}) {
+		t.Fatalf("delayed recovery installed a fence: %+v", store.fence)
+	}
+}
+
 func TestArtifactStoreRecordsForgetsAndRemovesNode(t *testing.T) {
 	store := NewInMemoryArtifactStore(10)
 

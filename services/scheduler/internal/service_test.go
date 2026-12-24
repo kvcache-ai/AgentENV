@@ -32,6 +32,10 @@ func (failingBindingStore) NextEpoch(string) (FenceToken, error) {
 	return FenceToken{}, errors.New("binding store failed")
 }
 
+func (failingBindingStore) RecoverEpoch(FenceToken) (FenceToken, error) {
+	return FenceToken{}, errors.New("binding store failed")
+}
+
 func registerObservedNodeForTest(t *testing.T, service *Service, nodeID string, serviceInstanceID string) {
 	t.Helper()
 	_, err := service.Heartbeat(context.Background(), &schedulerv1.HeartbeatRequest{

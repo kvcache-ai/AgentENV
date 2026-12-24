@@ -123,6 +123,50 @@ func (s *RedisBindingStore) NextEpoch(term string) (FenceToken, error) {
 	return s.nextEpochObserved(ctx, term, state.Mode, state.ModeEpoch)
 }
 
+func (s *RedisBindingStore) RecoverEpoch(failed FenceToken) (FenceToken, error) {
+	if failed.Epoch <= 0 || failed.Token == "" {
+		return FenceToken{}, errBindingRecoveryRequired
+	}
+	if failed.Term != "" && !validElectionTerm(failed.Term) {
+		return FenceToken{}, fmt.Errorf("invalid election term %q", failed.Term)
+	}
+	candidateToken, err := newFenceToken()
+	if err != nil {
+		return FenceToken{}, err
+	}
+	ctx, cancel := s.context()
+	defer cancel()
+	raw, err := redisRecoverEpochScript.Run(ctx, s.client,
+		[]string{s.epochKey(), s.epochStateKey()},
+		failed.Epoch, failed.Token, failed.Term, candidateToken,
+	).Text()
+	if err != nil {
+		return FenceToken{}, fmt.Errorf("redis recover binding epoch: %w", err)
+	}
+	var res redisAllocationResult
+	if err := json.Unmarshal([]byte(raw), &res); err != nil {
+		return FenceToken{}, fmt.Errorf("decode binding epoch recovery: %w", err)
+	}
+	switch res.Status {
+	case "recovered":
+		if res.Epoch <= 0 || res.Token == "" {
+			return FenceToken{}, fmt.Errorf("binding epoch recovery returned an incomplete fence")
+		}
+		if res.MaxTerm != "" && !validElectionTerm(res.MaxTerm) {
+			return FenceToken{}, fmt.Errorf("binding epoch recovery returned an invalid term %q", res.MaxTerm)
+		}
+		return FenceToken{Epoch: res.Epoch, Token: res.Token, Term: res.MaxTerm}, nil
+	case "fence_present", "stale_epoch":
+		return FenceToken{}, ErrStaleBindingEpoch
+	case "stale_term":
+		return FenceToken{}, ErrStaleElectionTerm
+	case "mode_changed":
+		return FenceToken{}, ErrBindingModeChanged
+	default:
+		return FenceToken{}, fmt.Errorf("unexpected binding epoch recovery status %q", res.Status)
+	}
+}
+
 func (s *RedisBindingStore) nextEpochObserved(ctx context.Context, term string, expectedMode string, expectedModeEpoch int64) (FenceToken, error) {
 	candidateToken, err := newFenceToken()
 	if err != nil {
@@ -466,6 +510,75 @@ local function check_fence(raw_fence, write_epoch_raw, write_token)
 end
 `
 
+const redisRecoverEpochScriptSource = `
+-- KEYS[1]: leader epoch fence key, e.g. {prefix}:epoch
+-- KEYS[2]: durable epoch state, e.g. {prefix}:epoch:state
+-- ARGV[1]: epoch of the token whose write observed a missing fence
+-- ARGV[2]: token of the failed writer
+-- ARGV[3]: highest election term recorded in the failed writer's token ("" if none)
+-- ARGV[4]: unique fence token for this recovery
+local failed_epoch = tonumber(ARGV[1]) or 0
+local failed_token = ARGV[2] or ""
+local failed_term = ARGV[3] or ""
+local candidate_token = ARGV[4]
+if failed_epoch <= 0 or failed_token == "" then
+  return redis.error_reply("recovery requires the failed fence token")
+end
+if redis.call("EXISTS", KEYS[1]) == 1 then
+  return cjson.encode({status = "fence_present"})
+end
+local state = { max_epoch = 0, max_term = "", mode = "", mode_epoch = 0 }
+local raw_state = redis.call("GET", KEYS[2])
+if raw_state then
+  local ok_state, decoded_state = pcall(cjson.decode, raw_state)
+  if not ok_state or type(decoded_state) ~= "table" then
+    return redis.error_reply("binding epoch state is invalid")
+  end
+  state.max_epoch = tonumber(decoded_state["max_epoch"]) or 0
+  state.max_term = decoded_state["max_term"] or ""
+  state.mode = decoded_state["mode"] or ""
+  state.mode_epoch = tonumber(decoded_state["mode_epoch"]) or 0
+  if state.max_epoch < 0 or (state.max_term ~= "" and #state.max_term ~= 20) then
+    return redis.error_reply("binding epoch state is invalid")
+  end
+  if state.mode ~= "" and state.mode ~= "election" and state.mode ~= "standalone" then
+    return redis.error_reply("binding epoch state is invalid")
+  end
+end
+if state.max_epoch > failed_epoch then
+  return cjson.encode({status = "stale_epoch"})
+end
+if state.max_term ~= "" and (failed_term == "" or state.max_term > failed_term) then
+  return cjson.encode({status = "stale_term"})
+end
+if state.mode ~= "" and state.mode ~= "standalone" then
+  return cjson.encode({status = "mode_changed"})
+end
+local stored_epoch = state.max_epoch
+if failed_epoch > stored_epoch then
+  stored_epoch = failed_epoch
+end
+stored_epoch = stored_epoch + 1
+local stored_max_term = state.max_term
+if failed_term > stored_max_term then
+  stored_max_term = failed_term
+end
+local record = {
+  epoch = stored_epoch,
+  token = candidate_token,
+  term = "",
+  max_term = stored_max_term,
+}
+redis.call("SET", KEYS[1], cjson.encode(record))
+redis.call("SET", KEYS[2], cjson.encode({
+  max_epoch = stored_epoch,
+  max_term = stored_max_term,
+  mode = "standalone",
+  mode_epoch = state.mode_epoch,
+}))
+return cjson.encode({status = "recovered", epoch = stored_epoch, token = candidate_token, max_term = stored_max_term})
+`
+
 const redisAllocateEpochScriptSource = `
 -- KEYS[1]: leader epoch fence key, e.g. {prefix}:epoch
 -- KEYS[2]: durable epoch state, e.g. {prefix}:epoch:state
@@ -566,7 +679,7 @@ if not raw then
     return cjson.encode({status = "stale_term"})
   end
   local stored_max = max_term(effective_max, term)
-  local stored_epoch = max_epoch_value(candidate_epoch, state.max_epoch)
+  local stored_epoch = max_epoch_value(candidate_epoch, state.max_epoch + 1)
   local record = {
     epoch = stored_epoch,
     token = candidate_token,
@@ -721,5 +834,6 @@ return 1
 `
 
 var redisAllocateEpochScript = redis.NewScript(redisAllocateEpochScriptSource)
+var redisRecoverEpochScript = redis.NewScript(redisRecoverEpochScriptSource)
 var redisRecordBindingScript = redis.NewScript(redisRecordBindingScriptSource)
 var redisReconcileNodeScript = redis.NewScript(redisReconcileNodeScriptSource)

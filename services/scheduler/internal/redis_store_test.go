@@ -617,6 +617,80 @@ func TestRedisBindingStoreDelayedInstallerDoesNotAdvanceFence(t *testing.T) {
 	assertRedisBinding(t, storeB, "sbx-b", nodeB)
 }
 
+func TestRedisBindingStoreRecoveryRequiresCurrentGeneration(t *testing.T) {
+	storeA := newRedisBindingStoreForTest(t, 5*time.Second)
+	storeB := connectRedisBindingStoreForTest(t, storeA, 5*time.Second)
+	nodeA := Node{ID: "node-a", Endpoint: "http://node-a"}
+	now := time.Now()
+
+	tokenA, err := storeA.NextEpoch("")
+	if err != nil || tokenA.Epoch != 1 {
+		t.Fatalf("standalone token A = (%+v, %v); want epoch 1", tokenA, err)
+	}
+	if _, err := storeA.RecoverEpoch(tokenA); !errors.Is(err, ErrStaleBindingEpoch) {
+		t.Fatalf("recovery with fence present error = %v; want ErrStaleBindingEpoch", err)
+	}
+	if err := storeA.client.Del(context.Background(), storeA.epochKey()).Err(); err != nil {
+		t.Fatalf("delete epoch key failed: %v", err)
+	}
+	tokenB, err := storeB.NextEpoch("")
+	if err != nil || tokenB.Epoch != 2 || tokenB.Token == tokenA.Token {
+		t.Fatalf("replacement token B = (%+v, %v); want epoch 2 with a fresh token", tokenB, err)
+	}
+	if _, err := storeA.RecoverEpoch(tokenA); !errors.Is(err, ErrStaleBindingEpoch) {
+		t.Fatalf("delayed recovery with replacement fence error = %v; want ErrStaleBindingEpoch", err)
+	}
+	if fence := readRedisFenceForTest(t, storeA); fence.Epoch != 2 || fence.Token != tokenB.Token {
+		t.Fatalf("delayed recovery changed fence: %+v", fence)
+	}
+	if err := storeA.client.Del(context.Background(), storeA.epochKey()).Err(); err != nil {
+		t.Fatalf("delete replacement epoch key failed: %v", err)
+	}
+	if _, err := storeA.RecoverEpoch(tokenA); !errors.Is(err, ErrStaleBindingEpoch) {
+		t.Fatalf("delayed recovery after state advance error = %v; want ErrStaleBindingEpoch", err)
+	}
+	if redisExists(t, storeA, storeA.epochKey()) {
+		t.Fatal("delayed recovery installed a fence over newer durable state")
+	}
+	recoveredB, err := storeB.RecoverEpoch(tokenB)
+	if err != nil || recoveredB.Epoch != 3 || recoveredB.Token == "" || recoveredB.Token == tokenB.Token {
+		t.Fatalf("replacement recovery token = (%+v, %v); want epoch 3 with a fresh token", recoveredB, err)
+	}
+	if err := storeB.Record("sbx-b", nodeA, now, recoveredB); err != nil {
+		t.Fatalf("record with recovered replacement token failed: %v", err)
+	}
+	if err := storeA.Record("sbx-old", nodeA, now, tokenA); !errors.Is(err, ErrStaleBindingEpoch) {
+		t.Fatalf("old writer record error = %v; want ErrStaleBindingEpoch", err)
+	}
+}
+
+func TestRedisBindingStoreDelayedScanAdvancesPastDurableEpoch(t *testing.T) {
+	store := newRedisBindingStoreForTest(t, 5*time.Second)
+	term10 := formatElectionTerm(10)
+	term11 := formatElectionTerm(11)
+
+	token10, err := store.NextEpoch(term10)
+	if err != nil || token10.Epoch != 1 {
+		t.Fatalf("term 10 token = (%+v, %v); want epoch 1", token10, err)
+	}
+	if err := store.client.Del(context.Background(), store.epochKey()).Err(); err != nil {
+		t.Fatalf("delete epoch key failed: %v", err)
+	}
+	// A delayed caller scanned before the first install and carries candidate
+	// epoch 1 while durable state already reached max_epoch 1.
+	res, err := store.runAllocateEpoch(context.Background(), term11, 1, "delayed-scan-token", "", "", 0)
+	if err != nil || res.Status != "installed" || res.Epoch != 2 || res.Token != "delayed-scan-token" || res.MaxTerm != term11 {
+		t.Fatalf("delayed scan install = (%+v, %v); want epoch 2 with term 11", res, err)
+	}
+	if fence := readRedisFenceForTest(t, store); fence.Epoch != 2 || fence.Token != "delayed-scan-token" || fence.Term != term11 {
+		t.Fatalf("fence after delayed scan install = %+v", fence)
+	}
+	state := readRedisEpochStateForTest(t, store)
+	if state.MaxEpoch != 2 || state.MaxTerm != term11 {
+		t.Fatalf("state after delayed scan install = %+v; want max epoch 2 term %s", state, term11)
+	}
+}
+
 func allocateRedisEpochForTest(t *testing.T, store *RedisBindingStore) FenceToken {
 	t.Helper()
 	token, err := store.NextEpoch(formatElectionTerm(1))

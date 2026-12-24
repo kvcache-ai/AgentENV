@@ -361,7 +361,8 @@ func TestLeadershipManagerFenceLossStepsDownOnce(t *testing.T) {
 	stopped := 0
 	lifecycle.onStop = func() { stopped++ }
 	allocateCalled := false
-	if _, err := lifecycle.RecoverBindingFence(func() (FenceToken, error) {
+	failed := FenceToken{Epoch: 3, Token: "token-3"}
+	if _, err := lifecycle.RecoverBindingFence(failed, func(FenceToken) (FenceToken, error) {
 		allocateCalled = true
 		return FenceToken{Epoch: 4, Token: "token-4"}, nil
 	}); err == nil {
@@ -380,11 +381,62 @@ func TestLeadershipManagerFenceLossStepsDownOnce(t *testing.T) {
 	if got := resp.GetStatus(); got != grpc_health_v1.HealthCheckResponse_NOT_SERVING {
 		t.Fatalf("leader health after fence loss = %v; want NOT_SERVING", got)
 	}
-	if _, err := lifecycle.RecoverBindingFence(nil); err == nil {
+	if _, err := lifecycle.RecoverBindingFence(FenceToken{}, nil); err == nil {
 		t.Fatal("repeated fence loss recovery must still report failure")
 	}
 	if stopped != 1 {
 		t.Fatalf("stop hook count = %d; want 1", stopped)
+	}
+}
+
+func TestNonLeadershipConcurrentFenceRecoverySharesReplacement(t *testing.T) {
+	leader := &nonLeadership{}
+	failed := FenceToken{Epoch: 1, Token: "failed-token"}
+	leader.fence.Store(&failed)
+
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var calls atomic.Int32
+	recover := func(got FenceToken) (FenceToken, error) {
+		if got != failed {
+			t.Errorf("recover failed token = %+v; want %+v", got, failed)
+		}
+		if calls.Add(1) == 1 {
+			close(started)
+			<-release
+		}
+		return FenceToken{Epoch: 2, Token: "replacement-token"}, nil
+	}
+
+	type outcome struct {
+		token FenceToken
+		err   error
+	}
+	outcomes := make(chan outcome, 2)
+	recoverOne := func() {
+		go func() {
+			token, err := leader.RecoverBindingFence(failed, recover)
+			outcomes <- outcome{token: token, err: err}
+		}()
+	}
+	recoverOne()
+	<-started
+	recoverOne()
+	close(release)
+	for i := 0; i < 2; i++ {
+		got := <-outcomes
+		if got.err != nil {
+			t.Fatalf("concurrent fence recovery failed: %v", got.err)
+		}
+		if want := (FenceToken{Epoch: 2, Token: "replacement-token"}); got.token != want {
+			t.Fatalf("concurrent fence recovery token = %+v; want %+v", got.token, want)
+		}
+	}
+	if got := calls.Load(); got != 1 {
+		t.Fatalf("recover calls = %d; want 1 shared replacement", got)
+	}
+	if got := leader.FenceToken(); got != (FenceToken{Epoch: 2, Token: "replacement-token"}) {
+		t.Fatalf("published fence = %+v; want replacement", got)
 	}
 }
 

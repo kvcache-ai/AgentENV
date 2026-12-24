@@ -39,11 +39,13 @@ type leadershipView interface {
 	// leadership term, or the zero value while this replica is not serving
 	// as leader.
 	FenceToken() FenceToken
-	// RecoverBindingFence is called when the binding store reports that the
-	// fence key disappeared while this replica is serving. Single-writer
-	// mode installs a fresh token from allocate and keeps serving; election
-	// leaders step down so a fresh acquisition allocates a newer term.
-	RecoverBindingFence(allocate func() (FenceToken, error)) (FenceToken, error)
+	// RecoverBindingFence is called when a binding write using failed reports
+	// that the fence key disappeared while this replica is serving.
+	// Single-writer mode serializes recoveries, reuses a token another handler
+	// already installed, or installs a replacement from recover and keeps
+	// serving; election leaders step down so a fresh acquisition allocates a
+	// newer term.
+	RecoverBindingFence(failed FenceToken, recover func(FenceToken) (FenceToken, error)) (FenceToken, error)
 }
 
 // Leadership is the single external contract for the scheduler's
@@ -88,7 +90,8 @@ func NewLeadership(logger *zap.Logger, cfg config.SchedulerConfig) Leadership {
 // readiness methods take conservative defaults; Run allocates a fresh binding
 // epoch before opening gRPC so stale writes from previous leaders stay fenced.
 type nonLeadership struct {
-	fence atomic.Pointer[FenceToken]
+	fence     atomic.Pointer[FenceToken]
+	recoverMu sync.Mutex
 }
 
 func (*nonLeadership) InRecoveryWindow(time.Time) bool { return false }
@@ -99,11 +102,19 @@ func (n *nonLeadership) FenceToken() FenceToken {
 	}
 	return FenceToken{}
 }
-func (n *nonLeadership) RecoverBindingFence(allocate func() (FenceToken, error)) (FenceToken, error) {
-	if allocate == nil {
+func (n *nonLeadership) RecoverBindingFence(failed FenceToken, recover func(FenceToken) (FenceToken, error)) (FenceToken, error) {
+	if recover == nil {
 		return FenceToken{}, fmt.Errorf("binding fence allocator is required")
 	}
-	token, err := allocate()
+	n.recoverMu.Lock()
+	defer n.recoverMu.Unlock()
+	if current := n.FenceToken(); current != failed {
+		if current.Token == "" {
+			return FenceToken{}, fmt.Errorf("binding fence recovery requires a failed fence token")
+		}
+		return current, nil
+	}
+	token, err := recover(failed)
 	if err != nil {
 		return FenceToken{}, err
 	}
@@ -206,7 +217,7 @@ func (l *leadershipSnapshot) FenceToken() FenceToken {
 	return l.fence
 }
 
-func (l *leadershipSnapshot) RecoverBindingFence(func() (FenceToken, error)) (FenceToken, error) {
+func (l *leadershipSnapshot) RecoverBindingFence(FenceToken, func(FenceToken) (FenceToken, error)) (FenceToken, error) {
 	return FenceToken{}, fmt.Errorf("binding fence recovery requires a leadership manager")
 }
 
@@ -289,7 +300,7 @@ func (l *leadershipManager) FenceToken() FenceToken {
 	return l.state.Load().FenceToken()
 }
 
-func (l *leadershipManager) RecoverBindingFence(func() (FenceToken, error)) (FenceToken, error) {
+func (l *leadershipManager) RecoverBindingFence(FenceToken, func(FenceToken) (FenceToken, error)) (FenceToken, error) {
 	l.stopServing()
 	return FenceToken{}, fmt.Errorf("binding fence lost; leadership is stepping down")
 }

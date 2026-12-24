@@ -17,6 +17,7 @@ var ErrStaleBindingEpoch = errors.New("binding write fenced by a newer leader ep
 var ErrStaleElectionTerm = errors.New("binding epoch allocation fenced by a newer election term")
 var ErrBindingModeChanged = errors.New("binding epoch allocation raced a mode transition")
 var ErrBindingFenceMissing = errors.New("binding epoch fence missing")
+var errBindingRecoveryRequired = errors.New("binding fence recovery requires a failed fence token")
 
 const defaultBindingTTL = 30 * time.Second
 const defaultArtifactStoreCapacity = 1_000_000
@@ -62,6 +63,10 @@ type BindingStore interface {
 	// election term observed at acquisition; an empty term is single-writer
 	// mode, which advances without a term guard.
 	NextEpoch(term string) (FenceToken, error)
+	// RecoverEpoch installs a replacement token after a write with failed
+	// reported a missing fence. It requires the fence to still be absent and
+	// rejects recovery when durable state has advanced past failed.
+	RecoverEpoch(failed FenceToken) (FenceToken, error)
 }
 
 type ArtifactStore interface {
@@ -84,6 +89,7 @@ type InMemoryBindingStore struct {
 	maxTerm     string
 	mode        string
 	modeEpoch   int64
+	maxEpoch    int64
 	bindings    map[string]bindingRecord
 	nodeBinding map[string]map[string]struct{}
 }
@@ -169,7 +175,12 @@ func (s *InMemoryBindingStore) nextEpochObserved(term string, expectedMode strin
 		s.modeEpoch++
 		s.mode = callerMode
 	}
-	s.fence = FenceToken{Epoch: s.fence.Epoch + 1, Token: token}
+	nextEpoch := s.fence.Epoch + 1
+	if s.maxEpoch >= nextEpoch {
+		nextEpoch = s.maxEpoch + 1
+	}
+	s.fence = FenceToken{Epoch: nextEpoch, Token: token}
+	s.maxEpoch = nextEpoch
 	if term != "" {
 		s.fenceTerm = term
 		s.maxTerm = term
@@ -177,6 +188,45 @@ func (s *InMemoryBindingStore) nextEpochObserved(term string, expectedMode strin
 		s.fenceTerm = ""
 	}
 	s.fence.Term = s.maxTerm
+	return s.fence, nil
+}
+
+func (s *InMemoryBindingStore) RecoverEpoch(failed FenceToken) (FenceToken, error) {
+	if failed.Epoch <= 0 || failed.Token == "" {
+		return FenceToken{}, errBindingRecoveryRequired
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.fence.Epoch != 0 || s.fence.Token != "" {
+		return FenceToken{}, ErrStaleBindingEpoch
+	}
+	if s.maxEpoch > failed.Epoch {
+		return FenceToken{}, ErrStaleBindingEpoch
+	}
+	if s.maxTerm != "" && (failed.Term == "" || s.maxTerm > failed.Term) {
+		return FenceToken{}, ErrStaleElectionTerm
+	}
+	if s.mode != "" && s.mode != "standalone" {
+		return FenceToken{}, ErrBindingModeChanged
+	}
+	token, err := newFenceToken()
+	if err != nil {
+		return FenceToken{}, err
+	}
+	nextEpoch := s.maxEpoch
+	if failed.Epoch > nextEpoch {
+		nextEpoch = failed.Epoch
+	}
+	nextEpoch++
+	nextMaxTerm := s.maxTerm
+	if failed.Term > nextMaxTerm {
+		nextMaxTerm = failed.Term
+	}
+	s.mode = "standalone"
+	s.fenceTerm = ""
+	s.maxTerm = nextMaxTerm
+	s.maxEpoch = nextEpoch
+	s.fence = FenceToken{Epoch: nextEpoch, Token: token, Term: nextMaxTerm}
 	return s.fence, nil
 }
 
