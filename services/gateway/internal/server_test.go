@@ -650,6 +650,9 @@ func TestNodeIDFromPath(t *testing.T) {
 		ok   bool
 	}{
 		{name: "node detail", path: "/nodes/node-a", want: "node-a", ok: true},
+		{name: "node sandboxes", path: "/nodes/node-a/sandboxes", want: "node-a", ok: true},
+		{name: "empty node", path: "/nodes//sandboxes", ok: false},
+		{name: "extra segment", path: "/nodes/node-a/extra/sandboxes", ok: false},
 		{name: "node detail trailing slash", path: "/nodes/node-a/", ok: false},
 		{name: "nodes list", path: "/nodes", ok: false},
 		{name: "nested path", path: "/nodes/node-a/extra", ok: false},
@@ -760,8 +763,16 @@ func TestHandleProxyReturnsAggregatedNodesFromScheduler(t *testing.T) {
 }
 
 func TestHandleProxyDirectForwardsNodeDetail(t *testing.T) {
+	for _, path := range []string{"/nodes/node-a", "/nodes/node-a/sandboxes"} {
+		t.Run(path, func(t *testing.T) {
+			testForwardNodeRequest(t, path)
+		})
+	}
+}
+
+func testForwardNodeRequest(t *testing.T, path string) {
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/nodes/node-a" {
+		if r.URL.Path != path {
 			t.Fatalf("unexpected path: %s", r.URL.Path)
 		}
 		if got := r.URL.Query().Get("clusterID"); got != "cluster-1" {
@@ -787,7 +798,7 @@ func TestHandleProxyDirectForwardsNodeDetail(t *testing.T) {
 		},
 	}, 5*time.Second, 4<<20)
 
-	request := httptest.NewRequest(http.MethodGet, "http://gateway.test/nodes/node-a?clusterID=cluster-1", nil)
+	request := httptest.NewRequest(http.MethodGet, "http://gateway.test"+path+"?clusterID=cluster-1", nil)
 	response := httptest.NewRecorder()
 
 	authenticatedTestHandler(server).ServeHTTP(response, request)

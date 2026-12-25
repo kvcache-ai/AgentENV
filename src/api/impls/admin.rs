@@ -3,11 +3,42 @@ use axum_extra::extract::CookieJar;
 use headers::Host;
 use http::Method;
 
-use crate::observability::{DiskMetric, MachineInfo, NodeMetricsSnapshot, NodeSnapshot};
+use crate::observability::{
+    DiskMetric, MachineInfo, NodeMetricsSnapshot, NodeSnapshot, ObservabilityService,
+};
+use crate::orchestrator::{SandboxListFilter, SandboxMetadata, SandboxState};
 use agentenv_http_server::{apis::admin::*, models};
 
 use super::error::ApiError;
 use super::ApiImpl;
+
+impl ApiImpl {
+    fn local_node(
+        &self,
+        node_id: &str,
+        cluster_id: Option<uuid::Uuid>,
+    ) -> Result<&ObservabilityService, ApiError> {
+        let node = self
+            .observability
+            .as_deref()
+            .ok_or_else(|| ApiError::not_found("observability is disabled on this node"))?;
+        if node_id != node.node_id() || cluster_id.is_some_and(|id| id != node.cluster_id()) {
+            return Err(ApiError::not_found(format!("node {node_id} not found")));
+        }
+        Ok(node)
+    }
+}
+
+impl From<SandboxMetadata> for models::NodeSandbox {
+    fn from(sandbox: SandboxMetadata) -> Self {
+        // Networking is node-local and the orchestrator has no migration holds.
+        Self::new(
+            sandbox.id.into(),
+            "legacy".into(),
+            !sandbox.volume_mounts.is_empty(),
+        )
+    }
+}
 
 impl From<MachineInfo> for models::MachineInfo {
     fn from(machine_info: MachineInfo) -> Self {
@@ -127,22 +158,10 @@ impl Admin<()> for ApiImpl {
         path_params: &models::NodesNodeIdGetPathParams,
         query_params: &models::NodesNodeIdGetQueryParams,
     ) -> Result<NodesNodeIdGetResponse, ()> {
-        let Some(observability) = self.observability() else {
-            // A disabled observability service behaves like node details are
-            // unavailable on this process.
-            return Ok(NodesNodeIdGetResponse::Status404_NotFound(
-                ApiError::not_found("observability is disabled on this node").into_model(),
-            ));
+        let observability = match self.local_node(&path_params.node_id, query_params.cluster_id) {
+            Ok(node) => node,
+            Err(err) => return Ok(NodesNodeIdGetResponse::Status404_NotFound(err.into_model())),
         };
-        let cluster_mismatch = query_params
-            .cluster_id
-            .map(|cluster_id| cluster_id != observability.cluster_id())
-            .unwrap_or(false);
-        if path_params.node_id != observability.node_id() || cluster_mismatch {
-            return Ok(NodesNodeIdGetResponse::Status404_NotFound(
-                ApiError::not_found(format!("node {} not found", path_params.node_id)).into_model(),
-            ));
-        }
 
         let node = match observability.node_snapshot().await {
             Ok(node) => node,
@@ -168,5 +187,114 @@ impl Admin<()> for ApiImpl {
             node.paused_sandbox_count,
         );
         Ok(NodesNodeIdGetResponse::Status200_SuccessfullyReturnedTheNode(detail))
+    }
+
+    async fn nodes_node_id_sandboxes_get(
+        &self,
+        _method: &Method,
+        _host: &Host,
+        _cookies: &CookieJar,
+        _claims: &Self::Claims,
+        path_params: &models::NodesNodeIdSandboxesGetPathParams,
+        query_params: &models::NodesNodeIdSandboxesGetQueryParams,
+    ) -> Result<NodesNodeIdSandboxesGetResponse, ()> {
+        use NodesNodeIdSandboxesGetResponse::*;
+
+        let node = match self.local_node(&path_params.node_id, query_params.cluster_id) {
+            Ok(node) => node,
+            Err(err) => return Ok(Status404_NotFound(err.into_model())),
+        };
+        let filter = SandboxListFilter {
+            states: Some(vec![SandboxState::Running]),
+            ..SandboxListFilter::matches_all()
+        };
+        let sandboxes = match self.orchestrator.list_sandboxes_filtered(filter).await {
+            Ok(sandboxes) => sandboxes,
+            Err(err) => {
+                return Ok(Status500_ServerError(
+                    ApiError::from(err).into_server_error_model(),
+                ));
+            }
+        };
+        Ok(Status200_SuccessfullyReturnedTheNodeSandboxes(
+            models::NodeSandboxes::new(
+                node.node_id().to_owned(),
+                chrono::Utc::now(),
+                sandboxes.into_iter().map(Into::into).collect(),
+            ),
+        ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::api::impls::template::tests::{send_auth, test_api_without_template};
+    use crate::identity::NodeIdentity;
+    use crate::types::SandboxId;
+    use http::StatusCode;
+    use serde_json::json;
+
+    #[test]
+    fn node_sandbox_reports_managed_volumes() {
+        let mut sandbox = SandboxMetadata::default();
+        sandbox.volume_mounts.insert("/data".into(), "vol-1".into());
+        assert!(models::NodeSandbox::from(sandbox).volumes_attached);
+    }
+
+    #[tokio::test]
+    async fn node_sandboxes_lists_only_running_user_sandboxes() -> anyhow::Result<()> {
+        let (_root, mut api) = test_api_without_template(Default::default()).await?;
+        let path = "/nodes/node-a/sandboxes";
+        let (status, _) = send_auth(&api, Method::GET, path, None, true).await?;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+
+        let identity = NodeIdentity::from_config(&crate::cfg::NodeIdentityConfig {
+            node_id: Some("node-a".into()),
+            ..Default::default()
+        });
+        let cluster_id = identity.cluster_id;
+        api.observability = Some(std::sync::Arc::new(
+            ObservabilityService::new(identity, api.orchestrator(), None, Default::default(), None)
+                .await,
+        ));
+        let (status, _) = send_auth(&api, Method::GET, path, None, false).await?;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        for uri in [
+            "/nodes/other/sandboxes".to_owned(),
+            format!("{path}?clusterID={}", uuid::Uuid::now_v7()),
+        ] {
+            let (status, _) = send_auth(&api, Method::GET, &uri, None, true).await?;
+            assert_eq!(status, StatusCode::NOT_FOUND);
+        }
+
+        let builder = SandboxId::new();
+        let user = SandboxId::new();
+        api.orchestrator
+            .set_metadata_state_for_test(builder, SandboxState::Running)
+            .await?;
+        api.orchestrator
+            .set_template_builder_for_test(&builder)
+            .await?;
+        api.orchestrator
+            .set_metadata_state_for_test(user, SandboxState::Paused)
+            .await?;
+        let (status, body) = send_auth(&api, Method::GET, path, None, true).await?;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["items"], json!([]));
+
+        api.orchestrator
+            .set_metadata_state_for_test(user, SandboxState::Running)
+            .await?;
+        let uri = format!("{path}?clusterID={cluster_id}");
+        let (status, body) = send_auth(&api, Method::GET, &uri, None, true).await?;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["nodeID"], "node-a");
+        chrono::DateTime::parse_from_rfc3339(body["observedAt"].as_str().unwrap())?;
+        assert_eq!(
+            body["items"],
+            json!([{"sandboxID": user, "networkMode": "legacy", "volumesAttached": false}])
+        );
+        Ok(())
     }
 }
