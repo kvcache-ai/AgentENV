@@ -5,7 +5,7 @@ Go implementation of a distributed Gateway and pluggable Scheduler for AgentENV.
 ## Features
 
 - Gateway routes control-plane requests by real-time scheduling.
-- Gateway aggregates `GET /sandboxes` and `GET /v2/sandboxes` across all scheduler nodes.
+- Gateway aggregates `GET /sandboxes` and `GET /v2/sandboxes` across all scheduler nodes. On `/v2/sandboxes`, it validates `order`, `limit` (1 to 100, matching the node API), and non-empty `nextToken` before querying the scheduler or any node.
 - Gateway aggregates `GET /nodes` across all observed nodes in the scheduler.
 - Gateway resolves `GET /nodes/{id}` via scheduler and proxies to the target node.
 - Gateway routes sandbox requests by existing sandbox-to-node binding.
