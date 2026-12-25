@@ -14,6 +14,7 @@ pub use image::{
 pub use network::{NetworkConfig, NetworkEgressConfig, NetworkInternalConfig};
 use overlaybd::config::UpperMode;
 use serde::Deserialize;
+use uvm_ublk_daemon::DeviceBackendKind;
 
 use crate::virtualization::VirtualizationMode;
 
@@ -619,6 +620,37 @@ impl AppConfig {
     }
 }
 
+/// Kernel block-device interface configured for OverlayBD images.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum BlockDeviceBackend {
+    /// `ublk` when the running kernel provides it, `nbd` otherwise.
+    Auto,
+    /// `/dev/ublkbN` devices (Linux 6.0+ with `ublk_drv`).
+    Ublk,
+    /// `/dev/nbdN` devices for hosts without ublk.
+    Nbd,
+}
+
+impl BlockDeviceBackend {
+    /// Pick a concrete backend. `Auto` probes the running kernel once per
+    /// process, so the setup checks and the daemon always agree.
+    pub fn resolve(self) -> DeviceBackendKind {
+        static AUTO: std::sync::OnceLock<DeviceBackendKind> = std::sync::OnceLock::new();
+        match self {
+            Self::Ublk => DeviceBackendKind::Ublk,
+            Self::Nbd => DeviceBackendKind::Nbd,
+            Self::Auto => *AUTO.get_or_init(|| {
+                if uvm_ublk::ublk_available() {
+                    DeviceBackendKind::Ublk
+                } else {
+                    DeviceBackendKind::Nbd
+                }
+            }),
+        }
+    }
+}
+
 #[derive(Debug, Config, Clone)]
 pub struct UblkTomlConfig {
     /// Path to the `uvm-ublk-daemon` binary.
@@ -643,6 +675,10 @@ pub struct UblkTomlConfig {
     /// Queue depth (maximum concurrent requests) per ublk queue. Default: `16`.
     #[config(env = "AENV_UBLK_QUEUE_DEPTH", default = 16u16)]
     pub queue_depth: u16,
+    /// Kernel block-device interface for OverlayBD images: `auto` picks ublk
+    /// when the kernel provides it and nbd otherwise. Default: `auto`.
+    #[config(env = "AENV_UBLK_DEVICE_BACKEND", default = "auto")]
+    pub device_backend: BlockDeviceBackend,
     #[config(nested)]
     pub overlaybd: UblkOverlaybdTomlConfig,
 }
@@ -2183,6 +2219,42 @@ mod tests {
         )
         .expect_err("explicit env track_dirty_pages=true in PVM must be rejected");
         assert!(env_true_err.to_string().contains("is disabled in PVM mode"));
+        Ok(())
+    }
+
+    #[test]
+    fn ublk_device_backend_defaults_to_auto_and_accepts_explicit_values() -> Result<()> {
+        // Load without the process environment, which may set the backend.
+        let load = |toml: &str, env: Option<BlockDeviceBackend>| {
+            let temp = tempdir()?;
+            let path = temp.path().join("config.toml");
+            std::fs::write(&path, toml)?;
+            let mut layer = <<AppConfig as Config>::Layer as confique::Layer>::empty();
+            layer.ublk.device_backend = env;
+            ConfigManager::load_unvalidated_with_env(&path, true, Some(layer))
+                .map(|config| config.ublk.device_backend)
+        };
+
+        assert_eq!(load("", None)?, BlockDeviceBackend::Auto);
+        assert_eq!(
+            load("[ublk]\ndevice_backend = \"nbd\"\n", None)?,
+            BlockDeviceBackend::Nbd
+        );
+        assert_eq!(
+            load("[ublk]\ndevice_backend = \"ublk\"\n", None)?,
+            BlockDeviceBackend::Ublk
+        );
+        assert_eq!(BlockDeviceBackend::Ublk.resolve(), DeviceBackendKind::Ublk);
+        assert_eq!(BlockDeviceBackend::Nbd.resolve(), DeviceBackendKind::Nbd);
+        // AENV_UBLK_DEVICE_BACKEND overrides the file.
+        assert_eq!(
+            load(
+                "[ublk]\ndevice_backend = \"ublk\"\n",
+                Some(BlockDeviceBackend::Nbd)
+            )?,
+            BlockDeviceBackend::Nbd
+        );
+        assert!(load("[ublk]\ndevice_backend = \"loop\"\n", None).is_err());
         Ok(())
     }
 

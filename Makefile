@@ -67,7 +67,7 @@ CARGO_QPL_FLAG = $(if $(filter 1,$(QPL)),--features qpl,)
 	build-ublk install-ublk \
 	fmt clippy \
 	mutants coverage \
-	test test-unit test-integration prepare-agent-test-state test-agent test-agent-integration test-envd test-ublk \
+	test test-unit test-integration prepare-agent-test-state test-agent test-agent-integration test-envd test-ublk test-nbd \
 	test-e2e test-e2e-compose test-e2e-k8s test-e2e-all test-buildkit test-buildkit-users \
 	bench bench-snapshot bench-ublk bench-orchestrator-store \
 	ci-deps ci-deps-protoc \
@@ -125,7 +125,7 @@ coverage:
 	PATH="$${CARGO_TARGET_DIR:-$$(pwd)/target}/debug:$$PATH" \
 	$(CARGO) adev coverage
 
-test: test-agent test-envd test-ublk
+test: test-agent test-envd test-ublk test-nbd
 
 test-unit:
 	$(CAPABILITY_TEST_ENV) $(CARGO) test -p agentenv -p envd -p linux-cap -p agentenv-domain -p agentenv-metadata --lib
@@ -136,12 +136,13 @@ test-unit:
 	PATH="$(DEBUG_PROFILE_DIR):$$PATH" \
 	AENV_UBLK_DAEMON_BINARY_PATH="$(DEBUG_PROFILE_DIR)/uvm-ublk-daemon" \
 	$(CAPABILITY_TEST_ENV) $(CAPABILITY_RUNNER) $(CARGO) test -p agentenv --lib -- --ignored
-	$(CAPABILITY_TEST_ENV) $(CAPABILITY_RUNNER) $(CARGO) test -p uvm-ublk -p uvm-ublk-daemon --lib
+	$(CAPABILITY_TEST_ENV) $(CAPABILITY_RUNNER) $(CARGO) test -p uvm-nbd -p uvm-ublk -p uvm-ublk-daemon --lib
 	bash scripts/tests/verify-capability-runner.sh
 	bash scripts/tests/verify-install-service.sh
+	bash scripts/tests/verify-install-env.sh
 	bash scripts/tests/verify-install-buildctl.sh
 
-test-integration: test-agent-integration test-envd test-ublk
+test-integration: test-agent-integration test-envd test-ublk test-nbd
 
 prepare-agent-test-state:
 	$(CAPABILITY_TEST_ENV) $(CARGO) run --bin server -- --setup-only
@@ -179,6 +180,9 @@ test-envd:
 test-ublk:
 	$(CAPABILITY_TEST_ENV) $(CAPABILITY_RUNNER) $(CARGO) test -p uvm-ublk -p overlaybd -p uvm-ublk-daemon
 	$(CAPABILITY_TEST_ENV) $(CAPABILITY_RUNNER) $(CARGO) test -p overlaybd --test oss_backend_minio -- --ignored
+
+test-nbd:
+	$(CAPABILITY_TEST_ENV) $(CAPABILITY_RUNNER) $(CARGO) test -p uvm-nbd
 
 bench:
 	$(MAKE) install-ublk PROFILE=release
