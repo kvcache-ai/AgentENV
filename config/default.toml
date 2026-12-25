@@ -24,6 +24,9 @@ home_path = "/var/lib/aenv"
 virtualization_mode = "kvm"
 
 [firecracker]
+# Dedicated KVM workers only. Admit one cold boot at a time and disable free page reporting.
+benchmark_mode = false
+
 # Cold boots only. Disabling reporting can increase host memory consumption.
 free_page_reporting = true
 
