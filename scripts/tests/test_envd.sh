@@ -35,6 +35,9 @@ READY_PORT="${ENVD_READY_PORT:-49983}"
 START_TIMEOUT_SECS="${ENVD_START_TIMEOUT_SECS:-120}"
 
 cleanup() {
+    if [[ $? -ne 0 ]]; then
+        "${DOCKER_CMD[@]}" logs --tail 100 "$CONTAINER_NAME" >&2 || true
+    fi
     log "Stopping envd container..."
     "${DOCKER_CMD[@]}" rm -f "$CONTAINER_NAME" >/dev/null 2>&1 || true
 }
@@ -50,7 +53,6 @@ docker_args=(
     --platform "$PLATFORM"
     --privileged
     --cgroupns=host
-    --rm
     -d
 )
 
@@ -71,7 +73,6 @@ ready=0
 for ((i=1; i<=START_TIMEOUT_SECS; i++)); do
     if ! "${DOCKER_CMD[@]}" ps --format '{{.Names}}' | grep -qx "$CONTAINER_NAME"; then
         warn "envd container exited early."
-        "${DOCKER_CMD[@]}" logs "$CONTAINER_NAME" || true
         exit 1
     fi
 
@@ -85,7 +86,6 @@ done
 
 if [[ "$ready" -ne 1 ]]; then
     warn "Timeout waiting for envd to start."
-    "${DOCKER_CMD[@]}" logs "$CONTAINER_NAME" || true
     exit 1
 fi
 

@@ -1,4 +1,4 @@
-use anyhow::Result;
+use anyhow::{Context, Result};
 use envd::process::{
     process_event, ListRequest, ProcessClient, ProcessConfig, ProcessInput, ProcessSelector,
     SendInputRequest, SendSignalRequest, Signal, StartRequest,
@@ -9,11 +9,16 @@ use tonic::Request;
 mod common;
 use common::TEST_ENVD_ADDR;
 
+// These tests share a single envd process table. Keep the guard through
+// the terminal event so the next test cannot observe a previous child.
+static PROCESS_TEST: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 const TEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// Verifies that the process list is initially empty.
 #[tokio::test]
 async fn test_list_process() -> Result<()> {
+    let _guard = PROCESS_TEST.lock().await;
     let mut client = ProcessClient::connect(TEST_ENVD_ADDR, None).await?;
     let request = Request::new(ListRequest {});
 
@@ -30,6 +35,7 @@ async fn test_list_process() -> Result<()> {
 /// This test runs a simple bash script that echoes messages and sleeps.
 #[tokio::test]
 async fn test_start_process() -> Result<()> {
+    let _guard = PROCESS_TEST.lock().await;
     tokio::time::timeout(TEST_TIMEOUT, async {
         // Connect to the server
         let mut client = ProcessClient::connect(TEST_ENVD_ADDR, None).await?;
@@ -53,15 +59,11 @@ async fn test_start_process() -> Result<()> {
         let mut response_stream = client.start(request).await?.into_inner();
         let mut output_buffer = String::new();
 
-        // Consume the stream of events from the process
-        while let Some(response) = response_stream.next().await {
-            let resp = match response {
-                Ok(r) => r,
-                Err(e) => {
-                    eprintln!("RPC Error: {:?}", e);
-                    continue;
-                }
-            };
+        loop {
+            let resp = response_stream
+                .next()
+                .await
+                .context("bash stream closed before exit")??;
 
             let event_wrapper = match resp.event {
                 Some(w) => w,
@@ -109,6 +111,7 @@ async fn test_start_process() -> Result<()> {
 /// Verifies interactive process: Start cat, SendInput, verify output.
 #[tokio::test]
 async fn test_process_interactive() -> Result<()> {
+    let _guard = PROCESS_TEST.lock().await;
     tokio::time::timeout(TEST_TIMEOUT, async {
         let mut client = ProcessClient::connect(TEST_ENVD_ADDR, None).await?;
 
@@ -126,18 +129,15 @@ async fn test_process_interactive() -> Result<()> {
         });
 
         let mut response_stream = client.start(request).await?.into_inner();
-        let mut pid = 0;
-
-        // Wait for Start event
-        while let Some(Ok(resp)) = response_stream.next().await {
-            if let Some(event_wrapper) = resp.event {
-                if let Some(process_event::Event::Start(start_event)) = event_wrapper.event {
-                    pid = start_event.pid;
-                    println!("Started cat with PID: {}", pid);
-                    break;
-                }
+        let pid = loop {
+            let resp = response_stream
+                .next()
+                .await
+                .context("cat stream closed before start")??;
+            if let Some(process_event::Event::Start(start)) = resp.event.and_then(|e| e.event) {
+                break start.pid;
             }
-        }
+        };
         assert_ne!(pid, 0);
 
         let process_selector = ProcessSelector {
@@ -162,55 +162,34 @@ async fn test_process_interactive() -> Result<()> {
             }))
             .await?;
 
-        // Read loop
-        let mut output_received = false;
-        while let Some(response) = response_stream.next().await {
-            let resp = match response {
-                Ok(r) => r,
-                Err(e) => {
-                    eprintln!("Stream error: {:?}", e);
-                    break;
-                }
-            };
-
-            let event_wrapper = match resp.event {
-                Some(w) => w,
-                None => continue,
-            };
-
-            match event_wrapper.event {
-                Some(process_event::Event::Data(data)) => {
-                    let Some(process_event::data_event::Output::Stdout(bytes)) = data.output else {
-                        continue;
-                    };
-
-                    let s = String::from_utf8_lossy(&bytes);
-                    print!("Received stdout: {}", s);
-                    if !s.contains(input_msg) {
-                        continue;
+        let mut stdout = Vec::new();
+        let mut signaled = false;
+        loop {
+            let resp = response_stream
+                .next()
+                .await
+                .context("cat stream closed before exit")??;
+            match resp.event.and_then(|e| e.event) {
+                Some(process_event::Event::Data(data)) if !signaled => {
+                    if let Some(process_event::data_event::Output::Stdout(bytes)) = data.output {
+                        stdout.extend_from_slice(&bytes);
+                        if stdout == data_to_send.as_bytes() {
+                            input_client
+                                .send_signal(Request::new(SendSignalRequest {
+                                    process: Some(process_selector.clone()),
+                                    signal: Signal::Sigterm as i32,
+                                }))
+                                .await?;
+                            signaled = true;
+                        }
                     }
-
-                    // Kill process to finish test
-                    let _ = input_client
-                        .send_signal(Request::new(SendSignalRequest {
-                            process: Some(process_selector.clone()),
-                            signal: Signal::Sigterm as i32,
-                        }))
-                        .await;
-
-                    // We break after signal, but we might receive End event next
-                    // Let's rely on receiving output to set flag, then loop will eventually end or we break here.
-                    output_received = true;
-                    break;
                 }
-                Some(process_event::Event::End(_)) => {
-                    break;
-                }
+                Some(process_event::Event::End(_)) => break,
                 _ => {}
             }
         }
 
-        assert!(output_received);
+        assert!(signaled, "cat exited before echoing the input");
         Ok(())
     })
     .await
