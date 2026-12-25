@@ -335,6 +335,31 @@ func TestGetObservedNodeAfterHeartbeat(t *testing.T) {
 	}
 }
 
+func TestHeartbeatReconcileFailurePreservesCpuIntersection(t *testing.T) {
+	registry := NewAtomicNodeRegistry([]Node{{ID: "node-a", Endpoint: "http://node-a"}}, defaultObservedReportTTL)
+	service := NewService(zap.NewNop(), registry, NewStrategy("round_robin"), failingBindingStore{})
+	cfg, _ := leftAndRightCpuConfigs()
+	req := heartbeatFor("node-a", "svc-a")
+	req.ClusterId = "cluster-1"
+	req.MachineInfo = &schedulerv1.MachineInfo{CpuConfigJson: cfg}
+	ctx := context.Background()
+	if resp, err := service.Heartbeat(ctx, req); status.Code(err) != codes.Unavailable || resp != nil {
+		t.Fatalf("failed reconcile: response=%v err=%v, want Unavailable", resp, err)
+	}
+
+	// The reporter retries with the same host config until an RPC succeeds.
+	service.store = NewInMemoryBindingStore(defaultObservedReportTTL)
+	resp, err := service.Heartbeat(ctx, req)
+	if want := intersectionOfAll(t, cfg); err != nil || resp.GetCpuConfigJson() != want {
+		t.Fatalf("retry: got %q err=%v, want %q", resp.GetCpuConfigJson(), err, want)
+	}
+	req.MachineInfo.CpuConfigJson = ""
+	resp, err = service.Heartbeat(ctx, req)
+	if err != nil || resp == nil || resp.GetCpuConfigJson() != "" {
+		t.Fatalf("third heartbeat: got %q err=%v, want no intersection", resp.GetCpuConfigJson(), err)
+	}
+}
+
 func TestHeartbeatRebuildsSandboxBindings(t *testing.T) {
 	service := NewService(
 		zap.NewNop(),
