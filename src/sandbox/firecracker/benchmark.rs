@@ -1,0 +1,464 @@
+//! Admission for a dedicated Firecracker benchmark worker.
+use std::fs;
+use std::sync::OnceLock;
+use std::time::Duration;
+
+use anyhow::{ensure, Context, Result};
+use nix::sched::{sched_getaffinity, sched_setaffinity, CpuSet};
+use nix::unistd::Pid;
+use tokio::sync::{OnceCell, Semaphore, SemaphorePermit};
+use tracing::info;
+
+use crate::sandbox::envd::EnvdInstance;
+
+static WORKER: OnceLock<Placement> = OnceLock::new();
+static AVAILABLE: Semaphore = Semaphore::const_new(1);
+
+fn single(cpu: usize) -> Result<CpuSet> {
+    let mut mask = CpuSet::new();
+    mask.set(cpu)?;
+    Ok(mask)
+}
+
+fn pair(allowed: CpuSet) -> Result<(usize, usize)> {
+    let cpus: Vec<_> = (0..CpuSet::count())
+        .filter(|&i| allowed.is_set(i).unwrap_or(false))
+        .collect();
+    let [timed, helper] = cpus.as_slice() else {
+        anyhow::bail!("benchmark_mode requires exactly two CPUs in the server launch affinity");
+    };
+    Ok((*timed, *helper))
+}
+
+fn node(cpu: usize) -> Result<usize> {
+    for entry in fs::read_dir(format!("/sys/devices/system/cpu/cpu{cpu}"))? {
+        if let Some(n) = entry?.file_name().to_string_lossy().strip_prefix("node") {
+            return Ok(n.parse()?);
+        }
+    }
+    anyhow::bail!("no NUMA topology for CPU {cpu}")
+}
+
+fn siblings(cpu: usize) -> Result<String> {
+    Ok(fs::read_to_string(format!(
+        "/sys/devices/system/cpu/cpu{cpu}/topology/thread_siblings_list"
+    ))?
+    .trim()
+    .to_owned())
+}
+
+fn threads(pid: Pid) -> Result<Vec<Pid>> {
+    fs::read_dir(format!("/proc/{pid}/task"))?
+        .map(|entry| {
+            let tid = entry?.file_name().to_string_lossy().parse()?;
+            Ok(Pid::from_raw(tid))
+        })
+        .collect()
+}
+
+fn ticks(stat: &str, cpu: usize) -> Result<(u64, u64)> {
+    let name = format!("cpu{cpu}");
+    let values = stat
+        .lines()
+        .find_map(|line| {
+            let mut fields = line.split_whitespace();
+            (fields.next()? == name).then_some(fields)
+        })
+        .context("missing benchmark CPU counters")?
+        .take(8)
+        .map(str::parse::<u64>)
+        .collect::<Result<Vec<_>, _>>()?;
+    ensure!(values.len() == 8, "incomplete CPU counters");
+    Ok((values.iter().sum(), values[3]))
+}
+
+fn check_idle(before: (u64, u64), after: (u64, u64)) -> Result<()> {
+    let elapsed = after
+        .0
+        .checked_sub(before.0)
+        .context("CPU counters reset")?;
+    let idle = after
+        .1
+        .checked_sub(before.1)
+        .context("idle counters reset")?;
+    ensure!(
+        elapsed > 0 && idle <= elapsed && idle * 100 >= elapsed * 98,
+        "benchmark CPU below 98% idle or counters unavailable ({idle}/{elapsed})"
+    );
+    Ok(())
+}
+
+fn check_helpers(pid: Pid, skip: Option<Pid>, helper: usize) -> Result<()> {
+    let mask = single(helper)?;
+    for tid in threads(pid)? {
+        if Some(tid) != skip {
+            ensure!(
+                sched_getaffinity(tid)? == mask,
+                "unexpected helper affinity on thread {tid}"
+            );
+        }
+    }
+    Ok(())
+}
+
+fn vcpu_zero(pid: Pid) -> Result<Pid> {
+    let mut found = None;
+    for tid in threads(pid)? {
+        if fs::read_to_string(format!("/proc/{pid}/task/{tid}/comm"))?.trim() == "fc_vcpu 0" {
+            ensure!(found.is_none(), "ambiguous Firecracker vCPU 0");
+            found = Some(tid);
+        }
+    }
+    found.context("missing Firecracker vCPU 0")
+}
+
+fn local_pages(maps: &str, node: usize) -> Result<(u64, u64)> {
+    let mut total = 0u64;
+    let mut local = 0u64;
+    for line in maps.lines().filter(|line| line.contains(" anon=")) {
+        for field in line.split_whitespace().filter_map(|s| s.strip_prefix('N')) {
+            let (id, pages) = field.split_once('=').context("invalid NUMA count")?;
+            let pages = pages.parse::<u64>()?;
+            total += pages;
+            if id.parse::<usize>()? == node {
+                local += pages;
+            }
+        }
+    }
+    ensure!(
+        total > 0 && local * 100 >= total * 98,
+        "benchmark NUMA locality below 98% ({local}/{total})"
+    );
+    Ok((local, total))
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Placement {
+    node: usize,
+    timed: usize,
+    helper: usize,
+}
+
+impl Placement {
+    fn detect() -> Result<Self> {
+        let allowed = sched_getaffinity(Pid::from_raw(0))?;
+        let (timed, helper) = pair(allowed)?;
+        ensure!(
+            siblings(timed)? != siblings(helper)?,
+            "benchmark CPUs share a physical core"
+        );
+        let selected = node(timed)?;
+        ensure!(selected == node(helper)?, "benchmark CPUs span NUMA nodes");
+        Ok(Self {
+            node: selected,
+            timed,
+            helper,
+        })
+    }
+
+    // Called on the short-lived launcher thread, never a Tokio worker.
+    // Its memory policy is inherited across the prlimit and Firecracker execs.
+    pub fn bind_memory(self) -> std::io::Result<()> {
+        if fs::read_to_string("/sys/devices/system/node/online")?.trim() == self.node.to_string() {
+            return Ok(());
+        }
+        let (mask, maxnode) = node_mask(self.node);
+        const MPOL_BIND: libc::c_int = 2;
+        // SAFETY: mask contains enough native words for the node count and
+        // remains alive throughout this synchronous call on the current thread.
+        let rc =
+            unsafe { libc::syscall(libc::SYS_set_mempolicy, MPOL_BIND, mask.as_ptr(), maxnode) };
+        if rc != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    pub fn verify_memory(self, pid: Pid) -> Result<()> {
+        let maps = fs::read_to_string(format!("/proc/{pid}/numa_maps"))?;
+        let (local, total) = local_pages(&maps, self.node)?;
+        info!(%pid, node = self.node, local, total, "benchmark memory placement verified");
+        Ok(())
+    }
+}
+
+fn node_mask(node: usize) -> (Vec<libc::c_ulong>, usize) {
+    // Linux get_nodes() subtracts one from maxnode before copying the mask.
+    let maxnode = node + 2;
+    let bits = libc::c_ulong::BITS as usize;
+    let mut mask = vec![0; maxnode.div_ceil(bits)];
+    mask[node / bits] = 1 << (node % bits);
+    (mask, maxnode)
+}
+
+// Do this before starting any node services. Existing Tokio and allocator
+// threads must also move so that future children inherit the helper mask.
+pub(super) fn configure() -> Result<()> {
+    ensure!(
+        WORKER.get().is_none(),
+        "benchmark worker already configured"
+    );
+    let placement = Placement::detect()?;
+    let helper = single(placement.helper)?;
+    for tid in threads(Pid::this())? {
+        ensure!(
+            sched_getaffinity(tid)?.is_set(placement.helper)?,
+            "server thread excludes helper CPU"
+        );
+        sched_setaffinity(tid, &helper)?;
+    }
+    check_helpers(Pid::this(), None, placement.helper)?;
+    WORKER
+        .set(placement)
+        .map_err(|_| anyhow::anyhow!("benchmark worker already configured"))?;
+    info!(?placement, "benchmark worker configured");
+    Ok(())
+}
+
+/// Hold until the VMM exits, including detached teardown and error paths.
+pub(super) struct Slot {
+    pub placement: Placement,
+    _permit: SemaphorePermit<'static>,
+    prepared: OnceCell<()>,
+    timed_tid: OnceLock<Pid>,
+}
+
+impl Slot {
+    pub async fn acquire() -> Result<Self> {
+        let placement = *WORKER.get().context("benchmark worker not configured")?;
+        let slot = Self::reserve(placement)?;
+        let sample = || ticks(&fs::read_to_string("/proc/stat")?, placement.timed);
+        let before = sample()?;
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        check_idle(before, sample()?)?;
+        Ok(slot)
+    }
+
+    #[cfg(test)]
+    pub fn fixture() -> Result<Self> {
+        Self::reserve(Placement {
+            node: 0,
+            timed: 0,
+            helper: 1,
+        })
+    }
+
+    fn reserve(placement: Placement) -> Result<Self> {
+        let permit = AVAILABLE
+            .try_acquire()
+            .context("benchmark worker already occupied")?;
+        Ok(Self {
+            placement,
+            _permit: permit,
+            prepared: OnceCell::new(),
+            timed_tid: OnceLock::new(),
+        })
+    }
+
+    // The KVM memory helper can inherit the vCPU mask during boot. Only
+    // correct this known thread in the current VMM before the guest is ready.
+    fn place_boot_helpers(&self, pid: Pid, vcpu: Pid) -> Result<()> {
+        let helper = single(self.placement.helper)?;
+        for tid in threads(pid)? {
+            if tid == vcpu || sched_getaffinity(tid)? == helper {
+                continue;
+            }
+            let task = format!("/proc/{pid}/task/{tid}");
+            ensure!(
+                fs::read_to_string(format!("{task}/comm"))?.trim() == "kvm-nx-lpage-re",
+                "unexpected helper affinity on thread {tid}"
+            );
+            let status = fs::read_to_string(format!("{task}/status"))?;
+            ensure!(
+                status.lines().any(|line| {
+                    line.strip_prefix("Tgid:")
+                        .and_then(|v| v.trim().parse::<i32>().ok())
+                        == Some(pid.as_raw())
+                }),
+                "KVM helper changed owner during boot"
+            );
+            sched_setaffinity(tid, &helper)?;
+        }
+        Ok(())
+    }
+
+    async fn settle_boot(&self, pid: Pid) -> Result<()> {
+        let tid = *self.timed_tid.get().context("missing timed thread")?;
+        for _ in 0..10 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            self.place_boot_helpers(pid, tid)?;
+        }
+        self.verify_cpu(pid)
+    }
+
+    pub async fn pin(&self, pid: Pid) -> Result<()> {
+        let tid = vcpu_zero(pid)?;
+        self.place_boot_helpers(pid, tid)?;
+        check_helpers(pid, None, self.placement.helper)?;
+        sched_setaffinity(tid, &single(self.placement.timed)?)?;
+        self.timed_tid
+            .set(tid)
+            .map_err(|_| anyhow::anyhow!("benchmark vCPU was already pinned"))?;
+        self.settle_boot(pid).await
+    }
+
+    fn verify_cpu(&self, pid: Pid) -> Result<()> {
+        let tid = vcpu_zero(pid)?;
+        ensure!(
+            Some(&tid) == self.timed_tid.get()
+                && sched_getaffinity(tid)? == single(self.placement.timed)?,
+            "benchmark vCPU changed or lost affinity"
+        );
+        check_helpers(pid, Some(tid), self.placement.helper)?;
+        if pid != Pid::this() {
+            check_helpers(Pid::this(), None, self.placement.helper)?;
+        }
+        Ok(())
+    }
+
+    pub fn verify(&self, pid: Pid) -> Result<()> {
+        self.verify_cpu(pid)?;
+        self.placement.verify_memory(pid)
+    }
+
+    pub async fn prepare(&self, pid: Pid, envd: &EnvdInstance) -> Result<()> {
+        self.prepared
+            .get_or_try_init(|| async {
+                self.settle_boot(pid).await?;
+                let binary = std::env::current_exe()?.with_file_name("benchmark-pretouch");
+                ensure!(
+                    binary.is_file(),
+                    "missing benchmark-pretouch next to server"
+                );
+                let (ns, rss_kib, faults) =
+                    tokio::time::timeout(Duration::from_secs(30), envd.benchmark_pretouch(binary))
+                        .await
+                        .context("benchmark pre-touch timed out")??;
+                info!(ns, rss_kib, faults, "benchmark guest pre-touch complete");
+                self.settle_boot(pid).await
+            })
+            .await?;
+        self.verify(pid)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn benchmark_requires_an_explicit_cpu_pair() -> Result<()> {
+        let mut mask = single(9)?;
+        assert!(pair(mask).is_err());
+        mask.set(3)?;
+        assert_eq!(pair(mask)?, (3, 9));
+        mask.set(12)?;
+        assert!(pair(mask).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn benchmark_node_mask_handles_nonzero_words() {
+        let bits = libc::c_ulong::BITS as usize;
+        assert_eq!(node_mask(0), (vec![1], 2));
+        assert_eq!(node_mask(bits - 1), (vec![1 << (bits - 1), 0], bits + 1));
+        assert_eq!(node_mask(bits + 3), (vec![0, 8], bits + 5));
+    }
+
+    #[test]
+    fn benchmark_requires_local_anonymous_memory() -> Result<()> {
+        let maps = "01 default anon=100 N0=98 N1=2\n02 file=lib N1=999";
+        assert_eq!(local_pages(maps, 0)?, (98, 100));
+        assert!(local_pages(maps, 1).is_err());
+        assert!(local_pages("03 default file=other N0=22", 0).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn benchmark_idle_uses_the_selected_cpu_and_rejects_stale_samples() -> Result<()> {
+        let before = ticks("cpu12 100 0 0 0 0 0 0 0\ncpu1 1 0 2 200 1 2 3 4 8 9", 1)?;
+        assert_eq!(before, (213, 200));
+        check_idle(before, (313, 298))?;
+        assert!(check_idle(before, (313, 297)).is_err());
+        assert!(check_idle(before, before).is_err());
+        assert!(check_idle(before, (200, 199)).is_err());
+        assert!(ticks("cpu12 1 2 3 4 5 6 7 8", 1).is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn benchmark_pins_only_vcpu_zero_and_detects_drift() -> Result<()> {
+        // Run in a separate process. Never change the suite's own affinity.
+        const CHILD: &str = "AENV_TEST_BENCHMARK_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let name = std::thread::current().name().unwrap().to_owned();
+            let result = std::process::Command::new(std::env::current_exe()?)
+                .env(CHILD, "1")
+                .args(["--exact", &name, "--nocapture"])
+                .output()?;
+            ensure!(
+                result.status.success()
+                    && String::from_utf8_lossy(&result.stdout).contains("1 passed"),
+                "affinity subprocess failed: {}",
+                String::from_utf8_lossy(&result.stderr)
+            );
+            return Ok(());
+        }
+
+        let this = Pid::from_raw(0);
+        let allowed = sched_getaffinity(this)?;
+        let mut choices = (0..CpuSet::count()).filter(|&cpu| allowed.is_set(cpu).unwrap_or(false));
+        let Some(first) = choices.next() else {
+            return Ok(());
+        };
+        let Some(other) = choices.find(|&c| {
+            siblings(c).ok() != siblings(first).ok() && node(c).ok() == node(first).ok()
+        }) else {
+            eprintln!("affinity fixture needs two visible cores on one NUMA node");
+            return Ok(());
+        };
+        let mut mask = single(first)?;
+        mask.set(other)?;
+        sched_setaffinity(this, &mask)?;
+        configure()?;
+        let worker = *WORKER.get().unwrap();
+        let pid = Pid::this();
+        let slot = Slot::reserve(worker)?;
+        assert!(slot.pin(pid).await.is_err());
+        let (ready, start) = std::sync::mpsc::channel();
+        let (stop, done) = std::sync::mpsc::channel::<()>();
+        let thread = std::thread::Builder::new()
+            .name("fc_vcpu 0".into())
+            .spawn(move || {
+                ready.send(()).unwrap();
+                let _ = done.recv();
+            })?;
+        start.recv_timeout(Duration::from_secs(5))?;
+        let (ready, ready_rx) = std::sync::mpsc::channel();
+        let (finish, finished) = std::sync::mpsc::channel::<()>();
+        let kvm = std::thread::Builder::new()
+            .name("kvm-nx-lpage-re".into())
+            .spawn(move || {
+                ready.send(nix::unistd::gettid()).unwrap();
+                let _ = finished.recv();
+            })?;
+        let helper = ready_rx.recv_timeout(Duration::from_secs(5))?;
+        sched_setaffinity(helper, &single(first)?)?;
+        slot.pin(pid).await?;
+        assert_eq!(sched_getaffinity(helper)?, single(other)?);
+        assert_eq!(sched_getaffinity(this)?, single(other)?);
+        let tid = vcpu_zero(pid)?;
+        assert_eq!(sched_getaffinity(tid)?, single(first)?);
+        sched_setaffinity(helper, &single(first)?)?;
+        assert!(slot.verify_cpu(pid).is_err());
+        assert_eq!(sched_getaffinity(helper)?, single(first)?);
+        sched_setaffinity(helper, &single(other)?)?;
+        sched_setaffinity(tid, &single(other)?)?;
+        assert!(slot.verify(pid).is_err());
+        drop(finish);
+        kvm.join().unwrap();
+        drop(stop);
+        thread.join().unwrap();
+        Ok(())
+    }
+}

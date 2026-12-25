@@ -4,6 +4,7 @@
 //! [`FirecrackerSandboxFactory`] which wires sandbox configuration from the
 //! global [`ConfigManager`][crate::cfg::ConfigManager].
 
+mod benchmark;
 mod clear_policy;
 mod config;
 mod connector;

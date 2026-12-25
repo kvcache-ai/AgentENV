@@ -43,6 +43,7 @@ Firecracker VM binary and boot configuration.
 | `binary_path` | string | derived from manifest/config version | Explicit path to a local `firecracker` binary. Setup skips the Firecracker download and requires this to be a readable, non-empty, executable regular file |
 | `boot_args` | string | `"console=ttyS0 reboot=k panic=1 pci=off init=/init …"` | Complete kernel command line. The shipped default also includes DAMON memory-reclaim and free-page-reporting parameters; see `config/default.toml` for the full value. |
 | `allowed_extra_boot_args_prefixes` | array of strings | `[]` | Allowed prefixes for `extraBootArgs` on cold-start sandboxes. If empty, no request-provided extra boot args are appended |
+| `benchmark_mode` | bool | `false` | Use a dedicated, serial KVM worker for CPU benchmarks. See [benchmark mode](#benchmark-mode). |
 | `free_page_reporting` | bool | `true` | Allow the balloon device to report free guest pages to Firecracker at cold boot. Set `false` on a dedicated benchmark worker to test the cost of reclaiming those pages. Budget for higher resident memory. The balloon device, OOM deflation and guest DAMON settings remain in place. Restores inherit the saved device state. Rebuild templates to change it. |
 | `socket_timeout_secs` | integer | `3` | Max seconds to wait for the Firecracker API socket |
 | `socket_poll_ms` | integer | `1` | Poll interval (ms) for checking socket availability |
@@ -814,3 +815,72 @@ Builder resources do not change the resulting template's CPU or memory.
 | `builder_cpu_count` | integer | `16` | Builder vCPUs, from 1 to 255. |
 | `builder_memory_mb` | integer | `32768` | Builder memory in MiB, from 256 to 2147483647. |
 | `cache_size_mb` | integer | `65536` | Capacity in MiB for new persistent BuildKit data disks. At least 1024 and at most `volume.max_size_mb`; changing it does not resize existing caches. |
+
+## Benchmark mode
+
+Set `benchmark_mode = true` under `[firecracker]` on a dedicated KVM worker for
+repeated CPU measurements. This is a server setting. It does not change the
+sandbox API or reserve hardware on the host.
+
+The worker admits one live VM per server process and rejects competing
+launches. It skips the Firecracker process pool and forces free page reporting
+off, even if `free_page_reporting = true`. Allow for higher resident memory.
+Balloon OOM deflation and guest DAMON settings are unchanged.
+
+Use fresh image launches on a drained worker with its own state directory.
+The worker rejects pause, snapshot, fork and restore before changing VM
+state. Delete disposable guests after each run. Drain the worker and restart
+with the flag off to return to normal operation.
+
+### Guest memory warm-up
+
+Use a guest with at least 1536 MiB RAM, 4 KiB pages and an executable
+`/tmp`. Before publishing the route, the worker uploads a static helper
+and writes one byte per page of a temporary 512 MiB mapping on guest CPU 0.
+The helper unmaps the buffer and reports time, peak RSS and minor faults.
+Insufficient memory, a missing helper or an invalid receipt fails startup.
+This adds cold-start time and can keep more memory resident on the host.
+
+The server image includes the helper. For a native build, place it next to
+the server binary. For example, after `make build-server` run
+
+```sh
+cc -std=c11 -O2 -static -s src/sandbox/envd/benchmark_pretouch.c -o target/debug/benchmark-pretouch
+```
+
+### NUMA affinity
+
+Restrict the server launch mask to one NUMA node. On multi-node systems,
+the dedicated launcher binds Firecracker memory to that node with
+`set_mempolicy(MPOL_BIND)`. The host must allow the syscall and the memory
+node. No other service inherits this policy. A single-node host needs no
+policy change. After warm-up, at least 98% of the counted anonymous pages
+in the VMM's `/proc/<pid>/numa_maps` must be local. Missing topology,
+a failed bind or a failed locality check prevents readiness.
+
+### Timed CPU
+
+Start the server with exactly two logical CPUs in its affinity mask.
+They must belong to different physical cores on the same NUMA node.
+The lower CPU number hosts Firecracker vCPU 0. Pin the benchmark inside the
+guest to CPU 0 as well. For example, with a host mask of `4,12`, run
+`taskset -c 0 ./benchmark` inside the guest. The host operator must keep
+CPU 4 and its SMT siblings free from unrelated work.
+
+The worker checks the timed thread at launch, readiness and normal stop.
+Discard results if the stop log reports a placement failure. These checks
+sample placement at specific times and cannot detect every interruption.
+
+### Helper CPU and admission
+
+The higher-numbered CPU runs the server, other vCPUs and VMM helpers. Have
+the host operator provide the CPU pair, then start a dedicated worker, for
+example with `AENV_FIRECRACKER_BENCHMARK_MODE=true taskset -c 4,12 ./server`.
+The launcher must be allowed to adjust the affinity of its own threads.
+A benchmark launch checks that the timed CPU was at least 98% idle over
+three seconds before boot. The check cannot exclude later contention.
+
+During boot the worker can move a KVM memory helper back to the helper CPU
+if it inherited vCPU 0's mask. Other unexpected masks fail the launch.
+After readiness, placement checks only report drift. This mode does not
+change other processes, cgroups or interrupt routing.

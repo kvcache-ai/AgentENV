@@ -332,7 +332,7 @@ impl SandboxBackend for FirecrackerSandbox {
 
     /// Pauses the VM and returns the paused state wrapped as a [`PausedSandboxState`].
     async fn pause(&mut self) -> SandboxCaptureResult<Arc<dyn PausedSandboxState>> {
-        self.ensure_dirty_baseline_reliable()?;
+        self.ensure_capture_allowed()?;
         if self.has_writable_persistent_volumes() {
             let envd = self
                 .envd_instance
@@ -583,7 +583,12 @@ impl FirecrackerSandbox {
         self.id
     }
 
-    fn ensure_dirty_baseline_reliable(&self) -> SandboxCaptureResult<()> {
+    fn ensure_capture_allowed(&self) -> SandboxCaptureResult<()> {
+        if self.fc_instance.benchmark.is_some() {
+            return Err(SandboxCaptureError::recoverable(anyhow::anyhow!(
+                "benchmark_mode does not support pause, snapshot or fork"
+            )));
+        }
         if self.pause_memory_clear_state == PauseMemoryClearState::BaselinePoisoned {
             return Err(SandboxCaptureError::terminal(anyhow::anyhow!(
                 "sandbox dirty-memory baseline is poisoned after an incomplete clear or memory commit; stop and recreate the sandbox"
@@ -845,6 +850,15 @@ impl FirecrackerSandbox {
     /// This only waits for the Firecracker API socket to be available and
     /// returns immediately after VM start command is issued.
     pub(crate) async fn start_nowait(&mut self) -> Result<()> {
+        if ConfigManager::global_config().firecracker.benchmark_mode {
+            let LaunchMode::Fresh(config) = &self.launch else {
+                bail!("benchmark_mode requires a cold boot");
+            };
+            if config.mem_size_mib < 1536 {
+                bail!("benchmark_mode needs at least 1536 MiB guest RAM");
+            }
+            self.fc_instance.benchmark = Some(super::benchmark::Slot::acquire().await?);
+        }
         self.prepare_tools_drive().await?;
         self.launch.validate()?;
         trace!("launch config validated");
@@ -934,6 +948,9 @@ impl FirecrackerSandbox {
             .await?;
         }
 
+        if let Some(slot) = &self.fc_instance.benchmark {
+            slot.prepare(self.fc_instance.pid()?, envd_instance).await?;
+        }
         Ok(())
     }
 
@@ -964,7 +981,7 @@ impl FirecrackerSandbox {
         snapshot_id: SnapshotId,
         mode: MemoryCaptureMode,
     ) -> SandboxCaptureResult<Arc<SnapshotHandle>> {
-        self.ensure_dirty_baseline_reliable()?;
+        self.ensure_capture_allowed()?;
         let directory = Arc::new(create_snapshot_dir(&snapshot_id).await?);
         if self.has_writable_persistent_volumes() {
             let envd = self
@@ -1298,7 +1315,7 @@ impl FirecrackerSandbox {
     ///
     /// Use this when you want to keep the same sandbox instance.
     pub async fn resume(&mut self) -> Result<()> {
-        self.ensure_dirty_baseline_reliable()?;
+        self.ensure_capture_allowed()?;
         if self.pause_memory_clear_state == PauseMemoryClearState::PendingClear {
             // Poison before awaiting CLEAR so cancellation mid-request cannot
             // resume a VM whose KVM dirty log may have been partially cleared.
@@ -1372,6 +1389,11 @@ impl FirecrackerSandbox {
     #[tracing::instrument(skip(self))]
     async fn stop_detaching_teardown(&mut self) -> Result<()> {
         debug!("stopping firecracker sandbox");
+        if let (Some(slot), Ok(pid)) = (&self.fc_instance.benchmark, self.fc_instance.pid()) {
+            if let Err(error) = slot.verify(pid) {
+                warn!(%pid, %error, "discard benchmark timings after failed placement check");
+            }
+        }
 
         let timeout = self.runtime_policy.socket_timeout;
         self.resources.cancel_startup_prefetch();
@@ -1651,7 +1673,12 @@ impl FirecrackerSandbox {
         }
         resources.cancel_startup_prefetch();
         let mut retained = abort_on_drop(
-            (child, resources, Arc::clone(&self.work_dir)),
+            (
+                child,
+                resources,
+                Arc::clone(&self.work_dir),
+                self.fc_instance.benchmark.take(),
+            ),
             "sandbox teardown was cancelled",
         );
         if let Some(child) = retained.0.as_mut() {
@@ -1697,6 +1724,9 @@ impl FirecrackerSandbox {
             // Restore with the node's current runtime, matching the prewarmed pool.
             // Captured guest assets remain unchanged.
             let global = ConfigManager::global_config();
+            if global.firecracker.benchmark_mode {
+                bail!("benchmark_mode requires a fresh image, not a snapshot or paused VM");
+            }
             config.common.firecracker_binary = global.resolved_firecracker_binary_path();
             config.common.clear_dirty_pages = global.memory_snapshot.clear_dirty_pages;
             config.common.clear_dirty_pages_max_overlap_ratio =
@@ -3553,6 +3583,33 @@ mod tests {
         sandbox.stop().await?;
 
         assert!(sandbox.envd_instance.is_none());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn benchmark_slot_survives_detached_teardown() -> Result<()> {
+        use super::super::benchmark::Slot;
+
+        let mut sandbox = FirecrackerSandbox::new(fresh_config(), SandboxId::new(), None)?;
+        sandbox.fc_instance.benchmark = Some(Slot::fixture()?);
+        assert!(Slot::fixture().is_err());
+        let pause = SandboxBackend::pause(&mut sandbox).await.unwrap_err();
+        assert!(!pause.is_terminal() && pause.to_string().contains("benchmark_mode"));
+        let snapshot = sandbox
+            .capture_snapshot(SnapshotId::generate(), SnapshotPlacement::Local)
+            .await
+            .unwrap_err();
+        assert!(!snapshot.is_terminal() && snapshot.to_string().contains("benchmark_mode"));
+        sandbox.stop().await?;
+
+        sandbox.fc_instance.benchmark = Some(Slot::fixture()?);
+        let child = tokio::process::Command::new("sleep").arg("60").spawn()?;
+        sandbox.fc_instance.set_paused_process_for_test(child);
+        let teardown = sandbox.spawn_teardown().unwrap();
+        // This current-thread runtime has not yet polled the reaper.
+        assert!(Slot::fixture().is_err());
+        teardown.await?;
+        drop(Slot::fixture()?);
         Ok(())
     }
 
