@@ -2523,11 +2523,10 @@ impl FirecrackerSandbox {
             self.fc_instance.set_mmds(&mmds_metadata).await?;
         }
 
-        // ── Balloon: enable free page reporting ──
-        // Paired with DAMON reclaim (kernel boot args): DAMON reclaims cold
-        // pagecache pages inside the guest, and the balloon device reports the
-        // resulting free pages to the host VMM so it can release physical memory.
-        self.fc_instance.set_balloon().await?;
+        // Guest DAMON policy is configured separately in the kernel boot args.
+        self.fc_instance
+            .set_balloon(config.free_page_reporting)
+            .await?;
 
         Ok(())
     }

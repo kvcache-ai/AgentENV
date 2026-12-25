@@ -43,11 +43,19 @@ impl Display for SnapshotId {
     }
 }
 
+impl std::str::FromStr for SnapshotId {
+    type Err = anyhow::Error;
+
+    fn from_str(value: &str) -> Result<Self> {
+        Self::parse(value)
+    }
+}
+
 impl TryFrom<&str> for SnapshotId {
     type Error = anyhow::Error;
 
     fn try_from(value: &str) -> Result<Self> {
-        Self::parse(value)
+        value.parse()
     }
 }
 
@@ -116,8 +124,10 @@ mod tests {
     #[test]
     fn snapshot_id_parse_accepts_valid_uuid_v7() {
         let id = SnapshotId::generate();
-        let parsed = SnapshotId::parse(&id.to_string()).expect("generated UUID v7 should parse");
-        assert_eq!(parsed.to_string(), id.to_string());
+        let raw = id.to_string();
+        let parsed = SnapshotId::parse(&raw).expect("generated UUID v7 should parse");
+        assert_eq!(parsed.to_string(), raw);
+        assert_eq!(SnapshotId::try_from(raw.as_str()).unwrap(), id);
     }
 
     #[test]

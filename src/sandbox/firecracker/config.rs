@@ -202,6 +202,7 @@ pub struct FirecrackerSandboxConfig {
     pub common: FirecrackerCommonConfig,
     pub kernel_image: PathBuf,
     pub boot_args: Option<String>,
+    pub free_page_reporting: bool,
     pub vcpu_count: u32,
     pub mem_size_mib: u32,
 }
@@ -231,6 +232,7 @@ impl FirecrackerSandboxConfig {
             common,
             kernel_image,
             boot_args: Some(app_config.firecracker.boot_args),
+            free_page_reporting: app_config.firecracker.free_page_reporting,
             vcpu_count: app_config.machine.vcpu_count,
             mem_size_mib: app_config.machine.mem_size_mib,
         }
@@ -251,6 +253,7 @@ impl FirecrackerSandboxConfig {
             common,
             kernel_image,
             boot_args: Some(config.firecracker.boot_args.clone()),
+            free_page_reporting: config.firecracker.free_page_reporting,
             vcpu_count: config.machine.vcpu_count,
             mem_size_mib: config.machine.mem_size_mib,
         })
@@ -535,6 +538,29 @@ mod tests {
         config.kernel.image_path = Some("vmlinux.bin".into());
         config.tools.drive_path = Some("tools.ext4".into());
         config
+    }
+
+    #[test]
+    fn free_page_reporting_defaults_on_and_follows_cold_boot_config() -> Result<()> {
+        let mut config = base_app_config();
+        assert!(config.firecracker.free_page_reporting);
+        let default = FirecrackerSandboxConfig::new(
+            "firecracker".into(),
+            "vmlinux.bin".into(),
+            "test-tools".into(),
+            "custom-image.json".into(),
+        );
+        assert!(default.free_page_reporting);
+        for enabled in [false, true] {
+            config.firecracker.free_page_reporting = enabled;
+            let cold = FirecrackerSandboxConfig::from_app_config_with_user_image(
+                &config,
+                default.common.sandbox.rootfs_image_config.clone().unwrap(),
+            )?;
+            assert_eq!(cold.free_page_reporting, enabled);
+            assert_eq!(cold.boot_args, default.boot_args);
+        }
+        Ok(())
     }
 
     #[test]
