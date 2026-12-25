@@ -75,6 +75,19 @@ type AtomicNodeRegistry struct {
 	// same text, so the intersection reads the keys of this map and its cost
 	// follows the number of distinct configurations, not the node count.
 	cpuConfigNodes map[string]map[string]int
+	// onNodeRemoved, when set, is called with each node ID whose observation
+	// was dropped by a discovery snapshot, after the registry lock is
+	// released. The service uses it to forget the node's P2P artifacts, the
+	// same cleanup the explicit UnregisterNode path performs.
+	onNodeRemoved func(nodeID string)
+}
+
+// SetNodeRemovedCallback registers the callback invoked for nodes whose
+// observation is dropped by SetWithLabels. It replaces any previous callback.
+func (r *AtomicNodeRegistry) SetNodeRemovedCallback(callback func(nodeID string)) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.onNodeRemoved = callback
 }
 
 func NewAtomicNodeRegistry(nodes []Node, observedTTL time.Duration) *AtomicNodeRegistry {
@@ -184,12 +197,12 @@ func (r *AtomicNodeRegistry) SetWithLabels(active, lingering []Node, nodeLabels 
 	}
 
 	r.mu.Lock()
-	defer r.mu.Unlock()
 	r.nodesByID = byID
 	r.labelsByID = labelsByID
 	r.sortedNodes = sorted
 	r.lingeringIDs = lIDs
 	affectedClusters := make(map[string]struct{})
+	removed := make([]string, 0)
 	for nodeID, record := range r.observed {
 		if _, ok := byID[nodeID]; ok {
 			continue
@@ -200,9 +213,17 @@ func (r *AtomicNodeRegistry) SetWithLabels(active, lingering []Node, nodeLabels 
 		r.removeCpuConfigNodeLocked(record)
 		delete(r.observed, nodeID)
 		delete(r.intersectionSent, nodeID)
+		removed = append(removed, nodeID)
 	}
 	for clusterID := range affectedClusters {
 		r.invalidateIntersectionLocked(clusterID)
+	}
+	callback := r.onNodeRemoved
+	r.mu.Unlock()
+	if callback != nil {
+		for _, nodeID := range removed {
+			callback(nodeID)
+		}
 	}
 }
 

@@ -125,7 +125,7 @@ For artifact lookup acceleration, the iroh backend also calls:
 - `ForgetP2pArtifact(cluster_id, backend, key, node_id)` after local unpublish.
 - `LookupP2pArtifact(cluster_id, backend, key, exclude_node_id)` before broad peer polling.
 
-Scheduler keeps this artifact index in memory and stores only key-to-node mappings. Lookup responses are filtered through the same ready-node and backend endpoint checks as `ListP2pPeers`. Node unregister removes all artifact mappings for that node. Scheduler does not persist artifact catalogs, inspect artifact metadata or locators, or proxy bytes.
+Scheduler keeps this artifact index in memory and stores only key-to-node mappings. Lookup responses are filtered through the same ready-node and backend endpoint checks as `ListP2pPeers`. Node removal, whether through unregister or through a discovery snapshot that drops the node, removes all artifact mappings for that node. Scheduler does not persist artifact catalogs, inspect artifact metadata or locators, or proxy bytes.
 
 ## Snapshot And Overlaybd Consumers
 
