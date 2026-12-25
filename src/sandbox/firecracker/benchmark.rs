@@ -11,6 +11,7 @@ use tracing::info;
 
 use crate::sandbox::envd::EnvdInstance;
 
+static WORKER: OnceLock<Placement> = OnceLock::new();
 static AVAILABLE: Semaphore = Semaphore::const_new(1);
 
 fn single(cpu: usize) -> Result<CpuSet> {
@@ -55,6 +56,51 @@ fn threads(pid: Pid) -> Result<Vec<Pid>> {
         .collect()
 }
 
+fn ticks(stat: &str, cpu: usize) -> Result<(u64, u64)> {
+    let name = format!("cpu{cpu}");
+    let values = stat
+        .lines()
+        .find_map(|line| {
+            let mut fields = line.split_whitespace();
+            (fields.next()? == name).then_some(fields)
+        })
+        .context("missing benchmark CPU counters")?
+        .take(8)
+        .map(str::parse::<u64>)
+        .collect::<Result<Vec<_>, _>>()?;
+    ensure!(values.len() == 8, "incomplete CPU counters");
+    Ok((values.iter().sum(), values[3]))
+}
+
+fn check_idle(before: (u64, u64), after: (u64, u64)) -> Result<()> {
+    let elapsed = after
+        .0
+        .checked_sub(before.0)
+        .context("CPU counters reset")?;
+    let idle = after
+        .1
+        .checked_sub(before.1)
+        .context("idle counters reset")?;
+    ensure!(
+        elapsed > 0 && idle <= elapsed && idle * 100 >= elapsed * 98,
+        "benchmark CPU below 98% idle or counters unavailable ({idle}/{elapsed})"
+    );
+    Ok(())
+}
+
+fn check_helpers(pid: Pid, skip: Option<Pid>, helper: usize) -> Result<()> {
+    let mask = single(helper)?;
+    for tid in threads(pid)? {
+        if Some(tid) != skip {
+            ensure!(
+                sched_getaffinity(tid)? == mask,
+                "unexpected helper affinity on thread {tid}"
+            );
+        }
+    }
+    Ok(())
+}
+
 fn vcpu_zero(pid: Pid) -> Result<Pid> {
     let mut found = None;
     for tid in threads(pid)? {
@@ -90,10 +136,11 @@ fn local_pages(maps: &str, node: usize) -> Result<(u64, u64)> {
 pub(super) struct Placement {
     node: usize,
     timed: usize,
+    helper: usize,
 }
 
 impl Placement {
-    pub fn detect() -> Result<Self> {
+    fn detect() -> Result<Self> {
         let allowed = sched_getaffinity(Pid::from_raw(0))?;
         let (timed, helper) = pair(allowed)?;
         ensure!(
@@ -105,6 +152,7 @@ impl Placement {
         Ok(Self {
             node: selected,
             timed,
+            helper,
         })
     }
 
@@ -143,6 +191,30 @@ fn node_mask(node: usize) -> (Vec<libc::c_ulong>, usize) {
     (mask, maxnode)
 }
 
+// Do this before starting any node services. Existing Tokio and allocator
+// threads must also move so that future children inherit the helper mask.
+pub(super) fn configure() -> Result<()> {
+    ensure!(
+        WORKER.get().is_none(),
+        "benchmark worker already configured"
+    );
+    let placement = Placement::detect()?;
+    let helper = single(placement.helper)?;
+    for tid in threads(Pid::this())? {
+        ensure!(
+            sched_getaffinity(tid)?.is_set(placement.helper)?,
+            "server thread excludes helper CPU"
+        );
+        sched_setaffinity(tid, &helper)?;
+    }
+    check_helpers(Pid::this(), None, placement.helper)?;
+    WORKER
+        .set(placement)
+        .map_err(|_| anyhow::anyhow!("benchmark worker already configured"))?;
+    info!(?placement, "benchmark worker configured");
+    Ok(())
+}
+
 /// Hold until the VMM exits, including detached teardown and error paths.
 pub(super) struct Slot {
     pub placement: Placement,
@@ -152,13 +224,23 @@ pub(super) struct Slot {
 }
 
 impl Slot {
-    pub fn acquire() -> Result<Self> {
-        Self::reserve(Placement::detect()?)
+    pub async fn acquire() -> Result<Self> {
+        let placement = *WORKER.get().context("benchmark worker not configured")?;
+        let slot = Self::reserve(placement)?;
+        let sample = || ticks(&fs::read_to_string("/proc/stat")?, placement.timed);
+        let before = sample()?;
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        check_idle(before, sample()?)?;
+        Ok(slot)
     }
 
     #[cfg(test)]
     pub fn fixture() -> Result<Self> {
-        Self::reserve(Placement { node: 0, timed: 0 })
+        Self::reserve(Placement {
+            node: 0,
+            timed: 0,
+            helper: 1,
+        })
     }
 
     fn reserve(placement: Placement) -> Result<Self> {
@@ -173,13 +255,51 @@ impl Slot {
         })
     }
 
-    pub fn pin(&self, pid: Pid) -> Result<()> {
+    // The KVM memory helper can inherit the vCPU mask during boot. Only
+    // correct this known thread in the current VMM before the guest is ready.
+    fn place_boot_helpers(&self, pid: Pid, vcpu: Pid) -> Result<()> {
+        let helper = single(self.placement.helper)?;
+        for tid in threads(pid)? {
+            if tid == vcpu || sched_getaffinity(tid)? == helper {
+                continue;
+            }
+            let task = format!("/proc/{pid}/task/{tid}");
+            ensure!(
+                fs::read_to_string(format!("{task}/comm"))?.trim() == "kvm-nx-lpage-re",
+                "unexpected helper affinity on thread {tid}"
+            );
+            let status = fs::read_to_string(format!("{task}/status"))?;
+            ensure!(
+                status.lines().any(|line| {
+                    line.strip_prefix("Tgid:")
+                        .and_then(|v| v.trim().parse::<i32>().ok())
+                        == Some(pid.as_raw())
+                }),
+                "KVM helper changed owner during boot"
+            );
+            sched_setaffinity(tid, &helper)?;
+        }
+        Ok(())
+    }
+
+    async fn settle_boot(&self, pid: Pid) -> Result<()> {
+        let tid = *self.timed_tid.get().context("missing timed thread")?;
+        for _ in 0..10 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            self.place_boot_helpers(pid, tid)?;
+        }
+        self.verify_cpu(pid)
+    }
+
+    pub async fn pin(&self, pid: Pid) -> Result<()> {
         let tid = vcpu_zero(pid)?;
+        self.place_boot_helpers(pid, tid)?;
+        check_helpers(pid, None, self.placement.helper)?;
         sched_setaffinity(tid, &single(self.placement.timed)?)?;
         self.timed_tid
             .set(tid)
             .map_err(|_| anyhow::anyhow!("benchmark vCPU was already pinned"))?;
-        self.verify_cpu(pid)
+        self.settle_boot(pid).await
     }
 
     fn verify_cpu(&self, pid: Pid) -> Result<()> {
@@ -189,6 +309,10 @@ impl Slot {
                 && sched_getaffinity(tid)? == single(self.placement.timed)?,
             "benchmark vCPU changed or lost affinity"
         );
+        check_helpers(pid, Some(tid), self.placement.helper)?;
+        if pid != Pid::this() {
+            check_helpers(Pid::this(), None, self.placement.helper)?;
+        }
         Ok(())
     }
 
@@ -198,9 +322,9 @@ impl Slot {
     }
 
     pub async fn prepare(&self, pid: Pid, envd: &EnvdInstance) -> Result<()> {
-        self.verify_cpu(pid)?;
         self.prepared
             .get_or_try_init(|| async {
+                self.settle_boot(pid).await?;
                 let binary = std::env::current_exe()?.with_file_name("benchmark-pretouch");
                 ensure!(
                     binary.is_file(),
@@ -211,7 +335,7 @@ impl Slot {
                         .await
                         .context("benchmark pre-touch timed out")??;
                 info!(ns, rss_kib, faults, "benchmark guest pre-touch complete");
-                Ok::<_, anyhow::Error>(())
+                self.settle_boot(pid).await
             })
             .await?;
         self.verify(pid)
@@ -251,7 +375,19 @@ mod tests {
     }
 
     #[test]
-    fn benchmark_pins_only_vcpu_zero_and_detects_drift() -> Result<()> {
+    fn benchmark_idle_uses_the_selected_cpu_and_rejects_stale_samples() -> Result<()> {
+        let before = ticks("cpu12 100 0 0 0 0 0 0 0\ncpu1 1 0 2 200 1 2 3 4 8 9", 1)?;
+        assert_eq!(before, (213, 200));
+        check_idle(before, (313, 298))?;
+        assert!(check_idle(before, (313, 297)).is_err());
+        assert!(check_idle(before, before).is_err());
+        assert!(check_idle(before, (200, 199)).is_err());
+        assert!(ticks("cpu12 1 2 3 4 5 6 7 8", 1).is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn benchmark_pins_only_vcpu_zero_and_detects_drift() -> Result<()> {
         // Run in a separate process. Never change the suite's own affinity.
         const CHILD: &str = "AENV_TEST_BENCHMARK_CHILD";
         if std::env::var_os(CHILD).is_none() {
@@ -284,10 +420,11 @@ mod tests {
         let mut mask = single(first)?;
         mask.set(other)?;
         sched_setaffinity(this, &mask)?;
-        let worker = Placement::detect()?;
+        configure()?;
+        let worker = *WORKER.get().unwrap();
         let pid = Pid::this();
         let slot = Slot::reserve(worker)?;
-        assert!(slot.pin(pid).is_err());
+        assert!(slot.pin(pid).await.is_err());
         let (ready, start) = std::sync::mpsc::channel();
         let (stop, done) = std::sync::mpsc::channel::<()>();
         let thread = std::thread::Builder::new()
@@ -297,12 +434,29 @@ mod tests {
                 let _ = done.recv();
             })?;
         start.recv_timeout(Duration::from_secs(5))?;
-        slot.pin(pid)?;
-        assert_eq!(sched_getaffinity(this)?, mask);
+        let (ready, ready_rx) = std::sync::mpsc::channel();
+        let (finish, finished) = std::sync::mpsc::channel::<()>();
+        let kvm = std::thread::Builder::new()
+            .name("kvm-nx-lpage-re".into())
+            .spawn(move || {
+                ready.send(nix::unistd::gettid()).unwrap();
+                let _ = finished.recv();
+            })?;
+        let helper = ready_rx.recv_timeout(Duration::from_secs(5))?;
+        sched_setaffinity(helper, &single(first)?)?;
+        slot.pin(pid).await?;
+        assert_eq!(sched_getaffinity(helper)?, single(other)?);
+        assert_eq!(sched_getaffinity(this)?, single(other)?);
         let tid = vcpu_zero(pid)?;
         assert_eq!(sched_getaffinity(tid)?, single(first)?);
+        sched_setaffinity(helper, &single(first)?)?;
+        assert!(slot.verify_cpu(pid).is_err());
+        assert_eq!(sched_getaffinity(helper)?, single(first)?);
+        sched_setaffinity(helper, &single(other)?)?;
         sched_setaffinity(tid, &single(other)?)?;
         assert!(slot.verify(pid).is_err());
+        drop(finish);
+        kvm.join().unwrap();
         drop(stop);
         thread.join().unwrap();
         Ok(())

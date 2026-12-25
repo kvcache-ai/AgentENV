@@ -532,7 +532,7 @@ impl FirecrackerInstance {
             .await
             .context("Failed to start microVM")?;
         if let Some(slot) = &self.benchmark {
-            slot.pin(self.pid()?)?;
+            slot.pin(self.pid()?).await?;
         }
         Ok(())
     }

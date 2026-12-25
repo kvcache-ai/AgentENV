@@ -870,3 +870,17 @@ CPU 4 and its SMT siblings free from unrelated work.
 The worker checks the timed thread at launch, readiness and normal stop.
 Discard results if the stop log reports a placement failure. These checks
 sample placement at specific times and cannot detect every interruption.
+
+### Helper CPU and admission
+
+The higher-numbered CPU runs the server, other vCPUs and VMM helpers. Have
+the host operator provide the CPU pair, then start a dedicated worker, for
+example with `AENV_FIRECRACKER_BENCHMARK_MODE=true taskset -c 4,12 ./server`.
+The launcher must be allowed to adjust the affinity of its own threads.
+A benchmark launch checks that the timed CPU was at least 98% idle over
+three seconds before boot. The check cannot exclude later contention.
+
+During boot the worker can move a KVM memory helper back to the helper CPU
+if it inherited vCPU 0's mask. Other unexpected masks fail the launch.
+After readiness, placement checks only report drift. This mode does not
+change other processes, cgroups or interrupt routing.

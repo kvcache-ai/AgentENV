@@ -857,7 +857,7 @@ impl FirecrackerSandbox {
             if config.mem_size_mib < 1536 {
                 bail!("benchmark_mode needs at least 1536 MiB guest RAM");
             }
-            self.fc_instance.benchmark = Some(super::benchmark::Slot::acquire()?);
+            self.fc_instance.benchmark = Some(super::benchmark::Slot::acquire().await?);
         }
         self.prepare_tools_drive().await?;
         self.launch.validate()?;
