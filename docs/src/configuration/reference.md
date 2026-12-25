@@ -847,3 +847,13 @@ the server binary. For example, after `make build-server` run
 ```sh
 cc -std=c11 -O2 -static -s src/sandbox/envd/benchmark_pretouch.c -o target/debug/benchmark-pretouch
 ```
+
+### NUMA affinity
+
+Restrict the server launch mask to one NUMA node. On multi-node systems,
+the dedicated launcher binds Firecracker memory to that node with
+`set_mempolicy(MPOL_BIND)`. The host must allow the syscall and the memory
+node. No other service inherits this policy. A single-node host needs no
+policy change. After warm-up, at least 98% of the counted anonymous pages
+in the VMM's `/proc/<pid>/numa_maps` must be local. Missing topology,
+a failed bind or a failed locality check prevents readiness.

@@ -178,7 +178,11 @@ impl FirecrackerInstance {
 
         cmd.stdout(stdout).stderr(stderr);
 
+        let placement = self.benchmark.as_ref().map(|slot| slot.placement);
         let child = crate::privileges::spawn_tokio_command_scoped(cmd, &[], move || {
+            if let Some(placement) = placement {
+                placement.bind_memory()?;
+            }
             if let Some(netns) = netns {
                 // SAFETY: `netns` is an open network namespace descriptor and
                 // this short-lived launcher thread has not spawned a child yet.
