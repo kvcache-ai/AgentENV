@@ -108,6 +108,9 @@ async fn run_server(cli: ServerCli) -> anyhow::Result<()> {
 
     agentenv::privileges::require_runtime_capabilities()?;
     agentenv::privileges::clear_ambient_capabilities()?;
+    if config.firecracker.benchmark_mode {
+        FirecrackerSandboxFactory::configure_benchmark_worker()?;
+    }
     overlaybd::zfile::set_qpl_job_pool_size(config.qpl.server_job_pool_size)?;
     overlaybd::zfile::set_qpl_direct_decompress(config.qpl.direct_decompress);
 
