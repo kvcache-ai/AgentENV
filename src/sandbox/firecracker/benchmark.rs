@@ -1,9 +1,10 @@
 //! Admission for a dedicated Firecracker benchmark worker.
 use std::fs;
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use anyhow::{ensure, Context, Result};
-use nix::sched::{sched_getaffinity, CpuSet};
+use nix::sched::{sched_getaffinity, sched_setaffinity, CpuSet};
 use nix::unistd::Pid;
 use tokio::sync::{OnceCell, Semaphore, SemaphorePermit};
 use tracing::info;
@@ -12,6 +13,22 @@ use crate::sandbox::envd::EnvdInstance;
 
 static AVAILABLE: Semaphore = Semaphore::const_new(1);
 
+fn single(cpu: usize) -> Result<CpuSet> {
+    let mut mask = CpuSet::new();
+    mask.set(cpu)?;
+    Ok(mask)
+}
+
+fn pair(allowed: CpuSet) -> Result<(usize, usize)> {
+    let cpus: Vec<_> = (0..CpuSet::count())
+        .filter(|&i| allowed.is_set(i).unwrap_or(false))
+        .collect();
+    let [timed, helper] = cpus.as_slice() else {
+        anyhow::bail!("benchmark_mode requires exactly two CPUs in the server launch affinity");
+    };
+    Ok((*timed, *helper))
+}
+
 fn node(cpu: usize) -> Result<usize> {
     for entry in fs::read_dir(format!("/sys/devices/system/cpu/cpu{cpu}"))? {
         if let Some(n) = entry?.file_name().to_string_lossy().strip_prefix("node") {
@@ -19,6 +36,34 @@ fn node(cpu: usize) -> Result<usize> {
         }
     }
     anyhow::bail!("no NUMA topology for CPU {cpu}")
+}
+
+fn siblings(cpu: usize) -> Result<String> {
+    Ok(fs::read_to_string(format!(
+        "/sys/devices/system/cpu/cpu{cpu}/topology/thread_siblings_list"
+    ))?
+    .trim()
+    .to_owned())
+}
+
+fn threads(pid: Pid) -> Result<Vec<Pid>> {
+    fs::read_dir(format!("/proc/{pid}/task"))?
+        .map(|entry| {
+            let tid = entry?.file_name().to_string_lossy().parse()?;
+            Ok(Pid::from_raw(tid))
+        })
+        .collect()
+}
+
+fn vcpu_zero(pid: Pid) -> Result<Pid> {
+    let mut found = None;
+    for tid in threads(pid)? {
+        if fs::read_to_string(format!("/proc/{pid}/task/{tid}/comm"))?.trim() == "fc_vcpu 0" {
+            ensure!(found.is_none(), "ambiguous Firecracker vCPU 0");
+            found = Some(tid);
+        }
+    }
+    found.context("missing Firecracker vCPU 0")
 }
 
 fn local_pages(maps: &str, node: usize) -> Result<(u64, u64)> {
@@ -44,17 +89,23 @@ fn local_pages(maps: &str, node: usize) -> Result<(u64, u64)> {
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Placement {
     node: usize,
+    timed: usize,
 }
 
 impl Placement {
     pub fn detect() -> Result<Self> {
         let allowed = sched_getaffinity(Pid::from_raw(0))?;
-        let mut cpus = (0..CpuSet::count()).filter(|&cpu| allowed.is_set(cpu).unwrap_or(false));
-        let selected = node(cpus.next().context("empty CPU affinity")?)?;
-        for cpu in cpus {
-            ensure!(node(cpu)? == selected, "benchmark CPUs span NUMA nodes");
-        }
-        Ok(Self { node: selected })
+        let (timed, helper) = pair(allowed)?;
+        ensure!(
+            siblings(timed)? != siblings(helper)?,
+            "benchmark CPUs share a physical core"
+        );
+        let selected = node(timed)?;
+        ensure!(selected == node(helper)?, "benchmark CPUs span NUMA nodes");
+        Ok(Self {
+            node: selected,
+            timed,
+        })
     }
 
     // Called on the short-lived launcher thread, never a Tokio worker.
@@ -97,6 +148,7 @@ pub(super) struct Slot {
     pub placement: Placement,
     _permit: SemaphorePermit<'static>,
     prepared: OnceCell<()>,
+    timed_tid: OnceLock<Pid>,
 }
 
 impl Slot {
@@ -106,7 +158,7 @@ impl Slot {
 
     #[cfg(test)]
     pub fn fixture() -> Result<Self> {
-        Self::reserve(Placement { node: 0 })
+        Self::reserve(Placement { node: 0, timed: 0 })
     }
 
     fn reserve(placement: Placement) -> Result<Self> {
@@ -117,10 +169,36 @@ impl Slot {
             placement,
             _permit: permit,
             prepared: OnceCell::new(),
+            timed_tid: OnceLock::new(),
         })
     }
 
+    pub fn pin(&self, pid: Pid) -> Result<()> {
+        let tid = vcpu_zero(pid)?;
+        sched_setaffinity(tid, &single(self.placement.timed)?)?;
+        self.timed_tid
+            .set(tid)
+            .map_err(|_| anyhow::anyhow!("benchmark vCPU was already pinned"))?;
+        self.verify_cpu(pid)
+    }
+
+    fn verify_cpu(&self, pid: Pid) -> Result<()> {
+        let tid = vcpu_zero(pid)?;
+        ensure!(
+            Some(&tid) == self.timed_tid.get()
+                && sched_getaffinity(tid)? == single(self.placement.timed)?,
+            "benchmark vCPU changed or lost affinity"
+        );
+        Ok(())
+    }
+
+    pub fn verify(&self, pid: Pid) -> Result<()> {
+        self.verify_cpu(pid)?;
+        self.placement.verify_memory(pid)
+    }
+
     pub async fn prepare(&self, pid: Pid, envd: &EnvdInstance) -> Result<()> {
+        self.verify_cpu(pid)?;
         self.prepared
             .get_or_try_init(|| async {
                 let binary = std::env::current_exe()?.with_file_name("benchmark-pretouch");
@@ -136,13 +214,24 @@ impl Slot {
                 Ok::<_, anyhow::Error>(())
             })
             .await?;
-        self.placement.verify_memory(pid)
+        self.verify(pid)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn benchmark_requires_an_explicit_cpu_pair() -> Result<()> {
+        let mut mask = single(9)?;
+        assert!(pair(mask).is_err());
+        mask.set(3)?;
+        assert_eq!(pair(mask)?, (3, 9));
+        mask.set(12)?;
+        assert!(pair(mask).is_err());
+        Ok(())
+    }
 
     #[test]
     fn benchmark_node_mask_handles_nonzero_words() {
@@ -158,6 +247,64 @@ mod tests {
         assert_eq!(local_pages(maps, 0)?, (98, 100));
         assert!(local_pages(maps, 1).is_err());
         assert!(local_pages("03 default file=other N0=22", 0).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn benchmark_pins_only_vcpu_zero_and_detects_drift() -> Result<()> {
+        // Run in a separate process. Never change the suite's own affinity.
+        const CHILD: &str = "AENV_TEST_BENCHMARK_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let name = std::thread::current().name().unwrap().to_owned();
+            let result = std::process::Command::new(std::env::current_exe()?)
+                .env(CHILD, "1")
+                .args(["--exact", &name, "--nocapture"])
+                .output()?;
+            ensure!(
+                result.status.success()
+                    && String::from_utf8_lossy(&result.stdout).contains("1 passed"),
+                "affinity subprocess failed: {}",
+                String::from_utf8_lossy(&result.stderr)
+            );
+            return Ok(());
+        }
+
+        let this = Pid::from_raw(0);
+        let allowed = sched_getaffinity(this)?;
+        let mut choices = (0..CpuSet::count()).filter(|&cpu| allowed.is_set(cpu).unwrap_or(false));
+        let Some(first) = choices.next() else {
+            return Ok(());
+        };
+        let Some(other) = choices.find(|&c| {
+            siblings(c).ok() != siblings(first).ok() && node(c).ok() == node(first).ok()
+        }) else {
+            eprintln!("affinity fixture needs two visible cores on one NUMA node");
+            return Ok(());
+        };
+        let mut mask = single(first)?;
+        mask.set(other)?;
+        sched_setaffinity(this, &mask)?;
+        let worker = Placement::detect()?;
+        let pid = Pid::this();
+        let slot = Slot::reserve(worker)?;
+        assert!(slot.pin(pid).is_err());
+        let (ready, start) = std::sync::mpsc::channel();
+        let (stop, done) = std::sync::mpsc::channel::<()>();
+        let thread = std::thread::Builder::new()
+            .name("fc_vcpu 0".into())
+            .spawn(move || {
+                ready.send(()).unwrap();
+                let _ = done.recv();
+            })?;
+        start.recv_timeout(Duration::from_secs(5))?;
+        slot.pin(pid)?;
+        assert_eq!(sched_getaffinity(this)?, mask);
+        let tid = vcpu_zero(pid)?;
+        assert_eq!(sched_getaffinity(tid)?, single(first)?);
+        sched_setaffinity(tid, &single(other)?)?;
+        assert!(slot.verify(pid).is_err());
+        drop(stop);
+        thread.join().unwrap();
         Ok(())
     }
 }

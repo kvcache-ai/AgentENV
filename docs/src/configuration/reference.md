@@ -857,3 +857,16 @@ node. No other service inherits this policy. A single-node host needs no
 policy change. After warm-up, at least 98% of the counted anonymous pages
 in the VMM's `/proc/<pid>/numa_maps` must be local. Missing topology,
 a failed bind or a failed locality check prevents readiness.
+
+### Timed CPU
+
+Start the server with exactly two logical CPUs in its affinity mask.
+They must belong to different physical cores on the same NUMA node.
+The lower CPU number hosts Firecracker vCPU 0. Pin the benchmark inside the
+guest to CPU 0 as well. For example, with a host mask of `4,12`, run
+`taskset -c 0 ./benchmark` inside the guest. The host operator must keep
+CPU 4 and its SMT siblings free from unrelated work.
+
+The worker checks the timed thread at launch, readiness and normal stop.
+Discard results if the stop log reports a placement failure. These checks
+sample placement at specific times and cannot detect every interruption.

@@ -1389,6 +1389,11 @@ impl FirecrackerSandbox {
     #[tracing::instrument(skip(self))]
     async fn stop_detaching_teardown(&mut self) -> Result<()> {
         debug!("stopping firecracker sandbox");
+        if let (Some(slot), Ok(pid)) = (&self.fc_instance.benchmark, self.fc_instance.pid()) {
+            if let Err(error) = slot.verify(pid) {
+                warn!(%pid, %error, "discard benchmark timings after failed placement check");
+            }
+        }
 
         let timeout = self.runtime_policy.socket_timeout;
         self.resources.cancel_startup_prefetch();

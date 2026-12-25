@@ -530,7 +530,11 @@ impl FirecrackerInstance {
         self.client
             .request_no_content(Method::PUT, "/actions", Some(&action))
             .await
-            .context("Failed to start microVM")
+            .context("Failed to start microVM")?;
+        if let Some(slot) = &self.benchmark {
+            slot.pin(self.pid()?)?;
+        }
+        Ok(())
     }
 
     /// Pauses the microVM.
