@@ -1851,21 +1851,18 @@ mod tests {
     /// Install a fake regctl that fails with `stderr` for its first `failures`
     /// calls, then prints `ok`. Returns the binary and its call counter file.
     fn flaky_regctl(dir: &Path, failures: u32, stderr: &str) -> (PathBuf, PathBuf) {
-        use std::os::unix::fs::PermissionsExt;
-        let binary = dir.join("regctl");
         let calls = dir.join("calls");
-        std::fs::write(
-            &binary,
-            format!(
-                "#!/usr/bin/env bash\n\
-                 n=$(cat '{calls}' 2>/dev/null || echo 0); echo $((n + 1)) > '{calls}'\n\
-                 if [ \"$n\" -lt {failures} ]; then echo '{stderr}' >&2; exit 1; fi\n\
-                 echo ok\n",
-                calls = calls.display(),
-            ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::write(dir.join("stderr"), stderr).unwrap();
+        let script = format!(
+            r#"#!/bin/sh
+cd "$(dirname "$0")" || exit 1
+n=$(cat calls 2>/dev/null || echo 0)
+echo $((n + 1)) > calls
+if [ "$n" -lt {failures} ]; then cat stderr >&2; exit 1; fi
+echo ok
+"#,
+        );
+        let binary = crate::image::test_support::install_fake_regctl(dir, &script);
         (binary, calls)
     }
 
