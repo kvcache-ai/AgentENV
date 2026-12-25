@@ -94,11 +94,25 @@ aenv upload --user app <sandbox-id> ./config.json config.json
 |------|-------------|
 | `--user <user>` | Resolve relative remote file paths as this user and set the uploaded file's owner |
 
+For a Windows guest, use a drive-absolute remote path with either slash
+style. Quote backslashes in a POSIX shell. For example, the following
+commands upload a file to `C:\work\config.json` and download it to the
+existing local `backup` directory.
+
+```bash
+aenv upload <sandbox-id> ./config.json 'C:\work\'
+aenv download <sandbox-id> 'C:\work\config.json' ./backup/
+```
+
+Both commands treat backslashes as separators only in paths starting with a
+drive letter, a colon and a slash or backslash. Use an absolute POSIX path
+for a Linux file whose name looks like a Windows path.
+
 For directory uploads, the remote path must be absolute and `--user` is not
-supported. If the remote destination ends in `/` or already exists as a
-directory, the local directory name is appended. Otherwise the destination is
-used as the new directory root. Hidden files and empty directories are copied;
-symbolic links and special files are rejected.
+supported. If the remote destination ends in a separator or already exists
+as a directory, the local directory name is appended. Otherwise the
+destination is used as the new directory root. Hidden files and empty
+directories are copied. Symbolic links and special files are rejected.
 
 Upload copies file contents and directory structure only. It does **not**
 preserve host ownership or group, permissions (including executable bits),

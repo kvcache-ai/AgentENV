@@ -10,6 +10,7 @@ pub mod exec;
 pub mod list;
 pub mod pause;
 pub mod pull;
+mod remote_path;
 pub mod resume;
 pub mod snapshot;
 pub mod start;

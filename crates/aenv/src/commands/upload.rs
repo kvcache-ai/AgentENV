@@ -1,3 +1,7 @@
+use super::remote_path::{
+    ends_with_separator, join_remote_component, normalize_remote_path,
+    require_absolute_remote_path, validate_remote_component,
+};
 use crate::client::{files::EnvdFilesClient, Client};
 use crate::progress::TransferProgress;
 use anyhow::{bail, Context, Result};
@@ -79,7 +83,7 @@ async fn run_async(client: Client, args: Args) -> Result<()> {
     }
     require_absolute_remote_path(&args.remote_path)?;
 
-    let entries = collect_local_directory(&args.local_path)?;
+    let entries = collect_local_directory(&args.local_path, &args.remote_path)?;
     let total_bytes = entries
         .iter()
         .filter(|entry| entry.kind == LocalEntryKind::File)
@@ -130,12 +134,12 @@ fn resolve_remote_file_path(local_path: &Path, remote_path: &str) -> Result<Stri
     if remote_path.is_empty() {
         bail!("remote upload destination cannot be empty");
     }
-    if !remote_path.ends_with('/') {
+    if !ends_with_separator(remote_path) {
         return Ok(remote_path.to_string());
     }
 
     let file_name = utf8_file_name(local_path, "local filename")?;
-    Ok(format!("{remote_path}{file_name}"))
+    join_remote_component(remote_path, file_name)
 }
 
 async fn resolve_remote_directory_root(
@@ -145,16 +149,16 @@ async fn resolve_remote_directory_root(
 ) -> Result<String> {
     let source_name = utf8_file_name(local_path, "local directory name")?;
     let normalized = normalize_remote_path(remote_path);
-    if remote_path.ends_with('/') {
-        return Ok(join_remote_component(&normalized, source_name));
+    if ends_with_separator(remote_path) {
+        return join_remote_component(normalized, source_name);
     }
 
-    match files.stat(&normalized, None).await? {
+    match files.stat(normalized, None).await? {
         Some(entry) if entry.r#type == FileType::Directory as i32 => {
-            Ok(join_remote_component(&normalized, source_name))
+            join_remote_component(normalized, source_name)
         }
         Some(_) => bail!("remote destination already exists and is not a directory: {normalized}"),
-        None => Ok(normalized),
+        None => Ok(normalized.to_owned()),
     }
 }
 
@@ -196,7 +200,7 @@ struct LocalEntry {
     size: u64,
 }
 
-fn collect_local_directory(root: &Path) -> Result<Vec<LocalEntry>> {
+fn collect_local_directory(root: &Path, remote_path: &str) -> Result<Vec<LocalEntry>> {
     let mut entries = Vec::new();
     for entry in WalkDir::new(root).follow_links(false).min_depth(1) {
         let entry = entry.with_context(|| format!("walking {}", root.display()))?;
@@ -222,7 +226,8 @@ fn collect_local_directory(root: &Path) -> Result<Vec<LocalEntry>> {
             .strip_prefix(root)
             .expect("walkdir entries are below their root")
             .to_path_buf();
-        validate_relative_path(&relative)?;
+        // Check every name before creating anything on the guest.
+        validate_remote_component(remote_path, utf8_file_name(&relative, "directory entry")?)?;
         entries.push(LocalEntry {
             path: entry.path().to_path_buf(),
             relative,
@@ -245,34 +250,8 @@ fn collect_local_directory(root: &Path) -> Result<Vec<LocalEntry>> {
     Ok(entries)
 }
 
-fn require_absolute_remote_path(path: &str) -> Result<()> {
-    if !path.starts_with('/') {
-        bail!("directory transfers require an absolute remote path: {path}");
-    }
-    if path.split('/').any(|component| component == "..") {
-        bail!("remote path must not contain '..': {path}");
-    }
-    Ok(())
-}
-
-fn normalize_remote_path(path: &str) -> String {
-    if path == "/" {
-        "/".to_string()
-    } else {
-        path.trim_end_matches('/').to_string()
-    }
-}
-
-fn join_remote_component(base: &str, component: &str) -> String {
-    if base == "/" {
-        format!("/{component}")
-    } else {
-        format!("{base}/{component}")
-    }
-}
-
 fn join_remote(base: &str, relative: &Path) -> Result<String> {
-    let mut path = normalize_remote_path(base);
+    let mut path = normalize_remote_path(base).to_owned();
     for component in relative.components() {
         let Component::Normal(component) = component else {
             bail!("invalid relative path: {}", relative.display());
@@ -280,26 +259,9 @@ fn join_remote(base: &str, relative: &Path) -> Result<String> {
         let component = component
             .to_str()
             .context("directory entries must have valid UTF-8 names")?;
-        path = join_remote_component(&path, component);
+        path = join_remote_component(&path, component)?;
     }
     Ok(path)
-}
-
-fn validate_relative_path(path: &Path) -> Result<()> {
-    if path
-        .components()
-        .all(|component| matches!(component, Component::Normal(_)))
-    {
-        for component in path.components() {
-            if let Component::Normal(component) = component {
-                component
-                    .to_str()
-                    .context("directory entries must have valid UTF-8 names")?;
-            }
-        }
-        return Ok(());
-    }
-    bail!("invalid relative path: {}", path.display())
 }
 
 fn utf8_file_name<'a>(path: &'a Path, description: &str) -> Result<&'a str> {
@@ -323,7 +285,7 @@ mod tests {
         fs::write(temp.path().join("nested/file.txt"), "content").unwrap();
         fs::write(temp.path().join(".hidden"), "hidden").unwrap();
 
-        let entries = collect_local_directory(temp.path()).unwrap();
+        let entries = collect_local_directory(temp.path(), "/workspace").unwrap();
         assert!(entries.iter().any(|entry| {
             entry.relative == Path::new("empty") && entry.kind == LocalEntryKind::Directory
         }));
@@ -344,7 +306,7 @@ mod tests {
         fs::write(temp.path().join("target"), "content").unwrap();
         symlink("target", temp.path().join("link")).unwrap();
 
-        let error = collect_local_directory(temp.path()).unwrap_err();
+        let error = collect_local_directory(temp.path(), "/workspace").unwrap_err();
         assert!(error
             .to_string()
             .contains("symbolic links are not supported"));
@@ -371,5 +333,31 @@ mod tests {
             join_remote("/workspace/project", Path::new("src/main.rs")).unwrap(),
             "/workspace/project/src/main.rs"
         );
+    }
+
+    #[test]
+    fn windows_destinations_append_local_names_using_the_drive_separator() {
+        assert_eq!(
+            resolve_remote_file_path(Path::new("file.txt"), r"C:\work\").unwrap(),
+            r"C:\work\file.txt"
+        );
+        assert_eq!(
+            join_remote(r"C:\work", Path::new("sub/file")).unwrap(),
+            r"C:\work\sub\file"
+        );
+        assert_eq!(
+            join_remote("d:/", Path::new("sub/file")).unwrap(),
+            "d:/sub/file"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn windows_upload_rejects_backslashes_in_a_local_name() {
+        assert!(resolve_remote_file_path(Path::new(r"a\b"), r"C:\work\").is_err());
+        let temp = TempDir::new().unwrap();
+        fs::write(temp.path().join(r"a\b"), "content").unwrap();
+        assert!(collect_local_directory(temp.path(), r"C:\work").is_err());
+        assert!(collect_local_directory(temp.path(), "/work").is_ok());
     }
 }
