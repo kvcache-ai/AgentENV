@@ -1,6 +1,10 @@
 package scheduler
 
-import "agentenv/services/shared/config"
+import (
+	"math/bits"
+
+	"agentenv/services/shared/config"
+)
 
 // FilterByResourceLimit removes nodes that exceed any configured resource
 // threshold. Nodes without a heartbeat snapshot are always kept (they have no
@@ -37,29 +41,17 @@ func withinLimit(n RichNode, limit *config.NodeResourceLimit) bool {
 	if limit.MaxCPUUsedPercent != nil && s.CpuPercent > *limit.MaxCPUUsedPercent {
 		return false
 	}
-	if limit.MaxCPUAllocatedPercent != nil {
-		if s.CpuCount > 0 {
-			allocatedPercent := s.AllocatedCpu * 100 / s.CpuCount
-			if allocatedPercent > *limit.MaxCPUAllocatedPercent {
-				return false
-			}
-		}
+	if limit.MaxCPUAllocatedPercent != nil &&
+		exceedsPercent(uint64(s.AllocatedCpu), uint64(s.CpuCount), *limit.MaxCPUAllocatedPercent) {
+		return false
 	}
-	if limit.MaxMemoryUsedPercent != nil {
-		if s.MemoryTotalBytes > 0 {
-			usedPercent := uint32(s.MemoryUsedBytes * 100 / s.MemoryTotalBytes)
-			if usedPercent > *limit.MaxMemoryUsedPercent {
-				return false
-			}
-		}
+	if limit.MaxMemoryUsedPercent != nil &&
+		exceedsPercent(s.MemoryUsedBytes, s.MemoryTotalBytes, *limit.MaxMemoryUsedPercent) {
+		return false
 	}
-	if limit.MaxMemoryAllocatedPercent != nil {
-		if s.MemoryTotalBytes > 0 {
-			allocatedPercent := uint32(s.AllocatedMemoryBytes * 100 / s.MemoryTotalBytes)
-			if allocatedPercent > *limit.MaxMemoryAllocatedPercent {
-				return false
-			}
-		}
+	if limit.MaxMemoryAllocatedPercent != nil &&
+		exceedsPercent(s.AllocatedMemoryBytes, s.MemoryTotalBytes, *limit.MaxMemoryAllocatedPercent) {
+		return false
 	}
 
 	// "Including paused" ceilings sum the active running set with the paused
@@ -85,4 +77,14 @@ func withinLimit(n RichNode, limit *config.NodeResourceLimit) bool {
 		}
 	}
 	return true
+}
+
+func exceedsPercent(value, capacity uint64, limit uint32) bool {
+	if capacity == 0 {
+		return false
+	}
+	// Compare value/capacity to limit/100 without rounding or overflowing.
+	valueHi, valueLo := bits.Mul64(value, 100)
+	limitHi, limitLo := bits.Mul64(capacity, uint64(limit))
+	return valueHi > limitHi || (valueHi == limitHi && valueLo > limitLo)
 }

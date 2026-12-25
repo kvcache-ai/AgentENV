@@ -209,3 +209,29 @@ func TestFilterIncludingPausedExcludesNodeWithinActiveLimits(t *testing.T) {
 		t.Fatalf("expected [ok], got %v", result)
 	}
 }
+
+func TestExceedsPercentUsesExactWideArithmetic(t *testing.T) {
+	maxUint64 := ^uint64(0)
+	for _, tc := range []struct {
+		name     string
+		value    uint64
+		capacity uint64
+		limit    uint32
+		want     bool
+	}{
+		{name: "zero capacity keeps existing skip behavior", value: maxUint64, capacity: 0, limit: 0, want: false},
+		{name: "exactly at threshold", value: 384, capacity: 256, limit: 150, want: false},
+		{name: "fraction above threshold", value: 385, capacity: 256, limit: 150, want: true},
+		{name: "fraction above integer floor", value: 1, capacity: 3, limit: 33, want: true},
+		{name: "wide products at equality", value: maxUint64, capacity: maxUint64, limit: 100, want: false},
+		{name: "wide products above threshold", value: maxUint64, capacity: maxUint64, limit: 99, want: true},
+		{name: "zero usage at zero threshold", value: 0, capacity: maxUint64, limit: 0, want: false},
+		{name: "nonzero usage at zero threshold", value: 1, capacity: maxUint64, limit: 0, want: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := exceedsPercent(tc.value, tc.capacity, tc.limit); got != tc.want {
+				t.Fatalf("exceedsPercent(%d, %d, %d) = %t, want %t", tc.value, tc.capacity, tc.limit, got, tc.want)
+			}
+		})
+	}
+}
