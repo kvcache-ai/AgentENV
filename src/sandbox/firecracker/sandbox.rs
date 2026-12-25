@@ -851,6 +851,12 @@ impl FirecrackerSandbox {
     /// returns immediately after VM start command is issued.
     pub(crate) async fn start_nowait(&mut self) -> Result<()> {
         if ConfigManager::global_config().firecracker.benchmark_mode {
+            let LaunchMode::Fresh(config) = &self.launch else {
+                bail!("benchmark_mode requires a cold boot");
+            };
+            if config.mem_size_mib < 1536 {
+                bail!("benchmark_mode needs at least 1536 MiB guest RAM");
+            }
             self.fc_instance.benchmark = Some(super::benchmark::Slot::acquire()?);
         }
         self.prepare_tools_drive().await?;
@@ -942,6 +948,9 @@ impl FirecrackerSandbox {
             .await?;
         }
 
+        if let Some(slot) = &self.fc_instance.benchmark {
+            slot.prepare(envd_instance).await?;
+        }
         Ok(())
     }
 

@@ -831,3 +831,19 @@ Use fresh image launches on a drained worker with its own state directory.
 The worker rejects pause, snapshot, fork and restore before changing VM
 state. Delete disposable guests after each run. Drain the worker and restart
 with the flag off to return to normal operation.
+
+### Guest memory warm-up
+
+Use a guest with at least 1536 MiB RAM, 4 KiB pages and an executable
+`/tmp`. Before publishing the route, the worker uploads a static helper
+and writes one byte per page of a temporary 512 MiB mapping on guest CPU 0.
+The helper unmaps the buffer and reports time, peak RSS and minor faults.
+Insufficient memory, a missing helper or an invalid receipt fails startup.
+This adds cold-start time and can keep more memory resident on the host.
+
+The server image includes the helper. For a native build, place it next to
+the server binary. For example, after `make build-server` run
+
+```sh
+cc -std=c11 -O2 -static -s src/sandbox/envd/benchmark_pretouch.c -o target/debug/benchmark-pretouch
+```
