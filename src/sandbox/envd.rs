@@ -22,6 +22,7 @@ use envd::process::ProcessClient;
 use envd::reqwest::Client;
 use futures::{FutureExt, StreamExt};
 
+mod benchmark;
 mod user;
 
 const HEALTH_PROBE_TIMEOUT: Duration = Duration::from_secs(1);
