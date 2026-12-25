@@ -64,6 +64,7 @@ pub(crate) struct FirecrackerInstance {
     socket_path: PathBuf,
     stderr_path: Option<PathBuf>,
     process: Option<Child>,
+    pub(super) benchmark: Option<super::benchmark::Slot>,
     paused: AtomicBool,
 }
 
@@ -76,6 +77,7 @@ impl FirecrackerInstance {
             socket_path,
             stderr_path: None,
             process: None,
+            benchmark: None,
             paused: AtomicBool::new(false),
         }
     }
@@ -315,6 +317,7 @@ impl FirecrackerInstance {
         if self.socket_path.exists() {
             let _ = fs::remove_file(&self.socket_path);
         }
+        self.benchmark.take();
         debug!("firecracker process stopped");
         stopping.complete();
     }
@@ -497,15 +500,19 @@ impl FirecrackerInstance {
             .context("Failed to set MMDS data")
     }
 
-    /// Configure the balloon before boot. Keep OOM deflation in both modes.
-    pub async fn set_balloon(&self, free_page_reporting: bool) -> Result<()> {
-        let balloon = Balloon {
+    fn balloon(free_page_reporting: bool, benchmark: bool) -> Balloon {
+        Balloon {
             amount_mib: 0,
             deflate_on_oom: true,
             stats_polling_interval_s: None,
             free_page_hinting: None,
-            free_page_reporting: Some(free_page_reporting),
-        };
+            free_page_reporting: Some(free_page_reporting && !benchmark),
+        }
+    }
+
+    /// Configure the balloon before boot. Keep OOM deflation in both modes.
+    pub async fn set_balloon(&self, free_page_reporting: bool) -> Result<()> {
+        let balloon = Self::balloon(free_page_reporting, self.benchmark.is_some());
         self.client
             .request_no_content(Method::PUT, "/balloon", Some(&balloon))
             .await
@@ -764,6 +771,18 @@ mod tests {
     use super::*;
     use std::process::Command as StdCommand;
     use tempfile::tempdir;
+
+    #[test]
+    fn benchmark_disables_reporting_only() {
+        for requested in [false, true] {
+            let normal = FirecrackerInstance::balloon(requested, false);
+            assert_eq!(normal.free_page_reporting, Some(requested));
+            let benchmark = FirecrackerInstance::balloon(requested, true);
+            assert_eq!(benchmark.free_page_reporting, Some(false));
+            assert!(benchmark.deflate_on_oom);
+            assert_eq!(benchmark.amount_mib, 0);
+        }
+    }
 
     #[tokio::test]
     async fn wait_for_ready_times_out_when_socket_never_appears() {
