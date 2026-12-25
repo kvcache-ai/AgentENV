@@ -949,7 +949,7 @@ impl FirecrackerSandbox {
         }
 
         if let Some(slot) = &self.fc_instance.benchmark {
-            slot.prepare(envd_instance).await?;
+            slot.prepare(self.fc_instance.pid()?, envd_instance).await?;
         }
         Ok(())
     }
@@ -3586,8 +3586,8 @@ mod tests {
         use super::super::benchmark::Slot;
 
         let mut sandbox = FirecrackerSandbox::new(fresh_config(), SandboxId::new(), None)?;
-        sandbox.fc_instance.benchmark = Some(Slot::acquire()?);
-        assert!(Slot::acquire().is_err());
+        sandbox.fc_instance.benchmark = Some(Slot::fixture()?);
+        assert!(Slot::fixture().is_err());
         let pause = SandboxBackend::pause(&mut sandbox).await.unwrap_err();
         assert!(!pause.is_terminal() && pause.to_string().contains("benchmark_mode"));
         let snapshot = sandbox
@@ -3597,14 +3597,14 @@ mod tests {
         assert!(!snapshot.is_terminal() && snapshot.to_string().contains("benchmark_mode"));
         sandbox.stop().await?;
 
-        sandbox.fc_instance.benchmark = Some(Slot::acquire()?);
+        sandbox.fc_instance.benchmark = Some(Slot::fixture()?);
         let child = tokio::process::Command::new("sleep").arg("60").spawn()?;
         sandbox.fc_instance.set_paused_process_for_test(child);
         let teardown = sandbox.spawn_teardown().unwrap();
         // This current-thread runtime has not yet polled the reaper.
-        assert!(Slot::acquire().is_err());
+        assert!(Slot::fixture().is_err());
         teardown.await?;
-        drop(Slot::acquire()?);
+        drop(Slot::fixture()?);
         Ok(())
     }
 
