@@ -37,7 +37,7 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-280b10c7.js";
+            window.path_to_searchindex_js = "searchindex-e8fe86a9.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-cef4960d.js"></script>
@@ -4862,6 +4862,7 @@ local path overrides, not the default dependency catalog.</p>
 <tr><td><code>binary_path</code></td><td>string</td><td>derived from manifest/config version</td><td>Explicit path to a local <code>firecracker</code> binary. Setup skips the Firecracker download and requires this to be a readable, non-empty, executable regular file</td></tr>
 <tr><td><code>boot_args</code></td><td>string</td><td><code>"console=ttyS0 reboot=k panic=1 pci=off init=/init …"</code></td><td>Complete kernel command line. The shipped default also includes DAMON memory-reclaim and free-page-reporting parameters; see <code>config/default.toml</code> for the full value.</td></tr>
 <tr><td><code>allowed_extra_boot_args_prefixes</code></td><td>array of strings</td><td><code>[]</code></td><td>Allowed prefixes for <code>extraBootArgs</code> on cold-start sandboxes. If empty, no request-provided extra boot args are appended</td></tr>
+<tr><td><code>free_page_reporting</code></td><td>bool</td><td><code>true</code></td><td>Allow the balloon device to report free guest pages to Firecracker at cold boot. Set <code>false</code> on a dedicated benchmark worker to test the cost of reclaiming those pages. Budget for higher resident memory. The balloon device, OOM deflation and guest DAMON settings remain in place. Restores inherit the saved device state. Rebuild templates to change it.</td></tr>
 <tr><td><code>socket_timeout_secs</code></td><td>integer</td><td><code>3</code></td><td>Max seconds to wait for the Firecracker API socket</td></tr>
 <tr><td><code>socket_poll_ms</code></td><td>integer</td><td><code>1</code></td><td>Poll interval (ms) for checking socket availability</td></tr>
 <tr><td><code>work_dir</code></td><td>string</td><td><code>"$AENV_HOME/firecracker-work"</code></td><td>Parent directory for per-sandbox Firecracker work directories. These dirs contain runtime sockets, symlinks, local logs, and writable OverlayBD upper layer data such as <code>overlaybd/upper.data</code> and <code>overlaybd/upper.index</code></td></tr>
@@ -5830,6 +5831,7 @@ Builder resources do not change the resulting template’s CPU or memory.</p>
 <tr><td><code>AENV_UBLK_DAEMON_BINARY_PATH</code></td><td><code>$AENV_HOME/ublk/uvm-ublk-daemon</code></td><td>Override path to the <code>uvm-ublk-daemon</code> binary</td></tr>
 <tr><td><code>AENV_UBLK_DAEMON_METRICS_LISTEN_ADDR</code></td><td><code>0.0.0.0:9103</code></td><td>Override ublk daemon Prometheus metrics listen address; empty string disables it</td></tr>
 <tr><td><code>AENV_FORCE_SYSCTL_TUNING</code></td><td>unset</td><td>Set to <code>1</code> to force sysctl tuning in a privileged container with writable host sysctls. Normally skipped automatically inside containers.</td></tr>
+<tr><td><code>AENV_FIRECRACKER_FREE_PAGE_REPORTING</code></td><td><code>true</code></td><td>Set <code>firecracker.free_page_reporting</code> for new cold boots on this worker.</td></tr>
 <tr><td><code>AENV_FIRECRACKER_WORK_DIR</code></td><td><code>$AENV_HOME/firecracker-work</code></td><td>Override the parent directory for per-sandbox Firecracker work directories.</td></tr>
 <tr><td><code>AENV_FIRECRACKER_SERIAL_DIR</code></td><td><code>$AENV_HOME/logs/serial</code></td><td>Override the directory for persistent Firecracker serial output. Files are grouped under <code>{serial_dir}/{sandbox_id}/</code>.</td></tr>
 <tr><td><code>AENV_PERSISTED_SANDBOX_STORE_PATH</code></td><td><code>$AENV_HOME/sandboxes</code></td><td>Override the directory where paused sandbox state is persisted across server restarts.</td></tr>
