@@ -57,6 +57,10 @@ pub(crate) struct MaterializedOverlaybdRuntime {
     pub runtime_image_config_path: PathBuf,
     pub actual_virtual_size: u64,
     pub image: ImageConfig,
+    /// Whether the writable upper was created by this materialization. An
+    /// upper carried over from an earlier run (existing source upper) may
+    /// already hold data, so its consumed budget is already in the file.
+    pub fresh_upper: bool,
 }
 
 #[derive(Clone)]
@@ -80,6 +84,12 @@ pub(crate) struct MaterializeOverlaybdRuntimeRequest<'a> {
     /// all share the single isolated resize cacheDir.
     pub(crate) resize_permit: Arc<tokio::sync::Mutex<()>>,
     pub(crate) allow_shrink: bool,
+    /// Cap on the logical bytes written into the device's writable upper.
+    /// `None` leaves the upper unbounded.
+    pub(crate) upper_write_limit: Option<u64>,
+    /// Consumed upper write budget the snapshot being resumed recorded when
+    /// it was captured. `None` leaves the accounting to the upper alone.
+    pub(crate) prior_upper_write_consumed: Option<u64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -194,6 +204,8 @@ async fn materialize_runtime_contents(
         resize_global_config,
         resize_permit,
         allow_shrink,
+        upper_write_limit: _,
+        prior_upper_write_consumed: _,
     } = request;
 
     let source_root = if source_root.as_os_str().is_empty() {
@@ -231,6 +243,10 @@ async fn materialize_runtime_contents(
             .map_err(|err| InvalidRequest(format!("{err:#}")))?;
 
     let upper_mode = resolve_upper_mode(&image, read_only, runtime_upper_mode)?;
+    // Only a freshly prepared upper is empty. `Existing` carries the source's
+    // upper files with whatever they already hold; `Absent` has no writable
+    // upper at all (read-only image).
+    let fresh_upper = matches!(upper_mode, ResolvedUpperMode::Create(_));
     if actual_virtual_size != base_virtual_size
         && !matches!(upper_mode, ResolvedUpperMode::Create(_))
     {
@@ -313,6 +329,7 @@ async fn materialize_runtime_contents(
         runtime_image_config_path,
         actual_virtual_size,
         image,
+        fresh_upper,
     })
 }
 
@@ -706,6 +723,8 @@ mod tests {
             resize_global_config: global_config,
             resize_permit: Arc::new(tokio::sync::Mutex::new(())),
             allow_shrink: false,
+            upper_write_limit: None,
+            prior_upper_write_consumed: None,
         }
     }
 

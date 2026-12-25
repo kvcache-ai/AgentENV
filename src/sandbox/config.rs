@@ -52,6 +52,19 @@ pub struct SandboxCommonConfig {
     pub rootfs_virtual_size: Option<u64>,
     #[serde(default)]
     pub rootfs_allow_shrink: bool,
+    /// Per-sandbox cap on how many MiB may be written into the rootfs upper
+    /// before writes fail with ENOSPC. `None` uses the node default
+    /// (`machine.disk.default_upper_write_mib`). The serde default keeps older
+    /// persisted paused states compatible.
+    #[serde(default)]
+    pub rootfs_upper_write_mib: Option<u64>,
+    /// Upper write budget the rootfs had consumed when this snapshot was
+    /// captured. The restack that produced the snapshot sealed the old upper
+    /// into a layer, so a resume restores this into the fresh upper it
+    /// creates instead of starting the budget over. The serde default keeps
+    /// older persisted states compatible.
+    #[serde(default)]
+    pub rootfs_upper_write_consumed: Option<u64>,
     pub extra_drives: Vec<ExtraDrive>,
     pub network_policy: Option<SandboxNetworkPolicy>,
     /// Opaque user-provided JSON passed through to the custom extension
@@ -92,6 +105,8 @@ impl SandboxCommonConfig {
             rootfs_image_config: None,
             rootfs_virtual_size: None,
             rootfs_allow_shrink: false,
+            rootfs_upper_write_mib: None,
+            rootfs_upper_write_consumed: None,
             extra_drives: Vec::new(),
             network_policy: None,
             custom_extension_params: None,
@@ -136,6 +151,14 @@ impl SandboxCommonConfig {
         if matches!(self.rootfs_virtual_size, Some(0)) {
             anyhow::bail!("rootfs virtual size must be non-zero");
         }
+        if matches!(self.rootfs_upper_write_mib, Some(0)) {
+            anyhow::bail!("rootfs upper write limit must be non-zero when set");
+        }
+        if let Some(mib) = self.rootfs_upper_write_mib {
+            if mib.checked_mul(1024 * 1024).is_none() {
+                anyhow::bail!("rootfs upper write limit is too large to convert to bytes");
+            }
+        }
         Ok(())
     }
 
@@ -177,6 +200,9 @@ impl SandboxCommonConfig {
         self.user_metadata = launch_config.user_metadata.clone();
         self.team_id = launch_config.team_id;
         self.envd_access_token = launch_config.envd_access_token.clone();
+        if launch_config.rootfs_upper_write_mib.is_some() {
+            self.rootfs_upper_write_mib = launch_config.rootfs_upper_write_mib;
+        }
     }
 
     /// Bind persisted guest state to the sandbox identity and auth it runs with.
@@ -243,6 +269,7 @@ impl SandboxCommonConfig {
             default_user: build_context.user.clone(),
             rootfs_image_config: Some(rootfs_image_config),
             rootfs_virtual_size: Some(manifest.rootfs.virtual_size),
+            rootfs_upper_write_consumed: manifest.rootfs.upper_write_consumed,
             extra_drives: manifest.extra_drives(),
             ..self
         })
@@ -280,6 +307,11 @@ impl SandboxCommonConfig {
         );
         self.envd_access_token = launch_config.envd_access_token.clone();
         self.network_policy = launch_config.network.clone();
+        // The request's value is authoritative: a limit set on this launch
+        // applies to this child, and an omitted one means the node default
+        // (per the create API contract), never the cap the source snapshot's
+        // own sandbox happened to run with.
+        self.rootfs_upper_write_mib = launch_config.rootfs_upper_write_mib;
 
         // Launch-provided custom config overrides the value persisted in the
         // source snapshot; otherwise inherit the snapshot's.
@@ -326,6 +358,7 @@ impl SandboxCommonConfig {
             .collect::<Vec<_>>();
         self.rootfs_image_config = Some(rootfs);
         self.rootfs_virtual_size = Some(manifest.rootfs.virtual_size);
+        self.rootfs_upper_write_consumed = manifest.rootfs.upper_write_consumed;
         self.extra_drives = manifest.extra_drives();
         self.extra_drives.extend(volume_drives);
     }

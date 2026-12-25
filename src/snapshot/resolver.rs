@@ -211,11 +211,13 @@ impl RepositoryRuntimeResolver {
                 image_config_path: mem_image_config_path,
                 layers: memory_layers,
                 virtual_size: committed.memory_virtual_size,
+                upper_write_consumed: None,
             },
             rootfs: SnapshotImageArtifacts {
                 image_config_path: rootfs_image_config_path,
                 layers: rootfs_layers,
                 virtual_size: committed.rootfs_virtual_size,
+                upper_write_consumed: committed.rootfs_upper_write_consumed,
             },
             attached_drives,
             volume_drive_slots: committed.volume_drive_slots,

@@ -294,6 +294,7 @@ pub(super) async fn capture_disk_snapshot(
     let result = UblkDeviceManager::global()
         .snapshot_device(&runtime.device, compact_from, kind, compute_digest)
         .await?;
+    let upper_write_consumed = result.upper_write_consumed;
     if let Some(restack) = result.restack {
         let compacted = restack.compacted_lowers.is_some();
         if let Some((range, layer)) = restack.compacted_lowers {
@@ -328,6 +329,7 @@ pub(super) async fn capture_disk_snapshot(
         image_config_path: output_dir.join("image.json"),
         layers,
         virtual_size: runtime.actual_virtual_size,
+        upper_write_consumed,
     })
 }
 

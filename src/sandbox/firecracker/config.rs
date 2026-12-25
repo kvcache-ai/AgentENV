@@ -692,6 +692,8 @@ mod tests {
                 },
                 "rootfs_virtual_size": 4096,
                 "rootfs_allow_shrink": false,
+                "rootfs_upper_write_mib": null,
+                "rootfs_upper_write_consumed": null,
                 "extra_drives": [],
                 "physical_extra_drive_count": 0,
                 "volume_drive_slots": 1,
@@ -848,6 +850,35 @@ mod tests {
 
         fs::write(&rootfs_path, b"rootfs")?;
         snapshot.validate_persisted()?;
+        Ok(())
+    }
+
+    #[test]
+    fn snapshot_config_round_trips_rootfs_upper_write_consumed() -> Result<()> {
+        let temp = tempdir()?;
+        let mut common = FirecrackerSandboxConfig::new(
+            "firecracker".into(),
+            "vmlinux".into(),
+            "0.1.0".to_string(),
+            temp.path().join("rootfs.ext4"),
+        )
+        .common;
+        common.sandbox.rootfs_upper_write_mib = Some(20);
+        common.sandbox.rootfs_upper_write_consumed = Some(8192);
+
+        // The consumed budget is persisted with the snapshot config.
+        let json = serde_json::to_value(&common)?;
+        assert_eq!(json["rootfs_upper_write_consumed"], json!(8192));
+
+        // Older persisted snapshots carry no consumed record.
+        let mut legacy = json;
+        legacy
+            .as_object_mut()
+            .expect("common config is an object")
+            .remove("rootfs_upper_write_consumed");
+        let decoded: FirecrackerCommonConfig = serde_json::from_value(legacy)?;
+        assert_eq!(decoded.sandbox.rootfs_upper_write_consumed, None);
+        assert_eq!(decoded.sandbox.rootfs_upper_write_mib, Some(20));
         Ok(())
     }
 
