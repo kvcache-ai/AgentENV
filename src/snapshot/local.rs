@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use anyhow::{ensure, Context, Result};
+use anyhow::{bail, ensure, Context, Result};
 use tempfile::TempDir;
 
 use super::{SnapshotId, SnapshotRuntimeManifest};
@@ -128,6 +128,34 @@ fn snapshot_disk_usage(root: &Path) -> std::io::Result<u64> {
 
 pub(crate) fn finish_snapshot(manifest: &mut SnapshotRuntimeManifest, root: &Path) -> Result<()> {
     manifest.validate_attached_drives()?;
+    match (manifest.backend.as_str(), manifest.stratovirt.as_ref()) {
+        ("stratovirt", Some(sv)) => {
+            ensure!(
+                sv.profile.migration.format_version == 2,
+                "unsupported StratoVirt snapshot format {}",
+                sv.profile.migration.format_version
+            );
+            ensure!(
+                sv.profile.memory_layout == "external",
+                "StratoVirt native RAM snapshots are not supported"
+            );
+            ensure!(
+                sv.profile.external_memory_bytes > 0,
+                "StratoVirt external memory is missing"
+            );
+            ensure!(
+                sv.memory_file.is_file(),
+                "StratoVirt memory artifact is missing"
+            );
+            ensure!(
+                !manifest.memory.layers.layers.is_empty(),
+                "StratoVirt external RAM layers are missing"
+            );
+        }
+        ("stratovirt", None) => bail!("StratoVirt snapshot is missing its profile"),
+        (_, Some(_)) => bail!("non-StratoVirt snapshot carries a StratoVirt profile"),
+        _ => {}
+    }
     ensure!(
         manifest.vm_state_path.is_file(),
         "snapshot VM state is missing"

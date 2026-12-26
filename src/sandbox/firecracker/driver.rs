@@ -1503,6 +1503,7 @@ impl VmmDriver for FirecrackerDriver {
         Ok(MachineSnapshot {
             vm_state_path,
             memory,
+            stratovirt: None,
             commit: FirecrackerSnapshotCommit {
                 dirty,
                 clear_after,

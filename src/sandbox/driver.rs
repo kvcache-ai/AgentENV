@@ -114,6 +114,7 @@ pub struct ManifestIdentity {
 pub struct MachineSnapshot<C> {
     pub vm_state_path: PathBuf,
     pub memory: SnapshotImageArtifacts,
+    pub stratovirt: Option<crate::snapshot::StratoVirtRuntimeArtifacts>,
     pub commit: C,
 }
 
@@ -180,6 +181,22 @@ pub trait VmmDriver: Send + Sync + 'static {
     ) -> Result<crate::sandbox::extra_drive::ExtraDrivePrepareMode>;
 
     fn memory_plan(&self) -> Option<MemoryPlan>;
+
+    /// Memory plan to reconstruct the parent from a retained capture after a
+    /// successful snapshot or fork export. `None` keeps the live machine.
+    fn resume_memory_plan(&self) -> Option<MemoryPlan> {
+        None
+    }
+
+    /// Publish the newly acquired memory backing path used by parent
+    /// reconstruction.
+    fn update_memory_backing_path(&mut self, _path: Option<PathBuf>) {}
+
+    /// True once after a successful process reconstruction, so the engine can
+    /// verify guest readiness under the original identity.
+    fn take_resumed_reconstruction(&mut self) -> bool {
+        false
+    }
 
     fn manifest_identity(&self) -> ManifestIdentity;
 

@@ -24,10 +24,11 @@ mod process_vm_reader;
 pub(crate) mod resources;
 pub use factory::NodeSandboxFactory;
 pub(crate) use factory::{
-    build_template_fresh_sandbox, build_template_snapshot_sandbox, TemplateFreshSandbox,
-    TemplateSnapshotSandbox,
+    build_template_fresh_sandbox, build_template_fresh_stratovirt, build_template_snapshot_sandbox,
+    build_template_snapshot_stratovirt, TemplateFreshSandbox, TemplateSnapshotSandbox,
 };
 mod runtime_versions;
+pub mod stratovirt;
 mod tools_image;
 mod ublk;
 
@@ -40,7 +41,7 @@ pub(crate) use custom_extension::{
 pub use crate::types::RuntimeArtifactSet;
 use crate::types::{ImageConfigs, SandboxId};
 
-pub use crate::snapshot::{SnapshotRuntimeManifest, FIRECRACKER_BACKEND};
+pub use crate::snapshot::{SnapshotRuntimeManifest, FIRECRACKER_BACKEND, STRATOVIRT_BACKEND};
 pub use crate::types::{
     normalize_mount_path, normalize_mount_path_for_drive, validate_drive_id, validate_mount_path,
     validate_sub_path, ExtraDrive, ExtraDriveKind,

@@ -52,9 +52,9 @@ a sandbox or depending on a driver implementation.
 ## Following a launch
 
 **Service requests** enter through `NodeSandboxFactory`. The factory
-returns an unstarted `Box<dyn SandboxBackend>`. For a reusable snapshot
+returns an unstarted `Box<dyn SandboxBackend>`. For a Firecracker snapshot
 it checks the recorded backend before delegating to the Firecracker
-factory. For private resume it delegates decoding of the existing
+factory. For a private Firecracker resume it delegates decoding of the existing
 Firecracker payload. The orchestrator supplies the persistent storage
 directory, sandbox ID and current guest access token when required.
 
@@ -151,7 +151,7 @@ snapshot alive through process exit. `stop` waits for that task.
 
 ## Compatibility and tests
 
-Firecracker remains the only production VMM. This refactor introduces
+Firecracker remains the default VMM. This refactor introduces
 no backend selector, HTTP API change, scheduler protocol change or
 storage migration. Existing private pause records, snapshot keys and
 Firecracker configuration names remain valid. The driver contract still

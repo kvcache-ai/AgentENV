@@ -153,15 +153,6 @@ impl Sandbox<FirecrackerDriver> {
         Ok(snapshot_config)
     }
 
-    /// The dedicated pack-recording memory device's id, when this sandbox was
-    /// started with `pack_recording = true`.
-    pub(crate) fn dedicated_mem_device_id(&self) -> Option<u32> {
-        self.resources
-            .mem_dedicated_device
-            .as_ref()
-            .map(|device| device.dev_id())
-    }
-
     /// Capture a reusable snapshot and leave the VM paused.
     /// The returned config keeps its managed files alive until its last clone is dropped.
     /// Recoverable failures leave the source VM running.

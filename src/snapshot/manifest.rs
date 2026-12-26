@@ -3,13 +3,13 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Result};
 
-pub use agentenv_domain::FIRECRACKER_BACKEND;
+pub use agentenv_domain::{FIRECRACKER_BACKEND, STRATOVIRT_BACKEND};
 
 use crate::layer::LayerChain;
 use crate::types::{ExtraDrive, ExtraDriveKind};
 
 /// Names a restore knows how to reach a VMM by.
-const KNOWN_BACKENDS: &[&str] = &[FIRECRACKER_BACKEND];
+const KNOWN_BACKENDS: &[&str] = &[FIRECRACKER_BACKEND, STRATOVIRT_BACKEND];
 
 /// Node-local runtime artifact layout for a captured or resolved sandbox snapshot.
 ///
@@ -20,9 +20,16 @@ const KNOWN_BACKENDS: &[&str] = &[FIRECRACKER_BACKEND];
 ///
 /// All paths in the manifest should be absolute.
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StratoVirtRuntimeArtifacts {
+    pub profile: agentenv_domain::StratoVirtLinuxSnapshot,
+    pub memory_file: PathBuf,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SnapshotRuntimeManifest {
     /// The VMM which took the capture.
     pub backend: String,
+    pub stratovirt: Option<StratoVirtRuntimeArtifacts>,
     pub vm_state_path: PathBuf,
     pub memory: SnapshotImageArtifacts,
     pub rootfs: SnapshotImageArtifacts,
@@ -95,6 +102,7 @@ impl SnapshotRuntimeManifest {
         }
         Self {
             backend: backend.to_string(),
+            stratovirt: None,
             vm_state_path: vm_state_path.into(),
             memory: SnapshotImageArtifacts {
                 image_config_path: mem_image_config_path.into(),
@@ -242,6 +250,7 @@ mod tests {
 
         let manifest = SnapshotRuntimeManifest {
             backend: FIRECRACKER_BACKEND.to_string(),
+            stratovirt: None,
             vm_state_path: PathBuf::from("vm_state.bin"),
             memory: SnapshotImageArtifacts {
                 layers: Default::default(),

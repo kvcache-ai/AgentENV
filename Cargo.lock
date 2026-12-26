@@ -146,6 +146,7 @@ dependencies = [
  "iroh-blobs",
  "libc",
  "linux-cap",
+ "linux-raw-sys 0.12.1",
  "metrics",
  "metrics-exporter-prometheus",
  "netlink-packet-route 0.28.0",

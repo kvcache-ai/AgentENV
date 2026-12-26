@@ -9,8 +9,9 @@ use super::guest;
 use super::logs::BuildLogger;
 use crate::cfg::ConfigManager;
 use crate::sandbox::{
-    build_template_fresh_sandbox, build_template_snapshot_sandbox, SandboxBackend, SandboxExecutor,
-    TemplateFreshSandbox, TemplateSnapshotSandbox,
+    build_template_fresh_sandbox, build_template_fresh_stratovirt, build_template_snapshot_sandbox,
+    build_template_snapshot_stratovirt, SandboxBackend, SandboxExecutor, TemplateFreshSandbox,
+    TemplateSnapshotSandbox, STRATOVIRT_BACKEND,
 };
 use crate::snapshot::{
     CommandContext, SnapshotAlias, SnapshotHandle, SnapshotId, SnapshotPlacement, SnapshotRecord,
@@ -101,13 +102,23 @@ fn build_from_rootfs(
         resources: plan.resources,
         cpu_config_json: plan.cpu_config_json.clone(),
     };
-    run_in_sandbox(
-        plan,
-        sandbox_id,
-        image_configs.clone(),
-        tools_drive_version,
-        move || build_template_fresh_sandbox(input),
-    )
+    if global.default_vmm() == STRATOVIRT_BACKEND {
+        run_in_sandbox(
+            plan,
+            sandbox_id,
+            image_configs.clone(),
+            tools_drive_version,
+            move || build_template_fresh_stratovirt(input),
+        )
+    } else {
+        run_in_sandbox(
+            plan,
+            sandbox_id,
+            image_configs.clone(),
+            tools_drive_version,
+            move || build_template_fresh_sandbox(input),
+        )
+    }
 }
 
 #[tracing::instrument(skip(plan, base_snapshot), fields(base_snapshot_id = %base_snapshot.id))]
@@ -117,6 +128,7 @@ fn build_from_snapshot(
     base_snapshot: &SnapshotRecord<Arc<SnapshotHandle>>,
 ) -> Result<BuildOutput> {
     let base_snapshot = base_snapshot.clone();
+    let is_stratovirt = base_snapshot.manifest.runtime_manifest().backend == STRATOVIRT_BACKEND;
     let sandbox_id = SandboxId::new();
     let image_configs = base_snapshot.config.image_configs.clone();
     let tools_drive_version = base_snapshot
@@ -131,13 +143,23 @@ fn build_from_snapshot(
         base_snapshot,
         image_configs: image_configs.clone(),
     };
-    run_in_sandbox(
-        plan,
-        sandbox_id,
-        image_configs,
-        tools_drive_version,
-        move || build_template_snapshot_sandbox(input),
-    )
+    if is_stratovirt {
+        run_in_sandbox(
+            plan,
+            sandbox_id,
+            image_configs,
+            tools_drive_version,
+            move || build_template_snapshot_stratovirt(input),
+        )
+    } else {
+        run_in_sandbox(
+            plan,
+            sandbox_id,
+            image_configs,
+            tools_drive_version,
+            move || build_template_snapshot_sandbox(input),
+        )
+    }
 }
 
 fn run_in_sandbox<F, S>(

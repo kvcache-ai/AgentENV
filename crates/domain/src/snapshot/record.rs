@@ -154,6 +154,74 @@ impl SnapshotSource {
 
 /// Default VMM backend name for snapshots.
 pub const FIRECRACKER_BACKEND: &str = "firecracker";
+/// StratoVirt backend discriminator.
+pub const STRATOVIRT_BACKEND: &str = "stratovirt";
+
+/// Migration compatibility facts for a StratoVirt capture (format version 2).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StratoVirtMigrationProfile {
+    pub format_version: u32,
+    pub vmm_digest: String,
+    pub cpu_profile: String,
+    pub arch: String,
+    pub machine: String,
+    pub virtualization_mode: String,
+}
+
+/// Size and SHA-256 digest of one fixed StratoVirt artifact.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StratoVirtFileDigest {
+    pub size: u64,
+    pub sha256: String,
+}
+
+/// Ordered guest block device in a StratoVirt capture profile.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "role", rename_all = "snake_case")]
+pub enum StratoVirtDevice {
+    Tools {
+        read_only: bool,
+    },
+    Rootfs {
+        read_only: bool,
+    },
+    Attached {
+        drive_id: String,
+        mount_path: String,
+        read_only: bool,
+    },
+    Volume {
+        mount_path: String,
+        read_only: bool,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StratoVirtNetwork {
+    pub id: String,
+    pub mac: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StratoVirtBalloon {
+    pub free_page_reporting: bool,
+    pub deflate_on_oom: bool,
+}
+
+/// Version-2 StratoVirt Linux snapshot profile.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StratoVirtLinuxSnapshot {
+    pub migration: StratoVirtMigrationProfile,
+    pub kernel_digest: String,
+    pub control_plane_port: u16,
+    pub memory_layout: String,
+    pub external_memory_bytes: u64,
+    pub state: StratoVirtFileDigest,
+    pub memory: StratoVirtFileDigest,
+    pub devices: Vec<StratoVirtDevice>,
+    pub network: StratoVirtNetwork,
+    pub balloon: StratoVirtBalloon,
+}
 
 fn default_backend() -> String {
     FIRECRACKER_BACKEND.to_string()
@@ -164,6 +232,8 @@ fn default_backend() -> String {
 pub struct SnapshotManifest {
     #[serde(default = "default_backend")]
     pub backend: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stratovirt: Option<StratoVirtLinuxSnapshot>,
     #[serde(default)]
     pub memory_virtual_size: u64,
     #[serde(default)]
@@ -185,6 +255,7 @@ impl Default for SnapshotManifest {
     fn default() -> Self {
         Self {
             backend: default_backend(),
+            stratovirt: None,
             memory_virtual_size: 0,
             rootfs_virtual_size: 0,
             volume_drive_slots: 0,

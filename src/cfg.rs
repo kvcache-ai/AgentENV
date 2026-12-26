@@ -101,6 +101,8 @@ pub struct AppConfig {
     #[config(nested)]
     pub firecracker: FirecrackerConfig,
     #[config(nested)]
+    pub stratovirt: StratoVirtConfig,
+    #[config(nested)]
     pub kernel: KernelConfig,
     #[config(nested)]
     pub tools: ToolsConfig,
@@ -163,6 +165,21 @@ pub struct PosixFsBackendConfig {
         parse_env = parse_required_path
     )]
     pub snapshot_store: PathBuf,
+}
+
+#[derive(Debug, Clone, Config)]
+pub struct StratoVirtConfig {
+    /// Path to the StratoVirt executable. Required when `stratovirt` is enabled.
+    pub binary: Option<PathBuf>,
+    /// Optional override for per-sandbox StratoVirt work directories.
+    #[config(env = "AENV_STRATOVIRT_WORK_DIR", parse_env = parse_required_path)]
+    pub work_dir: Option<PathBuf>,
+}
+
+impl StratoVirtConfig {
+    pub fn binary_path(&self) -> Option<&Path> {
+        self.binary.as_deref()
+    }
 }
 
 #[derive(Debug, Clone, Config)]
@@ -315,6 +332,12 @@ pub struct SandboxConfig {
         parse_env = parse_trimmed_string
     )]
     pub access_token_hash_seed: Option<String>,
+    /// VMM used for new cold starts and image-based template builds.
+    #[config(default = "firecracker")]
+    pub default_vmm: String,
+    /// VMM drivers available on this node for fresh starts and restores.
+    #[config(default = ["firecracker"])]
+    pub enabled_vmms: Vec<String>,
 }
 
 impl std::fmt::Debug for SandboxConfig {
@@ -961,6 +984,28 @@ impl AppConfig {
             .unwrap_or(&self.manifest_kernel().version)
     }
 
+    pub fn default_vmm(&self) -> &str {
+        &self.sandbox.default_vmm
+    }
+
+    pub fn vmm_enabled(&self, vmm: &str) -> bool {
+        self.sandbox
+            .enabled_vmms
+            .iter()
+            .any(|enabled| enabled == vmm)
+    }
+
+    pub fn stratovirt_binary_path(&self) -> Option<&Path> {
+        self.stratovirt.binary.as_deref()
+    }
+
+    pub fn stratovirt_work_dir(&self) -> PathBuf {
+        self.stratovirt
+            .work_dir
+            .clone()
+            .unwrap_or_else(|| self.home_path.join("stratovirt-work"))
+    }
+
     pub fn resolved_firecracker_binary_path(&self) -> PathBuf {
         self.firecracker.binary_path.clone().unwrap_or_else(|| {
             self.deps_path
@@ -1215,6 +1260,15 @@ impl AppConfig {
         if let Some(binary_path) = self.firecracker.binary_path.as_mut() {
             *binary_path = resolve_path(&home_path, config_dir, binary_path);
         }
+        if let Some(binary_path) = self.stratovirt.binary.as_mut() {
+            *binary_path = resolve_path(&home_path, config_dir, binary_path);
+        }
+        resolve_optional_config_path_or(
+            &mut self.stratovirt.work_dir,
+            &home_path,
+            config_dir,
+            "stratovirt-work",
+        );
 
         if let Some(image_path) = self.kernel.image_path.as_mut() {
             *image_path = resolve_path(&home_path, config_dir, image_path);
@@ -1226,6 +1280,34 @@ impl AppConfig {
     }
 
     fn validate(&self) -> Result<()> {
+        for vmm in &self.sandbox.enabled_vmms {
+            if !matches!(vmm.as_str(), "firecracker" | "stratovirt") {
+                bail!("unknown VMM '{}' in sandbox.enabled_vmms", vmm);
+            }
+        }
+        if self.sandbox.enabled_vmms.is_empty() {
+            bail!("sandbox.enabled_vmms must not be empty");
+        }
+        if !self
+            .sandbox
+            .enabled_vmms
+            .iter()
+            .any(|vmm| vmm == &self.sandbox.default_vmm)
+        {
+            bail!(
+                "sandbox.default_vmm '{}' is not in sandbox.enabled_vmms",
+                self.sandbox.default_vmm
+            );
+        }
+        if self
+            .sandbox
+            .enabled_vmms
+            .iter()
+            .any(|vmm| vmm == "stratovirt")
+            && self.stratovirt.binary.is_none()
+        {
+            bail!("stratovirt is enabled but stratovirt.binary is not configured");
+        }
         self.database.validate()?;
         self.snapshot.gc.validate()?;
         self.validate_pool_config()?;
@@ -2190,6 +2272,8 @@ mod tests {
     fn sandbox_access_token_seed_is_redacted() {
         let config = SandboxConfig {
             access_token_hash_seed: Some("cluster-secret".to_string()),
+            default_vmm: "firecracker".to_string(),
+            enabled_vmms: vec!["firecracker".to_string()],
         };
         assert!(!format!("{config:?}").contains("cluster-secret"));
 

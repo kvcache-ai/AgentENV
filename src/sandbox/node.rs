@@ -37,11 +37,17 @@ pub fn cpu_template_helper(config: &AppConfig) -> Option<PathBuf> {
 
 /// Prime warm VMM processes before serving requests.
 pub async fn prime_pools(timeout: Duration) -> Result<()> {
+    if !ConfigManager::global_config().vmm_enabled(crate::sandbox::FIRECRACKER_BACKEND) {
+        return Ok(());
+    }
     FirecrackerPool::prime(timeout).await
 }
 
 /// Shut down node-owned warm VMM pools.
 pub async fn shutdown_pools() -> Result<()> {
+    if !ConfigManager::global_config().vmm_enabled(crate::sandbox::FIRECRACKER_BACKEND) {
+        return Ok(());
+    }
     if let Some(pool) = FirecrackerPool::global() {
         info!(target: "agentenv", "shutting down firecracker pool");
         pool.shutdown().await?;
@@ -52,9 +58,14 @@ pub async fn shutdown_pools() -> Result<()> {
 /// Runtime versions recorded for newly started sandboxes on this node.
 pub fn configured_runtime_versions() -> SnapshotRuntimeVersions {
     let config = ConfigManager::global_config();
+    let firecracker_version = if config.default_vmm() == crate::sandbox::STRATOVIRT_BACKEND {
+        String::new()
+    } else {
+        config.resolved_firecracker_version().to_string()
+    };
     SnapshotRuntimeVersions::new(
         config.resolved_kernel_version().to_string(),
-        config.resolved_firecracker_version().to_string(),
+        firecracker_version,
         config.envd.version.clone(),
         config.resolved_tools_version().to_string(),
     )
@@ -65,6 +76,13 @@ pub async fn probe_build_runtime_versions(
     sandbox: &impl SandboxExecutor,
     tools_drive_version: String,
 ) -> Result<SnapshotRuntimeVersions> {
+    if ConfigManager::global_config().default_vmm() == crate::sandbox::STRATOVIRT_BACKEND {
+        return super::runtime_versions::probe_runtime_versions_without_vmm(
+            sandbox,
+            tools_drive_version,
+        )
+        .await;
+    }
     super::runtime_versions::probe_runtime_versions(
         sandbox,
         firecracker_binary_path(),
@@ -75,7 +93,12 @@ pub async fn probe_build_runtime_versions(
 
 /// Number of launch-time drives a resolved snapshot can still accept.
 pub fn snapshot_free_drive_slots(snapshot: &SnapshotRecord<Arc<SnapshotHandle>>) -> usize {
-    snapshot_free_slots(snapshot.manifest.runtime_manifest())
+    let manifest = snapshot.manifest.runtime_manifest();
+    if manifest.backend == crate::sandbox::STRATOVIRT_BACKEND {
+        0
+    } else {
+        snapshot_free_slots(manifest)
+    }
 }
 
 /// Directory validation helper shared by startup recovery.

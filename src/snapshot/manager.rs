@@ -447,6 +447,13 @@ impl SnapshotManager {
             SnapshotFile::VmState.name(),
             manifest.vm_state_path.clone(),
         )];
+        if let Some(sv) = &manifest.stratovirt {
+            artifacts.push(SnapshotP2pArtifact::fixed(
+                snapshot_id,
+                SnapshotFile::StratoVirtMemory.name(),
+                sv.memory_file.clone(),
+            ));
+        }
 
         // Uploaded descriptors describe the committed bytes, including compressed
         // and dense-exported layers. Keep their files alive until P2P copies finish.

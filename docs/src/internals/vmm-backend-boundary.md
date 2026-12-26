@@ -28,7 +28,8 @@ would have needed to reproduce that coordination in both launch paths.
 
 Follow the teal arrows from the orchestrator or template runner. Both
 paths reach `Sandbox<D>`. Each sandbox owns one driver, `D`, chosen at
-construction. **Firecracker is the only production driver.** The dashed
+construction. This diagram shows the Firecracker path. The
+[StratoVirt driver](vmm-stratovirt-adapter.md) uses the same interface. The dashed
 branch shows where tests substitute `FakeDriver` and exercise the same
 lifecycle without launching a VM.
 
@@ -53,7 +54,7 @@ convention shared with guest code. Some interactions span several arrows.
 
 | ID | Interaction | What crosses the boundary |
 | --- | --- | --- |
-| IF-1 | Sandbox construction | The orchestrator calls `SandboxBackendFactory`. `NodeSandboxFactory` delegates to the Firecracker factory and rejects foreign snapshot backends. |
+| IF-1 | Sandbox construction | The orchestrator calls `SandboxBackendFactory`. `NodeSandboxFactory` selects the default driver for fresh launches and the recorded driver for restores. |
 | IF-2 | Sandbox lifecycle | The orchestrator and template runner still call `SandboxBackend`. The generic engine now implements start, readiness, pause, snapshot, fork and stop. |
 | IF-3 | Private pause | The file persister stores the opaque state returned by `PausedSandboxState::encode`. Firecracker still encodes a `FirecrackerSnapshotConfig`, with no new envelope. |
 | IF-4 | Reusable snapshots | The engine returns a `SnapshotHandle`. The API or template builder passes it to the snapshot manager for publication. The resolver supplies the files for a later launch. |

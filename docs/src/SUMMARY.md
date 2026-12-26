@@ -21,6 +21,7 @@
 - [Kubernetes (Multi-Node)](./deployment/kubernetes.md)
 - [Snapshot Metadata & Multi-Node Storage](./deployment/snapshot-metadata.md)
 - [Manual Compile (Single Node)](./deployment/manual-compile.md)
+- [Linux Sandboxes with StratoVirt](./deployment/stratovirt-linux.md)
 - [PVM Deployment (When KVM Is Unavailable)](./deployment/pvm.md)
 - [Intel IAA Compression (QPL)](./deployment/qpl.md)
 
@@ -86,6 +87,7 @@
 - [System Architecture](./internals/architecture.md)
 - [The Sandbox and the VMM Boundary](./internals/vmm-backend-boundary.md)
 - [Separating the Sandbox Lifecycle from Firecracker](./internals/vmm-firecracker-refactor.md)
+- [StratoVirt Driver for Linux](./internals/vmm-stratovirt-adapter.md)
 - [Read-only QCOW2 Layers](./internals/qcow2-layers.md)
 - [Sandbox Network Architecture](./internals/networking.md)
 - [Sandbox Internals and Testing](./internals/sandbox-testing.md)

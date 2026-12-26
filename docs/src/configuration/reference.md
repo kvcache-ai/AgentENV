@@ -50,6 +50,15 @@ Firecracker VM binary and boot configuration.
 | `serial_dir` | string | `"$AENV_HOME/logs/serial"` | Directory for persistent Firecracker logs when enabled (per-sandbox subdirectories). Setting this path alone does not enable logging |
 | `log_level` | string | unset (disabled) | Optional Firecracker log level (`Error`, `Warning`, `Info`, `Debug`, `Trace`, case-insensitive). A non-empty value enables `firecracker.log` and stdout/stderr capture in each sandbox's log directory. Empty/unset discards stdout/stderr and creates no log files or per-sandbox log directories. Explicit Rust stdout/stderr destinations still enable the requested stream |
 
+## `[stratovirt]`
+
+StratoVirt VMM integration. Required only when `stratovirt` is selected in `sandbox.enabled_vmms`.
+
+| Key | Type | Default | Description |
+|-----|------|---------|-------------|
+| `binary` | string | unset | Path to the StratoVirt executable. Required when `stratovirt` is enabled. |
+| `work_dir` | string | `"$AENV_HOME/stratovirt-work"` | Parent directory for per-sandbox StratoVirt work directories and monitor sockets. Override with `AENV_STRATOVIRT_WORK_DIR`. |
+
 ## `[kernel]`
 
 Linux kernel image for microVMs.
@@ -315,6 +324,8 @@ Sandbox control communication settings.
 | Key | Type | Default | Description |
 |-----|------|---------|-------------|
 | `access_token_hash_seed` | string | auto-generated | Optional override for the secret used to derive sandbox envd and traffic access tokens. When unset, normal server startup creates and reuses `$AENV_HOME/secrets/sandbox-access-token-hash-seed`. Configure an explicit shared value for clustered deployments. |
+| `default_vmm` | string | `"firecracker"` | VMM used for new cold starts and image-based template builds: `firecracker` or `stratovirt`. Must be listed in `enabled_vmms`. |
+| `enabled_vmms` | array of strings | `["firecracker"]` | VMM drivers enabled on this node for fresh starts and restores: `firecracker` and/or `stratovirt`. Must not be empty. |
 
 The managed seed is node-local persistent state and must be included in backups of `$AENV_HOME`. AgentENV refuses to generate a replacement when persisted secure or private-ingress sandboxes exist. An explicit environment or TOML value takes precedence over the managed file; changing that effective value invalidates existing sandbox access tokens.
 

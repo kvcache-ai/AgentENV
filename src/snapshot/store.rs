@@ -515,6 +515,19 @@ where
                 BlobBody::File(&manifest.vm_state_path),
             )
             .await?;
+        if let Some(sv) = &manifest.stratovirt {
+            if manifest.backend != crate::snapshot::STRATOVIRT_BACKEND {
+                return Err(crate::repository::RepositoryError::InvalidRequest {
+                    reason: "non-StratoVirt snapshot carries a StratoVirt profile".to_string(),
+                });
+            }
+            repository
+                .put_blob(
+                    &BlobKey::Snapshot(id.clone(), SnapshotFile::StratoVirtMemory),
+                    BlobBody::File(&sv.memory_file),
+                )
+                .await?;
+        }
 
         let mut attached_drives = Vec::with_capacity(manifest.attached_drives.len());
         for drive in &manifest.attached_drives {
@@ -550,6 +563,7 @@ where
         Ok((rootfs_layers, memory_layers, attached_drives)) => Ok((
             SnapshotManifest {
                 backend: manifest.backend.clone(),
+                stratovirt: manifest.stratovirt.as_ref().map(|sv| sv.profile.clone()),
                 memory_virtual_size: manifest.memory.virtual_size,
                 rootfs_virtual_size: manifest.rootfs.virtual_size,
                 volume_drive_slots: manifest.volume_drive_slots,

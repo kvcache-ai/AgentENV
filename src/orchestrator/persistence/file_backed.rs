@@ -252,7 +252,9 @@ impl SandboxPersister for FileBackedSandboxPersister {
         })?;
         let mut sandboxes = Vec::new();
         let mut retained_artifacts = HashSet::new();
+        let mut corrupt_keys = Vec::new();
 
+        // Scan the entire batch before deleting or reclaiming anything.
         for (key, bytes) in records {
             let restored = decode_record(&bytes).and_then(|record| {
                 if record.metadata.id.to_string().as_bytes() != key.as_slice() {
@@ -262,8 +264,9 @@ impl SandboxPersister for FileBackedSandboxPersister {
                     });
                 }
                 if record.lifecycle == PersistedPausedLifecycle::Resuming {
-                    return Err(SandboxPersistenceError::RuntimeState {
-                        reason: "continuation was left in resuming state",
+                    return Err(SandboxPersistenceError::InvalidRecord {
+                        reason: "continuation was left in resuming state".to_string(),
+                        source: None,
                     });
                 }
                 if record.metadata.virtualization_mode != self.virtualization_mode {
@@ -273,10 +276,34 @@ impl SandboxPersister for FileBackedSandboxPersister {
                         node_mode = %self.virtualization_mode,
                         "loading paused sandbox metadata without resumable runtime state because its virtualization mode is incompatible"
                     );
-                    Ok(record.into_metadata_without_runtime_state())
-                } else {
-                    record.into_metadata(factory)
+                    return Ok(record.into_metadata_without_runtime_state());
                 }
+                // Tagged continuations are compatibility-checked before any
+                // cleanup; failures here preserve the whole paused batch.
+                if let Some(backend) = record.state.get("backend").and_then(Value::as_str) {
+                    if backend == "stratovirt" {
+                        if !crate::cfg::ConfigManager::global_config().vmm_enabled(backend) {
+                            return Err(SandboxPersistenceError::RuntimeState {
+                                reason: format!("paused sandbox '{}' requires disabled driver {backend}", record.metadata.id),
+                            });
+                        }
+                        if record.state.get("version").and_then(Value::as_u64) != Some(2) {
+                            return Err(SandboxPersistenceError::RuntimeState {
+                                reason: format!("paused sandbox '{}' has unsupported StratoVirt version", record.metadata.id),
+                            });
+                        }
+                        let sandbox_id = record.metadata.id;
+                        return record.into_metadata(factory).map_err(|error| {
+                            SandboxPersistenceError::RuntimeState {
+                                reason: format!("paused sandbox '{sandbox_id}' is incompatible with stratovirt: {error}"),
+                            }
+                        });
+                    }
+                    return Err(SandboxPersistenceError::RuntimeState {
+                        reason: format!("paused sandbox '{}' has unknown backend '{backend}'", record.metadata.id),
+                    });
+                }
+                record.into_metadata(factory)
             });
             match restored {
                 Ok(metadata) => {
@@ -284,17 +311,21 @@ impl SandboxPersister for FileBackedSandboxPersister {
                     sandboxes.push(metadata);
                 }
                 Err(error) => {
+                    if matches!(error, SandboxPersistenceError::RuntimeState { .. }) {
+                        return Err(error);
+                    }
                     warn!(record_key = %String::from_utf8_lossy(&key), %error, "discarding invalid paused sandbox record");
-                    self.db().await?.delete(key).await.map_err(|source| {
-                        SandboxPersistenceError::store(
-                            "remove invalid paused sandbox record",
-                            source,
-                        )
-                    })?;
+                    corrupt_keys.push(key);
                 }
             }
         }
 
+        // Cleanup is allowed only after the full scan succeeded.
+        for key in corrupt_keys {
+            self.db().await?.delete(key).await.map_err(|source| {
+                SandboxPersistenceError::store("remove invalid paused sandbox record", source)
+            })?;
+        }
         self.cleanup_orphan_artifacts(&retained_artifacts).await?;
 
         info!(

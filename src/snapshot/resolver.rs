@@ -177,8 +177,27 @@ impl RepositoryRuntimeResolver {
                 .ok_or_else(|| RepositoryError::InvalidRequest {
                     reason: format!("snapshot '{id}' is not ready"),
                 })?;
+        crate::snapshot::stratovirt::validate_committed(committed, &snapshot.config).map_err(
+            |error| RepositoryError::InvalidRequest {
+                reason: format!("incompatible snapshot '{id}': {error:#}"),
+            },
+        )?;
         let mut handles: Vec<CacheHandle> = Vec::new();
-        let vm_state_path = self.vm_state_path(id, &mut handles).await?;
+        let vm_state_path = self
+            .fixed_path(id, SnapshotFile::VmState, &mut handles)
+            .await?;
+        let stratovirt = match (committed.backend.as_str(), committed.stratovirt.as_ref()) {
+            (crate::snapshot::STRATOVIRT_BACKEND, Some(profile)) => {
+                let memory_file = self
+                    .fixed_path(id, SnapshotFile::StratoVirtMemory, &mut handles)
+                    .await?;
+                Some(crate::snapshot::StratoVirtRuntimeArtifacts {
+                    profile: profile.clone(),
+                    memory_file,
+                })
+            }
+            _ => None,
+        };
 
         let memory_refs = committed
             .memory_layers
@@ -206,6 +225,7 @@ impl RepositoryRuntimeResolver {
 
         let runtime_manifest = SnapshotRuntimeManifest {
             backend: committed.backend.clone(),
+            stratovirt,
             vm_state_path,
             memory: SnapshotImageArtifacts {
                 image_config_path: mem_image_config_path,
@@ -233,34 +253,36 @@ impl RepositoryRuntimeResolver {
         Ok(handle)
     }
 
-    async fn vm_state_path(
+    async fn fixed_path(
         &self,
         id: &SnapshotId,
+        file: SnapshotFile,
         handles: &mut Vec<CacheHandle>,
     ) -> RepositoryResult<PathBuf> {
-        let key = BlobKey::Snapshot(id.clone(), SnapshotFile::VmState);
-        let name = SnapshotFile::VmState.name();
+        let key = BlobKey::Snapshot(id.clone(), file);
+        let name = file.name();
+        let artifact = match file {
+            SnapshotFile::VmState => "vm state",
+            SnapshotFile::StratoVirtMemory => "StratoVirt memory metadata",
+            _ => "snapshot artifact",
+        };
         if let BlobLocation::Local(source) = self.repository.locate_blob(&key)? {
             let handle = self
                 .cache
-                .ensure_cached(
-                    &format!("runtime/{id}/vm_state.bin"),
-                    |destination| async move {
-                        match tokio::fs::hard_link(&source, &destination).await {
-                            Ok(()) => Ok(tokio::fs::metadata(&destination).await?.len()),
-                            Err(error)
-                                if matches!(
-                                    error.kind(),
-                                    std::io::ErrorKind::NotFound
-                                        | std::io::ErrorKind::AlreadyExists
-                                ) =>
-                            {
-                                Err(error.into())
-                            }
-                            Err(_) => Ok(tokio::fs::copy(&source, &destination).await?),
+                .ensure_cached(&format!("runtime/{id}/{name}"), |destination| async move {
+                    match tokio::fs::hard_link(&source, &destination).await {
+                        Ok(()) => Ok(tokio::fs::metadata(&destination).await?.len()),
+                        Err(error)
+                            if matches!(
+                                error.kind(),
+                                std::io::ErrorKind::NotFound | std::io::ErrorKind::AlreadyExists
+                            ) =>
+                        {
+                            Err(error.into())
                         }
-                    },
-                )
+                        Err(_) => Ok(tokio::fs::copy(&source, &destination).await?),
+                    }
+                })
                 .await
                 .map_err(|error| {
                     if error
@@ -268,10 +290,10 @@ impl RepositoryRuntimeResolver {
                         .is_some_and(|error| error.kind() == std::io::ErrorKind::NotFound)
                     {
                         RepositoryError::ArtifactNotFound {
-                            artifact: format!("vm state for snapshot '{id}'"),
+                            artifact: format!("{artifact} for snapshot '{id}'"),
                         }
                     } else {
-                        RepositoryError::backend("retain resolved POSIX vm state", error)
+                        RepositoryError::backend(format!("retain resolved POSIX {artifact}"), error)
                     }
                 })?;
             let path = handle.path().to_path_buf();
@@ -303,7 +325,7 @@ impl RepositoryRuntimeResolver {
             })
             .await
             .map_err(|error| RepositoryError::ArtifactNotFound {
-                artifact: format!("vm state artifact for snapshot '{id}': {error}"),
+                artifact: format!("{artifact} artifact for snapshot '{id}': {error}"),
             })?;
         let path = handle.path().to_path_buf();
         handles.push(handle);

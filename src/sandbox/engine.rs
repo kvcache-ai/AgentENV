@@ -109,6 +109,15 @@ impl<D: VmmDriver> Sandbox<D> {
         self.id
     }
 
+    /// The dedicated startup-pack recording memory device ID, when this
+    /// sandbox was started with `MemoryPlan::DedicatedRecording`.
+    pub(crate) fn dedicated_mem_device_id(&self) -> Option<u32> {
+        self.resources
+            .mem_dedicated_device
+            .as_ref()
+            .map(|device| device.dev_id())
+    }
+
     async fn prepare_tools_drive(&mut self) -> Result<()> {
         #[cfg(test)]
         if self.test_host {
@@ -477,7 +486,14 @@ impl<D: VmmDriver> Sandbox<D> {
     }
 
     pub async fn resume(&mut self) -> Result<()> {
-        self.driver.resume_execution().await
+        // A failed private-pause save also resumes here. Its old RAM device
+        // may be absent (fresh boot) or refer to the previous generation.
+        self.adopt_resume_memory_plan().await?;
+        self.driver.resume_execution().await?;
+        if self.driver.take_resumed_reconstruction() {
+            self.wait_for_ready().await?;
+        }
+        Ok(())
     }
 
     async fn set_volume_freeze(
@@ -498,6 +514,42 @@ impl<D: VmmDriver> Sandbox<D> {
             guest_volumes::sync_writable_volume_filesystems(envd).await?;
         }
         Ok(())
+    }
+
+    async fn adopt_resume_memory_plan(&mut self) -> Result<()> {
+        let Some(plan) = self.driver.resume_memory_plan() else {
+            return Ok(());
+        };
+        match plan {
+            MemoryPlan::Shared {
+                image_config_path,
+                virtual_size,
+                startup_pack,
+                read_only_upper,
+            } => {
+                self.resources
+                    .stop_startup_prefetch(self.driver.stop_timeout())
+                    .await;
+                if let Some(old) = self.resources.mem_ublk_device.take() {
+                    old.release().await?;
+                }
+                let path = self
+                    .resources
+                    .acquire_shared_mem_device(
+                        &image_config_path,
+                        virtual_size,
+                        startup_pack.as_ref(),
+                        read_only_upper,
+                        self.driver.stop_timeout(),
+                    )
+                    .await?;
+                self.driver.update_memory_backing_path(Some(path));
+                Ok(())
+            }
+            MemoryPlan::DedicatedRecording { .. } => {
+                bail!("parent reconstruction cannot use a dedicated recording memory device")
+            }
+        }
     }
 
     /// Capture a snapshot and leave the machine paused.
@@ -541,6 +593,7 @@ impl<D: VmmDriver> Sandbox<D> {
             let MachineSnapshot {
                 vm_state_path,
                 memory,
+                stratovirt,
                 commit,
             } = machine;
             let config = ConfigManager::global_config();
@@ -561,6 +614,7 @@ impl<D: VmmDriver> Sandbox<D> {
             let identity = self.driver.manifest_identity();
             let manifest = SnapshotRuntimeManifest {
                 backend: identity.backend.to_string(),
+                stratovirt,
                 vm_state_path,
                 memory,
                 rootfs,
@@ -618,8 +672,28 @@ impl<D: VmmDriver> Sandbox<D> {
 
         match capture_result {
             Ok(snapshot) => Ok(snapshot),
-            Err(error) => Err(self.driver.recover_capture(error).await),
+            Err(error) => Err(self.recover_capture(error).await),
         }
+    }
+
+    async fn recover_capture(&mut self, error: SandboxCaptureError) -> SandboxCaptureError {
+        if error.is_terminal() {
+            return error;
+        }
+        if let Err(adopt_error) = self.adopt_resume_memory_plan().await {
+            return SandboxCaptureError::terminal(anyhow::anyhow!(
+                "capture failed: {error}; prepare parent reconstruction memory failed: {adopt_error:#}"
+            ));
+        }
+        let error = self.driver.recover_capture(error).await;
+        if !error.is_terminal() && self.driver.take_resumed_reconstruction() {
+            if let Err(wait_error) = self.wait_for_ready().await {
+                return SandboxCaptureError::terminal(anyhow::anyhow!(
+                    "capture failed: {error}; reconstructed parent failed readiness: {wait_error:#}"
+                ));
+            }
+        }
+        error
     }
 
     async fn snapshot_directory(&self, id: &SnapshotId) -> Result<TempDir> {
@@ -1104,7 +1178,7 @@ impl<D: VmmDriver> SandboxBackend for Sandbox<D> {
                 self.driver.finish_pause();
                 Ok(state)
             }
-            Err(error) => Err(self.driver.recover_capture(error).await),
+            Err(error) => Err(self.recover_capture(error).await),
         }
     }
 
@@ -1467,6 +1541,7 @@ mod tests {
             Ok(MachineSnapshot {
                 vm_state_path,
                 memory: fake_image(snapshot_dir, "memory")?,
+                stratovirt: None,
                 commit: (),
             })
         }

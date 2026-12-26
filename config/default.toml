@@ -23,6 +23,10 @@ home_path = "/var/lib/aenv"
 # AENV_VIRTUALIZATION_MODE overrides this value.
 virtualization_mode = "kvm"
 
+[stratovirt]
+# Required when "stratovirt" is enabled in sandbox.enabled_vmms.
+# binary = "/opt/stratovirt/bin/stratovirt"
+
 [firecracker]
 # Cold boots only. Disabling reporting can increase host memory consumption.
 free_page_reporting = true
@@ -217,6 +221,10 @@ init_timeout_secs = 60
 poll_ms = 3
 
 [sandbox]
+# VMM used for new cold starts and image-based template builds.
+# default_vmm = "firecracker"
+# Drivers available on this node for fresh starts and restores.
+# enabled_vmms = ["firecracker"]
 # Optional secret used to derive per-sandbox envd and traffic access tokens. When unset,
 # AgentENV creates a node-local seed under $AENV_HOME/secrets. Configure the
 # same explicit value on every node when cross-node sandbox recovery is required.

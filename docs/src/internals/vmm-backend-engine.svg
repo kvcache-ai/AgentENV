@@ -129,7 +129,7 @@
     <text class="caption" x="124" y="59">Guest agent client</text>
   </g>
 
-  <!-- The engine calls one concrete driver. Only Firecracker runs in production. -->
+  <!-- The diagram follows the Firecracker driver and its test alternative. -->
   <g class="box driver" transform="translate(525 731)">
     <rect width="310" height="80" rx="11"/>
     <text x="155" y="34">FirecrackerDriver</text>
