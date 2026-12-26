@@ -19,6 +19,7 @@ import (
 	"time"
 
 	schedulerv1 "agentenv/services/api/proto"
+	"agentenv/services/shared/schedulererrors"
 
 	"go.uber.org/zap"
 	"google.golang.org/grpc"
@@ -353,6 +354,66 @@ func TestGatewayReturnsLabelAffinitySchedulingError(t *testing.T) {
 			}
 			if scheduleCalls != 1 || upstreamCalls != 0 {
 				t.Fatalf("schedule calls = %d, upstream calls = %d; want 1, 0", scheduleCalls, upstreamCalls)
+			}
+		})
+	}
+}
+
+// A full cluster and a scheduler outage reach the client as the same 503, and
+// existing clients read its plain-text body. The status and the body must
+// therefore stay as they are, and only the x-agentenv-error-reason header says
+// which of the two happened.
+func TestGatewayNamesWhySchedulerGaveNoNode(t *testing.T) {
+	const (
+		plainText = "text/plain; charset=utf-8"
+		noNodes   = "no nodes available"
+		refused   = `connection error: desc = "transport: Error while dialing: dial tcp 10.0.0.1:9090: connect: connection refused"`
+	)
+	for _, tc := range []struct {
+		name            string
+		method          string
+		path            string
+		schedulerErr    error
+		wantStatus      int
+		wantContentType string
+		wantBody        string
+		wantReason      string
+	}{
+		{"create without a free node", http.MethodPost, "/sandboxes", schedulererrors.NoNodes(noNodes),
+			http.StatusServiceUnavailable, plainText, noNodes + "\n", "no_nodes_available"},
+		{"create on a standby scheduler", http.MethodPost, "/sandboxes", status.Error(codes.Unavailable, "not the leader"),
+			http.StatusServiceUnavailable, plainText, "not the leader\n", "scheduler_unavailable"},
+		{"create with the scheduler down", http.MethodPost, "/sandboxes", status.Error(codes.Unavailable, refused),
+			http.StatusServiceUnavailable, plainText, refused + "\n", "scheduler_unavailable"},
+		// The gateway reads the mark and never the message.
+		{"create with the message but no mark", http.MethodPost, "/sandboxes", status.Error(codes.Unavailable, noNodes),
+			http.StatusServiceUnavailable, plainText, noNodes + "\n", "scheduler_unavailable"},
+		{"snapshot list without a node", http.MethodGet, "/snapshots", schedulererrors.NoNodes(noNodes),
+			http.StatusServiceUnavailable, "application/json", `{"code":503,"message":"no nodes available"}` + "\n", "no_nodes_available"},
+		{"sandbox lookup with the store down", http.MethodGet, "/sandboxes/sbx-1", status.Error(codes.Unavailable, "binding store unavailable"),
+			http.StatusServiceUnavailable, plainText, "binding store unavailable\n", "scheduler_unavailable"},
+		{"create with another scheduler error", http.MethodPost, "/sandboxes", status.Error(codes.Internal, "strategy failed"),
+			http.StatusBadGateway, plainText, "scheduler error\n", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server := newTestServer(t, stubSchedulerClient{
+				scheduleFunc: func(context.Context, *schedulerv1.ScheduleRequest, ...grpc.CallOption) (*schedulerv1.ScheduleResponse, error) {
+					return nil, tc.schedulerErr
+				},
+				lookupNodeFunc: func(context.Context, *schedulerv1.LookupNodeRequest, ...grpc.CallOption) (*schedulerv1.LookupNodeResponse, error) {
+					return nil, tc.schedulerErr
+				},
+			}, time.Second, 1024)
+			response := httptest.NewRecorder()
+			authenticatedTestHandler(server).ServeHTTP(response, httptest.NewRequest(tc.method, tc.path, strings.NewReader(`{}`)))
+			if response.Code != tc.wantStatus || response.Body.String() != tc.wantBody {
+				t.Fatalf("response = %d %q; want %d %q", response.Code, response.Body.String(), tc.wantStatus, tc.wantBody)
+			}
+			if got := response.Header().Get("Content-Type"); got != tc.wantContentType {
+				t.Fatalf("Content-Type = %q; want %q", got, tc.wantContentType)
+			}
+			if got := response.Header().Values(headerErrorReason); strings.Join(got, ",") != tc.wantReason {
+				t.Fatalf("%s = %q; want %q", headerErrorReason, got, tc.wantReason)
 			}
 		})
 	}

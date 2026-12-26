@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"agentenv/services/shared/config"
+	"agentenv/services/shared/schedulererrors"
 
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -205,6 +206,11 @@ func TestGateStandbyRejectsEverything(t *testing.T) {
 		}
 		if status.Convert(err).Message() != "not the leader" {
 			t.Fatalf("%s: unexpected message: %v", method, err)
+		}
+		// A standby made no placement decision, so its answer must not read
+		// as the leader's "no node".
+		if schedulererrors.IsNoNodes(err) {
+			t.Fatalf("%s: standby rejection is marked as a no-node answer: %v", method, err)
 		}
 	}
 }

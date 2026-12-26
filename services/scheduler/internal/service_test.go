@@ -3,15 +3,20 @@ package scheduler
 import (
 	"context"
 	"errors"
+	"net"
 	"testing"
 	"time"
 
 	schedulerv1 "agentenv/services/api/proto"
 	"agentenv/services/shared/config"
+	"agentenv/services/shared/schedulererrors"
 
 	"go.uber.org/zap"
+	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/status"
+	"google.golang.org/grpc/test/bufconn"
 )
 
 type failingBindingStore struct{}
@@ -304,6 +309,60 @@ func TestScheduleSandboxAgnosticEmptyRegistry(t *testing.T) {
 	_, err := service.Schedule(context.Background(), &schedulerv1.ScheduleRequest{SandboxAgnostic: true})
 	if status.Code(err) != codes.Unavailable {
 		t.Fatalf("expected unavailable, got %v", err)
+	}
+}
+
+// The gateway tells a cluster without room from a scheduler outage by the mark
+// that schedulererrors.IsNoNodes reads, so every answer that means "no node"
+// must carry it. The gateway receives the answer over gRPC, so the test calls
+// the service through a gRPC connection. The code and the message stay as
+// callers know them.
+func TestScheduleMarksNoNodeAnswers(t *testing.T) {
+	empty := NewAtomicNodeRegistry(nil, defaultObservedReportTTL)
+	unlabeled := NewAtomicNodeRegistry(nil, defaultObservedReportTTL)
+	unlabeled.SetWithLabels([]Node{{ID: "node-a", Endpoint: "http://node-a"}}, nil, nil)
+	strictAffinity := []ServiceOption{WithAffinityLabelKeys([]string{"pool"}), WithAffinityStrict(true)}
+
+	for _, tc := range []struct {
+		name     string
+		registry NodeRegistry
+		options  []ServiceOption
+		request  *schedulerv1.ScheduleRequest
+		message  string
+	}{
+		{"sandbox placement", empty, nil, &schedulerv1.ScheduleRequest{}, "no nodes available"},
+		{"sandbox-agnostic request", empty, nil, &schedulerv1.ScheduleRequest{SandboxAgnostic: true}, "no nodes available"},
+		{"strict label affinity", unlabeled, strictAffinity, affinityScheduleRequest(map[string]string{"pool": "gpu"}, false), "no eligible nodes match label affinity"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			service := NewService(zap.NewNop(), tc.registry, NewStrategy("round_robin"), NewInMemoryBindingStore(defaultObservedReportTTL), tc.options...)
+			listener := bufconn.Listen(1 << 20)
+			server := grpc.NewServer()
+			schedulerv1.RegisterSchedulerServer(server, service)
+			go func() {
+				_ = server.Serve(listener)
+			}()
+			t.Cleanup(server.Stop)
+			conn, err := grpc.NewClient(
+				"passthrough:///bufnet",
+				grpc.WithContextDialer(func(ctx context.Context, _ string) (net.Conn, error) {
+					return listener.DialContext(ctx)
+				}),
+				grpc.WithTransportCredentials(insecure.NewCredentials()),
+			)
+			if err != nil {
+				t.Fatalf("create in-memory gRPC client: %v", err)
+			}
+			t.Cleanup(func() { _ = conn.Close() })
+
+			_, err = schedulerv1.NewSchedulerClient(conn).Schedule(context.Background(), tc.request)
+			if status.Code(err) != codes.Unavailable || status.Convert(err).Message() != tc.message {
+				t.Fatalf("Schedule() error = %v; want Unavailable %q", err, tc.message)
+			}
+			if !schedulererrors.IsNoNodes(err) {
+				t.Fatalf("Schedule() error = %v; want it marked as a no-node answer", err)
+			}
+		})
 	}
 }
 
