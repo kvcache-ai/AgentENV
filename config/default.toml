@@ -242,6 +242,10 @@ auto_evict_interval_ms = 1000
 default_sandbox_timeout_secs = 15
 # Minimum auto-resumed lifetime in seconds (300 = 5 minutes).
 auto_resume_min_sandbox_timeout_secs = 300
+# Opt in to extending running sandbox TTL on new envd command starts
+# (POST /process.Process/Start), turning sandbox timeout into an idle timeout.
+# Disabled by default to preserve hard TTL expiration semantics.
+renew_timeout_on_command_activity = false
 # Durable paused-sandbox metadata restored after a server restart.
 # One state directory per sandbox, beside records.db.
 # persisted_sandbox_store_path = "$AENV_HOME/sandboxes"
