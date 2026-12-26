@@ -680,7 +680,27 @@ impl RegistryFSImplV2 {
                 .await;
         };
 
-        let auth = self.prepare_cached_auth(url, &ctx).await?;
+        let auth = match self.prepare_cached_auth(url, &ctx).await {
+            Ok(auth) => auth,
+            Err(err)
+                if matches!(
+                    http_status(&err),
+                    Some(StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN)
+                ) =>
+            {
+                // Mixed-access registries return 401 on `/v2/` and may reject anonymous
+                // token requests while still allowing unauthenticated reads of public
+                // repository blobs. Try the blob URL directly without poisoning the
+                // origin's cached auth state for private repositories on the same host.
+                if let Ok(ActualUrlResponse::Success(info)) =
+                    self.resolve_actual_url_once(url, "").await
+                {
+                    return Ok(info);
+                }
+                return Err(err);
+            }
+            Err(err) => return Err(err),
+        };
         if matches!(auth, PreparedAuth::ProbePerUrl) {
             return self
                 .get_actual_url_with_legacy_probe(url, Some(&ctx), false)
@@ -3790,5 +3810,184 @@ mod tests {
             "bytes 0-0/12345".parse().expect("header value"),
         );
         assert_eq!(parse_content_range_total(&headers), Some(12345));
+    }
+
+    #[tokio::test]
+    async fn test_public_blob_fallback_when_v2_ping_requires_token_and_token_endpoint_rejects_anonymous(
+    ) {
+        use axum::extract::RawQuery;
+        use axum::response::IntoResponse;
+
+        let payload = Arc::new(b"hello-public-overlaybd-blob!".to_vec());
+        let pub_token_reqs = Arc::new(AtomicUsize::new(0));
+        let pub_lookup_reqs = Arc::new(AtomicUsize::new(0));
+        let priv_token_reqs = Arc::new(AtomicUsize::new(0));
+        let busy_blob_reqs = Arc::new(AtomicUsize::new(0));
+        let authed_unauth_blob_reqs = Arc::new(AtomicUsize::new(0));
+
+        let c_pub_tok = Arc::clone(&pub_token_reqs);
+        let c_priv_tok = Arc::clone(&priv_token_reqs);
+        let c_pub_lkp = Arc::clone(&pub_lookup_reqs);
+        let c_busy_blob = Arc::clone(&busy_blob_reqs);
+        let c_authed_unauth = Arc::clone(&authed_unauth_blob_reqs);
+        let p_pub = Arc::clone(&payload);
+        let p_authed = Arc::clone(&payload);
+
+        let serve_range = |blob: &[u8], headers: &HttpHeaderMap| -> Response<Body> {
+            let (start, end) = parse_request_range(headers).expect("range header");
+            let len = blob.len() as u64;
+            let start = start.min(len.saturating_sub(1));
+            let end = end.min(len.saturating_sub(1));
+            let body = blob[start as usize..=end as usize].to_vec();
+            Response::builder()
+                .status(HttpStatusCode::PARTIAL_CONTENT)
+                .header(CONTENT_RANGE_RAW, format!("bytes {start}-{end}/{len}"))
+                .header(CONTENT_LENGTH, body.len().to_string())
+                .body(Body::from(body))
+                .expect("206 response")
+        };
+
+        let app = Router::new()
+            .route(
+                "/v2/",
+                get(|headers: HttpHeaderMap| async move {
+                    let host = headers
+                        .get("host")
+                        .and_then(|x| x.to_str().ok())
+                        .unwrap_or_default();
+                    let challenge =
+                        format!(r#"Bearer realm="http://{host}/token",service="registry""#);
+                    Response::builder()
+                        .status(HttpStatusCode::UNAUTHORIZED)
+                        .header(WWW_AUTHENTICATE, challenge)
+                        .body(Body::empty())
+                        .expect("401 ping response")
+                }),
+            )
+            .route(
+                "/token",
+                get(move |RawQuery(query): RawQuery| {
+                    let c_pub_tok = Arc::clone(&c_pub_tok);
+                    let c_priv_tok = Arc::clone(&c_priv_tok);
+                    async move {
+                        let q = query.unwrap_or_default();
+                        if q.contains("pub%2Frepo") {
+                            c_pub_tok.fetch_add(1, Ordering::SeqCst);
+                            HttpStatusCode::UNAUTHORIZED.into_response()
+                        } else if q.contains("priv%2Frepo") {
+                            c_priv_tok.fetch_add(1, Ordering::SeqCst);
+                            HttpStatusCode::UNAUTHORIZED.into_response()
+                        } else if q.contains("busy%2Frepo") {
+                            HttpStatusCode::SERVICE_UNAVAILABLE.into_response()
+                        } else if q.contains("authed%2Frepo") {
+                            Json(json!({"token": "ok-tok"})).into_response()
+                        } else {
+                            HttpStatusCode::UNAUTHORIZED.into_response()
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/v2/pub/repo/blobs/sha256:1111",
+                get(move |headers: HttpHeaderMap| {
+                    let c_pub_lkp = Arc::clone(&c_pub_lkp);
+                    let blob = Arc::clone(&p_pub);
+                    async move {
+                        if parse_request_range(&headers) == Some((0, 0)) {
+                            c_pub_lkp.fetch_add(1, Ordering::SeqCst);
+                        }
+                        serve_range(&blob, &headers)
+                    }
+                }),
+            )
+            .route(
+                "/v2/priv/repo/blobs/sha256:2222",
+                get(|| async { HttpStatusCode::UNAUTHORIZED }),
+            )
+            .route(
+                "/v2/busy/repo/blobs/sha256:3333",
+                get(move || {
+                    let c_busy_blob = Arc::clone(&c_busy_blob);
+                    async move {
+                        c_busy_blob.fetch_add(1, Ordering::SeqCst);
+                        HttpStatusCode::INTERNAL_SERVER_ERROR
+                    }
+                }),
+            )
+            .route(
+                "/v2/authed/repo/blobs/sha256:4444",
+                get(move |headers: HttpHeaderMap| {
+                    let c_authed_unauth = Arc::clone(&c_authed_unauth);
+                    let blob = Arc::clone(&p_authed);
+                    async move {
+                        let has_bearer = headers
+                            .get(AUTHORIZATION_RAW)
+                            .and_then(|x| x.to_str().ok())
+                            .is_some_and(|v| v == "Bearer ok-tok");
+                        if !has_bearer {
+                            c_authed_unauth.fetch_add(1, Ordering::SeqCst);
+                            HttpStatusCode::UNAUTHORIZED.into_response()
+                        } else {
+                            serve_range(&blob, &headers)
+                        }
+                    }
+                }),
+            );
+
+        let (base, server) = spawn_server(app).await;
+        let opts = RegistryFsV2Options {
+            retry_count: 0,
+            ..Default::default()
+        };
+        let fs = RegistryFsV2::with_options(opts).expect("create fs");
+
+        // 1. Public blob succeeds directly with a single lookup probe (no duplicate GET bytes=0-0).
+        let pub_url = format!("{base}/v2/pub/repo/blobs/sha256:1111");
+        let vf = fs.open_with_size_hint(&pub_url, Some(payload.len() as u64));
+        let got = vf
+            .read_at(0, payload.len())
+            .await
+            .expect("public blob read");
+        assert_eq!(got.as_ref(), payload.as_slice());
+        assert_eq!(pub_token_reqs.load(Ordering::SeqCst), 1);
+        assert_eq!(pub_lookup_reqs.load(Ordering::SeqCst), 1);
+
+        // 2. Private blob fails with the original token 401 and hits /token only once.
+        let priv_url = format!("{base}/v2/priv/repo/blobs/sha256:2222");
+        let priv_vf = fs.open_with_size_hint(&priv_url, Some(payload.len() as u64));
+        let err = priv_vf
+            .read_at(0, payload.len())
+            .await
+            .expect_err("private blob must fail");
+        assert!(
+            format!("{err:#}").contains("token request returned non-200"),
+            "unexpected error: {err:#}"
+        );
+        assert_eq!(priv_token_reqs.load(Ordering::SeqCst), 1);
+
+        // 3. Transient token server 503 does not fall back to an unauthenticated blob probe.
+        let busy_url = format!("{base}/v2/busy/repo/blobs/sha256:3333");
+        let busy_vf = fs.open_with_size_hint(&busy_url, Some(payload.len() as u64));
+        let busy_err = busy_vf
+            .read_at(0, payload.len())
+            .await
+            .expect_err("503 token failure must propagate");
+        assert_eq!(
+            http_status(&busy_err),
+            Some(StatusCode::SERVICE_UNAVAILABLE)
+        );
+        assert_eq!(busy_blob_reqs.load(Ordering::SeqCst), 0);
+
+        // 4. Origin's cached /v2/ Bearer challenge was NOT poisoned for other repos on the same host.
+        let authed_url = format!("{base}/v2/authed/repo/blobs/sha256:4444");
+        let authed_vf = fs.open_with_size_hint(&authed_url, Some(payload.len() as u64));
+        let authed_got = authed_vf
+            .read_at(0, payload.len())
+            .await
+            .expect("authed blob read");
+        assert_eq!(authed_got.as_ref(), payload.as_slice());
+        assert_eq!(authed_unauth_blob_reqs.load(Ordering::SeqCst), 0);
+
+        server.abort();
     }
 }
