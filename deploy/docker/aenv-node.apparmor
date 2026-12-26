@@ -1,0 +1,21 @@
+#include <tunables/global>
+
+# Docker's default profile denies all mounts. Allow the node to persist
+# network namespaces and make only the network sysctl subtree writable.
+profile aenv-node flags=(attach_disconnected,mediate_deleted) {
+  #include <abstractions/base>
+  network,
+  capability,
+  file,
+  signal,
+  ptrace (read, trace) peer=aenv-node,
+
+  mount options=(bind) /proc/sys/net/ -> /proc/sys/net/,
+  remount options=(rw,bind,nosuid,nodev,noexec) /proc/sys/net/,
+  mount options=(bind) -> /run/aenv/netns/*,
+  umount /run/aenv/netns/*,
+
+  deny /proc/sysrq-trigger rwklx,
+  deny /proc/kcore rwklx,
+  deny /sys/** wklx,
+}

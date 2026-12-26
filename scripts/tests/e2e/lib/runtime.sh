@@ -102,7 +102,9 @@ if [[ -z "${E2E_RUNTIME_SH_LOADED:-}" ]]; then
       compose_args+=(-f "${override_file}")
     fi
 
-    docker compose "${compose_args[@]}" "$@"
+    local major
+    major=$(awk '$2 == "ublk-char" {print $1}' /proc/devices)
+    AENV_UBLK_CHAR_MAJOR="$major" docker compose "${compose_args[@]}" "$@"
   }
 
   dump_compose_runtime_diagnostics() {
@@ -295,6 +297,11 @@ if [[ -z "${E2E_RUNTIME_SH_LOADED:-}" ]]; then
     else
       _run_deploy_target deploy-up-no-build
     fi
+
+    local node
+    for node in agentenv-a agentenv-b; do
+      bash "${E2E_REPO_ROOT}/scripts/tests/test-docker-node.sh" "$(_compose_cmd ps -q "$node")"
+    done
   }
 
   _kill_local_port() {

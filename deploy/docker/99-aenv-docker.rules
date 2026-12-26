@@ -1,0 +1,10 @@
+# Only mirror whole ublk devices. The block major (blkext) is shared with
+# unrelated disks so the container must never see the host's entire /dev.
+SUBSYSTEM=="ublk-char", KERNEL=="ublkc[0-9]*", GOTO="aenv_docker_ublk"
+SUBSYSTEM=="block", ENV{DEVTYPE}=="disk", KERNEL=="ublkb[0-9]*", GOTO="aenv_docker_ublk"
+GOTO="aenv_docker_end"
+
+LABEL="aenv_docker_ublk"
+ACTION=="add|change", RUN+="/usr/bin/ln -f /dev/%k /dev/aenv-ublk/%k"
+ACTION=="remove", RUN+="/usr/bin/rm -f /dev/aenv-ublk/%k"
+LABEL="aenv_docker_end"

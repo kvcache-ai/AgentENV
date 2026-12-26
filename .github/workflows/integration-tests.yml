@@ -83,6 +83,9 @@ jobs:
       - name: Configure ublk test host
         if: ${{ matrix.e2e_name != 'single-node' }}
         run: sudo scripts/tests/setup-ublk-access.sh "$(id -un)" "$(id -gn)"
+      - name: Configure Docker node permissions
+        if: ${{ matrix.e2e_name == 'docker-compose' }}
+        run: sudo bash scripts/docker-node-setup.sh
       - name: Set up Docker Buildx
         if: ${{ matrix.e2e_name == 'docker-compose' }}
         uses: docker/setup-buildx-action@v4

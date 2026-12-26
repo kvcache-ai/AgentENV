@@ -20,9 +20,25 @@ x-agentenv-base: &agentenv-base
     AENV_PERSISTED_SANDBOX_STORE_PATH: /var/lib/agentenv/node-state/sandboxes
     AENV_SANDBOX_PROXY_DOMAINS: ${SANDBOX_PROXY_DOMAINS:-}
     RUST_LOG: ${RUST_LOG:-agentenv=info,envd=info,uvm_ublk=info}
+  # Keep the runtime policy in sync with scripts/docker-run.sh.
+  entrypoint: ["/bin/bash", "/run/aenv-node.sh"]
+  cap_drop: [ALL]
+  cap_add: [SYS_ADMIN, NET_ADMIN]
+  security_opt:
+    - no-new-privileges:true
+    - apparmor=aenv-node
+    - seccomp=/etc/agentenv/docker/seccomp.json
+  sysctls:
+    net.ipv4.ip_forward: "1"
+  ulimits:
+    memlock: -1
   devices:
-    - /dev/kvm:/dev/kvm
-  privileged: true
+    - /dev/kvm:/dev/kvm:rw
+    - /dev/net/tun:/dev/net/tun:rw
+    - /dev/ublk-control:/dev/ublk-control:rw
+  device_cgroup_rules:
+    - "c ${AENV_UBLK_CHAR_MAJOR:?Set AENV_UBLK_CHAR_MAJOR from /proc/devices or use make deploy-up}:* rw"
+    - "b 259:* rw"
   healthcheck:
     test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8000/health"]
     interval: 10s
@@ -30,6 +46,14 @@ x-agentenv-base: &agentenv-base
     retries: 20
     start_period: 20s
   restart: unless-stopped
+
+x-ublk-devices: &ublk-devices
+  type: bind
+  source: /dev/aenv-ublk
+  target: /run/aenv-ublk
+  read_only: true
+  bind:
+    create_host_path: false
 
 x-control-plane-config-volume: &control-plane-config-volume
   - ./docker/config/default.json:/config/default.json:ro
@@ -131,7 +155,8 @@ services:
       AENV_NODE_ID: node-a
     # Keep each node's sandbox and Local snapshot state separate.
     volumes:
-      - /dev:/dev
+      - ./docker/node-entrypoint.sh:/run/aenv-node.sh:ro
+      - *ublk-devices
       - ${CONFIG_PATH:-../config/default.toml}:/workspace/config/default.toml:ro
       - type: bind
         source: ${HOST_RESOLV_CONF:-/run/systemd/resolve/resolv.conf}
@@ -155,7 +180,8 @@ services:
       AENV_NODE_ID: node-b
     # Keep each node's sandbox and Local snapshot state separate.
     volumes:
-      - /dev:/dev
+      - ./docker/node-entrypoint.sh:/run/aenv-node.sh:ro
+      - *ublk-devices
       - ${CONFIG_PATH:-../config/default.toml}:/workspace/config/default.toml:ro
       - type: bind
         source: ${HOST_RESOLV_CONF:-/run/systemd/resolve/resolv.conf}

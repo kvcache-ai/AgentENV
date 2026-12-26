@@ -20,14 +20,14 @@ an instruction, and tests that determine whether the agent completed the task.
 First deploy and authenticate with an AgentENV server by following the
 [Quick Start](../getting-started/quickstart.md).
 
-When starting AgentENV with `docker run`, publish ports 8000 and 80 and set
+When starting AgentENV from the checkout with `scripts/docker-run.sh`, publish ports 8000 and 80 and set
 `AENV_SANDBOX_PROXY_DOMAINS` to an `sslip.io` domain for the AgentENV host:
 
 ```bash
-docker run -d --name aenv --privileged -v /dev:/dev \
+bash scripts/docker-run.sh -d --name aenv \
   -p 8000:8000 -p 80:8000 \
-  -e AENV_SANDBOX_PROXY_DOMAINS=<ip-with-dashes>.sslip.io \
-  ghcr.io/kvcache-ai/aenv-server:latest
+  -e AENV_SANDBOX_PROXY_DOMAINS="<ip-with-dashes>.sslip.io" \
+  aenv:latest
 ```
 
 Replace `<ip-with-dashes>` with the AgentENV host IP, replacing every dot with
