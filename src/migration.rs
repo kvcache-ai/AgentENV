@@ -13,7 +13,8 @@ use std::time::{Duration, Instant};
 
 use agentenv_domain::{
     is_sha256_digest, is_valid_volume_component, BuildErrorReason, BuildJobTransition, BuildStatus,
-    BuildTarget, ImageName, ImageTag, ImageTagRecord, PublishedImage, VolumeMode, VolumeRecord,
+    BuildTarget, ImageName, ImageTag, ImageTagRecord, PublishedImage, Scope, TeamRef, VolumeMode,
+    VolumeRecord, DEFAULT_TEAM_ID,
 };
 use agentenv_metadata::{MetaClient, SnapshotEntry};
 use anyhow::{bail, ensure, Context, Result};
@@ -1068,7 +1069,7 @@ impl<'a> Importer<'a> {
         ) = tokio::try_join!(
             async {
                 self.meta
-                    .get_snapshot(id_str)
+                    .get_snapshot_by_id(id_str)
                     .await
                     .context("query SQL snapshot directory")
             },
@@ -1086,11 +1087,14 @@ impl<'a> Importer<'a> {
                 match alias {
                     Some(alias) => self
                         .meta
-                        .list_snapshots(agentenv_domain::SnapshotListFilter {
-                            alias: Some(alias.to_string()),
-                            limit: Some(1),
-                            ..Default::default()
-                        })
+                        .list_snapshots(
+                            Scope::DEFAULT_TEAM,
+                            agentenv_domain::SnapshotListFilter {
+                                alias: Some(alias.to_string()),
+                                limit: Some(1),
+                                ..Default::default()
+                            },
+                        )
                         .await
                         .context("check SQL snapshot alias"),
                     None => Ok(Vec::new()),
@@ -1211,7 +1215,12 @@ impl<'a> Importer<'a> {
             matches!(entry.snapshot_placement(), Ok(SnapshotPlacement::Local))
         });
         if let Some(entry) = existing.as_ref() {
-            let expected = SnapshotEntry::from_record(&record);
+            ensure!(
+                entry.team.id == DEFAULT_TEAM_ID,
+                "snapshot '{id}' already exists in SQL under team '{}'",
+                entry.team.id
+            );
+            let expected = SnapshotEntry::from_record(&record, TeamRef::default_team());
             if needs_promote {
                 ensure!(
                     entry.source_kind == expected.source_kind
@@ -1307,7 +1316,7 @@ impl<'a> Importer<'a> {
                 let result = async {
                     let stored = self
                         .meta
-                        .put_image(*image, Vec::new())
+                        .put_image(DEFAULT_TEAM_ID, *image, Vec::new())
                         .await
                         .with_context(|| format!("put published image '{digest}'"))?;
                     ensure!(
@@ -1337,12 +1346,12 @@ impl<'a> Importer<'a> {
         }
         if needs_promote {
             self.meta
-                .promote_snapshot(record, Vec::new())
+                .promote_snapshot(Scope::DEFAULT_TEAM, record, Vec::new())
                 .await
                 .with_context(|| format!("promote snapshot '{id}'"))?;
         } else {
             self.meta
-                .register_snapshot(record, Vec::new())
+                .register_snapshot(DEFAULT_TEAM_ID, record, Vec::new())
                 .await
                 .with_context(|| format!("register snapshot '{id}'"))?;
         }
@@ -1353,7 +1362,7 @@ impl<'a> Importer<'a> {
             .with_context(|| format!("recheck legacy snapshot '{id}' after register"))?;
         if !still_live {
             self.meta
-                .retire_snapshot(id.clone())
+                .retire_snapshot(Scope::DEFAULT_TEAM, id.clone())
                 .await
                 .with_context(|| format!("retire concurrently deleted snapshot '{id}'"))?;
             bail!("legacy snapshot '{id}' was deleted during import");
@@ -1370,7 +1379,7 @@ impl<'a> Importer<'a> {
             is_valid_volume_component(volume_id),
             "invalid legacy volume id '{volume_id}'"
         );
-        let (raw, deleting) = self
+        let (mut raw, deleting) = self
             .read_legacy_json(
                 &format!("volumes/records/{volume_id}.json"),
                 "volume",
@@ -1379,6 +1388,10 @@ impl<'a> Importer<'a> {
             .await?;
         if deleting {
             return Ok(Step::Done(Outcome::SkippedDeleting));
+        }
+        // Pre-tenancy volumes belong to the admin team.
+        if let Value::Object(fields) = &mut raw {
+            fields.insert("teamId".to_owned(), json!(DEFAULT_TEAM_ID));
         }
         let mut record: VolumeRecord = serde_json::from_value(raw)
             .with_context(|| format!("decode legacy volume '{volume_id}'"))?;
@@ -1406,7 +1419,7 @@ impl<'a> Importer<'a> {
         record.reserved_by_sandbox_id = None;
         record.read_only_mounts.clear();
 
-        let (alias_bytes, existing_by_id, existing_by_name) = tokio::try_join!(
+        let (alias_bytes, existing_by_id, named_like_id, existing_by_name) = tokio::try_join!(
             async {
                 self.source
                     .read_alias("volumes/aliases", &record.name)
@@ -1415,19 +1428,21 @@ impl<'a> Importer<'a> {
             },
             async {
                 self.meta
-                    .get_volume(record.id.clone())
+                    .get_volume_by_id(record.id.clone())
                     .await
                     .context("query SQL volume catalog")
             },
             async {
-                if record.name == record.id {
-                    Ok(None)
-                } else {
-                    self.meta
-                        .get_volume(record.name.clone())
-                        .await
-                        .context("check SQL volume name")
-                }
+                self.meta
+                    .get_volume(Scope::DEFAULT_TEAM, record.id.clone())
+                    .await
+                    .context("check SQL volume ID against names")
+            },
+            async {
+                self.meta
+                    .get_volume(Scope::DEFAULT_TEAM, record.name.clone())
+                    .await
+                    .context("check SQL volume name")
             },
         )?;
         let alias_bytes = alias_bytes
@@ -1442,7 +1457,7 @@ impl<'a> Importer<'a> {
 
         normalize_managed_refs(&mut record.backing_layers, self.managed_url.as_deref());
 
-        let existing = match existing_by_id {
+        let existing = match existing_by_id.or(named_like_id) {
             Some(existing) if existing.id == record.id => Some(existing),
             Some(other) => bail!(
                 "volume ID '{}' collides with volume '{}'",
@@ -1510,7 +1525,7 @@ impl<'a> Importer<'a> {
             },
             async {
                 self.meta
-                    .get_image(digest.to_owned())
+                    .get_image(DEFAULT_TEAM_ID, digest.to_owned())
                     .await
                     .context("query SQL published image")
             },
@@ -1569,7 +1584,7 @@ impl<'a> Importer<'a> {
             },
             async {
                 self.meta
-                    .get_image_tag(tag.clone())
+                    .get_image_tag(DEFAULT_TEAM_ID, tag.clone())
                     .await
                     .context("query SQL image tag")
             },
@@ -1585,7 +1600,7 @@ impl<'a> Importer<'a> {
         let target_exists = self.available_images.contains(&record.image_digest)
             || self
                 .meta
-                .get_image(record.image_digest.clone())
+                .get_image(DEFAULT_TEAM_ID, record.image_digest.clone())
                 .await
                 .context("verify image tag target in SQL")?
                 .is_some();
@@ -1606,7 +1621,12 @@ impl<'a> Importer<'a> {
         } else {
             if !self.options.dry_run {
                 self.meta
-                    .put_image_tag(tag, record.image_digest, record.source_manifest_digest)
+                    .put_image_tag(
+                        DEFAULT_TEAM_ID,
+                        tag,
+                        record.image_digest,
+                        record.source_manifest_digest,
+                    )
                     .await
                     .with_context(|| format!("put image tag '{raw_tag}'"))?;
             }
@@ -1623,7 +1643,7 @@ impl<'a> Importer<'a> {
             self.read_legacy_json(&path, "image build", &id_str),
             async {
                 self.meta
-                    .get_build_job(id.clone())
+                    .get_build_job_by_id(id.clone())
                     .await
                     .context("query SQL build job")
             },
@@ -1681,6 +1701,11 @@ impl<'a> Importer<'a> {
         };
 
         let existing_status = if let Some(existing) = existing {
+            ensure!(
+                existing.team_id == DEFAULT_TEAM_ID,
+                "build job '{id}' already exists in SQL under team '{}'",
+                existing.team_id
+            );
             if existing.target == target
                 && existing.status == desired_status
                 && existing.result_image_digest == desired_digest
@@ -1706,7 +1731,7 @@ impl<'a> Importer<'a> {
         if !self.options.dry_run {
             if existing_status.is_none() {
                 self.meta
-                    .create_build_job(id.clone(), target)
+                    .create_build_job(DEFAULT_TEAM_ID, id.clone(), target)
                     .await
                     .with_context(|| format!("create SQL build job '{id}'"))?;
             }
@@ -2209,11 +2234,16 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let addr = listener.local_addr()?;
         let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
-        let rpc = tokio::spawn(transport::serve_tcp(listener, server.clone(), async move {
-            let _ = stop_rx.await;
-            Ok(())
-        }));
-        let meta = transport::connect(&addr.to_string()).await?;
+        let rpc = tokio::spawn(transport::serve_tcp(
+            listener,
+            server.clone(),
+            "metadata-test-token",
+            async move {
+                let _ = stop_rx.await;
+                Ok(())
+            },
+        ));
+        let meta = transport::connect(&addr.to_string(), "metadata-test-token").await?;
         let sbx_src = || json!({"Sandbox": {"source_sandbox_id": "original"}});
         let import_one = |id: &SnapshotId| {
             let id = id.clone();
@@ -2236,7 +2266,9 @@ mod tests {
         };
 
         let unrelated = sandbox_record();
-        server.register_snapshot(unrelated.clone(), &[]).await?;
+        server
+            .register_snapshot(DEFAULT_TEAM_ID, unrelated.clone(), &[])
+            .await?;
         let pin_id = Uuid::now_v7();
         server
             .register_pin(
@@ -2285,9 +2317,16 @@ mod tests {
 
         let report = import_one(&selected).await?;
         assert!(!report.has_failures() && report.imported == vec![selected.clone()]);
-        assert_eq!(server.get_snapshot("kept").await?.unwrap().id, selected);
+        assert_eq!(
+            server
+                .get_snapshot(Scope::DEFAULT_TEAM, "kept")
+                .await?
+                .unwrap()
+                .id,
+            selected
+        );
         assert!(server
-            .get_snapshot(&unselected.to_string())
+            .get_snapshot_by_id(&unselected.to_string())
             .await?
             .is_none());
         let content: Value = serde_json::from_slice(
@@ -2310,7 +2349,9 @@ mod tests {
         local_sql.manifest = None;
         local_sql.created_at_unix_ms = 1;
         local_sql.updated_at_unix_ms = 1;
-        server.register_snapshot(local_sql, &[]).await?;
+        server
+            .register_snapshot(DEFAULT_TEAM_ID, local_sql, &[])
+            .await?;
         seed_legacy(
             &repo,
             &repo_root,
@@ -2353,8 +2394,12 @@ mod tests {
         // 3. Guardrails: retired SQL ID, concurrent legacy delete during import.
         let retired = sandbox_record();
         let retired_id = retired.id.clone();
-        server.register_snapshot(retired, &[]).await?;
-        server.retire_snapshot(retired_id.clone()).await?;
+        server
+            .register_snapshot(DEFAULT_TEAM_ID, retired, &[])
+            .await?;
+        server
+            .retire_snapshot(Scope::DEFAULT_TEAM, retired_id.clone())
+            .await?;
         seed_legacy(
             &repo,
             &repo_root,
@@ -2424,6 +2469,7 @@ mod tests {
         ] {
             let mut val = serde_json::to_value(VolumeRecord {
                 id: id.into(),
+                team_id: DEFAULT_TEAM_ID,
                 name: name.into(),
                 mode,
                 size_mb: 128,
@@ -2436,6 +2482,8 @@ mod tests {
                 })],
                 read_only_mounts: Vec::new(),
             })?;
+            // Legacy records predate tenancy and carry no owner.
+            val.as_object_mut().unwrap().remove("teamId");
             if deleting {
                 val["deleting"] = json!(true);
             }
@@ -2532,25 +2580,37 @@ mod tests {
         assert_eq!(dry.skipped_uncommitted, vec![uncommitted_id]);
         assert_eq!(dry.skipped_deleting, vec![deleting_id]);
         assert_eq!(dry.volumes.imported, vec!["vol_user"]);
-        assert!(server.get_snapshot("python-tpl").await?.is_none());
+        assert!(server
+            .get_snapshot(Scope::DEFAULT_TEAM, "python-tpl")
+            .await?
+            .is_none());
 
         assert!(!import_all(false).await?.has_failures());
         assert_eq!(
             server
-                .get_snapshot("python-tpl")
+                .get_snapshot(Scope::DEFAULT_TEAM, "python-tpl")
                 .await?
                 .unwrap()
                 .source_kind,
             SnapshotSourceKind::Template
         );
-        assert!(server.get_volume("vol_user").await?.is_some());
+        assert!(server
+            .get_volume_by_id("vol_user")
+            .await?
+            .is_some_and(|volume| volume.team_id == DEFAULT_TEAM_ID));
         for skipped_vol in ["vol_seed", "vol_retired", "vol_work"] {
-            assert!(server.get_volume(skipped_vol).await?.is_none());
+            assert!(server.get_volume_by_id(skipped_vol).await?.is_none());
         }
-        assert_eq!(server.get_image(&image_digest).await?.unwrap(), image);
         assert_eq!(
             server
-                .get_image_tag(&pulled_tag)
+                .get_image(DEFAULT_TEAM_ID, &image_digest)
+                .await?
+                .unwrap(),
+            image
+        );
+        assert_eq!(
+            server
+                .get_image_tag(DEFAULT_TEAM_ID, &pulled_tag)
                 .await?
                 .unwrap()
                 .0
@@ -2559,12 +2619,16 @@ mod tests {
             Some("sha256:manifest123")
         );
         assert_eq!(
-            server.get_build_job(&ready_build_id).await?.unwrap().status,
+            server
+                .get_build_job_by_id(&ready_build_id)
+                .await?
+                .unwrap()
+                .status,
             BuildStatus::Ready
         );
         assert_eq!(
             server
-                .get_build_job(&failed_build_id)
+                .get_build_job_by_id(&failed_build_id)
                 .await?
                 .unwrap()
                 .error_reason,
@@ -2572,7 +2636,7 @@ mod tests {
         );
         assert_eq!(
             server
-                .get_build_job(&interrupted_build_id)
+                .get_build_job_by_id(&interrupted_build_id)
                 .await?
                 .unwrap()
                 .status,
@@ -2581,6 +2645,44 @@ mod tests {
 
         let rerun = import_all(false).await?;
         assert!(!rerun.has_failures() && rerun.imported.is_empty() && rerun.reused.len() == 4);
+
+        // A legacy volume ID that an existing volume uses as its name is rejected,
+        // so references to that name keep resolving to the existing volume.
+        let named = VolumeRecord {
+            id: "vol_named".into(),
+            team_id: DEFAULT_TEAM_ID,
+            name: "vol_clash".into(),
+            mode: VolumeMode::Exclusive,
+            size_mb: 128,
+            status: VolumeStatus::Ready,
+            reserved_by_sandbox_id: None,
+            backing_layers: Vec::new(),
+            read_only_mounts: Vec::new(),
+        };
+        meta.create_volume(named.clone(), None, Vec::new()).await?;
+        let mut clash = serde_json::to_value(VolumeRecord {
+            id: "vol_clash".into(),
+            name: "clash-data".into(),
+            ..named
+        })?;
+        clash.as_object_mut().unwrap().remove("teamId");
+        write_doc(
+            &repo_root,
+            "volumes/records/vol_clash.json",
+            &serde_json::to_vec(&clash)?,
+        )?;
+        write_doc(
+            &repo_root,
+            "volumes/aliases/clash-data",
+            &serde_json::to_vec("vol_clash")?,
+        )?;
+        for dry_run in [true, false] {
+            let failed = import_all(dry_run).await?.volumes.failed;
+            assert!(failed["vol_clash"].contains("collides with volume 'vol_named'"));
+        }
+        assert!(server.get_volume_by_id("vol_clash").await?.is_none());
+        fs::remove_file(repo_root.join("volumes/records/vol_clash.json"))?;
+        fs::remove_file(repo_root.join("volumes/aliases/clash-data"))?;
 
         // 5. Dangling image tag fails. Layer data is not hashed, but a declared UUID
         //    must match the sealed trailer, and a resized or missing blob fails.
@@ -2622,7 +2724,9 @@ mod tests {
         let missing_layer = import_all(true).await?;
         assert!(missing_layer.failed[&template_id].contains("missing managed layer"));
 
-        server.retire_snapshot(unrelated.id.clone()).await?;
+        server
+            .retire_snapshot(Scope::DEFAULT_TEAM, unrelated.id.clone())
+            .await?;
         server
             .register_pin(
                 agentenv_domain::ResourceKind::Snapshot,

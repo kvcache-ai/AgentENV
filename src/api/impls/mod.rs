@@ -9,6 +9,8 @@ mod sandbox;
 mod snapshots;
 pub(crate) mod template;
 mod template_helpers;
+#[cfg(test)]
+mod tenancy_tests;
 mod volumes;
 
 use std::sync::Arc;
@@ -17,6 +19,7 @@ use anyhow::Error as AnyhowError;
 use async_trait::async_trait;
 
 use super::proxy::{build_proxy_client, ProxyClient};
+use super::team_keys::TeamKeyResolver;
 use crate::api_key::ApiKey;
 use crate::image::ImageResolver;
 use crate::observability::ObservabilityService;
@@ -25,13 +28,42 @@ use crate::repository::RepositoryError;
 use crate::snapshot::SnapshotManager;
 use crate::template::TemplateBuilder;
 use crate::volume::VolumeManager;
+use agentenv_domain::{Scope, TeamRef};
 use agentenv_http_server::apis;
 use agentenv_http_server::models;
+use uuid::Uuid;
 
 use error::ApiError;
 
-#[derive(Clone, Debug)]
-pub struct Claims;
+/// The authenticated identity of an API request.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Claims {
+    /// The team the request acts as and whose resources it may see.
+    pub team: TeamRef,
+    /// Whether the request used the deployment's admin key or a key of an
+    /// admin team. Either may call operator routes and act as another team
+    /// through `X-Team-ID`.
+    pub admin: bool,
+    /// The team API key that authenticated the request; `None` for the admin key.
+    pub key_id: Option<Uuid>,
+}
+
+impl Claims {
+    /// Catalog visibility of the team the request acts as.
+    pub(crate) fn scope(&self) -> Scope {
+        self.team.scope()
+    }
+
+    /// Claims of a request authenticated with the admin key.
+    #[cfg(test)]
+    pub(crate) fn admin() -> Self {
+        Self {
+            team: TeamRef::default_team(),
+            admin: true,
+            key_id: None,
+        }
+    }
+}
 
 impl From<models::LogLevel> for crate::logging::LogLevel {
     fn from(level: models::LogLevel) -> Self {
@@ -66,6 +98,7 @@ pub struct ApiImpl {
     proxy_client: ProxyClient,
     sandbox_proxy_domains: Vec<String>,
     api_key: ApiKey,
+    team_keys: Arc<TeamKeyResolver>,
     builds: Arc<buildkit::BuildState>,
 }
 
@@ -81,6 +114,7 @@ impl ApiImpl {
         sandbox_proxy_domains: Vec<String>,
         api_key: ApiKey,
     ) -> Self {
+        let team_keys = Arc::new(TeamKeyResolver::new(snapshot_manager.meta().clone()));
         Self {
             orchestrator,
             snapshot_manager,
@@ -91,6 +125,7 @@ impl ApiImpl {
             proxy_client: build_proxy_client(),
             sandbox_proxy_domains,
             api_key,
+            team_keys,
             builds: Arc::new(buildkit::BuildState::default()),
         }
     }

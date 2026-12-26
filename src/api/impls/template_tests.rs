@@ -1,6 +1,8 @@
 use std::{sync::Arc, time::Duration};
 
-use agentenv_domain::{BuildErrorReason, BuildJobTransition, BuildStatus, BuildTarget};
+use agentenv_domain::{
+    BuildErrorReason, BuildJobTransition, BuildStatus, BuildTarget, Scope, DEFAULT_TEAM_ID,
+};
 use anyhow::{Context, Result};
 use axum::body::{to_bytes, Body};
 use http::{Method, Request, StatusCode};
@@ -32,7 +34,7 @@ use crate::{
     volume::{VolumeLimits, VolumeManager, VolumeMode, VolumeRecord, VolumeStatus},
 };
 
-const TEST_API_KEY: &str = "build-cleanup-test-api-key-0123456789";
+pub(crate) const TEST_API_KEY: &str = "build-cleanup-test-api-key-0123456789";
 
 pub(crate) async fn test_api_without_template(
     limits: VolumeLimits,
@@ -85,6 +87,7 @@ pub(crate) async fn test_api(
     let record = api
         .snapshot_manager
         .publish(
+            crate::types::DEFAULT_TEAM_ID,
             SnapshotId::generate(),
             Some(SnapshotAlias::parse("test-template")?),
             SnapshotConfig::mock(),
@@ -111,6 +114,17 @@ async fn send_auth(
     body: Option<Value>,
     authenticated: bool,
 ) -> Result<(StatusCode, Value)> {
+    let (status, _, body) = send_with_headers(api, method, uri, body, authenticated).await?;
+    Ok((status, body))
+}
+
+async fn send_with_headers(
+    api: &ApiImpl,
+    method: Method,
+    uri: &str,
+    body: Option<Value>,
+    authenticated: bool,
+) -> Result<(StatusCode, http::HeaderMap, Value)> {
     let mut req = Request::builder()
         .method(method)
         .uri(uri)
@@ -122,10 +136,11 @@ async fn send_auth(
     let response = crate::api::server::new(Arc::new(api.clone()))
         .oneshot(req.body(body.map_or_else(Body::empty, |b| Body::from(b.to_string())))?)
         .await?;
-    let status = response.status();
-    let bytes = to_bytes(response.into_body(), 4 * 1024 * 1024).await?;
+    let (parts, body) = response.into_parts();
+    let bytes = to_bytes(body, 4 * 1024 * 1024).await?;
     Ok((
-        status,
+        parts.status,
+        parts.headers,
         serde_json::from_slice(&bytes).unwrap_or(Value::Null),
     ))
 }
@@ -136,6 +151,7 @@ async fn create_work_volume(api: &ApiImpl, build_id: &SnapshotId) -> Result<Stri
         .create_volume(
             VolumeRecord {
                 id: id.clone(),
+                team_id: DEFAULT_TEAM_ID,
                 name: work_cache_name(build_id),
                 mode: VolumeMode::Exclusive,
                 size_mb: 1024,
@@ -153,7 +169,9 @@ async fn create_work_volume(api: &ApiImpl, build_id: &SnapshotId) -> Result<Stri
 
 async fn create_job(api: &ApiImpl, target: BuildTarget) -> Result<SnapshotId> {
     let id = SnapshotId::generate();
-    api.meta().create_build_job(id.clone(), target).await?;
+    api.meta()
+        .create_build_job(DEFAULT_TEAM_ID, id.clone(), target)
+        .await?;
     Ok(id)
 }
 
@@ -168,6 +186,191 @@ async fn start_job(api: &ApiImpl, id: &SnapshotId, owner: Option<&str>) -> Resul
         )
         .await?
         .is_some());
+    Ok(())
+}
+
+#[tokio::test]
+async fn template_list_tracks_same_name_retry_through_publication() -> Result<()> {
+    async fn request(api: &ApiImpl) -> Result<SnapshotId> {
+        let (status, body) = send(
+            api,
+            Method::POST,
+            "/v3/templates",
+            Some(json!({"name": "demo", "cpuCount": 3, "memoryMB": 768})),
+        )
+        .await?;
+        assert_eq!(status, StatusCode::ACCEPTED);
+        assert_eq!(body["templateID"], body["buildID"]);
+        SnapshotId::parse(body["templateID"].as_str().unwrap())
+    }
+
+    let (root, api) = test_api_without_template(VolumeLimits::default()).await?;
+    let first = request(&api).await?;
+    start_job(&api, &first, Some("test-node")).await?;
+    api.meta()
+        .update_build_job(
+            first.clone(),
+            BuildJobTransition::Fail {
+                reason: BuildErrorReason {
+                    message: "bad Dockerfile".into(),
+                    step: None,
+                },
+            },
+        )
+        .await?;
+    let alias = "/templates/aliases/demo";
+    assert_eq!(
+        send(&api, Method::GET, alias, None).await?.0,
+        StatusCode::NOT_FOUND
+    );
+
+    let retry = request(&api).await?;
+    assert_ne!(first, retry);
+    let image = create_job(
+        &api,
+        BuildTarget::Image {
+            name: "demo".into(),
+            tags: vec!["latest".into()],
+        },
+    )
+    .await?;
+    start_job(&api, &image, Some("test-node")).await?;
+    for status in ["waiting", "building"] {
+        if status == "building" {
+            start_job(&api, &retry, Some("remote-node")).await?;
+        }
+        assert_eq!(
+            send(&api, Method::GET, alias, None).await?.0,
+            StatusCode::NOT_FOUND
+        );
+        let (_, failed) = send(
+            &api,
+            Method::GET,
+            &format!("/templates/{first}/builds/{first}/status"),
+            None,
+        )
+        .await?;
+        assert_eq!(failed["status"], "error");
+        assert_eq!(failed["reason"]["message"], "bad Dockerfile");
+        for path in ["/v2/templates", "/templates"] {
+            let (code, rows) = send(&api, Method::GET, path, None).await?;
+            assert_eq!(code, StatusCode::OK);
+            let rows = rows.as_array().unwrap();
+            assert_eq!(rows.len(), 2);
+            for (id, expected) in [(&first, "error"), (&retry, status)] {
+                let row = rows
+                    .iter()
+                    .find(|row| row["templateID"] == id.to_string())
+                    .unwrap();
+                assert_eq!(row["buildID"], id.to_string());
+                assert_eq!(row["names"], json!(["admin/demo"]));
+                assert_eq!(row["buildStatus"], expected);
+                assert_eq!(row["cpuCount"], 3);
+                assert_eq!(row["memoryMB"], 768);
+            }
+        }
+    }
+
+    // Publish while the job still says building. Even a later page must suppress it.
+    let (_, _, manifest) = write_mock_built_artifacts(&root.path().join("retry"))?;
+    api.snapshot_manager
+        .publish(
+            crate::types::DEFAULT_TEAM_ID,
+            retry.clone(),
+            Some(SnapshotAlias::parse("demo")?),
+            SnapshotConfig::mock(),
+            manifest,
+            None,
+        )
+        .await?;
+    assert_eq!(
+        send(&api, Method::GET, alias, None).await?.1["templateID"],
+        retry.to_string()
+    );
+    let (_, all) = send(&api, Method::GET, "/templates", None).await?;
+    assert_eq!(all.as_array().unwrap().len(), 2);
+    let mut uri = "/v2/templates?limit=1".to_owned();
+    for (index, expected) in all.as_array().unwrap().iter().enumerate() {
+        let (code, headers, page) = send_with_headers(&api, Method::GET, &uri, None, true).await?;
+        assert_eq!(code, StatusCode::OK);
+        assert_eq!(page, json!([expected]));
+        if index == 0 {
+            uri = format!(
+                "/v2/templates?limit=1&nextToken={}",
+                headers["x-next-token"].to_str()?
+            );
+        } else {
+            assert!(!headers.contains_key("x-next-token"));
+        }
+    }
+    let ready = all
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["templateID"] == retry.to_string())
+        .unwrap();
+    assert_eq!(ready["buildStatus"], "ready");
+    assert_eq!(ready["buildID"], retry.to_string());
+    Ok(())
+}
+
+#[tokio::test]
+async fn template_list_keeps_unseen_build_when_it_publishes_between_pages() -> Result<()> {
+    async fn request(api: &ApiImpl, name: &str) -> Result<SnapshotId> {
+        let (status, body) = send(
+            api,
+            Method::POST,
+            "/v3/templates",
+            Some(json!({"name": name, "cpuCount": 3, "memoryMB": 768})),
+        )
+        .await?;
+        assert_eq!(status, StatusCode::ACCEPTED);
+        SnapshotId::parse(body["templateID"].as_str().unwrap())
+    }
+
+    let (root, api) = test_api_without_template(VolumeLimits::default()).await?;
+    let older = request(&api, "older").await?;
+    start_job(&api, &older, Some("test-node")).await?;
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    let newer = request(&api, "newer").await?;
+    start_job(&api, &newer, Some("test-node")).await?;
+
+    let (code, headers, page) =
+        send_with_headers(&api, Method::GET, "/v2/templates?limit=1", None, true).await?;
+    assert_eq!(code, StatusCode::OK);
+    assert_eq!(page[0]["templateID"], newer.to_string());
+    assert_eq!(page[0]["buildStatus"], "building");
+    let token = headers["x-next-token"].to_str()?;
+
+    // The pending build on page two publishes before that page is requested.
+    let (_, _, manifest) = write_mock_built_artifacts(&root.path().join("older"))?;
+    api.snapshot_manager
+        .publish(
+            crate::types::DEFAULT_TEAM_ID,
+            older.clone(),
+            Some(SnapshotAlias::parse("older")?),
+            SnapshotConfig::mock(),
+            manifest,
+            None,
+        )
+        .await?;
+
+    let url = format!("/v2/templates?limit=1&nextToken={token}");
+    let (code, headers, page) = send_with_headers(&api, Method::GET, &url, None, true).await?;
+    assert_eq!(code, StatusCode::OK);
+    let rows = page.as_array().unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["templateID"], older.to_string());
+    assert_eq!(rows[0]["buildID"], older.to_string());
+    assert_eq!(rows[0]["buildStatus"], "ready");
+    assert!(!headers.contains_key("x-next-token"));
+
+    let (_, all) = send(&api, Method::GET, "/templates", None).await?;
+    let all = all.as_array().unwrap();
+    assert_eq!(all.len(), 2);
+    assert_eq!(all[0]["templateID"], newer.to_string());
+    assert_eq!(all[1]["templateID"], older.to_string());
+    assert_eq!(all[1]["buildStatus"], "ready");
     Ok(())
 }
 
@@ -256,6 +459,7 @@ async fn image_and_template_build_creation_alias_resolution_and_tombstone() -> R
     let (_, _, manifest1) = write_mock_built_artifacts(&root.path().join("win"))?;
     api.snapshot_manager
         .publish(
+            crate::types::DEFAULT_TEAM_ID,
             id1.clone(),
             Some(SnapshotAlias::parse("shared-alias")?),
             SnapshotConfig::mock(),
@@ -278,6 +482,7 @@ async fn image_and_template_build_creation_alias_resolution_and_tombstone() -> R
     assert!(matches!(
         api.snapshot_manager
             .publish(
+                crate::types::DEFAULT_TEAM_ID,
                 id2,
                 Some(SnapshotAlias::parse("shared-alias")?),
                 SnapshotConfig::mock(),
@@ -326,7 +531,11 @@ async fn image_and_template_build_creation_alias_resolution_and_tombstone() -> R
         .0,
         StatusCode::NOT_FOUND
     );
-    assert!(api.meta().get_snapshot(id3.to_string()).await?.is_none());
+    assert!(api
+        .meta()
+        .get_snapshot_by_id(id3.to_string())
+        .await?
+        .is_none());
     Ok(())
 }
 
@@ -416,8 +625,17 @@ async fn builder_allocation_guards_and_concurrency_cap() -> Result<()> {
         .max_concurrent_builds;
     let mut active = Vec::new();
     for _ in 0..limit {
-        let id = SnapshotId::generate();
-        api.builds.reserve(id.clone(), BuildKind::Buildkit).unwrap();
+        let id = create_job(
+            &api,
+            BuildTarget::Template {
+                alias: None,
+                resources: SandboxResources::default(),
+            },
+        )
+        .await?;
+        api.builds
+            .reserve(id.clone(), BuildKind::Buildkit, DEFAULT_TEAM_ID)
+            .unwrap();
         active.push(id);
     }
     assert_eq!(
@@ -443,7 +661,11 @@ async fn builder_allocation_guards_and_concurrency_cap() -> Result<()> {
         StatusCode::CONFLICT
     );
     assert_eq!(
-        api.meta().get_build_job(waiting_tpl).await?.unwrap().status,
+        api.meta()
+            .get_build_job_by_id(waiting_tpl)
+            .await?
+            .unwrap()
+            .status,
         BuildStatus::Waiting
     );
     Ok(())
@@ -455,7 +677,7 @@ async fn build_status_projection_active_delete_protection_and_route_disambiguati
 
     // 1. Active local session blocks DELETE by ID and alias; cross-node SQL `building` also returns 409.
     api.builds
-        .reserve(record.id.clone(), BuildKind::Buildkit)
+        .reserve(record.id.clone(), BuildKind::Buildkit, DEFAULT_TEAM_ID)
         .unwrap();
     for reference in [
         record.id.to_string(),
@@ -506,7 +728,7 @@ async fn build_status_projection_active_delete_protection_and_route_disambiguati
     )
     .await?;
     api.builds
-        .reserve(steps_id.clone(), BuildKind::Steps)
+        .reserve(steps_id.clone(), BuildKind::Steps, DEFAULT_TEAM_ID)
         .unwrap();
     assert_eq!(
         send(
@@ -527,6 +749,7 @@ async fn build_status_projection_active_delete_protection_and_route_disambiguati
     let digest = api
         .meta()
         .put_image(
+            DEFAULT_TEAM_ID,
             PublishedImage::new(
                 "amd64".into(),
                 vec![LayerRef::Managed(ManagedLayerRef {
@@ -540,7 +763,12 @@ async fn build_status_projection_active_delete_protection_and_route_disambiguati
         )
         .await?;
     api.meta()
-        .put_image_tag(ImageTag::parse("web:v1")?, digest.clone(), None)
+        .put_image_tag(
+            DEFAULT_TEAM_ID,
+            ImageTag::parse("web:v1")?,
+            digest.clone(),
+            None,
+        )
         .await?;
     let img_id = create_job(
         &api,
@@ -562,7 +790,7 @@ async fn build_status_projection_active_delete_protection_and_route_disambiguati
 
     let session = api
         .builds
-        .reserve(img_id.clone(), BuildKind::Buildkit)
+        .reserve(img_id.clone(), BuildKind::Buildkit, DEFAULT_TEAM_ID)
         .unwrap();
     session.state.send_replace(SessionState::Publishing);
     let status_uri = format!("/templates/{img_id}/builds/{img_id}/status");
@@ -587,13 +815,18 @@ async fn build_status_projection_active_delete_protection_and_route_disambiguati
         StatusCode::NO_CONTENT
     );
     api.builds.remove(&img_id);
-    assert!(api.meta().get_image(digest).await?.is_some());
+    assert!(api
+        .meta()
+        .get_image(DEFAULT_TEAM_ID, digest)
+        .await?
+        .is_some());
 
     // 4. Template aliased "builds" resolves on /templates/builds, and repeated DELETE is idempotent & cleans logs.
     let (_, _, builds_manifest) = write_mock_built_artifacts(&root.path().join("builds-tpl"))?;
     let builds_tpl = api
         .snapshot_manager
         .publish(
+            crate::types::DEFAULT_TEAM_ID,
             SnapshotId::generate(),
             Some(SnapshotAlias::parse("builds")?),
             SnapshotConfig::mock(),
@@ -667,7 +900,7 @@ async fn supervision_cleanup_retries_and_sql_restart_recovery() -> Result<()> {
     let panic_vol = create_work_volume(&api, &panic_id).await?;
     let panic_session = api
         .builds
-        .reserve(panic_id.clone(), BuildKind::Buildkit)
+        .reserve(panic_id.clone(), BuildKind::Buildkit, DEFAULT_TEAM_ID)
         .unwrap();
     api.orchestrator
         .register_template_build(SandboxId::parse_str(&panic_id.to_string())?)
@@ -681,13 +914,17 @@ async fn supervision_cleanup_retries_and_sql_restart_recovery() -> Result<()> {
         panic!("injected worker panic");
     })
     .await;
-    let panic_job = api.meta().get_build_job(panic_id.clone()).await?.unwrap();
+    let panic_job = api
+        .meta()
+        .get_build_job_by_id(panic_id.clone())
+        .await?
+        .unwrap();
     assert_eq!(panic_job.status, BuildStatus::Error);
     assert_eq!(
         panic_job.error_reason.unwrap().message,
         "build worker panicked"
     );
-    assert!(api.meta().get_volume(panic_vol).await?.is_none());
+    assert!(api.meta().get_volume_by_id(panic_vol).await?.is_none());
     assert!(api.orchestrator.list_sandbox_ids().await?.is_empty());
     assert_eq!(
         read_build_logs(api.snapshot_manager.repository().as_ref(), &panic_id)
@@ -709,12 +946,13 @@ async fn supervision_cleanup_retries_and_sql_restart_recovery() -> Result<()> {
     let rpc1 = tokio::spawn(transport::serve_tcp(
         listener1,
         server1.clone(),
+        "metadata-test-token",
         async move {
             let _ = stop_rx1.await;
             Ok(())
         },
     ));
-    let tcp_meta = transport::connect(&addr.to_string()).await?;
+    let tcp_meta = transport::connect(&addr.to_string(), "metadata-test-token").await?;
     let (_, resolver) =
         crate::snapshot::mock::test_posix_storage(root.path(), root.path().join("retry-local"))?;
     api.snapshot_manager = Arc::new(
@@ -744,7 +982,7 @@ async fn supervision_cleanup_retries_and_sql_restart_recovery() -> Result<()> {
     let retry_vol = create_work_volume(&api, &retry_id).await?;
     let retry_session = api
         .builds
-        .reserve(retry_id.clone(), BuildKind::Buildkit)
+        .reserve(retry_id.clone(), BuildKind::Buildkit, DEFAULT_TEAM_ID)
         .unwrap();
 
     server1.close().await;
@@ -776,6 +1014,7 @@ async fn supervision_cleanup_retries_and_sql_restart_recovery() -> Result<()> {
     let rpc2 = tokio::spawn(transport::serve_tcp(
         listener2,
         server2.clone(),
+        "metadata-test-token",
         async move {
             let _ = stop_rx2.await;
             Ok(())
@@ -784,10 +1023,10 @@ async fn supervision_cleanup_retries_and_sql_restart_recovery() -> Result<()> {
 
     api.recover_builds().await?;
     assert!(!api.builds.contains(&retry_id));
-    assert!(api.meta().get_volume(retry_vol).await?.is_none());
+    assert!(api.meta().get_volume_by_id(retry_vol).await?.is_none());
     assert_eq!(
         api.meta()
-            .get_build_job(retry_id)
+            .get_build_job_by_id(retry_id)
             .await?
             .unwrap()
             .error_reason
@@ -840,30 +1079,38 @@ async fn supervision_cleanup_retries_and_sql_restart_recovery() -> Result<()> {
     .await?;
     start_job(&api, &live_id, Some("test-node")).await?;
     api.builds
-        .reserve(live_id.clone(), BuildKind::Buildkit)
+        .reserve(live_id.clone(), BuildKind::Buildkit, DEFAULT_TEAM_ID)
         .unwrap();
 
     api.recover_builds().await?;
 
     for id in [&interrupted_bk, &interrupted_steps] {
-        let job = api.meta().get_build_job(id.clone()).await?.unwrap();
+        let job = api.meta().get_build_job_by_id(id.clone()).await?.unwrap();
         assert_eq!(job.status, BuildStatus::Error);
         assert_eq!(
             job.error_reason.unwrap().message,
             "build interrupted by server restart"
         );
     }
-    assert!(api.meta().get_volume(interrupted_vol).await?.is_none());
+    assert!(api
+        .meta()
+        .get_volume_by_id(interrupted_vol)
+        .await?
+        .is_none());
     assert_eq!(
         api.meta()
-            .get_build_job(remote_running)
+            .get_build_job_by_id(remote_running)
             .await?
             .unwrap()
             .status,
         BuildStatus::Building
     );
     assert_eq!(
-        api.meta().get_build_job(live_id).await?.unwrap().status,
+        api.meta()
+            .get_build_job_by_id(live_id)
+            .await?
+            .unwrap()
+            .status,
         BuildStatus::Building
     );
     let _ = stop_tx2.send(());
@@ -915,35 +1162,55 @@ async fn builder_template_respects_delete_and_releases_pin_for_gc() -> Result<()
         ApiKey::new(TEST_API_KEY)?,
     );
 
-    let alias_str = builder_template_alias()?;
-    let alias = SnapshotAlias::parse(&alias_str)?;
+    // The builder is an internal template: published without an alias and
+    // then marked internal under the builder alias.
+    let alias = builder_template_alias()?;
     let (_, _, manifest_a) = write_mock_built_artifacts(&root.path().join("a"))?;
     let snap_a = manager
         .publish(
+            crate::types::DEFAULT_TEAM_ID,
             SnapshotId::generate(),
-            Some(alias.clone()),
+            None,
             SnapshotConfig::mock(),
             manifest_a,
             None,
         )
         .await?;
+    assert!(
+        api.meta()
+            .set_snapshot_internal(DEFAULT_TEAM_ID, snap_a.id.clone(), alias.clone())
+            .await?
+    );
 
     let handle_a = api.builder_template().await?;
     assert_eq!(handle_a.id, snap_a.id);
+    // It never resolves for a team, not even for the team that owns it.
+    for reference in [alias.clone(), snap_a.id.to_string()] {
+        assert!(manager
+            .get_metadata(Scope::DEFAULT_TEAM, &reference)
+            .await?
+            .is_none());
+    }
 
-    api.delete_template_ref(&alias_str).await.unwrap();
+    assert!(api.delete_internal_template(&alias).await.unwrap());
     assert_eq!(server.collect_garbage(64).await?.reaped_snapshots, 0);
 
     let (_, _, manifest_b) = write_mock_built_artifacts(&root.path().join("b"))?;
     let snap_b = manager
         .publish(
+            crate::types::DEFAULT_TEAM_ID,
             SnapshotId::generate(),
-            Some(alias),
+            None,
             SnapshotConfig::mock(),
             manifest_b,
             None,
         )
         .await?;
+    assert!(
+        api.meta()
+            .set_snapshot_internal(DEFAULT_TEAM_ID, snap_b.id.clone(), alias)
+            .await?
+    );
     let handle_b = api.builder_template().await?;
     assert_eq!(handle_b.id, snap_b.id);
 
@@ -1118,17 +1385,18 @@ async fn builder_websocket_tunnel_cap_drain_and_close() -> Result<()> {
     };
     use tokio_tungstenite::{
         connect_async,
-        tungstenite::{Error, Message as ClientMessage},
+        tungstenite::{client::IntoClientRequest, Error, Message as ClientMessage},
     };
 
     let (_root, api, record) = test_api(VolumeLimits::default()).await?;
+    let other_key = crate::api::impls::tenancy_tests::team_key(&api, "alpha").await?;
     let dead_worker = TcpListener::bind("127.0.0.1:0").await?;
     let address = dead_worker.local_addr()?;
     drop(dead_worker);
 
     let session = api
         .builds
-        .reserve(record.id.clone(), BuildKind::Buildkit)
+        .reserve(record.id.clone(), BuildKind::Buildkit, DEFAULT_TEAM_ID)
         .unwrap();
     assert!(session.ready(address));
 
@@ -1138,13 +1406,24 @@ async fn builder_websocket_tunnel_cap_drain_and_close() -> Result<()> {
         listener.local_addr()?,
         record.id
     );
+    let request = |key: &str| {
+        let mut req = url.as_str().into_client_request().unwrap();
+        let key = key.parse().unwrap();
+        req.headers_mut().insert("x-api-key", key);
+        req
+    };
     let app = buildkit_router(Arc::new(api));
     let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
 
     let result = tokio::time::timeout(Duration::from_secs(10), async {
+        let Error::Http(resp) = connect_async(request(&other_key)).await.unwrap_err() else {
+            panic!("expected HTTP error");
+        };
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+
         // Failed upstream connects return their connection permits.
         for _ in 0..MAX_TUNNEL_CONNECTIONS + 1 {
-            let Error::Http(resp) = connect_async(&url).await.unwrap_err() else {
+            let Error::Http(resp) = connect_async(request(TEST_API_KEY)).await.unwrap_err() else {
                 panic!("expected HTTP error");
             };
             assert_eq!(resp.status(), StatusCode::BAD_GATEWAY);
@@ -1154,10 +1433,10 @@ async fn builder_websocket_tunnel_cap_drain_and_close() -> Result<()> {
         let mut sockets = Vec::new();
         let mut streams = Vec::new();
         for _ in 0..MAX_TUNNEL_CONNECTIONS {
-            sockets.push(connect_async(&url).await?.0);
+            sockets.push(connect_async(request(TEST_API_KEY)).await?.0);
             streams.push(worker.accept().await?.0);
         }
-        let Error::Http(resp) = connect_async(&url).await.unwrap_err() else {
+        let Error::Http(resp) = connect_async(request(TEST_API_KEY)).await.unwrap_err() else {
             panic!("expected 429 saturation");
         };
         assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);

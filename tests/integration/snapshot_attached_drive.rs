@@ -211,6 +211,7 @@ async fn publish_capture(
 
     Ok(snapshot_manager
         .publish_snapshot(
+            agentenv::types::DEFAULT_TEAM_ID,
             captured,
             agentenv::snapshot::SnapshotPlacement::Distributed,
             Some(SnapshotAlias::parse(alias)?),
@@ -236,7 +237,14 @@ async fn frozen_volumes_survive_deletion_without_vm_snapshot() -> Result<()> {
     config.mem_size_mib = 512;
     for name in ["data", "archive"] {
         let volume = volumes
-            .create(name.to_owned(), VolumeMode::Exclusive, None, None, 1024)
+            .create(
+                agentenv::types::DEFAULT_TEAM_ID,
+                name.to_owned(),
+                VolumeMode::Exclusive,
+                None,
+                None,
+                1024,
+            )
             .await?;
         let image_config = volumes
             .local_backing(&volume)
@@ -668,7 +676,7 @@ async fn attached_overlaybd_drive_is_visible_on_snapshot_based_build() -> Result
     .await?;
 
     let loaded_snapshot = snapshot_manager
-        .get(&alias)
+        .get(agentenv::types::Scope::DEFAULT_TEAM, &alias)
         .await?
         .ok_or_else(|| anyhow!("snapshot should exist"))?;
     assert_committed_attached_drive_metadata(
@@ -691,13 +699,14 @@ async fn attached_overlaybd_drive_is_visible_on_snapshot_based_build() -> Result
     sandbox.stop().await?;
 
     let runnable = snapshot_manager
-        .load_runnable(&alias)
+        .load_runnable(agentenv::types::Scope::DEFAULT_TEAM, &alias)
         .await?
         .ok_or_else(|| anyhow!("base runnable snapshot should exist"))?;
     let derived_id = SnapshotId::generate();
     builder
         .build_from_snapshot_and_publish(
             &snapshot_manager,
+            agentenv::types::DEFAULT_TEAM_ID,
             TemplateBuildSpec::new()
                 .alias(derived_alias.clone())
                 .resources(1, 128)
@@ -708,7 +717,7 @@ async fn attached_overlaybd_drive_is_visible_on_snapshot_based_build() -> Result
         .await?;
 
     let derived = snapshot_manager
-        .get(&derived_alias)
+        .get(agentenv::types::Scope::DEFAULT_TEAM, &derived_alias)
         .await?
         .ok_or_else(|| anyhow!("derived snapshot should exist"))?;
     assert_committed_attached_drive_metadata(
@@ -760,7 +769,7 @@ async fn writable_attached_overlaybd_drive_preserves_metadata_and_mount_mode() -
     .await?;
 
     let committed = snapshot_manager
-        .get(&alias)
+        .get(agentenv::types::Scope::DEFAULT_TEAM, &alias)
         .await?
         .ok_or_else(|| anyhow!("snapshot should exist"))?;
     assert_committed_attached_drive_metadata(
@@ -830,7 +839,7 @@ async fn launch_time_attached_drive_keeps_its_slot_across_captures() -> Result<(
     publish_capture(&snapshot_manager, &base_alias, captured).await?;
 
     let runnable = snapshot_manager
-        .load_runnable(&base_alias)
+        .load_runnable(agentenv::types::Scope::DEFAULT_TEAM, &base_alias)
         .await?
         .ok_or_else(|| anyhow!("base snapshot should exist"))?;
     let launch_config = SandboxLaunchConfig {
@@ -855,7 +864,7 @@ async fn launch_time_attached_drive_keeps_its_slot_across_captures() -> Result<(
     publish_capture(&snapshot_manager, &first_alias, captured).await?;
 
     let runnable = snapshot_manager
-        .load_runnable(&first_alias)
+        .load_runnable(agentenv::types::Scope::DEFAULT_TEAM, &first_alias)
         .await?
         .ok_or_else(|| anyhow!("first snapshot should exist"))?;
     let manifest = runnable.manifest.runtime_manifest();
@@ -896,7 +905,7 @@ async fn launch_time_attached_drive_keeps_its_slot_across_captures() -> Result<(
         let second_alias = unique_alias_for_test("launch_drive_second");
         publish_capture(&snapshot_manager, &second_alias, captured).await?;
         let runnable = snapshot_manager
-            .load_runnable(&second_alias)
+            .load_runnable(agentenv::types::Scope::DEFAULT_TEAM, &second_alias)
             .await?
             .ok_or_else(|| anyhow!("second snapshot should exist"))?;
         assert_eq!(

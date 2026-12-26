@@ -18,7 +18,7 @@ use crate::image::oci_image::ImageFormat;
 use crate::metadata::MetaClient;
 use crate::prometheus::MetricGuard;
 use crate::repository::Repository;
-use crate::types::ImageTag;
+use crate::types::{ImageTag, TeamId};
 
 const IMAGE_RESOLVE_STAGE_DURATION: &str = "agentenv_image_resolve_stage_duration_seconds";
 
@@ -234,18 +234,20 @@ impl ImageResolver {
 
     pub(crate) async fn publish_image_with_tags(
         &self,
+        team: TeamId,
         image: &ResolvedBlockImage,
         tags: &[ImageTag],
     ) -> Result<String> {
         self.published
             .as_ref()
             .context("image repository is not configured")?
-            .publish_image_with_tags(image, tags)
+            .publish_image_with_tags(team, image, tags)
             .await
     }
 
     fn spawn_pulled_publication(
         &self,
+        team: TeamId,
         tag: ImageTag,
         source_manifest_digest: String,
         image: &ResolvedBlockImage,
@@ -255,11 +257,12 @@ impl ImageResolver {
         }
         self.published
             .as_ref()?
-            .spawn_pulled_publication(tag, source_manifest_digest, image)
+            .spawn_pulled_publication(team, tag, source_manifest_digest, image)
     }
 
     async fn publish_pulled_now(
         &self,
+        team: TeamId,
         tag: &ImageTag,
         source_manifest_digest: &str,
         image: &ResolvedBlockImage,
@@ -270,7 +273,7 @@ impl ImageResolver {
             .filter(|_| self.pulled_image_publication_enabled)
             .context("pulled image publication is not configured")?;
         published
-            .publish_pulled_now(tag, source_manifest_digest, image)
+            .publish_pulled_now(team, tag, source_manifest_digest, image)
             .await
     }
 
@@ -285,44 +288,53 @@ impl ImageResolver {
                     .any(|registry| Some(registry.as_str()) == host))
     }
 
-    async fn resolve_published(&self, digest: &str) -> ImageResult<ResolvedBlockImage> {
+    async fn resolve_published(
+        &self,
+        team: TeamId,
+        digest: &str,
+    ) -> ImageResult<ResolvedBlockImage> {
         self.published
             .as_ref()
             .context("image repository is not configured")?
-            .resolve_digest(digest)
+            .resolve_digest(team, digest)
             .await
     }
 
-    async fn resolve_tag(&self, reference: &str) -> ImageResult<ResolvedBlockImage> {
+    async fn resolve_tag(&self, team: TeamId, reference: &str) -> ImageResult<ResolvedBlockImage> {
         self.published
             .as_ref()
             .context("image repository is not configured")?
-            .resolve_tag(reference)
+            .resolve_tag(team, reference)
             .await
     }
 
-    pub async fn resolve(&self, image_ref: &str) -> ImageResult<ResolvedBlockImage> {
-        self.resolve_with_registry_auth(image_ref, None).await
+    /// Resolves `image_ref` for `team`: AgentENV-published tags resolve among
+    /// the team's own tags and digests among the images it published, and
+    /// pulled images publish as its tags.
+    pub async fn resolve(&self, team: TeamId, image_ref: &str) -> ImageResult<ResolvedBlockImage> {
+        self.resolve_with_registry_auth(team, image_ref, None).await
     }
 
     /// Resolves `image_ref` without publishing a pulled image.
     pub(crate) async fn resolve_unpublished(
         &self,
+        team: TeamId,
         image_ref: &str,
     ) -> ImageResult<ResolvedBlockImage> {
-        Ok(self.resolve_inner(image_ref, None).await?.0)
+        Ok(self.resolve_inner(team, image_ref, None).await?.0)
     }
 
     /// Resolves `image_ref`. Images pulled with request credentials are never
     /// published.
     pub(crate) async fn resolve_with_registry_auth(
         &self,
+        team: TeamId,
         image_ref: &str,
         auth: Option<&RegistryAuth>,
     ) -> ImageResult<ResolvedBlockImage> {
-        let (resolved, pulled) = self.resolve_inner(image_ref, auth).await?;
+        let (resolved, pulled) = self.resolve_inner(team, image_ref, auth).await?;
         if let Some((tag, manifest_digest)) = pulled.filter(|(tag, _)| self.publishes_pulled(tag)) {
-            self.spawn_pulled_publication(tag, manifest_digest, &resolved);
+            self.spawn_pulled_publication(team, tag, manifest_digest, &resolved);
         }
         Ok(resolved)
     }
@@ -331,9 +343,10 @@ impl ImageResolver {
     /// whatever `publish_pulled_images` and `publish_pulled_registries` say.
     pub(crate) async fn pull_and_publish(
         &self,
+        team: TeamId,
         image_ref: &str,
     ) -> ImageResult<(ImageTag, PulledPublication)> {
-        let (resolved, pulled) = self.resolve_inner(image_ref, None).await?;
+        let (resolved, pulled) = self.resolve_inner(team, image_ref, None).await?;
         let (tag, manifest_digest) = pulled.ok_or_else(|| ImageError::InvalidReference {
             reason: format!(
                 "image '{}' cannot be published; only standard OCI images referenced by tag \
@@ -342,7 +355,7 @@ impl ImageResolver {
             ),
         })?;
         let publication = self
-            .publish_pulled_now(&tag, &manifest_digest, &resolved)
+            .publish_pulled_now(team, &tag, &manifest_digest, &resolved)
             .await?;
         Ok((tag, publication))
     }
@@ -351,6 +364,7 @@ impl ImageResolver {
     /// its source manifest when it is a pulled image that can be published.
     async fn resolve_inner(
         &self,
+        team: TeamId,
         image_ref: &str,
         auth: Option<&RegistryAuth>,
     ) -> ImageResult<(ResolvedBlockImage, Option<(ImageTag, String)>)> {
@@ -364,7 +378,7 @@ impl ImageResolver {
                         .into(),
                 });
             }
-            return Ok((self.resolve_tag(reference).await?, None));
+            return Ok((self.resolve_tag(team, reference).await?, None));
         }
         if trimmed.starts_with("sha256:") {
             if auth.is_some() {
@@ -373,7 +387,7 @@ impl ImageResolver {
                         .into(),
                 });
             }
-            return Ok((self.resolve_published(trimmed).await?, None));
+            return Ok((self.resolve_published(team, trimmed).await?, None));
         }
         let candidates = image_ref_candidates(
             image_ref,
@@ -806,6 +820,7 @@ mod tests {
     use super::*;
     use crate::cfg::{ImageConfig, ImageResolverConfig};
     use crate::image::cache::ImageCacheService;
+    use agentenv_domain::DEFAULT_TEAM_ID;
     use serde_json::json;
     use tempfile::TempDir;
 
@@ -836,7 +851,7 @@ mod tests {
             password: "secret".into(),
         };
         let error = resolver
-            .resolve_with_registry_auth("team/base", Some(&auth))
+            .resolve_with_registry_auth(DEFAULT_TEAM_ID, "team/base", Some(&auth))
             .await
             .unwrap_err();
         assert!(error.is_user_error());
@@ -873,7 +888,7 @@ mod tests {
         let digest = crate::digest::sha256_digest(b"published image");
         for reference in [" aenv/web:v1 ", digest.as_str()] {
             let error = resolver
-                .resolve_with_registry_auth(reference, Some(&auth))
+                .resolve_with_registry_auth(DEFAULT_TEAM_ID, reference, Some(&auth))
                 .await
                 .unwrap_err();
             assert!(matches!(error, ImageError::InvalidReference { .. }));
@@ -1411,7 +1426,7 @@ mod tests {
         let resolver = test_resolver_with_search(&temp, vec![]);
 
         let err = resolver
-            .resolve("ubuntu")
+            .resolve(DEFAULT_TEAM_ID, "ubuntu")
             .await
             .expect_err("empty search list should fail");
 
@@ -1514,23 +1529,29 @@ mod tests {
             base_context: agentenv_domain::CommandContext::default(),
             raw_config: Some(raw.clone()),
         };
-        let digest = publisher.publish_image_with_tags(&built, &[]).await?;
+        let digest = publisher
+            .publish_image_with_tags(DEFAULT_TEAM_ID, &built, &[])
+            .await?;
         assert_ne!(digest, built.image_ref);
         assert_eq!(
-            publisher.publish_image_with_tags(&built, &[]).await?,
+            publisher
+                .publish_image_with_tags(DEFAULT_TEAM_ID, &built, &[])
+                .await?,
             digest
         );
         let mut changed = built.clone();
         changed.raw_config = Some(json!({"Cmd": ["different"]}));
         assert_ne!(
-            publisher.publish_image_with_tags(&changed, &[]).await?,
+            publisher
+                .publish_image_with_tags(DEFAULT_TEAM_ID, &changed, &[])
+                .await?,
             digest
         );
         drop(source);
         drop(node_a);
         let (reader, _) = local_resolver(&node_b);
         let reader = reader.with_repository(repository, meta.clone());
-        let resolved = reader.resolve(&digest).await?;
+        let resolved = reader.resolve(DEFAULT_TEAM_ID, &digest).await?;
         assert_eq!(resolved.image_ref, digest);
         assert_eq!(resolved.raw_config, Some(raw));
         assert_eq!(
@@ -1546,17 +1567,23 @@ mod tests {
             .all(|layer| { std::path::Path::new(layer["file"].as_str().unwrap()).is_file() }));
         tokio::fs::remove_file(&resolved.overlaybd_config_path).await?;
         assert!(reader
-            .resolve(&digest)
+            .resolve(DEFAULT_TEAM_ID, &digest)
             .await?
             .overlaybd_config_path
             .is_file());
+        assert!(matches!(
+            reader
+                .resolve(agentenv_domain::TeamId::new(i64::MAX)?, &digest)
+                .await,
+            Err(ImageError::NotFound { .. })
+        ));
         let unknown = crate::digest::sha256_digest(b"unknown");
         assert!(matches!(
-            reader.resolve(&unknown).await,
+            reader.resolve(DEFAULT_TEAM_ID, &unknown).await,
             Err(ImageError::NotFound { .. })
         ));
         assert!(matches!(
-            reader.resolve("sha256:invalid").await,
+            reader.resolve(DEFAULT_TEAM_ID, "sha256:invalid").await,
             Err(ImageError::InvalidReference { .. })
         ));
         Ok(())
@@ -1582,30 +1609,51 @@ mod tests {
             base_context: agentenv_domain::CommandContext::default(),
             raw_config: Some(json!({"Cmd": ["v1"]})),
         };
-        let first = resolver.publish_image_with_tags(&built, &[]).await?;
+        let first = resolver
+            .publish_image_with_tags(DEFAULT_TEAM_ID, &built, &[])
+            .await?;
         built.raw_config = Some(json!({"Cmd": ["v2"]}));
-        let second = resolver.publish_image_with_tags(&built, &[]).await?;
+        let second = resolver
+            .publish_image_with_tags(DEFAULT_TEAM_ID, &built, &[])
+            .await?;
 
         let tag = ImageTag::parse("web:v1")?;
-        meta.put_image_tag(tag.clone(), first.clone(), None).await?;
-        let resolved = resolver.resolve(" aenv/web:v1 ").await?;
+        meta.put_image_tag(DEFAULT_TEAM_ID, tag.clone(), first.clone(), None)
+            .await?;
+        let resolved = resolver.resolve(DEFAULT_TEAM_ID, " aenv/web:v1 ").await?;
+        // Tags belong to a team; another team's lookup does not find them.
+        assert!(matches!(
+            resolver
+                .resolve(agentenv_domain::TeamId::new(i64::MAX)?, "aenv/web:v1")
+                .await,
+            Err(ImageError::NotFound { .. })
+        ));
         assert_eq!(resolved.image_ref, first);
         assert_eq!(resolved.raw_config, Some(json!({"Cmd": ["v1"]})));
 
         // The node cache is keyed by digest, so a moved tag is never served stale.
-        meta.put_image_tag(tag.clone(), second.clone(), None)
+        meta.put_image_tag(DEFAULT_TEAM_ID, tag.clone(), second.clone(), None)
             .await?;
-        let resolved = resolver.resolve("aenv/web:v1").await?;
+        let resolved = resolver.resolve(DEFAULT_TEAM_ID, "aenv/web:v1").await?;
         assert_eq!(resolved.image_ref, second);
         assert_eq!(resolved.raw_config, Some(json!({"Cmd": ["v2"]})));
+        // The publisher keeps the digest its tag no longer points to.
+        let resolved = resolver.resolve(DEFAULT_TEAM_ID, &first).await?;
+        assert_eq!(resolved.image_ref, first);
+        assert_eq!(resolved.raw_config, Some(json!({"Cmd": ["v1"]})));
 
         assert!(matches!(
-            resolver.resolve("aenv/web").await,
+            resolver.resolve(DEFAULT_TEAM_ID, "aenv/web").await,
             Err(ImageError::NotFound { .. })
         ));
         let gone = ImageTag::parse("web:gone")?;
         assert!(meta
-            .put_image_tag(gone, crate::digest::sha256_digest(b"deleted"), None,)
+            .put_image_tag(
+                DEFAULT_TEAM_ID,
+                gone,
+                crate::digest::sha256_digest(b"deleted"),
+                None,
+            )
             .await
             .is_err());
         for invalid in [
@@ -1615,7 +1663,7 @@ mod tests {
             "aenv/team/web:v1",
         ] {
             assert!(matches!(
-                resolver.resolve(invalid).await,
+                resolver.resolve(DEFAULT_TEAM_ID, invalid).await,
                 Err(ImageError::InvalidReference { .. })
             ));
         }
@@ -1623,11 +1671,11 @@ mod tests {
         // denying every registry proves the reference took the OCI path.
         resolver.allowed_registries = Some(Vec::new());
         assert!(matches!(
-            resolver.resolve("docker.io/aenv/web:v1").await,
+            resolver.resolve(DEFAULT_TEAM_ID, "docker.io/aenv/web:v1").await,
             Err(ImageError::InvalidReference { reason }) if reason.contains("allowed registr")
         ));
         assert!(meta
-            .put_image_tag(tag, "sha256:short".to_owned(), None)
+            .put_image_tag(DEFAULT_TEAM_ID, tag, "sha256:short".to_owned(), None)
             .await
             .is_err());
         Ok(())
@@ -1697,15 +1745,15 @@ mod tests {
         let second = crate::digest::sha256_digest(b"second manifest");
 
         let older = resolver
-            .spawn_pulled_publication(tag.clone(), first, &slow)
+            .spawn_pulled_publication(DEFAULT_TEAM_ID, tag.clone(), first, &slow)
             .unwrap();
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         let newer = resolver
-            .spawn_pulled_publication(tag.clone(), second.clone(), &fast)
+            .spawn_pulled_publication(DEFAULT_TEAM_ID, tag.clone(), second.clone(), &fast)
             .unwrap();
         newer.await?;
         older.await?;
-        let (record, _) = meta.get_image_tag(tag).await?.unwrap();
+        let (record, _) = meta.get_image_tag(DEFAULT_TEAM_ID, tag).await?.unwrap();
         assert_eq!(record.source_manifest_digest, Some(second));
         Ok(())
     }
@@ -1738,26 +1786,31 @@ mod tests {
         };
         let first = crate::digest::sha256_digest(b"first manifest");
         resolver
-            .spawn_pulled_publication(tag.clone(), first.clone(), &pulled)
+            .spawn_pulled_publication(DEFAULT_TEAM_ID, tag.clone(), first.clone(), &pulled)
             .unwrap()
             .await?;
-        let (record, _) = meta.get_image_tag(tag.clone()).await?.unwrap();
+        let (record, _) = meta
+            .get_image_tag(DEFAULT_TEAM_ID, tag.clone())
+            .await?
+            .unwrap();
         assert_eq!(record.source_manifest_digest, Some(first.clone()));
-        let resolved = other.resolve("aenv/docker.io/library/python:3.12").await?;
+        let resolved = other
+            .resolve(DEFAULT_TEAM_ID, "aenv/docker.io/library/python:3.12")
+            .await?;
         assert_eq!(resolved.image_ref, record.image_digest);
         assert_eq!(resolved.raw_config, pulled.raw_config);
 
         // This node skips a source it published; another node checks the tag
         // and leaves it unchanged.
         assert!(resolver
-            .spawn_pulled_publication(tag.clone(), first.clone(), &pulled)
+            .spawn_pulled_publication(DEFAULT_TEAM_ID, tag.clone(), first.clone(), &pulled)
             .is_none());
         other
-            .spawn_pulled_publication(tag.clone(), first, &pulled)
+            .spawn_pulled_publication(DEFAULT_TEAM_ID, tag.clone(), first, &pulled)
             .unwrap()
             .await?;
         assert_eq!(
-            meta.get_image_tag(tag.clone())
+            meta.get_image_tag(DEFAULT_TEAM_ID, tag.clone())
                 .await?
                 .map(|(entry, _)| entry),
             Some(record.clone())
@@ -1767,10 +1820,13 @@ mod tests {
         let second = crate::digest::sha256_digest(b"second manifest");
         pulled.raw_config = Some(json!({"Cmd": ["python3.12"]}));
         resolver
-            .spawn_pulled_publication(tag.clone(), second.clone(), &pulled)
+            .spawn_pulled_publication(DEFAULT_TEAM_ID, tag.clone(), second.clone(), &pulled)
             .unwrap()
             .await?;
-        let (moved, _) = meta.get_image_tag(tag.clone()).await?.unwrap();
+        let (moved, _) = meta
+            .get_image_tag(DEFAULT_TEAM_ID, tag.clone())
+            .await?
+            .unwrap();
         assert_ne!(moved.image_digest, record.image_digest);
         assert_eq!(moved.source_manifest_digest, Some(second));
 
@@ -1781,14 +1837,18 @@ mod tests {
         };
         let foreign = crate::image::PublishedImage::new(
             foreign_architecture.into(),
-            meta.get_image(moved.image_digest).await?.unwrap().layers,
+            meta.get_image(DEFAULT_TEAM_ID, moved.image_digest)
+                .await?
+                .unwrap()
+                .layers,
             json!({}),
         );
-        let foreign = meta.put_image(foreign, Vec::new()).await?;
-        meta.put_image_tag(tag.clone(), foreign.clone(), None)
+        let foreign = meta.put_image(DEFAULT_TEAM_ID, foreign, Vec::new()).await?;
+        meta.put_image_tag(DEFAULT_TEAM_ID, tag.clone(), foreign.clone(), None)
             .await?;
         resolver
             .spawn_pulled_publication(
+                DEFAULT_TEAM_ID,
                 tag.clone(),
                 crate::digest::sha256_digest(b"third manifest"),
                 &pulled,
@@ -1796,7 +1856,7 @@ mod tests {
             .unwrap()
             .await?;
         assert_eq!(
-            meta.get_image_tag(tag.clone())
+            meta.get_image_tag(DEFAULT_TEAM_ID, tag.clone())
                 .await?
                 .map(|(entry, _)| entry.image_digest),
             Some(foreign)
@@ -1808,11 +1868,11 @@ mod tests {
             .0
             .with_repository(repository.clone(), meta);
         assert!(unwired
-            .spawn_pulled_publication(tag.clone(), fourth.clone(), &pulled)
+            .spawn_pulled_publication(DEFAULT_TEAM_ID, tag.clone(), fourth.clone(), &pulled)
             .is_none());
         pulled.raw_config = None;
         assert!(resolver
-            .spawn_pulled_publication(tag, fourth, &pulled)
+            .spawn_pulled_publication(DEFAULT_TEAM_ID, tag, fourth, &pulled)
             .is_none());
         Ok(())
     }
@@ -1842,24 +1902,27 @@ mod tests {
             raw_config: Some(json!({"Cmd": ["app"]})),
         };
         let first = crate::digest::sha256_digest(b"first manifest");
-        let PulledPublication::Published(digest) =
-            resolver.publish_pulled_now(&tag, &first, &pulled).await?
+        let PulledPublication::Published(digest) = resolver
+            .publish_pulled_now(DEFAULT_TEAM_ID, &tag, &first, &pulled)
+            .await?
         else {
             panic!("expected a publication");
         };
         assert_eq!(
-            meta.get_image_tag(tag.clone())
+            meta.get_image_tag(DEFAULT_TEAM_ID, tag.clone())
                 .await?
                 .map(|(entry, _)| entry.image_digest),
             Some(digest.clone())
         );
         assert_eq!(
-            resolver.publish_pulled_now(&tag, &first, &pulled).await?,
+            resolver
+                .publish_pulled_now(DEFAULT_TEAM_ID, &tag, &first, &pulled)
+                .await?,
             PulledPublication::Unchanged(digest.clone())
         );
         // Background publication of the same source is already done.
         assert!(resolver
-            .spawn_pulled_publication(tag.clone(), first, &pulled)
+            .spawn_pulled_publication(DEFAULT_TEAM_ID, tag.clone(), first, &pulled)
             .is_none());
 
         let foreign_architecture = match oci_image::host_arch_to_oci(&detect_arch()?)? {
@@ -1868,14 +1931,20 @@ mod tests {
         };
         let foreign = crate::image::PublishedImage::new(
             foreign_architecture.into(),
-            meta.get_image(digest).await?.unwrap().layers,
+            meta.get_image(DEFAULT_TEAM_ID, digest)
+                .await?
+                .unwrap()
+                .layers,
             json!({}),
         );
-        let foreign = meta.put_image(foreign, Vec::new()).await?;
-        meta.put_image_tag(tag.clone(), foreign, None).await?;
+        let foreign = meta.put_image(DEFAULT_TEAM_ID, foreign, Vec::new()).await?;
+        meta.put_image_tag(DEFAULT_TEAM_ID, tag.clone(), foreign, None)
+            .await?;
         let second = crate::digest::sha256_digest(b"second manifest");
         assert_eq!(
-            resolver.publish_pulled_now(&tag, &second, &pulled).await?,
+            resolver
+                .publish_pulled_now(DEFAULT_TEAM_ID, &tag, &second, &pulled)
+                .await?,
             PulledPublication::OtherArchitecture(foreign_architecture.into())
         );
 
@@ -1883,7 +1952,7 @@ mod tests {
             .0
             .with_repository(repository.clone(), meta);
         assert!(unwired
-            .publish_pulled_now(&tag, &second, &pulled)
+            .publish_pulled_now(DEFAULT_TEAM_ID, &tag, &second, &pulled)
             .await
             .is_err());
         Ok(())

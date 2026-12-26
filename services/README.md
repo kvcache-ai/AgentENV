@@ -21,25 +21,27 @@ Go implementation of a distributed Gateway and pluggable Scheduler for AgentENV.
 
 ## Header compatibility
 
-Gateway treats these headers as sandbox-routing markers:
-
-- x-agentenv-sandbox-id
-- e2b-sandbox-id
-
-If one of them exists, gateway resolves node from scheduler binding and forwards request there.
+Header routing requires both a sandbox ID (`x-agentenv-sandbox-id` or
+`e2b-sandbox-id`) and a target port (`x-agentenv-target-port` or
+`e2b-sandbox-port`). An incomplete proxy request returns HTTP 400.
 
 When `gateway.sandbox_proxy_domains` is configured, gateway also accepts host-based sandbox
 data-plane URLs in the form `{port}-{sandboxID}.{proxy_domain}`. The host-derived
 sandbox ID and port take precedence over conflicting routing headers; the gateway logs
-that conflict at debug level and forwards the request to the backend node's `/proxy`
-endpoint. Host-based routing requires the sandbox ID to be RFC 952/1123 DNS-label compatible
+that conflict at debug level and forwards the original host and path to the backend
+node. Configure the same proxy domains in `gateway.sandbox_proxy_domains` and
+the runtime's `[sandbox_proxy].domains` so both recognize the host. On a sandbox
+host, `/proxy/files` reaches the application as `/proxy/files`. With header routing
+on the base API host, it reaches the application as `/files`.
+
+Host-based routing requires the sandbox ID to be RFC 952/1123 DNS-label compatible
 (`[a-z0-9]([a-z0-9-]*[a-z0-9])?`), and the full `{port}-{sandboxID}` label must fit
 within the 63-character DNS label limit.
 
-Sandbox data-plane routing is host- or header-based. Path-derived sandbox IDs are
-only used for sandbox control-plane APIs such as `/sandboxes/{id}/pause`; clients
-that proxy sandbox traffic through the gateway must use a sandbox proxy host or a
-sandbox routing header.
+On the base API host, matched control-plane routes still require an API key
+even when sandbox routing headers are present. To reach an application path
+that overlaps a control-plane API, use a sandbox host or prefix the path
+with `/proxy` when using routing headers.
 
 HTTP CONNECT data-plane requests are supported as raw TCP tunnels into the sandbox.
 The CONNECT authority's host (`CONNECT host:port`) is the routing source for these
@@ -205,7 +207,7 @@ labels on each entry in `scheduler.nodes`.
 }
 ```
 
-With Kubernetes discovery, use the same `affinity_label_keys` setting and set
+By default, Kubernetes discovery uses the same `affinity_label_keys` setting. Set
 `agentenv.io/pool: gpu` under the AgentENV workload's
 `spec.template.metadata.labels` for GPU Pods. The scheduler reads labels from
 each AgentENV Pod referenced by the discovery Service's EndpointSlices. Pod
@@ -213,16 +215,65 @@ label updates apply to subsequent scheduling decisions. The scheduler needs
 Pod list/watch access in the discovery namespace, which the base deployment
 already grants.
 
+For a DaemonSet whose placement labels belong to the Kubernetes Nodes, set
+`scheduler.discovery.kubernetes.affinity_label_source` to `node` (the default
+is `pod`). The scheduler follows each discovered Pod's `spec.nodeName` and
+reads the configured `affinity_label_keys` from that Node instead. For example:
+
+```json
+{
+  "scheduler": {
+    "affinity_label_keys": ["agentenv.io/pool"],
+    "discovery": {
+      "mode": "kubernetes",
+      "kubernetes": {
+        "namespace": "agentenv-system",
+        "service_name": "agentenv-nodes",
+        "port": 8000,
+        "affinity_label_source": "node"
+      }
+    }
+  }
+}
+```
+
+Label the host with `kubectl label node <node-name> agentenv.io/pool=gpu --overwrite`.
+Node label additions, changes, and removals apply to subsequent scheduling
+decisions; replacement Pods automatically use their host's current labels.
+This mode does not copy labels onto Pods or fall back to Pod labels when the
+Node or a label is missing. Existing sandbox bindings are unaffected.
+`ignore_pod_selector` and `no_schedule_pod_selector` still match Pod labels.
+Node mode requires cluster-wide Node list/watch access, granted by the base
+deployment's `node-affinity-rbac.yaml`. Apply the RBAC before enabling this
+mode and restart the scheduler after changing its configuration. Discovery
+waits for the Node cache to sync before becoming ready. Pod mode does not
+watch Nodes or require those additional permissions. For replacement hosts
+to retain their labels, configure the labels in the node pool or provisioning
+process as well.
+
 Include `"metadata": {"agentenv.io/pool": "gpu"}` in a create request to
 `POST /sandboxes`, `POST /v2/sandboxes`, or `POST /sandboxes-cold`. The
 scheduler prefers eligible nodes that match all configured keys present in
 the scheduling hint, including empty string values. The configured strategy
 picks within the preferred group, with independent round-robin counters
-for active label combinations. If the hint contains no configured key or
-no matching node is eligible, the same strategy picks from all eligible
-nodes. The gateway uses its existing best-effort hint extraction, so bodies
-beyond its 64 KiB inspection budget are scheduled without a preference.
-Routing to existing sandboxes continues to use their recorded bindings.
+for active label combinations. By default, if no matching node is eligible,
+the same strategy picks from all eligible nodes.
+
+Set `scheduler.affinity_strict` to `true` to disable this fallback. When the
+hint contains configured affinity keys but no matching node passes the existing
+eligibility checks (including draining state, resource limits, and leadership
+recovery), scheduling returns gRPC `Unavailable` with the message
+`no eligible nodes match label affinity`; the gateway returns HTTP 503 with
+the same message. The setting defaults to `false` and applies to both static
+and Kubernetes discovery.
+
+In either mode, hints containing no configured key use ordinary scheduling.
+By default, the gateway retains its best-effort hint extraction, so bodies beyond
+`gateway.schedule_hint_max_body_bytes` (default 64 KiB) are scheduled without
+an affinity constraint, even in strict mode. Set
+`gateway.schedule_hint_reject_oversized` to `true` to return HTTP 413 for these
+creation requests before scheduling or forwarding instead. Routing to existing
+sandboxes continues to use their recorded bindings.
 
 Affinity is disabled when `affinity_label_keys` is omitted or empty.
 
@@ -266,6 +317,8 @@ When all nodes are filtered out, sandbox placement and build allocation requests
 - `gateway.request_timeout` bounds scheduler route resolution and regular control-plane requests. Data-plane requests routed by sandbox headers or host-based sandbox domains, streaming requests, and WebSocket connections reuse the client context after routing and are not cut off by this timeout.
 - `gateway.read_header_timeout` (default `10s`) closes connections that do not finish the TLS handshake, or separately the HTTP/1.x request headers, in time, and `gateway.idle_timeout` (default `120s`) closes idle keep-alive connections. Both apply to the main and metrics listeners and must be duration strings greater than zero; `GATEWAY_READ_HEADER_TIMEOUT` and `GATEWAY_IDLE_TIMEOUT` override them. There is no overall read or write timeout, so long uploads, SSE, streaming responses, and WebSocket connections are not cut off. Keep `gateway.idle_timeout` above the idle timeout of any load balancer in front of the gateway (for example `620s` behind a Google Cloud load balancer). Request header size stays bounded by the Go default `MaxHeaderBytes` (1 MiB). The scheduler metrics listener uses the same default limits.
 - `gateway.forward_response_size` only limits how much of a successful `POST /sandboxes` response the gateway buffers while extracting a sandbox ID for `RecordAssignment`; it is not a global response-size cap for all proxied traffic.
+- `gateway.schedule_hint_max_body_bytes` limits request buffering while extracting scheduling hints for sandbox creation. It accepts a positive integer number of bytes and defaults to `65536` (64 KiB); set it to `1048576` for 1 MiB, for example. Requests above this budget follow `schedule_hint_reject_oversized`; by default they are forwarded in full but scheduled without hint metadata, including affinity labels. Restart the gateway after changing the configuration.
+- `gateway.schedule_hint_reject_oversized` selects the behavior when a sandbox creation request exceeds `schedule_hint_max_body_bytes`. Defaults to `false`: skip hint parsing and forward the complete request. Set it to `true` to return HTTP 413 without scheduling or forwarding. Bodies exactly at the limit are still parsed; requests without a known Content-Length follow the same rule. This setting does not change malformed-JSON handling. Restart the gateway after changing the configuration.
 - Cluster list requests (`GET /sandboxes`, `GET /v2/sandboxes`) fan out to every scheduler node and merge results in the gateway. Direct requests to a backend node remain node-scoped.
 - Cluster list requests are strict all-or-nothing by default: if any node times out, returns a non-2xx response, or cannot be reached, the gateway fails the whole list request rather than returning partial data.
 - `gateway.cluster_list_node_timeout` (default `5s`) bounds each node call of a cluster list, so one node that accepts the call and never answers cannot hold the list until `gateway.request_timeout`. It must be a duration string greater than zero; `GATEWAY_CLUSTER_LIST_NODE_TIMEOUT` overrides it.
@@ -514,6 +567,7 @@ Kubernetes config keys:
 - `scheduler.discovery.kubernetes.service_name`
 - `scheduler.discovery.kubernetes.port`
 - `scheduler.discovery.kubernetes.scheme` (defaults to `http`)
+- `scheduler.discovery.kubernetes.affinity_label_source` (`pod` by default, or `node` to follow the host's labels)
 - `scheduler.discovery.kubernetes.ignore_pod_selector` (optional Kubernetes label selector; matching Pods are excluded from discovery)
 - `scheduler.discovery.kubernetes.no_schedule_pod_selector` (optional Kubernetes label selector; matching Pods are kept as lingering/no-schedule nodes)
 
@@ -525,7 +579,7 @@ Kubernetes endpoint address handling:
 
 Operational notes:
 
-- The scheduler uses in-cluster Kubernetes config and watches EndpointSlices plus Pods for service discovery.
+- The scheduler uses in-cluster Kubernetes config and watches EndpointSlices plus Pods for service discovery. Node label affinity also watches Nodes when affinity keys are configured.
 - Only serving, non-terminating DaemonSet Pods are schedulable. Use `no_schedule_pod_selector` for drain/no-new-work labels and `ignore_pod_selector` for Pods that should be completely hidden from discovery.
 - For the default `memory` binding store, `scheduler` should stay single-replica because sandbox bindings are process-local.
 - For high availability, run one primary scheduler with `scheduler.redis_addr` set and multiple query-only scheduler replicas started with `--query-only` against the same Redis. Point gateways at the primary with `gateway.scheduler_addr` and at the query-only service with `gateway.query_only_scheduler_addr`. The primary writes sandbox bindings to Redis while query-only replicas continue to serve data-plane `LookupNode` during primary restarts or upgrades. This HA mode is intentionally data-plane only: requests that proxy to existing sandboxes can keep routing, but control-plane operations that need the primary scheduler, such as creating new sandboxes, scheduling, assignment writes, node listing, node detail resolution, and P2P scheduler APIs, still fail while the primary scheduler is unavailable. Artifact store state is still in-memory and is not covered by this HA mode.

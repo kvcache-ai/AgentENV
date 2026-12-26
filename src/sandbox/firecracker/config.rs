@@ -202,6 +202,7 @@ pub struct FirecrackerSandboxConfig {
     pub common: FirecrackerCommonConfig,
     pub kernel_image: PathBuf,
     pub boot_args: Option<String>,
+    pub free_page_reporting: bool,
     pub vcpu_count: u32,
     pub mem_size_mib: u32,
 }
@@ -231,6 +232,7 @@ impl FirecrackerSandboxConfig {
             common,
             kernel_image,
             boot_args: Some(app_config.firecracker.boot_args),
+            free_page_reporting: app_config.firecracker.free_page_reporting,
             vcpu_count: app_config.machine.vcpu_count,
             mem_size_mib: app_config.machine.mem_size_mib,
         }
@@ -251,6 +253,7 @@ impl FirecrackerSandboxConfig {
             common,
             kernel_image,
             boot_args: Some(config.firecracker.boot_args.clone()),
+            free_page_reporting: config.firecracker.free_page_reporting,
             vcpu_count: config.machine.vcpu_count,
             mem_size_mib: config.machine.mem_size_mib,
         })
@@ -538,6 +541,29 @@ mod tests {
     }
 
     #[test]
+    fn free_page_reporting_defaults_on_and_follows_cold_boot_config() -> Result<()> {
+        let mut config = base_app_config();
+        assert!(config.firecracker.free_page_reporting);
+        let default = FirecrackerSandboxConfig::new(
+            "firecracker".into(),
+            "vmlinux.bin".into(),
+            "test-tools".into(),
+            "custom-image.json".into(),
+        );
+        assert!(default.free_page_reporting);
+        for enabled in [false, true] {
+            config.firecracker.free_page_reporting = enabled;
+            let cold = FirecrackerSandboxConfig::from_app_config_with_user_image(
+                &config,
+                default.common.sandbox.rootfs_image_config.clone().unwrap(),
+            )?;
+            assert_eq!(cold.free_page_reporting, enabled);
+            assert_eq!(cold.boot_args, default.boot_args);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn sandbox_boot_args_use_defaults_and_preserve_overrides() -> Result<()> {
         let mut config = base_app_config();
         let default_boot_args = config.firecracker.boot_args.clone();
@@ -673,6 +699,7 @@ mod tests {
                 "network_policy": null,
                 "custom_extension_params": {"tenant": "a"},
                 "user_metadata": {"owner": "b"},
+                "team_id": 1,
                 "disk_rate_limit": {
                     "enabled": false,
                     "bandwidth_bytes_per_sec": 0,
@@ -723,6 +750,7 @@ mod tests {
             "volume_drive_slots",
             "custom_extension_params",
             "user_metadata",
+            "team_id",
             "disk_rate_limit",
         ] {
             common.remove(key);
@@ -732,6 +760,10 @@ mod tests {
         assert_eq!(snapshot.common.volume_drive_slots, 0);
         assert!(snapshot.common.sandbox.custom_extension_params.is_none());
         assert!(snapshot.common.sandbox.user_metadata.is_none());
+        assert_eq!(
+            snapshot.common.sandbox.team_id,
+            crate::types::DEFAULT_TEAM_ID
+        );
         assert!(!snapshot.common.sandbox.disk_rate_limit.enabled);
         Ok(())
     }

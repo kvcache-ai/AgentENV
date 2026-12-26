@@ -128,6 +128,7 @@ func main() {
 			scheduler.WithArtifactLookupNodeLimit(cfg.Scheduler.ArtifactLookupNodeLimit),
 			scheduler.WithNodeResourceLimit(cfg.Scheduler.NodeResourceLimit),
 			scheduler.WithAffinityLabelKeys(cfg.Scheduler.AffinityLabelKeys),
+			scheduler.WithAffinityStrict(cfg.Scheduler.AffinityStrict),
 		}
 		svcOpts = append(svcOpts, leadership.ServiceOption())
 		svc = scheduler.NewService(

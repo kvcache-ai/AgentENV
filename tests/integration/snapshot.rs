@@ -77,6 +77,7 @@ async fn publish_captured_snapshot_for_test(
 ) -> Result<SnapshotRecord> {
     Ok(snapshot_manager
         .publish_snapshot(
+            agentenv::types::DEFAULT_TEAM_ID,
             captured_snapshot,
             agentenv::snapshot::SnapshotPlacement::Distributed,
             Some(SnapshotAlias::parse(alias)?),
@@ -235,11 +236,15 @@ async fn built_and_derived_snapshot_can_be_launched() -> Result<()> {
         .run("printf '%s' \"$TEMPLATE_MARK\" > env.txt && pwd > cwd.txt")
         .run("echo base > base.txt");
     let base_snapshot = builder
-        .build_and_publish(&snapshot_manager, build_spec)
+        .build_and_publish(
+            &snapshot_manager,
+            agentenv::types::DEFAULT_TEAM_ID,
+            build_spec,
+        )
         .await?;
 
     let loaded_base = snapshot_manager
-        .get(&base_alias)
+        .get(agentenv::types::Scope::DEFAULT_TEAM, &base_alias)
         .await?
         .ok_or_else(|| anyhow!("snapshot should exist"))?;
     assert_eq!(loaded_base.id.to_string(), base_snapshot.id.to_string());
@@ -251,6 +256,7 @@ async fn built_and_derived_snapshot_can_be_launched() -> Result<()> {
     builder
         .build_from_snapshot_and_publish(
             &snapshot_manager,
+            agentenv::types::DEFAULT_TEAM_ID,
             TemplateBuildSpec::new()
                 .alias(derived_alias.clone())
                 .resources(1, 128)
@@ -261,7 +267,7 @@ async fn built_and_derived_snapshot_can_be_launched() -> Result<()> {
         .await?;
 
     let derived = snapshot_manager
-        .get(&derived_alias)
+        .get(agentenv::types::Scope::DEFAULT_TEAM, &derived_alias)
         .await?
         .ok_or_else(|| anyhow!("derived snapshot should exist"))?;
     assert_eq!(derived.id, derived_id);
@@ -272,10 +278,18 @@ async fn built_and_derived_snapshot_can_be_launched() -> Result<()> {
 
     let runnable = snapshot_manager.resolve_runnable(derived.clone()).await?;
     // A successful resolve must survive deletion before Firecracker opens VM state.
-    snapshot_manager.delete(&derived_alias).await?;
-    assert!(snapshot_manager.get(&derived_alias).await?.is_none());
+    snapshot_manager
+        .delete(agentenv::types::Scope::DEFAULT_TEAM, &derived_alias)
+        .await?;
     assert!(snapshot_manager
-        .get(&derived_id.to_string())
+        .get(agentenv::types::Scope::DEFAULT_TEAM, &derived_alias)
+        .await?
+        .is_none());
+    assert!(snapshot_manager
+        .get(
+            agentenv::types::Scope::DEFAULT_TEAM,
+            &derived_id.to_string()
+        )
         .await?
         .is_none());
     let mut sandbox =
@@ -381,6 +395,7 @@ async fn persistent_snapshot_lifecycle_preserves_original_pause_resume_state() -
     {
         let launch_config = SandboxLaunchConfig {
             sandbox_id: SandboxId::new(),
+            team_id: agentenv::types::DEFAULT_TEAM_ID,
             snapshot_id: runnable.id.to_string(),
             env_vars: None,
             network: None,
@@ -422,8 +437,12 @@ async fn persistent_snapshot_lifecycle_preserves_original_pause_resume_state() -
     original.stop().await?;
     drop(original);
 
-    snapshot_manager.delete(&first_alias).await?;
-    snapshot_manager.delete(&second_alias).await?;
+    snapshot_manager
+        .delete(agentenv::types::Scope::DEFAULT_TEAM, &first_alias)
+        .await?;
+    snapshot_manager
+        .delete(agentenv::types::Scope::DEFAULT_TEAM, &second_alias)
+        .await?;
     for child in &mut children {
         child.stop().await?;
     }
@@ -486,7 +505,13 @@ async fn local_snapshot_child_survives_source_deletion_and_temporal_resume() -> 
         disk_size_mib: 0,
     };
     let local = snapshot_manager
-        .publish_snapshot(captured, SnapshotPlacement::Local, None, config)
+        .publish_snapshot(
+            agentenv::types::DEFAULT_TEAM_ID,
+            captured,
+            SnapshotPlacement::Local,
+            None,
+            config,
+        )
         .await?;
     source.stop().await?;
     drop(source);
@@ -510,7 +535,9 @@ async fn local_snapshot_child_survives_source_deletion_and_temporal_resume() -> 
     drop(runnable);
     // The child retains the Local artifact lease, so deleting the canonical
     // record must not reclaim the bytes it is about to start from.
-    snapshot_manager.delete(local.id.to_string()).await?;
+    snapshot_manager
+        .delete(agentenv::types::Scope::DEFAULT_TEAM, local.id.to_string())
+        .await?;
     child.start().await?;
     assert_guest_file(&child, "/tmp/local-child-marker.txt", "local-child").await?;
 
@@ -586,7 +613,13 @@ async fn promoted_snapshot_launches_on_another_owner_and_preserves_local_child()
         disk_size_mib: 0,
     };
     let record = manager
-        .publish_snapshot(captured, SnapshotPlacement::Local, None, config)
+        .publish_snapshot(
+            agentenv::types::DEFAULT_TEAM_ID,
+            captured,
+            SnapshotPlacement::Local,
+            None,
+            config,
+        )
         .await?;
     let runnable = manager.resolve_runnable(record.clone()).await?;
     let launch = SandboxLaunchConfig {
@@ -598,7 +631,7 @@ async fn promoted_snapshot_launches_on_another_owner_and_preserves_local_child()
     drop(runnable);
 
     let promoted = manager
-        .promote(&record.id.to_string())
+        .promote(agentenv::types::Scope::DEFAULT_TEAM, &record.id.to_string())
         .await?
         .context("promoted record")?;
     assert_eq!(promoted.id, record.id);
@@ -621,7 +654,7 @@ async fn promoted_snapshot_launches_on_another_owner_and_preserves_local_child()
     )
     .with_node_id("node-b");
     let published = other_owner
-        .load_runnable(record.id.to_string())
+        .load_runnable(agentenv::types::Scope::DEFAULT_TEAM, record.id.to_string())
         .await?
         .context("published snapshot")?;
     let mut restored = FirecrackerSandbox::from_snapshot(
@@ -635,7 +668,9 @@ async fn promoted_snapshot_launches_on_another_owner_and_preserves_local_child()
     restored.start().await?;
     assert_guest_file(&restored, "/tmp/promoted.txt", "promoted").await?;
     restored.stop().await?;
-    other_owner.delete(record.id.to_string()).await?;
+    other_owner
+        .delete(agentenv::types::Scope::DEFAULT_TEAM, record.id.to_string())
+        .await?;
     Ok(())
 }
 
@@ -652,6 +687,7 @@ async fn randomized_snapshot_lifecycle_operations_preserve_artifact_ownership() 
     let base_snapshot = builder
         .build_and_publish(
             &snapshot_manager,
+            agentenv::types::DEFAULT_TEAM_ID,
             common::default_rootfs_template_build_spec()
                 .alias(base_alias.clone())
                 .resources(1, 128)
@@ -784,6 +820,7 @@ async fn randomized_snapshot_lifecycle_operations_preserve_artifact_ownership() 
                     let sandbox_id = SandboxId::new();
                     let launch_config = SandboxLaunchConfig {
                         sandbox_id,
+                        team_id: agentenv::types::DEFAULT_TEAM_ID,
                         snapshot_id: runnable.id.to_string(),
                         env_vars: None,
                         network: None,
@@ -885,7 +922,10 @@ async fn randomized_snapshot_lifecycle_operations_preserve_artifact_ownership() 
                     let candidates = live_snapshot_indices(&snapshots);
                     let snapshot_index = candidates[rng.index(candidates.len())];
                     snapshot_manager
-                        .delete(&snapshots[snapshot_index].alias)
+                        .delete(
+                            agentenv::types::Scope::DEFAULT_TEAM,
+                            &snapshots[snapshot_index].alias,
+                        )
                         .await?;
                     if !snapshots[snapshot_index].is_template
                         && snapshots[snapshot_index].child_starts > 0
@@ -936,7 +976,7 @@ async fn randomized_snapshot_lifecycle_operations_preserve_artifact_ownership() 
             continue;
         }
         snapshot_manager
-            .delete(&snapshot.alias)
+            .delete(agentenv::types::Scope::DEFAULT_TEAM, &snapshot.alias)
             .await
             .with_context(|| {
                 format!(

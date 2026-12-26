@@ -55,18 +55,17 @@ async fn get_placement<I>(
 where
     I: AsRef<ApiImpl> + Clone + Send + Sync + 'static,
 {
-    if api_impl
+    let Some(claims) = api_impl
         .as_ref()
         .extract_claims_from_header(&headers, "X-API-Key")
         .await
-        .is_none()
-    {
+    else {
         return Err(StatusCode::UNAUTHORIZED);
-    }
+    };
     let record = api_impl
         .as_ref()
         .snapshot_manager()
-        .get_metadata(&query.snapshot_ref)
+        .get_metadata(claims.scope(), &query.snapshot_ref)
         .await
         .map_err(|error| placement_error_status(&error))?
         .ok_or(StatusCode::NOT_FOUND)?;

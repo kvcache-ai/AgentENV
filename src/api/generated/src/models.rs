@@ -451,6 +451,12 @@ pub struct TemplatesTemplateIdGetQueryParams {
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, validator::Validate)]
 #[cfg_attr(feature = "conversion", derive(frunk::LabelledGeneric))]
+pub struct TemplatesTemplateIdPatchPathParams {
+    pub template_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, validator::Validate)]
+#[cfg_attr(feature = "conversion", derive(frunk::LabelledGeneric))]
 pub struct V2TemplatesGetQueryParams {
     #[serde(rename = "teamID")]
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -8648,7 +8654,7 @@ pub struct SandboxNetworkConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub allow_public_traffic: Option<bool>,
 
-    /// List of allowed destinations for egress traffic. Each entry can be a CIDR block (e.g. \"8.8.8.8/32\"), a bare IP address (e.g. \"8.8.8.8\"), or a domain name (e.g. \"example.com\", \"*.example.com\"). Allowed entries always take precedence over denied entries.
+    /// List of allowed destinations for egress traffic. Each entry can be a CIDR block (e.g. \"8.8.8.8/32\"), a bare IP address (e.g. \"8.8.8.8\"), or a domain name (e.g. \"example.com\", \"*.example.com\"). Allowed entries always take precedence over denied entries. When allowOut contains a domain, see dnsServers for additional DNS access.
     #[serde(rename = "allowOut")]
     #[validate(custom(function = "check_xss_vec_string"))]
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -8659,6 +8665,12 @@ pub struct SandboxNetworkConfig {
     #[validate(custom(function = "check_xss_vec_string"))]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub deny_out: Option<Vec<String>>,
+
+    /// Only applies when allowOut contains a domain. Omit to allow UDP/TCP port 53 on the node-selected resolver (fallback 8.8.8.8). An explicit list instead allows all ports on the listed IPv4 addresses, subject to node restrictions. An empty list grants no additional access. This does not change the sandbox's /etc/resolv.conf.
+    #[serde(rename = "dnsServers")]
+    #[validate(length(max = 10), custom(function = "check_xss_vec_string"))]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dns_servers: Option<Vec<String>>,
 
     /// Specify host mask which will be used for all sandbox requests
     #[serde(rename = "maskRequestHost")]
@@ -8674,6 +8686,7 @@ impl SandboxNetworkConfig {
             allow_public_traffic: Some(true),
             allow_out: None,
             deny_out: None,
+            dns_servers: None,
             mask_request_host: None,
         }
     }
@@ -8716,6 +8729,17 @@ impl std::fmt::Display for SandboxNetworkConfig {
                 ]
                 .join(",")
             }),
+            self.dns_servers.as_ref().map(|dns_servers| {
+                [
+                    "dnsServers".to_string(),
+                    dns_servers
+                        .iter()
+                        .map(|x| x.to_string())
+                        .collect::<Vec<_>>()
+                        .join(","),
+                ]
+                .join(",")
+            }),
             self.mask_request_host.as_ref().map(|mask_request_host| {
                 ["maskRequestHost".to_string(), mask_request_host.to_string()].join(",")
             }),
@@ -8743,6 +8767,7 @@ impl std::str::FromStr for SandboxNetworkConfig {
             pub allow_public_traffic: Vec<bool>,
             pub allow_out: Vec<Vec<String>>,
             pub deny_out: Vec<Vec<String>>,
+            pub dns_servers: Vec<Vec<String>>,
             pub mask_request_host: Vec<String>,
         }
 
@@ -8769,6 +8794,7 @@ impl std::str::FromStr for SandboxNetworkConfig {
                     "allowPublicTraffic" => intermediate_rep.allow_public_traffic.push(<bool as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?),
                     "allowOut" => return std::result::Result::Err("Parsing a container in this style is not supported in SandboxNetworkConfig".to_string()),
                     "denyOut" => return std::result::Result::Err("Parsing a container in this style is not supported in SandboxNetworkConfig".to_string()),
+                    "dnsServers" => return std::result::Result::Err("Parsing a container in this style is not supported in SandboxNetworkConfig".to_string()),
                     #[allow(clippy::redundant_clone)]
                     "maskRequestHost" => intermediate_rep.mask_request_host.push(<String as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?),
                     _ => return std::result::Result::Err("Unexpected key while parsing SandboxNetworkConfig".to_string())
@@ -8784,6 +8810,7 @@ impl std::str::FromStr for SandboxNetworkConfig {
             allow_public_traffic: intermediate_rep.allow_public_traffic.into_iter().next(),
             allow_out: intermediate_rep.allow_out.into_iter().next(),
             deny_out: intermediate_rep.deny_out.into_iter().next(),
+            dns_servers: intermediate_rep.dns_servers.into_iter().next(),
             mask_request_host: intermediate_rep.mask_request_host.into_iter().next(),
         })
     }
@@ -8835,7 +8862,7 @@ impl std::convert::TryFrom<HeaderValue> for header::IntoHeaderValue<SandboxNetwo
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, validator::Validate)]
 #[cfg_attr(feature = "conversion", derive(frunk::LabelledGeneric))]
 pub struct SandboxNetworkUpdateConfig {
-    /// List of allowed destinations for egress traffic. Each entry can be a CIDR block (e.g. \"8.8.8.8/32\"), a bare IP address (e.g. \"8.8.8.8\"), or a domain name (e.g. \"example.com\", \"*.example.com\"). Allowed entries always take precedence over denied entries.
+    /// List of allowed destinations for egress traffic. Each entry can be a CIDR block (e.g. \"8.8.8.8/32\"), a bare IP address (e.g. \"8.8.8.8\"), or a domain name (e.g. \"example.com\", \"*.example.com\"). Allowed entries always take precedence over denied entries. When allowOut contains a domain, see dnsServers for additional DNS access.
     #[serde(rename = "allowOut")]
     #[validate(custom(function = "check_xss_vec_string"))]
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -8846,6 +8873,12 @@ pub struct SandboxNetworkUpdateConfig {
     #[validate(custom(function = "check_xss_vec_string"))]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub deny_out: Option<Vec<String>>,
+
+    /// Only applies when allowOut contains a domain. Omit to reset to UDP/TCP port 53 on the node-selected resolver (fallback 8.8.8.8). An explicit list instead allows all ports on the listed IPv4 addresses, subject to node restrictions. An empty list grants no additional access. This does not change the sandbox's /etc/resolv.conf.
+    #[serde(rename = "dnsServers")]
+    #[validate(length(max = 10), custom(function = "check_xss_vec_string"))]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dns_servers: Option<Vec<String>>,
 
     /// Allow sandbox to access the internet. When set to false, it behaves the same as specifying denyOut to 0.0.0.0/0 in the network config.
     #[serde(rename = "allow_internet_access")]
@@ -8859,6 +8892,7 @@ impl SandboxNetworkUpdateConfig {
         SandboxNetworkUpdateConfig {
             allow_out: None,
             deny_out: None,
+            dns_servers: None,
             allow_internet_access: None,
         }
     }
@@ -8885,6 +8919,17 @@ impl std::fmt::Display for SandboxNetworkUpdateConfig {
                 [
                     "denyOut".to_string(),
                     deny_out
+                        .iter()
+                        .map(|x| x.to_string())
+                        .collect::<Vec<_>>()
+                        .join(","),
+                ]
+                .join(",")
+            }),
+            self.dns_servers.as_ref().map(|dns_servers| {
+                [
+                    "dnsServers".to_string(),
+                    dns_servers
                         .iter()
                         .map(|x| x.to_string())
                         .collect::<Vec<_>>()
@@ -8924,6 +8969,7 @@ impl std::str::FromStr for SandboxNetworkUpdateConfig {
         struct IntermediateRep {
             pub allow_out: Vec<Vec<String>>,
             pub deny_out: Vec<Vec<String>>,
+            pub dns_servers: Vec<Vec<String>>,
             pub allow_internet_access: Vec<bool>,
         }
 
@@ -8948,6 +8994,7 @@ impl std::str::FromStr for SandboxNetworkUpdateConfig {
                 match key {
                     "allowOut" => return std::result::Result::Err("Parsing a container in this style is not supported in SandboxNetworkUpdateConfig".to_string()),
                     "denyOut" => return std::result::Result::Err("Parsing a container in this style is not supported in SandboxNetworkUpdateConfig".to_string()),
+                    "dnsServers" => return std::result::Result::Err("Parsing a container in this style is not supported in SandboxNetworkUpdateConfig".to_string()),
                     #[allow(clippy::redundant_clone)]
                     "allow_internet_access" => intermediate_rep.allow_internet_access.push(<bool as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?),
                     _ => return std::result::Result::Err("Unexpected key while parsing SandboxNetworkUpdateConfig".to_string())
@@ -8962,6 +9009,7 @@ impl std::str::FromStr for SandboxNetworkUpdateConfig {
         std::result::Result::Ok(SandboxNetworkUpdateConfig {
             allow_out: intermediate_rep.allow_out.into_iter().next(),
             deny_out: intermediate_rep.deny_out.into_iter().next(),
+            dns_servers: intermediate_rep.dns_servers.into_iter().next(),
             allow_internet_access: intermediate_rep.allow_internet_access.into_iter().next(),
         })
     }
@@ -12697,6 +12745,274 @@ impl std::convert::TryFrom<HeaderValue> for header::IntoHeaderValue<TemplateStep
                     }
                     std::result::Result::Err(err) => std::result::Result::Err(format!(
                         r#"Unable to convert header value '{value}' into TemplateStep - {err}"#
+                    )),
+                }
+            }
+            std::result::Result::Err(e) => std::result::Result::Err(format!(
+                r#"Unable to convert header: {hdr_value:?} to string: {e}"#
+            )),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, validator::Validate)]
+#[cfg_attr(feature = "conversion", derive(frunk::LabelledGeneric))]
+pub struct TemplateUpdateRequest {
+    /// Whether the template is public or only accessible by the team
+    #[serde(rename = "public")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub public: Option<bool>,
+}
+
+impl TemplateUpdateRequest {
+    #[allow(clippy::new_without_default, clippy::too_many_arguments)]
+    pub fn new() -> TemplateUpdateRequest {
+        TemplateUpdateRequest { public: None }
+    }
+}
+
+/// Converts the TemplateUpdateRequest value to the Query Parameters representation (style=form, explode=false)
+/// specified in https://swagger.io/docs/specification/serialization/
+/// Should be implemented in a serde serializer
+impl std::fmt::Display for TemplateUpdateRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let params: Vec<Option<String>> = vec![
+            self.public
+                .as_ref()
+                .map(|public| ["public".to_string(), public.to_string()].join(",")),
+        ];
+
+        write!(
+            f,
+            "{}",
+            params.into_iter().flatten().collect::<Vec<_>>().join(",")
+        )
+    }
+}
+
+/// Converts Query Parameters representation (style=form, explode=false) to a TemplateUpdateRequest value
+/// as specified in https://swagger.io/docs/specification/serialization/
+/// Should be implemented in a serde deserializer
+impl std::str::FromStr for TemplateUpdateRequest {
+    type Err = String;
+
+    fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
+        /// An intermediate representation of the struct to use for parsing.
+        #[derive(Default)]
+        #[allow(dead_code)]
+        struct IntermediateRep {
+            pub public: Vec<bool>,
+        }
+
+        let mut intermediate_rep = IntermediateRep::default();
+
+        // Parse into intermediate representation
+        let mut string_iter = s.split(',');
+        let mut key_result = string_iter.next();
+
+        while key_result.is_some() {
+            let val = match string_iter.next() {
+                Some(x) => x,
+                None => {
+                    return std::result::Result::Err(
+                        "Missing value while parsing TemplateUpdateRequest".to_string(),
+                    );
+                }
+            };
+
+            if let Some(key) = key_result {
+                #[allow(clippy::match_single_binding)]
+                match key {
+                    #[allow(clippy::redundant_clone)]
+                    "public" => intermediate_rep.public.push(
+                        <bool as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
+                    ),
+                    _ => {
+                        return std::result::Result::Err(
+                            "Unexpected key while parsing TemplateUpdateRequest".to_string(),
+                        );
+                    }
+                }
+            }
+
+            // Get the next key
+            key_result = string_iter.next();
+        }
+
+        // Use the intermediate representation to return the struct
+        std::result::Result::Ok(TemplateUpdateRequest {
+            public: intermediate_rep.public.into_iter().next(),
+        })
+    }
+}
+
+// Methods for converting between header::IntoHeaderValue<TemplateUpdateRequest> and HeaderValue
+
+#[cfg(feature = "server")]
+impl std::convert::TryFrom<header::IntoHeaderValue<TemplateUpdateRequest>> for HeaderValue {
+    type Error = String;
+
+    fn try_from(
+        hdr_value: header::IntoHeaderValue<TemplateUpdateRequest>,
+    ) -> std::result::Result<Self, Self::Error> {
+        let hdr_value = hdr_value.to_string();
+        match HeaderValue::from_str(&hdr_value) {
+            std::result::Result::Ok(value) => std::result::Result::Ok(value),
+            std::result::Result::Err(e) => std::result::Result::Err(format!(
+                r#"Invalid header value for TemplateUpdateRequest - value: {hdr_value} is invalid {e}"#
+            )),
+        }
+    }
+}
+
+#[cfg(feature = "server")]
+impl std::convert::TryFrom<HeaderValue> for header::IntoHeaderValue<TemplateUpdateRequest> {
+    type Error = String;
+
+    fn try_from(hdr_value: HeaderValue) -> std::result::Result<Self, Self::Error> {
+        match hdr_value.to_str() {
+            std::result::Result::Ok(value) => {
+                match <TemplateUpdateRequest as std::str::FromStr>::from_str(value) {
+                    std::result::Result::Ok(value) => {
+                        std::result::Result::Ok(header::IntoHeaderValue(value))
+                    }
+                    std::result::Result::Err(err) => std::result::Result::Err(format!(
+                        r#"Unable to convert header value '{value}' into TemplateUpdateRequest - {err}"#
+                    )),
+                }
+            }
+            std::result::Result::Err(e) => std::result::Result::Err(format!(
+                r#"Unable to convert header: {hdr_value:?} to string: {e}"#
+            )),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, validator::Validate)]
+#[cfg_attr(feature = "conversion", derive(frunk::LabelledGeneric))]
+pub struct TemplateUpdateResponse {
+    /// Names of the template (namespace/alias format when namespaced)
+    #[serde(rename = "names")]
+    #[validate(custom(function = "check_xss_vec_string"))]
+    pub names: Vec<String>,
+}
+
+impl TemplateUpdateResponse {
+    #[allow(clippy::new_without_default, clippy::too_many_arguments)]
+    pub fn new(names: Vec<String>) -> TemplateUpdateResponse {
+        TemplateUpdateResponse { names }
+    }
+}
+
+/// Converts the TemplateUpdateResponse value to the Query Parameters representation (style=form, explode=false)
+/// specified in https://swagger.io/docs/specification/serialization/
+/// Should be implemented in a serde serializer
+impl std::fmt::Display for TemplateUpdateResponse {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let params: Vec<Option<String>> = vec![
+            Some("names".to_string()),
+            Some(
+                self.names
+                    .iter()
+                    .map(|x| x.to_string())
+                    .collect::<Vec<_>>()
+                    .join(","),
+            ),
+        ];
+
+        write!(
+            f,
+            "{}",
+            params.into_iter().flatten().collect::<Vec<_>>().join(",")
+        )
+    }
+}
+
+/// Converts Query Parameters representation (style=form, explode=false) to a TemplateUpdateResponse value
+/// as specified in https://swagger.io/docs/specification/serialization/
+/// Should be implemented in a serde deserializer
+impl std::str::FromStr for TemplateUpdateResponse {
+    type Err = String;
+
+    fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
+        /// An intermediate representation of the struct to use for parsing.
+        #[derive(Default)]
+        #[allow(dead_code)]
+        struct IntermediateRep {
+            pub names: Vec<Vec<String>>,
+        }
+
+        let mut intermediate_rep = IntermediateRep::default();
+
+        // Parse into intermediate representation
+        let mut string_iter = s.split(',');
+        let mut key_result = string_iter.next();
+
+        while key_result.is_some() {
+            let val = match string_iter.next() {
+                Some(x) => x,
+                None => {
+                    return std::result::Result::Err(
+                        "Missing value while parsing TemplateUpdateResponse".to_string(),
+                    );
+                }
+            };
+
+            if let Some(key) = key_result {
+                #[allow(clippy::match_single_binding)]
+                match key {
+                    "names" => return std::result::Result::Err("Parsing a container in this style is not supported in TemplateUpdateResponse".to_string()),
+                    _ => return std::result::Result::Err("Unexpected key while parsing TemplateUpdateResponse".to_string())
+                }
+            }
+
+            // Get the next key
+            key_result = string_iter.next();
+        }
+
+        // Use the intermediate representation to return the struct
+        std::result::Result::Ok(TemplateUpdateResponse {
+            names: intermediate_rep
+                .names
+                .into_iter()
+                .next()
+                .ok_or_else(|| "names missing in TemplateUpdateResponse".to_string())?,
+        })
+    }
+}
+
+// Methods for converting between header::IntoHeaderValue<TemplateUpdateResponse> and HeaderValue
+
+#[cfg(feature = "server")]
+impl std::convert::TryFrom<header::IntoHeaderValue<TemplateUpdateResponse>> for HeaderValue {
+    type Error = String;
+
+    fn try_from(
+        hdr_value: header::IntoHeaderValue<TemplateUpdateResponse>,
+    ) -> std::result::Result<Self, Self::Error> {
+        let hdr_value = hdr_value.to_string();
+        match HeaderValue::from_str(&hdr_value) {
+            std::result::Result::Ok(value) => std::result::Result::Ok(value),
+            std::result::Result::Err(e) => std::result::Result::Err(format!(
+                r#"Invalid header value for TemplateUpdateResponse - value: {hdr_value} is invalid {e}"#
+            )),
+        }
+    }
+}
+
+#[cfg(feature = "server")]
+impl std::convert::TryFrom<HeaderValue> for header::IntoHeaderValue<TemplateUpdateResponse> {
+    type Error = String;
+
+    fn try_from(hdr_value: HeaderValue) -> std::result::Result<Self, Self::Error> {
+        match hdr_value.to_str() {
+            std::result::Result::Ok(value) => {
+                match <TemplateUpdateResponse as std::str::FromStr>::from_str(value) {
+                    std::result::Result::Ok(value) => {
+                        std::result::Result::Ok(header::IntoHeaderValue(value))
+                    }
+                    std::result::Result::Err(err) => std::result::Result::Err(format!(
+                        r#"Unable to convert header value '{value}' into TemplateUpdateResponse - {err}"#
                     )),
                 }
             }

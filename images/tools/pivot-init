@@ -187,6 +187,9 @@ fi
 $BB cat > /run/sv/envd/run << 'RUNSV_EOF'
 #!/agentenv/bin/busybox sh
 exec 2>>/var/log/agentenv/envd.stderr.log  # append across restarts; unbounded but VM-ephemeral
+if [ -n "$AGENTENV_PAYLOAD_CGROUP" ]; then
+    exec /agentenv/envd -cgroup-root "/sys/fs/cgroup$AGENTENV_PAYLOAD_CGROUP"
+fi
 exec /agentenv/envd
 RUNSV_EOF
 $BB chmod 0755 /run/sv/envd/run
@@ -216,4 +219,9 @@ done
 
 [ -n "$USER_INIT_PATH" ] || die "no executable init found in user image"
 
+# Move PID 1 only after detaching runsv.
+if [ -n "$AGENTENV_PAYLOAD_CGROUP" ]; then
+    echo "$$" > "/sys/fs/cgroup$AGENTENV_PAYLOAD_CGROUP/init/cgroup.procs" \
+        || echo "AGENTENV PIVOT INIT WARN: failed to assign user init to its cgroup" >&2
+fi
 exec "$USER_INIT_PATH"

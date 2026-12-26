@@ -18,11 +18,11 @@ use crate::repository::{RepositoryError, RepositoryResult};
 pub fn map_meta_error(error: MetaError) -> RepositoryError {
     match error {
         MetaError::InvalidRequest { reason } => RepositoryError::InvalidRequest { reason },
-        conflict @ (MetaError::SnapshotConflict { .. } | MetaError::BuildConflict { .. }) => {
-            RepositoryError::InvalidRequest {
-                reason: conflict.to_string(),
-            }
-        }
+        conflict @ (MetaError::SnapshotConflict { .. }
+        | MetaError::BuildConflict { .. }
+        | MetaError::TeamConflict { .. }) => RepositoryError::InvalidRequest {
+            reason: conflict.to_string(),
+        },
         MetaError::AliasConflict {
             alias,
             existing,
@@ -313,7 +313,9 @@ pub(crate) async fn test_meta(root: &Path) -> (MetaServer, MetaClient) {
 mod tests {
     use std::time::Duration;
 
-    use agentenv_domain::{SnapshotManifest, SnapshotRecord, SnapshotSource};
+    use agentenv_domain::{
+        Scope, SnapshotManifest, SnapshotRecord, SnapshotSource, DEFAULT_TEAM_ID,
+    };
 
     use super::*;
 
@@ -353,8 +355,12 @@ mod tests {
 
         let s_paused = sandbox_record();
         let s_orphan = sandbox_record();
-        server.register_snapshot(s_paused.clone(), &[]).await?;
-        server.register_snapshot(s_orphan.clone(), &[]).await?;
+        server
+            .register_snapshot(DEFAULT_TEAM_ID, s_paused.clone(), &[])
+            .await?;
+        server
+            .register_snapshot(DEFAULT_TEAM_ID, s_orphan.clone(), &[])
+            .await?;
 
         let node1 = NodePins::open(meta.clone(), root.path(), "node-a".into()).await?;
         node1.pin_snapshot(&s_paused.id).await?;
@@ -380,8 +386,12 @@ mod tests {
         let (paused_pin, orphan_pin) = (paused_pin.unwrap(), orphan_pin.unwrap());
         drop(kv);
 
-        server.retire_snapshot(s_paused.id.clone()).await?;
-        server.retire_snapshot(s_orphan.id.clone()).await?;
+        server
+            .retire_snapshot(Scope::DEFAULT_TEAM, s_paused.id.clone())
+            .await?;
+        server
+            .retire_snapshot(Scope::DEFAULT_TEAM, s_orphan.id.clone())
+            .await?;
 
         let node2 = NodePins::open(meta.clone(), root.path(), "node-a".into()).await?;
         node2.pin_snapshot(&s_paused.id).await?;
@@ -413,7 +423,9 @@ mod tests {
             node.pin_snapshot(&record.id).await,
             Err(RepositoryError::Unavailable { .. })
         ));
-        server.register_snapshot(record.clone(), &[]).await?;
+        server
+            .register_snapshot(DEFAULT_TEAM_ID, record.clone(), &[])
+            .await?;
         node.pin_snapshot(&record.id).await?;
         drop(node);
 
@@ -442,7 +454,9 @@ mod tests {
             .collect();
         drop(kv);
 
-        server.retire_snapshot(record.id.clone()).await?;
+        server
+            .retire_snapshot(Scope::DEFAULT_TEAM, record.id.clone())
+            .await?;
         let node2 = NodePins::open(meta.clone(), root.path(), "node-a".into()).await?;
         node2.release_orphans();
         for pin_id in persisted_pins {
@@ -450,7 +464,9 @@ mod tests {
         }
 
         let exported = sandbox_record();
-        server.register_snapshot(exported.clone(), &[]).await?;
+        server
+            .register_snapshot(DEFAULT_TEAM_ID, exported.clone(), &[])
+            .await?;
         let ephemeral = NodePins::ephemeral(meta, "cli-export");
         ephemeral.pin_snapshot(&exported.id).await?;
         ephemeral.unpin_snapshot_and_wait(&exported.id).await;

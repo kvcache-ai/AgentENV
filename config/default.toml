@@ -24,6 +24,9 @@ home_path = "/var/lib/aenv"
 virtualization_mode = "kvm"
 
 [firecracker]
+# Cold boots only. Disabling reporting can increase host memory consumption.
+free_page_reporting = true
+
 # Use an existing Firecracker executable instead of downloading one. It must
 # be a readable, non-empty, executable regular file.
 # binary_path = "/opt/agentenv/bin/firecracker"
@@ -160,6 +163,14 @@ peer_discovery_refresh_interval_secs = 5
 # DNS suffixes accepted for host-based routes such as
 # {port}-{sandboxID}.{domain}. The first entry is advertised to clients.
 domains = []
+
+[network]
+# Resolver advertised to guests through the kernel boot arguments.
+# "auto" advertises the first permitted IPv4 node resolver, or 8.8.8.8
+# if none qualifies. Guest DNS fails if that fallback is blocked.
+# A fixed resolver must be a non-loopback, nonzero IPv4 unicast address
+# outside the denied CIDRs, internal pools, and fixed VM link.
+guest_dns_server = "auto"
 
 [network.egress]
 # Destinations denied before per-sandbox allowOut/denyOut rules are evaluated.
@@ -470,7 +481,7 @@ max_inflight_blocks = 16
 # Per-node cap, including preparation, publication, and cleanup. Excess starts return 429.
 max_concurrent_builds = 4
 # The first Dockerfile build prepares a reusable builder template (`aenv-builder-<hash>`).
-# Each build mounts its own clone of the shared cache volume (`aenv-buildkit-cache`).
+# Each build mounts its own clone of its team's cache volume (`aenv-buildkit-cache`).
 builder_image = "docker.io/moby/buildkit:v0.33.0"
 builder_cpu_count = 16
 builder_memory_mb = 32768

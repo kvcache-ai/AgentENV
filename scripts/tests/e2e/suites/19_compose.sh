@@ -190,6 +190,14 @@ test_lifecycle() {
   assert_eq "$(guest "$sandbox" docker exec e2e-a-1 printenv VALUE)" '$literal' "--env keeps literal dollars"
   guest "$sandbox" docker exec e2e-a-1 sh -c 'echo persisted >/data/value'
   identity=$(guest "$sandbox" docker inspect --format '{{.Id}} {{.State.Pid}}' e2e-a-1)
+  # Older tools drives do not provide a shared workload cgroup. Check the
+  # container's guest PID because dockerd has its own cgroup.
+  check "Compose container uses the shared workload parent when available" \
+    guest "$sandbox" sh -c '
+      if [ -f /sys/fs/cgroup/payload/pids.max ]; then
+        grep -q "^0::/payload/docker/" "/proc/$1/cgroup"
+      fi
+    ' sh "${identity##* }"
   api_post "/sandboxes/${sandbox}/pause"
   assert_status "$HTTP_STATUS" 204 "pause the Compose sandbox"
   api_post "/sandboxes/${sandbox}/resume" '{"timeout":900}'

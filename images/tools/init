@@ -9,14 +9,48 @@
 BB=/agentenv/bin/busybox
 die() { echo "INIT FATAL: $*" >&2; exec $BB sh; }
 
+# Keep the parent empty so its children can use v2 controllers.
+setup_payload() {
+    payload=/sys/fs/cgroup/payload
+    $BB mkdir "$payload" || return 1
+    # envd requires CPU and memory controllers for its child cgroups.
+    echo "+cpu +memory +pids" > "$payload/cgroup.subtree_control" || return 1
+    for c in cpuset io; do
+        echo "+$c" > "$payload/cgroup.subtree_control" 2>/dev/null
+    done
+
+    threads=$($BB cat /proc/sys/kernel/threads-max) || return 1
+    pid_max=$($BB cat /proc/sys/kernel/pid_max) || return 1
+    # Large guests can run out of PID numbers before hitting threads-max.
+    # Never lower pid_max, and use the actual value if the kernel refuses.
+    target=$threads
+    [ "$target" -le 4194304 ] || target=4194304
+    if [ "$target" -gt "$pid_max" ]; then
+        echo "$target" > /proc/sys/kernel/pid_max
+        pid_max=$($BB cat /proc/sys/kernel/pid_max) || return 1
+    fi
+    budget=$threads
+    [ "$budget" -le "$pid_max" ] || budget=$pid_max
+    # Leave headroom for system tasks without starving small guests.
+    reserve=$(((budget + 19) / 20))
+    [ "$reserve" -ge 512 ] || reserve=512
+    [ "$reserve" -le "$((budget / 2))" ] || reserve=$((budget / 2))
+    echo "$((budget - reserve))" > "$payload/pids.max" || return 1
+    $BB mkdir "$payload/init" || return 1
+    export AGENTENV_PAYLOAD_CGROUP=/payload
+}
+
 # Minimal virtual filesystems needed before pivot_root.
 $BB mount -n -t proc proc /proc || die "mount proc"
 $BB mount -n -t sysfs sysfs /sys || die "mount sysfs"
+unset AGENTENV_PAYLOAD_CGROUP
 if $BB mount -n -t cgroup2 cgroup2 /sys/fs/cgroup 2>/dev/null; then
     for c in cpu cpuset memory io pids; do
         echo "+$c" > /sys/fs/cgroup/cgroup.subtree_control 2>/dev/null
     done
+    setup_payload
 fi
+[ -n "$AGENTENV_PAYLOAD_CGROUP" ] || echo "INIT WARN: workload cgroup setup failed" >&2
 
 # Default writable user image.
 $BB mount -n -o rw /dev/vdb /mnt/user || die "mount /dev/vdb"

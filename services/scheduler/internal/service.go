@@ -30,6 +30,7 @@ type Service struct {
 	artifactLookupNodeLimit int
 	resourceLimit           *config.NodeResourceLimit
 	affinity                *labelAffinity
+	affinityStrict          bool
 	leadership              leadershipView
 	// for test cases, inject for time-related function checking on `inRecoveryWindow`
 	now func() time.Time
@@ -138,6 +139,9 @@ func (s *Service) Schedule(_ context.Context, req *schedulerv1.ScheduleRequest) 
 		if len(eligible) != 0 {
 			strategy = s.affinity.strategyForLabels(strategy, preferredLabels)
 		} else {
+			if s.affinityStrict {
+				return nil, status.Error(codes.Unavailable, "no eligible nodes match label affinity")
+			}
 			// Try all nodes with the same eligibility checks when the preferred group is unavailable.
 			rich, eligible = s.eligibleSchedulingNodes(nil)
 		}

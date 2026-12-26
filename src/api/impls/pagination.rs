@@ -180,11 +180,19 @@ mod tests {
         }
     }
 
+    impl std::str::FromStr for TestId {
+        type Err = std::num::ParseIntError;
+
+        fn from_str(value: &str) -> Result<Self, Self::Err> {
+            value.parse().map(Self)
+        }
+    }
+
     impl TryFrom<&str> for TestId {
         type Error = std::num::ParseIntError;
 
         fn try_from(value: &str) -> Result<Self, Self::Error> {
-            value.parse().map(Self)
+            value.parse()
         }
     }
 

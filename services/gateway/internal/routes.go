@@ -81,6 +81,7 @@ var catalogRoutes = []catalogRoute{
 	{http.MethodGet, "/templates"},
 	{http.MethodGet, "/templates/aliases/{alias}"},
 	{http.MethodGet, "/templates/{templateID}"},
+	{http.MethodPatch, "/templates/{templateID}"},
 	{http.MethodGet, "/volumes"},
 	{http.MethodPost, "/volumes"},
 	{http.MethodGet, "/volumes/{volumeID}"},
@@ -89,7 +90,7 @@ var catalogRoutes = []catalogRoute{
 }
 
 func isCatalogRequest(r *http.Request) bool {
-	parts := strings.Split(strings.Trim(r.URL.Path, "/"), "/")
+	parts := strings.Split(r.URL.Path, "/")
 	for _, route := range catalogRoutes {
 		if route.method != r.Method {
 			continue
@@ -113,7 +114,7 @@ func (m pathRouteMatch) allocatesBuild() bool {
 // matchPathRoute returns the first route in pathRoutes that matches the
 // request, with the owner ID taken from its path.
 func matchPathRoute(method, path string) (pathRouteMatch, bool) {
-	parts := strings.Split(strings.Trim(path, "/"), "/")
+	parts := strings.Split(path, "/")
 	for _, route := range pathRoutes {
 		if route.method != "" && route.method != method {
 			continue
@@ -126,7 +127,7 @@ func matchPathRoute(method, path string) (pathRouteMatch, bool) {
 }
 
 func matchPathPattern(pattern string, parts []string) (string, bool) {
-	segments := strings.Split(strings.Trim(pattern, "/"), "/")
+	segments := strings.Split(pattern, "/")
 	if len(segments) != len(parts) {
 		return "", false
 	}

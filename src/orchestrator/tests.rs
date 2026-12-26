@@ -1144,6 +1144,7 @@ fn create_request(
     };
 
     CreateSandboxRequest {
+        team_id: crate::types::DEFAULT_TEAM_ID,
         source: SandboxLaunchSource::Snapshot(Box::new(
             crate::snapshot::SnapshotHandle::mock_record(),
         )),
@@ -1203,6 +1204,7 @@ async fn create_sandbox_from_image_uses_fresh_launch_metadata() -> Result<()> {
     };
     let created = orchestrator
         .create_sandbox(CreateSandboxRequest {
+            team_id: crate::types::DEFAULT_TEAM_ID,
             source: SandboxLaunchSource::Image {
                 image_ref: "ubuntu:24.04".to_string(),
                 build_spec: Box::new(crate::sandbox::FreshSandboxBuildSpec {
@@ -1311,6 +1313,7 @@ async fn sandbox_network_policy_is_applied_and_persisted() -> Result<()> {
         SandboxNetworkEgressPolicy::new(
             Some(vec!["8.8.8.8".to_string()]),
             Some(vec!["203.0.113.0/24".to_string()]),
+            Some(&["1.1.1.1".to_string()]),
         )
         .unwrap(),
     );
@@ -1323,12 +1326,14 @@ async fn sandbox_network_policy_is_applied_and_persisted() -> Result<()> {
     let updated_policy = SandboxNetworkPolicy::new(
         true,
         BaseSandboxNetworkPolicy::Allow,
-        SandboxNetworkEgressPolicy::new(None, Some(vec!["198.51.100.0/24".to_string()])).unwrap(),
+        SandboxNetworkEgressPolicy::new(None, Some(vec!["198.51.100.0/24".to_string()]), None)
+            .unwrap(),
     );
     let expected_policy = SandboxNetworkPolicy::new(
         false,
         BaseSandboxNetworkPolicy::Allow,
-        SandboxNetworkEgressPolicy::new(None, Some(vec!["198.51.100.0/24".to_string()])).unwrap(),
+        SandboxNetworkEgressPolicy::new(None, Some(vec!["198.51.100.0/24".to_string()]), None)
+            .unwrap(),
     );
     orchestrator
         .replace_sandbox_network_policy(created.id, updated_policy)
@@ -2777,12 +2782,13 @@ async fn volume_deletion_publication_and_terminal_cleanup_failures_are_retryable
     let rpc1 = tokio::spawn(transport::serve_tcp(
         listener1,
         server1.clone(),
+        "metadata-test-token",
         async move {
             let _ = stop_rx1.await;
             Ok(())
         },
     ));
-    let meta = transport::connect(&addr.to_string()).await?;
+    let meta = transport::connect(&addr.to_string(), "metadata-test-token").await?;
     let volumes = Arc::new(VolumeManager::open_with_metadata(
         temp.path().join("volumes"),
         repository.clone(),
@@ -2810,6 +2816,7 @@ async fn volume_deletion_publication_and_terminal_cleanup_failures_are_retryable
         .await?;
     let volume = VolumeRecord {
         id: "vol_missing_backing".to_owned(),
+        team_id: agentenv_domain::DEFAULT_TEAM_ID,
         name: "missing-backing".to_owned(),
         mode: VolumeMode::Exclusive,
         size_mb: 1024,
@@ -2829,7 +2836,9 @@ async fn volume_deletion_publication_and_terminal_cleanup_failures_are_retryable
         })
         .await?;
     let deleted = orchestrator.delete_sandbox(sandbox.id).await;
-    let record = volumes.get(&volume.id).await?;
+    let record = volumes
+        .get(crate::types::Scope::DEFAULT_TEAM, &volume.id)
+        .await?;
     assert_eq!(record.status, VolumeStatus::Failed);
     assert!(deleted.is_err());
     assert!(thawed.load(Ordering::SeqCst));
@@ -2864,7 +2873,7 @@ async fn volume_deletion_publication_and_terminal_cleanup_failures_are_retryable
         Arc::new(move || {
             let record = tokio::task::block_in_place(|| {
                 tokio::runtime::Handle::current()
-                    .block_on(volumes_hook.get(&volume_id))
+                    .block_on(volumes_hook.get(crate::types::Scope::DEFAULT_TEAM, &volume_id))
                     .unwrap()
             });
             assert_eq!(
@@ -2899,18 +2908,24 @@ async fn volume_deletion_publication_and_terminal_cleanup_failures_are_retryable
     let rpc2 = tokio::spawn(transport::serve_tcp(
         listener2,
         server2.clone(),
+        "metadata-test-token",
         async move {
             let _ = stop_rx2.await;
             Ok(())
         },
     ));
     assert_eq!(
-        volumes.get(&volume.id).await?.reserved_by_sandbox_id,
+        volumes
+            .get(crate::types::Scope::DEFAULT_TEAM, &volume.id)
+            .await?
+            .reserved_by_sandbox_id,
         Some(sandbox.id.to_string())
     );
     orchestrator.delete_sandbox(sandbox.id).await?;
     assert_eq!(behavior.stop_calls(), 1, "cleanup must not stop twice");
-    let record = volumes.get(&volume.id).await?;
+    let record = volumes
+        .get(crate::types::Scope::DEFAULT_TEAM, &volume.id)
+        .await?;
     assert_eq!(record.status, VolumeStatus::Failed);
     assert!(record.reserved_by_sandbox_id.is_none());
     assert!(orchestrator.get_sandbox(&sandbox.id).await?.is_none());
@@ -3089,6 +3104,7 @@ async fn buildkit_cache_publication_failure_releases_worker_after_stop() -> anyh
         .await?;
     let volume = VolumeRecord {
         id: "vol_missing_backing".to_owned(),
+        team_id: agentenv_domain::DEFAULT_TEAM_ID,
         name: "missing-backing".to_owned(),
         mode: VolumeMode::Exclusive,
         size_mb: 1024,
@@ -3106,7 +3122,7 @@ async fn buildkit_cache_publication_failure_releases_worker_after_stop() -> anyh
         Arc::new(move || {
             let record = tokio::task::block_in_place(|| {
                 tokio::runtime::Handle::current()
-                    .block_on(volumes_hook.get(&volume_id))
+                    .block_on(volumes_hook.get(crate::types::Scope::DEFAULT_TEAM, &volume_id))
                     .unwrap()
             });
             assert_eq!(
@@ -3125,7 +3141,9 @@ async fn buildkit_cache_publication_failure_releases_worker_after_stop() -> anyh
         })
         .await?;
     let deleted = orchestrator.delete_sandbox(sandbox.id).await;
-    let record = volumes.get(&volume.id).await?;
+    let record = volumes
+        .get(crate::types::Scope::DEFAULT_TEAM, &volume.id)
+        .await?;
     assert_eq!(record.status, VolumeStatus::Failed);
     deleted?;
     assert!(orchestrator.store.get(&sandbox.id).await?.is_none());
@@ -3163,6 +3181,7 @@ async fn forced_pause_pin_failure_marks_volume_failed() -> anyhow::Result<()> {
         .await?;
     let volume = VolumeRecord {
         id: "vol_unsealed".to_owned(),
+        team_id: agentenv_domain::DEFAULT_TEAM_ID,
         name: "unsealed".to_owned(),
         mode: VolumeMode::Exclusive,
         size_mb: 1024,
@@ -3202,7 +3221,9 @@ async fn forced_pause_pin_failure_marks_volume_failed() -> anyhow::Result<()> {
 
     assert!(err.to_string().contains("pin paused sandbox image refs"));
     assert_eq!(behavior.stop_calls(), 1);
-    let record = volumes.get(&volume.id).await?;
+    let record = volumes
+        .get(crate::types::Scope::DEFAULT_TEAM, &volume.id)
+        .await?;
     assert_eq!(record.status, VolumeStatus::Failed);
     assert!(record.reserved_by_sandbox_id.is_none());
     Ok(())

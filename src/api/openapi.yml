@@ -319,12 +319,18 @@ components:
           description: Specify if the sandbox URLs should be accessible only with authentication.
         allowOut:
           type: array
-          description: List of allowed destinations for egress traffic. Each entry can be a CIDR block (e.g. "8.8.8.8/32"), a bare IP address (e.g. "8.8.8.8"), or a domain name (e.g. "example.com", "*.example.com"). Allowed entries always take precedence over denied entries.
+          description: List of allowed destinations for egress traffic. Each entry can be a CIDR block (e.g. "8.8.8.8/32"), a bare IP address (e.g. "8.8.8.8"), or a domain name (e.g. "example.com", "*.example.com"). Allowed entries always take precedence over denied entries. When allowOut contains a domain, see dnsServers for additional DNS access.
           items:
             type: string
         denyOut:
           type: array
           description: List of denied CIDR blocks or IP addresses for egress traffic. Domain names are not supported for deny rules.
+          items:
+            type: string
+        dnsServers:
+          type: array
+          maxItems: 10
+          description: Only applies when allowOut contains a domain. Omit to allow UDP/TCP port 53 on the node-selected resolver (fallback 8.8.8.8). An explicit list instead allows all ports on the listed IPv4 addresses, subject to node restrictions. An empty list grants no additional access. This does not change the sandbox's /etc/resolv.conf.
           items:
             type: string
         maskRequestHost:
@@ -337,12 +343,18 @@ components:
       properties:
         allowOut:
           type: array
-          description: List of allowed destinations for egress traffic. Each entry can be a CIDR block (e.g. "8.8.8.8/32"), a bare IP address (e.g. "8.8.8.8"), or a domain name (e.g. "example.com", "*.example.com"). Allowed entries always take precedence over denied entries.
+          description: List of allowed destinations for egress traffic. Each entry can be a CIDR block (e.g. "8.8.8.8/32"), a bare IP address (e.g. "8.8.8.8"), or a domain name (e.g. "example.com", "*.example.com"). Allowed entries always take precedence over denied entries. When allowOut contains a domain, see dnsServers for additional DNS access.
           items:
             type: string
         denyOut:
           type: array
           description: List of denied CIDR blocks or IP addresses for egress traffic. Domain names are not supported for deny rules.
+          items:
+            type: string
+        dnsServers:
+          type: array
+          maxItems: 10
+          description: Only applies when allowOut contains a domain. Omit to reset to UDP/TCP port 53 on the node-selected resolver (fallback 8.8.8.8). An explicit list instead allows all ports on the listed IPv4 addresses, subject to node restrictions. An empty list grants no additional access. This does not change the sandbox's /etc/resolv.conf.
           items:
             type: string
         allow_internet_access:
@@ -1142,6 +1154,22 @@ components:
           description: List of builds for the template
           items:
             $ref: "#/components/schemas/TemplateBuild"
+
+    TemplateUpdateRequest:
+      properties:
+        public:
+          type: boolean
+          description: Whether the template is public or only accessible by the team
+
+    TemplateUpdateResponse:
+      required:
+        - names
+      properties:
+        names:
+          type: array
+          description: Names of the template (namespace/alias format when namespaced)
+          items:
+            type: string
 
     TemplateAliasResponse:
       required:
@@ -3016,6 +3044,44 @@ paths:
           $ref: "#/components/responses/500"
         "503":
           $ref: "#/components/responses/503"
+    patch:
+      summary: Update template
+      description: >-
+        Publish or unpublish a template owned by the caller's team. Every team
+        can launch a public template by its bare alias; a public alias must be
+        unique across teams.
+      tags: [templates]
+      security:
+        - ApiKeyAuth: []
+        - AuthProviderBearerAuth: []
+          AuthProviderTeamAuth: []
+        - AdminApiKeyAuth: []
+          AdminTeamAuth: []
+      parameters:
+        - $ref: "#/components/parameters/templateID"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/TemplateUpdateRequest"
+      responses:
+        "200":
+          description: The template was updated successfully
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TemplateUpdateResponse"
+        "400":
+          $ref: "#/components/responses/400"
+        "401":
+          $ref: "#/components/responses/401"
+        "404":
+          $ref: "#/components/responses/404"
+        "409":
+          $ref: "#/components/responses/409"
+        "500":
+          $ref: "#/components/responses/500"
 
   /v2/templates/{templateID}/builds/{buildID}:
     post:
