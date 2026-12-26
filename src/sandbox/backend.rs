@@ -114,6 +114,14 @@ pub trait SandboxBackend: Send + 'static {
     /// guest I/O never blocks lifecycle operations.
     fn envd(&self) -> Option<Arc<dyn EnvdApi>>;
 
+    /// Cumulative network counters of the guest's interface as the host sees
+    /// them, or None when the backend has no network slot or cannot read
+    /// them. Synchronous and cheap (two sysfs reads), so it is taken under
+    /// the runtime lock beside [`envd`][Self::envd].
+    fn network_counters(&self) -> Option<crate::sandbox::SandboxNetworkCounters> {
+        None
+    }
+
     /// Start the sandbox and block until readiness.
     async fn start(&mut self) -> Result<()>;
 
