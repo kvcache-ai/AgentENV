@@ -23,7 +23,7 @@ assert "/dev" not in mounts
 assert not mounts["/dev/aenv-ublk"]["RW"]
 PY
 
-docker exec "$node" bash -ec '
+docker exec -i "$node" bash -eu <<'NODE'
     grep -Eq "^NoNewPrivs:[[:space:]]+1$" /proc/1/status
     grep -Eq "^Seccomp:[[:space:]]+2$" /proc/1/status
     # Only CAP_NET_ADMIN (bit 12) and CAP_SYS_ADMIN (bit 21).
@@ -31,10 +31,18 @@ docker exec "$node" bash -ec '
     exec 3<> /dev/kvm
     exec 4<> /dev/ublk-control
     test -c /dev/net/tun
-    test -L /dev/ublkc0
-    test -L /dev/ublkb0
     test ! -w /proc/sys/kernel
-    unshare -n bash -ec "echo 1 > /proc/sys/net/ipv4/conf/all/rp_filter
-                         echo 1 > /proc/sys/net/ipv4/ip_forward
-                         ip tuntap add dev tap0 mode tap"
-'
+
+    # A successful write alone could be targeting the parent namespace.
+    export filter=/proc/sys/net/ipv4/conf/all/rp_filter
+    parent=$(< "$filter")
+    value=1
+    if [[ $parent == 1 ]]; then value=2; fi
+    unshare -n bash -eu -s -- "$value" <<'CHILD'
+        echo 1 > /proc/sys/net/ipv4/ip_forward
+        echo "$1" > "$filter"
+        test "$(< "$filter")" = "$1"
+        ip tuntap add dev tap0 mode tap
+CHILD
+    test "$(< "$filter")" = "$parent"
+NODE

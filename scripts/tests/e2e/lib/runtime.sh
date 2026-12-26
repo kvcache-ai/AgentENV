@@ -104,7 +104,8 @@ if [[ -z "${E2E_RUNTIME_SH_LOADED:-}" ]]; then
 
     local major
     major=$(awk '$2 == "ublk-char" {print $1}' /proc/devices)
-    AENV_UBLK_CHAR_MAJOR="$major" docker compose "${compose_args[@]}" "$@"
+    # Keep ps/logs usable even when host provisioning failed. Startup uses Make.
+    AENV_UBLK_CHAR_MAJOR="${major:-0}" docker compose "${compose_args[@]}" "$@"
   }
 
   dump_compose_runtime_diagnostics() {
@@ -297,11 +298,6 @@ if [[ -z "${E2E_RUNTIME_SH_LOADED:-}" ]]; then
     else
       _run_deploy_target deploy-up-no-build
     fi
-
-    local node
-    for node in agentenv-a agentenv-b; do
-      bash "${E2E_REPO_ROOT}/scripts/tests/test-docker-node.sh" "$(_compose_cmd ps -q "$node")"
-    done
   }
 
   _kill_local_port() {
@@ -421,6 +417,11 @@ if [[ -z "${E2E_RUNTIME_SH_LOADED:-}" ]]; then
       die "agentenv-a failed to become ready within ${timeout}s"
     _wait_for_health_url "agentenv-b" "${AENV_NODE_B_URL}" "${timeout}" ||
       die "agentenv-b failed to become ready within ${timeout}s"
+
+    local node
+    for node in agentenv-a agentenv-b; do
+      bash "${E2E_REPO_ROOT}/scripts/tests/test-docker-node.sh" "$(_compose_cmd ps -q "$node")"
+    done
 
     if [[ "${_E2E_API_KEY_FROM_USER}" != "1" ]]; then
       AENV_API_KEY="$(_compose_cmd exec -T agentenv-a cat /workspace/env/secrets/api-key)" ||
