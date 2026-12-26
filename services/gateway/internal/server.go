@@ -18,6 +18,7 @@ import (
 
 	schedulerv1 "agentenv/services/api/proto"
 	"agentenv/services/shared/config"
+	"agentenv/services/shared/schedulererrors"
 
 	"go.uber.org/zap"
 	"google.golang.org/grpc/codes"
@@ -34,6 +35,33 @@ const (
 	headerE2BTargetPort        = "e2b-sandbox-port"
 	headerNodeID               = "x-agentenv-node-id"
 	maxRecordAssignmentTimeout = 5 * time.Second
+)
+
+// headerErrorReason is the response header that names the cause of a 503 that
+// the gateway writes with the scheduler's own message. The gateway writes it
+// when a scheduler call that it needs before it can forward the request failed
+// with the gRPC code Unavailable.
+//
+// A cluster without room and a scheduler outage both end in that 503. The
+// message is written for people and may change, so a client reads this header
+// to tell the two apart. The reason is a header and not a field of the body
+// because existing clients read the body as it is today.
+//
+// The gateway writes that 503 before it forwards the request to a node, so a
+// create that carries the header created no sandbox. The 503s that the gateway
+// writes after it has called a node have their own messages and do not carry
+// the header.
+const headerErrorReason = "x-agentenv-error-reason"
+
+const (
+	// errorReasonNoNodes means that the scheduler answered and has no node
+	// that it can use for the request.
+	errorReasonNoNodes = "no_nodes_available"
+	// errorReasonSchedulerUnavailable means that the scheduler gave no answer
+	// to act on: the gateway could not reach it, the replica is not the
+	// leader, its binding store failed, or a new leader has not rebuilt the
+	// state that a lookup needs.
+	errorReasonSchedulerUnavailable = "scheduler_unavailable"
 )
 
 type routeSource string
@@ -300,6 +328,7 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request) {
 					w.WriteHeader(http.StatusUnauthorized)
 					return
 				}
+				setErrorReason(w, routingErr.reason)
 				s.writeJSONError(w, routingErr.statusCode, routingErr.message)
 				return
 			}
@@ -402,11 +431,20 @@ func (s *Server) writeJSONError(w http.ResponseWriter, statusCode int, message s
 
 func (s *Server) writeSchedulerError(w http.ResponseWriter, err error) {
 	response := schedulerResponseError(err)
+	setErrorReason(w, response.reason)
 	http.Error(w, response.message, response.statusCode)
 }
 
+// setErrorReason sets the headerErrorReason response header. An empty reason
+// sets nothing, so only the errors that have a reason carry the header.
+func setErrorReason(w http.ResponseWriter, reason string) {
+	if reason != "" {
+		w.Header().Set(headerErrorReason, reason)
+	}
+}
+
 func schedulerResponseError(err error) *proxyResponseError {
-	code, message := http.StatusBadGateway, "scheduler error"
+	code, message, reason := http.StatusBadGateway, "scheduler error", ""
 	st, ok := status.FromError(err)
 	if !ok {
 		message = "scheduler unavailable"
@@ -420,9 +458,18 @@ func schedulerResponseError(err error) *proxyResponseError {
 			code, message = http.StatusTooManyRequests, st.Message()
 		case codes.Unavailable:
 			code, message = http.StatusServiceUnavailable, st.Message()
+			// The scheduler marks only its own answer that it has no node.
+			// Every other Unavailable status comes from a scheduler that
+			// could not answer the call, or from the gRPC client. A scheduler
+			// that does not mark its answers also lands here when it has no
+			// node.
+			reason = errorReasonSchedulerUnavailable
+			if schedulererrors.IsNoNodes(err) {
+				reason = errorReasonNoNodes
+			}
 		}
 	}
-	return &proxyResponseError{statusCode: code, message: message, cause: err}
+	return &proxyResponseError{statusCode: code, message: message, reason: reason, cause: err}
 }
 
 type proxyRequestOptions struct {
@@ -534,7 +581,10 @@ func isStreamInputProxyRequest(r *http.Request) bool {
 type proxyResponseError struct {
 	statusCode int
 	message    string
-	cause      error
+	// reason is the headerErrorReason value of an error that
+	// schedulerResponseError built. It is empty for every other error.
+	reason string
+	cause  error
 }
 
 func (e *proxyResponseError) Error() string {
