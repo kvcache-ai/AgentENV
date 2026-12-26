@@ -14,6 +14,7 @@ use super::config::FirecrackerSandboxConfig;
 use super::sandbox::{FirecrackerPausedState, FirecrackerSandbox};
 use crate::cfg::ConfigManager;
 use crate::sandbox::backend::{PausedSandboxState, SandboxBackend, SandboxBackendFactory};
+use crate::sandbox::linux_boot::filter_extra_boot_args;
 use crate::sandbox::{
     EnvdAccessToken, FreshSandboxBuildSpec, OverlaybdConfig, SandboxLaunchConfig,
 };
@@ -42,36 +43,6 @@ impl Default for FirecrackerSandboxFactory {
     fn default() -> Self {
         Self::new()
     }
-}
-
-fn filter_extra_boot_args(
-    extra_boot_args: Option<&str>,
-    allowed_prefixes: &[String],
-) -> Option<String> {
-    let extra_boot_args = extra_boot_args?.trim();
-    if extra_boot_args.is_empty() {
-        return None;
-    }
-
-    let filtered: Vec<&str> = extra_boot_args
-        .split_whitespace()
-        .filter(|arg| is_allowed_extra_boot_arg(arg, allowed_prefixes))
-        .collect();
-
-    (!filtered.is_empty()).then(|| filtered.join(" "))
-}
-
-fn is_allowed_extra_boot_arg(arg: &str, allowed_prefixes: &[String]) -> bool {
-    let is_valid_char =
-        |ch: char| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '.' | '/' | '+' | '=');
-    if arg.is_empty() || !arg.chars().all(is_valid_char) {
-        return false;
-    }
-
-    allowed_prefixes
-        .iter()
-        .filter(|prefix| !prefix.is_empty())
-        .any(|prefix| arg.starts_with(prefix))
 }
 
 impl SandboxBackendFactory for FirecrackerSandboxFactory {

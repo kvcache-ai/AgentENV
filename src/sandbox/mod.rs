@@ -2,21 +2,31 @@ mod access;
 mod backend;
 mod config;
 pub(crate) mod custom_extension;
+mod driver;
+mod engine;
 mod envd;
-mod extra_drive;
+pub(crate) mod extra_drive;
+mod factory;
 mod firecracker;
 mod guest_metadata;
 mod guest_volumes;
+mod linux_boot;
 pub(crate) mod logs;
 mod memory_snapshot;
 mod metrics;
 #[cfg(test)]
 pub(crate) mod mock;
 mod network;
+pub mod node;
 mod overlaybd_snapshot;
 mod process;
 mod process_vm_reader;
-mod resources;
+pub(crate) mod resources;
+pub use factory::NodeSandboxFactory;
+pub(crate) use factory::{
+    build_template_fresh_sandbox, build_template_snapshot_sandbox, TemplateFreshSandbox,
+    TemplateSnapshotSandbox,
+};
 mod runtime_versions;
 mod tools_image;
 mod ublk;
@@ -43,6 +53,7 @@ pub use backend::{
     SandboxRuntimeInfo,
 };
 pub use config::SandboxCommonConfig;
+pub use engine::Sandbox;
 pub use envd::EnvdApi;
 pub use firecracker::{
     FirecrackerCommonConfig, FirecrackerPausedState, FirecrackerPool, FirecrackerRuntimePolicy,
@@ -56,6 +67,11 @@ pub(crate) use network::{prepare_runtime as prepare_network_runtime, NetworkMana
 pub use network::{
     BaseSandboxNetworkPolicy, SandboxNetworkEgressPolicy, SandboxNetworkPolicy,
     ALL_INTERNET_TRAFFIC_CIDR,
+};
+pub use node::{
+    configured_runtime_versions, cpu_template_helper, firecracker_binary_path,
+    firecracker_work_root, prime_pools, probe_build_runtime_versions, shutdown_pools,
+    snapshot_free_drive_slots,
 };
 pub use process::{Executor, ProcessHandle, ProcessOpts, ProcessOutput};
 pub use runtime_versions::probe_runtime_versions;

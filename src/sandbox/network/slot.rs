@@ -73,7 +73,7 @@ impl SlotConfig {
 }
 
 #[derive(Debug)]
-pub(crate) struct Slot {
+pub struct Slot {
     pub idx: u32,
     pub namespace_id: String,
     pub host_interaction_ip: Ipv4Addr,

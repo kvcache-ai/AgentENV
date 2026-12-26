@@ -84,6 +84,8 @@
 # Developer Internals
 
 - [System Architecture](./internals/architecture.md)
+- [The Sandbox and the VMM Boundary](./internals/vmm-backend-boundary.md)
+- [Separating the Sandbox Lifecycle from Firecracker](./internals/vmm-firecracker-refactor.md)
 - [Read-only QCOW2 Layers](./internals/qcow2-layers.md)
 - [Sandbox Network Architecture](./internals/networking.md)
 - [Sandbox Internals and Testing](./internals/sandbox-testing.md)

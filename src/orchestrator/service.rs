@@ -15,10 +15,10 @@ use crate::metadata::SnapshotPinner;
 use crate::prometheus::SandboxStageTimer;
 use crate::repository::RepositoryError;
 use crate::sandbox::{
-    CustomExtensionClient, CustomExtensionParams, EnvdAccessToken, EnvdApi,
-    FirecrackerSandboxFactory, PausedSandboxState, RuntimeArtifactSet, SandboxAccessTokenGenerator,
-    SandboxBackend, SandboxBackendFactory, SandboxCaptureError, SandboxForkSpec,
-    SandboxLaunchConfig, SandboxLogEntry, SandboxNetworkPolicy, SandboxRuntimeInfo,
+    CustomExtensionClient, CustomExtensionParams, EnvdAccessToken, EnvdApi, NodeSandboxFactory,
+    PausedSandboxState, RuntimeArtifactSet, SandboxAccessTokenGenerator, SandboxBackend,
+    SandboxBackendFactory, SandboxCaptureError, SandboxForkSpec, SandboxLaunchConfig,
+    SandboxLogEntry, SandboxNetworkPolicy, SandboxRuntimeInfo,
 };
 use crate::snapshot::{SnapshotId, SnapshotRuntimeVersions};
 use crate::types::{bytes_to_mib_ceil, SandboxId, SandboxResources};
@@ -96,7 +96,7 @@ enum FailedLaunchStage {
 
 pub struct Orchestrator<
     S: MetadataStore = InMemoryMetadataStore,
-    F: SandboxBackendFactory = FirecrackerSandboxFactory,
+    F: SandboxBackendFactory = NodeSandboxFactory,
     P: SandboxPersister = FileBackedSandboxPersister,
 > {
     store: S,
@@ -121,11 +121,11 @@ pub struct Orchestrator<
     background_teardowns: Mutex<Vec<tokio::task::JoinHandle<()>>>,
 }
 
-impl Orchestrator<InMemoryMetadataStore, FirecrackerSandboxFactory, DisabledSandboxPersister> {
+impl Orchestrator<InMemoryMetadataStore, NodeSandboxFactory, DisabledSandboxPersister> {
     pub async fn with_in_memory_store() -> Arc<Self> {
         Self::new(
             InMemoryMetadataStore::new(),
-            FirecrackerSandboxFactory::new(),
+            NodeSandboxFactory::new(),
             DisabledSandboxPersister::default(),
         )
         .await
@@ -1179,7 +1179,7 @@ where
             let expected_state = match metadata.state {
                 SandboxState::Running | SandboxState::Paused => metadata.state,
                 SandboxState::Killing => {
-                    return Err(OrchestratorError::SandboxNotFound(sandbox_id))
+                    return Err(OrchestratorError::SandboxNotFound(sandbox_id));
                 }
                 state => return Err(OrchestratorError::InvalidSandboxState { sandbox_id, state }),
             };
@@ -1282,7 +1282,7 @@ where
             _ => {
                 return self
                     .delete_sandbox_impl(sandbox_id, SandboxState::Killing, &mut progress, force)
-                    .await
+                    .await;
             }
         }
 
@@ -3490,13 +3490,7 @@ fn resources_with_runtime_info(
 }
 
 fn configured_runtime_versions() -> SnapshotRuntimeVersions {
-    let config = ConfigManager::global_config();
-    SnapshotRuntimeVersions::new(
-        config.resolved_kernel_version().to_string(),
-        config.resolved_firecracker_version().to_string(),
-        config.envd.version.clone(),
-        config.resolved_tools_version().to_string(),
-    )
+    crate::sandbox::configured_runtime_versions()
 }
 
 #[cfg(test)]

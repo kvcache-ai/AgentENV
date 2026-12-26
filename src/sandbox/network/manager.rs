@@ -822,7 +822,7 @@ const LEASE_HOLDS_SLOT: &str = "lease holds its slot until it is released or des
 ///
 /// [`release`](Self::release) does the same explicitly and reports the error.
 /// [`destroy`](Self::destroy) tears the slot down instead of pooling it.
-pub(crate) struct SlotLease {
+pub struct SlotLease {
     manager: &'static NetworkManager,
     slot: Option<Slot>,
 }

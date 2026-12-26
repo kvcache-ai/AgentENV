@@ -97,6 +97,21 @@ impl FirecrackerInstance {
         Ok(())
     }
 
+    /// Send SIGKILL to any live process during sandbox drop, keeping the
+    /// `Child` in place for a following reaper task.
+    pub(super) fn kill_for_drop(&mut self) -> Result<()> {
+        self.paused.store(false, Ordering::Release);
+        if let Some(child) = self.process.as_mut() {
+            child
+                .start_kill()
+                .context("kill Firecracker during sandbox drop")?;
+            if self.socket_path.exists() {
+                let _ = fs::remove_file(&self.socket_path);
+            }
+        }
+        Ok(())
+    }
+
     pub fn pid(&self) -> Result<Pid> {
         let raw_pid = self
             .process

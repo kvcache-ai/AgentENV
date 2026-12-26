@@ -91,7 +91,7 @@ pub(crate) async fn save_paused_memory(
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum MemoryCaptureMode {
+pub enum MemoryCaptureMode {
     /// Ephemeral fork or default Local snapshot: minimize VM pause time with
     /// double-buffered sparse writes (no compression or digest).
     Sparse,

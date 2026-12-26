@@ -45,11 +45,8 @@ pub(super) async fn cleanup_previous_runtime(
     let config = config.clone();
     tokio::task::spawn_blocking(move || {
         let snapshots = &config.snapshot.local_root;
-        let work = config
-            .firecracker
-            .work_dir
-            .as_deref()
-            .context("Firecracker work root")?;
+        let work = agentenv::sandbox::firecracker_work_root(&config)?;
+        let work = work.as_path();
         for id in stale_snapshots {
             let path = snapshots.join(id.to_string());
             if fs::symlink_metadata(&path).is_ok_and(|meta| meta.file_type().is_dir()) {
@@ -70,11 +67,8 @@ pub(super) async fn cleanup_previous_runtime(
 fn validate_and_scan_stale_snapshots(config: &AppConfig) -> Result<Vec<SnapshotId>> {
     let sandboxes = &config.orchestrator.persisted_sandbox_store_path;
     let snapshots = &config.snapshot.local_root;
-    let work = config
-        .firecracker
-        .work_dir
-        .as_deref()
-        .context("Firecracker work root")?;
+    let work_owned = agentenv::sandbox::firecracker_work_root(config)?;
+    let work = work_owned.as_path();
     let roots = [sandboxes.as_path(), snapshots.as_path(), work]
         .map(resolve_root)
         .into_iter()

@@ -2,7 +2,6 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::{anyhow, bail, Context, Result};
-use overlaybd::config::UpperMode;
 use tracing::{debug, info};
 
 use super::build_spec::TemplateBuildStep;
@@ -10,8 +9,8 @@ use super::guest;
 use super::logs::BuildLogger;
 use crate::cfg::ConfigManager;
 use crate::sandbox::{
-    FirecrackerSandbox, FirecrackerSandboxConfig, SandboxBackend, SandboxExecutor,
-    SandboxLaunchConfig,
+    build_template_fresh_sandbox, build_template_snapshot_sandbox, SandboxBackend, SandboxExecutor,
+    TemplateFreshSandbox, TemplateSnapshotSandbox,
 };
 use crate::snapshot::{
     CommandContext, SnapshotAlias, SnapshotHandle, SnapshotId, SnapshotPlacement, SnapshotRecord,
@@ -91,35 +90,23 @@ fn build_from_rootfs(
 
     let sandbox_id = SandboxId::new();
     let global = ConfigManager::global_config();
-    let user_image_config = crate::sandbox::OverlaybdConfig {
-        layers: None,
-        image_config_path: launch_rootfs_path.to_path_buf(),
-        read_only: false,
-        runtime_upper_mode: UpperMode::LogStructured,
-    };
-    let mut config =
-        FirecrackerSandboxConfig::from_global_config_with_user_image(user_image_config)
-            .context("load sandbox config for snapshot build")?;
-    config.vcpu_count = plan.resources.cpu_count;
-    config.mem_size_mib = plan.resources.memory_mib;
-    config.common.cpu_config_json = plan.cpu_config_json.clone();
-    config.common.sandbox.env_vars = (!plan.initial_context.env_vars.is_empty())
-        .then_some(plan.initial_context.env_vars.clone());
-    config.common.sandbox.default_user = plan.initial_context.user.clone();
-    config.common.sandbox.default_workdir = Some(plan.initial_context.workdir.clone());
-    let image_configs = image_configs.clone();
-    let launch_config = SandboxLaunchConfig::new(sandbox_id, plan.build_snapshot_id.to_string())
-        .with_team(owner)
-        .with_image_configs(&image_configs);
-    config = config.apply_launch_config(&launch_config);
-
     let tools_drive_version = global.resolved_tools_version().to_string();
+    let input = TemplateFreshSandbox {
+        sandbox_id,
+        team_id: owner,
+        build_snapshot_id: plan.build_snapshot_id.clone(),
+        launch_rootfs_path: launch_rootfs_path.to_path_buf(),
+        image_configs: image_configs.clone(),
+        context: plan.initial_context.clone(),
+        resources: plan.resources,
+        cpu_config_json: plan.cpu_config_json.clone(),
+    };
     run_in_sandbox(
         plan,
         sandbox_id,
-        image_configs,
+        image_configs.clone(),
         tools_drive_version,
-        move || FirecrackerSandbox::new(config, sandbox_id, None),
+        move || build_template_fresh_sandbox(input),
     )
 }
 
@@ -132,20 +119,24 @@ fn build_from_snapshot(
     let base_snapshot = base_snapshot.clone();
     let sandbox_id = SandboxId::new();
     let image_configs = base_snapshot.config.image_configs.clone();
-    let launch_config = SandboxLaunchConfig::new(sandbox_id, plan.build_snapshot_id.to_string())
-        .with_team(owner)
-        .with_image_configs(&image_configs);
     let tools_drive_version = base_snapshot
         .config
         .runtime_versions
         .tools_drive_version
         .clone();
+    let input = TemplateSnapshotSandbox {
+        sandbox_id,
+        team_id: owner,
+        build_snapshot_id: plan.build_snapshot_id.clone(),
+        base_snapshot,
+        image_configs: image_configs.clone(),
+    };
     run_in_sandbox(
         plan,
         sandbox_id,
         image_configs,
         tools_drive_version,
-        move || FirecrackerSandbox::from_snapshot(&base_snapshot, &launch_config, None),
+        move || build_template_snapshot_sandbox(input),
     )
 }
 
@@ -160,7 +151,6 @@ where
     F: FnOnce() -> Result<S> + Send + 'static,
     S: SandboxBackend + SandboxExecutor + 'static,
 {
-    let vmm_binary = ConfigManager::global_config().resolved_firecracker_binary_path();
     let resources = plan.resources;
     let worker_span = tracing::debug_span!("template_build_sandbox", sandbox_id = %sandbox_id);
     let _worker_guard = worker_span.enter();
@@ -187,8 +177,7 @@ where
                 guest::prepare_startup(plan.startup.clone(), plan.override_startup, &build_context);
             guest::run_startup_commands(&sandbox, startup.as_ref(), &plan.logger).await?;
             let runtime_versions =
-                crate::sandbox::probe_runtime_versions(&sandbox, vmm_binary, tools_drive_version)
-                    .await?;
+                crate::sandbox::probe_build_runtime_versions(&sandbox, tools_drive_version).await?;
 
             info!("capturing template snapshot");
             let snapshot = sandbox

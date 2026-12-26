@@ -7,6 +7,7 @@
 mod clear_policy;
 mod config;
 mod connector;
+mod driver;
 mod factory;
 mod instance;
 mod pool;
@@ -18,6 +19,7 @@ pub use config::{
     FirecrackerCommonConfig, FirecrackerRuntimePolicy, FirecrackerSandboxConfig,
     FirecrackerSnapshotConfig,
 };
+pub(crate) use driver::snapshot_free_slots;
 pub use factory::FirecrackerSandboxFactory;
 pub(super) use instance::FirecrackerInstance;
 pub use pool::FirecrackerPool;

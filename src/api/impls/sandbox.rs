@@ -890,7 +890,7 @@ impl ApiImpl {
         let attached_drives = attached_drives.unwrap_or_default();
         let requested_drive_count =
             attached_drives.len() + body.volume_mounts.as_ref().map_or(0, Vec::len);
-        let free_slots = snapshot.manifest.runtime_manifest().free_drive_slots();
+        let free_slots = crate::sandbox::snapshot_free_drive_slots(&snapshot);
         if requested_drive_count > free_slots {
             return Ok(SandboxesPostResponse::Status400_BadRequest(
                 ApiError::bad_request(format!(
