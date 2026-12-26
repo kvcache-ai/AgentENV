@@ -12,6 +12,10 @@ For a real multi-machine deployment without Kubernetes, see
 - Docker Engine with Docker Compose v2 (`docker compose version`)
 - `curl` for the verification commands
 
+The two runtime nodes use the [single-node Docker permissions and host
+requirements](./docker.md#prerequisites). The migration job and control plane
+do not get these devices or capabilities.
+
 The checked-in Compose setup uses standard KVM. If the host does not support
 it, read [PVM Deployment](./pvm.md) before adapting the runtime image and host
 configuration.
@@ -27,12 +31,21 @@ cd AgentENV
 
 ```bash
 sudo bash scripts/docker-setup.sh
+sudo bash scripts/docker-node-setup.sh
 make deploy-up
 ```
 
 `make deploy-up` builds the runtime, gateway, and scheduler images with Docker Compose
 before starting the stack. The Rust and Go toolchains are installed in the image
 build stages, so they are not required on the host.
+
+Make discovers the ublk character major for startup. For direct
+`docker compose` commands in this guide, first run the following in your shell
+after setup and after each driver reload:
+
+```bash
+export AENV_UBLK_CHAR_MAJOR="$(awk '$2 == "ublk-char" {print $1}' /proc/devices)"
+```
 
 When building directly with Compose instead of Make, set
 `AENV_GIT_COMMIT="$(git rev-parse --short HEAD)"` in the build environment

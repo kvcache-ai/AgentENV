@@ -61,12 +61,17 @@ sudo systemctl start aenv
 
 *Option B — Docker*
 
-Set up the server:
+On a dedicated Linux Docker Engine host, follow the
+[Docker prerequisites](docs/src/deployment/docker.md#prerequisites), then run:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/kvcache-ai/AgentENV/main/scripts/docker-setup.sh | sudo bash
-docker pull ghcr.io/kvcache-ai/aenv-server:latest
-docker run -d --name aenv-server --privileged -v /dev:/dev -p 8000:8000 ghcr.io/kvcache-ai/aenv-server:latest
+git clone --depth 1 https://github.com/kvcache-ai/AgentENV.git
+cd AgentENV
+sudo bash scripts/docker-setup.sh
+sudo bash scripts/docker-node-setup.sh
+docker build --build-arg AENV_GIT_COMMIT="$(git rev-parse --short HEAD)" \
+  -f deploy/docker/Dockerfile.agentenv -t aenv:latest .
+bash scripts/docker-run.sh -d --name aenv-server -p 8000:8000 aenv:latest
 ```
 
 The server is accessible at `http://127.0.0.1:8000` by default.

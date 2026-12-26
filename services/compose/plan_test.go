@@ -306,6 +306,8 @@ services:
 	}
 	t.Run("deploy", func(t *testing.T) {
 		clearComposeEnv(t)
+		// Config rendering needs a major number, but no kernel driver.
+		t.Setenv("AENV_UBLK_CHAR_MAJOR", "242")
 		t.Setenv("AENV_API_KEY", "e2b_parity")
 		t.Setenv("SANDBOX_PROXY_DOMAINS", "sandbox.example.com")
 		assertMatchesDockerCompose(t, []string{"-f", filepath.Join("..", "..", "deploy", "docker-compose.yml")})
