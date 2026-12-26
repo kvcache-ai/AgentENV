@@ -58,6 +58,11 @@ StratoVirt VMM integration. Required only when `stratovirt` is selected in `sand
 |-----|------|---------|-------------|
 | `binary` | string | unset | Path to the StratoVirt executable. Required when `stratovirt` is enabled. |
 | `work_dir` | string | `"$AENV_HOME/stratovirt-work"` | Parent directory for per-sandbox StratoVirt work directories and monitor sockets. Override with `AENV_STRATOVIRT_WORK_DIR`. |
+| `windows_enabled` | boolean | `false` | Enable Windows ARM64 templates, snapshots, VNC and NTFS volumes on this AArch64 KVM node. Requires `stratovirt` in `sandbox.enabled_vmms`. |
+| `firmware_compatibility` | array of strings | `[]` | Optional list of UEFI firmware files. If set, the Windows snapshot firmware must match a listed file by digest. An empty list permits any firmware that matches the snapshot's recorded digest. |
+| `templates` | table | `{}` | Operator-configured node-local Windows templates keyed by template ID. Each entry defines `disk`, `disk_format` (`qcow2` or `raw`), `firmware`, `uefi_vars`, `cpus`, `memory_mib`, optional `envd_version`, and optional `image_versions` (`windowsBuild`, `virtioDrivers`, `stratovirt`). |
+
+Windows templates are validated at startup and before use: paths must be regular files, CPU and memory sizes must be positive, and QCOW2 disks must be self-contained.
 
 ## `[kernel]`
 

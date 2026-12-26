@@ -9,8 +9,12 @@ mod driver;
 mod memory;
 mod metadata;
 mod uffd;
+mod windows;
 
+pub(crate) use backend::BootFiles;
 pub(crate) use driver::{StratoVirtPausedState, StratoVirtSandbox, StratoVirtSandboxConfig};
+pub(crate) use windows::{StratoVirtWindowsConfig, StratoVirtWindowsPausedState};
+pub use windows::{WindowsSandboxBuildSpec, WindowsVmConfig};
 
 use std::fs::{self, File, OpenOptions};
 use std::io::ErrorKind;
@@ -27,6 +31,7 @@ use tokio::net::UnixStream;
 use tokio::process::{Child, Command};
 use tokio::time::{sleep, timeout};
 
+pub(crate) const WINDOWS_BOOTSTRAP_PORT: u16 = 37643;
 pub(crate) const QMP_READY_TIMEOUT: Duration = Duration::from_secs(20);
 pub(crate) const QMP_COMMAND_TIMEOUT: Duration = Duration::from_secs(2);
 pub(crate) const SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(300);
@@ -70,6 +75,49 @@ impl StratoVirtVm {
                 .map_err(std::io::Error::from)
         })
         .await
+        .context("starting StratoVirt")?;
+        Ok(StratoVirtVm {
+            child,
+            qmp_socket,
+            _monitor_dir: monitor_dir,
+            _disk_lock: disk_lock,
+            _work_lock: work_lock,
+        })
+    }
+
+    pub(crate) async fn spawn_plain(
+        work_dir: &Path,
+        netns: Option<&Path>,
+        socket_root: &Path,
+        work_lock: File,
+        disk_lock: File,
+        build_command: impl FnOnce(&str) -> Result<Command>,
+    ) -> Result<Self> {
+        let monitor_dir = tempfile::Builder::new()
+            .prefix("qmp-")
+            .permissions(fs::Permissions::from_mode(0o700))
+            .tempdir_in(socket_root)?;
+        let qmp_socket = monitor_dir.path().join("monitor.sock");
+        SocketAddr::from_pathname(&qmp_socket)
+            .with_context(|| format!("invalid QMP socket path {}", qmp_socket.display()))?;
+        let qmp_path = path_arg(&qmp_socket)?;
+        ensure!(!qmp_path.contains(':'), "QMP paths cannot contain a colon");
+        let mut command = build_command(qmp_path)?;
+        command
+            .current_dir(work_dir)
+            .stdin(Stdio::null())
+            .process_group(0)
+            .kill_on_drop(true);
+        let child = if let Some(netns) = netns {
+            let namespace = File::open(netns)?;
+            crate::privileges::spawn_tokio_command_scoped(command, &[], move || {
+                nix::sched::setns(&namespace, nix::sched::CloneFlags::CLONE_NEWNET)
+                    .map_err(std::io::Error::from)
+            })
+            .await
+        } else {
+            command.spawn()
+        }
         .context("starting StratoVirt")?;
         Ok(StratoVirtVm {
             child,

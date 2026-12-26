@@ -136,6 +136,12 @@ pub struct SandboxesSandboxIdDeletePathParams {
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, validator::Validate)]
 #[cfg_attr(feature = "conversion", derive(frunk::LabelledGeneric))]
+pub struct SandboxesSandboxIdDiskSnapshotsPostPathParams {
+    pub sandbox_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, validator::Validate)]
+#[cfg_attr(feature = "conversion", derive(frunk::LabelledGeneric))]
 pub struct SandboxesSandboxIdForkPostPathParams {
     pub sandbox_id: String,
 }
@@ -452,6 +458,12 @@ pub struct TemplatesTemplateIdGetQueryParams {
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, validator::Validate)]
 #[cfg_attr(feature = "conversion", derive(frunk::LabelledGeneric))]
 pub struct TemplatesTemplateIdPatchPathParams {
+    pub template_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, validator::Validate)]
+#[cfg_attr(feature = "conversion", derive(frunk::LabelledGeneric))]
+pub struct TemplatesTemplateIdRequirementsGetPathParams {
     pub template_id: String,
 }
 
@@ -5079,6 +5091,202 @@ impl std::convert::TryFrom<HeaderValue> for header::IntoHeaderValue<NewVolume> {
                     }
                     std::result::Result::Err(err) => std::result::Result::Err(format!(
                         r#"Unable to convert header value '{value}' into NewVolume - {err}"#
+                    )),
+                }
+            }
+            std::result::Result::Err(e) => std::result::Result::Err(format!(
+                r#"Unable to convert header: {hdr_value:?} to string: {e}"#
+            )),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, validator::Validate)]
+#[cfg_attr(feature = "conversion", derive(frunk::LabelledGeneric))]
+pub struct NewWindowsVolume {
+    /// Name of the NTFS volume.
+    #[serde(rename = "name")]
+    #[validate(
+            regex(path = *RE_NEWWINDOWSVOLUME_NAME),
+          custom(function = "check_xss_string"),
+    )]
+    pub name: String,
+
+    /// Access mode for the NTFS volume.
+    /// Note: inline enums are not fully supported by openapi-generator
+    #[serde(rename = "mode")]
+    #[validate(custom(function = "check_xss_string"))]
+    pub mode: String,
+
+    /// Volume size in MiB. Must be at least 16 MiB and less than 2 TiB.
+    #[serde(rename = "sizeMB")]
+    #[validate(range(min = 16u64, max = 2097151u64))]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub size_mb: Option<u64>,
+
+    /// Existing cleanly detached NTFS volume ID or name to clone.
+    #[serde(rename = "fromVolume")]
+    #[validate(custom(function = "check_xss_string"))]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub from_volume: Option<String>,
+}
+
+lazy_static::lazy_static! {
+    static ref RE_NEWWINDOWSVOLUME_NAME: regex::Regex = regex::Regex::new("^[a-zA-Z0-9_-]+$").unwrap();
+}
+
+impl NewWindowsVolume {
+    #[allow(clippy::new_without_default, clippy::too_many_arguments)]
+    pub fn new(name: String, mode: String) -> NewWindowsVolume {
+        NewWindowsVolume {
+            name,
+            mode,
+            size_mb: Some(65536),
+            from_volume: None,
+        }
+    }
+}
+
+/// Converts the NewWindowsVolume value to the Query Parameters representation (style=form, explode=false)
+/// specified in https://swagger.io/docs/specification/serialization/
+/// Should be implemented in a serde serializer
+impl std::fmt::Display for NewWindowsVolume {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let params: Vec<Option<String>> = vec![
+            Some("name".to_string()),
+            Some(self.name.to_string()),
+            Some("mode".to_string()),
+            Some(self.mode.to_string()),
+            self.size_mb
+                .as_ref()
+                .map(|size_mb| ["sizeMB".to_string(), size_mb.to_string()].join(",")),
+            self.from_volume
+                .as_ref()
+                .map(|from_volume| ["fromVolume".to_string(), from_volume.to_string()].join(",")),
+        ];
+
+        write!(
+            f,
+            "{}",
+            params.into_iter().flatten().collect::<Vec<_>>().join(",")
+        )
+    }
+}
+
+/// Converts Query Parameters representation (style=form, explode=false) to a NewWindowsVolume value
+/// as specified in https://swagger.io/docs/specification/serialization/
+/// Should be implemented in a serde deserializer
+impl std::str::FromStr for NewWindowsVolume {
+    type Err = String;
+
+    fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
+        /// An intermediate representation of the struct to use for parsing.
+        #[derive(Default)]
+        #[allow(dead_code)]
+        struct IntermediateRep {
+            pub name: Vec<String>,
+            pub mode: Vec<String>,
+            pub size_mb: Vec<u64>,
+            pub from_volume: Vec<String>,
+        }
+
+        let mut intermediate_rep = IntermediateRep::default();
+
+        // Parse into intermediate representation
+        let mut string_iter = s.split(',');
+        let mut key_result = string_iter.next();
+
+        while key_result.is_some() {
+            let val = match string_iter.next() {
+                Some(x) => x,
+                None => {
+                    return std::result::Result::Err(
+                        "Missing value while parsing NewWindowsVolume".to_string(),
+                    );
+                }
+            };
+
+            if let Some(key) = key_result {
+                #[allow(clippy::match_single_binding)]
+                match key {
+                    #[allow(clippy::redundant_clone)]
+                    "name" => intermediate_rep.name.push(
+                        <String as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
+                    ),
+                    #[allow(clippy::redundant_clone)]
+                    "mode" => intermediate_rep.mode.push(
+                        <String as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
+                    ),
+                    #[allow(clippy::redundant_clone)]
+                    "sizeMB" => intermediate_rep.size_mb.push(
+                        <u64 as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
+                    ),
+                    #[allow(clippy::redundant_clone)]
+                    "fromVolume" => intermediate_rep.from_volume.push(
+                        <String as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
+                    ),
+                    _ => {
+                        return std::result::Result::Err(
+                            "Unexpected key while parsing NewWindowsVolume".to_string(),
+                        );
+                    }
+                }
+            }
+
+            // Get the next key
+            key_result = string_iter.next();
+        }
+
+        // Use the intermediate representation to return the struct
+        std::result::Result::Ok(NewWindowsVolume {
+            name: intermediate_rep
+                .name
+                .into_iter()
+                .next()
+                .ok_or_else(|| "name missing in NewWindowsVolume".to_string())?,
+            mode: intermediate_rep
+                .mode
+                .into_iter()
+                .next()
+                .ok_or_else(|| "mode missing in NewWindowsVolume".to_string())?,
+            size_mb: intermediate_rep.size_mb.into_iter().next(),
+            from_volume: intermediate_rep.from_volume.into_iter().next(),
+        })
+    }
+}
+
+// Methods for converting between header::IntoHeaderValue<NewWindowsVolume> and HeaderValue
+
+#[cfg(feature = "server")]
+impl std::convert::TryFrom<header::IntoHeaderValue<NewWindowsVolume>> for HeaderValue {
+    type Error = String;
+
+    fn try_from(
+        hdr_value: header::IntoHeaderValue<NewWindowsVolume>,
+    ) -> std::result::Result<Self, Self::Error> {
+        let hdr_value = hdr_value.to_string();
+        match HeaderValue::from_str(&hdr_value) {
+            std::result::Result::Ok(value) => std::result::Result::Ok(value),
+            std::result::Result::Err(e) => std::result::Result::Err(format!(
+                r#"Invalid header value for NewWindowsVolume - value: {hdr_value} is invalid {e}"#
+            )),
+        }
+    }
+}
+
+#[cfg(feature = "server")]
+impl std::convert::TryFrom<HeaderValue> for header::IntoHeaderValue<NewWindowsVolume> {
+    type Error = String;
+
+    fn try_from(hdr_value: HeaderValue) -> std::result::Result<Self, Self::Error> {
+        match hdr_value.to_str() {
+            std::result::Result::Ok(value) => {
+                match <NewWindowsVolume as std::str::FromStr>::from_str(value) {
+                    std::result::Result::Ok(value) => {
+                        std::result::Result::Ok(header::IntoHeaderValue(value))
+                    }
+                    std::result::Result::Err(err) => std::result::Result::Err(format!(
+                        r#"Unable to convert header value '{value}' into NewWindowsVolume - {err}"#
                     )),
                 }
             }
@@ -13476,6 +13684,571 @@ impl std::convert::TryFrom<HeaderValue> for header::IntoHeaderValue<Volume> {
                     }
                     std::result::Result::Err(err) => std::result::Result::Err(format!(
                         r#"Unable to convert header value '{value}' into Volume - {err}"#
+                    )),
+                }
+            }
+            std::result::Result::Err(e) => std::result::Result::Err(format!(
+                r#"Unable to convert header: {hdr_value:?} to string: {e}"#
+            )),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, validator::Validate)]
+#[cfg_attr(feature = "conversion", derive(frunk::LabelledGeneric))]
+pub struct WindowsTemplateImportRequest {
+    /// Node-configured Windows template ID to publish.
+    #[serde(rename = "sourceTemplateID")]
+    #[validate(custom(function = "check_xss_string"))]
+    pub source_template_id: String,
+
+    /// Optional alias for the published template.
+    #[serde(rename = "alias")]
+    #[validate(custom(function = "check_xss_string"))]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub alias: Option<String>,
+}
+
+impl WindowsTemplateImportRequest {
+    #[allow(clippy::new_without_default, clippy::too_many_arguments)]
+    pub fn new(source_template_id: String) -> WindowsTemplateImportRequest {
+        WindowsTemplateImportRequest {
+            source_template_id,
+            alias: None,
+        }
+    }
+}
+
+/// Converts the WindowsTemplateImportRequest value to the Query Parameters representation (style=form, explode=false)
+/// specified in https://swagger.io/docs/specification/serialization/
+/// Should be implemented in a serde serializer
+impl std::fmt::Display for WindowsTemplateImportRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let params: Vec<Option<String>> = vec![
+            Some("sourceTemplateID".to_string()),
+            Some(self.source_template_id.to_string()),
+            self.alias
+                .as_ref()
+                .map(|alias| ["alias".to_string(), alias.to_string()].join(",")),
+        ];
+
+        write!(
+            f,
+            "{}",
+            params.into_iter().flatten().collect::<Vec<_>>().join(",")
+        )
+    }
+}
+
+/// Converts Query Parameters representation (style=form, explode=false) to a WindowsTemplateImportRequest value
+/// as specified in https://swagger.io/docs/specification/serialization/
+/// Should be implemented in a serde deserializer
+impl std::str::FromStr for WindowsTemplateImportRequest {
+    type Err = String;
+
+    fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
+        /// An intermediate representation of the struct to use for parsing.
+        #[derive(Default)]
+        #[allow(dead_code)]
+        struct IntermediateRep {
+            pub source_template_id: Vec<String>,
+            pub alias: Vec<String>,
+        }
+
+        let mut intermediate_rep = IntermediateRep::default();
+
+        // Parse into intermediate representation
+        let mut string_iter = s.split(',');
+        let mut key_result = string_iter.next();
+
+        while key_result.is_some() {
+            let val = match string_iter.next() {
+                Some(x) => x,
+                None => {
+                    return std::result::Result::Err(
+                        "Missing value while parsing WindowsTemplateImportRequest".to_string(),
+                    );
+                }
+            };
+
+            if let Some(key) = key_result {
+                #[allow(clippy::match_single_binding)]
+                match key {
+                    #[allow(clippy::redundant_clone)]
+                    "sourceTemplateID" => intermediate_rep.source_template_id.push(
+                        <String as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
+                    ),
+                    #[allow(clippy::redundant_clone)]
+                    "alias" => intermediate_rep.alias.push(
+                        <String as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
+                    ),
+                    _ => {
+                        return std::result::Result::Err(
+                            "Unexpected key while parsing WindowsTemplateImportRequest".to_string(),
+                        );
+                    }
+                }
+            }
+
+            // Get the next key
+            key_result = string_iter.next();
+        }
+
+        // Use the intermediate representation to return the struct
+        std::result::Result::Ok(WindowsTemplateImportRequest {
+            source_template_id: intermediate_rep
+                .source_template_id
+                .into_iter()
+                .next()
+                .ok_or_else(|| {
+                    "sourceTemplateID missing in WindowsTemplateImportRequest".to_string()
+                })?,
+            alias: intermediate_rep.alias.into_iter().next(),
+        })
+    }
+}
+
+// Methods for converting between header::IntoHeaderValue<WindowsTemplateImportRequest> and HeaderValue
+
+#[cfg(feature = "server")]
+impl std::convert::TryFrom<header::IntoHeaderValue<WindowsTemplateImportRequest>> for HeaderValue {
+    type Error = String;
+
+    fn try_from(
+        hdr_value: header::IntoHeaderValue<WindowsTemplateImportRequest>,
+    ) -> std::result::Result<Self, Self::Error> {
+        let hdr_value = hdr_value.to_string();
+        match HeaderValue::from_str(&hdr_value) {
+            std::result::Result::Ok(value) => std::result::Result::Ok(value),
+            std::result::Result::Err(e) => std::result::Result::Err(format!(
+                r#"Invalid header value for WindowsTemplateImportRequest - value: {hdr_value} is invalid {e}"#
+            )),
+        }
+    }
+}
+
+#[cfg(feature = "server")]
+impl std::convert::TryFrom<HeaderValue> for header::IntoHeaderValue<WindowsTemplateImportRequest> {
+    type Error = String;
+
+    fn try_from(hdr_value: HeaderValue) -> std::result::Result<Self, Self::Error> {
+        match hdr_value.to_str() {
+            std::result::Result::Ok(value) => {
+                match <WindowsTemplateImportRequest as std::str::FromStr>::from_str(value) {
+                    std::result::Result::Ok(value) => {
+                        std::result::Result::Ok(header::IntoHeaderValue(value))
+                    }
+                    std::result::Result::Err(err) => std::result::Result::Err(format!(
+                        r#"Unable to convert header value '{value}' into WindowsTemplateImportRequest - {err}"#
+                    )),
+                }
+            }
+            std::result::Result::Err(e) => std::result::Result::Err(format!(
+                r#"Unable to convert header: {hdr_value:?} to string: {e}"#
+            )),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, validator::Validate)]
+#[cfg_attr(feature = "conversion", derive(frunk::LabelledGeneric))]
+pub struct WindowsTemplateImportResponse {
+    /// Identifier of the published Windows template.
+    #[serde(rename = "templateID")]
+    #[validate(custom(function = "check_xss_string"))]
+    pub template_id: String,
+}
+
+impl WindowsTemplateImportResponse {
+    #[allow(clippy::new_without_default, clippy::too_many_arguments)]
+    pub fn new(template_id: String) -> WindowsTemplateImportResponse {
+        WindowsTemplateImportResponse { template_id }
+    }
+}
+
+/// Converts the WindowsTemplateImportResponse value to the Query Parameters representation (style=form, explode=false)
+/// specified in https://swagger.io/docs/specification/serialization/
+/// Should be implemented in a serde serializer
+impl std::fmt::Display for WindowsTemplateImportResponse {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let params: Vec<Option<String>> = vec![
+            Some("templateID".to_string()),
+            Some(self.template_id.to_string()),
+        ];
+
+        write!(
+            f,
+            "{}",
+            params.into_iter().flatten().collect::<Vec<_>>().join(",")
+        )
+    }
+}
+
+/// Converts Query Parameters representation (style=form, explode=false) to a WindowsTemplateImportResponse value
+/// as specified in https://swagger.io/docs/specification/serialization/
+/// Should be implemented in a serde deserializer
+impl std::str::FromStr for WindowsTemplateImportResponse {
+    type Err = String;
+
+    fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
+        /// An intermediate representation of the struct to use for parsing.
+        #[derive(Default)]
+        #[allow(dead_code)]
+        struct IntermediateRep {
+            pub template_id: Vec<String>,
+        }
+
+        let mut intermediate_rep = IntermediateRep::default();
+
+        // Parse into intermediate representation
+        let mut string_iter = s.split(',');
+        let mut key_result = string_iter.next();
+
+        while key_result.is_some() {
+            let val = match string_iter.next() {
+                Some(x) => x,
+                None => {
+                    return std::result::Result::Err(
+                        "Missing value while parsing WindowsTemplateImportResponse".to_string(),
+                    );
+                }
+            };
+
+            if let Some(key) = key_result {
+                #[allow(clippy::match_single_binding)]
+                match key {
+                    #[allow(clippy::redundant_clone)]
+                    "templateID" => intermediate_rep.template_id.push(
+                        <String as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
+                    ),
+                    _ => {
+                        return std::result::Result::Err(
+                            "Unexpected key while parsing WindowsTemplateImportResponse"
+                                .to_string(),
+                        );
+                    }
+                }
+            }
+
+            // Get the next key
+            key_result = string_iter.next();
+        }
+
+        // Use the intermediate representation to return the struct
+        std::result::Result::Ok(WindowsTemplateImportResponse {
+            template_id: intermediate_rep
+                .template_id
+                .into_iter()
+                .next()
+                .ok_or_else(|| "templateID missing in WindowsTemplateImportResponse".to_string())?,
+        })
+    }
+}
+
+// Methods for converting between header::IntoHeaderValue<WindowsTemplateImportResponse> and HeaderValue
+
+#[cfg(feature = "server")]
+impl std::convert::TryFrom<header::IntoHeaderValue<WindowsTemplateImportResponse>> for HeaderValue {
+    type Error = String;
+
+    fn try_from(
+        hdr_value: header::IntoHeaderValue<WindowsTemplateImportResponse>,
+    ) -> std::result::Result<Self, Self::Error> {
+        let hdr_value = hdr_value.to_string();
+        match HeaderValue::from_str(&hdr_value) {
+            std::result::Result::Ok(value) => std::result::Result::Ok(value),
+            std::result::Result::Err(e) => std::result::Result::Err(format!(
+                r#"Invalid header value for WindowsTemplateImportResponse - value: {hdr_value} is invalid {e}"#
+            )),
+        }
+    }
+}
+
+#[cfg(feature = "server")]
+impl std::convert::TryFrom<HeaderValue> for header::IntoHeaderValue<WindowsTemplateImportResponse> {
+    type Error = String;
+
+    fn try_from(hdr_value: HeaderValue) -> std::result::Result<Self, Self::Error> {
+        match hdr_value.to_str() {
+            std::result::Result::Ok(value) => {
+                match <WindowsTemplateImportResponse as std::str::FromStr>::from_str(value) {
+                    std::result::Result::Ok(value) => {
+                        std::result::Result::Ok(header::IntoHeaderValue(value))
+                    }
+                    std::result::Result::Err(err) => std::result::Result::Err(format!(
+                        r#"Unable to convert header value '{value}' into WindowsTemplateImportResponse - {err}"#
+                    )),
+                }
+            }
+            std::result::Result::Err(e) => std::result::Result::Err(format!(
+                r#"Unable to convert header: {hdr_value:?} to string: {e}"#
+            )),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, validator::Validate)]
+#[cfg_attr(feature = "conversion", derive(frunk::LabelledGeneric))]
+pub struct WindowsTemplateRequirements {
+    #[serde(rename = "backend")]
+    #[validate(custom(function = "check_xss_string"))]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub backend: Option<String>,
+
+    #[serde(rename = "guest")]
+    #[validate(custom(function = "check_xss_string"))]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub guest: Option<String>,
+
+    #[serde(rename = "machine")]
+    #[validate(custom(function = "check_xss_string"))]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub machine: Option<String>,
+
+    #[serde(rename = "architecture")]
+    #[validate(custom(function = "check_xss_string"))]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub architecture: Option<String>,
+
+    #[serde(rename = "virtualizationMode")]
+    #[validate(custom(function = "check_xss_string"))]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub virtualization_mode: Option<String>,
+
+    #[serde(rename = "nodeLocal")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub node_local: Option<bool>,
+
+    #[serde(rename = "requiresUblk")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub requires_ublk: Option<bool>,
+
+    #[serde(rename = "firmwareDigest")]
+    #[validate(custom(function = "check_xss_string"))]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub firmware_digest: Option<String>,
+
+    #[serde(rename = "vmmDigest")]
+    #[validate(custom(function = "check_xss_string"))]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub vmm_digest: Option<String>,
+
+    #[serde(rename = "cpuProfile")]
+    #[validate(custom(function = "check_xss_string"))]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cpu_profile: Option<String>,
+
+    #[serde(rename = "formatVersion")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub format_version: Option<u32>,
+
+    #[serde(rename = "imageVersions")]
+    #[validate(custom(function = "check_xss_map_string"))]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub image_versions: Option<std::collections::HashMap<String, String>>,
+}
+
+impl WindowsTemplateRequirements {
+    #[allow(clippy::new_without_default, clippy::too_many_arguments)]
+    pub fn new() -> WindowsTemplateRequirements {
+        WindowsTemplateRequirements {
+            backend: None,
+            guest: None,
+            machine: None,
+            architecture: None,
+            virtualization_mode: None,
+            node_local: None,
+            requires_ublk: None,
+            firmware_digest: None,
+            vmm_digest: None,
+            cpu_profile: None,
+            format_version: None,
+            image_versions: None,
+        }
+    }
+}
+
+/// Converts the WindowsTemplateRequirements value to the Query Parameters representation (style=form, explode=false)
+/// specified in https://swagger.io/docs/specification/serialization/
+/// Should be implemented in a serde serializer
+impl std::fmt::Display for WindowsTemplateRequirements {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let params: Vec<Option<String>> = vec![
+            self.backend
+                .as_ref()
+                .map(|backend| ["backend".to_string(), backend.to_string()].join(",")),
+            self.guest
+                .as_ref()
+                .map(|guest| ["guest".to_string(), guest.to_string()].join(",")),
+            self.machine
+                .as_ref()
+                .map(|machine| ["machine".to_string(), machine.to_string()].join(",")),
+            self.architecture.as_ref().map(|architecture| {
+                ["architecture".to_string(), architecture.to_string()].join(",")
+            }),
+            self.virtualization_mode
+                .as_ref()
+                .map(|virtualization_mode| {
+                    [
+                        "virtualizationMode".to_string(),
+                        virtualization_mode.to_string(),
+                    ]
+                    .join(",")
+                }),
+            self.node_local
+                .as_ref()
+                .map(|node_local| ["nodeLocal".to_string(), node_local.to_string()].join(",")),
+            self.requires_ublk.as_ref().map(|requires_ublk| {
+                ["requiresUblk".to_string(), requires_ublk.to_string()].join(",")
+            }),
+            self.firmware_digest.as_ref().map(|firmware_digest| {
+                ["firmwareDigest".to_string(), firmware_digest.to_string()].join(",")
+            }),
+            self.vmm_digest
+                .as_ref()
+                .map(|vmm_digest| ["vmmDigest".to_string(), vmm_digest.to_string()].join(",")),
+            self.cpu_profile
+                .as_ref()
+                .map(|cpu_profile| ["cpuProfile".to_string(), cpu_profile.to_string()].join(",")),
+            self.format_version.as_ref().map(|format_version| {
+                ["formatVersion".to_string(), format_version.to_string()].join(",")
+            }),
+            // Skipping imageVersions in query parameter serialization
+        ];
+
+        write!(
+            f,
+            "{}",
+            params.into_iter().flatten().collect::<Vec<_>>().join(",")
+        )
+    }
+}
+
+/// Converts Query Parameters representation (style=form, explode=false) to a WindowsTemplateRequirements value
+/// as specified in https://swagger.io/docs/specification/serialization/
+/// Should be implemented in a serde deserializer
+impl std::str::FromStr for WindowsTemplateRequirements {
+    type Err = String;
+
+    fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
+        /// An intermediate representation of the struct to use for parsing.
+        #[derive(Default)]
+        #[allow(dead_code)]
+        struct IntermediateRep {
+            pub backend: Vec<String>,
+            pub guest: Vec<String>,
+            pub machine: Vec<String>,
+            pub architecture: Vec<String>,
+            pub virtualization_mode: Vec<String>,
+            pub node_local: Vec<bool>,
+            pub requires_ublk: Vec<bool>,
+            pub firmware_digest: Vec<String>,
+            pub vmm_digest: Vec<String>,
+            pub cpu_profile: Vec<String>,
+            pub format_version: Vec<u32>,
+            pub image_versions: Vec<std::collections::HashMap<String, String>>,
+        }
+
+        let mut intermediate_rep = IntermediateRep::default();
+
+        // Parse into intermediate representation
+        let mut string_iter = s.split(',');
+        let mut key_result = string_iter.next();
+
+        while key_result.is_some() {
+            let val = match string_iter.next() {
+                Some(x) => x,
+                None => {
+                    return std::result::Result::Err(
+                        "Missing value while parsing WindowsTemplateRequirements".to_string(),
+                    );
+                }
+            };
+
+            if let Some(key) = key_result {
+                #[allow(clippy::match_single_binding)]
+                match key {
+                    #[allow(clippy::redundant_clone)]
+                    "backend" => intermediate_rep.backend.push(<String as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?),
+                    #[allow(clippy::redundant_clone)]
+                    "guest" => intermediate_rep.guest.push(<String as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?),
+                    #[allow(clippy::redundant_clone)]
+                    "machine" => intermediate_rep.machine.push(<String as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?),
+                    #[allow(clippy::redundant_clone)]
+                    "architecture" => intermediate_rep.architecture.push(<String as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?),
+                    #[allow(clippy::redundant_clone)]
+                    "virtualizationMode" => intermediate_rep.virtualization_mode.push(<String as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?),
+                    #[allow(clippy::redundant_clone)]
+                    "nodeLocal" => intermediate_rep.node_local.push(<bool as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?),
+                    #[allow(clippy::redundant_clone)]
+                    "requiresUblk" => intermediate_rep.requires_ublk.push(<bool as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?),
+                    #[allow(clippy::redundant_clone)]
+                    "firmwareDigest" => intermediate_rep.firmware_digest.push(<String as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?),
+                    #[allow(clippy::redundant_clone)]
+                    "vmmDigest" => intermediate_rep.vmm_digest.push(<String as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?),
+                    #[allow(clippy::redundant_clone)]
+                    "cpuProfile" => intermediate_rep.cpu_profile.push(<String as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?),
+                    #[allow(clippy::redundant_clone)]
+                    "formatVersion" => intermediate_rep.format_version.push(<u32 as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?),
+                    "imageVersions" => return std::result::Result::Err("Parsing a container in this style is not supported in WindowsTemplateRequirements".to_string()),
+                    _ => return std::result::Result::Err("Unexpected key while parsing WindowsTemplateRequirements".to_string())
+                }
+            }
+
+            // Get the next key
+            key_result = string_iter.next();
+        }
+
+        // Use the intermediate representation to return the struct
+        std::result::Result::Ok(WindowsTemplateRequirements {
+            backend: intermediate_rep.backend.into_iter().next(),
+            guest: intermediate_rep.guest.into_iter().next(),
+            machine: intermediate_rep.machine.into_iter().next(),
+            architecture: intermediate_rep.architecture.into_iter().next(),
+            virtualization_mode: intermediate_rep.virtualization_mode.into_iter().next(),
+            node_local: intermediate_rep.node_local.into_iter().next(),
+            requires_ublk: intermediate_rep.requires_ublk.into_iter().next(),
+            firmware_digest: intermediate_rep.firmware_digest.into_iter().next(),
+            vmm_digest: intermediate_rep.vmm_digest.into_iter().next(),
+            cpu_profile: intermediate_rep.cpu_profile.into_iter().next(),
+            format_version: intermediate_rep.format_version.into_iter().next(),
+            image_versions: intermediate_rep.image_versions.into_iter().next(),
+        })
+    }
+}
+
+// Methods for converting between header::IntoHeaderValue<WindowsTemplateRequirements> and HeaderValue
+
+#[cfg(feature = "server")]
+impl std::convert::TryFrom<header::IntoHeaderValue<WindowsTemplateRequirements>> for HeaderValue {
+    type Error = String;
+
+    fn try_from(
+        hdr_value: header::IntoHeaderValue<WindowsTemplateRequirements>,
+    ) -> std::result::Result<Self, Self::Error> {
+        let hdr_value = hdr_value.to_string();
+        match HeaderValue::from_str(&hdr_value) {
+            std::result::Result::Ok(value) => std::result::Result::Ok(value),
+            std::result::Result::Err(e) => std::result::Result::Err(format!(
+                r#"Invalid header value for WindowsTemplateRequirements - value: {hdr_value} is invalid {e}"#
+            )),
+        }
+    }
+}
+
+#[cfg(feature = "server")]
+impl std::convert::TryFrom<HeaderValue> for header::IntoHeaderValue<WindowsTemplateRequirements> {
+    type Error = String;
+
+    fn try_from(hdr_value: HeaderValue) -> std::result::Result<Self, Self::Error> {
+        match hdr_value.to_str() {
+            std::result::Result::Ok(value) => {
+                match <WindowsTemplateRequirements as std::str::FromStr>::from_str(value) {
+                    std::result::Result::Ok(value) => {
+                        std::result::Result::Ok(header::IntoHeaderValue(value))
+                    }
+                    std::result::Result::Err(err) => std::result::Result::Err(format!(
+                        r#"Unable to convert header value '{value}' into WindowsTemplateRequirements - {err}"#
                     )),
                 }
             }

@@ -26,10 +26,27 @@ pub struct StratoVirtRuntimeArtifacts {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WindowsDiskRuntime {
+    pub path: PathBuf,
+    pub format: agentenv_domain::WindowsDiskFormat,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WindowsRuntimeArtifacts {
+    pub profile: agentenv_domain::WindowsSnapshot,
+    pub firmware: PathBuf,
+    pub variables: PathBuf,
+    pub disk: WindowsDiskRuntime,
+    pub state: Option<PathBuf>,
+    pub memory: Option<PathBuf>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SnapshotRuntimeManifest {
     /// The VMM which took the capture.
     pub backend: String,
     pub stratovirt: Option<StratoVirtRuntimeArtifacts>,
+    pub windows: Option<WindowsRuntimeArtifacts>,
     pub vm_state_path: PathBuf,
     pub memory: SnapshotImageArtifacts,
     pub rootfs: SnapshotImageArtifacts,
@@ -103,6 +120,7 @@ impl SnapshotRuntimeManifest {
         Self {
             backend: backend.to_string(),
             stratovirt: None,
+            windows: None,
             vm_state_path: vm_state_path.into(),
             memory: SnapshotImageArtifacts {
                 image_config_path: mem_image_config_path.into(),
@@ -251,6 +269,7 @@ mod tests {
         let manifest = SnapshotRuntimeManifest {
             backend: FIRECRACKER_BACKEND.to_string(),
             stratovirt: None,
+            windows: None,
             vm_state_path: PathBuf::from("vm_state.bin"),
             memory: SnapshotImageArtifacts {
                 layers: Default::default(),

@@ -325,7 +325,7 @@ pub(crate) async fn publish_snapshot(
         .map_err(|error| RepositoryError::InvalidRequest {
             reason: error.to_string(),
         })?;
-    if manifest.rootfs.layers.layers.is_empty() {
+    if manifest.rootfs.layers.layers.is_empty() && manifest.windows.is_none() {
         return Err(RepositoryError::InvalidRequest {
             reason: "snapshot rootfs has no layers".into(),
         });
@@ -495,38 +495,102 @@ where
     .then(|| AcrDiskImageExporter::new(layers.compression()));
     let mut disk_publications = Vec::new();
     let result = async {
+        let is_windows = manifest.windows.is_some();
+        if is_windows && manifest.backend != crate::snapshot::STRATOVIRT_BACKEND {
+            return Err(crate::repository::RepositoryError::InvalidRequest {
+                reason: "non-StratoVirt snapshot carries a Windows profile".to_string(),
+            });
+        }
+        if is_windows && manifest.stratovirt.is_some() {
+            return Err(crate::repository::RepositoryError::InvalidRequest {
+                reason: "StratoVirt snapshot carries both Linux and Windows profiles".to_string(),
+            });
+        }
         let rootfs_config =
             SnapshotOciConfigInput::new(&config.context, config.image_configs.rootfs_config());
-        let rootfs_layers = store_disk_image(
-            &mut layers,
-            &mut disk_publications,
-            exporter.as_ref(),
-            id,
-            DiskImageSubject::Rootfs,
-            &manifest.rootfs.layers,
-            Some(rootfs_config),
-        )
-        .await?;
-        let memory_layers = layers.store_memory_chain(&manifest.memory.layers).await?;
-
-        repository
-            .put_blob(
-                &BlobKey::Snapshot(id.clone(), SnapshotFile::VmState),
-                BlobBody::File(&manifest.vm_state_path),
+        let rootfs_layers = if is_windows {
+            Vec::new()
+        } else {
+            store_disk_image(
+                &mut layers,
+                &mut disk_publications,
+                exporter.as_ref(),
+                id,
+                DiskImageSubject::Rootfs,
+                &manifest.rootfs.layers,
+                Some(rootfs_config),
             )
-            .await?;
-        if let Some(sv) = &manifest.stratovirt {
-            if manifest.backend != crate::snapshot::STRATOVIRT_BACKEND {
-                return Err(crate::repository::RepositoryError::InvalidRequest {
-                    reason: "non-StratoVirt snapshot carries a StratoVirt profile".to_string(),
-                });
-            }
+            .await?
+        };
+        let memory_layers = if is_windows {
+            Vec::new()
+        } else {
+            layers.store_memory_chain(&manifest.memory.layers).await?
+        };
+
+        if let Some(windows) = &manifest.windows {
             repository
                 .put_blob(
-                    &BlobKey::Snapshot(id.clone(), SnapshotFile::StratoVirtMemory),
-                    BlobBody::File(&sv.memory_file),
+                    &BlobKey::Snapshot(id.clone(), SnapshotFile::WindowsFirmware),
+                    BlobBody::File(&windows.firmware),
                 )
                 .await?;
+            repository
+                .put_blob(
+                    &BlobKey::Snapshot(id.clone(), SnapshotFile::WindowsVars),
+                    BlobBody::File(&windows.variables),
+                )
+                .await?;
+            repository
+                .put_blob(
+                    &BlobKey::Snapshot(id.clone(), SnapshotFile::WindowsDisk),
+                    BlobBody::File(&windows.disk.path),
+                )
+                .await?;
+            if windows.profile.boot_kind == crate::snapshot::WindowsBootKind::Memory {
+                let state = windows.state.as_ref().ok_or_else(|| {
+                    crate::repository::RepositoryError::InvalidRequest {
+                        reason: "Windows memory snapshot is missing state path".to_string(),
+                    }
+                })?;
+                let memory = windows.memory.as_ref().ok_or_else(|| {
+                    crate::repository::RepositoryError::InvalidRequest {
+                        reason: "Windows memory snapshot is missing memory path".to_string(),
+                    }
+                })?;
+                repository
+                    .put_blob(
+                        &BlobKey::Snapshot(id.clone(), SnapshotFile::VmState),
+                        BlobBody::File(state),
+                    )
+                    .await?;
+                repository
+                    .put_blob(
+                        &BlobKey::Snapshot(id.clone(), SnapshotFile::StratoVirtMemory),
+                        BlobBody::File(memory),
+                    )
+                    .await?;
+            }
+        } else {
+            repository
+                .put_blob(
+                    &BlobKey::Snapshot(id.clone(), SnapshotFile::VmState),
+                    BlobBody::File(&manifest.vm_state_path),
+                )
+                .await?;
+            if let Some(sv) = &manifest.stratovirt {
+                if manifest.backend != crate::snapshot::STRATOVIRT_BACKEND {
+                    return Err(crate::repository::RepositoryError::InvalidRequest {
+                        reason: "non-StratoVirt snapshot carries a StratoVirt profile".to_string(),
+                    });
+                }
+                repository
+                    .put_blob(
+                        &BlobKey::Snapshot(id.clone(), SnapshotFile::StratoVirtMemory),
+                        BlobBody::File(&sv.memory_file),
+                    )
+                    .await?;
+            }
         }
 
         let mut attached_drives = Vec::with_capacity(manifest.attached_drives.len());
@@ -556,14 +620,39 @@ where
                 sub_path: drive.sub_path.clone(),
             });
         }
-        Ok((rootfs_layers, memory_layers, attached_drives))
+        let committed_windows = if let Some(windows) = &manifest.windows {
+            let mut profile = windows.profile.clone();
+            let path = &windows.disk.path;
+            let digest = crate::digest::FileDigest::describe(path)
+                .await
+                .map_err(|error| {
+                    crate::repository::RepositoryError::backend(
+                        format!("digest Windows disk {}", path.display()),
+                        error,
+                    )
+                })?;
+            profile.disk.file = Some(crate::snapshot::StratoVirtFileDigest {
+                size: digest.size,
+                sha256: digest.sha256,
+            });
+            Some(profile)
+        } else {
+            None
+        };
+        Ok((
+            rootfs_layers,
+            memory_layers,
+            attached_drives,
+            committed_windows,
+        ))
     }
     .await;
     match result {
-        Ok((rootfs_layers, memory_layers, attached_drives)) => Ok((
+        Ok((rootfs_layers, memory_layers, attached_drives, committed_windows)) => Ok((
             SnapshotManifest {
                 backend: manifest.backend.clone(),
                 stratovirt: manifest.stratovirt.as_ref().map(|sv| sv.profile.clone()),
+                windows: committed_windows,
                 memory_virtual_size: manifest.memory.virtual_size,
                 rootfs_virtual_size: manifest.rootfs.virtual_size,
                 volume_drive_slots: manifest.volume_drive_slots,

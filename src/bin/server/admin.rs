@@ -7,6 +7,7 @@ use agentenv::cfg::{AppConfig, ConfigManager, MetadataStoreConfig};
 use agentenv::migration::{
     import_from_config, parse_snapshot_ids, ImportOptions, DEFAULT_IMPORT_CONCURRENCY,
 };
+use agentenv::sandbox::stratovirt::WindowsVmConfig;
 use agentenv::snapshot::{open_metadata, open_metadata_read_only, SnapshotId};
 use agentenv_metadata::{transport, DatabaseConfig, MetaServer};
 use anyhow::{bail, Context, Result};
@@ -31,6 +32,8 @@ pub(super) enum Command {
         #[command(subcommand)]
         command: MetadataCommand,
     },
+    /// Run an ARM64 Windows VM with StratoVirt on this host.
+    Windows(Box<WindowsVmConfig>),
     /// Reclaim or import stored snapshots.
     Snapshot {
         /// Database URL override (`sqlite://<path>`, `postgres://...`, or `http://...`).
@@ -113,6 +116,24 @@ pub(super) async fn run(config_path: Option<&Path>, command: Command) -> ExitCod
             Ok(()) => ExitCode::SUCCESS,
             Err(error) => {
                 eprintln!("Error: {error:#}");
+                ExitCode::FAILURE
+            }
+        },
+        Command::Windows(vm) => match shutdown_signal() {
+            Ok(shutdown) => match vm
+                .run(async move {
+                    let _ = shutdown.await;
+                })
+                .await
+            {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(error) => {
+                    eprintln!("Error: {error:#}");
+                    ExitCode::FAILURE
+                }
+            },
+            Err(error) => {
+                eprintln!("Error: {error}");
                 ExitCode::FAILURE
             }
         },

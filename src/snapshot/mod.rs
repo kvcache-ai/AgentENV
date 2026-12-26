@@ -24,7 +24,9 @@ pub use agentenv_domain::{
     SnapshotListFilter, SnapshotManifest, SnapshotPlacement, SnapshotRecord,
     SnapshotRuntimeVersions, SnapshotSource, SnapshotSourceKind, SnapshotVolume, StartupCommand,
     StratoVirtBalloon, StratoVirtDevice, StratoVirtFileDigest, StratoVirtLinuxSnapshot,
-    StratoVirtMigrationProfile, StratoVirtNetwork,
+    StratoVirtMigrationProfile, StratoVirtNetwork, WindowsBootKind, WindowsDisk, WindowsDiskFormat,
+    WindowsImageVersions, WindowsMigrationProfile, WindowsReadiness, WindowsSnapshot,
+    WindowsVolume,
 };
 pub use agentenv_metadata::{SnapshotEntry, SnapshotState};
 pub use gc::{open_metadata, open_metadata_read_only, open_node_metadata, SnapshotGcStorage};
@@ -32,7 +34,8 @@ pub(crate) use local::{create_snapshot_dir, finish_snapshot};
 pub use manager::SnapshotManager;
 pub use manifest::{
     SnapshotAttachedDriveArtifacts, SnapshotImageArtifacts, SnapshotRuntimeManifest,
-    StratoVirtRuntimeArtifacts, FIRECRACKER_BACKEND, STRATOVIRT_BACKEND,
+    StratoVirtRuntimeArtifacts, WindowsDiskRuntime, WindowsRuntimeArtifacts, FIRECRACKER_BACKEND,
+    STRATOVIRT_BACKEND,
 };
 pub use resolver::{build_snapshot_storage_from_config, RepositoryRuntimeResolver};
 pub use runtime::SnapshotHandle;

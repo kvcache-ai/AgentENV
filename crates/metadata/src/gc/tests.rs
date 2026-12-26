@@ -225,6 +225,7 @@ async fn reclaims_retired_snapshots_with_shared_layers_pins_and_id_tombstones() 
             mode: VolumeMode::Exclusive,
             size_mb: 64,
             layers: vec![LayerRef::Managed(local_vol_layer.clone())],
+            filesystem: Default::default(),
         });
         register(&srv, &local).await?;
         srv.retire_snapshot(Scope::DEFAULT_TEAM, local.id.clone())
@@ -352,6 +353,8 @@ async fn reclaims_released_volume_heads_and_protects_shared_digests() -> Result<
                 LayerRef::Managed(old_top.clone()),
             ],
             read_only_mounts: Vec::new(),
+            filesystem: Default::default(),
+            clean_detach_layers: None,
         };
         srv.create_volume(vol.clone(), None, &[]).await?;
 

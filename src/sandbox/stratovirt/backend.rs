@@ -3,6 +3,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use anyhow::{ensure, Context, Result};
+use serde::{Deserialize, Serialize};
 
 use crate::digest::{sha256_digest, FileDigest};
 use crate::snapshot::{
@@ -18,7 +19,7 @@ pub(crate) const STRATOVIRT_MEMORY_LAYOUT: &str = "external";
 pub(crate) const STRATOVIRT_NETWORK_ID: &str = "eth0";
 pub(crate) const STRATOVIRT_NETWORK_MAC: &str = "06:00:AC:10:00:02";
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct BootFiles {
     pub(crate) memory: PathBuf,
     pub(crate) state: PathBuf,

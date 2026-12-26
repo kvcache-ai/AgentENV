@@ -21,8 +21,8 @@ use crate::sandbox::custom_extension::{
     CustomExtensionClient, CustomExtensionHookGuard, CustomExtensionParams,
 };
 use crate::sandbox::driver::{
-    AcquiredMachine, LaunchKind, MachineInput, MachineSnapshot, MemoryPlan, NetworkBinding,
-    PausedDisksCapture, RootfsPlan, RootfsRuntimeMode, StopOutcome, VmmDriver,
+    AcquiredMachine, GuestKind, LaunchKind, MachineInput, MachineSnapshot, MemoryPlan,
+    NetworkBinding, PausedDisksCapture, RootfsPlan, RootfsRuntimeMode, StopOutcome, VmmDriver,
 };
 use crate::sandbox::envd::EnvdInstance;
 use crate::sandbox::extra_drive::prepare_extra_drives;
@@ -262,7 +262,9 @@ impl<D: VmmDriver> Sandbox<D> {
 
     /// Start the sandbox without waiting for guest readiness.
     pub(crate) async fn start_nowait(&mut self) -> Result<()> {
-        self.prepare_tools_drive().await?;
+        if self.driver.requires_tools_drive() {
+            self.prepare_tools_drive().await?;
+        }
         self.driver.validate()?;
         self.driver.prepare_start().await?;
 
@@ -287,8 +289,10 @@ impl<D: VmmDriver> Sandbox<D> {
         let launch_kind = self.driver.launch_kind();
         // Validate the machine plan before opening any writable persisted state.
         let rootfs_plan = self.driver.rootfs_plan()?;
-        self.driver
-            .bind_tools_drive(self.work_dir.path(), &self.tools_drive_path()?)?;
+        if self.driver.requires_tools_drive() {
+            self.driver
+                .bind_tools_drive(self.work_dir.path(), &self.tools_drive_path()?)?;
+        }
         // Mark the point at which persisted writable state may be opened.
         // A failure before this point can still roll the record back.
         if launch_kind.is_restore() {
@@ -318,20 +322,30 @@ impl<D: VmmDriver> Sandbox<D> {
                 hook_boot_args: None,
             });
         }
-        self.prepare_rootfs_runtime(rootfs_plan).await?;
+        let rootfs_device_path = if self.driver.rootfs_is_runtime_device() {
+            self.prepare_rootfs_runtime(rootfs_plan).await?;
+            self.rootfs_device_path()?
+        } else {
+            self.current_rootfs_virtual_size = rootfs_plan
+                .requested_virtual_size
+                .or(rootfs_plan.known_source_virtual_size);
+            rootfs_plan.image_config.image_config_path.clone()
+        };
         let extra_drive_attachments = self.prepare_extra_drive_attachments().await?;
 
         let network = {
-            if launch_kind == LaunchKind::Fresh && self.resources.network_slot.is_none() {
-                let lease = NetworkManager::global()
-                    .allocate_configured(self.current_network_policy.clone())
-                    .await?;
+            if self.resources.network_slot.is_none() {
+                let lease = if self.driver.uses_dhcp_network() {
+                    NetworkManager::global().allocate_dhcp_slot(None).await?
+                } else if launch_kind == LaunchKind::Fresh {
+                    NetworkManager::global()
+                        .allocate_configured(self.current_network_policy.clone())
+                        .await?
+                } else {
+                    NetworkManager::global().allocate_configured(None).await?
+                };
                 self.resources.network_slot = Some(lease);
-            } else {
-                if self.resources.network_slot.is_none() {
-                    let lease = NetworkManager::global().allocate_configured(None).await?;
-                    self.resources.network_slot = Some(lease);
-                }
+            } else if launch_kind != LaunchKind::Fresh && !self.driver.uses_dhcp_network() {
                 NetworkManager::global()
                     .configure(
                         &mut self.resources.network_slot,
@@ -345,11 +359,21 @@ impl<D: VmmDriver> Sandbox<D> {
                 .network_slot
                 .as_ref()
                 .context("missing sandbox network slot")?;
-            NetworkBinding {
+            let binding = NetworkBinding {
                 host_interaction_ip: slot.host_interaction_ip,
                 namespace_path: slot.namespace_path(),
-                ip_boot_arg: slot.build_ip_boot_arg(),
+                ip_boot_arg: if self.driver.uses_dhcp_network() {
+                    String::new()
+                } else {
+                    slot.build_ip_boot_arg()
+                },
+            };
+            if self.driver.uses_dhcp_network() && self.resources.dhcp_child.is_none() {
+                let log = self.work_dir.path().join("dhcp.log");
+                self.resources.dhcp_child = Some(slot.start_dhcp(&log).await?);
+                slot.isolate_windows_bootstrap().await?;
             }
+            binding
         };
         let interaction_ip = network.host_interaction_ip;
         let netns = network.namespace_path.clone();
@@ -385,10 +409,12 @@ impl<D: VmmDriver> Sandbox<D> {
         }
 
         let common = self.driver.common().clone();
-        self.envd_instance = Some(EnvdInstance::new(
-            format!("http://{}:{}", interaction_ip, common.control_plane_port),
-            common.envd_access_token.clone(),
-        ));
+        self.envd_instance = self.driver.guest_envd_enabled().then(|| {
+            EnvdInstance::new(
+                format!("http://{}:{}", interaction_ip, common.control_plane_port),
+                common.envd_access_token.clone(),
+            )
+        });
 
         let memory_backing_path = match self.driver.memory_plan() {
             None => None,
@@ -420,7 +446,7 @@ impl<D: VmmDriver> Sandbox<D> {
 
         Ok(MachineInput {
             workspace: self.work_dir.path().to_path_buf(),
-            rootfs_device_path: self.rootfs_device_path()?,
+            rootfs_device_path,
             extra_drive_attachments,
             network: Some(network),
             memory_backing_path,
@@ -429,9 +455,42 @@ impl<D: VmmDriver> Sandbox<D> {
     }
 
     /// Wait for the sandbox to become fully ready.
-    pub(crate) async fn wait_for_ready(&self) -> Result<()> {
+    pub(crate) async fn wait_for_ready(&mut self) -> Result<()> {
         #[cfg(test)]
         if self.test_host {
+            return Ok(());
+        }
+        if self.driver.guest_kind() == GuestKind::Windows {
+            self.driver
+                .wait_for_guest_ready(self.envd_instance.as_ref())
+                .await?;
+            if self.resources.network_slot.is_some() {
+                NetworkManager::global()
+                    .configure(
+                        &mut self.resources.network_slot,
+                        self.current_network_policy.clone(),
+                    )
+                    .await
+                    .context("Failed to activate Windows sandbox egress policy")?;
+                if let Some(slot) = self.resources.network_slot.as_ref() {
+                    slot.finish_windows_bootstrap().await?;
+                }
+            }
+            if let Some(device) = &self.resources.mem_ublk_device {
+                UblkDeviceManager::global()
+                    .notify_sandbox_ready(&[device.canonical_image_config_path()])
+                    .await;
+            }
+            if let Some(runtime) = &self.resources.rootfs_runtime {
+                if let Some(source) = &self.driver.common().rootfs_image_config {
+                    UblkDeviceManager::global()
+                        .notify_sandbox_ready(&[
+                            &source.image_config_path,
+                            &runtime.image_config_path,
+                        ])
+                        .await;
+                }
+            }
             return Ok(());
         }
         let envd_instance = self
@@ -485,15 +544,60 @@ impl<D: VmmDriver> Sandbox<D> {
         Ok(())
     }
 
+    async fn isolate_windows_network(&self) -> Result<()> {
+        if self.driver.guest_kind() != GuestKind::Windows {
+            return Ok(());
+        }
+        if let Some(slot) = self.resources.network_slot.as_ref() {
+            slot.isolate_windows_bootstrap().await?;
+        }
+        Ok(())
+    }
+
     pub async fn resume(&mut self) -> Result<()> {
         // A failed private-pause save also resumes here. Its old RAM device
         // may be absent (fresh boot) or refer to the previous generation.
         self.adopt_resume_memory_plan().await?;
+        let isolate = self.driver.guest_kind() == GuestKind::Windows
+            && self.driver.will_reconstruct_on_resume();
+        if isolate {
+            self.isolate_windows_network().await?;
+        }
         self.driver.resume_execution().await?;
         if self.driver.take_resumed_reconstruction() {
             self.wait_for_ready().await?;
         }
         Ok(())
+    }
+
+    pub(crate) async fn connect_console(&self) -> Result<Option<tokio::net::TcpStream>> {
+        if self.driver.guest_kind() != GuestKind::Windows {
+            return Ok(None);
+        }
+        let slot = self
+            .resources
+            .network_slot
+            .as_ref()
+            .context("Windows sandbox has no network slot")?;
+        let netns = std::fs::File::open(slot.namespace_path())?;
+        let (sender, receiver) = tokio::sync::oneshot::channel();
+        std::thread::Builder::new()
+            .name("aenv-vnc-connect".into())
+            .spawn(move || {
+                use std::os::fd::AsFd;
+                let result = (|| -> std::io::Result<std::net::TcpStream> {
+                    nix::sched::setns(netns.as_fd(), nix::sched::CloneFlags::CLONE_NEWNET)
+                        .map_err(std::io::Error::from)?;
+                    let stream = std::net::TcpStream::connect_timeout(
+                        &std::net::SocketAddrV4::new(std::net::Ipv4Addr::LOCALHOST, 5920).into(),
+                        std::time::Duration::from_secs(2),
+                    )?;
+                    stream.set_nonblocking(true)?;
+                    Ok(stream)
+                })();
+                let _ = sender.send(result);
+            })?;
+        Ok(Some(tokio::net::TcpStream::from_std(receiver.await??)?))
     }
 
     async fn set_volume_freeze(
@@ -506,7 +610,9 @@ impl<D: VmmDriver> Sandbox<D> {
     }
 
     async fn sync_writable_volumes(&self) -> Result<()> {
-        if has_writable_persistent_volumes(self.driver.common()) {
+        if self.driver.guest_sync_before_capture()
+            && has_writable_persistent_volumes(self.driver.common())
+        {
             let envd = self
                 .envd_instance
                 .clone()
@@ -594,6 +700,7 @@ impl<D: VmmDriver> Sandbox<D> {
                 vm_state_path,
                 memory,
                 stratovirt,
+                windows,
                 commit,
             } = machine;
             let config = ConfigManager::global_config();
@@ -601,10 +708,27 @@ impl<D: VmmDriver> Sandbox<D> {
                 OverlaybdCompactOutput::from(&config.effective_snapshot_publish_compression());
             let compute_disk_digest = mode == MemoryCaptureMode::Distributed
                 && matches!(memory_encoding, OverlaybdCompactOutput::Raw);
-            let (rootfs, attached_drives) = match self
-                .capture_disks_for_snapshot(directory.path(), compute_disk_digest)
-                .await
-            {
+            let (rootfs, attached_drives) = match if let Some(windows) = windows.as_ref() {
+                let virtual_size = self
+                    .current_rootfs_virtual_size
+                    .context("Windows rootfs virtual size is missing")
+                    .map_err(SandboxCaptureError::from)?;
+                self.snapshot_extra_drives(directory.path(), compute_disk_digest)
+                    .await
+                    .map(|drives| {
+                        (
+                            SnapshotImageArtifacts {
+                                image_config_path: windows.disk.path.clone(),
+                                layers: crate::layer::LayerChain::default(),
+                                virtual_size,
+                            },
+                            drives,
+                        )
+                    })
+            } else {
+                self.capture_disks_for_snapshot(directory.path(), compute_disk_digest)
+                    .await
+            } {
                 Ok(result) => result,
                 Err(error) => {
                     cleanup_failed_snapshot_dir(directory.path()).await;
@@ -615,6 +739,7 @@ impl<D: VmmDriver> Sandbox<D> {
             let manifest = SnapshotRuntimeManifest {
                 backend: identity.backend.to_string(),
                 stratovirt,
+                windows,
                 vm_state_path,
                 memory,
                 rootfs,
@@ -685,6 +810,15 @@ impl<D: VmmDriver> Sandbox<D> {
                 "capture failed: {error}; prepare parent reconstruction memory failed: {adopt_error:#}"
             ));
         }
+        let isolate = self.driver.guest_kind() == GuestKind::Windows
+            && self.driver.will_reconstruct_on_resume();
+        if isolate {
+            if let Err(isolate_error) = self.isolate_windows_network().await {
+                return SandboxCaptureError::terminal(anyhow::anyhow!(
+                    "capture failed: {error}; isolate Windows network failed: {isolate_error:#}"
+                ));
+            }
+        }
         let error = self.driver.recover_capture(error).await;
         if !error.is_terminal() && self.driver.take_resumed_reconstruction() {
             if let Err(wait_error) = self.wait_for_ready().await {
@@ -694,6 +828,128 @@ impl<D: VmmDriver> Sandbox<D> {
             }
         }
         error
+    }
+
+    async fn capture_cold_snapshot(
+        &mut self,
+        snapshot_id: SnapshotId,
+    ) -> SandboxCaptureResult<Arc<SnapshotHandle>> {
+        if !self.driver.supports_cold_snapshot() {
+            return Err(SandboxCaptureError::recoverable(anyhow::anyhow!(
+                "cold disk snapshots are not supported by this driver"
+            )));
+        }
+        match self.capture_cold_snapshot_inner(snapshot_id).await {
+            // A failure before shutdown leaves the original guest running.
+            Err(error) if self.driver.will_reconstruct_on_resume() => {
+                Err(self.recover_capture(error).await)
+            }
+            result => result,
+        }
+    }
+
+    async fn capture_cold_snapshot_inner(
+        &mut self,
+        snapshot_id: SnapshotId,
+    ) -> SandboxCaptureResult<Arc<SnapshotHandle>> {
+        self.driver.ensure_capture_ready()?;
+        let directory = Arc::new(
+            self.snapshot_directory(&snapshot_id)
+                .await
+                .map_err(SandboxCaptureError::from)?,
+        );
+        self.driver
+            .prepare_volume_capture(self.envd_instance.as_ref())
+            .await
+            .map_err(SandboxCaptureError::terminal)?;
+        let machine = match self
+            .driver
+            .capture_cold_snapshot_machine(directory.path(), &self.storage_root)
+            .await
+        {
+            Ok(machine) => machine,
+            Err(error) => {
+                cleanup_failed_snapshot_dir(directory.path()).await;
+                return Err(error);
+            }
+        };
+        let config = ConfigManager::global_config();
+        let memory_encoding =
+            OverlaybdCompactOutput::from(&config.effective_snapshot_publish_compression());
+        let compute_disk_digest = matches!(memory_encoding, OverlaybdCompactOutput::Raw);
+        let (rootfs, attached_drives) = match if let Some(windows) = machine.windows.as_ref() {
+            let virtual_size = self
+                .current_rootfs_virtual_size
+                .context("Windows rootfs virtual size is missing")
+                .map_err(SandboxCaptureError::from)?;
+            self.snapshot_extra_drives(directory.path(), compute_disk_digest)
+                .await
+                .map(|drives| {
+                    (
+                        SnapshotImageArtifacts {
+                            image_config_path: windows.disk.path.clone(),
+                            layers: crate::layer::LayerChain::default(),
+                            virtual_size,
+                        },
+                        drives,
+                    )
+                })
+        } else {
+            self.capture_disks_for_snapshot(directory.path(), compute_disk_digest)
+                .await
+        } {
+            Ok(result) => result,
+            Err(error) => {
+                cleanup_failed_snapshot_dir(directory.path()).await;
+                return Err(SandboxCaptureError::from(error));
+            }
+        };
+        let identity = self.driver.manifest_identity();
+        let mut manifest = SnapshotRuntimeManifest {
+            backend: identity.backend.to_string(),
+            stratovirt: machine.stratovirt,
+            windows: machine.windows,
+            vm_state_path: PathBuf::new(),
+            memory: SnapshotImageArtifacts {
+                image_config_path: PathBuf::new(),
+                layers: crate::layer::LayerChain::default(),
+                virtual_size: 0,
+            },
+            rootfs,
+            attached_drives,
+            volume_drive_slots: identity.volume_drive_slots,
+            physical_extra_drive_count: identity.physical_extra_drive_count,
+            memory_startup_pack: None,
+        };
+        let capture_directory = Arc::clone(&directory);
+        let snapshot_id_for_handle = snapshot_id.clone();
+        let source = self.resources.source_snapshot.clone();
+        let work_dir = Arc::clone(&self.work_dir);
+        let snapshot = tokio::task::spawn_blocking(move || {
+            let _source = (source, work_dir);
+            finish_snapshot(&mut manifest, capture_directory.path())?;
+            Ok::<_, anyhow::Error>(Arc::new(SnapshotHandle::new(
+                snapshot_id_for_handle,
+                manifest,
+                capture_directory,
+            )))
+        })
+        .await
+        .context("finish cold snapshot task failed")
+        .map_err(SandboxCaptureError::from)?
+        .map_err(SandboxCaptureError::from)?;
+        self.driver
+            .commit_snapshot_capture(
+                snapshot.runtime_manifest(),
+                directory.path(),
+                &self.storage_root,
+                None,
+                machine.commit,
+            )
+            .await
+            .map_err(SandboxCaptureError::from)?;
+        self.resume().await.map_err(SandboxCaptureError::terminal)?;
+        Ok(snapshot)
     }
 
     async fn snapshot_directory(&self, id: &SnapshotId) -> Result<TempDir> {
@@ -951,6 +1207,7 @@ fn resources_is_empty(resources: &SandboxResources) -> bool {
         && resources.tools_ublk_device.is_none()
         && resources.extra_drive_runtimes.is_empty()
         && resources.network_slot.is_none()
+        && resources.dhcp_child.is_none()
         && resources.startup_prefetch_task.is_none()
         && resources.custom_extension_hook_guard.is_none()
 }
@@ -997,16 +1254,13 @@ async fn capture_pause_disks(
         .rootfs_image_config
         .as_ref()
         .context("running rootfs image config")?;
-    let runtime = resources
-        .rootfs_runtime
-        .as_ref()
-        .context("running rootfs device")?;
-    if !source.read_only {
-        UblkDeviceManager::global()
-            .flush_for_checkpoint(&runtime.device)
-            .await?;
+    if let Some(runtime) = resources.rootfs_runtime.as_ref() {
+        if !source.read_only {
+            UblkDeviceManager::global()
+                .flush_for_checkpoint(&runtime.device)
+                .await?;
+        }
     }
-    let path = runtime.image_config_path.clone();
     let extra_drives = common.extra_drives.clone();
     if extra_drives.len() != resources.extra_drive_runtimes.len() {
         bail!(
@@ -1067,15 +1321,20 @@ async fn capture_pause_disks(
         .buffer_unordered(SNAPSHOT_DRIVE_CONCURRENCY)
         .collect::<Vec<_>>()
         .await;
-    let runtime = resources
-        .rootfs_runtime
-        .as_ref()
-        .context("running rootfs device")?;
-    let rootfs = OverlaybdConfig {
-        image_config_path: path,
-        read_only: source.read_only,
-        runtime_upper_mode: source.runtime_upper_mode,
-        layers: Some(runtime.layers.clone()),
+    let rootfs = if let Some(runtime) = resources.rootfs_runtime.as_ref() {
+        OverlaybdConfig {
+            image_config_path: runtime.image_config_path.clone(),
+            read_only: source.read_only,
+            runtime_upper_mode: source.runtime_upper_mode,
+            layers: Some(runtime.layers.clone()),
+        }
+    } else {
+        OverlaybdConfig {
+            image_config_path: source.image_config_path.clone(),
+            read_only: true,
+            runtime_upper_mode: source.runtime_upper_mode,
+            layers: None,
+        }
     };
     Ok(PausedDisksCapture {
         rootfs,
@@ -1125,7 +1384,7 @@ impl<D: VmmDriver> SandboxBackend for Sandbox<D> {
         Sandbox::start_nowait(self).await
     }
 
-    async fn wait_for_ready(&self) -> Result<()> {
+    async fn wait_for_ready(&mut self) -> Result<()> {
         Sandbox::wait_for_ready(self).await
     }
 
@@ -1198,6 +1457,13 @@ impl<D: VmmDriver> SandboxBackend for Sandbox<D> {
         Ok(snapshot)
     }
 
+    async fn disk_snapshot(
+        &mut self,
+        snapshot_id: SnapshotId,
+    ) -> SandboxCaptureResult<Arc<SnapshotHandle>> {
+        self.capture_cold_snapshot(snapshot_id).await
+    }
+
     async fn fork(
         &mut self,
         specs: SandboxForkSpecs<'_>,
@@ -1251,6 +1517,20 @@ impl<D: VmmDriver> SandboxBackend for Sandbox<D> {
 
     async fn freeze_and_snapshot_volumes(&mut self) -> SandboxCaptureResult<()> {
         let started = std::time::Instant::now();
+        if self.driver.guest_kind() == GuestKind::Windows {
+            self.driver
+                .prepare_volume_capture(self.envd_instance.as_ref())
+                .await
+                .map_err(SandboxCaptureError::terminal)?;
+            self.snapshot_persistent_volume_drives()
+                .await
+                .map_err(SandboxCaptureError::terminal)?;
+            debug!(
+                elapsed_ms = started.elapsed().as_millis() as u64,
+                "Windows volume filesystems shut down and sealed"
+            );
+            return Ok(());
+        }
         let result = async {
             let mounts = self
                 .driver
@@ -1304,6 +1584,9 @@ impl<D: VmmDriver> SandboxBackend for Sandbox<D> {
     }
 
     async fn thaw_volumes(&mut self) -> Result<()> {
+        if self.driver.guest_kind() == GuestKind::Windows {
+            anyhow::bail!("Windows has already shut down to persist its NTFS volume writes");
+        }
         while let Some((mount, device)) = self.frozen_volume_mounts.last().cloned() {
             let output = self.set_volume_freeze(&mount, Some(&device)).await?;
             anyhow::ensure!(
@@ -1334,9 +1617,18 @@ impl<D: VmmDriver> SandboxBackend for Sandbox<D> {
     }
 
     fn startup_artifacts(&self) -> RuntimeArtifactSet {
-        RuntimeArtifactSet::from_overlaybd_image_configs(
-            crate::sandbox::config::rootfs_and_extra_drive_image_config_paths(self.driver.common()),
-        )
+        let common = self.driver.common();
+        // File-backed system disks are not OverlayBD image configurations.
+        let paths = if self.driver.rootfs_is_runtime_device() {
+            crate::sandbox::config::rootfs_and_extra_drive_image_config_paths(common)
+        } else {
+            crate::sandbox::config::extra_drive_image_config_paths(common)
+        };
+        RuntimeArtifactSet::from_overlaybd_image_configs(paths)
+    }
+
+    async fn connect_console(&mut self) -> Result<Option<tokio::net::TcpStream>> {
+        Sandbox::connect_console(self).await
     }
 
     async fn update_network_policy(&mut self, policy: Option<SandboxNetworkPolicy>) -> Result<()> {
@@ -1415,6 +1707,7 @@ mod tests {
         kind: LaunchKind,
         fail_rootfs_plan: bool,
         fail_activate: bool,
+        file_rootfs: bool,
     }
 
     impl FakeDriver {
@@ -1434,6 +1727,7 @@ mod tests {
                 kind,
                 fail_rootfs_plan: false,
                 fail_activate: false,
+                file_rootfs: false,
             }
         }
 
@@ -1451,6 +1745,9 @@ mod tests {
 
         fn launch_kind(&self) -> LaunchKind {
             self.kind
+        }
+        fn rootfs_is_runtime_device(&self) -> bool {
+            !self.file_rootfs
         }
         fn common(&self) -> &SandboxCommonConfig {
             &self.common
@@ -1542,6 +1839,7 @@ mod tests {
                 vm_state_path,
                 memory: fake_image(snapshot_dir, "memory")?,
                 stratovirt: None,
+                windows: None,
                 commit: (),
             })
         }
@@ -1672,6 +1970,17 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn file_rootfs_is_not_an_overlaybd_startup_artifact() -> Result<()> {
+        let mut driver = FakeDriver::new(Arc::new(Mutex::new(Vec::new())));
+        driver.file_rootfs = true;
+        driver.common.rootfs_image_config = Some(driver.rootfs_plan()?.image_config);
+        let mut sandbox = Sandbox::from_driver(SandboxId::new(), None, driver)?;
+        sandbox.test_host = true;
+        assert!(sandbox.startup_artifacts().is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn vmm_refactor_start_ready_snapshot_resume_stop() -> Result<()> {
         let events = Arc::new(Mutex::new(Vec::new()));
         let stats = Arc::new(FakeStats::default());
@@ -1681,6 +1990,10 @@ mod tests {
         sandbox.test_host = true;
         sandbox.start().await?;
 
+        assert!(matches!(
+            SandboxBackend::disk_snapshot(&mut sandbox, SnapshotId::generate()).await,
+            Err(SandboxCaptureError::Recoverable(_))
+        ));
         let snapshot = SandboxBackend::snapshot(
             &mut sandbox,
             SnapshotId::generate(),

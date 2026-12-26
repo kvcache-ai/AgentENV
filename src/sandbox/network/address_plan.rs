@@ -37,6 +37,19 @@ impl NetworkAddressPlan {
         Ok((host_interaction_ip, veth_host_ip, veth_vm_ip))
     }
 
+    pub(crate) fn with_dhcp_link(self) -> Result<Self> {
+        let vm_link_cidr = "192.168.255.252/30".parse::<Ipv4Network>()?;
+        if self.host_interaction_cidr.overlaps(vm_link_cidr)
+            || self.veth_cidr.overlaps(vm_link_cidr)
+        {
+            bail!("Windows DHCP link {vm_link_cidr} overlaps an AgentENV host network pool");
+        }
+        Ok(Self {
+            vm_link_cidr,
+            ..self
+        })
+    }
+
     pub(crate) fn host_interaction_cidr(&self) -> Ipv4Network {
         self.host_interaction_cidr
     }

@@ -324,13 +324,16 @@ pub(crate) fn rootfs_and_extra_drive_image_config_paths(
     if let Some(rootfs) = &common.rootfs_image_config {
         paths.push(rootfs.image_config_path.clone());
     }
-    paths.extend(
-        common
-            .extra_drives
-            .iter()
-            .map(|drive| drive.image_config_path().to_path_buf()),
-    );
+    paths.extend(extra_drive_image_config_paths(common));
     paths
+}
+
+pub(crate) fn extra_drive_image_config_paths(common: &SandboxCommonConfig) -> Vec<PathBuf> {
+    common
+        .extra_drives
+        .iter()
+        .map(|drive| drive.image_config_path().to_path_buf())
+        .collect()
 }
 
 fn validate_overlaybd_extra_drive_set(extra_drives: &[ExtraDrive]) -> Result<()> {

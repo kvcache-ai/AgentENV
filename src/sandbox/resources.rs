@@ -22,6 +22,7 @@ use crate::sandbox::ublk::{
 #[derive(Default)]
 pub(crate) struct SandboxResources {
     pub(crate) network_slot: Option<SlotLease>,
+    pub(crate) dhcp_child: Option<tokio::process::Child>,
     pub(crate) rootfs_runtime: Option<OverlaybdRuntimeHandle>,
     pub(crate) tools_ublk_device: Option<SharedReadOnlyDevice>,
     pub(crate) mem_ublk_device: Option<SharedReadOnlyDevice>,
@@ -177,6 +178,12 @@ impl SandboxResources {
         &mut self,
         prefetch_timeout: Duration,
     ) -> Result<()> {
+        if let Some(mut child) = self.dhcp_child.take() {
+            if child.try_wait().ok().flatten().is_none() {
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+            }
+        }
         // ublk devices go after VMM stop and before network cleanup.
         if let Some(runtime) = self.rootfs_runtime.as_ref() {
             UblkDeviceManager::global()

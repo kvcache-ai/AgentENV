@@ -30,13 +30,22 @@ const HEALTH_PROBE_TIMEOUT: Duration = Duration::from_secs(1);
 // retain connections that may belong to the previous VM assigned the same IP.
 static ENVD_BOOTSTRAP_HTTP_CLIENT: LazyLock<Client> = LazyLock::new(|| {
     Client::builder()
+        .no_proxy()
         .pool_max_idle_per_host(0)
         .build()
         .expect("build envd bootstrap HTTP client")
 });
 
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct WindowsVolumeMount {
+    pub serial: String,
+    pub path: String,
+    pub read_only: bool,
+}
+
 #[derive(Clone)]
-pub(crate) struct EnvdInstance {
+pub struct EnvdInstance {
     config: Configuration,
     grpc_address: String,
     access_token: Option<EnvdAccessToken>,
@@ -178,6 +187,85 @@ impl EnvdInstance {
         };
         self.post_init(env_vars, default_workdir, default_user)
             .await
+    }
+
+    pub(crate) async fn init_windows(
+        &self,
+        bootstrap_address: std::net::SocketAddrV4,
+        sandbox_id: crate::types::SandboxId,
+        env_vars: Option<&HashMap<String, String>>,
+        volumes: &[WindowsVolumeMount],
+        deadline: Duration,
+    ) -> Result<()> {
+        let token = self
+            .access_token
+            .as_ref()
+            .context("Windows envd requires a sandbox access token")?;
+        let started = std::time::Instant::now();
+        let body = serde_json::json!({
+            "sandboxId": sandbox_id.to_string(),
+            "accessToken": token.expose(),
+            "envVars": env_vars,
+            "volumes": volumes,
+        });
+        tokio::time::timeout(deadline, async {
+            loop {
+                let request = ENVD_BOOTSTRAP_HTTP_CLIENT
+                    .post(format!("http://{bootstrap_address}/init"))
+                    .json(&body)
+                    .timeout(if volumes.is_empty() {
+                        HEALTH_PROBE_TIMEOUT
+                    } else {
+                        Duration::from_secs(70)
+                    });
+                if let Ok(reply) = request.send().await {
+                    let status = reply.status();
+                    if status == envd::reqwest::StatusCode::NO_CONTENT {
+                        if !volumes.is_empty() {
+                            let mounted = reply
+                                .headers()
+                                .get("x-agentenv-volume-count")
+                                .and_then(|value| value.to_str().ok())
+                                .and_then(|value| value.parse::<usize>().ok());
+                            anyhow::ensure!(
+                                mounted == Some(volumes.len()),
+                                "Windows envd did not confirm all NTFS mounts. Update windows-envd.exe in the template"
+                            );
+                        }
+                        return Ok(());
+                    }
+                    if reply.content_length().is_some_and(|length| length <= 8192) {
+                        if let Ok(error) = reply.json::<serde_json::Value>().await {
+                            if let Some(message) = error["message"].as_str() {
+                                anyhow::bail!(
+                                    "Windows envd bootstrap returned {status}: {message}"
+                                );
+                            }
+                        }
+                    }
+                    anyhow::bail!("Windows envd bootstrap returned {status}");
+                }
+                sleep(Duration::from_millis(250)).await;
+            }
+        })
+        .await
+        .context("timed out waiting for the Windows envd bootstrap listener")??;
+        tokio::time::timeout(deadline.saturating_sub(started.elapsed()), async {
+            loop {
+                let response = ENVD_BOOTSTRAP_HTTP_CLIENT
+                    .get(format!("{}/health", self.config.base_path))
+                    .header("X-Access-Token", token.expose())
+                    .timeout(HEALTH_PROBE_TIMEOUT)
+                    .send()
+                    .await;
+                if response.is_ok_and(|reply| reply.status().is_success()) {
+                    return;
+                }
+                sleep(Duration::from_millis(250)).await;
+            }
+        })
+        .await
+        .context("authenticate to the initialized Windows envd")
     }
 
     async fn post_init(

@@ -841,7 +841,7 @@ mod tests {
 
     #[tokio::test]
     async fn wait_for_ready_requires_envd_instance() -> Result<()> {
-        let sandbox = FirecrackerSandbox::new(fresh_config(), SandboxId::new(), None)?;
+        let mut sandbox = FirecrackerSandbox::new(fresh_config(), SandboxId::new(), None)?;
         let err = sandbox
             .wait_for_ready()
             .await

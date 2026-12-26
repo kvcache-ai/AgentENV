@@ -6,8 +6,8 @@ use agentenv_domain::{
     ExternalLayer, ImageTag, LayerRef, ManagedLayerRef, NewApiKey, PublishedImage, ResourceKind,
     SandboxResources, Scope, SnapshotAlias, SnapshotConfig, SnapshotId, SnapshotListCursor,
     SnapshotListFilter, SnapshotManifest, SnapshotPlacement, SnapshotRecord, SnapshotSource,
-    SnapshotVolume, TeamBan, TeamId, TeamRecord, TeamRef, TeamSlug, TeamUpdate, VolumeLeaseOp,
-    VolumeMode, VolumeRecord, VolumeStatus, DEFAULT_TEAM_ID,
+    SnapshotVolume, TeamBan, TeamId, TeamRecord, TeamRef, TeamSlug, TeamUpdate, VolumeFilesystem,
+    VolumeLeaseOp, VolumeMode, VolumeRecord, VolumeStatus, DEFAULT_TEAM_ID,
 };
 use agentenv_metadata::{
     transport, DatabaseConfig, GcStorage, MetaClient, MetaError, MetaServer, SnapshotEntry,
@@ -689,6 +689,7 @@ async fn exercise_pins_and_gc(
         mode: VolumeMode::Exclusive,
         size_mb: 32,
         layers: vec![LayerRef::Managed(local_vol_layer.clone())],
+        filesystem: Default::default(),
     });
     register(local.clone()).await?;
     retire(&local.id).await?;
@@ -925,6 +926,8 @@ async fn exercise_unified_resources(client: &MetaClient, database: &DatabaseConf
         reserved_by_sandbox_id: None,
         backing_layers: vec![LayerRef::Managed(vol_layer.clone())],
         read_only_mounts: Vec::new(),
+        filesystem: Default::default(),
+        clean_detach_layers: None,
     };
     client
         .create_volume(user_vol.clone(), None, Vec::new())
@@ -951,6 +954,50 @@ async fn exercise_unified_resources(client: &MetaClient, database: &DatabaseConf
         Err(MetaError::VolumeNameConflict { .. })
     ));
 
+    // Only the current writer can certify a generation. A stale release must
+    // not mark the next writer's NTFS volume as safe to clone read-only.
+    let ntfs = VolumeRecord {
+        id: format!("vol_ntfs_{vol_suffix}"),
+        name: format!("ntfs-{vol_suffix}"),
+        filesystem: VolumeFilesystem::Ntfs,
+        reserved_by_sandbox_id: Some("writer-a".into()),
+        ..user_vol.clone()
+    };
+    client.create_volume(ntfs.clone(), None, Vec::new()).await?;
+    let clean = VolumeLeaseOp::ReleaseClean {
+        owner: "writer-a".into(),
+    };
+    let released = client
+        .update_volume_lease(ADMIN, ntfs.id.clone(), clean.clone())
+        .await?
+        .unwrap();
+    assert_eq!(
+        released.clean_detach_layers,
+        Some(ntfs.backing_layers.clone())
+    );
+    assert!(released.reserved_by_sandbox_id.is_none());
+    let acquired = client
+        .update_volume_lease(
+            ADMIN,
+            ntfs.id.clone(),
+            VolumeLeaseOp::Acquire {
+                owner: "writer-b".into(),
+            },
+        )
+        .await?
+        .unwrap();
+    assert!(acquired.clean_detach_layers.is_none());
+    let stale = client
+        .update_volume_lease(ADMIN, ntfs.id.clone(), clean)
+        .await?
+        .unwrap();
+    assert_eq!(stale.reserved_by_sandbox_id.as_deref(), Some("writer-b"));
+    assert!(stale.clean_detach_layers.is_none());
+    client
+        .release_volume_lease(ntfs.id.clone(), "writer-b".into())
+        .await?;
+    client.delete_volume(ADMIN, ntfs.id).await?;
+
     // Read-only volume cloned from user_vol inherits layers and supports in-place backing updates.
     let ro_clone = VolumeRecord {
         id: format!("vol_ro_{vol_suffix}"),
@@ -962,6 +1009,8 @@ async fn exercise_unified_resources(client: &MetaClient, database: &DatabaseConf
         reserved_by_sandbox_id: None,
         backing_layers: Vec::new(),
         read_only_mounts: Vec::new(),
+        filesystem: Default::default(),
+        clean_detach_layers: None,
     };
     let mut created_ro = client
         .create_volume(ro_clone.clone(), Some(user_vol.id.clone()), Vec::new())
@@ -1662,6 +1711,8 @@ async fn exercise_tenancy(client: &MetaClient) -> Result<()> {
         reserved_by_sandbox_id: None,
         backing_layers: Vec::new(),
         read_only_mounts: Vec::new(),
+        filesystem: Default::default(),
+        clean_detach_layers: None,
     };
     let va = client
         .create_volume(volume(team_a.id, "a"), None, Vec::new())

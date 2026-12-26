@@ -14,7 +14,7 @@ use super::p2p;
 use super::{
     CommittedAttachedDrive, SnapshotAttachedDriveArtifacts, SnapshotHandle, SnapshotId,
     SnapshotImageArtifacts, SnapshotManifest, SnapshotPlacement, SnapshotRecord,
-    SnapshotRuntimeManifest,
+    SnapshotRuntimeManifest, WindowsRuntimeArtifacts,
 };
 use crate::cfg::{AppConfig, SnapshotRepositoryBackendKind};
 use crate::image::cache::{ImageCacheService, OverlaybdLayerStore};
@@ -183,6 +183,65 @@ impl RepositoryRuntimeResolver {
             },
         )?;
         let mut handles: Vec<CacheHandle> = Vec::new();
+        if let Some(windows) = committed.windows.as_ref() {
+            let firmware = self
+                .fixed_path(id, SnapshotFile::WindowsFirmware, &mut handles)
+                .await?;
+            let variables = self
+                .fixed_path(id, SnapshotFile::WindowsVars, &mut handles)
+                .await?;
+            let (state, memory, vm_state_path) = match windows.boot_kind {
+                crate::snapshot::WindowsBootKind::Memory => {
+                    let state = self
+                        .fixed_path(id, SnapshotFile::VmState, &mut handles)
+                        .await?;
+                    let memory = self
+                        .fixed_path(id, SnapshotFile::StratoVirtMemory, &mut handles)
+                        .await?;
+                    (Some(state.clone()), Some(memory), state)
+                }
+                crate::snapshot::WindowsBootKind::Cold => (None, None, PathBuf::new()),
+            };
+            let path = self
+                .fixed_path(id, SnapshotFile::WindowsDisk, &mut handles)
+                .await?;
+            let disk = crate::snapshot::WindowsDiskRuntime {
+                path: path.clone(),
+                format: windows.disk.format,
+            };
+            let rootfs = SnapshotImageArtifacts {
+                image_config_path: path,
+                layers: LayerChain::default(),
+                virtual_size: committed.rootfs_virtual_size,
+            };
+            let empty_memory = SnapshotImageArtifacts {
+                image_config_path: PathBuf::new(),
+                layers: LayerChain::default(),
+                virtual_size: 0,
+            };
+            let runtime_manifest = SnapshotRuntimeManifest {
+                backend: committed.backend.clone(),
+                stratovirt: None,
+                windows: Some(WindowsRuntimeArtifacts {
+                    profile: windows.clone(),
+                    firmware,
+                    variables,
+                    disk,
+                    state,
+                    memory,
+                }),
+                vm_state_path,
+                memory: empty_memory,
+                rootfs,
+                attached_drives: Vec::new(),
+                volume_drive_slots: committed.volume_drive_slots,
+                physical_extra_drive_count: committed.physical_extra_drive_count,
+                memory_startup_pack: None,
+            };
+            let handle = Arc::new(SnapshotHandle::new(id.clone(), runtime_manifest, handles));
+            debug!(snapshot_id = %id, "resolved Windows snapshot to local runnable paths");
+            return Ok(handle);
+        }
         let vm_state_path = self
             .fixed_path(id, SnapshotFile::VmState, &mut handles)
             .await?;
@@ -226,6 +285,7 @@ impl RepositoryRuntimeResolver {
         let runtime_manifest = SnapshotRuntimeManifest {
             backend: committed.backend.clone(),
             stratovirt,
+            windows: None,
             vm_state_path,
             memory: SnapshotImageArtifacts {
                 image_config_path: mem_image_config_path,
@@ -264,6 +324,9 @@ impl RepositoryRuntimeResolver {
         let artifact = match file {
             SnapshotFile::VmState => "vm state",
             SnapshotFile::StratoVirtMemory => "StratoVirt memory metadata",
+            SnapshotFile::WindowsFirmware => "Windows firmware",
+            SnapshotFile::WindowsVars => "Windows variables",
+            SnapshotFile::WindowsDisk => "Windows disk",
             _ => "snapshot artifact",
         };
         if let BlobLocation::Local(source) = self.repository.locate_blob(&key)? {

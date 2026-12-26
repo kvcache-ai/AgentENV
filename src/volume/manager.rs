@@ -3,7 +3,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use agentenv_domain::{
-    is_valid_volume_component, Scope, TeamId, VolumeLeaseOp, VolumeMode, VolumeRecord, VolumeStatus,
+    is_valid_volume_component, Scope, TeamId, VolumeFilesystem, VolumeLeaseOp, VolumeMode,
+    VolumeRecord, VolumeStatus,
 };
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use tracing::{debug, info, warn};
@@ -37,6 +38,17 @@ struct CreateVolumeSpec<'a> {
     source: VolumeSource<'a>,
     size_mb: u64,
     reserved_owner: Option<&'a str>,
+    filesystem: Option<VolumeFilesystem>,
+}
+
+pub(crate) struct SnapshotVolumeSpec<'a> {
+    pub(crate) team_id: TeamId,
+    pub(crate) name: String,
+    pub(crate) mode: VolumeMode,
+    pub(crate) size_mb: u64,
+    pub(crate) backing_layers: Vec<LayerRef>,
+    pub(crate) owner: Option<&'a str>,
+    pub(crate) filesystem: VolumeFilesystem,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -305,8 +317,74 @@ impl VolumeManager {
             source,
             size_mb,
             reserved_owner: None,
+            filesystem: None,
         })
         .await
+    }
+
+    /// Creates a Windows NTFS volume or read-only clone of a cleanly detached
+    /// NTFS generation.
+    pub async fn create_ntfs(
+        &self,
+        team_id: TeamId,
+        name: String,
+        mode: VolumeMode,
+        from_volume: Option<String>,
+        size_mb: Option<u64>,
+    ) -> Result<VolumeRecord, VolumeError> {
+        let (source, size_mb) = match from_volume {
+            Some(reference) => {
+                let parent = self
+                    .get(Scope::of_owner(team_id), &reference)
+                    .await
+                    .map_err(|error| match error {
+                        VolumeError::NotFound(_) => VolumeError::SourceNotFound(reference),
+                        other => other,
+                    })?;
+                let size_mb = size_mb.unwrap_or(parent.size_mb);
+                (VolumeSource::CloneRecord(Box::new(parent)), size_mb)
+            }
+            None => {
+                if mode == VolumeMode::ReadOnly {
+                    return Err(VolumeError::NotCleanlyDetached);
+                }
+                (
+                    VolumeSource::Empty,
+                    size_mb.unwrap_or(DEFAULT_VOLUME_SIZE_MB),
+                )
+            }
+        };
+        self.create_volume(CreateVolumeSpec {
+            team_id,
+            name,
+            mode,
+            source,
+            size_mb,
+            reserved_owner: None,
+            filesystem: Some(VolumeFilesystem::Ntfs),
+        })
+        .await
+    }
+
+    pub(crate) async fn release_after_shutdown(
+        &self,
+        team_id: TeamId,
+        owner: &str,
+        volume_ids: &[String],
+    ) -> Result<(), VolumeError> {
+        for id in volume_ids {
+            self.meta
+                .update_volume_lease(
+                    Scope::of_owner(team_id),
+                    id.clone(),
+                    VolumeLeaseOp::ReleaseClean {
+                        owner: owner.to_owned(),
+                    },
+                )
+                .await
+                .map_err(meta_error)?;
+        }
+        Ok(())
     }
 
     /// Creates a system-owned read-only clone with a deterministic `id`.
@@ -326,6 +404,8 @@ impl VolumeManager {
             reserved_by_sandbox_id: None,
             backing_layers: source.backing_layers.clone(),
             read_only_mounts: Vec::new(),
+            filesystem: source.filesystem,
+            clean_detach_layers: None,
         };
         self.create_volume_in_meta(record.clone(), Some(source.id.clone()), &[])
             .await?;
@@ -352,6 +432,7 @@ impl VolumeManager {
             source,
             size_mb,
             reserved_owner: Some(owner),
+            filesystem: None,
         })
         .await
     }
@@ -403,6 +484,7 @@ impl VolumeManager {
             source,
             size_mb,
             reserved_owner,
+            filesystem,
         } = spec;
         self.validate_new_volume(team_id, &name, size_mb).await?;
 
@@ -411,7 +493,22 @@ impl VolumeManager {
         debug!(volume_id = %id, mode = ?mode, size_mb, "creating volume");
         let mut backing_layers = Vec::new();
         let mut cloned_from_id = None;
-        let backing_image_config = match source {
+        let check_clone = |parent: &VolumeRecord| -> Result<VolumeFilesystem, VolumeError> {
+            if filesystem.is_some_and(|requested| requested != parent.filesystem) {
+                return Err(VolumeError::FilesystemMismatch);
+            }
+            if parent.filesystem == VolumeFilesystem::Ntfs
+                && mode == VolumeMode::ReadOnly
+                && parent
+                    .clean_detach_layers
+                    .as_deref()
+                    .is_none_or(|layers| layers != parent.backing_layers.as_slice())
+            {
+                return Err(VolumeError::NotCleanlyDetached);
+            }
+            Ok(parent.filesystem)
+        };
+        let (backing_image_config, resolved_filesystem) = match source {
             VolumeSource::Clone {
                 reference,
                 expected_owner,
@@ -423,32 +520,50 @@ impl VolumeManager {
                         VolumeError::NotFound(_) => VolumeError::SourceNotFound(reference),
                         other => other,
                     })?;
-                self.prepare_clone_source(
-                    &id,
-                    parent,
-                    expected_owner,
-                    size_mb,
-                    &mut backing_layers,
-                    &mut cloned_from_id,
-                )
-                .await?
+                let fs = check_clone(&parent)?;
+                let config = self
+                    .prepare_clone_source(
+                        &id,
+                        parent,
+                        expected_owner,
+                        size_mb,
+                        &mut backing_layers,
+                        &mut cloned_from_id,
+                    )
+                    .await?;
+                (config, fs)
             }
             VolumeSource::CloneRecord(parent) => {
-                self.prepare_clone_source(
-                    &id,
-                    *parent,
-                    None,
-                    size_mb,
-                    &mut backing_layers,
-                    &mut cloned_from_id,
-                )
-                .await?
+                let fs = check_clone(&parent)?;
+                let config = self
+                    .prepare_clone_source(
+                        &id,
+                        *parent,
+                        None,
+                        size_mb,
+                        &mut backing_layers,
+                        &mut cloned_from_id,
+                    )
+                    .await?;
+                (config, fs)
             }
-            VolumeSource::ImageConfig(source_config) => {
-                Some(self.backings.create_child(&id, &source_config).await?)
+            VolumeSource::ImageConfig(source_config) => (
+                Some(self.backings.create_child(&id, &source_config).await?),
+                filesystem.unwrap_or(VolumeFilesystem::Ext4),
+            ),
+            VolumeSource::Empty => {
+                let fs = filesystem.unwrap_or(VolumeFilesystem::Ext4);
+                let config = if fs == VolumeFilesystem::Ntfs {
+                    self.backings.create_empty_ntfs(&id, size_mb).await?
+                } else {
+                    self.backings.create_empty(&id, size_mb).await?
+                };
+                (Some(config), fs)
             }
-            VolumeSource::Empty => Some(self.backings.create_empty(&id, size_mb).await?),
         };
+        if resolved_filesystem == VolumeFilesystem::Ntfs {
+            super::ntfs::validate_size(size_mb)?;
+        }
 
         let mut record = VolumeRecord {
             id,
@@ -460,6 +575,8 @@ impl VolumeManager {
             reserved_by_sandbox_id: reserved_owner.map(str::to_owned),
             backing_layers,
             read_only_mounts: Vec::new(),
+            filesystem: resolved_filesystem,
+            clean_detach_layers: None,
         };
         let create_result = async {
             let uploads = if reserved_owner.is_none() {
@@ -573,39 +690,37 @@ impl VolumeManager {
             },
             size_mb,
             reserved_owner: Some(child_owner),
+            filesystem: None,
         })
         .await
     }
 
     pub(crate) async fn create_from_snapshot(
         &self,
-        team_id: TeamId,
-        name: String,
-        mode: VolumeMode,
-        size_mb: u64,
-        backing_layers: Vec<LayerRef>,
-        owner: Option<&str>,
+        spec: SnapshotVolumeSpec<'_>,
     ) -> Result<VolumeRecord, VolumeError> {
-        if backing_layers.is_empty() {
+        if spec.backing_layers.is_empty() {
             return Err(VolumeError::EmptySnapshotLayers);
         }
-        self.validate_volume_params(&name, size_mb)?;
+        self.validate_volume_params(&spec.name, spec.size_mb)?;
 
-        let (reserved_by_sandbox_id, read_only_mounts) = match (mode, owner) {
+        let (reserved_by_sandbox_id, read_only_mounts) = match (spec.mode, spec.owner) {
             (VolumeMode::Exclusive, Some(owner)) => (Some(owner.to_owned()), Vec::new()),
             (VolumeMode::ReadOnly, Some(owner)) => (None, vec![owner.to_owned()]),
             (_, None) => (None, Vec::new()),
         };
         let record = VolumeRecord {
             id: format!("vol_{}", Uuid::now_v7().simple()),
-            team_id,
-            name,
-            mode,
-            size_mb,
+            team_id: spec.team_id,
+            name: spec.name,
+            mode: spec.mode,
+            size_mb: spec.size_mb,
             status: VolumeStatus::Ready,
             reserved_by_sandbox_id,
-            backing_layers,
+            backing_layers: spec.backing_layers,
             read_only_mounts,
+            filesystem: spec.filesystem,
+            clean_detach_layers: None,
         };
         debug!(
             volume_id = %record.id,

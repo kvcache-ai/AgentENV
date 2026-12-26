@@ -7,7 +7,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 
-use anyhow::{bail, Context, Result};
+use anyhow::{bail, ensure, Context, Result};
 use serde_json::Value;
 
 use crate::cfg::ConfigManager;
@@ -16,10 +16,11 @@ use crate::sandbox::firecracker::{
     FirecrackerSandbox, FirecrackerSandboxConfig, FirecrackerSandboxFactory,
 };
 use crate::sandbox::stratovirt::{
-    StratoVirtPausedState, StratoVirtSandbox, StratoVirtSandboxConfig,
+    BootFiles, StratoVirtPausedState, StratoVirtSandbox, StratoVirtSandboxConfig,
+    StratoVirtWindowsConfig, StratoVirtWindowsPausedState, WindowsSandboxBuildSpec,
 };
 use crate::sandbox::{
-    EnvdAccessToken, FreshSandboxBuildSpec, OverlaybdConfig, SandboxCommonConfig,
+    EnvdAccessToken, ExtraDrive, FreshSandboxBuildSpec, OverlaybdConfig, SandboxCommonConfig,
     SandboxLaunchConfig,
 };
 use crate::snapshot::{
@@ -112,14 +113,68 @@ impl SandboxBackendFactory for NodeSandboxFactory {
         }
     }
 
+    fn build_windows(
+        &self,
+        spec: WindowsSandboxBuildSpec,
+        launch_config: SandboxLaunchConfig,
+        storage_root: &Path,
+    ) -> Result<Box<dyn SandboxBackend>> {
+        let config = ConfigManager::global_config();
+        ensure!(
+            config.windows_enabled(),
+            "Windows templates require stratovirt.windows_enabled = true"
+        );
+        ensure!(
+            config.vmm_enabled(STRATOVIRT_BACKEND),
+            "Windows templates require enabled stratovirt"
+        );
+        if let Some(snapshot) = spec.snapshot() {
+            let windows_config = build_windows_snapshot_config(snapshot, &launch_config)?;
+            let sandbox = StratoVirtSandbox::from_windows_snapshot_config(
+                windows_config,
+                launch_config.sandbox_id,
+                Some(storage_root),
+                Some(snapshot.manifest.clone()),
+            )?;
+            return Ok(Box::new(sandbox));
+        }
+        let windows_config = build_windows_fresh_config(&spec, &launch_config)?;
+        let sandbox = StratoVirtSandbox::new_windows(
+            windows_config,
+            launch_config.sandbox_id,
+            Some(storage_root),
+        )?;
+        Ok(Box::new(sandbox))
+    }
+
     fn build_from_snapshot(
         &self,
         snapshot: &SnapshotRecord<Arc<SnapshotHandle>>,
         launch_config: SandboxLaunchConfig,
         storage_root: &Path,
     ) -> Result<Box<dyn SandboxBackend>> {
-        let backend = snapshot.manifest.runtime_manifest().backend.as_str();
+        let runtime = snapshot.manifest.runtime_manifest();
+        let backend = runtime.backend.as_str();
         let config = ConfigManager::global_config();
+        if runtime.windows.is_some() {
+            ensure!(
+                backend == STRATOVIRT_BACKEND,
+                "Windows snapshot must use the StratoVirt backend"
+            );
+            select_snapshot_driver(backend, config.default_vmm(), &config.sandbox.enabled_vmms)?;
+            ensure!(
+                config.windows_enabled(),
+                "Windows snapshots require stratovirt.windows_enabled = true"
+            );
+            let windows_config = build_windows_snapshot_config(snapshot, &launch_config)?;
+            let sandbox = StratoVirtSandbox::from_windows_snapshot_config(
+                windows_config,
+                launch_config.sandbox_id,
+                Some(storage_root),
+                Some(snapshot.manifest.clone()),
+            )?;
+            return Ok(Box::new(sandbox));
+        }
         match select_snapshot_driver(backend, config.default_vmm(), &config.sandbox.enabled_vmms)? {
             FIRECRACKER_BACKEND => {
                 self.firecracker
@@ -136,7 +191,17 @@ impl SandboxBackendFactory for NodeSandboxFactory {
 
     fn decode_paused_state(&self, state: Value) -> Result<Arc<dyn PausedSandboxState>> {
         match paused_state_backend_tag(&state)? {
-            Some(STRATOVIRT_BACKEND) => Ok(Arc::new(StratoVirtPausedState::decode(state)?)),
+            Some(STRATOVIRT_BACKEND) => match state.get("guest").and_then(Value::as_str) {
+                Some("windows") => {
+                    ensure!(
+                        ConfigManager::global_config().windows_enabled(),
+                        "Windows paused sandbox requires stratovirt.windows_enabled = true"
+                    );
+                    Ok(Arc::new(StratoVirtWindowsPausedState::decode(state)?))
+                }
+                Some(other) => bail!("unknown StratoVirt guest '{other}'"),
+                None => Ok(Arc::new(StratoVirtPausedState::decode(state)?)),
+            },
             Some(other) => bail!("unknown paused sandbox backend '{other}'"),
             None => self.firecracker.decode_paused_state(state),
         }
@@ -149,6 +214,22 @@ impl SandboxBackendFactory for NodeSandboxFactory {
         envd_access_token: Option<EnvdAccessToken>,
         storage_root: &Path,
     ) -> Result<Box<dyn SandboxBackend>> {
+        if let Some(sv) = state.downcast_ref::<StratoVirtWindowsPausedState>() {
+            let config = ConfigManager::global_config();
+            if !config.vmm_enabled(STRATOVIRT_BACKEND) {
+                bail!("paused sandbox requires disabled driver stratovirt");
+            }
+            if !config.windows_enabled() {
+                bail!("Windows paused sandbox requires stratovirt.windows_enabled = true");
+            }
+            let sandbox = StratoVirtSandbox::from_windows_paused_state(
+                sv,
+                sandbox_id,
+                envd_access_token,
+                storage_root,
+            )?;
+            return Ok(Box::new(sandbox));
+        }
         if let Some(sv) = state.downcast_ref::<StratoVirtPausedState>() {
             if !ConfigManager::global_config().vmm_enabled(STRATOVIRT_BACKEND) {
                 bail!("paused sandbox requires disabled driver stratovirt");
@@ -167,6 +248,141 @@ impl SandboxBackendFactory for NodeSandboxFactory {
         self.firecracker
             .build_from_paused_state(sandbox_id, state, envd_access_token, storage_root)
     }
+}
+
+fn windows_image_versions_opt(
+    versions: &crate::snapshot::WindowsImageVersions,
+) -> Option<crate::snapshot::WindowsImageVersions> {
+    (versions.windows_build.is_some()
+        || versions.virtio_drivers.is_some()
+        || versions.stratovirt.is_some())
+    .then(|| versions.clone())
+}
+
+fn build_windows_fresh_config(
+    spec: &WindowsSandboxBuildSpec,
+    launch_config: &SandboxLaunchConfig,
+) -> Result<StratoVirtWindowsConfig> {
+    let global = ConfigManager::global_config();
+    ensure!(
+        launch_config.extra_drives.iter().all(ExtraDrive::is_volume),
+        "Windows supports up to 16 NTFS persistent volumes"
+    );
+    ensure!(
+        spec.envd_version().is_none() || launch_config.envd_access_token.is_some(),
+        "Windows envd requires a sandbox access token"
+    );
+    let template = &spec.template;
+    let envd_version = spec.envd_version().map(str::to_owned);
+    let control_plane_port = envd_version
+        .as_ref()
+        .map(|_| global.tools.control_plane_port);
+    let mut common = SandboxCommonConfig::from_app_config(global)?;
+    common.envd_version = envd_version.clone().unwrap_or_else(|| "0.0.0".into());
+    common.control_plane_port = control_plane_port.unwrap_or(0);
+    common.rootfs_image_config = Some(OverlaybdConfig {
+        image_config_path: template.disk.clone(),
+        read_only: false,
+        runtime_upper_mode: global.ublk.overlaybd.runtime_upper_mode,
+        layers: None,
+    });
+    common.rootfs_virtual_size = Some(spec.rootfs_virtual_size);
+    common.extra_drives = launch_config.extra_drives.clone();
+    common.default_workdir = Some(r"C:\workspace".into());
+    common.apply_launch_config(launch_config);
+    Ok(StratoVirtWindowsConfig {
+        common,
+        cpu_count: spec.resources.cpu_count,
+        memory_mib: spec.resources.memory_mib,
+        binary: spec.binary.clone(),
+        firmware: template.firmware.clone(),
+        variables: template.uefi_vars.clone(),
+        disk: template.disk.clone(),
+        disk_format: template.disk_format,
+        rootfs_virtual_size: spec.rootfs_virtual_size,
+        envd_version,
+        control_plane_port,
+        image_versions: windows_image_versions_opt(&template.image_versions),
+        profile: None,
+        incoming: spec.boot.clone(),
+        pause_root: None,
+    })
+}
+
+fn build_windows_snapshot_config(
+    snapshot: &SnapshotRecord<Arc<SnapshotHandle>>,
+    launch_config: &SandboxLaunchConfig,
+) -> Result<StratoVirtWindowsConfig> {
+    let global = ConfigManager::global_config();
+    ensure!(
+        launch_config.extra_drives.iter().all(ExtraDrive::is_volume),
+        "Windows supports up to 16 NTFS persistent volumes"
+    );
+    let manifest = snapshot.manifest.runtime_manifest();
+    ensure!(
+        manifest.backend == STRATOVIRT_BACKEND,
+        "Windows snapshot must use the StratoVirt backend"
+    );
+    let windows = manifest
+        .windows
+        .as_ref()
+        .context("snapshot has no Windows boot profile")?;
+    let profile = &windows.profile;
+    ensure!(
+        profile.envd_version.is_none() || launch_config.envd_access_token.is_some(),
+        "Windows envd requires a sandbox access token"
+    );
+    let binary = global
+        .stratovirt_binary_path()
+        .context("stratovirt is not configured")?
+        .to_path_buf();
+    let mut common = SandboxCommonConfig::from_app_config(global)?;
+    common.envd_version = profile
+        .envd_version
+        .clone()
+        .unwrap_or_else(|| "0.0.0".into());
+    common.control_plane_port = profile.control_plane_port.unwrap_or(0);
+    common.rootfs_image_config = Some(OverlaybdConfig {
+        layers: Some(manifest.rootfs.layers.clone()),
+        image_config_path: manifest.rootfs.image_config_path.clone(),
+        read_only: false,
+        runtime_upper_mode: global.ublk.overlaybd.runtime_upper_mode,
+    });
+    common.rootfs_virtual_size = Some(manifest.rootfs.virtual_size);
+    common.extra_drives = launch_config.extra_drives.clone();
+    common.default_workdir = Some(r"C:\workspace".into());
+    common.apply_launch_config(launch_config);
+    let disk = windows.disk.path.clone();
+    let incoming = match profile.boot_kind {
+        crate::snapshot::WindowsBootKind::Memory => Some(BootFiles {
+            state: windows
+                .state
+                .clone()
+                .context("Windows memory snapshot is missing state path")?,
+            memory: windows
+                .memory
+                .clone()
+                .context("Windows memory snapshot is missing memory path")?,
+        }),
+        crate::snapshot::WindowsBootKind::Cold => None,
+    };
+    Ok(StratoVirtWindowsConfig {
+        common,
+        cpu_count: snapshot.config.resources.cpu_count,
+        memory_mib: snapshot.config.resources.memory_mib,
+        binary,
+        firmware: windows.firmware.clone(),
+        variables: windows.variables.clone(),
+        disk,
+        disk_format: profile.disk.format,
+        rootfs_virtual_size: manifest.rootfs.virtual_size,
+        envd_version: profile.envd_version.clone(),
+        control_plane_port: profile.control_plane_port,
+        image_versions: profile.image_versions.clone(),
+        profile: Some(profile.clone()),
+        incoming,
+        pause_root: None,
+    })
 }
 
 fn build_stratovirt_fresh_config(

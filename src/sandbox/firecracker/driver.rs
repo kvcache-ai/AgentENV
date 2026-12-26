@@ -1504,6 +1504,7 @@ impl VmmDriver for FirecrackerDriver {
             vm_state_path,
             memory,
             stratovirt: None,
+            windows: None,
             commit: FirecrackerSnapshotCommit {
                 dirty,
                 clear_after,

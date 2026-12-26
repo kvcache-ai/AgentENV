@@ -31,6 +31,12 @@ use crate::snapshot::{
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GuestKind {
+    Linux,
+    Windows,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LaunchKind {
     Fresh,
     Snapshot,
@@ -115,6 +121,7 @@ pub struct MachineSnapshot<C> {
     pub vm_state_path: PathBuf,
     pub memory: SnapshotImageArtifacts,
     pub stratovirt: Option<crate::snapshot::StratoVirtRuntimeArtifacts>,
+    pub windows: Option<crate::snapshot::WindowsRuntimeArtifacts>,
     pub commit: C,
 }
 
@@ -154,6 +161,62 @@ pub trait VmmDriver: Send + Sync + 'static {
     type ForkContext: Send;
 
     fn launch_kind(&self) -> LaunchKind;
+
+    fn guest_kind(&self) -> GuestKind {
+        GuestKind::Linux
+    }
+
+    fn requires_tools_drive(&self) -> bool {
+        self.guest_kind() != GuestKind::Windows
+    }
+
+    fn rootfs_is_runtime_device(&self) -> bool {
+        true
+    }
+
+    fn uses_dhcp_network(&self) -> bool {
+        false
+    }
+
+    fn guest_envd_enabled(&self) -> bool {
+        true
+    }
+
+    fn guest_sync_before_capture(&self) -> bool {
+        self.guest_kind() != GuestKind::Windows
+    }
+
+    fn supports_cold_snapshot(&self) -> bool {
+        false
+    }
+
+    fn will_reconstruct_on_resume(&self) -> bool {
+        false
+    }
+
+    async fn prepare_volume_capture(
+        &mut self,
+        _envd: Option<&crate::sandbox::envd::EnvdInstance>,
+    ) -> Result<()> {
+        Ok(())
+    }
+
+    async fn wait_for_guest_ready(
+        &self,
+        _envd: Option<&crate::sandbox::envd::EnvdInstance>,
+    ) -> Result<()> {
+        Ok(())
+    }
+
+    async fn capture_cold_snapshot_machine(
+        &mut self,
+        _snapshot_dir: &Path,
+        _storage_root: &Path,
+    ) -> SandboxCaptureResult<MachineSnapshot<Self::SnapshotCommit>> {
+        Err(SandboxCaptureError::recoverable(anyhow::anyhow!(
+            "cold snapshot capture is not supported by this driver"
+        )))
+    }
 
     fn common(&self) -> &SandboxCommonConfig;
 

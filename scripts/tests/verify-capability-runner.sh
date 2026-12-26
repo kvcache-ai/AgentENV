@@ -42,8 +42,10 @@ output="$(
 
 mapfile -t lines <<< "$output"
 [[ "${lines[0]}" == "0" ]]
+# CAP_NET_BIND_SERVICE, CAP_NET_ADMIN, CAP_NET_RAW and CAP_SYS_ADMIN.
+expected_caps=0000000000203400
 for index in 1 2 3 4 5; do
-    [[ "${lines[$index]}" == "0000000000201000" ]]
+    [[ "${lines[$index]}" == "$expected_caps" ]]
 done
 [[ "${lines[6]}" == "1" ]]
 [[ "${lines[7]}" == "0000000000000000" ]]

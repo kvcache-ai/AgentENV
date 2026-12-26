@@ -11,6 +11,7 @@ use tempfile::TempDir;
 use super::{SnapshotId, SnapshotRuntimeManifest};
 use crate::cfg::ConfigManager;
 use crate::image::attach_local_layer_locations;
+use agentenv_domain::{WindowsBootKind, WindowsDiskFormat};
 
 // This is a node-wide soft limit; avoid repeatedly walking all retained artifacts.
 const USAGE_RECHECK_INTERVAL: Duration = Duration::from_secs(60);
@@ -128,8 +129,12 @@ fn snapshot_disk_usage(root: &Path) -> std::io::Result<u64> {
 
 pub(crate) fn finish_snapshot(manifest: &mut SnapshotRuntimeManifest, root: &Path) -> Result<()> {
     manifest.validate_attached_drives()?;
-    match (manifest.backend.as_str(), manifest.stratovirt.as_ref()) {
-        ("stratovirt", Some(sv)) => {
+    let windows_cold = match (
+        manifest.backend.as_str(),
+        manifest.stratovirt.as_ref(),
+        manifest.windows.as_ref(),
+    ) {
+        ("stratovirt", Some(sv), None) => {
             ensure!(
                 sv.profile.migration.format_version == 2,
                 "unsupported StratoVirt snapshot format {}",
@@ -151,26 +156,110 @@ pub(crate) fn finish_snapshot(manifest: &mut SnapshotRuntimeManifest, root: &Pat
                 !manifest.memory.layers.layers.is_empty(),
                 "StratoVirt external RAM layers are missing"
             );
+            false
         }
-        ("stratovirt", None) => bail!("StratoVirt snapshot is missing its profile"),
-        (_, Some(_)) => bail!("non-StratoVirt snapshot carries a StratoVirt profile"),
-        _ => {}
+        ("stratovirt", Some(_), Some(_)) => {
+            bail!("StratoVirt snapshot carries both Linux and Windows profiles")
+        }
+        ("stratovirt", None, Some(windows)) => {
+            let profile = &windows.profile;
+            ensure!(
+                profile.format_version == 1 && profile.guest == "windows",
+                "unsupported Windows snapshot profile"
+            );
+            ensure!(
+                profile.arch == "aarch64"
+                    && profile.machine == "virt"
+                    && profile.virtualization_mode == "kvm",
+                "Windows snapshot requires aarch64 virt KVM"
+            );
+            ensure!(
+                windows.firmware.is_file() && windows.variables.is_file(),
+                "Windows firmware or variables artifact is missing"
+            );
+            let memory = match profile.boot_kind {
+                WindowsBootKind::Memory => {
+                    ensure!(
+                        profile.migration.is_some(),
+                        "Windows memory profile is missing"
+                    );
+                    ensure!(
+                        windows.state.as_ref().is_some_and(|p| p.is_file())
+                            && windows.memory.as_ref().is_some_and(|p| p.is_file()),
+                        "Windows migration artifacts are missing"
+                    );
+                    ensure!(
+                        manifest.memory.layers.layers.is_empty(),
+                        "Windows memory snapshot must not carry Linux memory layers"
+                    );
+                    true
+                }
+                WindowsBootKind::Cold => {
+                    ensure!(
+                        profile.migration.is_none(),
+                        "Windows cold profile carries migration"
+                    );
+                    ensure!(
+                        windows.state.is_none() && windows.memory.is_none(),
+                        "Windows cold snapshot carries migration artifacts"
+                    );
+                    ensure!(
+                        manifest.memory.layers.layers.is_empty(),
+                        "Windows cold snapshot carries memory layers"
+                    );
+                    false
+                }
+            };
+            ensure!(
+                manifest.attached_drives.is_empty(),
+                "Windows snapshot carries attached drives"
+            );
+            ensure!(
+                matches!(
+                    profile.disk.format,
+                    WindowsDiskFormat::Qcow2 | WindowsDiskFormat::Raw
+                ),
+                "Windows templates require QCOW2 or RAW system disks"
+            );
+            ensure!(
+                windows.disk.path.is_file(),
+                "Windows disk artifact is missing: {}",
+                windows.disk.path.display()
+            );
+            ensure!(
+                manifest.rootfs.layers.layers.is_empty(),
+                "Windows file disk must not carry rootfs layers"
+            );
+            !memory
+        }
+        ("stratovirt", None, None) => {
+            bail!("StratoVirt snapshot is missing its profile")
+        }
+        (_, Some(_), _) => bail!("non-StratoVirt snapshot carries a StratoVirt profile"),
+        (_, None, Some(_)) => bail!("non-StratoVirt snapshot carries a Windows profile"),
+        _ => false,
+    };
+    if !windows_cold {
+        ensure!(
+            manifest.vm_state_path.is_file(),
+            "snapshot VM state is missing"
+        );
     }
-    ensure!(
-        manifest.vm_state_path.is_file(),
-        "snapshot VM state is missing"
-    );
     let root = fs::canonicalize(root).context("resolve snapshot directory")?;
-    manifest.memory.layers.finalize_retained_config(
-        &manifest.memory.image_config_path,
-        &root,
-        attach_local_layer_locations,
-    )?;
-    manifest.rootfs.layers.finalize_retained_config(
-        &manifest.rootfs.image_config_path,
-        &root,
-        attach_local_layer_locations,
-    )?;
+    if !manifest.memory.layers.layers.is_empty() {
+        manifest.memory.layers.finalize_retained_config(
+            &manifest.memory.image_config_path,
+            &root,
+            attach_local_layer_locations,
+        )?;
+    }
+    if !manifest.rootfs.layers.layers.is_empty() {
+        manifest.rootfs.layers.finalize_retained_config(
+            &manifest.rootfs.image_config_path,
+            &root,
+            attach_local_layer_locations,
+        )?;
+    }
     for drive in &mut manifest.attached_drives {
         drive.layers.finalize_retained_config(
             &drive.image_config_path,

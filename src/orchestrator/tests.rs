@@ -2824,6 +2824,8 @@ async fn volume_deletion_publication_and_terminal_cleanup_failures_are_retryable
         reserved_by_sandbox_id: Some(sandbox.id.to_string()),
         backing_layers: Vec::new(),
         read_only_mounts: Vec::new(),
+        filesystem: Default::default(),
+        clean_detach_layers: None,
     };
     meta.create_volume(volume.clone(), None, Vec::new()).await?;
     let owner = sandbox.id.to_string();
@@ -3112,6 +3114,8 @@ async fn buildkit_cache_publication_failure_releases_worker_after_stop() -> anyh
         reserved_by_sandbox_id: Some(sandbox.id.to_string()),
         backing_layers: Vec::new(),
         read_only_mounts: Vec::new(),
+        filesystem: Default::default(),
+        clean_detach_layers: None,
     };
     meta.create_volume(volume.clone(), None, Vec::new()).await?;
     let owner = sandbox.id.to_string();
@@ -3189,6 +3193,8 @@ async fn forced_pause_pin_failure_marks_volume_failed() -> anyhow::Result<()> {
         reserved_by_sandbox_id: Some(sandbox.id.to_string()),
         backing_layers: Vec::new(),
         read_only_mounts: Vec::new(),
+        filesystem: Default::default(),
+        clean_detach_layers: None,
     };
     meta.create_volume(volume.clone(), None, Vec::new()).await?;
     // The backing of the last capture exists, so publishing it would succeed.
@@ -5220,6 +5226,7 @@ async fn shutdown_preserves_sandbox_that_finishes_snapshot_during_final_pass() -
         created.id,
         crate::snapshot::SnapshotId::generate(),
         crate::snapshot::SnapshotPlacement::Distributed,
+        false,
     );
     tokio::pin!(capture);
     assert!(futures::poll!(&mut capture).is_pending());

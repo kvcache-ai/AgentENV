@@ -13,5 +13,7 @@ pub use record::{
     PersistedDiskImagePublication, SnapshotConfig, SnapshotManifest, SnapshotPlacement,
     SnapshotRecord, SnapshotSource, SnapshotSourceKind, SnapshotVolume, StratoVirtBalloon,
     StratoVirtDevice, StratoVirtFileDigest, StratoVirtLinuxSnapshot, StratoVirtMigrationProfile,
-    StratoVirtNetwork, FIRECRACKER_BACKEND, STRATOVIRT_BACKEND,
+    StratoVirtNetwork, WindowsBootKind, WindowsDisk, WindowsDiskFormat, WindowsImageVersions,
+    WindowsMigrationProfile, WindowsReadiness, WindowsSnapshot, WindowsVolume, FIRECRACKER_BACKEND,
+    STRATOVIRT_BACKEND,
 };

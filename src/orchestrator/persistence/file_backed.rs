@@ -282,17 +282,46 @@ impl SandboxPersister for FileBackedSandboxPersister {
                 // cleanup; failures here preserve the whole paused batch.
                 if let Some(backend) = record.state.get("backend").and_then(Value::as_str) {
                     if backend == "stratovirt" {
-                        if !crate::cfg::ConfigManager::global_config().vmm_enabled(backend) {
+                        let cfg = crate::cfg::ConfigManager::global_config();
+                        if !cfg.vmm_enabled(backend) {
                             return Err(SandboxPersistenceError::RuntimeState {
                                 reason: format!("paused sandbox '{}' requires disabled driver {backend}", record.metadata.id),
                             });
                         }
-                        if record.state.get("version").and_then(Value::as_u64) != Some(2) {
-                            return Err(SandboxPersistenceError::RuntimeState {
-                                reason: format!("paused sandbox '{}' has unsupported StratoVirt version", record.metadata.id),
-                            });
-                        }
+                        let guest = record.state.get("guest").and_then(Value::as_str);
                         let sandbox_id = record.metadata.id;
+                        match guest {
+                            Some("windows") => {
+                                if !cfg.windows_enabled() {
+                                    return Err(SandboxPersistenceError::RuntimeState {
+                                        reason: format!(
+                                            "paused sandbox '{sandbox_id}' requires stratovirt.windows_enabled = true"
+                                        ),
+                                    });
+                                }
+                                if record.state.get("version").and_then(Value::as_u64) != Some(1) {
+                                    return Err(SandboxPersistenceError::RuntimeState {
+                                        reason: format!(
+                                            "paused sandbox '{sandbox_id}' has unsupported Windows StratoVirt version"
+                                        ),
+                                    });
+                                }
+                            }
+                            Some(other) => {
+                                return Err(SandboxPersistenceError::RuntimeState {
+                                    reason: format!(
+                                        "paused sandbox '{sandbox_id}' has unknown StratoVirt guest '{other}'"
+                                    ),
+                                });
+                            }
+                            None => {
+                                if record.state.get("version").and_then(Value::as_u64) != Some(2) {
+                                    return Err(SandboxPersistenceError::RuntimeState {
+                                        reason: format!("paused sandbox '{sandbox_id}' has unsupported StratoVirt version"),
+                                    });
+                                }
+                            }
+                        }
                         return record.into_metadata(factory).map_err(|error| {
                             SandboxPersistenceError::RuntimeState {
                                 reason: format!("paused sandbox '{sandbox_id}' is incompatible with stratovirt: {error}"),

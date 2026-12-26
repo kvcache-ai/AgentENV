@@ -159,6 +159,8 @@ async fn create_work_volume(api: &ApiImpl, build_id: &SnapshotId) -> Result<Stri
                 reserved_by_sandbox_id: Some(build_id.to_string()),
                 backing_layers: Vec::new(),
                 read_only_mounts: Vec::new(),
+                filesystem: Default::default(),
+                clean_detach_layers: None,
             },
             None,
             Vec::new(),

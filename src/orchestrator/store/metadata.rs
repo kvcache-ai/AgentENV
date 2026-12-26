@@ -13,6 +13,14 @@ use crate::snapshot::{CommandContext, SnapshotRuntimeVersions, StartupCommand};
 use crate::types::{ImageConfigs, SandboxId, SandboxResources, TeamId, DEFAULT_TEAM_ID};
 use crate::virtualization::VirtualizationMode;
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SandboxGuest {
+    #[default]
+    Linux,
+    Windows,
+}
+
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 pub enum SandboxTimeoutAction {
     Pause,
@@ -60,6 +68,8 @@ pub struct SandboxMetadata {
     pub virtualization_mode: VirtualizationMode,
     pub runtime_versions: SnapshotRuntimeVersions,
     pub resources: SandboxResources,
+    #[serde(default)]
+    pub guest: SandboxGuest,
     pub context: CommandContext,
     pub startup: Option<StartupCommand>,
     #[serde(default, skip_serializing_if = "ImageConfigs::is_empty")]
@@ -106,6 +116,7 @@ impl Default for SandboxMetadata {
                 "unknown".to_string(),
             ),
             resources: SandboxResources::default(),
+            guest: SandboxGuest::default(),
             context: CommandContext::default(),
             startup: None,
             image_configs: ImageConfigs::new(),

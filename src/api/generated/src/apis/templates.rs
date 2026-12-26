@@ -161,6 +161,42 @@ pub enum TemplatesTemplateIdPatchResponse {
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
 #[must_use]
 #[allow(clippy::large_enum_variant)]
+pub enum TemplatesTemplateIdRequirementsGetResponse {
+    /// Successfully returned template runtime requirements
+    Status200_SuccessfullyReturnedTemplateRuntimeRequirements(models::WindowsTemplateRequirements),
+    /// Bad request
+    Status400_BadRequest(models::Error),
+    /// Authentication error
+    Status401_AuthenticationError(models::Error),
+    /// Not found
+    Status404_NotFound(models::Error),
+    /// Conflict
+    Status409_Conflict(models::Error),
+    /// Server error
+    Status500_ServerError(models::Error),
+    /// Service unavailable
+    Status503_ServiceUnavailable(models::Error),
+}
+
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
+#[must_use]
+#[allow(clippy::large_enum_variant)]
+pub enum TemplatesWindowsImportPostResponse {
+    /// Windows template published successfully
+    Status201_WindowsTemplatePublishedSuccessfully(models::WindowsTemplateImportResponse),
+    /// Bad request
+    Status400_BadRequest(models::Error),
+    /// Authentication error
+    Status401_AuthenticationError(models::Error),
+    /// Not found
+    Status404_NotFound(models::Error),
+    /// Server error
+    Status500_ServerError(models::Error),
+}
+
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
+#[must_use]
+#[allow(clippy::large_enum_variant)]
 pub enum V2TemplatesGetResponse {
     /// Successfully returned all templates
     Status200_SuccessfullyReturnedAllTemplates {
@@ -337,6 +373,32 @@ pub trait Templates<E: std::fmt::Debug + Send + Sync + 'static = ()>:
         path_params: &models::TemplatesTemplateIdPatchPathParams,
         body: &models::TemplateUpdateRequest,
     ) -> Result<TemplatesTemplateIdPatchResponse, E>;
+
+    /// Get template runtime requirements.
+    ///
+    /// TemplatesTemplateIdRequirementsGet - GET /templates/{templateID}/requirements
+    async fn templates_template_id_requirements_get(
+        &self,
+
+        method: &Method,
+        host: &Host,
+        cookies: &CookieJar,
+        claims: &Self::Claims,
+        path_params: &models::TemplatesTemplateIdRequirementsGetPathParams,
+    ) -> Result<TemplatesTemplateIdRequirementsGetResponse, E>;
+
+    /// Import node-configured Windows template.
+    ///
+    /// TemplatesWindowsImportPost - POST /templates/windows/import
+    async fn templates_windows_import_post(
+        &self,
+
+        method: &Method,
+        host: &Host,
+        cookies: &CookieJar,
+        claims: &Self::Claims,
+        body: &models::WindowsTemplateImportRequest,
+    ) -> Result<TemplatesWindowsImportPostResponse, E>;
 
     /// List templates (v2).
     ///

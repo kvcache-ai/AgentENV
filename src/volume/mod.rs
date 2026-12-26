@@ -3,11 +3,14 @@
 mod backing;
 mod error;
 mod manager;
+mod ntfs;
 
 pub use agentenv_domain::{
-    is_valid_volume_component, VolumeLeaseOp, VolumeMode, VolumeRecord, VolumeStatus,
+    is_valid_volume_component, VolumeFilesystem, VolumeLeaseOp, VolumeMode, VolumeRecord,
+    VolumeStatus,
 };
 pub use error::VolumeError;
+pub(crate) use manager::SnapshotVolumeSpec;
 pub use manager::{VolumeLimits, VolumeManager, DEFAULT_VOLUME_PAGE_SIZE, DEFAULT_VOLUME_SIZE_MB};
 
 #[cfg(test)]
@@ -17,7 +20,9 @@ mod tests {
 
     use overlaybd::config::{ImageConfig, LayerConfig};
 
-    use super::{VolumeError, VolumeManager, VolumeMode, VolumeRecord, VolumeStatus};
+    use super::{
+        SnapshotVolumeSpec, VolumeError, VolumeManager, VolumeMode, VolumeRecord, VolumeStatus,
+    };
     use crate::digest::sha256_digest;
     use crate::layer::{LayerRef, ManagedLayerRef};
     use crate::metadata::{test_meta, GcStorage, MetaClient, MetaServer};
@@ -449,31 +454,33 @@ mod tests {
 
         assert_eq!(
             manager
-                .create_from_snapshot(
-                    crate::types::DEFAULT_TEAM_ID,
-                    "empty-snapshot".to_owned(),
-                    VolumeMode::ReadOnly,
-                    1024,
-                    Vec::new(),
-                    None,
-                )
+                .create_from_snapshot(SnapshotVolumeSpec {
+                    team_id: crate::types::DEFAULT_TEAM_ID,
+                    name: "empty-snapshot".to_owned(),
+                    mode: VolumeMode::ReadOnly,
+                    size_mb: 1024,
+                    backing_layers: Vec::new(),
+                    owner: None,
+                    filesystem: crate::volume::VolumeFilesystem::Ext4,
+                })
                 .await
                 .unwrap_err(),
             VolumeError::EmptySnapshotLayers
         );
         let restored = manager
-            .create_from_snapshot(
-                crate::types::DEFAULT_TEAM_ID,
-                "restored-read-only".to_owned(),
-                VolumeMode::ReadOnly,
-                1024,
-                vec![LayerRef::Managed(ManagedLayerRef {
+            .create_from_snapshot(SnapshotVolumeSpec {
+                team_id: crate::types::DEFAULT_TEAM_ID,
+                name: "restored-read-only".to_owned(),
+                mode: VolumeMode::ReadOnly,
+                size_mb: 1024,
+                backing_layers: vec![LayerRef::Managed(ManagedLayerRef {
                     digest: sha256_digest(b"abc"),
                     size: 4096,
                     uuid: None,
                 })],
-                None,
-            )
+                owner: None,
+                filesystem: crate::volume::VolumeFilesystem::Ext4,
+            })
             .await
             .expect("restore volume snapshot");
 
@@ -504,25 +511,27 @@ mod tests {
             uuid: None,
         })];
         let deleted = node_a
-            .create_from_snapshot(
-                crate::types::DEFAULT_TEAM_ID,
-                "cross-node-deleted".into(),
-                VolumeMode::Exclusive,
-                1024,
-                layer.clone(),
-                None,
-            )
+            .create_from_snapshot(SnapshotVolumeSpec {
+                team_id: crate::types::DEFAULT_TEAM_ID,
+                name: "cross-node-deleted".into(),
+                mode: VolumeMode::Exclusive,
+                size_mb: 1024,
+                backing_layers: layer.clone(),
+                owner: None,
+                filesystem: crate::volume::VolumeFilesystem::Ext4,
+            })
             .await
             .unwrap();
         let live = node_a
-            .create_from_snapshot(
-                crate::types::DEFAULT_TEAM_ID,
-                "cross-node-live".into(),
-                VolumeMode::Exclusive,
-                1024,
-                layer,
-                None,
-            )
+            .create_from_snapshot(SnapshotVolumeSpec {
+                team_id: crate::types::DEFAULT_TEAM_ID,
+                name: "cross-node-live".into(),
+                mode: VolumeMode::Exclusive,
+                size_mb: 1024,
+                backing_layers: layer,
+                owner: None,
+                filesystem: crate::volume::VolumeFilesystem::Ext4,
+            })
             .await
             .unwrap();
 

@@ -848,6 +848,48 @@ fn handle_steps_build_error(
 impl Templates<()> for ApiImpl {
     type Claims = super::Claims;
 
+    async fn templates_windows_import_post(
+        &self,
+        _method: &Method,
+        _host: &Host,
+        _cookies: &CookieJar,
+        claims: &Self::Claims,
+        body: &models::WindowsTemplateImportRequest,
+    ) -> Result<TemplatesWindowsImportPostResponse, ()> {
+        use TemplatesWindowsImportPostResponse::*;
+        Ok(match super::windows::import(self, claims, body).await {
+            Ok(template) => Status201_WindowsTemplatePublishedSuccessfully(template),
+            Err(e @ ApiError::BadRequest(_)) => Status400_BadRequest(e.into_model()),
+            Err(e @ ApiError::NotFound(_)) => Status404_NotFound(e.into_model()),
+            Err(e) => Status500_ServerError(e.into_server_error_model()),
+        })
+    }
+
+    async fn templates_template_id_requirements_get(
+        &self,
+        _method: &Method,
+        _host: &Host,
+        _cookies: &CookieJar,
+        claims: &Self::Claims,
+        path_params: &models::TemplatesTemplateIdRequirementsGetPathParams,
+    ) -> Result<TemplatesTemplateIdRequirementsGetResponse, ()> {
+        use TemplatesTemplateIdRequirementsGetResponse::*;
+        Ok(
+            match super::windows::requirements(self, claims, &path_params.template_id).await {
+                Ok(requirements) => {
+                    Status200_SuccessfullyReturnedTemplateRuntimeRequirements(requirements)
+                }
+                Err(e @ ApiError::BadRequest(_)) => Status400_BadRequest(e.into_model()),
+                Err(e @ ApiError::NotFound(_)) => Status404_NotFound(e.into_model()),
+                Err(e @ ApiError::Conflict(_)) => Status409_Conflict(e.into_model()),
+                Err(e @ ApiError::ServiceUnavailable(_)) => {
+                    Status503_ServiceUnavailable(e.into_model())
+                }
+                Err(e) => Status500_ServerError(e.into_server_error_model()),
+            },
+        )
+    }
+
     async fn templates_template_id_builds_build_id_builder_put(
         &self,
         _method: &Method,

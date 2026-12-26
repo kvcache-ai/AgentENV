@@ -441,18 +441,49 @@ impl SnapshotManager {
             return;
         };
 
-        // Prepare the VM state.
-        let mut artifacts = vec![SnapshotP2pArtifact::fixed(
-            snapshot_id,
-            SnapshotFile::VmState.name(),
-            manifest.vm_state_path.clone(),
-        )];
-        if let Some(sv) = &manifest.stratovirt {
+        // Prepare the VM state and backend-specific fixed artifacts.
+        let mut artifacts = Vec::new();
+        if let Some(windows) = &manifest.windows {
             artifacts.push(SnapshotP2pArtifact::fixed(
                 snapshot_id,
-                SnapshotFile::StratoVirtMemory.name(),
-                sv.memory_file.clone(),
+                SnapshotFile::WindowsFirmware.name(),
+                windows.firmware.clone(),
             ));
+            artifacts.push(SnapshotP2pArtifact::fixed(
+                snapshot_id,
+                SnapshotFile::WindowsVars.name(),
+                windows.variables.clone(),
+            ));
+            artifacts.push(SnapshotP2pArtifact::fixed(
+                snapshot_id,
+                SnapshotFile::WindowsDisk.name(),
+                windows.disk.path.clone(),
+            ));
+            if let (Some(state), Some(memory)) = (&windows.state, &windows.memory) {
+                artifacts.push(SnapshotP2pArtifact::fixed(
+                    snapshot_id,
+                    SnapshotFile::VmState.name(),
+                    state.clone(),
+                ));
+                artifacts.push(SnapshotP2pArtifact::fixed(
+                    snapshot_id,
+                    SnapshotFile::StratoVirtMemory.name(),
+                    memory.clone(),
+                ));
+            }
+        } else {
+            artifacts.push(SnapshotP2pArtifact::fixed(
+                snapshot_id,
+                SnapshotFile::VmState.name(),
+                manifest.vm_state_path.clone(),
+            ));
+            if let Some(sv) = &manifest.stratovirt {
+                artifacts.push(SnapshotP2pArtifact::fixed(
+                    snapshot_id,
+                    SnapshotFile::StratoVirtMemory.name(),
+                    sv.memory_file.clone(),
+                ));
+            }
         }
 
         // Uploaded descriptors describe the committed bytes, including compressed

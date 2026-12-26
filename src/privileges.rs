@@ -1,11 +1,13 @@
 use std::io;
+use std::os::fd::AsFd;
+use std::path::Path;
 use std::thread;
 use std::time::Duration;
 
 use anyhow::{anyhow, bail, Context, Result};
 use tracing::warn;
 
-pub use linux_cap::{CAP_NET_ADMIN, CAP_SYS_ADMIN};
+pub use linux_cap::{CAP_NET_ADMIN, CAP_NET_BIND_SERVICE, CAP_NET_RAW, CAP_SYS_ADMIN};
 
 fn capability_name(capability: i32) -> &'static str {
     match capability {
@@ -120,6 +122,20 @@ where
     receiver
         .await
         .map_err(|_| io::Error::other("scoped command launcher exited without returning a child"))?
+}
+
+/// Spawn a command inside a network namespace with a scoped capability set.
+pub(crate) async fn spawn_tokio_command_in_netns(
+    command: tokio::process::Command,
+    capabilities: &'static [i32],
+    netns_path: &Path,
+) -> io::Result<tokio::process::Child> {
+    let netns = std::fs::File::open(netns_path)?;
+    spawn_tokio_command_scoped(command, capabilities, move || {
+        nix::sched::setns(netns.as_fd(), nix::sched::CloneFlags::CLONE_NEWNET)
+            .map_err(io::Error::from)
+    })
+    .await
 }
 
 fn terminate_unclaimed_child(mut child: tokio::process::Child) {

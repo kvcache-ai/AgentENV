@@ -18,6 +18,9 @@ pub enum BlobKey {
 pub enum SnapshotFile {
     VmState,
     StratoVirtMemory,
+    WindowsFirmware,
+    WindowsVars,
+    WindowsDisk,
     Record,
     StartupManifest,
 }
@@ -28,6 +31,9 @@ impl SnapshotFile {
         match self {
             Self::VmState => "vm_state.bin",
             Self::StratoVirtMemory => "stratovirt-memory.bin",
+            Self::WindowsFirmware => "windows-firmware.raw",
+            Self::WindowsVars => "windows-vars.raw",
+            Self::WindowsDisk => "windows-disk.img",
             Self::Record => "snapshot.json",
             Self::StartupManifest => "memory-startup.pack",
         }
@@ -67,6 +73,9 @@ impl BlobKey {
             Self::Layer(_) => "layer",
             Self::Snapshot(_, SnapshotFile::VmState) => "vm_state",
             Self::Snapshot(_, SnapshotFile::StratoVirtMemory) => "stratovirt_memory",
+            Self::Snapshot(_, SnapshotFile::WindowsFirmware) => "windows_firmware",
+            Self::Snapshot(_, SnapshotFile::WindowsVars) => "windows_vars",
+            Self::Snapshot(_, SnapshotFile::WindowsDisk) => "windows_disk",
             Self::Snapshot(_, SnapshotFile::StartupManifest) => "startup_pack",
             Self::Snapshot(_, SnapshotFile::Record) => "record",
             Self::BuildLog(_) => "build_log",

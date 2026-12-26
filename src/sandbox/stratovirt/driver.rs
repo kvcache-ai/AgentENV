@@ -20,8 +20,13 @@ use super::backend::{
 use super::memory;
 use super::metadata::{MetadataHandler, MetadataResponder};
 use super::uffd::{self, Handoff, PageServer};
+use super::windows::{
+    self, instance_disk_name, windows_volume_path, StratoVirtWindowsConfig,
+    StratoVirtWindowsPausedState, WindowsCommandSpec,
+};
 use super::{canonical_file, lock_vm_file, path_arg, wait_for_qmp_status, StratoVirtVm};
 use crate::cfg::ConfigManager;
+use crate::digest::FileDigest;
 use crate::image::attach_local_layer_locations;
 use crate::layer::LayerChain;
 use crate::sandbox::driver::{
@@ -46,8 +51,10 @@ use crate::sandbox::{
     SandboxNetworkPolicy,
 };
 use crate::snapshot::{
-    SnapshotRecord, SnapshotRuntimeManifest, StratoVirtBalloon, StratoVirtDevice,
-    StratoVirtLinuxSnapshot, StratoVirtRuntimeArtifacts, STRATOVIRT_BACKEND,
+    SnapshotImageArtifacts, SnapshotRecord, SnapshotRuntimeManifest, StratoVirtBalloon,
+    StratoVirtDevice, StratoVirtLinuxSnapshot, StratoVirtRuntimeArtifacts, WindowsBootKind,
+    WindowsDisk, WindowsDiskFormat, WindowsDiskRuntime, WindowsMigrationProfile, WindowsReadiness,
+    WindowsRuntimeArtifacts, WindowsSnapshot, WindowsVolume, STRATOVIRT_BACKEND,
 };
 use crate::types::{RuntimeArtifactSet, SandboxId};
 use crate::virtualization::VirtualizationMode;
@@ -96,6 +103,9 @@ enum SvLaunchMode {
     Fresh(StratoVirtSandboxConfig),
     Snapshot(StratoVirtSnapshotConfig),
     Paused(StratoVirtSnapshotConfig),
+    FreshWindows(StratoVirtWindowsConfig),
+    SnapshotWindows(StratoVirtWindowsConfig),
+    PausedWindows(StratoVirtWindowsConfig),
 }
 
 impl SvLaunchMode {
@@ -103,14 +113,17 @@ impl SvLaunchMode {
         match self {
             Self::Fresh(config) => &config.common,
             Self::Snapshot(config) | Self::Paused(config) => &config.common,
+            Self::FreshWindows(config)
+            | Self::SnapshotWindows(config)
+            | Self::PausedWindows(config) => &config.common,
         }
     }
 
     fn kind(&self) -> LaunchKind {
         match self {
-            Self::Fresh(_) => LaunchKind::Fresh,
-            Self::Snapshot(_) => LaunchKind::Snapshot,
-            Self::Paused(_) => LaunchKind::Paused,
+            Self::Fresh(_) | Self::FreshWindows(_) => LaunchKind::Fresh,
+            Self::Snapshot(_) | Self::SnapshotWindows(_) => LaunchKind::Snapshot,
+            Self::Paused(_) | Self::PausedWindows(_) => LaunchKind::Paused,
         }
     }
 
@@ -118,6 +131,15 @@ impl SvLaunchMode {
         match self {
             Self::Fresh(config) => config.recording,
             Self::Snapshot(config) | Self::Paused(config) => config.recording,
+            Self::FreshWindows(_) | Self::SnapshotWindows(_) | Self::PausedWindows(_) => false,
+        }
+    }
+    fn windows(&self) -> Option<&StratoVirtWindowsConfig> {
+        match self {
+            Self::FreshWindows(config)
+            | Self::SnapshotWindows(config)
+            | Self::PausedWindows(config) => Some(config),
+            _ => None,
         }
     }
 }
@@ -143,6 +165,10 @@ impl StratoVirtPausedState {
         ensure!(
             object.get("backend").and_then(|v| v.as_str()) == Some(STRATOVIRT_BACKEND),
             "StratoVirt paused state has wrong backend tag"
+        );
+        ensure!(
+            !object.contains_key("guest"),
+            "StratoVirt guest-tagged paused state must use its guest decoder"
         );
         ensure!(
             object.get("version").and_then(|v| v.as_u64()) == Some(SNAPSHOT_FORMAT_VERSION as u64),
@@ -209,14 +235,51 @@ pub(crate) struct StratoVirtDriver {
     memory_image: Option<PathBuf>,
     memory_dir: Option<TempDir>,
     paused_profile: Option<StratoVirtLinuxSnapshot>,
+    windows_runtime: Option<WindowsRuntime>,
+    windows_paused: Option<WindowsPausedArtifacts>,
+    windows_incoming: Option<BootFiles>,
+    windows_recovery: Option<TempDir>,
+    windows_resume_cold: bool,
 }
 
-pub(crate) struct PausePrecapture {
-    pause_path: PathBuf,
-    saved: BootFiles,
-    profile: StratoVirtLinuxSnapshot,
-    pid: nix::unistd::Pid,
-    dirty: DirtyMemoryRanges,
+#[derive(Clone)]
+struct WindowsRuntime {
+    firmware: PathBuf,
+    variables: PathBuf,
+    disk: PathBuf,
+    disk_format: WindowsDiskFormat,
+}
+
+#[derive(Clone)]
+struct WindowsPausedArtifacts {
+    root: PathBuf,
+    firmware: PathBuf,
+    variables: PathBuf,
+    disk_file: PathBuf,
+    incoming: BootFiles,
+    profile: WindowsSnapshot,
+}
+
+pub(crate) enum SvForkContext {
+    Linux(StratoVirtSnapshotConfig),
+    Windows(StratoVirtWindowsConfig),
+}
+
+pub(crate) enum PausePrecapture {
+    Linux {
+        pause_path: PathBuf,
+        saved: BootFiles,
+        profile: Box<StratoVirtLinuxSnapshot>,
+        pid: nix::unistd::Pid,
+        dirty: DirtyMemoryRanges,
+    },
+    Windows {
+        pause_path: PathBuf,
+        saved: BootFiles,
+        firmware: PathBuf,
+        variables: PathBuf,
+        disk_file: PathBuf,
+    },
 }
 
 impl StratoVirtDriver {
@@ -233,14 +296,21 @@ impl StratoVirtDriver {
             SvLaunchMode::Snapshot(config) | SvLaunchMode::Paused(config) => {
                 config.memory_layers.clone()
             }
-            SvLaunchMode::Fresh(_) => LayerChain::default(),
+            SvLaunchMode::Fresh(_)
+            | SvLaunchMode::FreshWindows(_)
+            | SvLaunchMode::SnapshotWindows(_)
+            | SvLaunchMode::PausedWindows(_) => LayerChain::default(),
         };
         let memory_image = match &launch {
             SvLaunchMode::Snapshot(config) | SvLaunchMode::Paused(config) => {
                 config.memory_image.clone()
             }
-            SvLaunchMode::Fresh(_) => None,
+            SvLaunchMode::Fresh(_)
+            | SvLaunchMode::FreshWindows(_)
+            | SvLaunchMode::SnapshotWindows(_)
+            | SvLaunchMode::PausedWindows(_) => None,
         };
+        let windows_incoming = launch.windows().and_then(|config| config.incoming.clone());
         Ok(Self {
             id,
             launch,
@@ -261,6 +331,11 @@ impl StratoVirtDriver {
             memory_image,
             memory_dir: None,
             paused_profile: None,
+            windows_runtime: None,
+            windows_paused: None,
+            windows_incoming,
+            windows_recovery: None,
+            windows_resume_cold: false,
         })
     }
 
@@ -274,6 +349,9 @@ impl StratoVirtDriver {
             SvLaunchMode::Snapshot(config) | SvLaunchMode::Paused(config) => {
                 Self::memory_size_from_mib(config.memory_mib)
             }
+            SvLaunchMode::FreshWindows(config)
+            | SvLaunchMode::SnapshotWindows(config)
+            | SvLaunchMode::PausedWindows(config) => Self::memory_size_from_mib(config.memory_mib),
         }
     }
 
@@ -281,6 +359,9 @@ impl StratoVirtDriver {
         match &self.launch {
             SvLaunchMode::Fresh(config) => config.cpu_count,
             SvLaunchMode::Snapshot(config) | SvLaunchMode::Paused(config) => config.cpu_count,
+            SvLaunchMode::FreshWindows(config)
+            | SvLaunchMode::SnapshotWindows(config)
+            | SvLaunchMode::PausedWindows(config) => config.cpu_count,
         }
     }
 
@@ -288,6 +369,9 @@ impl StratoVirtDriver {
         match &self.launch {
             SvLaunchMode::Fresh(config) => &config.kernel,
             SvLaunchMode::Snapshot(config) | SvLaunchMode::Paused(config) => &config.kernel,
+            SvLaunchMode::FreshWindows(_)
+            | SvLaunchMode::SnapshotWindows(_)
+            | SvLaunchMode::PausedWindows(_) => Path::new(""),
         }
     }
 
@@ -295,6 +379,9 @@ impl StratoVirtDriver {
         match &self.launch {
             SvLaunchMode::Fresh(config) => &config.binary,
             SvLaunchMode::Snapshot(config) | SvLaunchMode::Paused(config) => &config.binary,
+            SvLaunchMode::FreshWindows(config)
+            | SvLaunchMode::SnapshotWindows(config)
+            | SvLaunchMode::PausedWindows(config) => &config.binary,
         }
     }
 
@@ -304,7 +391,597 @@ impl StratoVirtDriver {
             SvLaunchMode::Snapshot(config) | SvLaunchMode::Paused(config) => {
                 config.profile.balloon.clone()
             }
+            SvLaunchMode::FreshWindows(_)
+            | SvLaunchMode::SnapshotWindows(_)
+            | SvLaunchMode::PausedWindows(_) => default_balloon(),
         }
+    }
+
+    fn windows_config(&self) -> Option<&StratoVirtWindowsConfig> {
+        self.launch.windows()
+    }
+
+    async fn copy_windows_file(source: &Path, destination: &Path, mode: u32) -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let source = canonical_file(source)?;
+        if let Some(parent) = destination.parent() {
+            tokio::fs::create_dir_all(parent).await?;
+        }
+        let status = tokio::process::Command::new("cp")
+            .args(["--sparse=always", "--reflink=auto", "--"])
+            .arg(&source)
+            .arg(destination)
+            .kill_on_drop(true)
+            .status()
+            .await
+            .context("start sparse Windows artifact copy")?;
+        ensure!(
+            status.success(),
+            "copy Windows artifact {}: {status}",
+            source.display()
+        );
+        tokio::fs::set_permissions(destination, fs::Permissions::from_mode(mode)).await?;
+        tokio::fs::File::open(destination).await?.sync_all().await?;
+        Ok(())
+    }
+
+    async fn prepare_windows_runtime(&self, input: &MachineInput) -> Result<WindowsRuntime> {
+        let config = self
+            .windows_config()
+            .context("missing Windows driver config")?;
+        let workspace = &input.workspace;
+        let firmware = workspace.join("windows-firmware.raw");
+        Self::copy_windows_file(&config.firmware, &firmware, 0o400).await?;
+        let variables = workspace.join("uefi-vars.raw");
+        Self::copy_windows_file(&config.variables, &variables, 0o600).await?;
+        let destination = workspace.join(instance_disk_name(config.disk_format));
+        Self::copy_windows_file(&config.disk, &destination, 0o600).await?;
+        let (disk, disk_format) = (destination, config.disk_format);
+        Ok(WindowsRuntime {
+            firmware,
+            variables,
+            disk,
+            disk_format,
+        })
+    }
+
+    async fn spawn_windows_vm(
+        &self,
+        runtime: &WindowsRuntime,
+        incoming: Option<&Path>,
+    ) -> Result<StratoVirtVm> {
+        let config = self
+            .windows_config()
+            .context("missing Windows driver config")?;
+        let network = self
+            .network_binding
+            .as_ref()
+            .context("missing StratoVirt network binding")?;
+        let workspace = self.workspace_path.clone();
+        let runtime_path = ConfigManager::global_config().runtime_path.clone();
+        let volumes = self
+            .extra_drive_attachments
+            .iter()
+            .map(|mount| (workspace.join(&mount.attachment_path), mount.read_only))
+            .collect::<Vec<_>>();
+        let work_lock = lock_vm_file(&workspace.join(".lock"), true)?;
+        let disk_lock = lock_vm_file(&runtime.disk, false)?;
+        let binary = config.binary.clone();
+        let firmware = runtime.firmware.clone();
+        let variables = runtime.variables.clone();
+        let disk = runtime.disk.clone();
+        let disk_format = runtime.disk_format;
+        let cpus = config.cpu_count;
+        let memory_mib = config.memory_mib;
+        let incoming = incoming.map(Path::to_path_buf);
+        let incoming_for_command = incoming.clone();
+        let mut vm = StratoVirtVm::spawn(
+            &workspace,
+            &network.namespace_path,
+            &runtime_path,
+            work_lock,
+            disk_lock,
+            move |qmp| {
+                windows::build_windows_command(&WindowsCommandSpec {
+                    binary: &binary,
+                    firmware: &firmware,
+                    variables: &variables,
+                    disk: &disk,
+                    disk_format,
+                    cpus,
+                    memory_mib,
+                    qmp_socket: qmp,
+                    vnc_display: 20,
+                    tap: Some("tap0"),
+                    incoming: incoming_for_command.as_deref(),
+                    volumes: &volumes,
+                    windows_iso: None,
+                    virtio_iso: None,
+                })
+            },
+        )
+        .await?;
+        let status = tokio::select! {
+            status = wait_for_qmp_status(&vm.qmp_socket) => status?,
+            status = vm.child.wait() => bail!("StratoVirt Windows exited before QMP readiness: {}", status?),
+        };
+        if incoming.is_some() && status["running"] == false {
+            vm.execute("cont").await?;
+            ensure!(
+                vm.execute("query-status").await?["running"] == true,
+                "StratoVirt Windows failed to resume after incoming restore"
+            );
+        } else {
+            ensure!(
+                status["running"] == true,
+                "expected running StratoVirt Windows VM: {status}"
+            );
+        }
+        Ok(vm)
+    }
+
+    async fn windows_profile_from_paths(
+        &self,
+        boot_kind: WindowsBootKind,
+        firmware_path: &Path,
+        variables_path: &Path,
+        disk_file_path: &Path,
+        state_path: Option<&Path>,
+        memory_path: Option<&Path>,
+    ) -> Result<WindowsSnapshot> {
+        let config = self
+            .windows_config()
+            .context("missing Windows driver config")?;
+        let firmware = file_digest(firmware_path).await?;
+        let variables = file_digest(variables_path).await?;
+        let mut profile = WindowsSnapshot {
+            format_version: 1,
+            guest: "windows".into(),
+            machine: "virt".into(),
+            arch: "aarch64".into(),
+            virtualization_mode: "kvm".into(),
+            boot_kind,
+            readiness: if config.envd_version.is_some() {
+                WindowsReadiness::Envd
+            } else {
+                WindowsReadiness::Probe
+            },
+            envd_version: config.envd_version.clone(),
+            control_plane_port: config.control_plane_port,
+            firmware,
+            variables,
+            disk: WindowsDisk {
+                format: config.disk_format,
+                file: Some(file_digest(disk_file_path).await?),
+            },
+            volumes: config
+                .common
+                .extra_drives
+                .iter()
+                .enumerate()
+                .map(|(slot, drive)| WindowsVolume {
+                    slot: slot.try_into().unwrap_or(u16::MAX),
+                    mount_path: drive.mount_path().to_string_lossy().into_owned(),
+                    read_only: drive.read_only(),
+                })
+                .collect(),
+            migration: None,
+            image_versions: config.image_versions.clone(),
+        };
+        match boot_kind {
+            WindowsBootKind::Memory => {
+                let state_path = state_path.context("Windows migration state is missing")?;
+                let memory_path = memory_path.context("Windows migration memory is missing")?;
+                profile.migration = Some(WindowsMigrationProfile {
+                    vmm_digest: FileDigest::describe_blocking(&which::which(&config.binary)?)?
+                        .sha256,
+                    cpu_profile: super::backend::cpu_profile()?,
+                    state: file_digest(state_path).await?,
+                    memory: file_digest(memory_path).await?,
+                });
+            }
+            WindowsBootKind::Cold => {}
+        }
+        Ok(profile)
+    }
+
+    async fn capture_windows_files_and_profile(
+        &self,
+        snapshot_dir: &Path,
+        migration: Option<(&Path, &Path)>,
+        disk_file: &Path,
+        vars_source: &Path,
+        firmware_source: &Path,
+    ) -> Result<WindowsRuntimeArtifacts> {
+        let boot_kind = if migration.is_some() {
+            WindowsBootKind::Memory
+        } else {
+            WindowsBootKind::Cold
+        };
+        let config = self
+            .windows_config()
+            .context("missing Windows driver config")?;
+        let firmware_target = snapshot_dir.join("windows-firmware.raw");
+        let variables_target = snapshot_dir.join("windows-vars.raw");
+        Self::copy_windows_file(firmware_source, &firmware_target, 0o600).await?;
+        Self::copy_windows_file(vars_source, &variables_target, 0o600).await?;
+        let disk_target = snapshot_dir.join("windows-disk.img");
+        Self::copy_windows_file(disk_file, &disk_target, 0o600).await?;
+        let disk_runtime = WindowsDiskRuntime {
+            path: disk_target.clone(),
+            format: config.disk_format,
+        };
+        let (state_path, memory_path) = match migration {
+            Some((state_source, memory_source)) => {
+                let state_path = snapshot_dir.join("vm_state.bin");
+                let memory_path = snapshot_dir.join("stratovirt-memory.bin");
+                Self::copy_windows_file(state_source, &state_path, 0o600).await?;
+                Self::copy_windows_file(memory_source, &memory_path, 0o600).await?;
+                (Some(state_path), Some(memory_path))
+            }
+            None => (None, None),
+        };
+        let profile = self
+            .windows_profile_from_paths(
+                boot_kind,
+                &firmware_target,
+                &variables_target,
+                &disk_target,
+                state_path.as_deref(),
+                memory_path.as_deref(),
+            )
+            .await?;
+        Ok(WindowsRuntimeArtifacts {
+            profile,
+            firmware: firmware_target,
+            variables: variables_target,
+            disk: disk_runtime,
+            state: state_path,
+            memory: memory_path,
+        })
+    }
+
+    async fn resume_windows_process(&mut self, incoming: Option<BootFiles>) -> Result<()> {
+        let runtime = self
+            .windows_runtime
+            .clone()
+            .context("missing Windows runtime for reconstruction")?;
+        let workspace = self.workspace_path.clone();
+        let incoming_dir = if let Some(files) = incoming {
+            let dir = workspace.join("incoming");
+            files.stage(&dir)?;
+            Some(dir)
+        } else {
+            None
+        };
+        let vm = self
+            .spawn_windows_vm(&runtime, incoming_dir.as_deref())
+            .await?;
+        self.vm = Some(vm);
+        self.windows_incoming = None;
+        self.windows_recovery = None;
+        self.windows_resume_cold = false;
+        self.resumed_reconstruction = true;
+        Ok(())
+    }
+
+    async fn capture_windows_memory_snapshot(
+        &mut self,
+        snapshot_dir: &Path,
+    ) -> SandboxCaptureResult<MachineSnapshot<()>> {
+        let workspace = self.workspace_path.clone();
+        let runtime = self
+            .windows_runtime
+            .clone()
+            .context("missing Windows runtime for snapshot")
+            .map_err(SandboxCaptureError::from)?;
+        let migration = tempfile::Builder::new()
+            .prefix("migration-")
+            .tempdir_in(&workspace)
+            .map_err(|e| SandboxCaptureError::recoverable(anyhow::Error::from(e)))?;
+        let vm = self
+            .vm
+            .as_ref()
+            .context("Windows VM is not running")
+            .map_err(SandboxCaptureError::from)?;
+        vm.save(migration.path(), false)
+            .await
+            .map_err(SandboxCaptureError::recoverable)?;
+        let state = migration.path().join("state");
+        let memory = migration.path().join("memory");
+        for path in [&state, &memory] {
+            let meta = fs::metadata(path)
+                .with_context(|| format!("Windows capture file {}", path.display()))
+                .map_err(SandboxCaptureError::from)?;
+            if !(meta.is_file() && meta.len() > 0) {
+                return Err(SandboxCaptureError::recoverable(anyhow::anyhow!(
+                    "Windows capture file {} is empty",
+                    path.display()
+                )));
+            }
+        }
+        // Keep the native pair independent of the export. A copy failure
+        // after reaping must reconstruct the parent from these files.
+        self.reap_migrated_writer().await?;
+        self.windows_incoming = Some(BootFiles {
+            state: state.clone(),
+            memory: memory.clone(),
+        });
+        self.windows_recovery = Some(migration);
+        let windows = self
+            .capture_windows_files_and_profile(
+                snapshot_dir,
+                Some((&state, &memory)),
+                &runtime.disk,
+                &runtime.variables,
+                &runtime.firmware,
+            )
+            .await
+            .map_err(SandboxCaptureError::from)?;
+        self.windows_resume_cold = false;
+        self.windows_paused = None;
+        let vm_state_path = windows.state.clone().unwrap_or_default();
+        Ok(MachineSnapshot {
+            vm_state_path,
+            memory: SnapshotImageArtifacts {
+                image_config_path: PathBuf::new(),
+                layers: LayerChain::default(),
+                virtual_size: 0,
+            },
+            stratovirt: None,
+            windows: Some(windows),
+            commit: (),
+        })
+    }
+
+    async fn capture_windows_cold_snapshot(
+        &mut self,
+        snapshot_dir: &Path,
+    ) -> SandboxCaptureResult<MachineSnapshot<()>> {
+        let runtime = self
+            .windows_runtime
+            .clone()
+            .context("missing Windows runtime for cold snapshot")
+            .map_err(SandboxCaptureError::from)?;
+        if !self.windows_resume_cold || self.vm.is_some() {
+            return Err(SandboxCaptureError::terminal(anyhow::anyhow!(
+                "Windows cold snapshot requires a clean shutdown"
+            )));
+        }
+        let windows = self
+            .capture_windows_files_and_profile(
+                snapshot_dir,
+                None,
+                &runtime.disk,
+                &runtime.variables,
+                &runtime.firmware,
+            )
+            .await
+            .map_err(SandboxCaptureError::from)?;
+        self.windows_incoming = None;
+        self.windows_paused = None;
+        Ok(MachineSnapshot {
+            vm_state_path: PathBuf::new(),
+            memory: SnapshotImageArtifacts {
+                image_config_path: PathBuf::new(),
+                layers: LayerChain::default(),
+                virtual_size: 0,
+            },
+            stratovirt: None,
+            windows: Some(windows),
+            commit: (),
+        })
+    }
+
+    async fn precapture_windows_pause(
+        &mut self,
+        storage_root: &Path,
+    ) -> SandboxCaptureResult<PausePrecapture> {
+        fs::create_dir_all(storage_root)
+            .map_err(|e| SandboxCaptureError::recoverable(anyhow::Error::from(e)))?;
+        let pause_dir = tempfile::Builder::new()
+            .prefix("sv-pause-")
+            .tempdir_in(storage_root)
+            .map_err(|e| SandboxCaptureError::recoverable(anyhow::Error::from(e)))?;
+        let pause_path = pause_dir.path().to_path_buf();
+        let runtime = self
+            .windows_runtime
+            .clone()
+            .context("missing Windows runtime for pause")
+            .map_err(SandboxCaptureError::from)?;
+        let vm = self
+            .vm
+            .as_ref()
+            .context("Windows VM is not running")
+            .map_err(SandboxCaptureError::from)?;
+        vm.save(&pause_path, false)
+            .await
+            .map_err(SandboxCaptureError::recoverable)?;
+        let saved = BootFiles {
+            state: pause_path.join("state"),
+            memory: pause_path.join("memory"),
+        };
+        for path in [&saved.state, &saved.memory] {
+            let meta = fs::metadata(path)
+                .with_context(|| format!("Windows paused file {}", path.display()))
+                .map_err(SandboxCaptureError::from)?;
+            if !(meta.is_file() && meta.len() > 0) {
+                return Err(SandboxCaptureError::recoverable(anyhow::anyhow!(
+                    "Windows paused file {} is empty",
+                    path.display()
+                )));
+            }
+        }
+        self.reap_migrated_writer().await?;
+        self.windows_incoming = Some(saved.clone());
+        self.windows_recovery = Some(pause_dir);
+        let firmware = pause_path.join("windows-firmware.raw");
+        let variables = pause_path.join("windows-vars.raw");
+        Self::copy_windows_file(&runtime.firmware, &firmware, 0o600)
+            .await
+            .map_err(SandboxCaptureError::from)?;
+        Self::copy_windows_file(&runtime.variables, &variables, 0o600)
+            .await
+            .map_err(SandboxCaptureError::from)?;
+        let target = pause_path.join(instance_disk_name(runtime.disk_format));
+        Self::copy_windows_file(&runtime.disk, &target, 0o600)
+            .await
+            .map_err(SandboxCaptureError::from)?;
+        Ok(PausePrecapture::Windows {
+            pause_path,
+            saved,
+            firmware,
+            variables,
+            disk_file: target,
+        })
+    }
+
+    async fn capture_windows_paused_machine(
+        &mut self,
+        pre: PausePrecapture,
+    ) -> SandboxCaptureResult<PausedMachineCapture> {
+        let PausePrecapture::Windows {
+            pause_path,
+            saved,
+            firmware,
+            variables,
+            disk_file,
+        } = pre
+        else {
+            return Err(SandboxCaptureError::terminal(anyhow::anyhow!(
+                "Linux pause pre-capture reached the Windows capture path"
+            )));
+        };
+        let profile = self
+            .windows_profile_from_paths(
+                WindowsBootKind::Memory,
+                &firmware,
+                &variables,
+                &disk_file,
+                Some(&saved.state),
+                Some(&saved.memory),
+            )
+            .await
+            .map_err(SandboxCaptureError::from)?;
+        self.windows_paused = Some(WindowsPausedArtifacts {
+            root: pause_path.clone(),
+            firmware,
+            variables,
+            disk_file,
+            incoming: saved.clone(),
+            profile,
+        });
+        Ok(PausedMachineCapture {
+            vm_state_path: saved.state,
+            memory: crate::sandbox::OverlaybdConfig {
+                image_config_path: PathBuf::new(),
+                read_only: true,
+                runtime_upper_mode: overlaybd::config::UpperMode::LogStructured,
+                layers: None,
+            },
+            memory_virtual_size: 0,
+        })
+    }
+
+    fn verify_windows_profile(
+        &self,
+        profile: &WindowsSnapshot,
+        config: &StratoVirtWindowsConfig,
+    ) -> Result<()> {
+        ensure!(
+            profile.format_version == 1
+                && profile.guest == "windows"
+                && profile.machine == "virt"
+                && profile.arch == "aarch64"
+                && profile.virtualization_mode == "kvm",
+            "Windows snapshot profile is incompatible with this node"
+        );
+        ensure!(
+            profile.disk.format == config.disk_format,
+            "Windows snapshot disk format differs from the configured disk"
+        );
+        ensure!(
+            FileDigest::describe_blocking(&canonical_file(&config.firmware)?)?.sha256
+                == profile.firmware.sha256,
+            "Windows firmware digest differs from its profile"
+        );
+        let global = ConfigManager::global_config();
+        ensure!(
+            accepts_windows_firmware(
+                &global.stratovirt.firmware_compatibility,
+                &profile.firmware.sha256
+            ),
+            "Windows firmware is not accepted by stratovirt.firmware_compatibility"
+        );
+        ensure!(
+            FileDigest::describe_blocking(&canonical_file(&config.variables)?)?.sha256
+                == profile.variables.sha256,
+            "Windows variables digest differs from its profile"
+        );
+        ensure!(
+            FileDigest::describe_blocking(&canonical_file(&config.disk)?)?.sha256
+                == profile
+                    .disk
+                    .file
+                    .as_ref()
+                    .context("Windows file disk profile is missing its digest")?
+                    .sha256,
+            "Windows disk digest differs from its profile"
+        );
+        match (&profile.migration, profile.boot_kind) {
+            (Some(migration), WindowsBootKind::Memory) => {
+                let exe = which::which(&config.binary)?;
+                ensure!(
+                    FileDigest::describe_blocking(&exe)?.sha256 == migration.vmm_digest
+                        && super::backend::cpu_profile()? == migration.cpu_profile,
+                    "Windows memory snapshot requires its original StratoVirt binary and CPU profile"
+                );
+                let incoming = config
+                    .incoming
+                    .as_ref()
+                    .context("Windows memory snapshot is missing incoming files")?;
+                ensure!(
+                    FileDigest::describe_blocking(&canonical_file(&incoming.state)?)?.sha256
+                        == migration.state.sha256
+                        && FileDigest::describe_blocking(&canonical_file(&incoming.memory)?)?
+                            .sha256
+                            == migration.memory.sha256,
+                    "Windows memory snapshot file digest mismatch"
+                );
+            }
+            (None, WindowsBootKind::Cold) => {}
+            _ => bail!("Windows profile boot kind and migration mismatch"),
+        }
+        ensure!(
+            profile.envd_version == config.envd_version
+                && profile.control_plane_port == config.control_plane_port,
+            "Windows snapshot envd settings differ from launch configuration"
+        );
+        if profile.boot_kind == WindowsBootKind::Memory {
+            ensure!(
+                profile.volumes.len() == config.common.extra_drives.len(),
+                "Windows memory snapshot volume layout differs from launch configuration"
+            );
+        } else {
+            ensure!(
+                profile.volumes.len() <= config.common.extra_drives.len(),
+                "Windows snapshot volume layout exceeds launch configuration"
+            );
+        }
+        for (slot, (volume, drive)) in profile
+            .volumes
+            .iter()
+            .zip(&config.common.extra_drives)
+            .enumerate()
+        {
+            ensure!(
+                volume.slot as usize == slot
+                    && volume.mount_path == drive.mount_path().to_string_lossy()
+                    && volume.read_only == drive.read_only(),
+                "Windows snapshot volume layout differs from launch configuration"
+            );
+        }
+        Ok(())
     }
 
     fn validate_device_layout(&self) -> Result<()> {
@@ -313,6 +990,46 @@ impl StratoVirtDriver {
             !ConfigManager::global_config().machine.disk_rate_limit.enabled,
             "StratoVirt cannot enforce Firecracker disk rate limiting; disable machine.disk_rate_limit"
         );
+        if let Some(config) = self.windows_config() {
+            ensure!(
+                common.extra_drives.len() <= 16
+                    && common.extra_drives.iter().all(ExtraDrive::is_volume),
+                "StratoVirt Windows supports up to 16 NTFS persistent volumes"
+            );
+            ensure!(
+                common.extra_drives.is_empty() || config.envd_version.is_some(),
+                "Windows volumes require envd"
+            );
+            let mut mounts = Vec::<PathBuf>::new();
+            for drive in &common.extra_drives {
+                windows_volume_path(drive.mount_path())?;
+                let path = PathBuf::from(drive.mount_path().to_string_lossy().to_ascii_lowercase());
+                ensure!(
+                    !mounts
+                        .iter()
+                        .any(|p| p.starts_with(&path) || path.starts_with(p)),
+                    "overlapping Windows volume mount: {}",
+                    drive.mount_path().display()
+                );
+                mounts.push(path);
+            }
+            ensure!(
+                config.envd_version.is_some() || common.envd_access_token.is_none(),
+                "Windows probe templates do not use envd tokens"
+            );
+            ensure!(
+                common
+                    .custom_extension_params
+                    .as_ref()
+                    .is_none_or(|params| params.is_empty()),
+                "Windows guests do not support custom extension parameters"
+            );
+            ensure!(
+                config.rootfs_virtual_size > 0,
+                "Windows rootfs virtual size must be non-zero"
+            );
+            return Ok(());
+        }
         ensure!(
             common.extra_drives.len() <= SV_MAX_EXTRA_DRIVES,
             "StratoVirt MicroVM supports at most {SV_MAX_EXTRA_DRIVES} extra drives including volumes"
@@ -351,6 +1068,7 @@ impl StratoVirtDriver {
                     "StratoVirt snapshot envd port differs from node configuration"
                 );
             }
+            _ => unreachable!("Windows layout returned above"),
         }
         Ok(())
     }
@@ -399,6 +1117,7 @@ impl StratoVirtDriver {
         let memory_mib = match &self.launch {
             SvLaunchMode::Fresh(config) => config.memory_mib,
             SvLaunchMode::Snapshot(config) | SvLaunchMode::Paused(config) => config.memory_mib,
+            _ => bail!("Windows launch does not use the Linux command builder"),
         };
         let mut command = Command::new(self.binary());
         command.args([
@@ -604,6 +1323,13 @@ impl StratoVirtDriver {
     }
 }
 
+fn accepts_windows_firmware(allowed: &[PathBuf], digest: &str) -> bool {
+    allowed.is_empty()
+        || allowed.iter().any(|path| {
+            FileDigest::describe_blocking(path).is_ok_and(|firmware| firmware.sha256 == digest)
+        })
+}
+
 fn validate_profile_devices(
     profile: &StratoVirtLinuxSnapshot,
     drives: &[ExtraDrive],
@@ -688,6 +1414,42 @@ impl StratoVirtSandbox {
         Ok(sandbox)
     }
 
+    pub(crate) fn new_windows(
+        config: StratoVirtWindowsConfig,
+        id: SandboxId,
+        storage_root: Option<&Path>,
+    ) -> Result<Self> {
+        let driver = StratoVirtDriver::create(id, SvLaunchMode::FreshWindows(config))?;
+        driver.validate_device_layout()?;
+        Sandbox::from_driver(id, storage_root, driver)
+    }
+
+    pub(crate) fn from_windows_snapshot_config(
+        config: StratoVirtWindowsConfig,
+        id: SandboxId,
+        storage_root: Option<&Path>,
+        source_snapshot: Option<Arc<crate::snapshot::SnapshotHandle>>,
+    ) -> Result<Self> {
+        let driver = StratoVirtDriver::create(id, SvLaunchMode::SnapshotWindows(config))?;
+        driver.validate_device_layout()?;
+        let mut sandbox = Sandbox::from_driver(id, storage_root, driver)?;
+        sandbox.resources.source_snapshot = source_snapshot;
+        Ok(sandbox)
+    }
+
+    pub(crate) fn from_windows_paused_state(
+        state: &StratoVirtWindowsPausedState,
+        id: SandboxId,
+        envd_access_token: Option<crate::sandbox::EnvdAccessToken>,
+        storage_root: &Path,
+    ) -> Result<Self> {
+        let mut config = state.config().clone();
+        config.common.set_runtime_identity(id, envd_access_token);
+        let driver = StratoVirtDriver::create(id, SvLaunchMode::PausedWindows(config))?;
+        driver.validate_device_layout()?;
+        Sandbox::from_driver(id, Some(storage_root), driver)
+    }
+
     pub(crate) fn from_paused_state(
         state: &StratoVirtPausedState,
         id: SandboxId,
@@ -707,10 +1469,84 @@ impl VmmDriver for StratoVirtDriver {
     type Capture = ();
     type SnapshotCommit = ();
     type Precapture = PausePrecapture;
-    type ForkContext = StratoVirtSnapshotConfig;
+    type ForkContext = SvForkContext;
 
     fn launch_kind(&self) -> LaunchKind {
         self.launch.kind()
+    }
+    fn guest_kind(&self) -> crate::sandbox::driver::GuestKind {
+        if self.windows_config().is_some() {
+            crate::sandbox::driver::GuestKind::Windows
+        } else {
+            crate::sandbox::driver::GuestKind::Linux
+        }
+    }
+    fn rootfs_is_runtime_device(&self) -> bool {
+        self.windows_config().is_none()
+    }
+    fn uses_dhcp_network(&self) -> bool {
+        self.windows_config().is_some()
+    }
+    fn guest_envd_enabled(&self) -> bool {
+        self.windows_config()
+            .is_none_or(|config| config.envd_version.is_some())
+    }
+    fn supports_cold_snapshot(&self) -> bool {
+        self.windows_config().is_some()
+    }
+    fn will_reconstruct_on_resume(&self) -> bool {
+        self.windows_config().is_some()
+            && (self.windows_resume_cold || self.windows_incoming.is_some())
+    }
+    async fn prepare_volume_capture(
+        &mut self,
+        envd: Option<&crate::sandbox::envd::EnvdInstance>,
+    ) -> Result<()> {
+        if self.windows_config().is_none() {
+            return Ok(());
+        }
+        let vm = self.vm.as_mut().context("Windows VM is not running")?;
+        ensure!(
+            vm.child.try_wait()?.is_none(),
+            "Windows VM exited before orderly shutdown"
+        );
+        if let Some(envd) = envd {
+            let executor = crate::sandbox::Executor::new(envd.clone());
+            let result = tokio::time::timeout(
+                Duration::from_secs(10),
+                executor.run_command(r"C:\Windows\System32\shutdown.exe", &["/s", "/t", "3"]),
+            )
+            .await
+            .context("request orderly Windows shutdown")??;
+            ensure!(
+                result.exit_code == 0,
+                "Windows rejected orderly shutdown (exit {})",
+                result.exit_code
+            );
+        } else {
+            vm.execute("system_powerdown").await?;
+        }
+        let status = tokio::time::timeout(Duration::from_secs(120), vm.child.wait())
+            .await
+            .context("Windows did not finish orderly shutdown")??;
+        ensure!(status.success(), "StratoVirt Windows exited with {status}");
+        self.vm.take();
+        self.windows_resume_cold = true;
+        Ok(())
+    }
+    async fn wait_for_guest_ready(
+        &self,
+        envd: Option<&crate::sandbox::envd::EnvdInstance>,
+    ) -> Result<()> {
+        let Some(config) = self.windows_config() else {
+            return Ok(());
+        };
+        ensure!(self.vm.is_some(), "Windows VM is not running");
+        let network = self
+            .network_binding
+            .as_ref()
+            .context("missing Windows network binding")?;
+        windows::wait_windows_readiness(envd, config, self.id, network.host_interaction_ip).await
     }
     fn common(&self) -> &SandboxCommonConfig {
         self.launch.common()
@@ -732,13 +1568,34 @@ impl VmmDriver for StratoVirtDriver {
             "StratoVirt binary not found at {}",
             binary.display()
         );
+        self.common().validate_persisted_artifacts()?;
+        self.validate_device_layout()?;
+        if let Some(windows) = self.windows_config() {
+            ensure!(
+                config.windows_enabled(),
+                "Windows guests require stratovirt.windows_enabled = true"
+            );
+            ensure!(windows.binary.is_file(), "StratoVirt binary not found");
+            ensure!(
+                windows.firmware.is_file() && windows.variables.is_file() && windows.disk.is_file(),
+                "Windows firmware, variables or disk artifact is missing"
+            );
+            if windows.envd_version.is_some() {
+                ensure!(
+                    windows.common.envd_access_token.is_some(),
+                    "Windows envd requires a sandbox access token"
+                );
+            }
+            if let Some(profile) = windows.profile.as_ref() {
+                self.verify_windows_profile(profile, windows)?;
+            }
+            return Ok(());
+        }
         ensure!(
             self.kernel().is_file(),
             "kernel image not found at {}",
             self.kernel().display()
         );
-        self.common().validate_persisted_artifacts()?;
-        self.validate_device_layout()?;
         if let SvLaunchMode::Snapshot(snapshot) | SvLaunchMode::Paused(snapshot) = &self.launch {
             verify_profile(binary, self.kernel(), &snapshot.profile)?;
             ensure!(
@@ -751,11 +1608,15 @@ impl VmmDriver for StratoVirtDriver {
         Ok(())
     }
     fn initial_rootfs_virtual_size(&self) -> Option<u64> {
+        if let Some(windows) = self.windows_config() {
+            return Some(windows.rootfs_virtual_size);
+        }
         match &self.launch {
             SvLaunchMode::Fresh(_) => None,
             SvLaunchMode::Snapshot(config) | SvLaunchMode::Paused(config) => {
                 config.common.rootfs_virtual_size
             }
+            _ => None,
         }
     }
     fn allocate_workspace(&mut self) -> Result<Arc<TempDir>> {
@@ -764,6 +1625,29 @@ impl VmmDriver for StratoVirtDriver {
             .context("StratoVirt workspace already allocated")
     }
     fn rootfs_plan(&self) -> Result<RootfsPlan> {
+        if let Some(windows) = self.windows_config() {
+            let global = ConfigManager::global_config();
+            let image_config = crate::sandbox::OverlaybdConfig {
+                image_config_path: windows.disk.clone(),
+                read_only: false,
+                runtime_upper_mode: global.ublk.overlaybd.runtime_upper_mode,
+                layers: None,
+            };
+            let mode = match &self.launch {
+                SvLaunchMode::FreshWindows(_) => RootfsRuntimeMode::Fresh,
+                SvLaunchMode::SnapshotWindows(_) => RootfsRuntimeMode::Snapshot,
+                SvLaunchMode::PausedWindows(_) => RootfsRuntimeMode::Paused,
+                _ => unreachable!(),
+            };
+            return Ok(RootfsPlan {
+                image_config,
+                requested_virtual_size: Some(windows.rootfs_virtual_size),
+                known_source_virtual_size: (mode != RootfsRuntimeMode::Fresh)
+                    .then_some(windows.rootfs_virtual_size),
+                allow_shrink: false,
+                mode,
+            });
+        }
         let common = self.common();
         let image_config = common
             .rootfs_image_config
@@ -793,6 +1677,7 @@ impl VmmDriver for StratoVirtDriver {
                     },
                 })
             }
+            _ => unreachable!("Windows rootfs returned above"),
         }
     }
     fn extra_drive_prepare_mode(
@@ -802,6 +1687,21 @@ impl VmmDriver for StratoVirtDriver {
         is_new: bool,
     ) -> Result<ExtraDrivePrepareMode> {
         let allow_shrink = ConfigManager::global_config().ublk.overlaybd.allow_shrink;
+        if self.windows_config().is_some() {
+            ensure!(
+                _drive.is_volume(),
+                "Windows supports only NTFS persistent volumes"
+            );
+            if matches!(self.launch, SvLaunchMode::FreshWindows(_)) {
+                return Ok(ExtraDrivePrepareMode::Fresh { allow_shrink });
+            } else if is_new && !_drive.is_volume() {
+                bail!("StratoVirt restore cannot attach new drives");
+            } else if matches!(self.launch, SvLaunchMode::PausedWindows(_)) {
+                return Ok(ExtraDrivePrepareMode::Paused);
+            } else {
+                return Ok(ExtraDrivePrepareMode::Snapshot);
+            }
+        }
         if matches!(self.launch, SvLaunchMode::Fresh(_)) {
             Ok(ExtraDrivePrepareMode::Fresh { allow_shrink })
         } else if is_new && !_drive.is_volume() {
@@ -813,6 +1713,9 @@ impl VmmDriver for StratoVirtDriver {
         }
     }
     fn memory_plan(&self) -> Option<MemoryPlan> {
+        if self.windows_config().is_some() {
+            return None;
+        }
         match &self.launch {
             SvLaunchMode::Fresh(_) => None,
             SvLaunchMode::Snapshot(config) | SvLaunchMode::Paused(config) => {
@@ -837,6 +1740,7 @@ impl VmmDriver for StratoVirtDriver {
                     })
                 }
             }
+            _ => None,
         }
     }
     fn resume_memory_plan(&self) -> Option<MemoryPlan> {
@@ -856,6 +1760,13 @@ impl VmmDriver for StratoVirtDriver {
         std::mem::take(&mut self.resumed_reconstruction)
     }
     fn manifest_identity(&self) -> ManifestIdentity {
+        if self.windows_config().is_some() {
+            return ManifestIdentity {
+                backend: STRATOVIRT_BACKEND,
+                physical_extra_drive_count: 0,
+                volume_drive_slots: self.common().extra_drives.len(),
+            };
+        }
         ManifestIdentity {
             backend: STRATOVIRT_BACKEND,
             physical_extra_drive_count: self
@@ -882,10 +1793,12 @@ impl VmmDriver for StratoVirtDriver {
         )
     }
     fn suppress_custom_extension_hooks(&self) -> bool {
-        self.launch.recording()
+        self.windows_config().is_some() || self.launch.recording()
     }
     async fn prepare_start(&mut self) -> Result<()> {
-        uffd::check_support()?;
+        if self.windows_config().is_none() {
+            uffd::check_support()?;
+        }
         Ok(())
     }
     async fn acquire(&mut self) -> Result<AcquiredMachine> {
@@ -915,6 +1828,27 @@ impl VmmDriver for StratoVirtDriver {
         self.extra_drive_attachments = input.extra_drive_attachments.clone();
         self.hook_boot_args = input.hook_boot_args.clone();
         self.memory_backing_path = input.memory_backing_path.clone();
+        if self.windows_config().is_some() {
+            self.network_binding = Some(network);
+            let runtime = self.prepare_windows_runtime(&input).await?;
+            let incoming_files = self.windows_incoming.clone();
+            let incoming_dir = if let Some(files) = &incoming_files {
+                let dir = workspace.join("incoming");
+                files.stage(&dir)?;
+                Some(dir)
+            } else {
+                None
+            };
+            let vm = self
+                .spawn_windows_vm(&runtime, incoming_dir.as_deref())
+                .await?;
+            self.vm = Some(vm);
+            self.windows_runtime = Some(runtime);
+            self.windows_incoming = None;
+            self.windows_resume_cold = false;
+            debug!(sandbox_id = %self.id, "StratoVirt Windows guest activated");
+            return Ok(());
+        }
         let incoming = workspace.join("incoming");
         let mut uffd_handoff = None;
         if let SvLaunchMode::Snapshot(config) | SvLaunchMode::Paused(config) = &self.launch {
@@ -984,6 +1918,19 @@ impl VmmDriver for StratoVirtDriver {
         );
         Ok(())
     }
+    async fn capture_cold_snapshot_machine(
+        &mut self,
+        snapshot_dir: &Path,
+        _storage_root: &Path,
+    ) -> SandboxCaptureResult<MachineSnapshot<Self::SnapshotCommit>> {
+        if self.windows_config().is_none() {
+            return Err(SandboxCaptureError::recoverable(anyhow::anyhow!(
+                "cold snapshot capture is only supported for Windows StratoVirt guests"
+            )));
+        }
+        self.capture_windows_cold_snapshot(snapshot_dir).await
+    }
+
     async fn capture_snapshot_machine(
         &mut self,
         _capture: &mut Self::Capture,
@@ -992,6 +1939,9 @@ impl VmmDriver for StratoVirtDriver {
         _storage_root: &Path,
         mode: MemoryCaptureMode,
     ) -> SandboxCaptureResult<MachineSnapshot<Self::SnapshotCommit>> {
+        if self.windows_config().is_some() {
+            return self.capture_windows_memory_snapshot(snapshot_dir).await;
+        }
         let workspace = self.workspace_path.clone();
         let migration = tempfile::Builder::new()
             .prefix("migration-")
@@ -1070,6 +2020,7 @@ impl VmmDriver for StratoVirtDriver {
                 profile,
                 memory_file: saved.memory,
             }),
+            windows: None,
             commit: (),
         })
     }
@@ -1077,6 +2028,9 @@ impl VmmDriver for StratoVirtDriver {
         &mut self,
         storage_root: &Path,
     ) -> SandboxCaptureResult<Option<Self::Precapture>> {
+        if self.windows_config().is_some() {
+            return self.precapture_windows_pause(storage_root).await.map(Some);
+        }
         fs::create_dir_all(storage_root)
             .map_err(|e| SandboxCaptureError::recoverable(anyhow::Error::from(e)))?;
         let pause_dir = tempfile::Builder::new()
@@ -1114,10 +2068,10 @@ impl VmmDriver for StratoVirtDriver {
             memory::resident_pages(vm, self.memory_size(), self.memory_image.is_some())
                 .await
                 .map_err(SandboxCaptureError::recoverable)?;
-        Ok(Some(PausePrecapture {
+        Ok(Some(PausePrecapture::Linux {
             pause_path,
             saved,
-            profile,
+            profile: Box::new(profile),
             pid,
             dirty,
         }))
@@ -1132,14 +2086,22 @@ impl VmmDriver for StratoVirtDriver {
         let pre = precapture
             .context("missing StratoVirt pause migration")
             .map_err(SandboxCaptureError::from)?;
+        if matches!(pre, PausePrecapture::Windows { .. }) {
+            return self.capture_windows_paused_machine(pre).await;
+        }
         let workspace = self.workspace_path.clone();
-        let PausePrecapture {
+        let PausePrecapture::Linux {
             pause_path,
             saved,
             profile,
             pid,
             dirty,
-        } = pre;
+        } = pre
+        else {
+            return Err(SandboxCaptureError::terminal(anyhow::anyhow!(
+                "Windows pause pre-capture reached the Linux capture path"
+            )));
+        };
         let layer_dir = tempfile::Builder::new()
             .prefix("ram-")
             .tempdir_in(&workspace)
@@ -1179,7 +2141,7 @@ impl VmmDriver for StratoVirtDriver {
         self.memory_layers = image.layers.clone();
         self.memory_image = Some(memory_config_path.clone());
         self.reconstruct_incoming = Some(saved.clone());
-        self.paused_profile = Some(profile);
+        self.paused_profile = Some(*profile);
         self.memory_dir = Some(layer_dir);
         Ok(PausedMachineCapture {
             vm_state_path: saved.state,
@@ -1204,6 +2166,24 @@ impl VmmDriver for StratoVirtDriver {
         }
     }
     async fn resume_execution(&mut self) -> Result<()> {
+        if self.windows_config().is_some() {
+            if self.windows_resume_cold {
+                return self.resume_windows_process(None).await;
+            }
+            if let Some(incoming) = self.windows_incoming.clone() {
+                return self.resume_windows_process(Some(incoming)).await;
+            }
+            let vm = self.vm.as_ref().context("Windows VM is not running")?;
+            if vm.execute("query-status").await?["running"] == true {
+                return Ok(());
+            }
+            vm.execute("cont").await?;
+            ensure!(
+                vm.execute("query-status").await?["running"] == true,
+                "StratoVirt Windows failed to resume"
+            );
+            return Ok(());
+        }
         if self.reconstruct_incoming.is_some() {
             return self.reconstruct_parent().await;
         }
@@ -1215,6 +2195,13 @@ impl VmmDriver for StratoVirtDriver {
         );
         Ok(())
     }
+    fn finish_pause(&mut self) {
+        // Only a completed pause transfers the directory to the persisted state.
+        if let Some(directory) = self.windows_recovery.take() {
+            let _ = directory.keep();
+        }
+    }
+
     fn build_paused_state(
         &self,
         machine: PausedMachineCapture,
@@ -1222,6 +2209,40 @@ impl VmmDriver for StratoVirtDriver {
         policy: Option<SandboxNetworkPolicy>,
         extension: Option<CustomExtensionParams>,
     ) -> Arc<dyn PausedSandboxState> {
+        if let Some(artifacts) = self.windows_paused.clone() {
+            let config = self
+                .windows_config()
+                .expect("Windows paused capture requires Windows config")
+                .clone();
+            let mut rootfs = disks.rootfs;
+            rootfs.image_config_path = artifacts.disk_file.clone();
+            let rootfs_virtual_size = disks.rootfs_virtual_size;
+            let mut common = self.common().clone();
+            common.network_policy = policy;
+            common.custom_extension_params = None;
+            common.envd_access_token = None;
+            common.extra_drives = disks.extra_drives;
+            common.rootfs_image_config = Some(rootfs);
+            common.rootfs_virtual_size = Some(rootfs_virtual_size);
+            let paused = StratoVirtWindowsConfig {
+                common,
+                cpu_count: config.cpu_count,
+                memory_mib: config.memory_mib,
+                binary: config.binary,
+                firmware: artifacts.firmware,
+                variables: artifacts.variables,
+                disk: artifacts.disk_file,
+                disk_format: config.disk_format,
+                rootfs_virtual_size,
+                envd_version: config.envd_version,
+                control_plane_port: config.control_plane_port,
+                image_versions: config.image_versions,
+                profile: Some(artifacts.profile),
+                incoming: Some(artifacts.incoming),
+                pause_root: Some(artifacts.root),
+            };
+            return Arc::new(StratoVirtWindowsPausedState::new(paused));
+        }
         let (cpu_count, memory_mib, kernel, binary) = match &self.launch {
             SvLaunchMode::Fresh(c) => (
                 c.cpu_count,
@@ -1235,6 +2256,7 @@ impl VmmDriver for StratoVirtDriver {
                 c.kernel.clone(),
                 c.binary.clone(),
             ),
+            _ => (0, 0, PathBuf::new(), PathBuf::new()),
         };
         let mut common = self.common().clone();
         common.network_policy = policy;
@@ -1271,6 +2293,55 @@ impl VmmDriver for StratoVirtDriver {
         policy: Option<SandboxNetworkPolicy>,
         extension: Option<CustomExtensionParams>,
     ) -> Result<Self::ForkContext> {
+        if let Some(windows) = manifest.windows.as_ref() {
+            let config = self
+                .windows_config()
+                .context("missing Windows config for fork")?;
+            let profile = windows.profile.clone();
+            let disk = windows.disk.path.clone();
+            let mut common = self.common().clone();
+            common.network_policy = policy;
+            common.custom_extension_params = None;
+            common.envd_access_token = None;
+            common.rootfs_image_config = Some(crate::sandbox::OverlaybdConfig {
+                layers: None,
+                image_config_path: disk.clone(),
+                read_only: false,
+                runtime_upper_mode: overlaybd::config::UpperMode::LogStructured,
+            });
+            common.rootfs_virtual_size = Some(manifest.rootfs.virtual_size);
+            common.extra_drives = manifest.extra_drives();
+            let incoming = match profile.boot_kind {
+                WindowsBootKind::Memory => Some(BootFiles {
+                    state: windows
+                        .state
+                        .clone()
+                        .context("Windows memory fork is missing state path")?,
+                    memory: windows
+                        .memory
+                        .clone()
+                        .context("Windows memory fork is missing memory path")?,
+                }),
+                WindowsBootKind::Cold => None,
+            };
+            return Ok(SvForkContext::Windows(StratoVirtWindowsConfig {
+                common,
+                cpu_count: config.cpu_count,
+                memory_mib: config.memory_mib,
+                binary: config.binary.clone(),
+                firmware: windows.firmware.clone(),
+                variables: windows.variables.clone(),
+                disk,
+                disk_format: profile.disk.format,
+                rootfs_virtual_size: manifest.rootfs.virtual_size,
+                envd_version: profile.envd_version.clone(),
+                control_plane_port: profile.control_plane_port,
+                image_versions: profile.image_versions.clone(),
+                profile: Some(profile),
+                incoming,
+                pause_root: None,
+            }));
+        }
         let artifacts = manifest
             .stratovirt
             .as_ref()
@@ -1288,6 +2359,7 @@ impl VmmDriver for StratoVirtDriver {
                 c.kernel.clone(),
                 c.binary.clone(),
             ),
+            _ => (0, 0, PathBuf::new(), PathBuf::new()),
         };
         let mut common = self.common().clone();
         common.network_policy = policy;
@@ -1300,7 +2372,7 @@ impl VmmDriver for StratoVirtDriver {
         });
         common.rootfs_virtual_size = Some(manifest.rootfs.virtual_size);
         common.extra_drives = manifest.extra_drives();
-        Ok(StratoVirtSnapshotConfig {
+        Ok(SvForkContext::Linux(StratoVirtSnapshotConfig {
             common,
             cpu_count,
             memory_mib,
@@ -1315,7 +2387,7 @@ impl VmmDriver for StratoVirtDriver {
             memory_startup_pack: manifest.memory_startup_pack.clone(),
             pause_root: None,
             recording: false,
-        })
+        }))
     }
     fn build_fork_child(
         &self,
@@ -1323,21 +2395,43 @@ impl VmmDriver for StratoVirtDriver {
         spec: &SandboxForkSpec,
         capture: &Arc<crate::snapshot::SnapshotHandle>,
     ) -> Result<Box<dyn SandboxBackend>> {
-        let mut config = context.clone();
-        config
-            .common
-            .set_runtime_identity(spec.sandbox_id, spec.envd_access_token.clone());
+        let (mut common, launch) = match context {
+            SvForkContext::Linux(config) => {
+                let mut config = config.clone();
+                config
+                    .common
+                    .set_runtime_identity(spec.sandbox_id, spec.envd_access_token.clone());
+                let common = config.common.clone();
+                (common, SvLaunchMode::Snapshot(config))
+            }
+            SvForkContext::Windows(config) => {
+                let mut config = config.clone();
+                config
+                    .common
+                    .set_runtime_identity(spec.sandbox_id, spec.envd_access_token.clone());
+                let common = config.common.clone();
+                (common, SvLaunchMode::SnapshotWindows(config))
+            }
+        };
         // The manifest omits managed volumes. The orchestrator supplies all
         // child leases in mount order, including the shared read-only ones.
         ensure!(
             spec.extra_drives.iter().all(ExtraDrive::is_volume),
             "cannot append a drive to captured StratoVirt state"
         );
-        config
-            .common
-            .extra_drives
-            .extend_from_slice(&spec.extra_drives);
-        let driver = StratoVirtDriver::create(spec.sandbox_id, SvLaunchMode::Snapshot(config))?;
+        common.extra_drives.extend_from_slice(&spec.extra_drives);
+        let launch = match launch {
+            SvLaunchMode::Snapshot(mut config) => {
+                config.common = common;
+                SvLaunchMode::Snapshot(config)
+            }
+            SvLaunchMode::SnapshotWindows(mut config) => {
+                config.common = common;
+                SvLaunchMode::SnapshotWindows(config)
+            }
+            _ => unreachable!(),
+        };
+        let driver = StratoVirtDriver::create(spec.sandbox_id, launch)?;
         driver.validate_device_layout()?;
         let mut sandbox = Sandbox::from_driver(spec.sandbox_id, Some(&spec.storage_root), driver)?;
         sandbox.resources.source_snapshot = Some(Arc::clone(capture));
@@ -1373,6 +2467,7 @@ impl VmmDriver for StratoVirtDriver {
                 c.kernel.clone(),
                 c.binary.clone(),
             ),
+            _ => (0, 0, PathBuf::new(), PathBuf::new()),
         };
         let global = ConfigManager::global_config();
         let recording_id = SandboxId::new();
@@ -1610,6 +2705,7 @@ mod tests {
                 profile,
                 memory_file: PathBuf::from("memory"),
             }),
+            windows: None,
             vm_state_path: PathBuf::from("state"),
             memory: SnapshotImageArtifacts {
                 image_config_path: PathBuf::from("mem_image.json"),
@@ -1626,6 +2722,19 @@ mod tests {
             physical_extra_drive_count: 0,
             memory_startup_pack: None,
         }
+    }
+
+    #[test]
+    fn vmm_stratovirt_windows_firmware_allowlist() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("firmware.fd");
+        fs::write(&path, b"test firmware")?;
+        let digest = FileDigest::describe_blocking(&path)?.sha256;
+        assert!(accepts_windows_firmware(&[], &digest));
+        let allowed = [path];
+        assert!(accepts_windows_firmware(&allowed, &digest));
+        assert!(!accepts_windows_firmware(&allowed, "different"));
+        Ok(())
     }
 
     #[test]
@@ -1730,6 +2839,11 @@ mod tests {
             memory_image: Some(PathBuf::from("mem_image.json")),
             memory_dir: None,
             paused_profile: None,
+            windows_runtime: None,
+            windows_paused: None,
+            windows_incoming: None,
+            windows_recovery: None,
+            windows_resume_cold: false,
         };
         let Some(MemoryPlan::Shared {
             read_only_upper, ..

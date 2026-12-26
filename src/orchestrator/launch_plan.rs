@@ -23,6 +23,9 @@ pub(super) enum CreateLaunchSource {
     Fresh {
         build_spec: Box<FreshSandboxBuildSpec>,
     },
+    Windows {
+        spec: Box<crate::sandbox::stratovirt::WindowsSandboxBuildSpec>,
+    },
 }
 
 pub(super) struct ResumeLaunchPlan {
@@ -67,6 +70,22 @@ impl LaunchPlan {
             source: CreateLaunchSource::Fresh {
                 build_spec: Box::new(build_spec),
             },
+            launch_config,
+            metadata,
+            timeout,
+        }))
+    }
+
+    pub(super) fn for_create_windows(
+        sandbox_id: SandboxId,
+        spec: Box<crate::sandbox::stratovirt::WindowsSandboxBuildSpec>,
+        launch_config: SandboxLaunchConfig,
+        metadata: SandboxMetadata,
+        timeout: NewTimeout,
+    ) -> Self {
+        Self::Create(Box::new(CreateLaunchPlan {
+            sandbox_id,
+            source: CreateLaunchSource::Windows { spec },
             launch_config,
             metadata,
             timeout,
