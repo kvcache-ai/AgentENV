@@ -123,14 +123,15 @@ mod tests {
     use super::*;
 
     async fn issue_key(meta: &MetaClient, team: TeamId, raw: &str) -> anyhow::Result<NewApiKey> {
+        let value = raw.strip_prefix("aenv_").unwrap();
         let key = NewApiKey {
             id: Uuid::now_v7(),
             team_id: team,
             name: "test".into(),
             hash: ApiKeyHash::of(raw),
-            mask_prefix: raw[4..6].into(),
-            mask_suffix: raw[raw.len() - 4..].into(),
-            value_length: (raw.len() - 4) as u32,
+            mask_prefix: value[..2].into(),
+            mask_suffix: value[value.len() - 4..].into(),
+            value_length: value.len() as u32,
         };
         meta.create_api_key(key.clone()).await?;
         Ok(key)
@@ -143,14 +144,14 @@ mod tests {
         let team = meta
             .create_team(TeamSlug::parse("cache-team")?, "Cache".into())
             .await?;
-        let raw = format!("e2b_{}", "a".repeat(40));
+        let raw = format!("aenv_{}", "a".repeat(40));
         let key = issue_key(&meta, team.id, &raw).await?;
         let resolver = TeamKeyResolver::new(meta.clone());
         let start = Instant::now();
 
         let identity = resolver.resolve_at(&raw, start).await?.unwrap();
         assert_eq!((identity.key_id, identity.team), (key.id, team.team_ref()));
-        assert!(resolver.resolve_at("e2b_unknown", start).await?.is_none());
+        assert!(resolver.resolve_at("aenv_unknown", start).await?.is_none());
 
         // A revoked key keeps working from the cache until the positive TTL ends.
         assert!(meta.delete_api_key(team.id, key.id).await?);
@@ -164,7 +165,7 @@ mod tests {
             .is_none());
 
         // A key issued after a miss is found once the negative TTL ends.
-        let late = format!("e2b_{}", "b".repeat(40));
+        let late = format!("aenv_{}", "b".repeat(40));
         assert!(resolver.resolve_at(&late, start).await?.is_none());
         issue_key(&meta, team.id, &late).await?;
         assert!(resolver

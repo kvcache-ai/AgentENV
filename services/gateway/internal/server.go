@@ -26,6 +26,8 @@ import (
 
 const (
 	headerAPIKey               = "X-API-Key"
+	headerAdminToken           = "X-Admin-Token"
+	headerTeamID               = "X-Team-ID"
 	headerTrafficToken         = "e2b-traffic-access-token"
 	headerEnvdAccessToken      = "X-Access-Token"
 	headerSandboxID            = "x-agentenv-sandbox-id"
@@ -66,6 +68,7 @@ type Server struct {
 	queryOnlyScheduler schedulerv1.SchedulerClient
 	httpClient         *http.Client
 	apiKey             []byte
+	teamKeys           *teamKeyCache
 	proxyTransport     *http.Transport
 	requestTimeout     time.Duration
 	maxRespSize        int64
@@ -100,12 +103,14 @@ func NewServer(logger *zap.Logger, schedulerClient schedulerv1.SchedulerClient, 
 		queryOnlyScheduler = schedulerClient
 	}
 
+	proxyTransport := newProxyTransport()
 	return &Server{
+		teamKeys:            newTeamKeyCache(),
 		logger:              logger,
 		scheduler:           schedulerClient,
 		queryOnlyScheduler:  queryOnlyScheduler,
-		httpClient:          &http.Client{},
-		proxyTransport:      newProxyTransport(),
+		httpClient:          &http.Client{Transport: proxyTransport},
+		proxyTransport:      proxyTransport,
 		requestTimeout:      options.RequestTimeout,
 		maxRespSize:         options.MaxResponseSize,
 		apiKey:              []byte(options.APIKey),
@@ -119,7 +124,8 @@ func NewServer(logger *zap.Logger, schedulerClient schedulerv1.SchedulerClient, 
 }
 
 // newProxyTransport builds the transport shared by all reverse proxies
-// created by proxyRequest. The net/http defaults (MaxIdleConns: 100,
+// created by proxyRequest and by the gateway's own requests to nodes, such as
+// team-key lookups. The net/http defaults (MaxIdleConns: 100,
 // MaxIdleConnsPerHost: 2) are sized for a single application talking to a
 // handful of hosts; a gateway fans out to many nodes with high per-node
 // concurrency, so undersized idle pools cause constant connection churn and
@@ -236,8 +242,12 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if !isDataPlaneRouteSource(routeSource) {
-		if !singleHeaderMatches(r.Header, headerAPIKey, s.apiKey) {
-			w.WriteHeader(http.StatusUnauthorized)
+		if status := s.controlPlaneStatus(r); status != 0 {
+			if isTeamKeyCreation(r) {
+				s.writeJSONError(w, status, http.StatusText(status))
+				return
+			}
+			w.WriteHeader(status)
 			return
 		}
 		// A control-plane request must never trigger the node's header fallback.
@@ -971,4 +981,71 @@ func singleHeaderMatches(headers http.Header, name string, expected []byte) bool
 
 func isExplicitProxyPath(path string) bool {
 	return path == "/proxy" || strings.HasPrefix(path, "/proxy/")
+}
+
+// isAdminRoute reports operator routes that only admin credentials may call.
+// It also matches every request the gateway dispatches as a node route, so the
+// two cannot drift apart.
+func isAdminRoute(r *http.Request) bool {
+	path := r.URL.Path
+	if path == "/nodes" || strings.HasPrefix(path, "/nodes/") ||
+		path == "/admin" || strings.HasPrefix(path, "/admin/") ||
+		path == "/unstable/admin" || strings.HasPrefix(path, "/unstable/admin/") ||
+		path == "/unstable/management" || strings.HasPrefix(path, "/unstable/management/") ||
+		path == "/unstable/teams" || strings.HasPrefix(path, "/unstable/teams/") {
+		return true
+	}
+	if isNodeListRequest(r) {
+		return true
+	}
+	_, nodeDetail := isNodeDetailRequest(r)
+	return nodeDetail
+}
+
+func isTeamKeyCreation(r *http.Request) bool {
+	return r.Method == http.MethodPost && r.URL.Path == "/api-keys"
+}
+
+// controlPlaneStatus validates a control-plane credential before scheduling
+// or fanning out, and returns 0 when the request may proceed. A runtime node
+// says who a team key authenticates as. Nodes repeat the check on the request
+// itself and enforce resource ownership.
+func (s *Server) controlPlaneStatus(r *http.Request) int {
+	hasAdminToken := len(r.Header.Values(headerAdminToken)) > 0
+	if hasAdminToken && !singleHeaderMatches(r.Header, headerAdminToken, s.apiKey) {
+		return http.StatusUnauthorized
+	}
+	if hasAdminToken || singleHeaderMatches(r.Header, headerAPIKey, s.apiKey) {
+		// The deployment credential issues keys via the admin API only.
+		if isTeamKeyCreation(r) {
+			return http.StatusUnauthorized
+		}
+		return 0
+	}
+	values := r.Header.Values(headerAPIKey)
+	if len(values) != 1 || values[0] == "" {
+		return http.StatusUnauthorized
+	}
+	// The lookup uses the request context rather than handleProxy's routing
+	// deadline, so bound it here.
+	ctx := r.Context()
+	if s.requestTimeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, s.requestTimeout)
+		defer cancel()
+	}
+	key, err := s.teamKeys.resolve(values[0], func() (teamKey, error) {
+		return s.lookupTeamKey(ctx, values[0])
+	})
+	switch {
+	case err != nil:
+		s.logger.Warn("resolve team API key failed", zap.Error(err))
+		return http.StatusServiceUnavailable
+	case key.status != http.StatusOK:
+		return key.status
+	case isAdminRoute(r) && !key.admin:
+		// Keys of admin teams have the admin key's rights.
+		return http.StatusForbidden
+	}
+	return 0
 }

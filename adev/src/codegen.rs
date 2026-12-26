@@ -171,11 +171,47 @@ fn run_server(project_root: &std::path::Path) -> Result<()> {
     // Port of fix_rust_axum_duplicate_auth_trait.py
     let mod_rs = server_dir.join("src/apis/mod.rs");
     fix_duplicate_auth_trait(&mod_rs)?;
-    fix_registry_auth_discriminators(&server_dir.join("src/models.rs"))?;
+    let models = server_dir.join("src/models.rs");
+    fix_registry_auth_discriminators(&models)?;
     prepend_allow_attrs(&server_dir.join("src/lib.rs"))?;
 
-    util::cmd("cargo", &["fmt", "-p", "agentenv_http_server"])?;
+    // The first pass separates model blocks. The second stabilizes rustfmt's
+    // line wrapping in the generated FromStr implementations.
+    let fmt = ["fmt", "-p", "agentenv_http_server"];
+    util::cmd("cargo", &fmt)?;
+    group_team_models(&models)?;
+    util::cmd("cargo", &fmt)?;
     util::info("AENV server generated.");
+    Ok(())
+}
+
+/// Keep team models together so their repetitive generated impls don't obscure
+/// changes to unrelated models in line-based diffs.
+fn group_team_models(path: &std::path::Path) -> Result<()> {
+    let source = std::fs::read_to_string(path)?.replace("\r\n", "\n");
+    let declaration = regex::Regex::new(r"(?m)^pub (?:struct|enum) (\w+)")?;
+    let mut other = Vec::new();
+    let mut teams = Vec::new();
+    let mut current = &mut other;
+
+    // After rustfmt, each declaration starts a paragraph with its docs and
+    // attributes. Keep all following impls with it up to the next declaration.
+    for block in source.trim_end().split("\n\n") {
+        if let Some(captures) = declaration.captures(block) {
+            let name = &captures[1];
+            current = if name.contains("Team")
+                || name.contains("ManagementProject")
+                || name == "IdentifierMaskingDetails"
+            {
+                &mut teams
+            } else {
+                &mut other
+            };
+        }
+        current.push(block);
+    }
+    other.extend(teams);
+    std::fs::write(path, other.join("\n\n") + "\n")?;
     Ok(())
 }
 

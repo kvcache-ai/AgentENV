@@ -15,10 +15,12 @@ pub fn new<I, A, E, C>(api_impl: I) -> Router
 where
     I: AsRef<A> + AsRef<ApiImpl> + Clone + Send + Sync + 'static,
     A: apis::admin::Admin<E, Claims = C>
+        + apis::api_keys::ApiKeys<E, Claims = C>
         + apis::default::Default<E>
         + apis::images::Images<E, Claims = C>
         + apis::sandboxes::Sandboxes<E, Claims = C>
         + apis::snapshots::Snapshots<E, Claims = C>
+        + apis::teams::Teams<E, Claims = C>
         + apis::templates::Templates<E, Claims = C>
         + apis::volumes::Volumes<E, Claims = C>
         + apis::ApiKeyAuthHeader<Claims = C>
@@ -32,6 +34,7 @@ where
     agentenv_http_server::server::new::<I, A, E, C>(api_impl.clone())
         .route_layer(middleware::from_fn(optional_connect_body))
         .route_layer(middleware::from_fn(sandbox_logs_cursor))
+        .merge(super::internal_auth::router(api_impl.clone()))
         .merge(super::snapshot_placement::router(api_impl.clone()))
         .merge(super::impls::buildkit::router(api_impl.clone()))
         .merge(super::metrics::router(api_impl.clone()))

@@ -122,24 +122,66 @@ if [[ "$cli_available" == "1" ]]; then
   fi
 fi
 
+# Both SDKs use the same two ordinary teams. Keep the admin key for setup and
+# the existing from-template check, whose input may be private to the admin.
+sdk_key_paths=()
+cleanup_sdk_keys() {
+  local path
+  for path in "${sdk_key_paths[@]}"; do
+    api_delete "$path"
+    [[ "$HTTP_STATUS" == "204" ]] || warn "SDK key cleanup returned HTTP $HTTP_STATUS"
+  done
+}
+trap 'cleanup_sdk_keys; _cleanup_e2e' EXIT
+
+create_sdk_team() {
+  local slug="$1"
+  api_post /admin/teams "{\"slug\":\"$slug\",\"name\":\"$slug\"}"
+  [[ "$HTTP_STATUS" == "201" ]] || die "SDK team creation returned HTTP $HTTP_STATUS"
+  jq -er '.teamID' <<<"$HTTP_BODY"
+}
+
+create_sdk_key() {
+  local path="/admin/teams/$1/api-keys" name="$2" id key
+  api_post "$path" "{\"name\":\"$name\"}"
+  [[ "$HTTP_STATUS" == "201" ]] || die "SDK key creation returned HTTP $HTTP_STATUS"
+  id=$(jq -er '.id' <<<"$HTTP_BODY")
+  sdk_key_paths+=("$path/$id")
+  key=$(jq -er '.key | select(length > 0)' <<<"$HTTP_BODY") || die "SDK key creation returned an empty key"
+  printf -v "$name" '%s' "$key"
+}
+
+run_sdk_compat() {
+  local language="$1" limit="$2" team_a team_b prefix output
+  shift 2
+  if (( ${#sdk_key_paths[@]} == 0 )); then
+    prefix="e2b-$(date +%s)-$$"
+    team_a=$(create_sdk_team "$prefix-a")
+    team_b=$(create_sdk_team "$prefix-b")
+    create_sdk_key "$team_a" E2B_COMPAT_TEAM_A_KEY
+    create_sdk_key "$team_a" E2B_COMPAT_TEAM_A_PEER_KEY
+    create_sdk_key "$team_b" E2B_COMPAT_TEAM_B_KEY
+  fi
+
+  log "Running: e2b $language SDK compatibility"
+  if command -v timeout >/dev/null 2>&1; then
+    set -- timeout "$limit" "$@"
+  fi
+  if output=$(
+    export E2B_COMPAT_TEAM_A_KEY E2B_COMPAT_TEAM_A_PEER_KEY E2B_COMPAT_TEAM_B_KEY
+    "$@" 2>&1
+  ); then
+    _pass "e2b $language SDK template builds, sandbox lifecycle, commands, and team isolation"
+  else
+    log "e2b $language SDK output: $(tail -c 2400 <<<"$output")"
+    _fail "e2b $language SDK compatibility" "exit 0" "non-zero"
+  fi
+}
+
 # -- e2b Python SDK template + sandbox compatibility --
 if python3 -c 'import e2b' >/dev/null 2>&1; then
-  sdk_script="${SUITE_DIR}/../e2b_python_sdk_compat.py"
-  sdk_timeout="${E2B_COMPAT_PYTHON_TIMEOUT_SECONDS:-360}"
-  log "Running: e2b Python SDK compatibility (${sdk_script})"
-  if command -v timeout >/dev/null 2>&1; then
-    if sdk_output=$(timeout "${sdk_timeout}" python3 "$sdk_script" 2>&1); then
-      _pass "e2b Python SDK template build, startCmd/readyCmd, sandbox lifecycle, and commands"
-    else
-      log "e2b Python SDK output: ${sdk_output:0:1200}"
-      _fail "e2b Python SDK compatibility" "exit 0" "non-zero"
-    fi
-  elif sdk_output=$(python3 "$sdk_script" 2>&1); then
-    _pass "e2b Python SDK template build, startCmd/readyCmd, sandbox lifecycle, and commands"
-  else
-    log "e2b Python SDK output: ${sdk_output:0:1200}"
-    _fail "e2b Python SDK compatibility" "exit 0" "non-zero"
-  fi
+  run_sdk_compat Python "${E2B_COMPAT_PYTHON_TIMEOUT_SECONDS:-360}" \
+    python3 "${SUITE_DIR}/../e2b_python_sdk_compat.py"
 else
   warn "e2b Python SDK not installed; skipping Python SDK checks"
   _pass "skipped Python SDK checks (e2b package not installed)"
@@ -155,21 +197,8 @@ if [[ -f "$ts_sdk_script" ]] && command -v npm >/dev/null 2>&1; then
     warn "tsx not available after npm install; skipping TypeScript SDK checks"
     _pass "skipped TypeScript SDK checks (tsx not available)"
   else
-  sdk_timeout="${E2B_COMPAT_TS_TIMEOUT_SECONDS:-360}"
-  log "Running: e2b TypeScript SDK compatibility (${ts_sdk_script})"
-  if command -v timeout >/dev/null 2>&1; then
-    if sdk_output=$(timeout "${sdk_timeout}" "$tsx_bin" "$ts_sdk_script" 2>&1); then
-      _pass "e2b TypeScript SDK template build, volume mount persistence, sandbox lifecycle, and commands"
-    else
-      log "e2b TypeScript SDK output: ${sdk_output:0:1200}"
-      _fail "e2b TypeScript SDK compatibility" "exit 0" "non-zero"
-    fi
-  elif sdk_output=$("$tsx_bin" "$ts_sdk_script" 2>&1); then
-    _pass "e2b TypeScript SDK template build, volume mount persistence, sandbox lifecycle, and commands"
-  else
-    log "e2b TypeScript SDK output: ${sdk_output:0:1200}"
-    _fail "e2b TypeScript SDK compatibility" "exit 0" "non-zero"
-  fi
+    run_sdk_compat TypeScript "${E2B_COMPAT_TS_TIMEOUT_SECONDS:-360}" \
+      "$tsx_bin" "$ts_sdk_script"
   fi
 else
   warn "npm/npx not found; skipping TypeScript SDK checks"

@@ -6,6 +6,7 @@ CREATE TABLE teams (
     team_id          INTEGER PRIMARY KEY AUTOINCREMENT CHECK (team_id > 0),
     slug             TEXT NOT NULL UNIQUE CHECK (slug <> ''),
     name             TEXT NOT NULL CHECK (name <> ''),
+    email            TEXT NOT NULL DEFAULT '',
     is_admin         BOOLEAN NOT NULL DEFAULT FALSE CHECK (is_admin IN (FALSE, TRUE)),
     is_banned        BOOLEAN NOT NULL DEFAULT FALSE CHECK (is_banned IN (FALSE, TRUE)),
     blocked_reason   TEXT,

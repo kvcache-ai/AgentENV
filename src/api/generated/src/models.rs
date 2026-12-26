@@ -13485,3 +13485,3767 @@ impl std::convert::TryFrom<HeaderValue> for header::IntoHeaderValue<Volume> {
         }
     }
 }
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, validator::Validate)]
+#[cfg_attr(feature = "conversion", derive(frunk::LabelledGeneric))]
+pub struct AdminTeamsTeamIdApiKeysApiKeyIdDeletePathParams {
+    pub team_id: String,
+    pub api_key_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, validator::Validate)]
+#[cfg_attr(feature = "conversion", derive(frunk::LabelledGeneric))]
+pub struct AdminTeamsTeamIdApiKeysGetPathParams {
+    pub team_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, validator::Validate)]
+#[cfg_attr(feature = "conversion", derive(frunk::LabelledGeneric))]
+pub struct AdminTeamsTeamIdApiKeysPostPathParams {
+    pub team_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, validator::Validate)]
+#[cfg_attr(feature = "conversion", derive(frunk::LabelledGeneric))]
+pub struct UnstableAdminTeamsTeamIdAdminDeletePathParams {
+    pub team_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, validator::Validate)]
+#[cfg_attr(feature = "conversion", derive(frunk::LabelledGeneric))]
+pub struct UnstableAdminTeamsTeamIdAdminPutPathParams {
+    pub team_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, validator::Validate)]
+#[cfg_attr(feature = "conversion", derive(frunk::LabelledGeneric))]
+pub struct UnstableAdminTeamsTeamIdGetPathParams {
+    pub team_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, validator::Validate)]
+#[cfg_attr(feature = "conversion", derive(frunk::LabelledGeneric))]
+pub struct UnstableManagementProjectsProjectIdLimitsPutPathParams {
+    pub project_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, validator::Validate)]
+#[cfg_attr(feature = "conversion", derive(frunk::LabelledGeneric))]
+pub struct UnstableManagementProjectsProjectIdPutPathParams {
+    pub project_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, validator::Validate)]
+#[cfg_attr(feature = "conversion", derive(frunk::LabelledGeneric))]
+pub struct UnstableTeamsTeamIdLimitsGetPathParams {
+    pub team_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, validator::Validate)]
+#[cfg_attr(feature = "conversion", derive(frunk::LabelledGeneric))]
+pub struct AdminTeam {
+    /// ID of the team
+    #[serde(rename = "id")]
+    #[validate(custom(function = "check_xss_string"))]
+    pub id: String,
+
+    /// Contact email recorded on the team
+    #[serde(rename = "email")]
+    #[validate(custom(function = "check_xss_string"))]
+    pub email: String,
+
+    /// Display name of the team
+    #[serde(rename = "name")]
+    #[validate(custom(function = "check_xss_string"))]
+    pub name: String,
+
+    /// Namespace of the team's template names (`slug/alias`)
+    #[serde(rename = "slug")]
+    #[validate(custom(function = "check_xss_string"))]
+    pub slug: String,
+
+    /// Time when the team was created
+    #[serde(rename = "createdAt")]
+    pub created_at: chrono::DateTime<chrono::Utc>,
+
+    /// Whether the team is blocked
+    #[serde(rename = "isBlocked")]
+    pub is_blocked: bool,
+
+    /// Whether requests with the team's API keys are rejected
+    #[serde(rename = "isBanned")]
+    pub is_banned: bool,
+
+    /// Why the team is blocked, if a reason was recorded
+    #[serde(rename = "blockedReason")]
+    #[validate(custom(function = "check_xss_string"))]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub blocked_reason: Option<String>,
+
+    #[serde(rename = "sandboxSchedulingLabels")]
+    #[validate(custom(function = "check_xss_vec_string"))]
+    pub sandbox_scheduling_labels: Vec<String>,
+
+    #[serde(rename = "clusterId")]
+    #[validate(custom(function = "check_xss_string"))]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cluster_id: Option<String>,
+
+    #[serde(rename = "clusterName")]
+    #[validate(custom(function = "check_xss_string"))]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cluster_name: Option<String>,
+
+    /// AgentENV extension. Whether the team's API keys have the admin key's rights.
+    #[serde(rename = "isAdmin")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub is_admin: Option<bool>,
+}
+
+impl AdminTeam {
+    #[allow(clippy::new_without_default, clippy::too_many_arguments)]
+    pub fn new(
+        id: String,
+        email: String,
+        name: String,
+        slug: String,
+        created_at: chrono::DateTime<chrono::Utc>,
+        is_blocked: bool,
+        is_banned: bool,
+        sandbox_scheduling_labels: Vec<String>,
+    ) -> AdminTeam {
+        AdminTeam {
+            id,
+            email,
+            name,
+            slug,
+            created_at,
+            is_blocked,
+            is_banned,
+            blocked_reason: None,
+            sandbox_scheduling_labels,
+            cluster_id: None,
+            cluster_name: None,
+            is_admin: None,
+        }
+    }
+}
+
+/// Converts the AdminTeam value to the Query Parameters representation (style=form, explode=false)
+/// specified in https://swagger.io/docs/specification/serialization/
+/// Should be implemented in a serde serializer
+impl std::fmt::Display for AdminTeam {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let params: Vec<Option<String>> = vec![
+            Some("id".to_string()),
+            Some(self.id.to_string()),
+            Some("email".to_string()),
+            Some(self.email.to_string()),
+            Some("name".to_string()),
+            Some(self.name.to_string()),
+            Some("slug".to_string()),
+            Some(self.slug.to_string()),
+            // Skipping createdAt in query parameter serialization
+            Some("isBlocked".to_string()),
+            Some(self.is_blocked.to_string()),
+            Some("isBanned".to_string()),
+            Some(self.is_banned.to_string()),
+            self.blocked_reason.as_ref().map(|blocked_reason| {
+                ["blockedReason".to_string(), blocked_reason.to_string()].join(",")
+            }),
+            Some("sandboxSchedulingLabels".to_string()),
+            Some(
+                self.sandbox_scheduling_labels
+                    .iter()
+                    .map(|x| x.to_string())
+                    .collect::<Vec<_>>()
+                    .join(","),
+            ),
+            self.cluster_id
+                .as_ref()
+                .map(|cluster_id| ["clusterId".to_string(), cluster_id.to_string()].join(",")),
+            self.cluster_name.as_ref().map(|cluster_name| {
+                ["clusterName".to_string(), cluster_name.to_string()].join(",")
+            }),
+            self.is_admin
+                .as_ref()
+                .map(|is_admin| ["isAdmin".to_string(), is_admin.to_string()].join(",")),
+        ];
+
+        write!(
+            f,
+            "{}",
+            params.into_iter().flatten().collect::<Vec<_>>().join(",")
+        )
+    }
+}
+
+/// Converts Query Parameters representation (style=form, explode=false) to a AdminTeam value
+/// as specified in https://swagger.io/docs/specification/serialization/
+/// Should be implemented in a serde deserializer
+impl std::str::FromStr for AdminTeam {
+    type Err = String;
+
+    fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
+        /// An intermediate representation of the struct to use for parsing.
+        #[derive(Default)]
+        #[allow(dead_code)]
+        struct IntermediateRep {
+            pub id: Vec<String>,
+            pub email: Vec<String>,
+            pub name: Vec<String>,
+            pub slug: Vec<String>,
+            pub created_at: Vec<chrono::DateTime<chrono::Utc>>,
+            pub is_blocked: Vec<bool>,
+            pub is_banned: Vec<bool>,
+            pub blocked_reason: Vec<String>,
+            pub sandbox_scheduling_labels: Vec<Vec<String>>,
+            pub cluster_id: Vec<String>,
+            pub cluster_name: Vec<String>,
+            pub is_admin: Vec<bool>,
+        }
+
+        let mut intermediate_rep = IntermediateRep::default();
+
+        // Parse into intermediate representation
+        let mut string_iter = s.split(',');
+        let mut key_result = string_iter.next();
+
+        while key_result.is_some() {
+            let val = match string_iter.next() {
+                Some(x) => x,
+                None => {
+                    return std::result::Result::Err(
+                        "Missing value while parsing AdminTeam".to_string(),
+                    );
+                }
+            };
+
+            if let Some(key) = key_result {
+                #[allow(clippy::match_single_binding)]
+                match key {
+                    #[allow(clippy::redundant_clone)]
+                    "id" => intermediate_rep.id.push(
+                        <String as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
+                    ),
+                    #[allow(clippy::redundant_clone)]
+                    "email" => intermediate_rep.email.push(
+                        <String as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
+                    ),
+                    #[allow(clippy::redundant_clone)]
+                    "name" => intermediate_rep.name.push(
+                        <String as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
+                    ),
+                    #[allow(clippy::redundant_clone)]
+                    "slug" => intermediate_rep.slug.push(
+                        <String as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
+                    ),
+                    #[allow(clippy::redundant_clone)]
+                    "createdAt" => intermediate_rep.created_at.push(
+                        <chrono::DateTime<chrono::Utc> as std::str::FromStr>::from_str(val)
+                            .map_err(|x| x.to_string())?,
+                    ),
+                    #[allow(clippy::redundant_clone)]
+                    "isBlocked" => intermediate_rep.is_blocked.push(
+                        <bool as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
+                    ),
+                    #[allow(clippy::redundant_clone)]
+                    "isBanned" => intermediate_rep.is_banned.push(
+                        <bool as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
+                    ),
+                    #[allow(clippy::redundant_clone)]
+                    "blockedReason" => intermediate_rep.blocked_reason.push(
+                        <String as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
+                    ),
+                    "sandboxSchedulingLabels" => {
+                        return std::result::Result::Err(
+                            "Parsing a container in this style is not supported in AdminTeam"
+                                .to_string(),
+                        );
+                    }
+                    #[allow(clippy::redundant_clone)]
+                    "clusterId" => intermediate_rep.cluster_id.push(
+                        <String as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
+                    ),
+                    #[allow(clippy::redundant_clone)]
+                    "clusterName" => intermediate_rep.cluster_name.push(
+                        <String as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
+                    ),
+                    #[allow(clippy::redundant_clone)]
+                    "isAdmin" => intermediate_rep.is_admin.push(
+                        <bool as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
+                    ),
+                    _ => {
+                        return std::result::Result::Err(
+                            "Unexpected key while parsing AdminTeam".to_string(),
+                        );
+                    }
+                }
+            }
+
+            // Get the next key
+            key_result = string_iter.next();
+        }
+
+        // Use the intermediate representation to return the struct
+        std::result::Result::Ok(AdminTeam {
+            id: intermediate_rep
+                .id
+                .into_iter()
+                .next()
+                .ok_or_else(|| "id missing in AdminTeam".to_string())?,
+            email: intermediate_rep
+                .email
+                .into_iter()
+                .next()
+                .ok_or_else(|| "email missing in AdminTeam".to_string())?,
+            name: intermediate_rep
+                .name
+                .into_iter()
+                .next()
+                .ok_or_else(|| "name missing in AdminTeam".to_string())?,
+            slug: intermediate_rep
+                .slug
+                .into_iter()
+                .next()
+                .ok_or_else(|| "slug missing in AdminTeam".to_string())?,
+            created_at: intermediate_rep
+                .created_at
+                .into_iter()
+                .next()
+                .ok_or_else(|| "createdAt missing in AdminTeam".to_string())?,
+            is_blocked: intermediate_rep
+                .is_blocked
+                .into_iter()
+                .next()
+                .ok_or_else(|| "isBlocked missing in AdminTeam".to_string())?,
+            is_banned: intermediate_rep
+                .is_banned
+                .into_iter()
+                .next()
+                .ok_or_else(|| "isBanned missing in AdminTeam".to_string())?,
+            blocked_reason: intermediate_rep.blocked_reason.into_iter().next(),
+            sandbox_scheduling_labels: intermediate_rep
+                .sandbox_scheduling_labels
+                .into_iter()
+                .next()
+                .ok_or_else(|| "sandboxSchedulingLabels missing in AdminTeam".to_string())?,
+            cluster_id: intermediate_rep.cluster_id.into_iter().next(),
+            cluster_name: intermediate_rep.cluster_name.into_iter().next(),
+            is_admin: intermediate_rep.is_admin.into_iter().next(),
+        })
+    }
+}
+
+// Methods for converting between header::IntoHeaderValue<AdminTeam> and HeaderValue
+
+#[cfg(feature = "server")]
+impl std::convert::TryFrom<header::IntoHeaderValue<AdminTeam>> for HeaderValue {
+    type Error = String;
+
+    fn try_from(
+        hdr_value: header::IntoHeaderValue<AdminTeam>,
+    ) -> std::result::Result<Self, Self::Error> {
+        let hdr_value = hdr_value.to_string();
+        match HeaderValue::from_str(&hdr_value) {
+            std::result::Result::Ok(value) => std::result::Result::Ok(value),
+            std::result::Result::Err(e) => std::result::Result::Err(format!(
+                r#"Invalid header value for AdminTeam - value: {hdr_value} is invalid {e}"#
+            )),
+        }
+    }
+}
+
+#[cfg(feature = "server")]
+impl std::convert::TryFrom<HeaderValue> for header::IntoHeaderValue<AdminTeam> {
+    type Error = String;
+
+    fn try_from(hdr_value: HeaderValue) -> std::result::Result<Self, Self::Error> {
+        match hdr_value.to_str() {
+            std::result::Result::Ok(value) => {
+                match <AdminTeam as std::str::FromStr>::from_str(value) {
+                    std::result::Result::Ok(value) => {
+                        std::result::Result::Ok(header::IntoHeaderValue(value))
+                    }
+                    std::result::Result::Err(err) => std::result::Result::Err(format!(
+                        r#"Unable to convert header value '{value}' into AdminTeam - {err}"#
+                    )),
+                }
+            }
+            std::result::Result::Err(e) => std::result::Result::Err(format!(
+                r#"Unable to convert header: {hdr_value:?} to string: {e}"#
+            )),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, validator::Validate)]
+#[cfg_attr(feature = "conversion", derive(frunk::LabelledGeneric))]
+pub struct AdminTeamList {
+    #[serde(rename = "items")]
+    #[validate(nested)]
+    pub items: Vec<models::AdminTeamListItem>,
+
+    /// Number of teams matching the filters, ignoring limit and offset
+    #[serde(rename = "total")]
+    pub total: i64,
+}
+
+impl AdminTeamList {
+    #[allow(clippy::new_without_default, clippy::too_many_arguments)]
+    pub fn new(items: Vec<models::AdminTeamListItem>, total: i64) -> AdminTeamList {
+        AdminTeamList { items, total }
+    }
+}
+
+/// Converts the AdminTeamList value to the Query Parameters representation (style=form, explode=false)
+/// specified in https://swagger.io/docs/specification/serialization/
+/// Should be implemented in a serde serializer
+impl std::fmt::Display for AdminTeamList {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let params: Vec<Option<String>> = vec![
+            // Skipping items in query parameter serialization
+            Some("total".to_string()),
+            Some(self.total.to_string()),
+        ];
+
+        write!(
+            f,
+            "{}",
+            params.into_iter().flatten().collect::<Vec<_>>().join(",")
+        )
+    }
+}
+
+/// Converts Query Parameters representation (style=form, explode=false) to a AdminTeamList value
+/// as specified in https://swagger.io/docs/specification/serialization/
+/// Should be implemented in a serde deserializer
+impl std::str::FromStr for AdminTeamList {
+    type Err = String;
+
+    fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
+        /// An intermediate representation of the struct to use for parsing.
+        #[derive(Default)]
+        #[allow(dead_code)]
+        struct IntermediateRep {
+            pub items: Vec<Vec<models::AdminTeamListItem>>,
+            pub total: Vec<i64>,
+        }
+
+        let mut intermediate_rep = IntermediateRep::default();
+
+        // Parse into intermediate representation
+        let mut string_iter = s.split(',');
+        let mut key_result = string_iter.next();
+
+        while key_result.is_some() {
+            let val = match string_iter.next() {
+                Some(x) => x,
+                None => {
+                    return std::result::Result::Err(
+                        "Missing value while parsing AdminTeamList".to_string(),
+                    );
+                }
+            };
+
+            if let Some(key) = key_result {
+                #[allow(clippy::match_single_binding)]
+                match key {
+                    "items" => {
+                        return std::result::Result::Err(
+                            "Parsing a container in this style is not supported in AdminTeamList"
+                                .to_string(),
+                        );
+                    }
+                    #[allow(clippy::redundant_clone)]
+                    "total" => intermediate_rep.total.push(
+                        <i64 as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
+                    ),
+                    _ => {
+                        return std::result::Result::Err(
+                            "Unexpected key while parsing AdminTeamList".to_string(),
+                        );
+                    }
+                }
+            }
+
+            // Get the next key
+            key_result = string_iter.next();
+        }
+
+        // Use the intermediate representation to return the struct
+        std::result::Result::Ok(AdminTeamList {
+            items: intermediate_rep
+                .items
+                .into_iter()
+                .next()
+                .ok_or_else(|| "items missing in AdminTeamList".to_string())?,
+            total: intermediate_rep
+                .total
+                .into_iter()
+                .next()
+                .ok_or_else(|| "total missing in AdminTeamList".to_string())?,
+        })
+    }
+}
+
+// Methods for converting between header::IntoHeaderValue<AdminTeamList> and HeaderValue
+
+#[cfg(feature = "server")]
+impl std::convert::TryFrom<header::IntoHeaderValue<AdminTeamList>> for HeaderValue {
+    type Error = String;
+
+    fn try_from(
+        hdr_value: header::IntoHeaderValue<AdminTeamList>,
+    ) -> std::result::Result<Self, Self::Error> {
+        let hdr_value = hdr_value.to_string();
+        match HeaderValue::from_str(&hdr_value) {
+            std::result::Result::Ok(value) => std::result::Result::Ok(value),
+            std::result::Result::Err(e) => std::result::Result::Err(format!(
+                r#"Invalid header value for AdminTeamList - value: {hdr_value} is invalid {e}"#
+            )),
+        }
+    }
+}
+
+#[cfg(feature = "server")]
+impl std::convert::TryFrom<HeaderValue> for header::IntoHeaderValue<AdminTeamList> {
+    type Error = String;
+
+    fn try_from(hdr_value: HeaderValue) -> std::result::Result<Self, Self::Error> {
+        match hdr_value.to_str() {
+            std::result::Result::Ok(value) => {
+                match <AdminTeamList as std::str::FromStr>::from_str(value) {
+                    std::result::Result::Ok(value) => {
+                        std::result::Result::Ok(header::IntoHeaderValue(value))
+                    }
+                    std::result::Result::Err(err) => std::result::Result::Err(format!(
+                        r#"Unable to convert header value '{value}' into AdminTeamList - {err}"#
+                    )),
+                }
+            }
+            std::result::Result::Err(e) => std::result::Result::Err(format!(
+                r#"Unable to convert header: {hdr_value:?} to string: {e}"#
+            )),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, validator::Validate)]
+#[cfg_attr(feature = "conversion", derive(frunk::LabelledGeneric))]
+pub struct AdminTeamListItem {
+    /// ID of the team
+    #[serde(rename = "id")]
+    #[validate(custom(function = "check_xss_string"))]
+    pub id: String,
+
+    /// Contact email recorded on the team
+    #[serde(rename = "email")]
+    #[validate(custom(function = "check_xss_string"))]
+    pub email: String,
+
+    /// Display name of the team
+    #[serde(rename = "name")]
+    #[validate(custom(function = "check_xss_string"))]
+    pub name: String,
+
+    /// Whether requests with the team's API keys are rejected
+    #[serde(rename = "isBanned")]
+    pub is_banned: bool,
+
+    /// Whether the team is blocked
+    #[serde(rename = "isBlocked")]
+    pub is_blocked: bool,
+
+    /// Time when the team was created
+    #[serde(rename = "createdAt")]
+    pub created_at: chrono::DateTime<chrono::Utc>,
+
+    /// Number of users in the team
+    #[serde(rename = "memberCount")]
+    pub member_count: i64,
+
+    /// Running sandboxes of the team. Present only when the list is sorted by `runningSandboxes`.
+    #[serde(rename = "runningSandboxCount")]
+    #[validate(range(min = 0u64))]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub running_sandbox_count: Option<u64>,
+
+    /// AgentENV extension. Whether the team's API keys have the admin key's rights.
+    #[serde(rename = "isAdmin")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub is_admin: Option<bool>,
+}
+
+impl AdminTeamListItem {
+    #[allow(clippy::new_without_default, clippy::too_many_arguments)]
+    pub fn new(
+        id: String,
+        email: String,
+        name: String,
+        is_banned: bool,
+        is_blocked: bool,
+        created_at: chrono::DateTime<chrono::Utc>,
+        member_count: i64,
+    ) -> AdminTeamListItem {
+        AdminTeamListItem {
+            id,
+            email,
+            name,
+            is_banned,
+            is_blocked,
+            created_at,
+            member_count,
+            running_sandbox_count: None,
+            is_admin: None,
+        }
+    }
+}
+
+/// Converts the AdminTeamListItem value to the Query Parameters representation (style=form, explode=false)
+/// specified in https://swagger.io/docs/specification/serialization/
+/// Should be implemented in a serde serializer
+impl std::fmt::Display for AdminTeamListItem {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let params: Vec<Option<String>> = vec![
+            Some("id".to_string()),
+            Some(self.id.to_string()),
+            Some("email".to_string()),
+            Some(self.email.to_string()),
+            Some("name".to_string()),
+            Some(self.name.to_string()),
+            Some("isBanned".to_string()),
+            Some(self.is_banned.to_string()),
+            Some("isBlocked".to_string()),
+            Some(self.is_blocked.to_string()),
+            // Skipping createdAt in query parameter serialization
+            Some("memberCount".to_string()),
+            Some(self.member_count.to_string()),
+            self.running_sandbox_count
+                .as_ref()
+                .map(|running_sandbox_count| {
+                    [
+                        "runningSandboxCount".to_string(),
+                        running_sandbox_count.to_string(),
+                    ]
+                    .join(",")
+                }),
+            self.is_admin
+                .as_ref()
+                .map(|is_admin| ["isAdmin".to_string(), is_admin.to_string()].join(",")),
+        ];
+
+        write!(
+            f,
+            "{}",
+            params.into_iter().flatten().collect::<Vec<_>>().join(",")
+        )
+    }
+}
+
+/// Converts Query Parameters representation (style=form, explode=false) to a AdminTeamListItem value
+/// as specified in https://swagger.io/docs/specification/serialization/
+/// Should be implemented in a serde deserializer
+impl std::str::FromStr for AdminTeamListItem {
+    type Err = String;
+
+    fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
+        /// An intermediate representation of the struct to use for parsing.
+        #[derive(Default)]
+        #[allow(dead_code)]
+        struct IntermediateRep {
+            pub id: Vec<String>,
+            pub email: Vec<String>,
+            pub name: Vec<String>,
+            pub is_banned: Vec<bool>,
+            pub is_blocked: Vec<bool>,
+            pub created_at: Vec<chrono::DateTime<chrono::Utc>>,
+            pub member_count: Vec<i64>,
+            pub running_sandbox_count: Vec<u64>,
+            pub is_admin: Vec<bool>,
+        }
+
+        let mut intermediate_rep = IntermediateRep::default();
+
+        // Parse into intermediate representation
+        let mut string_iter = s.split(',');
+        let mut key_result = string_iter.next();
+
+        while key_result.is_some() {
+            let val = match string_iter.next() {
+                Some(x) => x,
+                None => {
+                    return std::result::Result::Err(
+                        "Missing value while parsing AdminTeamListItem".to_string(),
+                    );
+                }
+            };
+
+            if let Some(key) = key_result {
+                #[allow(clippy::match_single_binding)]
+                match key {
+                    #[allow(clippy::redundant_clone)]
+                    "id" => intermediate_rep.id.push(
+                        <String as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
+                    ),
+                    #[allow(clippy::redundant_clone)]
+                    "email" => intermediate_rep.email.push(
+                        <String as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
+                    ),
+                    #[allow(clippy::redundant_clone)]
+                    "name" => intermediate_rep.name.push(
+                        <String as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
+                    ),
+                    #[allow(clippy::redundant_clone)]
+                    "isBanned" => intermediate_rep.is_banned.push(
+                        <bool as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
+                    ),
+                    #[allow(clippy::redundant_clone)]
+                    "isBlocked" => intermediate_rep.is_blocked.push(
+                        <bool as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
+                    ),
+                    #[allow(clippy::redundant_clone)]
+                    "createdAt" => intermediate_rep.created_at.push(
+                        <chrono::DateTime<chrono::Utc> as std::str::FromStr>::from_str(val)
+                            .map_err(|x| x.to_string())?,
+                    ),
+                    #[allow(clippy::redundant_clone)]
+                    "memberCount" => intermediate_rep.member_count.push(
+                        <i64 as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
+                    ),
+                    #[allow(clippy::redundant_clone)]
+                    "runningSandboxCount" => intermediate_rep.running_sandbox_count.push(
+                        <u64 as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
+                    ),
+                    #[allow(clippy::redundant_clone)]
+                    "isAdmin" => intermediate_rep.is_admin.push(
+                        <bool as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
+                    ),
+                    _ => {
+                        return std::result::Result::Err(
+                            "Unexpected key while parsing AdminTeamListItem".to_string(),
+                        );
+                    }
+                }
+            }
+
+            // Get the next key
+            key_result = string_iter.next();
+        }
+
+        // Use the intermediate representation to return the struct
+        std::result::Result::Ok(AdminTeamListItem {
+            id: intermediate_rep
+                .id
+                .into_iter()
+                .next()
+                .ok_or_else(|| "id missing in AdminTeamListItem".to_string())?,
+            email: intermediate_rep
+                .email
+                .into_iter()
+                .next()
+                .ok_or_else(|| "email missing in AdminTeamListItem".to_string())?,
+            name: intermediate_rep
+                .name
+                .into_iter()
+                .next()
+                .ok_or_else(|| "name missing in AdminTeamListItem".to_string())?,
+            is_banned: intermediate_rep
+                .is_banned
+                .into_iter()
+                .next()
+                .ok_or_else(|| "isBanned missing in AdminTeamListItem".to_string())?,
+            is_blocked: intermediate_rep
+                .is_blocked
+                .into_iter()
+                .next()
+                .ok_or_else(|| "isBlocked missing in AdminTeamListItem".to_string())?,
+            created_at: intermediate_rep
+                .created_at
+                .into_iter()
+                .next()
+                .ok_or_else(|| "createdAt missing in AdminTeamListItem".to_string())?,
+            member_count: intermediate_rep
+                .member_count
+                .into_iter()
+                .next()
+                .ok_or_else(|| "memberCount missing in AdminTeamListItem".to_string())?,
+            running_sandbox_count: intermediate_rep.running_sandbox_count.into_iter().next(),
+            is_admin: intermediate_rep.is_admin.into_iter().next(),
+        })
+    }
+}
+
+// Methods for converting between header::IntoHeaderValue<AdminTeamListItem> and HeaderValue
+
+#[cfg(feature = "server")]
+impl std::convert::TryFrom<header::IntoHeaderValue<AdminTeamListItem>> for HeaderValue {
+    type Error = String;
+
+    fn try_from(
+        hdr_value: header::IntoHeaderValue<AdminTeamListItem>,
+    ) -> std::result::Result<Self, Self::Error> {
+        let hdr_value = hdr_value.to_string();
+        match HeaderValue::from_str(&hdr_value) {
+            std::result::Result::Ok(value) => std::result::Result::Ok(value),
+            std::result::Result::Err(e) => std::result::Result::Err(format!(
+                r#"Invalid header value for AdminTeamListItem - value: {hdr_value} is invalid {e}"#
+            )),
+        }
+    }
+}
+
+#[cfg(feature = "server")]
+impl std::convert::TryFrom<HeaderValue> for header::IntoHeaderValue<AdminTeamListItem> {
+    type Error = String;
+
+    fn try_from(hdr_value: HeaderValue) -> std::result::Result<Self, Self::Error> {
+        match hdr_value.to_str() {
+            std::result::Result::Ok(value) => {
+                match <AdminTeamListItem as std::str::FromStr>::from_str(value) {
+                    std::result::Result::Ok(value) => {
+                        std::result::Result::Ok(header::IntoHeaderValue(value))
+                    }
+                    std::result::Result::Err(err) => std::result::Result::Err(format!(
+                        r#"Unable to convert header value '{value}' into AdminTeamListItem - {err}"#
+                    )),
+                }
+            }
+            std::result::Result::Err(e) => std::result::Result::Err(format!(
+                r#"Unable to convert header: {hdr_value:?} to string: {e}"#
+            )),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, validator::Validate)]
+#[cfg_attr(feature = "conversion", derive(frunk::LabelledGeneric))]
+pub struct AdminTeamListRequest {
+    /// Only list these teams. An empty list matches no team; omit it to list every team.
+    #[serde(rename = "projectIds")]
+    #[validate(custom(function = "check_xss_vec_string"))]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub project_ids: Option<Vec<String>>,
+
+    /// A team ID matches that team exactly. Any other text matches a substring of the email, name, or slug, ignoring case.
+    #[serde(rename = "search")]
+    #[validate(custom(function = "check_xss_string"))]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub search: Option<String>,
+
+    /// Leave out banned teams
+    #[serde(rename = "hideBanned")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hide_banned: Option<bool>,
+
+    /// Leave out blocked teams
+    #[serde(rename = "hideBlocked")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hide_blocked: Option<bool>,
+
+    /// Only list teams created at or after this time
+    #[serde(rename = "createdAfter")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub created_after: Option<chrono::DateTime<chrono::Utc>>,
+
+    /// Only list teams created at or before this time
+    #[serde(rename = "createdBefore")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub created_before: Option<chrono::DateTime<chrono::Utc>>,
+
+    #[serde(rename = "sortBy")]
+    #[validate(nested)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sort_by: Option<models::AdminTeamListSortField>,
+
+    #[serde(rename = "sortOrder")]
+    #[validate(nested)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sort_order: Option<models::OrderDirection>,
+
+    /// Maximum number of teams to return
+    #[serde(rename = "limit")]
+    #[validate(range(min = 1u32, max = 100u32))]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub limit: Option<u32>,
+
+    /// Number of matching teams to skip
+    #[serde(rename = "offset")]
+    #[validate(range(min = 0u32))]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub offset: Option<u32>,
+}
+
+impl AdminTeamListRequest {
+    #[allow(clippy::new_without_default, clippy::too_many_arguments)]
+    pub fn new() -> AdminTeamListRequest {
+        AdminTeamListRequest {
+            project_ids: None,
+            search: None,
+            hide_banned: Some(false),
+            hide_blocked: Some(false),
+            created_after: None,
+            created_before: None,
+            sort_by: None,
+            sort_order: None,
+            limit: Some(50),
+            offset: Some(0),
+        }
+    }
+}
+
+/// Converts the AdminTeamListRequest value to the Query Parameters representation (style=form, explode=false)
+/// specified in https://swagger.io/docs/specification/serialization/
+/// Should be implemented in a serde serializer
+impl std::fmt::Display for AdminTeamListRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let params: Vec<Option<String>> = vec![
+            self.project_ids.as_ref().map(|project_ids| {
+                [
+                    "projectIds".to_string(),
+                    project_ids
+                        .iter()
+                        .map(|x| x.to_string())
+                        .collect::<Vec<_>>()
+                        .join(","),
+                ]
+                .join(",")
+            }),
+            self.search
+                .as_ref()
+                .map(|search| ["search".to_string(), search.to_string()].join(",")),
+            self.hide_banned
+                .as_ref()
+                .map(|hide_banned| ["hideBanned".to_string(), hide_banned.to_string()].join(",")),
+            self.hide_blocked.as_ref().map(|hide_blocked| {
+                ["hideBlocked".to_string(), hide_blocked.to_string()].join(",")
+            }),
+            // Skipping createdAfter in query parameter serialization
+
+            // Skipping createdBefore in query parameter serialization
+
+            // Skipping sortBy in query parameter serialization
+
+            // Skipping sortOrder in query parameter serialization
+            self.limit
+                .as_ref()
+                .map(|limit| ["limit".to_string(), limit.to_string()].join(",")),
+            self.offset
+                .as_ref()
+                .map(|offset| ["offset".to_string(), offset.to_string()].join(",")),
+        ];
+
+        write!(
+            f,
+            "{}",
+            params.into_iter().flatten().collect::<Vec<_>>().join(",")
+        )
+    }
+}
+
+/// Converts Query Parameters representation (style=form, explode=false) to a AdminTeamListRequest value
+/// as specified in https://swagger.io/docs/specification/serialization/
+/// Should be implemented in a serde deserializer
+impl std::str::FromStr for AdminTeamListRequest {
+    type Err = String;
+
+    fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
+        /// An intermediate representation of the struct to use for parsing.
+        #[derive(Default)]
+        #[allow(dead_code)]
+        struct IntermediateRep {
+            pub project_ids: Vec<Vec<String>>,
+            pub search: Vec<String>,
+            pub hide_banned: Vec<bool>,
+            pub hide_blocked: Vec<bool>,
+            pub created_after: Vec<chrono::DateTime<chrono::Utc>>,
+            pub created_before: Vec<chrono::DateTime<chrono::Utc>>,
+            pub sort_by: Vec<models::AdminTeamListSortField>,
+            pub sort_order: Vec<models::OrderDirection>,
+            pub limit: Vec<u32>,
+            pub offset: Vec<u32>,
+        }
+
+        let mut intermediate_rep = IntermediateRep::default();
+
+        // Parse into intermediate representation
+        let mut string_iter = s.split(',');
+        let mut key_result = string_iter.next();
+
+        while key_result.is_some() {
+            let val = match string_iter.next() {
+                Some(x) => x,
+                None => {
+                    return std::result::Result::Err(
+                        "Missing value while parsing AdminTeamListRequest".to_string(),
+                    );
+                }
+            };
+
+            if let Some(key) = key_result {
+                #[allow(clippy::match_single_binding)]
+                match key {
+                    "projectIds" => return std::result::Result::Err("Parsing a container in this style is not supported in AdminTeamListRequest".to_string()),
+                    #[allow(clippy::redundant_clone)]
+                    "search" => intermediate_rep.search.push(<String as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?),
+                    #[allow(clippy::redundant_clone)]
+                    "hideBanned" => intermediate_rep.hide_banned.push(<bool as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?),
+                    #[allow(clippy::redundant_clone)]
+                    "hideBlocked" => intermediate_rep.hide_blocked.push(<bool as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?),
+                    #[allow(clippy::redundant_clone)]
+                    "createdAfter" => intermediate_rep.created_after.push(<chrono::DateTime::<chrono::Utc> as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?),
+                    #[allow(clippy::redundant_clone)]
+                    "createdBefore" => intermediate_rep.created_before.push(<chrono::DateTime::<chrono::Utc> as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?),
+                    #[allow(clippy::redundant_clone)]
+                    "sortBy" => intermediate_rep.sort_by.push(<models::AdminTeamListSortField as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?),
+                    #[allow(clippy::redundant_clone)]
+                    "sortOrder" => intermediate_rep.sort_order.push(<models::OrderDirection as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?),
+                    #[allow(clippy::redundant_clone)]
+                    "limit" => intermediate_rep.limit.push(<u32 as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?),
+                    #[allow(clippy::redundant_clone)]
+                    "offset" => intermediate_rep.offset.push(<u32 as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?),
+                    _ => return std::result::Result::Err("Unexpected key while parsing AdminTeamListRequest".to_string())
+                }
+            }
+
+            // Get the next key
+            key_result = string_iter.next();
+        }
+
+        // Use the intermediate representation to return the struct
+        std::result::Result::Ok(AdminTeamListRequest {
+            project_ids: intermediate_rep.project_ids.into_iter().next(),
+            search: intermediate_rep.search.into_iter().next(),
+            hide_banned: intermediate_rep.hide_banned.into_iter().next(),
+            hide_blocked: intermediate_rep.hide_blocked.into_iter().next(),
+            created_after: intermediate_rep.created_after.into_iter().next(),
+            created_before: intermediate_rep.created_before.into_iter().next(),
+            sort_by: intermediate_rep.sort_by.into_iter().next(),
+            sort_order: intermediate_rep.sort_order.into_iter().next(),
+            limit: intermediate_rep.limit.into_iter().next(),
+            offset: intermediate_rep.offset.into_iter().next(),
+        })
+    }
+}
+
+// Methods for converting between header::IntoHeaderValue<AdminTeamListRequest> and HeaderValue
+
+#[cfg(feature = "server")]
+impl std::convert::TryFrom<header::IntoHeaderValue<AdminTeamListRequest>> for HeaderValue {
+    type Error = String;
+
+    fn try_from(
+        hdr_value: header::IntoHeaderValue<AdminTeamListRequest>,
+    ) -> std::result::Result<Self, Self::Error> {
+        let hdr_value = hdr_value.to_string();
+        match HeaderValue::from_str(&hdr_value) {
+            std::result::Result::Ok(value) => std::result::Result::Ok(value),
+            std::result::Result::Err(e) => std::result::Result::Err(format!(
+                r#"Invalid header value for AdminTeamListRequest - value: {hdr_value} is invalid {e}"#
+            )),
+        }
+    }
+}
+
+#[cfg(feature = "server")]
+impl std::convert::TryFrom<HeaderValue> for header::IntoHeaderValue<AdminTeamListRequest> {
+    type Error = String;
+
+    fn try_from(hdr_value: HeaderValue) -> std::result::Result<Self, Self::Error> {
+        match hdr_value.to_str() {
+            std::result::Result::Ok(value) => {
+                match <AdminTeamListRequest as std::str::FromStr>::from_str(value) {
+                    std::result::Result::Ok(value) => {
+                        std::result::Result::Ok(header::IntoHeaderValue(value))
+                    }
+                    std::result::Result::Err(err) => std::result::Result::Err(format!(
+                        r#"Unable to convert header value '{value}' into AdminTeamListRequest - {err}"#
+                    )),
+                }
+            }
+            std::result::Result::Err(e) => std::result::Result::Err(format!(
+                r#"Unable to convert header: {hdr_value:?} to string: {e}"#
+            )),
+        }
+    }
+}
+
+/// Column to order by, with newer teams first among equal values. Omit it to list the newest teams first.
+/// Enumeration of values.
+/// Since this enum's variants do not hold data, we can easily define them as `#[repr(C)]`
+/// which helps with FFI.
+#[allow(non_camel_case_types, clippy::large_enum_variant)]
+#[repr(C)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
+#[cfg_attr(feature = "conversion", derive(frunk_enum_derive::LabelledGenericEnum))]
+pub enum AdminTeamListSortField {
+    #[serde(rename = "name")]
+    Name,
+    #[serde(rename = "email")]
+    Email,
+    #[serde(rename = "createdAt")]
+    CreatedAt,
+    #[serde(rename = "runningSandboxes")]
+    RunningSandboxes,
+}
+
+impl validator::Validate for AdminTeamListSortField {
+    fn validate(&self) -> std::result::Result<(), validator::ValidationErrors> {
+        std::result::Result::Ok(())
+    }
+}
+
+impl std::fmt::Display for AdminTeamListSortField {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match *self {
+            AdminTeamListSortField::Name => write!(f, "name"),
+            AdminTeamListSortField::Email => write!(f, "email"),
+            AdminTeamListSortField::CreatedAt => write!(f, "createdAt"),
+            AdminTeamListSortField::RunningSandboxes => write!(f, "runningSandboxes"),
+        }
+    }
+}
+
+impl std::str::FromStr for AdminTeamListSortField {
+    type Err = String;
+
+    fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
+        match s {
+            "name" => std::result::Result::Ok(AdminTeamListSortField::Name),
+            "email" => std::result::Result::Ok(AdminTeamListSortField::Email),
+            "createdAt" => std::result::Result::Ok(AdminTeamListSortField::CreatedAt),
+            "runningSandboxes" => std::result::Result::Ok(AdminTeamListSortField::RunningSandboxes),
+            _ => std::result::Result::Err(format!(r#"Value not valid: {s}"#)),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, validator::Validate)]
+#[cfg_attr(feature = "conversion", derive(frunk::LabelledGeneric))]
+pub struct CreatedTeamApiKey {
+    /// Identifier of the API key
+    #[serde(rename = "id")]
+    pub id: uuid::Uuid,
+
+    /// Raw value of the API key. Only this response contains it.
+    #[serde(rename = "key")]
+    #[validate(custom(function = "check_xss_string"))]
+    pub key: String,
+
+    #[serde(rename = "mask")]
+    #[validate(nested)]
+    pub mask: models::IdentifierMaskingDetails,
+
+    /// Name of the API key
+    #[serde(rename = "name")]
+    #[validate(custom(function = "check_xss_string"))]
+    pub name: String,
+
+    /// Timestamp of API key creation
+    #[serde(rename = "createdAt")]
+    pub created_at: chrono::DateTime<chrono::Utc>,
+
+    #[serde(rename = "createdBy")]
+    #[validate(nested)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub created_by: Option<models::TeamUser>,
+
+    /// Last time this API key was used
+    #[serde(rename = "lastUsed")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_used: Option<chrono::DateTime<chrono::Utc>>,
+}
+
+impl CreatedTeamApiKey {
+    #[allow(clippy::new_without_default, clippy::too_many_arguments)]
+    pub fn new(
+        id: uuid::Uuid,
+        key: String,
+        mask: models::IdentifierMaskingDetails,
+        name: String,
+        created_at: chrono::DateTime<chrono::Utc>,
+    ) -> CreatedTeamApiKey {
+        CreatedTeamApiKey {
+            id,
+            key,
+            mask,
+            name,
+            created_at,
+            created_by: None,
+            last_used: None,
+        }
+    }
+}
+
+/// Converts the CreatedTeamApiKey value to the Query Parameters representation (style=form, explode=false)
+/// specified in https://swagger.io/docs/specification/serialization/
+/// Should be implemented in a serde serializer
+impl std::fmt::Display for CreatedTeamApiKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let params: Vec<Option<String>> = vec![
+            // Skipping id in query parameter serialization
+            Some("key".to_string()),
+            Some(self.key.to_string()),
+            // Skipping mask in query parameter serialization
+            Some("name".to_string()),
+            Some(self.name.to_string()),
+            // Skipping createdAt in query parameter serialization
+
+            // Skipping createdBy in query parameter serialization
+
+            // Skipping lastUsed in query parameter serialization
+        ];
+
+        write!(
+            f,
+            "{}",
+            params.into_iter().flatten().collect::<Vec<_>>().join(",")
+        )
+    }
+}
+
+/// Converts Query Parameters representation (style=form, explode=false) to a CreatedTeamApiKey value
+/// as specified in https://swagger.io/docs/specification/serialization/
+/// Should be implemented in a serde deserializer
+impl std::str::FromStr for CreatedTeamApiKey {
+    type Err = String;
+
+    fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
+        /// An intermediate representation of the struct to use for parsing.
+        #[derive(Default)]
+        #[allow(dead_code)]
+        struct IntermediateRep {
+            pub id: Vec<uuid::Uuid>,
+            pub key: Vec<String>,
+            pub mask: Vec<models::IdentifierMaskingDetails>,
+            pub name: Vec<String>,
+            pub created_at: Vec<chrono::DateTime<chrono::Utc>>,
+            pub created_by: Vec<models::TeamUser>,
+            pub last_used: Vec<chrono::DateTime<chrono::Utc>>,
+        }
+
+        let mut intermediate_rep = IntermediateRep::default();
+
+        // Parse into intermediate representation
+        let mut string_iter = s.split(',');
+        let mut key_result = string_iter.next();
+
+        while key_result.is_some() {
+            let val = match string_iter.next() {
+                Some(x) => x,
+                None => {
+                    return std::result::Result::Err(
+                        "Missing value while parsing CreatedTeamApiKey".to_string(),
+                    );
+                }
+            };
+
+            if let Some(key) = key_result {
+                #[allow(clippy::match_single_binding)]
+                match key {
+                    #[allow(clippy::redundant_clone)]
+                    "id" => intermediate_rep.id.push(
+                        <uuid::Uuid as std::str::FromStr>::from_str(val)
+                            .map_err(|x| x.to_string())?,
+                    ),
+                    #[allow(clippy::redundant_clone)]
+                    "key" => intermediate_rep.key.push(
+                        <String as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
+                    ),
+                    #[allow(clippy::redundant_clone)]
+                    "mask" => intermediate_rep.mask.push(
+                        <models::IdentifierMaskingDetails as std::str::FromStr>::from_str(val)
+                            .map_err(|x| x.to_string())?,
+                    ),
+                    #[allow(clippy::redundant_clone)]
+                    "name" => intermediate_rep.name.push(
+                        <String as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
+                    ),
+                    #[allow(clippy::redundant_clone)]
+                    "createdAt" => intermediate_rep.created_at.push(
+                        <chrono::DateTime<chrono::Utc> as std::str::FromStr>::from_str(val)
+                            .map_err(|x| x.to_string())?,
+                    ),
+                    #[allow(clippy::redundant_clone)]
+                    "createdBy" => intermediate_rep.created_by.push(
+                        <models::TeamUser as std::str::FromStr>::from_str(val)
+                            .map_err(|x| x.to_string())?,
+                    ),
+                    #[allow(clippy::redundant_clone)]
+                    "lastUsed" => intermediate_rep.last_used.push(
+                        <chrono::DateTime<chrono::Utc> as std::str::FromStr>::from_str(val)
+                            .map_err(|x| x.to_string())?,
+                    ),
+                    _ => {
+                        return std::result::Result::Err(
+                            "Unexpected key while parsing CreatedTeamApiKey".to_string(),
+                        );
+                    }
+                }
+            }
+
+            // Get the next key
+            key_result = string_iter.next();
+        }
+
+        // Use the intermediate representation to return the struct
+        std::result::Result::Ok(CreatedTeamApiKey {
+            id: intermediate_rep
+                .id
+                .into_iter()
+                .next()
+                .ok_or_else(|| "id missing in CreatedTeamApiKey".to_string())?,
+            key: intermediate_rep
+                .key
+                .into_iter()
+                .next()
+                .ok_or_else(|| "key missing in CreatedTeamApiKey".to_string())?,
+            mask: intermediate_rep
+                .mask
+                .into_iter()
+                .next()
+                .ok_or_else(|| "mask missing in CreatedTeamApiKey".to_string())?,
+            name: intermediate_rep
+                .name
+                .into_iter()
+                .next()
+                .ok_or_else(|| "name missing in CreatedTeamApiKey".to_string())?,
+            created_at: intermediate_rep
+                .created_at
+                .into_iter()
+                .next()
+                .ok_or_else(|| "createdAt missing in CreatedTeamApiKey".to_string())?,
+            created_by: intermediate_rep.created_by.into_iter().next(),
+            last_used: intermediate_rep.last_used.into_iter().next(),
+        })
+    }
+}
+
+// Methods for converting between header::IntoHeaderValue<CreatedTeamApiKey> and HeaderValue
+
+#[cfg(feature = "server")]
+impl std::convert::TryFrom<header::IntoHeaderValue<CreatedTeamApiKey>> for HeaderValue {
+    type Error = String;
+
+    fn try_from(
+        hdr_value: header::IntoHeaderValue<CreatedTeamApiKey>,
+    ) -> std::result::Result<Self, Self::Error> {
+        let hdr_value = hdr_value.to_string();
+        match HeaderValue::from_str(&hdr_value) {
+            std::result::Result::Ok(value) => std::result::Result::Ok(value),
+            std::result::Result::Err(e) => std::result::Result::Err(format!(
+                r#"Invalid header value for CreatedTeamApiKey - value: {hdr_value} is invalid {e}"#
+            )),
+        }
+    }
+}
+
+#[cfg(feature = "server")]
+impl std::convert::TryFrom<HeaderValue> for header::IntoHeaderValue<CreatedTeamApiKey> {
+    type Error = String;
+
+    fn try_from(hdr_value: HeaderValue) -> std::result::Result<Self, Self::Error> {
+        match hdr_value.to_str() {
+            std::result::Result::Ok(value) => {
+                match <CreatedTeamApiKey as std::str::FromStr>::from_str(value) {
+                    std::result::Result::Ok(value) => {
+                        std::result::Result::Ok(header::IntoHeaderValue(value))
+                    }
+                    std::result::Result::Err(err) => std::result::Result::Err(format!(
+                        r#"Unable to convert header value '{value}' into CreatedTeamApiKey - {err}"#
+                    )),
+                }
+            }
+            std::result::Result::Err(e) => std::result::Result::Err(format!(
+                r#"Unable to convert header: {hdr_value:?} to string: {e}"#
+            )),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, validator::Validate)]
+#[cfg_attr(feature = "conversion", derive(frunk::LabelledGeneric))]
+pub struct IdentifierMaskingDetails {
+    /// Prefix that identifies the token or key type
+    #[serde(rename = "prefix")]
+    #[validate(custom(function = "check_xss_string"))]
+    pub prefix: String,
+
+    /// Length of the token or key value after the prefix
+    #[serde(rename = "valueLength")]
+    pub value_length: i32,
+
+    /// Prefix used in masked version of the token or key
+    #[serde(rename = "maskedValuePrefix")]
+    #[validate(custom(function = "check_xss_string"))]
+    pub masked_value_prefix: String,
+
+    /// Suffix used in masked version of the token or key
+    #[serde(rename = "maskedValueSuffix")]
+    #[validate(custom(function = "check_xss_string"))]
+    pub masked_value_suffix: String,
+}
+
+impl IdentifierMaskingDetails {
+    #[allow(clippy::new_without_default, clippy::too_many_arguments)]
+    pub fn new(
+        prefix: String,
+        value_length: i32,
+        masked_value_prefix: String,
+        masked_value_suffix: String,
+    ) -> IdentifierMaskingDetails {
+        IdentifierMaskingDetails {
+            prefix,
+            value_length,
+            masked_value_prefix,
+            masked_value_suffix,
+        }
+    }
+}
+
+/// Converts the IdentifierMaskingDetails value to the Query Parameters representation (style=form, explode=false)
+/// specified in https://swagger.io/docs/specification/serialization/
+/// Should be implemented in a serde serializer
+impl std::fmt::Display for IdentifierMaskingDetails {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let params: Vec<Option<String>> = vec![
+            Some("prefix".to_string()),
+            Some(self.prefix.to_string()),
+            Some("valueLength".to_string()),
+            Some(self.value_length.to_string()),
+            Some("maskedValuePrefix".to_string()),
+            Some(self.masked_value_prefix.to_string()),
+            Some("maskedValueSuffix".to_string()),
+            Some(self.masked_value_suffix.to_string()),
+        ];
+
+        write!(
+            f,
+            "{}",
+            params.into_iter().flatten().collect::<Vec<_>>().join(",")
+        )
+    }
+}
+
+/// Converts Query Parameters representation (style=form, explode=false) to a IdentifierMaskingDetails value
+/// as specified in https://swagger.io/docs/specification/serialization/
+/// Should be implemented in a serde deserializer
+impl std::str::FromStr for IdentifierMaskingDetails {
+    type Err = String;
+
+    fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
+        /// An intermediate representation of the struct to use for parsing.
+        #[derive(Default)]
+        #[allow(dead_code)]
+        struct IntermediateRep {
+            pub prefix: Vec<String>,
+            pub value_length: Vec<i32>,
+            pub masked_value_prefix: Vec<String>,
+            pub masked_value_suffix: Vec<String>,
+        }
+
+        let mut intermediate_rep = IntermediateRep::default();
+
+        // Parse into intermediate representation
+        let mut string_iter = s.split(',');
+        let mut key_result = string_iter.next();
+
+        while key_result.is_some() {
+            let val = match string_iter.next() {
+                Some(x) => x,
+                None => {
+                    return std::result::Result::Err(
+                        "Missing value while parsing IdentifierMaskingDetails".to_string(),
+                    );
+                }
+            };
+
+            if let Some(key) = key_result {
+                #[allow(clippy::match_single_binding)]
+                match key {
+                    #[allow(clippy::redundant_clone)]
+                    "prefix" => intermediate_rep.prefix.push(
+                        <String as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
+                    ),
+                    #[allow(clippy::redundant_clone)]
+                    "valueLength" => intermediate_rep.value_length.push(
+                        <i32 as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
+                    ),
+                    #[allow(clippy::redundant_clone)]
+                    "maskedValuePrefix" => intermediate_rep.masked_value_prefix.push(
+                        <String as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
+                    ),
+                    #[allow(clippy::redundant_clone)]
+                    "maskedValueSuffix" => intermediate_rep.masked_value_suffix.push(
+                        <String as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
+                    ),
+                    _ => {
+                        return std::result::Result::Err(
+                            "Unexpected key while parsing IdentifierMaskingDetails".to_string(),
+                        );
+                    }
+                }
+            }
+
+            // Get the next key
+            key_result = string_iter.next();
+        }
+
+        // Use the intermediate representation to return the struct
+        std::result::Result::Ok(IdentifierMaskingDetails {
+            prefix: intermediate_rep
+                .prefix
+                .into_iter()
+                .next()
+                .ok_or_else(|| "prefix missing in IdentifierMaskingDetails".to_string())?,
+            value_length: intermediate_rep
+                .value_length
+                .into_iter()
+                .next()
+                .ok_or_else(|| "valueLength missing in IdentifierMaskingDetails".to_string())?,
+            masked_value_prefix: intermediate_rep
+                .masked_value_prefix
+                .into_iter()
+                .next()
+                .ok_or_else(|| {
+                    "maskedValuePrefix missing in IdentifierMaskingDetails".to_string()
+                })?,
+            masked_value_suffix: intermediate_rep
+                .masked_value_suffix
+                .into_iter()
+                .next()
+                .ok_or_else(|| {
+                    "maskedValueSuffix missing in IdentifierMaskingDetails".to_string()
+                })?,
+        })
+    }
+}
+
+// Methods for converting between header::IntoHeaderValue<IdentifierMaskingDetails> and HeaderValue
+
+#[cfg(feature = "server")]
+impl std::convert::TryFrom<header::IntoHeaderValue<IdentifierMaskingDetails>> for HeaderValue {
+    type Error = String;
+
+    fn try_from(
+        hdr_value: header::IntoHeaderValue<IdentifierMaskingDetails>,
+    ) -> std::result::Result<Self, Self::Error> {
+        let hdr_value = hdr_value.to_string();
+        match HeaderValue::from_str(&hdr_value) {
+            std::result::Result::Ok(value) => std::result::Result::Ok(value),
+            std::result::Result::Err(e) => std::result::Result::Err(format!(
+                r#"Invalid header value for IdentifierMaskingDetails - value: {hdr_value} is invalid {e}"#
+            )),
+        }
+    }
+}
+
+#[cfg(feature = "server")]
+impl std::convert::TryFrom<HeaderValue> for header::IntoHeaderValue<IdentifierMaskingDetails> {
+    type Error = String;
+
+    fn try_from(hdr_value: HeaderValue) -> std::result::Result<Self, Self::Error> {
+        match hdr_value.to_str() {
+            std::result::Result::Ok(value) => {
+                match <IdentifierMaskingDetails as std::str::FromStr>::from_str(value) {
+                    std::result::Result::Ok(value) => {
+                        std::result::Result::Ok(header::IntoHeaderValue(value))
+                    }
+                    std::result::Result::Err(err) => std::result::Result::Err(format!(
+                        r#"Unable to convert header value '{value}' into IdentifierMaskingDetails - {err}"#
+                    )),
+                }
+            }
+            std::result::Result::Err(e) => std::result::Result::Err(format!(
+                r#"Unable to convert header: {hdr_value:?} to string: {e}"#
+            )),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, validator::Validate)]
+#[cfg_attr(feature = "conversion", derive(frunk::LabelledGeneric))]
+pub struct ManagementProject {
+    #[serde(rename = "id")]
+    #[validate(custom(function = "check_xss_string"))]
+    pub id: String,
+
+    #[serde(rename = "cluster_id")]
+    #[validate(custom(function = "check_xss_string"))]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cluster_id: Option<String>,
+
+    #[serde(rename = "name")]
+    #[validate(custom(function = "check_xss_string"))]
+    pub name: String,
+
+    #[serde(rename = "slug")]
+    #[validate(custom(function = "check_xss_string"))]
+    pub slug: String,
+
+    #[serde(rename = "email")]
+    #[validate(custom(function = "check_xss_string"))]
+    pub email: String,
+}
+
+impl ManagementProject {
+    #[allow(clippy::new_without_default, clippy::too_many_arguments)]
+    pub fn new(id: String, name: String, slug: String, email: String) -> ManagementProject {
+        ManagementProject {
+            id,
+            cluster_id: None,
+            name,
+            slug,
+            email,
+        }
+    }
+}
+
+/// Converts the ManagementProject value to the Query Parameters representation (style=form, explode=false)
+/// specified in https://swagger.io/docs/specification/serialization/
+/// Should be implemented in a serde serializer
+impl std::fmt::Display for ManagementProject {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let params: Vec<Option<String>> = vec![
+            Some("id".to_string()),
+            Some(self.id.to_string()),
+            self.cluster_id
+                .as_ref()
+                .map(|cluster_id| ["cluster_id".to_string(), cluster_id.to_string()].join(",")),
+            Some("name".to_string()),
+            Some(self.name.to_string()),
+            Some("slug".to_string()),
+            Some(self.slug.to_string()),
+            Some("email".to_string()),
+            Some(self.email.to_string()),
+        ];
+
+        write!(
+            f,
+            "{}",
+            params.into_iter().flatten().collect::<Vec<_>>().join(",")
+        )
+    }
+}
+
+/// Converts Query Parameters representation (style=form, explode=false) to a ManagementProject value
+/// as specified in https://swagger.io/docs/specification/serialization/
+/// Should be implemented in a serde deserializer
+impl std::str::FromStr for ManagementProject {
+    type Err = String;
+
+    fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
+        /// An intermediate representation of the struct to use for parsing.
+        #[derive(Default)]
+        #[allow(dead_code)]
+        struct IntermediateRep {
+            pub id: Vec<String>,
+            pub cluster_id: Vec<String>,
+            pub name: Vec<String>,
+            pub slug: Vec<String>,
+            pub email: Vec<String>,
+        }
+
+        let mut intermediate_rep = IntermediateRep::default();
+
+        // Parse into intermediate representation
+        let mut string_iter = s.split(',');
+        let mut key_result = string_iter.next();
+
+        while key_result.is_some() {
+            let val = match string_iter.next() {
+                Some(x) => x,
+                None => {
+                    return std::result::Result::Err(
+                        "Missing value while parsing ManagementProject".to_string(),
+                    );
+                }
+            };
+
+            if let Some(key) = key_result {
+                #[allow(clippy::match_single_binding)]
+                match key {
+                    #[allow(clippy::redundant_clone)]
+                    "id" => intermediate_rep.id.push(
+                        <String as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
+                    ),
+                    #[allow(clippy::redundant_clone)]
+                    "cluster_id" => intermediate_rep.cluster_id.push(
+                        <String as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
+                    ),
+                    #[allow(clippy::redundant_clone)]
+                    "name" => intermediate_rep.name.push(
+                        <String as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
+                    ),
+                    #[allow(clippy::redundant_clone)]
+                    "slug" => intermediate_rep.slug.push(
+                        <String as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
+                    ),
+                    #[allow(clippy::redundant_clone)]
+                    "email" => intermediate_rep.email.push(
+                        <String as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
+                    ),
+                    _ => {
+                        return std::result::Result::Err(
+                            "Unexpected key while parsing ManagementProject".to_string(),
+                        );
+                    }
+                }
+            }
+
+            // Get the next key
+            key_result = string_iter.next();
+        }
+
+        // Use the intermediate representation to return the struct
+        std::result::Result::Ok(ManagementProject {
+            id: intermediate_rep
+                .id
+                .into_iter()
+                .next()
+                .ok_or_else(|| "id missing in ManagementProject".to_string())?,
+            cluster_id: intermediate_rep.cluster_id.into_iter().next(),
+            name: intermediate_rep
+                .name
+                .into_iter()
+                .next()
+                .ok_or_else(|| "name missing in ManagementProject".to_string())?,
+            slug: intermediate_rep
+                .slug
+                .into_iter()
+                .next()
+                .ok_or_else(|| "slug missing in ManagementProject".to_string())?,
+            email: intermediate_rep
+                .email
+                .into_iter()
+                .next()
+                .ok_or_else(|| "email missing in ManagementProject".to_string())?,
+        })
+    }
+}
+
+// Methods for converting between header::IntoHeaderValue<ManagementProject> and HeaderValue
+
+#[cfg(feature = "server")]
+impl std::convert::TryFrom<header::IntoHeaderValue<ManagementProject>> for HeaderValue {
+    type Error = String;
+
+    fn try_from(
+        hdr_value: header::IntoHeaderValue<ManagementProject>,
+    ) -> std::result::Result<Self, Self::Error> {
+        let hdr_value = hdr_value.to_string();
+        match HeaderValue::from_str(&hdr_value) {
+            std::result::Result::Ok(value) => std::result::Result::Ok(value),
+            std::result::Result::Err(e) => std::result::Result::Err(format!(
+                r#"Invalid header value for ManagementProject - value: {hdr_value} is invalid {e}"#
+            )),
+        }
+    }
+}
+
+#[cfg(feature = "server")]
+impl std::convert::TryFrom<HeaderValue> for header::IntoHeaderValue<ManagementProject> {
+    type Error = String;
+
+    fn try_from(hdr_value: HeaderValue) -> std::result::Result<Self, Self::Error> {
+        match hdr_value.to_str() {
+            std::result::Result::Ok(value) => {
+                match <ManagementProject as std::str::FromStr>::from_str(value) {
+                    std::result::Result::Ok(value) => {
+                        std::result::Result::Ok(header::IntoHeaderValue(value))
+                    }
+                    std::result::Result::Err(err) => std::result::Result::Err(format!(
+                        r#"Unable to convert header value '{value}' into ManagementProject - {err}"#
+                    )),
+                }
+            }
+            std::result::Result::Err(e) => std::result::Result::Err(format!(
+                r#"Unable to convert header: {hdr_value:?} to string: {e}"#
+            )),
+        }
+    }
+}
+
+/// Effective limits for a project. Setting `max_vcpu`, `max_ram_mb`, or `max_sandbox_length_hours` to `0` disables that limit (unlimited).
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, validator::Validate)]
+#[cfg_attr(feature = "conversion", derive(frunk::LabelledGeneric))]
+pub struct ManagementProjectLimits {
+    #[serde(rename = "revision")]
+    pub revision: i64,
+
+    #[serde(rename = "concurrent_sandboxes")]
+    pub concurrent_sandboxes: i32,
+
+    #[serde(rename = "max_sandbox_length_hours")]
+    pub max_sandbox_length_hours: i32,
+
+    #[serde(rename = "max_vcpu")]
+    pub max_vcpu: i32,
+
+    #[serde(rename = "max_ram_mb")]
+    pub max_ram_mb: i64,
+
+    #[serde(rename = "disk_mb")]
+    pub disk_mb: i64,
+
+    #[serde(rename = "concurrent_template_builds")]
+    pub concurrent_template_builds: i32,
+
+    #[serde(rename = "events_ttl_days")]
+    pub events_ttl_days: i32,
+
+    #[serde(rename = "default_free_disk_size_mb")]
+    pub default_free_disk_size_mb: i64,
+
+    #[serde(rename = "max_free_disk_size_mb")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_free_disk_size_mb: Option<i64>,
+
+    #[serde(rename = "max_disk_size_mb")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_disk_size_mb: Option<i64>,
+
+    #[serde(rename = "api_team_rps_list")]
+    pub api_team_rps_list: i64,
+
+    #[serde(rename = "api_team_rps_delete")]
+    pub api_team_rps_delete: i64,
+
+    #[serde(rename = "max_secrets")]
+    pub max_secrets: i32,
+
+    #[serde(rename = "decided_at")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub decided_at: Option<chrono::DateTime<chrono::Utc>>,
+}
+
+impl ManagementProjectLimits {
+    #[allow(clippy::new_without_default, clippy::too_many_arguments)]
+    pub fn new(
+        revision: i64,
+        concurrent_sandboxes: i32,
+        max_sandbox_length_hours: i32,
+        max_vcpu: i32,
+        max_ram_mb: i64,
+        disk_mb: i64,
+        concurrent_template_builds: i32,
+        events_ttl_days: i32,
+        default_free_disk_size_mb: i64,
+        api_team_rps_list: i64,
+        api_team_rps_delete: i64,
+        max_secrets: i32,
+    ) -> ManagementProjectLimits {
+        ManagementProjectLimits {
+            revision,
+            concurrent_sandboxes,
+            max_sandbox_length_hours,
+            max_vcpu,
+            max_ram_mb,
+            disk_mb,
+            concurrent_template_builds,
+            events_ttl_days,
+            default_free_disk_size_mb,
+            max_free_disk_size_mb: None,
+            max_disk_size_mb: None,
+            api_team_rps_list,
+            api_team_rps_delete,
+            max_secrets,
+            decided_at: None,
+        }
+    }
+}
+
+/// Converts the ManagementProjectLimits value to the Query Parameters representation (style=form, explode=false)
+/// specified in https://swagger.io/docs/specification/serialization/
+/// Should be implemented in a serde serializer
+impl std::fmt::Display for ManagementProjectLimits {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let params: Vec<Option<String>> = vec![
+            Some("revision".to_string()),
+            Some(self.revision.to_string()),
+            Some("concurrent_sandboxes".to_string()),
+            Some(self.concurrent_sandboxes.to_string()),
+            Some("max_sandbox_length_hours".to_string()),
+            Some(self.max_sandbox_length_hours.to_string()),
+            Some("max_vcpu".to_string()),
+            Some(self.max_vcpu.to_string()),
+            Some("max_ram_mb".to_string()),
+            Some(self.max_ram_mb.to_string()),
+            Some("disk_mb".to_string()),
+            Some(self.disk_mb.to_string()),
+            Some("concurrent_template_builds".to_string()),
+            Some(self.concurrent_template_builds.to_string()),
+            Some("events_ttl_days".to_string()),
+            Some(self.events_ttl_days.to_string()),
+            Some("default_free_disk_size_mb".to_string()),
+            Some(self.default_free_disk_size_mb.to_string()),
+            self.max_free_disk_size_mb
+                .as_ref()
+                .map(|max_free_disk_size_mb| {
+                    [
+                        "max_free_disk_size_mb".to_string(),
+                        max_free_disk_size_mb.to_string(),
+                    ]
+                    .join(",")
+                }),
+            self.max_disk_size_mb.as_ref().map(|max_disk_size_mb| {
+                ["max_disk_size_mb".to_string(), max_disk_size_mb.to_string()].join(",")
+            }),
+            Some("api_team_rps_list".to_string()),
+            Some(self.api_team_rps_list.to_string()),
+            Some("api_team_rps_delete".to_string()),
+            Some(self.api_team_rps_delete.to_string()),
+            Some("max_secrets".to_string()),
+            Some(self.max_secrets.to_string()),
+            // Skipping decided_at in query parameter serialization
+        ];
+
+        write!(
+            f,
+            "{}",
+            params.into_iter().flatten().collect::<Vec<_>>().join(",")
+        )
+    }
+}
+
+/// Converts Query Parameters representation (style=form, explode=false) to a ManagementProjectLimits value
+/// as specified in https://swagger.io/docs/specification/serialization/
+/// Should be implemented in a serde deserializer
+impl std::str::FromStr for ManagementProjectLimits {
+    type Err = String;
+
+    fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
+        /// An intermediate representation of the struct to use for parsing.
+        #[derive(Default)]
+        #[allow(dead_code)]
+        struct IntermediateRep {
+            pub revision: Vec<i64>,
+            pub concurrent_sandboxes: Vec<i32>,
+            pub max_sandbox_length_hours: Vec<i32>,
+            pub max_vcpu: Vec<i32>,
+            pub max_ram_mb: Vec<i64>,
+            pub disk_mb: Vec<i64>,
+            pub concurrent_template_builds: Vec<i32>,
+            pub events_ttl_days: Vec<i32>,
+            pub default_free_disk_size_mb: Vec<i64>,
+            pub max_free_disk_size_mb: Vec<i64>,
+            pub max_disk_size_mb: Vec<i64>,
+            pub api_team_rps_list: Vec<i64>,
+            pub api_team_rps_delete: Vec<i64>,
+            pub max_secrets: Vec<i32>,
+            pub decided_at: Vec<chrono::DateTime<chrono::Utc>>,
+        }
+
+        let mut intermediate_rep = IntermediateRep::default();
+
+        // Parse into intermediate representation
+        let mut string_iter = s.split(',');
+        let mut key_result = string_iter.next();
+
+        while key_result.is_some() {
+            let val = match string_iter.next() {
+                Some(x) => x,
+                None => {
+                    return std::result::Result::Err(
+                        "Missing value while parsing ManagementProjectLimits".to_string(),
+                    );
+                }
+            };
+
+            if let Some(key) = key_result {
+                #[allow(clippy::match_single_binding)]
+                match key {
+                    #[allow(clippy::redundant_clone)]
+                    "revision" => intermediate_rep.revision.push(
+                        <i64 as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
+                    ),
+                    #[allow(clippy::redundant_clone)]
+                    "concurrent_sandboxes" => intermediate_rep.concurrent_sandboxes.push(
+                        <i32 as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
+                    ),
+                    #[allow(clippy::redundant_clone)]
+                    "max_sandbox_length_hours" => intermediate_rep.max_sandbox_length_hours.push(
+                        <i32 as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
+                    ),
+                    #[allow(clippy::redundant_clone)]
+                    "max_vcpu" => intermediate_rep.max_vcpu.push(
+                        <i32 as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
+                    ),
+                    #[allow(clippy::redundant_clone)]
+                    "max_ram_mb" => intermediate_rep.max_ram_mb.push(
+                        <i64 as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
+                    ),
+                    #[allow(clippy::redundant_clone)]
+                    "disk_mb" => intermediate_rep.disk_mb.push(
+                        <i64 as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
+                    ),
+                    #[allow(clippy::redundant_clone)]
+                    "concurrent_template_builds" => {
+                        intermediate_rep.concurrent_template_builds.push(
+                            <i32 as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
+                        )
+                    }
+                    #[allow(clippy::redundant_clone)]
+                    "events_ttl_days" => intermediate_rep.events_ttl_days.push(
+                        <i32 as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
+                    ),
+                    #[allow(clippy::redundant_clone)]
+                    "default_free_disk_size_mb" => intermediate_rep.default_free_disk_size_mb.push(
+                        <i64 as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
+                    ),
+                    #[allow(clippy::redundant_clone)]
+                    "max_free_disk_size_mb" => intermediate_rep.max_free_disk_size_mb.push(
+                        <i64 as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
+                    ),
+                    #[allow(clippy::redundant_clone)]
+                    "max_disk_size_mb" => intermediate_rep.max_disk_size_mb.push(
+                        <i64 as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
+                    ),
+                    #[allow(clippy::redundant_clone)]
+                    "api_team_rps_list" => intermediate_rep.api_team_rps_list.push(
+                        <i64 as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
+                    ),
+                    #[allow(clippy::redundant_clone)]
+                    "api_team_rps_delete" => intermediate_rep.api_team_rps_delete.push(
+                        <i64 as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
+                    ),
+                    #[allow(clippy::redundant_clone)]
+                    "max_secrets" => intermediate_rep.max_secrets.push(
+                        <i32 as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
+                    ),
+                    #[allow(clippy::redundant_clone)]
+                    "decided_at" => intermediate_rep.decided_at.push(
+                        <chrono::DateTime<chrono::Utc> as std::str::FromStr>::from_str(val)
+                            .map_err(|x| x.to_string())?,
+                    ),
+                    _ => {
+                        return std::result::Result::Err(
+                            "Unexpected key while parsing ManagementProjectLimits".to_string(),
+                        );
+                    }
+                }
+            }
+
+            // Get the next key
+            key_result = string_iter.next();
+        }
+
+        // Use the intermediate representation to return the struct
+        std::result::Result::Ok(ManagementProjectLimits {
+            revision: intermediate_rep
+                .revision
+                .into_iter()
+                .next()
+                .ok_or_else(|| "revision missing in ManagementProjectLimits".to_string())?,
+            concurrent_sandboxes: intermediate_rep
+                .concurrent_sandboxes
+                .into_iter()
+                .next()
+                .ok_or_else(|| {
+                    "concurrent_sandboxes missing in ManagementProjectLimits".to_string()
+                })?,
+            max_sandbox_length_hours: intermediate_rep
+                .max_sandbox_length_hours
+                .into_iter()
+                .next()
+                .ok_or_else(|| {
+                    "max_sandbox_length_hours missing in ManagementProjectLimits".to_string()
+                })?,
+            max_vcpu: intermediate_rep
+                .max_vcpu
+                .into_iter()
+                .next()
+                .ok_or_else(|| "max_vcpu missing in ManagementProjectLimits".to_string())?,
+            max_ram_mb: intermediate_rep
+                .max_ram_mb
+                .into_iter()
+                .next()
+                .ok_or_else(|| "max_ram_mb missing in ManagementProjectLimits".to_string())?,
+            disk_mb: intermediate_rep
+                .disk_mb
+                .into_iter()
+                .next()
+                .ok_or_else(|| "disk_mb missing in ManagementProjectLimits".to_string())?,
+            concurrent_template_builds: intermediate_rep
+                .concurrent_template_builds
+                .into_iter()
+                .next()
+                .ok_or_else(|| {
+                    "concurrent_template_builds missing in ManagementProjectLimits".to_string()
+                })?,
+            events_ttl_days: intermediate_rep
+                .events_ttl_days
+                .into_iter()
+                .next()
+                .ok_or_else(|| "events_ttl_days missing in ManagementProjectLimits".to_string())?,
+            default_free_disk_size_mb: intermediate_rep
+                .default_free_disk_size_mb
+                .into_iter()
+                .next()
+                .ok_or_else(|| {
+                    "default_free_disk_size_mb missing in ManagementProjectLimits".to_string()
+                })?,
+            max_free_disk_size_mb: intermediate_rep.max_free_disk_size_mb.into_iter().next(),
+            max_disk_size_mb: intermediate_rep.max_disk_size_mb.into_iter().next(),
+            api_team_rps_list: intermediate_rep
+                .api_team_rps_list
+                .into_iter()
+                .next()
+                .ok_or_else(|| {
+                    "api_team_rps_list missing in ManagementProjectLimits".to_string()
+                })?,
+            api_team_rps_delete: intermediate_rep
+                .api_team_rps_delete
+                .into_iter()
+                .next()
+                .ok_or_else(|| {
+                    "api_team_rps_delete missing in ManagementProjectLimits".to_string()
+                })?,
+            max_secrets: intermediate_rep
+                .max_secrets
+                .into_iter()
+                .next()
+                .ok_or_else(|| "max_secrets missing in ManagementProjectLimits".to_string())?,
+            decided_at: intermediate_rep.decided_at.into_iter().next(),
+        })
+    }
+}
+
+// Methods for converting between header::IntoHeaderValue<ManagementProjectLimits> and HeaderValue
+
+#[cfg(feature = "server")]
+impl std::convert::TryFrom<header::IntoHeaderValue<ManagementProjectLimits>> for HeaderValue {
+    type Error = String;
+
+    fn try_from(
+        hdr_value: header::IntoHeaderValue<ManagementProjectLimits>,
+    ) -> std::result::Result<Self, Self::Error> {
+        let hdr_value = hdr_value.to_string();
+        match HeaderValue::from_str(&hdr_value) {
+            std::result::Result::Ok(value) => std::result::Result::Ok(value),
+            std::result::Result::Err(e) => std::result::Result::Err(format!(
+                r#"Invalid header value for ManagementProjectLimits - value: {hdr_value} is invalid {e}"#
+            )),
+        }
+    }
+}
+
+#[cfg(feature = "server")]
+impl std::convert::TryFrom<HeaderValue> for header::IntoHeaderValue<ManagementProjectLimits> {
+    type Error = String;
+
+    fn try_from(hdr_value: HeaderValue) -> std::result::Result<Self, Self::Error> {
+        match hdr_value.to_str() {
+            std::result::Result::Ok(value) => {
+                match <ManagementProjectLimits as std::str::FromStr>::from_str(value) {
+                    std::result::Result::Ok(value) => {
+                        std::result::Result::Ok(header::IntoHeaderValue(value))
+                    }
+                    std::result::Result::Err(err) => std::result::Result::Err(format!(
+                        r#"Unable to convert header value '{value}' into ManagementProjectLimits - {err}"#
+                    )),
+                }
+            }
+            std::result::Result::Err(e) => std::result::Result::Err(format!(
+                r#"Unable to convert header: {hdr_value:?} to string: {e}"#
+            )),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, validator::Validate)]
+#[cfg_attr(feature = "conversion", derive(frunk::LabelledGeneric))]
+pub struct ManagementProjectUpsertRequest {
+    #[serde(rename = "cluster_id")]
+    #[validate(custom(function = "check_xss_string"))]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cluster_id: Option<String>,
+
+    #[serde(rename = "name")]
+    #[validate(length(min = 1, max = 255), custom(function = "check_xss_string"))]
+    pub name: String,
+
+    #[serde(rename = "slug")]
+    #[validate(length(min = 1, max = 63), custom(function = "check_xss_string"))]
+    pub slug: String,
+
+    /// Contact address recorded on the project.
+    #[serde(rename = "email")]
+    #[validate(length(max = 255), custom(function = "check_xss_string"))]
+    pub email: String,
+}
+
+impl ManagementProjectUpsertRequest {
+    #[allow(clippy::new_without_default, clippy::too_many_arguments)]
+    pub fn new(name: String, slug: String, email: String) -> ManagementProjectUpsertRequest {
+        ManagementProjectUpsertRequest {
+            cluster_id: None,
+            name,
+            slug,
+            email,
+        }
+    }
+}
+
+/// Converts the ManagementProjectUpsertRequest value to the Query Parameters representation (style=form, explode=false)
+/// specified in https://swagger.io/docs/specification/serialization/
+/// Should be implemented in a serde serializer
+impl std::fmt::Display for ManagementProjectUpsertRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let params: Vec<Option<String>> = vec![
+            self.cluster_id
+                .as_ref()
+                .map(|cluster_id| ["cluster_id".to_string(), cluster_id.to_string()].join(",")),
+            Some("name".to_string()),
+            Some(self.name.to_string()),
+            Some("slug".to_string()),
+            Some(self.slug.to_string()),
+            Some("email".to_string()),
+            Some(self.email.to_string()),
+        ];
+
+        write!(
+            f,
+            "{}",
+            params.into_iter().flatten().collect::<Vec<_>>().join(",")
+        )
+    }
+}
+
+/// Converts Query Parameters representation (style=form, explode=false) to a ManagementProjectUpsertRequest value
+/// as specified in https://swagger.io/docs/specification/serialization/
+/// Should be implemented in a serde deserializer
+impl std::str::FromStr for ManagementProjectUpsertRequest {
+    type Err = String;
+
+    fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
+        /// An intermediate representation of the struct to use for parsing.
+        #[derive(Default)]
+        #[allow(dead_code)]
+        struct IntermediateRep {
+            pub cluster_id: Vec<String>,
+            pub name: Vec<String>,
+            pub slug: Vec<String>,
+            pub email: Vec<String>,
+        }
+
+        let mut intermediate_rep = IntermediateRep::default();
+
+        // Parse into intermediate representation
+        let mut string_iter = s.split(',');
+        let mut key_result = string_iter.next();
+
+        while key_result.is_some() {
+            let val = match string_iter.next() {
+                Some(x) => x,
+                None => {
+                    return std::result::Result::Err(
+                        "Missing value while parsing ManagementProjectUpsertRequest".to_string(),
+                    );
+                }
+            };
+
+            if let Some(key) = key_result {
+                #[allow(clippy::match_single_binding)]
+                match key {
+                    #[allow(clippy::redundant_clone)]
+                    "cluster_id" => intermediate_rep.cluster_id.push(
+                        <String as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
+                    ),
+                    #[allow(clippy::redundant_clone)]
+                    "name" => intermediate_rep.name.push(
+                        <String as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
+                    ),
+                    #[allow(clippy::redundant_clone)]
+                    "slug" => intermediate_rep.slug.push(
+                        <String as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
+                    ),
+                    #[allow(clippy::redundant_clone)]
+                    "email" => intermediate_rep.email.push(
+                        <String as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
+                    ),
+                    _ => {
+                        return std::result::Result::Err(
+                            "Unexpected key while parsing ManagementProjectUpsertRequest"
+                                .to_string(),
+                        );
+                    }
+                }
+            }
+
+            // Get the next key
+            key_result = string_iter.next();
+        }
+
+        // Use the intermediate representation to return the struct
+        std::result::Result::Ok(ManagementProjectUpsertRequest {
+            cluster_id: intermediate_rep.cluster_id.into_iter().next(),
+            name: intermediate_rep
+                .name
+                .into_iter()
+                .next()
+                .ok_or_else(|| "name missing in ManagementProjectUpsertRequest".to_string())?,
+            slug: intermediate_rep
+                .slug
+                .into_iter()
+                .next()
+                .ok_or_else(|| "slug missing in ManagementProjectUpsertRequest".to_string())?,
+            email: intermediate_rep
+                .email
+                .into_iter()
+                .next()
+                .ok_or_else(|| "email missing in ManagementProjectUpsertRequest".to_string())?,
+        })
+    }
+}
+
+// Methods for converting between header::IntoHeaderValue<ManagementProjectUpsertRequest> and HeaderValue
+
+#[cfg(feature = "server")]
+impl std::convert::TryFrom<header::IntoHeaderValue<ManagementProjectUpsertRequest>>
+    for HeaderValue
+{
+    type Error = String;
+
+    fn try_from(
+        hdr_value: header::IntoHeaderValue<ManagementProjectUpsertRequest>,
+    ) -> std::result::Result<Self, Self::Error> {
+        let hdr_value = hdr_value.to_string();
+        match HeaderValue::from_str(&hdr_value) {
+            std::result::Result::Ok(value) => std::result::Result::Ok(value),
+            std::result::Result::Err(e) => std::result::Result::Err(format!(
+                r#"Invalid header value for ManagementProjectUpsertRequest - value: {hdr_value} is invalid {e}"#
+            )),
+        }
+    }
+}
+
+#[cfg(feature = "server")]
+impl std::convert::TryFrom<HeaderValue>
+    for header::IntoHeaderValue<ManagementProjectUpsertRequest>
+{
+    type Error = String;
+
+    fn try_from(hdr_value: HeaderValue) -> std::result::Result<Self, Self::Error> {
+        match hdr_value.to_str() {
+            std::result::Result::Ok(value) => {
+                match <ManagementProjectUpsertRequest as std::str::FromStr>::from_str(value) {
+                    std::result::Result::Ok(value) => {
+                        std::result::Result::Ok(header::IntoHeaderValue(value))
+                    }
+                    std::result::Result::Err(err) => std::result::Result::Err(format!(
+                        r#"Unable to convert header value '{value}' into ManagementProjectUpsertRequest - {err}"#
+                    )),
+                }
+            }
+            std::result::Result::Err(e) => std::result::Result::Err(format!(
+                r#"Unable to convert header: {hdr_value:?} to string: {e}"#
+            )),
+        }
+    }
+}
+
+/// AgentENV extension. Creates a team with a server-assigned auto-incremented ID.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, validator::Validate)]
+#[cfg_attr(feature = "conversion", derive(frunk::LabelledGeneric))]
+pub struct NewTeam {
+    /// Immutable namespace of the team's template names (`slug/alias`): 1-63 lowercase letters, digits, or inner hyphens.
+    #[serde(rename = "slug")]
+    #[validate(length(min = 1, max = 63), custom(function = "check_xss_string"))]
+    pub slug: String,
+
+    /// Display name of the team
+    #[serde(rename = "name")]
+    #[validate(length(min = 1, max = 255), custom(function = "check_xss_string"))]
+    pub name: String,
+
+    /// Contact email recorded on the team
+    #[serde(rename = "email")]
+    #[validate(length(max = 255), custom(function = "check_xss_string"))]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub email: Option<String>,
+}
+
+impl NewTeam {
+    #[allow(clippy::new_without_default, clippy::too_many_arguments)]
+    pub fn new(slug: String, name: String) -> NewTeam {
+        NewTeam {
+            slug,
+            name,
+            email: None,
+        }
+    }
+}
+
+/// Converts the NewTeam value to the Query Parameters representation (style=form, explode=false)
+/// specified in https://swagger.io/docs/specification/serialization/
+/// Should be implemented in a serde serializer
+impl std::fmt::Display for NewTeam {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let params: Vec<Option<String>> = vec![
+            Some("slug".to_string()),
+            Some(self.slug.to_string()),
+            Some("name".to_string()),
+            Some(self.name.to_string()),
+            self.email
+                .as_ref()
+                .map(|email| ["email".to_string(), email.to_string()].join(",")),
+        ];
+
+        write!(
+            f,
+            "{}",
+            params.into_iter().flatten().collect::<Vec<_>>().join(",")
+        )
+    }
+}
+
+/// Converts Query Parameters representation (style=form, explode=false) to a NewTeam value
+/// as specified in https://swagger.io/docs/specification/serialization/
+/// Should be implemented in a serde deserializer
+impl std::str::FromStr for NewTeam {
+    type Err = String;
+
+    fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
+        /// An intermediate representation of the struct to use for parsing.
+        #[derive(Default)]
+        #[allow(dead_code)]
+        struct IntermediateRep {
+            pub slug: Vec<String>,
+            pub name: Vec<String>,
+            pub email: Vec<String>,
+        }
+
+        let mut intermediate_rep = IntermediateRep::default();
+
+        // Parse into intermediate representation
+        let mut string_iter = s.split(',');
+        let mut key_result = string_iter.next();
+
+        while key_result.is_some() {
+            let val = match string_iter.next() {
+                Some(x) => x,
+                None => {
+                    return std::result::Result::Err(
+                        "Missing value while parsing NewTeam".to_string(),
+                    );
+                }
+            };
+
+            if let Some(key) = key_result {
+                #[allow(clippy::match_single_binding)]
+                match key {
+                    #[allow(clippy::redundant_clone)]
+                    "slug" => intermediate_rep.slug.push(
+                        <String as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
+                    ),
+                    #[allow(clippy::redundant_clone)]
+                    "name" => intermediate_rep.name.push(
+                        <String as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
+                    ),
+                    #[allow(clippy::redundant_clone)]
+                    "email" => intermediate_rep.email.push(
+                        <String as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
+                    ),
+                    _ => {
+                        return std::result::Result::Err(
+                            "Unexpected key while parsing NewTeam".to_string(),
+                        );
+                    }
+                }
+            }
+
+            // Get the next key
+            key_result = string_iter.next();
+        }
+
+        // Use the intermediate representation to return the struct
+        std::result::Result::Ok(NewTeam {
+            slug: intermediate_rep
+                .slug
+                .into_iter()
+                .next()
+                .ok_or_else(|| "slug missing in NewTeam".to_string())?,
+            name: intermediate_rep
+                .name
+                .into_iter()
+                .next()
+                .ok_or_else(|| "name missing in NewTeam".to_string())?,
+            email: intermediate_rep.email.into_iter().next(),
+        })
+    }
+}
+
+// Methods for converting between header::IntoHeaderValue<NewTeam> and HeaderValue
+
+#[cfg(feature = "server")]
+impl std::convert::TryFrom<header::IntoHeaderValue<NewTeam>> for HeaderValue {
+    type Error = String;
+
+    fn try_from(
+        hdr_value: header::IntoHeaderValue<NewTeam>,
+    ) -> std::result::Result<Self, Self::Error> {
+        let hdr_value = hdr_value.to_string();
+        match HeaderValue::from_str(&hdr_value) {
+            std::result::Result::Ok(value) => std::result::Result::Ok(value),
+            std::result::Result::Err(e) => std::result::Result::Err(format!(
+                r#"Invalid header value for NewTeam - value: {hdr_value} is invalid {e}"#
+            )),
+        }
+    }
+}
+
+#[cfg(feature = "server")]
+impl std::convert::TryFrom<HeaderValue> for header::IntoHeaderValue<NewTeam> {
+    type Error = String;
+
+    fn try_from(hdr_value: HeaderValue) -> std::result::Result<Self, Self::Error> {
+        match hdr_value.to_str() {
+            std::result::Result::Ok(value) => {
+                match <NewTeam as std::str::FromStr>::from_str(value) {
+                    std::result::Result::Ok(value) => {
+                        std::result::Result::Ok(header::IntoHeaderValue(value))
+                    }
+                    std::result::Result::Err(err) => std::result::Result::Err(format!(
+                        r#"Unable to convert header value '{value}' into NewTeam - {err}"#
+                    )),
+                }
+            }
+            std::result::Result::Err(e) => std::result::Result::Err(format!(
+                r#"Unable to convert header: {hdr_value:?} to string: {e}"#
+            )),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, validator::Validate)]
+#[cfg_attr(feature = "conversion", derive(frunk::LabelledGeneric))]
+pub struct NewTeamApiKey {
+    /// Name of the API key
+    #[serde(rename = "name")]
+    #[validate(custom(function = "check_xss_string"))]
+    pub name: String,
+}
+
+impl NewTeamApiKey {
+    #[allow(clippy::new_without_default, clippy::too_many_arguments)]
+    pub fn new(name: String) -> NewTeamApiKey {
+        NewTeamApiKey { name }
+    }
+}
+
+/// Converts the NewTeamApiKey value to the Query Parameters representation (style=form, explode=false)
+/// specified in https://swagger.io/docs/specification/serialization/
+/// Should be implemented in a serde serializer
+impl std::fmt::Display for NewTeamApiKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let params: Vec<Option<String>> =
+            vec![Some("name".to_string()), Some(self.name.to_string())];
+
+        write!(
+            f,
+            "{}",
+            params.into_iter().flatten().collect::<Vec<_>>().join(",")
+        )
+    }
+}
+
+/// Converts Query Parameters representation (style=form, explode=false) to a NewTeamApiKey value
+/// as specified in https://swagger.io/docs/specification/serialization/
+/// Should be implemented in a serde deserializer
+impl std::str::FromStr for NewTeamApiKey {
+    type Err = String;
+
+    fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
+        /// An intermediate representation of the struct to use for parsing.
+        #[derive(Default)]
+        #[allow(dead_code)]
+        struct IntermediateRep {
+            pub name: Vec<String>,
+        }
+
+        let mut intermediate_rep = IntermediateRep::default();
+
+        // Parse into intermediate representation
+        let mut string_iter = s.split(',');
+        let mut key_result = string_iter.next();
+
+        while key_result.is_some() {
+            let val = match string_iter.next() {
+                Some(x) => x,
+                None => {
+                    return std::result::Result::Err(
+                        "Missing value while parsing NewTeamApiKey".to_string(),
+                    );
+                }
+            };
+
+            if let Some(key) = key_result {
+                #[allow(clippy::match_single_binding)]
+                match key {
+                    #[allow(clippy::redundant_clone)]
+                    "name" => intermediate_rep.name.push(
+                        <String as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
+                    ),
+                    _ => {
+                        return std::result::Result::Err(
+                            "Unexpected key while parsing NewTeamApiKey".to_string(),
+                        );
+                    }
+                }
+            }
+
+            // Get the next key
+            key_result = string_iter.next();
+        }
+
+        // Use the intermediate representation to return the struct
+        std::result::Result::Ok(NewTeamApiKey {
+            name: intermediate_rep
+                .name
+                .into_iter()
+                .next()
+                .ok_or_else(|| "name missing in NewTeamApiKey".to_string())?,
+        })
+    }
+}
+
+// Methods for converting between header::IntoHeaderValue<NewTeamApiKey> and HeaderValue
+
+#[cfg(feature = "server")]
+impl std::convert::TryFrom<header::IntoHeaderValue<NewTeamApiKey>> for HeaderValue {
+    type Error = String;
+
+    fn try_from(
+        hdr_value: header::IntoHeaderValue<NewTeamApiKey>,
+    ) -> std::result::Result<Self, Self::Error> {
+        let hdr_value = hdr_value.to_string();
+        match HeaderValue::from_str(&hdr_value) {
+            std::result::Result::Ok(value) => std::result::Result::Ok(value),
+            std::result::Result::Err(e) => std::result::Result::Err(format!(
+                r#"Invalid header value for NewTeamApiKey - value: {hdr_value} is invalid {e}"#
+            )),
+        }
+    }
+}
+
+#[cfg(feature = "server")]
+impl std::convert::TryFrom<HeaderValue> for header::IntoHeaderValue<NewTeamApiKey> {
+    type Error = String;
+
+    fn try_from(hdr_value: HeaderValue) -> std::result::Result<Self, Self::Error> {
+        match hdr_value.to_str() {
+            std::result::Result::Ok(value) => {
+                match <NewTeamApiKey as std::str::FromStr>::from_str(value) {
+                    std::result::Result::Ok(value) => {
+                        std::result::Result::Ok(header::IntoHeaderValue(value))
+                    }
+                    std::result::Result::Err(err) => std::result::Result::Err(format!(
+                        r#"Unable to convert header value '{value}' into NewTeamApiKey - {err}"#
+                    )),
+                }
+            }
+            std::result::Result::Err(e) => std::result::Result::Err(format!(
+                r#"Unable to convert header: {hdr_value:?} to string: {e}"#
+            )),
+        }
+    }
+}
+
+/// AgentENV extension. A team that owns sandboxes and catalog resources.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, validator::Validate)]
+#[cfg_attr(feature = "conversion", derive(frunk::LabelledGeneric))]
+pub struct Team {
+    /// ID of the team
+    #[serde(rename = "teamID")]
+    #[validate(custom(function = "check_xss_string"))]
+    pub team_id: String,
+
+    /// Immutable namespace of the team's template names (`slug/alias`)
+    #[serde(rename = "slug")]
+    #[validate(custom(function = "check_xss_string"))]
+    pub slug: String,
+
+    /// Display name of the team
+    #[serde(rename = "name")]
+    #[validate(custom(function = "check_xss_string"))]
+    pub name: String,
+
+    /// Whether the team's API keys have the admin key's rights
+    #[serde(rename = "isAdmin")]
+    pub is_admin: bool,
+
+    /// Whether requests with the team's API keys are rejected
+    #[serde(rename = "isBanned")]
+    pub is_banned: bool,
+
+    /// Reason recorded when the team was banned
+    #[serde(rename = "blockedReason")]
+    #[validate(custom(function = "check_xss_string"))]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub blocked_reason: Option<String>,
+
+    /// Time when the team was created
+    #[serde(rename = "createdAt")]
+    pub created_at: chrono::DateTime<chrono::Utc>,
+}
+
+impl Team {
+    #[allow(clippy::new_without_default, clippy::too_many_arguments)]
+    pub fn new(
+        team_id: String,
+        slug: String,
+        name: String,
+        is_admin: bool,
+        is_banned: bool,
+        created_at: chrono::DateTime<chrono::Utc>,
+    ) -> Team {
+        Team {
+            team_id,
+            slug,
+            name,
+            is_admin,
+            is_banned,
+            blocked_reason: None,
+            created_at,
+        }
+    }
+}
+
+/// Converts the Team value to the Query Parameters representation (style=form, explode=false)
+/// specified in https://swagger.io/docs/specification/serialization/
+/// Should be implemented in a serde serializer
+impl std::fmt::Display for Team {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let params: Vec<Option<String>> = vec![
+            Some("teamID".to_string()),
+            Some(self.team_id.to_string()),
+            Some("slug".to_string()),
+            Some(self.slug.to_string()),
+            Some("name".to_string()),
+            Some(self.name.to_string()),
+            Some("isAdmin".to_string()),
+            Some(self.is_admin.to_string()),
+            Some("isBanned".to_string()),
+            Some(self.is_banned.to_string()),
+            self.blocked_reason.as_ref().map(|blocked_reason| {
+                ["blockedReason".to_string(), blocked_reason.to_string()].join(",")
+            }),
+            // Skipping createdAt in query parameter serialization
+        ];
+
+        write!(
+            f,
+            "{}",
+            params.into_iter().flatten().collect::<Vec<_>>().join(",")
+        )
+    }
+}
+
+/// Converts Query Parameters representation (style=form, explode=false) to a Team value
+/// as specified in https://swagger.io/docs/specification/serialization/
+/// Should be implemented in a serde deserializer
+impl std::str::FromStr for Team {
+    type Err = String;
+
+    fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
+        /// An intermediate representation of the struct to use for parsing.
+        #[derive(Default)]
+        #[allow(dead_code)]
+        struct IntermediateRep {
+            pub team_id: Vec<String>,
+            pub slug: Vec<String>,
+            pub name: Vec<String>,
+            pub is_admin: Vec<bool>,
+            pub is_banned: Vec<bool>,
+            pub blocked_reason: Vec<String>,
+            pub created_at: Vec<chrono::DateTime<chrono::Utc>>,
+        }
+
+        let mut intermediate_rep = IntermediateRep::default();
+
+        // Parse into intermediate representation
+        let mut string_iter = s.split(',');
+        let mut key_result = string_iter.next();
+
+        while key_result.is_some() {
+            let val = match string_iter.next() {
+                Some(x) => x,
+                None => {
+                    return std::result::Result::Err(
+                        "Missing value while parsing Team".to_string(),
+                    );
+                }
+            };
+
+            if let Some(key) = key_result {
+                #[allow(clippy::match_single_binding)]
+                match key {
+                    #[allow(clippy::redundant_clone)]
+                    "teamID" => intermediate_rep.team_id.push(
+                        <String as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
+                    ),
+                    #[allow(clippy::redundant_clone)]
+                    "slug" => intermediate_rep.slug.push(
+                        <String as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
+                    ),
+                    #[allow(clippy::redundant_clone)]
+                    "name" => intermediate_rep.name.push(
+                        <String as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
+                    ),
+                    #[allow(clippy::redundant_clone)]
+                    "isAdmin" => intermediate_rep.is_admin.push(
+                        <bool as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
+                    ),
+                    #[allow(clippy::redundant_clone)]
+                    "isBanned" => intermediate_rep.is_banned.push(
+                        <bool as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
+                    ),
+                    #[allow(clippy::redundant_clone)]
+                    "blockedReason" => intermediate_rep.blocked_reason.push(
+                        <String as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
+                    ),
+                    #[allow(clippy::redundant_clone)]
+                    "createdAt" => intermediate_rep.created_at.push(
+                        <chrono::DateTime<chrono::Utc> as std::str::FromStr>::from_str(val)
+                            .map_err(|x| x.to_string())?,
+                    ),
+                    _ => {
+                        return std::result::Result::Err(
+                            "Unexpected key while parsing Team".to_string(),
+                        );
+                    }
+                }
+            }
+
+            // Get the next key
+            key_result = string_iter.next();
+        }
+
+        // Use the intermediate representation to return the struct
+        std::result::Result::Ok(Team {
+            team_id: intermediate_rep
+                .team_id
+                .into_iter()
+                .next()
+                .ok_or_else(|| "teamID missing in Team".to_string())?,
+            slug: intermediate_rep
+                .slug
+                .into_iter()
+                .next()
+                .ok_or_else(|| "slug missing in Team".to_string())?,
+            name: intermediate_rep
+                .name
+                .into_iter()
+                .next()
+                .ok_or_else(|| "name missing in Team".to_string())?,
+            is_admin: intermediate_rep
+                .is_admin
+                .into_iter()
+                .next()
+                .ok_or_else(|| "isAdmin missing in Team".to_string())?,
+            is_banned: intermediate_rep
+                .is_banned
+                .into_iter()
+                .next()
+                .ok_or_else(|| "isBanned missing in Team".to_string())?,
+            blocked_reason: intermediate_rep.blocked_reason.into_iter().next(),
+            created_at: intermediate_rep
+                .created_at
+                .into_iter()
+                .next()
+                .ok_or_else(|| "createdAt missing in Team".to_string())?,
+        })
+    }
+}
+
+// Methods for converting between header::IntoHeaderValue<Team> and HeaderValue
+
+#[cfg(feature = "server")]
+impl std::convert::TryFrom<header::IntoHeaderValue<Team>> for HeaderValue {
+    type Error = String;
+
+    fn try_from(
+        hdr_value: header::IntoHeaderValue<Team>,
+    ) -> std::result::Result<Self, Self::Error> {
+        let hdr_value = hdr_value.to_string();
+        match HeaderValue::from_str(&hdr_value) {
+            std::result::Result::Ok(value) => std::result::Result::Ok(value),
+            std::result::Result::Err(e) => std::result::Result::Err(format!(
+                r#"Invalid header value for Team - value: {hdr_value} is invalid {e}"#
+            )),
+        }
+    }
+}
+
+#[cfg(feature = "server")]
+impl std::convert::TryFrom<HeaderValue> for header::IntoHeaderValue<Team> {
+    type Error = String;
+
+    fn try_from(hdr_value: HeaderValue) -> std::result::Result<Self, Self::Error> {
+        match hdr_value.to_str() {
+            std::result::Result::Ok(value) => match <Team as std::str::FromStr>::from_str(value) {
+                std::result::Result::Ok(value) => {
+                    std::result::Result::Ok(header::IntoHeaderValue(value))
+                }
+                std::result::Result::Err(err) => std::result::Result::Err(format!(
+                    r#"Unable to convert header value '{value}' into Team - {err}"#
+                )),
+            },
+            std::result::Result::Err(e) => std::result::Result::Err(format!(
+                r#"Unable to convert header: {hdr_value:?} to string: {e}"#
+            )),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, validator::Validate)]
+#[cfg_attr(feature = "conversion", derive(frunk::LabelledGeneric))]
+pub struct TeamApiKey {
+    /// Identifier of the API key
+    #[serde(rename = "id")]
+    pub id: uuid::Uuid,
+
+    /// Name of the API key
+    #[serde(rename = "name")]
+    #[validate(custom(function = "check_xss_string"))]
+    pub name: String,
+
+    #[serde(rename = "mask")]
+    #[validate(nested)]
+    pub mask: models::IdentifierMaskingDetails,
+
+    /// Timestamp of API key creation
+    #[serde(rename = "createdAt")]
+    pub created_at: chrono::DateTime<chrono::Utc>,
+
+    #[serde(rename = "createdBy")]
+    #[validate(nested)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub created_by: Option<models::TeamUser>,
+
+    /// Last time this API key was used
+    #[serde(rename = "lastUsed")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_used: Option<chrono::DateTime<chrono::Utc>>,
+}
+
+impl TeamApiKey {
+    #[allow(clippy::new_without_default, clippy::too_many_arguments)]
+    pub fn new(
+        id: uuid::Uuid,
+        name: String,
+        mask: models::IdentifierMaskingDetails,
+        created_at: chrono::DateTime<chrono::Utc>,
+    ) -> TeamApiKey {
+        TeamApiKey {
+            id,
+            name,
+            mask,
+            created_at,
+            created_by: None,
+            last_used: None,
+        }
+    }
+}
+
+/// Converts the TeamApiKey value to the Query Parameters representation (style=form, explode=false)
+/// specified in https://swagger.io/docs/specification/serialization/
+/// Should be implemented in a serde serializer
+impl std::fmt::Display for TeamApiKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let params: Vec<Option<String>> = vec![
+            // Skipping id in query parameter serialization
+            Some("name".to_string()),
+            Some(self.name.to_string()),
+            // Skipping mask in query parameter serialization
+
+            // Skipping createdAt in query parameter serialization
+
+            // Skipping createdBy in query parameter serialization
+
+            // Skipping lastUsed in query parameter serialization
+        ];
+
+        write!(
+            f,
+            "{}",
+            params.into_iter().flatten().collect::<Vec<_>>().join(",")
+        )
+    }
+}
+
+/// Converts Query Parameters representation (style=form, explode=false) to a TeamApiKey value
+/// as specified in https://swagger.io/docs/specification/serialization/
+/// Should be implemented in a serde deserializer
+impl std::str::FromStr for TeamApiKey {
+    type Err = String;
+
+    fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
+        /// An intermediate representation of the struct to use for parsing.
+        #[derive(Default)]
+        #[allow(dead_code)]
+        struct IntermediateRep {
+            pub id: Vec<uuid::Uuid>,
+            pub name: Vec<String>,
+            pub mask: Vec<models::IdentifierMaskingDetails>,
+            pub created_at: Vec<chrono::DateTime<chrono::Utc>>,
+            pub created_by: Vec<models::TeamUser>,
+            pub last_used: Vec<chrono::DateTime<chrono::Utc>>,
+        }
+
+        let mut intermediate_rep = IntermediateRep::default();
+
+        // Parse into intermediate representation
+        let mut string_iter = s.split(',');
+        let mut key_result = string_iter.next();
+
+        while key_result.is_some() {
+            let val = match string_iter.next() {
+                Some(x) => x,
+                None => {
+                    return std::result::Result::Err(
+                        "Missing value while parsing TeamApiKey".to_string(),
+                    );
+                }
+            };
+
+            if let Some(key) = key_result {
+                #[allow(clippy::match_single_binding)]
+                match key {
+                    #[allow(clippy::redundant_clone)]
+                    "id" => intermediate_rep.id.push(
+                        <uuid::Uuid as std::str::FromStr>::from_str(val)
+                            .map_err(|x| x.to_string())?,
+                    ),
+                    #[allow(clippy::redundant_clone)]
+                    "name" => intermediate_rep.name.push(
+                        <String as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
+                    ),
+                    #[allow(clippy::redundant_clone)]
+                    "mask" => intermediate_rep.mask.push(
+                        <models::IdentifierMaskingDetails as std::str::FromStr>::from_str(val)
+                            .map_err(|x| x.to_string())?,
+                    ),
+                    #[allow(clippy::redundant_clone)]
+                    "createdAt" => intermediate_rep.created_at.push(
+                        <chrono::DateTime<chrono::Utc> as std::str::FromStr>::from_str(val)
+                            .map_err(|x| x.to_string())?,
+                    ),
+                    #[allow(clippy::redundant_clone)]
+                    "createdBy" => intermediate_rep.created_by.push(
+                        <models::TeamUser as std::str::FromStr>::from_str(val)
+                            .map_err(|x| x.to_string())?,
+                    ),
+                    #[allow(clippy::redundant_clone)]
+                    "lastUsed" => intermediate_rep.last_used.push(
+                        <chrono::DateTime<chrono::Utc> as std::str::FromStr>::from_str(val)
+                            .map_err(|x| x.to_string())?,
+                    ),
+                    _ => {
+                        return std::result::Result::Err(
+                            "Unexpected key while parsing TeamApiKey".to_string(),
+                        );
+                    }
+                }
+            }
+
+            // Get the next key
+            key_result = string_iter.next();
+        }
+
+        // Use the intermediate representation to return the struct
+        std::result::Result::Ok(TeamApiKey {
+            id: intermediate_rep
+                .id
+                .into_iter()
+                .next()
+                .ok_or_else(|| "id missing in TeamApiKey".to_string())?,
+            name: intermediate_rep
+                .name
+                .into_iter()
+                .next()
+                .ok_or_else(|| "name missing in TeamApiKey".to_string())?,
+            mask: intermediate_rep
+                .mask
+                .into_iter()
+                .next()
+                .ok_or_else(|| "mask missing in TeamApiKey".to_string())?,
+            created_at: intermediate_rep
+                .created_at
+                .into_iter()
+                .next()
+                .ok_or_else(|| "createdAt missing in TeamApiKey".to_string())?,
+            created_by: intermediate_rep.created_by.into_iter().next(),
+            last_used: intermediate_rep.last_used.into_iter().next(),
+        })
+    }
+}
+
+// Methods for converting between header::IntoHeaderValue<TeamApiKey> and HeaderValue
+
+#[cfg(feature = "server")]
+impl std::convert::TryFrom<header::IntoHeaderValue<TeamApiKey>> for HeaderValue {
+    type Error = String;
+
+    fn try_from(
+        hdr_value: header::IntoHeaderValue<TeamApiKey>,
+    ) -> std::result::Result<Self, Self::Error> {
+        let hdr_value = hdr_value.to_string();
+        match HeaderValue::from_str(&hdr_value) {
+            std::result::Result::Ok(value) => std::result::Result::Ok(value),
+            std::result::Result::Err(e) => std::result::Result::Err(format!(
+                r#"Invalid header value for TeamApiKey - value: {hdr_value} is invalid {e}"#
+            )),
+        }
+    }
+}
+
+#[cfg(feature = "server")]
+impl std::convert::TryFrom<HeaderValue> for header::IntoHeaderValue<TeamApiKey> {
+    type Error = String;
+
+    fn try_from(hdr_value: HeaderValue) -> std::result::Result<Self, Self::Error> {
+        match hdr_value.to_str() {
+            std::result::Result::Ok(value) => {
+                match <TeamApiKey as std::str::FromStr>::from_str(value) {
+                    std::result::Result::Ok(value) => {
+                        std::result::Result::Ok(header::IntoHeaderValue(value))
+                    }
+                    std::result::Result::Err(err) => std::result::Result::Err(format!(
+                        r#"Unable to convert header value '{value}' into TeamApiKey - {err}"#
+                    )),
+                }
+            }
+            std::result::Result::Err(e) => std::result::Result::Err(format!(
+                r#"Unable to convert header: {hdr_value:?} to string: {e}"#
+            )),
+        }
+    }
+}
+
+/// The team's effective resource limits
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, validator::Validate)]
+#[cfg_attr(feature = "conversion", derive(frunk::LabelledGeneric))]
+pub struct TeamLimits {
+    /// Maximum sandbox lifetime, in hours
+    #[serde(rename = "maxLengthHours")]
+    pub max_length_hours: i64,
+
+    /// Maximum number of sandboxes running at once
+    #[serde(rename = "concurrentSandboxes")]
+    pub concurrent_sandboxes: i64,
+
+    /// Maximum number of template builds running at once
+    #[serde(rename = "concurrentTemplateBuilds")]
+    pub concurrent_template_builds: i64,
+
+    /// Maximum vCPUs per sandbox
+    #[serde(rename = "maxVcpu")]
+    pub max_vcpu: i64,
+
+    /// Maximum memory per sandbox, in MiB
+    #[serde(rename = "maxRamMb")]
+    pub max_ram_mb: i64,
+
+    /// Disk size per sandbox, in MiB
+    #[serde(rename = "diskMb")]
+    pub disk_mb: i64,
+
+    /// Number of days sandbox events are kept
+    #[serde(rename = "eventsTtlDays")]
+    pub events_ttl_days: i64,
+
+    /// Free disk space a template build gets when it requests none, in MiB
+    #[serde(rename = "defaultFreeDiskSizeMb")]
+    pub default_free_disk_size_mb: i64,
+
+    /// Maximum free disk space a template build may request, in MiB
+    #[serde(rename = "maxFreeDiskSizeMb")]
+    pub max_free_disk_size_mb: i64,
+
+    /// Requests per second the team may make to list endpoints
+    #[serde(rename = "apiTeamRpsList")]
+    pub api_team_rps_list: i64,
+
+    /// Requests per second the team may make to delete endpoints
+    #[serde(rename = "apiTeamRpsDelete")]
+    pub api_team_rps_delete: i64,
+
+    /// Maximum number of secrets the team may store
+    #[serde(rename = "maxSecrets")]
+    pub max_secrets: i64,
+}
+
+impl TeamLimits {
+    #[allow(clippy::new_without_default, clippy::too_many_arguments)]
+    pub fn new(
+        max_length_hours: i64,
+        concurrent_sandboxes: i64,
+        concurrent_template_builds: i64,
+        max_vcpu: i64,
+        max_ram_mb: i64,
+        disk_mb: i64,
+        events_ttl_days: i64,
+        default_free_disk_size_mb: i64,
+        max_free_disk_size_mb: i64,
+        api_team_rps_list: i64,
+        api_team_rps_delete: i64,
+        max_secrets: i64,
+    ) -> TeamLimits {
+        TeamLimits {
+            max_length_hours,
+            concurrent_sandboxes,
+            concurrent_template_builds,
+            max_vcpu,
+            max_ram_mb,
+            disk_mb,
+            events_ttl_days,
+            default_free_disk_size_mb,
+            max_free_disk_size_mb,
+            api_team_rps_list,
+            api_team_rps_delete,
+            max_secrets,
+        }
+    }
+}
+
+/// Converts the TeamLimits value to the Query Parameters representation (style=form, explode=false)
+/// specified in https://swagger.io/docs/specification/serialization/
+/// Should be implemented in a serde serializer
+impl std::fmt::Display for TeamLimits {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let params: Vec<Option<String>> = vec![
+            Some("maxLengthHours".to_string()),
+            Some(self.max_length_hours.to_string()),
+            Some("concurrentSandboxes".to_string()),
+            Some(self.concurrent_sandboxes.to_string()),
+            Some("concurrentTemplateBuilds".to_string()),
+            Some(self.concurrent_template_builds.to_string()),
+            Some("maxVcpu".to_string()),
+            Some(self.max_vcpu.to_string()),
+            Some("maxRamMb".to_string()),
+            Some(self.max_ram_mb.to_string()),
+            Some("diskMb".to_string()),
+            Some(self.disk_mb.to_string()),
+            Some("eventsTtlDays".to_string()),
+            Some(self.events_ttl_days.to_string()),
+            Some("defaultFreeDiskSizeMb".to_string()),
+            Some(self.default_free_disk_size_mb.to_string()),
+            Some("maxFreeDiskSizeMb".to_string()),
+            Some(self.max_free_disk_size_mb.to_string()),
+            Some("apiTeamRpsList".to_string()),
+            Some(self.api_team_rps_list.to_string()),
+            Some("apiTeamRpsDelete".to_string()),
+            Some(self.api_team_rps_delete.to_string()),
+            Some("maxSecrets".to_string()),
+            Some(self.max_secrets.to_string()),
+        ];
+
+        write!(
+            f,
+            "{}",
+            params.into_iter().flatten().collect::<Vec<_>>().join(",")
+        )
+    }
+}
+
+/// Converts Query Parameters representation (style=form, explode=false) to a TeamLimits value
+/// as specified in https://swagger.io/docs/specification/serialization/
+/// Should be implemented in a serde deserializer
+impl std::str::FromStr for TeamLimits {
+    type Err = String;
+
+    fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
+        /// An intermediate representation of the struct to use for parsing.
+        #[derive(Default)]
+        #[allow(dead_code)]
+        struct IntermediateRep {
+            pub max_length_hours: Vec<i64>,
+            pub concurrent_sandboxes: Vec<i64>,
+            pub concurrent_template_builds: Vec<i64>,
+            pub max_vcpu: Vec<i64>,
+            pub max_ram_mb: Vec<i64>,
+            pub disk_mb: Vec<i64>,
+            pub events_ttl_days: Vec<i64>,
+            pub default_free_disk_size_mb: Vec<i64>,
+            pub max_free_disk_size_mb: Vec<i64>,
+            pub api_team_rps_list: Vec<i64>,
+            pub api_team_rps_delete: Vec<i64>,
+            pub max_secrets: Vec<i64>,
+        }
+
+        let mut intermediate_rep = IntermediateRep::default();
+
+        // Parse into intermediate representation
+        let mut string_iter = s.split(',');
+        let mut key_result = string_iter.next();
+
+        while key_result.is_some() {
+            let val = match string_iter.next() {
+                Some(x) => x,
+                None => {
+                    return std::result::Result::Err(
+                        "Missing value while parsing TeamLimits".to_string(),
+                    );
+                }
+            };
+
+            if let Some(key) = key_result {
+                #[allow(clippy::match_single_binding)]
+                match key {
+                    #[allow(clippy::redundant_clone)]
+                    "maxLengthHours" => intermediate_rep.max_length_hours.push(
+                        <i64 as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
+                    ),
+                    #[allow(clippy::redundant_clone)]
+                    "concurrentSandboxes" => intermediate_rep.concurrent_sandboxes.push(
+                        <i64 as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
+                    ),
+                    #[allow(clippy::redundant_clone)]
+                    "concurrentTemplateBuilds" => intermediate_rep.concurrent_template_builds.push(
+                        <i64 as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
+                    ),
+                    #[allow(clippy::redundant_clone)]
+                    "maxVcpu" => intermediate_rep.max_vcpu.push(
+                        <i64 as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
+                    ),
+                    #[allow(clippy::redundant_clone)]
+                    "maxRamMb" => intermediate_rep.max_ram_mb.push(
+                        <i64 as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
+                    ),
+                    #[allow(clippy::redundant_clone)]
+                    "diskMb" => intermediate_rep.disk_mb.push(
+                        <i64 as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
+                    ),
+                    #[allow(clippy::redundant_clone)]
+                    "eventsTtlDays" => intermediate_rep.events_ttl_days.push(
+                        <i64 as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
+                    ),
+                    #[allow(clippy::redundant_clone)]
+                    "defaultFreeDiskSizeMb" => intermediate_rep.default_free_disk_size_mb.push(
+                        <i64 as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
+                    ),
+                    #[allow(clippy::redundant_clone)]
+                    "maxFreeDiskSizeMb" => intermediate_rep.max_free_disk_size_mb.push(
+                        <i64 as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
+                    ),
+                    #[allow(clippy::redundant_clone)]
+                    "apiTeamRpsList" => intermediate_rep.api_team_rps_list.push(
+                        <i64 as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
+                    ),
+                    #[allow(clippy::redundant_clone)]
+                    "apiTeamRpsDelete" => intermediate_rep.api_team_rps_delete.push(
+                        <i64 as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
+                    ),
+                    #[allow(clippy::redundant_clone)]
+                    "maxSecrets" => intermediate_rep.max_secrets.push(
+                        <i64 as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
+                    ),
+                    _ => {
+                        return std::result::Result::Err(
+                            "Unexpected key while parsing TeamLimits".to_string(),
+                        );
+                    }
+                }
+            }
+
+            // Get the next key
+            key_result = string_iter.next();
+        }
+
+        // Use the intermediate representation to return the struct
+        std::result::Result::Ok(TeamLimits {
+            max_length_hours: intermediate_rep
+                .max_length_hours
+                .into_iter()
+                .next()
+                .ok_or_else(|| "maxLengthHours missing in TeamLimits".to_string())?,
+            concurrent_sandboxes: intermediate_rep
+                .concurrent_sandboxes
+                .into_iter()
+                .next()
+                .ok_or_else(|| "concurrentSandboxes missing in TeamLimits".to_string())?,
+            concurrent_template_builds: intermediate_rep
+                .concurrent_template_builds
+                .into_iter()
+                .next()
+                .ok_or_else(|| "concurrentTemplateBuilds missing in TeamLimits".to_string())?,
+            max_vcpu: intermediate_rep
+                .max_vcpu
+                .into_iter()
+                .next()
+                .ok_or_else(|| "maxVcpu missing in TeamLimits".to_string())?,
+            max_ram_mb: intermediate_rep
+                .max_ram_mb
+                .into_iter()
+                .next()
+                .ok_or_else(|| "maxRamMb missing in TeamLimits".to_string())?,
+            disk_mb: intermediate_rep
+                .disk_mb
+                .into_iter()
+                .next()
+                .ok_or_else(|| "diskMb missing in TeamLimits".to_string())?,
+            events_ttl_days: intermediate_rep
+                .events_ttl_days
+                .into_iter()
+                .next()
+                .ok_or_else(|| "eventsTtlDays missing in TeamLimits".to_string())?,
+            default_free_disk_size_mb: intermediate_rep
+                .default_free_disk_size_mb
+                .into_iter()
+                .next()
+                .ok_or_else(|| "defaultFreeDiskSizeMb missing in TeamLimits".to_string())?,
+            max_free_disk_size_mb: intermediate_rep
+                .max_free_disk_size_mb
+                .into_iter()
+                .next()
+                .ok_or_else(|| "maxFreeDiskSizeMb missing in TeamLimits".to_string())?,
+            api_team_rps_list: intermediate_rep
+                .api_team_rps_list
+                .into_iter()
+                .next()
+                .ok_or_else(|| "apiTeamRpsList missing in TeamLimits".to_string())?,
+            api_team_rps_delete: intermediate_rep
+                .api_team_rps_delete
+                .into_iter()
+                .next()
+                .ok_or_else(|| "apiTeamRpsDelete missing in TeamLimits".to_string())?,
+            max_secrets: intermediate_rep
+                .max_secrets
+                .into_iter()
+                .next()
+                .ok_or_else(|| "maxSecrets missing in TeamLimits".to_string())?,
+        })
+    }
+}
+
+// Methods for converting between header::IntoHeaderValue<TeamLimits> and HeaderValue
+
+#[cfg(feature = "server")]
+impl std::convert::TryFrom<header::IntoHeaderValue<TeamLimits>> for HeaderValue {
+    type Error = String;
+
+    fn try_from(
+        hdr_value: header::IntoHeaderValue<TeamLimits>,
+    ) -> std::result::Result<Self, Self::Error> {
+        let hdr_value = hdr_value.to_string();
+        match HeaderValue::from_str(&hdr_value) {
+            std::result::Result::Ok(value) => std::result::Result::Ok(value),
+            std::result::Result::Err(e) => std::result::Result::Err(format!(
+                r#"Invalid header value for TeamLimits - value: {hdr_value} is invalid {e}"#
+            )),
+        }
+    }
+}
+
+#[cfg(feature = "server")]
+impl std::convert::TryFrom<HeaderValue> for header::IntoHeaderValue<TeamLimits> {
+    type Error = String;
+
+    fn try_from(hdr_value: HeaderValue) -> std::result::Result<Self, Self::Error> {
+        match hdr_value.to_str() {
+            std::result::Result::Ok(value) => {
+                match <TeamLimits as std::str::FromStr>::from_str(value) {
+                    std::result::Result::Ok(value) => {
+                        std::result::Result::Ok(header::IntoHeaderValue(value))
+                    }
+                    std::result::Result::Err(err) => std::result::Result::Err(format!(
+                        r#"Unable to convert header value '{value}' into TeamLimits - {err}"#
+                    )),
+                }
+            }
+            std::result::Result::Err(e) => std::result::Result::Err(format!(
+                r#"Unable to convert header: {hdr_value:?} to string: {e}"#
+            )),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, validator::Validate)]
+#[cfg_attr(feature = "conversion", derive(frunk::LabelledGeneric))]
+pub struct TeamLimitsResponse {
+    #[serde(rename = "limits")]
+    #[validate(nested)]
+    pub limits: models::TeamLimits,
+}
+
+impl TeamLimitsResponse {
+    #[allow(clippy::new_without_default, clippy::too_many_arguments)]
+    pub fn new(limits: models::TeamLimits) -> TeamLimitsResponse {
+        TeamLimitsResponse { limits }
+    }
+}
+
+/// Converts the TeamLimitsResponse value to the Query Parameters representation (style=form, explode=false)
+/// specified in https://swagger.io/docs/specification/serialization/
+/// Should be implemented in a serde serializer
+impl std::fmt::Display for TeamLimitsResponse {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let params: Vec<Option<String>> = vec![
+            // Skipping limits in query parameter serialization
+
+        ];
+
+        write!(
+            f,
+            "{}",
+            params.into_iter().flatten().collect::<Vec<_>>().join(",")
+        )
+    }
+}
+
+/// Converts Query Parameters representation (style=form, explode=false) to a TeamLimitsResponse value
+/// as specified in https://swagger.io/docs/specification/serialization/
+/// Should be implemented in a serde deserializer
+impl std::str::FromStr for TeamLimitsResponse {
+    type Err = String;
+
+    fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
+        /// An intermediate representation of the struct to use for parsing.
+        #[derive(Default)]
+        #[allow(dead_code)]
+        struct IntermediateRep {
+            pub limits: Vec<models::TeamLimits>,
+        }
+
+        let mut intermediate_rep = IntermediateRep::default();
+
+        // Parse into intermediate representation
+        let mut string_iter = s.split(',');
+        let mut key_result = string_iter.next();
+
+        while key_result.is_some() {
+            let val = match string_iter.next() {
+                Some(x) => x,
+                None => {
+                    return std::result::Result::Err(
+                        "Missing value while parsing TeamLimitsResponse".to_string(),
+                    );
+                }
+            };
+
+            if let Some(key) = key_result {
+                #[allow(clippy::match_single_binding)]
+                match key {
+                    #[allow(clippy::redundant_clone)]
+                    "limits" => intermediate_rep.limits.push(
+                        <models::TeamLimits as std::str::FromStr>::from_str(val)
+                            .map_err(|x| x.to_string())?,
+                    ),
+                    _ => {
+                        return std::result::Result::Err(
+                            "Unexpected key while parsing TeamLimitsResponse".to_string(),
+                        );
+                    }
+                }
+            }
+
+            // Get the next key
+            key_result = string_iter.next();
+        }
+
+        // Use the intermediate representation to return the struct
+        std::result::Result::Ok(TeamLimitsResponse {
+            limits: intermediate_rep
+                .limits
+                .into_iter()
+                .next()
+                .ok_or_else(|| "limits missing in TeamLimitsResponse".to_string())?,
+        })
+    }
+}
+
+// Methods for converting between header::IntoHeaderValue<TeamLimitsResponse> and HeaderValue
+
+#[cfg(feature = "server")]
+impl std::convert::TryFrom<header::IntoHeaderValue<TeamLimitsResponse>> for HeaderValue {
+    type Error = String;
+
+    fn try_from(
+        hdr_value: header::IntoHeaderValue<TeamLimitsResponse>,
+    ) -> std::result::Result<Self, Self::Error> {
+        let hdr_value = hdr_value.to_string();
+        match HeaderValue::from_str(&hdr_value) {
+            std::result::Result::Ok(value) => std::result::Result::Ok(value),
+            std::result::Result::Err(e) => std::result::Result::Err(format!(
+                r#"Invalid header value for TeamLimitsResponse - value: {hdr_value} is invalid {e}"#
+            )),
+        }
+    }
+}
+
+#[cfg(feature = "server")]
+impl std::convert::TryFrom<HeaderValue> for header::IntoHeaderValue<TeamLimitsResponse> {
+    type Error = String;
+
+    fn try_from(hdr_value: HeaderValue) -> std::result::Result<Self, Self::Error> {
+        match hdr_value.to_str() {
+            std::result::Result::Ok(value) => {
+                match <TeamLimitsResponse as std::str::FromStr>::from_str(value) {
+                    std::result::Result::Ok(value) => {
+                        std::result::Result::Ok(header::IntoHeaderValue(value))
+                    }
+                    std::result::Result::Err(err) => std::result::Result::Err(format!(
+                        r#"Unable to convert header value '{value}' into TeamLimitsResponse - {err}"#
+                    )),
+                }
+            }
+            std::result::Result::Err(e) => std::result::Result::Err(format!(
+                r#"Unable to convert header: {hdr_value:?} to string: {e}"#
+            )),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, validator::Validate)]
+#[cfg_attr(feature = "conversion", derive(frunk::LabelledGeneric))]
+pub struct TeamUser {
+    /// Identifier of the user
+    #[serde(rename = "id")]
+    pub id: uuid::Uuid,
+
+    /// Email of the user
+    #[serde(rename = "email")]
+    #[validate(custom(function = "check_xss_string"))]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub email: Option<String>,
+}
+
+impl TeamUser {
+    #[allow(clippy::new_without_default, clippy::too_many_arguments)]
+    pub fn new(id: uuid::Uuid) -> TeamUser {
+        TeamUser { id, email: None }
+    }
+}
+
+/// Converts the TeamUser value to the Query Parameters representation (style=form, explode=false)
+/// specified in https://swagger.io/docs/specification/serialization/
+/// Should be implemented in a serde serializer
+impl std::fmt::Display for TeamUser {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let params: Vec<Option<String>> = vec![
+            // Skipping id in query parameter serialization
+            self.email
+                .as_ref()
+                .map(|email| ["email".to_string(), email.to_string()].join(",")),
+        ];
+
+        write!(
+            f,
+            "{}",
+            params.into_iter().flatten().collect::<Vec<_>>().join(",")
+        )
+    }
+}
+
+/// Converts Query Parameters representation (style=form, explode=false) to a TeamUser value
+/// as specified in https://swagger.io/docs/specification/serialization/
+/// Should be implemented in a serde deserializer
+impl std::str::FromStr for TeamUser {
+    type Err = String;
+
+    fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
+        /// An intermediate representation of the struct to use for parsing.
+        #[derive(Default)]
+        #[allow(dead_code)]
+        struct IntermediateRep {
+            pub id: Vec<uuid::Uuid>,
+            pub email: Vec<String>,
+        }
+
+        let mut intermediate_rep = IntermediateRep::default();
+
+        // Parse into intermediate representation
+        let mut string_iter = s.split(',');
+        let mut key_result = string_iter.next();
+
+        while key_result.is_some() {
+            let val = match string_iter.next() {
+                Some(x) => x,
+                None => {
+                    return std::result::Result::Err(
+                        "Missing value while parsing TeamUser".to_string(),
+                    );
+                }
+            };
+
+            if let Some(key) = key_result {
+                #[allow(clippy::match_single_binding)]
+                match key {
+                    #[allow(clippy::redundant_clone)]
+                    "id" => intermediate_rep.id.push(
+                        <uuid::Uuid as std::str::FromStr>::from_str(val)
+                            .map_err(|x| x.to_string())?,
+                    ),
+                    #[allow(clippy::redundant_clone)]
+                    "email" => intermediate_rep.email.push(
+                        <String as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
+                    ),
+                    _ => {
+                        return std::result::Result::Err(
+                            "Unexpected key while parsing TeamUser".to_string(),
+                        );
+                    }
+                }
+            }
+
+            // Get the next key
+            key_result = string_iter.next();
+        }
+
+        // Use the intermediate representation to return the struct
+        std::result::Result::Ok(TeamUser {
+            id: intermediate_rep
+                .id
+                .into_iter()
+                .next()
+                .ok_or_else(|| "id missing in TeamUser".to_string())?,
+            email: intermediate_rep.email.into_iter().next(),
+        })
+    }
+}
+
+// Methods for converting between header::IntoHeaderValue<TeamUser> and HeaderValue
+
+#[cfg(feature = "server")]
+impl std::convert::TryFrom<header::IntoHeaderValue<TeamUser>> for HeaderValue {
+    type Error = String;
+
+    fn try_from(
+        hdr_value: header::IntoHeaderValue<TeamUser>,
+    ) -> std::result::Result<Self, Self::Error> {
+        let hdr_value = hdr_value.to_string();
+        match HeaderValue::from_str(&hdr_value) {
+            std::result::Result::Ok(value) => std::result::Result::Ok(value),
+            std::result::Result::Err(e) => std::result::Result::Err(format!(
+                r#"Invalid header value for TeamUser - value: {hdr_value} is invalid {e}"#
+            )),
+        }
+    }
+}
+
+#[cfg(feature = "server")]
+impl std::convert::TryFrom<HeaderValue> for header::IntoHeaderValue<TeamUser> {
+    type Error = String;
+
+    fn try_from(hdr_value: HeaderValue) -> std::result::Result<Self, Self::Error> {
+        match hdr_value.to_str() {
+            std::result::Result::Ok(value) => {
+                match <TeamUser as std::str::FromStr>::from_str(value) {
+                    std::result::Result::Ok(value) => {
+                        std::result::Result::Ok(header::IntoHeaderValue(value))
+                    }
+                    std::result::Result::Err(err) => std::result::Result::Err(format!(
+                        r#"Unable to convert header value '{value}' into TeamUser - {err}"#
+                    )),
+                }
+            }
+            std::result::Result::Err(e) => std::result::Result::Err(format!(
+                r#"Unable to convert header: {hdr_value:?} to string: {e}"#
+            )),
+        }
+    }
+}

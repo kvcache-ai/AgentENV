@@ -8,7 +8,8 @@ import os
 import time
 from typing import Callable, TypeVar
 
-from e2b import Sandbox, Template
+import httpx
+from e2b import Sandbox, SandboxNotFoundException, Template
 
 
 T = TypeVar("T")
@@ -41,13 +42,48 @@ def retry(
     raise AssertionError(f"{description} failed after {attempts} attempts") from last_error
 
 
+def check_team_isolation(
+    template_name: str, template_id: str, sandbox_id: str, api_url: str
+) -> None:
+    peer = {"api_url": api_url, "api_key": os.environ["E2B_COMPAT_TEAM_A_PEER_KEY"]}
+    other = {"api_url": api_url, "api_key": os.environ["E2B_COMPAT_TEAM_B_KEY"]}
+
+    require(Template.exists(template_name, **peer), "team A's second key cannot see its template")
+    require(not Template.exists(template_name, **other), "team B can see a private template")
+    info = Sandbox.get_info(sandbox_id, **peer)
+    require(info.sandbox_id == sandbox_id, "team A's second key cannot read its sandbox")
+    try:
+        Sandbox.get_info(sandbox_id, **other)
+    except SandboxNotFoundException:
+        pass
+    else:
+        raise AssertionError("team B can read team A's sandbox")
+
+    # The SDK has no visibility setter. Publish only this run's new template.
+    httpx.patch(
+        f"{api_url}/templates/{template_id}",
+        headers={"X-API-Key": os.environ["E2B_COMPAT_TEAM_A_KEY"]},
+        json={"public": True},
+    ).raise_for_status()
+    other_sandbox = Sandbox.create(template=template_name, timeout=90, **other)
+    try:
+        team_a_ids = {item.sandbox_id for item in Sandbox.list(**peer).next_items()}
+        team_b_ids = {item.sandbox_id for item in Sandbox.list(**other).next_items()}
+        require(team_a_ids == {sandbox_id}, "team A's sandbox list is not isolated")
+        require(team_b_ids == {other_sandbox.sandbox_id}, "team B's sandbox list is not isolated")
+    finally:
+        other_sandbox.kill(**other)
+    log("team keys share access within a team and isolate sandboxes across teams")
+
+
 def main() -> int:
     version = importlib.metadata.version("e2b")
     log(f"using e2b Python SDK {version}")
 
     api_url = os.environ["E2B_API_URL"]
     sandbox_url = os.environ["E2B_SANDBOX_URL"]
-    api_key = os.environ["E2B_API_KEY"]
+    admin_key = os.environ["E2B_API_KEY"]
+    api_key = os.environ.get("E2B_COMPAT_TEAM_A_KEY", admin_key)
 
     template_name = os.environ.get("E2B_COMPAT_TEMPLATE_NAME") or f"e2b-python-sdk-{time.time_ns()}"
     public_template = (os.environ.get("AENV_TEMPLATE_ID") or "").strip()
@@ -125,6 +161,9 @@ def main() -> int:
         require(sandbox.sandbox_id in listed_ids, "Sandbox.list did not include created sandbox")
         log("sandbox list includes SDK-created sandbox")
 
+        if "E2B_COMPAT_TEAM_A_KEY" in os.environ:
+            check_team_isolation(template_name, build_info.template_id, sandbox.sandbox_id, api_url)
+
         def read_build_artifacts():
             return sandbox.commands.run(
                 f"pid_line=$(pgrep -af '[a]gentenv-startup-{startup_marker}' | head -1); "
@@ -193,7 +232,7 @@ def main() -> int:
                 memory_mb=128,
                 skip_cache=True,
                 api_url=api_url,
-                api_key=api_key,
+                api_key=admin_key,
                 sandbox_url=sandbox_url,
                 request_timeout=60,
             )
@@ -226,7 +265,7 @@ def main() -> int:
                     "base_template": public_template,
                 },
                 api_url=api_url,
-                api_key=api_key,
+                api_key=admin_key,
                 sandbox_url=sandbox_url,
                 request_timeout=60,
                 secure=True,
@@ -263,7 +302,7 @@ def main() -> int:
             )
             log("from_template command execution returned expected build artifacts")
 
-            killed = derived_sandbox.kill(api_url=api_url, api_key=api_key, request_timeout=60)
+            killed = derived_sandbox.kill(api_url=api_url, api_key=admin_key, request_timeout=60)
             require(killed, "from_template sandbox.kill returned false")
             derived_sandbox = None
             log("from_template sandbox killed")
@@ -274,7 +313,7 @@ def main() -> int:
     finally:
         if derived_sandbox is not None:
             try:
-                derived_sandbox.kill(api_url=api_url, api_key=api_key, request_timeout=60)
+                derived_sandbox.kill(api_url=api_url, api_key=admin_key, request_timeout=60)
             except Exception as error:  # noqa: BLE001 - best-effort cleanup.
                 log(f"cleanup from_template sandbox kill failed: {error}")
 
@@ -289,7 +328,7 @@ def main() -> int:
                 Sandbox.delete_snapshot(
                     derived_build_info.template_id,
                     api_url=api_url,
-                    api_key=api_key,
+                    api_key=admin_key,
                     request_timeout=60,
                 )
             except Exception as error:  # noqa: BLE001 - best-effort cleanup.
