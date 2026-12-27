@@ -2186,9 +2186,17 @@ impl Sandboxes<()> for ApiImpl {
                     ApiError::conflict(err.to_string()).into_model(),
                 ),
             ),
-            Err(err) => Ok(SandboxesSandboxIdPausePostResponse::Status500_ServerError(
-                ApiError::from(err).into_server_error_model(),
-            )),
+            Err(err) => {
+                // The custom extension declined the pre-capture check with a 4xx.
+                if let Some(message) = hook_client_error_message(&err) {
+                    return Ok(SandboxesSandboxIdPausePostResponse::Status409_Conflict(
+                        ApiError::conflict(message).into_model(),
+                    ));
+                }
+                Ok(SandboxesSandboxIdPausePostResponse::Status500_ServerError(
+                    ApiError::from(err).into_server_error_model(),
+                ))
+            }
         }
     }
 
@@ -2257,6 +2265,14 @@ impl Sandboxes<()> for ApiImpl {
                 );
             }
             Err(err) => {
+                // The custom extension declined the pre-capture check with a 4xx.
+                if let Some(message) = hook_client_error_message(&err) {
+                    return Ok(
+                        SandboxesSandboxIdSnapshotsPostResponse::Status400_BadRequest(
+                            ApiError::bad_request(message).into_model(),
+                        ),
+                    );
+                }
                 return Ok(
                     SandboxesSandboxIdSnapshotsPostResponse::Status500_ServerError(
                         ApiError::internal_from(&err).into_model(),
@@ -2622,7 +2638,7 @@ impl Sandboxes<()> for ApiImpl {
 mod tests {
     use super::*;
     use crate::orchestrator::SandboxOperation;
-    use crate::sandbox::custom_extension::HookStatusError;
+    use crate::sandbox::custom_extension::{HookStatusError, PreCaptureCheckError};
     use crate::sandbox::SandboxCaptureError;
     use crate::snapshot::SnapshotManifest;
 
@@ -2896,6 +2912,30 @@ mod tests {
         assert!(hook_err.is_server_error());
         // A 5xx hook failure must not be classified as a client error.
         assert!(hook_client_error_message(&err).is_none());
+    }
+
+    #[test]
+    fn pre_capture_denial_preserves_client_error_through_capture_wrapping() {
+        for (denied, status, client_error) in [
+            (true, reqwest::StatusCode::CONFLICT, true),
+            (false, reqwest::StatusCode::BAD_GATEWAY, false),
+        ] {
+            let check =
+                PreCaptureCheckError::with_status_for_test(denied, SandboxId::new(), status);
+            let source = SandboxCaptureError::recoverable(check.into());
+            let err = OrchestratorError::SandboxOperationFailed {
+                sandbox_id: SandboxId::new(),
+                operation: SandboxOperation::Pause,
+                source: source.into(),
+            };
+            let hook_err =
+                hook_status_error(&err).expect("hook status must remain in the capture chain");
+            assert_eq!(hook_err.is_client_error(), client_error);
+            assert_eq!(hook_client_error_message(&err).is_some(), client_error);
+            if let Some(message) = hook_client_error_message(&err) {
+                assert!(message.contains(status.as_str()));
+            }
+        }
     }
 
     #[test]

@@ -2,6 +2,8 @@ pub mod patch_custom_extension_params_hook_request;
 pub use self::patch_custom_extension_params_hook_request::PatchCustomExtensionParamsHookRequest;
 pub mod patch_custom_extension_params_hook_response;
 pub use self::patch_custom_extension_params_hook_response::PatchCustomExtensionParamsHookResponse;
+pub mod pre_capture_hook_request;
+pub use self::pre_capture_hook_request::PreCaptureHookRequest;
 pub mod start_fresh_hook_request;
 pub use self::start_fresh_hook_request::StartFreshHookRequest;
 pub mod start_fresh_hook_response;

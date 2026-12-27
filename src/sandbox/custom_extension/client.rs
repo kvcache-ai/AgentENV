@@ -13,6 +13,10 @@
 //!   through verbatim and the hook returns the updated full params, which
 //!   the runtime stores as the new current value; a failure rejects the
 //!   patch,
+//! - `POST {url}/sandbox-hook/pre-capture` — before pause, live snapshot, or
+//!   fork freezes the source VM (opt-in via
+//!   `[custom_extension].pre_capture_check`; 2xx allows, 4xx declines, and
+//!   other failures leave approval unobtained),
 //! - `POST {url}/sandbox-hook/stop` — when a sandbox stops, before its
 //!   network slot is released (best-effort: failures are only logged).
 //!
@@ -71,12 +75,104 @@ impl std::fmt::Display for SandboxInstanceId {
     }
 }
 
+/// Capture operation sent to the pre-capture hook.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum PreCaptureOperation {
+    Pause,
+    Snapshot,
+    Fork,
+}
+
+impl PreCaptureOperation {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Pause => "pause",
+            Self::Snapshot => "snapshot",
+            Self::Fork => "fork",
+        }
+    }
+}
+
+impl std::fmt::Display for PreCaptureOperation {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// A pre-capture hook failure. `Denied` preserves an extension 4xx response;
+/// `Failed` covers 5xx responses, timeouts, transport errors, and a missing
+/// runtime instance id. Both fail closed before the source VM is captured.
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum PreCaptureCheckError {
+    #[error("custom extension denied {operation} pre-capture for sandbox {sandbox_id}: {source}")]
+    Denied {
+        operation: PreCaptureOperation,
+        sandbox_id: SandboxId,
+        #[source]
+        source: anyhow::Error,
+    },
+    #[error(
+        "custom extension {operation} pre-capture check failed for sandbox {sandbox_id}: {source}"
+    )]
+    Failed {
+        operation: PreCaptureOperation,
+        sandbox_id: SandboxId,
+        #[source]
+        source: anyhow::Error,
+    },
+}
+
+impl PreCaptureCheckError {
+    #[cfg(test)]
+    pub(crate) fn new_for_test(denied: bool, sandbox_id: SandboxId) -> Self {
+        let operation = PreCaptureOperation::Pause;
+        let source = anyhow::anyhow!("test pre-capture failure");
+        if denied {
+            Self::Denied {
+                operation,
+                sandbox_id,
+                source,
+            }
+        } else {
+            Self::Failed {
+                operation,
+                sandbox_id,
+                source,
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_status_for_test(
+        denied: bool,
+        sandbox_id: SandboxId,
+        status: reqwest::StatusCode,
+    ) -> Self {
+        let operation = PreCaptureOperation::Pause;
+        let source = anyhow::Error::new(HookStatusError::new_for_test(status));
+        if denied {
+            Self::Denied {
+                operation,
+                sandbox_id,
+                source,
+            }
+        } else {
+            Self::Failed {
+                operation,
+                sandbox_id,
+                source,
+            }
+        }
+    }
+}
+
 /// Process-wide custom extension client, or `None` when
 /// `[custom_extension].url` is unset.
 static GLOBAL_CLIENT: OnceLock<Option<Arc<CustomExtensionClient>>> = OnceLock::new();
 
 pub(crate) struct CustomExtensionClient {
     configuration: Configuration,
+    pre_capture_check: bool,
 }
 
 impl CustomExtensionClient {
@@ -114,6 +210,7 @@ impl CustomExtensionClient {
                 client,
                 ..Configuration::default()
             },
+            pre_capture_check: config.pre_capture_check,
         })
     }
 
@@ -214,6 +311,26 @@ impl CustomExtensionClient {
                 ),
             },
         })
+    }
+
+    /// Invoke the pre-capture hook before a capture freezes the source VM.
+    async fn hook_pre_capture(
+        &self,
+        sandbox_id: SandboxId,
+        team_id: TeamId,
+        sandbox_instance_id: SandboxInstanceId,
+        operation: PreCaptureOperation,
+    ) -> Result<()> {
+        let request = models::PreCaptureHookRequest {
+            sandbox_id: sandbox_id.to_string(),
+            team_id: team_id.to_string(),
+            sandbox_instance_id: sandbox_instance_id.to_string(),
+            operation: operation.as_str().to_string(),
+        };
+        default_api::sandbox_pre_capture(&self.configuration, request)
+            .await
+            .map_err(|err| hook_error("pre-capture", err))?;
+        Ok(())
     }
 
     /// Invoke the stop hook: a sandbox has stopped.
@@ -354,6 +471,86 @@ impl CustomExtensionHookGuard {
         Ok(())
     }
 
+    /// Ask the extension to allow the current capture attempt.
+    ///
+    /// No-op when `[custom_extension].pre_capture_check` is disabled. A 4xx
+    /// response is a denial; a 5xx response, timeout, or transport failure
+    /// means approval could not be obtained. Any failure aborts the attempt
+    /// before the source VM is frozen.
+    pub(crate) async fn pre_capture(&self, operation: PreCaptureOperation) -> Result<()> {
+        if !self.client.pre_capture_check {
+            return Ok(());
+        }
+        let Some(sandbox_instance_id) = self.sandbox_instance_id else {
+            let source = anyhow::anyhow!("sandbox runtime has no active instance id");
+            warn!(
+                sandbox_id = %self.sandbox_id,
+                operation = %operation,
+                "custom extension pre-capture check failed: {source:#}"
+            );
+            return Err(PreCaptureCheckError::Failed {
+                operation,
+                sandbox_id: self.sandbox_id,
+                source,
+            }
+            .into());
+        };
+        match self
+            .client
+            .hook_pre_capture(
+                self.sandbox_id,
+                self.team_id,
+                sandbox_instance_id,
+                operation,
+            )
+            .await
+        {
+            Ok(()) => {
+                debug!(
+                    sandbox_id = %self.sandbox_id,
+                    sandbox_instance_id = %sandbox_instance_id,
+                    operation = %operation,
+                    "custom extension pre-capture hook allowed capture"
+                );
+                Ok(())
+            }
+            Err(source) => {
+                let denied = source
+                    .downcast_ref::<HookStatusError>()
+                    .is_some_and(HookStatusError::is_client_error);
+                if denied {
+                    warn!(
+                        sandbox_id = %self.sandbox_id,
+                        sandbox_instance_id = %sandbox_instance_id,
+                        operation = %operation,
+                        error = %source,
+                        "custom extension denied pre-capture"
+                    );
+                    Err(PreCaptureCheckError::Denied {
+                        operation,
+                        sandbox_id: self.sandbox_id,
+                        source,
+                    }
+                    .into())
+                } else {
+                    warn!(
+                        sandbox_id = %self.sandbox_id,
+                        sandbox_instance_id = %sandbox_instance_id,
+                        operation = %operation,
+                        error = %source,
+                        "custom extension pre-capture check failed"
+                    );
+                    Err(PreCaptureCheckError::Failed {
+                        operation,
+                        sandbox_id: self.sandbox_id,
+                        source,
+                    }
+                    .into())
+                }
+            }
+        }
+    }
+
     /// Deliver the stop hook now and clear the instance id.
     pub(crate) async fn stop(mut self) {
         if let Some(sandbox_instance_id) = self.sandbox_instance_id.take() {
@@ -489,7 +686,14 @@ pub(crate) mod tests {
                     .unwrap(),
                 ..Configuration::default()
             },
+            pre_capture_check: false,
         }
+    }
+
+    fn test_pre_capture_client(base: &str) -> CustomExtensionClient {
+        let mut client = test_client(base);
+        client.pre_capture_check = true;
+        client
     }
 
     fn find_sub(hay: &[u8], needle: &[u8]) -> Option<usize> {
@@ -576,6 +780,21 @@ pub(crate) mod tests {
         body: String,
     ) -> (String, mpsc::Receiver<(String, String)>) {
         spawn_test_server(status, body, 1).await
+    }
+
+    async fn spawn_sequence_server(
+        responses: Vec<(u16, String)>,
+    ) -> (String, mpsc::Receiver<(String, String)>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = mpsc::channel();
+        tokio::spawn(async move {
+            for (status, body) in responses {
+                let (stream, _) = listener.accept().await.unwrap();
+                handle_one_request(stream, status, body, tx.clone()).await;
+            }
+        });
+        (format!("http://{addr}"), rx)
     }
 
     #[tokio::test]
@@ -1007,5 +1226,216 @@ pub(crate) mod tests {
         assert_eq!(json["sandboxId"], sandbox_id.to_string());
         assert_eq!(json["sandboxInstanceId"], start_json["sandboxInstanceId"]);
         assert!(json.get("networkNamespacePath").is_none());
+    }
+
+    #[tokio::test]
+    async fn pre_capture_operations_send_expected_wire_request() {
+        for operation in [
+            PreCaptureOperation::Pause,
+            PreCaptureOperation::Snapshot,
+            PreCaptureOperation::Fork,
+        ] {
+            let (base, rx) = spawn_one_shot_server(200, "{}".to_string()).await;
+            let client = test_pre_capture_client(&base);
+            let sandbox_id = SandboxId::new();
+            let sandbox_instance_id = SandboxInstanceId::new();
+            let team_id = crate::types::TeamId::new(42).unwrap();
+
+            client
+                .hook_pre_capture(sandbox_id, team_id, sandbox_instance_id, operation)
+                .await
+                .expect("2xx pre-capture should allow capture");
+
+            let (request_line, body) = rx.recv().unwrap();
+            assert_eq!(request_line, "POST /sandbox-hook/pre-capture HTTP/1.1");
+            let json: serde_json::Value = serde_json::from_str(&body).unwrap();
+            assert_eq!(json["sandboxId"], sandbox_id.to_string());
+            assert_eq!(json["teamId"], "42");
+            assert_eq!(json["sandboxInstanceId"], sandbox_instance_id.to_string());
+            assert_eq!(json["operation"], operation.as_str());
+        }
+    }
+
+    #[tokio::test]
+    async fn pre_capture_guard_uses_current_instance_and_feature_gate() {
+        let (base, rx) = spawn_one_shot_server(200, "{}".to_string()).await;
+        let guard = CustomExtensionHookGuard::new(
+            Arc::new(test_client(&base)),
+            SandboxId::new(),
+            crate::types::DEFAULT_TEAM_ID,
+        );
+        guard
+            .pre_capture(PreCaptureOperation::Pause)
+            .await
+            .expect("disabled pre-capture check is a no-op");
+        assert!(
+            rx.try_recv().is_err(),
+            "disabled pre-capture check must not call the extension"
+        );
+
+        let (base, rx) = spawn_test_server(200, "{}".to_string(), 3).await;
+        let sandbox_id = SandboxId::new();
+        let mut guard = CustomExtensionHookGuard::new(
+            Arc::new(test_pre_capture_client(&base)),
+            sandbox_id,
+            crate::types::DEFAULT_TEAM_ID,
+        );
+        guard
+            .start_resume(
+                "/var/run/netns/agentenv-ns-pre-capture",
+                Ipv4Addr::new(10, 11, 0, 132),
+                None,
+                None,
+            )
+            .await
+            .expect("start-resume hook should succeed");
+        guard
+            .pre_capture(PreCaptureOperation::Snapshot)
+            .await
+            .expect("allowed pre-capture should succeed");
+        guard.stop().await;
+
+        let (_, start_body) = rx.recv().unwrap();
+        let (request_line, pre_capture_body) = rx.recv().unwrap();
+        let _ = rx.recv().unwrap();
+        assert_eq!(request_line, "POST /sandbox-hook/pre-capture HTTP/1.1");
+        let start_json: serde_json::Value = serde_json::from_str(&start_body).unwrap();
+        let pre_capture_json: serde_json::Value = serde_json::from_str(&pre_capture_body).unwrap();
+        assert_eq!(pre_capture_json["sandboxId"], sandbox_id.to_string());
+        assert_eq!(
+            pre_capture_json["sandboxInstanceId"],
+            start_json["sandboxInstanceId"]
+        );
+        assert_eq!(pre_capture_json["operation"], "snapshot");
+    }
+
+    #[tokio::test]
+    async fn pre_capture_requires_active_instance() {
+        let (base, rx) = spawn_one_shot_server(200, "{}".to_string()).await;
+        let guard = CustomExtensionHookGuard::new(
+            Arc::new(test_pre_capture_client(&base)),
+            SandboxId::new(),
+            crate::types::DEFAULT_TEAM_ID,
+        );
+
+        let err = guard
+            .pre_capture(PreCaptureOperation::Pause)
+            .await
+            .expect_err("a guard without a started instance must fail closed");
+        assert!(matches!(
+            err.downcast_ref::<PreCaptureCheckError>(),
+            Some(PreCaptureCheckError::Failed { .. })
+        ));
+        assert!(err.to_string().contains("no active instance id"));
+        assert!(
+            rx.try_recv().is_err(),
+            "missing instance id must fail without calling the extension"
+        );
+    }
+
+    #[tokio::test]
+    async fn pre_capture_4xx_denial_preserves_client_error() {
+        let (base, _rx) = spawn_sequence_server(vec![
+            (200, "{}".to_string()),
+            (409, r#"{"error":"workspace still attached"}"#.to_string()),
+        ])
+        .await;
+        let mut guard = CustomExtensionHookGuard::new(
+            Arc::new(test_pre_capture_client(&base)),
+            SandboxId::new(),
+            crate::types::DEFAULT_TEAM_ID,
+        );
+        guard
+            .start_resume(
+                "/var/run/netns/agentenv-ns-pre-capture-deny",
+                Ipv4Addr::new(10, 11, 0, 133),
+                None,
+                None,
+            )
+            .await
+            .expect("start-resume hook should succeed");
+
+        let err = guard
+            .pre_capture(PreCaptureOperation::Pause)
+            .await
+            .expect_err("4xx pre-capture response must decline the capture");
+        assert!(matches!(
+            err.downcast_ref::<PreCaptureCheckError>(),
+            Some(PreCaptureCheckError::Denied { .. })
+        ));
+        assert!(err.to_string().contains("denied pause pre-capture"));
+        let hook_err = err
+            .chain()
+            .find_map(|cause| cause.downcast_ref::<HookStatusError>())
+            .expect("denial must preserve HookStatusError in the chain");
+        assert!(hook_err.is_client_error());
+        assert!(hook_err.to_string().contains("409"));
+    }
+
+    #[tokio::test]
+    async fn pre_capture_5xx_is_failure_not_denial() {
+        let (base, _rx) = spawn_sequence_server(vec![
+            (200, "{}".to_string()),
+            (502, r#"{"error":"bad gateway"}"#.to_string()),
+        ])
+        .await;
+        let mut guard = CustomExtensionHookGuard::new(
+            Arc::new(test_pre_capture_client(&base)),
+            SandboxId::new(),
+            crate::types::DEFAULT_TEAM_ID,
+        );
+        guard
+            .start_resume(
+                "/var/run/netns/agentenv-ns-pre-capture-5xx",
+                Ipv4Addr::new(10, 11, 0, 134),
+                None,
+                None,
+            )
+            .await
+            .expect("start-resume hook should succeed");
+
+        let err = guard
+            .pre_capture(PreCaptureOperation::Fork)
+            .await
+            .expect_err("5xx pre-capture response must abort the capture");
+        assert!(matches!(
+            err.downcast_ref::<PreCaptureCheckError>(),
+            Some(PreCaptureCheckError::Failed { .. })
+        ));
+        assert!(err.to_string().contains("pre-capture check failed"));
+        let hook_err = err
+            .chain()
+            .find_map(|cause| cause.downcast_ref::<HookStatusError>())
+            .expect("5xx failure must preserve HookStatusError in the chain");
+        assert!(hook_err.is_server_error());
+        assert!(!hook_err.is_client_error());
+    }
+
+    #[tokio::test]
+    async fn pre_capture_transport_failure_is_failure_not_denial() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        drop(listener);
+        let mut guard = CustomExtensionHookGuard::new(
+            Arc::new(test_pre_capture_client(&format!("http://{addr}"))),
+            SandboxId::new(),
+            crate::types::DEFAULT_TEAM_ID,
+        );
+        guard.sandbox_instance_id = Some(SandboxInstanceId::new());
+
+        let err = guard
+            .pre_capture(PreCaptureOperation::Snapshot)
+            .await
+            .expect_err("unreachable extension must fail the pre-capture check");
+        assert!(matches!(
+            err.downcast_ref::<PreCaptureCheckError>(),
+            Some(PreCaptureCheckError::Failed { .. })
+        ));
+        assert!(err.to_string().contains("pre-capture check failed"));
+        assert!(
+            err.chain()
+                .all(|cause| cause.downcast_ref::<HookStatusError>().is_none()),
+            "transport failures must not be classified as extension HTTP denials"
+        );
     }
 }

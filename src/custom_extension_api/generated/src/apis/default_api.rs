@@ -1,7 +1,7 @@
 /*
  * AENV Custom Extension API
  *
- * HTTP API implemented by the custom extension service configured via [custom_extension].url. The custom extension currently supports sandbox lifecycle hooks (under /sandbox-hook/_*), invoked by the AENV Firecracker sandbox runtime; more capabilities may be added in the future. The runtime treats any connection error, timeout, or non-2xx response as a failure of the corresponding sandbox operation (except the best-effort stop notification). Instance identity: sandboxId alone is reused across pause/resume cycles, so every start-fresh / start-resume hook carries a fresh sandboxInstanceId that uniquely identifies one runtime instance of the sandbox. The stop hook carries the sandboxInstanceId of the instance being torn down. Because the stop notification is best-effort and may be delivered out of order (e.g. a pause's stop arriving after the resume's start-resume), the extension should treat (sandboxId, sandboxInstanceId) as the identity of a running instance and ignore stop notifications whose sandboxInstanceId is not the latest started instance for that sandbox. The in-place pause+resume performed during snapshot capture does not fire the stop hook and does not change the instance id.
+ * HTTP API implemented by the custom extension service configured via [custom_extension].url. The custom extension currently supports sandbox lifecycle hooks (under /sandbox-hook/_*), invoked by the AENV Firecracker sandbox runtime; more capabilities may be added in the future. The runtime treats any connection error, timeout, or non-2xx response as a failure of the corresponding sandbox operation (except the best-effort stop notification). Instance identity: sandboxId alone is reused across pause/resume cycles, so every start-fresh / start-resume hook carries a fresh sandboxInstanceId that uniquely identifies one runtime instance of the sandbox. The stop hook carries the sandboxInstanceId of the instance being torn down. Because the stop notification is best-effort and may be delivered out of order (e.g. a pause's stop arriving after the resume's start-resume), the extension should treat (sandboxId, sandboxInstanceId) as the identity of a running instance and ignore stop notifications whose sandboxInstanceId is not the latest started instance for that sandbox. The in-place pause+resume performed during snapshot capture does not fire the stop hook and does not change the instance id. When [custom_extension].pre_capture_check is enabled, the pre-capture hook asks the extension to allow or decline each pause, live snapshot, and fork capture attempt before the source VM is frozen. A 4xx response declines that attempt; a 5xx response, timeout, or transport failure means approval could not be obtained.
  *
  * The version of the OpenAPI document: 0.1.0
  *
@@ -17,6 +17,13 @@ use serde::{de::Error as _, Deserialize, Serialize};
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum SandboxPatchParamsError {
+    UnknownValue(serde_json::Value),
+}
+
+/// struct for typed errors of method [`sandbox_pre_capture`]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum SandboxPreCaptureError {
     UnknownValue(serde_json::Value),
 }
 
@@ -81,6 +88,42 @@ pub async fn sandbox_patch_params(
     } else {
         let content = resp.text().await?;
         let entity: Option<SandboxPatchParamsError> = serde_json::from_str(&content).ok();
+        Err(Error::ResponseError(ResponseContent {
+            status,
+            content,
+            entity,
+        }))
+    }
+}
+
+/// Called before a pause (explicit, automatic timeout, or shutdown), live snapshot, or fork captures the source VM, while the source is still running. Only called when [custom_extension].pre_capture_check is enabled. A 2xx response allows this attempt; a 4xx response declines it; a 5xx response, timeout, or transport failure means approval could not be obtained. Each capture attempt sends a fresh request, and the extension should decide from its own state without calling back synchronously into the locked sandbox operation. Explicit deletion does not invoke this hook.
+pub async fn sandbox_pre_capture(
+    configuration: &configuration::Configuration,
+    pre_capture_hook_request: models::PreCaptureHookRequest,
+) -> Result<(), Error<SandboxPreCaptureError>> {
+    // add a prefix to parameters to efficiently prevent name collisions
+    let p_body_pre_capture_hook_request = pre_capture_hook_request;
+
+    let uri_str = format!("{}/sandbox-hook/pre-capture", configuration.base_path);
+    let mut req_builder = configuration
+        .client
+        .request(reqwest::Method::POST, &uri_str);
+
+    if let Some(ref user_agent) = configuration.user_agent {
+        req_builder = req_builder.header(reqwest::header::USER_AGENT, user_agent.clone());
+    }
+    req_builder = req_builder.json(&p_body_pre_capture_hook_request);
+
+    let req = req_builder.build()?;
+    let resp = configuration.client.execute(req).await?;
+
+    let status = resp.status();
+
+    if !status.is_client_error() && !status.is_server_error() {
+        Ok(())
+    } else {
+        let content = resp.text().await?;
+        let entity: Option<SandboxPreCaptureError> = serde_json::from_str(&content).ok();
         Err(Error::ResponseError(ResponseContent {
             status,
             content,

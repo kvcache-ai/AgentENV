@@ -5,6 +5,7 @@ All URIs are relative to *http://localhost*
 Method | HTTP request | Description
 ------------- | ------------- | -------------
 [**sandbox_patch_params**](DefaultApi.md#sandbox_patch_params) | **POST** /sandbox-hook/patch-params | Applies an extension-defined patch to a sandbox's custom extension params.
+[**sandbox_pre_capture**](DefaultApi.md#sandbox_pre_capture) | **POST** /sandbox-hook/pre-capture | Invoked before pause, snapshot, or fork captures the source VM.
 [**sandbox_start_fresh**](DefaultApi.md#sandbox_start_fresh) | **POST** /sandbox-hook/start-fresh | Invoked before a fresh sandbox boots, after its network slot is allocated.
 [**sandbox_start_resume**](DefaultApi.md#sandbox_start_resume) | **POST** /sandbox-hook/start-resume | Invoked before a sandbox resumes from a snapshot, after its network slot is ready.
 [**sandbox_stop**](DefaultApi.md#sandbox_stop) | **POST** /sandbox-hook/stop | Invoked when a sandbox stops, before its network resources are released.
@@ -37,6 +38,36 @@ No authorization required
 
 - **Content-Type**: application/json
 - **Accept**: application/json
+
+[[Back to top]](#) [[Back to API list]](../README.md#documentation-for-api-endpoints) [[Back to Model list]](../README.md#documentation-for-models) [[Back to README]](../README.md)
+
+
+## sandbox_pre_capture
+
+> sandbox_pre_capture(pre_capture_hook_request)
+Invoked before pause, snapshot, or fork captures the source VM.
+
+Called before a pause (explicit, automatic timeout, or shutdown), live snapshot, or fork captures the source VM, while the source is still running. Only called when [custom_extension].pre_capture_check is enabled. A 2xx response allows this attempt; a 4xx response declines it; a 5xx response, timeout, or transport failure means approval could not be obtained. Each capture attempt sends a fresh request, and the extension should decide from its own state without calling back synchronously into the locked sandbox operation. Explicit deletion does not invoke this hook.
+
+### Parameters
+
+
+Name | Type | Description  | Required | Notes
+------------- | ------------- | ------------- | ------------- | -------------
+**pre_capture_hook_request** | [**PreCaptureHookRequest**](PreCaptureHookRequest.md) |  | [required] |
+
+### Return type
+
+ (empty response body)
+
+### Authorization
+
+No authorization required
+
+### HTTP request headers
+
+- **Content-Type**: application/json
+- **Accept**: Not defined
 
 [[Back to top]](#) [[Back to API list]](../README.md#documentation-for-api-endpoints) [[Back to Model list]](../README.md#documentation-for-models) [[Back to README]](../README.md)
 

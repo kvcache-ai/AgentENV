@@ -2,6 +2,7 @@
 
 HTTP API implemented by the custom extension service configured via [custom_extension].url. The custom extension currently supports sandbox lifecycle hooks (under /sandbox-hook/_*), invoked by the AENV Firecracker sandbox runtime; more capabilities may be added in the future. The runtime treats any connection error, timeout, or non-2xx response as a failure of the corresponding sandbox operation (except the best-effort stop notification).
 Instance identity: sandboxId alone is reused across pause/resume cycles, so every start-fresh / start-resume hook carries a fresh sandboxInstanceId that uniquely identifies one runtime instance of the sandbox. The stop hook carries the sandboxInstanceId of the instance being torn down. Because the stop notification is best-effort and may be delivered out of order (e.g. a pause's stop arriving after the resume's start-resume), the extension should treat (sandboxId, sandboxInstanceId) as the identity of a running instance and ignore stop notifications whose sandboxInstanceId is not the latest started instance for that sandbox. The in-place pause+resume performed during snapshot capture does not fire the stop hook and does not change the instance id.
+When [custom_extension].pre_capture_check is enabled, the pre-capture hook asks the extension to allow or decline each pause, live snapshot, and fork capture attempt before the source VM is frozen. A 4xx response declines that attempt; a 5xx response, timeout, or transport failure means approval could not be obtained.
 
 
 ## Overview
@@ -28,6 +29,7 @@ All URIs are relative to *http://localhost*
 Class | Method | HTTP request | Description
 ------------ | ------------- | ------------- | -------------
 *DefaultApi* | [**sandbox_patch_params**](docs/DefaultApi.md#sandbox_patch_params) | **POST** /sandbox-hook/patch-params | Applies an extension-defined patch to a sandbox's custom extension params.
+*DefaultApi* | [**sandbox_pre_capture**](docs/DefaultApi.md#sandbox_pre_capture) | **POST** /sandbox-hook/pre-capture | Invoked before pause, snapshot, or fork captures the source VM.
 *DefaultApi* | [**sandbox_start_fresh**](docs/DefaultApi.md#sandbox_start_fresh) | **POST** /sandbox-hook/start-fresh | Invoked before a fresh sandbox boots, after its network slot is allocated.
 *DefaultApi* | [**sandbox_start_resume**](docs/DefaultApi.md#sandbox_start_resume) | **POST** /sandbox-hook/start-resume | Invoked before a sandbox resumes from a snapshot, after its network slot is ready.
 *DefaultApi* | [**sandbox_stop**](docs/DefaultApi.md#sandbox_stop) | **POST** /sandbox-hook/stop | Invoked when a sandbox stops, before its network resources are released.
@@ -37,6 +39,7 @@ Class | Method | HTTP request | Description
 
  - [PatchCustomExtensionParamsHookRequest](docs/PatchCustomExtensionParamsHookRequest.md)
  - [PatchCustomExtensionParamsHookResponse](docs/PatchCustomExtensionParamsHookResponse.md)
+ - [PreCaptureHookRequest](docs/PreCaptureHookRequest.md)
  - [StartFreshHookRequest](docs/StartFreshHookRequest.md)
  - [StartFreshHookResponse](docs/StartFreshHookResponse.md)
  - [StartResumeHookRequest](docs/StartResumeHookRequest.md)
