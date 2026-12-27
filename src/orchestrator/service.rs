@@ -2636,7 +2636,8 @@ where
         self.auto_pause_retry_after
             .lock()
             .await
-            .contains_key(&sandbox_id)
+            .get(&sandbox_id)
+            .is_some_and(|at| *at > tokio::time::Instant::now())
     }
 
     async fn defer_auto_pause(&self, sandbox_id: SandboxId) {

@@ -5166,6 +5166,29 @@ async fn auto_pause_pre_capture_denial_backs_off_without_blocking_delete() -> Re
 }
 
 #[tokio::test]
+async fn auto_pause_backoff_deadline_is_checked_at_use() -> Result<()> {
+    setup();
+    let orchestrator = make_orchestrator_without_background(InMemoryMetadataStore::new());
+    let sandbox_id = SandboxId::new();
+
+    orchestrator.auto_pause_retry_after.lock().await.insert(
+        sandbox_id,
+        tokio::time::Instant::now() + Duration::from_secs(60),
+    );
+    assert!(orchestrator.auto_pause_deferred(sandbox_id).await);
+
+    orchestrator.auto_pause_retry_after.lock().await.insert(
+        sandbox_id,
+        tokio::time::Instant::now() - Duration::from_secs(1),
+    );
+    assert!(
+        !orchestrator.auto_pause_deferred(sandbox_id).await,
+        "an expired retry deadline must not defer the next scan"
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn auto_evict_task_does_not_keep_orchestrator_alive() -> anyhow::Result<()> {
     setup();
     let orchestrator = make_orchestrator().await;
