@@ -30,6 +30,8 @@ const MIN_META_LIFE: Duration = Duration::from_secs(300);
 const REGISTRY_AUTH_CHALLENGE_LIFE: Duration = Duration::from_secs(300);
 const PROBE_PER_URL_LIFE: Duration = Duration::from_secs(30);
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
+/// A URL lookup waits for its body inside the caller's deadline, so this is short.
+const LOOKUP_BODY_TIMEOUT: Duration = Duration::from_secs(1);
 const DEFAULT_RETRY_COUNT: u32 = 3;
 const DEFAULT_UPLOAD_CHUNK_SIZE: usize = 128 * 1024 * 1024;
 /// Wait before each retry. backon adds up to 100% jitter, so readers do not
@@ -583,7 +585,7 @@ impl RegistryFSImplV2 {
         if !auth_header.is_empty() {
             req = req.header(AUTHORIZATION, auth_header);
         }
-        let resp = send_request(RegistryEndpoint::Lookup, req)
+        let mut resp = send_request(RegistryEndpoint::Lookup, req)
             .await
             .context(format!("resolve actual URL request failed for {url}"))?;
         let status = resp.status();
@@ -606,6 +608,19 @@ impl RegistryFSImplV2 {
             }));
         }
         if status == StatusCode::OK || status == StatusCode::PARTIAL_CONTENT {
+            // The connection is pooled only after the body has arrived.
+            // A server that ignores the range sends the whole blob, so the
+            // read stops at the first chunk past one byte.
+            let _ = tokio::time::timeout(LOOKUP_BODY_TIMEOUT, async {
+                let mut body_len = 0;
+                while body_len <= 1 {
+                    match resp.chunk().await {
+                        Ok(Some(chunk)) => body_len += chunk.len(),
+                        _ => break,
+                    }
+                }
+            })
+            .await;
             return Ok(ActualUrlResponse::Success(UrlInfo {
                 mode: UrlMode::SelfAuth,
                 info: auth_header.to_string(),
@@ -3790,5 +3805,79 @@ mod tests {
             "bytes 0-0/12345".parse().expect("header value"),
         );
         assert_eq!(parse_content_range_total(&headers), Some(12345));
+    }
+
+    #[tokio::test]
+    async fn a_url_lookup_leaves_its_connection_for_the_next_request() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind server");
+        let addr = listener.local_addr().expect("server local addr");
+        let connections = Arc::new(AtomicUsize::new(0));
+        let accepted = connections.clone();
+        let server = tokio::spawn(async move {
+            loop {
+                let (mut stream, _) = listener.accept().await.expect("accept");
+                accepted.fetch_add(1, Ordering::Relaxed);
+                tokio::spawn(async move {
+                    let mut request = Vec::new();
+                    let mut buf = [0u8; 1024];
+                    loop {
+                        match stream.read(&mut buf).await {
+                            Ok(n) if n > 0 => request.extend_from_slice(&buf[..n]),
+                            _ => return,
+                        }
+                        if !request.ends_with(b"\r\n\r\n") {
+                            continue;
+                        }
+                        request.clear();
+                        let head = "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-0/4\r\nContent-Length: 1\r\n\r\n";
+                        if stream.write_all(head.as_bytes()).await.is_err() {
+                            return;
+                        }
+                        // The body follows the head after a pause, as from a proxy.
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                        if stream.write_all(b"a").await.is_err() {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+
+        let fs = RegistryFsV2::new();
+        let url = format!("http://{addr}/v2/test/blobs/digest");
+        for _ in 0..2 {
+            let response = fs.inner.resolve_actual_url_once(&url, "").await.unwrap();
+            assert!(matches!(response, ActualUrlResponse::Success(_)));
+        }
+        assert_eq!(connections.load(Ordering::Relaxed), 1);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn a_url_lookup_returns_while_the_body_is_stalled() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind server");
+        let addr = listener.local_addr().expect("server local addr");
+        let stall = Duration::from_secs(5);
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.expect("accept");
+            let mut request = [0u8; 1024];
+            let _ = stream.read(&mut request).await;
+            let head = "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-0/4\r\nContent-Length: 1\r\n\r\n";
+            let _ = stream.write_all(head.as_bytes()).await;
+            tokio::time::sleep(stall).await;
+            let _ = stream.write_all(b"a").await;
+        });
+
+        let fs = RegistryFsV2::new();
+        let url = format!("http://{addr}/v2/test/blobs/digest");
+        let start = Instant::now();
+        let response = fs.inner.resolve_actual_url_once(&url, "").await.unwrap();
+        assert!(matches!(response, ActualUrlResponse::Success(_)));
+        assert!(start.elapsed() < stall);
+        server.abort();
     }
 }
