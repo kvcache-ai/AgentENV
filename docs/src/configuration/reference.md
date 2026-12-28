@@ -662,15 +662,17 @@ Userspace block device configuration. Rootfs is served through an OverlayBD-back
 | `daemon_socket_path` | string | `"$AENV_RUNTIME/ublk-daemon.sock"` | Unix socket path used by the daemon |
 | `daemon_log_path` | string | `"$AENV_HOME/logs/ublk-daemon.log"` | File path for daemon logs; deployments are responsible for rotation and retention |
 | `daemon_metrics_listen_addr` | string | `"0.0.0.0:9103"` | HTTP listen address for daemon Prometheus metrics; empty string disables it |
-| `recovery_enabled` | bool | `true` | Create devices that survive a daemon restart or crash, using kernel ublk user recovery when supported. While no daemon serves a device, its I/O waits instead of failing |
+| `recovery_enabled` | bool | `true` | Create devices that survive a daemon restart or crash, using kernel ublk user recovery when supported. While no daemon serves a device, its I/O waits instead of failing. Ignored with the `nbd` backend, whose devices end with their daemon |
 | `recovery_concurrency` | int | unset | Devices a replacement daemon recovers at the same time. Unset or `0` uses one per CPU |
 | `queue_depth` | int | `16` | Maximum concurrent requests per ublk queue (`1..=1024`) |
+| `device_backend` | string | `"auto"` | Kernel interface that exposes OverlayBD images as block devices: `auto` (ublk when the running kernel provides `ublk_drv`, otherwise nbd), `ublk` (`/dev/ublkbN`, needs `ublk_drv`), or `nbd` (`/dev/nbdN`, needs the `nbd` module) for hosts without ublk such as older kernels |
 
 Environment variable override:
 
 - `AENV_UBLK_DAEMON_BINARY_PATH`
 - `AENV_UBLK_DAEMON_METRICS_LISTEN_ADDR`
 - `AENV_UBLK_QUEUE_DEPTH`
+- `AENV_UBLK_DEVICE_BACKEND`
 
 The daemon's `/metrics` endpoint includes OverlayBD device I/O metrics,
 aggregated across devices with `target="overlaybd"` (no device ID label):
@@ -684,6 +686,24 @@ The in-flight gauge includes requests still waiting on remote storage. Requests
 cancelled during device teardown leave the gauge on the next scan and do not
 count as completed requests. Series reset to zero after the last device is
 released. These metrics use the existing daemon metrics listener setting above.
+
+With `device_backend = "auto"`, the server resolves the interface once at
+startup, so the same configuration works on hosts with and without ublk.
+`server --setup-host` provisions the resolved backend: in `auto` mode it tries
+to load (and on apt hosts install) `ublk_drv`, and falls back to `nbd`. It
+persists that backend's module, installs its udev rules, and removes the other
+backend's files. The NBD rules grant the runtime group every `/dev/nbd*`
+device, so use the NBD backend only on hosts where AENV is the sole NBD user.
+Setup refuses to install them while another program has an NBD device
+connected.
+
+`scripts/install.sh` passes `AENV_UBLK_DEVICE_BACKEND` to server setup and
+records it in `/etc/default/aenv`, which overrides this key. Reinstalls keep
+the recorded value unless the variable is set. `scripts/docker-setup.sh` loads
+the module on the host itself and prints the selected backend. NBD devices
+cannot be resized in place, so the `[pool.block]` warm pool only reuses
+devices of the same size and does not prewarm unless `startup_prewarm` is set
+explicitly.
 
 ## `[ublk.overlaybd]`
 

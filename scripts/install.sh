@@ -13,7 +13,7 @@
 #            service -> /etc/systemd/system/aenv.service
 #            env     -> /etc/default/aenv
 # Runs:      sudo server --setup-only  (provisions runtime dependencies)
-#            sudo server --setup-host  (provisions virtualization access, ublk, and networking)
+#            sudo server --setup-host  (provisions virtualization access, block devices, and networking)
 #
 # Usage:
 #   curl -fsSL https://github.com/kvcache-ai/AgentENV/releases/latest/download/install.sh | sudo bash
@@ -23,6 +23,11 @@
 #
 # Override the AgentENV data directory:
 #   sudo AENV_HOME_PATH=/path/to/aenv/data bash install.sh
+#
+# Select the block device backend (default auto: server setup uses ublk when
+# the kernel can load ublk_drv, otherwise nbd). Reinstalls keep the saved
+# choice unless this is set:
+#   sudo AENV_UBLK_DEVICE_BACKEND=nbd bash install.sh
 
 set -euo pipefail
 export LC_ALL=C
@@ -47,10 +52,41 @@ ENV_FILE="/etc/default/${SERVICE_NAME}"
 RUNTIME_DIR="/run/aenv"
 VIRTUALIZATION_MODE="${AENV_VIRTUALIZATION_MODE:-kvm}"
 
+# Print the last value assigned to key $1 in env file $2, as systemd reads
+# it: surrounding whitespace and one pair of matching quotes are dropped.
+env_file_value() {
+    local line value=""
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        line="${line#"${line%%[![:space:]]*}"}"
+        [[ "$line" == "$1="* ]] || continue
+        value="${line#*=}"
+        value="${value%"${value##*[![:space:]]}"}"
+        if [[ "$value" == \"*\" || "$value" == \'*\' ]]; then
+            value="${value:1:${#value}-2}"
+        fi
+    done < "$2"
+    printf '%s' "$value"
+}
+
+# Reinstalls keep the recorded backend unless the caller overrides it.
+DEVICE_BACKEND="${AENV_UBLK_DEVICE_BACKEND:-}"
+if [[ -z "$DEVICE_BACKEND" && -f "$ENV_FILE" ]]; then
+    DEVICE_BACKEND="$(env_file_value AENV_UBLK_DEVICE_BACKEND <(sudo cat "$ENV_FILE"))"
+fi
+DEVICE_BACKEND="${DEVICE_BACKEND:-auto}"
+
 case "$VIRTUALIZATION_MODE" in
     kvm|pvm) ;;
     *)
         echo "error: unsupported AENV_VIRTUALIZATION_MODE=${VIRTUALIZATION_MODE@Q}; expected kvm or pvm" >&2
+        exit 1
+        ;;
+esac
+
+case "$DEVICE_BACKEND" in
+    auto|ublk|nbd) ;;
+    *)
+        echo "error: unsupported AENV_UBLK_DEVICE_BACKEND=${DEVICE_BACKEND@Q}; expected auto, ublk, or nbd" >&2
         exit 1
         ;;
 esac
@@ -265,22 +301,19 @@ if [[ ! -f "$CONFIG_PATH" ]]; then
     sudo install -o root -g "$SERVICE_GROUP" -m 0640 "$tmp_dir/default.toml" "$CONFIG_PATH"
 fi
 
-# Raise the legacy ublk device limit before server setup loads the module.
-UBLK_MODPROBE_CONF="/etc/modprobe.d/aenv-ublk.conf"
-sudo install -d -m 0755 "$(dirname "$UBLK_MODPROBE_CONF")"
-printf '%s\n' 'options ublk_drv ublks_max=4096' | sudo tee "$UBLK_MODPROBE_CONF" > /dev/null
-
 if [[ "$SKIP_SETUP" == "1" ]]; then
     echo "Skipping setup (SKIP_SETUP=1)."
 else
     echo "Running dependency setup ..."
     sudo AENV_CONFIG_PATH="${CONFIG_PATH}" AENV_HOME_PATH="${DATA_DIR}" \
         AENV_VIRTUALIZATION_MODE="${VIRTUALIZATION_MODE}" \
+        AENV_UBLK_DEVICE_BACKEND="${DEVICE_BACKEND}" \
         "${INSTALL_DIR}/server" --setup-only
 
-    echo "Provisioning virtualization device access, ublk, and host networking for ${SERVICE_USER} ..."
+    echo "Provisioning virtualization device access, block devices, and host networking for ${SERVICE_USER} ..."
     sudo AENV_CONFIG_PATH="${CONFIG_PATH}" AENV_HOME_PATH="${DATA_DIR}" \
         AENV_VIRTUALIZATION_MODE="${VIRTUALIZATION_MODE}" \
+        AENV_UBLK_DEVICE_BACKEND="${DEVICE_BACKEND}" \
         "${INSTALL_DIR}/server" --setup-host \
         --runtime-user "$SERVICE_USER" --runtime-group "$SERVICE_GROUP"
 fi
@@ -306,6 +339,7 @@ AENV_CONFIG_PATH="${CONFIG_PATH}"
 AENV_HOME_PATH="${DATA_DIR}"
 AENV_RUNTIME_PATH="${RUNTIME_DIR}"
 AENV_VIRTUALIZATION_MODE="${VIRTUALIZATION_MODE}"
+AENV_UBLK_DEVICE_BACKEND="${DEVICE_BACKEND}"
 EOF
         ENV_FILE_STATUS="written"
     else
@@ -329,8 +363,10 @@ EOF
         found_home=0
         found_runtime=0
         found_virtualization=0
+        found_device_backend=0
         while IFS= read -r line || [[ -n "$line" ]]; do
-            case "$line" in
+            # Match keys as systemd does, ignoring leading whitespace.
+            case "${line#"${line%%[![:space:]]*}"}" in
                 AENV_CONFIG_PATH=*)
                     printf 'AENV_CONFIG_PATH="%s"\n' "$escaped_config" >> "$tmp_env"
                     found_config=1
@@ -346,6 +382,10 @@ EOF
                 AENV_VIRTUALIZATION_MODE=*)
                     printf 'AENV_VIRTUALIZATION_MODE="%s"\n' "$VIRTUALIZATION_MODE" >> "$tmp_env"
                     found_virtualization=1
+                    ;;
+                AENV_UBLK_DEVICE_BACKEND=*)
+                    printf 'AENV_UBLK_DEVICE_BACKEND="%s"\n' "$DEVICE_BACKEND" >> "$tmp_env"
+                    found_device_backend=1
                     ;;
                 *)
                     printf '%s\n' "$line" >> "$tmp_env"
@@ -363,6 +403,9 @@ EOF
         fi
         if [[ "$found_virtualization" == "0" ]]; then
             printf 'AENV_VIRTUALIZATION_MODE="%s"\n' "$VIRTUALIZATION_MODE" >> "$tmp_env"
+        fi
+        if [[ "$found_device_backend" == "0" ]]; then
+            printf 'AENV_UBLK_DEVICE_BACKEND="%s"\n' "$DEVICE_BACKEND" >> "$tmp_env"
         fi
         sudo install -o root -g "$SERVICE_GROUP" -m 0640 "$tmp_env" "$ENV_FILE"
         rm -f "$current_env" "$tmp_env"
@@ -418,6 +461,7 @@ echo "  Data   : ${DATA_DIR}"
 echo "  Config : ${CONFIG_PATH}"
 echo "  API key: ${DATA_DIR}/secrets/api-key (auto-generated when no API key is configured)"
 echo "  Mode   : ${VIRTUALIZATION_MODE}"
+echo "  Block  : ${DEVICE_BACKEND}"
 if [[ -d /run/systemd/system ]]; then
     if [[ "$ENV_FILE_STATUS" == "written" ]]; then
         echo "  Env    : ${ENV_FILE}"
@@ -443,7 +487,7 @@ else
     echo "    --inh-caps=+net_admin,+sys_admin --ambient-caps=+net_admin,+sys_admin \\"
     echo "    --bounding-set=-all,+net_admin,+sys_admin --nnp \\"
     echo "    env AENV_CONFIG_PATH=${CONFIG_PATH} AENV_HOME_PATH=${DATA_DIR} AENV_RUNTIME_PATH=${RUNTIME_DIR} \\"
-    echo "    AENV_VIRTUALIZATION_MODE=${VIRTUALIZATION_MODE} \\"
+    echo "    AENV_VIRTUALIZATION_MODE=${VIRTUALIZATION_MODE} AENV_UBLK_DEVICE_BACKEND=${DEVICE_BACKEND} \\"
     echo "    API_ADDR=127.0.0.1:8000 ${INSTALL_DIR}/server"
 fi
 echo ""

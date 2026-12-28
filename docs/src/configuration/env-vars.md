@@ -42,6 +42,7 @@ These variables are consumed by the repository's Docker Compose and Kubernetes h
 | `AENV_DATABASE_URL` | `sqlite://$AENV_HOME/metadata.sqlite3` | Metadata catalog target URL: `sqlite://<path>` (single-node default), `postgres://...` / `postgresql://...` (multi-node direct PostgreSQL), or `http://...` / `https://...` (standalone `server metadata serve` endpoint). |
 | `AENV_UBLK_DAEMON_BINARY_PATH` | `$AENV_HOME/ublk/uvm-ublk-daemon` | Override path to the `uvm-ublk-daemon` binary |
 | `AENV_UBLK_DAEMON_METRICS_LISTEN_ADDR` | `0.0.0.0:9103` | Override ublk daemon Prometheus metrics listen address; empty string disables it |
+| `AENV_UBLK_DEVICE_BACKEND` | `auto` | Select the kernel block-device interface for OverlayBD images: `auto` (ublk when the kernel provides `ublk_drv`, otherwise nbd), `ublk`, or `nbd` |
 | `AENV_FORCE_SYSCTL_TUNING` | unset | Set to `1` to force sysctl tuning in a privileged container with writable host sysctls. Normally skipped automatically inside containers. |
 | `AENV_FIRECRACKER_FREE_PAGE_REPORTING` | `true` | Set `firecracker.free_page_reporting` for new cold boots on this worker. |
 | `AENV_FIRECRACKER_WORK_DIR` | `$AENV_HOME/firecracker-work` | Override the parent directory for per-sandbox Firecracker work directories. |

@@ -69,6 +69,7 @@ fn daemon_spawn_config_from_app_config(config: &crate::cfg::AppConfig) -> Result
         recovery_enabled: ublk.recovery_enabled,
         qpl_job_pool_size: Some(config.qpl.ublk_daemon_job_pool_size),
         qpl_direct_decompress: Some(config.qpl.direct_decompress),
+        device_backend: ublk.device_backend.resolve(),
     })
 }
 

@@ -529,6 +529,7 @@ impl Env {
             recovery_enabled: true,
             qpl_job_pool_size: None,
             qpl_direct_decompress: None,
+            device_backend: uvm_ublk_daemon::DeviceBackendKind::Ublk,
         })
         .await
         .unwrap()

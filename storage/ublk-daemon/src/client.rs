@@ -10,6 +10,7 @@ use tokio::net::UnixStream;
 use tokio::time::{Duration, Instant};
 use warm_pool::PoolConfig;
 
+use crate::device::DeviceBackendKind;
 use crate::protocol::{
     recv_message, AccessMode, DaemonRequest, DaemonResponse, DeviceRole, DeviceSpec,
     PackRecordingState, SnapshotDeviceResult,
@@ -128,6 +129,8 @@ pub struct UblkDaemonSpawnConfig {
     /// Whether QPL hardware decompression skips bounce buffers; `None` keeps
     /// the daemon's default.
     pub qpl_direct_decompress: Option<bool>,
+    /// Kernel block-device interface used by the daemon.
+    pub device_backend: DeviceBackendKind,
 }
 
 impl UblkDaemonSpawnConfig {
@@ -208,11 +211,15 @@ impl UblkDaemonClient {
             pool_enabled = config.pool_config.is_some(),
             p2p_publish_enabled = config.p2p_publish_url.is_some(),
             recovery_enabled = config.recovery_enabled,
+            device_backend = config.device_backend.as_str(),
             "spawning ublk daemon"
         );
 
         let socket_path = config.socket_path.clone();
-        let recovery_enabled = config.recovery_enabled;
+        // NBD devices cannot outlive their daemon, so a replacement has
+        // nothing to recover; an exit is fatal as without recovery.
+        let recovery_enabled =
+            config.recovery_enabled && config.device_backend == DeviceBackendKind::Ublk;
         let child = Self::spawn_daemon(&config).await?;
 
         let client = Arc::new(Self {
@@ -251,6 +258,8 @@ impl UblkDaemonClient {
             .arg(&command.global_config)
             .arg("--resize-global-config")
             .arg(&command.resize_global_config)
+            .arg("--device-backend")
+            .arg(command.device_backend.as_str())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::inherit());
 
@@ -441,8 +450,11 @@ impl UblkDaemonClient {
     /// its devices are deleted so guests see I/O errors instead of hanging.
     pub async fn restart(&self) -> Result<()> {
         let inner = &self.inner;
-        if inner.command.is_none() {
+        let Some(command) = &inner.command else {
             bail!("cannot restart a ublk daemon this client did not spawn");
+        };
+        if command.device_backend != DeviceBackendKind::Ublk {
+            bail!("restarting the daemon requires the ublk backend; nbd devices cannot be handed over");
         }
         let _gate = inner.gate.write().await;
         inner.ensure_alive()?;
@@ -1537,6 +1549,25 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn restart_refuses_the_nbd_backend() {
+        let test_client = UblkDaemonClient::new_for_test(PathBuf::from("/tmp/none.sock"));
+        let inner = Arc::into_inner(Arc::into_inner(test_client).unwrap().inner).unwrap();
+        let mut command = daemon_command(None, None);
+        command.device_backend = DeviceBackendKind::Nbd;
+        let client = UblkDaemonClient {
+            inner: Arc::new(UblkDaemonClientInner {
+                command: Some(command),
+                ..inner
+            }),
+        };
+        let err = client.restart().await.unwrap_err();
+        assert!(
+            format!("{err:#}").contains("requires the ublk backend"),
+            "{err:#}"
+        );
+    }
+
+    #[tokio::test]
     async fn daemon_dead_fails_immediately() {
         let client = UblkDaemonClient::new_for_test(PathBuf::from("/nonexistent/test.sock"));
         client.inner.mark_dead("test daemon exit".into());
@@ -1575,6 +1606,7 @@ mod tests {
             qpl_job_pool_size: None,
             qpl_direct_decompress: None,
             recovery_enabled: true,
+            device_backend: DeviceBackendKind::Ublk,
         }
     }
 

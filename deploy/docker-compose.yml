@@ -11,6 +11,7 @@ x-agentenv-base: &agentenv-base
     AENV_DATABASE_URL: postgresql://agentenv:agentenv@postgres:5432/agentenv
     AENV_SNAPSHOT_GC_ENABLED: ${AENV_SNAPSHOT_GC_ENABLED:-true}
     AENV_VIRTUALIZATION_MODE: ${AENV_VIRTUALIZATION_MODE:-kvm}
+    AENV_UBLK_DEVICE_BACKEND: ${AENV_UBLK_DEVICE_BACKEND:-auto}
     API_ADDR: 0.0.0.0:8000
     AENV_UBLK_DAEMON_BINARY_PATH: /usr/local/bin/uvm-ublk-daemon
     AENV_OBSERVABILITY_SCHEDULER_REPORT_ENABLED: "true"

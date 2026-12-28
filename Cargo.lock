@@ -8395,6 +8395,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "uvm-nbd"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "bytes",
+ "futures",
+ "libc",
+ "storage-util",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "uvm-ublk"
 version = "0.1.0"
 dependencies = [
@@ -8420,6 +8433,7 @@ dependencies = [
  "tracing",
  "tracing-log",
  "tracing-subscriber",
+ "uvm-nbd",
 ]
 
 [[package]]
@@ -8443,6 +8457,7 @@ dependencies = [
  "toml",
  "tracing",
  "tracing-log",
+ "uvm-nbd",
  "uvm-ublk",
  "warm-pool",
 ]
