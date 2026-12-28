@@ -53,12 +53,14 @@ expect_failure() {
   local reason
   case "$kind" in
     failed) reason="systemd-tmpfiles-setup.service failed" ;;
-    mount-failed|mount-chain|mount-binds|mount-requisite|mount-indirect) reason="tmp.mount dependency tmp-test-delay.service failed" ;;
+    mount-failed|mount-chain|mount-binds|mount-requisite|mount-indirect|mount-late)
+      reason="tmp.mount dependency tmp-test-delay.service failed" ;;
     mount-queued) reason="tmp.mount failed" ;;
     mount-device) reason="tmp.mount dependency dev-tmpmissing.device failed" ;;
     mount-masked) reason="tmp.mount dependency tmp-test-delay.service failed (LoadState=masked)" ;;
     mount-missing) reason="tmp.mount dependency tmp-test-delay.service failed (LoadState=not-found)" ;;
     tmpfiles-dependency) reason="systemd-tmpfiles-setup.service dependency tmp-test-delay.service failed" ;;
+    tmpfiles-queued) reason="systemd-tmpfiles-setup.service failed to become active" ;;
     bad-mount) reason="tmp.mount failed to load" ;;
     stalled) reason="timed out waiting for guest /tmp" ;;
     query-error) reason="systemctl show failed: Failed to connect to bus: Permission denied" ;;
@@ -73,15 +75,16 @@ expect_failure() {
 if (( $# == 0 )); then
   set -- cleanup mount mount-only wrapper immediate failed mount-failed mount-chain \
     mount-binds mount-masked mount-missing mount-requisite mount-device mount-disabled \
-    mount-indirect mount-queued mount-skipped tmpfiles-dependency bad-mount bad-disabled query-error stalled
+    mount-indirect mount-late mount-queued mount-skipped tmpfiles-dependency tmpfiles-queued \
+    bad-mount bad-disabled tmpfiles-skipped tmpfiles-oneshot query-error stalled
 fi
 for kind in "$@"; do
   delay=12
   case "$kind" in
-    immediate) delay=0 ;;
+    immediate|tmpfiles-skipped|tmpfiles-oneshot) delay=0 ;;
     mount-failed|mount-chain|mount-binds|mount-masked|mount-missing|\
-    mount-requisite|mount-device|mount-disabled|mount-indirect|mount-queued|mount-skipped|\
-    tmpfiles-dependency|bad-mount|bad-disabled) delay=1 ;;
+    mount-requisite|mount-device|mount-disabled|mount-indirect|mount-late|mount-queued|mount-skipped|\
+    tmpfiles-dependency|tmpfiles-queued|bad-mount|bad-disabled) delay=1 ;;
     cleanup|mount|mount-only|wrapper|failed|query-error|stalled) ;;
     *) echo "Unknown fixture: $kind" >&2; exit 2 ;;
   esac
@@ -91,7 +94,8 @@ for kind in "$@"; do
     --build-arg "DELAY=$delay" --progress plain "$fixture"
   case "$kind" in
     failed|mount-failed|mount-chain|mount-binds|mount-masked|mount-missing|\
-    mount-requisite|mount-device|mount-indirect|mount-queued|tmpfiles-dependency|bad-mount|query-error|stalled)
+    mount-requisite|mount-device|mount-indirect|mount-late|mount-queued|\
+    tmpfiles-dependency|tmpfiles-queued|bad-mount|query-error|stalled)
       expect_failure; continue ;;
   esac
 

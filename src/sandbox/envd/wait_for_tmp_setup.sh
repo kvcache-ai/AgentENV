@@ -34,14 +34,21 @@ command -v systemctl >/dev/null || { echo "systemd is PID 1 but systemctl is mis
 set -f
 # Querying a disabled unit can load it even when it had no boot job.
 # A cancelled job may already be gone on the first poll. In that case
-# check whether the early boot targets actually pull in the unit.
+# check whether the boot target actually pulls in the unit.
 boot_jobs=
 requested_at_boot() {
     case " $boot_jobs " in *" $1 "*) return 0 ;; esac
     # Let systemd walk the pull-in graph, including indirect and cyclic
     # dependencies. Only inspect it for units with no observed job.
+    target=default.target
+    for arg in $("$bb" cat /proc/cmdline); do
+        case "$arg" in
+            --) break ;;
+            systemd.unit=?*) target=${arg#systemd.unit=} ;;
+        esac
+    done
     targets=$(systemctl list-dependencies --all --plain --no-pager --no-legend \
-        local-fs.target sysinit.target) || exit 1
+        -- "$target") || exit 1
     for member in $targets; do
         if [ "$member" = "$1" ]; then return 0; fi
     done
@@ -146,21 +153,22 @@ EOF_STATE
             for unit in $inactive; do
                 case " $loaded " in *" $unit "*) ;; *) continue ;; esac
                 requested_at_boot "$unit" || continue
-                # A condition skip is intentional. A cancelled mount job can
-                # leave even its failed prerequisite inactive (JobTimeoutSec).
-                if [ "$unit" = tmp.mount ]; then
-                    # ConditionResult also defaults to no before evaluation.
-                    condition=$(systemctl show -p ConditionResult -p ConditionTimestampMonotonic tmp.mount)
-                    case "$condition" in
-                        *ConditionResult=no*ConditionTimestampMonotonic=[1-9]*|\
-                        *ConditionTimestampMonotonic=[1-9]*ConditionResult=no*) continue ;;
-                    esac
-                fi
+                # ConditionResult defaults to no even when a prerequisite
+                # timed out before systemd could evaluate the conditions.
+                outcome=$(systemctl show -p ConditionResult -p ConditionTimestampMonotonic \
+                    -p RemainAfterExit -p ExecMainStartTimestampMonotonic "$unit")
+                case "$outcome" in
+                    *ConditionResult=no*ConditionTimestampMonotonic=[1-9]*|\
+                    *ConditionTimestampMonotonic=[1-9]*ConditionResult=no*) continue ;;
+                esac
                 check_dependencies "$unit"
-                if [ "$unit" = tmp.mount ]; then
-                    echo "tmp.mount failed to become active" >&2
-                    exit 1
-                fi
+                # A custom oneshot can return to inactive on success.
+                case "$outcome" in
+                    *RemainAfterExit=no*ExecMainStartTimestampMonotonic=[1-9]*|\
+                    *ExecMainStartTimestampMonotonic=[1-9]*RemainAfterExit=no*) continue ;;
+                esac
+                echo "$unit failed to become active" >&2
+                exit 1
             done
             exit 0
         fi

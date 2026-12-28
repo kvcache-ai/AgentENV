@@ -1,13 +1,6 @@
 #!/bin/sh
 set -eu
 kind=$(cat /etc/tmp-readiness-case)
-if test "$kind" = immediate; then
-    # Check the unrelated job is actually in progress, even on a restore.
-    # The start job may still be queued when the sandbox becomes ready.
-    # shellcheck disable=SC2016
-    timeout 15 sh -ec 'until test "$(systemctl show -p ActiveState --value tmp-test-unrelated.service)" = activating; do sleep 0.1; done'
-    test ! -e /run/tmp-test-unrelated-done
-fi
 
 tmp_mounted() {
     awk '$5=="/tmp" && / - tmpfs / {seen=1} END {exit !seen}' /proc/self/mountinfo
@@ -16,6 +9,9 @@ tmp_mounted() {
 setup_done() {
     if test "$kind" = mount-only; then
         tmp_mounted
+    elif test "$kind" = tmpfiles-skipped; then
+        test "$(systemctl show -p ConditionTimestampMonotonic --value systemd-tmpfiles-setup.service)" -gt 0 &&
+            test "$(systemctl show -p ConditionResult --value systemd-tmpfiles-setup.service)" = no
     else
         # The fixture's tmpfiles ExecStartPost writes this stamp.
         test -e /run/tmp-test-done
@@ -30,6 +26,11 @@ test "$(cat "$marker")" = "$1"
 echo "first write succeeded: phase=$phase"
 test "$(cat /proc/1/comm)" = systemd
 if test "$kind" = immediate; then
+    # Check the unrelated job is actually in progress, even on a restore.
+    # The start job may still be queued when the sandbox becomes ready.
+    # shellcheck disable=SC2016
+    timeout 15 sh -ec 'until test "$(systemctl show -p ActiveState --value tmp-test-unrelated.service)" = activating; do sleep 0.1; done'
+    test ! -e /run/tmp-test-unrelated-done
     touch /run/tmp-test-release
     timeout 15 sh -ec 'until test -e /run/tmp-test-unrelated-done; do sleep 0.1; done'
 fi

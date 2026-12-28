@@ -29,6 +29,14 @@ stalled)
     echo "TimeoutStartSec=infinity" >>"$drop"
     echo "ExecStartPre=/usr/bin/sleep infinity" >>"$drop"
     ;;
+tmpfiles-skipped|tmpfiles-oneshot)
+    ln -sfn /dev/null tmp.mount
+    if test "$1" = tmpfiles-skipped; then
+        printf '[Unit]\nConditionPathExists=/run/nonexistent-tmp-test\n' >"$drop"
+        exit 0
+    fi
+    echo 'RemainAfterExit=no' >>"$drop"
+    ;;
 cleanup|wrapper|immediate)
     if test "$1" = immediate; then
         # Run alongside tmpfiles with no ordering dependency between them.
@@ -61,8 +69,8 @@ SCRIPT
     echo "ExecStartPre=/usr/bin/sleep $2" >>"$drop"
     ;;
 mount|mount-only|mount-failed|mount-chain|mount-binds|mount-masked|mount-missing|\
-mount-requisite|mount-device|mount-disabled|mount-indirect|mount-queued|mount-skipped|\
-bad-mount|bad-disabled|tmpfiles-dependency)
+mount-requisite|mount-device|mount-disabled|mount-indirect|mount-late|mount-queued|mount-skipped|\
+bad-mount|bad-disabled|tmpfiles-dependency|tmpfiles-queued)
     echo 'd /tmp 1777 root root -' >/etc/tmpfiles.d/tmp.conf
     cat >tmp-test-delay.service <<UNIT
 [Unit]
@@ -72,7 +80,7 @@ Type=oneshot
 ExecStart=/usr/bin/sleep $2
 UNIT
     case "$1" in
-        mount-failed|mount-chain|mount-binds|mount-indirect|tmpfiles-dependency)
+        mount-failed|mount-chain|mount-binds|mount-indirect|mount-late|tmpfiles-dependency)
             echo 'ExecStart=/usr/bin/false' >>tmp-test-delay.service ;;
     esac
     dependency=tmp-test-delay.service
@@ -85,7 +93,7 @@ UNIT
         mount-missing) rm "$dependency" ;;
         mount-requisite) relation=Requisite ;;
         mount-skipped) condition=ConditionPathExists=/run/nonexistent-tmp-test ;;
-        mount-queued)
+        mount-queued|tmpfiles-queued)
             # The start job expires before the service can run. It stays inactive.
             cat >tmp-test-blocker.service <<'UNIT'
 [Unit]
@@ -101,7 +109,7 @@ After=tmp-test-blocker.service
 JobTimeoutSec=2s
 UNIT
             ;;
-        mount-indirect)
+        mount-indirect|mount-late)
             cat >tmp-test-helper.service <<'UNIT'
 [Unit]
 DefaultDependencies=no
@@ -111,8 +119,13 @@ After=tmp.mount
 Type=oneshot
 ExecStart=/usr/bin/true
 UNIT
-            mkdir -p sysinit.target.wants
-            ln -s ../tmp-test-helper.service sysinit.target.wants/
+            target=sysinit.target
+            if test "$1" = mount-late; then
+                target=multi-user.target
+                ln -sfn "/usr/lib/systemd/system/$target" default.target
+            fi
+            mkdir -p "$target.wants"
+            ln -s ../tmp-test-helper.service "$target.wants/"
             # Make the first poll miss the cancelled job, independent of boot speed.
             mv /usr/bin/systemctl /usr/bin/systemctl.real
             cat >/usr/bin/systemctl <<'SCRIPT'
@@ -130,10 +143,6 @@ SCRIPT
             dependency=dev-tmpmissing.device
             mkdir -p "$dependency.d"
             printf '[Unit]\nJobTimeoutSec=2s\n' >"$dependency.d/tmp-test.conf" ;;
-        tmpfiles-dependency)
-            ln -sfn /dev/null tmp.mount
-            printf '[Unit]\nRequires=%s\nAfter=%s\n' "$dependency" "$dependency" >"$drop"
-            exit 0 ;;
         mount-chain)
             # The intermediate unit is cancelled, so only the leaf reports failed.
             cat >tmp-test-middle.service <<UNIT
@@ -147,6 +156,12 @@ ExecStart=/usr/bin/true
 UNIT
             dependency=tmp-test-middle.service ;;
         bad-mount|bad-disabled) where=/other ;; # Does not match the tmp.mount unit name.
+    esac
+    case "$1" in
+        tmpfiles-dependency|tmpfiles-queued)
+            ln -sfn /dev/null tmp.mount
+            printf '[Unit]\nRequires=%s\nAfter=%s\n' "$dependency" "$dependency" >"$drop"
+            exit 0 ;;
     esac
     # Replace a possible vendor mask without writing through a symlink.
     cat >tmp-test-mount.unit <<UNIT
@@ -162,11 +177,15 @@ Type=tmpfs
 Options=mode=1777,nosuid,nodev
 UNIT
     mv -fT tmp-test-mount.unit tmp.mount
-    if test "$1" = mount-indirect; then
+    if test "$1" = mount-indirect || test "$1" = mount-late; then
         ln -sfn /dev/null systemd-tmpfiles-setup.service
         exit 0
     fi
-    if test "$1" != mount-disabled && test "$1" != bad-disabled; then
+    if test "$1" = mount-disabled || test "$1" = bad-disabled; then
+        # Ubuntu basic.target itself Wants=tmp.mount. Boot only through
+        # sysinit so the disabled mount is outside the boot transaction.
+        ln -sfn /usr/lib/systemd/system/sysinit.target default.target
+    else
         mkdir -p local-fs.target.wants
         ln -sfn ../tmp.mount local-fs.target.wants/tmp.mount
         if test "$1" != mount && test "$1" != mount-skipped; then
