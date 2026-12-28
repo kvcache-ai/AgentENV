@@ -4,7 +4,7 @@ use super::test_support::client;
 use super::*;
 use crate::image::test_support::{FakeRegistry, FakeRegistryLogin};
 
-const MANIFEST: &str = r#"{"schemaVersion":2}"#;
+const MANIFEST: &str = r#"{"schemaVersion":2,"config":{},"layers":[]}"#;
 
 /// The text of the manifest that the client returns for `image_ref`.
 async fn manifest(client: &RegistryClient, image_ref: &str) -> Option<String> {
@@ -115,6 +115,20 @@ async fn a_registry_that_regctl_has_settings_for_is_left_to_regctl() {
 }
 
 #[tokio::test]
+async fn an_unreadable_regctl_config_leaves_the_registry_to_regctl() {
+    let temp = tempfile::tempdir().unwrap();
+    let registry = FakeRegistry::start(FakeRegistryLogin::None).await;
+    registry.put_manifest("team/app", "v1", MANIFEST.as_bytes());
+    let regctl_config = temp.path().join("regctl-dir");
+    std::fs::create_dir(&regctl_config).unwrap();
+    let client = RegistryClient::new(Vec::new(), Some(regctl_config), LONG, true);
+    let image_ref = format!("{}/team/app:v1", registry.host);
+
+    assert_eq!(manifest(&client, &image_ref).await, None);
+    assert_eq!(registry.requests(), 0);
+}
+
+#[tokio::test]
 async fn a_basic_registry_without_a_login_on_the_node_is_left_to_regctl() {
     let registry = FakeRegistry::start(FakeRegistryLogin::Basic).await;
     registry.put_manifest("team/app", "v1", MANIFEST.as_bytes());
@@ -210,6 +224,34 @@ async fn a_registry_that_answers_with_something_that_is_no_manifest_is_left_to_r
     assert_eq!(manifest(&client, &image_ref).await, None);
 
     assert_eq!(registry.requests(), 1);
+}
+
+#[tokio::test]
+async fn a_200_json_error_page_is_not_treated_as_a_manifest_and_is_left_to_regctl() {
+    for body in [
+        br#"{"errors":[{"code":"UNAUTHORIZED","message":"denied"}]}"#.as_slice(),
+        b"null".as_slice(),
+    ] {
+        let registry = FakeRegistry::start(FakeRegistryLogin::None).await;
+        registry.put_manifest("team/app", "v1", body);
+        let client = client(None, LONG);
+        let image_ref = format!("{}/team/app:v1", registry.host);
+
+        assert_eq!(manifest(&client, &image_ref).await, None);
+        assert_eq!(manifest(&client, &image_ref).await, None);
+        assert_eq!(registry.requests(), 1);
+    }
+}
+
+#[tokio::test]
+async fn an_oci_index_is_accepted_as_a_manifest() {
+    let index = r#"{"schemaVersion":2,"manifests":[]}"#;
+    let registry = FakeRegistry::start(FakeRegistryLogin::None).await;
+    registry.put_manifest("team/app", "v1", index.as_bytes());
+    let client = client(None, LONG);
+    let image_ref = format!("{}/team/app:v1", registry.host);
+
+    assert_eq!(manifest(&client, &image_ref).await.as_deref(), Some(index));
 }
 
 #[tokio::test]

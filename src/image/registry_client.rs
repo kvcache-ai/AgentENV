@@ -142,8 +142,8 @@ impl RegistryClient {
             .fetch(&host, &path, digest, MANIFEST_MEDIA_TYPES, false)
             .await?;
         let manifest = String::from_utf8(body).ok().and_then(|raw| {
-            let json = serde_json::from_str(&raw).ok()?;
-            Some((raw, json))
+            let json: serde_json::Value = serde_json::from_str(&raw).ok()?;
+            is_manifest_or_index(&json).then_some((raw, json))
         });
         if manifest.is_none() {
             // Such as the error page of a proxy in front of the registry.
@@ -216,14 +216,16 @@ impl RegistryClient {
 
     /// Whether `regctl` has settings of its own for `host`, such as a
     /// mirror, a certificate or no TLS. The client knows none of them, so
-    /// `regctl` answers for such a registry. A file that is no JSON counts
-    /// as settings, because `regctl` is the one to report it.
+    /// `regctl` answers for such a registry. A file that cannot be read or
+    /// is no JSON counts as settings, because `regctl` is the one to report
+    /// it.
     async fn regctl_has_settings(&self, host: &str) -> bool {
         let Some(path) = &self.regctl_config else {
             return false;
         };
-        let Ok(raw) = tokio::fs::read(path).await else {
-            return false;
+        let raw = match tokio::fs::read(path).await {
+            Ok(raw) => raw,
+            Err(error) => return error.kind() != std::io::ErrorKind::NotFound,
         };
         let Ok(config) = serde_json::from_slice::<serde_json::Value>(&raw) else {
             return true;
@@ -387,6 +389,20 @@ fn regctl_config_path() -> Option<PathBuf> {
             let home = std::env::var_os("HOME")?;
             Some(PathBuf::from(home).join(".regctl/config.json"))
         })
+}
+
+/// Whether `json` has the shape of a schema-2 image manifest or index.
+fn is_manifest_or_index(json: &serde_json::Value) -> bool {
+    let is_schema_v2 = json
+        .get("schemaVersion")
+        .and_then(serde_json::Value::as_u64)
+        == Some(2);
+    let is_index = json
+        .get("manifests")
+        .is_some_and(serde_json::Value::is_array);
+    let is_manifest = json.get("config").is_some_and(serde_json::Value::is_object)
+        && json.get("layers").is_some_and(serde_json::Value::is_array);
+    is_schema_v2 && (is_index || is_manifest)
 }
 
 /// Whether one of the challenges in `headers` is for the Basic scheme.
