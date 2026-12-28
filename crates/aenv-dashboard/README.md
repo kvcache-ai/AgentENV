@@ -48,9 +48,10 @@ keeps its dark background and ANSI colors in both themes.
 
 ## Building the browser dashboard
 
-Release binaries and published server images include the dashboard. Running
-them requires no frontend tools. Local `cargo build`, `make build-server` and
-Docker builds omit the dashboard by default.
+[Docker Compose](../../docs/src/deployment/docker-compose.md) builds the dashboard
+inside Docker as part of `make deploy-up`. Open `http://127.0.0.1:8000/dashboard/`
+after startup. Release binaries and published images also include the dashboard.
+Local `cargo build`, `make build-server` and standalone Docker builds omit it by default.
 
 To build a local server with the dashboard, install Native Shell 0.10.0 with
 its matching web runtime, Node.js 22 and npm. Run the following from the
@@ -61,9 +62,9 @@ make build-server-dashboard
 ```
 
 This rebuilds the frontend before compiling the node with the `dashboard`
-Cargo feature. Run it again after frontend edits. For a local Docker build,
-first run `make -C crates/aenv-dashboard bundle`, then pass
-`--build-arg AENV_SERVER_FEATURES=dashboard` to the server image build.
+Cargo feature. Run it again after frontend edits. For a standalone Docker build, pass
+`--build-arg AENV_SERVER_SOURCE=server-with-dashboard --build-arg AENV_SERVER_FEATURES=dashboard`
+to build and embed the frontend inside Docker.
 
 The [dashboard workflow](../../.github/workflows/dashboard.yml) downloads
 and verifies the pinned Linux x86-64 NSH tools, builds the frontend and

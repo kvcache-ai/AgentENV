@@ -21,16 +21,7 @@ jobs:
       - name: Install Native Shell and the matching web runtime
         working-directory: ${{ runner.temp }}
         run: |
-          set -euo pipefail
-          for file in nsh-linux-x86_64.tar.gz nsh-web.tar.gz; do
-            curl -fsSL --retry 3 -O "https://github.com/longbridge/nsh/releases/download/v0.10.0/$file"
-          done
-          sha256sum --check <<'SUMS'
-          e3cf02629ba3efc781f76a60a29b7a85d89c5fba700dc868f346136f987e7f01  nsh-linux-x86_64.tar.gz
-          5039efe523c81afe4ced9e407de7b3404e8dc139c2ec9114d5721743d23bf603  nsh-web.tar.gz
-          SUMS
-          tar -xzf nsh-linux-x86_64.tar.gz
-          tar -xzf nsh-web.tar.gz
+          bash "$GITHUB_WORKSPACE/crates/aenv-dashboard/install-nsh.sh"
           echo "$RUNNER_TEMP/nsh/bin" >> "$GITHUB_PATH"
 
       - name: Build dashboard

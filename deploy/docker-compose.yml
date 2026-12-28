@@ -1,3 +1,12 @@
+x-runtime-build: &runtime-build
+  context: ..
+  dockerfile: deploy/docker/Dockerfile.agentenv
+  args:
+    AENV_GIT_COMMIT: ${AENV_GIT_COMMIT:-}
+    APT_MIRROR_BASE: ${APT_MIRROR_BASE:-}
+    AENV_SERVER_SOURCE: server-with-dashboard
+    AENV_SERVER_FEATURES: dashboard
+
 x-agentenv-base: &agentenv-base
   image: agentenv-runtime:latest
   init: true
@@ -52,12 +61,7 @@ services:
 
   database-migrate:
     image: agentenv-runtime:latest
-    build:
-      context: ..
-      dockerfile: deploy/docker/Dockerfile.agentenv
-      args:
-        AENV_GIT_COMMIT: ${AENV_GIT_COMMIT:-}
-        APT_MIRROR_BASE: ${APT_MIRROR_BASE:-}
+    build: *runtime-build
     entrypoint: ["/server"]
     command: ["db", "migrate"]
     working_dir: /workspace
@@ -119,12 +123,7 @@ services:
 
   agentenv-a:
     <<: *agentenv-base
-    build:
-      context: ..
-      dockerfile: deploy/docker/Dockerfile.agentenv
-      args:
-        AENV_GIT_COMMIT: ${AENV_GIT_COMMIT:-}
-        APT_MIRROR_BASE: ${APT_MIRROR_BASE:-}
+    build: *runtime-build
     container_name: agentenv-a
     environment:
       <<: *agentenv-environment
