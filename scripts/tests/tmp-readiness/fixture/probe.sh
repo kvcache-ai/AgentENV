@@ -27,6 +27,10 @@ printf '%s\n' "$1" >"$marker"
 test "$(cat "$marker")" = "$1"
 echo "first write succeeded: phase=$phase"
 test "$(cat /proc/1/comm)" = systemd
+if test "$kind" = immediate; then
+    touch /run/tmp-test-release
+    timeout 15 sh -ec 'until test -e /run/tmp-test-unrelated-done; do sleep 0.1; done'
+fi
 # On an unfixed build, wait for the race to play out before reporting failure.
 remaining=45
 until setup_done; do
@@ -35,5 +39,9 @@ until setup_done; do
     remaining=$((remaining - 1))
 done
 if test "$kind" = mount; then tmp_mounted; fi
+if test "$kind" = mount-disabled; then
+    test "$(systemctl show -p ActiveState --value tmp.mount)" = inactive
+    awk '$5=="/tmp" {exit 1}' /proc/self/mountinfo
+fi
 test "$(cat "$marker")" = "$1"
 test "$phase" = "done"

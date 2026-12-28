@@ -32,6 +32,20 @@ command -v systemctl >/dev/null || { echo "systemd is PID 1 but systemctl is mis
 # dependent can remain inactive, including at several levels of the chain.
 # Walk only inactive units, once per name. Unit lists are space separated.
 set -f
+# Querying a disabled unit can load it even when it had no boot job.
+# A cancelled job may already be gone on the first poll. In that case
+# check whether the early boot targets actually pull in the unit.
+boot_jobs=
+requested_at_boot() {
+    case " $boot_jobs " in *" $1 "*) return 0 ;; esac
+    targets=$(systemctl show --value -p Wants -p Requires -p BindsTo \
+        local-fs.target sysinit.target) || exit 1
+    for member in $targets; do
+        if [ "$member" = "$1" ]; then return 0; fi
+    done
+    return 1
+}
+
 check_dependencies() {
     root=$1
     seen=
@@ -40,8 +54,10 @@ check_dependencies() {
         shift
         case " $seen " in *" $dep "*) continue ;; esac
         seen="$seen $dep"
-        details=$(systemctl show -p ActiveState -p LoadState -p Requires -p BindsTo -p After -- "$dep")
+        details=$(systemctl show -p ActiveState -p LoadState -p Requires -p BindsTo \
+            -p Requisite -p After -- "$dep")
         requires=
+        requisite=
         after=
         active=
         while IFS= read -r field; do
@@ -57,12 +73,27 @@ check_dependencies() {
                     exit 1 ;;
                 ActiveState=*) active=${field#ActiveState=} ;;
                 Requires=*|BindsTo=*) requires="$requires ${field#*=}" ;;
+                Requisite=*) requisite=${field#Requisite=} ;;
                 After=*) after=${field#After=} ;;
             esac
         done <<EOF_DEP
 $details
 EOF_DEP
         [ "$active" = inactive ] || continue
+        # A timed-out device stays inactive. A successful oneshot service
+        # can also be inactive, so don't apply this rule to all Requires=.
+        case "$dep" in
+            *.device) echo "$root dependency $dep failed (inactive device)" >&2; exit 1 ;;
+        esac
+        for required in $requisite; do
+            case " $after " in
+                *" $required "*)
+                    if ! systemctl is-active --quiet -- "$required"; then
+                        echo "$root dependency $required failed (unmet Requisite)" >&2
+                        exit 1
+                    fi ;;
+            esac
+        done
         for required in $requires; do
             case " $after " in *" $required "*) set -- "$@" "$required" ;; esac
         done
@@ -85,7 +116,13 @@ while :; do
                     echo "$unit failed to load: ${line#LoadState=}" >&2
                     exit 1 ;;
                 Job=*) jobs=$((jobs + 1))
-                    if [ "$line" != Job= ]; then pending=true; fi ;;
+                    if [ "$line" != Job= ]; then
+                        pending=true
+                        case " $boot_jobs " in
+                            *" $unit "*) ;;
+                            *) boot_jobs="$boot_jobs $unit" ;;
+                        esac
+                    fi ;;
                 ActiveState=failed)
                     echo "$unit failed during boot" >&2
                     exit 1 ;;
@@ -98,7 +135,9 @@ $state
 EOF_STATE
         if [ "$states" -eq 2 ] && [ "$jobs" -eq 2 ] && [ "$pending" = false ]; then
             for unit in $inactive; do
-                case " $loaded " in *" $unit "*) check_dependencies "$unit" ;; esac
+                case " $loaded " in
+                    *" $unit "*) if requested_at_boot "$unit"; then check_dependencies "$unit"; fi ;;
+                esac
             done
             exit 0
         fi

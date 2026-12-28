@@ -37,7 +37,8 @@ cleanup|wrapper|immediate)
 DefaultDependencies=no
 [Service]
 Type=oneshot
-ExecStart=/usr/bin/sleep 12
+TimeoutStartSec=infinity
+ExecStart=/bin/sh -ec 'until test -e /run/tmp-test-release; do sleep 0.1; done'
 ExecStartPost=/usr/bin/touch /run/tmp-test-unrelated-done
 UNIT
         mkdir -p sysinit.target.wants
@@ -59,7 +60,8 @@ SCRIPT
     echo 'D /tmp 1777 root root -' >/etc/tmpfiles.d/tmp.conf
     echo "ExecStartPre=/usr/bin/sleep $2" >>"$drop"
     ;;
-mount|mount-only|mount-failed|mount-chain|mount-binds|mount-masked|mount-missing|bad-mount|tmpfiles-dependency)
+mount|mount-only|mount-failed|mount-chain|mount-binds|mount-masked|mount-missing|\
+mount-requisite|mount-device|mount-disabled|bad-mount|tmpfiles-dependency)
     echo 'd /tmp 1777 root root -' >/etc/tmpfiles.d/tmp.conf
     cat >tmp-test-delay.service <<UNIT
 [Unit]
@@ -77,8 +79,13 @@ UNIT
     where=/tmp
     case "$1" in
         mount-binds) relation=BindsTo ;;
-        mount-masked) ln -sfn /dev/null "$dependency" ;;
+        mount-masked|mount-disabled) ln -sfn /dev/null "$dependency" ;;
         mount-missing) rm "$dependency" ;;
+        mount-requisite) relation=Requisite ;;
+        mount-device)
+            dependency=dev-tmpmissing.device
+            mkdir -p "$dependency.d"
+            printf '[Unit]\nJobTimeoutSec=2s\n' >"$dependency.d/tmp-test.conf" ;;
         tmpfiles-dependency)
             ln -sfn /dev/null tmp.mount
             printf '[Unit]\nRequires=%s\nAfter=%s\n' "$dependency" "$dependency" >"$drop"
@@ -110,11 +117,13 @@ Type=tmpfs
 Options=mode=1777,nosuid,nodev
 UNIT
     mv -fT tmp-test-mount.unit tmp.mount
-    mkdir -p local-fs.target.wants
-    ln -sfn ../tmp.mount local-fs.target.wants/tmp.mount
-    if test "$1" != mount; then
-        ln -sfn /dev/null systemd-tmpfiles-setup.service
-        exit 0
+    if test "$1" != mount-disabled; then
+        mkdir -p local-fs.target.wants
+        ln -sfn ../tmp.mount local-fs.target.wants/tmp.mount
+        if test "$1" != mount; then
+            ln -sfn /dev/null systemd-tmpfiles-setup.service
+            exit 0
+        fi
     fi
     ;;
 *) exit 2;;
