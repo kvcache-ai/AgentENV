@@ -82,82 +82,82 @@ fn metric_ids(line: &str) -> Vec<String> {
 }
 
 #[test]
-fn aggregates_partial_pages_and_batches_running_guests() {
-    let rows = (0..100)
-        .map(|i| json!({"sandboxID":format!("s{i}"),"state":"running"}))
-        .collect::<Vec<_>>();
+fn one_page_forwards_filters_and_only_samples_its_running_rows() {
     let (client, task) = fixture(vec![
         (
-            "X-Next-Token: abc\r\nx-agentenv-unreachable-node-count: 2\r\n",
-            json!(rows),
-        ),
-        (
-            "",
-            json!([{"sandboxID":"s100","state":"running"},{"sandboxID":"sleeping","state":"paused"}]),
+            "X-Next-Token: opaque-next\r\nX-Total-Running: 100000\r\n",
+            json!([{"sandboxID":"s1","state":"running"},{"sandboxID":"s2","state":"paused"}]),
         ),
         ("", json!({"sandboxes":{"s1":{"cpuUsedPct":42}}})),
-        ("", json!({"sandboxes":{}})),
     ]);
-    let data = execute(&client, Request::List(Page::Sandboxes)).unwrap();
-    assert_eq!(data.rows.len(), 102);
-    assert_eq!(data.rows[1]["metrics"]["cpuUsedPct"], 42);
-    assert!(data.rows[0]["metrics"].is_null());
-    assert!(data.notice.contains("2 unreachable"));
-    let requests = task.join().unwrap();
-    assert!(requests[0].0.starts_with("GET /v2/sandboxes?limit=100 "));
+    let data = execute(
+        &client,
+        Request::Sandboxes {
+            limit: 25,
+            cursor: Some("prev".into()),
+            state: None,
+            oldest: true,
+        },
+    )
+    .unwrap();
+    assert_eq!(data.rows.len(), 2);
+    assert_eq!(data.rows[0]["metrics"]["cpuUsedPct"], 42);
+    assert!(data.rows[1]["metrics"].is_null());
+    assert_eq!(data.next_token.as_deref(), Some("opaque-next"));
+    assert_eq!(data.total_running, Some(100000));
+    let calls = task.join().unwrap();
+    assert_eq!(calls.len(), 2);
+    assert!(calls[0]
+        .0
+        .starts_with("GET /v2/sandboxes?limit=25&order=asc&nextToken=prev "));
     assert_eq!(
-        header(&requests[0].2, "x-agentenv-allow-partial"),
+        header(&calls[0].2, "x-agentenv-allow-partial"),
         Some("true")
     );
-    assert!(requests[1].0.contains("nextToken=abc"));
-    assert_eq!(
-        header(&requests[1].2, "x-agentenv-allow-partial"),
-        Some("true")
-    );
-    assert!(requests[2]
-        .0
-        .starts_with("GET /sandboxes/metrics?sandbox_ids="));
-    assert_eq!(metric_ids(&requests[2].0).len(), 100);
-    assert!(requests[3]
-        .0
-        .starts_with("GET /sandboxes/metrics?sandbox_ids=s100 "));
+    assert_eq!(metric_ids(&calls[1].0), ["s1"]);
 }
 
 #[test]
-fn paginates_all_pages_and_keeps_the_largest_unreachable_count() {
-    let (client, task) = fixture(vec![
+fn partial_page_preserves_cursor_and_omits_incomplete_total() {
+    let (client, task) = fixture(vec![(
+        "X-Next-Token: next\r\nX-Total-Running: 3\r\nX-Agentenv-Unreachable-Node-Count: 2\r\n",
+        json!([]),
+    )]);
+    let data = execute(
+        &client,
+        Request::Sandboxes {
+            limit: 50,
+            cursor: None,
+            state: Some("paused".into()),
+            oldest: false,
+        },
+    )
+    .unwrap();
+    assert!(data.notice.contains("2 unreachable"));
+    assert_eq!(data.total_running, None);
+    assert_eq!(data.next_token.as_deref(), Some("next"));
+    assert!(task.join().unwrap()[0]
+        .0
+        .contains("order=desc&state=paused"));
+}
+
+#[test]
+fn lookup_excludes_guest_credentials_and_maps_missing_to_empty() {
+    let (client, task) = fixture_status(vec![
         (
-            "X-Next-Token: cursor-1\r\nx-agentenv-unreachable-node-count: 1\r\n",
-            json!([{"sandboxID":"s1","state":"paused"}]),
+            "",
+            200,
+            json!({"sandboxID":"s1","state":"paused","envdAccessToken":"private","trafficAccessToken":"private"}),
         ),
-        (
-            "X-Next-Token: cursor-2\r\nx-agentenv-unreachable-node-count: 3\r\n",
-            json!([{"sandboxID":"s2","state":"paused"}]),
-        ),
-        (
-            "x-agentenv-unreachable-node-count: 2\r\n",
-            json!([{"sandboxID":"s3","state":"paused"}]),
-        ),
+        ("", 404, json!({})),
     ]);
-    let data = execute(&client, Request::List(Page::Sandboxes)).unwrap();
-    assert_eq!(
-        data.rows
-            .iter()
-            .map(|row| row["sandboxID"].as_str().unwrap())
-            .collect::<Vec<_>>(),
-        vec!["s1", "s2", "s3"]
-    );
-    assert_eq!(data.unreachable, 3);
-    assert!(data.notice.contains("3 unreachable"));
-    let requests = task.join().unwrap();
-    assert_eq!(requests.len(), 3);
-    assert!(!requests[0].0.contains("nextToken="));
-    assert!(requests[1].0.contains("nextToken=cursor-1"));
-    assert!(requests[2].0.contains("nextToken=cursor-2"));
-    for (line, _, headers) in &requests {
-        assert!(line.starts_with("GET /v2/sandboxes?limit=100"), "{line}");
-        assert_eq!(header(headers, "x-agentenv-allow-partial"), Some("true"));
-    }
+    let data = execute(&client, Request::Sandbox("s1".into())).unwrap();
+    assert_eq!(data.rows, vec![json!({"sandboxID":"s1","state":"paused"})]);
+    assert!(execute(&client, Request::Sandbox("missing".into()))
+        .unwrap()
+        .rows
+        .is_empty());
+    assert!(task.join().unwrap()[0].0.starts_with("GET /sandboxes/s1 "));
 }
 
 #[test]
@@ -179,31 +179,26 @@ fn empty_next_token_header_finishes_pagination() {
 }
 
 #[test]
-fn metrics_requests_batch_running_sandboxes_in_hundreds() {
-    let running = |start: usize, count: usize| {
-        (start..start + count)
-            .map(|i| json!({"sandboxID":format!("s{i}"),"state":"running"}))
-            .collect::<Vec<_>>()
-    };
-    let mut second = running(100, 50);
-    second.push(json!({"sandboxID":"paused","state":"paused"}));
-    let (client, task) = fixture(vec![
-        ("X-Next-Token: next\r\n", json!(running(0, 100))),
-        ("", json!(second)),
-        ("", json!({"sandboxes":{"s0":{"cpuUsedPct":10}}})),
-        ("", json!({"sandboxes":{"s149":{"cpuUsedPct":90}}})),
-    ]);
-    let data = execute(&client, Request::List(Page::Sandboxes)).unwrap();
-    assert_eq!(data.rows.len(), 151);
-    assert_eq!(data.rows[0]["metrics"]["cpuUsedPct"], 10);
-    assert_eq!(data.rows[149]["metrics"]["cpuUsedPct"], 90);
-    assert!(data.rows[150]["metrics"].is_null());
-    let requests = task.join().unwrap();
-    assert_eq!(requests.len(), 4);
-    assert_eq!(metric_ids(&requests[2].0).len(), 100);
-    assert_eq!(metric_ids(&requests[3].0).len(), 50);
-    assert!(metric_ids(&requests[3].0).iter().any(|id| id == "s100"));
-    assert!(!metric_ids(&requests[3].0).iter().any(|id| id == "paused"));
+fn rejects_oversized_requests_before_contacting_the_node() {
+    let client = Client::new("http://127.0.0.1:1", "fixture").unwrap();
+    for limit in [0, 101] {
+        assert!(execute(
+            &client,
+            Request::Sandboxes {
+                limit,
+                cursor: None,
+                state: None,
+                oldest: false
+            }
+        )
+        .unwrap_err()
+        .to_string()
+        .contains("page size"));
+    }
+    assert!(execute(&client, Request::Metrics(vec!["s".into(); 101]))
+        .unwrap_err()
+        .to_string()
+        .contains("Too many"));
 }
 
 #[test]
@@ -222,8 +217,16 @@ fn metrics_failure_keeps_rows_and_reports_the_error() {
 
 #[test]
 fn rejects_repeated_cursor() {
-    let (client, task) = fixture(vec![("X-Next-Token: abc\r\n", json!([])); 2]);
-    let result = execute(&client, Request::List(Page::Sandboxes));
+    let (client, task) = fixture(vec![("X-Next-Token: abc\r\n", json!([]))]);
+    let result = execute(
+        &client,
+        Request::Sandboxes {
+            limit: 50,
+            cursor: Some("abc".into()),
+            state: None,
+            oldest: false,
+        },
+    );
     assert!(result.unwrap_err().to_string().contains("cursor"));
     task.join().unwrap();
 }

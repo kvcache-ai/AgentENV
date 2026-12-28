@@ -56,7 +56,7 @@ require("node:test")("Dashboard workflows and PTY input", async (t) => {
     await wait("rejected")
     await field(0).fill("fixture")
     await press("Enter")
-    await wait("100 shown")
+    await wait("50 shown")
     await p.mouse.move(1, 1)
     assert.equal(await p.evaluate(() => localStorage.getItem("aenv.dashboard.api-key")), null)
     assert(!s.assets.has("xterm.mjs"))
@@ -81,7 +81,7 @@ require("node:test")("Dashboard workflows and PTY input", async (t) => {
     await p.keyboard.type("sb-003")
     await wait("1 shown")
     await press("Escape")
-    await wait("100 shown")
+    await wait("50 shown")
     await press("ArrowDown")
     await press("F2")
     await field(1).fill("Training")
@@ -93,7 +93,7 @@ require("node:test")("Dashboard workflows and PTY input", async (t) => {
       ],
       "Training",
     )
-    s.failures.add(JSON.stringify({ List: "Sandboxes" }))
+    s.failures.add(JSON.stringify({ Sandboxes: { limit: 50, cursor: null, state: null, oldest: false } }))
     await click("Refresh")
     await wait("Refresh failed")
     await wait("Training")
@@ -108,11 +108,12 @@ require("node:test")("Dashboard workflows and PTY input", async (t) => {
     await wait("20 shown")
     assert(!(await p.locator("body").innerText()).includes("4 selected"))
     await click("Filter All")
+    await wait("50 shown")
     await click("Select all")
-    await wait("100 selected")
+    await wait("50 selected")
     await click("Clear selection")
     await click("Sort Disk used")
-    await wait("sb-099")
+    await wait("sb-049")
     await click("Sort Disk used")
     await wait("sb-000")
     await click("Select sb-000")
@@ -143,7 +144,7 @@ require("node:test")("Dashboard workflows and PTY input", async (t) => {
     await click("Cancel")
     assert(!s.calls.some((q) => q.Delete))
     await click("Launch base")
-    await wait("101 shown")
+    await wait("50 shown")
     await wait("Started sb-100")
     assert.deepEqual(s.calls.find((q) => q.Start).Start, {
       template: "tpl-base",
@@ -160,7 +161,7 @@ require("node:test")("Dashboard workflows and PTY input", async (t) => {
     await field(3).fill("vol")
     await field(4).fill("/mnt")
     await launchDialog.getByRole("button", { name: "Launch", exact: true }).click()
-    await wait("102 shown")
+    await wait("50 shown")
     await wait("Started sb-101")
     assert.deepEqual(s.calls.filter((q) => q.Start).at(-1).Start, {
       template: "snap-1",

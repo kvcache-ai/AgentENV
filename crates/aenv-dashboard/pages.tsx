@@ -391,7 +391,7 @@ function Cluster(p: { controls: Controls }) {
                 value={
                   [
                     "Reporting nodes",
-                    "Sandboxes",
+                    "Current sandbox page",
                     stats().ok + stats().fail + " attempts",
                     stats().count + " actions · " + stats().failed + " failed",
                   ][i]
@@ -402,7 +402,7 @@ function Cluster(p: { controls: Controls }) {
         </View>
         <Charts cluster />
         <View class="gap-2 p-4" style={box()}>
-          <Label value="Needs attention" bold size={16} />
+          <Label value="Needs attention · nodes and current sandbox page" bold size={16} />
           {!due().length && !cluster().alerts.length && <Note value="No active alerts" />}
           {due().map((g) => (
             <View class={row + "gap-3"}>

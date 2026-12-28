@@ -31,7 +31,15 @@ export type Source = {
   names?: string[]
   aliases?: string[]
 }
-type Reply<T> = { rows: T[]; endpoint: string; notice: string; created_id?: string; unreachable?: number }
+type Reply<T> = {
+  rows: T[]
+  endpoint: string
+  notice: string
+  created_id?: string
+  unreachable?: number
+  next_token?: string
+  total_running?: number
+}
 export type Action = "Pause" | "Resume" | "Snapshot" | "Delete"
 export type Job = { id: string; request: object }
 
@@ -114,23 +122,18 @@ export async function switchTeam(id: string) {
     nodeVersion++
     host.aenvCloseShells()
     monitor.reset()
-    guests.set([])
+    resetPaging()
+    workspace.set(undefined)
     templates.set([])
     preferred.set("")
+    templatesAt = 0
     labels.set({})
     query.set("")
-    filter.set("All")
     order.set({ column: -1, desc: false })
-    cursor.set("")
-    selectNone()
-    retry.set([])
     feedback.set(null)
-    notice.set("")
-    error.set("")
     lastLaunch = 0
     session.set(next)
     openPage("Sandboxes")
-    await refresh()
   } finally {
     busy.set(false)
   }
@@ -153,7 +156,7 @@ export async function login(key = stored(storageKey) || "", remember = true) {
     busy.set(false)
   }
 }
-export async function rpc<T = Guest>(request: object | string): Promise<Reply<T>> {
+export async function rpc<T = Guest>(request: object | string, cancel?: AbortSignal): Promise<Reply<T>> {
   const current = session()
   const res = await host.fetch("./rpc", {
     method: "POST",
@@ -164,7 +167,9 @@ export async function rpc<T = Guest>(request: object | string): Promise<Reply<T>
       "X-Team-ID": current.teamID,
     },
     body: JSON.stringify(request),
-    signal: host.AbortSignal.timeout(125000),
+    signal: cancel
+      ? host.AbortSignal.any([cancel, host.AbortSignal.timeout(125000)])
+      : host.AbortSignal.timeout(125000),
   })
   if (current !== session()) throw Error("Team changed")
   if (res.status === 401 || res.status === 403) logout()
@@ -198,7 +203,7 @@ export function rename(id: string, value: string | null) {
   }
   host.localStorage.setItem(labelKey(), JSON.stringify(next))
   labels.set(next)
-  const guest = guests().find((g) => g.sandboxID === id)
+  const guest = findGuest(id)
   if (guest) host.aenvTabName(id, display(guest))
   prune()
 }
@@ -216,20 +221,95 @@ export const quick = computed(
     ) ||
     templates()[0],
 )
-export async function refresh() {
-  const current = ++revision
-  refreshing.set(true)
-  refreshPanels()
+export const pageSize = signal(50),
+  oldest = signal(false),
+  nextToken = signal(""),
+  pageTokens = signal<string[]>([""]),
+  totalRunning = signal<number | undefined>(undefined)
+const workspace = signal<Guest | undefined>(undefined)
+export const findGuest = (id: string) =>
+  workspace()?.sandboxID === id ? workspace() : guests().find((g) => g.sandboxID === id)
+let inventoryRequest: AbortController | undefined, metricsRequest: AbortController | undefined
+let templatesAt = 0
+function cancelReads() {
+  revision++
+  inventoryRequest?.abort()
+  metricsRequest?.abort()
+  refreshing.set(false)
+}
+function resetPaging(tokens = [""], size = 50, state = "All", asc = false) {
+  cancelReads()
+  pageTokens.set(tokens)
+  nextToken.set("")
+  pageSize.set(size)
+  oldest.set(asc)
+  filter.set(state)
+  totalRunning.set(undefined)
+  guests.set([])
+  selectNone()
+  cursor.set("")
+  retry.set([])
+  message.set("")
+  notice.set("")
+  error.set("")
+}
+export function changePage(direction: number, size = pageSize(), state = filter(), asc = oldest()) {
+  if (busy()) return
+  let tokens = pageTokens()
+  if (direction > 0) {
+    if (!nextToken()) return
+    tokens = [...tokens, nextToken()]
+  } else if (direction < 0) {
+    if (tokens.length === 1) return
+    tokens = tokens.slice(0, -1)
+  } else {
+    tokens = [""]
+    order.set({ column: -1, desc: false })
+  }
+  resetPaging(tokens, size, state, asc)
+  void refresh(false)
+}
+function refreshTemplates(force: boolean) {
+  if (!force && Date.now() - templatesAt < 60000) return
+  const current = session()
+  templatesAt = Date.now()
   void rpc<Source>({ List: "Templates" })
     .then((data) => {
-      if (revision === current)
+      if (session() === current)
         templates.set(data.rows.filter(usable).sort((a, b) => sourceName(a).localeCompare(sourceName(b))))
     })
     .catch(() => {
-      if (revision === current) templates.set([])
+      if (session() === current) templatesAt = 0
     })
+}
+export async function refresh(force = true) {
+  const view = page()
+  monitor.time.set(monitor.now())
+  if (view === "Overview" || view === "Nodes") void loadNodes()
+  if (view !== "Sandboxes" && view !== "Overview" && view !== "Workspace") {
+    void loadResources()
+    void loadContent()
+    return
+  }
+  if (view === "Sandboxes") refreshTemplates(force)
+  cancelReads()
+  const current = revision
+  inventoryRequest = new host.AbortController()
+  refreshing.set(true)
   try {
-    const data = await rpc({ List: "Sandboxes" })
+    const data = await rpc(
+      view === "Workspace"
+        ? { Sandbox: guestID() }
+        : {
+            Sandboxes: {
+              limit: pageSize(),
+              cursor: pageTokens().at(-1) || null,
+              state: filter() === "All" ? null : filter().toLowerCase(),
+              oldest: oldest(),
+            },
+          },
+      inventoryRequest?.signal,
+    )
     if (current !== revision) return
     endpoint.set(data.endpoint)
     try {
@@ -237,19 +317,26 @@ export async function refresh() {
     } catch {
       labels.set({})
     }
-    const previousState = guests().find((g) => g.sandboxID === guestID())?.state
-    guests.set(data.rows)
-    monitor.observe(data.rows)
-    if (page() === "Workspace" && previousState && previousState !== selectedGuest()?.state)
-      void loadContent()
-    if (page() === "Workspace" && !data.unreachable && !data.rows.some((g) => g.sandboxID === guestID())) {
-      openPage("Sandboxes")
-      message.set("Sandbox is no longer listed")
-    }
     notice.set(
       data.notice || (data.unreachable ? "Partial results · " + data.unreachable + " unreachable" : ""),
     )
     error.set("")
+    if (view === "Workspace") {
+      if (data.rows.length) {
+        workspace.set(data.rows[0])
+        monitor.observe(data.rows)
+        void loadContent()
+      } else if (!data.unreachable) {
+        openPage("Sandboxes")
+        message.set("Sandbox is no longer listed")
+      }
+      return
+    }
+    if (data.next_token && pageTokens().includes(data.next_token)) throw Error("Repeated page cursor")
+    nextToken.set(data.next_token || "")
+    totalRunning.set(data.total_running)
+    guests.set(data.rows)
+    monitor.observe(data.rows)
     if (!data.unreachable) prune()
   } catch (e) {
     if (current === revision) error.set("Refresh failed · " + String(e))
@@ -257,6 +344,52 @@ export async function refresh() {
     if (current === revision) refreshing.set(false)
   }
 }
+
+export async function refreshMetrics() {
+  if (page() !== "Sandboxes" || refreshing() || metricsRequest) return
+  const ids = guests()
+    .filter((g) => g.state === "running")
+    .map((g) => g.sandboxID)
+  if (!ids.length) return
+  const current = revision
+  metricsRequest = new host.AbortController()
+  try {
+    const result = await rpc({ Metrics: ids }, metricsRequest?.signal)
+    if (current !== revision) return
+    if (result.notice) {
+      message.set(result.notice)
+      return
+    }
+    if (message().startsWith("Metrics unavailable")) message.set("")
+    const samples = new Map(result.rows.map((g) => [g.sandboxID, g.metrics]))
+    guests.set(guests().map((g) => ({ ...g, metrics: samples.get(g.sandboxID) })))
+    monitor.observe(guests())
+  } catch (e) {
+    if (current === revision) message.set("Metrics unavailable · " + String(e))
+  } finally {
+    metricsRequest = undefined
+  }
+}
+
+export async function openById(id: string) {
+  if (!id || busy()) return
+  const current = session()
+  const view = page()
+  busy.set(true)
+  try {
+    const result = await rpc({ Sandbox: id })
+    if (session() !== current || page() !== view) return
+    if (!result.rows[0]) throw Error("Sandbox not found")
+    workspace.set(result.rows[0])
+    monitor.observe(result.rows)
+    openPage("Workspace", id)
+  } catch (e) {
+    if (session() === current && page() === view) message.set(String(e))
+  } finally {
+    busy.set(false)
+  }
+}
+
 export function deadline(g: Guest) {
   const at = Date.parse((g.state === "paused" ? g.expiresAt : g.endAt) || "")
   return Number.isFinite(at) ? at : undefined
@@ -434,8 +567,19 @@ export async function launch(template: string, timeout = 300, volume = "", path 
       result.created_id ? "Started " + result.created_id : result.notice || "Sandbox started",
       result.created_id,
     )
-    await refresh()
-    if (shell && result.created_id) shellFor(result.created_id, false)
+    resetPaging([""], pageSize())
+    query.set("")
+    order.set({ column: -1, desc: false })
+    if (page() === "Sandboxes") await refresh(false)
+    if (shell && result.created_id) {
+      const id = result.created_id
+      try {
+        const guest = findGuest(id) || (await rpc({ Sandbox: id })).rows[0]
+        shellFor(id, false, guest)
+      } catch (e) {
+        message.set("Unable to open shell · " + String(e))
+      }
+    }
   } catch (e) {
     lastLaunch = 0
     report("failure", "Launch failed · " + String(e))
@@ -457,7 +601,7 @@ export const nodes = signal<Row[]>([]),
 export const logQuery = signal(""),
   level = signal("All"),
   paused = signal(false)
-export const selectedGuest = computed(() => guests().find((g) => g.sandboxID === guestID()))
+export const selectedGuest = computed(() => findGuest(guestID()))
 export const output = signal<Row[]>([]),
   outputError = signal(""),
   outputLoading = signal(false)
@@ -476,8 +620,7 @@ export async function mutate(request: object) {
     throw e
   }
 }
-function shellFor(id: string, files: boolean) {
-  const g = guests().find((g) => g.sandboxID === id)
+function shellFor(id: string, files: boolean, g = findGuest(id)) {
   if (!g || g.state !== "running") {
     message.set("Resume this sandbox to open a shell")
     return
@@ -492,6 +635,8 @@ export function openPage(next: string, id = "") {
     shellFor(id, next === "Files")
     return
   }
+  cancelReads()
+  workspace.set(next === "Workspace" ? findGuest(id) : undefined)
   message.set("")
   if (feedback()?.kind === "success") feedback.set(null)
   listVersion++
@@ -501,7 +646,8 @@ export function openPage(next: string, id = "") {
   page.set(next)
   guestID.set(id)
   selectTab(next === "AENV logs" ? "Logs" : "Overview")
-  void loadResources()
+  if (next === "Sandboxes" || next === "Overview" || next === "Nodes") void refresh(false)
+  else void loadResources()
 }
 export function selectTab(name: string) {
   contentVersion++
@@ -559,10 +705,4 @@ async function loadNodes() {
   } catch (e) {
     if (ticket === nodeVersion) nodeError.set(String(e))
   }
-}
-function refreshPanels() {
-  monitor.time.set(monitor.now())
-  if (session().admin) void loadNodes()
-  void loadResources()
-  void loadContent()
 }

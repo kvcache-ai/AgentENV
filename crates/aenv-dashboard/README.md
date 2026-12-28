@@ -90,12 +90,21 @@ shell connection. The package includes their MIT licenses.
 
 [Preview the white theme](sandboxes-light.png)
 
-- In **Sandboxes**, search by name or ID, filter by state, or click a column
-  heading to sort. The summary covers the entire loaded inventory. CPU and
-  memory include only running sandboxes with samples. **Expires** shows the
-  running timeout or the paused retention deadline. A dash means the value
-  is unavailable. The active view refreshes every 15 seconds. A partial
-  result warning means the counts omit unreachable nodes.
+- **Sandboxes** opens the newest 50 sandboxes. Choose 25, 50 or 100 rows
+  and use **Previous** and **Next**. State filters and newest/oldest ordering
+  apply across pages. Changing these settings returns to the first page.
+- Type a name or ID to filter the current page. Choose **Open ID** to look up
+  an exact sandbox ID anywhere in the active team's inventory on this node.
+  **Back** returns to the same page. The workspace refreshes by ID, so a
+  sandbox stays open when new launches move it to another page.
+- The four summary cards and column sorting cover the current page. CPU and
+  memory include running sandboxes with samples. The separate running count
+  beside the title covers the active team on this node when available.
+  A partial result warning means some nodes could not be reached.
+- The inventory refreshes every 30 seconds. Metrics refresh every 10 seconds
+  for running sandboxes on that page. Background tabs suspend polling.
+  **Expires** shows the running timeout or paused retention deadline.
+  A dash means the value is unavailable.
 - **Sandboxes** shows disk usage alongside CPU and memory when space permits.
   Click **Disk used** to sort by usage. Open the sandbox overview for
   individual readings on narrow screens.
@@ -107,7 +116,7 @@ shell connection. The package includes their MIT licenses.
   **Resume**, which starts a five-minute timeout.
 - Select checkboxes to pause, resume, snapshot or delete in bulk. Shift-click
   another checkbox to select a range. The header checkbox selects all matching
-  rows, including those outside the viewport. Review the IDs before confirming.
+  rows on the current page. Changing pages clears the selection. Review the IDs before confirming.
   Actions run one at a time. **Retry failed** asks you to confirm just the
   failed requests.
 - Click the pencil beside a sandbox name, or select a row and
@@ -199,11 +208,12 @@ copy it.
 
 Select **Cluster → Overview** to inspect nodes, view sandbox counts and
 adjust timeouts for running sandboxes with five minutes or less remaining.
+Sandbox counts and expiry warnings cover the current inventory page.
 The overview flags nodes outside the ready state, incomplete capacity data,
 and utilization or active allocations of at least 90%. Select **Inspect**
 or a capacity row for CPU, memory, paused reservations and disk usage.
 
-The dashboard samples nodes even while other pages are open. Charts weight
+The dashboard samples nodes while Overview or Nodes is open. Charts weight
 CPU by cores and memory and disk by bytes on ready and draining nodes.
 Creation failure rates use counter changes between consecutive readings
 from the same node instance. An empty interval has no rate. Action latency

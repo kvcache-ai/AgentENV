@@ -119,12 +119,24 @@ const site = async (options = {}) => {
         guests.unshift({ sandboxID: created_id, templateID: query.Start.template, state: "running" })
       let rows =
         {
-          Sandboxes: guests,
           Templates: templates,
           Snapshots: snapshots,
           Nodes: nodes,
           Volumes: volumes,
         }[query.List] || []
+      let next_token, total_running
+      if (query.Sandboxes) {
+        const { limit, cursor, state, oldest } = query.Sandboxes
+        const start = Number(cursor || 0)
+        const filtered = guests.filter((g) => !state || state === g.state)
+        if (oldest) filtered.reverse()
+        rows = filtered.slice(start, start + limit)
+        if (start + limit < filtered.length) next_token = String(start + limit)
+        if (!unreachable && state !== "paused")
+          total_running = filtered.filter((g) => g.state === "running").length
+      }
+      if (query.Sandbox) rows = guests.filter((g) => g.sandboxID === query.Sandbox)
+      if (query.Metrics) rows = guests.filter((g) => query.Metrics.includes(g.sandboxID))
       if (query.Admin) {
         const a = query.Admin
         if (a === "Teams") rows = teams
@@ -194,7 +206,9 @@ const site = async (options = {}) => {
             notice: query.Files?.preview ? "sample text" : "",
             rows,
             created_id,
-            unreachable: query.List === "Sandboxes" ? unreachable : 0,
+            next_token,
+            total_running,
+            unreachable: query.Sandboxes || query.Sandbox ? unreachable : 0,
           },
         }),
       )

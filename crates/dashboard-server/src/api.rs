@@ -8,7 +8,7 @@ pub use crate::protocol::*;
 use anyhow::Result;
 use serde::Deserialize;
 use serde_json::Value;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fmt::Write;
 
 pub fn valid_id(id: &str) -> Result<&str> {
@@ -23,71 +23,114 @@ pub fn valid_id(id: &str) -> Result<&str> {
     Ok(id)
 }
 
-fn sandboxes(client: &Client, reply: &mut Reply) -> Result<()> {
-    let mut cursor = String::new();
-    let mut seen = HashSet::new();
-    let mut missing = 0;
-    loop {
-        let mut req = client
-            .get("/v2/sandboxes")
-            .set("x-agentenv-allow-partial", "true")
-            .query("limit", "100");
-        if !cursor.is_empty() {
-            req = req.query("nextToken", &cursor);
-        }
-        let res = handle_status(req.call())?;
-        missing = missing.max(
-            res.header("x-agentenv-unreachable-node-count")
-                .and_then(|v| v.parse::<usize>().ok())
-                .unwrap_or(0),
-        );
-        cursor = res.header("x-next-token").unwrap_or("").trim().to_owned();
-        reply.rows.extend(res.into_json::<Vec<Value>>()?);
-        if cursor.is_empty() {
-            break;
-        }
-        anyhow::ensure!(
-            seen.insert(cursor.clone()),
-            "Repeated sandbox pagination cursor"
-        );
+fn sandboxes(
+    client: &Client,
+    reply: &mut Reply,
+    limit: u8,
+    cursor: Option<&str>,
+    state: Option<&str>,
+    oldest: bool,
+) -> Result<()> {
+    anyhow::ensure!((1..=100).contains(&limit), "Invalid page size");
+    let mut req = client
+        .get("/v2/sandboxes")
+        .set("x-agentenv-allow-partial", "true")
+        .query("limit", &limit.to_string())
+        .query("order", if oldest { "asc" } else { "desc" });
+    if let Some(token) = cursor {
+        req = req.query("nextToken", token);
     }
-    reply.unreachable = missing;
-    if missing > 0 {
+    if let Some(state) = state {
+        anyhow::ensure!(matches!(state, "running" | "paused"), "Invalid state");
+        req = req.query("state", state);
+    }
+    let res = handle_status(req.call())?;
+    reply.unreachable = res
+        .header("x-agentenv-unreachable-node-count")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or_default();
+    if reply.unreachable > 0 {
         write!(
             reply.notice,
-            "Partial results · {missing} unreachable node(s). "
+            "Partial results · {} unreachable node(s). ",
+            reply.unreachable
         )?;
+    } else {
+        reply.total_running = res.header("x-total-running").and_then(|v| v.parse().ok());
     }
-    let mut running = reply
+    reply.next_token = res
+        .header("x-next-token")
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned);
+    anyhow::ensure!(
+        cursor.is_none() || reply.next_token.as_deref() != cursor,
+        "Repeated sandbox pagination cursor"
+    );
+    reply.rows = res.into_json()?;
+    anyhow::ensure!(
+        reply.rows.len() <= usize::from(limit),
+        "Oversized sandbox page"
+    );
+    attach_metrics(client, reply)
+}
+
+fn sandbox(client: &Client, reply: &mut Reply, id: &str) -> Result<()> {
+    let response = client.get(&format!("/sandboxes/{}", valid_id(id)?)).call();
+    if matches!(response, Err(ureq::Error::Status(404, _))) {
+        return Ok(());
+    }
+    let detail: Value = handle_status(response)?.into_json()?;
+    // The detail endpoint also returns guest credentials. Only expose inventory fields.
+    let mut row = serde_json::Map::new();
+    for field in [
+        "sandboxID",
+        "templateID",
+        "alias",
+        "metadata",
+        "state",
+        "cpuCount",
+        "memoryMB",
+        "diskSizeMB",
+        "startedAt",
+        "endAt",
+        "expiresAt",
+    ] {
+        if let Some(value) = detail.get(field) {
+            row.insert(field.into(), value.clone());
+        }
+    }
+    reply.rows.push(Value::Object(row));
+    attach_metrics(client, reply)
+}
+
+fn attach_metrics(client: &Client, reply: &mut Reply) -> Result<()> {
+    let ids = reply
         .rows
-        .iter_mut()
+        .iter()
         .filter(|r| r["state"] == "running")
+        .filter_map(|r| r["sandboxID"].as_str())
         .collect::<Vec<_>>();
-    for batch in running.chunks_mut(100) {
-        let ids = batch
-            .iter()
-            .filter_map(|r| r["sandboxID"].as_str())
-            .collect::<Vec<_>>()
-            .join(",");
-        let sample = handle_status(
-            client
-                .get("/sandboxes/metrics")
-                .query("sandbox_ids", &ids)
-                .call(),
-        )
-        .and_then(|r| Ok(r.into_json::<Value>()?));
-        match sample {
-            Ok(data) => {
-                for row in batch {
+    if ids.is_empty() {
+        return Ok(());
+    }
+    let sample = handle_status(
+        client
+            .get("/sandboxes/metrics")
+            .query("sandbox_ids", &ids.join(","))
+            .call(),
+    )
+    .and_then(|r| Ok(r.into_json::<Value>()?));
+    match sample {
+        Ok(data) => {
+            for row in &mut reply.rows {
+                if row["state"] == "running" {
                     row["metrics"] =
                         data["sandboxes"][row["sandboxID"].as_str().unwrap_or_default()].clone();
                 }
             }
-            Err(e) => {
-                write!(reply.notice, "Metrics unavailable · {e}")?;
-                break;
-            }
         }
+        Err(e) => write!(reply.notice, "Metrics unavailable · {e}")?,
     }
     Ok(())
 }
@@ -213,8 +256,31 @@ pub fn execute(client: &Client, request: Request) -> Result<Reply> {
     };
     match request {
         Admin(action) => manage(client, action, &mut reply)?,
+        Sandboxes {
+            limit,
+            cursor,
+            state,
+            oldest,
+        } => sandboxes(
+            client,
+            &mut reply,
+            limit,
+            cursor.as_deref(),
+            state.as_deref(),
+            oldest,
+        )?,
+        Sandbox(id) => sandbox(client, &mut reply, &id)?,
+        Metrics(ids) => {
+            anyhow::ensure!(ids.len() <= 100, "Too many sandbox IDs");
+            for id in ids {
+                reply
+                    .rows
+                    .push(serde_json::json!({"sandboxID":valid_id(&id)?,"state":"running"}));
+            }
+            attach_metrics(client, &mut reply)?;
+        }
         List(page) => match page {
-            Page::Sandboxes => sandboxes(client, &mut reply)?,
+            Page::Sandboxes => sandboxes(client, &mut reply, 50, None, None, false)?,
             Page::Nodes => reply.rows = handle_status(client.get("/nodes").call())?.into_json()?,
             Page::Templates => {
                 reply.rows = client

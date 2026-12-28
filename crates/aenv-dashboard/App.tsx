@@ -100,7 +100,7 @@ function Sidebar() {
             onPress={() => {
               resetPage()
               if (i === 0 && page() === "Sandboxes") clear()
-              openPage(title)
+              else openPage(title)
             }}
           >
             <Icon name={icon} size={18} tone={current() !== title ? "dim" : "accent"} />
@@ -196,7 +196,7 @@ function Summary() {
 }
 function clear() {
   query.set("")
-  filter.set("All")
+  model.changePage(0, model.pageSize(), "All", false)
   model.selectNone()
   cursor.set("")
   message.set("")
@@ -394,7 +394,7 @@ const pending = signal<Job[]>([]),
   problem = signal(""),
   snapshots = signal<Source[]>([]),
   snapshot = signal(false)
-const active = () => guests().find((g) => g.sandboxID === target())
+const active = () => model.findGuest(target())
 let search: any,
   editor: any,
   snapshotTicket = 0,
@@ -622,7 +622,7 @@ function Toolbar() {
         <Icon name="search" />
         <Input
           ref={(ref) => (search = ref)}
-          placeholder="Search by name or ID"
+          placeholder="Filter this page or enter ID"
           value={query()}
           onChange={(e) => {
             query.set(e.value)
@@ -631,6 +631,14 @@ function Toolbar() {
           style={{ flex: 1, color: c("text"), fontSize: 14 }}
         />
       </View>
+      {!!query().trim() && (
+        <Button
+          title="Open ID"
+          hint="Open an exact sandbox ID across pages"
+          disabled={busy()}
+          act={() => model.openById(query().trim())}
+        />
+      )}
       <View class={row + "p-[3px] gap-1"} style={box()}>
         {["All", "Running", "Paused"].map((title) => (
           <View
@@ -638,8 +646,7 @@ function Toolbar() {
             role="button"
             accessibilityLabel={"Filter " + title}
             onPress={() => {
-              filter.set(title)
-              model.prune()
+              model.changePage(0, model.pageSize(), title)
             }}
             style={{ backgroundColor: filter() === title ? c("tab") : "transparent" }}
             hoverStyle={{ backgroundColor: c("hover") }}
@@ -649,6 +656,11 @@ function Toolbar() {
         ))}
       </View>
       <View class="flex-1" />
+      <Button
+        title={model.oldest() ? "Oldest first" : "Newest first"}
+        disabled={busy()}
+        act={() => model.changePage(0, model.pageSize(), filter(), !model.oldest())}
+      />
       <Label color="dim" value={visible().length + " shown"} />
     </View>
   )
@@ -671,6 +683,9 @@ function Inventory() {
       <View class="flex-1 p-6 gap-4">
         <View class={row + "gap-2"}>
           <Label value="Sandboxes" bold size={24} />
+          {model.totalRunning() != null && room() > 870 && (
+            <Label value={model.totalRunning() + " running · team on this node"} color="dim" />
+          )}
           <View class="flex-1" />
           <Button
             icon="refresh"
@@ -738,15 +753,47 @@ function Inventory() {
             {(item) => <GuestRow guest={item()} />}
           </List>
         </View>
+        <View class={row + "gap-2"}>
+          <Label value="Rows" color="dim" />
+          {[25, 50, 100].map((n) => (
+            <Button
+              title={String(n)}
+              label={n + " rows per page"}
+              small
+              primary={model.pageSize() === n}
+              disabled={busy()}
+              act={() => model.changePage(0, n)}
+            />
+          ))}
+          <View class="flex-1" />
+          <Button
+            small
+            title="Previous"
+            disabled={busy() || model.pageTokens().length === 1}
+            act={() => model.changePage(-1)}
+          />
+          <Label value={"Page " + model.pageTokens().length} />
+          <Button
+            small
+            title="Next"
+            disabled={busy() || !model.nextToken()}
+            act={() => model.changePage(1)}
+          />
+        </View>
         <View class={row + "gap-3"}>
-          {!error() && !notice() && !message() && room() > 760 && (
-            <Label value="↑ ↓   Navigate      Enter   Open      /   Search" color="dim" size={12} />
+          {room() > 740 && (
+            <Label value="Summary and column sorting apply to this page" color="dim" size={12} />
           )}
           {!model.feedback() && <View class="flex-1" />}
           <Label
             size={12}
             color={error() || retry().length ? "red" : notice() ? "amber" : "dim"}
-            value={error() || notice() || message() || (busy() ? "Working…" : "Auto-refresh every 15s")}
+            value={
+              error() ||
+              notice() ||
+              message() ||
+              (busy() ? "Working…" : "Auto-refresh · list 30s · metrics 10s")
+            }
           />
           {retry().length > 0 && <Button title="Retry failed" small act={() => review(retry(), "Retry")} />}
         </View>
@@ -840,9 +887,19 @@ function shortcut(e: any) {
 function App() {
   host.addEventListener("keydown", shortcut, true)
   host.addEventListener("shell-height", (e: any) => panelHeight.set(e.detail))
+  const live = () => loggedIn() && !busy() && !refreshing() && !host.document.hidden
+  let tick = 0
   host.setInterval(() => {
-    if (loggedIn() && !busy() && !refreshing()) void model.refresh()
-  }, 15000)
+    tick++
+    if (!live()) return
+    if (page() === "Sandboxes") {
+      if (tick % 6 === 0) void model.refresh(false)
+      else if (tick % 2 === 0) void model.refreshMetrics()
+    } else if (tick % 3 === 0) void model.refresh(false)
+  }, 5000)
+  host.document.addEventListener("visibilitychange", () => {
+    if (live()) void model.refresh(false)
+  })
   void model.login()
   return (
     <View class="flex-1 flex-row" style={{ backgroundColor: c("bg"), marginBottom: panelHeight() }}>

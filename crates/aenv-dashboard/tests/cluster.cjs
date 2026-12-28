@@ -164,7 +164,7 @@ test("Partial cluster listings warn and keep the open workspace", async (t) => {
   const text = (value) => p.getByText(value, { exact: true }).first().waitFor()
   await p.addInitScript(() => localStorage.setItem("aenv.dashboard.api-key", "fixture"))
   await p.goto(s.base)
-  await text("100 shown")
+  await text("50 shown")
   await p.locator("input").first().fill("sb-003")
   await text("1 shown")
   await p.mouse.click(600, 355)
@@ -176,7 +176,7 @@ test("Partial cluster listings warn and keep the open workspace", async (t) => {
   s.unreachable = 2
   let before = s.calls.length
   await p.getByRole("button", { name: "Refresh", exact: true }).click()
-  await waitCall((q) => q.List === "Sandboxes", before)
+  await waitCall((q) => q.Sandbox === "sb-003", before)
   await text("Partial results · 2 unreachable")
   assert(await p.getByText("Session events", { exact: true }).isVisible())
 
@@ -184,7 +184,7 @@ test("Partial cluster listings warn and keep the open workspace", async (t) => {
   s.unreachable = 0
   before = s.calls.length
   await p.getByRole("button", { name: "Refresh", exact: true }).click()
-  await waitCall((q) => q.List === "Sandboxes", before)
+  await waitCall((q) => q.Sandbox === "sb-003", before)
   await text("Sandbox is no longer listed")
   await p.getByRole("button", { name: "Sandboxes", exact: true }).waitFor()
 })

@@ -43,8 +43,7 @@ test("Embedded assets support HTTP sign-in, fallback clipboard and shell paste",
     if (file === "rpc") {
       const query = request.postDataJSON()
       calls.push(query)
-      const rows =
-        query.List === "Sandboxes" ? [{ sandboxID: "sb-http", templateID: "base", state: "running" }] : []
+      const rows = query.Sandboxes ? [{ sandboxID: "sb-http", templateID: "base", state: "running" }] : []
       return route.fulfill({ json: { Ok: { rows, endpoint: "fixture", notice: "" } } })
     }
     const f = files.get(file)

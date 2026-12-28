@@ -1,7 +1,7 @@
 import { Input, Menu, MenuItem, MenuSeparator } from "nsh/base"
 import { View, Text, Image, computed, signal } from "nsh"
 import { icons } from "./icons"
-import { busy, execute, feedback, guests, launch, light, openPage, refresh, working } from "./inventory"
+import { busy, execute, feedback, guests, launch, light, openPage, openById, working } from "./inventory"
 export const palette = computed(() =>
   light()
     ? {
@@ -225,11 +225,11 @@ export function Feedback() {
       </View>
       {!!sandbox() && (
         <Button
-          title={available() ? "Open workspace" : "Refresh list"}
+          title="Open workspace"
           small
           primary
-          hint={available() ? "Inspect " + sandbox() : "Waiting for the new sandbox to appear in the list"}
-          act={() => (available() ? openPage("Workspace", sandbox()) : refresh())}
+          hint={"Inspect " + sandbox()}
+          act={() => (available() ? openPage("Workspace", sandbox()) : openById(sandbox()!))}
         />
       )}
       {!pending() && <Button title="Dismiss" icon="close" small plain only act={() => feedback.set(null)} />}

@@ -40,6 +40,14 @@ pub enum AdminAction {
 pub enum Request {
     Admin(AdminAction),
     List(Page),
+    Sandboxes {
+        limit: u8,
+        cursor: Option<String>,
+        state: Option<String>,
+        oldest: bool,
+    },
+    Sandbox(String),
+    Metrics(Vec<String>),
     Start {
         template: String,
         timeout: u32,
@@ -76,4 +84,8 @@ pub struct Reply {
     pub created_id: Option<String>,
     #[serde(default)]
     pub unreachable: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_token: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub total_running: Option<u64>,
 }
