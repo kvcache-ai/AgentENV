@@ -12,7 +12,33 @@ pub enum Page {
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
+pub enum AdminAction {
+    Teams,
+    Team(String),
+    CreateTeam {
+        slug: String,
+        name: String,
+        email: String,
+    },
+    UpdateTeam {
+        id: String,
+        name: String,
+        email: String,
+    },
+    SetAdmin(String, bool),
+    Limits {
+        id: String,
+        cpu: Option<u64>,
+        ram: Option<u64>,
+        hours: Option<u64>,
+    },
+    CreateKey(String, String),
+    RevokeKey(String, String),
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
 pub enum Request {
+    Admin(AdminAction),
     List(Page),
     Start {
         template: String,

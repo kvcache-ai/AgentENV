@@ -39,7 +39,7 @@ test("Embedded assets support HTTP sign-in, fallback clipboard and shell paste",
   await page.route("**/*", (route) => {
     const request = route.request()
     const file = new URL(request.url()).pathname.slice("/dashboard/".length) || "index.html"
-    if (file === "session") return route.fulfill({ status: 204 })
+    if (file === "session") return route.fulfill({ json: { teamID: "2", slug: "lab", admin: false } })
     if (file === "rpc") {
       const query = request.postDataJSON()
       calls.push(query)

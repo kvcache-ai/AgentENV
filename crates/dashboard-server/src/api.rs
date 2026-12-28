@@ -145,6 +145,66 @@ async fn browse(
     Ok(())
 }
 
+fn manage(client: &Client, action: AdminAction, reply: &mut Reply) -> Result<()> {
+    use crate::client::teams::TeamLimitsPatch;
+    match action {
+        AdminAction::Teams => {
+            reply.rows = client
+                .list_teams()?
+                .into_iter()
+                .map(serde_json::to_value)
+                .collect::<Result<_, _>>()?
+        }
+        AdminAction::Team(id) => {
+            let id = valid_id(&id)?;
+            let team = client.get_team(id)?;
+            let limits = client.get_team_limits(id)?.limits;
+            let keys = client.list_api_keys(id)?;
+            reply
+                .rows
+                .push(serde_json::json!({"team":team, "limits":limits, "keys":keys}));
+        }
+        AdminAction::CreateTeam { slug, name, email } => {
+            let team = client.create_team(&slug, &name, Some(&email))?;
+            reply.notice = format!("Created team {}", team.slug);
+            reply.created_id = Some(team.team_id);
+        }
+        AdminAction::UpdateTeam { id, name, email } => {
+            client.update_team(valid_id(&id)?, Some(&name), Some(&email))?;
+        }
+        AdminAction::SetAdmin(id, admin) => {
+            if admin {
+                client.promote_team(valid_id(&id)?)?;
+            } else {
+                client.demote_team(valid_id(&id)?)?;
+            }
+        }
+        AdminAction::Limits {
+            id,
+            cpu,
+            ram,
+            hours,
+        } => {
+            client.update_team_limits(
+                valid_id(&id)?,
+                &TeamLimitsPatch {
+                    max_vcpu: cpu,
+                    max_ram_mb: ram,
+                    max_length_hours: hours,
+                },
+            )?;
+        }
+        AdminAction::CreateKey(id, name) => {
+            let key = client.create_api_key(valid_id(&id)?, &name)?;
+            reply.rows.push(serde_json::json!({"key":key.key.ok_or_else(||anyhow::anyhow!("Missing new API key"))?}));
+        }
+        AdminAction::RevokeKey(id, key) => {
+            client.delete_api_key(valid_id(&id)?, valid_id(&key)?)?
+        }
+    }
+    Ok(())
+}
+
 pub fn execute(client: &Client, request: Request) -> Result<Reply> {
     use Request::*;
     let mut reply = Reply {
@@ -152,6 +212,7 @@ pub fn execute(client: &Client, request: Request) -> Result<Reply> {
         ..Default::default()
     };
     match request {
+        Admin(action) => manage(client, action, &mut reply)?,
         List(page) => match page {
             Page::Sandboxes => sandboxes(client, &mut reply)?,
             Page::Nodes => reply.rows = handle_status(client.get("/nodes").call())?.into_json()?,

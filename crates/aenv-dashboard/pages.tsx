@@ -1,3 +1,4 @@
+import { Teams, resetTeams } from "./teams"
 import { View, Text, Image, List, Scroll, signal, computed } from "nsh"
 import { Input } from "nsh/base"
 import { SandboxMenu, Launch, SandboxActions, Button, Icon, Label, box, c, row } from "./ui"
@@ -161,12 +162,22 @@ function logLine(r: Row) {
     .join("")
   const message = text(r.message)
   const timestamp = logTime(r.timestamp)
-  const search = [timestamp, severity, source + message + details, service && "service=" + service, target && "target=" + target]
+  const search = [
+    timestamp,
+    severity,
+    source + message + details,
+    service && "service=" + service,
+    target && "target=" + target,
+  ]
     .join(" ")
     .toLowerCase()
   return { timestamp, severity, tone, source, message, details, search, at: Date.parse(r.timestamp) }
 }
-const logLines = computed(() => output().map(logLine).sort((a, b) => b.at - a.at))
+const logLines = computed(() =>
+  output()
+    .map(logLine)
+    .sort((a, b) => b.at - a.at),
+)
 const logs = computed(() => {
   const query = logQuery().trim().toLowerCase()
   const filter = level().toUpperCase()
@@ -212,7 +223,9 @@ function Logs() {
             <View selectable class="px-3 py-1 border-b" style={{ borderColor: c("line") }}>
               <Text style={{ fontFamily: "monospace", fontSize: 13, lineHeight: 20, color: c("text") }}>
                 <Text style={{ color: c("dim") }}>{item().timestamp + " "}</Text>
-                <Text style={{ color: c(item().tone), fontWeight: "bold" }}>{item().severity.padStart(5) + " "}</Text>
+                <Text style={{ color: c(item().tone), fontWeight: "bold" }}>
+                  {item().severity.padStart(5) + " "}
+                </Text>
                 <Text style={{ color: c("lilac") }}>{item().source}</Text>
                 {item().message}
                 <Text style={{ color: c("dim") }}>{item().details}</Text>
@@ -786,6 +799,7 @@ function Resources(p: { controls: Controls }) {
   )
 }
 export function resourceShortcut(k: string) {
+  if (page() === "Teams") return false
   if (dialog()) {
     if (k === "escape") closeDialog()
     return true
@@ -810,6 +824,7 @@ export function resourceShortcut(k: string) {
   return true
 }
 export function resetPage() {
+  resetTeams()
   needle.set("")
   cursor.set("")
   order.set({ column: -1, desc: false })
@@ -828,18 +843,22 @@ export function Content(p: Controls) {
       <View class={row + "h-[52px] border-b px-4 gap-3"} style={{ borderColor: c("line") }}>
         <Button plain only title="Toggle sidebar" icon="side" act={p.toggle} />
         <Label
-          value={(["Overview", "Nodes", "AENV logs"].includes(page()) ? "Cluster" : "Workspace") + "   ›"}
+          value={
+            (["Overview", "Nodes", "AENV logs", "Teams"].includes(page()) ? "Cluster" : "Workspace") + "   ›"
+          }
           color="dim"
           size={14}
         />
         <Label value={page() === "Workspace" ? "Sandboxes" : page()} size={14} flex />
-        <Label value={m.endpoint()} color="dim" />
+        <Label value={m.session().slug + "  ·  " + m.endpoint()} color="dim" />
         <Button title="Refresh" icon="refresh" act={m.refresh} />
         <Button title="Sign out" act={m.logout} />
       </View>
       <View class="flex-1 p-6 gap-4">
         {page() === "Workspace" ? (
           <Workspace controls={p} />
+        ) : page() === "Teams" && m.session().admin ? (
+          <Teams />
         ) : page() === "Overview" ? (
           <Cluster controls={p} />
         ) : page() === "AENV logs" ? (

@@ -165,7 +165,7 @@
     t.status = "Connecting…"
     t.term.reset()
     ws.onopen = () => {
-      ws.send(JSON.stringify([t.key, { Terminal: t.id }]))
+      ws.send(JSON.stringify([t.key, { Terminal: t.id }, t.teamID]))
       resize(t)
       t.status = "Connected"
       if (active === t) layout(false)
@@ -260,8 +260,15 @@
       layout(false)
     }
   }
-  window.aenvShell = async (id, key, name, rpc, show) => {
+  let generation = 0
+  window.aenvCloseShells = () => {
+    generation++
+    for (const tab of tabs.values()) close(tab)
+  }
+  window.aenvShell = async (id, key, name, rpc, show, teamID) => {
+    const current = generation
     const [{ Terminal }, { FitAddon }] = await Promise.all([import("./xterm.mjs"), import("./addon-fit.mjs")])
+    if (current !== generation) return
     if (!panel.isConnected) document.body.append(panel)
     mode = "max"
     let t = tabs.get(id)
@@ -291,6 +298,7 @@
         id,
         name,
         key,
+        teamID,
         rpc,
         term,
         fit,

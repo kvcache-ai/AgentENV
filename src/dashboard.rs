@@ -1,5 +1,5 @@
 //! Attach the dashboard to the node listener without changing the API router.
-use crate::api_key::ApiKey;
+use crate::api::ApiImpl;
 use axum::{
     extract::Request,
     http::header,
@@ -7,9 +7,15 @@ use axum::{
     Router,
 };
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::sync::Arc;
 use tower::ServiceExt;
 
-pub fn mount(api: Router, mut local: SocketAddr, key: ApiKey, domains: Vec<String>) -> Router {
+pub fn mount(
+    api: Router,
+    mut local: SocketAddr,
+    node: Arc<ApiImpl>,
+    domains: Vec<String>,
+) -> Router {
     if local.ip().is_unspecified() {
         local.set_ip(if local.is_ipv4() {
             Ipv4Addr::LOCALHOST.into()
@@ -17,9 +23,24 @@ pub fn mount(api: Router, mut local: SocketAddr, key: ApiKey, domains: Vec<Strin
             Ipv6Addr::LOCALHOST.into()
         });
     }
-    let dashboard = aenv_dashboard_server::node(format!("http://{local}"), move |candidate| {
-        key.matches(candidate.as_bytes())
+    let dashboard = aenv_dashboard_server::node(format!("http://{local}"), move |headers| {
+        let node = node.clone();
+        async move {
+            let claims = node
+                .authenticate(&headers)
+                .await
+                .map_err(|err| err.status())?;
+            Ok(aenv_dashboard_server::Session {
+                team_id: claims.team.id.to_string(),
+                slug: claims.team.slug.to_string(),
+                admin: claims.admin,
+            })
+        }
     });
+    merge_routes(api, dashboard, domains)
+}
+
+fn merge_routes(api: Router, dashboard: Router, domains: Vec<String>) -> Router {
     // A guest can serve its own /dashboard/. Send sandbox hosts and explicitly
     // routed requests through the node's original proxy and authentication stack.
     let proxy = api.clone();
@@ -69,10 +90,11 @@ mod tests {
     #[tokio::test]
     async fn dashboard_preserves_node_and_guest_routes() {
         let api = Router::new().fallback(|| async { StatusCode::IM_A_TEAPOT });
-        let app = mount(
+        let app = merge_routes(
             api,
-            "0.0.0.0:8000".parse().unwrap(),
-            ApiKey::new("a".repeat(32)).unwrap(),
+            aenv_dashboard_server::node("http://127.0.0.1:8000".into(), |_| async {
+                Err(StatusCode::UNAUTHORIZED)
+            }),
             vec!["sandbox.example".into()],
         );
         for (host, path, routed, expected) in [

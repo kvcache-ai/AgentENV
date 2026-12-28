@@ -1,4 +1,5 @@
 export const icons: Record<string, string> = {
+  teams: "M14 8a4 4 0 1 1-8 0 4 4 0 0 1 8 0 M2 21v-2a5 5 0 0 1 5-5h6a5 5 0 0 1 5 5v2 M17 5a4 4 0 0 1 0 7 M19 15q3 1 3 5",
   sun: "M16 12A4 4 0 1 1 8 12A4 4 0 1 1 16 12 M12 2V4 M12 20V22 M2 12H4 M20 12H22 M5 5L6.5 6.5 M17.5 17.5L19 19 M19 5L17.5 6.5 M6.5 17.5L5 19",
   moon: "M20 14A9 9 0 1 1 10 3A8 8 0 0 0 20 14Z",
   logs: "M3 3H21V21H3Z M7 8H17 M7 12H17 M7 16H14",

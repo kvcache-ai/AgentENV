@@ -1,5 +1,5 @@
-import { Menu, MenuItem, MenuSeparator } from "nsh/base"
-import { View, Text, Image, computed } from "nsh"
+import { Input, Menu, MenuItem, MenuSeparator } from "nsh/base"
+import { View, Text, Image, computed, signal } from "nsh"
 import { icons } from "./icons"
 import { busy, execute, feedback, guests, launch, light, openPage, refresh, working } from "./inventory"
 export const palette = computed(() =>
@@ -290,5 +290,33 @@ export function SandboxMenu(p: {
       <MenuSeparator class="my-1 h-px" style={{ backgroundColor: c("line") }} />
       {action("Delete", "delete", "red", () => p.show("Delete", p.id), busy())}
     </Menu>
+  )
+}
+
+export function Field(p: {
+  title: string
+  state: ReturnType<typeof signal<string>>
+  secret?: boolean
+  focus?: (ref: any) => void
+}) {
+  return (
+    <View class="gap-1">
+      <Label value={p.title} color="dim" />
+      <Input
+        ref={p.focus}
+        accessibilityLabel={p.title}
+        masked={p.secret}
+        value={p.state()}
+        onChange={(e) => p.state.set(e.value)}
+        style={{
+          ...box(),
+          height: 36,
+          paddingHorizontal: 10,
+          fontSize: 14,
+          color: c("text"),
+          backgroundColor: c("bg"),
+        }}
+      />
+    </View>
   )
 }

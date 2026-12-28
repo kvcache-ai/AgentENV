@@ -183,14 +183,21 @@ test("Log lines preserve microseconds, target and searchable fields", async (t) 
         timestamp: "2026-12-23T00:44:44.131833+00:00",
         level: "info",
         message: "image cache maintenance pass complete",
-        fields: { service: "node", target: "agentenv::image::cache::service", reclaimed: 0, freed_bytes: 0, retained: 44 },
+        fields: {
+          service: "node",
+          target: "agentenv::image::cache::service",
+          reclaimed: 0,
+          freed_bytes: 0,
+          retained: 44,
+        },
       },
       { level: "WARN", message: "retrying", fields: { service: "gateway" } },
     ],
   })
   await p.goto(s.base)
   await click("AENV logs")
-  const line = "2026-12-23T00:44:44.131833Z  INFO agentenv::image::cache::service: " +
+  const line =
+    "2026-12-23T00:44:44.131833Z  INFO agentenv::image::cache::service: " +
     "image cache maintenance pass complete reclaimed=0 freed_bytes=0 retained=44"
   await p.getByLabel(line, { exact: true }).waitFor()
   await wait("[gateway]")
@@ -271,5 +278,101 @@ test("Cancelling a pending launch does not close a newly opened dialog", async (
   assert(await p.getByRole("dialog").isVisible())
   await click("Cancel")
   await wait("Started sb-100")
+  assert.deepEqual(errors, [])
+})
+
+test("Ordinary teams only load their workspace and launch the scoped base template", async (t) => {
+  const { s, p, click, wait, waitCall, errors } = await setup(t, {
+    admin: false,
+    templates: [
+      { templateID: "aa", names: ["lab/aaa"] },
+      { templateID: "base-id", names: ["lab/base"] },
+    ],
+  })
+  await p.goto(s.base)
+  await wait("100 shown")
+  for (const name of ["Overview", "Nodes", "AENV logs", "Teams"])
+    assert.equal(await p.getByRole("button", { name, exact: true }).count(), 0)
+  assert.ok(!s.calls.some((q) => q.List === "Nodes" || q.Admin))
+  await click("Launch lab/base")
+  await waitCall((q) => q.Start?.template === "base-id")
+  assert.deepEqual(errors, [])
+})
+
+test("Team management changes quotas, shows keys once and confirms revocation", async (t) => {
+  const { s, p, click, wait, waitCall, errors } = await setup(t)
+  await p.goto(s.base)
+  await wait("100 shown")
+  await click("Teams")
+  await click("Create team")
+  const fill = (label, value) =>
+    p
+      .locator("input")
+      .and(p.getByLabel(label, { exact: true }))
+      .fill(value)
+  await fill("Permanent slug", "qa")
+  await fill("Team name", "Quality")
+  await click("Create")
+  await wait("qa  ·  #3")
+  await fill("Team name", "Testing")
+  await click("Save details")
+  await wait("Team details saved")
+  await fill("vCPUs", "0")
+  await click("Save quotas")
+  await wait("Quotas saved")
+  assert.deepEqual(s.calls.find((q) => q.Admin?.Limits).Admin.Limits, { id: "3", cpu: 0 })
+  await click("Grant admin access")
+  await click("Confirm")
+  await wait("Remove admin access")
+  await fill("Key name", "ci")
+  await click("Create key")
+  await wait("one-time-test-value")
+  await click("Done")
+  assert.equal(await p.getByText("one-time-test-value").count(), 0)
+  assert.ok(!JSON.stringify(await p.evaluate(() => ({ ...localStorage }))).includes("one-time-test-value"))
+  await click("Revoke ci")
+  await click("Cancel")
+  assert.ok(!s.calls.some((q) => q.Admin?.RevokeKey))
+  await click("Revoke ci")
+  await click("Confirm")
+  await waitCall((q) => q.Admin?.RevokeKey?.[1] === "kid")
+  await click("All teams")
+  await wait("Testing  ·  #3")
+  assert.deepEqual(errors, [])
+})
+
+test("Switching teams clears selection and scopes requests and new terminals", async (t) => {
+  const { s, p, click, wait, errors } = await setup(t)
+  const calls = [],
+    terminals = []
+  p.on("request", (r) => {
+    if (r.url().endsWith("/rpc")) calls.push(r.headers()["x-team-id"])
+  })
+  await p.routeWebSocket("**/dashboard/rpc", (socket) =>
+    socket.onMessage((data) => {
+      if (typeof data === "string" && data.includes("Terminal")) {
+        terminals.push(JSON.parse(data)[2])
+        socket.send(Buffer.from("ready $ "))
+      }
+    }),
+  )
+  await p.goto(s.base)
+  await wait("100 shown")
+  await click("Select sb-000")
+  await wait("1 selected")
+  await click("Teams")
+  await click("Switch to Research")
+  await wait("Team · lab")
+  await wait("100 shown")
+  assert.equal(await p.getByText("1 selected", { exact: true }).count(), 0)
+  assert.equal(calls.at(-1), "2")
+  await click("Shell")
+  await p.locator("#shells .xterm-rows").getByText("ready", { exact: false }).first().waitFor()
+  assert.deepEqual(terminals, ["2"])
+  await p.locator("#shells [title='Collapse']").first().click()
+  await click("Teams")
+  await click("Switch to Operations")
+  await wait("Team · admin")
+  await p.locator("#shells").waitFor({ state: "hidden" })
   assert.deepEqual(errors, [])
 })

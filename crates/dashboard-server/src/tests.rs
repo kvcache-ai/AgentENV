@@ -326,3 +326,42 @@ fn logs_use_the_authenticated_guest_endpoint_and_preserve_fields() {
         .to_string()
         .contains("Invalid resource"));
 }
+
+#[test]
+fn selected_team_reaches_reads_writes_and_guest_authorization() {
+    let (mut client, task) = fixture_status(vec![
+        ("", 200, json!([])),
+        ("", 404, json!({"message":"Sandbox not found"})),
+        ("", 404, json!({"message":"Sandbox not found"})),
+        (
+            "",
+            400,
+            json!({"message":"Requested timeout exceeds team limit"}),
+        ),
+    ]);
+    client.team_id = Some("7".into());
+    execute(&client, Request::List(Page::Sandboxes)).unwrap();
+    for request in [
+        Request::Processes("foreign".into()),
+        Request::Pause("foreign".into()),
+    ] {
+        let err = execute(&client, request).unwrap_err();
+        assert!(err.to_string().contains("404"));
+    }
+    let err = execute(
+        &client,
+        Request::Start {
+            template: "base".into(),
+            timeout: 7200,
+            volume: String::new(),
+            path: String::new(),
+        },
+    )
+    .unwrap_err();
+    assert!(err
+        .to_string()
+        .contains("Requested timeout exceeds team limit"));
+    for (_, _, headers) in task.join().unwrap() {
+        assert_eq!(header(&headers, "x-team-id"), Some("7"));
+    }
+}

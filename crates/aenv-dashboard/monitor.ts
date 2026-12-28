@@ -165,3 +165,16 @@ export function observeNodes(nodes: Row[]) {
   time.set(at)
   revision.set(revision() + 1)
 }
+
+export function reset() {
+  series.clear()
+  clusterHistory.clear()
+  states.clear()
+  previous.clear()
+  previousTime = 0
+  actions.length = 0
+  counts.length = 0
+  events.set([])
+  cluster.set(summarize([]))
+  revision.set(revision() + 1)
+}

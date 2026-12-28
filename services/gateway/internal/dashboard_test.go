@@ -132,6 +132,7 @@ func TestDashboardProxyKeepsExplicitSandboxRouting(t *testing.T) {
 	}, time.Second, 1024)
 	req := httptest.NewRequest(http.MethodGet, "/dashboard/", nil)
 	req.Header.Set(headerSandboxID, "sbx-1")
+	req.Header.Set(headerTargetPort, "8080")
 	recorder := httptest.NewRecorder()
 	server.Handler().ServeHTTP(recorder, req)
 	if recorder.Code != http.StatusTeapot {

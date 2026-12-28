@@ -13,6 +13,7 @@ import {
   SandboxMenu,
   Launch,
   SandboxActions,
+  Field,
   Feedback,
   Hint,
 } from "./ui"
@@ -57,6 +58,7 @@ const nav = [
   ["Overview", "pulse"],
   ["Nodes", "node"],
   ["AENV logs", "logs"],
+  ["Teams", "teams"],
 ]
 const current = () => (page() === "Workspace" ? "Sandboxes" : page())
 function Sidebar() {
@@ -70,11 +72,18 @@ function Sidebar() {
         borderColor: c("line"),
       }}
     >
-      <View class={row + "gap-3 pl-1 mb-10"}>
+      <View class={row + "gap-3 pl-1 mb-3"}>
         <Icon name="brand" size={25} tone="accent" />
         {!compact() && <Label value="AENV" size={18} bold />}
       </View>
-      {nav.map(([title, icon], i) => (
+      <View class="h-9 px-1 justify-center">
+        <Label
+          value={compact() ? "#" + model.session().teamID : "Team · " + model.session().slug}
+          color="accent"
+          bold
+        />
+      </View>
+      {nav.slice(0, model.session().admin ? nav.length : 4).map(([title, icon], i) => (
         <View>
           {(i === 0 || i === 4) && (
             <View class="h-10 px-2 justify-center">
@@ -386,7 +395,10 @@ const pending = signal<Job[]>([]),
   snapshots = signal<Source[]>([]),
   snapshot = signal(false)
 const active = () => guests().find((g) => g.sandboxID === target())
-let search: any, editor: any, snapshotTicket = 0, dialogVersion = 0
+let search: any,
+  editor: any,
+  snapshotTicket = 0,
+  dialogVersion = 0
 function closeModal() {
   dialogVersion++
   modal.set("")
@@ -417,8 +429,7 @@ function show(title: string, id = ""): void {
     void model
       .rpc<Source>({ List: "Snapshots" })
       .then((r) => {
-        if (ticket === snapshotTicket && modal() === "New sandbox")
-          snapshots.set(r.rows.filter(model.usable))
+        if (ticket === snapshotTicket && modal() === "New sandbox") snapshots.set(r.rows.filter(model.usable))
       })
       .catch((e) => {
         if (ticket === snapshotTicket && modal() === "New sandbox") problem.set(String(e))
@@ -464,28 +475,6 @@ async function submit(reset = false) {
   } catch (e) {
     if (version === dialogVersion && modal() === title) problem.set(String(e))
   }
-}
-function Field(p: { title: string; state: typeof draft; secret?: boolean; focus?: (ref: any) => void }) {
-  return (
-    <View class="gap-1">
-      <Label value={p.title} color="dim" />
-      <Input
-        ref={p.focus}
-        accessibilityLabel={p.title}
-        masked={p.secret}
-        value={p.state()}
-        onChange={(e) => p.state.set(e.value)}
-        style={{
-          ...box(),
-          height: 36,
-          paddingHorizontal: 10,
-          fontSize: 14,
-          color: c("text"),
-          backgroundColor: c("bg"),
-        }}
-      />
-    </View>
-  )
 }
 function Create() {
   const choices = () => (snapshot() ? snapshots() : model.templates())
@@ -676,7 +665,7 @@ function Inventory() {
           class="w-[7px] h-[7px] rounded-full"
           style={{ backgroundColor: error() ? c("red") : c("green") }}
         />
-        <Label color="dim" value={endpoint()} />
+        <Label color="dim" value={model.session().slug + "  ·  " + endpoint()} />
         <Button title="Sign out" act={model.logout} />
       </View>
       <View class="flex-1 p-6 gap-4">

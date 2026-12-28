@@ -217,7 +217,7 @@ async fn run_node(config: &AppConfig, meta: agentenv_metadata::MetaClient) -> an
         Arc::clone(&volume_manager),
         observability,
         config.sandbox_proxy.domains.clone(),
-        api_key.clone(),
+        api_key,
     ));
     if let Err(error) = api_impl.recover_builds().await {
         warn!(error = %format_args!("{error:#}"), "build recovery unavailable; will retry after startup");
@@ -233,7 +233,7 @@ async fn run_node(config: &AppConfig, meta: agentenv_metadata::MetaClient) -> an
     let app = agentenv::dashboard::mount(
         app,
         listener.local_addr()?,
-        api_key,
+        Arc::clone(&api_impl),
         config.sandbox_proxy.domains.clone(),
     );
     let listener = listener.tap_io(|stream| {

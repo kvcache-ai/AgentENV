@@ -52,6 +52,8 @@ export function theme() {
     host.localStorage.setItem("aenv-dashboard-theme", light() ? "light" : "dark")
   } catch {}
 }
+type Session = { teamID: string; slug: string; admin: boolean }
+export const session = signal<Session>({ teamID: "", slug: "", admin: false })
 let credential = ""
 export const loggedIn = signal(false),
   busy = signal(false),
@@ -79,22 +81,65 @@ export function logout() {
   } catch {}
   host.location.reload()
 }
-export async function login(key = stored(storageKey) || "", remember = true) {
-  if (!key.trim() || busy()) return
-  busy.set(true)
-  try {
-    const response = await host.fetch("./session", {
-      method: "POST",
-      headers: { "X-API-Key": key.trim() },
-      redirect: "error",
-    })
-    if (response.status === 401) {
+async function authenticate(key: string, teamID?: string): Promise<Session> {
+  const response = await host.fetch("./session", {
+    method: "POST",
+    headers: { "X-API-Key": key, ...(teamID ? { "X-Team-ID": teamID } : {}) },
+    redirect: "error",
+  })
+  if (!response.ok) {
+    if (response.status === 401 && !teamID) {
       try {
         host.localStorage.removeItem(storageKey)
       } catch {}
     }
-    if (response.status !== 204)
-      throw Error(response.status === 401 ? "API key rejected" : "Session check failed")
+    throw Error(
+      response.status === 401
+        ? "API key or team rejected"
+        : response.status === 403
+          ? "Team access denied"
+          : "Session check failed",
+    )
+  }
+  return response.json()
+}
+export async function switchTeam(id: string) {
+  if (busy() || !session().admin) return
+  busy.set(true)
+  try {
+    const next = await authenticate(credential, id)
+    if (!next.admin || next.teamID !== id) throw Error("Team access denied")
+    // Invalidate pending reads before resetting every team-specific view.
+    revision++
+    nodeVersion++
+    host.aenvCloseShells()
+    monitor.reset()
+    guests.set([])
+    templates.set([])
+    preferred.set("")
+    labels.set({})
+    query.set("")
+    filter.set("All")
+    order.set({ column: -1, desc: false })
+    cursor.set("")
+    selectNone()
+    retry.set([])
+    feedback.set(null)
+    notice.set("")
+    error.set("")
+    lastLaunch = 0
+    session.set(next)
+    openPage("Sandboxes")
+    await refresh()
+  } finally {
+    busy.set(false)
+  }
+}
+export async function login(key = stored(storageKey) || "", remember = true) {
+  if (!key.trim() || busy()) return
+  busy.set(true)
+  try {
+    session.set(await authenticate(key.trim()))
     credential = key.trim()
     try {
       if (remember) host.localStorage.setItem(storageKey, credential)
@@ -109,17 +154,20 @@ export async function login(key = stored(storageKey) || "", remember = true) {
   }
 }
 export async function rpc<T = Guest>(request: object | string): Promise<Reply<T>> {
+  const current = session()
   const res = await host.fetch("./rpc", {
     method: "POST",
     redirect: "error",
     headers: {
       "Content-Type": "application/json",
       "X-API-Key": credential,
+      "X-Team-ID": current.teamID,
     },
     body: JSON.stringify(request),
     signal: host.AbortSignal.timeout(125000),
   })
-  if (res.status === 401) logout()
+  if (current !== session()) throw Error("Team changed")
+  if (res.status === 401 || res.status === 403) logout()
   if (!res.ok) throw Error("Dashboard request failed (HTTP " + res.status + ")")
   const data = await res.json()
   if (!data.Ok) throw Error(data.Err || "Empty response")
@@ -127,7 +175,7 @@ export async function rpc<T = Guest>(request: object | string): Promise<Reply<T>
 }
 export const original = (g: Guest) => g.metadata?.name || g.alias || g.templateID || g.sandboxID
 export const display = (g: Guest) => labels()["sandboxID:" + g.sandboxID] || original(g)
-const labelKey = () => "aenv.dashboard.names." + endpoint()
+const labelKey = () => "aenv.dashboard.names." + endpoint() + "." + session().teamID
 function readLabels() {
   const data = JSON.parse(stored(labelKey()) || "{}")
   if (
@@ -163,7 +211,9 @@ export const usable = (s: Source) =>
 export const quick = computed(
   () =>
     templates().find((s) => sourceId(s) === preferred()) ||
-    templates().find((s) => sourceName(s) === "base") ||
+    templates().find((s) =>
+      [...(s.names || []), ...(s.aliases || [])].some((name) => name.split("/").pop() === "base"),
+    ) ||
     templates()[0],
 )
 export async function refresh() {
@@ -433,7 +483,9 @@ function shellFor(id: string, files: boolean) {
     return
   }
   monitor.event(id, "Terminal requested")
-  host.aenvShell(id, credential, display(g), rpc, files).catch((e: Error) => message.set(String(e)))
+  host
+    .aenvShell(id, credential, display(g), rpc, files, session().teamID)
+    .catch((e: Error) => message.set(String(e)))
 }
 export function openPage(next: string, id = "") {
   if (next === "Shell" || next === "Files") {
@@ -485,10 +537,10 @@ export async function loadContent() {
 }
 export async function loadResources() {
   const kind = page()
-  if (!["Templates", "Volumes", "Snapshots"].includes(kind)) return
+  if (!["Templates", "Volumes", "Snapshots", "Teams"].includes(kind)) return
   const ticket = ++listVersion
   try {
-    const data = await rpc<Row>({ List: kind })
+    const data = await rpc<Row>(kind === "Teams" ? { Admin: "Teams" } : { List: kind })
     if (ticket !== listVersion) return
     resources.set(data.rows)
     resourceError.set(data.notice)
@@ -510,7 +562,7 @@ async function loadNodes() {
 }
 function refreshPanels() {
   monitor.time.set(monitor.now())
-  void loadNodes()
+  if (session().admin) void loadNodes()
   void loadResources()
   void loadContent()
 }

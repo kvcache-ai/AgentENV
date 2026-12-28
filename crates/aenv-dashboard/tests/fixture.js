@@ -29,45 +29,45 @@ const site = async (options = {}) => {
     prefix = options.prefix ?? "/dashboard/"
   let unreachable = options.unreachable ?? 0
   const nodes = options.nodes ?? [
-      {
-        id: "node-east",
-        version: "1.0",
-        status: "ready",
-        sandboxCount: 45,
-        metrics: {
-          cpuPercent: 33,
-          cpuCount: 16,
-          allocatedCPU: 12,
-          memoryUsedBytes: 14 * 2 ** 30,
-          memoryTotalBytes: 32 * 2 ** 30,
-          allocatedMemoryBytes: 18 * 2 ** 30,
-          pausedAllocatedCPU: 2,
-          pausedAllocatedMemoryBytes: 2 ** 30,
-          disks: [
-            { device: "sda", mountPoint: "/", usedBytes: 93 * 2 ** 30, totalBytes: 100 * 2 ** 30 },
-            { device: "sda", mountPoint: "/other", usedBytes: 93 * 2 ** 30, totalBytes: 100 * 2 ** 30 },
-          ],
-        },
+    {
+      id: "node-east",
+      version: "1.0",
+      status: "ready",
+      sandboxCount: 45,
+      metrics: {
+        cpuPercent: 33,
+        cpuCount: 16,
+        allocatedCPU: 12,
+        memoryUsedBytes: 14 * 2 ** 30,
+        memoryTotalBytes: 32 * 2 ** 30,
+        allocatedMemoryBytes: 18 * 2 ** 30,
+        pausedAllocatedCPU: 2,
+        pausedAllocatedMemoryBytes: 2 ** 30,
+        disks: [
+          { device: "sda", mountPoint: "/", usedBytes: 93 * 2 ** 30, totalBytes: 100 * 2 ** 30 },
+          { device: "sda", mountPoint: "/other", usedBytes: 93 * 2 ** 30, totalBytes: 100 * 2 ** 30 },
+        ],
       },
-      {
-        id: "node-west",
-        version: "1.0",
-        status: "draining",
-        sandboxCount: 35,
-        metrics: {
-          cpuPercent: 81,
-          cpuCount: 8,
-          allocatedCPU: 8,
-          memoryUsedBytes: 8 * 2 ** 30,
-          memoryTotalBytes: 16 * 2 ** 30,
-          allocatedMemoryBytes: 11 * 2 ** 30,
-        },
+    },
+    {
+      id: "node-west",
+      version: "1.0",
+      status: "draining",
+      sandboxCount: 35,
+      metrics: {
+        cpuPercent: 81,
+        cpuCount: 8,
+        allocatedCPU: 8,
+        memoryUsedBytes: 8 * 2 ** 30,
+        memoryTotalBytes: 16 * 2 ** 30,
+        allocatedMemoryBytes: 11 * 2 ** 30,
       },
-    ]
+    },
+  ]
   const volumes = options.volumes ?? [
     { name: "shared", volumeID: "v1", sizeMB: 2048, mode: "rw", status: "ready" },
   ]
-  const templates = [
+  const templates = options.templates ?? [
     { templateID: "tpl-base", names: ["base"] },
     { templateID: "tpl-dev", names: ["dev"] },
     { templateID: "tpl-pending", buildStatus: "building", names: ["pending"] },
@@ -76,6 +76,12 @@ const site = async (options = {}) => {
     { snapshotID: "snap-1", names: ["backup"], snapshotType: "distributed" },
     { snapshotID: "snap-2", snapshotType: "local" },
   ]
+  const teams = [
+    { id: "1", name: "Operations", slug: "admin", email: "", isAdmin: true },
+    { id: "2", name: "Research", slug: "lab", email: "", isAdmin: false },
+  ]
+  const keys = []
+  const limits = { maxVcpu: 4, maxRamMb: 4096, maxLengthHours: 2 }
   const root = path.join(__dirname, "../dist/AENV"),
     assets = new Map(),
     calls = []
@@ -93,8 +99,10 @@ const site = async (options = {}) => {
       return res.end()
     }
     if (file === "session") {
-      res.writeHead(204)
-      return res.end()
+      const teamID = req.headers["x-team-id"] || "1"
+      return res.end(
+        JSON.stringify({ teamID, admin: options.admin ?? true, slug: teamID === "1" ? "admin" : "lab" }),
+      )
     }
     if (file === "rpc") {
       let body = ""
@@ -106,7 +114,7 @@ const site = async (options = {}) => {
       const guest = guests.find((g) => g.sandboxID === (query.Pause || query.Resume || query.Delete?.[1]))
       if (guest && query.Delete) guests.splice(guests.indexOf(guest), 1)
       else if (guest) guest.state = query.Pause ? "paused" : "running"
-      const created_id = query.Start ? "sb-" + guests.length : null
+      let created_id = query.Start ? "sb-" + guests.length : null
       if (created_id)
         guests.unshift({ sandboxID: created_id, templateID: query.Start.template, state: "running" })
       let rows =
@@ -117,15 +125,49 @@ const site = async (options = {}) => {
           Nodes: nodes,
           Volumes: volumes,
         }[query.List] || []
+      if (query.Admin) {
+        const a = query.Admin
+        if (a === "Teams") rows = teams
+        if (a.Team) rows = [{ team: teams.find((t) => t.id === a.Team), keys, limits }]
+        if (a.CreateTeam) {
+          created_id = String(teams.length + 1)
+          teams.push({ ...a.CreateTeam, id: created_id, isAdmin: false })
+        }
+        if (a.UpdateTeam)
+          Object.assign(
+            teams.find((t) => t.id === a.UpdateTeam.id),
+            a.UpdateTeam,
+          )
+        if (a.SetAdmin) teams.find((t) => t.id === a.SetAdmin[0]).isAdmin = a.SetAdmin[1]
+        if (a.Limits) {
+          for (const [k, field] of Object.entries({
+            cpu: "maxVcpu",
+            ram: "maxRamMb",
+            hours: "maxLengthHours",
+          }))
+            if (k in a.Limits) limits[field] = a.Limits[k]
+        }
+        if (a.CreateKey) {
+          keys.push({
+            id: "kid",
+            name: a.CreateKey[1],
+            mask: { maskedValuePrefix: "abc", maskedValueSuffix: "xyz" },
+          })
+          rows = [{ key: "one-time-test-value" }]
+        }
+        if (a.RevokeKey) keys.splice(0, 1)
+      }
       if (query.History)
-        rows = (typeof options.history === "function" ? options.history() : options.history) ?? Array.from({ length: 60 }, (_, i) => ({
-          timestampUnix: Math.floor(Date.now() / 1000) - (60 - i) * 15,
-          cpuUsedPct: (Math.sin(i / 5) + 1) * 24 + 8 + (i % 7),
-          memUsed: (20 + i / 2) * 1048576,
-          memTotal: 128 * 1048576,
-          diskUsed: 100 + i,
-          diskTotal: 900,
-        }))
+        rows =
+          (typeof options.history === "function" ? options.history() : options.history) ??
+          Array.from({ length: 60 }, (_, i) => ({
+            timestampUnix: Math.floor(Date.now() / 1000) - (60 - i) * 15,
+            cpuUsedPct: (Math.sin(i / 5) + 1) * 24 + 8 + (i % 7),
+            memUsed: (20 + i / 2) * 1048576,
+            memTotal: 128 * 1048576,
+            diskUsed: 100 + i,
+            diskTotal: 900,
+          }))
       if (query.Processes) rows = [{ pid: 50, command: "python3" }]
       if (query.Network) rows = [{ domain: "lab.example", allowInternetAccess: true, denyOut: ["private"] }]
       if (query === "ServiceLogs" || query.Logs)

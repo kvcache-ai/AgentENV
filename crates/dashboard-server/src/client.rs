@@ -9,6 +9,8 @@ pub mod sandboxes;
 #[allow(dead_code)]
 #[path = "../../aenv/src/client/snapshots.rs"]
 pub mod snapshots;
+#[path = "../../aenv/src/client/teams.rs"]
+pub mod teams;
 #[allow(dead_code)]
 #[path = "../../aenv/src/client/templates.rs"]
 pub mod templates;
@@ -25,6 +27,7 @@ pub struct Client {
     agent: Agent,
     base: String,
     api_key: String,
+    pub(super) team_id: Option<String>,
 }
 
 impl Client {
@@ -42,6 +45,7 @@ impl Client {
             agent,
             base,
             api_key: api_key.to_string(),
+            team_id: None,
         })
     }
 
@@ -57,22 +61,30 @@ impl Client {
         format!("{}{}", self.base, path)
     }
 
+    fn request(&self, method: &str, path: &str) -> ureq::Request {
+        let req = self
+            .agent
+            .request(method, &self.url(path))
+            .set("X-API-Key", &self.api_key);
+        match &self.team_id {
+            Some(id) => req.set("X-Team-ID", id),
+            None => req,
+        }
+    }
     pub fn get(&self, path: &str) -> ureq::Request {
-        self.agent
-            .get(&self.url(path))
-            .set("X-API-Key", &self.api_key)
+        self.request("GET", path)
     }
-
     pub fn post(&self, path: &str) -> ureq::Request {
-        self.agent
-            .post(&self.url(path))
-            .set("X-API-Key", &self.api_key)
+        self.request("POST", path)
     }
-
     pub fn delete(&self, path: &str) -> ureq::Request {
-        self.agent
-            .delete(&self.url(path))
-            .set("X-API-Key", &self.api_key)
+        self.request("DELETE", path)
+    }
+    pub fn patch(&self, path: &str) -> ureq::Request {
+        self.request("PATCH", path)
+    }
+    pub fn put(&self, path: &str) -> ureq::Request {
+        self.request("PUT", path)
     }
 }
 

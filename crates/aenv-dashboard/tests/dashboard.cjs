@@ -88,7 +88,7 @@ require("node:test")("Dashboard workflows and PTY input", async (t) => {
     await press("Enter")
     await wait("Training")
     assert.equal(
-      JSON.parse(await p.evaluate(() => localStorage.getItem("aenv.dashboard.names.fixture")))[
+      JSON.parse(await p.evaluate(() => localStorage.getItem("aenv.dashboard.names.fixture.1")))[
         "sandboxID:sb-000"
       ],
       "Training",

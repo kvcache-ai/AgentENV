@@ -9,6 +9,31 @@ option only on trusted devices. **Sign out** clears the stored key.
 For remote access, use HTTPS on a dedicated host, preserve the Host header
 and forward WebSocket upgrades for `/dashboard/rpc`.
 
+## Teams and access
+
+Sign in with a team API key to see that team's sandboxes, templates,
+snapshots and volumes. The sidebar shows the active team. The deployment
+admin key starts in the built-in `admin` team. Administrators can use
+**Cluster → Teams** to search by team ID, name or contact email.
+
+- Choose **Switch** to work with a team's resources. Switching closes open
+  terminals and resets selections and charts. Reloading returns you to the
+  team that owns the sign-in key.
+- Choose **Create team** to set a permanent slug, name and optional contact.
+  Use **Manage** to change the contact details or grant or remove administrator
+  access for all keys of a team.
+- Under **Sandbox quotas**, set the per-sandbox vCPU, RAM and lifetime limits.
+  Set a value to zero to clear that limit. Only changed fields are sent.
+- Under **API keys**, create a named key and copy it before choosing **Done**.
+  The list shows masked values. Choose **Revoke** and confirm to retire a key.
+
+The node checks the caller's permissions for each dashboard request and each
+new terminal connection. Only administrators see the cluster pages, including
+service logs. Team key changes can take up to a minute to reach nodes.
+See [Teams](../../docs/src/concepts/teams.md) for ownership and limit rules.
+
+![Managing team details, sandbox quotas and API keys](teams.png)
+
 ## Multi-node deployments
 
 The gateway forwards dashboard requests and terminal connections to the
@@ -90,12 +115,12 @@ shell connection. The package includes their MIT licenses.
   **Reset** restores the original name. The workspace and terminal tabs use
   the new name. Search accepts either name or the original ID.
   Names are local to the browser profile (local storage)
-  and scoped to the endpoint. Everyone using that profile can see them.
+  and scoped to the endpoint and team ID. Everyone using that profile can see them.
   Templates always show the names returned by AENV.
 - Click **Launch** on a template or distributed snapshot to start a sandbox
   immediately with a five-minute timeout. Local snapshots need promotion first.
   On **Sandboxes**, the launch button names the template it will use. It prefers
-  `base`, otherwise the first available template alphabetically, and remembers
+  a template named `base` (including `team-slug/base`), otherwise the first available template alphabetically, and remembers
   the last template launched by ID during this session. Hover over **Launch**
   to check the source and timeout. When creation succeeds, the confirmation
   shows the sandbox ID and **Open workspace** once the sandbox is listed.
@@ -166,8 +191,7 @@ comma-separated `name=/path/to/file` entries and mount those files into the
 node container or pod, for example
 `gateway=/var/log/agentenv/gateway.log,scheduler=/var/log/agentenv/scheduler.log`.
 The node reads the last 2 MiB across those files and accepts JSON lines
-(tracing or zap) and plain-text lines. Anyone with a valid node API key can
-read these entries. Both log views support searching, filtering by level and
+(tracing or zap) and plain-text lines. Only administrators can read these entries. Both log views support searching, filtering by level and
 pausing updates. Drag over a message or field and press Ctrl+C or Cmd+C to
 copy it.
 
