@@ -53,7 +53,8 @@ expect_failure() {
   local reason
   case "$kind" in
     failed) reason="systemd-tmpfiles-setup.service failed" ;;
-    mount-failed|mount-chain|mount-binds|mount-requisite) reason="tmp.mount dependency tmp-test-delay.service failed" ;;
+    mount-failed|mount-chain|mount-binds|mount-requisite|mount-indirect) reason="tmp.mount dependency tmp-test-delay.service failed" ;;
+    mount-queued) reason="tmp.mount failed" ;;
     mount-device) reason="tmp.mount dependency dev-tmpmissing.device failed" ;;
     mount-masked) reason="tmp.mount dependency tmp-test-delay.service failed (LoadState=masked)" ;;
     mount-missing) reason="tmp.mount dependency tmp-test-delay.service failed (LoadState=not-found)" ;;
@@ -72,14 +73,15 @@ expect_failure() {
 if (( $# == 0 )); then
   set -- cleanup mount mount-only wrapper immediate failed mount-failed mount-chain \
     mount-binds mount-masked mount-missing mount-requisite mount-device mount-disabled \
-    tmpfiles-dependency bad-mount query-error stalled
+    mount-indirect mount-queued mount-skipped tmpfiles-dependency bad-mount bad-disabled query-error stalled
 fi
 for kind in "$@"; do
   delay=12
   case "$kind" in
     immediate) delay=0 ;;
     mount-failed|mount-chain|mount-binds|mount-masked|mount-missing|\
-    mount-requisite|mount-device|mount-disabled|tmpfiles-dependency|bad-mount) delay=1 ;;
+    mount-requisite|mount-device|mount-disabled|mount-indirect|mount-queued|mount-skipped|\
+    tmpfiles-dependency|bad-mount|bad-disabled) delay=1 ;;
     cleanup|mount|mount-only|wrapper|failed|query-error|stalled) ;;
     *) echo "Unknown fixture: $kind" >&2; exit 2 ;;
   esac
@@ -89,7 +91,7 @@ for kind in "$@"; do
     --build-arg "DELAY=$delay" --progress plain "$fixture"
   case "$kind" in
     failed|mount-failed|mount-chain|mount-binds|mount-masked|mount-missing|\
-    mount-requisite|mount-device|tmpfiles-dependency|bad-mount|query-error|stalled)
+    mount-requisite|mount-device|mount-indirect|mount-queued|tmpfiles-dependency|bad-mount|query-error|stalled)
       expect_failure; continue ;;
   esac
 

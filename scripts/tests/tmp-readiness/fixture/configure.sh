@@ -61,7 +61,8 @@ SCRIPT
     echo "ExecStartPre=/usr/bin/sleep $2" >>"$drop"
     ;;
 mount|mount-only|mount-failed|mount-chain|mount-binds|mount-masked|mount-missing|\
-mount-requisite|mount-device|mount-disabled|bad-mount|tmpfiles-dependency)
+mount-requisite|mount-device|mount-disabled|mount-indirect|mount-queued|mount-skipped|\
+bad-mount|bad-disabled|tmpfiles-dependency)
     echo 'd /tmp 1777 root root -' >/etc/tmpfiles.d/tmp.conf
     cat >tmp-test-delay.service <<UNIT
 [Unit]
@@ -71,17 +72,60 @@ Type=oneshot
 ExecStart=/usr/bin/sleep $2
 UNIT
     case "$1" in
-        mount-failed|mount-chain|mount-binds|tmpfiles-dependency)
+        mount-failed|mount-chain|mount-binds|mount-indirect|tmpfiles-dependency)
             echo 'ExecStart=/usr/bin/false' >>tmp-test-delay.service ;;
     esac
     dependency=tmp-test-delay.service
     relation=Requires
     where=/tmp
+    condition=
     case "$1" in
         mount-binds) relation=BindsTo ;;
         mount-masked|mount-disabled) ln -sfn /dev/null "$dependency" ;;
         mount-missing) rm "$dependency" ;;
         mount-requisite) relation=Requisite ;;
+        mount-skipped) condition=ConditionPathExists=/run/nonexistent-tmp-test ;;
+        mount-queued)
+            # The start job expires before the service can run. It stays inactive.
+            cat >tmp-test-blocker.service <<'UNIT'
+[Unit]
+DefaultDependencies=no
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/sleep 12
+UNIT
+            cat >>tmp-test-delay.service <<'UNIT'
+[Unit]
+Requires=tmp-test-blocker.service
+After=tmp-test-blocker.service
+JobTimeoutSec=2s
+UNIT
+            ;;
+        mount-indirect)
+            cat >tmp-test-helper.service <<'UNIT'
+[Unit]
+DefaultDependencies=no
+Requires=tmp.mount
+After=tmp.mount
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/true
+UNIT
+            mkdir -p sysinit.target.wants
+            ln -s ../tmp-test-helper.service sysinit.target.wants/
+            # Make the first poll miss the cancelled job, independent of boot speed.
+            mv /usr/bin/systemctl /usr/bin/systemctl.real
+            cat >/usr/bin/systemctl <<'SCRIPT'
+#!/bin/sh
+set -eu
+if [ "${1-}" = show ]; then
+    timeout 15 sh -ec '
+        until systemctl.real is-failed --quiet tmp-test-delay.service &&
+              test "$(systemctl.real show -p Job tmp.mount)" = Job=; do sleep 0.1; done'
+fi
+exec /usr/bin/systemctl.real "$@"
+SCRIPT
+            chmod 755 /usr/bin/systemctl ;;
         mount-device)
             dependency=dev-tmpmissing.device
             mkdir -p "$dependency.d"
@@ -102,7 +146,7 @@ Type=oneshot
 ExecStart=/usr/bin/true
 UNIT
             dependency=tmp-test-middle.service ;;
-        bad-mount) where=/other ;; # Does not match the tmp.mount unit name.
+        bad-mount|bad-disabled) where=/other ;; # Does not match the tmp.mount unit name.
     esac
     # Replace a possible vendor mask without writing through a symlink.
     cat >tmp-test-mount.unit <<UNIT
@@ -110,6 +154,7 @@ UNIT
 $relation=$dependency
 After=$dependency
 Before=local-fs.target
+$condition
 [Mount]
 What=tmpfs
 Where=$where
@@ -117,10 +162,14 @@ Type=tmpfs
 Options=mode=1777,nosuid,nodev
 UNIT
     mv -fT tmp-test-mount.unit tmp.mount
-    if test "$1" != mount-disabled; then
+    if test "$1" = mount-indirect; then
+        ln -sfn /dev/null systemd-tmpfiles-setup.service
+        exit 0
+    fi
+    if test "$1" != mount-disabled && test "$1" != bad-disabled; then
         mkdir -p local-fs.target.wants
         ln -sfn ../tmp.mount local-fs.target.wants/tmp.mount
-        if test "$1" != mount; then
+        if test "$1" != mount && test "$1" != mount-skipped; then
             ln -sfn /dev/null systemd-tmpfiles-setup.service
             exit 0
         fi

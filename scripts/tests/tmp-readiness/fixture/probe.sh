@@ -3,7 +3,9 @@ set -eu
 kind=$(cat /etc/tmp-readiness-case)
 if test "$kind" = immediate; then
     # Check the unrelated job is actually in progress, even on a restore.
-    test "$(systemctl show -p ActiveState --value tmp-test-unrelated.service)" = activating
+    # The start job may still be queued when the sandbox becomes ready.
+    # shellcheck disable=SC2016
+    timeout 15 sh -ec 'until test "$(systemctl show -p ActiveState --value tmp-test-unrelated.service)" = activating; do sleep 0.1; done'
     test ! -e /run/tmp-test-unrelated-done
 fi
 
@@ -39,7 +41,11 @@ until setup_done; do
     remaining=$((remaining - 1))
 done
 if test "$kind" = mount; then tmp_mounted; fi
-if test "$kind" = mount-disabled; then
+if test "$kind" = mount-disabled || test "$kind" = mount-skipped || test "$kind" = bad-disabled; then
+    case "$kind" in
+        mount-skipped) test "$(systemctl show -p ConditionResult --value tmp.mount)" = no ;;
+        bad-disabled) test "$(systemctl show -p LoadState --value tmp.mount)" = bad-setting ;;
+    esac
     test "$(systemctl show -p ActiveState --value tmp.mount)" = inactive
     awk '$5=="/tmp" {exit 1}' /proc/self/mountinfo
 fi

@@ -38,7 +38,9 @@ set -f
 boot_jobs=
 requested_at_boot() {
     case " $boot_jobs " in *" $1 "*) return 0 ;; esac
-    targets=$(systemctl show --value -p Wants -p Requires -p BindsTo \
+    # Let systemd walk the pull-in graph, including indirect and cyclic
+    # dependencies. Only inspect it for units with no observed job.
+    targets=$(systemctl list-dependencies --all --plain --no-pager --no-legend \
         local-fs.target sysinit.target) || exit 1
     for member in $targets; do
         if [ "$member" = "$1" ]; then return 0; fi
@@ -104,6 +106,7 @@ while :; do
     if state=$(LC_ALL=C systemctl show -p Id -p Job -p ActiveState -p LoadState \
         tmp.mount systemd-tmpfiles-setup.service 2>&1); then
         pending=false
+        broken=
         loaded=
         inactive=
         states=0
@@ -113,8 +116,7 @@ while :; do
                 Id=*) unit=${line#Id=} ;;
                 LoadState=loaded) loaded="$loaded $unit" ;;
                 LoadState=error|LoadState=bad-setting)
-                    echo "$unit failed to load: ${line#LoadState=}" >&2
-                    exit 1 ;;
+                    broken="$broken $unit:${line#LoadState=}" ;;
                 Job=*) jobs=$((jobs + 1))
                     if [ "$line" != Job= ]; then
                         pending=true
@@ -134,10 +136,31 @@ while :; do
 $state
 EOF_STATE
         if [ "$states" -eq 2 ] && [ "$jobs" -eq 2 ] && [ "$pending" = false ]; then
+            for error in $broken; do
+                unit=${error%%:*}
+                if requested_at_boot "$unit"; then
+                    echo "$unit failed to load: ${error#*:}" >&2
+                    exit 1
+                fi
+            done
             for unit in $inactive; do
-                case " $loaded " in
-                    *" $unit "*) if requested_at_boot "$unit"; then check_dependencies "$unit"; fi ;;
-                esac
+                case " $loaded " in *" $unit "*) ;; *) continue ;; esac
+                requested_at_boot "$unit" || continue
+                # A condition skip is intentional. A cancelled mount job can
+                # leave even its failed prerequisite inactive (JobTimeoutSec).
+                if [ "$unit" = tmp.mount ]; then
+                    # ConditionResult also defaults to no before evaluation.
+                    condition=$(systemctl show -p ConditionResult -p ConditionTimestampMonotonic tmp.mount)
+                    case "$condition" in
+                        *ConditionResult=no*ConditionTimestampMonotonic=[1-9]*|\
+                        *ConditionTimestampMonotonic=[1-9]*ConditionResult=no*) continue ;;
+                    esac
+                fi
+                check_dependencies "$unit"
+                if [ "$unit" = tmp.mount ]; then
+                    echo "tmp.mount failed to become active" >&2
+                    exit 1
+                fi
             done
             exit 0
         fi
