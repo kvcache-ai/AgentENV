@@ -1,17 +1,34 @@
 #!/bin/sh
 set -eu
-# This stamp is written by ExecStartPost in the fixture, never by the runtime.
+kind=$(cat /etc/tmp-readiness-case)
+
+tmp_mounted() {
+    awk '$5=="/tmp" && / - tmpfs / {seen=1} END {exit !seen}' /proc/self/mountinfo
+}
+
+setup_done() {
+    if test "$kind" = mount-only; then
+        tmp_mounted
+    else
+        # The fixture's tmpfiles ExecStartPost writes this stamp.
+        test -e /run/tmp-test-done
+    fi
+}
+
 phase=pending
-if test -e /run/tmp-test-done; then phase="done"; fi
+if setup_done; then phase="done"; fi
 marker=/tmp/test-"$1"
 printf '%s\n' "$1" >"$marker"
 test "$(cat "$marker")" = "$1"
 echo "first write succeeded: phase=$phase"
 test "$(cat /proc/1/comm)" = systemd
 # On an unfixed build, wait for the race to play out before reporting failure.
-timeout 45 sh -c 'until test -e /run/tmp-test-done; do sleep 1; done'
-if test "$(cat /etc/tmp-readiness-case)" = mount; then
-    awk '$5=="/tmp" && / - tmpfs / {seen=1} END {exit !seen}' /proc/self/mountinfo
-fi
+remaining=45
+until setup_done; do
+    test "$remaining" -gt 0 || exit 1
+    sleep 1
+    remaining=$((remaining - 1))
+done
+if test "$kind" = mount; then tmp_mounted; fi
 test "$(cat "$marker")" = "$1"
 test "$phase" = "done"

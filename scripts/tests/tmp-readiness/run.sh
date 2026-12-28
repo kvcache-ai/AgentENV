@@ -49,6 +49,7 @@ expect_failure() {
   echo "$output"
   local reason="systemd-tmpfiles-setup.service failed"
   if [[ $kind == stalled ]]; then reason="timed out waiting for guest /tmp"; fi
+  if [[ $kind == query-error ]]; then reason="systemctl show failed: Failed to connect to bus: Permission denied"; fi
   if [[ $status -ge 124 || ( $kind == stalled && $((SECONDS - start)) -lt 50 ) ]] ||
      ! grep -Fq "$reason" <<<"$output"; then
     echo "FAIL: expected a bounded guest setup error for $kind" >&2
@@ -56,13 +57,13 @@ expect_failure() {
   fi
 }
 
-if (( $# == 0 )); then set -- cleanup mount immediate failed stalled; fi
+if (( $# == 0 )); then set -- cleanup mount mount-only immediate failed query-error stalled; fi
 for kind in "$@"; do
   mode=$kind
   delay=12
   case "$kind" in
     immediate) mode=cleanup; delay=0 ;;
-    cleanup|mount|failed|stalled) ;;
+    cleanup|mount|mount-only|failed|query-error|stalled) ;;
     *) echo "Unknown fixture: $kind" >&2; exit 2 ;;
   esac
   name="$prefix-$kind"
@@ -70,7 +71,7 @@ for kind in "$@"; do
   aenv build --image --name "$name:v1" --build-arg "CASE=$mode" \
     --build-arg "DELAY=$delay" --progress plain "$fixture"
   case "$kind" in
-    failed|stalled) expect_failure; continue ;;
+    failed|query-error|stalled) expect_failure; continue ;;
   esac
 
   probe --cold "$image"

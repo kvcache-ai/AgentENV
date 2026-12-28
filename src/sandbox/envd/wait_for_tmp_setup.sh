@@ -24,8 +24,8 @@ esac
 PATH=/usr/bin:/bin
 command -v systemctl >/dev/null || { echo "systemd is PID 1 but systemctl is missing" >&2; exit 1; }
 while :; do
-    if state=$(systemctl show -p Id -p Job -p ActiveState \
-        tmp.mount systemd-tmpfiles-setup.service 2>/dev/null); then
+    if state=$(LC_ALL=C systemctl show -p Id -p Job -p ActiveState \
+        tmp.mount systemd-tmpfiles-setup.service 2>&1); then
         pending=false
         states=0
         jobs=0
@@ -46,6 +46,14 @@ EOF_STATE
         if [ "$states" -eq 2 ] && [ "$jobs" -eq 2 ] && [ "$pending" = false ]; then
             exit 0
         fi
+    else
+        # PID 1 may have exec'd systemd before its bus socket is listening.
+        case "$state" in
+            *"Failed to connect to "*bus*": No such file or directory"*|\
+            *"Failed to connect to "*bus*": Connection refused"*|\
+            *"System has not been booted with systemd as init system"*) ;;
+            *) printf 'systemctl show failed: %s\n' "$state" >&2; exit 1 ;;
+        esac
     fi
     "$bb" sleep 0.1
 done
