@@ -46,7 +46,7 @@ SCRIPT
     echo 'D /tmp 1777 root root -' >/etc/tmpfiles.d/tmp.conf
     echo "ExecStartPre=/usr/bin/sleep $2" >>"$drop"
     ;;
-mount|mount-only|mount-failed)
+mount|mount-only|mount-failed|mount-chain|bad-mount|tmpfiles-dependency)
     echo 'd /tmp 1777 root root -' >/etc/tmpfiles.d/tmp.conf
     cat >tmp-test-delay.service <<UNIT
 [Unit]
@@ -55,19 +55,40 @@ DefaultDependencies=no
 Type=oneshot
 ExecStart=/usr/bin/sleep $2
 UNIT
-    if test "$1" = mount-failed; then
-        # Cancel tmp.mount through its prerequisite before the mount starts.
-        echo 'ExecStart=/usr/bin/false' >>tmp-test-delay.service
-    fi
-    # Replace a possible vendor mask without writing through a symlink.
-    cat >tmp-test-mount.unit <<'UNIT'
+    case "$1" in
+        mount-failed|mount-chain|tmpfiles-dependency)
+            echo 'ExecStart=/usr/bin/false' >>tmp-test-delay.service ;;
+    esac
+    dependency=tmp-test-delay.service
+    where=/tmp
+    case "$1" in
+        tmpfiles-dependency)
+            ln -sfn /dev/null tmp.mount
+            printf '[Unit]\nRequires=%s\nAfter=%s\n' "$dependency" "$dependency" >"$drop"
+            exit 0 ;;
+        mount-chain)
+            # The intermediate unit is cancelled, so only the leaf reports failed.
+            cat >tmp-test-middle.service <<UNIT
 [Unit]
-Requires=tmp-test-delay.service
-After=tmp-test-delay.service
+DefaultDependencies=no
+Requires=$dependency
+After=$dependency
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/true
+UNIT
+            dependency=tmp-test-middle.service ;;
+        bad-mount) where=/other ;; # Does not match the tmp.mount unit name.
+    esac
+    # Replace a possible vendor mask without writing through a symlink.
+    cat >tmp-test-mount.unit <<UNIT
+[Unit]
+Requires=$dependency
+After=$dependency
 Before=local-fs.target
 [Mount]
 What=tmpfs
-Where=/tmp
+Where=$where
 Type=tmpfs
 Options=mode=1777,nosuid,nodev
 UNIT

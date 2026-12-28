@@ -28,53 +28,72 @@ done
 # for unrelated boot jobs. The host bounds the entire probe, including IPC.
 PATH=/usr/bin:/bin
 command -v systemctl >/dev/null || { echo "systemd is PID 1 but systemctl is missing" >&2; exit 1; }
-while :; do
-    if state=$(LC_ALL=C systemctl show -p Id -p Job -p ActiveState \
-        -p LoadState -p Requires -p After \
-        tmp.mount systemd-tmpfiles-setup.service 2>&1); then
-        pending=false
-        mount_loaded=false
-        mount_inactive=false
+# systemd cancels a job if an ordered Requires= prerequisite fails. The
+# dependent can remain inactive, including at several levels of the chain.
+# Walk only inactive units, once per name. Unit lists are space separated.
+set -f
+check_dependencies() {
+    root=$1
+    seen=
+    while [ "$#" -gt 0 ]; do
+        dep=$1
+        shift
+        case " $seen " in *" $dep "*) continue ;; esac
+        seen="$seen $dep"
+        details=$(systemctl show -p ActiveState -p LoadState -p Requires -p After -- "$dep")
         requires=
         after=
+        active=
+        while IFS= read -r field; do
+            case "$field" in
+                ActiveState=failed|LoadState=bad-setting|LoadState=error)
+                    echo "$root dependency $dep failed ($field)" >&2
+                    exit 1 ;;
+                ActiveState=*) active=${field#ActiveState=} ;;
+                Requires=*) requires=${field#Requires=} ;;
+                After=*) after=${field#After=} ;;
+            esac
+        done <<EOF_DEP
+$details
+EOF_DEP
+        [ "$active" = inactive ] || continue
+        for required in $requires; do
+            case " $after " in *" $required "*) set -- "$@" "$required" ;; esac
+        done
+    done
+}
+
+while :; do
+    if state=$(LC_ALL=C systemctl show -p Id -p Job -p ActiveState -p LoadState \
+        tmp.mount systemd-tmpfiles-setup.service 2>&1); then
+        pending=false
+        loaded=
+        inactive=
         states=0
         jobs=0
         while IFS= read -r line; do
             case "$line" in
                 Id=*) unit=${line#Id=} ;;
-                LoadState=loaded) if [ "$unit" = tmp.mount ]; then mount_loaded=true; fi ;;
-                Requires=*) if [ "$unit" = tmp.mount ]; then requires=${line#Requires=}; fi ;;
-                After=*) if [ "$unit" = tmp.mount ]; then after=${line#After=}; fi ;;
+                LoadState=loaded) loaded="$loaded $unit" ;;
+                LoadState=error|LoadState=bad-setting)
+                    echo "$unit failed to load: ${line#LoadState=}" >&2
+                    exit 1 ;;
                 Job=*) jobs=$((jobs + 1))
                     if [ "$line" != Job= ]; then pending=true; fi ;;
                 ActiveState=failed)
                     echo "$unit failed during boot" >&2
                     exit 1 ;;
                 ActiveState=*) states=$((states + 1))
-                    if [ "$unit" = tmp.mount ] && [ "$line" = ActiveState=inactive ]; then
-                        mount_inactive=true
-                    fi
+                    if [ "$line" = ActiveState=inactive ]; then inactive="$inactive $unit"; fi
                     if [ "$line" = ActiveState=activating ]; then pending=true; fi ;;
             esac
         done <<EOF_STATE
 $state
 EOF_STATE
         if [ "$states" -eq 2 ] && [ "$jobs" -eq 2 ] && [ "$pending" = false ]; then
-            # A failed Requires= ordered before the mount cancels its job
-            # without ever putting tmp.mount itself in the failed state.
-            if [ "$mount_loaded" = true ] && [ "$mount_inactive" = true ]; then
-                set -f
-                for dep in $requires; do
-                    case " $after " in
-                        *" $dep "*)
-                            status=$(systemctl show -p ActiveState --value -- "$dep")
-                            if [ "$status" = failed ]; then
-                                echo "tmp.mount dependency $dep failed" >&2
-                                exit 1
-                            fi ;;
-                    esac
-                done
-            fi
+            for unit in $inactive; do
+                case " $loaded " in *" $unit "*) check_dependencies "$unit" ;; esac
+            done
             exit 0
         fi
     else

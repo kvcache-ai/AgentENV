@@ -50,10 +50,15 @@ expect_failure() {
   fi
   output+=$'\n'"$(cat "$stderr_file")"
   echo "$output"
-  local reason="systemd-tmpfiles-setup.service failed"
-  if [[ $kind == mount-failed ]]; then reason="tmp.mount dependency tmp-test-delay.service failed"; fi
-  if [[ $kind == stalled ]]; then reason="timed out waiting for guest /tmp"; fi
-  if [[ $kind == query-error ]]; then reason="systemctl show failed: Failed to connect to bus: Permission denied"; fi
+  local reason
+  case "$kind" in
+    failed) reason="systemd-tmpfiles-setup.service failed" ;;
+    mount-failed|mount-chain) reason="tmp.mount dependency tmp-test-delay.service failed" ;;
+    tmpfiles-dependency) reason="systemd-tmpfiles-setup.service dependency tmp-test-delay.service failed" ;;
+    bad-mount) reason="tmp.mount failed to load" ;;
+    stalled) reason="timed out waiting for guest /tmp" ;;
+    query-error) reason="systemctl show failed: Failed to connect to bus: Permission denied" ;;
+  esac
   if [[ $status -ge 124 || ( $kind == stalled && $((SECONDS - start)) -lt 50 ) ]] ||
      ! grep -Fq "$reason" <<<"$output"; then
     echo "FAIL: expected a bounded guest setup error for $kind" >&2
@@ -61,13 +66,16 @@ expect_failure() {
   fi
 }
 
-if (( $# == 0 )); then set -- cleanup mount mount-only wrapper immediate failed mount-failed query-error stalled; fi
+if (( $# == 0 )); then
+  set -- cleanup mount mount-only wrapper immediate failed mount-failed mount-chain \
+    tmpfiles-dependency bad-mount query-error stalled
+fi
 for kind in "$@"; do
   mode=$kind
   delay=12
   case "$kind" in
     immediate) mode=cleanup; delay=0 ;;
-    mount-failed) delay=1 ;;
+    mount-failed|mount-chain|tmpfiles-dependency|bad-mount) delay=1 ;;
     cleanup|mount|mount-only|wrapper|failed|query-error|stalled) ;;
     *) echo "Unknown fixture: $kind" >&2; exit 2 ;;
   esac
@@ -76,7 +84,8 @@ for kind in "$@"; do
   aenv build --image --name "$name:v1" --build-arg "CASE=$mode" \
     --build-arg "DELAY=$delay" --progress plain "$fixture"
   case "$kind" in
-    failed|mount-failed|query-error|stalled) expect_failure; continue ;;
+    failed|mount-failed|mount-chain|tmpfiles-dependency|bad-mount|query-error|stalled)
+      expect_failure; continue ;;
   esac
 
   probe --cold "$image"
