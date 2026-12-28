@@ -564,8 +564,35 @@ impl ImageService {
             None => source.size().await?,
         };
         cache
-            .open_file_with_source_size(url.to_string(), source, source_size)
+            .open_file_with_source_size(Self::blob_cache_key(url), source, source_size)
             .await
+    }
+
+    /// File-cache key for a remote blob.
+    ///
+    /// A registry blob URL (`<origin>/.../<repository>/blobs/sha256:<hex>`) is
+    /// keyed by its origin (scheme, host and port) and digest, so the
+    /// repositories of one registry share a cache entry for a layer instead of
+    /// fetching and caching it once per repository. The origin stays in the
+    /// key because lazy reads do not verify a blob against its digest: a
+    /// digest-only key would let any registry fill the entry that reads from
+    /// another registry then trust. OSS object URLs and any other URL are
+    /// keyed as given.
+    pub fn blob_cache_key(url: &str) -> String {
+        if Self::is_oss_url(url) {
+            return url.to_string();
+        }
+        let Ok(parsed) = reqwest::Url::parse(url) else {
+            return url.to_string();
+        };
+        let Some(start) = parsed.path().rfind("/blobs/sha256:") else {
+            return url.to_string();
+        };
+        let digest = &parsed.path()[start + "/blobs/".len()..];
+        if digest.contains('/') {
+            return url.to_string();
+        }
+        format!("{}/{digest}", parsed.origin().ascii_serialization())
     }
 
     pub async fn open_remote_blob(&self, url: &str) -> Result<Arc<dyn VirtualFile>> {
@@ -1273,6 +1300,238 @@ mod tests {
         assert_eq!(hits.load(Ordering::Relaxed), hits_after_open);
         let got = file.read_at(0, object.len()).await.expect("read");
         assert_eq!(&got[..], object.as_slice());
+
+        server_handle.abort();
+    }
+
+    #[test]
+    fn test_blob_cache_key_keys_registry_blobs_by_origin_and_digest() {
+        assert_eq!(
+            ImageService::blob_cache_key("https://registry.example/v2/ns/repo-a/blobs/sha256:abc"),
+            "https://registry.example/sha256:abc"
+        );
+        assert_eq!(
+            ImageService::blob_cache_key(
+                "https://registry.example:443/v2/ns/repo-b/blobs/sha256:abc?x=1"
+            ),
+            "https://registry.example/sha256:abc"
+        );
+        assert_eq!(
+            ImageService::blob_cache_key("http://registry.example:5000/ns/repo/blobs/sha256:abc"),
+            "http://registry.example:5000/sha256:abc"
+        );
+        assert_eq!(
+            ImageService::blob_cache_key("s3://bucket/blobs/sha256:abc?endpoint=e"),
+            "s3://bucket/blobs/sha256:abc?endpoint=e"
+        );
+        assert_eq!(
+            ImageService::blob_cache_key("https://registry.example/v2/ns/repo/manifests/latest"),
+            "https://registry.example/v2/ns/repo/manifests/latest"
+        );
+    }
+
+    #[test]
+    fn test_blob_cache_key_separates_scheme_host_and_port() {
+        let key = |url| ImageService::blob_cache_key(url);
+        let base = key("https://registry.example/v2/ns/repo/blobs/sha256:abc");
+        assert_eq!(
+            key("https://REGISTRY.example/v2/ns/repo/blobs/sha256:abc"),
+            base
+        );
+        assert_ne!(
+            key("http://registry.example/v2/ns/repo/blobs/sha256:abc"),
+            base
+        );
+        assert_ne!(
+            key("https://other.example/v2/ns/repo/blobs/sha256:abc"),
+            base
+        );
+        assert_ne!(
+            key("https://registry.example:8443/v2/ns/repo/blobs/sha256:abc"),
+            base
+        );
+        assert_eq!(
+            key("http://registry.example:80/v2/ns/repo/blobs/sha256:abc"),
+            "http://registry.example/sha256:abc"
+        );
+        assert_eq!(
+            key("https://user:secret@registry.example/v2/ns/repo/blobs/sha256:abc"),
+            base,
+            "credentials are not part of the origin and never reach the key"
+        );
+    }
+
+    fn file_cache_config(tmp: &TempDir) -> serde_json::Value {
+        serde_json::json!({
+            "registryFsVersion": "v2",
+            "ioEngine": 0,
+            "cacheConfig": {
+                "cacheType": "file",
+                "cacheDir": tmp.path().join("cache"),
+                "cacheSizeGB": 1,
+                "refillSize": 262144,
+                "blockSize": 65536
+            }
+        })
+    }
+
+    #[tokio::test]
+    async fn test_open_remote_blob_shares_cache_across_repositories_of_one_origin() {
+        let tmp = TempDir::new().expect("tempdir");
+        let global_path = tmp.path().join("overlaybd.json");
+        let object = b"layer shared by two repositories".to_vec();
+        let hits_a = Arc::new(AtomicUsize::new(0));
+        let hits_b = Arc::new(AtomicUsize::new(0));
+        let app = Router::new()
+            .route("/ns/repo-a/blobs/sha256:abc", any(handle_counted_blob))
+            .with_state(CountedBlobState {
+                blob: Arc::new(object.clone()),
+                hits: hits_a.clone(),
+            })
+            .merge(
+                Router::new()
+                    .route("/ns/repo-b/blobs/sha256:abc", any(handle_counted_blob))
+                    .with_state(CountedBlobState {
+                        blob: Arc::new(object.clone()),
+                        hits: hits_b.clone(),
+                    }),
+            );
+        let (endpoint, server_handle) = spawn_server(app).await;
+        write_json(&global_path, &file_cache_config(&tmp));
+        let service = ImageService::from_config_path(&global_path)
+            .await
+            .expect("service");
+        let size = Some(object.len() as u64);
+
+        let file_a = service
+            .open_remote_blob_with_size(&format!("{endpoint}/ns/repo-a/blobs/sha256:abc"), size)
+            .await
+            .expect("open blob through repo-a");
+        let got = file_a.read_at(0, object.len()).await.expect("read repo-a");
+        assert_eq!(&got[..], object.as_slice());
+        assert!(hits_a.load(Ordering::Relaxed) >= 1);
+
+        let file_b = service
+            .open_remote_blob_with_size(&format!("{endpoint}/ns/repo-b/blobs/sha256:abc"), size)
+            .await
+            .expect("open blob through repo-b");
+        let got = file_b.read_at(0, object.len()).await.expect("read repo-b");
+        assert_eq!(&got[..], object.as_slice());
+        assert_eq!(
+            hits_b.load(Ordering::Relaxed),
+            0,
+            "repo-b read must be served from the entry repo-a filled"
+        );
+        let stats = service
+            .cached_file_stats(&format!("{endpoint}/sha256:abc"))
+            .await
+            .expect("stats")
+            .expect("one cache entry keyed by origin and digest");
+        assert_eq!(stats.bytes_used, object.len() as u64);
+
+        server_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn test_open_remote_blob_keeps_origins_separate() {
+        let tmp = TempDir::new().expect("tempdir");
+        let global_path = tmp.path().join("overlaybd.json");
+        let untrusted = b"bytes from an untrusted registry!".to_vec();
+        let trusted = b"bytes from the trusted registry!!".to_vec();
+        let hits_trusted = Arc::new(AtomicUsize::new(0));
+        let app_untrusted = Router::new()
+            .route("/ns/repo/blobs/sha256:abc", any(handle_counted_blob))
+            .with_state(CountedBlobState {
+                blob: Arc::new(untrusted.clone()),
+                hits: Arc::new(AtomicUsize::new(0)),
+            });
+        let app_trusted = Router::new()
+            .route("/ns/repo/blobs/sha256:abc", any(handle_counted_blob))
+            .with_state(CountedBlobState {
+                blob: Arc::new(trusted.clone()),
+                hits: hits_trusted.clone(),
+            });
+        let (endpoint_untrusted, server_untrusted) = spawn_server(app_untrusted).await;
+        let (endpoint_trusted, server_trusted) = spawn_server(app_trusted).await;
+        write_json(&global_path, &file_cache_config(&tmp));
+        let service = ImageService::from_config_path(&global_path)
+            .await
+            .expect("service");
+        let size = Some(trusted.len() as u64);
+
+        let file = service
+            .open_remote_blob_with_size(
+                &format!("{endpoint_untrusted}/ns/repo/blobs/sha256:abc"),
+                size,
+            )
+            .await
+            .expect("open blob through the untrusted origin");
+        file.read_at(0, untrusted.len())
+            .await
+            .expect("read untrusted origin");
+
+        let file = service
+            .open_remote_blob_with_size(
+                &format!("{endpoint_trusted}/ns/repo/blobs/sha256:abc"),
+                size,
+            )
+            .await
+            .expect("open blob through the trusted origin");
+        let got = file
+            .read_at(0, trusted.len())
+            .await
+            .expect("read trusted origin");
+        assert_eq!(
+            &got[..],
+            trusted.as_slice(),
+            "a read from one origin must not be served bytes another origin cached"
+        );
+        assert!(hits_trusted.load(Ordering::Relaxed) >= 1);
+
+        server_untrusted.abort();
+        server_trusted.abort();
+    }
+
+    #[tokio::test]
+    async fn test_open_remote_blob_keeps_hosts_separate() {
+        let tmp = TempDir::new().expect("tempdir");
+        let global_path = tmp.path().join("overlaybd.json");
+        let object = b"layer read through two host names".to_vec();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let app = Router::new()
+            .route("/ns/repo/blobs/sha256:abc", any(handle_counted_blob))
+            .with_state(CountedBlobState {
+                blob: Arc::new(object.clone()),
+                hits: hits.clone(),
+            });
+        let (endpoint, server_handle) = spawn_server(app).await;
+        let port = endpoint.rsplit(':').next().expect("endpoint port");
+        write_json(&global_path, &file_cache_config(&tmp));
+        let service = ImageService::from_config_path(&global_path)
+            .await
+            .expect("service");
+        let size = Some(object.len() as u64);
+
+        let file = service
+            .open_remote_blob_with_size(&format!("{endpoint}/ns/repo/blobs/sha256:abc"), size)
+            .await
+            .expect("open blob through 127.0.0.1");
+        file.read_at(0, object.len()).await.expect("read 127.0.0.1");
+        let hits_first_host = hits.load(Ordering::Relaxed);
+
+        let file = service
+            .open_remote_blob_with_size(
+                &format!("http://localhost:{port}/ns/repo/blobs/sha256:abc"),
+                size,
+            )
+            .await
+            .expect("open blob through localhost");
+        let got = file.read_at(0, object.len()).await.expect("read localhost");
+        assert_eq!(&got[..], object.as_slice());
+        assert!(
+            hits.load(Ordering::Relaxed) > hits_first_host,
+            "the same port under another host name must not reuse the entry"
+        );
 
         server_handle.abort();
     }

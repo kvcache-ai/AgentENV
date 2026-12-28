@@ -341,9 +341,10 @@ fn patterned_block(seed: u8, len: usize) -> Vec<u8> {
 
 /// Wait until every remote layer blob is fully present in the shared
 /// full-file cache. Background download fills `cache_dir/<cache_id>/data`
-/// (cache_id = sha256 of the blob URL) instead of producing per-layer
-/// `overlaybd.commit` files; completion is measured by the data file's
-/// allocated size reaching the blob size. Returns the cache data files.
+/// (cache_id = sha256 of the blob's cache key) instead of producing
+/// per-layer `overlaybd.commit` files; completion is
+/// measured by the data file's allocated size reaching the blob size.
+/// Returns the cache data files.
 async fn wait_cached_layers(
     image_cfg: &ImageConfig,
     cache_dir: &Path,
@@ -359,7 +360,8 @@ async fn wait_cached_layers(
                 image_cfg.repo_blob_url.trim_end_matches('/'),
                 lower.digest
             );
-            let cache_id = format!("{:x}", Sha256::digest(blob_url.as_bytes()));
+            let cache_key = ImageService::blob_cache_key(&blob_url);
+            let cache_id = format!("{:x}", Sha256::digest(cache_key.as_bytes()));
             (cache_dir.join(&cache_id).join("data"), lower.size)
         })
         .collect();
