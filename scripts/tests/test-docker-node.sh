@@ -2,7 +2,7 @@
 # Check a running node. Use after the Docker smoke test or Compose startup.
 set -euo pipefail
 node=${1:?usage: test-docker-node.sh CONTAINER}
-python3 - "$node" <<'PY'
+python3 -E - "$node" <<'PY'
 import json
 import subprocess
 import sys
@@ -32,6 +32,14 @@ docker exec -i "$node" bash -eu <<'NODE'
     exec 4<> /dev/ublk-control
     test -c /dev/net/tun
     test ! -w /proc/sys/kernel
+    # Check the effective bind flags, independent of the inherited atime mode.
+    opts=$(findmnt -n -o VFS-OPTIONS --mountpoint /proc/sys/net)
+    for flag in rw nosuid nodev noexec; do
+        [[ ,$opts, == *,"$flag",* ]]
+    done
+    if [[ -r /sys/module/apparmor/parameters/enabled && $(< /sys/module/apparmor/parameters/enabled) == Y ]]; then
+        grep -Fxq 'aenv-node (enforce)' /proc/self/attr/apparmor/current
+    fi
 
     # A successful write alone could be targeting the parent namespace.
     export filter=/proc/sys/net/ipv4/conf/all/rp_filter
