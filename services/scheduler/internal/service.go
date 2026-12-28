@@ -430,6 +430,13 @@ func (s *Service) refreshObservedNodesMetrics(now time.Time) {
 
 func (s *Service) ListObservedNodes(_ context.Context, req *schedulerv1.ListObservedNodesRequest) (*schedulerv1.ListObservedNodesResponse, error) {
 	nodes := s.nodes.ListObserved(req.GetClusterId(), time.Now())
+	// ListObserved returns deep copies. Keep the host configs in the registry
+	// for CPU intersections and GetNode, but omit them from the bulk response.
+	for _, node := range nodes {
+		if info := node.GetMachineInfo(); info != nil {
+			info.CpuConfigJson = ""
+		}
+	}
 	return &schedulerv1.ListObservedNodesResponse{
 		Nodes: nodes,
 	}, nil
