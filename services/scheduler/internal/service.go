@@ -378,7 +378,7 @@ func (s *Service) ingestNodeReport(req *schedulerv1.HeartbeatRequest, fetchedAt 
 	// A heartbeat's response reaches the node, so it may deliver the
 	// one-shot CPU intersection; a pull's response is discarded, so it must
 	// not (#341 review, yingdi-shan).
-	node, cpuConfigJSON, applied, err := s.nodes.Ingest(req, capturedAt, now, fetchedAt.IsZero())
+	node, cpuConfigJSON, requestCPUConfig, applied, err := s.nodes.Ingest(req, capturedAt, now, fetchedAt.IsZero())
 	if err != nil {
 		return nil, ingestNodeError(s.logger, req.GetNodeId(), err)
 	}
@@ -394,7 +394,15 @@ func (s *Service) ingestNodeReport(req *schedulerv1.HeartbeatRequest, fetchedAt 
 			return nil, status.Error(codes.Unavailable, "binding store unavailable")
 		}
 	}
-	return &schedulerv1.HeartbeatResponse{CpuConfigJson: cpuConfigJSON}, nil
+	if requestCPUConfig {
+		s.logger.Debug("scheduler requested host CPU config from node",
+			zap.String("node_id", req.GetNodeId()),
+		)
+	}
+	return &schedulerv1.HeartbeatResponse{
+		CpuConfigJson:    cpuConfigJSON,
+		RequestCpuConfig: requestCPUConfig,
+	}, nil
 }
 
 func (s *Service) ReportSandboxEvent(_ context.Context, req *schedulerv1.ReportSandboxEventRequest) (*schedulerv1.ReportSandboxEventResponse, error) {

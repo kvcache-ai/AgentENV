@@ -391,16 +391,12 @@ func TestLingeringNodeBecomesUnhealthyAfterTTL(t *testing.T) {
 
 func heartbeatWithConfig(t *testing.T, registry *AtomicNodeRegistry, nodeID, clusterID, svcID, cpuJSON string) string {
 	t.Helper()
-	var mi *schedulerv1.MachineInfo
-	if cpuJSON != "" {
-		mi = &schedulerv1.MachineInfo{CpuConfigJson: cpuJSON}
-	}
 	_, cpuConfigJSON, err := registry.Heartbeat(
 		&schedulerv1.HeartbeatRequest{
 			NodeId:            nodeID,
 			ClusterId:         clusterID,
 			ServiceInstanceId: svcID,
-			MachineInfo:       mi,
+			MachineInfo:       &schedulerv1.MachineInfo{CpuConfigJson: cpuJSON},
 		},
 		time.Unix(100, 0),
 	)
@@ -408,6 +404,22 @@ func heartbeatWithConfig(t *testing.T, registry *AtomicNodeRegistry, nodeID, clu
 		t.Fatalf("heartbeat: %v", err)
 	}
 	return cpuConfigJSON
+}
+
+func heartbeatWithConfigAndRequest(t *testing.T, registry *AtomicNodeRegistry, nodeID, clusterID, svcID, cpuJSON string) (string, bool) {
+	t.Helper()
+	req := &schedulerv1.HeartbeatRequest{
+		NodeId:            nodeID,
+		ClusterId:         clusterID,
+		ServiceInstanceId: svcID,
+		MachineInfo:       &schedulerv1.MachineInfo{CpuConfigJson: cpuJSON},
+	}
+	now := time.Unix(100, 0)
+	_, cpuConfigJSON, requestCPUConfig, applied, err := registry.Ingest(req, now, now, true)
+	if err != nil || !applied {
+		t.Fatalf("heartbeat ingest: applied=%v err=%v", applied, err)
+	}
+	return cpuConfigJSON, requestCPUConfig
 }
 
 func TestHeartbeatReturnsCpuIntersectionForSingleNode(t *testing.T) {
@@ -724,12 +736,90 @@ func TestPullIngestDoesNotConsumeCpuIntersection(t *testing.T) {
 		MachineInfo:       &schedulerv1.MachineInfo{CpuConfigJson: cfg},
 	}
 	now := time.Unix(200, 0)
-	if _, _, applied, err := registry.Ingest(pulled, now.Add(-time.Second), now, false); err != nil || !applied {
+	if _, _, _, applied, err := registry.Ingest(pulled, now.Add(-time.Second), now, false); err != nil || !applied {
 		t.Fatalf("pull ingest: applied=%v err=%v", applied, err)
 	}
 
 	// node-b's next real heartbeat must still deliver the intersection.
 	if got := heartbeatWithConfig(t, registry, "node-b", "cluster-1", "svc-b", cfg); got == "" {
 		t.Fatal("pull consumed the one-shot CPU intersection; node-b never receives it")
+	}
+}
+
+func TestHeartbeatRequestsCpuConfigAndRecoversAfterSchedulerRestart(t *testing.T) {
+	cfgA, cfgB := leftAndRightCpuConfigs()
+	want := intersectionOfAll(t, cfgA, cfgB)
+	registry := NewAtomicNodeRegistry([]Node{
+		{ID: "node-a", Endpoint: "http://node-a"},
+		{ID: "node-b", Endpoint: "http://node-b"},
+	}, 30*time.Second)
+
+	// A cold scheduler has no observed records: existing runtimes heartbeat
+	// without a host config until asked for it.
+	if got, requested := heartbeatWithConfigAndRequest(t, registry, "node-a", "cluster-1", "svc-a", ""); got != "" || !requested {
+		t.Fatalf("node-a cold heartbeat: got intersection=%q requested=%v, want empty and requested", got, requested)
+	}
+	if got, requested := heartbeatWithConfigAndRequest(t, registry, "node-b", "cluster-1", "svc-b", ""); got != "" || !requested {
+		t.Fatalf("node-b cold heartbeat: got intersection=%q requested=%v, want empty and requested", got, requested)
+	}
+	if _, requested := heartbeatWithConfigAndRequest(t, registry, "node-a", "cluster-1", "svc-a", ""); !requested {
+		t.Fatal("missing host config must keep being requested until reported")
+	}
+
+	if got, requested := heartbeatWithConfigAndRequest(t, registry, "node-a", "cluster-1", "svc-a", cfgA); got != "" || requested {
+		t.Fatalf("node-a config heartbeat: got intersection=%q requested=%v, want empty and not requested", got, requested)
+	}
+	// Node-b has not reported yet, so the intersection is still withheld.
+	if got, requested := heartbeatWithConfigAndRequest(t, registry, "node-b", "cluster-1", "svc-b", cfgB); got != want || requested {
+		t.Fatalf("node-b config heartbeat: got intersection=%q requested=%v, want %q and not requested", got, requested, want)
+	}
+	// Node-a receives the intersection on its next regular heartbeat without
+	// re-sending its CPU config.
+	if got, requested := heartbeatWithConfigAndRequest(t, registry, "node-a", "cluster-1", "svc-a", ""); got != want || requested {
+		t.Fatalf("node-a delivery heartbeat: got intersection=%q requested=%v, want %q and not requested", got, requested, want)
+	}
+	// Steady-state heartbeats neither re-request CPU config nor redeliver.
+	if got, requested := heartbeatWithConfigAndRequest(t, registry, "node-a", "cluster-1", "svc-a", ""); got != "" || requested {
+		t.Fatalf("node-a steady heartbeat: got intersection=%q requested=%v, want empty and not requested", got, requested)
+	}
+}
+
+func TestLateJoinerRequestsCpuConfigAndRefreshesIntersection(t *testing.T) {
+	cfgA, cfgB := leftAndRightCpuConfigs()
+	cfgC := buildConfig(nil, []cpuidModifier{{
+		Leaf: "0x1", Subleaf: "0x0", Flags: 0,
+		Modifiers: []registerMod{{Register: "eax", Bitmap: bm32(0x3F)}},
+	}}, nil)
+	initial := intersectionOfAll(t, cfgA, cfgB)
+	refreshed := intersectionOfAll(t, cfgA, cfgB, cfgC)
+	registry := NewAtomicNodeRegistry([]Node{
+		{ID: "node-a", Endpoint: "http://node-a"},
+		{ID: "node-b", Endpoint: "http://node-b"},
+		{ID: "node-c", Endpoint: "http://node-c"},
+	}, 30*time.Second)
+
+	if got, requested := heartbeatWithConfigAndRequest(t, registry, "node-a", "cluster-1", "svc-a", cfgA); got == "" || requested {
+		t.Fatalf("node-a config heartbeat: got=%q requested=%v, want non-empty intersection", got, requested)
+	}
+	if got, requested := heartbeatWithConfigAndRequest(t, registry, "node-b", "cluster-1", "svc-b", cfgB); got != initial || requested {
+		t.Fatalf("node-b config heartbeat: got=%q requested=%v", got, requested)
+	}
+	if got, requested := heartbeatWithConfigAndRequest(t, registry, "node-a", "cluster-1", "svc-a", ""); got != initial || requested {
+		t.Fatalf("node-a initial delivery: got=%q requested=%v", got, requested)
+	}
+
+	// A late joiner with no host config invalidates the cached intersection
+	// and is asked for its config.
+	if got, requested := heartbeatWithConfigAndRequest(t, registry, "node-c", "cluster-1", "svc-c", ""); got != "" || !requested {
+		t.Fatalf("node-c cold heartbeat: got=%q requested=%v, want empty and requested", got, requested)
+	}
+	if got, requested := heartbeatWithConfigAndRequest(t, registry, "node-a", "cluster-1", "svc-a", ""); got != "" || requested {
+		t.Fatalf("node-a while node-c missing: got=%q requested=%v, want empty and not requested", got, requested)
+	}
+	if got, requested := heartbeatWithConfigAndRequest(t, registry, "node-c", "cluster-1", "svc-c", cfgC); got != refreshed || requested {
+		t.Fatalf("node-c config heartbeat: got=%q requested=%v, want %q", got, requested, refreshed)
+	}
+	if got, requested := heartbeatWithConfigAndRequest(t, registry, "node-a", "cluster-1", "svc-a", ""); got != refreshed || requested {
+		t.Fatalf("node-a refreshed delivery: got=%q requested=%v, want %q", got, requested, refreshed)
 	}
 }
