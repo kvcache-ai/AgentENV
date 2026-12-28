@@ -1,9 +1,11 @@
 pub(crate) mod buildkit;
 pub(crate) mod cache;
 pub(crate) mod commit_index;
+pub(crate) mod docker_auths;
 pub(crate) mod oci_image;
 mod published;
 mod reference;
+mod registry_client;
 mod resolver;
 #[cfg(test)]
 mod test_support;
