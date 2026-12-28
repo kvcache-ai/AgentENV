@@ -415,7 +415,7 @@ func heartbeatWithConfigAndRequest(t *testing.T, registry *AtomicNodeRegistry, n
 		MachineInfo:       &schedulerv1.MachineInfo{CpuConfigJson: cpuJSON},
 	}
 	now := time.Unix(100, 0)
-	_, cpuConfigJSON, requestCPUConfig, applied, err := registry.Ingest(req, now, now, true)
+	_, cpuConfigJSON, requestCPUConfig, applied, err := registry.Ingest(req, now, now, true, true)
 	if err != nil || !applied {
 		t.Fatalf("heartbeat ingest: applied=%v err=%v", applied, err)
 	}
@@ -736,7 +736,7 @@ func TestPullIngestDoesNotConsumeCpuIntersection(t *testing.T) {
 		MachineInfo:       &schedulerv1.MachineInfo{CpuConfigJson: cfg},
 	}
 	now := time.Unix(200, 0)
-	if _, _, _, applied, err := registry.Ingest(pulled, now.Add(-time.Second), now, false); err != nil || !applied {
+	if _, _, _, applied, err := registry.Ingest(pulled, now.Add(-time.Second), now, false, false); err != nil || !applied {
 		t.Fatalf("pull ingest: applied=%v err=%v", applied, err)
 	}
 
@@ -788,10 +788,13 @@ func TestLateJoinerRequestsCpuConfigAndRefreshesIntersection(t *testing.T) {
 	cfgA, cfgB := leftAndRightCpuConfigs()
 	cfgC := buildConfig(nil, []cpuidModifier{{
 		Leaf: "0x1", Subleaf: "0x0", Flags: 0,
-		Modifiers: []registerMod{{Register: "eax", Bitmap: bm32(0x3F)}},
+		Modifiers: []registerMod{{Register: "eax", Bitmap: bm32(0b0101)}},
 	}}, nil)
 	initial := intersectionOfAll(t, cfgA, cfgB)
 	refreshed := intersectionOfAll(t, cfgA, cfgB, cfgC)
+	if refreshed == initial {
+		t.Fatal("late-joiner fixture must change the cluster intersection")
+	}
 	registry := NewAtomicNodeRegistry([]Node{
 		{ID: "node-a", Endpoint: "http://node-a"},
 		{ID: "node-b", Endpoint: "http://node-b"},
@@ -822,4 +825,97 @@ func TestLateJoinerRequestsCpuConfigAndRefreshesIntersection(t *testing.T) {
 	if got, requested := heartbeatWithConfigAndRequest(t, registry, "node-a", "cluster-1", "svc-a", ""); got != refreshed || requested {
 		t.Fatalf("node-a refreshed delivery: got=%q requested=%v, want %q", got, requested, refreshed)
 	}
+}
+
+func TestSnapshotPullDoesNotSatisfyHostCpuConfigReceipt(t *testing.T) {
+	cfgA, cfgB := leftAndRightCpuConfigs()
+	stale := intersectionOfAll(t, cfgA, cfgB)
+	registry := NewAtomicNodeRegistry(
+		[]Node{{ID: "node-a", Endpoint: "http://node-a"}}, 30*time.Second)
+
+	// A pulled admin snapshot reports the last cluster intersection, not the
+	// node's own host CPU configuration. It may bootstrap the intersection,
+	// but the next real heartbeat must still ask for the host config.
+	pulled := &schedulerv1.HeartbeatRequest{
+		NodeId:            "node-a",
+		ClusterId:         "cluster-1",
+		ServiceInstanceId: "svc-a",
+		MachineInfo:       &schedulerv1.MachineInfo{CpuConfigJson: stale},
+	}
+	now := time.Unix(50, 0)
+	pullCPU, requested, applied, err := ingestValues(registry, pulled, now.Add(-time.Second), now, false, false)
+	if err != nil || !applied {
+		t.Fatalf("pull ingest: applied=%v err=%v", applied, err)
+	}
+	if pullCPU != "" || requested {
+		t.Fatalf("pull ingest: cpuConfig=%q requested=%v, want both false", pullCPU, requested)
+	}
+
+	got, requested := heartbeatWithConfigAndRequest(t, registry, "node-a", "cluster-1", "svc-a", "")
+	if !requested {
+		t.Fatal("heartbeat after snapshot pull must request the node's host CPU config")
+	}
+	if got != stale {
+		t.Fatalf("snapshot bootstrap intersection delivery: got=%q want %q", got, stale)
+	}
+
+	// The next heartbeat carries the host config; the stale snapshot-derived
+	// intersection is replaced with the real single-node host config.
+	got, requested = heartbeatWithConfigAndRequest(t, registry, "node-a", "cluster-1", "svc-a", cfgA)
+	if got != cfgA || requested {
+		t.Fatalf("host config heartbeat: got=%q requested=%v, want %q and not requested", got, requested, cfgA)
+	}
+
+	// A later pull carries the cached intersection again; it must not erase
+	// the host config already learned for this service instance.
+	laterPull := &schedulerv1.HeartbeatRequest{
+		NodeId:            "node-a",
+		ClusterId:         "cluster-1",
+		ServiceInstanceId: "svc-a",
+		MachineInfo:       &schedulerv1.MachineInfo{CpuConfigJson: stale},
+	}
+	pullAt := time.Unix(150, 0)
+	if _, _, applied, err := ingestValues(registry, laterPull, pullAt.Add(-time.Second), pullAt, false, false); err != nil || !applied {
+		t.Fatalf("later pull ingest: applied=%v err=%v", applied, err)
+	}
+	observed, ok := registry.GetObserved("node-a", "cluster-1", pullAt)
+	observedConfig := ""
+	if observed != nil {
+		observedConfig = observed.GetMachineInfo().GetCpuConfigJson()
+	}
+	if !ok || observedConfig != cfgA {
+		t.Fatalf("later pull replaced host CPU config: ok=%v config=%q, want %q", ok, observedConfig, cfgA)
+	}
+	if err := registry.UnregisterObserved("node-a", "svc-a"); err != nil {
+		t.Fatalf("unregister node-a: %v", err)
+	}
+	// Sanity check: the unregister resets receipt tracking by asking again
+	// when the same instance reports without a host config.
+	got, requested = heartbeatWithConfigAndRequest(t, registry, "node-a", "cluster-1", "svc-a", "")
+	if got != "" || !requested {
+		t.Fatalf("after unregister heartbeat: got=%q requested=%v, want empty and requested", got, requested)
+	}
+}
+
+func TestDeferredIntersectionDeliveryStillRequestsHostCpuConfig(t *testing.T) {
+	registry := NewAtomicNodeRegistry(
+		[]Node{{ID: "node-a", Endpoint: "http://node-a"}}, 30*time.Second)
+	req := &schedulerv1.HeartbeatRequest{
+		NodeId:            "node-a",
+		ClusterId:         "cluster-1",
+		ServiceInstanceId: "svc-a",
+	}
+	now := time.Unix(200, 0)
+	cpuConfigJSON, requested, applied, err := ingestValues(registry, req, now, now, false, true)
+	if err != nil || !applied {
+		t.Fatalf("heartbeat ingest: applied=%v err=%v", applied, err)
+	}
+	if cpuConfigJSON != "" || !requested {
+		t.Fatalf("deferred-delivery heartbeat: cpuConfig=%q requested=%v, want empty and requested", cpuConfigJSON, requested)
+	}
+}
+
+func ingestValues(registry *AtomicNodeRegistry, req *schedulerv1.HeartbeatRequest, fetchedAt, now time.Time, deliverIntersection, isHeartbeat bool) (string, bool, bool, error) {
+	_, cpuConfigJSON, requestCPUConfig, applied, err := registry.Ingest(req, fetchedAt, now, deliverIntersection, isHeartbeat)
+	return cpuConfigJSON, requestCPUConfig, applied, err
 }

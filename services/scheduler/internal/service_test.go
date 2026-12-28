@@ -88,6 +88,58 @@ func TestHeartbeatResponseRequestsCpuConfigUntilNodeReportsIt(t *testing.T) {
 	}
 }
 
+func TestHeartbeatAfterSnapshotPullRequestsHostCpuConfig(t *testing.T) {
+	cfgA, cfgB := leftAndRightCpuConfigs()
+	stale := intersectionOfAll(t, cfgA, cfgB)
+	registry := NewAtomicNodeRegistry(
+		[]Node{{ID: "node-a", Endpoint: "http://node-a"}}, defaultObservedReportTTL)
+	service := NewService(
+		zap.NewNop(),
+		registry,
+		NewStrategy("round_robin"),
+		NewInMemoryBindingStore(defaultObservedReportTTL),
+	)
+	pull := &schedulerv1.HeartbeatRequest{
+		NodeId:            "node-a",
+		ClusterId:         "cluster-1",
+		ServiceInstanceId: "svc-a",
+		MachineInfo:       &schedulerv1.MachineInfo{CpuConfigJson: stale},
+	}
+	now := time.Unix(200, 0)
+	resp, err := service.ingestNodeReport(pull, now.Add(-time.Second), now)
+	if err != nil {
+		t.Fatalf("pull ingest failed: %v", err)
+	}
+	if resp.GetRequestCpuConfig() || resp.GetCpuConfigJson() != "" {
+		t.Fatalf("pull response: request=%v cpuConfig=%q", resp.GetRequestCpuConfig(), resp.GetCpuConfigJson())
+	}
+
+	resp, err = service.Heartbeat(context.Background(), &schedulerv1.HeartbeatRequest{
+		NodeId:            "node-a",
+		ClusterId:         "cluster-1",
+		ServiceInstanceId: "svc-a",
+	})
+	if err != nil {
+		t.Fatalf("heartbeat after pull failed: %v", err)
+	}
+	if !resp.GetRequestCpuConfig() || resp.GetCpuConfigJson() != stale {
+		t.Fatalf("heartbeat after pull: request=%v cpuConfig=%q, want request=true and %q", resp.GetRequestCpuConfig(), resp.GetCpuConfigJson(), stale)
+	}
+
+	resp, err = service.Heartbeat(context.Background(), &schedulerv1.HeartbeatRequest{
+		NodeId:            "node-a",
+		ClusterId:         "cluster-1",
+		ServiceInstanceId: "svc-a",
+		MachineInfo:       &schedulerv1.MachineInfo{CpuConfigJson: cfgA},
+	})
+	if err != nil {
+		t.Fatalf("host config heartbeat failed: %v", err)
+	}
+	if resp.GetRequestCpuConfig() || resp.GetCpuConfigJson() != cfgA {
+		t.Fatalf("host config heartbeat: request=%v cpuConfig=%q, want false and %q", resp.GetRequestCpuConfig(), resp.GetCpuConfigJson(), cfgA)
+	}
+}
+
 func TestLookupNodeReturnsRecordedAssignment(t *testing.T) {
 	registry := NewAtomicNodeRegistry([]Node{{ID: "node-a", Endpoint: "http://node-a"}}, defaultObservedReportTTL)
 	service := NewService(

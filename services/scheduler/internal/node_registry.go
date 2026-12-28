@@ -28,9 +28,12 @@ type NodeRegistry interface {
 	// deliverIntersection must be false for pulls: their response is
 	// discarded, so marking the one-shot CPU intersection as delivered
 	// would starve the node's next real heartbeat (#341 review,
-	// yingdi-shan). requestCPUConfig is true only for an applied heartbeat
-	// when the node's host CPU configuration is still unknown.
-	Ingest(req *schedulerv1.HeartbeatRequest, fetchedAt time.Time, now time.Time, deliverIntersection bool) (node Node, cpuConfigJSON string, requestCPUConfig bool, applied bool, err error)
+	// yingdi-shan). isHeartbeat distinguishes a real heartbeat from a
+	// pulled snapshot independently: requestCPUConfig is true only for an
+	// applied heartbeat whose host CPU configuration has not been received
+	// for its current service instance. A pull's config is the cached
+	// cluster intersection, not the node's host config.
+	Ingest(req *schedulerv1.HeartbeatRequest, fetchedAt time.Time, now time.Time, deliverIntersection bool, isHeartbeat bool) (node Node, cpuConfigJSON string, requestCPUConfig bool, applied bool, err error)
 	ListObserved(clusterID string, now time.Time) []*schedulerv1.ObservedNode
 	ListP2pPeers(clusterID string, backend string, excludeNodeID string, now time.Time) []*schedulerv1.P2PPeer
 	FilterP2pPeers(clusterID string, backend string, nodeIDs iter.Seq[string], limit int, excludeNodeID string, now time.Time) []*schedulerv1.P2PPeer
@@ -68,6 +71,10 @@ type AtomicNodeRegistry struct {
 	observed         map[string]observedNodeRecord
 	cpuIntersection  map[string]string
 	intersectionSent map[string]bool
+	// hostCpuConfigReceived records the service instance whose real heartbeat
+	// supplied a node's host CPU configuration. A snapshot pull carries the
+	// cached cluster intersection instead, so it does not satisfy this fact.
+	hostCpuConfigReceived map[string]string
 	// sortedNodes holds the nodes of nodesByID ordered by ID. Set sorts them
 	// once per discovery update, so Snapshot does not sort on every Schedule.
 	sortedNodes []Node
@@ -85,13 +92,14 @@ func NewAtomicNodeRegistry(nodes []Node, observedTTL time.Duration) *AtomicNodeR
 	}
 
 	registry := &AtomicNodeRegistry{
-		nodesByID:        make(map[string]Node),
-		lingeringIDs:     make(map[string]bool),
-		observedTTL:      ttl,
-		observed:         make(map[string]observedNodeRecord),
-		cpuIntersection:  make(map[string]string),
-		intersectionSent: make(map[string]bool),
-		cpuConfigNodes:   make(map[string]map[string]int),
+		nodesByID:             make(map[string]Node),
+		lingeringIDs:          make(map[string]bool),
+		observedTTL:           ttl,
+		observed:              make(map[string]observedNodeRecord),
+		cpuIntersection:       make(map[string]string),
+		intersectionSent:      make(map[string]bool),
+		hostCpuConfigReceived: make(map[string]string),
+		cpuConfigNodes:        make(map[string]map[string]int),
 	}
 	registry.Set(nodes, nil)
 	return registry
@@ -201,6 +209,7 @@ func (r *AtomicNodeRegistry) SetWithLabels(active, lingering []Node, nodeLabels 
 		r.removeCpuConfigNodeLocked(record)
 		delete(r.observed, nodeID)
 		delete(r.intersectionSent, nodeID)
+		delete(r.hostCpuConfigReceived, nodeID)
 	}
 	for clusterID := range affectedClusters {
 		r.invalidateIntersectionLocked(clusterID)
@@ -210,11 +219,11 @@ func (r *AtomicNodeRegistry) SetWithLabels(active, lingering []Node, nodeLabels 
 func (r *AtomicNodeRegistry) Heartbeat(req *schedulerv1.HeartbeatRequest, now time.Time) (Node, string, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	node, cpuConfigJSON, _, err := r.heartbeatLocked(req, now, true)
+	node, cpuConfigJSON, _, err := r.heartbeatLocked(req, now, true, true)
 	return node, cpuConfigJSON, err
 }
 
-func (r *AtomicNodeRegistry) Ingest(req *schedulerv1.HeartbeatRequest, fetchedAt time.Time, now time.Time, deliverIntersection bool) (Node, string, bool, bool, error) {
+func (r *AtomicNodeRegistry) Ingest(req *schedulerv1.HeartbeatRequest, fetchedAt time.Time, now time.Time, deliverIntersection bool, isHeartbeat bool) (Node, string, bool, bool, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if rec, ok := r.observed[req.GetNodeId()]; ok && rec.lastReportAt.After(fetchedAt) {
@@ -223,17 +232,18 @@ func (r *AtomicNodeRegistry) Ingest(req *schedulerv1.HeartbeatRequest, fetchedAt
 		// skip the roster reconcile too.
 		return Node{}, "", false, false, nil
 	}
-	node, cpuConfigJSON, requestCPUConfig, err := r.heartbeatLocked(req, now, deliverIntersection)
+	node, cpuConfigJSON, requestCPUConfig, err := r.heartbeatLocked(req, now, deliverIntersection, isHeartbeat)
 	if err != nil {
 		return Node{}, "", false, false, err
 	}
 	return node, cpuConfigJSON, requestCPUConfig, true, nil
 }
 
-func (r *AtomicNodeRegistry) heartbeatLocked(req *schedulerv1.HeartbeatRequest, now time.Time, deliverIntersection bool) (Node, string, bool, error) {
+func (r *AtomicNodeRegistry) heartbeatLocked(req *schedulerv1.HeartbeatRequest, now time.Time, deliverIntersection bool, isHeartbeat bool) (Node, string, bool, error) {
 	nowMs := now.UTC().UnixMilli()
 
 	machineInfo := cloneMachineInfo(req.GetMachineInfo())
+	incomingCPUConfig := machineInfo.GetCpuConfigJson()
 
 	node, ok := r.nodesByID[req.GetNodeId()]
 	if !ok {
@@ -244,8 +254,19 @@ func (r *AtomicNodeRegistry) heartbeatLocked(req *schedulerv1.HeartbeatRequest, 
 	prev, ok := r.observed[req.GetNodeId()]
 	if ok {
 		existed = true
+		if prev.node.GetServiceInstanceId() != req.GetServiceInstanceId() {
+			delete(r.hostCpuConfigReceived, req.GetNodeId())
+		}
 		prevCPU = prev.node.GetMachineInfo().GetCpuConfigJson()
 		if machineInfo != nil && machineInfo.CpuConfigJson == "" {
+			machineInfo.CpuConfigJson = prevCPU
+		}
+		// A pull's CPU config is the node's cached cluster intersection,
+		// not its host config. Once the host config is known for this
+		// instance, keep it instead of replacing it with the cached copy.
+		if receivedBy, ok := r.hostCpuConfigReceived[req.GetNodeId()]; ok &&
+			receivedBy == req.GetServiceInstanceId() && !isHeartbeat &&
+			machineInfo != nil && prevCPU != "" {
 			machineInfo.CpuConfigJson = prevCPU
 		}
 	}
@@ -283,6 +304,14 @@ func (r *AtomicNodeRegistry) heartbeatLocked(req *schedulerv1.HeartbeatRequest, 
 	}
 	r.observed[req.GetNodeId()] = record
 
+	if isHeartbeat && incomingCPUConfig != "" {
+		r.hostCpuConfigReceived[req.GetNodeId()] = req.GetServiceInstanceId()
+	}
+	hostConfigReceived := false
+	if receivedBy, ok := r.hostCpuConfigReceived[req.GetNodeId()]; ok && receivedBy == req.GetServiceInstanceId() {
+		hostConfigReceived = true
+	}
+
 	if !existed || (machineInfo != nil && cpuConfigChanged) {
 		r.invalidateIntersectionLocked(clusterID)
 	}
@@ -294,21 +323,20 @@ func (r *AtomicNodeRegistry) heartbeatLocked(req *schedulerv1.HeartbeatRequest, 
 		}
 	}
 
-	requestCPUConfig := deliverIntersection && record.node.GetMachineInfo().GetCpuConfigJson() == ""
-	if requestCPUConfig {
-		return node, "", true, nil
-	}
-
+	requestCPUConfig := isHeartbeat && (!hostConfigReceived || record.node.GetMachineInfo().GetCpuConfigJson() == "")
+	cpuConfigJSON := ""
 	if intersection, ok := r.cpuIntersection[clusterID]; ok && !r.intersectionSent[req.GetNodeId()] {
 		// A discarded response must not count as delivered: pulls leave the
 		// one-shot intersection pending for the node's next real heartbeat
-		// (#341 review, yingdi-shan).
+		// (#341 review, yingdi-shan). Requesting a host CPU config is
+		// independent of intersection delivery so deferred-delivery callers
+		// (#708) still request resends.
 		if deliverIntersection {
 			r.intersectionSent[req.GetNodeId()] = true
-			return node, intersection, false, nil
+			cpuConfigJSON = intersection
 		}
 	}
-	return node, "", false, nil
+	return node, cpuConfigJSON, requestCPUConfig, nil
 }
 
 func (r *AtomicNodeRegistry) invalidateIntersectionLocked(clusterID string) {
@@ -529,6 +557,7 @@ func (r *AtomicNodeRegistry) UnregisterObserved(nodeID string, serviceInstanceID
 	clusterID := record.node.GetClusterId()
 	r.removeCpuConfigNodeLocked(record)
 	delete(r.observed, nodeID)
+	delete(r.hostCpuConfigReceived, nodeID)
 	r.invalidateIntersectionLocked(clusterID)
 	return nil
 }
