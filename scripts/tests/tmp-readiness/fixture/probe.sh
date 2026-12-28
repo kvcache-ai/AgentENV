@@ -1,6 +1,11 @@
 #!/bin/sh
 set -eu
 kind=$(cat /etc/tmp-readiness-case)
+if test "$kind" = immediate; then
+    # Check the unrelated job is actually in progress, even on a restore.
+    test "$(systemctl show -p ActiveState --value tmp-test-unrelated.service)" = activating
+    test ! -e /run/tmp-test-unrelated-done
+fi
 
 tmp_mounted() {
     awk '$5=="/tmp" && / - tmpfs / {seen=1} END {exit !seen}' /proc/self/mountinfo

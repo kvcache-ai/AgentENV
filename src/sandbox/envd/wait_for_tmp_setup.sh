@@ -28,7 +28,7 @@ done
 # for unrelated boot jobs. The host bounds the entire probe, including IPC.
 PATH=/usr/bin:/bin
 command -v systemctl >/dev/null || { echo "systemd is PID 1 but systemctl is missing" >&2; exit 1; }
-# systemd cancels a job if an ordered Requires= prerequisite fails. The
+# A failed ordered Requires= or BindsTo= prerequisite can cancel a job. The
 # dependent can remain inactive, including at several levels of the chain.
 # Walk only inactive units, once per name. Unit lists are space separated.
 set -f
@@ -40,17 +40,23 @@ check_dependencies() {
         shift
         case " $seen " in *" $dep "*) continue ;; esac
         seen="$seen $dep"
-        details=$(systemctl show -p ActiveState -p LoadState -p Requires -p After -- "$dep")
+        details=$(systemctl show -p ActiveState -p LoadState -p Requires -p BindsTo -p After -- "$dep")
         requires=
         after=
         active=
         while IFS= read -r field; do
             case "$field" in
+                LoadState=masked|LoadState=not-found)
+                    # Top-level setup units are optional, ordered dependencies are not.
+                    if [ "$dep" != "$root" ]; then
+                        echo "$root dependency $dep failed ($field)" >&2
+                        exit 1
+                    fi ;;
                 ActiveState=failed|LoadState=bad-setting|LoadState=error)
                     echo "$root dependency $dep failed ($field)" >&2
                     exit 1 ;;
                 ActiveState=*) active=${field#ActiveState=} ;;
-                Requires=*) requires=${field#Requires=} ;;
+                Requires=*|BindsTo=*) requires="$requires ${field#*=}" ;;
                 After=*) after=${field#After=} ;;
             esac
         done <<EOF_DEP

@@ -29,7 +29,20 @@ stalled)
     echo "TimeoutStartSec=infinity" >>"$drop"
     echo "ExecStartPre=/usr/bin/sleep infinity" >>"$drop"
     ;;
-cleanup|wrapper)
+cleanup|wrapper|immediate)
+    if test "$1" = immediate; then
+        # Run alongside tmpfiles with no ordering dependency between them.
+        cat >tmp-test-unrelated.service <<'UNIT'
+[Unit]
+DefaultDependencies=no
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/sleep 12
+ExecStartPost=/usr/bin/touch /run/tmp-test-unrelated-done
+UNIT
+        mkdir -p sysinit.target.wants
+        ln -s ../tmp-test-unrelated.service sysinit.target.wants/
+    fi
     if test "$1" = wrapper; then
         mkdir -p /etc/agentenv
         touch /etc/agentenv/wait-for-systemd
@@ -46,7 +59,7 @@ SCRIPT
     echo 'D /tmp 1777 root root -' >/etc/tmpfiles.d/tmp.conf
     echo "ExecStartPre=/usr/bin/sleep $2" >>"$drop"
     ;;
-mount|mount-only|mount-failed|mount-chain|bad-mount|tmpfiles-dependency)
+mount|mount-only|mount-failed|mount-chain|mount-binds|mount-masked|mount-missing|bad-mount|tmpfiles-dependency)
     echo 'd /tmp 1777 root root -' >/etc/tmpfiles.d/tmp.conf
     cat >tmp-test-delay.service <<UNIT
 [Unit]
@@ -56,12 +69,16 @@ Type=oneshot
 ExecStart=/usr/bin/sleep $2
 UNIT
     case "$1" in
-        mount-failed|mount-chain|tmpfiles-dependency)
+        mount-failed|mount-chain|mount-binds|tmpfiles-dependency)
             echo 'ExecStart=/usr/bin/false' >>tmp-test-delay.service ;;
     esac
     dependency=tmp-test-delay.service
+    relation=Requires
     where=/tmp
     case "$1" in
+        mount-binds) relation=BindsTo ;;
+        mount-masked) ln -sfn /dev/null "$dependency" ;;
+        mount-missing) rm "$dependency" ;;
         tmpfiles-dependency)
             ln -sfn /dev/null tmp.mount
             printf '[Unit]\nRequires=%s\nAfter=%s\n' "$dependency" "$dependency" >"$drop"
@@ -83,7 +100,7 @@ UNIT
     # Replace a possible vendor mask without writing through a symlink.
     cat >tmp-test-mount.unit <<UNIT
 [Unit]
-Requires=$dependency
+$relation=$dependency
 After=$dependency
 Before=local-fs.target
 [Mount]
