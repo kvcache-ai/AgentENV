@@ -490,6 +490,7 @@ where
         }
 
         let CreateSandboxRequest {
+            team_id,
             source,
             timeout,
             timeout_action,
@@ -534,6 +535,7 @@ where
                     .or_else(|| committed.custom_extension_params.clone());
                 let launch_config = SandboxLaunchConfig {
                     sandbox_id,
+                    team_id,
                     snapshot_id: record.id.to_string(),
                     env_vars,
                     network: network_policy.runtime_policy(),
@@ -547,6 +549,7 @@ where
 
                 let transitional_metadata = SandboxMetadata {
                     id: sandbox_id,
+                    team_id,
                     template_builder,
                     snapshot_id: record.id.to_string(),
                     snapshot_alias: record.alias.as_ref().map(ToString::to_string),
@@ -593,6 +596,7 @@ where
                 // Keep the source image reference out of guest-visible MMDS metadata.
                 let launch_config = SandboxLaunchConfig {
                     sandbox_id,
+                    team_id,
                     snapshot_id: "unknown".to_owned(),
                     env_vars,
                     network: network_policy.runtime_policy(),
@@ -606,6 +610,7 @@ where
 
                 let transitional_metadata = SandboxMetadata {
                     id: sandbox_id,
+                    team_id,
                     template_builder,
                     snapshot_id: image_ref,
                     snapshot_alias: None,
@@ -2300,7 +2305,12 @@ where
             }
         })?;
         let new_params = client
-            .hook_patch_params(sandbox_id, patch, metadata.user_metadata.as_ref())
+            .hook_patch_params(
+                sandbox_id,
+                metadata.team_id,
+                patch,
+                metadata.user_metadata.as_ref(),
+            )
             .await
             .map_err(|source| OrchestratorError::SandboxOperationFailed {
                 sandbox_id,

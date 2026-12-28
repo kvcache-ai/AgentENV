@@ -201,7 +201,7 @@ func TestManualTLSGatewayToPlainHTTPNode(t *testing.T) {
 		if got := r.Header.Get("X-Forwarded-Proto"); got != "https" {
 			t.Errorf("forwarded proto = %q", got)
 		}
-		if r.URL.RequestURI() != "/proxy/files/%2F?test=1" {
+		if r.URL.RequestURI() != "/files/%2F?test=1" {
 			t.Errorf("encoded path was changed: %s", r.URL.RequestURI())
 		}
 		if r.Header.Get("x-agentenv-sandbox-id") != "sandbox" || r.Header.Get("x-agentenv-target-port") != "8080" {
@@ -304,13 +304,13 @@ func TestTLSGatewayStreamingAndWebSocket(t *testing.T) {
 	defer cleanup()
 	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
-		case "/proxy/events":
+		case "/events":
 			w.Header().Set("Content-Type", "text/event-stream")
 			fmt.Fprint(w, "data: first\n\n")
 			w.(http.Flusher).Flush()
 			// The client must receive the first event before this response ends.
 			<-r.Context().Done()
-		case "/proxy/ws":
+		case "/ws":
 			conn, rw, err := w.(http.Hijacker).Hijack()
 			if err != nil {
 				t.Error(err)

@@ -168,6 +168,9 @@ pub struct PosixFsBackendConfig {
 #[derive(Debug, Clone, Config)]
 pub struct FirecrackerConfig {
     pub binary_path: Option<PathBuf>,
+    /// Request free page reporting on the balloon device at cold boot.
+    #[config(env = "AENV_FIRECRACKER_FREE_PAGE_REPORTING", default = true)]
+    pub free_page_reporting: bool,
     /// Complete kernel command line. Keep defaults in sync with `config/default.toml`.
     ///
     /// DAMON reclaim parameters:

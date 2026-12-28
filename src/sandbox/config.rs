@@ -61,6 +61,10 @@ pub struct SandboxCommonConfig {
     /// User-provided sandbox metadata retained across pause/resume.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub user_metadata: Option<HashMap<String, String>>,
+    /// Team that owns the sandbox, retained across pause/resume for the
+    /// custom extension hooks. Paused records predating tenancy are admin's.
+    #[serde(default)]
+    pub team_id: crate::types::TeamId,
     /// Effective disk I/O rate limit for the user rootfs drive. Carried in the
     /// common config so fresh boot and snapshot resume apply the same config
     /// and it persists across pause/resume, instead of each path reaching for
@@ -92,6 +96,7 @@ impl SandboxCommonConfig {
             network_policy: None,
             custom_extension_params: None,
             user_metadata: None,
+            team_id: crate::types::TeamId::default(),
             disk_rate_limit: crate::cfg::DiskRateLimitConfig::default(),
             envd_access_token: None,
         }
@@ -170,6 +175,7 @@ impl SandboxCommonConfig {
         self.network_policy = launch_config.network.clone();
         self.custom_extension_params = launch_config.custom_extension_params.clone();
         self.user_metadata = launch_config.user_metadata.clone();
+        self.team_id = launch_config.team_id;
         self.envd_access_token = launch_config.envd_access_token.clone();
     }
 
@@ -284,6 +290,7 @@ impl SandboxCommonConfig {
 
         // A new sandbox uses its launch metadata, not the source snapshot's provenance.
         self.user_metadata = launch_config.user_metadata.clone();
+        self.team_id = launch_config.team_id;
 
         if let Some(launch_env_vars) = &launch_config.env_vars {
             self.env_vars

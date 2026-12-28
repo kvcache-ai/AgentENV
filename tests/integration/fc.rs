@@ -17,6 +17,7 @@ use overlaybd::virtual_file::VirtualFile;
 use overlaybd::zfile::{is_zfile, zfile_open_ro, CompressOptions};
 
 use crate::common;
+use crate::common::TEST_DNS_SERVER;
 
 const DISK_MARKER: &str = "agentenv-disk-test-ok";
 const DISK_MARKER_PATH: &str = "/tmp/agentenv-test-marker";
@@ -1040,6 +1041,10 @@ async fn run_connectivity_probe(
     loop {
         let output = sandbox.run_command(cmd, args).await?;
         if output.exit_code == 0 || !should_succeed || attempt == ATTEMPTS {
+            // Finish teardown before a failed assertion drops the test runtime.
+            if (output.exit_code == 0) != should_succeed {
+                sandbox.stop().await?;
+            }
             return Ok(output);
         }
         tracing::warn!(
@@ -1108,7 +1113,7 @@ async fn assert_curl(
 }
 
 async fn test_network(sandbox: &mut FirecrackerSandbox, after_resume: bool) -> Result<()> {
-    let checks = [("tcp_ip", "8.8.8.8/53"), ("tcp_dns", "www.baidu.com/443")];
+    let checks = [("tcp_ip", "8.8.8.8/53"), ("tcp_host", "www.baidu.com/443")];
 
     for (name, destination) in checks {
         if let Err(err) = assert_tcp_connect(sandbox, destination, true).await {
@@ -1131,6 +1136,7 @@ async fn microvm_can_access_internet() -> Result<()> {
     let sandbox_config = common::default_sandbox_config()?;
     let mut sandbox = FirecrackerSandbox::new(sandbox_config, SandboxId::new(), None)?;
     sandbox.start().await?;
+    write_guest_resolv_conf(&mut sandbox, &format!("nameserver {TEST_DNS_SERVER}\n")).await?;
     test_network(&mut sandbox, false).await?;
     let snapshot = sandbox
         .capture_snapshot(
@@ -1203,18 +1209,127 @@ async fn guest_hostname_resolves_without_dns() -> Result<()> {
     Ok(())
 }
 
+/// Points the guest resolver at an explicit address.
+///
+/// The node advertises `TEST_DNS_SERVER` through `AENV_NETWORK_GUEST_DNS_SERVER`,
+/// but the guest only picks the `ip=` boot argument up in `/proc/net/pnp`, and
+/// the test rootfs ships its own `/etc/resolv.conf`, so write the same address
+/// where glibc looks for it.
+async fn write_guest_resolv_conf(sandbox: &mut FirecrackerSandbox, contents: &str) -> Result<()> {
+    let result = sandbox
+        .run_command(
+            "sh",
+            &[
+                "-c",
+                "printf '%s' \"$1\" > /etc/resolv.conf",
+                "sh",
+                contents,
+            ],
+        )
+        .await;
+    if result.as_ref().is_ok_and(|output| output.exit_code == 0) {
+        return Ok(());
+    }
+
+    sandbox.stop().await?;
+    let output = result.context("write guest /etc/resolv.conf")?;
+    bail!("write guest /etc/resolv.conf failed: {output:?}");
+}
+
+async fn assert_guest_dns(sandbox: &mut FirecrackerSandbox, allowed: bool) -> Result<()> {
+    // Query the configured resolver directly through glibc, bypassing /etc/hosts.
+    // use-vc forces a TCP query even for a small response.
+    for transport in ["", "use-vc"] {
+        let options = format!("RES_OPTIONS=attempts:1 timeout:2 {transport}");
+        let output = run_connectivity_probe(
+            sandbox,
+            "env",
+            &[&options, "getent", "-s", "dns", "ahostsv4", "example.com"],
+            allowed,
+        )
+        .await?;
+        if output.exit_code != if allowed { 0 } else { 2 } {
+            sandbox.stop().await?;
+        }
+        assert_eq!(
+            output.exit_code,
+            if allowed { 0 } else { 2 },
+            "{options}: {output:?}"
+        );
+        if allowed {
+            let resolved = output
+                .stdout
+                .split_whitespace()
+                .any(|field| field.parse::<std::net::Ipv4Addr>().is_ok());
+            if !resolved {
+                sandbox.stop().await?;
+            }
+            assert!(resolved, "DNS query returned no IPv4 address: {output:?}");
+        }
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn microvm_network_policy_controls_egress() -> Result<()> {
     common::setup().await;
-    let mut sandbox_config = common::default_sandbox_config()?;
-    sandbox_config.common.sandbox.network_policy = Some(SandboxNetworkPolicy::new(
-        true,
-        BaseSandboxNetworkPolicy::Deny,
-        SandboxNetworkEgressPolicy::new(Some(vec!["8.8.8.8".to_string()]), None)?,
-    ));
-
-    let mut sandbox = FirecrackerSandbox::new(sandbox_config, SandboxId::new(), None)?;
+    let mut config = common::default_sandbox_config()?;
+    config.common.sandbox.network_policy = Some(SandboxNetworkPolicy {
+        base_policy: BaseSandboxNetworkPolicy::Deny,
+        ..Default::default()
+    });
+    let mut sandbox = FirecrackerSandbox::new(config, SandboxId::new(), None)?;
     sandbox.start().await?;
+    // Guest queries, node DNS grants, and policy grants all use this resolver.
+    write_guest_resolv_conf(&mut sandbox, &format!("nameserver {TEST_DNS_SERVER}\n")).await?;
+    assert_guest_dns(&mut sandbox, false).await?;
+
+    let mut policy = SandboxNetworkPolicy::new(
+        true,
+        BaseSandboxNetworkPolicy::Default,
+        SandboxNetworkEgressPolicy::new(
+            Some(vec!["example.com".into()]),
+            Some(vec!["0.0.0.0/0".into()]),
+            Some(&[TEST_DNS_SERVER.to_string()]),
+        )?,
+    );
+    sandbox.update_network_policy(Some(policy.clone())).await?;
+    assert_tcp_connect(&mut sandbox, &format!("{TEST_DNS_SERVER}/53"), true).await?;
+    assert_guest_dns(&mut sandbox, true).await?;
+
+    policy.egress.dns_servers = Some(vec![]);
+    sandbox.update_network_policy(Some(policy)).await?;
+    assert_guest_dns(&mut sandbox, false).await?;
+    assert_tcp_connect(&mut sandbox, &format!("{TEST_DNS_SERVER}/53"), false).await?;
+    // The domain proxy must still resolve its upstream when guest DNS is denied.
+    let output = run_connectivity_probe(
+        &mut sandbox,
+        "curl",
+        &[
+            "--noproxy",
+            "*",
+            "--resolve",
+            "example.com:443:203.0.113.1",
+            "-sS",
+            "--max-time",
+            "10",
+            "https://example.com/",
+        ],
+        true,
+    )
+    .await?;
+    assert_eq!(output.exit_code, 0, "{}", output.stderr);
+
+    sandbox.update_network_policy(None).await?;
+    assert_guest_dns(&mut sandbox, true).await?;
+
+    sandbox
+        .update_network_policy(Some(SandboxNetworkPolicy::new(
+            true,
+            BaseSandboxNetworkPolicy::Deny,
+            SandboxNetworkEgressPolicy::new(Some(vec!["8.8.8.8".to_string()]), None, None)?,
+        )))
+        .await?;
 
     assert_tcp_connect(&mut sandbox, "8.8.8.8/53", true).await?;
     assert_tcp_connect(&mut sandbox, "1.1.1.1/53", false).await?;
@@ -1223,7 +1338,7 @@ async fn microvm_network_policy_controls_egress() -> Result<()> {
         .update_network_policy(Some(SandboxNetworkPolicy::new(
             true,
             BaseSandboxNetworkPolicy::Deny,
-            SandboxNetworkEgressPolicy::new(Some(vec!["1.1.1.1".to_string()]), None)?,
+            SandboxNetworkEgressPolicy::new(Some(vec!["1.1.1.1".to_string()]), None, None)?,
         )))
         .await?;
 
@@ -1237,27 +1352,29 @@ async fn microvm_network_policy_controls_egress() -> Result<()> {
             SandboxNetworkEgressPolicy::new(
                 Some(vec!["8.8.8.8".to_string()]),
                 Some(vec!["8.8.8.0/24".to_string(), "1.1.1.1".to_string()]),
+                None,
             )?,
         )))
         .await?;
 
     assert_tcp_connect(&mut sandbox, "8.8.8.8/53", true).await?;
     assert_tcp_connect(&mut sandbox, "1.1.1.1/53", false).await?;
-    assert_tcp_connect(&mut sandbox, "1.0.0.1/53", true).await?;
+    assert_tcp_connect(&mut sandbox, "8.8.4.4/53", true).await?;
 
     sandbox.update_network_policy(None).await?;
     assert_tcp_connect(&mut sandbox, "8.8.8.8/53", true).await?;
     assert_tcp_connect(&mut sandbox, "1.1.1.1/53", true).await?;
-    assert_tcp_connect(&mut sandbox, "10.255.255.254/80", false).await?;
+    assert_tcp_connect(&mut sandbox, "10.11.0.9/80", false).await?;
 
+    // Node-level denies take precedence over allowOut.
     sandbox
         .update_network_policy(Some(SandboxNetworkPolicy::new(
             true,
             BaseSandboxNetworkPolicy::Allow,
-            SandboxNetworkEgressPolicy::new(Some(vec!["10.0.0.0/8".to_string()]), None)?,
+            SandboxNetworkEgressPolicy::new(Some(vec!["10.11.0.9".to_string()]), None, None)?,
         )))
         .await?;
-    assert_tcp_connect(&mut sandbox, "10.255.255.254/80", false).await?;
+    assert_tcp_connect(&mut sandbox, "10.11.0.9/80", false).await?;
 
     sandbox
         .update_network_policy(Some(SandboxNetworkPolicy::new(
@@ -1266,6 +1383,7 @@ async fn microvm_network_policy_controls_egress() -> Result<()> {
             SandboxNetworkEgressPolicy::new(
                 Some(vec!["www.baidu.com".to_string()]),
                 Some(vec!["0.0.0.0/0".to_string()]),
+                Some(&[TEST_DNS_SERVER.to_string()]),
             )?,
         )))
         .await?;
@@ -1281,6 +1399,7 @@ async fn microvm_network_policy_controls_egress() -> Result<()> {
             SandboxNetworkEgressPolicy::new(
                 Some(vec!["www.qq.com".to_string()]),
                 Some(vec!["0.0.0.0/0".to_string()]),
+                Some(&[TEST_DNS_SERVER.to_string()]),
             )?,
         )))
         .await?;

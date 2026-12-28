@@ -20,7 +20,7 @@ func TestMatchPathRoute(t *testing.T) {
 		id     string
 	}{
 		{name: "sandbox detail", method: http.MethodGet, path: "/sandboxes/sbx-123", owner: ownerSandbox, id: "sbx-123"},
-		{name: "sandbox detail with trailing slash", method: http.MethodGet, path: "/sandboxes/sbx-123/", owner: ownerSandbox, id: "sbx-123"},
+		{name: "sandbox detail with trailing slash", method: http.MethodGet, path: "/sandboxes/sbx-123/"},
 		{name: "sandbox delete", method: http.MethodDelete, path: "/sandboxes/sbx-123", owner: ownerSandbox, id: "sbx-123"},
 		{name: "v2 sandbox logs", method: http.MethodGet, path: "/v2/sandboxes/sbx-123/logs", owner: ownerSandbox, id: "sbx-123"},
 		{name: "v2 logs wrong method", method: http.MethodPost, path: "/v2/sandboxes/sbx-123/logs"},
@@ -96,7 +96,7 @@ func TestPathRoutesCoverOpenAPI(t *testing.T) {
 				if candidate.method != "" && candidate.method != method {
 					continue
 				}
-				if _, matched := matchPathPattern(candidate.pattern, strings.Split(strings.Trim(path, "/"), "/")); matched {
+				if _, matched := matchPathPattern(candidate.pattern, strings.Split(path, "/")); matched {
 					used[i] = true
 				}
 			}
@@ -117,9 +117,10 @@ func TestMatchCatalogRequest(t *testing.T) {
 		want   bool
 	}{
 		{name: "list v2 templates", method: http.MethodGet, path: "/v2/templates", want: true},
-		{name: "list v2 templates trailing slash", method: http.MethodGet, path: "/v2/templates/", want: true},
+		{name: "list v2 templates trailing slash", method: http.MethodGet, path: "/v2/templates/", want: false},
 		{name: "list templates", method: http.MethodGet, path: "/templates", want: true},
 		{name: "list template builds", method: http.MethodGet, path: "/templates/tmpl-1", want: true},
+		{name: "update template", method: http.MethodPatch, path: "/templates/tmpl-1", want: true},
 		{name: "template delete is snapshot-routed", method: http.MethodDelete, path: "/templates/tmpl-1", want: false},
 		{name: "get template alias", method: http.MethodGet, path: "/templates/aliases/tmpl-1", want: true},
 		{name: "create template build job", method: http.MethodPost, path: "/v3/templates", want: true},
@@ -133,6 +134,17 @@ func TestMatchCatalogRequest(t *testing.T) {
 		{name: "unknown volume child", method: http.MethodGet, path: "/volumes/vol_123/extra", want: false},
 		{name: "publish image", method: http.MethodPost, path: "/images", want: true},
 		{name: "images wrong method", method: http.MethodGet, path: "/images", want: false},
+		{name: "create own team key", method: http.MethodPost, path: "/api-keys", want: true},
+		{name: "api keys wrong method", method: http.MethodGet, path: "/api-keys", want: false},
+		{name: "create team", method: http.MethodPost, path: "/unstable/admin/teams", want: true},
+		{name: "list teams", method: http.MethodGet, path: "/unstable/admin/teams?limit=10", want: true},
+		{name: "inspect team", method: http.MethodGet, path: "/unstable/admin/teams/2", want: true},
+		{name: "update team", method: http.MethodPatch, path: "/unstable/admin/teams/2", want: true},
+		{name: "read team limits", method: http.MethodGet, path: "/unstable/admin/teams/2/limits", want: true},
+		{name: "update team limits", method: http.MethodPatch, path: "/unstable/admin/teams/2/limits", want: true},
+		{name: "replace team limits", method: http.MethodPut, path: "/unstable/admin/teams/2/limits", want: false},
+		{name: "issue team key", method: http.MethodPost, path: "/admin/teams/2/api-keys", want: true},
+		{name: "other admin path", method: http.MethodGet, path: "/admin/other", want: false},
 		{name: "create sandbox needs placement", method: http.MethodPost, path: "/sandboxes", want: false},
 		{name: "unknown path", method: http.MethodGet, path: "/unknown", want: false},
 	}
@@ -204,7 +216,7 @@ func TestCatalogRoutesCoverOpenAPI(t *testing.T) {
 				}
 			}
 			if catalog {
-				parts := strings.Split(strings.Trim(concrete, "/"), "/")
+				parts := strings.Split(concrete, "/")
 				for i, route := range catalogRoutes {
 					if route.method != method {
 						continue

@@ -1824,7 +1824,8 @@ impl FirecrackerSandbox {
 
         // ── Custom extension hook: start-fresh (may contribute extra boot args) ──
         if let Some(client) = CustomExtensionClient::global() {
-            let mut guard = CustomExtensionHookGuard::new(client, self.id);
+            let mut guard =
+                CustomExtensionHookGuard::new(client, self.id, config.common.sandbox.team_id);
             let extra_boot_args = guard
                 .start_fresh(
                     &netns.to_string_lossy(),
@@ -1941,7 +1942,8 @@ impl FirecrackerSandbox {
         // for them (the extension would see a phantom sandbox start/stop).
         if !config.pack_recording {
             if let Some(client) = CustomExtensionClient::global() {
-                let mut guard = CustomExtensionHookGuard::new(client, self.id);
+                let mut guard =
+                    CustomExtensionHookGuard::new(client, self.id, config.common.sandbox.team_id);
                 guard
                     .start_resume(
                         &netns.to_string_lossy(),
@@ -2521,11 +2523,10 @@ impl FirecrackerSandbox {
             self.fc_instance.set_mmds(&mmds_metadata).await?;
         }
 
-        // ── Balloon: enable free page reporting ──
-        // Paired with DAMON reclaim (kernel boot args): DAMON reclaims cold
-        // pagecache pages inside the guest, and the balloon device reports the
-        // resulting free pages to the host VMM so it can release physical memory.
-        self.fc_instance.set_balloon().await?;
+        // Guest DAMON policy is configured separately in the kernel boot args.
+        self.fc_instance
+            .set_balloon(config.free_page_reporting)
+            .await?;
 
         Ok(())
     }
@@ -3772,6 +3773,7 @@ mod tests {
         };
         let snapshot = crate::snapshot::SnapshotHandle::record_from_test_manifest(record, &[]);
         let launch_config = SandboxLaunchConfig {
+            team_id: crate::types::TeamId::new(42).unwrap(),
             env_vars: Some(HashMap::from([
                 ("FROM_LAUNCH".to_string(), "true".to_string()),
                 ("SHARED_KEY".to_string(), "launch".to_string()),
@@ -3790,6 +3792,8 @@ mod tests {
         let snapshot_config =
             FirecrackerSandbox::snapshot_config_for_launch(&snapshot, &launch_config)
                 .expect("snapshot launch config should merge env vars");
+        let team_id = snapshot_config.common.sandbox.team_id;
+        assert_eq!(team_id, launch_config.team_id);
         let env_vars = snapshot_config
             .common
             .sandbox

@@ -21,8 +21,9 @@ use crate::repository::RepositoryError;
 use crate::sandbox::{normalize_mount_path, CustomExtensionParams, ExtraDrive, ExtraDriveKind};
 use crate::sandbox::{BaseSandboxNetworkPolicy, SandboxNetworkEgressPolicy, SandboxNetworkPolicy};
 use crate::snapshot::{SnapshotAlias, SnapshotId, SnapshotSource, SnapshotVolume};
-use crate::types::{ImageConfigs, SandboxId, SandboxResources};
+use crate::types::{ImageConfigs, SandboxId, SandboxResources, Scope, TeamId};
 use crate::volume::{VolumeManager, VolumeMode};
+use agentenv_domain::TeamLimits;
 use agentenv_http_server::apis::sandboxes::*;
 use agentenv_http_server::models;
 use agentenv_http_server::types::Nullable;
@@ -33,8 +34,19 @@ use super::pagination::PaginationCursor;
 use super::volumes::resolve_volume_mounts;
 use super::ApiImpl;
 
-fn sandbox_not_found(id: impl Into<String>) -> models::Error {
+pub(in crate::api) fn sandbox_not_found(id: impl Into<String>) -> models::Error {
     ApiError::not_found(format!("sandbox {} not found", id.into())).into_model()
+}
+
+/// Answers `POST /sandboxes` for a request that fails before the launch.
+pub(super) fn launch_error_response(error: ApiError) -> SandboxesPostResponse {
+    match error {
+        ApiError::BadRequest(_) => SandboxesPostResponse::Status400_BadRequest(error.into_model()),
+        ApiError::ServiceUnavailable(_) => {
+            SandboxesPostResponse::Status503_ServiceUnavailable(error.into_model())
+        }
+        other => SandboxesPostResponse::Status500_ServerError(other.into_server_error_model()),
+    }
 }
 
 fn default_sandbox_timeout() -> Duration {
@@ -235,9 +247,9 @@ struct VolumeLaunchCleanup {
 }
 
 impl VolumeLaunchCleanup {
-    async fn rollback(&self, manager: &VolumeManager, owner: &str) {
+    async fn rollback(&self, manager: &VolumeManager, scope: Scope, owner: &str) {
         let _ = manager.release_for(owner, &self.reserved_ids).await;
-        cleanup_volume_ids(manager, &self.created_ids).await;
+        cleanup_volume_ids(manager, scope, &self.created_ids).await;
     }
 }
 
@@ -250,6 +262,7 @@ struct PreparedVolumeMounts {
 
 async fn prepare_volume_mounts(
     api: &ApiImpl,
+    team_id: TeamId,
     sandbox_id: SandboxId,
     mounts: Option<&HashMap<String, String>>,
 ) -> Result<PreparedVolumeMounts, ApiError> {
@@ -257,7 +270,14 @@ async fn prepare_volume_mounts(
         return Ok(PreparedVolumeMounts::default());
     };
     let owner = sandbox_id.to_string();
-    let (drives, mounts) = resolve_volume_mounts(&api.volume_manager, mounts, &owner).await?;
+    // `volumeMounts` may reference only the caller's own volumes.
+    let (drives, mounts) = resolve_volume_mounts(
+        &api.volume_manager,
+        Scope::of_owner(team_id),
+        mounts,
+        &owner,
+    )
+    .await?;
     let reserved_ids = mounts.values().cloned().collect();
     Ok(PreparedVolumeMounts {
         drives,
@@ -271,6 +291,7 @@ async fn prepare_volume_mounts(
 
 async fn cleanup_fork_volume_children(
     manager: &VolumeManager,
+    scope: Scope,
     children: &HashMap<SandboxId, Vec<String>>,
     shared_ro_ids: &[String],
 ) {
@@ -278,17 +299,17 @@ async fn cleanup_fork_volume_children(
         let owner = owner.to_string();
         let _ = manager.release_for(&owner, created_ids).await;
         let _ = manager.release_for(&owner, shared_ro_ids).await;
-        cleanup_volume_ids(manager, created_ids).await;
+        cleanup_volume_ids(manager, scope, created_ids).await;
     }
 }
 
-async fn cleanup_volume_ids(manager: &VolumeManager, volume_ids: &[String]) {
+async fn cleanup_volume_ids(manager: &VolumeManager, scope: Scope, volume_ids: &[String]) {
     for volume_id in volume_ids {
-        let _ = manager.delete(volume_id).await;
+        let _ = manager.delete(scope, volume_id).await;
     }
 }
 
-async fn prepare_volume_fork_specs(
+pub(super) async fn prepare_volume_fork_specs(
     manager: &VolumeManager,
     source: &SandboxMetadata,
     count: u32,
@@ -301,9 +322,14 @@ async fn prepare_volume_fork_specs(
     ApiError,
 > {
     let source_owner = source.id.to_string();
+    // A fork mounts volumes of the source sandbox's team, and so do its children.
+    let scope = Scope::of_owner(source.team_id);
     let mut source_volumes = HashMap::with_capacity(source.volume_mounts.len());
     for reference in source.volume_mounts.values() {
-        let volume = manager.get(reference).await.map_err(ApiError::from)?;
+        let volume = manager
+            .get(scope, reference)
+            .await
+            .map_err(ApiError::from)?;
         source_volumes.insert(reference, volume);
     }
     let shared_ro_ids: Vec<String> = source_volumes
@@ -330,6 +356,7 @@ async fn prepare_volume_fork_specs(
                 let child_name = format!("volume-fork-{}", Uuid::now_v7().simple());
                 let child = match manager
                     .create_child_for_owner(
+                        source.team_id,
                         &volume.id,
                         child_name,
                         VolumeMode::Exclusive,
@@ -341,7 +368,8 @@ async fn prepare_volume_fork_specs(
                 {
                     Ok(child) => child,
                     Err(error) => {
-                        cleanup_fork_volume_children(manager, &children, &shared_ro_ids).await;
+                        cleanup_fork_volume_children(manager, scope, &children, &shared_ro_ids)
+                            .await;
                         return Err(ApiError::from(error));
                     }
                 };
@@ -355,13 +383,14 @@ async fn prepare_volume_fork_specs(
             }
         }
 
-        let (extra_drives, _) = match resolve_volume_mounts(manager, &child_mounts, &owner).await {
-            Ok(result) => result,
-            Err(error) => {
-                cleanup_fork_volume_children(manager, &children, &shared_ro_ids).await;
-                return Err(error);
-            }
-        };
+        let (extra_drives, _) =
+            match resolve_volume_mounts(manager, scope, &child_mounts, &owner).await {
+                Ok(result) => result,
+                Err(error) => {
+                    cleanup_fork_volume_children(manager, scope, &children, &shared_ro_ids).await;
+                    return Err(error);
+                }
+            };
 
         specs.push(SandboxForkChildSpec {
             sandbox_id: child_id,
@@ -397,6 +426,7 @@ async fn snapshot_sandbox_volumes(
 
 async fn restore_snapshot_volume_mounts(
     api: &ApiImpl,
+    team_id: TeamId,
     sandbox_id: SandboxId,
     snapshot: &crate::snapshot::SnapshotRecord<std::sync::Arc<crate::snapshot::SnapshotHandle>>,
 ) -> Result<PreparedVolumeMounts, ApiError> {
@@ -418,6 +448,7 @@ async fn restore_snapshot_volume_mounts(
             let child = api
                 .volume_manager
                 .create_from_snapshot(
+                    team_id,
                     name,
                     volume_snapshot.mode,
                     volume_snapshot.size_mb,
@@ -441,7 +472,10 @@ async fn restore_snapshot_volume_mounts(
     }
     .await;
     if let Err(error) = result {
-        prepared.cleanup.rollback(&api.volume_manager, &owner).await;
+        prepared
+            .cleanup
+            .rollback(&api.volume_manager, Scope::of_owner(team_id), &owner)
+            .await;
         return Err(error);
     }
     Ok(prepared)
@@ -516,6 +550,10 @@ impl From<&SandboxNetworkPolicy> for models::SandboxNetworkConfig {
                     .map(ToString::to_string)
                     .collect()
             }),
+            dns_servers: egress
+                .dns_servers
+                .as_ref()
+                .map(|ips| ips.iter().map(ToString::to_string).collect()),
             mask_request_host: None,
         }
     }
@@ -726,7 +764,8 @@ fn network_policy_from_create(
     let base_policy = base_policy_from_allow_internet_access(allow_internet_access);
     let allow_out = network.and_then(|network| network.allow_out.clone());
     let deny_out = network.and_then(|network| network.deny_out.clone());
-    let egress = SandboxNetworkEgressPolicy::new(allow_out, deny_out)?;
+    let dns_servers = network.and_then(|network| network.dns_servers.as_deref());
+    let egress = SandboxNetworkEgressPolicy::new(allow_out, deny_out, dns_servers)?;
     let allow_public_traffic = network
         .and_then(|network| network.allow_public_traffic)
         .unwrap_or(true);
@@ -739,7 +778,11 @@ fn network_policy_from_create(
 fn network_policy_from_update(
     body: &models::SandboxNetworkUpdateConfig,
 ) -> anyhow::Result<SandboxNetworkPolicy> {
-    let policy = SandboxNetworkEgressPolicy::new(body.allow_out.clone(), body.deny_out.clone())?;
+    let policy = SandboxNetworkEgressPolicy::new(
+        body.allow_out.clone(),
+        body.deny_out.clone(),
+        body.dns_servers.as_deref(),
+    )?;
     let policy = SandboxNetworkPolicy::new(
         true,
         base_policy_from_allow_internet_access(body.allow_internet_access),
@@ -781,11 +824,104 @@ fn validate_domain_allowlist(policy: &SandboxNetworkPolicy) -> anyhow::Result<()
     Ok(())
 }
 
+/// Rejects resources above a team's per-sandbox limits.
+fn check_resources(limits: &TeamLimits, resources: SandboxResources) -> Result<(), ApiError> {
+    if let Some(max) = limits
+        .max_vcpu
+        .filter(|max| u64::from(resources.cpu_count) > *max)
+    {
+        return Err(ApiError::bad_request(format!(
+            "cpuCount exceeds the team limit of {max} vCPUs"
+        )));
+    }
+    if let Some(max) = limits
+        .max_ram_mb
+        .filter(|max| u64::from(resources.memory_mib) > *max)
+    {
+        return Err(ApiError::bad_request(format!(
+            "memoryMB exceeds the team limit of {max} MiB"
+        )));
+    }
+    Ok(())
+}
+
 impl ApiImpl {
+    /// Rejects a launch that exceeds the team's per-sandbox limits.
+    pub(super) async fn check_team_limits(
+        &self,
+        team_id: TeamId,
+        resources: SandboxResources,
+        timeout: Option<Duration>,
+    ) -> Result<(), ApiError> {
+        let limits = self.meta().get_team_limits(team_id).await?;
+        check_resources(&limits, resources)?;
+        let timeout = timeout.unwrap_or(default_sandbox_timeout());
+        if let Some(max) = limits
+            .max_length_hours
+            .filter(|max| timeout.as_secs() > max.saturating_mul(3600))
+        {
+            return Err(ApiError::bad_request(format!(
+                "timeout exceeds the team limit of {max} hours"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Rejects a template whose sandboxes would exceed the team's limits. Its
+    /// build already boots a VM of that size.
+    pub(super) async fn check_template_limits(
+        &self,
+        team_id: TeamId,
+        resources: SandboxResources,
+    ) -> Result<(), ApiError> {
+        let limits = self.meta().get_team_limits(team_id).await?;
+        check_resources(&limits, resources)
+    }
+
+    /// Checks a fork against the team's limits and returns the timeout of its
+    /// children. They take the source's resources and, unless `requested` is
+    /// given, its timeout, and the limits may have been lowered since the
+    /// source was created.
+    pub(super) async fn fork_timeout(
+        &self,
+        team_id: TeamId,
+        source: &SandboxMetadata,
+        requested: Option<Duration>,
+    ) -> Result<NewTimeout, ApiError> {
+        let limits = self.meta().get_team_limits(team_id).await?;
+        check_resources(&limits, source.resources)?;
+        let max = limits
+            .max_length_hours
+            .map(|hours| Duration::from_secs(hours.saturating_mul(3600)));
+        Ok(match (requested, max) {
+            (Some(timeout), Some(max)) => NewTimeout::Set(timeout.min(max)),
+            (Some(timeout), None) => NewTimeout::Set(timeout),
+            (None, Some(max)) if source.timeout.is_none_or(|timeout| timeout > max) => {
+                NewTimeout::Set(max)
+            }
+            (None, _) => NewTimeout::UseExisting,
+        })
+    }
+
+    /// Caps a timeout requested for an existing sandbox at the team's limit.
+    pub(super) async fn cap_timeout(
+        &self,
+        team_id: TeamId,
+        timeout: Option<Duration>,
+    ) -> Result<Option<Duration>, ApiError> {
+        let limits = self.meta().get_team_limits(team_id).await?;
+        let Some(max) = limits.max_length_hours else {
+            return Ok(timeout);
+        };
+        let max = Duration::from_secs(max.saturating_mul(3600));
+        Ok(Some(timeout.unwrap_or(default_sandbox_timeout()).min(max)))
+    }
+
     /// Creates a sandbox from a template or snapshot. `attached_drives` are
     /// added at launch and are only accepted by the v2 endpoint.
     async fn create_sandbox_from_snapshot(
         &self,
+        team_id: TeamId,
         body: &models::NewSandbox,
         attached_drives: Option<&[models::AttachedDrive]>,
     ) -> Result<SandboxesPostResponse, ()> {
@@ -794,7 +930,7 @@ impl ApiImpl {
             .time(
                 "load_snapshot",
                 self.snapshot_manager
-                    .load_runnable_distributed(&body.template_id),
+                    .load_runnable_distributed(Scope::of_owner(team_id), &body.template_id),
             )
             .await
         {
@@ -807,18 +943,9 @@ impl ApiImpl {
             }
             Err(err) => {
                 warn!(error = ?err, template_id = %body.template_id, "failed to load runnable snapshot");
-                let error = ApiError::from_reusable_snapshot_manager(&err);
-                return Ok(match error {
-                    ApiError::BadRequest(_) => {
-                        SandboxesPostResponse::Status400_BadRequest(error.into_model())
-                    }
-                    ApiError::ServiceUnavailable(_) => {
-                        SandboxesPostResponse::Status503_ServiceUnavailable(error.into_model())
-                    }
-                    other => SandboxesPostResponse::Status500_ServerError(
-                        other.into_server_error_model(),
-                    ),
-                });
+                return Ok(launch_error_response(
+                    ApiError::from_reusable_snapshot_manager(&err),
+                ));
             }
         };
 
@@ -872,7 +999,7 @@ impl ApiImpl {
         let attached_drives: Vec<_> = match timer
             .time(
                 "resolve_attached_drives",
-                resolve_attached_drives(attached_drives, image_resolver.as_ref()),
+                resolve_attached_drives(team_id, attached_drives, image_resolver.as_ref()),
             )
             .await
         {
@@ -913,6 +1040,13 @@ impl ApiImpl {
         };
 
         let timeout = duration_from_secs(body.timeout);
+        if let Err(error) = self
+            .check_team_limits(team_id, snapshot.config.resources, timeout)
+            .await
+        {
+            // The limits come from the catalog, whose outage is a 503 here.
+            return Ok(launch_error_response(error));
+        }
         let timeout_action = match body.auto_pause {
             Some(false) => SandboxTimeoutAction::Delete,
             _ => SandboxTimeoutAction::Pause,
@@ -933,12 +1067,13 @@ impl ApiImpl {
         tokio::spawn(
             async move {
                 let sandbox_id = SandboxId::new();
+                let scope = Scope::of_owner(team_id);
                 let PreparedVolumeMounts {
                     drives: volume_drives,
                     mounts: volume_mounts,
                     cleanup: volume_cleanup,
                 } = if let Some(mounts) = explicit_volume_mounts {
-                    match prepare_volume_mounts(&api, sandbox_id, mounts.as_ref()).await {
+                    match prepare_volume_mounts(&api, team_id, sandbox_id, mounts.as_ref()).await {
                         Ok(prepared) => prepared,
                         Err(error) => {
                             let _ = response_tx.send(match error {
@@ -958,7 +1093,8 @@ impl ApiImpl {
                         }
                     }
                 } else {
-                    match restore_snapshot_volume_mounts(&api, sandbox_id, &snapshot).await {
+                    match restore_snapshot_volume_mounts(&api, team_id, sandbox_id, &snapshot).await
+                    {
                         Ok(restored) => restored,
                         Err(error) => {
                             let _ = response_tx.send(match error {
@@ -975,7 +1111,7 @@ impl ApiImpl {
                 };
                 if response_tx.is_closed() {
                     volume_cleanup
-                        .rollback(&api.volume_manager, &sandbox_id.to_string())
+                        .rollback(&api.volume_manager, scope, &sandbox_id.to_string())
                         .await;
                     return;
                 }
@@ -984,6 +1120,7 @@ impl ApiImpl {
                 extra_drives.extend(volume_drives);
 
                 let request = CreateSandboxRequest {
+                    team_id,
                     source: SandboxLaunchSource::Snapshot(Box::new(snapshot)),
                     extra_drives,
                     extra_drives_in_snapshot,
@@ -1013,7 +1150,7 @@ impl ApiImpl {
                     }
                     Err(err) => {
                         volume_cleanup
-                            .rollback(&api.volume_manager, &sandbox_id.to_string())
+                            .rollback(&api.volume_manager, scope, &sandbox_id.to_string())
                             .await;
                         // The custom extension rejected the start hook with a 4xx
                         // (start-resume for template-based creates).
@@ -1051,15 +1188,19 @@ impl Sandboxes<()> for ApiImpl {
         _method: &Method,
         _host: &Host,
         _cookies: &CookieJar,
-        _claims: &Self::Claims,
+        claims: &Self::Claims,
         body: &models::NewColdSandbox,
     ) -> Result<SandboxesColdPostResponse, ()> {
+        let team_id = claims.team.id;
         let image_resolver = self.image_resolver();
         let timer = SandboxStageTimer::new("create_cold");
         // TODO: Move cold-start image resolution into an async create operation
         // once the API supports 202 Accepted + status polling.
         let resolved_rootfs = match timer
-            .time("resolve_rootfs", image_resolver.resolve(&body.image))
+            .time(
+                "resolve_rootfs",
+                image_resolver.resolve(team_id, &body.image),
+            )
             .await
         {
             Ok(resolved) => resolved,
@@ -1091,6 +1232,7 @@ impl Sandboxes<()> for ApiImpl {
             .time(
                 "resolve_attached_drives",
                 resolve_attached_drives(
+                    team_id,
                     body.attached_drives.as_deref().unwrap_or_default(),
                     image_resolver.as_ref(),
                 ),
@@ -1138,6 +1280,12 @@ impl Sandboxes<()> for ApiImpl {
         };
         let extra_boot_args = body.extra_boot_args.clone();
         let timeout = duration_from_secs(body.timeout);
+        if let Err(error) = self.check_team_limits(team_id, resources, timeout).await {
+            return Ok(error.client_or_server_response(
+                SandboxesColdPostResponse::Status400_BadRequest,
+                SandboxesColdPostResponse::Status500_ServerError,
+            ));
+        }
         let timeout_action = match body.auto_pause {
             Some(false) => SandboxTimeoutAction::Delete,
             _ => SandboxTimeoutAction::Pause,
@@ -1157,12 +1305,18 @@ impl Sandboxes<()> for ApiImpl {
         tokio::spawn(
             async move {
                 let sandbox_id = SandboxId::new();
+                let scope = Scope::of_owner(team_id);
                 let PreparedVolumeMounts {
                     drives: volume_drives,
                     mounts: volume_mounts,
                     cleanup: volume_cleanup,
-                } = match prepare_volume_mounts(&api, sandbox_id, requested_volume_mounts.as_ref())
-                    .await
+                } = match prepare_volume_mounts(
+                    &api,
+                    team_id,
+                    sandbox_id,
+                    requested_volume_mounts.as_ref(),
+                )
+                .await
                 {
                     Ok(prepared) => prepared,
                     Err(error) => {
@@ -1184,7 +1338,7 @@ impl Sandboxes<()> for ApiImpl {
                 };
                 if response_tx.is_closed() {
                     volume_cleanup
-                        .rollback(&api.volume_manager, &sandbox_id.to_string())
+                        .rollback(&api.volume_manager, scope, &sandbox_id.to_string())
                         .await;
                     return;
                 }
@@ -1195,6 +1349,7 @@ impl Sandboxes<()> for ApiImpl {
                 extra_drives.extend(volume_drives);
 
                 let request = CreateSandboxRequest {
+                    team_id,
                     source: SandboxLaunchSource::Image {
                         image_ref: resolved_rootfs.image_ref,
                         build_spec: Box::new(crate::sandbox::FreshSandboxBuildSpec {
@@ -1235,7 +1390,7 @@ impl Sandboxes<()> for ApiImpl {
                     }
                     Err(err) => {
                         volume_cleanup
-                            .rollback(&api.volume_manager, &sandbox_id.to_string())
+                            .rollback(&api.volume_manager, scope, &sandbox_id.to_string())
                             .await;
                         let invalid_request = match &err {
                             OrchestratorError::SandboxOperationFailed { source, .. } => {
@@ -1279,11 +1434,11 @@ impl Sandboxes<()> for ApiImpl {
         _method: &Method,
         _host: &Host,
         _cookies: &CookieJar,
-        _claims: &Self::Claims,
+        claims: &Self::Claims,
         query: &models::SandboxesMetricsGetQueryParams,
     ) -> Result<SandboxesMetricsGetResponse, ()> {
         use SandboxesMetricsGetResponse::*;
-        let ids = match parse_metrics_ids(&query.sandbox_ids) {
+        let mut ids = match parse_metrics_ids(&query.sandbox_ids) {
             Ok(ids) => ids,
             Err(message) => {
                 return Ok(Status400_BadRequest(
@@ -1291,6 +1446,24 @@ impl Sandboxes<()> for ApiImpl {
                 ));
             }
         };
+        // Report only the caller's own sandboxes among the requested IDs.
+        let mut owned = Vec::with_capacity(ids.len());
+        for id in ids.drain(..) {
+            match self.orchestrator.get_sandbox(&id).await {
+                Ok(Some(metadata))
+                    if metadata.team_id == claims.team.id && !metadata.template_builder =>
+                {
+                    owned.push(id);
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    return Ok(Status500_ServerError(
+                        ApiError::from(error).into_server_error_model(),
+                    ));
+                }
+            }
+        }
+        let ids = owned;
         match self.orchestrator.latest_sandbox_metrics(&ids).await {
             Ok(samples) => Ok(
                 Status200_SuccessfullyReturnedAllRunningSandboxesWithMetrics(
@@ -1406,12 +1579,13 @@ impl Sandboxes<()> for ApiImpl {
         _method: &Method,
         _host: &Host,
         _cookies: &CookieJar,
-        _claims: &Self::Claims,
+        claims: &Self::Claims,
         query_params: &models::SandboxesGetQueryParams,
     ) -> Result<SandboxesGetResponse, ()> {
         let filter = SandboxListFilter {
             states: Some(vec![SandboxState::Running]),
             user_metadata: parse_metadata_filter(&query_params.metadata),
+            team_id: Some(claims.team.id),
             ..SandboxListFilter::matches_all()
         };
 
@@ -1434,10 +1608,11 @@ impl Sandboxes<()> for ApiImpl {
         _method: &Method,
         _host: &Host,
         _cookies: &CookieJar,
-        _claims: &Self::Claims,
+        claims: &Self::Claims,
         body: &models::NewSandbox,
     ) -> Result<SandboxesPostResponse, ()> {
-        self.create_sandbox_from_snapshot(body, None).await
+        self.create_sandbox_from_snapshot(claims.team.id, body, None)
+            .await
     }
 
     async fn v2_sandboxes_post(
@@ -1445,7 +1620,7 @@ impl Sandboxes<()> for ApiImpl {
         _method: &Method,
         _host: &Host,
         _cookies: &CookieJar,
-        _claims: &Self::Claims,
+        claims: &Self::Claims,
         body: &models::NewSandboxV2,
     ) -> Result<V2SandboxesPostResponse, ()> {
         let attached_drives = body.attached_drives.as_deref();
@@ -1466,7 +1641,7 @@ impl Sandboxes<()> for ApiImpl {
         };
         Ok(
             match self
-                .create_sandbox_from_snapshot(&body, attached_drives)
+                .create_sandbox_from_snapshot(claims.team.id, &body, attached_drives)
                 .await?
             {
                 SandboxesPostResponse::Status201_TheSandboxWasCreatedSuccessfully {
@@ -1547,7 +1722,7 @@ impl Sandboxes<()> for ApiImpl {
         _method: &Method,
         _host: &Host,
         _cookies: &CookieJar,
-        _claims: &Self::Claims,
+        claims: &Self::Claims,
         path_params: &models::SandboxesSandboxIdConnectPostPathParams,
         body: &models::ConnectSandbox,
     ) -> Result<SandboxesSandboxIdConnectPostResponse, ()> {
@@ -1572,6 +1747,17 @@ impl Sandboxes<()> for ApiImpl {
                 );
             }
         };
+        let requested = Duration::from_secs(body.timeout as u64);
+        let timeout = match self.cap_timeout(claims.team.id, Some(requested)).await {
+            Ok(capped) => capped.unwrap_or(requested),
+            Err(error) => {
+                return Ok(
+                    SandboxesSandboxIdConnectPostResponse::Status500_ServerError(
+                        error.into_server_error_model(),
+                    ),
+                );
+            }
+        };
 
         match metadata.state {
             SandboxState::Creating
@@ -1581,7 +1767,7 @@ impl Sandboxes<()> for ApiImpl {
             | SandboxState::Forking => {
                 match self
                     .orchestrator
-                    .keep_alive_for(sandbox_id, duration_from_secs(Some(body.timeout)), false)
+                    .keep_alive_for(sandbox_id, Some(timeout), false)
                     .await
                 {
                     Ok(_) => {}
@@ -1620,10 +1806,7 @@ impl Sandboxes<()> for ApiImpl {
         // try to resume the sandbox
         match self
             .orchestrator
-            .resume_sandbox(
-                sandbox_id,
-                NewTimeout::Set(Duration::from_secs(body.timeout as u64)),
-            )
+            .resume_sandbox(sandbox_id, NewTimeout::Set(timeout))
             .await
         {
             Ok(resumed_metadata) => return Ok(
@@ -1695,7 +1878,7 @@ impl Sandboxes<()> for ApiImpl {
         _method: &Method,
         _host: &Host,
         _cookies: &CookieJar,
-        _claims: &Self::Claims,
+        claims: &Self::Claims,
         path_params: &models::SandboxesSandboxIdForkPostPathParams,
         body: &Option<models::SandboxForkRequest>,
     ) -> Result<SandboxesSandboxIdForkPostResponse, ()> {
@@ -1726,6 +1909,22 @@ impl Sandboxes<()> for ApiImpl {
                 ApiError::bad_request("count must be between 1 and 100").into_model(),
             ));
         }
+        let requested = body
+            .as_ref()
+            .and_then(|body| body.timeout)
+            .map(|timeout| Duration::from_secs(timeout as u64));
+        let new_timeout = match self
+            .fork_timeout(claims.team.id, &source_metadata, requested)
+            .await
+        {
+            Ok(new_timeout) => new_timeout,
+            Err(error) => {
+                return Ok(error.client_or_server_response(
+                    SandboxesSandboxIdForkPostResponse::Status400_BadRequest,
+                    SandboxesSandboxIdForkPostResponse::Status500_ServerError,
+                ));
+            }
+        };
         if !source_metadata.volume_mounts.is_empty() {
             if let Err(error) = self
                 .volume_manager
@@ -1775,13 +1974,8 @@ impl Sandboxes<()> for ApiImpl {
                 specs
             }
         };
-        let new_timeout = body
-            .as_ref()
-            .and_then(|body| body.timeout)
-            .map_or(NewTimeout::UseExisting, |timeout| {
-                NewTimeout::Set(Duration::from_secs(timeout as u64))
-            });
         let api = self.clone();
+        let volume_scope = Scope::of_owner(source_metadata.team_id);
         let (response_tx, response_rx) = tokio::sync::oneshot::channel();
         // Keep fork child-volume cleanup attached to the detached fork task so
         // a client disconnect cannot leak reserved child volumes.
@@ -1827,6 +2021,7 @@ impl Sandboxes<()> for ApiImpl {
                     }
                     cleanup_fork_volume_children(
                         &api.volume_manager,
+                        volume_scope,
                         &child_volume_ids,
                         &shared_ro_ids,
                     )
@@ -2128,7 +2323,7 @@ impl Sandboxes<()> for ApiImpl {
         _method: &Method,
         _host: &Host,
         _cookies: &CookieJar,
-        _claims: &Self::Claims,
+        claims: &Self::Claims,
         path_params: &models::SandboxesSandboxIdSnapshotsPostPathParams,
         body: &models::SandboxSnapshotRequest,
     ) -> Result<SandboxesSandboxIdSnapshotsPostResponse, ()> {
@@ -2216,6 +2411,7 @@ impl Sandboxes<()> for ApiImpl {
             .time(
                 "publish",
                 self.snapshot_manager.publish_snapshot(
+                    claims.team.id,
                     capture.captured_snapshot,
                     placement,
                     alias.clone(),
@@ -2269,7 +2465,7 @@ impl Sandboxes<()> for ApiImpl {
         };
 
         let info = super::snapshots::snapshot_info_from_entry(
-            crate::snapshot::SnapshotEntry::from_record(&published),
+            crate::snapshot::SnapshotEntry::from_record(&published, claims.team.clone()),
         );
 
         Ok(SandboxesSandboxIdSnapshotsPostResponse::Status201_SnapshotCreatedSuccessfully(info))
@@ -2280,7 +2476,7 @@ impl Sandboxes<()> for ApiImpl {
         _method: &Method,
         _host: &Host,
         _cookies: &CookieJar,
-        _claims: &Self::Claims,
+        claims: &Self::Claims,
         path_params: &models::SandboxesSandboxIdRefreshesPostPathParams,
         body: &Option<models::SandboxRefreshRequest>,
     ) -> Result<SandboxesSandboxIdRefreshesPostResponse, ()> {
@@ -2294,6 +2490,16 @@ impl Sandboxes<()> for ApiImpl {
             .as_ref()
             .and_then(|b| b.duration)
             .map(|d| Duration::from_secs(d as u64));
+        let timeout = match self.cap_timeout(claims.team.id, timeout).await {
+            Ok(timeout) => timeout,
+            Err(error) => {
+                return Ok(
+                    SandboxesSandboxIdRefreshesPostResponse::Status500_ServerError(
+                        error.into_server_error_model(),
+                    ),
+                );
+            }
+        };
 
         match self
             .orchestrator
@@ -2319,7 +2525,7 @@ impl Sandboxes<()> for ApiImpl {
         _method: &Method,
         _host: &Host,
         _cookies: &CookieJar,
-        _claims: &Self::Claims,
+        claims: &Self::Claims,
         path_params: &models::SandboxesSandboxIdResumePostPathParams,
         body: &models::ResumedSandbox,
     ) -> Result<SandboxesSandboxIdResumePostResponse, ()> {
@@ -2329,7 +2535,15 @@ impl Sandboxes<()> for ApiImpl {
                 sandbox_not_found(path_id),
             ));
         };
-        let timeout = duration_from_secs(body.timeout).unwrap_or(default_sandbox_timeout());
+        let requested = duration_from_secs(body.timeout).unwrap_or(default_sandbox_timeout());
+        let timeout = match self.cap_timeout(claims.team.id, Some(requested)).await {
+            Ok(capped) => capped.unwrap_or(requested),
+            Err(error) => {
+                return Ok(SandboxesSandboxIdResumePostResponse::Status500_ServerError(
+                    error.into_server_error_model(),
+                ));
+            }
+        };
 
         match self
             .orchestrator
@@ -2380,7 +2594,7 @@ impl Sandboxes<()> for ApiImpl {
         _method: &Method,
         _host: &Host,
         _cookies: &CookieJar,
-        _claims: &Self::Claims,
+        claims: &Self::Claims,
         path_params: &models::SandboxesSandboxIdTimeoutPostPathParams,
         body: &Option<models::SandboxTimeoutRequest>,
     ) -> Result<SandboxesSandboxIdTimeoutPostResponse, ()> {
@@ -2391,6 +2605,16 @@ impl Sandboxes<()> for ApiImpl {
             ));
         };
         let timeout = body.as_ref().map(|b| Duration::from_secs(b.timeout as u64));
+        let timeout = match self.cap_timeout(claims.team.id, timeout).await {
+            Ok(timeout) => timeout,
+            Err(error) => {
+                return Ok(
+                    SandboxesSandboxIdTimeoutPostResponse::Status500_ServerError(
+                        error.into_server_error_model(),
+                    ),
+                );
+            }
+        };
 
         match self
             .orchestrator
@@ -2460,7 +2684,7 @@ impl Sandboxes<()> for ApiImpl {
         _method: &Method,
         _host: &Host,
         _cookies: &CookieJar,
-        _claims: &Self::Claims,
+        claims: &Self::Claims,
         query_params: &models::V2SandboxesGetQueryParams,
     ) -> Result<V2SandboxesGetResponse, ()> {
         let states = if query_params.state.len() == 1 {
@@ -2481,6 +2705,7 @@ impl Sandboxes<()> for ApiImpl {
             user_metadata: parse_metadata_filter(&query_params.metadata),
             started_after: query_params.started_after.map(SystemTime::from),
             template: query_params.template.clone(),
+            team_id: Some(claims.team.id),
         };
 
         let cursor = match query_params.next_token.as_deref() {
@@ -3067,10 +3292,64 @@ mod tests {
     }
 
     #[test]
+    fn network_dns_servers_round_trip_and_omission_on_update() {
+        for servers in [vec![], vec!["1.1.1.1"], vec!["8.8.8.8"; 10]] {
+            let network = serde_json::json!({"dnsServers": servers});
+            let create = serde_json::from_value(network.clone()).unwrap();
+            let update = serde_json::from_value(network).unwrap();
+            let policy = network_policy_from_create(None, Some(&create)).unwrap();
+            assert_eq!(network_policy_from_update(&update).unwrap(), policy);
+            assert!(policy.runtime_policy().is_none());
+            let saved = serde_json::to_value(&policy).unwrap();
+            let detail = models::SandboxDetail::from(SandboxMetadata {
+                network_policy: serde_json::from_value(saved).unwrap(),
+                ..Default::default()
+            });
+            assert_eq!(
+                serde_json::to_value(detail).unwrap()["network"]["dnsServers"],
+                serde_json::json!(servers)
+            );
+        }
+
+        let update = serde_json::from_value(serde_json::json!({
+            "allowOut": ["example.com"], "denyOut": ["0.0.0.0/0"]
+        }))
+        .unwrap();
+        let policy = network_policy_from_update(&update).unwrap();
+        assert_eq!(policy.egress.dns_servers, None);
+        let network = serde_json::to_value(models::SandboxNetworkConfig::from(&policy)).unwrap();
+        assert!(network.get("dnsServers").is_none());
+        assert_eq!(network["allowOut"], serde_json::json!(["example.com"]));
+    }
+
+    #[test]
+    fn network_rejects_invalid_dns_servers_on_create_and_update() {
+        for servers in [
+            vec!["0.0.0.0"],
+            vec!["::1"],
+            vec!["1.1.1.1/32"],
+            vec!["example.com"],
+            vec![""],
+            vec!["1.1.1.1"; 11],
+        ] {
+            let network = serde_json::json!({"dnsServers": servers});
+            let create = serde_json::from_value(network.clone()).unwrap();
+            let update = serde_json::from_value(network).unwrap();
+            for error in [
+                network_policy_from_create(None, Some(&create)).unwrap_err(),
+                network_policy_from_update(&update).unwrap_err(),
+            ] {
+                assert!(error.to_string().contains("dnsServers"));
+            }
+        }
+    }
+
+    #[test]
     fn network_update_replaces_base_policy_and_egress() {
         let body = models::SandboxNetworkUpdateConfig {
             allow_out: Some(vec!["8.8.8.8".to_string()]),
             deny_out: Some(vec!["203.0.113.0/24".to_string()]),
+            dns_servers: None,
             allow_internet_access: Some(false),
         };
 
@@ -3152,6 +3431,7 @@ mod tests {
         let body = models::SandboxNetworkUpdateConfig {
             allow_out: Some(vec!["example.com".to_string()]),
             deny_out: Some(vec!["0.0.0.0/0".to_string()]),
+            dns_servers: None,
             allow_internet_access: None,
         };
         let policy = network_policy_from_update(&body).unwrap();
@@ -3167,6 +3447,7 @@ mod tests {
         let body = models::SandboxNetworkUpdateConfig {
             allow_out: Some(vec!["2001:db8::/32".to_string()]),
             deny_out: None,
+            dns_servers: None,
             allow_internet_access: None,
         };
 
@@ -3179,6 +3460,7 @@ mod tests {
         let body = models::SandboxNetworkUpdateConfig {
             allow_out: Some(vec!["example.com".to_string()]),
             deny_out: None,
+            dns_servers: None,
             allow_internet_access: None,
         };
         let error = network_policy_from_update(&body).unwrap_err();

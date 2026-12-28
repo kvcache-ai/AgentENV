@@ -68,27 +68,15 @@ type nodeListItem struct {
 }
 
 func isNodeListRequest(r *http.Request) bool {
-	if r.Method != http.MethodGet {
-		return false
-	}
-	trimmed := strings.TrimRight(strings.TrimSpace(r.URL.Path), "/")
-	return trimmed == "/nodes"
+	return r.Method == http.MethodGet && r.URL.Path == "/nodes"
 }
 
 func nodeIDFromPath(path string) (string, bool) {
-	trimmed := strings.TrimSpace(path)
-	if trimmed == "" {
+	id, ok := strings.CutPrefix(path, "/nodes/")
+	if !ok || strings.TrimSpace(id) == "" || strings.Contains(id, "/") {
 		return "", false
 	}
-	trimmed = strings.Trim(trimmed, "/")
-	parts := strings.Split(trimmed, "/")
-	if len(parts) != 2 || parts[0] != "nodes" {
-		return "", false
-	}
-	if strings.TrimSpace(parts[1]) == "" {
-		return "", false
-	}
-	return parts[1], true
+	return id, true
 }
 
 func isNodeDetailRequest(r *http.Request) (string, bool) {

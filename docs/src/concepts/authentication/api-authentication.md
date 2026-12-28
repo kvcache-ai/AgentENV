@@ -63,15 +63,31 @@ E2B-compatible SDKs read the same AgentENV API key from `E2B_API_KEY`:
 export E2B_API_KEY="<paste-api-key-here>"
 ```
 
+## Team API Keys
+
+The key above is the deployment's admin key. It acts as the built-in `admin`
+team, also through `X-Admin-Token`. Team API keys authenticate as their own
+team. The deployment admin key and keys of an admin team can call the
+operator routes `/nodes`, `/nodes/*`, `/admin/*`, and `/unstable/admin/*`.
+They can act as another team when the request names it in `X-Team-ID`.
+Other team keys cannot call the operator routes, and `X-Team-ID` is
+ignored for them.
+
+Any team key can [create another key for its own team](../teams.md#create-a-key-for-your-team)
+with `POST /api-keys`. This endpoint ignores `X-Team-ID` for all teams and
+rejects the deployment admin key.
+
 ## Unauthenticated Endpoints
 
-`GET /health` and node `GET /metrics` are outside API-key authentication. The
+`GET /health` and node `GET /metrics` without a sandbox host or routing headers are outside API-key authentication. The
 gateway exposes Prometheus metrics on a separate metrics listener. Protect
 these endpoints with the network and authentication controls used by your
 monitoring deployment.
 
 ## Rotate the API Key
 
-Changing `AENV_API_KEY` invalidates existing API clients but does not change
-the credentials of existing sandboxes.
+Changing `AENV_API_KEY` invalidates existing admin-key clients but does not
+change team API keys or the credentials of existing sandboxes. The gateway,
+every runtime node, and any standalone metadata service must change it
+together.
 

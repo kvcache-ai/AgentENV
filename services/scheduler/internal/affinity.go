@@ -11,6 +11,13 @@ import (
 
 const maxAffinityRoundRobinGroups = 1024
 
+// WithAffinityStrict rejects scheduling when no eligible node matches the requested affinity labels.
+func WithAffinityStrict(strict bool) ServiceOption {
+	return func(s *Service) {
+		s.affinityStrict = strict
+	}
+}
+
 type labelAffinity struct {
 	keys             []string
 	roundRobinGroups *lru.Cache[string, *RoundRobinStrategy]

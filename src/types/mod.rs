@@ -4,8 +4,8 @@ mod resources;
 mod runtime_artifacts;
 
 pub use agentenv_domain::{
-    ImageConfigs, ImageName, ImageTag, SandboxResources, SnapshotAlias, SnapshotId, VolumeMode,
-    DEFAULT_IMAGE_TAG,
+    ImageConfigs, ImageName, ImageTag, SandboxResources, Scope, SnapshotAlias, SnapshotId, TeamId,
+    TeamRef, VolumeMode, DEFAULT_IMAGE_TAG, DEFAULT_TEAM_ID,
 };
 pub use extra_drive::{
     normalize_mount_path, normalize_mount_path_for_drive, validate_drive_id, validate_mount_path,

@@ -1,6 +1,7 @@
 # Standalone metadata RPC service for trusted cluster-internal networks.
-# The HTTP JSON RPC endpoint has no built-in authentication or TLS; keep the
-# Service cluster-internal (ClusterIP) and restrict network access accordingly.
+# Clients authenticate with the deployment's admin key (AENV_API_KEY); the
+# HTTP JSON RPC endpoint has no TLS, so keep the Service cluster-internal
+# (ClusterIP) and restrict network access accordingly.
 #
 # When using `snapshot.repository_backend = "posix_fs"` (the default), mount
 # the shared POSIX snapshot store into the `metadata` container at the same
@@ -61,6 +62,11 @@ spec:
             - "--config"
             - "/workspace/config/agentenv.toml"
           env:
+            - name: AENV_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: agentenv-auth
+                  key: AENV_API_KEY
             - name: AENV_DATABASE_URL
               valueFrom:
                 secretKeyRef:

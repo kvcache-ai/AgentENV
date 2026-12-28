@@ -43,6 +43,7 @@ Firecracker VM binary and boot configuration.
 | `binary_path` | string | derived from manifest/config version | Explicit path to a local `firecracker` binary. Setup skips the Firecracker download and requires this to be a readable, non-empty, executable regular file |
 | `boot_args` | string | `"console=ttyS0 reboot=k panic=1 pci=off init=/init …"` | Complete kernel command line. The shipped default also includes DAMON memory-reclaim and free-page-reporting parameters; see `config/default.toml` for the full value. |
 | `allowed_extra_boot_args_prefixes` | array of strings | `[]` | Allowed prefixes for `extraBootArgs` on cold-start sandboxes. If empty, no request-provided extra boot args are appended |
+| `free_page_reporting` | bool | `true` | Allow the balloon device to report free guest pages to Firecracker at cold boot. Set `false` on a dedicated benchmark worker to test the cost of reclaiming those pages. Budget for higher resident memory. The balloon device, OOM deflation and guest DAMON settings remain in place. Restores inherit the saved device state. Rebuild templates to change it. |
 | `socket_timeout_secs` | integer | `3` | Max seconds to wait for the Firecracker API socket |
 | `socket_poll_ms` | integer | `1` | Poll interval (ms) for checking socket availability |
 | `work_dir` | string | `"$AENV_HOME/firecracker-work"` | Parent directory for per-sandbox Firecracker work directories. These dirs contain runtime sockets, symlinks, local logs, and writable OverlayBD upper layer data such as `overlaybd/upper.data` and `overlaybd/upper.index` |
@@ -240,6 +241,18 @@ Environment variable override:
 
 - `AENV_SANDBOX_PROXY_DOMAINS`
 
+## `[network]`
+
+Guest-facing network settings.
+
+| Key | Type | Default | Description |
+|-----|------|---------|-------------|
+| `guest_dns_server` | `"auto"` or IPv4 address | `"auto"` | Resolver advertised to guests through the kernel `ip=` boot argument. `"auto"` selects the first node resolver that node egress policy permits, skipping candidates inside `always_denied_cidrs` or the internal pools; if none qualifies, AgentENV logs the skipped candidates and falls back to `8.8.8.8`. An explicit address is always advertised, and the server refuses to start when it falls inside a denied destination. |
+
+Environment variable override:
+
+- `AENV_NETWORK_GUEST_DNS_SERVER`
+
 ## `[network.egress]`
 
 Node-level sandbox egress guardrails. These rules are installed before
@@ -435,7 +448,7 @@ Custom extension service configuration. When `url` is unset, the integration is 
 ## `[database]`
 
 Unified SQL metadata catalog settings (`snapshots`, `volumes`, `images`,
-`image_tags`, `build_jobs`, `layers`, `layer_heads`, `gc_pins`). Use a shared
+`build_jobs`, `layers`, `layer_heads`, `gc_pins`). Use a shared
 PostgreSQL database or standalone `server metadata serve` service for nodes
 sharing a repository.
 
@@ -787,10 +800,11 @@ and are then re-fetched on demand.
 ## `[template_build]`
 
 Managed Dockerfile builder resources. The first Dockerfile
-build on a node prepares a reusable builder template (`aenv-builder-<hash>`). Each build mounts
-a separate clone of the repository's shared cache volume (`aenv-buildkit-cache`); concurrent builds do not
-queue for cache ownership. The last successfully published cache updates the shared
-cache volume, with best-effort reuse of concurrent branches.
+build on a node prepares a reusable builder template (`aenv-builder-<hash>`), which every team's
+builds share. Each build mounts a separate clone of its team's cache volume (`aenv-buildkit-cache`);
+teams never share a build cache, and concurrent builds do not queue for cache ownership. The last
+successfully published cache updates the team's cache volume, with best-effort reuse of concurrent
+branches.
 Builder resources do not change the resulting template's CPU or memory.
 
 | Key | Type | Default | Description |

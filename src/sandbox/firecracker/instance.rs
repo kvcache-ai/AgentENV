@@ -497,19 +497,14 @@ impl FirecrackerInstance {
             .context("Failed to set MMDS data")
     }
 
-    /// Configures the virtio-balloon device with free page reporting enabled.
-    ///
-    /// Pre-boot only. Sets `amount_mib = 0` (no target inflation) and
-    /// `deflate_on_oom = true` as a safety net. The primary purpose is to
-    /// enable free page reporting so the guest kernel can return unused pages
-    /// to the host via `MADV_DONTNEED`, reducing host memory pressure.
-    pub async fn set_balloon(&self) -> Result<()> {
+    /// Configure the balloon before boot. Keep OOM deflation in both modes.
+    pub async fn set_balloon(&self, free_page_reporting: bool) -> Result<()> {
         let balloon = Balloon {
             amount_mib: 0,
             deflate_on_oom: true,
             stats_polling_interval_s: None,
             free_page_hinting: None,
-            free_page_reporting: Some(true),
+            free_page_reporting: Some(free_page_reporting),
         };
         self.client
             .request_no_content(Method::PUT, "/balloon", Some(&balloon))

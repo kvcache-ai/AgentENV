@@ -135,12 +135,16 @@ components:
       type: object
       required:
         - sandboxId
+        - teamId
         - sandboxInstanceId
         - networkNamespacePath
         - hostInteractionIp
       properties:
         sandboxId:
           type: string
+        teamId:
+          type: string
+          description: ID of the team that owns the sandbox.
         sandboxInstanceId:
           type: string
           description: >-
@@ -171,12 +175,16 @@ components:
       type: object
       required:
         - sandboxId
+        - teamId
         - sandboxInstanceId
         - networkNamespacePath
         - hostInteractionIp
       properties:
         sandboxId:
           type: string
+        teamId:
+          type: string
+          description: ID of the team that owns the sandbox.
         sandboxInstanceId:
           type: string
           description: >-
@@ -199,10 +207,14 @@ components:
       type: object
       required:
         - sandboxId
+        - teamId
         - patch
       properties:
         sandboxId:
           type: string
+        teamId:
+          type: string
+          description: ID of the team that owns the sandbox.
         patch:
           description: >-
             Opaque JSON patch document passed through verbatim from the
@@ -221,10 +233,14 @@ components:
       type: object
       required:
         - sandboxId
+        - teamId
         - sandboxInstanceId
       properties:
         sandboxId:
           type: string
+        teamId:
+          type: string
+          description: ID of the team that owns the sandbox.
         sandboxInstanceId:
           type: string
           description: >-

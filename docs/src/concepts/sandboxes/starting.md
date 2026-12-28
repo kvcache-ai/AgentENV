@@ -145,7 +145,7 @@ image description (`sha256:...`), rather than its original OCI manifest digest.
 The description binds the ordered layer digests, platform, and OCI runtime
 configuration, including entrypoint, command, environment, and healthcheck.
 Image descriptions and tags are stored in the shared SQL metadata database
-(`images` and `image_tags`), while layer data uses the same content-addressed
+(`images`), while layer data uses the same content-addressed
 managed-layer storage as snapshots. Node-local paths are materialized on
 resolution and are not part of the image identity.
 
@@ -179,7 +179,7 @@ namespace by its full name, such as `docker.io/aenv/app:v1`.
 
 Tags belong to their image name, like template tags. A build points the tag in
 `--name NAME:TAG` and every `--tag TAG` at its image, or `latest` if neither is
-given. Tags are stored in the shared SQL `image_tags` table.
+given. Tags are stored with their images in the shared SQL `images` table.
 
 A tag resolves to its digest when a sandbox, volume, or template build uses it.
 Sandboxes, snapshots, and node caches record only the digest, so moving a tag
