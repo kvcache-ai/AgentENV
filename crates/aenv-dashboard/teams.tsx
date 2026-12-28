@@ -30,18 +30,22 @@ export function resetTeams() {
   for (const field of [search, slug, name, email, keyName, cpu, ram, hours]) field.set("")
 }
 
-async function inspect(id: string) {
-  const data = await rpc<Row>({ Admin: { Team: id } })
-  return data.rows[0]
-}
-
-function populate(data: Row) {
+async function inspect(id: string, ticket: number, saved?: object) {
+  const {
+    rows: [data],
+  } = await rpc<Row>({ Admin: { Team: id } })
+  if (ticket !== version) return
   selected.set(data)
-  name.set(data.team.name)
-  email.set(data.team.email)
-  cpu.set(String(data.limits.maxVcpu))
-  ram.set(String(data.limits.maxRamMb))
-  hours.set(String(data.limits.maxLengthHours))
+  // Saving one section should preserve unsaved edits in the other.
+  if (!saved || "UpdateTeam" in saved) {
+    name.set(data.team.name)
+    email.set(data.team.email)
+  }
+  if (!saved || "Limits" in saved) {
+    cpu.set(String(data.limits.maxVcpu))
+    ram.set(String(data.limits.maxRamMb))
+    hours.set(String(data.limits.maxLengthHours))
+  }
 }
 
 async function run(task: (ticket: number) => Promise<void>) {
@@ -60,10 +64,7 @@ async function run(task: (ticket: number) => Promise<void>) {
 }
 
 function manage(id: string) {
-  void run(async (ticket) => {
-    const data = await inspect(id)
-    if (ticket === version) populate(data)
-  })
+  void run((ticket) => inspect(id, ticket))
 }
 
 function save(action: object, message: string) {
@@ -79,21 +80,7 @@ function save(action: object, message: string) {
     void loadResources()
     const id = result.created_id || selected()?.team.id
     creating.set(false)
-    const data = await inspect(id)
-    if (ticket !== version) return
-    if (result.created_id) populate(data)
-    else {
-      selected.set(data)
-      if ("UpdateTeam" in action) {
-        name.set(data.team.name)
-        email.set(data.team.email)
-      }
-      if ("Limits" in action) {
-        cpu.set(String(data.limits.maxVcpu))
-        ram.set(String(data.limits.maxRamMb))
-        hours.set(String(data.limits.maxLengthHours))
-      }
-    }
+    await inspect(id, ticket, result.created_id ? undefined : action)
   })
 }
 

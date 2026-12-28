@@ -107,38 +107,7 @@ impl SpanEvents {
 /// Repeated calls are no-ops. If another global subscriber has already been installed,
 /// the initialization error is ignored.
 pub fn init() {
-    INIT_LOGGING.call_once(|| {
-        let filter =
-            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(DEFAULT_FILTER));
-
-        let format = LogFormat::from_env();
-        let span_events = SpanEvents::from_env().to_fmt_span();
-        let base = fmt::layer().with_span_events(span_events);
-
-        let fmt_layer = match format {
-            LogFormat::Compact => base.compact().boxed(),
-            LogFormat::Pretty => base.pretty().boxed(),
-            LogFormat::Json => base.json().boxed(),
-        };
-
-        let build_filter = filter_fn(|metadata| {
-            metadata.target().starts_with("agentenv::")
-                && *metadata.level() <= tracing::Level::DEBUG
-        });
-        let _ = {
-            let registry = tracing_subscriber::registry()
-                .with(fmt_layer.with_filter(filter))
-                .with(BuildLogLayer.with_filter(build_filter));
-            #[cfg(feature = "dashboard")]
-            let registry = registry.with(
-                aenv_dashboard_server::LogLayer.with_filter(
-                    EnvFilter::try_from_default_env()
-                        .unwrap_or_else(|_| EnvFilter::new(DEFAULT_FILTER)),
-                ),
-            );
-            registry.try_init()
-        };
-    });
+    init_with_writer(std::io::stdout);
 }
 
 /// Initialize process-wide logging once for tests.
@@ -146,14 +115,18 @@ pub fn init() {
 /// Same behavior as [`init`], but writes through the test writer so output is
 /// captured by Rust test harness and only shown on failures (unless nocapture).
 pub fn init_for_tests() {
+    init_with_writer(fmt::TestWriter::new());
+}
+
+fn init_with_writer(writer: impl for<'a> fmt::MakeWriter<'a> + Send + Sync + 'static) {
     INIT_LOGGING.call_once(|| {
         let filter =
-            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(DEFAULT_FILTER));
+            || EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(DEFAULT_FILTER));
 
         let format = LogFormat::from_env();
         let span_events = SpanEvents::from_env().to_fmt_span();
         let base = fmt::layer()
-            .with_test_writer()
+            .with_writer(writer)
             .with_span_events(span_events);
 
         let fmt_layer = match format {
@@ -166,19 +139,12 @@ pub fn init_for_tests() {
             metadata.target().starts_with("agentenv::")
                 && *metadata.level() <= tracing::Level::DEBUG
         });
-        let _ = {
-            let registry = tracing_subscriber::registry()
-                .with(fmt_layer.with_filter(filter))
-                .with(BuildLogLayer.with_filter(build_filter));
-            #[cfg(feature = "dashboard")]
-            let registry = registry.with(
-                aenv_dashboard_server::LogLayer.with_filter(
-                    EnvFilter::try_from_default_env()
-                        .unwrap_or_else(|_| EnvFilter::new(DEFAULT_FILTER)),
-                ),
-            );
-            registry.try_init()
-        };
+        let registry = tracing_subscriber::registry()
+            .with(fmt_layer.with_filter(filter()))
+            .with(BuildLogLayer.with_filter(build_filter));
+        #[cfg(feature = "dashboard")]
+        let registry = registry.with(aenv_dashboard_server::LogLayer.with_filter(filter()));
+        let _ = registry.try_init();
     });
 }
 

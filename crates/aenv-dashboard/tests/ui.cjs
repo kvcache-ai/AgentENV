@@ -1,43 +1,11 @@
-const { site, launch } = require("./fixture.js")
+const { setup } = require("./fixture.js")
 const assert = require("node:assert/strict")
 const test = require("node:test")
-
-const setup = async (t, options) => {
-  const s = await site(options)
-  t.after(() => s.server.close())
-  const b = await launch()
-  t.after(() => b.close())
-  const p = await b.newPage({ viewport: { width: 1280, height: 900 } })
-  p.setDefaultTimeout(4500)
-  await p.addInitScript(() => localStorage.setItem("aenv.dashboard.api-key", "fixture"))
-  const errors = []
-  p.on("pageerror", (e) => errors.push(String(e)))
-  const click = (name, options) =>
-    p
-      .locator('[role=button][aria-label="' + name + '"],[role=checkbox][aria-label="' + name + '"]')
-      .filter({ visible: true })
-      .last()
-      .click(options)
-  const wait = (text) => p.getByText(text, { exact: true }).first().waitFor()
-  const waitCall = async (predicate, after = 0) => {
-    for (let i = 0; i < 100; i++) {
-      if (s.calls.slice(after).some(predicate)) return
-      await p.waitForTimeout(50)
-    }
-    throw Error("Missing RPC " + predicate)
-  }
-  const openWorkspace = async (id) => {
-    await click("Actions " + id)
-    await p.getByRole("menuitem", { name: "Open workspace", exact: true }).click()
-    await wait("Session events")
-  }
-  return { s, p, click, wait, waitCall, openWorkspace, errors }
-}
 
 test("Clear selection resets the shift-select anchor and retried deletions warn", async (t) => {
   const { s, p, click, wait, waitCall, errors } = await setup(t)
   await p.goto(s.base)
-  await wait("50 shown")
+  await wait("100 shown")
   await click("Select sb-000")
   await click("Clear selection")
   await click("Select sb-003", { modifiers: ["Shift"] })
@@ -61,14 +29,14 @@ test("Clear selection resets the shift-select anchor and retried deletions warn"
 test("Keyboard activation on focused controls does not trigger row shortcuts", async (t) => {
   const { s, p, wait, waitCall, errors } = await setup(t)
   await p.goto(s.base)
-  await wait("50 shown")
+  await wait("100 shown")
   await p.keyboard.press("ArrowDown")
   const refresh = p.getByRole("button", { name: "Refresh", exact: true }).first()
   await refresh.focus()
   const before = s.calls.length
   await p.keyboard.press("Enter")
   await waitCall((q) => q.Sandboxes, before)
-  await wait("50 shown")
+  await wait("100 shown")
   assert.equal(await p.getByText("Session events", { exact: true }).count(), 0)
   assert.deepEqual(errors, [])
 })
@@ -76,7 +44,7 @@ test("Keyboard activation on focused controls does not trigger row shortcuts", a
 test("Partial refreshes keep selection; complete refreshes prune it", async (t) => {
   const { s, p, click, wait, waitCall, errors } = await setup(t)
   await p.goto(s.base)
-  await wait("50 shown")
+  await wait("100 shown")
   await p.locator("input").first().fill("sb-003")
   await wait("1 shown")
   await click("Select sb-003")
@@ -101,7 +69,7 @@ test("Partial refreshes keep selection; complete refreshes prune it", async (t) 
 test("Resuming reloads live tabs and paused sandboxes disable shell and files", async (t) => {
   const { s, p, click, wait, waitCall, openWorkspace, errors } = await setup(t)
   await p.goto(s.base)
-  await wait("50 shown")
+  await wait("100 shown")
   await openWorkspace("sb-000")
   await click("Processes")
   await wait("python3")
@@ -149,7 +117,7 @@ test("Charts keep every point and break on gaps; numeric columns sort decimals",
   ]
   const { s, p, click, wait, openWorkspace, errors } = await setup(t, { history, volumes })
   await p.goto(s.base)
-  await wait("50 shown")
+  await wait("100 shown")
   await openWorkspace("sb-000")
   const charts = await p.locator("img").evaluateAll((images) =>
     images
@@ -227,7 +195,7 @@ test("Terminal connects under the deployment prefix, reconnects after a drop and
     })
   })
   await p.goto(s.base)
-  await wait("50 shown")
+  await wait("100 shown")
   await openWorkspace("sb-000")
   await click("Shell")
   await p.locator("#shells").getByText("Connected").waitFor()
@@ -262,7 +230,7 @@ test("Cancelling a pending launch does not close a newly opened dialog", async (
     await route.continue()
   })
   await p.goto(s.base)
-  await wait("50 shown")
+  await wait("100 shown")
   await p.keyboard.press("n")
   await p.getByRole("dialog").getByText("New sandbox", { exact: true }).waitFor()
   await p.getByRole("dialog").getByRole("button", { name: "Launch", exact: true }).click()
@@ -290,7 +258,7 @@ test("Ordinary teams only load their workspace and launch the scoped base templa
     ],
   })
   await p.goto(s.base)
-  await wait("50 shown")
+  await wait("100 shown")
   for (const name of ["Overview", "Nodes", "AENV logs", "Teams"])
     assert.equal(await p.getByRole("button", { name, exact: true }).count(), 0)
   assert.ok(!s.calls.some((q) => q.List === "Nodes" || q.Admin))
@@ -302,7 +270,7 @@ test("Ordinary teams only load their workspace and launch the scoped base templa
 test("Team management changes quotas, shows keys once and confirms revocation", async (t) => {
   const { s, p, click, wait, waitCall, errors } = await setup(t)
   await p.goto(s.base)
-  await wait("50 shown")
+  await wait("100 shown")
   await click("Teams")
   await click("Create team")
   const fill = (label, value) =>
@@ -317,6 +285,7 @@ test("Team management changes quotas, shows keys once and confirms revocation", 
   await fill("Team name", "Testing")
   await click("Save details")
   await wait("Team details saved")
+  await fill("Team name", "Draft")
   await fill("vCPUs", "0")
   await click("Save quotas")
   await wait("Quotas saved")
@@ -324,6 +293,13 @@ test("Team management changes quotas, shows keys once and confirms revocation", 
   await click("Grant admin access")
   await click("Confirm")
   await wait("Remove admin access")
+  assert.equal(
+    await p
+      .locator("input")
+      .and(p.getByLabel("Team name", { exact: true }))
+      .inputValue(),
+    "Draft",
+  )
   await fill("Key name", "ci")
   await click("Create key")
   await wait("one-time-test-value")
@@ -357,13 +333,15 @@ test("Switching teams clears selection and scopes requests and new terminals", a
     }),
   )
   await p.goto(s.base)
-  await wait("50 shown")
+  await wait("100 shown")
+  await click("25 rows per page")
+  await wait("25 shown")
   await click("Select sb-000")
   await wait("1 selected")
   await click("Teams")
   await click("Switch to Research")
   await wait("Team · lab")
-  await wait("50 shown")
+  await wait("100 shown")
   assert.equal(await p.getByText("1 selected", { exact: true }).count(), 0)
   assert.equal(calls.at(-1), "2")
   await click("Shell")
@@ -381,9 +359,12 @@ test("Cursor navigation, page-scoped selection, refresh and exact lookup", async
   const { s, p, click, wait, errors } = await setup(t)
   const reads = () => s.calls.filter((q) => q.Sandboxes).map((q) => q.Sandboxes)
   await p.goto(s.base)
-  await wait("50 shown")
+  await wait("100 shown")
   assert.equal(reads().length, 1)
+  assert.equal(reads()[0].limit, 100)
   await wait("80 running · team on this node")
+  await click("50 rows per page")
+  await wait("50 shown")
   await click("Select all")
   await wait("50 selected")
   await click("Next")

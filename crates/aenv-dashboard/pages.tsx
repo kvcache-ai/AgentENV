@@ -1,7 +1,6 @@
 import { Teams, resetTeams } from "./teams"
 import { View, Text, Image, List, Scroll, signal, computed } from "nsh"
-import { Input } from "nsh/base"
-import { SandboxMenu, Launch, SandboxActions, Button, Icon, Label, box, c, row } from "./ui"
+import { Field, Search, SandboxMenu, Launch, SandboxActions, Button, Icon, Label, box, c, row } from "./ui"
 import type { Tone } from "./ui"
 import * as m from "./inventory"
 import {
@@ -26,7 +25,6 @@ type Controls = {
   show: (title: string, id?: string) => void
   copy: (id: string) => unknown
   customize: (id: string, snapshot: boolean, mount?: string) => void
-  toggle: () => void
 }
 const pct = (v?: number) => (v == null ? "—" : Math.round(v) + "%")
 const usage = (a?: number, b?: number) => bytes(a) + " / " + bytes(b)
@@ -187,15 +185,12 @@ function Logs() {
   return (
     <View class="flex-1 gap-3">
       <View class={row + "gap-2"}>
-        <View class="flex-1">
-          <Input
-            ref={(ref) => (search = ref)}
-            placeholder="Search messages and fields"
-            value={logQuery()}
-            onChange={(e) => logQuery.set(e.value)}
-            style={{ ...box(), height: 34, paddingHorizontal: 10, fontSize: 14, color: c("text") }}
-          />
-        </View>
+        <Search
+          state={logQuery}
+          placeholder="Search messages and fields"
+          focus={(ref) => (search = ref)}
+          fill
+        />
         {["All", "Debug", "Info", "Warn", "Error"].map((name) => (
           <Button small title={name} primary={name === level()} act={() => level.set(name)} />
         ))}
@@ -541,22 +536,10 @@ function ResourceDialog() {
             tone="text"
           />
         ) : (
-          [first, second].map((state, i) => (
-            <View class="gap-2">
-              <Label value={i === 0 ? "Name" : build() ? "OCI image" : "Size (MiB)"} />
-              <Input
-                value={state()}
-                onChange={(e) => state.set(e.value)}
-                style={{
-                  ...box(),
-                  height: 36,
-                  paddingHorizontal: 10,
-                  color: c("text"),
-                  backgroundColor: c("bg"),
-                }}
-              />
-            </View>
-          ))
+          <>
+            <Field title="Name" state={first} />
+            <Field title={build() ? "OCI image" : "Size (MiB)"} state={second} />
+          </>
         )}
         {!!problem() && <Note value={problem()} tone="red" />}
         <View class={row + "justify-end gap-2"}>
@@ -689,20 +672,7 @@ function Resources(p: { controls: Controls }) {
             )}
           </View>
           <View class={row + "gap-2"}>
-            <Input
-              ref={(ref) => (search = ref)}
-              value={needle()}
-              placeholder="Search by name or ID"
-              onChange={(e) => needle.set(e.value)}
-              style={{
-                ...box(),
-                width: 255,
-                height: 34,
-                paddingHorizontal: 10,
-                fontSize: 14,
-                color: c("text"),
-              }}
-            />
+            <Search state={needle} placeholder="Search by name or ID" focus={(ref) => (search = ref)} />
             <View class="flex-1" />
             <Label color="dim" value={rows().length + " shown"} />
           </View>
@@ -840,20 +810,6 @@ export function Content(p: Controls) {
     m.message()
   return (
     <View class="flex-1">
-      <View class={row + "h-[52px] border-b px-4 gap-3"} style={{ borderColor: c("line") }}>
-        <Button plain only title="Toggle sidebar" icon="side" act={p.toggle} />
-        <Label
-          value={
-            (["Overview", "Nodes", "AENV logs", "Teams"].includes(page()) ? "Cluster" : "Workspace") + "   ›"
-          }
-          color="dim"
-          size={14}
-        />
-        <Label value={page() === "Workspace" ? "Sandboxes" : page()} size={14} flex />
-        <Label value={m.session().slug + "  ·  " + m.endpoint()} color="dim" />
-        <Button title="Refresh" icon="refresh" act={m.refresh} />
-        <Button title="Sign out" act={m.logout} />
-      </View>
       <View class="flex-1 p-6 gap-4">
         {page() === "Workspace" ? (
           <Workspace controls={p} />

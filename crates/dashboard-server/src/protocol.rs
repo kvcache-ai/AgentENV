@@ -36,16 +36,32 @@ pub enum AdminAction {
     RevokeKey(String, String),
 }
 
+pub const MAX_PAGE_SIZE: u8 = 100;
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct SandboxPage {
+    pub limit: u8,
+    pub cursor: Option<String>,
+    pub state: Option<String>,
+    pub oldest: bool,
+}
+
+impl Default for SandboxPage {
+    fn default() -> Self {
+        Self {
+            limit: MAX_PAGE_SIZE,
+            cursor: None,
+            state: None,
+            oldest: false,
+        }
+    }
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub enum Request {
     Admin(AdminAction),
     List(Page),
-    Sandboxes {
-        limit: u8,
-        cursor: Option<String>,
-        state: Option<String>,
-        oldest: bool,
-    },
+    Sandboxes(SandboxPage),
     Sandbox(String),
     Metrics(Vec<String>),
     Start {

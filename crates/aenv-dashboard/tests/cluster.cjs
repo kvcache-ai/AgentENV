@@ -1,10 +1,16 @@
 const test = require("node:test")
 const assert = require("node:assert/strict")
-const { site, launch } = require("./fixture.js")
+const { setup } = require("./fixture.js")
 const GiB = 2 ** 30
 
 test("Cluster overview weights capacity, deduplicates disks and reports alerts", async (t) => {
-  const s = await site({
+  const {
+    s,
+    p,
+    wait: text,
+    waitCall,
+    errors,
+  } = await setup(t, {
     nodes: [
       {
         id: "node-a",
@@ -80,22 +86,6 @@ test("Cluster overview weights capacity, deduplicates disks and reports alerts",
       },
     ],
   })
-  t.after(() => s.server.close())
-  const b = await launch()
-  t.after(() => b.close())
-  const p = await b.newPage({ viewport: { width: 1280, height: 900 } })
-  const errors = []
-  p.on("pageerror", (e) => errors.push(String(e)))
-  p.setDefaultTimeout(4000)
-  const waitCall = async (predicate, after = 0) => {
-    for (let i = 0; i < 80; i++) {
-      if (s.calls.slice(after).some(predicate)) return
-      await p.waitForTimeout(50)
-    }
-    throw Error("Missing RPC " + predicate)
-  }
-  const text = (value) => p.getByText(value, { exact: true }).first().waitFor()
-  await p.addInitScript(() => localStorage.setItem("aenv.dashboard.api-key", "fixture"))
   await p.goto(s.base)
   await p.getByRole("button", { name: "Overview", exact: true }).click()
   await text("Cluster overview")
@@ -148,23 +138,9 @@ test("Cluster overview weights capacity, deduplicates disks and reports alerts",
 })
 
 test("Partial cluster listings warn and keep the open workspace", async (t) => {
-  const s = await site()
-  t.after(() => s.server.close())
-  const b = await launch()
-  t.after(() => b.close())
-  const p = await b.newPage({ viewport: { width: 1280, height: 800 } })
-  p.setDefaultTimeout(4000)
-  const waitCall = async (predicate, after = 0) => {
-    for (let i = 0; i < 80; i++) {
-      if (s.calls.slice(after).some(predicate)) return
-      await p.waitForTimeout(50)
-    }
-    throw Error("Missing RPC " + predicate)
-  }
-  const text = (value) => p.getByText(value, { exact: true }).first().waitFor()
-  await p.addInitScript(() => localStorage.setItem("aenv.dashboard.api-key", "fixture"))
+  const { s, p, wait: text, waitCall } = await setup(t, { height: 800 })
   await p.goto(s.base)
-  await text("50 shown")
+  await text("100 shown")
   await p.locator("input").first().fill("sb-003")
   await text("1 shown")
   await p.mouse.click(600, 355)

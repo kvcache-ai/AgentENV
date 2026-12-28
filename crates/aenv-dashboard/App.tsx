@@ -1,5 +1,4 @@
 import { mount, View, List, Scroll, windowSize, signal, computed } from "nsh"
-import { Input } from "nsh/base"
 import * as model from "./inventory"
 import type { Guest, Action, Job, Source } from "./inventory"
 import {
@@ -14,6 +13,7 @@ import {
   Launch,
   SandboxActions,
   Field,
+  Search,
   Feedback,
   Hint,
 } from "./ui"
@@ -618,19 +618,12 @@ const actions: Action[] = ["Pause", "Resume", "Snapshot", "Delete"]
 function Toolbar() {
   return (
     <View class={row + "gap-2"}>
-      <View class={row + "gap-2 px-2 h-[34px]"} style={{ ...box(), width: 250 }}>
-        <Icon name="search" />
-        <Input
-          ref={(ref) => (search = ref)}
-          placeholder="Filter this page or enter ID"
-          value={query()}
-          onChange={(e) => {
-            query.set(e.value)
-            model.prune()
-          }}
-          style={{ flex: 1, color: c("text"), fontSize: 14 }}
-        />
-      </View>
+      <Search
+        state={query}
+        placeholder="Filter this page or enter ID"
+        focus={(ref) => (search = ref)}
+        changed={model.prune}
+      />
       {!!query().trim() && (
         <Button
           title="Open ID"
@@ -665,138 +658,128 @@ function Toolbar() {
     </View>
   )
 }
-function Inventory() {
+function WorkspaceHeader() {
+  const cluster = () => ["Overview", "Nodes", "AENV logs", "Teams"].includes(page())
   return (
-    <View class="flex-1">
-      <View class={row + "h-[52px] border-b px-4 gap-3"} style={{ borderColor: c("line") }}>
-        <Button plain only title="Toggle sidebar" icon="side" act={() => collapsed.set(!collapsed())} />
-        <Label value="Workspace   ›" color="dim" size={14} />
-        <Label value="Sandboxes" size={14} />
-        <View class="flex-1" />
+    <View class={row + "h-[52px] border-b px-4 gap-3"} style={{ borderColor: c("line") }}>
+      <Button plain only title="Toggle sidebar" icon="side" act={() => collapsed.set(!collapsed())} />
+      <Label value={cluster() ? "Cluster   ›" : "Workspace   ›"} color="dim" size={14} />
+      <Label value={page() === "Workspace" ? "Sandboxes" : page()} size={14} flex />
+      {page() === "Sandboxes" && (
         <View
           class="w-[7px] h-[7px] rounded-full"
           style={{ backgroundColor: error() ? c("red") : c("green") }}
         />
-        <Label color="dim" value={model.session().slug + "  ·  " + endpoint()} />
-        <Button title="Sign out" act={model.logout} />
-      </View>
-      <View class="flex-1 p-6 gap-4">
-        <View class={row + "gap-2"}>
-          <Label value="Sandboxes" bold size={24} />
-          {model.totalRunning() != null && room() > 870 && (
-            <Label value={model.totalRunning() + " running · team on this node"} color="dim" />
-          )}
-          <View class="flex-1" />
-          <Button
-            icon="refresh"
-            title={refreshing() ? "Refreshing…" : "Refresh"}
-            act={() => model.refresh()}
-          />
-          {quick() && (
-            <Button
-              icon="add"
-              title="Customize…"
-              disabled={busy()}
-              hint="Choose a source, timeout, volume and shell"
-              act={() => show("New sandbox")}
-            />
-          )}
-          {quick() ? (
-            <Launch id={model.sourceId(quick())} name={model.sourceName(quick())} primary quick />
-          ) : (
-            <Button
-              title="New sandbox"
-              icon="add"
-              primary
-              disabled={busy()}
-              act={() => show("New sandbox")}
-            />
-          )}
-        </View>
-        {windowSize().width > 910 && windowSize().height - panelHeight() > 600 && <Summary />}
-        <Toolbar />
-        {selection().size > 0 && (
-          <View class={row + "gap-2"}>
-            <Label color="green" value={selection().size + " selected"} />
-            <Button title="Clear selection" only plain icon="close" act={() => model.selectNone()} />
-            <View class="flex-1" />
-            {actions.map(
-              (action) =>
-                model.jobs(action).length > 0 && (
-                  <Button
-                    title={action + " (" + model.jobs(action).length + ")"}
-                    tone={action === "Delete" ? "red" : "text"}
-                    disabled={busy()}
-                    act={() => review(model.jobs(action), action)}
-                  />
-                ),
-            )}
-          </View>
+      )}
+      <Label color="dim" value={model.session().slug + "  ·  " + endpoint()} />
+      {page() !== "Sandboxes" && <Button title="Refresh" icon="refresh" act={() => model.refresh()} />}
+      <Button title="Sign out" act={model.logout} />
+    </View>
+  )
+}
+function Inventory() {
+  return (
+    <View class="flex-1 p-6 gap-4">
+      <View class={row + "gap-2"}>
+        <Label value="Sandboxes" bold size={24} />
+        {model.totalRunning() != null && room() > 870 && (
+          <Label value={model.totalRunning() + " running · team on this node"} color="dim" />
         )}
-        <View class="flex-1 overflow-hidden" style={box()}>
-          <Header />
-          <List
-            ref={(ref) => (list = ref)}
-            each={visible()}
-            keyExtractor={(g) => g.sandboxID}
-            estimatedItemSize={60}
-            class="flex-1"
-            empty={
-              <View class="items-center p-6">
-                <Label
-                  value={refreshing() ? "Loading…" : guests().length ? "No matches" : "No sandboxes"}
-                  color="dim"
-                />
-              </View>
-            }
-          >
-            {(item) => <GuestRow guest={item()} />}
-          </List>
-        </View>
+        <View class="flex-1" />
+        <Button icon="refresh" title={refreshing() ? "Refreshing…" : "Refresh"} act={() => model.refresh()} />
+        {quick() && (
+          <Button
+            icon="add"
+            title="Customize…"
+            disabled={busy()}
+            hint="Choose a source, timeout, volume and shell"
+            act={() => show("New sandbox")}
+          />
+        )}
+        {quick() ? (
+          <Launch id={model.sourceId(quick())} name={model.sourceName(quick())} primary quick />
+        ) : (
+          <Button title="New sandbox" icon="add" primary disabled={busy()} act={() => show("New sandbox")} />
+        )}
+      </View>
+      {windowSize().width > 910 && windowSize().height - panelHeight() > 600 && <Summary />}
+      <Toolbar />
+      {selection().size > 0 && (
         <View class={row + "gap-2"}>
-          <Label value="Rows" color="dim" />
-          {[25, 50, 100].map((n) => (
-            <Button
-              title={String(n)}
-              label={n + " rows per page"}
-              small
-              primary={model.pageSize() === n}
-              disabled={busy()}
-              act={() => model.changePage(0, n)}
-            />
-          ))}
+          <Label color="green" value={selection().size + " selected"} />
+          <Button title="Clear selection" only plain icon="close" act={() => model.selectNone()} />
           <View class="flex-1" />
-          <Button
-            small
-            title="Previous"
-            disabled={busy() || model.pageTokens().length === 1}
-            act={() => model.changePage(-1)}
-          />
-          <Label value={"Page " + model.pageTokens().length} />
-          <Button
-            small
-            title="Next"
-            disabled={busy() || !model.nextToken()}
-            act={() => model.changePage(1)}
-          />
-        </View>
-        <View class={row + "gap-3"}>
-          {room() > 740 && (
-            <Label value="Summary and column sorting apply to this page" color="dim" size={12} />
+          {actions.map(
+            (action) =>
+              model.jobs(action).length > 0 && (
+                <Button
+                  title={action + " (" + model.jobs(action).length + ")"}
+                  tone={action === "Delete" ? "red" : "text"}
+                  disabled={busy()}
+                  act={() => review(model.jobs(action), action)}
+                />
+              ),
           )}
-          {!model.feedback() && <View class="flex-1" />}
-          <Label
-            size={12}
-            color={error() || retry().length ? "red" : notice() ? "amber" : "dim"}
-            value={
-              error() ||
-              notice() ||
-              message() ||
-              (busy() ? "Working…" : "Auto-refresh · list 30s · metrics 10s")
-            }
-          />
-          {retry().length > 0 && <Button title="Retry failed" small act={() => review(retry(), "Retry")} />}
         </View>
+      )}
+      <View class="flex-1 overflow-hidden" style={box()}>
+        <Header />
+        <List
+          ref={(ref) => (list = ref)}
+          each={visible()}
+          keyExtractor={(g) => g.sandboxID}
+          estimatedItemSize={60}
+          class="flex-1"
+          empty={
+            <View class="items-center p-6">
+              <Label
+                value={refreshing() ? "Loading…" : guests().length ? "No matches" : "No sandboxes"}
+                color="dim"
+              />
+            </View>
+          }
+        >
+          {(item) => <GuestRow guest={item()} />}
+        </List>
+      </View>
+      <View class={row + "gap-2"}>
+        <Label value="Rows" color="dim" />
+        {[25, 50, 100].map((n) => (
+          <Button
+            title={String(n)}
+            label={n + " rows per page"}
+            small
+            primary={model.pageSize() === n}
+            disabled={busy()}
+            act={() => model.changePage(0, n)}
+          />
+        ))}
+        <View class="flex-1" />
+        <Button
+          small
+          title="Previous"
+          disabled={busy() || model.pageTokens().length === 1}
+          act={() => model.changePage(-1)}
+        />
+        <Label value={"Page " + model.pageTokens().length} />
+        <Button small title="Next" disabled={busy() || !model.nextToken()} act={() => model.changePage(1)} />
+      </View>
+      <View class={row + "gap-3"}>
+        {room() > 740 && (
+          <Label value="Summary and column sorting apply to this page" color="dim" size={12} />
+        )}
+        {!model.feedback() && <View class="flex-1" />}
+        <Label
+          size={12}
+          color={error() || retry().length ? "red" : notice() ? "amber" : "dim"}
+          value={
+            error() ||
+            notice() ||
+            message() ||
+            (busy() ? "Working…" : "Auto-refresh · list 30s · metrics 10s")
+          }
+        />
+        {retry().length > 0 && <Button title="Retry failed" small act={() => review(retry(), "Retry")} />}
       </View>
     </View>
   )
@@ -906,16 +889,14 @@ function App() {
       {loggedIn() ? (
         <>
           <Sidebar />
-          {page() === "Sandboxes" ? (
-            <Inventory />
-          ) : (
-            <Content
-              show={show}
-              copy={copy}
-              customize={customize}
-              toggle={() => collapsed.set(!collapsed())}
-            />
-          )}
+          <View class="flex-1">
+            <WorkspaceHeader />
+            {page() === "Sandboxes" ? (
+              <Inventory />
+            ) : (
+              <Content show={show} copy={copy} customize={customize} />
+            )}
+          </View>
         </>
       ) : (
         <Login />

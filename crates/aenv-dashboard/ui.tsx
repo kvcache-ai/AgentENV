@@ -293,6 +293,33 @@ export function SandboxMenu(p: {
   )
 }
 
+export function Search(p: {
+  state: ReturnType<typeof signal<string>>
+  placeholder: string
+  focus: (ref: any) => void
+  changed?: () => void
+  fill?: boolean
+}) {
+  return (
+    <View
+      class={row + "gap-2 px-2 h-[34px]"}
+      style={{ ...box(), ...(p.fill ? { flex: 1 } : { width: 250 }) }}
+    >
+      <Icon name="search" />
+      <Input
+        ref={p.focus}
+        placeholder={p.placeholder}
+        value={p.state()}
+        onChange={(e) => {
+          p.state.set(e.value)
+          p.changed?.()
+        }}
+        style={{ flex: 1, color: c("text"), fontSize: 14 }}
+      />
+    </View>
+  )
+}
+
 export function Field(p: {
   title: string
   state: ReturnType<typeof signal<string>>

@@ -257,4 +257,36 @@ const site = async (options = {}) => {
 }
 const launch = () => require("playwright").chromium.launch({ executablePath: process.env.CHROMIUM_PATH })
 if (require.main === module) site().then((s) => console.log(s.base, "  API key = fixture"))
-module.exports = { site, launch }
+module.exports = { site, launch, setup }
+
+async function setup(t, { height = 900, login = true, ...options } = {}) {
+  const s = await site(options)
+  t.after(() => s.server.close())
+  const b = await launch()
+  t.after(() => b.close())
+  const p = await b.newPage({ viewport: { width: 1280, height } })
+  p.setDefaultTimeout(4500)
+  if (login) await p.addInitScript(() => localStorage.setItem("aenv.dashboard.api-key", "fixture"))
+  const errors = []
+  p.on("pageerror", (e) => errors.push(String(e)))
+  const click = (name, options) =>
+    p
+      .locator('[role=button][aria-label="' + name + '"],[role=checkbox][aria-label="' + name + '"]')
+      .filter({ visible: true })
+      .last()
+      .click(options)
+  const wait = (text) => p.getByText(text, { exact: true }).first().waitFor()
+  const waitCall = async (predicate, after = 0) => {
+    for (let i = 0; i < 100; i++) {
+      if (s.calls.slice(after).some(predicate)) return
+      await p.waitForTimeout(50)
+    }
+    throw Error("Missing RPC " + predicate)
+  }
+  const openWorkspace = async (id) => {
+    await click("Actions " + id)
+    await p.getByRole("menuitem", { name: "Open workspace", exact: true }).click()
+    await wait("Session events")
+  }
+  return { s, p, click, wait, waitCall, openWorkspace, errors }
+}

@@ -1,39 +1,19 @@
-const { site, launch } = require("./fixture.js")
+const { setup } = require("./fixture.js")
 const fs = require("node:fs"),
   assert = require("node:assert/strict")
 const out = __dirname + "/../target/screens"
 fs.mkdirSync(out, { recursive: true })
 require("node:test")("Dashboard workflows and PTY input", async (t) => {
-  const s = await site()
-  t.after(() => s.server.close())
-  const b = await launch()
-  t.after(() => b.close())
-  const p = await b.newPage({ viewport: { width: 1280, height: 800 } })
-  const errors = [],
-    terminals = [],
+  const { s, p, click, waitCall, errors } = await setup(t, { height: 800, login: false })
+  const terminals = [],
     keys = []
-  p.on("pageerror", (e) => errors.push(String(e)))
   p.on("console", (m) => {
     if (m.type() === "error" && !m.text().includes("401")) console.error(m.text().slice(0, 160))
   })
-  p.setDefaultTimeout(3500)
-  const click = (name, options) =>
-    p
-      .locator('[role=button][aria-label="' + name + '"],[role=checkbox][aria-label="' + name + '"]')
-      .filter({ visible: true })
-      .last()
-      .click(options)
   const wait = (t) => p.waitForFunction((t) => document.body.innerText.includes(t), t)
   const press = (k) => p.keyboard.press(k)
   const field = (i) => p.locator("input").nth(i)
   const capture = (name) => p.screenshot({ path: out + "/" + name + ".png" })
-  const waitCall = async (predicate) => {
-    for (let i = 0; i < 80; i++) {
-      if (s.calls.some(predicate)) return
-      await p.waitForTimeout(50)
-    }
-    throw Error("Missing RPC " + predicate)
-  }
   try {
     await p.routeWebSocket("**/dashboard/rpc", (ws) =>
       ws.onMessage((data) => {
@@ -56,7 +36,7 @@ require("node:test")("Dashboard workflows and PTY input", async (t) => {
     await wait("rejected")
     await field(0).fill("fixture")
     await press("Enter")
-    await wait("50 shown")
+    await wait("100 shown")
     await p.mouse.move(1, 1)
     assert.equal(await p.evaluate(() => localStorage.getItem("aenv.dashboard.api-key")), null)
     assert(!s.assets.has("xterm.mjs"))
@@ -81,7 +61,7 @@ require("node:test")("Dashboard workflows and PTY input", async (t) => {
     await p.keyboard.type("sb-003")
     await wait("1 shown")
     await press("Escape")
-    await wait("50 shown")
+    await wait("100 shown")
     await press("ArrowDown")
     await press("F2")
     await field(1).fill("Training")
@@ -93,7 +73,7 @@ require("node:test")("Dashboard workflows and PTY input", async (t) => {
       ],
       "Training",
     )
-    s.failures.add(JSON.stringify({ Sandboxes: { limit: 50, cursor: null, state: null, oldest: false } }))
+    s.failures.add(JSON.stringify({ Sandboxes: { limit: 100, cursor: null, state: null, oldest: false } }))
     await click("Refresh")
     await wait("Refresh failed")
     await wait("Training")
@@ -108,12 +88,12 @@ require("node:test")("Dashboard workflows and PTY input", async (t) => {
     await wait("20 shown")
     assert(!(await p.locator("body").innerText()).includes("4 selected"))
     await click("Filter All")
-    await wait("50 shown")
+    await wait("100 shown")
     await click("Select all")
-    await wait("50 selected")
+    await wait("100 selected")
     await click("Clear selection")
     await click("Sort Disk used")
-    await wait("sb-049")
+    await wait("sb-099")
     await click("Sort Disk used")
     await wait("sb-000")
     await click("Select sb-000")
@@ -144,7 +124,7 @@ require("node:test")("Dashboard workflows and PTY input", async (t) => {
     await click("Cancel")
     assert(!s.calls.some((q) => q.Delete))
     await click("Launch base")
-    await wait("50 shown")
+    await wait("100 shown")
     await wait("Started sb-100")
     assert.deepEqual(s.calls.find((q) => q.Start).Start, {
       template: "tpl-base",
@@ -161,7 +141,7 @@ require("node:test")("Dashboard workflows and PTY input", async (t) => {
     await field(3).fill("vol")
     await field(4).fill("/mnt")
     await launchDialog.getByRole("button", { name: "Launch", exact: true }).click()
-    await wait("50 shown")
+    await wait("100 shown")
     await wait("Started sb-101")
     assert.deepEqual(s.calls.filter((q) => q.Start).at(-1).Start, {
       template: "snap-1",

@@ -90,7 +90,7 @@ shell connection. The package includes their MIT licenses.
 
 [Preview the white theme](sandboxes-light.png)
 
-- **Sandboxes** opens the newest 50 sandboxes. Choose 25, 50 or 100 rows
+- **Sandboxes** opens the newest 100 sandboxes. Choose 25, 50 or 100 rows
   and use **Previous** and **Next**. State filters and newest/oldest ordering
   apply across pages. Changing these settings returns to the first page.
 - Type a name or ID to filter the current page. Choose **Open ID** to look up

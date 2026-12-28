@@ -1,17 +1,10 @@
 const test = require("node:test")
 const assert = require("node:assert/strict")
-const { site, launch } = require("./fixture.js")
+const { setup } = require("./fixture.js")
 test("Launch shows progress and routes to the created sandbox. Pause, resume and snapshot target the right guest", async (t) => {
-  const s = await site()
-  t.after(() => s.server.close())
-  const b = await launch()
-  t.after(() => b.close())
-  const p = await b.newPage()
-  p.setDefaultTimeout(4000)
+  const { s, p, wait } = await setup(t, { height: 720 })
   const button = (name) => p.getByRole("button", { name, exact: true }).filter({ visible: true }).first()
   const click = (name) => button(name).click()
-  const wait = (text) => p.getByText(text, { exact: true }).first().waitFor()
-  await p.addInitScript(() => localStorage.setItem("aenv.dashboard.api-key", "fixture"))
   let release
   const gate = new Promise((r) => (release = r))
   await p.route("**/dashboard/rpc", async (route) => {

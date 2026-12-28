@@ -80,8 +80,7 @@ export const order = signal({ column: -1, desc: false }),
   labels = signal<Record<string, string>>({})
 export const templates = signal<Source[]>([]),
   preferred = signal("")
-let anchor = "",
-  revision = 0
+let anchor = ""
 export function logout() {
   credential = ""
   try {
@@ -118,7 +117,6 @@ export async function switchTeam(id: string) {
     const next = await authenticate(credential, id)
     if (!next.admin || next.teamID !== id) throw Error("Team access denied")
     // Invalidate pending reads before resetting every team-specific view.
-    revision++
     nodeVersion++
     host.aenvCloseShells()
     monitor.reset()
@@ -221,7 +219,8 @@ export const quick = computed(
     ) ||
     templates()[0],
 )
-export const pageSize = signal(50),
+const defaultPageSize = 100
+export const pageSize = signal(defaultPageSize),
   oldest = signal(false),
   nextToken = signal(""),
   pageTokens = signal<string[]>([""]),
@@ -229,16 +228,15 @@ export const pageSize = signal(50),
 const workspace = signal<Guest | undefined>(undefined)
 export const findGuest = (id: string) =>
   workspace()?.sandboxID === id ? workspace() : guests().find((g) => g.sandboxID === id)
-let inventoryRequest: AbortController | undefined, metricsRequest: AbortController | undefined
+// List and metrics reads are mutually exclusive. A new page cancels either one.
+let activeRead: AbortController | undefined
 let templatesAt = 0
 function cancelReads() {
-  revision++
-  inventoryRequest?.abort()
-  metricsRequest?.abort()
+  activeRead?.abort()
+  activeRead = undefined
   refreshing.set(false)
 }
-function resetPaging(tokens = [""], size = 50, state = "All", asc = false) {
-  cancelReads()
+function resetPaging(tokens = [""], size = defaultPageSize, state = "All", asc = false) {
   pageTokens.set(tokens)
   nextToken.set("")
   pageSize.set(size)
@@ -293,8 +291,8 @@ export async function refresh(force = true) {
   }
   if (view === "Sandboxes") refreshTemplates(force)
   cancelReads()
-  const current = revision
-  inventoryRequest = new host.AbortController()
+  const read: AbortController = new host.AbortController()
+  activeRead = read
   refreshing.set(true)
   try {
     const data = await rpc(
@@ -308,9 +306,9 @@ export async function refresh(force = true) {
               oldest: oldest(),
             },
           },
-      inventoryRequest?.signal,
+      read.signal,
     )
-    if (current !== revision) return
+    if (read.signal.aborted) return
     endpoint.set(data.endpoint)
     try {
       labels.set(readLabels())
@@ -339,23 +337,26 @@ export async function refresh(force = true) {
     monitor.observe(data.rows)
     if (!data.unreachable) prune()
   } catch (e) {
-    if (current === revision) error.set("Refresh failed · " + String(e))
+    if (!read.signal.aborted) error.set("Refresh failed · " + String(e))
   } finally {
-    if (current === revision) refreshing.set(false)
+    if (activeRead === read) {
+      activeRead = undefined
+      refreshing.set(false)
+    }
   }
 }
 
 export async function refreshMetrics() {
-  if (page() !== "Sandboxes" || refreshing() || metricsRequest) return
+  if (page() !== "Sandboxes" || activeRead) return
   const ids = guests()
     .filter((g) => g.state === "running")
     .map((g) => g.sandboxID)
   if (!ids.length) return
-  const current = revision
-  metricsRequest = new host.AbortController()
+  const read: AbortController = new host.AbortController()
+  activeRead = read
   try {
-    const result = await rpc({ Metrics: ids }, metricsRequest?.signal)
-    if (current !== revision) return
+    const result = await rpc({ Metrics: ids }, read.signal)
+    if (read.signal.aborted) return
     if (result.notice) {
       message.set(result.notice)
       return
@@ -365,9 +366,9 @@ export async function refreshMetrics() {
     guests.set(guests().map((g) => ({ ...g, metrics: samples.get(g.sandboxID) })))
     monitor.observe(guests())
   } catch (e) {
-    if (current === revision) message.set("Metrics unavailable · " + String(e))
+    if (!read.signal.aborted) message.set("Metrics unavailable · " + String(e))
   } finally {
-    metricsRequest = undefined
+    if (activeRead === read) activeRead = undefined
   }
 }
 
@@ -567,6 +568,7 @@ export async function launch(template: string, timeout = 300, volume = "", path 
       result.created_id ? "Started " + result.created_id : result.notice || "Sandbox started",
       result.created_id,
     )
+    cancelReads()
     resetPaging([""], pageSize())
     query.set("")
     order.set({ column: -1, desc: false })

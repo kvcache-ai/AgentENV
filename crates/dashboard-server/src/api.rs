@@ -23,24 +23,23 @@ pub fn valid_id(id: &str) -> Result<&str> {
     Ok(id)
 }
 
-fn sandboxes(
-    client: &Client,
-    reply: &mut Reply,
-    limit: u8,
-    cursor: Option<&str>,
-    state: Option<&str>,
-    oldest: bool,
-) -> Result<()> {
-    anyhow::ensure!((1..=100).contains(&limit), "Invalid page size");
+fn sandboxes(client: &Client, reply: &mut Reply, page: SandboxPage) -> Result<()> {
+    let SandboxPage {
+        limit,
+        cursor,
+        state,
+        oldest,
+    } = page;
+    anyhow::ensure!((1..=MAX_PAGE_SIZE).contains(&limit), "Invalid page size");
     let mut req = client
         .get("/v2/sandboxes")
         .set("x-agentenv-allow-partial", "true")
         .query("limit", &limit.to_string())
         .query("order", if oldest { "asc" } else { "desc" });
-    if let Some(token) = cursor {
+    if let Some(token) = &cursor {
         req = req.query("nextToken", token);
     }
-    if let Some(state) = state {
+    if let Some(state) = state.as_deref() {
         anyhow::ensure!(matches!(state, "running" | "paused"), "Invalid state");
         req = req.query("state", state);
     }
@@ -64,7 +63,7 @@ fn sandboxes(
         .filter(|value| !value.is_empty())
         .map(str::to_owned);
     anyhow::ensure!(
-        cursor.is_none() || reply.next_token.as_deref() != cursor,
+        cursor.is_none() || reply.next_token != cursor,
         "Repeated sandbox pagination cursor"
     );
     reply.rows = res.into_json()?;
@@ -188,16 +187,14 @@ async fn browse(
     Ok(())
 }
 
+fn rows<T: serde::Serialize>(items: Vec<T>) -> serde_json::Result<Vec<Value>> {
+    items.into_iter().map(serde_json::to_value).collect()
+}
+
 fn manage(client: &Client, action: AdminAction, reply: &mut Reply) -> Result<()> {
     use crate::client::teams::TeamLimitsPatch;
     match action {
-        AdminAction::Teams => {
-            reply.rows = client
-                .list_teams()?
-                .into_iter()
-                .map(serde_json::to_value)
-                .collect::<Result<_, _>>()?
-        }
+        AdminAction::Teams => reply.rows = rows(client.list_teams()?)?,
         AdminAction::Team(id) => {
             let id = valid_id(&id)?;
             let team = client.get_team(id)?;
@@ -256,22 +253,13 @@ pub fn execute(client: &Client, request: Request) -> Result<Reply> {
     };
     match request {
         Admin(action) => manage(client, action, &mut reply)?,
-        Sandboxes {
-            limit,
-            cursor,
-            state,
-            oldest,
-        } => sandboxes(
-            client,
-            &mut reply,
-            limit,
-            cursor.as_deref(),
-            state.as_deref(),
-            oldest,
-        )?,
+        Sandboxes(page) => sandboxes(client, &mut reply, page)?,
         Sandbox(id) => sandbox(client, &mut reply, &id)?,
         Metrics(ids) => {
-            anyhow::ensure!(ids.len() <= 100, "Too many sandbox IDs");
+            anyhow::ensure!(
+                ids.len() <= usize::from(MAX_PAGE_SIZE),
+                "Too many sandbox IDs"
+            );
             for id in ids {
                 reply
                     .rows
@@ -280,29 +268,11 @@ pub fn execute(client: &Client, request: Request) -> Result<Reply> {
             attach_metrics(client, &mut reply)?;
         }
         List(page) => match page {
-            Page::Sandboxes => sandboxes(client, &mut reply, 50, None, None, false)?,
+            Page::Sandboxes => sandboxes(client, &mut reply, SandboxPage::default())?,
             Page::Nodes => reply.rows = handle_status(client.get("/nodes").call())?.into_json()?,
-            Page::Templates => {
-                reply.rows = client
-                    .list_templates()?
-                    .into_iter()
-                    .map(serde_json::to_value)
-                    .collect::<Result<_, _>>()?
-            }
-            Page::Snapshots => {
-                reply.rows = client
-                    .list_snapshots(None)?
-                    .into_iter()
-                    .map(serde_json::to_value)
-                    .collect::<Result<_, _>>()?
-            }
-            Page::Volumes => {
-                reply.rows = client
-                    .list_volumes()?
-                    .into_iter()
-                    .map(serde_json::to_value)
-                    .collect::<Result<_, _>>()?
-            }
+            Page::Templates => reply.rows = rows(client.list_templates()?)?,
+            Page::Snapshots => reply.rows = rows(client.list_snapshots(None)?)?,
+            Page::Volumes => reply.rows = rows(client.list_volumes()?)?,
         },
         Start {
             template,

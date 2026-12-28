@@ -1,4 +1,4 @@
-use crate::api::{execute, Page, Request};
+use crate::api::{execute, Page, Request, SandboxPage};
 use crate::client::Client;
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Read, Write};
@@ -82,6 +82,27 @@ fn metric_ids(line: &str) -> Vec<String> {
 }
 
 #[test]
+fn default_page_fetches_one_batch_for_all_100_running_sandboxes() {
+    let ids: Vec<_> = (0..100).map(|i| format!("s{i}")).collect();
+    let rows = ids
+        .iter()
+        .map(|id| json!({"sandboxID":id,"state":"running"}))
+        .collect();
+    let (client, task) = fixture(vec![
+        ("X-Next-Token: more\r\n", Value::Array(rows)),
+        ("", json!({"sandboxes":{"s99":{"cpuUsedPct":42}}})),
+    ]);
+    let data = execute(&client, Request::List(Page::Sandboxes)).unwrap();
+    assert_eq!(data.rows[99]["metrics"]["cpuUsedPct"], 42);
+    let calls = task.join().unwrap();
+    assert_eq!(calls.len(), 2);
+    assert!(calls[0]
+        .0
+        .starts_with("GET /v2/sandboxes?limit=100&order=desc "));
+    assert_eq!(metric_ids(&calls[1].0), ids);
+}
+
+#[test]
 fn one_page_forwards_filters_and_only_samples_its_running_rows() {
     let (client, task) = fixture(vec![
         (
@@ -92,12 +113,12 @@ fn one_page_forwards_filters_and_only_samples_its_running_rows() {
     ]);
     let data = execute(
         &client,
-        Request::Sandboxes {
+        Request::Sandboxes(SandboxPage {
             limit: 25,
             cursor: Some("prev".into()),
             state: None,
             oldest: true,
-        },
+        }),
     )
     .unwrap();
     assert_eq!(data.rows.len(), 2);
@@ -125,12 +146,10 @@ fn partial_page_preserves_cursor_and_omits_incomplete_total() {
     )]);
     let data = execute(
         &client,
-        Request::Sandboxes {
-            limit: 50,
-            cursor: None,
+        Request::Sandboxes(SandboxPage {
             state: Some("paused".into()),
-            oldest: false,
-        },
+            ..Default::default()
+        }),
     )
     .unwrap();
     assert!(data.notice.contains("2 unreachable"));
@@ -184,12 +203,10 @@ fn rejects_oversized_requests_before_contacting_the_node() {
     for limit in [0, 101] {
         assert!(execute(
             &client,
-            Request::Sandboxes {
+            Request::Sandboxes(SandboxPage {
                 limit,
-                cursor: None,
-                state: None,
-                oldest: false
-            }
+                ..Default::default()
+            })
         )
         .unwrap_err()
         .to_string()
@@ -220,12 +237,11 @@ fn rejects_repeated_cursor() {
     let (client, task) = fixture(vec![("X-Next-Token: abc\r\n", json!([]))]);
     let result = execute(
         &client,
-        Request::Sandboxes {
+        Request::Sandboxes(SandboxPage {
             limit: 50,
             cursor: Some("abc".into()),
-            state: None,
-            oldest: false,
-        },
+            ..Default::default()
+        }),
     );
     assert!(result.unwrap_err().to_string().contains("cursor"));
     task.join().unwrap();
