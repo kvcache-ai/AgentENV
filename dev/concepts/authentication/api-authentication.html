@@ -36,7 +36,7 @@
             const path_to_root = "../../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../../searchindex-e8fe86a9.js";
+            window.path_to_searchindex_js = "../../searchindex-4ee0a316.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../../toc-cef4960d.js"></script>
@@ -228,10 +228,14 @@ Credentials saved.
 <h2 id="team-api-keys"><a class="header" href="#team-api-keys">Team API Keys</a></h2>
 <p>The key above is the deployment’s admin key. It acts as the built-in <code>admin</code>
 team, also through <code>X-Admin-Token</code>. Team API keys authenticate as their own
-team. Keys of an admin team have the admin key’s rights: both can call the
-operator routes <code>/nodes</code> and <code>/admin/*</code> and act as another team when the
-request names it in <code>X-Team-ID</code>. Other team keys cannot call the operator
-routes, and <code>X-Team-ID</code> is ignored for them. See <a href="../teams.html">Teams</a>.</p>
+team. The deployment admin key and keys of an admin team can call the
+operator routes <code>/nodes</code>, <code>/nodes/*</code>, <code>/admin/*</code>, and <code>/unstable/admin/*</code>.
+They can act as another team when the request names it in <code>X-Team-ID</code>.
+Other team keys cannot call the operator routes, and <code>X-Team-ID</code> is
+ignored for them.</p>
+<p>Any team key can <a href="../teams.html#create-a-key-for-your-team">create another key for its own team</a>
+with <code>POST /api-keys</code>. This endpoint ignores <code>X-Team-ID</code> for all teams and
+rejects the deployment admin key.</p>
 <h2 id="unauthenticated-endpoints"><a class="header" href="#unauthenticated-endpoints">Unauthenticated Endpoints</a></h2>
 <p><code>GET /health</code> and node <code>GET /metrics</code> without a sandbox host or routing headers are outside API-key authentication. The
 gateway exposes Prometheus metrics on a separate metrics listener. Protect

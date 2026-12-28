@@ -36,7 +36,7 @@
             const path_to_root = "../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../searchindex-e8fe86a9.js";
+            window.path_to_searchindex_js = "../searchindex-4ee0a316.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../toc-cef4960d.js"></script>
@@ -194,12 +194,80 @@ unchanged after an upgrade, and resources created before teams existed belong to
 <code>admin</code>.</p>
 <p>The admin key also:</p>
 <ul>
-<li>calls the operator routes <code>/nodes*</code> and <code>/admin/*</code>, which reject ordinary
-team keys with <code>403 Forbidden</code>;</li>
-<li>is accepted in <code>X-Admin-Token</code> as well as <code>X-API-Key</code>;</li>
+<li>can call <code>/nodes</code>, <code>/nodes/*</code>, <code>/admin/*</code>, and <code>/unstable/admin/*</code>. Ordinary
+team keys receive <code>403 Forbidden</code> on these routes.</li>
+<li>works in <code>X-Admin-Token</code> as well as <code>X-API-Key</code>.</li>
 <li>acts as another team when the request carries that team’s ID in <code>X-Team-ID</code>.
 Ordinary team keys ignore <code>X-Team-ID</code>.</li>
 </ul>
+<p>A team can be made an <strong>admin team</strong>. Its API keys then have the admin key’s
+rights above, except that <code>X-Admin-Token</code> accepts only the deployment admin
+key. The built-in <code>admin</code> team is an admin team.</p>
+<h2 id="create-a-key-for-your-team"><a class="header" href="#create-a-key-for-your-team">Create a Key for Your Team</a></h2>
+<p>An operator issues the team’s first key. Anyone with a team key can use
+<code>POST /api-keys</code> to create another key for the same team.</p>
+<pre><code class="language-bash">curl -X POST http://127.0.0.1:8000/api-keys \
+  -H "X-API-Key: $TEAM_API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{"name":"ci"}'
+</code></pre>
+<p>The request and response follow E2B’s API key format. AgentENV authenticates
+with the existing team key. This endpoint ignores <code>X-Team-ID</code>, even for an
+admin team’s key. The deployment admin key must use
+<code>POST /admin/teams/{teamID}/api-keys</code>.</p>
+<p>Save the <code>key</code> from the <code>201 Created</code> response. It also contains <code>id</code>, <code>name</code>,
+<code>mask</code>, and <code>createdAt</code>. AgentENV omits <code>createdBy</code> because a team key has no
+user identity. Each new key has the team’s full permissions and can create
+more keys. Revoking one key leaves the others active.</p>
+<h2 id="manage-teams-and-keys-as-an-operator"><a class="header" href="#manage-teams-and-keys-as-an-operator">Manage Teams and Keys as an Operator</a></h2>
+<p>The following commands require the deployment admin key or a key of an admin team.</p>
+<pre><code class="language-bash">aenv admin team create research --name "Research" --email "research@example.com"
+aenv admin team list
+aenv admin team inspect &lt;team-id&gt;
+aenv admin team update &lt;team-id&gt; --name "Research Lab"
+aenv admin api-key create &lt;team-id&gt; ci    # prints the key once
+aenv admin api-key list &lt;team-id&gt;
+aenv admin api-key delete &lt;team-id&gt; &lt;key-id&gt;
+aenv admin team promote &lt;team-id&gt;         # make it an admin team
+aenv admin team demote &lt;team-id&gt;
+</code></pre>
+<p>The server assigns a positive integer ID to each new team. The built-in
+<code>admin</code> team has ID <code>1</code>. Routes marked E2B use the same HTTP method and
+path as E2B, with AgentENV team IDs and operator credentials.</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Method and path</th><th>Route</th><th>Purpose</th></tr>
+</thead>
+<tbody>
+<tr><td><code>POST /unstable/admin/teams</code></td><td>AgentENV</td><td>Create a team with <code>slug</code>, <code>name</code>, and optional <code>email</code>. The response includes <code>teamID</code>.</td></tr>
+<tr><td><code>GET /unstable/admin/teams</code></td><td>AgentENV</td><td>Filter, sort, and paginate teams. Returns <code>items</code> and <code>total</code>.</td></tr>
+<tr><td><code>GET /unstable/admin/teams/{teamID}</code></td><td>E2B</td><td>Inspect a team</td></tr>
+<tr><td><code>PATCH /unstable/admin/teams/{teamID}</code></td><td>AgentENV</td><td>Change the name, contact email, or both</td></tr>
+<tr><td><code>GET /unstable/admin/teams/{teamID}/limits</code></td><td>AgentENV</td><td>Read the effective limits</td></tr>
+<tr><td><code>PATCH /unstable/admin/teams/{teamID}/limits</code></td><td>AgentENV</td><td>Change one or more limits</td></tr>
+<tr><td><code>PUT /unstable/admin/teams/{teamID}/admin</code></td><td>AgentENV</td><td>Promote a team to an admin team</td></tr>
+<tr><td><code>DELETE /unstable/admin/teams/{teamID}/admin</code></td><td>AgentENV</td><td>Remove a team’s admin rights</td></tr>
+<tr><td><code>GET /admin/teams/{teamID}/api-keys</code></td><td>E2B</td><td>List a team’s API keys</td></tr>
+<tr><td><code>POST /admin/teams/{teamID}/api-keys</code></td><td>E2B</td><td>Create an API key with a <code>name</code></td></tr>
+<tr><td><code>DELETE /admin/teams/{teamID}/api-keys/{apiKeyID}</code></td><td>E2B</td><td>Revoke a key</td></tr>
+</tbody>
+</table>
+</div>
+<p>Pass list filters in the query string. For example,
+<code>GET /unstable/admin/teams?search=research&amp;sortBy=name&amp;sortOrder=asc&amp;limit=10&amp;offset=0</code>
+returns the first ten matches in name order. The default page size is 50 and
+the maximum is 100. The response reports the total before pagination.</p>
+<p>Both PATCH endpoints update only the fields you supply and return the
+updated resource. Send <code>{"email":""}</code> to remove a contact email. A team’s
+slug is permanent because it namespaces the team’s templates.</p>
+<p>An admin team cannot be banned, and a banned team cannot become an admin
+team. Revoked keys, bans, and changes to admin status take effect within
+a minute, the lifetime of key lookups cached by nodes. A banned team’s requests return
+<code>403 Forbidden</code>.</p>
+<p>AgentENV stores only a SHA-256 hash of each key, in the same format as E2B, and
+shows the raw key only in the response that creates it. Team keys start with
+<code>aenv_</code>.</p>
 <h2 id="names-and-public-templates"><a class="header" href="#names-and-public-templates">Names and Public Templates</a></h2>
 <p>Template, snapshot, and volume names are unique within a team, so two teams can
 each have a template named <code>python</code>. Responses list template and snapshot names
@@ -226,6 +294,41 @@ BuildKit cache volume (<code>aenv-buildkit-cache</code>), which appears in its v
 list, and the worker that runs a build belongs to the team that started it.
 Only the builder template is shared: it is an internal template that every
 team’s builds launch, but that no team can resolve, list, or launch.</p>
+<h2 id="limits"><a class="header" href="#limits">Limits</a></h2>
+<p>Per-team limits cap each sandbox at creation: <code>maxVcpu</code>, <code>maxRamMb</code>, and
+<code>maxLengthHours</code> (the requested timeout). A launch that exceeds a limit is
+rejected with <code>400 Bad Request</code>. So is a template build that asks for more
+vCPUs or memory than the limits allow, and a fork of a sandbox that has more.
+Later requests that set a sandbox’s timeout (connect, refresh, set timeout,
+resume, and fork) are capped at <code>maxLengthHours</code> instead of rejected; a fork
+that sets no timeout gives its children the source’s, capped the same way.
+Unset limits do not apply.</p>
+<pre><code class="language-bash">aenv admin team limits &lt;team-id&gt; --max-vcpu 8 --max-ram-mb 16384 --max-length-hours 24
+aenv admin team limits &lt;team-id&gt; --max-vcpu 4    # the other limits keep their value
+aenv admin team limits &lt;team-id&gt; --clear         # remove every limit
+</code></pre>
+<p>Send one or more of <code>maxVcpu</code>, <code>maxRamMb</code>, and <code>maxLengthHours</code> to
+<code>PATCH /unstable/admin/teams/{teamID}/limits</code>. For example, the following
+request sets a four-vCPU limit, clears the memory limit, and preserves the
+timeout limit.</p>
+<pre><code class="language-bash">curl -X PATCH "http://127.0.0.1:8000/unstable/admin/teams/$TEAM_ID/limits" \
+  -H "X-API-Key: $ADMIN_API_KEY" -H "Content-Type: application/json" \
+  -d '{"maxVcpu":4,"maxRamMb":0}'
+</code></pre>
+<p>Both GET and PATCH return a <code>limits</code> object. An unset or unsupported limit
+has value <code>0</code>.</p>
+<h2 id="multi-node-deployments"><a class="header" href="#multi-node-deployments">Multi-Node Deployments</a></h2>
+<p>Runtime nodes authenticate requests and enforce ownership themselves. The
+gateway additionally rejects unknown or banned team keys before scheduling: it
+asks a runtime node who the key authenticates as (<code>GET /internal/auth</code>) and
+keeps the answer for 10 seconds. It needs no access to the metadata catalog and
+no configuration for team keys. The gateway checks the admin key itself; while
+no node is active, it answers team keys with <code>503 Service Unavailable</code>.</p>
+<p>The gateway serves <code>GET /nodes</code> without forwarding it to a node, so there a
+revoked key or a change to a team’s admin status can take 10 seconds longer to
+take effect.</p>
+<p>The standalone metadata service authenticates its clients with the admin key, so
+it must receive <code>AENV_API_KEY</code> like the nodes and gateway.</p>
 <h2 id="upgrading"><a class="header" href="#upgrading">Upgrading</a></h2>
 <ul>
 <li>The existing API key keeps full access as the admin key, and existing
