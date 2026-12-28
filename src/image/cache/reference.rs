@@ -51,6 +51,12 @@ pub(super) async fn read_record(
     Ok((record.reference == reference).then_some(record))
 }
 
+pub(super) enum StoredRecord {
+    Found(ImageReferenceRecord),
+    Missing,
+    Malformed,
+}
+
 pub(super) async fn read_record_file(path: &Path) -> Result<Option<ImageReferenceRecord>> {
     let bytes = match tokio::fs::read(path).await {
         Ok(bytes) => bytes,
@@ -63,6 +69,25 @@ pub(super) async fn read_record_file(path: &Path) -> Result<Option<ImageReferenc
     let record = serde_json::from_slice(&bytes)
         .with_context(|| format!("parse image reference record {}", path.display()))?;
     Ok(Some(record))
+}
+
+/// Reads a reference record for maintenance, distinguishing malformed JSON
+/// (which can be unlinked) from filesystem I/O errors (which propagate).
+pub(super) async fn inspect_record_file(path: &Path) -> Result<StoredRecord> {
+    let bytes = match tokio::fs::read(path).await {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(StoredRecord::Missing);
+        }
+        Err(error) => {
+            return Err(error)
+                .with_context(|| format!("read image reference record {}", path.display()))
+        }
+    };
+    match serde_json::from_slice(&bytes) {
+        Ok(record) => Ok(StoredRecord::Found(record)),
+        Err(_) => Ok(StoredRecord::Malformed),
+    }
 }
 
 pub(super) async fn write_record(

@@ -521,20 +521,33 @@ impl ImageCacheService {
             // Read and remove under the lock: a record that a resolution
             // writes meanwhile is either seen here or written after.
             let _records = self.reference_records.lock().await;
-            if self.reference_record_is_stale(&path, leaving).await
-                && tokio::fs::remove_file(&path).await.is_ok()
-            {
-                removed += 1;
+            if self.reference_record_is_stale(&path, leaving).await? {
+                match tokio::fs::remove_file(&path).await {
+                    Ok(()) => removed += 1,
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => {
+                        return Err(error).with_context(|| {
+                            format!("remove stale image reference record {}", path.display())
+                        });
+                    }
+                }
             }
         }
         Ok(removed)
     }
 
     /// Whether the record at `path` serves no lookup: its source image
-    /// config is gone or is one of `leaving`, or the record cannot be read.
-    async fn reference_record_is_stale(&self, path: &Path, leaving: &BTreeSet<PathBuf>) -> bool {
-        let Ok(Some(record)) = reference::read_record_file(path).await else {
-            return true;
+    /// config is gone or is one of `leaving`, or the record is malformed.
+    /// Filesystem I/O errors propagate instead of marking a record stale.
+    async fn reference_record_is_stale(
+        &self,
+        path: &Path,
+        leaving: &BTreeSet<PathBuf>,
+    ) -> Result<bool> {
+        let record = match reference::inspect_record_file(path).await? {
+            reference::StoredRecord::Found(record) => record,
+            reference::StoredRecord::Missing => return Ok(false),
+            reference::StoredRecord::Malformed => return Ok(true),
         };
         match Self::source_image_filename(
             &record.manifest_digest,
@@ -542,9 +555,20 @@ impl ImageCacheService {
         ) {
             Ok(filename) => {
                 let image_config_path = self.config_dir.join(filename);
-                leaving.contains(&image_config_path) || !image_config_path.exists()
+                if leaving.contains(&image_config_path) {
+                    return Ok(true);
+                }
+                let exists = tokio::fs::try_exists(&image_config_path)
+                    .await
+                    .with_context(|| {
+                        format!(
+                            "check cached source image config {}",
+                            image_config_path.display()
+                        )
+                    })?;
+                Ok(!exists)
             }
-            Err(_) => true,
+            Err(_) => Ok(true),
         }
     }
 
@@ -2067,6 +2091,183 @@ mod tests {
         assert_eq!(
             lookup("registry.example/app:gone").await.expect("lookup"),
             None
+        );
+    }
+
+    #[tokio::test]
+    async fn capacity_eviction_prunes_reference_record_before_evicting_source_config() {
+        let temp = TempDir::new().expect("tempdir");
+        let service = test_service(&temp);
+        let commit_path = write_commit(&service, "sha256:ordered-layer", b"payload");
+        let filename =
+            ImageCacheService::source_image_filename("sha256:ordered", None).expect("filename");
+        let config_path = service.config_dir.join(&filename);
+        write_cached_pair(
+            &config_path,
+            "",
+            json!([file_lower(&commit_path, "sha256:ordered-layer", 7)]),
+        );
+        let record = reference_record("registry.example/app:ordered", "sha256:ordered");
+        service
+            .record_image_reference(&record)
+            .await
+            .expect("record");
+
+        // Hold the config mutex so eviction skips removing the config file.
+        // The final sweep then still sees the config on disk, so the record
+        // is gone only because the pre-eviction prune removed it first.
+        let _config_lock = service.config_mutex(&filename).lock_owned().await;
+        service
+            .run_maintenance(Some((0, 0)), Duration::ZERO)
+            .await
+            .expect("maintenance");
+        drop(_config_lock);
+
+        assert!(config_path.exists());
+        assert_eq!(
+            service
+                .lookup_image_reference("registry.example/app:ordered")
+                .await
+                .expect("lookup"),
+            None
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn capacity_eviction_skips_eviction_when_reference_unlink_fails() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = TempDir::new().expect("tempdir");
+        let service = test_service(&temp);
+        let commit_path = write_commit(&service, "sha256:unlink-layer", b"payload");
+        let config_path = service.config_dir.join(
+            ImageCacheService::source_image_filename("sha256:unlink-fail", None).expect("filename"),
+        );
+        write_cached_pair(
+            &config_path,
+            "",
+            json!([file_lower(&commit_path, "sha256:unlink-layer", 7)]),
+        );
+        let record = reference_record("registry.example/app:unlink", "sha256:unlink-fail");
+        service
+            .record_image_reference(&record)
+            .await
+            .expect("record");
+
+        std::fs::set_permissions(
+            &service.reference_dir,
+            std::fs::Permissions::from_mode(0o555),
+        )
+        .expect("make reference dir read-only");
+        let leaving = BTreeSet::from([config_path.clone()]);
+        let prune_result = service.prune_image_references(&leaving).await;
+        let maintain_result = service.run_maintenance(Some((0, 0)), Duration::ZERO).await;
+        std::fs::set_permissions(
+            &service.reference_dir,
+            std::fs::Permissions::from_mode(0o755),
+        )
+        .expect("restore reference dir permissions");
+
+        let error = prune_result.expect_err("read-only reference dir must fail unlink");
+        assert!(
+            format!("{error:#}").contains(&service.reference_dir.display().to_string()),
+            "unlink error should include the record path: {error:#}"
+        );
+        maintain_result.expect("maintenance logs warning and continues");
+        assert!(
+            config_path.exists(),
+            "source config must not be evicted when pre-eviction reference prune fails"
+        );
+        assert_eq!(
+            service
+                .lookup_image_reference("registry.example/app:unlink")
+                .await
+                .expect("lookup"),
+            Some(record)
+        );
+    }
+
+    #[tokio::test]
+    async fn maintenance_removes_malformed_json_but_propagates_read_errors() {
+        let temp = TempDir::new().expect("tempdir");
+        let service = test_service(&temp);
+        let kept = reference_record("registry.example/app:kept", "sha256:kept-read");
+        service.record_image_reference(&kept).await.expect("record");
+        let kept_config = service.config_dir.join(
+            ImageCacheService::source_image_filename("sha256:kept-read", None).expect("filename"),
+        );
+        write_cfg(
+            &kept_config,
+            "https://registry.example/v2/app/blobs",
+            json!([]),
+        );
+
+        let corrupt = service.reference_dir.join("corrupt.json");
+        std::fs::write(&corrupt, b"{not valid json").expect("write corrupt record");
+        let removed = service
+            .prune_image_references(&BTreeSet::new())
+            .await
+            .expect("prune corrupt record");
+        assert_eq!(removed, 1);
+        assert!(!corrupt.exists());
+
+        // A directory at a .json path forces a filesystem read error (EISDIR).
+        let unreadable = service.reference_dir.join("unreadable.json");
+        std::fs::create_dir(&unreadable).expect("create unreadable record dir");
+        let error = service
+            .prune_image_references(&BTreeSet::new())
+            .await
+            .expect_err("read error must propagate");
+        assert!(
+            format!("{error:#}").contains(&unreadable.display().to_string()),
+            "read error should include path: {error:#}"
+        );
+        assert!(unreadable.exists());
+        assert_eq!(
+            service
+                .lookup_image_reference("registry.example/app:kept")
+                .await
+                .expect("lookup"),
+            Some(kept)
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn maintenance_propagates_config_stat_error_without_deleting_record() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = TempDir::new().expect("tempdir");
+        let service = test_service(&temp);
+        let kept = reference_record("registry.example/app:stat-err", "sha256:stat-err");
+        service.record_image_reference(&kept).await.expect("record");
+        let kept_config = service.config_dir.join(
+            ImageCacheService::source_image_filename("sha256:stat-err", None).expect("filename"),
+        );
+        write_cfg(
+            &kept_config,
+            "https://registry.example/v2/app/blobs",
+            json!([]),
+        );
+
+        std::fs::set_permissions(&service.config_dir, std::fs::Permissions::from_mode(0o000))
+            .expect("make config dir unreadable");
+        let result = service.prune_image_references(&BTreeSet::new()).await;
+        std::fs::set_permissions(&service.config_dir, std::fs::Permissions::from_mode(0o755))
+            .expect("restore config dir permissions");
+
+        let error = result.expect_err("stat permission error must propagate");
+        assert!(
+            format!("{error:#}").contains(&kept_config.display().to_string()),
+            "stat error should include config path: {error:#}"
+        );
+        assert_eq!(
+            service
+                .lookup_image_reference("registry.example/app:stat-err")
+                .await
+                .expect("lookup"),
+            Some(kept)
         );
     }
 }

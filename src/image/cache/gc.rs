@@ -106,14 +106,14 @@ impl ImageCacheService {
                 .map(|(filename, _)| self.config_dir.join(filename))
                 .collect();
             if !leaving.is_empty() {
-                if let Err(error) = self.prune_image_references(&leaving).await {
-                    warn!(
+                match self.prune_image_references(&leaving).await {
+                    Ok(_) => self.evict_source_configs(&candidates, cutoff).await,
+                    Err(error) => warn!(
                         error = %format_args!("{error:#}"),
-                        "failed to remove the image reference records of eviction candidates"
-                    );
+                        "failed to remove the image reference records of eviction candidates; skipping source config eviction"
+                    ),
                 }
             }
-            self.evict_source_configs(&candidates, cutoff).await;
         }
         let (collected, freed_bytes) = self.sweep_unreferenced_commits().await;
         match self.prune_image_references(&BTreeSet::new()).await {
