@@ -1,0 +1,85 @@
+#!/usr/bin/env bash
+# Opt-in on an isolated Linux node with a configured aenv CLI, BuildKit and
+# the default 60s readiness budget. Published fixture images remain on the node.
+# Run all cases or select a subset: ./run.sh cleanup mount
+set -euo pipefail
+fixture=$(cd "$(dirname "$0")/fixture" && pwd)
+prefix="tmp-test-$(date +%s)-$$"
+sandbox=
+template=
+failures=0
+
+cleanup() {
+  if [[ -n "$sandbox" ]]; then
+    aenv delete "$sandbox" >/dev/null
+    sandbox=
+  fi
+  if [[ -n "$template" ]]; then
+    aenv template delete "$template" >/dev/null
+    template=
+  fi
+}
+trap cleanup EXIT
+
+probe() {
+  echo "Testing $*"
+  sandbox=$(aenv start -d "$@")
+  # The second command reads the marker in a separate guest process.
+  # shellcheck disable=SC2016
+  if ! aenv exec "$sandbox" -- sh /opt/tmp-readiness/probe.sh "$sandbox" ||
+     ! aenv exec "$sandbox" -- sh -ec 'test "$(cat "/tmp/test-$1")" = "$1"' sh "$sandbox"; then
+    echo "FAIL: $*" >&2
+    failures=$((failures + 1))
+  fi
+  aenv delete "$sandbox" >/dev/null
+  sandbox=
+}
+
+expect_failure() {
+  local output status start=$SECONDS
+  if output=$(timeout 120 aenv start -d --cold "$image" 2>&1); then
+    sandbox=$output
+    echo "FAIL: $kind sandbox became ready" >&2
+    failures=$((failures + 1))
+    cleanup
+    return
+  else
+    status=$?
+  fi
+  echo "$output"
+  local reason="systemd-tmpfiles-setup.service failed"
+  if [[ $kind == stalled ]]; then reason="timed out waiting for guest /tmp"; fi
+  if [[ $status -ge 124 || ( $kind == stalled && $((SECONDS - start)) -lt 50 ) ]] ||
+     ! grep -Fq "$reason" <<<"$output"; then
+    echo "FAIL: expected a bounded guest setup error for $kind" >&2
+    failures=$((failures + 1))
+  fi
+}
+
+if (( $# == 0 )); then set -- cleanup mount immediate failed stalled; fi
+for kind in "$@"; do
+  mode=$kind
+  delay=12
+  case "$kind" in
+    immediate) mode=cleanup; delay=0 ;;
+    cleanup|mount|failed|stalled) ;;
+    *) echo "Unknown fixture: $kind" >&2; exit 2 ;;
+  esac
+  name="$prefix-$kind"
+  image="aenv/$name:v1"
+  aenv build --image --name "$name:v1" --build-arg "CASE=$mode" \
+    --build-arg "DELAY=$delay" --progress plain "$fixture"
+  case "$kind" in
+    failed|stalled) expect_failure; continue ;;
+  esac
+
+  probe --cold "$image"
+  # No application readiness command. Each restore must already be safe.
+  aenv pull "$image" --name "$name" --start-cmd ''
+  template=$name
+  probe "$template"
+  probe "$template"
+  cleanup
+done
+echo "Failed checks: $failures"
+(( failures == 0 ))

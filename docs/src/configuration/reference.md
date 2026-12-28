@@ -305,7 +305,7 @@ In-guest `envd` daemon settings.
 | Key | Type | Default | Description |
 |-----|------|---------|-------------|
 | `version` | string | `"0.5.15"` | Expected envd version baked into the tools drive image |
-| `init_timeout_secs` | integer | `60` | Max seconds to wait for envd to become ready after VM start |
+| `init_timeout_secs` | integer | `60` | Readiness budget in seconds for envd and, on cold starts with systemd, the boot jobs for `tmp.mount` and `systemd-tmpfiles-setup.service`. Rebuild older templates captured before these jobs finished. |
 | `poll_ms` | integer | `3` | Poll interval (ms) for envd health check retries |
 
 ## `[sandbox]`

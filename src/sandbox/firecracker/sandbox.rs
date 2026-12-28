@@ -888,6 +888,7 @@ impl FirecrackerSandbox {
         let Some(envd_instance) = self.envd_instance.as_ref() else {
             return Err(anyhow::anyhow!("envd instance not initialized"));
         };
+        let started = std::time::Instant::now();
         envd_instance
             .wait_for_ready(
                 self.runtime_policy.envd_timeout,
@@ -918,6 +919,16 @@ impl FirecrackerSandbox {
                 self.launch.common().sandbox.default_user.clone(),
             )
             .await?;
+
+        // A fresh guest can serve envd requests before PID 1 finishes setting up
+        // /tmp. Both external readiness and template capture pass through here.
+        if matches!(&self.launch, LaunchMode::Fresh(_)) {
+            let remaining = self
+                .runtime_policy
+                .envd_timeout
+                .saturating_sub(started.elapsed());
+            envd_instance.wait_for_tmp_setup(remaining).await?;
+        }
 
         // The snapshot already carries mount state for its existing drives,
         // and init mounts fresh drives except read-only volumes. Only the

@@ -180,6 +180,28 @@ impl EnvdInstance {
             .await
     }
 
+    pub(crate) async fn wait_for_tmp_setup(&self, timeout: Duration) -> Result<()> {
+        // Keep the probe in one guest process. The outer deadline also covers
+        // connecting to envd and starting the process.
+        let executor = crate::sandbox::Executor::new(self.clone()).with_root_user();
+        let opts = crate::sandbox::ProcessOpts::default().with_cwd("/");
+        let probe = executor.run_command_with_opts(
+            "/agentenv/bin/busybox",
+            &["sh", "-c", include_str!("envd/wait_for_tmp_setup.sh")],
+            &opts,
+        );
+        let output = tokio::time::timeout(timeout, probe.boxed())
+            .await
+            .context("timed out waiting for guest /tmp setup (PID 1, tmp.mount, systemd-tmpfiles-setup.service)")?
+            .context("checking guest /tmp setup via envd")?;
+        ensure!(
+            output.exit_code == 0,
+            "guest /tmp setup failed: {}",
+            output.stderr.trim()
+        );
+        Ok(())
+    }
+
     async fn post_init(
         &self,
         env_vars: Option<HashMap<String, String>>,
