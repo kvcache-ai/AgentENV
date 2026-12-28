@@ -125,4 +125,72 @@ mod tests {
             assert_eq!(response.status(), expected);
         }
     }
+
+    #[tokio::test]
+    async fn dashboard_uses_the_selected_team_for_resources_and_admin_operations(
+    ) -> anyhow::Result<()> {
+        use crate::api::{team_key, test_api, TEST_API_KEY};
+        use crate::volume::VolumeLimits;
+        use serde_json::{json, Value};
+
+        let (_root, api, record) = test_api(VolumeLimits::default()).await?;
+        let key = team_key(&api, "lab").await?;
+        let api = Arc::new(api);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let app = mount(crate::api::server::new(api.clone()), addr, api, vec![]);
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let origin = format!("http://{addr}");
+        let client = reqwest::Client::new();
+        let post = |path: &str, credential: &str| {
+            client
+                .post(format!("{origin}/dashboard/{path}"))
+                .header("origin", &origin)
+                .header("x-api-key", credential)
+        };
+        let session: Value = post("session", &key)
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        assert_eq!(session["admin"], false);
+        assert_eq!(session["slug"], "lab");
+        let id = session["teamID"].as_str().unwrap();
+        let list = json!({"List":"Templates"});
+        let own: Value = post("rpc", TEST_API_KEY)
+            .json(&list)
+            .send()
+            .await?
+            .json()
+            .await?;
+        let rows = own["Ok"]["rows"].as_array().unwrap();
+        assert!(rows
+            .iter()
+            .any(|row| row["templateID"] == record.id.to_string()));
+        let switched = |body: Value| {
+            post("rpc", TEST_API_KEY)
+                .header("x-team-id", id)
+                .json(&body)
+        };
+        let other: Value = switched(list).send().await?.json().await?;
+        assert_eq!(other["Ok"]["rows"], json!([]));
+        let manage = json!({"Admin":{"Team":id}});
+        let denied = post("rpc", &key).json(&manage).send().await?;
+        assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+        let quota: Value = switched(json!({"Admin":{"Limits":{"id":id,"cpu":3}}}))
+            .send()
+            .await?
+            .json()
+            .await?;
+        assert!(quota.get("Ok").is_some(), "{quota}");
+        let settings: Value = switched(manage).send().await?.json().await?;
+        assert_eq!(
+            settings["Ok"]["rows"][0]["limits"]["maxVcpu"], 3,
+            "{settings}"
+        );
+        assert!(settings["Ok"]["rows"][0]["keys"][0]["key"].is_null());
+        server.abort();
+        Ok(())
+    }
 }

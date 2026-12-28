@@ -70,7 +70,7 @@ jobs:
           export AENV_TEST_STATE_DIR
           export AENV_TEST_DEPS_PATH="$AENV_TEST_STATE_DIR/deps"
           cargo test --locked -p aenv-dashboard-server --features embed
-          cargo test --locked -p agentenv --features dashboard --lib dashboard_preserves_node_and_guest_routes
+          cargo test --locked -p agentenv --features dashboard --lib dashboard::tests
 
   unit-tests:
     runs-on: ubuntu-latest

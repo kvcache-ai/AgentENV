@@ -11,7 +11,7 @@ mod snapshots;
 pub(crate) mod template;
 mod template_helpers;
 #[cfg(test)]
-mod tenancy_tests;
+pub(super) mod tenancy_tests;
 mod volumes;
 
 use std::sync::Arc;
