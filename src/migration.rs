@@ -2302,6 +2302,7 @@ mod tests {
                 size: 0,
                 uuid: None,
             })],
+            filesystem: Default::default(),
         }])?;
         write_doc(&repo_root, &sel_rel, &serde_json::to_vec(&sel_raw)?)?;
         seed_legacy(
@@ -2481,6 +2482,8 @@ mod tests {
                     uuid: None,
                 })],
                 read_only_mounts: Vec::new(),
+                filesystem: Default::default(),
+                clean_detach_layers: None,
             })?;
             // Legacy records predate tenancy and carry no owner.
             val.as_object_mut().unwrap().remove("teamId");
@@ -2658,6 +2661,8 @@ mod tests {
             reserved_by_sandbox_id: None,
             backing_layers: Vec::new(),
             read_only_mounts: Vec::new(),
+            filesystem: Default::default(),
+            clean_detach_layers: None,
         };
         meta.create_volume(named.clone(), None, Vec::new()).await?;
         let mut clash = serde_json::to_value(VolumeRecord {

@@ -42,12 +42,17 @@ pub use snapshot::{
     CommandContext, CommittedAttachedDrive, MemoryStartupPackInfo, PersistedDiskImagePublication,
     SnapshotAlias, SnapshotConfig, SnapshotId, SnapshotListCursor, SnapshotListFilter,
     SnapshotManifest, SnapshotPlacement, SnapshotRecord, SnapshotRuntimeVersions, SnapshotSource,
-    SnapshotSourceKind, SnapshotVolume, StartupCommand, FIRECRACKER_BACKEND, LAYERS_DIR,
+    SnapshotSourceKind, SnapshotVolume, StartupCommand, StratoVirtBalloon, StratoVirtDevice,
+    StratoVirtFileDigest, StratoVirtLinuxSnapshot, StratoVirtMigrationProfile, StratoVirtNetwork,
+    WindowsBootKind, WindowsDisk, WindowsDiskFormat, WindowsImageVersions, WindowsMigrationProfile,
+    WindowsReadiness, WindowsSnapshot, WindowsVolume, FIRECRACKER_BACKEND, LAYERS_DIR,
+    STRATOVIRT_BACKEND,
 };
 pub use team::{
     ApiKeyHash, ApiKeyIdentity, ApiKeyRecord, NewApiKey, Scope, TeamBan, TeamId, TeamRecord,
     TeamRef, TeamSlug, TeamUpdate, DEFAULT_TEAM_ID, DEFAULT_TEAM_SLUG,
 };
 pub use volume::{
-    is_valid_volume_component, VolumeLeaseOp, VolumeMode, VolumeRecord, VolumeStatus,
+    is_valid_volume_component, VolumeFilesystem, VolumeLeaseOp, VolumeMode, VolumeRecord,
+    VolumeStatus,
 };

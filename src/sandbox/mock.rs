@@ -297,7 +297,7 @@ impl SandboxBackend for MockSandboxBackend {
         self.behavior.apply_async(MockOperation::StartNowait).await
     }
 
-    async fn wait_for_ready(&self) -> Result<()> {
+    async fn wait_for_ready(&mut self) -> Result<()> {
         self.behavior.apply_async(MockOperation::WaitForReady).await
     }
 

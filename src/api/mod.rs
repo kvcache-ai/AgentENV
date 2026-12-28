@@ -1,3 +1,4 @@
+mod console;
 mod impls;
 mod metrics;
 mod proxy;

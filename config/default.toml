@@ -23,6 +23,23 @@ home_path = "/var/lib/aenv"
 # AENV_VIRTUALIZATION_MODE overrides this value.
 virtualization_mode = "kvm"
 
+[stratovirt]
+# Required when "stratovirt" is enabled in sandbox.enabled_vmms.
+# binary = "/opt/stratovirt/bin/stratovirt"
+# Enable Windows ARM64 templates and snapshots on this AArch64 KVM node.
+# windows_enabled = true
+# Firmware images accepted for Windows memory snapshots.
+# firmware_compatibility = ["/srv/windows/AAVMF_CODE.fd"]
+# Node-local Windows templates keyed by template ID.
+# [stratovirt.templates.windows-arm64]
+# disk = "/srv/windows/windows.qcow2"
+# disk_format = "qcow2"
+# firmware = "/srv/windows/AAVMF_CODE.fd"
+# uefi_vars = "/srv/windows/uefi-vars.raw"
+# cpus = 8
+# memory_mib = 8192
+# envd_version = "0.4.0"
+
 [firecracker]
 # Cold boots only. Disabling reporting can increase host memory consumption.
 free_page_reporting = true
@@ -217,6 +234,10 @@ init_timeout_secs = 60
 poll_ms = 3
 
 [sandbox]
+# VMM used for new cold starts and image-based template builds.
+# default_vmm = "firecracker"
+# Drivers available on this node for fresh starts and restores.
+# enabled_vmms = ["firecracker"]
 # Optional secret used to derive per-sandbox envd and traffic access tokens. When unset,
 # AgentENV creates a node-local seed under $AENV_HOME/secrets. Configure the
 # same explicit value on every node when cross-node sandbox recovery is required.

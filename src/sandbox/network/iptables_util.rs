@@ -186,7 +186,7 @@ pub(super) fn apply_iptables_commands(
     apply_restore_script(&script).or_else(|err| handle_restore_failure(err, open_failure_policy))
 }
 
-fn is_missing_iptables_rule_error(error: &str) -> bool {
+pub(super) fn is_missing_iptables_rule_error(error: &str) -> bool {
     let error = error.trim();
     let contains_ci = |needle: &str| {
         error

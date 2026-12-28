@@ -237,6 +237,8 @@ mod tests {
             home_path: temp.path().to_owned(),
             sandbox: crate::cfg::SandboxConfig {
                 access_token_hash_seed: Some("configured-seed".to_owned()),
+                default_vmm: "firecracker".to_owned(),
+                enabled_vmms: vec!["firecracker".to_owned()],
             },
             ..Default::default()
         };

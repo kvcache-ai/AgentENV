@@ -3,6 +3,7 @@ use std::net::{IpAddr, Ipv4Addr};
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
 use std::path::PathBuf;
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::thread;
 use std::time::Duration;
@@ -23,7 +24,10 @@ use rtnetlink::{new_connection, Handle};
 use tracing::{debug, info, warn};
 
 use super::egress_proxy::EgressProxy;
-use super::iptables_util::{apply_iptables_commands, IptablesRestoreCommand, OpenFailurePolicy};
+use super::iptables_util::{
+    apply_iptables_commands, is_missing_iptables_rule_error, IptablesRestoreCommand,
+    OpenFailurePolicy,
+};
 use super::policy::{
     initialize_namespace_egress_chain, set_namespace_egress_policy, SandboxNetworkPolicy,
 };
@@ -59,6 +63,14 @@ pub(super) struct SlotConfig {
 }
 
 impl SlotConfig {
+    pub(super) fn with_address_plan(&self, address_plan: NetworkAddressPlan) -> Arc<Self> {
+        Arc::new(Self {
+            address_plan,
+            guest_dns_ip: self.guest_dns_ip,
+            netns_dir: self.netns_dir.clone(),
+        })
+    }
+
     pub(super) fn new(
         address_plan: NetworkAddressPlan,
         guest_dns_ip: Ipv4Addr,
@@ -73,7 +85,7 @@ impl SlotConfig {
 }
 
 #[derive(Debug)]
-pub(crate) struct Slot {
+pub struct Slot {
     pub idx: u32,
     pub namespace_id: String,
     pub host_interaction_ip: Ipv4Addr,
@@ -81,6 +93,7 @@ pub(crate) struct Slot {
     pub veth_vm_ip: Ipv4Addr,   // The IP on the VM/NS side interface (vpeer)
     config: Arc<SlotConfig>,
     egress_proxy: Arc<EgressProxy>,
+    windows_isolated: AtomicBool,
     cleanup_armed: bool,
     /// Whether this namespace's user egress chain currently contains rules.
     /// Warm-pool reuse preserves the namespace, so the next tenant may need to
@@ -129,6 +142,7 @@ impl Slot {
             veth_vm_ip,
             config,
             egress_proxy,
+            windows_isolated: AtomicBool::new(false),
             cleanup_armed: false,
             user_egress_rules_present: false,
         })
@@ -461,8 +475,205 @@ impl Slot {
         )
     }
 
+    pub(crate) fn guest_dns_server(&self) -> Ipv4Addr {
+        self.config.guest_dns_ip
+    }
+
     pub(crate) fn namespace_path(&self) -> std::path::PathBuf {
         self.config.netns_dir.join(&self.namespace_id)
+    }
+
+    /// Start DHCP for the one guest address assigned to this slot. The lease
+    /// must be destroyed on release so a Linux guest cannot inherit the rule.
+    pub(crate) async fn start_dhcp(&self, log: &std::path::Path) -> Result<tokio::process::Child> {
+        use crate::privileges::{
+            spawn_tokio_command_in_netns, CAP_NET_ADMIN, CAP_NET_BIND_SERVICE, CAP_NET_RAW,
+        };
+
+        let netns = self.namespace_path();
+        let mut allow = tokio::process::Command::new("iptables");
+        allow.args([
+            "-w",
+            "-t",
+            "raw",
+            "-I",
+            "PREROUTING",
+            "-i",
+            "tap0",
+            "-s",
+            "0.0.0.0/32",
+            "-d",
+            "255.255.255.255/32",
+            "-p",
+            "udp",
+            "--sport",
+            "68",
+            "--dport",
+            "67",
+            "-j",
+            "ACCEPT",
+        ]);
+        let mut rule = spawn_tokio_command_in_netns(allow, &[CAP_NET_ADMIN], &netns).await?;
+        anyhow::ensure!(
+            rule.wait().await?.success(),
+            "failed to allow slot DHCP broadcasts"
+        );
+
+        let ip = self.config.address_plan.vm_ip();
+        let gateway = self.config.address_plan.tap_ip();
+        let mask = self.config.address_plan.vm_link_mask();
+        let dns = self.guest_dns_server();
+        let mut dhcp = tokio::process::Command::new("dnsmasq");
+        dhcp.args([
+            "--no-daemon",
+            "--conf-file=/dev/null",
+            "--port=0",
+            "--interface=tap0",
+            "--bind-interfaces",
+            "--no-ping",
+            "--leasefile-ro",
+            "--dhcp-authoritative",
+            &format!("--dhcp-range={ip},{ip},{mask},1h"),
+            &format!("--dhcp-option=option:router,{gateway}"),
+            &format!("--dhcp-option=option:dns-server,{dns}"),
+        ])
+        .stdin(std::process::Stdio::null())
+        .stderr(File::create(log)?)
+        .kill_on_drop(true);
+        spawn_tokio_command_in_netns(
+            dhcp,
+            &[CAP_NET_BIND_SERVICE, CAP_NET_ADMIN, CAP_NET_RAW],
+            &netns,
+        )
+        .await
+        .context("start sandbox DHCP server (dnsmasq)")
+    }
+
+    async fn run_namespace_iptables(
+        netns: &std::path::Path,
+        table: Option<&str>,
+        args: &[&str],
+    ) -> Result<()> {
+        let mut command = tokio::process::Command::new("iptables");
+        command
+            .arg("-w")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped());
+        if let Some(table) = table {
+            command.args(["-t", table]);
+        }
+        command.args(args);
+        let child = crate::privileges::spawn_tokio_command_in_netns(
+            command,
+            &[crate::privileges::CAP_NET_ADMIN],
+            netns,
+        )
+        .await
+        .context("spawn namespace iptables")?;
+        let output = child
+            .wait_with_output()
+            .await
+            .context("wait namespace iptables")?;
+        anyhow::ensure!(
+            output.status.success(),
+            "namespace iptables {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+        Ok(())
+    }
+
+    async fn delete_namespace_iptables_rule(netns: &std::path::Path, args: &[&str]) -> Result<()> {
+        match Self::run_namespace_iptables(netns, Some("mangle"), args).await {
+            Ok(()) => Ok(()),
+            Err(error) if is_missing_iptables_rule_error(&format!("{error:#}")) => Ok(()),
+            Err(error) => Err(error),
+        }
+    }
+
+    const WINDOWS_BOOTSTRAP_RULES: [&'static [&'static str]; 4] = [
+        &[
+            "-i", "tap0", "-p", "udp", "--sport", "68", "--dport", "67", "-j", "ACCEPT",
+        ],
+        &[
+            "-i",
+            "tap0",
+            "-m",
+            "conntrack",
+            "--ctstate",
+            "ESTABLISHED,RELATED",
+            "--ctdir",
+            "REPLY",
+            "-j",
+            "ACCEPT",
+        ],
+        &["-i", "tap0", "-j", "DROP"],
+        &[
+            "-i",
+            "vpeer",
+            "-m",
+            "conntrack",
+            "--ctdir",
+            "REPLY",
+            "-j",
+            "DROP",
+        ],
+    ];
+
+    /// Close guest egress before Windows boot while keeping DHCP and
+    /// host-initiated readiness traffic with its replies working. Rules in
+    /// mangle PREROUTING run before conntrack exceptions and proxy redirects.
+    pub(crate) async fn isolate_windows_bootstrap(&self) -> Result<()> {
+        if self.windows_isolated.swap(true, Ordering::AcqRel) {
+            return Ok(());
+        }
+        let netns = self.namespace_path();
+        let result = async {
+            for rule in Self::WINDOWS_BOOTSTRAP_RULES.iter().rev().copied() {
+                let mut args = vec!["-I", "PREROUTING", "1"];
+                args.extend_from_slice(rule);
+                Self::run_namespace_iptables(&netns, Some("mangle"), &args).await?;
+            }
+            Ok::<(), anyhow::Error>(())
+        }
+        .await;
+        if let Err(error) = result {
+            for rule in Self::WINDOWS_BOOTSTRAP_RULES {
+                let mut args = vec!["-D", "PREROUTING"];
+                args.extend_from_slice(rule);
+                let _ = Self::delete_namespace_iptables_rule(&netns, &args).await;
+            }
+            self.windows_isolated.store(false, Ordering::Release);
+            return Err(error);
+        }
+        // The TAP is closed; drop old proxy sessions and their listener before
+        // the guest is reconstructed. Readiness activates the policy later.
+        self.egress_proxy.teardown(self.host_interaction_ip);
+        Ok(())
+    }
+
+    /// Remove temporary bootstrap isolation after the requested egress policy
+    /// has been activated.
+    pub(crate) async fn finish_windows_bootstrap(&self) -> Result<()> {
+        if !self.windows_isolated.swap(false, Ordering::AcqRel) {
+            return Ok(());
+        }
+        let netns = self.namespace_path();
+        let mut first_error = None;
+        for rule in Self::WINDOWS_BOOTSTRAP_RULES {
+            let mut args = vec!["-D", "PREROUTING"];
+            args.extend_from_slice(rule);
+            if let Err(error) = Self::delete_namespace_iptables_rule(&netns, &args).await {
+                if first_error.is_none() {
+                    first_error = Some(error);
+                }
+            }
+        }
+        if let Some(error) = first_error {
+            self.windows_isolated.store(true, Ordering::Release);
+            return Err(error);
+        }
+        Ok(())
     }
 
     pub(crate) fn set_egress_policy(

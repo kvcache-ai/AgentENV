@@ -1,16 +1,18 @@
 //! Host resources a running sandbox owns.
 
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
 use tracing::{debug, warn};
 
+use crate::cfg::ConfigManager;
 use crate::sandbox::custom_extension::CustomExtensionHookGuard;
 use crate::sandbox::network::SlotLease;
 use crate::sandbox::ublk::{
-    LocalStartupPrefetch, OverlaybdRuntimeHandle, SharedReadOnlyDevice, UblkDevice,
-    UblkDeviceManager,
+    LocalStartupPrefetch, OverlaybdRuntimeHandle, PackRecordingWindow, SharedReadOnlyDevice,
+    UblkCreateSpec, UblkDevice, UblkDeviceManager,
 };
 
 /// Every host resource acquired while starting a sandbox.
@@ -20,6 +22,7 @@ use crate::sandbox::ublk::{
 #[derive(Default)]
 pub(crate) struct SandboxResources {
     pub(crate) network_slot: Option<SlotLease>,
+    pub(crate) dhcp_child: Option<tokio::process::Child>,
     pub(crate) rootfs_runtime: Option<OverlaybdRuntimeHandle>,
     pub(crate) tools_ublk_device: Option<SharedReadOnlyDevice>,
     pub(crate) mem_ublk_device: Option<SharedReadOnlyDevice>,
@@ -39,6 +42,119 @@ pub(crate) struct SandboxResources {
 }
 
 impl SandboxResources {
+    /// Pack-recording VMs get a dedicated, non-shared memory device: sharing
+    /// one (or the block-device page cache behind it) would hide first-touch
+    /// reads from the recorder.
+    pub(crate) async fn create_pack_recording_mem_device(
+        &mut self,
+        image_config_path: &Path,
+        vm_state_path: &Path,
+    ) -> Result<PathBuf> {
+        let global_config = ConfigManager::global_config();
+        let device = UblkDeviceManager::global()
+            .create_dedicated_mem_device(&UblkCreateSpec {
+                image_config: image_config_path.to_path_buf(),
+                global_config: global_config
+                    .memory_snapshot
+                    .overlaybd_global_config_path
+                    .clone(),
+                read_only_upper: false,
+            })
+            .await
+            .context("create dedicated memory ublk device for pack recording")?;
+        let device_path = device.device_path().to_path_buf();
+        let device_id = device.dev_id();
+        // Store the device BEFORE any fallible step below: `stop()` owns
+        // its deletion, so an arming failure cannot leak the device.
+        self.mem_dedicated_device = Some(device);
+
+        // Arm the first-touch recorder BEFORE the snapshot loads so FC's
+        // load-time reads and the guest's first faults are all recorded.
+        let pack_config = &global_config.snapshot.memory_startup_pack;
+        let output = vm_state_path
+            .parent()
+            .map(|dir| dir.join(crate::snapshot::MEMORY_STARTUP_TRACE_ARTIFACT))
+            .context("pack recording requires a snapshot artifact dir")?;
+        UblkDeviceManager::global()
+            .start_pack_recording(
+                device_id,
+                &output,
+                PackRecordingWindow {
+                    max_pages: u32::try_from(
+                        (pack_config.max_pack_bytes / overlaybd::startup_pack::PACK_PAGE_BYTES)
+                            .min(u64::from(overlaybd::startup_pack::MAX_PACK_PAGES)),
+                    )
+                    .unwrap_or(overlaybd::startup_pack::MAX_PACK_PAGES),
+                    min_window_ms: pack_config.record_min_window_ms,
+                    quiet_ms: pack_config.record_quiet_ms,
+                    max_window_ms: pack_config.record_max_window_ms,
+                },
+            )
+            .await
+            .context("arm startup pack recorder")?;
+        Ok(device_path)
+    }
+
+    /// Create or reuse the shared memory device for this snapshot and start
+    /// any configured startup-pack prefetch.
+    pub(crate) async fn acquire_shared_mem_device(
+        &mut self,
+        image_config_path: &Path,
+        virtual_size: u64,
+        startup_pack: Option<&crate::snapshot::ResolvedStartupPack>,
+        read_only_upper: bool,
+        prefetch_timeout: Duration,
+    ) -> Result<PathBuf> {
+        let mem_global_config = ConfigManager::global_config()
+            .memory_snapshot
+            .overlaybd_global_config_path
+            .clone();
+        if let Some(pack) = startup_pack {
+            match &pack.source {
+                crate::snapshot::ResolvedStartupPackSource::OssUrl(_) => {
+                    UblkDeviceManager::global()
+                        .prefetch_startup_pack(image_config_path, &mem_global_config, pack)
+                        .await;
+                }
+                crate::snapshot::ResolvedStartupPackSource::LocalPath(_) => {
+                    // Local prefetch needs the actual shared memory device,
+                    // acquired below. Warming lower files is insufficient.
+                }
+            }
+        }
+        let mem_device = UblkDeviceManager::global()
+            .get_or_create_shared_mem(
+                &UblkCreateSpec {
+                    image_config: image_config_path.to_path_buf(),
+                    global_config: mem_global_config.clone(),
+                    read_only_upper,
+                },
+                virtual_size,
+                self.source_snapshot.clone(),
+            )
+            .await
+            .context("create or reuse shared memory ublk device for resume")?;
+        let device_path = mem_device.device_path().to_path_buf();
+
+        if let Some(pack) = startup_pack {
+            if matches!(
+                &pack.source,
+                crate::snapshot::ResolvedStartupPackSource::LocalPath(_)
+            ) {
+                self.stop_startup_prefetch(prefetch_timeout).await;
+                self.startup_prefetch_task =
+                    Some(crate::sandbox::ublk::submit_local_startup_prefetch(
+                        mem_device.clone(),
+                        mem_global_config.clone(),
+                        pack.clone(),
+                    ));
+            }
+        }
+
+        self.mem_ublk_device = Some(mem_device);
+        Ok(device_path)
+    }
+
     /// Ask the startup prefetch reader to stop before the VM is stopped.
     pub(crate) fn cancel_startup_prefetch(&self) {
         if let Some(task) = self.startup_prefetch_task.as_ref() {
@@ -62,6 +178,12 @@ impl SandboxResources {
         &mut self,
         prefetch_timeout: Duration,
     ) -> Result<()> {
+        if let Some(mut child) = self.dhcp_child.take() {
+            if child.try_wait().ok().flatten().is_none() {
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+            }
+        }
         // ublk devices go after VMM stop and before network cleanup.
         if let Some(runtime) = self.rootfs_runtime.as_ref() {
             UblkDeviceManager::global()

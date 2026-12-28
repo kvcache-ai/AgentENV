@@ -261,6 +261,10 @@ impl NetworkManager {
     }
 
     fn allocate_fresh_slot(&self) -> Result<Slot> {
+        self.allocate_fresh_slot_with_plan(self.slot_config.address_plan)
+    }
+
+    fn allocate_fresh_slot_with_plan(&self, address_plan: NetworkAddressPlan) -> Result<Slot> {
         if self.shutting_down() {
             return Err(anyhow!(ERR_SHUTTING_DOWN));
         }
@@ -274,12 +278,9 @@ impl NetworkManager {
 
         match self.allocated.set_next_free_bit() {
             Some(idx) => {
-                let mut slot = Slot::new(
-                    idx as u32,
-                    Arc::clone(&self.slot_config),
-                    Arc::clone(&self.egress_proxy),
-                )
-                .expect("BitSet index within valid range");
+                let config = self.slot_config.with_address_plan(address_plan);
+                let mut slot = Slot::new(idx as u32, config, Arc::clone(&self.egress_proxy))
+                    .expect("BitSet index within valid range");
                 if let Err(e) = slot.create_network() {
                     self.allocated.remove(idx);
                     return Err(anyhow!("Failed to create network: {e}"));
@@ -397,6 +398,25 @@ impl NetworkManager {
         .context("join network slot allocation")?
     }
 
+    pub(crate) async fn allocate_dhcp_slot(
+        &'static self,
+        policy: Option<SandboxNetworkPolicy>,
+    ) -> Result<SlotLease> {
+        tokio::task::spawn_blocking(move || {
+            let mut lease = SlotLease {
+                manager: self,
+                slot: Some(self.allocate_fresh_slot_with_plan(
+                    self.slot_config.address_plan.with_dhcp_link()?,
+                )?),
+                reusable: false,
+            };
+            lease.set_egress_policy(policy.as_ref())?;
+            Ok(lease)
+        })
+        .await
+        .context("join DHCP slot allocation")?
+    }
+
     /// Apply `policy` to the slot leased in `holder`, on the blocking pool.
     ///
     /// The lease is back in `holder` before the policy result is returned. A
@@ -426,6 +446,7 @@ impl NetworkManager {
         SlotLease {
             manager: self,
             slot: Some(slot),
+            reusable: true,
         }
     }
 
@@ -822,16 +843,21 @@ const LEASE_HOLDS_SLOT: &str = "lease holds its slot until it is released or des
 ///
 /// [`release`](Self::release) does the same explicitly and reports the error.
 /// [`destroy`](Self::destroy) tears the slot down instead of pooling it.
-pub(crate) struct SlotLease {
+pub struct SlotLease {
     manager: &'static NetworkManager,
     slot: Option<Slot>,
+    reusable: bool,
 }
 
 impl SlotLease {
     /// Return the slot to the manager, which pools it for reuse when it can.
     pub(crate) fn release(mut self) -> Result<()> {
         let slot = self.slot.take().expect(LEASE_HOLDS_SLOT);
-        self.manager.release(slot)
+        if self.reusable {
+            self.manager.release(slot)
+        } else {
+            self.manager.cleanup_slot_and_release_bit_inner(slot, false)
+        }
     }
 
     /// Tear the slot down and free its index without pooling it.
@@ -860,7 +886,12 @@ impl Drop for SlotLease {
     fn drop(&mut self) {
         if let Some(slot) = self.slot.take() {
             let idx = slot.idx;
-            match self.manager.release(slot) {
+            let result = if self.reusable {
+                self.manager.release(slot)
+            } else {
+                self.manager.cleanup_slot_and_release_bit_inner(slot, false)
+            };
+            match result {
                 Ok(()) => debug!(
                     slot = idx,
                     "network slot lease dropped, slot returned to the manager"

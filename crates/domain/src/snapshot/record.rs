@@ -42,6 +42,8 @@ pub struct SnapshotVolume {
     pub mount_path: String,
     #[serde(default)]
     pub mode: VolumeMode,
+    #[serde(default)]
+    pub filesystem: crate::VolumeFilesystem,
     pub size_mb: u64,
     pub layers: Vec<LayerRef>,
 }
@@ -154,6 +156,164 @@ impl SnapshotSource {
 
 /// Default VMM backend name for snapshots.
 pub const FIRECRACKER_BACKEND: &str = "firecracker";
+/// StratoVirt backend discriminator.
+pub const STRATOVIRT_BACKEND: &str = "stratovirt";
+
+/// Migration compatibility facts for a StratoVirt capture (format version 2).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StratoVirtMigrationProfile {
+    pub format_version: u32,
+    pub vmm_digest: String,
+    pub cpu_profile: String,
+    pub arch: String,
+    pub machine: String,
+    pub virtualization_mode: String,
+}
+
+/// Size and SHA-256 digest of one fixed StratoVirt artifact.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StratoVirtFileDigest {
+    pub size: u64,
+    pub sha256: String,
+}
+
+/// Ordered guest block device in a StratoVirt capture profile.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "role", rename_all = "snake_case")]
+pub enum StratoVirtDevice {
+    Tools {
+        read_only: bool,
+    },
+    Rootfs {
+        read_only: bool,
+    },
+    Attached {
+        drive_id: String,
+        mount_path: String,
+        read_only: bool,
+    },
+    Volume {
+        mount_path: String,
+        read_only: bool,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StratoVirtNetwork {
+    pub id: String,
+    pub mac: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StratoVirtBalloon {
+    pub free_page_reporting: bool,
+    pub deflate_on_oom: bool,
+}
+
+/// Version-2 StratoVirt Linux snapshot profile.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StratoVirtLinuxSnapshot {
+    pub migration: StratoVirtMigrationProfile,
+    pub kernel_digest: String,
+    pub control_plane_port: u16,
+    pub memory_layout: String,
+    pub external_memory_bytes: u64,
+    pub state: StratoVirtFileDigest,
+    pub memory: StratoVirtFileDigest,
+    pub devices: Vec<StratoVirtDevice>,
+    pub network: StratoVirtNetwork,
+    pub balloon: StratoVirtBalloon,
+}
+
+/// Windows system disk representation in a version-1 Windows profile.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum WindowsDiskFormat {
+    #[default]
+    Qcow2,
+    Raw,
+}
+
+/// Optional image version facts recorded with a Windows template or capture.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all(serialize = "camelCase"), deny_unknown_fields)]
+pub struct WindowsImageVersions {
+    #[serde(
+        default,
+        alias = "windowsBuild",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub windows_build: Option<String>,
+    #[serde(
+        default,
+        alias = "virtioDrivers",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub virtio_drivers: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stratovirt: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum WindowsBootKind {
+    Cold,
+    Memory,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum WindowsReadiness {
+    Probe,
+    Envd,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WindowsDisk {
+    pub format: WindowsDiskFormat,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file: Option<StratoVirtFileDigest>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WindowsVolume {
+    pub slot: u16,
+    pub mount_path: String,
+    pub read_only: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WindowsMigrationProfile {
+    pub vmm_digest: String,
+    pub cpu_profile: String,
+    pub state: StratoVirtFileDigest,
+    pub memory: StratoVirtFileDigest,
+}
+
+/// Version-1 Windows ARM64 StratoVirt snapshot profile.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WindowsSnapshot {
+    pub format_version: u32,
+    pub guest: String,
+    pub machine: String,
+    pub arch: String,
+    pub virtualization_mode: String,
+    pub boot_kind: WindowsBootKind,
+    pub readiness: WindowsReadiness,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub envd_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub control_plane_port: Option<u16>,
+    pub firmware: StratoVirtFileDigest,
+    pub variables: StratoVirtFileDigest,
+    pub disk: WindowsDisk,
+    #[serde(default)]
+    pub volumes: Vec<WindowsVolume>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub migration: Option<WindowsMigrationProfile>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_versions: Option<WindowsImageVersions>,
+}
 
 fn default_backend() -> String {
     FIRECRACKER_BACKEND.to_string()
@@ -164,6 +324,10 @@ fn default_backend() -> String {
 pub struct SnapshotManifest {
     #[serde(default = "default_backend")]
     pub backend: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stratovirt: Option<StratoVirtLinuxSnapshot>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub windows: Option<WindowsSnapshot>,
     #[serde(default)]
     pub memory_virtual_size: u64,
     #[serde(default)]
@@ -185,6 +349,8 @@ impl Default for SnapshotManifest {
     fn default() -> Self {
         Self {
             backend: default_backend(),
+            stratovirt: None,
+            windows: None,
             memory_virtual_size: 0,
             rootfs_virtual_size: 0,
             volume_drive_slots: 0,
@@ -430,6 +596,7 @@ mod tests {
                 size: 123,
                 uuid: None,
             })],
+            filesystem: Default::default(),
         });
 
         let value = serde_json::to_value(&record).expect("serialize snapshot record");

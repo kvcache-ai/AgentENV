@@ -1,0 +1,297 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1360" height="1220" viewBox="0 0 1360 1220" role="img" aria-labelledby="title desc">
+  <title id="title">After · The sandbox engine and its Firecracker driver</title>
+  <desc id="desc">Service and template constructors both create Sandbox with FirecrackerDriver. The engine coordinates resources and talks to guest envd. The driver controls FirecrackerInstance and can adopt a pooled process. The dashed path shows the test driver, which launches no virtual machine.</desc>
+  <defs>
+    <marker id="arrow" markerWidth="7" markerHeight="7" refX="6.5" refY="3.5" orient="auto">
+      <path d="M0 0L7 3.5L0 7Z" fill="#485f78"/>
+    </marker>
+    <marker id="primary" markerWidth="6" markerHeight="6" refX="5.5" refY="3" orient="auto">
+      <path d="M0 0L6 3L0 6Z" fill="#086960"/>
+    </marker>
+    <style>
+      text { font: 600 20px "Segoe UI", Arial, sans-serif; text-anchor: middle; fill: #18344e; }
+      .heading { font-weight: 700; font-size: 24px; text-anchor: start; }
+      .caption { font-size: 17px; font-weight: 400; fill: #3e546b; }
+      .box rect { fill: white; stroke: #9db1c6; stroke-width: 1.5; }
+      .side text { font-size: 18px; }
+      .side .caption { font-size: 17px; }
+      .client rect { fill: #def2ef; stroke: #6baaa5; }
+      .core rect { fill: #104e51; stroke: #104e51; }
+      .core text { fill: #fff; font-size: 26px; }
+      .core .caption { font-size: 20px; fill: #dcf7f1; }
+      .vmm rect { fill: #fff1d7; stroke: #bb8637; }
+      .guest rect { fill: #fff; stroke: #a59ac9; }
+      .edge path { fill: none; stroke: #485f78; stroke-width: 2.5; marker-end: url(#arrow); }
+      .main path { stroke: #086960; stroke-width: 3.5; marker-end: url(#primary); }
+      .edge text { fill: #344e66; font-size: 17px; font-weight: 500; }
+      .edge tspan { fill: #00665d; font-size: 18px; font-weight: 700; }
+      .driver rect { fill: #e1edf9; stroke: #6893bc; }
+      .driver text { font-size: 22px; }
+      .driver .caption { font-size: 17px; }
+      .edge .trait { fill: #065c56; font-size: 23px; font-weight: 700; }
+    </style>
+  </defs>
+  <rect width="1360" height="1220" fill="#f4f7fb" rx="18"/>
+  <text class="heading" x="24" y="34">After · Sandbox&lt;D&gt; owns the lifecycle</text>
+  <text class="caption" x="1330" y="33" style="text-anchor:end">Solid lines show production calls  ·  Dashed line shows tests</text>
+  <rect x="16" y="1108" width="1328" height="96" fill="#ece9fa" stroke="#b7afd6" rx="14"/>
+
+  <!-- Service and template entry points -->
+  <g class="box side" transform="translate(24 58)">
+    <rect width="186" height="78" rx="10"/>
+    <text x="93" y="34">Volume manager</text>
+    <text class="caption" x="93" y="58">Files and leases</text>
+  </g>
+  <g class="box" transform="translate(294 58)">
+    <rect width="188" height="78" rx="10"/>
+    <text x="94" y="34">Node API</text>
+    <text class="caption" x="94" y="58">Logical drives</text>
+  </g>
+  <g class="box" transform="translate(562 58)">
+    <rect width="236" height="78" rx="10"/>
+    <text x="118" y="34">Snapshot manager</text>
+    <text class="caption" x="118" y="58">Publish and resolve</text>
+  </g>
+  <g class="box" transform="translate(878 58)">
+    <rect width="188" height="78" rx="10"/>
+    <text x="94" y="34">Template builder</text>
+    <text class="caption" x="94" y="58">Build and publish</text>
+  </g>
+  <g class="box side" transform="translate(1150 58)">
+    <rect width="174" height="78" rx="10"/>
+    <text x="87" y="34">Node server</text>
+    <text class="caption" x="87" y="58">Setup and reporting</text>
+  </g>
+  <g class="box side" transform="translate(24 182)">
+    <rect width="186" height="64" rx="10"/>
+    <text x="93" y="27">File persister</text>
+    <text class="caption" x="93" y="50">Paused state</text>
+  </g>
+  <g class="box side" transform="translate(24 270)">
+    <rect width="186" height="64" rx="10"/>
+    <text x="93" y="27">Image cache</text>
+    <text class="caption" x="93" y="50">Artifact pins</text>
+  </g>
+  <g class="box" transform="translate(294 182)">
+    <rect width="188" height="152" rx="10"/>
+    <text x="94" y="59">Orchestrator</text>
+    <text class="caption" x="94" y="87">Lifecycle, routes</text>
+    <text class="caption" x="94" y="110">and runtime handles</text>
+  </g>
+  <g class="box side" transform="translate(546 218)">
+    <rect width="268" height="85" rx="10"/>
+    <text x="134" y="39">NodeSandboxFactory</text>
+    <text class="caption" x="134" y="65">and template constructors</text>
+  </g>
+  <g class="box" transform="translate(878 182)">
+    <rect width="188" height="152" rx="10"/>
+    <text x="94" y="59">Template runner</text>
+    <text class="caption" x="94" y="87">Temporary storage</text>
+    <text class="caption" x="94" y="110">and guest steps</text>
+  </g>
+  <g class="box side" transform="translate(1150 182)">
+    <rect width="174" height="64" rx="10"/>
+    <text x="87" y="27">Scheduler</text>
+    <text class="caption" x="87" y="50">Cluster CPU policy</text>
+  </g>
+  <g class="box side" transform="translate(1150 270)">
+    <rect width="174" height="64" rx="10"/>
+    <text x="87" y="27">Node runtime</text>
+    <text class="caption" x="87" y="50">Version probe</text>
+  </g>
+
+  <!-- Shared sandbox and host dependencies -->
+  <g class="box core" transform="translate(463 436)">
+    <rect width="434" height="190" rx="16"/>
+    <text x="217" y="61">Sandbox engine · Sandbox&lt;D&gt;</text>
+    <path d="M53 82H381" stroke="#609c98"/>
+    <text class="caption" x="217" y="119">Host resources and guest readiness</text>
+    <text class="caption" x="217" y="151">Capture, fork and teardown</text>
+  </g>
+  <g class="box" transform="translate(24 436)">
+    <rect width="260" height="80" rx="10"/>
+    <text x="130" y="34">UblkDeviceManager</text>
+    <text class="caption" x="130" y="59">Disks and shared RAM layers</text>
+  </g>
+  <g class="box" transform="translate(24 546)">
+    <rect width="260" height="80" rx="10"/>
+    <text x="130" y="34">NetworkManager</text>
+    <text class="caption" x="130" y="59">Namespace, tap and IP</text>
+  </g>
+  <g class="box" transform="translate(1076 436)">
+    <rect width="248" height="80" rx="10"/>
+    <text x="124" y="34">Extension hooks</text>
+    <text class="caption" x="124" y="59">Client and hook guard</text>
+  </g>
+  <g class="box client" transform="translate(1076 546)">
+    <rect width="248" height="80" rx="10"/>
+    <text x="124" y="34">EnvdInstance</text>
+    <text class="caption" x="124" y="59">Guest agent client</text>
+  </g>
+
+  <!-- The diagram follows the Firecracker driver and its test alternative. -->
+  <g class="box driver" transform="translate(525 731)">
+    <rect width="310" height="80" rx="11"/>
+    <text x="155" y="34">FirecrackerDriver</text>
+    <text class="caption" x="155" y="59">Machine configuration and state</text>
+  </g>
+  <g class="box side" transform="translate(908 731)">
+    <rect width="230" height="80" rx="11" stroke-dasharray="6 4"/>
+    <text x="115" y="34">FakeDriver</text>
+    <text class="caption" x="115" y="59">Tests only · no VM</text>
+  </g>
+  <g class="box side" transform="translate(125 731)">
+    <rect width="230" height="80" rx="10"/>
+    <text x="115" y="34">FirecrackerPool</text>
+    <text class="caption" x="115" y="59">Empty process and lease</text>
+  </g>
+  <g class="box client" transform="translate(525 853)">
+    <rect width="310" height="74" rx="10"/>
+    <text x="155" y="31">FirecrackerInstance</text>
+    <text class="caption" x="155" y="55">Process handle and HTTP client</text>
+  </g>
+  <g class="box vmm" transform="translate(525 988)">
+    <rect width="310" height="74" rx="10"/>
+    <text x="155" y="31">Firecracker process</text>
+    <text class="caption" x="155" y="55">vCPUs, RAM and virtio</text>
+  </g>
+
+  <!-- The engine also talks to the guest over TCP. -->
+  <text x="151" y="1163">Linux guest</text>
+  <g class="box guest" transform="translate(300 1120)">
+    <rect width="760" height="72" rx="10"/>
+    <text x="380" y="31">Kernel and /init</text>
+    <text class="caption" x="380" y="55">Tools on vda, user rootfs on vdb, extra drives from vdc</text>
+  </g>
+  <g class="box guest" transform="translate(1076 1120)">
+    <rect width="248" height="72" rx="10"/>
+    <text x="124" y="31">Guest envd</text>
+    <text class="caption" x="124" y="55">Commands and files</text>
+  </g>
+
+  <!-- Contract identifiers belong to the directed edges. -->
+  <g class="edge">
+    <path d="M294 97H212"/>
+    <text x="252" y="87"><tspan>IF-15</tspan></text>
+    <text x="252" y="120">leases</text>
+  </g>
+  <g class="edge">
+    <path d="M482 97H560"/>
+    <text x="521" y="87"><tspan>IF-4</tspan></text>
+    <text x="521" y="120">publish</text>
+  </g>
+  <g class="edge">
+    <path d="M878 97H800"/>
+    <text x="839" y="87"><tspan>IF-4</tspan></text>
+    <text x="839" y="120">publish</text>
+  </g>
+  <g class="edge">
+    <path d="M1150 97H1068"/>
+    <text x="1109" y="87"><tspan>IF-18</tspan></text>
+    <text x="1109" y="120">setup</text>
+  </g>
+  <g class="edge main">
+    <path d="M388 136V180"/>
+    <text x="429" y="165">launch</text>
+  </g>
+  <g class="edge main">
+    <path d="M972 136V180"/>
+    <text x="1011" y="165">build</text>
+  </g>
+  <g class="edge">
+    <path d="M1237 136V180"/>
+    <text x="1198" y="165"><tspan>IF-19</tspan></text>
+    <text x="1284" y="165">FC CPU</text>
+  </g>
+  <g class="edge">
+    <path d="M294 214H212"/>
+    <text x="252" y="204"><tspan>IF-3</tspan></text>
+    <text x="252" y="237">record</text>
+  </g>
+  <g class="edge">
+    <path d="M294 302H212"/>
+    <text x="252" y="292"><tspan>IF-16</tspan></text>
+    <text x="252" y="325">pin</text>
+  </g>
+  <g class="edge">
+    <path d="M1066 302H1148"/>
+    <text x="1108" y="292"><tspan>IF-17</tspan></text>
+    <text x="1108" y="325">probe</text>
+  </g>
+  <g class="edge main">
+    <path d="M482 191H668Q680 191 680 203V216"/>
+    <text x="656" y="178"><tspan>IF-1</tspan> · SandboxBackendFactory</text>
+  </g>
+  <g class="edge main">
+    <path d="M878 258H816"/>
+    <text x="846" y="246"><tspan>IF-5</tspan></text>
+  </g>
+  <g class="edge main">
+    <path d="M680 303V434"/>
+    <text x="748" y="365">constructs</text>
+  </g>
+  <g class="edge main">
+    <path d="M388 334V389Q388 400 399 400H524Q535 400 535 411V434"/>
+    <text x="501" y="386"><tspan>IF-2</tspan> · SandboxBackend</text>
+  </g>
+  <g class="edge main">
+    <path d="M972 334V389Q972 400 961 400H836Q825 400 825 411V434"/>
+    <text x="891" y="365"><tspan>IF-2</tspan> · lifecycle</text>
+    <text x="891" y="388"><tspan>IF-6</tspan> · run steps</text>
+  </g>
+  <g class="edge">
+    <path d="M463 476H286"/>
+    <text x="373" y="463"><tspan>IF-10</tspan> · devices</text>
+    <text x="373" y="499"><tspan>IF-20</tspan> · prefetch</text>
+  </g>
+  <g class="edge">
+    <path d="M463 586H286"/>
+    <text x="373" y="573"><tspan>IF-11</tspan> · lease</text>
+  </g>
+  <g class="edge">
+    <path d="M897 476H1074"/>
+    <text x="987" y="463"><tspan>IF-14</tspan> · hooks</text>
+    <text x="987" y="499">Called by engine</text>
+  </g>
+  <g class="edge main">
+    <path d="M897 586H1074"/>
+    <text x="987" y="573"><tspan>IF-12</tspan> · guest API</text>
+  </g>
+
+  <!-- Process control and guest communication have separate paths. -->
+  <g class="edge main">
+    <path d="M680 626V729"/>
+    <text class="trait" x="581" y="669">VmmDriver</text>
+    <text x="516" y="698">Launch · capture · restore · stop</text>
+    <text x="811" y="716"><tspan>IF-15</tspan> · device layout</text>
+  </g>
+  <g class="edge">
+    <path d="M680 681H1011Q1023 681 1023 693V729" stroke-dasharray="7 5"/>
+    <text x="909" y="668">Same driver contract</text>
+  </g>
+  <g class="edge">
+    <path d="M525 771H357"/>
+    <text x="440" y="759"><tspan>IF-8</tspan> · acquire</text>
+  </g>
+  <g class="edge main">
+    <path d="M680 811V851"/>
+    <text x="728" y="838">owns</text>
+  </g>
+  <g class="edge main">
+    <path d="M680 927V986"/>
+    <text x="568" y="950"><tspan>IF-7</tspan> · HTTP over Unix</text>
+    <text x="600" y="974"><tspan>IF-13</tspan> · MMDS</text>
+    <text x="769" y="963"><tspan>IF-8</tspan> · launch</text>
+  </g>
+  <g class="edge main">
+    <path d="M680 1062V1118"/>
+    <text x="831" y="1097"><tspan>IF-9</tspan> · boot or restore Linux</text>
+  </g>
+  <g class="edge main">
+    <path d="M1200 626V1118"/>
+    <text x="1268" y="857"><tspan>IF-12</tspan></text>
+    <text x="1268" y="885">HTTP and</text>
+    <text x="1268" y="908">gRPC over</text>
+    <text x="1268" y="931">TCP</text>
+  </g>
+</svg>

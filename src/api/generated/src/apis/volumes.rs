@@ -71,6 +71,24 @@ pub enum VolumesVolumeIdGetResponse {
     Status500_ServerError(models::Error),
 }
 
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
+#[must_use]
+#[allow(clippy::large_enum_variant)]
+pub enum VolumesWindowsPostResponse {
+    /// Successfully created a new NTFS team volume
+    Status201_SuccessfullyCreatedANewNTFSTeamVolume(models::Volume),
+    /// Bad request
+    Status400_BadRequest(models::Error),
+    /// Authentication error
+    Status401_AuthenticationError(models::Error),
+    /// Not found
+    Status404_NotFound(models::Error),
+    /// Conflict
+    Status409_Conflict(models::Error),
+    /// Server error
+    Status500_ServerError(models::Error),
+}
+
 /// Volumes
 #[async_trait]
 #[allow(clippy::ptr_arg)]
@@ -128,4 +146,17 @@ pub trait Volumes<E: std::fmt::Debug + Send + Sync + 'static = ()>: super::Error
         claims: &Self::Claims,
         path_params: &models::VolumesVolumeIdGetPathParams,
     ) -> Result<VolumesVolumeIdGetResponse, E>;
+
+    /// Create NTFS team volume.
+    ///
+    /// VolumesWindowsPost - POST /volumes/windows
+    async fn volumes_windows_post(
+        &self,
+
+        method: &Method,
+        host: &Host,
+        cookies: &CookieJar,
+        claims: &Self::Claims,
+        body: &models::NewWindowsVolume,
+    ) -> Result<VolumesWindowsPostResponse, E>;
 }

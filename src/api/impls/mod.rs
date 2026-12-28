@@ -12,6 +12,7 @@ mod template_helpers;
 #[cfg(test)]
 mod tenancy_tests;
 mod volumes;
+mod windows;
 
 use std::sync::Arc;
 

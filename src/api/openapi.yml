@@ -1809,6 +1809,83 @@ components:
         - image
         - imageDigest
 
+    WindowsTemplateImportRequest:
+      type: object
+      properties:
+        sourceTemplateID:
+          type: string
+          description: Node-configured Windows template ID to publish.
+        alias:
+          type: string
+          description: Optional alias for the published template.
+      required:
+        - sourceTemplateID
+
+    WindowsTemplateImportResponse:
+      type: object
+      properties:
+        templateID:
+          type: string
+          description: Identifier of the published Windows template.
+      required:
+        - templateID
+
+    NewWindowsVolume:
+      type: object
+      properties:
+        name:
+          type: string
+          description: Name of the NTFS volume.
+          pattern: "^[a-zA-Z0-9_-]+$"
+        mode:
+          type: string
+          enum: [exclusive, ro]
+          description: Access mode for the NTFS volume.
+        sizeMB:
+          type: integer
+          format: int64
+          minimum: 16
+          maximum: 2097151
+          default: 65536
+          description: Volume size in MiB. Must be at least 16 MiB and less than 2 TiB.
+        fromVolume:
+          type: string
+          description: Existing cleanly detached NTFS volume ID or name to clone.
+      required:
+        - name
+        - mode
+
+    WindowsTemplateRequirements:
+      type: object
+      properties:
+        backend:
+          type: string
+        guest:
+          type: string
+        machine:
+          type: string
+        architecture:
+          type: string
+        virtualizationMode:
+          type: string
+        nodeLocal:
+          type: boolean
+        requiresUblk:
+          type: boolean
+        firmwareDigest:
+          type: string
+        vmmDigest:
+          type: string
+        cpuProfile:
+          type: string
+        formatVersion:
+          type: integer
+          format: uint32
+        imageVersions:
+          type: object
+          additionalProperties:
+            type: string
+
 tags:
   - name: admin
   - name: templates
@@ -2751,6 +2828,45 @@ paths:
         "503":
           $ref: "#/components/responses/503"
 
+  /sandboxes/{sandboxID}/disk-snapshots:
+    post:
+      summary: Create cold disk snapshot
+      description: Capture a cold disk-only Windows snapshot. The running guest is shut down cleanly, its system disk, firmware, UEFI variables and NTFS volume generations are published as a distributed snapshot, and the source is cold-booted again. Local placement is rejected.
+      tags: [sandboxes]
+      security:
+        - ApiKeyAuth: []
+        - AuthProviderBearerAuth: []
+          AuthProviderTeamAuth: []
+        - AdminApiKeyAuth: []
+          AdminTeamAuth: []
+      parameters:
+        - $ref: "#/components/parameters/sandboxID"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/SandboxSnapshotRequest"
+      responses:
+        "201":
+          description: Disk snapshot created successfully
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SnapshotInfo"
+        "400":
+          $ref: "#/components/responses/400"
+        "401":
+          $ref: "#/components/responses/401"
+        "404":
+          $ref: "#/components/responses/404"
+        "409":
+          $ref: "#/components/responses/409"
+        "500":
+          $ref: "#/components/responses/500"
+        "503":
+          $ref: "#/components/responses/503"
+
   /snapshots:
     get:
       summary: List snapshots
@@ -3225,6 +3341,72 @@ paths:
         "500":
           $ref: "#/components/responses/500"
 
+  /templates/windows/import:
+    post:
+      summary: Import node-configured Windows template
+      description: Publish a node-local Windows template from the operator-configured templates table under a new template ID and optional alias.
+      tags: [templates]
+      security:
+        - ApiKeyAuth: []
+        - AuthProviderBearerAuth: []
+          AuthProviderTeamAuth: []
+        - AdminApiKeyAuth: []
+          AdminTeamAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/WindowsTemplateImportRequest"
+      responses:
+        "201":
+          description: Windows template published successfully
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/WindowsTemplateImportResponse"
+        "400":
+          $ref: "#/components/responses/400"
+        "401":
+          $ref: "#/components/responses/401"
+        "404":
+          $ref: "#/components/responses/404"
+        "500":
+          $ref: "#/components/responses/500"
+
+  /templates/{templateID}/requirements:
+    get:
+      summary: Get template runtime requirements
+      description: Report the VMM, guest, machine, firmware and migration compatibility requirements for a template, snapshot ID, or node-local Windows template.
+      tags: [templates]
+      security:
+        - ApiKeyAuth: []
+        - AuthProviderBearerAuth: []
+          AuthProviderTeamAuth: []
+        - AdminApiKeyAuth: []
+          AdminTeamAuth: []
+      parameters:
+        - $ref: "#/components/parameters/templateID"
+      responses:
+        "200":
+          description: Successfully returned template runtime requirements
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/WindowsTemplateRequirements"
+        "400":
+          $ref: "#/components/responses/400"
+        "401":
+          $ref: "#/components/responses/401"
+        "404":
+          $ref: "#/components/responses/404"
+        "409":
+          $ref: "#/components/responses/409"
+        "500":
+          $ref: "#/components/responses/500"
+        "503":
+          $ref: "#/components/responses/503"
+
   /templates/aliases/{alias}:
     get:
       summary: Check template alias
@@ -3379,6 +3561,41 @@ paths:
           $ref: "#/components/responses/400"
         "401":
           $ref: "#/components/responses/401"
+        "409":
+          $ref: "#/components/responses/409"
+        "500":
+          $ref: "#/components/responses/500"
+
+  /volumes/windows:
+    post:
+      summary: Create NTFS team volume
+      description: Create an NTFS persistent volume formatted for Windows guests, or clone a cleanly detached NTFS source volume.
+      tags: [volumes]
+      security:
+        - ApiKeyAuth: []
+        - AuthProviderBearerAuth: []
+          AuthProviderTeamAuth: []
+        - AdminApiKeyAuth: []
+          AdminTeamAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/NewWindowsVolume"
+      responses:
+        "201":
+          description: Successfully created a new NTFS team volume
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Volume"
+        "400":
+          $ref: "#/components/responses/400"
+        "401":
+          $ref: "#/components/responses/401"
+        "404":
+          $ref: "#/components/responses/404"
         "409":
           $ref: "#/components/responses/409"
         "500":

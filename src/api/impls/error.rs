@@ -243,6 +243,9 @@ impl From<VolumeError> for ApiError {
             | VolumeError::MultipleSources
             | VolumeError::SourceNotFound(_)
             | VolumeError::InvalidSize
+            | VolumeError::InvalidNtfsSize
+            | VolumeError::FilesystemMismatch
+            | VolumeError::NotCleanlyDetached
             | VolumeError::EmptySnapshotLayers
             | VolumeError::InvalidNextToken
             | VolumeError::InvalidPageLimit

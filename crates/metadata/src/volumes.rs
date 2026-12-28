@@ -1,15 +1,15 @@
 //! Persistent volume records and lease management.
 
 use agentenv_domain::{
-    is_valid_volume_component, LayerRef, ResourceKind, Scope, VolumeLeaseOp, VolumeMode,
-    VolumeRecord, VolumeStatus,
+    is_valid_volume_component, LayerRef, ResourceKind, Scope, VolumeFilesystem, VolumeLeaseOp,
+    VolumeMode, VolumeRecord, VolumeStatus,
 };
 
 use crate::db::{is_unique_violation, DbRow, DbTx, MetaSqlExt, Sql};
 use crate::layers::{attach_layers, collect_disk_relations, release_owner_heads, sync_owner_heads};
 use crate::{MetaError, MetaResult, MetaServer};
 
-const COLS: &str = "volume_id, name, mode, size_mb, status, backing_layers_json, reserved_by, ro_mounts_json, team_id";
+const COLS: &str = "volume_id, name, mode, size_mb, status, backing_layers_json, reserved_by, ro_mounts_json, team_id, filesystem, clean_detach_json";
 
 fn decode_volume(row: DbRow) -> MetaResult<VolumeRecord> {
     Ok(VolumeRecord {
@@ -18,6 +18,8 @@ fn decode_volume(row: DbRow) -> MetaResult<VolumeRecord> {
         name: row.get(1)?,
         mode: VolumeMode::parse(&row.get::<String>(2)?)
             .map_err(|e| MetaError::backend("decode volume mode", e))?,
+        filesystem: VolumeFilesystem::parse(&row.get::<String>(9)?)
+            .map_err(|e| MetaError::backend("decode volume filesystem", e))?,
         size_mb: u64::try_from(row.get::<i64>(3)?)
             .map_err(|e| MetaError::backend("decode volume size", e))?,
         status: VolumeStatus::parse(&row.get::<String>(4)?)
@@ -27,6 +29,13 @@ fn decode_volume(row: DbRow) -> MetaResult<VolumeRecord> {
         reserved_by_sandbox_id: row.get(6)?,
         read_only_mounts: serde_json::from_str::<Vec<String>>(&row.get::<String>(7)?)
             .map_err(|e| MetaError::backend("decode volume read-only mounts", e))?,
+        clean_detach_layers: row
+            .get::<Option<String>>(10)?
+            .map(|raw| {
+                serde_json::from_str::<Vec<LayerRef>>(&raw)
+                    .map_err(|e| MetaError::backend("decode volume clean detach", e))
+            })
+            .transpose()?,
     })
 }
 
@@ -162,6 +171,12 @@ impl MetaServer {
         }
         let ro_mounts_json = serde_json::to_string(&record.read_only_mounts)
             .map_err(|e| MetaError::backend("encode read-only mounts", e))?;
+        let clean_detach_json = record
+            .clean_detach_layers
+            .as_ref()
+            .map(serde_json::to_string)
+            .transpose()
+            .map_err(|e| MetaError::backend("encode volume clean detach", e))?;
         loop {
             let mut tx = self.database.begin("begin volume creation").await?;
             let mut backing_layers = record.backing_layers.clone();
@@ -208,8 +223,8 @@ impl MetaServer {
             let inserted = tx
                 .execute(
                     Sql::new(
-                        "INSERT INTO volumes (volume_id, name, mode, size_mb, status, backing_layers_json, reserved_by, ro_mounts_json, team_id)
-                         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
+                        "INSERT INTO volumes (volume_id, name, mode, size_mb, status, backing_layers_json, reserved_by, ro_mounts_json, team_id, filesystem, clean_detach_json)
+                         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)",
                     )
                     .bind(&record.id)
                     .bind(&record.name)
@@ -219,7 +234,9 @@ impl MetaServer {
                     .bind(&backing_layers_json)
                     .bind(record.reserved_by_sandbox_id.as_deref())
                     .bind(&ro_mounts_json)
-                    .bind(record.team_id),
+                    .bind(record.team_id)
+                    .bind(record.filesystem.as_str())
+                    .bind(clean_detach_json.as_deref()),
                 )
                 .await;
             if let Err(error) = inserted {
@@ -283,6 +300,7 @@ impl MetaServer {
             if existing.team_id != record.team_id
                 || existing.name != record.name
                 || existing.mode != record.mode
+                || existing.filesystem != record.filesystem
                 || existing.size_mb != record.size_mb
             {
                 return Err(MetaError::invalid(
@@ -299,16 +317,29 @@ impl MetaServer {
             let mut next = record.clone();
             next.reserved_by_sandbox_id = existing.reserved_by_sandbox_id;
             next.read_only_mounts = existing.read_only_mounts;
+            // Only the lease transaction can certify a clean NTFS generation.
+            next.clean_detach_layers = if layers_changed {
+                None
+            } else {
+                existing.clean_detach_layers
+            };
 
+            let clean_detach_json = next
+                .clean_detach_layers
+                .as_ref()
+                .map(serde_json::to_string)
+                .transpose()
+                .map_err(|e| MetaError::backend("encode volume clean detach", e))?;
             tx.execute(
                 Sql::new(
                     "UPDATE volumes
-                     SET status = $2, backing_layers_json = $3
+                     SET status = $2, backing_layers_json = $3, clean_detach_json = $4
                      WHERE volume_id = $1",
                 )
                 .bind(&next.id)
                 .bind(next.status.as_str())
-                .bind(&backing_layers_json),
+                .bind(&backing_layers_json)
+                .bind(clean_detach_json.as_deref()),
             )
             .await
             .meta_err("update volume")?;
@@ -386,7 +417,9 @@ impl MetaServer {
     ) -> MetaResult<Option<VolumeRecord>> {
         require_component(reference, "reference")?;
         match &op {
-            VolumeLeaseOp::Acquire { owner } | VolumeLeaseOp::Release { owner } => {
+            VolumeLeaseOp::Acquire { owner }
+            | VolumeLeaseOp::Release { owner }
+            | VolumeLeaseOp::ReleaseClean { owner } => {
                 require_component(owner, "owner")?;
             }
         }
@@ -398,7 +431,7 @@ impl MetaServer {
                 VolumeLeaseOp::Acquire { .. } => Err(MetaError::VolumeNotFound {
                     lookup: reference.to_owned(),
                 }),
-                VolumeLeaseOp::Release { .. } => Ok(None),
+                VolumeLeaseOp::Release { .. } | VolumeLeaseOp::ReleaseClean { .. } => Ok(None),
             };
         };
         let prev = (
@@ -422,7 +455,10 @@ impl MetaServer {
                             });
                         }
                         Some(_) => {}
-                        None => vol.reserved_by_sandbox_id = Some(owner.clone()),
+                        None => {
+                            vol.reserved_by_sandbox_id = Some(owner.clone());
+                            vol.clean_detach_layers = None;
+                        }
                     },
                     VolumeMode::ReadOnly if !vol.read_only_mounts.contains(owner) => {
                         vol.read_only_mounts.push(owner.clone());
@@ -430,9 +466,15 @@ impl MetaServer {
                     VolumeMode::ReadOnly => {}
                 }
             }
-            VolumeLeaseOp::Release { owner } => {
+            VolumeLeaseOp::Release { owner } | VolumeLeaseOp::ReleaseClean { owner } => {
                 if vol.reserved_by_sandbox_id.as_deref() == Some(owner.as_str()) {
                     vol.reserved_by_sandbox_id = None;
+                    if matches!(op, VolumeLeaseOp::ReleaseClean { .. })
+                        && vol.filesystem == VolumeFilesystem::Ntfs
+                        && vol.status == VolumeStatus::Ready
+                    {
+                        vol.clean_detach_layers = Some(vol.backing_layers.clone());
+                    }
                 }
                 vol.read_only_mounts.retain(|entry| entry != owner);
             }
@@ -442,15 +484,22 @@ impl MetaServer {
         {
             let ro_mounts_json = serde_json::to_string(&vol.read_only_mounts)
                 .map_err(|e| MetaError::backend("encode read-only mounts", e))?;
+            let clean_detach_json = vol
+                .clean_detach_layers
+                .as_ref()
+                .map(serde_json::to_string)
+                .transpose()
+                .map_err(|e| MetaError::backend("encode volume clean detach", e))?;
             tx.execute(
                 Sql::new(
                     "UPDATE volumes
-                     SET reserved_by = $2, ro_mounts_json = $3
+                     SET reserved_by = $2, ro_mounts_json = $3, clean_detach_json = $4
                      WHERE volume_id = $1",
                 )
                 .bind(&vol.id)
                 .bind(vol.reserved_by_sandbox_id.as_deref())
-                .bind(&ro_mounts_json),
+                .bind(&ro_mounts_json)
+                .bind(clean_detach_json.as_deref()),
             )
             .await
             .meta_err("replace volume owner")?;

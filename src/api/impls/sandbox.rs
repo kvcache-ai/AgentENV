@@ -18,11 +18,12 @@ use crate::orchestrator::{
 };
 use crate::prometheus::SandboxStageTimer;
 use crate::repository::RepositoryError;
+use crate::sandbox::stratovirt::WindowsSandboxBuildSpec;
 use crate::sandbox::{normalize_mount_path, CustomExtensionParams, ExtraDrive, ExtraDriveKind};
 use crate::sandbox::{BaseSandboxNetworkPolicy, SandboxNetworkEgressPolicy, SandboxNetworkPolicy};
 use crate::snapshot::{SnapshotAlias, SnapshotId, SnapshotSource, SnapshotVolume};
 use crate::types::{ImageConfigs, SandboxId, SandboxResources, Scope, TeamId};
-use crate::volume::{VolumeManager, VolumeMode};
+use crate::volume::{VolumeFilesystem, VolumeManager, VolumeMode};
 use agentenv_http_server::apis::sandboxes::*;
 use agentenv_http_server::models;
 use agentenv_http_server::types::Nullable;
@@ -136,7 +137,7 @@ fn paused_retention_seconds_model(m: &SandboxMetadata) -> Nullable<i64> {
 }
 
 /// The paused retention of a request. The generated models check its range.
-fn paused_retention_from_model(secs: Option<&Nullable<u64>>) -> Option<Duration> {
+pub(super) fn paused_retention_from_model(secs: Option<&Nullable<u64>>) -> Option<Duration> {
     match secs {
         Some(Nullable::Present(secs)) => Some(Duration::from_secs(*secs)),
         Some(Nullable::Null) | None => None,
@@ -150,7 +151,7 @@ fn volume_mounts_model(mounts: &HashMap<String, String>) -> Vec<models::SandboxV
         .collect()
 }
 
-fn volume_mounts_from_model(
+pub(super) fn volume_mounts_from_model(
     mounts: Option<&[models::SandboxVolumeMount]>,
 ) -> Result<Option<HashMap<String, String>>, ApiError> {
     let Some(mounts) = mounts.filter(|mounts| !mounts.is_empty()) else {
@@ -229,9 +230,9 @@ fn check_attached_drive_overlap(
 }
 
 #[derive(Default)]
-struct VolumeLaunchCleanup {
-    reserved_ids: Vec<String>,
-    created_ids: Vec<String>,
+pub(super) struct VolumeLaunchCleanup {
+    pub(super) reserved_ids: Vec<String>,
+    pub(super) created_ids: Vec<String>,
 }
 
 impl VolumeLaunchCleanup {
@@ -242,17 +243,28 @@ impl VolumeLaunchCleanup {
 }
 
 #[derive(Default)]
-struct PreparedVolumeMounts {
-    drives: Vec<ExtraDrive>,
-    mounts: HashMap<String, String>,
-    cleanup: VolumeLaunchCleanup,
+pub(super) struct PreparedVolumeMounts {
+    pub(super) drives: Vec<ExtraDrive>,
+    pub(super) mounts: HashMap<String, String>,
+    pub(super) cleanup: VolumeLaunchCleanup,
 }
 
-async fn prepare_volume_mounts(
+pub(super) async fn prepare_volume_mounts(
     api: &ApiImpl,
     team_id: TeamId,
     sandbox_id: SandboxId,
     mounts: Option<&HashMap<String, String>>,
+) -> Result<PreparedVolumeMounts, ApiError> {
+    prepare_volume_mounts_for_filesystem(api, team_id, sandbox_id, mounts, VolumeFilesystem::Ext4)
+        .await
+}
+
+pub(super) async fn prepare_volume_mounts_for_filesystem(
+    api: &ApiImpl,
+    team_id: TeamId,
+    sandbox_id: SandboxId,
+    mounts: Option<&HashMap<String, String>>,
+    expected_filesystem: VolumeFilesystem,
 ) -> Result<PreparedVolumeMounts, ApiError> {
     let Some(mounts) = mounts.filter(|mounts| !mounts.is_empty()) else {
         return Ok(PreparedVolumeMounts::default());
@@ -264,6 +276,7 @@ async fn prepare_volume_mounts(
         Scope::of_owner(team_id),
         mounts,
         &owner,
+        expected_filesystem,
     )
     .await?;
     let reserved_ids = mounts.values().cloned().collect();
@@ -371,8 +384,13 @@ pub(super) async fn prepare_volume_fork_specs(
             }
         }
 
+        let filesystem = if source.guest == crate::orchestrator::SandboxGuest::Windows {
+            VolumeFilesystem::Ntfs
+        } else {
+            VolumeFilesystem::Ext4
+        };
         let (extra_drives, _) =
-            match resolve_volume_mounts(manager, scope, &child_mounts, &owner).await {
+            match resolve_volume_mounts(manager, scope, &child_mounts, &owner, filesystem).await {
                 Ok(result) => result,
                 Err(error) => {
                     cleanup_fork_volume_children(manager, scope, &children, &shared_ro_ids).await;
@@ -391,7 +409,7 @@ pub(super) async fn prepare_volume_fork_specs(
     Ok((specs, children, shared_ro_ids))
 }
 
-async fn snapshot_sandbox_volumes(
+pub(super) async fn snapshot_sandbox_volumes(
     api: &ApiImpl,
     metadata: &SandboxMetadata,
 ) -> Result<Vec<SnapshotVolume>, ApiError> {
@@ -407,12 +425,14 @@ async fn snapshot_sandbox_volumes(
             mode: snapshot.mode,
             size_mb: snapshot.size_mb,
             layers: snapshot.backing_layers,
+            filesystem: snapshot.filesystem,
         });
     }
+    snapshots.sort_by(|left, right| left.mount_path.cmp(&right.mount_path));
     Ok(snapshots)
 }
 
-async fn restore_snapshot_volume_mounts(
+pub(super) async fn restore_snapshot_volume_mounts(
     api: &ApiImpl,
     team_id: TeamId,
     sandbox_id: SandboxId,
@@ -420,6 +440,21 @@ async fn restore_snapshot_volume_mounts(
 ) -> Result<PreparedVolumeMounts, ApiError> {
     let owner = sandbox_id.to_string();
     let count = snapshot.config.volume_snapshots.len();
+    let expected = if snapshot.manifest.runtime_manifest().windows.is_some() {
+        VolumeFilesystem::Ntfs
+    } else {
+        VolumeFilesystem::Ext4
+    };
+    if snapshot
+        .config
+        .volume_snapshots
+        .iter()
+        .any(|v| v.filesystem != expected)
+    {
+        return Err(ApiError::bad_request(
+            "snapshot volume filesystem does not match the guest",
+        ));
+    }
     let mut prepared = PreparedVolumeMounts {
         drives: Vec::with_capacity(count),
         mounts: HashMap::with_capacity(count),
@@ -435,14 +470,15 @@ async fn restore_snapshot_volume_mounts(
             let name = format!("volume-restore-{}", Uuid::now_v7().simple());
             let child = api
                 .volume_manager
-                .create_from_snapshot(
+                .create_from_snapshot(crate::volume::SnapshotVolumeSpec {
                     team_id,
                     name,
-                    volume_snapshot.mode,
-                    volume_snapshot.size_mb,
-                    volume_snapshot.layers.clone(),
-                    Some(&owner),
-                )
+                    mode: volume_snapshot.mode,
+                    size_mb: volume_snapshot.size_mb,
+                    backing_layers: volume_snapshot.layers.clone(),
+                    owner: Some(&owner),
+                    filesystem: volume_snapshot.filesystem,
+                })
                 .await
                 .map_err(ApiError::from)?;
             prepared.cleanup.reserved_ids.push(child.id.clone());
@@ -603,7 +639,7 @@ impl From<SandboxMetadata> for models::SandboxDetail {
 }
 
 impl ApiImpl {
-    fn sandbox_model(&self, metadata: SandboxMetadata) -> models::Sandbox {
+    pub(super) fn sandbox_model(&self, metadata: SandboxMetadata) -> models::Sandbox {
         let traffic_access_token = (!metadata.network_policy.allow_public_traffic)
             .then(|| self.traffic_access_token(metadata.id));
         let envd_access_token = self
@@ -651,7 +687,7 @@ fn parse_metadata_filter(raw: &Option<String>) -> Option<HashMap<String, String>
     }
 }
 
-fn duration_from_secs(secs: Option<u32>) -> Option<Duration> {
+pub(super) fn duration_from_secs(secs: Option<u32>) -> Option<Duration> {
     secs.map(|s| Duration::from_secs(s as u64))
 }
 
@@ -704,7 +740,7 @@ fn build_image_configs(
 }
 
 /// Convert a generated params model into the internal params map.
-fn params_model_to_map(
+pub(super) fn params_model_to_map(
     model: &std::collections::HashMap<String, agentenv_http_server::types::Object>,
 ) -> serde_json::Map<String, serde_json::Value> {
     model
@@ -734,7 +770,9 @@ fn params_map_to_model(
 
 /// Reject non-empty custom extension params when no custom extension is
 /// configured. Empty params (absent or `{}`) are always allowed.
-fn validate_custom_extension_params(params: Option<&CustomExtensionParams>) -> anyhow::Result<()> {
+pub(super) fn validate_custom_extension_params(
+    params: Option<&CustomExtensionParams>,
+) -> anyhow::Result<()> {
     if !crate::sandbox::custom_extension_params_is_empty(params)
         && crate::sandbox::CustomExtensionClient::global().is_none()
     {
@@ -745,7 +783,7 @@ fn validate_custom_extension_params(params: Option<&CustomExtensionParams>) -> a
     Ok(())
 }
 
-fn network_policy_from_create(
+pub(super) fn network_policy_from_create(
     allow_internet_access: Option<bool>,
     network: Option<&models::SandboxNetworkConfig>,
 ) -> anyhow::Result<SandboxNetworkPolicy> {
@@ -813,6 +851,199 @@ fn validate_domain_allowlist(policy: &SandboxNetworkPolicy) -> anyhow::Result<()
 }
 
 impl ApiImpl {
+    async fn create_windows_sandbox(
+        &self,
+        team_id: TeamId,
+        body: &models::NewSandbox,
+        attached_drives: Option<&[models::AttachedDrive]>,
+        spec: anyhow::Result<WindowsSandboxBuildSpec>,
+    ) -> Result<SandboxesPostResponse, ()> {
+        let spec = match spec {
+            Ok(spec) => spec,
+            Err(error) => {
+                return Ok(SandboxesPostResponse::Status400_BadRequest(
+                    ApiError::bad_request(format!("invalid Windows template: {error:#}"))
+                        .into_model(),
+                ))
+            }
+        };
+        if attached_drives.is_some_and(|drives| !drives.is_empty()) {
+            return Ok(SandboxesPostResponse::Status400_BadRequest(
+                ApiError::bad_request(
+                    "Windows supports NTFS persistent volumes through volumeMounts",
+                )
+                .into_model(),
+            ));
+        }
+        let custom_params_present = body
+            .custom_extension_params
+            .as_ref()
+            .is_some_and(|params| !params.is_empty());
+        let mcp_present = matches!(
+            &body.mcp,
+            Some(Nullable::Present(params)) if !params.is_empty()
+        );
+        if spec.envd_version().is_none()
+            && (body
+                .volume_mounts
+                .as_ref()
+                .is_some_and(|mounts| !mounts.is_empty())
+                || body.env_vars.as_ref().is_some_and(|vars| !vars.is_empty()))
+            || custom_params_present
+            || mcp_present
+        {
+            return Ok(SandboxesPostResponse::Status400_BadRequest(
+                ApiError::bad_request(
+                    "Windows template does not support the requested guest options",
+                )
+                .into_model(),
+            ));
+        }
+        let network_policy =
+            match network_policy_from_create(body.allow_internet_access, body.network.as_ref()) {
+                Ok(policy) => policy,
+                Err(err) => {
+                    return Ok(SandboxesPostResponse::Status400_BadRequest(
+                        ApiError::bad_request(err.to_string()).into_model(),
+                    ))
+                }
+            };
+        let explicit_mounts = match volume_mounts_from_model(body.volume_mounts.as_deref()) {
+            Ok(mounts) => mounts,
+            Err(error) => {
+                return Ok(SandboxesPostResponse::Status400_BadRequest(
+                    error.into_bad_request_model(),
+                ))
+            }
+        };
+        if explicit_mounts.is_some() && spec.restores_memory() {
+            return Ok(SandboxesPostResponse::Status400_BadRequest(
+                ApiError::bad_request(
+                    "a Windows memory snapshot restores its captured volume layout",
+                )
+                .into_model(),
+            ));
+        }
+        let sandbox_id = SandboxId::new();
+        let scope = Scope::of_owner(team_id);
+        let prepared = if let Some(snapshot) = spec.snapshot() {
+            if !snapshot.config.volume_snapshots.is_empty() {
+                if explicit_mounts.is_some() {
+                    return Ok(SandboxesPostResponse::Status400_BadRequest(
+                        ApiError::bad_request(
+                            "a Windows snapshot restores its captured volume layout",
+                        )
+                        .into_model(),
+                    ));
+                }
+                match restore_snapshot_volume_mounts(self, team_id, sandbox_id, snapshot).await {
+                    Ok(prepared) => prepared,
+                    Err(error) => {
+                        return Ok(SandboxesPostResponse::Status400_BadRequest(
+                            error.into_bad_request_model(),
+                        ))
+                    }
+                }
+            } else {
+                match prepare_volume_mounts_for_filesystem(
+                    self,
+                    team_id,
+                    sandbox_id,
+                    explicit_mounts.as_ref(),
+                    VolumeFilesystem::Ntfs,
+                )
+                .await
+                {
+                    Ok(prepared) => prepared,
+                    Err(error) => {
+                        return Ok(match error {
+                            ApiError::Conflict(_) => {
+                                SandboxesPostResponse::Status409_Conflict(error.into_model())
+                            }
+                            other => SandboxesPostResponse::Status400_BadRequest(
+                                other.into_bad_request_model(),
+                            ),
+                        })
+                    }
+                }
+            }
+        } else {
+            match prepare_volume_mounts_for_filesystem(
+                self,
+                team_id,
+                sandbox_id,
+                explicit_mounts.as_ref(),
+                VolumeFilesystem::Ntfs,
+            )
+            .await
+            {
+                Ok(prepared) => prepared,
+                Err(error) => {
+                    return Ok(match error {
+                        ApiError::Conflict(_) => {
+                            SandboxesPostResponse::Status409_Conflict(error.into_model())
+                        }
+                        other => SandboxesPostResponse::Status400_BadRequest(
+                            other.into_bad_request_model(),
+                        ),
+                    })
+                }
+            }
+        };
+        let timeout = duration_from_secs(body.timeout);
+        let timeout_action = if spec.envd_version().is_some() && body.auto_pause == Some(true) {
+            SandboxTimeoutAction::Pause
+        } else {
+            SandboxTimeoutAction::Delete
+        };
+        let request = CreateSandboxRequest {
+            team_id,
+            source: SandboxLaunchSource::Windows {
+                template_id: body.template_id.clone(),
+                spec: Box::new(spec),
+            },
+            extra_drives: prepared.drives,
+            extra_drives_in_snapshot: false,
+            timeout,
+            timeout_action,
+            paused_retention: paused_retention_from_model(body.paused_retention_seconds.as_ref()),
+            auto_resume: body.auto_resume.as_ref().is_some_and(|cfg| cfg.enabled),
+            user_metadata: body.metadata.clone(),
+            env_vars: body.env_vars.clone().filter(|vars| !vars.is_empty()),
+            network_policy,
+            secure: body.secure == Some(true),
+            custom_extension_params: None,
+            volume_mounts: prepared.mounts,
+        };
+        match self
+            .orchestrator
+            .create_sandbox_with_id(sandbox_id, request)
+            .await
+        {
+            Ok(metadata) => Ok(
+                SandboxesPostResponse::Status201_TheSandboxWasCreatedSuccessfully {
+                    x_agentenv_sandbox_id: Some(metadata.id.to_string()),
+                    body: self.sandbox_model(metadata),
+                },
+            ),
+            Err(err) => {
+                prepared
+                    .cleanup
+                    .rollback(&self.volume_manager, scope, &sandbox_id.to_string())
+                    .await;
+                if let Some(message) = hook_client_error_message(&err) {
+                    Ok(SandboxesPostResponse::Status400_BadRequest(
+                        ApiError::bad_request(message).into_model(),
+                    ))
+                } else {
+                    Ok(SandboxesPostResponse::Status500_ServerError(
+                        ApiError::internal_from(&err).into_model(),
+                    ))
+                }
+            }
+        }
+    }
+
     /// Creates a sandbox from a template or snapshot. `attached_drives` are
     /// added at launch and are only accepted by the v2 endpoint.
     async fn create_sandbox_from_snapshot(
@@ -822,6 +1053,49 @@ impl ApiImpl {
         attached_drives: Option<&[models::AttachedDrive]>,
     ) -> Result<SandboxesPostResponse, ()> {
         let timer = SandboxStageTimer::new("create_warm");
+        match self
+            .snapshot_manager
+            .load_runnable_distributed(Scope::of_owner(team_id), &body.template_id)
+            .await
+        {
+            Ok(Some(snapshot)) if snapshot.manifest.runtime_manifest().windows.is_some() => {
+                let cfg = ConfigManager::global_config();
+                let spec = match cfg.stratovirt_binary_path() {
+                    Some(binary) => {
+                        WindowsSandboxBuildSpec::from_snapshot(binary.to_path_buf(), &snapshot)
+                    }
+                    None => Err(anyhow::anyhow!("stratovirt is not configured")),
+                };
+                return self
+                    .create_windows_sandbox(team_id, body, attached_drives, spec)
+                    .await;
+            }
+            Ok(None) => {
+                let cfg = ConfigManager::global_config();
+                if let Some(template) = cfg.stratovirt.templates.get(&body.template_id).cloned() {
+                    if !cfg.windows_enabled()
+                        || !cfg.vmm_enabled(crate::sandbox::STRATOVIRT_BACKEND)
+                    {
+                        return Ok(SandboxesPostResponse::Status400_BadRequest(
+                            ApiError::bad_request(
+                                "this node does not have StratoVirt Windows enabled",
+                            )
+                            .into_model(),
+                        ));
+                    }
+                    let spec = match cfg.stratovirt_binary_path() {
+                        Some(binary) => {
+                            WindowsSandboxBuildSpec::new(binary.to_path_buf(), template)
+                        }
+                        None => Err(anyhow::anyhow!("stratovirt is not configured")),
+                    };
+                    return self
+                        .create_windows_sandbox(team_id, body, attached_drives, spec)
+                        .await;
+                }
+            }
+            _ => {}
+        }
         let snapshot = match timer
             .time(
                 "load_snapshot",
@@ -890,7 +1164,7 @@ impl ApiImpl {
         let attached_drives = attached_drives.unwrap_or_default();
         let requested_drive_count =
             attached_drives.len() + body.volume_mounts.as_ref().map_or(0, Vec::len);
-        let free_slots = snapshot.manifest.runtime_manifest().free_drive_slots();
+        let free_slots = crate::sandbox::snapshot_free_drive_slots(&snapshot);
         if requested_drive_count > free_slots {
             return Ok(SandboxesPostResponse::Status400_BadRequest(
                 ApiError::bad_request(format!(
@@ -2192,6 +2466,30 @@ impl Sandboxes<()> for ApiImpl {
         }
     }
 
+    async fn sandboxes_sandbox_id_disk_snapshots_post(
+        &self,
+        _method: &Method,
+        _host: &Host,
+        _cookies: &CookieJar,
+        claims: &Self::Claims,
+        path_params: &models::SandboxesSandboxIdDiskSnapshotsPostPathParams,
+        body: &models::SandboxSnapshotRequest,
+    ) -> Result<SandboxesSandboxIdDiskSnapshotsPostResponse, ()> {
+        use SandboxesSandboxIdDiskSnapshotsPostResponse::*;
+        Ok(
+            match super::windows::disk_snapshot(self, claims, &path_params.sandbox_id, body).await {
+                Ok(info) => Status201_DiskSnapshotCreatedSuccessfully(info),
+                Err(e @ ApiError::BadRequest(_)) => Status400_BadRequest(e.into_model()),
+                Err(e @ ApiError::NotFound(_)) => Status404_NotFound(e.into_model()),
+                Err(e @ ApiError::Conflict(_)) => Status409_Conflict(e.into_model()),
+                Err(e @ ApiError::ServiceUnavailable(_)) => {
+                    Status503_ServiceUnavailable(e.into_model())
+                }
+                Err(e) => Status500_ServerError(e.into_server_error_model()),
+            },
+        )
+    }
+
     async fn sandboxes_sandbox_id_snapshots_post(
         &self,
         _method: &Method,
@@ -2936,6 +3234,7 @@ mod tests {
             mode: VolumeMode::Exclusive,
             size_mb: 16,
             layers: Vec::new(),
+            filesystem: Default::default(),
         }];
 
         assert!(check_snapshot_volume_replacement(&[], true).is_ok());
@@ -2955,6 +3254,7 @@ mod tests {
             mode: VolumeMode::Exclusive,
             size_mb: 16,
             layers: Vec::new(),
+            filesystem: Default::default(),
         });
         let with_drive = crate::snapshot::SnapshotHandle::record_from_test_manifest(
             crate::snapshot::SnapshotRecord::mock_ready(SnapshotManifest::mock()),

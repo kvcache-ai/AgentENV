@@ -221,6 +221,15 @@ impl LocalVolumeBackingStore {
         result
     }
 
+    pub(super) async fn create_empty_ntfs(
+        &self,
+        volume_id: &str,
+        size_mb: u64,
+    ) -> Result<PathBuf, VolumeError> {
+        let directory = self.data_dir(volume_id);
+        super::ntfs::create_ntfs_backing(&directory, size_mb).await
+    }
+
     pub(super) async fn create_child(
         &self,
         volume_id: &str,
@@ -279,7 +288,10 @@ impl LocalVolumeBackingStore {
     }
 }
 
-async fn write_volume_image_config(path: &Path, config: ImageConfig) -> Result<(), VolumeError> {
+pub(super) async fn write_volume_image_config(
+    path: &Path,
+    config: ImageConfig,
+) -> Result<(), VolumeError> {
     let dest = path.to_path_buf();
     tokio::task::spawn_blocking(move || write_image_config(&dest, &config, "volume image config"))
         .await

@@ -39,6 +39,22 @@ pub async fn probe_runtime_versions(
     ))
 }
 
+/// Probe runtime versions for a driver that has no VMM `--version` binary
+/// (StratoVirt records its identity in the snapshot profile instead).
+pub(crate) async fn probe_runtime_versions_without_vmm(
+    sandbox: &impl SandboxExecutor,
+    tools_drive_version: String,
+) -> Result<SnapshotRuntimeVersions> {
+    let (kernel_version, envd_version) =
+        tokio::join!(probe_kernel_version(sandbox), probe_envd_version(sandbox),);
+    Ok(SnapshotRuntimeVersions::new(
+        version_or_unknown("kernel", kernel_version),
+        String::new(),
+        envd_version?,
+        tools_drive_version,
+    ))
+}
+
 async fn probe_envd_version(sandbox: &impl SandboxExecutor) -> Result<String> {
     let output = sandbox
         .run_command("sh", &["-lc", "envd --version 2>&1 || envd -version 2>&1"])

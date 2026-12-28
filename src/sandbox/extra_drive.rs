@@ -8,14 +8,14 @@ use crate::sandbox::ublk::{OverlaybdRuntimeHandle, UblkDeviceManager};
 use crate::types::ExtraDrive;
 
 #[derive(Clone, Debug)]
-pub(crate) struct DriveMount {
+pub struct DriveMount {
     pub(crate) drive_id: String,
     pub(crate) attachment_path: PathBuf,
     pub(crate) read_only: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ExtraDrivePrepareMode {
+pub enum ExtraDrivePrepareMode {
     Fresh {
         allow_shrink: bool,
     },

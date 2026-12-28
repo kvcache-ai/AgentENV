@@ -255,23 +255,6 @@ impl SandboxCommonConfig {
         snapshot: &SnapshotRecord<Arc<SnapshotHandle>>,
         launch_config: &SandboxLaunchConfig,
     ) -> Result<()> {
-        let free_slots = snapshot.manifest.runtime_manifest().free_drive_slots();
-        anyhow::ensure!(
-            launch_config.extra_drives.len() <= free_slots,
-            "snapshot supports at most {} launch-time drives, requested {}",
-            free_slots,
-            launch_config.extra_drives.len()
-        );
-        anyhow::ensure!(
-            launch_config
-                .extra_drives
-                .iter()
-                .all(ExtraDrive::uses_reserved_slot)
-                && launch_config
-                    .extra_drives
-                    .is_sorted_by_key(ExtraDrive::is_volume),
-            "launch-time drives must use reserved slots, with attached drives before volumes"
-        );
         self.extra_drives.extend(launch_config.extra_drives.clone());
         self.guest_metadata = Some(
             GuestMetadata::new(launch_config.sandbox_id, launch_config.snapshot_id.clone())
@@ -329,6 +312,28 @@ impl SandboxCommonConfig {
         self.extra_drives = manifest.extra_drives();
         self.extra_drives.extend(volume_drives);
     }
+}
+
+/// Overlaybd image config paths a sandbox opens for mutable disk state.
+/// Paused memory layers are owned by the paused artifact or immutable
+/// snapshot closure and are not part of the disk image-cache hold set.
+pub(crate) fn rootfs_and_extra_drive_image_config_paths(
+    common: &SandboxCommonConfig,
+) -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    if let Some(rootfs) = &common.rootfs_image_config {
+        paths.push(rootfs.image_config_path.clone());
+    }
+    paths.extend(extra_drive_image_config_paths(common));
+    paths
+}
+
+pub(crate) fn extra_drive_image_config_paths(common: &SandboxCommonConfig) -> Vec<PathBuf> {
+    common
+        .extra_drives
+        .iter()
+        .map(|drive| drive.image_config_path().to_path_buf())
+        .collect()
 }
 
 fn validate_overlaybd_extra_drive_set(extra_drives: &[ExtraDrive]) -> Result<()> {

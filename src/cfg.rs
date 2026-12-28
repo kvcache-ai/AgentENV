@@ -101,6 +101,8 @@ pub struct AppConfig {
     #[config(nested)]
     pub firecracker: FirecrackerConfig,
     #[config(nested)]
+    pub stratovirt: StratoVirtConfig,
+    #[config(nested)]
     pub kernel: KernelConfig,
     #[config(nested)]
     pub tools: ToolsConfig,
@@ -163,6 +165,56 @@ pub struct PosixFsBackendConfig {
         parse_env = parse_required_path
     )]
     pub snapshot_store: PathBuf,
+}
+
+pub use agentenv_domain::{WindowsDiskFormat, WindowsImageVersions};
+
+#[derive(Debug, Deserialize, Clone)]
+#[serde(deny_unknown_fields)]
+pub struct WindowsTemplateConfig {
+    pub disk: PathBuf,
+    #[serde(default)]
+    pub disk_format: WindowsDiskFormat,
+    pub firmware: PathBuf,
+    pub uefi_vars: PathBuf,
+    pub cpus: u8,
+    pub memory_mib: u32,
+    #[serde(default)]
+    pub envd_version: Option<String>,
+    #[serde(default)]
+    pub image_versions: WindowsImageVersions,
+}
+
+impl WindowsTemplateConfig {
+    fn normalize_paths(&mut self, home_path: &Path, config_dir: &Path) {
+        for path in [&mut self.disk, &mut self.firmware, &mut self.uefi_vars] {
+            *path = resolve_path(home_path, config_dir, path);
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Config)]
+pub struct StratoVirtConfig {
+    /// Path to the StratoVirt executable. Required when `stratovirt` is enabled.
+    pub binary: Option<PathBuf>,
+    /// Optional override for per-sandbox StratoVirt work directories.
+    #[config(env = "AENV_STRATOVIRT_WORK_DIR", parse_env = parse_required_path)]
+    pub work_dir: Option<PathBuf>,
+    /// Allow Windows ARM64 templates and restores on this node.
+    #[config(default = false)]
+    pub windows_enabled: bool,
+    /// Firmware images accepted for repository-backed Windows snapshots.
+    #[config(default = [])]
+    pub firmware_compatibility: Vec<PathBuf>,
+    /// Operator-configured local Windows templates keyed by template ID.
+    #[config(default = {})]
+    pub templates: std::collections::HashMap<String, WindowsTemplateConfig>,
+}
+
+impl StratoVirtConfig {
+    pub fn binary_path(&self) -> Option<&Path> {
+        self.binary.as_deref()
+    }
 }
 
 #[derive(Debug, Clone, Config)]
@@ -315,6 +367,12 @@ pub struct SandboxConfig {
         parse_env = parse_trimmed_string
     )]
     pub access_token_hash_seed: Option<String>,
+    /// VMM used for new cold starts and image-based template builds.
+    #[config(default = "firecracker")]
+    pub default_vmm: String,
+    /// VMM drivers available on this node for fresh starts and restores.
+    #[config(default = ["firecracker"])]
+    pub enabled_vmms: Vec<String>,
 }
 
 impl std::fmt::Debug for SandboxConfig {
@@ -961,6 +1019,32 @@ impl AppConfig {
             .unwrap_or(&self.manifest_kernel().version)
     }
 
+    pub fn default_vmm(&self) -> &str {
+        &self.sandbox.default_vmm
+    }
+
+    pub fn vmm_enabled(&self, vmm: &str) -> bool {
+        self.sandbox
+            .enabled_vmms
+            .iter()
+            .any(|enabled| enabled == vmm)
+    }
+
+    pub fn stratovirt_binary_path(&self) -> Option<&Path> {
+        self.stratovirt.binary.as_deref()
+    }
+
+    pub fn windows_enabled(&self) -> bool {
+        self.stratovirt.windows_enabled
+    }
+
+    pub fn stratovirt_work_dir(&self) -> PathBuf {
+        self.stratovirt
+            .work_dir
+            .clone()
+            .unwrap_or_else(|| self.home_path.join("stratovirt-work"))
+    }
+
     pub fn resolved_firecracker_binary_path(&self) -> PathBuf {
         self.firecracker.binary_path.clone().unwrap_or_else(|| {
             self.deps_path
@@ -1215,6 +1299,21 @@ impl AppConfig {
         if let Some(binary_path) = self.firecracker.binary_path.as_mut() {
             *binary_path = resolve_path(&home_path, config_dir, binary_path);
         }
+        if let Some(binary_path) = self.stratovirt.binary.as_mut() {
+            *binary_path = resolve_path(&home_path, config_dir, binary_path);
+        }
+        resolve_optional_config_path_or(
+            &mut self.stratovirt.work_dir,
+            &home_path,
+            config_dir,
+            "stratovirt-work",
+        );
+        for path in &mut self.stratovirt.firmware_compatibility {
+            *path = resolve_path(&home_path, config_dir, path);
+        }
+        for template in self.stratovirt.templates.values_mut() {
+            template.normalize_paths(&home_path, config_dir);
+        }
 
         if let Some(image_path) = self.kernel.image_path.as_mut() {
             *image_path = resolve_path(&home_path, config_dir, image_path);
@@ -1226,6 +1325,82 @@ impl AppConfig {
     }
 
     fn validate(&self) -> Result<()> {
+        for vmm in &self.sandbox.enabled_vmms {
+            if !matches!(vmm.as_str(), "firecracker" | "stratovirt") {
+                bail!("unknown VMM '{}' in sandbox.enabled_vmms", vmm);
+            }
+        }
+        if self.sandbox.enabled_vmms.is_empty() {
+            bail!("sandbox.enabled_vmms must not be empty");
+        }
+        if !self
+            .sandbox
+            .enabled_vmms
+            .iter()
+            .any(|vmm| vmm == &self.sandbox.default_vmm)
+        {
+            bail!(
+                "sandbox.default_vmm '{}' is not in sandbox.enabled_vmms",
+                self.sandbox.default_vmm
+            );
+        }
+        if self
+            .sandbox
+            .enabled_vmms
+            .iter()
+            .any(|vmm| vmm == "stratovirt")
+            && self.stratovirt.binary.is_none()
+        {
+            bail!("stratovirt is enabled but stratovirt.binary is not configured");
+        }
+        for path in &self.stratovirt.firmware_compatibility {
+            if !path.is_file() {
+                bail!(
+                    "stratovirt.firmware_compatibility entry is not a regular file: {}",
+                    path.display()
+                );
+            }
+        }
+        if self.stratovirt.windows_enabled {
+            if !self
+                .sandbox
+                .enabled_vmms
+                .iter()
+                .any(|vmm| vmm == "stratovirt")
+            {
+                bail!("stratovirt.windows_enabled requires stratovirt in sandbox.enabled_vmms");
+            }
+            if self.virtualization_mode != VirtualizationMode::Kvm {
+                bail!("stratovirt.windows_enabled requires virtualization_mode = \"kvm\"");
+            }
+            for template_id in self.stratovirt.templates.keys() {
+                if template_id.trim().is_empty() {
+                    bail!("Windows template ID must not be empty");
+                }
+            }
+            for template in self.stratovirt.templates.values() {
+                if template.cpus == 0 || template.memory_mib == 0 {
+                    bail!("Windows templates need positive CPU and memory sizes");
+                }
+                if let Some(version) = template.envd_version.as_deref() {
+                    if version == "0.0.0" || semver::Version::parse(version).is_err() {
+                        bail!("invalid Windows template envd_version '{version}'");
+                    }
+                }
+                for (label, path) in [
+                    ("disk", &template.disk),
+                    ("firmware", &template.firmware),
+                    ("uefi_vars", &template.uefi_vars),
+                ] {
+                    if !path.is_file() {
+                        bail!(
+                            "Windows template {label} is not a regular file: {}",
+                            path.display()
+                        );
+                    }
+                }
+            }
+        }
         self.database.validate()?;
         self.snapshot.gc.validate()?;
         self.validate_pool_config()?;
@@ -2190,6 +2365,8 @@ mod tests {
     fn sandbox_access_token_seed_is_redacted() {
         let config = SandboxConfig {
             access_token_hash_seed: Some("cluster-secret".to_string()),
+            default_vmm: "firecracker".to_string(),
+            enabled_vmms: vec!["firecracker".to_string()],
         };
         assert!(!format!("{config:?}").contains("cluster-secret"));
 

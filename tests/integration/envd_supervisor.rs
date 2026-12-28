@@ -41,7 +41,7 @@ async fn envd_recovers_after_sigkill() -> Result<()> {
         // runsv restarts envd (enforcing a 1-second minimum between attempts).
         // Use the existing host-side readiness path — the same health-poll +
         // init sequence used during fresh boot and resume — to wait for it.
-        SandboxBackend::wait_for_ready(&sandbox).await?;
+        SandboxBackend::wait_for_ready(&mut sandbox).await?;
 
         // A new envd process should be running under a different PID.
         let pid_after = sandbox

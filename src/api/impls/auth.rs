@@ -219,6 +219,11 @@ pub(in crate::api) async fn authorize_sandbox(
         .filter(|metadata| !metadata.template_builder)
         .ok_or(StatusCode::NOT_FOUND)?;
 
+    if metadata.guest == crate::orchestrator::SandboxGuest::Windows
+        && target_port == crate::sandbox::stratovirt::WINDOWS_BOOTSTRAP_PORT
+    {
+        return Err(StatusCode::NOT_FOUND);
+    }
     let envd = target_port == effective_envd_port(&metadata);
     if envd && metadata.secure {
         let token = single_header(headers, ENVD_ACCESS_TOKEN_HEADER)

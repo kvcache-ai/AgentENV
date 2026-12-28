@@ -15,10 +15,10 @@ use crate::metadata::SnapshotPinner;
 use crate::prometheus::SandboxStageTimer;
 use crate::repository::RepositoryError;
 use crate::sandbox::{
-    CustomExtensionClient, CustomExtensionParams, EnvdAccessToken, EnvdApi,
-    FirecrackerSandboxFactory, PausedSandboxState, RuntimeArtifactSet, SandboxAccessTokenGenerator,
-    SandboxBackend, SandboxBackendFactory, SandboxCaptureError, SandboxForkSpec,
-    SandboxLaunchConfig, SandboxLogEntry, SandboxNetworkPolicy, SandboxRuntimeInfo,
+    CustomExtensionClient, CustomExtensionParams, EnvdAccessToken, EnvdApi, NodeSandboxFactory,
+    PausedSandboxState, RuntimeArtifactSet, SandboxAccessTokenGenerator, SandboxBackend,
+    SandboxBackendFactory, SandboxCaptureError, SandboxForkSpec, SandboxLaunchConfig,
+    SandboxLogEntry, SandboxNetworkPolicy, SandboxRuntimeInfo,
 };
 use crate::snapshot::{SnapshotId, SnapshotRuntimeVersions};
 use crate::types::{bytes_to_mib_ceil, SandboxId, SandboxResources};
@@ -96,7 +96,7 @@ enum FailedLaunchStage {
 
 pub struct Orchestrator<
     S: MetadataStore = InMemoryMetadataStore,
-    F: SandboxBackendFactory = FirecrackerSandboxFactory,
+    F: SandboxBackendFactory = NodeSandboxFactory,
     P: SandboxPersister = FileBackedSandboxPersister,
 > {
     store: S,
@@ -121,11 +121,11 @@ pub struct Orchestrator<
     background_teardowns: Mutex<Vec<tokio::task::JoinHandle<()>>>,
 }
 
-impl Orchestrator<InMemoryMetadataStore, FirecrackerSandboxFactory, DisabledSandboxPersister> {
+impl Orchestrator<InMemoryMetadataStore, NodeSandboxFactory, DisabledSandboxPersister> {
     pub async fn with_in_memory_store() -> Arc<Self> {
         Self::new(
             InMemoryMetadataStore::new(),
-            FirecrackerSandboxFactory::new(),
+            NodeSandboxFactory::new(),
             DisabledSandboxPersister::default(),
         )
         .await
@@ -446,6 +446,7 @@ where
         let operation = match &request.source {
             SandboxLaunchSource::Image { .. } => "create_cold",
             SandboxLaunchSource::Snapshot(_) => "create_warm",
+            SandboxLaunchSource::Windows { .. } => "create_windows",
         };
         let timer = SandboxStageTimer::new(operation);
         let this = Arc::clone(self);
@@ -509,6 +510,67 @@ where
         info!(timeout = ?timeout, "creating sandbox");
 
         let result = match source {
+            SandboxLaunchSource::Windows { template_id, spec } => {
+                let envd_version = spec.envd_version().unwrap_or("0.0.0");
+                let secure = secure || spec.envd_version().is_some();
+                let envd_access_token = (spec.envd_version().is_some())
+                    .then(|| self.access_tokens.generate(sandbox_id));
+                let launch_config = SandboxLaunchConfig {
+                    sandbox_id,
+                    team_id,
+                    snapshot_id: template_id.clone(),
+                    env_vars,
+                    network: network_policy.runtime_policy(),
+                    extra_mmds: serde_json::Map::new(),
+                    custom_extension_params: None,
+                    user_metadata: user_metadata.clone(),
+                    envd_access_token: envd_access_token.clone(),
+                    extra_drives: launch_extra_drives.clone(),
+                    extra_drives_in_snapshot: false,
+                };
+                let runtime_versions = crate::snapshot::SnapshotRuntimeVersions::new(
+                    String::new(),
+                    String::new(),
+                    envd_version.to_owned(),
+                    String::new(),
+                );
+                let transitional_metadata = SandboxMetadata {
+                    id: sandbox_id,
+                    team_id,
+                    template_builder,
+                    snapshot_id: template_id,
+                    snapshot_alias: None,
+                    virtualization_mode: crate::virtualization::VirtualizationMode::Kvm,
+                    runtime_versions,
+                    resources: spec.resources,
+                    guest: crate::orchestrator::SandboxGuest::Windows,
+                    context: crate::snapshot::CommandContext::default()
+                        .with_workdir(r"C:\workspace"),
+                    startup: None,
+                    image_configs: Default::default(),
+                    timeout_action: if spec.envd_version().is_some() {
+                        timeout_action
+                    } else {
+                        SandboxTimeoutAction::Delete
+                    },
+                    paused_retention,
+                    auto_resume: spec.envd_version().is_some() && auto_resume,
+                    user_metadata,
+                    network_policy,
+                    custom_extension_params: None,
+                    volume_mounts,
+                    secure,
+                    ..Default::default()
+                };
+                self.launch_sandbox(LaunchPlan::for_create_windows(
+                    sandbox_id,
+                    spec,
+                    launch_config,
+                    transitional_metadata,
+                    NewTimeout::Set(timeout.unwrap_or(self.default_sandbox_timeout)),
+                ))
+                .await
+            }
             SandboxLaunchSource::Snapshot(snapshot) => {
                 let record = &snapshot;
                 let committed = &snapshot.config;
@@ -556,6 +618,11 @@ where
                     virtualization_mode: committed.virtualization_mode,
                     runtime_versions: committed.runtime_versions.clone(),
                     resources: snapshot.config.resources,
+                    guest: if snapshot.manifest.runtime_manifest().windows.is_some() {
+                        crate::orchestrator::SandboxGuest::Windows
+                    } else {
+                        crate::orchestrator::SandboxGuest::Linux
+                    },
                     context: committed.context.clone(),
                     startup: committed.startup.clone(),
                     image_configs: launch_image_configs,
@@ -1005,9 +1072,42 @@ where
     }
 
     pub fn get_envd_access_token(&self, metadata: &SandboxMetadata) -> Option<EnvdAccessToken> {
-        metadata
-            .secure
-            .then(|| self.access_tokens.generate(metadata.id))
+        (metadata.secure
+            && metadata.runtime_versions.envd_version != "0.0.0"
+            && !metadata.runtime_versions.envd_version.is_empty())
+        .then(|| self.access_tokens.generate(metadata.id))
+    }
+
+    pub(crate) async fn connect_console(
+        &self,
+        sandbox_id: SandboxId,
+    ) -> Result<Option<tokio::net::TcpStream>> {
+        let handle = self
+            .sandboxes
+            .read()
+            .await
+            .get(&sandbox_id)
+            .cloned()
+            .ok_or(OrchestratorError::SandboxNotFound(sandbox_id))?;
+        let mut sandbox = handle.lock().await;
+        let metadata = self
+            .store
+            .get(&sandbox_id)
+            .await?
+            .ok_or(OrchestratorError::SandboxNotFound(sandbox_id))?;
+        if metadata.state != SandboxState::Running {
+            return Err(OrchestratorError::InvalidSandboxState {
+                sandbox_id,
+                state: metadata.state,
+            });
+        }
+        sandbox.connect_console().await.map_err(|source| {
+            OrchestratorError::SandboxOperationFailed {
+                sandbox_id,
+                operation: SandboxOperation::Snapshot,
+                source,
+            }
+        })
     }
 
     pub fn validate_envd_access_token(&self, sandbox_id: SandboxId, candidate: &str) -> bool {
@@ -1179,7 +1279,7 @@ where
             let expected_state = match metadata.state {
                 SandboxState::Running | SandboxState::Paused => metadata.state,
                 SandboxState::Killing => {
-                    return Err(OrchestratorError::SandboxNotFound(sandbox_id))
+                    return Err(OrchestratorError::SandboxNotFound(sandbox_id));
                 }
                 state => return Err(OrchestratorError::InvalidSandboxState { sandbox_id, state }),
             };
@@ -1282,7 +1382,7 @@ where
             _ => {
                 return self
                     .delete_sandbox_impl(sandbox_id, SandboxState::Killing, &mut progress, force)
-                    .await
+                    .await;
             }
         }
 
@@ -1421,6 +1521,10 @@ where
             .as_ref()
             .is_some_and(|record| record.template_builder);
         let stop_on_capture_failure = optional_cache || force;
+        let windows_team = metadata
+            .as_ref()
+            .filter(|metadata| metadata.guest == crate::orchestrator::SandboxGuest::Windows)
+            .map(|metadata| metadata.team_id);
         let volume_ids = metadata
             .map(|metadata| metadata.volume_mounts.into_values().collect::<Vec<_>>())
             .unwrap_or_default();
@@ -1435,6 +1539,13 @@ where
                         handle.lock().await.freeze_and_snapshot_volumes().await?;
                         volumes_frozen = true;
                     }
+                } else if windows_team.is_some()
+                    && previous_state == SandboxState::Running
+                    && !volume_ids.is_empty()
+                {
+                    return Err(SandboxCaptureError::terminal(anyhow::anyhow!(
+                        "cannot confirm Windows volume shutdown without a sandbox handle"
+                    )));
                 }
                 self.publish_sandbox_volume_backings(sandbox_id, &volume_ids)
                     .await
@@ -1517,7 +1628,15 @@ where
                     if capture_failed {
                         manager.fail_backings(&owner, &volume_ids).await?;
                     }
-                    manager.release_for(&owner, &volume_ids).await?;
+                    if let Some(team) = windows_team
+                        .filter(|_| !capture_failed && previous_state == SandboxState::Running)
+                    {
+                        manager
+                            .release_after_shutdown(team, &owner, &volume_ids)
+                            .await?;
+                    } else {
+                        manager.release_for(&owner, &volume_ids).await?;
+                    }
                 }
                 self.remove_deleted_sandbox(sandbox_id, previous_state)
                     .await?;
@@ -2024,7 +2143,31 @@ where
             timer
                 .time(
                     "capture",
-                    this.capture_snapshot_inner(sandbox_id, snapshot_id, placement),
+                    this.capture_snapshot_inner(sandbox_id, snapshot_id, placement, false),
+                )
+                .await
+        })
+        .await
+    }
+
+    /// Captures a cold disk-only snapshot of a running Windows sandbox.
+    pub async fn capture_disk_snapshot(
+        self: &Arc<Self>,
+        sandbox_id: SandboxId,
+        snapshot_id: crate::snapshot::SnapshotId,
+    ) -> Result<SnapshotCaptureResult> {
+        let timer = SandboxStageTimer::new("disk_snapshot");
+        let this = Arc::clone(self);
+        self.run_cancellation_safe("disk_snapshot", sandbox_id, async move {
+            timer
+                .time(
+                    "capture",
+                    this.capture_snapshot_inner(
+                        sandbox_id,
+                        snapshot_id,
+                        crate::snapshot::SnapshotPlacement::Distributed,
+                        true,
+                    ),
                 )
                 .await
         })
@@ -2117,12 +2260,17 @@ where
         sandbox_id: SandboxId,
         snapshot_id: crate::snapshot::SnapshotId,
         placement: crate::snapshot::SnapshotPlacement,
+        cold: bool,
     ) -> Result<SnapshotCaptureResult> {
         info!("capturing sandbox snapshot");
         let handle = self.begin_snapshot_operation(sandbox_id).await?;
         let result = {
             let mut sandbox = handle.lock().await;
-            sandbox.snapshot(snapshot_id, placement).await
+            if cold {
+                sandbox.disk_snapshot(snapshot_id).await
+            } else {
+                sandbox.snapshot(snapshot_id, placement).await
+            }
         };
         let captured_snapshot = match result {
             Ok(captured_snapshot) => captured_snapshot,
@@ -2796,7 +2944,7 @@ where
 
         // Wait for the sandbox to be ready
         let wait_result = {
-            let sandbox = handle.lock().await;
+            let mut sandbox = handle.lock().await;
             sandbox.wait_for_ready().await
         };
         if let Err(source) = wait_result {
@@ -2898,6 +3046,11 @@ where
                 ),
                 CreateLaunchSource::Fresh { build_spec } => self.factory.build(
                     (**build_spec).clone(),
+                    plan.launch_config.clone(),
+                    storage_root,
+                ),
+                CreateLaunchSource::Windows { spec } => self.factory.build_windows(
+                    (**spec).clone(),
                     plan.launch_config.clone(),
                     storage_root,
                 ),
@@ -3490,13 +3643,7 @@ fn resources_with_runtime_info(
 }
 
 fn configured_runtime_versions() -> SnapshotRuntimeVersions {
-    let config = ConfigManager::global_config();
-    SnapshotRuntimeVersions::new(
-        config.resolved_kernel_version().to_string(),
-        config.resolved_firecracker_version().to_string(),
-        config.envd.version.clone(),
-        config.resolved_tools_version().to_string(),
-    )
+    crate::sandbox::configured_runtime_versions()
 }
 
 #[cfg(test)]

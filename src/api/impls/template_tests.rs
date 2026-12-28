@@ -44,7 +44,7 @@ pub(crate) async fn test_api_without_template(
         cfg::AppConfig,
         image::ImageResolver,
         orchestrator::{FileBackedSandboxPersister, InMemoryMetadataStore, Orchestrator},
-        sandbox::FirecrackerSandboxFactory,
+        sandbox::NodeSandboxFactory,
     };
 
     let root = tempfile::tempdir()?;
@@ -52,7 +52,7 @@ pub(crate) async fn test_api_without_template(
     let manager = Arc::new(manager.with_node_id("test-node"));
     let orchestrator = Orchestrator::new(
         InMemoryMetadataStore::new(),
-        FirecrackerSandboxFactory::new(),
+        NodeSandboxFactory::new(),
         FileBackedSandboxPersister::new_for_test(root.path().join("sandboxes")),
     )
     .await?;
@@ -159,6 +159,8 @@ async fn create_work_volume(api: &ApiImpl, build_id: &SnapshotId) -> Result<Stri
                 reserved_by_sandbox_id: Some(build_id.to_string()),
                 backing_layers: Vec::new(),
                 read_only_mounts: Vec::new(),
+                filesystem: Default::default(),
+                clean_detach_layers: None,
             },
             None,
             Vec::new(),
@@ -1126,7 +1128,7 @@ async fn builder_template_respects_delete_and_releases_pin_for_gc() -> Result<()
         cfg::{AppConfig, PosixFsBackendConfig, SnapshotRepositoryBackendKind},
         image::ImageResolver,
         orchestrator::{FileBackedSandboxPersister, InMemoryMetadataStore, Orchestrator},
-        sandbox::FirecrackerSandboxFactory,
+        sandbox::NodeSandboxFactory,
     };
 
     let root = tempfile::tempdir()?;
@@ -1142,7 +1144,7 @@ async fn builder_template_respects_delete_and_releases_pin_for_gc() -> Result<()
         Arc::new(SnapshotManager::with_metadata(&cfg, "node-a".into(), meta.clone(), None).await?);
     let orchestrator = Orchestrator::new(
         InMemoryMetadataStore::new(),
-        FirecrackerSandboxFactory::new(),
+        NodeSandboxFactory::new(),
         FileBackedSandboxPersister::new_for_test(root.path().join("sandboxes")),
     )
     .await?;

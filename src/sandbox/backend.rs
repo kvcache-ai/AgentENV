@@ -124,7 +124,7 @@ pub trait SandboxBackend: Send + 'static {
     ///
     /// Should be called after [`start_nowait`][Self::start_nowait] before any
     /// workload is submitted.
-    async fn wait_for_ready(&self) -> Result<()>;
+    async fn wait_for_ready(&mut self) -> Result<()>;
 
     /// Whether [`start_nowait`][Self::start_nowait] has opened or mutated
     /// writable persisted state, so a failed resume must discard the paused
@@ -164,6 +164,17 @@ pub trait SandboxBackend: Send + 'static {
         snapshot_id: crate::snapshot::SnapshotId,
         placement: crate::snapshot::SnapshotPlacement,
     ) -> SandboxCaptureResult<Arc<crate::snapshot::SnapshotHandle>>;
+
+    /// Capture a cold disk-only snapshot, leaving the source booted cleanly.
+    async fn disk_snapshot(
+        &mut self,
+        snapshot_id: crate::snapshot::SnapshotId,
+    ) -> SandboxCaptureResult<Arc<crate::snapshot::SnapshotHandle>> {
+        let _ = snapshot_id;
+        Err(SandboxCaptureError::recoverable(anyhow::anyhow!(
+            "cold disk snapshots are not supported by this sandbox"
+        )))
+    }
 
     /// Fork this running sandbox into ready child backends.
     ///
@@ -219,6 +230,11 @@ pub trait SandboxBackend: Send + 'static {
     /// Local runtime artifacts this sandbox opens on start.
     fn startup_artifacts(&self) -> RuntimeArtifactSet;
 
+    /// Connect to a VNC/RFB console in the sandbox's network namespace.
+    async fn connect_console(&mut self) -> Result<Option<tokio::net::TcpStream>> {
+        Ok(None)
+    }
+
     /// Update the sandbox network policy at runtime.
     async fn update_network_policy(&mut self, policy: Option<SandboxNetworkPolicy>) -> Result<()>;
 
@@ -243,6 +259,15 @@ pub trait SandboxBackendFactory: Send + Sync + 'static {
         launch_config: SandboxLaunchConfig,
         storage_root: &Path,
     ) -> Result<Box<dyn SandboxBackend>>;
+
+    fn build_windows(
+        &self,
+        _spec: super::stratovirt::WindowsSandboxBuildSpec,
+        _launch_config: SandboxLaunchConfig,
+        _storage_root: &Path,
+    ) -> Result<Box<dyn SandboxBackend>> {
+        anyhow::bail!("this sandbox factory cannot start Windows templates")
+    }
 
     /// Build a sandbox backend from a runnable committed snapshot plus launch request.
     fn build_from_snapshot(

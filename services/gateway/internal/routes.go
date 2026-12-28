@@ -48,6 +48,7 @@ var pathRoutes = []pathRoute{
 	{http.MethodPut, "/sandboxes/{id}/paused-retention", ownerSandbox},
 	{http.MethodPost, "/sandboxes/{id}/refreshes", ownerSandbox},
 	{http.MethodPost, "/sandboxes/{id}/snapshots", ownerSandbox},
+	{http.MethodPost, "/sandboxes/{id}/disk-snapshots", ownerSandbox},
 	{http.MethodPut, "/sandboxes/{id}/network", ownerSandbox},
 	{http.MethodGet, "/sandboxes/{id}/custom-extension-params", ownerSandbox},
 	{http.MethodPatch, "/sandboxes/{id}/custom-extension-params", ownerSandbox},
@@ -70,8 +71,10 @@ type catalogRoute struct {
 	pattern string
 }
 
-// catalogRoutes lists every API that any active node can serve. Gateway
-// schedules these requests sandbox-agnostically so node_resource_limit filters
+// catalogRoutes lists APIs served by an active node without sandbox placement.
+// Windows imports and local template lookups require the same template on
+// every eligible node. Otherwise clients must address the source node directly.
+// The gateway uses sandbox-agnostic scheduling so node_resource_limit filters
 // for sandbox placement cannot reject catalog reads or writes while every node
 // is at capacity. TestCatalogRoutesCoverOpenAPI keeps this list in step with
 // src/api/openapi.yml.
@@ -81,9 +84,12 @@ var catalogRoutes = []catalogRoute{
 	{http.MethodGet, "/templates"},
 	{http.MethodGet, "/templates/aliases/{alias}"},
 	{http.MethodGet, "/templates/{templateID}"},
+	{http.MethodGet, "/templates/{templateID}/requirements"},
+	{http.MethodPost, "/templates/windows/import"},
 	{http.MethodPatch, "/templates/{templateID}"},
 	{http.MethodGet, "/volumes"},
 	{http.MethodPost, "/volumes"},
+	{http.MethodPost, "/volumes/windows"},
 	{http.MethodGet, "/volumes/{volumeID}"},
 	{http.MethodDelete, "/volumes/{volumeID}"},
 	{http.MethodPost, "/images"},
@@ -115,6 +121,12 @@ func (m pathRouteMatch) allocatesBuild() bool {
 // request, with the owner ID taken from its path.
 func matchPathRoute(method, path string) (pathRouteMatch, bool) {
 	parts := strings.Split(path, "/")
+	// The VNC WebSocket is registered outside the generated OpenAPI router.
+	if method == http.MethodGet {
+		if id, ok := matchPathPattern("/sandboxes/{id}/vnc", parts); ok {
+			return pathRouteMatch{owner: ownerSandbox, id: id}, true
+		}
+	}
 	for _, route := range pathRoutes {
 		if route.method != "" && route.method != method {
 			continue

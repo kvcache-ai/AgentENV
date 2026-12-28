@@ -9,7 +9,7 @@ use agentenv::image::ImageResolver;
 use agentenv::observability::{ObservabilityReporter, ObservabilityService};
 use agentenv::orchestrator::Orchestrator;
 use agentenv::overlaybd::OverlaybdP2pRuntime;
-use agentenv::sandbox::{FirecrackerPool, FirecrackerSandboxFactory, UblkDeviceManager};
+use agentenv::sandbox::{NodeSandboxFactory, UblkDeviceManager};
 use agentenv::snapshot::SnapshotManager;
 use agentenv::template::TemplateBuilder;
 use agentenv::volume::{VolumeLimits, VolumeManager};
@@ -158,7 +158,7 @@ async fn run_node(config: &AppConfig, meta: agentenv_metadata::MetaClient) -> an
             max_mounts: config.volume.max_volume_count,
         },
     ));
-    let factory = FirecrackerSandboxFactory::with_cpu_config(Arc::clone(&cluster_cpu_arc));
+    let factory = NodeSandboxFactory::with_cpu_config(Arc::clone(&cluster_cpu_arc));
     let orchestrator = Orchestrator::with_file_backed_store_factory_and_volumes(
         factory,
         Arc::clone(&volume_manager),
@@ -175,7 +175,7 @@ async fn run_node(config: &AppConfig, meta: agentenv_metadata::MetaClient) -> an
         overlaybd_p2p.publish_address(),
     )
     .await?;
-    if let Err(err) = FirecrackerPool::prime(std::time::Duration::from_secs(10)).await {
+    if let Err(err) = agentenv::sandbox::prime_pools(std::time::Duration::from_secs(10)).await {
         warn!(target: "agentenv", error = %err, "firecracker pool prime failed; continuing startup");
     }
 
@@ -185,7 +185,7 @@ async fn run_node(config: &AppConfig, meta: agentenv_metadata::MetaClient) -> an
             ObservabilityService::new(
                 identity,
                 Arc::clone(&orchestrator),
-                config.resolved_cpu_template_helper(),
+                agentenv::sandbox::cpu_template_helper(config),
                 cluster_cpu_arc,
                 p2p_local_endpoint.clone(),
             )
@@ -306,11 +306,8 @@ async fn run_node(config: &AppConfig, meta: agentenv_metadata::MetaClient) -> an
     // to release their devices before shutting down ublk.
     agentenv::snapshot::drain_startup_manifest_tasks(std::time::Duration::from_secs(15)).await;
 
-    if let Some(pool) = FirecrackerPool::global() {
-        info!(target: "agentenv", "shutting down firecracker pool");
-        if let Err(err) = pool.shutdown().await {
-            warn!(target: "agentenv", error = %err, "error occurred while shutting down firecracker pool");
-        }
+    if let Err(err) = agentenv::sandbox::shutdown_pools().await {
+        warn!(target: "agentenv", error = %err, "error occurred while shutting down firecracker pool");
     }
     info!(target: "agentenv", "shutting down ublk daemon");
     if let Err(err) = UblkDeviceManager::global().shutdown_daemon().await {

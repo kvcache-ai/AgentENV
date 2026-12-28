@@ -174,7 +174,11 @@ fn run_server(project_root: &std::path::Path) -> Result<()> {
     fix_registry_auth_discriminators(&server_dir.join("src/models.rs"))?;
     prepend_allow_attrs(&server_dir.join("src/lib.rs"))?;
 
-    util::cmd("cargo", &["fmt", "-p", "agentenv_http_server"])?;
+    // rustfmt wraps generated match arms in blocks on the first pass, then
+    // wraps long returns inside those blocks (e.g. Node::from_str) on the next.
+    for _ in 0..2 {
+        util::cmd("cargo", &["fmt", "-p", "agentenv_http_server"])?;
+    }
     util::info("AENV server generated.");
     Ok(())
 }

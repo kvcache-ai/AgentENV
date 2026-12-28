@@ -32,7 +32,7 @@ pub enum SandboxPersistenceError {
         source: Option<anyhow::Error>,
     },
     #[error("invalid paused sandbox runtime state: {reason}")]
-    RuntimeState { reason: &'static str },
+    RuntimeState { reason: String },
     #[error("paused sandbox store operation failed: {operation}: {source}")]
     Store {
         operation: &'static str,

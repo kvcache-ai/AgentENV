@@ -12,8 +12,8 @@ use agentenv_http_server::models;
 use crate::sandbox::{normalize_mount_path, ExtraDrive};
 use crate::types::Scope;
 use crate::volume::{
-    VolumeError, VolumeManager, VolumeMode, VolumeRecord, VolumeStatus, DEFAULT_VOLUME_PAGE_SIZE,
-    DEFAULT_VOLUME_SIZE_MB,
+    VolumeError, VolumeFilesystem, VolumeManager, VolumeMode, VolumeRecord, VolumeStatus,
+    DEFAULT_VOLUME_PAGE_SIZE, DEFAULT_VOLUME_SIZE_MB,
 };
 
 use super::error::ApiError;
@@ -25,9 +25,18 @@ pub(super) async fn resolve_volume_mounts(
     scope: Scope,
     mounts: &HashMap<String, String>,
     owner: &str,
+    expected_filesystem: VolumeFilesystem,
 ) -> Result<(Vec<ExtraDrive>, HashMap<String, String>), ApiError> {
     let mut reserved = Vec::with_capacity(mounts.len());
-    let result = resolve_volume_mounts_inner(manager, scope, mounts, owner, &mut reserved).await;
+    let result = resolve_volume_mounts_inner(
+        manager,
+        scope,
+        mounts,
+        owner,
+        expected_filesystem,
+        &mut reserved,
+    )
+    .await;
     if result.is_err() {
         if let Err(error) = manager.release_for(owner, &reserved).await {
             tracing::warn!(%owner, %error, "failed to clean up volume reservations after mount resolution failed");
@@ -41,6 +50,7 @@ async fn resolve_volume_mounts_inner(
     scope: Scope,
     mounts: &HashMap<String, String>,
     owner: &str,
+    expected_filesystem: VolumeFilesystem,
     reserved: &mut Vec<String>,
 ) -> Result<(Vec<ExtraDrive>, HashMap<String, String>), ApiError> {
     let mut drives = Vec::with_capacity(mounts.len());
@@ -67,23 +77,32 @@ async fn resolve_volume_mounts_inner(
                 mount_path.display()
             )));
         }
+        // An exclusive reservation clears the NTFS clean-detach marker.
+        // Check the immutable filesystem first, then reserve the resolved ID.
         let volume = manager
-            .reserve(scope, reference, owner)
+            .get(scope, reference)
             .await
             .map_err(ApiError::from)?;
+        if volume.filesystem != expected_filesystem {
+            return Err(ApiError::from(VolumeError::FilesystemMismatch));
+        }
         if !volume_ids.insert(volume.id.clone()) {
             return Err(ApiError::bad_request(format!(
                 "volume {} is mounted more than once",
                 volume.id
             )));
         }
-        reserved.push(volume.id.clone());
         if volume.size_mb > limits.max_size_mb {
             return Err(ApiError::from(VolumeError::SizeLimitExceeded {
                 max_size_mb: limits.max_size_mb,
             }));
         }
 
+        let volume = manager
+            .reserve(scope, &volume.id, owner)
+            .await
+            .map_err(ApiError::from)?;
+        reserved.push(volume.id.clone());
         let normalized_path = mount_path.to_string_lossy().into_owned();
         let drive = manager
             .prepare_mount_drive(&volume, mount_path)
@@ -153,6 +172,44 @@ impl Volumes<()> for ApiImpl {
                 ApiError::from(error).into_server_error_model(),
             )),
         }
+    }
+
+    async fn volumes_windows_post(
+        &self,
+        _method: &Method,
+        _host: &Host,
+        _cookies: &CookieJar,
+        claims: &Self::Claims,
+        body: &models::NewWindowsVolume,
+    ) -> Result<VolumesWindowsPostResponse, ()> {
+        use VolumesWindowsPostResponse::*;
+        let mode = match body.mode.as_str() {
+            "exclusive" => VolumeMode::Exclusive,
+            "ro" => VolumeMode::ReadOnly,
+            _ => {
+                return Ok(Status400_BadRequest(
+                    ApiError::bad_request("volume mode must be exclusive or ro").into_model(),
+                ))
+            }
+        };
+        let result = self
+            .volume_manager
+            .create_ntfs(
+                claims.team.id,
+                body.name.clone(),
+                mode,
+                body.from_volume.clone(),
+                body.size_mb,
+            )
+            .await
+            .map_err(ApiError::from);
+        Ok(match result {
+            Ok(volume) => Status201_SuccessfullyCreatedANewNTFSTeamVolume(volume_to_model(volume)),
+            Err(e @ ApiError::BadRequest(_)) => Status400_BadRequest(e.into_model()),
+            Err(e @ ApiError::NotFound(_)) => Status404_NotFound(e.into_model()),
+            Err(e @ ApiError::Conflict(_)) => Status409_Conflict(e.into_model()),
+            Err(e) => Status500_ServerError(e.into_server_error_model()),
+        })
     }
 
     async fn volumes_post(
@@ -438,18 +495,19 @@ mod tests {
 
         let volume = api
             .volume_manager
-            .create_from_snapshot(
-                crate::types::DEFAULT_TEAM_ID,
-                "disconnect-exclusive".into(),
-                VolumeMode::Exclusive,
-                1024,
-                vec![LayerRef::Managed(ManagedLayerRef {
+            .create_from_snapshot(crate::volume::SnapshotVolumeSpec {
+                team_id: crate::types::DEFAULT_TEAM_ID,
+                name: "disconnect-exclusive".into(),
+                mode: VolumeMode::Exclusive,
+                size_mb: 1024,
+                backing_layers: vec![LayerRef::Managed(ManagedLayerRef {
                     digest: crate::digest::sha256_digest(b"exclusive-volume-disconnect-test"),
                     size: 4096,
                     uuid: None,
                 })],
-                None,
-            )
+                owner: None,
+                filesystem: VolumeFilesystem::Ext4,
+            })
             .await?;
 
         let app = crate::api::server::new(Arc::new(api.clone()));

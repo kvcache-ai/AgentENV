@@ -18,6 +18,12 @@ pub enum VolumeError {
     MultipleSources,
     #[error("volume size must be greater than zero")]
     InvalidSize,
+    #[error("NTFS volume size must be at least 16 MiB and less than 2 TiB")]
+    InvalidNtfsSize,
+    #[error("volume filesystem does not match the requested attachment")]
+    FilesystemMismatch,
+    #[error("NTFS volume was not cleanly detached from its last writable mount")]
+    NotCleanlyDetached,
     #[error("volume snapshot must contain at least one backing layer")]
     EmptySnapshotLayers,
     #[error("volume size exceeds the configured maximum of {max_size_mb} MiB")]

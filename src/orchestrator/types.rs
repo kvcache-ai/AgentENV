@@ -11,6 +11,10 @@ use crate::types::{ImageConfigs, SandboxId, SandboxResources, TeamId};
 #[derive(Clone)]
 pub enum SandboxLaunchSource {
     Snapshot(Box<crate::snapshot::SnapshotRecord<Arc<crate::snapshot::SnapshotHandle>>>),
+    Windows {
+        template_id: String,
+        spec: Box<crate::sandbox::stratovirt::WindowsSandboxBuildSpec>,
+    },
     Image {
         image_ref: String,
         build_spec: Box<FreshSandboxBuildSpec>,
