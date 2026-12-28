@@ -308,6 +308,12 @@ In-guest `envd` daemon settings.
 | `init_timeout_secs` | integer | `60` | Readiness budget in seconds for envd and, on cold starts with systemd, the boot jobs for `tmp.mount` and `systemd-tmpfiles-setup.service`. Rebuild older templates captured before these jobs finished. |
 | `poll_ms` | integer | `3` | Poll interval (ms) for envd health check retries |
 
+If the guest init script does setup before it calls `exec` to start systemd,
+create an empty `/etc/agentenv/wait-for-systemd` file in the image at build time.
+The readiness check then waits for systemd to become PID 1 within the same
+`init_timeout_secs` budget. Without the file, a script running as PID 1 is
+treated as the final init. Images that start systemd directly need no file.
+
 ## `[sandbox]`
 
 Sandbox control communication settings.

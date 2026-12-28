@@ -29,12 +29,24 @@ stalled)
     echo "TimeoutStartSec=infinity" >>"$drop"
     echo "ExecStartPre=/usr/bin/sleep infinity" >>"$drop"
     ;;
-cleanup)
+cleanup|wrapper)
+    if test "$1" = wrapper; then
+        mkdir -p /etc/agentenv
+        touch /etc/agentenv/wait-for-systemd
+        target=$(readlink -f /sbin/init)
+        cat >init-wrapper <<SCRIPT
+#!/bin/sh
+sleep 5
+exec "$target"
+SCRIPT
+        chmod 755 init-wrapper
+        mv -fT init-wrapper /sbin/init
+    fi
     ln -sfn /dev/null tmp.mount
     echo 'D /tmp 1777 root root -' >/etc/tmpfiles.d/tmp.conf
     echo "ExecStartPre=/usr/bin/sleep $2" >>"$drop"
     ;;
-mount|mount-only)
+mount|mount-only|mount-failed)
     echo 'd /tmp 1777 root root -' >/etc/tmpfiles.d/tmp.conf
     cat >tmp-test-delay.service <<UNIT
 [Unit]
@@ -43,6 +55,10 @@ DefaultDependencies=no
 Type=oneshot
 ExecStart=/usr/bin/sleep $2
 UNIT
+    if test "$1" = mount-failed; then
+        # Cancel tmp.mount through its prerequisite before the mount starts.
+        echo 'ExecStart=/usr/bin/false' >>tmp-test-delay.service
+    fi
     # Replace a possible vendor mask without writing through a symlink.
     cat >tmp-test-mount.unit <<'UNIT'
 [Unit]
@@ -58,7 +74,7 @@ UNIT
     mv -fT tmp-test-mount.unit tmp.mount
     mkdir -p local-fs.target.wants
     ln -sfn ../tmp.mount local-fs.target.wants/tmp.mount
-    if test "$1" = mount-only; then
+    if test "$1" != mount; then
         ln -sfn /dev/null systemd-tmpfiles-setup.service
         exit 0
     fi

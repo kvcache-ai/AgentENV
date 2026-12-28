@@ -19,7 +19,8 @@ cleanup() {
     template=
   fi
 }
-trap cleanup EXIT
+stderr_file=$(mktemp)
+trap 'rm -f "$stderr_file"; cleanup' EXIT
 
 probe() {
   echo "Testing $*"
@@ -37,8 +38,9 @@ probe() {
 
 expect_failure() {
   local output status start=$SECONDS
-  if output=$(timeout 120 aenv start -d --cold "$image" 2>&1); then
+  if output=$(timeout 120 aenv start -d --cold "$image" 2>"$stderr_file"); then
     sandbox=$output
+    cat "$stderr_file" >&2
     echo "FAIL: $kind sandbox became ready" >&2
     failures=$((failures + 1))
     cleanup
@@ -46,8 +48,10 @@ expect_failure() {
   else
     status=$?
   fi
+  output+=$'\n'"$(cat "$stderr_file")"
   echo "$output"
   local reason="systemd-tmpfiles-setup.service failed"
+  if [[ $kind == mount-failed ]]; then reason="tmp.mount dependency tmp-test-delay.service failed"; fi
   if [[ $kind == stalled ]]; then reason="timed out waiting for guest /tmp"; fi
   if [[ $kind == query-error ]]; then reason="systemctl show failed: Failed to connect to bus: Permission denied"; fi
   if [[ $status -ge 124 || ( $kind == stalled && $((SECONDS - start)) -lt 50 ) ]] ||
@@ -57,13 +61,14 @@ expect_failure() {
   fi
 }
 
-if (( $# == 0 )); then set -- cleanup mount mount-only immediate failed query-error stalled; fi
+if (( $# == 0 )); then set -- cleanup mount mount-only wrapper immediate failed mount-failed query-error stalled; fi
 for kind in "$@"; do
   mode=$kind
   delay=12
   case "$kind" in
     immediate) mode=cleanup; delay=0 ;;
-    cleanup|mount|mount-only|failed|query-error|stalled) ;;
+    mount-failed) delay=1 ;;
+    cleanup|mount|mount-only|wrapper|failed|query-error|stalled) ;;
     *) echo "Unknown fixture: $kind" >&2; exit 2 ;;
   esac
   name="$prefix-$kind"
@@ -71,7 +76,7 @@ for kind in "$@"; do
   aenv build --image --name "$name:v1" --build-arg "CASE=$mode" \
     --build-arg "DELAY=$delay" --progress plain "$fixture"
   case "$kind" in
-    failed|query-error|stalled) expect_failure; continue ;;
+    failed|mount-failed|query-error|stalled) expect_failure; continue ;;
   esac
 
   probe --cold "$image"
