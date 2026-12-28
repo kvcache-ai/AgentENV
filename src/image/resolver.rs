@@ -8,12 +8,12 @@ use tracing::{info, trace, warn};
 
 use crate::layer::{LayerChain, LayerRef, LayerSource};
 
-use super::cache::ImageCacheService;
+use super::cache::{ImageCacheService, ImageReferenceRecord};
 use super::oci_image::{self, RegistryAuth, ResolvedImage};
 use super::published::{PublishedImageStore, PulledPublication};
 use super::reference::{image_ref_candidates, pulled_image_tag, registry_host_of};
 use super::{ImageError, ImageResolutionMetadata, ImageResult, IMAGE_TAG_PREFIX};
-use crate::cfg::AppConfig;
+use crate::cfg::{AppConfig, ImagePullPolicy};
 use crate::image::oci_image::ImageFormat;
 use crate::metadata::MetaClient;
 use crate::prometheus::MetricGuard;
@@ -65,6 +65,7 @@ pub struct ImageResolver {
     overlaybd_convert_global_config: PathBuf,
     overlaybd_oci_converter_id: String,
     regctl_binary: PathBuf,
+    pull_policy: ImagePullPolicy,
     default_image: String,
     search_registries: Vec<String>,
     allowed_registries: Option<Vec<String>>,
@@ -90,6 +91,7 @@ impl ImageResolver {
             overlaybd_convert_global_config: config.resolved_overlaybd_convert_global_config_path(),
             overlaybd_oci_converter_id: config.resolved_overlaybd_oci_converter_id(),
             regctl_binary: config.resolved_regctl_binary(),
+            pull_policy: config.image.resolver.pull_policy,
             default_image: config.image.resolver.default_image.clone(),
             search_registries: config.image.resolver.search_registries.clone(),
             allowed_registries: config.image.resolver.allowed_registries.clone(),
@@ -210,9 +212,10 @@ impl ImageResolver {
             self.try_referrers_overlaybd_prefixes.clear();
             fetched.repository_scope = Some("tools-oci-rootfs-v1".into());
         }
-        self.resolve_fetched_manifest(image_ref, &arch, fetched, None)
-            .await
-            .map(Some)
+        let (resolved, _) = self
+            .resolve_fetched_manifest(image_ref, &arch, fetched, None)
+            .await?;
+        Ok(Some(resolved))
     }
 
     pub fn with_repository(mut self, repository: Arc<dyn Repository>, meta: MetaClient) -> Self {
@@ -321,7 +324,7 @@ impl ImageResolver {
         team: TeamId,
         image_ref: &str,
     ) -> ImageResult<ResolvedBlockImage> {
-        Ok(self.resolve_inner(team, image_ref, None).await?.0)
+        Ok(self.resolve_inner(team, image_ref, None, false).await?.0)
     }
 
     /// Resolves `image_ref`. Images pulled with request credentials are never
@@ -332,7 +335,7 @@ impl ImageResolver {
         image_ref: &str,
         auth: Option<&RegistryAuth>,
     ) -> ImageResult<ResolvedBlockImage> {
-        let (resolved, pulled) = self.resolve_inner(team, image_ref, auth).await?;
+        let (resolved, pulled) = self.resolve_inner(team, image_ref, auth, false).await?;
         if let Some((tag, manifest_digest)) = pulled.filter(|(tag, _)| self.publishes_pulled(tag)) {
             self.spawn_pulled_publication(team, tag, manifest_digest, &resolved);
         }
@@ -346,7 +349,8 @@ impl ImageResolver {
         team: TeamId,
         image_ref: &str,
     ) -> ImageResult<(ImageTag, PulledPublication)> {
-        let (resolved, pulled) = self.resolve_inner(team, image_ref, None).await?;
+        // An explicit pull is how an operator renews an image on a node.
+        let (resolved, pulled) = self.resolve_inner(team, image_ref, None, true).await?;
         let (tag, manifest_digest) = pulled.ok_or_else(|| ImageError::InvalidReference {
             reason: format!(
                 "image '{}' cannot be published; only standard OCI images referenced by tag \
@@ -362,11 +366,13 @@ impl ImageResolver {
 
     /// Resolves `image_ref`, with the tag that names its published copy and
     /// its source manifest when it is a pulled image that can be published.
+    /// With `ask_registry` the pull policy does not apply.
     async fn resolve_inner(
         &self,
         team: TeamId,
         image_ref: &str,
         auth: Option<&RegistryAuth>,
+        ask_registry: bool,
     ) -> ImageResult<(ResolvedBlockImage, Option<(ImageTag, String)>)> {
         // Bare digests identify repository-owned OverlayBD descriptions, not
         // OCI manifests or node-local conversion cache entries.
@@ -423,7 +429,17 @@ impl ImageResolver {
         // return a typed `NotFound` so the API layer can map it to a 4xx.
         let mut all_not_found = true;
 
+        // Credentials of a request prove its access to the image at the
+        // registry, so such a request always asks the registry.
+        let reuse_present =
+            self.pull_policy == ImagePullPolicy::IfNotPresent && auth.is_none() && !ask_registry;
+
         for candidate in candidates {
+            if reuse_present {
+                if let Some(present) = self.resolve_present(&candidate).await {
+                    return Ok(present);
+                }
+            }
             // The manifest fetch is the only "wrong registry, try the next one"
             // stage. Once a manifest is fetched, any later failure is fatal and
             // aborts the whole resolve.
@@ -472,9 +488,15 @@ impl ImageResolver {
             .then(|| pulled_image_tag(&candidate))
             .flatten()
             .map(|tag| (tag, fetched.manifest_digest.clone()));
-            let resolved = self
+            let (resolved, source) = self
                 .resolve_fetched_manifest(&candidate, &arch, fetched, config_path)
                 .await?;
+            // Under both policies, so that a record never names an image
+            // that a later resolution replaced.
+            if auth.is_none() {
+                self.record_present(&candidate, &resolved, source, &pulled)
+                    .await;
+            }
             return Ok((resolved, pulled));
         }
 
@@ -490,15 +512,99 @@ impl ImageResolver {
         }
     }
 
-    /// Resolve a successfully-fetched manifest into a block image. Failures
-    /// here are fatal: the manifest already proved the registry has the image.
+    /// The image that `candidate` resolved to before on this node, when its
+    /// source image is still in the image cache. `None` sends the resolution
+    /// to the registry.
+    async fn resolve_present(
+        &self,
+        candidate: &str,
+    ) -> Option<(ResolvedBlockImage, Option<(ImageTag, String)>)> {
+        let present = async {
+            let Some(record) = self.cache.lookup_image_reference(candidate).await? else {
+                return Ok(None);
+            };
+            let Some((image_config_path, metadata)) = self
+                .cache
+                .lookup_image_config(&record.manifest_digest, record.repository_scope.as_deref())
+                .await?
+            else {
+                return Ok(None);
+            };
+            if metadata.layers.is_none() {
+                return Ok(None);
+            }
+            anyhow::Ok(Some((record, image_config_path, metadata)))
+        };
+        let (record, image_config_path, metadata) = match present.await {
+            Ok(present) => present?,
+            Err(error) => {
+                warn!(
+                    image = %candidate,
+                    error = %format_args!("{error:#}"),
+                    "cannot tell whether the image is present; asking the registry"
+                );
+                return None;
+            }
+        };
+        // No `manifest_fetch` stage is recorded for this resolution: that is
+        // how the lookups that skip the registry show in the metrics.
+        metrics::counter!(
+            "agentenv_image_resolve_cache_total",
+            "result" => "hit",
+            "image_format" => record.image_format,
+            "registry" => registry_label(&record.source_image_ref),
+        )
+        .increment(1);
+        let pulled = record
+            .pulled_manifest_digest
+            .and_then(|digest| Some((pulled_image_tag(candidate)?, digest)));
+        let resolved =
+            resolved_from_cached_config(&record.source_image_ref, image_config_path, metadata);
+        Some((resolved, pulled))
+    }
+
+    /// Records what `candidate` resolved to, so that [`Self::resolve_present`]
+    /// finds it. A failure costs later resolutions a registry lookup, nothing
+    /// else.
+    async fn record_present(
+        &self,
+        candidate: &str,
+        resolved: &ResolvedBlockImage,
+        source: CachedSourceImage,
+        pulled: &Option<(ImageTag, String)>,
+    ) {
+        let record = ImageReferenceRecord {
+            reference: candidate.to_owned(),
+            source_image_ref: resolved.image_ref.clone(),
+            manifest_digest: source.manifest_digest,
+            repository_scope: source.repository_scope,
+            image_format: source.format.to_string(),
+            pulled_manifest_digest: pulled.as_ref().map(|(_, digest)| digest.clone()),
+        };
+        // Most resolutions at the registry find the record they would write.
+        if matches!(self.cache.lookup_image_reference(candidate).await, Ok(Some(known)) if known == record)
+        {
+            return;
+        }
+        if let Err(error) = self.cache.record_image_reference(&record).await {
+            warn!(
+                image = %candidate,
+                error = %format_args!("{error:#}"),
+                "failed to record the resolved image reference"
+            );
+        }
+    }
+
+    /// Resolve a successfully-fetched manifest into a block image, with the
+    /// key of its source image in the image cache. Failures here are fatal:
+    /// the manifest already proved the registry has the image.
     async fn resolve_fetched_manifest(
         &self,
         image_ref: &str,
         arch: &str,
         fetched: oci_image::FetchedManifest,
         registry_config: Option<&std::path::Path>,
-    ) -> ImageResult<ResolvedBlockImage> {
+    ) -> ImageResult<(ResolvedBlockImage, CachedSourceImage)> {
         let source_image_ref = fetched.selected_image_ref.clone();
         // Config metadata comes from the source image even when layer
         // resolution is redirected to an overlaybd referrer below.
@@ -561,6 +667,11 @@ impl ImageResolver {
         let manifest_digest = fetched.manifest_digest.clone();
         let repository_scope = fetched.repository_scope.clone();
         let scope = repository_scope.as_deref();
+        let cached_source = CachedSourceImage {
+            manifest_digest: manifest_digest.clone(),
+            repository_scope: repository_scope.clone(),
+            format: fetched.format(),
+        };
 
         if let Some((image_config_path, metadata)) = self
             .cache
@@ -575,10 +686,9 @@ impl ImageResolver {
                     "registry" => registry_label(&source_image_ref),
                 )
                 .increment(1);
-                return Ok(resolved_from_cached_config(
-                    &source_image_ref,
-                    image_config_path,
-                    metadata,
+                return Ok((
+                    resolved_from_cached_config(&source_image_ref, image_config_path, metadata),
+                    cached_source,
                 ));
             }
         }
@@ -671,12 +781,23 @@ impl ImageResolver {
             "image resolved to overlaybd config"
         );
 
-        Ok(resolved_from_cached_config(
-            &source_image_ref,
-            image_config_path,
-            image_config_metadata,
+        Ok((
+            resolved_from_cached_config(
+                &source_image_ref,
+                image_config_path,
+                image_config_metadata,
+            ),
+            cached_source,
         ))
     }
+}
+
+/// The key of a source image in the image cache, and the format of the
+/// manifest that the key names.
+struct CachedSourceImage {
+    manifest_digest: String,
+    repository_scope: Option<String>,
+    format: ImageFormat,
 }
 
 /// Validate the final selected format, including any OverlayBD referrer,
@@ -2012,6 +2133,364 @@ mod tests {
         assert!(!resolver.publishes_pulled(&ghcr));
         resolver.publish_pulled_images = false;
         assert!(!resolver.publishes_pulled(&docker));
+        Ok(())
+    }
+
+    const IMAGE_CONFIG: &str = r#"{"config":{"Cmd":["/bin/true"]}}"#;
+
+    /// An OverlayBD-native manifest: resolving it needs no layer download.
+    fn overlaybd_manifest(layer: &str) -> Vec<u8> {
+        serde_json::to_vec(&json!({
+            "schemaVersion": 2,
+            "mediaType": "application/vnd.oci.image.manifest.v1+json",
+            "config": {
+                "mediaType": "application/vnd.oci.image.config.v1+json",
+                "digest": crate::digest::sha256_digest(IMAGE_CONFIG.as_bytes()),
+                "size": IMAGE_CONFIG.len(),
+            },
+            "layers": [{
+                "mediaType": "application/vnd.containerd.overlaybd.image.layer.v1.zfile",
+                "digest": crate::digest::sha256_digest(layer.as_bytes()),
+                "size": 4096,
+            }],
+        }))
+        .unwrap()
+    }
+
+    /// A `regctl` that serves the manifests put into it, answers every blob
+    /// request with the image config, and logs each manifest request.
+    #[cfg(unix)]
+    struct RegctlRegistry {
+        dir: std::path::PathBuf,
+        binary: std::path::PathBuf,
+    }
+
+    #[cfg(unix)]
+    impl RegctlRegistry {
+        fn install(dir: &std::path::Path) -> Self {
+            std::fs::create_dir_all(dir.join("manifests")).expect("create manifest fixtures");
+            std::fs::write(dir.join("image-config"), IMAGE_CONFIG).expect("write image config");
+            let script = concat!(
+                "#!/bin/sh\n",
+                "dir=\"$(cd \"$(dirname \"$0\")\" && pwd)\"\n",
+                "for reference; do :; done\n",
+                "case \"$1\" in\n",
+                "manifest)\n",
+                "  printf '%s\\n' \"$reference\" >> \"$dir/manifest-requests\"\n",
+                "  file=\"$dir/manifests/$(printf '%s' \"$reference\" | tr '/:' '__')\"\n",
+                "  [ -f \"$file\" ] || { echo 'not found [http 404]' >&2; exit 1; }\n",
+                "  cat \"$file\" ;;\n",
+                "blob) cat \"$dir/image-config\" ;;\n",
+                "esac\n",
+            );
+            Self {
+                dir: dir.to_path_buf(),
+                binary: crate::image::test_support::install_fake_regctl(dir, script),
+            }
+        }
+
+        /// Serves `manifest` as `image_ref`. Returns the digest of the manifest.
+        fn put_manifest(&self, image_ref: &str, manifest: &[u8]) -> String {
+            let file = self
+                .dir
+                .join("manifests")
+                .join(image_ref.replace(['/', ':'], "_"));
+            std::fs::write(file, manifest).expect("write manifest fixture");
+            crate::digest::sha256_digest(manifest)
+        }
+
+        /// How many manifest requests named an image of `registry`.
+        fn manifest_requests(&self, registry: &str) -> usize {
+            std::fs::read_to_string(self.dir.join("manifest-requests"))
+                .unwrap_or_default()
+                .lines()
+                .filter(|reference| reference.starts_with(registry))
+                .count()
+        }
+    }
+
+    /// A resolver over the image cache in `temp` that runs `regctl_binary`.
+    #[cfg(unix)]
+    fn registry_resolver(
+        temp: &TempDir,
+        regctl_binary: &std::path::Path,
+        pull_policy: ImagePullPolicy,
+        search_registries: &[&str],
+    ) -> ImageResolver {
+        let mut config = AppConfig::default();
+        config.image.resolver.pull_policy = pull_policy;
+        config.image.resolver.search_registries =
+            search_registries.iter().map(ToString::to_string).collect();
+        crate::cfg::ImageConfig::normalize(&mut config.image, temp.path(), temp.path());
+        let mut resolver = ImageResolver::new(&config);
+        resolver.regctl_binary = regctl_binary.to_path_buf();
+        resolver
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn pull_policy_always_asks_the_registry_and_follows_a_moved_tag() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let registry = RegctlRegistry::install(&temp.path().join("registry"));
+        let first =
+            registry.put_manifest("registry.test/team/app:v1", &overlaybd_manifest("first"));
+        let resolver = registry_resolver(&temp, &registry.binary, ImagePullPolicy::Always, &[]);
+
+        let before = resolver
+            .resolve(DEFAULT_TEAM_ID, "registry.test/team/app:v1")
+            .await?;
+        let again = resolver
+            .resolve(DEFAULT_TEAM_ID, "registry.test/team/app:v1")
+            .await?;
+        let second =
+            registry.put_manifest("registry.test/team/app:v1", &overlaybd_manifest("second"));
+        let after = resolver
+            .resolve(DEFAULT_TEAM_ID, "registry.test/team/app:v1")
+            .await?;
+
+        assert_eq!(registry.manifest_requests("registry.test"), 3);
+        assert_eq!(before, again);
+        assert!(before.image_ref.ends_with(&first), "{}", before.image_ref);
+        assert!(after.image_ref.ends_with(&second), "{}", after.image_ref);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn pull_policy_if_not_present_asks_the_registry_once() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let registry = RegctlRegistry::install(&temp.path().join("registry"));
+        let digest =
+            registry.put_manifest("registry.test/team/app:v1", &overlaybd_manifest("first"));
+        let resolver =
+            registry_resolver(&temp, &registry.binary, ImagePullPolicy::IfNotPresent, &[]);
+
+        let from_registry = resolver
+            .resolve(DEFAULT_TEAM_ID, "registry.test/team/app:v1")
+            .await?;
+        let present = resolver
+            .resolve(DEFAULT_TEAM_ID, "registry.test/team/app:v1")
+            .await?;
+        // The tag moves: the node keeps the image it has.
+        registry.put_manifest("registry.test/team/app:v1", &overlaybd_manifest("second"));
+        let still_present = resolver
+            .resolve(DEFAULT_TEAM_ID, "registry.test/team/app:v1")
+            .await?;
+
+        assert_eq!(registry.manifest_requests("registry.test"), 1);
+        assert_eq!(from_registry, present);
+        assert_eq!(from_registry, still_present);
+        assert!(
+            present.image_ref.ends_with(&digest),
+            "{}",
+            present.image_ref
+        );
+        assert_eq!(
+            present.base_context.cmd,
+            Some(vec!["/bin/true".to_string()])
+        );
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_present_image_resolves_with_a_new_resolver_while_its_registry_is_down() -> Result<()>
+    {
+        let temp = tempfile::tempdir()?;
+        let registry = RegctlRegistry::install(&temp.path().join("registry"));
+        registry.put_manifest("registry.test/team/app:v1", &overlaybd_manifest("first"));
+        let from_registry =
+            registry_resolver(&temp, &registry.binary, ImagePullPolicy::IfNotPresent, &[])
+                .resolve(DEFAULT_TEAM_ID, "registry.test/team/app:v1")
+                .await?;
+
+        let unreachable = temp.path().join("unreachable");
+        std::fs::create_dir_all(&unreachable)?;
+        let regctl = fake_regctl(&unreachable, "", "registry unreachable", 1);
+        let restarted = registry_resolver(&temp, &regctl, ImagePullPolicy::IfNotPresent, &[]);
+        let present = restarted
+            .resolve(DEFAULT_TEAM_ID, "registry.test/team/app:v1")
+            .await?;
+
+        assert_eq!(from_registry, present);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_tag_that_moved_under_always_is_not_brought_back_by_if_not_present() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let registry = RegctlRegistry::install(&temp.path().join("registry"));
+        let resolver = |policy| registry_resolver(&temp, &registry.binary, policy, &[]);
+        registry.put_manifest("registry.test/team/app:v1", &overlaybd_manifest("first"));
+        resolver(ImagePullPolicy::IfNotPresent)
+            .resolve(DEFAULT_TEAM_ID, "registry.test/team/app:v1")
+            .await?;
+        let second =
+            registry.put_manifest("registry.test/team/app:v1", &overlaybd_manifest("second"));
+        resolver(ImagePullPolicy::Always)
+            .resolve(DEFAULT_TEAM_ID, "registry.test/team/app:v1")
+            .await?;
+
+        let present = resolver(ImagePullPolicy::IfNotPresent)
+            .resolve(DEFAULT_TEAM_ID, "registry.test/team/app:v1")
+            .await?;
+
+        assert!(
+            present.image_ref.ends_with(&second),
+            "{}",
+            present.image_ref
+        );
+        assert_eq!(registry.manifest_requests("registry.test"), 2);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_explicit_pull_follows_a_moved_tag_and_renews_the_record() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let registry = RegctlRegistry::install(&temp.path().join("registry"));
+        registry.put_manifest("registry.test/team/app:v1", &overlaybd_manifest("first"));
+        let resolver =
+            registry_resolver(&temp, &registry.binary, ImagePullPolicy::IfNotPresent, &[]);
+        resolver
+            .resolve(DEFAULT_TEAM_ID, "registry.test/team/app:v1")
+            .await?;
+        let second =
+            registry.put_manifest("registry.test/team/app:v1", &overlaybd_manifest("second"));
+
+        let pull = resolver
+            .pull_and_publish(DEFAULT_TEAM_ID, "registry.test/team/app:v1")
+            .await;
+        let present = resolver
+            .resolve(DEFAULT_TEAM_ID, "registry.test/team/app:v1")
+            .await?;
+
+        // An OverlayBD-native image has nothing to publish, so the pull ends
+        // with an error. It has asked the registry and renewed the record.
+        assert!(matches!(pull, Err(ImageError::InvalidReference { .. })));
+        assert!(
+            present.image_ref.ends_with(&second),
+            "{}",
+            present.image_ref
+        );
+        assert_eq!(registry.manifest_requests("registry.test"), 2);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_record_that_cannot_be_read_sends_the_resolution_to_the_registry() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let registry = RegctlRegistry::install(&temp.path().join("registry"));
+        registry.put_manifest("registry.test/team/app:v1", &overlaybd_manifest("first"));
+        let resolver =
+            registry_resolver(&temp, &registry.binary, ImagePullPolicy::IfNotPresent, &[]);
+        let from_registry = resolver
+            .resolve(DEFAULT_TEAM_ID, "registry.test/team/app:v1")
+            .await?;
+        let mut image = AppConfig::default().image;
+        crate::cfg::ImageConfig::normalize(&mut image, temp.path(), temp.path());
+        let record = std::fs::read_dir(image.cache.root_dir.join("references"))?
+            .next()
+            .expect("the record of the reference")?
+            .path();
+
+        // A record that was cut short, as on a full disk.
+        std::fs::write(&record, b"{\"reference\":")?;
+        let again = resolver
+            .resolve(DEFAULT_TEAM_ID, "registry.test/team/app:v1")
+            .await?;
+        let present = resolver
+            .resolve(DEFAULT_TEAM_ID, "registry.test/team/app:v1")
+            .await?;
+
+        assert_eq!(from_registry, again);
+        assert_eq!(from_registry, present);
+        // Only the resolution that met the cut record asked the registry.
+        assert_eq!(registry.manifest_requests("registry.test"), 2);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_image_that_left_the_cache_is_asked_from_the_registry_again() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let registry = RegctlRegistry::install(&temp.path().join("registry"));
+        registry.put_manifest("registry.test/team/app:v1", &overlaybd_manifest("first"));
+        let resolver =
+            registry_resolver(&temp, &registry.binary, ImagePullPolicy::IfNotPresent, &[]);
+        let from_registry = resolver
+            .resolve(DEFAULT_TEAM_ID, "registry.test/team/app:v1")
+            .await?;
+
+        std::fs::remove_file(&from_registry.overlaybd_config_path)?;
+        let again = resolver
+            .resolve(DEFAULT_TEAM_ID, "registry.test/team/app:v1")
+            .await?;
+
+        assert_eq!(registry.manifest_requests("registry.test"), 2);
+        assert_eq!(from_registry, again);
+        assert!(again.overlaybd_config_path.exists());
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn request_credentials_ask_the_registry_for_a_present_image() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let registry = RegctlRegistry::install(&temp.path().join("registry"));
+        registry.put_manifest("registry.test/team/app:v1", &overlaybd_manifest("first"));
+        let resolver =
+            registry_resolver(&temp, &registry.binary, ImagePullPolicy::IfNotPresent, &[]);
+        resolver
+            .resolve(DEFAULT_TEAM_ID, "registry.test/team/app:v1")
+            .await?;
+        let auth = RegistryAuth::General {
+            username: "reader".into(),
+            password: "secret".into(),
+        };
+
+        let error = resolver
+            .resolve_with_registry_auth(DEFAULT_TEAM_ID, "registry.test/team/app:v1", Some(&auth))
+            .await
+            .unwrap_err();
+
+        // The registry answered; the image itself is one that request
+        // credentials cannot be used with.
+        assert_eq!(registry.manifest_requests("registry.test"), 2);
+        assert!(
+            matches!(error, ImageError::UnsupportedImage { .. }),
+            "{error}"
+        );
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_earlier_search_registry_keeps_its_priority_over_a_present_image() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let registry = RegctlRegistry::install(&temp.path().join("registry"));
+        registry.put_manifest("fallback.test/team/app:v1", &overlaybd_manifest("fallback"));
+        let resolver = registry_resolver(
+            &temp,
+            &registry.binary,
+            ImagePullPolicy::IfNotPresent,
+            &["preferred.test", "fallback.test"],
+        );
+
+        let from_fallback = resolver.resolve(DEFAULT_TEAM_ID, "team/app:v1").await?;
+        let present = resolver.resolve(DEFAULT_TEAM_ID, "team/app:v1").await?;
+        let digest = registry.put_manifest(
+            "preferred.test/team/app:v1",
+            &overlaybd_manifest("preferred"),
+        );
+        let from_preferred = resolver.resolve(DEFAULT_TEAM_ID, "team/app:v1").await?;
+
+        assert_eq!(from_fallback, present);
+        assert_eq!(registry.manifest_requests("fallback.test"), 1);
+        assert_eq!(registry.manifest_requests("preferred.test"), 3);
+        assert!(from_preferred.image_ref.ends_with(&digest));
         Ok(())
     }
 }
