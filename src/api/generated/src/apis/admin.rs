@@ -42,6 +42,8 @@ pub enum NodesNodeIdSandboxesGetResponse {
     Status200_SuccessfullyReturnedTheNode(models::NodeSandboxes),
     /// Authentication error
     Status401_AuthenticationError(models::Error),
+    /// Forbidden
+    Status403_Forbidden(models::Error),
     /// Not found
     Status404_NotFound(models::Error),
     /// Server error

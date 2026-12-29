@@ -2469,6 +2469,7 @@ mod tests {
         );
         for path in [
             "/nodes",
+            "/nodes/node-a/sandboxes",
             "/unstable/admin/teams",
             "/admin/teams/1/api-keys",
             "/unstable/admin/teams/1",
