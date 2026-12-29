@@ -202,7 +202,7 @@ See [P2P Artifact Transport](./p2p-design.md) for the detailed design.
 - `POST /sandboxes/{id}/resume` resume from snapshot
 - `GET /nodes` return node-level observability snapshots
 - `GET /nodes/{id}` return node details and sandbox counts
-- `GET /nodes/{id}/sandboxes` list running user sandboxes on this node. Each item reports the sandbox ID and whether it has managed volume mounts.
+- `GET /nodes/{id}/sandboxes` list running user sandboxes across all teams on this node (admin only)
 - `ANY /proxy`, `ANY /proxy/{path}`, routing-header fallback, and configured
   sandbox proxy hosts reverse proxy to sandbox services
 

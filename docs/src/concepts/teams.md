@@ -186,7 +186,9 @@ it must receive `AENV_API_KEY` like the nodes and gateway.
   resources belong to `admin`. Run `server db migrate` to add the team tables.
 - Template and snapshot `names` change from `alias` to `admin/alias`.
 - `GET /sandboxes` lists only the caller's team's sandboxes, including for the
-  admin key. Use `GET /nodes` for node-wide counts.
+  admin key. Administrators can use `GET /nodes` for node-wide counts and
+  `GET /nodes/{nodeID}/sandboxes` to list running user sandboxes across all
+  teams on one node.
 - Custom extension hooks receive `teamId`
   ([Lifecycle Hooks](./custom-extension/lifecycle-hooks.md)).
 - Each team builds from its own BuildKit cache, so the first build after the

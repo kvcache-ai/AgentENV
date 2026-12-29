@@ -6129,6 +6129,11 @@ impl std::convert::TryFrom<HeaderValue> for header::IntoHeaderValue<NodeMetrics>
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, validator::Validate)]
 #[cfg_attr(feature = "conversion", derive(frunk::LabelledGeneric))]
 pub struct NodeSandbox {
+    /// Identifier of the team
+    #[serde(rename = "teamID")]
+    #[validate(custom(function = "check_xss_string"))]
+    pub team_id: String,
+
     /// Identifier of the sandbox
     #[serde(rename = "sandboxID")]
     #[validate(custom(function = "check_xss_string"))]
@@ -6151,8 +6156,14 @@ pub struct NodeSandbox {
 
 impl NodeSandbox {
     #[allow(clippy::new_without_default, clippy::too_many_arguments)]
-    pub fn new(sandbox_id: String, network_mode: String, volumes_attached: bool) -> NodeSandbox {
+    pub fn new(
+        team_id: String,
+        sandbox_id: String,
+        network_mode: String,
+        volumes_attached: bool,
+    ) -> NodeSandbox {
         NodeSandbox {
+            team_id,
             sandbox_id,
             lifecycle_hold_until: None,
             network_mode,
@@ -6167,6 +6178,8 @@ impl NodeSandbox {
 impl std::fmt::Display for NodeSandbox {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let params: Vec<Option<String>> = vec![
+            Some("teamID".to_string()),
+            Some(self.team_id.to_string()),
             Some("sandboxID".to_string()),
             Some(self.sandbox_id.to_string()),
             // Skipping lifecycleHoldUntil in query parameter serialization
@@ -6195,6 +6208,7 @@ impl std::str::FromStr for NodeSandbox {
         #[derive(Default)]
         #[allow(dead_code)]
         struct IntermediateRep {
+            pub team_id: Vec<String>,
             pub sandbox_id: Vec<String>,
             pub lifecycle_hold_until: Vec<chrono::DateTime<chrono::Utc>>,
             pub network_mode: Vec<String>,
@@ -6220,6 +6234,10 @@ impl std::str::FromStr for NodeSandbox {
             if let Some(key) = key_result {
                 #[allow(clippy::match_single_binding)]
                 match key {
+                    #[allow(clippy::redundant_clone)]
+                    "teamID" => intermediate_rep.team_id.push(
+                        <String as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
+                    ),
                     #[allow(clippy::redundant_clone)]
                     "sandboxID" => intermediate_rep.sandbox_id.push(
                         <String as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
@@ -6251,6 +6269,11 @@ impl std::str::FromStr for NodeSandbox {
 
         // Use the intermediate representation to return the struct
         std::result::Result::Ok(NodeSandbox {
+            team_id: intermediate_rep
+                .team_id
+                .into_iter()
+                .next()
+                .ok_or_else(|| "teamID missing in NodeSandbox".to_string())?,
             sandbox_id: intermediate_rep
                 .sandbox_id
                 .into_iter()
@@ -6313,7 +6336,7 @@ impl std::convert::TryFrom<HeaderValue> for header::IntoHeaderValue<NodeSandbox>
     }
 }
 
-/// Sandboxes the node's orchestrator reports as running, excluding internal template builders.
+/// The sandboxes the API confirms are running on a node, excluding internal template builders.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, validator::Validate)]
 #[cfg_attr(feature = "conversion", derive(frunk::LabelledGeneric))]
 pub struct NodeSandboxes {

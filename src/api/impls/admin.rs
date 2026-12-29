@@ -33,6 +33,7 @@ impl From<SandboxMetadata> for models::NodeSandbox {
     fn from(sandbox: SandboxMetadata) -> Self {
         // Networking is node-local and the orchestrator has no migration holds.
         Self::new(
+            sandbox.team_id.to_string(),
             sandbox.id.into(),
             "legacy".into(),
             !sandbox.volume_mounts.is_empty(),
@@ -204,6 +205,7 @@ impl Admin<()> for ApiImpl {
             Ok(node) => node,
             Err(err) => return Ok(Status404_NotFound(err.into_model())),
         };
+        // This admin inventory spans the node, including sandboxes owned by other teams.
         let filter = SandboxListFilter {
             states: Some(vec![SandboxState::Running]),
             ..SandboxListFilter::matches_all()
@@ -234,13 +236,6 @@ mod tests {
     use crate::types::SandboxId;
     use http::StatusCode;
     use serde_json::json;
-
-    #[test]
-    fn node_sandbox_reports_managed_volumes() {
-        let mut sandbox = SandboxMetadata::default();
-        sandbox.volume_mounts.insert("/data".into(), "vol-1".into());
-        assert!(models::NodeSandbox::from(sandbox).volumes_attached);
-    }
 
     #[tokio::test]
     async fn node_sandboxes_lists_only_running_user_sandboxes() -> anyhow::Result<()> {
@@ -286,15 +281,29 @@ mod tests {
         api.orchestrator
             .set_metadata_state_for_test(user, SandboxState::Running)
             .await?;
+        let other = SandboxId::new();
+        api.orchestrator
+            .add_metadata_for_test(SandboxMetadata {
+                id: other,
+                team_id: agentenv_domain::TeamId::new(42)?,
+                state: SandboxState::Running,
+                volume_mounts: [("/data".into(), "vol-1".into())].into(),
+                ..Default::default()
+            })
+            .await?;
         let uri = format!("{path}?clusterID={cluster_id}");
         let (status, body) = send_auth(&api, Method::GET, &uri, None, true).await?;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(body["nodeID"], "node-a");
         chrono::DateTime::parse_from_rfc3339(body["observedAt"].as_str().unwrap())?;
-        assert_eq!(
-            body["items"],
-            json!([{"sandboxID": user, "networkMode": "legacy", "volumesAttached": false}])
-        );
+        let items = body["items"].as_array().unwrap();
+        assert_eq!(items.len(), 2);
+        assert!(items.contains(&json!({
+            "teamID": "1", "sandboxID": user, "networkMode": "legacy", "volumesAttached": false
+        })));
+        assert!(items.contains(&json!({
+            "teamID": "42", "sandboxID": other, "networkMode": "legacy", "volumesAttached": true
+        })));
         Ok(())
     }
 }

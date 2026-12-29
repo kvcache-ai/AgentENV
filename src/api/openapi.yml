@@ -1679,7 +1679,7 @@ components:
           description: Number of sandboxes currently in the Paused state
 
     NodeSandboxes:
-      description: Sandboxes the node's orchestrator reports as running, excluding internal template builders.
+      description: The sandboxes the API confirms are running on a node, excluding internal template builders.
       required:
         - nodeID
         - observedAt
@@ -1699,10 +1699,14 @@ components:
 
     NodeSandbox:
       required:
+        - teamID
         - sandboxID
         - networkMode
         - volumesAttached
       properties:
+        teamID:
+          type: string
+          description: Identifier of the team
         sandboxID:
           type: string
           description: Identifier of the sandbox
@@ -3801,6 +3805,8 @@ paths:
                 $ref: "#/components/schemas/NodeSandboxes"
         "401":
           $ref: "#/components/responses/401"
+        "403":
+          $ref: "#/components/responses/403"
         "404":
           $ref: "#/components/responses/404"
         "500":
