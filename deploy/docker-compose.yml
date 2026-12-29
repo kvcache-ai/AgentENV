@@ -28,6 +28,7 @@ x-agentenv-base: &agentenv-base
     AENV_FIRECRACKER_WORK_DIR: /var/lib/agentenv/node-state/firecracker-work
     AENV_PERSISTED_SANDBOX_STORE_PATH: /var/lib/agentenv/node-state/sandboxes
     AENV_SANDBOX_PROXY_DOMAINS: ${SANDBOX_PROXY_DOMAINS:-}
+    AENV_SERVICE_LOG_FILES: gateway=/var/log/agentenv/gateway/gateway.log,scheduler=/var/log/agentenv/scheduler/scheduler.log
     RUST_LOG: ${RUST_LOG:-agentenv=info,envd=info,uvm_ublk=info}
   devices:
     - /dev/kvm:/dev/kvm
@@ -39,9 +40,6 @@ x-agentenv-base: &agentenv-base
     retries: 20
     start_period: 20s
   restart: unless-stopped
-
-x-control-plane-config-volume: &control-plane-config-volume
-  - ./docker/config/default.json:/config/default.json:ro
 
 services:
   postgres:
@@ -85,8 +83,11 @@ services:
         condition: service_healthy
       agentenv-b:
         condition: service_healthy
-    volumes: *control-plane-config-volume
+    volumes:
+      - ./docker/config/default.json:/config/default.json:ro
+      - scheduler-logs:/var/log/agentenv
     environment:
+      AENV_SERVICE_LOG_FILE: /var/log/agentenv/scheduler.log
       SCHEDULER_GRPC_LISTEN_ADDR: :9090
       SCHEDULER_STRATEGY: round_robin
     healthcheck:
@@ -111,8 +112,10 @@ services:
       - ./docker/config/default.json:/config/default.json:ro
       - agentenv-auth:/run/secrets:ro
       - gateway-tls:/var/lib/agentenv/tls
+      - gateway-logs:/var/log/agentenv
     environment:
       AENV_API_KEY:
+      AENV_SERVICE_LOG_FILE: /var/log/agentenv/gateway.log
       GATEWAY_HTTP_LISTEN_ADDR: :8080
       GATEWAY_HTTPS_LISTEN_ADDR: :8080
       GATEWAY_SCHEDULER_ADDR: scheduler:9090
@@ -142,6 +145,8 @@ services:
       # persists committed snapshots, deployment secrets, and per-node runtime
       # state (sandboxes and volume backings) across restarts.
       - agentenv-snapshot-store:/workspace/env/snapshot-store
+      - gateway-logs:/var/log/agentenv/gateway:ro
+      - scheduler-logs:/var/log/agentenv/scheduler:ro
       - agentenv-auth:/workspace/env/secrets
       - agentenv-node-state-a:/var/lib/agentenv/node-state
       - agentenv-node-volumes-a:/workspace/env/volumes
@@ -166,6 +171,8 @@ services:
       # persists committed snapshots, deployment secrets, and per-node runtime
       # state (sandboxes and volume backings) across restarts.
       - agentenv-snapshot-store:/workspace/env/snapshot-store
+      - gateway-logs:/var/log/agentenv/gateway:ro
+      - scheduler-logs:/var/log/agentenv/scheduler:ro
       - agentenv-auth:/workspace/env/secrets
       - agentenv-node-state-b:/var/lib/agentenv/node-state
       - agentenv-node-volumes-b:/workspace/env/volumes
@@ -179,3 +186,5 @@ volumes:
   agentenv-node-state-b:
   agentenv-node-volumes-a:
   agentenv-node-volumes-b:
+  gateway-logs:
+  scheduler-logs:

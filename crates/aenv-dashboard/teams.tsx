@@ -1,5 +1,5 @@
 import { List, Scroll, Text, View, computed, signal, windowSize } from "nsh"
-import { Button, Field, Icon, Label, Search, box, c, row } from "./ui"
+import { Button, Field, Icon, InlineInput, Label, Search, box, c, row } from "./ui"
 import { busy, host, loadResources, resources, rpc, session, switchTeam } from "./inventory"
 import type { Row } from "./monitor"
 
@@ -13,7 +13,7 @@ const secret = signal(""),
 const editor = signal<{
   title: string
   hint?: string
-  inline?: "details" | "quotas"
+  inline?: "name" | "details" | "quotas"
   fields?: [string, ReturnType<typeof signal<string>>][]
   submit: string
   save: () => void
@@ -74,7 +74,7 @@ function save(action: object, message: string) {
   })
 }
 
-function editDetails(t?: Row) {
+function editDetails(t?: Row, nameOnly = false) {
   const slug = signal(""),
     name = signal<string>(t?.name || ""),
     email = signal<string>(t?.email || "")
@@ -84,7 +84,7 @@ function editDetails(t?: Row) {
   ]
   if (!t) fields.unshift(["Permanent slug", slug])
   editor.set({
-    inline: t ? "details" : undefined,
+    inline: nameOnly ? "name" : t ? "details" : undefined,
     title: t ? "Edit team details" : "Create team",
     fields,
     submit: t ? "Save details" : "Create",
@@ -318,17 +318,46 @@ function Directory() {
   )
 }
 
-function Quota(p: { title: string; icon: string; amount: number; unit: string }) {
+function TeamInput(p: { index: number; size: number }) {
+  const field = () => editor()!.fields![p.index]
+  return (
+    <InlineInput
+      title={field()[0]}
+      state={field()[1]}
+      size={p.size}
+      autoFocus={p.index === 0}
+      submit={saveTeamEdit}
+    />
+  )
+}
+
+function SaveButtons() {
+  return (
+    <>
+      <Button title={editor()?.submit || ""} icon="check" only primary disabled={busy()} act={saveTeamEdit} />
+      <Button title="Cancel" icon="close" only plain disabled={busy()} act={cancelTeamEdit} />
+    </>
+  )
+}
+
+function Quota(p: { index: number; title: string; icon: string; amount: number; unit: string }) {
   return (
     <View class="flex-1 gap-2">
       <View class={row + "gap-2"}>
         <Icon name={p.icon} tone="accent" />
         <Label value={p.title} color="dim" />
       </View>
-      <View class="flex-row items-baseline gap-1">
-        <Label size={narrow() ? 17 : 23} bold value={p.amount ? String(p.amount) : "Unlimited"} />
-        {!!p.amount && <Label color="dim" size={14} value={p.unit} />}
-      </View>
+      {inlineTeamEdit() === "quotas" ? (
+        <View class={row + "gap-1"}>
+          <TeamInput index={p.index} size={narrow() ? 17 : 21} />
+          <Label value={["vCPUs", "MB", "hours"][p.index]} color="dim" />
+        </View>
+      ) : (
+        <View class="flex-row items-baseline gap-1">
+          <Label size={narrow() ? 17 : 23} bold value={p.amount ? String(p.amount) : "Unlimited"} />
+          {!!p.amount && <Label color="dim" size={14} value={p.unit} />}
+        </View>
+      )}
     </View>
   )
 }
@@ -342,12 +371,20 @@ function Quotas() {
       <View class={row + "gap-2"}>
         <View class="flex-1 gap-1">
           <Label value="Sandbox quotas" size={16} bold />
-          <Label value="Maximum resources per sandbox" color="dim" />
+          <Label
+            value={inlineTeamEdit() === "quotas" ? "Enter 0 for unlimited" : "Maximum resources per sandbox"}
+            color="dim"
+          />
         </View>
-        <Button title="Edit quotas" icon="pencil" act={editLimits} disabled={busy() || !!editor()} />
+        {inlineTeamEdit() === "quotas" ? (
+          <SaveButtons />
+        ) : (
+          <Button title="Edit quotas" icon="pencil" act={editLimits} disabled={busy() || !!editor()} />
+        )}
       </View>
       <View class="flex-row gap-4">
         <Quota
+          index={0}
           title="CPU"
           icon="cpu"
           amount={limits().maxVcpu}
@@ -355,6 +392,7 @@ function Quotas() {
         />
         <View style={{ width: 1, backgroundColor: c("line") }} />
         <Quota
+          index={1}
           title="Memory"
           icon="memory"
           amount={gib() ? memory() / 1024 : memory()}
@@ -362,6 +400,7 @@ function Quotas() {
         />
         <View style={{ width: 1, backgroundColor: c("line") }} />
         <Quota
+          index={2}
           title="Lifetime"
           icon="clock"
           amount={limits().maxLengthHours}
@@ -434,57 +473,47 @@ function Keys() {
   )
 }
 
-function InlineEditor() {
-  return (
-    <View class="p-4 gap-3" style={box()}>
-      <Label value={editor()?.title || ""} size={16} bold />
-      <View class={narrow() ? "gap-2" : "flex-row gap-3"}>
-        {editor()?.fields?.map(([label, input], i) => (
-          <View style={narrow() ? {} : { flex: 1 }}>
-            <Field title={label} state={input} autoFocus={i === 0} submit={saveTeamEdit} />
-          </View>
-        ))}
-      </View>
-      {!!problem() && <Label value={problem()} color="red" />}
-      <View class={row + "gap-2"}>
-        <Label value={editor()?.hint || ""} flex color="dim" />
-        <Button title="Cancel" disabled={busy()} act={cancelTeamEdit} />
-        <Button title={editor()?.submit || ""} primary disabled={busy()} act={saveTeamEdit} />
-      </View>
-    </View>
-  )
-}
 function Profile() {
+  const details = () => inlineTeamEdit() === "details"
+  const editingName = () => inlineTeamEdit() === "name" || details()
   return (
     <Scroll class="flex-1">
       <View class="gap-5 pb-5">
-        {inlineTeamEdit() === "details" ? (
-          <InlineEditor />
-        ) : (
-          <View class={narrow() ? "gap-3" : row + "gap-4"}>
-            <View class={row + "gap-4 flex-1"}>
-              <Avatar name={team().name} large />
-              <View class="gap-1 flex-1">
-                <View class={row + "gap-3"}>
+        <View class={narrow() ? "gap-3" : row + "gap-4"}>
+          <View class={row + "gap-4 flex-1"}>
+            <Avatar name={team().name} large />
+            <View class="gap-1 flex-1">
+              <View class={row + "gap-3"}>
+                {editingName() ? (
+                  <TeamInput index={0} size={24} />
+                ) : (
                   <View
                     role="button"
                     accessibilityLabel="Rename team"
                     onPress={() => {
-                      if (!busy() && !editor()) editDetails(team())
+                      if (!busy() && !editor()) editDetails(team(), true)
                     }}
                     style={{ cursor: "pointer", flexShrink: 1 }}
                   >
                     <Label value={team().name} size={24} bold />
                   </View>
-                  <Role team={team()} />
-                </View>
-                <Label
-                  value={team().slug + " · #" + team().id + "   /   " + (team().email || "No contact email")}
-                  color="dim"
-                />
+                )}
+                <Role team={team()} />
+              </View>
+              <View class={row + "gap-2"}>
+                <Label value={team().slug + " · #" + team().id + "   /"} color="dim" />
+                {details() ? (
+                  <TeamInput index={1} size={13} />
+                ) : (
+                  <Label value={team().email || "No contact email"} color="dim" />
+                )}
               </View>
             </View>
-            <View class={row + "gap-2"}>
+          </View>
+          <View class={row + "gap-2"}>
+            {editingName() ? (
+              <SaveButtons />
+            ) : (
               <Button
                 title="Edit details"
                 plain
@@ -492,11 +521,12 @@ function Profile() {
                 act={() => editDetails(team())}
                 disabled={busy() || !!editor()}
               />
-              <Switch team={team()} />
-            </View>
+            )}
+            <Switch team={team()} />
           </View>
-        )}
-        {inlineTeamEdit() === "quotas" ? <InlineEditor /> : <Quotas />}
+        </View>
+        {!!inlineTeamEdit() && !!problem() && <Label value={problem()} color="red" />}
+        <Quotas />
         <Keys />
         <View class={row + "gap-3 px-1"}>
           <Icon name="shield" size={21} />

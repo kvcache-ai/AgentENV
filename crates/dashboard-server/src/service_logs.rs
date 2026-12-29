@@ -192,8 +192,27 @@ fn read_sources() -> Result<Reply> {
             Err(error) => warnings.push(format!("{name} log unavailable: {error:#}")),
         }
     }
+    // Share the window between sources so a busy node cannot hide a quiet
+    // service. Give unused slots back to the other sources.
     records.sort_by_key(|record| std::cmp::Reverse(record.at));
-    records.truncate(LIMIT);
+    if records.len() > LIMIT && !sources.is_empty() {
+        let mut counts = BTreeMap::new();
+        let mut ranked = records
+            .into_iter()
+            .map(|record| {
+                let count = counts.entry(record.fields["service"].clone()).or_insert(0);
+                *count += 1;
+                (*count, record)
+            })
+            .collect::<Vec<_>>();
+        ranked.sort_by_key(|(rank, _)| *rank);
+        records = ranked
+            .into_iter()
+            .take(LIMIT)
+            .map(|(_, record)| record)
+            .collect();
+        records.sort_by_key(|record| std::cmp::Reverse(record.at));
+    }
     let rows = records
         .into_iter()
         .map(Record::into_value)
@@ -528,6 +547,35 @@ mod tests {
             fields: BTreeMap::new(),
         });
         assert!(buffer.entries.is_empty());
+    }
+
+    #[test]
+    fn busy_node_does_not_evict_quiet_services() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        let gateway = temp_file(b"2026-01-01T00:00:00Z INFO gateway: listening\n");
+        let scheduler = temp_file(b"2026-01-02T00:00:00Z INFO scheduler: ready\n");
+        std::env::set_var(
+            FILES_ENV,
+            format!(
+                "gateway={},scheduler={}",
+                gateway.display(),
+                scheduler.display()
+            ),
+        );
+        tracing::subscriber::with_default(tracing_subscriber::registry().with(LogLayer), || {
+            for i in 0..LIMIT {
+                tracing::info!(i, "busy");
+            }
+        });
+        let reply = read_sources().unwrap();
+        std::env::remove_var(FILES_ENV);
+        buffer().lock().unwrap().clear();
+        std::fs::remove_file(gateway).unwrap();
+        std::fs::remove_file(scheduler).unwrap();
+        assert_eq!(reply.rows.len(), LIMIT);
+        assert_eq!(reply.rows[0]["fields"]["service"], "node");
+        assert_eq!(reply.rows[LIMIT - 2]["fields"]["service"], "scheduler");
+        assert_eq!(reply.rows[LIMIT - 1]["fields"]["service"], "gateway");
     }
 
     #[test]

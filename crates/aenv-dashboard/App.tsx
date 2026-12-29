@@ -290,7 +290,9 @@ function GuestRow(p: { guest: Guest }) {
         backgroundColor: checked() ? c("active") : cursor() === id() ? c("hover") : c("panel"),
       }}
       hoverStyle={{ backgroundColor: c("hover") }}
-      onPress={() => openPage("Workspace", id())}
+      onPress={() => {
+        if (model.editing()?.id !== id()) openPage("Workspace", id())
+      }}
     >
       <Checkbox title={"Select " + id()} checked={checked()} act={(shift) => model.toggle(id(), shift)} />
       <View class={row + "flex-1 gap-3 pr-2"}>
@@ -301,17 +303,23 @@ function GuestRow(p: { guest: Guest }) {
           <Icon name="box" tone={paused() ? "amber" : "green"} size={18} />
         </View>
         <View class="flex-1 gap-[3px]">
-          <View class={row + "gap-1"}>
-            <Label value={display(p.guest)} bold size={14} />
-            <View
-              role="button"
-              accessibilityLabel={"Rename " + id()}
-              class="px-1"
-              onPress={() => show("Rename locally", id())}
-            >
-              <Icon name="pencil" size={13} />
+          {model.editing()?.id === id() ? (
+            <View class="h-6 flex-row">
+              <GuestEditor />
             </View>
-          </View>
+          ) : (
+            <View class={row + "gap-1"}>
+              <Label value={display(p.guest)} bold size={14} />
+              <View
+                role="button"
+                accessibilityLabel={"Rename " + id()}
+                class="px-1"
+                onPress={() => show("Rename locally", id())}
+              >
+                <Icon name="pencil" size={13} />
+              </View>
+            </View>
+          )}
           <View selectable role="button" accessibilityLabel={"Copy " + id()} onPress={() => copy(id())}>
             <Label value={id()} color="dim" />
           </View>
@@ -704,9 +712,7 @@ function Inventory() {
             </View>
           }
         >
-          {(item) => (
-            <>{model.editing()?.id === item().sandboxID ? <GuestEditor /> : <GuestRow guest={item()} />}</>
-          )}
+          {(item) => <GuestRow guest={item()} />}
         </List>
       </View>
       <View class={row + "gap-2"}>
@@ -738,8 +744,15 @@ function Inventory() {
         {!model.feedback() && <View class="flex-1" />}
         <Label
           size={12}
-          color={error() || retry().length ? "red" : notice() ? "amber" : "dim"}
+          color={
+            (model.editing() && model.editError()) || error() || retry().length
+              ? "red"
+              : notice()
+                ? "amber"
+                : "dim"
+          }
           value={
+            (model.editing() && model.editError()) ||
             error() ||
             notice() ||
             message() ||

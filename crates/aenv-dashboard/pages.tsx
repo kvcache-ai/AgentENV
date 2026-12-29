@@ -366,9 +366,7 @@ function Workspace(p: { controls: Controls }) {
       <View class={row + "gap-2"}>
         <Button title="Back" icon="back" plain act={() => openPage("Sandboxes")} />
         {m.editing()?.id === id() ? (
-          <View class="flex-1">
-            <GuestEditor />
-          </View>
+          <GuestEditor workspace />
         ) : (
           <>
             <Label value={guest() ? m.display(guest()!) : id()} size={21} bold />
@@ -379,24 +377,24 @@ function Workspace(p: { controls: Controls }) {
               only
               act={() => p.controls.show("Rename locally", id())}
             />
-            <Label color={running() ? "green" : "amber"} value={text(guest()?.state)} />
-            <View class="flex-1" />
-            <SandboxActions
-              id={id()}
-              state={guest()?.state || ""}
-              snapshot={() => p.controls.show("Create snapshot", id())}
-            />
-            <SandboxMenu workspace id={id()} state={guest()?.state || ""} show={p.controls.show} />
-            <Button title="Files" icon="folder" disabled={!running()} act={() => openPage("Files", id())} />
-            <Button
-              primary
-              title="Shell"
-              icon="terminal"
-              disabled={!running()}
-              act={() => openPage("Shell", id())}
-            />
           </>
         )}
+        <Label color={running() ? "green" : "amber"} value={text(guest()?.state)} />
+        <View class="flex-1" />
+        <SandboxActions
+          id={id()}
+          state={guest()?.state || ""}
+          snapshot={() => p.controls.show("Create snapshot", id())}
+        />
+        <SandboxMenu workspace id={id()} state={guest()?.state || ""} show={p.controls.show} />
+        <Button title="Files" icon="folder" disabled={!running()} act={() => openPage("Files", id())} />
+        <Button
+          primary
+          title="Shell"
+          icon="terminal"
+          disabled={!running()}
+          act={() => openPage("Shell", id())}
+        />
       </View>
       <View class={row + "gap-2"}>
         {["Overview", "Processes", "Network", "Events", "Logs"].map((name) => (
@@ -970,6 +968,7 @@ export function resetPage() {
 export const inDialog = () => !!dialog() || (page() === "Teams" && teamDialog())
 export function Content(p: Controls) {
   const status = () =>
+    (m.editing() && m.editError()) ||
     m.resourceError() ||
     m.error() ||
     m.notice() ||

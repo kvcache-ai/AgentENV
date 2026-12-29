@@ -21,7 +21,7 @@ admin key starts in the built-in `admin` team. Administrators can use
   terminals and resets selections and charts. You keep your admin rights.
   Reloading returns you to the team that owns the sign-in key.
 - Choose **Create team** to set a permanent slug, name and optional contact.
-  Click the team name or **Edit details** to edit the name and email inline.
+  Click the team name to rename it in place. **Edit details** also makes the contact email editable.
   **Enter** saves changes and **Escape** cancels, including for quota edits.
 - Choose **Edit quotas** to change per-sandbox vCPU, RAM and lifetime limits.
   Set a value to zero for unlimited use. Only changed fields are sent.
@@ -44,7 +44,9 @@ The gateway forwards dashboard requests and terminal connections to the
 active node with the lowest ID in the scheduler's list. For **Overview**,
 **Nodes** and **AENV logs**, the browser calls the gateway's admin-only `GET /nodes` endpoint.
 Reverse proxies must also route this endpoint under the same deployment
-prefix. The sandbox inventory and shells are scoped to the serving node.
+prefix. Dashboard launches, sandbox inventory and shells all use the serving node.
+For round-robin placement, create sandboxes through the gateway's
+`POST /sandboxes` API.
 Admins can select a different log source without changing the workspace.
 The proxy must preserve the `log_node` query and `X-Agentenv-Node-Id`
 response header for log selection. To inspect a specific node, open its
@@ -207,6 +209,12 @@ selects the source, and **All services** filters the returned entries by
 service. The source label shows the reporting node and the service name.
 In the bundled Kubernetes DaemonSet, the pod name is the node ID.
 The dashboard does not collect other pods' stdout automatically.
+
+The bundled Docker Compose deployment mirrors gateway and scheduler events
+to separate rotating JSON files. Both nodes mount the same files read-only.
+Selecting another node changes the node stream. The two control plane
+streams are shared across nodes. The 200-entry window shares space across
+services so a burst of node events keeps quieter services visible.
 
 The node captures its own tracing events in a bounded in-memory buffer
 (200 entries and 2 MiB),

@@ -7,6 +7,7 @@ import (
 
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
+	"gopkg.in/natefinch/lumberjack.v2"
 )
 
 func New(level string, format string) (*zap.Logger, error) {
@@ -21,7 +22,15 @@ func New(level string, format string) (*zap.Logger, error) {
 	lvl := zapcore.InfoLevel
 	_ = lvl.UnmarshalText([]byte(strings.ToLower(level)))
 	cfg.Level = zap.NewAtomicLevelAt(lvl)
-	return cfg.Build()
+	path := strings.TrimSpace(os.Getenv("AENV_SERVICE_LOG_FILE"))
+	if path == "" {
+		return cfg.Build()
+	}
+	// Keep the container stream and mirror JSON events for the dashboard.
+	file := &lumberjack.Logger{Filename: path, MaxSize: 2, MaxBackups: 1}
+	return cfg.Build(zap.WrapCore(func(core zapcore.Core) zapcore.Core {
+		return zapcore.NewTee(core, zapcore.NewCore(zapcore.NewJSONEncoder(cfg.EncoderConfig), zapcore.AddSync(file), cfg.Level))
+	}))
 }
 
 func resolveFormat(format string, interactive bool) (string, error) {

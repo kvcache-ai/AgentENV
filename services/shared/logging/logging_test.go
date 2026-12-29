@@ -1,6 +1,30 @@
 package logging
 
-import "testing"
+import (
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"testing"
+)
+
+func TestDashboardLogMirror(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "gateway.log")
+	t.Setenv("AENV_SERVICE_LOG_FILE", path)
+	logger, err := New("warn", "console")
+	if err != nil {
+		t.Fatal(err)
+	}
+	logger.Info("filtered")
+	logger.Warn("upstream unavailable")
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var entry map[string]any
+	if err := json.Unmarshal(raw, &entry); err != nil || entry["level"] != "warn" || entry["msg"] != "upstream unavailable" || entry["ts"] == nil {
+		t.Fatalf("unexpected dashboard log %q: %v", raw, err)
+	}
+}
 
 func TestResolveFormatAutoInteractive(t *testing.T) {
 	format, err := resolveFormat("auto", true)

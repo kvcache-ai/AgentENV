@@ -89,6 +89,7 @@ These variables apply to both the gateway and scheduler processes.
 
 | Variable | Default | Description |
 |----------|---------|-------------|
+| `AENV_SERVICE_LOG_FILE` | unset | Optional JSON log mirror for the gateway or scheduler. Use a separate file per process. Rotates at 2 MiB with one backup. |
 | `LOG_LEVEL` | `info` | Log level: `debug`, `info`, `warn`, or `error` |
 | `LOG_FORMAT` | `auto` | Log output format: `auto`, `console`, or `json` |
 

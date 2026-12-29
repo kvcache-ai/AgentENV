@@ -377,40 +377,74 @@ export function Bar(p: { fraction: number; tone: Tone }) {
   )
 }
 
-export function GuestEditor() {
-  const snapshot = () => editing()?.snapshot
-  const label = () => (snapshot() ? "Snapshot name (optional)" : "Display name in this browser")
+export function InlineInput(p: {
+  title: string
+  state: ReturnType<typeof signal<string>>
+  size: number
+  submit: Click
+  autoFocus?: boolean
+  changed?: Click
+}) {
   return (
-    <View class={row + "gap-3 px-3 h-[60px]"} style={{ backgroundColor: c("active") }}>
-      <Icon name={snapshot() ? "snap" : "pencil"} tone="accent" />
-      <View class="gap-1">
-        <Label bold value={editing()?.id || ""} />
-        <Label color="dim" size={12} value={snapshot() ? "New snapshot" : "Local name"} />
-      </View>
-      <View class="flex-1 gap-1">
-        <Input
-          autoFocus
-          onSubmit={() => saveGuestEdit()}
-          accessibilityLabel={label()}
-          placeholder={label()}
-          value={editValue()}
-          onChange={(e) => {
-            editValue.set(e.value)
-            editError.set("")
-          }}
-          style={{ ...box(), height: 32, paddingHorizontal: 10, color: c("text"), fontSize: 14 }}
-        />
-        {!!editError() && <Label value={editError()} color="red" size={12} />}
-      </View>
-      {!snapshot() && <Button title="Reset" plain small disabled={busy()} act={() => saveGuestEdit(true)} />}
-      <Button title="Cancel" small act={() => editing.set(null)} />
+    <Input
+      autoFocus={p.autoFocus}
+      accessibilityLabel={p.title}
+      placeholder={p.title}
+      onSubmit={p.submit}
+      value={p.state()}
+      onChange={(e) => {
+        p.state.set(e.value)
+        p.changed?.()
+      }}
+      style={{
+        flex: 1,
+        height: p.size + 7,
+        borderRadius: 4,
+        borderWidth: 1,
+        borderColor: c("accent"),
+        backgroundColor: c("bg"),
+        paddingHorizontal: 4,
+        color: c("text"),
+        fontSize: p.size,
+      }}
+    />
+  )
+}
+
+export function GuestEditor(p: { workspace?: boolean }) {
+  const snapshot = () => editing()?.snapshot
+  return (
+    <View class={row + "flex-1 gap-1"} style={{ maxWidth: p.workspace ? 360 : undefined }}>
+      <InlineInput
+        autoFocus
+        title={snapshot() ? "Snapshot name (optional)" : "Display name in this browser"}
+        state={editValue}
+        size={p.workspace ? 20 : 14}
+        changed={() => editError.set("")}
+        submit={() => saveGuestEdit()}
+      />
       <Button
         title={snapshot() ? "Create snapshot" : "Save"}
+        only
         small
-        primary
+        plain
+        icon="check"
+        tone="green"
         disabled={busy()}
         act={() => saveGuestEdit()}
       />
+      <Button title="Cancel" only small plain icon="close" act={() => editing.set(null)} />
+      {!snapshot() && (
+        <Button
+          title="Reset"
+          only
+          small
+          plain
+          icon="refresh"
+          disabled={busy()}
+          act={() => saveGuestEdit(true)}
+        />
+      )}
     </View>
   )
 }

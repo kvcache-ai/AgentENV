@@ -37,6 +37,8 @@ test("Launch shows progress and routes to the created sandbox. Pause, resume and
   await wait("Resumed sb-100")
   await click("Snapshot")
   await p.locator("input").fill("train")
+  assert.ok(await button("Shell").isVisible())
+  assert.ok(await button("Pause").isVisible())
   assert.equal(await p.getByRole("dialog").count(), 0)
   await click("Create snapshot")
   await wait("Created snapshot of sb-100")
