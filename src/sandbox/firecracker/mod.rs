@@ -12,7 +12,6 @@ mod instance;
 mod pool;
 mod sandbox;
 mod socket;
-mod startup_pack;
 
 pub use config::{
     FirecrackerCommonConfig, FirecrackerRuntimePolicy, FirecrackerSandboxConfig,

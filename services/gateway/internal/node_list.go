@@ -7,7 +7,12 @@ import (
 	"time"
 
 	schedulerv1 "agentenv/services/api/proto"
+
+	"google.golang.org/grpc"
 )
+
+// A cluster-wide node list can exceed the default 4 MiB gRPC receive limit.
+const maxNodeListRecvBytes = 16 << 20
 
 func nodeStatusToString(status schedulerv1.NodeStatus) string {
 	switch status {
@@ -90,7 +95,7 @@ func (s *Server) handleNodeList(w http.ResponseWriter, r *http.Request, routingC
 	rpcStart := time.Now()
 	resp, err := s.scheduler.ListObservedNodes(routingCtx, &schedulerv1.ListObservedNodesRequest{
 		ClusterId: strings.TrimSpace(r.URL.Query().Get("clusterID")),
-	})
+	}, grpc.MaxCallRecvMsgSize(maxNodeListRecvBytes))
 	recordGatewaySchedulerRPC("ListObservedNodes", rpcStart, err)
 	if err != nil {
 		s.writeSchedulerError(w, err)

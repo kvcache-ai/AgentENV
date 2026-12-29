@@ -23,7 +23,9 @@ import (
 	"go.uber.org/zap"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/status"
+	"google.golang.org/grpc/test/bufconn"
 )
 
 type stubSchedulerClient struct {
@@ -194,7 +196,8 @@ func TestNewServerRejectsEmptyAPIKey(t *testing.T) {
 }
 
 func TestGatewayRequiresExactAPIKey(t *testing.T) {
-	server := newTestServer(t, stubSchedulerClient{}, time.Second, 1024)
+	scheduler, _ := newAuthNode(t, teamKeyAnswers)
+	server := newTestServer(t, scheduler, time.Second, 1024)
 	handler := server.Handler()
 	tests := []struct {
 		name       string
@@ -212,6 +215,20 @@ func TestGatewayRequiresExactAPIKey(t *testing.T) {
 				headers.Set(headerAPIKey, "wrong-key")
 			},
 			wantStatus: http.StatusUnauthorized,
+		},
+		{
+			name: "team key on an operator route",
+			addHeaders: func(headers http.Header) {
+				headers.Set(headerAPIKey, "team-key")
+			},
+			wantStatus: http.StatusForbidden,
+		},
+		{
+			name: "admin team key",
+			addHeaders: func(headers http.Header) {
+				headers.Set(headerAPIKey, "admins-key")
+			},
+			wantStatus: http.StatusBadGateway,
 		},
 		{
 			name: "authorization is application data",
@@ -689,6 +706,55 @@ func TestWriteJSONEncodeErrorReturnsInternalServerError(t *testing.T) {
 	}
 	if !strings.Contains(string(body), "failed to encode response") {
 		t.Fatalf("body = %q, want encode failure message", string(body))
+	}
+}
+
+type largeNodeListScheduler struct {
+	schedulerv1.UnimplementedSchedulerServer
+}
+
+func (largeNodeListScheduler) ListObservedNodes(context.Context, *schedulerv1.ListObservedNodesRequest) (*schedulerv1.ListObservedNodesResponse, error) {
+	cfg := strings.Repeat("x", 40<<10)
+	nodes := make([]*schedulerv1.ObservedNode, 128)
+	for i := range nodes {
+		nodes[i] = &schedulerv1.ObservedNode{
+			NodeId:      fmt.Sprintf("node-%d", i),
+			MachineInfo: &schedulerv1.MachineInfo{CpuConfigJson: cfg},
+		}
+	}
+	return &schedulerv1.ListObservedNodesResponse{Nodes: nodes}, nil
+}
+
+func TestNodeListAcceptsLargeSchedulerResponse(t *testing.T) {
+	listener := bufconn.Listen(1 << 20)
+	server := grpc.NewServer()
+	schedulerv1.RegisterSchedulerServer(server, largeNodeListScheduler{})
+	go server.Serve(listener)
+	t.Cleanup(server.Stop)
+
+	conn, err := grpc.NewClient("passthrough:///bufnet",
+		grpc.WithTransportCredentials(insecure.NewCredentials()),
+		grpc.WithContextDialer(func(ctx context.Context, _ string) (net.Conn, error) {
+			return listener.DialContext(ctx)
+		}),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = conn.Close() })
+
+	gateway := newTestServer(t, schedulerv1.NewSchedulerClient(conn), 5*time.Second, 4<<20)
+	response := httptest.NewRecorder()
+	authenticatedTestHandler(gateway).ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/nodes", nil))
+	if response.Code != http.StatusOK {
+		t.Fatalf("GET /nodes returned %d: %s", response.Code, response.Body)
+	}
+	var nodes []nodeListItem
+	if err := json.Unmarshal(response.Body.Bytes(), &nodes); err != nil {
+		t.Fatal(err)
+	}
+	if len(nodes) != 128 || nodes[127].ID != "node-127" {
+		t.Fatalf("incomplete node list: got %d nodes", len(nodes))
 	}
 }
 

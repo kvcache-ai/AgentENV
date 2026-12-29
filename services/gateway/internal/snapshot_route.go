@@ -163,7 +163,8 @@ func (s *Server) lookupSnapshotPlacement(
 	if err != nil {
 		return nil, unavailableSnapshotPlacement(fmt.Errorf("build snapshot placement request: %w", err))
 	}
-	for _, name := range []string{headerAPIKey, "Authorization"} {
+	// The runtime resolves the snapshot as the team these headers name.
+	for _, name := range []string{headerAPIKey, headerAdminToken, headerTeamID, "Authorization"} {
 		for _, value := range incoming.Header.Values(name) {
 			req.Header.Add(name, value)
 		}

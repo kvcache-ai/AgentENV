@@ -559,6 +559,8 @@ where
                 memory_layers,
                 disk_publications,
                 memory_startup: None,
+                guest_os: manifest.guest_os,
+                boot_args: manifest.boot_args.clone(),
             },
             layers.into_local_layers(),
         )),

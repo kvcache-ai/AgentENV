@@ -6,7 +6,7 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use tokio::sync::{broadcast, watch};
 use tokio::task::JoinHandle;
-use tokio::time::sleep;
+use tokio::time::{sleep, Instant};
 use tonic::transport::{Channel, Endpoint};
 use tonic::Request;
 use tracing::{debug, error, info, trace, warn};
@@ -17,6 +17,8 @@ use crate::orchestrator::{SandboxLifecycleEvent, SandboxLifecycleEventType};
 use crate::p2p::P2pEndpoint;
 use crate::proto::scheduler::{self, scheduler_client::SchedulerClient};
 
+const INITIAL_DISCOVERY_GRACE: Duration = Duration::from_secs(30);
+const DISCOVERY_RETRY_INTERVAL: Duration = Duration::from_secs(1);
 const MAX_REPORT_BACKOFF: Duration = Duration::from_secs(60);
 const GRPC_CALL_TIMEOUT: Duration = Duration::from_secs(10);
 /// Bounds the TCP connect of a reconnect, which `GRPC_CALL_TIMEOUT` does not:
@@ -29,8 +31,7 @@ const GRPC_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Returned by [`ObservabilityReporter::send_heartbeat`] when the scheduler
 /// rejects the heartbeat because this node's ID is not in its configured node
-/// list. Detected in the reporter loop to emit an `error!`-level log with an
-/// actionable remediation hint rather than a generic transient-failure warning.
+/// list.
 #[derive(Debug, thiserror::Error)]
 #[error("node is not in the scheduler's configured node list")]
 struct HeartbeatNodeNotConfigured;
@@ -104,6 +105,7 @@ impl ObservabilityReporter {
         let mut sandbox_event_rx = event_service.subscribe_sandbox_events();
 
         let heartbeat_join = tokio::spawn(async move {
+            let started_at = Instant::now();
             let mut backoff = config.interval;
             let mut wait = Duration::from_millis(100);
             let mut pending_cpu_config_json = service.take_cpu_config_json();
@@ -121,7 +123,7 @@ impl ObservabilityReporter {
                     }
                 }
 
-                match Self::send_heartbeat(
+                (wait, backoff) = match Self::send_heartbeat(
                     &config,
                     &service,
                     &scheduler_channel,
@@ -132,36 +134,16 @@ impl ObservabilityReporter {
                 {
                     Ok(()) => {
                         ever_heartbeat_succeeded.store(true, Ordering::Relaxed);
-                        backoff = config.interval;
-                        wait = config.interval;
+                        (config.interval, config.interval)
                     }
-                    Err(ref err) if err.is::<HeartbeatNodeNotConfigured>() => {
-                        error!(
-                            node_id = %service.node_id(),
-                            scheduler_endpoint = %config.scheduler_endpoint,
-                            retry_after_secs = backoff.as_secs(),
-                            "scheduler rejected heartbeat: this node is not in the \
-                             scheduler's configured node list — ensure \
-                             AENV_NODE_ID matches a node name in the scheduler \
-                             nodes configuration"
-                        );
-                        wait = backoff;
-                        backoff = cmp::min(backoff.saturating_mul(2), MAX_REPORT_BACKOFF);
-                    }
-                    Err(err) => {
-                        // `{:#}` walks the context chain. Plain `Display` prints only the
-                        // outermost context, which names the step that failed but never
-                        // why: a failed RPC reads the same whether it was refused, timed
-                        // out, or never reached a connection at all.
-                        warn!(
-                            error = %format_args!("{err:#}"),
-                            retry_after_secs = backoff.as_secs(),
-                            "observability heartbeat failed"
-                        );
-                        wait = backoff;
-                        backoff = cmp::min(backoff.saturating_mul(2), MAX_REPORT_BACKOFF);
-                    }
-                }
+                    Err(err) => config.heartbeat_retry_delays(
+                        &err,
+                        service.node_id(),
+                        ever_heartbeat_succeeded.load(Ordering::Relaxed),
+                        started_at.elapsed(),
+                        backoff,
+                    ),
+                };
             }
         });
 
@@ -483,6 +465,46 @@ impl ObservabilityReporter {
 }
 
 impl ReporterConfig {
+    /// Returns (wait before retrying, backoff for the next failure).
+    fn heartbeat_retry_delays(
+        &self,
+        err: &anyhow::Error,
+        node_id: &str,
+        ever_succeeded: bool,
+        elapsed: Duration,
+        backoff: Duration,
+    ) -> (Duration, Duration) {
+        if err.is::<HeartbeatNodeNotConfigured>() {
+            // Discovery retries must not consume the normal backoff budget.
+            if !ever_succeeded && elapsed < INITIAL_DISCOVERY_GRACE {
+                debug!(
+                    node_id,
+                    scheduler_endpoint = %self.scheduler_endpoint,
+                    retry_after_secs = DISCOVERY_RETRY_INTERVAL.as_secs(),
+                    "waiting for scheduler to discover node"
+                );
+                return (DISCOVERY_RETRY_INTERVAL, backoff);
+            }
+            error!(
+                node_id,
+                scheduler_endpoint = %self.scheduler_endpoint,
+                retry_after_secs = backoff.as_secs(),
+                "scheduler rejected heartbeat: this node is not in the scheduler's \
+                 configured node list — check scheduler discovery and AENV_NODE_ID"
+            );
+        } else {
+            // Include the full error chain so transport failures retain their cause.
+            warn!(
+                error = %format_args!("{err:#}"),
+                retry_after_secs = backoff.as_secs(),
+                "observability heartbeat failed"
+            );
+        }
+
+        let next_backoff = cmp::min(backoff.saturating_mul(2), MAX_REPORT_BACKOFF);
+        (backoff, next_backoff)
+    }
+
     fn resolve(
         config: &ObservabilitySchedulerReportConfig,
         cluster_config: &ClusterConfig,
@@ -571,6 +593,59 @@ mod tests {
         let cfg = make_report_config(Some(true), Some(0));
         let result = ReporterConfig::resolve(&cfg, &cluster).unwrap();
         assert_eq!(result.interval, Duration::from_secs(1));
+    }
+
+    #[test]
+    fn discovery_retries_quickly_until_grace_expires_then_backs_off() {
+        let config = ReporterConfig {
+            scheduler_endpoint: "http://scheduler:9090".into(),
+            interval: Duration::from_secs(5),
+        };
+        let err = anyhow::Error::new(HeartbeatNodeNotConfigured);
+        let mut backoff = config.interval;
+        for (elapsed, expected_wait, expected_backoff) in [
+            (0, 1, 5),
+            (5, 1, 5),
+            (29, 1, 5),
+            (30, 5, 10),
+            (35, 10, 20),
+            (45, 20, 40),
+            (65, 40, 60),
+            (125, 60, 60),
+        ] {
+            let (wait, next_backoff) = config.heartbeat_retry_delays(
+                &err,
+                "node",
+                false,
+                Duration::from_secs(elapsed),
+                backoff,
+            );
+            assert_eq!(wait, Duration::from_secs(expected_wait));
+            assert_eq!(next_backoff, Duration::from_secs(expected_backoff));
+            backoff = next_backoff;
+        }
+    }
+
+    #[test]
+    fn discovery_grace_excludes_registered_nodes_and_unrelated_errors() {
+        let config = ReporterConfig {
+            scheduler_endpoint: "http://scheduler:9090".into(),
+            interval: Duration::from_secs(5),
+        };
+        for (err, ever_succeeded) in [
+            (anyhow::Error::new(HeartbeatNodeNotConfigured), true),
+            (anyhow::anyhow!("heartbeat rpc failed"), false),
+        ] {
+            let (wait, next_backoff) = config.heartbeat_retry_delays(
+                &err,
+                "node",
+                ever_succeeded,
+                Duration::from_secs(2),
+                config.interval,
+            );
+            assert_eq!(wait, config.interval);
+            assert_eq!(next_backoff, config.interval * 2);
+        }
     }
 
     #[test]

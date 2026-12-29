@@ -46,6 +46,8 @@ These variables are consumed by the repository's Docker Compose and Kubernetes h
 | `AENV_FIRECRACKER_FREE_PAGE_REPORTING` | `true` | Set `firecracker.free_page_reporting` for new cold boots on this worker. |
 | `AENV_FIRECRACKER_WORK_DIR` | `$AENV_HOME/firecracker-work` | Override the parent directory for per-sandbox Firecracker work directories. |
 | `AENV_FIRECRACKER_SERIAL_DIR` | `$AENV_HOME/logs/serial` | Override the directory for persistent Firecracker serial output. Files are grouped under `{serial_dir}/{sandbox_id}/`. |
+| `AENV_QEMU_WORK_DIR` | `$AENV_HOME/qemu-work` | Override the parent directory for per-sandbox QEMU work directories. |
+| `AENV_QEMU_SERIAL_DIR` | `$AENV_HOME/logs/serial` | Override the directory for persistent QEMU logs. Files are grouped under `{serial_dir}/{sandbox_id}/`. |
 | `AENV_PERSISTED_SANDBOX_STORE_PATH` | `$AENV_HOME/sandboxes` | Override the directory where paused sandbox state is persisted across server restarts. |
 
 ## E2B SDK / CLI

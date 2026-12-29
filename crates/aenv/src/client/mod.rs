@@ -3,6 +3,7 @@ pub mod files;
 pub mod images;
 pub mod sandboxes;
 pub mod snapshots;
+pub mod teams;
 pub mod templates;
 pub mod volumes;
 
@@ -88,6 +89,18 @@ impl Client {
     pub fn delete(&self, path: &str) -> ureq::Request {
         self.agent
             .delete(&self.url(path))
+            .set("X-API-Key", &self.api_key)
+    }
+
+    pub fn patch(&self, path: &str) -> ureq::Request {
+        self.agent
+            .patch(&self.url(path))
+            .set("X-API-Key", &self.api_key)
+    }
+
+    pub fn put(&self, path: &str) -> ureq::Request {
+        self.agent
+            .put(&self.url(path))
             .set("X-API-Key", &self.api_key)
     }
 }

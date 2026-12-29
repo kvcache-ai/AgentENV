@@ -41,3 +41,20 @@ pub(crate) async fn write_built_image(root: &Path) -> Result<PathBuf> {
     )?;
     Ok(config)
 }
+
+pub(crate) fn install_fake_regctl(dir: &Path, script: &str) -> PathBuf {
+    // Write in a child and wait for it to exit. Writing in this test process
+    // lets concurrent forks inherit the writable fd and cause ETXTBSY even
+    // after we close it and rename the file; CLOEXEC only closes it at exec.
+    let binary = dir.join("regctl");
+    let status = std::process::Command::new("/bin/sh")
+        .arg("-c")
+        .arg("printf '%s' \"$2\" > \"$1\" && chmod 755 \"$1\"")
+        .arg("install-fake-regctl")
+        .arg(&binary)
+        .arg(script)
+        .status()
+        .expect("install fake regctl");
+    assert!(status.success(), "install fake regctl: {status}");
+    binary
+}

@@ -78,6 +78,53 @@ func TestLookupNodeReturnsRecordedAssignment(t *testing.T) {
 	}
 }
 
+func TestListObservedNodesOmitsCPUConfigOnlyFromList(t *testing.T) {
+	registry := NewAtomicNodeRegistry([]Node{
+		{ID: "node-a", Endpoint: "http://node-a"},
+		{ID: "node-b", Endpoint: "http://node-b"},
+	}, defaultObservedReportTTL)
+	service := NewService(zap.NewNop(), registry, NewStrategy("round_robin"), NewInMemoryBindingStore(defaultObservedReportTTL))
+	left, right := leftAndRightCpuConfigs()
+	ctx := t.Context()
+	_, err := service.Heartbeat(ctx, &schedulerv1.HeartbeatRequest{
+		NodeId: "node-a", ClusterId: "cluster-1", ServiceInstanceId: "svc-a",
+		MachineInfo: &schedulerv1.MachineInfo{CpuModelName: "test CPU", CpuConfigJson: left},
+		Snapshot:    &schedulerv1.NodeSnapshot{CpuCount: 8},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	registerObservedNodeForTest(t, service, "node-b", "svc-b") // No machine info yet.
+
+	list, err := service.ListObservedNodes(ctx, &schedulerv1.ListObservedNodesRequest{ClusterId: "cluster-1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(list.Nodes) != 2 {
+		t.Fatalf("got %d nodes, want 2", len(list.Nodes))
+	}
+	for _, node := range list.Nodes {
+		if node.GetMachineInfo().GetCpuConfigJson() != "" {
+			t.Errorf("list includes CPU configuration for %s", node.NodeId)
+		}
+		if node.NodeId == "node-a" && (node.GetMachineInfo().GetCpuModelName() != "test CPU" || node.GetSnapshot().GetCpuCount() != 8) {
+			t.Error("list lost CPU model or capacity")
+		}
+	}
+
+	detail, err := service.GetNode(ctx, &schedulerv1.GetNodeRequest{NodeId: "node-a"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if detail.GetNode().GetMachineInfo().GetCpuConfigJson() != left {
+		t.Fatal("listing changed the stored host CPU configuration")
+	}
+	got := heartbeatWithConfig(t, registry, "node-b", "cluster-1", "svc-b", right)
+	if want := intersectionOfAll(t, left, right); got != want {
+		t.Fatalf("heartbeat after listing returned %q, want %q", got, want)
+	}
+}
+
 func TestListNodesReturnsActiveAndLingeringNodes(t *testing.T) {
 	registry := NewAtomicNodeRegistry(nil, defaultObservedReportTTL)
 	// node-a: active (included)

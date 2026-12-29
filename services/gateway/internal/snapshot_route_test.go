@@ -35,6 +35,29 @@ func TestSnapshotPlacementForwardsBearerAuthentication(t *testing.T) {
 	}
 }
 
+func TestSnapshotPlacementForwardsAdminTokenAndActingTeam(t *testing.T) {
+	metadataNode := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get(headerAdminToken) != testAPIKey || r.Header.Get(headerTeamID) != "7" {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		_, _ = w.Write([]byte(`{"snapshotType":"distributed"}`))
+	}))
+	defer metadataNode.Close()
+	server := newTestServer(t, stubSchedulerClient{}, time.Second, 1024)
+	req := httptest.NewRequest(http.MethodPost, "/snapshots/snap-1/promote", nil)
+	req.Header.Set(headerAdminToken, testAPIKey)
+	req.Header.Set(headerTeamID, "7")
+	placement, err := server.lookupSnapshotPlacement(context.Background(), req,
+		&schedulerv1.Node{Endpoint: metadataNode.URL}, "snap-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if placement.SnapshotType != "distributed" {
+		t.Fatalf("placement = %v, want distributed", placement)
+	}
+}
+
 func TestLocalSnapshotMutationsRouteToOwner(t *testing.T) {
 	for _, test := range []struct {
 		method      string

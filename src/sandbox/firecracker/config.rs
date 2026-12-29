@@ -4,11 +4,11 @@
 //! including [`FirecrackerSandboxConfig`] for new instances and
 //! [`FirecrackerSnapshotConfig`] for snapshot-based instances.
 
-use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crate::cfg::{AppConfig, ConfigManager};
+use crate::sandbox::config::create_sandbox_work_dir;
 use crate::sandbox::{
     OverlaybdConfig, SandboxCommonConfig, SandboxLaunchConfig, FIRECRACKER_BACKEND,
 };
@@ -179,20 +179,7 @@ pub(super) fn logging_enabled(log_level: Option<&str>) -> bool {
 }
 
 pub(crate) fn create_firecracker_work_dir(work_dir: Option<&Path>) -> Result<TempDir> {
-    match work_dir {
-        Some(parent) => {
-            fs::create_dir_all(parent)
-                .with_context(|| format!("create firecracker work_dir {}", parent.display()))?;
-            TempDir::with_prefix_in("agentenv-fc-", parent).with_context(|| {
-                format!(
-                    "create firecracker sandbox work directory under {}",
-                    parent.display()
-                )
-            })
-        }
-        None => TempDir::with_prefix("agentenv-fc-")
-            .context("create firecracker sandbox work directory"),
-    }
+    create_sandbox_work_dir(work_dir, "agentenv-fc-")
 }
 
 // ── FirecrackerSandboxConfig ────────────────────────────────────────────────

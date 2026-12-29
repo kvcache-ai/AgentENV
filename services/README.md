@@ -120,7 +120,11 @@ The default local config uses `127.0.0.1:9090` for the scheduler.
 
 The gateway and runtime nodes require the same API key for control-plane APIs.
 The gateway reads `AENV_API_KEY` or `/run/secrets/api-key`; it does not generate
-a key. The gateway routes data-plane requests without authenticating them
+a key. It does not read the metadata catalog: for a team API key, it asks a
+runtime node who the key authenticates as (`GET /internal/auth`) and keeps the
+answer for 10 seconds.
+
+The gateway routes data-plane requests without authenticating them
 because only the owning runtime has the sandbox policy needed to distinguish
 public ingress, private ingress, and secure envd. Private application proxy
 requests use the sandbox response's `trafficAccessToken` in the

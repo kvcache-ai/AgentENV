@@ -96,6 +96,18 @@ components:
       required: true
       schema:
         type: string
+    teamID:
+      name: teamID
+      in: path
+      required: true
+      schema:
+        type: string
+    apiKeyID:
+      name: apiKeyID
+      in: path
+      required: true
+      schema:
+        type: string
 
   headers:
     XNextToken:
@@ -538,6 +550,9 @@ components:
           type: string
           nullable: true
           description: Base domain where the sandbox traffic is accessible
+        guestOS:
+          type: string
+          description: Guest operating system of the sandbox (linux or windows)
 
     SandboxDetail:
       required:
@@ -821,6 +836,11 @@ components:
       required:
         - image
       properties:
+        backend:
+          type: string
+          enum: [firecracker, qemu]
+          description: >
+            VMM that runs the sandbox. Defaults to firecracker.
         image:
           type: string
           description: >
@@ -880,7 +900,7 @@ components:
           description: Attached drives for the cold-start sandbox. If the sandbox is later snapshotted, current drive state is captured into the snapshot.
         extraBootArgs:
           type: string
-          description: Additional kernel command-line arguments appended to the Firecracker boot args for this cold-start sandbox. Arguments are whitespace-separated and may contain only 0-9, a-z, A-Z, underscore, hyphen, dot, slash, plus, or equals sign, so base64 values are allowed. The server also applies the firecracker.allowed_extra_boot_args_prefixes allowlist; non-matching or invalid arguments are silently ignored.
+          description: Additional kernel command-line arguments appended to the selected backend's boot args for this cold-start sandbox. Arguments are whitespace-separated and may contain only 0-9, a-z, A-Z, underscore, hyphen, dot, slash, plus, or equals sign, so base64 values are allowed. The server also applies the backend's allowed_extra_boot_args_prefixes allowlist; non-matching or invalid arguments are silently ignored.
 
     ConnectSandbox:
       type: object
@@ -1809,6 +1829,404 @@ components:
         - image
         - imageDigest
 
+    TeamUser:
+      type: object
+      required:
+        - id
+      properties:
+        id:
+          type: string
+          format: uuid
+          description: Identifier of the user
+        email:
+          type: string
+          description: Email of the user
+
+    IdentifierMaskingDetails:
+      type: object
+      required:
+        - prefix
+        - valueLength
+        - maskedValuePrefix
+        - maskedValueSuffix
+      properties:
+        prefix:
+          type: string
+          description: Prefix that identifies the token or key type
+        valueLength:
+          type: integer
+          format: int32
+          description: Length of the token or key value after the prefix
+        maskedValuePrefix:
+          type: string
+          description: Prefix used in masked version of the token or key
+        maskedValueSuffix:
+          type: string
+          description: Suffix used in masked version of the token or key
+
+    TeamAPIKey:
+      type: object
+      required:
+        - id
+        - name
+        - mask
+        - createdAt
+      properties:
+        id:
+          type: string
+          format: uuid
+          description: Identifier of the API key
+        name:
+          type: string
+          description: Name of the API key
+        mask:
+          $ref: "#/components/schemas/IdentifierMaskingDetails"
+        createdAt:
+          type: string
+          format: date-time
+          description: Timestamp of API key creation
+        createdBy:
+          $ref: "#/components/schemas/TeamUser"
+        lastUsed:
+          type: string
+          format: date-time
+          description: Last time this API key was used
+
+    CreatedTeamAPIKey:
+      type: object
+      required:
+        - id
+        - key
+        - mask
+        - name
+        - createdAt
+      properties:
+        id:
+          type: string
+          format: uuid
+          description: Identifier of the API key
+        key:
+          type: string
+          description: Raw value of the API key. Only this response contains it.
+        mask:
+          $ref: "#/components/schemas/IdentifierMaskingDetails"
+        name:
+          type: string
+          description: Name of the API key
+        createdAt:
+          type: string
+          format: date-time
+          description: Timestamp of API key creation
+        createdBy:
+          $ref: "#/components/schemas/TeamUser"
+        lastUsed:
+          type: string
+          format: date-time
+          description: Last time this API key was used
+
+    NewTeamAPIKey:
+      type: object
+      required:
+        - name
+      properties:
+        name:
+          type: string
+          description: Name of the API key
+
+    AdminTeamListSortField:
+      type: string
+      description: >-
+        Column to order by, with newer teams first among equal values. Omit it
+        to list the newest teams first.
+      enum:
+        - name
+        - email
+        - createdAt
+        - runningSandboxes
+
+    AdminTeamListItem:
+      type: object
+      required:
+        - id
+        - email
+        - name
+        - isBanned
+        - isBlocked
+        - createdAt
+        - memberCount
+      properties:
+        id:
+          type: string
+          description: ID of the team
+        email:
+          type: string
+          description: Contact email recorded on the team
+        name:
+          type: string
+          description: Display name of the team
+        isBanned:
+          type: boolean
+          description: Whether requests with the team's API keys are rejected
+        isBlocked:
+          type: boolean
+          description: Whether the team is blocked
+        createdAt:
+          type: string
+          format: date-time
+          description: Time when the team was created
+        memberCount:
+          type: integer
+          format: int64
+          description: Number of users in the team
+        runningSandboxCount:
+          type: integer
+          format: int64
+          minimum: 0
+          description: >-
+            Running sandboxes of the team. Present only when the list is sorted
+            by `runningSandboxes`.
+        isAdmin:
+          type: boolean
+          description: >-
+            AgentENV extension. Whether the team's API keys have the admin
+            key's rights.
+
+    AdminTeamList:
+      type: object
+      required:
+        - items
+        - total
+      properties:
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/AdminTeamListItem"
+        total:
+          type: integer
+          format: int64
+          description: Number of teams matching the filters, ignoring limit and offset
+
+    AdminTeam:
+      type: object
+      required:
+        - id
+        - email
+        - name
+        - slug
+        - createdAt
+        - isBlocked
+        - isBanned
+        - sandboxSchedulingLabels
+      properties:
+        id:
+          type: string
+          description: ID of the team
+        email:
+          type: string
+          description: Contact email recorded on the team
+        name:
+          type: string
+          description: Display name of the team
+        slug:
+          type: string
+          description: Namespace of the team's template names (`slug/alias`)
+        createdAt:
+          type: string
+          format: date-time
+          description: Time when the team was created
+        isBlocked:
+          type: boolean
+          description: Whether the team is blocked
+        isBanned:
+          type: boolean
+          description: Whether requests with the team's API keys are rejected
+        blockedReason:
+          type: string
+          description: Why the team is blocked, if a reason was recorded
+        sandboxSchedulingLabels:
+          type: array
+          items:
+            type: string
+        clusterId:
+          type: string
+        clusterName:
+          type: string
+        isAdmin:
+          type: boolean
+          description: >-
+            AgentENV extension. Whether the team's API keys have the admin
+            key's rights.
+
+    Team:
+      type: object
+      description: AgentENV extension. A team that owns sandboxes and catalog resources.
+      properties:
+        teamID:
+          type: string
+          description: ID of the team
+        slug:
+          type: string
+          description: Immutable namespace of the team's template names (`slug/alias`)
+        name:
+          type: string
+          description: Display name of the team
+        isAdmin:
+          type: boolean
+          description: Whether the team's API keys have the admin key's rights
+        isBanned:
+          type: boolean
+          description: Whether requests with the team's API keys are rejected
+        blockedReason:
+          type: string
+          description: Reason recorded when the team was banned
+        createdAt:
+          type: string
+          format: date-time
+          description: Time when the team was created
+      required:
+        - teamID
+        - slug
+        - name
+        - isAdmin
+        - isBanned
+        - createdAt
+
+    NewTeam:
+      type: object
+      description: >-
+        AgentENV extension. Creates a team with a server-assigned auto-incremented ID.
+      required:
+        - slug
+        - name
+      properties:
+        slug:
+          type: string
+          minLength: 1
+          maxLength: 63
+          description: >-
+            Immutable namespace of the team's template names (`slug/alias`):
+            1-63 lowercase letters, digits, or inner hyphens.
+        name:
+          type: string
+          minLength: 1
+          maxLength: 255
+          description: Display name of the team
+        email:
+          type: string
+          maxLength: 255
+          description: Contact email recorded on the team
+
+    TeamPatch:
+      type: object
+      description: Update the supplied fields of an existing team. Its ID and slug are permanent.
+      minProperties: 1
+      additionalProperties: false
+      properties:
+        name:
+          type: string
+          minLength: 1
+          maxLength: 255
+        email:
+          type: string
+          maxLength: 255
+          description: Send an empty string to remove the contact email.
+
+    TeamLimits:
+      type: object
+      description: The team's effective resource limits
+      required:
+        - maxLengthHours
+        - concurrentSandboxes
+        - concurrentTemplateBuilds
+        - maxVcpu
+        - maxRamMb
+        - diskMb
+        - eventsTtlDays
+        - defaultFreeDiskSizeMb
+        - maxFreeDiskSizeMb
+        - apiTeamRpsList
+        - apiTeamRpsDelete
+        - maxSecrets
+      properties:
+        maxLengthHours:
+          type: integer
+          format: int64
+          description: Maximum timeout per request, in hours
+        concurrentSandboxes:
+          type: integer
+          format: int64
+          description: Maximum number of sandboxes running at once
+        concurrentTemplateBuilds:
+          type: integer
+          format: int64
+          description: Maximum number of template builds running at once
+        maxVcpu:
+          type: integer
+          format: int64
+          description: Maximum vCPUs per sandbox
+        maxRamMb:
+          type: integer
+          format: int64
+          description: Maximum memory per sandbox, in MiB
+        diskMb:
+          type: integer
+          format: int64
+          description: Disk size per sandbox, in MiB
+        eventsTtlDays:
+          type: integer
+          format: int64
+          description: Number of days sandbox events are kept
+        defaultFreeDiskSizeMb:
+          type: integer
+          format: int64
+          description: Free disk space a template build gets when it requests none, in MiB
+        maxFreeDiskSizeMb:
+          type: integer
+          format: int64
+          description: Maximum free disk space a template build may request, in MiB
+        apiTeamRpsList:
+          type: integer
+          format: int64
+          description: Requests per second the team may make to list endpoints
+        apiTeamRpsDelete:
+          type: integer
+          format: int64
+          description: Requests per second the team may make to delete endpoints
+        maxSecrets:
+          type: integer
+          format: int64
+          description: Maximum number of secrets the team may store
+
+    TeamLimitsResponse:
+      type: object
+      required:
+        - limits
+      properties:
+        limits:
+          $ref: "#/components/schemas/TeamLimits"
+
+    TeamLimitsPatch:
+      type: object
+      description: Set only the supplied limits. Zero clears a limit.
+      minProperties: 1
+      additionalProperties: false
+      properties:
+        maxVcpu:
+          type: integer
+          format: int64
+          minimum: 0
+          description: Maximum vCPUs per sandbox
+        maxRamMb:
+          type: integer
+          format: int64
+          minimum: 0
+          description: Maximum memory per sandbox, in MiB
+        maxLengthHours:
+          type: integer
+          format: int64
+          minimum: 0
+          description: Maximum timeout per request, in hours
+
 tags:
   - name: admin
   - name: templates
@@ -1816,6 +2234,7 @@ tags:
   - name: snapshots
   - name: volumes
   - name: images
+  - name: teams
 
 paths:
   /health:
@@ -3474,3 +3893,368 @@ paths:
           $ref: "#/components/responses/409"
         "500":
           $ref: "#/components/responses/500"
+
+  /api-keys:
+    post:
+      summary: Create team API key
+      description: >-
+        Creates a key for the team that owns the supplied X-API-Key. AgentENV
+        requires a team key in place of E2B's user token and team ID. This
+        operation ignores X-Team-ID even for admin teams and rejects the
+        deployment admin key. The raw key is returned only in this response.
+      tags: [api-keys]
+      security:
+        - ApiKeyAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/NewTeamAPIKey"
+      responses:
+        "201":
+          description: Team API key created successfully
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CreatedTeamAPIKey"
+        "400": { $ref: "#/components/responses/400" }
+        "401": { $ref: "#/components/responses/401" }
+        "403": { $ref: "#/components/responses/403" }
+        "429":
+          description: Too many requests
+          headers:
+            Retry-After:
+              description: Number of seconds to wait before retrying the request.
+              schema:
+                type: integer
+                minimum: 0
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "500": { $ref: "#/components/responses/500" }
+
+  /admin/teams/{teamID}/api-keys:
+    get:
+      summary: List team API keys as admin
+      description: >-
+        E2B-compatible. Lists a team's API keys for internal service workflows.
+        The raw key values are never returned, and it also answers for a banned
+        team.
+      tags: [teams]
+      security:
+        - AdminApiKeyAuth: []
+        - ApiKeyAuth: []
+      parameters:
+        - $ref: "#/components/parameters/teamID"
+      responses:
+        "200":
+          description: Successfully returned the team's API keys
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/TeamAPIKey"
+        "400": { $ref: "#/components/responses/400" }
+        "401": { $ref: "#/components/responses/401" }
+        "403": { $ref: "#/components/responses/403" }
+        "404": { $ref: "#/components/responses/404" }
+        "500": { $ref: "#/components/responses/500" }
+    post:
+      summary: Create team API key as admin
+      description: >-
+        E2B-compatible. Issues an API key for a team. The raw key is returned
+        only in this response.
+      tags: [teams]
+      security:
+        - AdminApiKeyAuth: []
+        - ApiKeyAuth: []
+      parameters:
+        - $ref: "#/components/parameters/teamID"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/NewTeamAPIKey"
+      responses:
+        "201":
+          description: Team API key created successfully
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CreatedTeamAPIKey"
+        "400": { $ref: "#/components/responses/400" }
+        "401": { $ref: "#/components/responses/401" }
+        "403": { $ref: "#/components/responses/403" }
+        "404": { $ref: "#/components/responses/404" }
+        "500": { $ref: "#/components/responses/500" }
+
+  /admin/teams/{teamID}/api-keys/{apiKeyID}:
+    delete:
+      summary: Delete team API key as admin
+      description: >-
+        E2B-compatible. Revokes an API key of a team. The key stops working
+        within a minute.
+      tags: [teams]
+      security:
+        - AdminApiKeyAuth: []
+        - ApiKeyAuth: []
+      parameters:
+        - $ref: "#/components/parameters/teamID"
+        - $ref: "#/components/parameters/apiKeyID"
+      responses:
+        "204":
+          description: Team API key deleted successfully
+        "400": { $ref: "#/components/responses/400" }
+        "401": { $ref: "#/components/responses/401" }
+        "403": { $ref: "#/components/responses/403" }
+        "404": { $ref: "#/components/responses/404" }
+        "500": { $ref: "#/components/responses/500" }
+
+  /unstable/admin/teams:
+    post:
+      summary: Create team
+      description: >-
+        E2B extension. Creates a team with a server-assigned ID. Its slug is
+        immutable and must be unique.
+      tags: [teams]
+      security:
+        - AdminApiKeyAuth: []
+        - ApiKeyAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/NewTeam"
+      responses:
+        "201":
+          description: Successfully created a team
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Team"
+        "400": { $ref: "#/components/responses/400" }
+        "401": { $ref: "#/components/responses/401" }
+        "403": { $ref: "#/components/responses/403" }
+        "409": { $ref: "#/components/responses/409" }
+        "500": { $ref: "#/components/responses/500" }
+
+    get:
+      summary: List teams
+      description: Filter, sort, and paginate teams. By default, the newest teams come first.
+      tags: [teams]
+      security:
+        - AdminApiKeyAuth: []
+        - ApiKeyAuth: []
+      parameters:
+        - name: search
+          in: query
+          description: Match an exact team ID or part of a name, email, or slug, ignoring case.
+          schema:
+            type: string
+        - name: hideBanned
+          in: query
+          schema:
+            type: boolean
+            default: false
+        - name: hideBlocked
+          in: query
+          schema:
+            type: boolean
+            default: false
+        - name: createdAfter
+          in: query
+          description: Include teams created at or after this time.
+          schema:
+            type: string
+            format: date-time
+        - name: createdBefore
+          in: query
+          description: Include teams created at or before this time.
+          schema:
+            type: string
+            format: date-time
+        - name: sortBy
+          in: query
+          schema:
+            $ref: "#/components/schemas/AdminTeamListSortField"
+        - name: sortOrder
+          in: query
+          schema:
+            $ref: "#/components/schemas/OrderDirection"
+        - name: limit
+          in: query
+          schema:
+            type: integer
+            format: int32
+            minimum: 1
+            maximum: 100
+            default: 50
+        - name: offset
+          in: query
+          schema:
+            type: integer
+            format: int32
+            minimum: 0
+            default: 0
+      responses:
+        "200":
+          description: Matching teams
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AdminTeamList"
+        "400": { $ref: "#/components/responses/400" }
+        "401": { $ref: "#/components/responses/401" }
+        "403": { $ref: "#/components/responses/403" }
+        "500": { $ref: "#/components/responses/500" }
+
+  /unstable/admin/teams/{teamID}:
+    get:
+      summary: Team as admin
+      description: >-
+        E2B-compatible. Returns a team with its sandbox scheduling labels.
+        It also answers for a banned team.
+      tags: [teams]
+      security:
+        - AdminApiKeyAuth: []
+        - ApiKeyAuth: []
+      parameters:
+        - $ref: "#/components/parameters/teamID"
+      responses:
+        "200":
+          description: The team
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AdminTeam"
+        "400": { $ref: "#/components/responses/400" }
+        "401": { $ref: "#/components/responses/401" }
+        "403": { $ref: "#/components/responses/403" }
+        "404": { $ref: "#/components/responses/404" }
+        "500": { $ref: "#/components/responses/500" }
+
+    patch:
+      summary: Update team name or email
+      tags: [teams]
+      security:
+        - AdminApiKeyAuth: []
+        - ApiKeyAuth: []
+      parameters:
+        - $ref: "#/components/parameters/teamID"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/TeamPatch"
+      responses:
+        "200":
+          description: Updated team
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AdminTeam"
+        "400": { $ref: "#/components/responses/400" }
+        "401": { $ref: "#/components/responses/401" }
+        "403": { $ref: "#/components/responses/403" }
+        "404": { $ref: "#/components/responses/404" }
+        "500": { $ref: "#/components/responses/500" }
+
+  /unstable/admin/teams/{teamID}/limits:
+    get:
+      summary: Team limits
+      description: >-
+        Returns the team's effective resource limits. Zero means unlimited or disabled.
+      tags: [teams]
+      security:
+        - AdminApiKeyAuth: []
+        - ApiKeyAuth: []
+      parameters:
+        - $ref: "#/components/parameters/teamID"
+      responses:
+        "200":
+          description: Successfully returned the team limits
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TeamLimitsResponse"
+        "400": { $ref: "#/components/responses/400" }
+        "401": { $ref: "#/components/responses/401" }
+        "403": { $ref: "#/components/responses/403" }
+        "404": { $ref: "#/components/responses/404" }
+        "500": { $ref: "#/components/responses/500" }
+
+    patch:
+      summary: Update team limits
+      tags: [teams]
+      security:
+        - AdminApiKeyAuth: []
+        - ApiKeyAuth: []
+      parameters:
+        - $ref: "#/components/parameters/teamID"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/TeamLimitsPatch"
+      responses:
+        "200":
+          description: Updated team limits
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TeamLimitsResponse"
+        "400": { $ref: "#/components/responses/400" }
+        "401": { $ref: "#/components/responses/401" }
+        "403": { $ref: "#/components/responses/403" }
+        "404": { $ref: "#/components/responses/404" }
+        "500": { $ref: "#/components/responses/500" }
+
+  /unstable/admin/teams/{teamID}/admin:
+    put:
+      summary: Promote a team to an admin team
+      description: >-
+        E2B extension. Grants the team's API keys the admin key's rights.
+        A banned team cannot become an admin team.
+      tags: [teams]
+      security:
+        - AdminApiKeyAuth: []
+        - ApiKeyAuth: []
+      parameters:
+        - $ref: "#/components/parameters/teamID"
+      responses:
+        "200":
+          description: The team is an admin team
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AdminTeam"
+        "400": { $ref: "#/components/responses/400" }
+        "401": { $ref: "#/components/responses/401" }
+        "403": { $ref: "#/components/responses/403" }
+        "404": { $ref: "#/components/responses/404" }
+        "500": { $ref: "#/components/responses/500" }
+    delete:
+      summary: Demote an admin team
+      description: >-
+        E2B extension. Removes admin rights from the team's API keys.
+      tags: [teams]
+      security:
+        - AdminApiKeyAuth: []
+        - ApiKeyAuth: []
+      parameters:
+        - $ref: "#/components/parameters/teamID"
+      responses:
+        "204":
+          description: The team is no longer an admin team
+        "400": { $ref: "#/components/responses/400" }
+        "401": { $ref: "#/components/responses/401" }
+        "403": { $ref: "#/components/responses/403" }
+        "404": { $ref: "#/components/responses/404" }
+        "500": { $ref: "#/components/responses/500" }
