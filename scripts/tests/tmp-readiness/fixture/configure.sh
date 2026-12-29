@@ -142,7 +142,8 @@ SCRIPT
     ;;
 mount|mount-only|mount-failed|mount-chain|mount-binds|mount-masked|mount-missing|\
 mount-requisite|mount-requisite-only|mount-device|mount-disabled|mount-indirect|mount-late|mount-queued|mount-skipped|\
-bad-mount|bad-disabled|tmpfiles-dependency|tmpfiles-queued|mount-conflict|mount-conflict-indirect|mount-conflict-optional)
+bad-mount|bad-disabled|tmpfiles-dependency|tmpfiles-queued|custom-target|\
+mount-conflict|mount-conflict-indirect|mount-conflict-optional|mount-conflict-ancestor|mount-conflict-dependency)
     echo 'd /tmp 1777 root root -' >/etc/tmpfiles.d/tmp.conf
     cat >tmp-test-delay.service <<UNIT
 [Unit]
@@ -152,7 +153,7 @@ Type=oneshot
 ExecStart=/usr/bin/sleep $2
 UNIT
     case "$1" in
-        mount-failed|mount-chain|mount-binds|mount-indirect|mount-late|tmpfiles-dependency)
+        mount-failed|mount-chain|mount-binds|mount-indirect|mount-late|custom-target|tmpfiles-dependency)
             echo 'ExecStart=/usr/bin/false' >>tmp-test-delay.service ;;
     esac
     dependency=tmp-test-delay.service
@@ -175,8 +176,9 @@ After=tmp.mount
 ExecStartPost=/bin/sh -ec 'systemctl show -p ConditionTimestampMonotonic -p ConditionResult -p ActiveState tmp.mount > /run/tmp-test-condition'
 UNIT
             ;;
-        mount-conflict|mount-conflict-indirect|mount-conflict-optional)
-            # The service conflicts with the optional mount at transaction setup.
+        mount-conflict*)
+            # The mandatory service can discard an entire optional branch.
+            loser=tmp.mount
             cat >tmp-test-boot.target <<'UNIT'
 [Unit]
 DefaultDependencies=no
@@ -194,12 +196,19 @@ UNIT
             elif test "$1" = mount-conflict-indirect; then
                 mkdir -p sysinit.target.wants
                 ln -sfn ../tmp.mount sysinit.target.wants/tmp.mount
+            elif test "$1" = mount-conflict-ancestor; then
+                loser=tmp-test-parent.target
+                echo "Wants=$loser" >>tmp-test-boot.target
+                printf '[Unit]\nDefaultDependencies=no\nWants=tmp.mount\n' >"$loser"
+            elif test "$1" = mount-conflict-dependency; then
+                loser=$dependency
+                echo 'Wants=tmp.mount' >>tmp-test-boot.target
             fi
             ln -sfn tmp-test-boot.target default.target
-            cat >tmp-test-conflict.service <<'UNIT'
+            cat >tmp-test-conflict.service <<UNIT
 [Unit]
 DefaultDependencies=no
-Conflicts=tmp.mount
+Conflicts=$loser
 [Service]
 Type=oneshot
 RemainAfterExit=yes
@@ -222,12 +231,26 @@ After=tmp-test-blocker.service
 JobTimeoutSec=2s
 UNIT
             ;;
-        mount-indirect|mount-late|mount-requisite-only)
+        mount-indirect|mount-late|mount-requisite-only|custom-target)
             # Keep basic.target (which Wants=tmp.mount) out of the graph.
             # Exercise a helper pulled in via sysinit or via the boot target.
             target=tmp-test-boot.target
             printf '[Unit]\nDefaultDependencies=no\nWants=sysinit.target\n' >"$target"
             ln -sfn "$target" default.target
+            if test "$1" = custom-target; then
+                # Only the PID 1 argument selects this transaction. The
+                # ordinary default.target has no path to the cancelled mount.
+                target=custom.target
+                printf '[Unit]\nDefaultDependencies=no\nWants=sysinit.target\n' >"$target"
+                mkdir -p /etc/agentenv
+                touch /etc/agentenv/wait-for-systemd
+                cat >init-wrapper <<SCRIPT
+#!/bin/sh
+exec "$(readlink -f /sbin/init)" --unit=custom.target
+SCRIPT
+                chmod 755 init-wrapper
+                mv -fT init-wrapper /sbin/init
+            fi
             if test "$1" = mount-indirect; then target=sysinit.target; fi
             pull=Requires
             if test "$1" = mount-requisite-only; then pull=Requisite; fi
@@ -307,25 +330,26 @@ Type=tmpfs
 Options=mode=1777,nosuid,nodev
 UNIT
     mv -fT tmp-test-mount.unit tmp.mount
-    if test "$1" = mount-indirect || test "$1" = mount-late; then
+    if test "$1" = mount-indirect || test "$1" = mount-late || test "$1" = custom-target; then
         ln -sfn /dev/null systemd-tmpfiles-setup.service
         exit 0
     fi
-    if test "$1" = mount-requisite-only || test "$1" = mount-conflict || test "$1" = mount-conflict-indirect || test "$1" = mount-conflict-optional; then
+    case "$1" in
+    mount-requisite-only|mount-conflict*)
         # Keep the dedicated boot target as the only source of mount jobs.
-        :
-    elif test "$1" = mount-disabled || test "$1" = bad-disabled; then
+        ;;
+    mount-disabled|bad-disabled)
         # Ubuntu basic.target itself Wants=tmp.mount. Boot only through
         # sysinit so the disabled mount is outside the boot transaction.
-        ln -sfn /usr/lib/systemd/system/sysinit.target default.target
-    else
+        ln -sfn /usr/lib/systemd/system/sysinit.target default.target ;;
+    *)
         mkdir -p local-fs.target.wants
         ln -sfn ../tmp.mount local-fs.target.wants/tmp.mount
         if test "$1" != mount && test "$1" != mount-skipped; then
             ln -sfn /dev/null systemd-tmpfiles-setup.service
             exit 0
-        fi
-    fi
+        fi ;;
+    esac
     ;;
 *) exit 2;;
 esac

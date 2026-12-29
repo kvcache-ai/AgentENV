@@ -31,11 +31,20 @@ delete_template() {
   return 1
 }
 
-cleanup() {
-  if [[ -n "$sandbox" ]]; then
-    aenv delete "$sandbox" >/dev/null
-    sandbox=
+delete_sandbox() {
+  local error status=0
+  error=$(timeout -k 5 30 aenv delete "$sandbox" 2>&1) || status=$?
+  # Expiry already removed the sandbox. Other failures must not prevent
+  # template cleanup or abort the remaining cases under set -e.
+  if [[ $status -ge 124 || ( $status != 0 && $error != *"HTTP 404:"* ) ]]; then
+    echo "FAIL: delete sandbox $sandbox (status $status): $error" >&2
+    failures=$((failures + 1))
   fi
+  sandbox=
+}
+
+cleanup() {
+  if [[ -n "$sandbox" ]]; then delete_sandbox; fi
   if [[ -n "$template" ]]; then
     if ! delete_template; then
       echo "FAIL: cleanup for $template" >&2
@@ -63,8 +72,7 @@ probe() {
     echo "FAIL: $*" >&2
     failures=$((failures + 1))
   fi
-  aenv delete "$sandbox" >/dev/null
-  sandbox=
+  delete_sandbox
 }
 
 expect_failure() {
@@ -84,7 +92,7 @@ expect_failure() {
   local reason
   case "$kind" in
     failed|tmpfiles-exec-fail) reason="systemd-tmpfiles-setup.service failed during boot" ;;
-    mount-failed|mount-chain|mount-binds|mount-requisite|mount-indirect|mount-late)
+    mount-failed|mount-chain|mount-binds|mount-requisite|mount-indirect|mount-late|custom-target)
       reason="tmp.mount dependency tmp-test-delay.service failed" ;;
     mount-queued) reason="tmp.mount failed to become active" ;;
     mount-device) reason="tmp.mount dependency dev-tmpmissing.device failed (inactive device)" ;;
@@ -106,10 +114,18 @@ expect_failure() {
 }
 
 pull_template() {
-  local status=0 output
+  local status=0 output mode=${1:-restore}
+  local -a args=(--start-cmd '')
   # Register before pull so even a failed build or timeout is cleaned up.
   template=$name
-  output=$(timeout -k 5 120 aenv pull "$image" --name "$template" --start-cmd '' 2>&1) || status=$?
+  if [[ $mode == build-only ]]; then
+    # Check the gate once before snapshotting. Only the completion marker
+    # may be polled, so a later restore cannot satisfy this assertion.
+    template=$name-build
+    args=(--start-cmd 'test -e /run/tmp-test-polled && test -e /run/tmp-test-release && test -e /run/tmp-test-done && touch /run/tmp-test-verified'
+          --ready-cmd 'test -e /run/tmp-test-verified')
+  fi
+  output=$(timeout -k 5 120 aenv pull "$image" --name "$template" "${args[@]}" 2>&1) || status=$?
   echo "$output"
   if [[ $kind == failed ]]; then
     # The CLI streams the specific cause before the final build error.
@@ -119,9 +135,9 @@ pull_template() {
       failures=$((failures + 1))
     fi
   elif (( status != 0 )); then
-    echo "FAIL: could not prepare template $name for $kind" >&2
+    echo "FAIL: could not prepare template $template for $kind" >&2
     failures=$((failures + 1))
-  else
+  elif [[ $mode == restore ]]; then
     probe "$template"
     probe "$template"
   fi
@@ -131,7 +147,8 @@ pull_template() {
 if (( $# == 0 )); then
   set -- gated cleanup mount mount-only wrapper immediate failed mount-failed mount-chain \
     mount-binds mount-masked mount-missing mount-requisite mount-device mount-disabled \
-    mount-indirect mount-late mount-queued mount-skipped tmpfiles-dependency tmpfiles-queued \
+    mount-indirect mount-late custom-target mount-queued mount-skipped tmpfiles-dependency tmpfiles-queued \
+    mount-conflict-ancestor mount-conflict-dependency \
     mount-requisite-only mount-conflict mount-conflict-indirect mount-conflict-optional tmpfiles-exec-skip tmpfiles-exec-fail \
     bad-mount bad-disabled tmpfiles-skipped tmpfiles-oneshot tmpfiles-released query-error stalled
 fi
@@ -141,7 +158,8 @@ for kind in "$@"; do
     gated|immediate|tmpfiles-exec-skip|tmpfiles-exec-fail|tmpfiles-skipped|tmpfiles-oneshot|tmpfiles-released) delay=0 ;;
     mount-failed|mount-chain|mount-binds|mount-masked|mount-missing|\
     mount-requisite|mount-requisite-only|mount-device|mount-disabled|mount-indirect|mount-late|mount-queued|mount-skipped|\
-    tmpfiles-dependency|tmpfiles-queued|bad-mount|bad-disabled|mount-conflict|mount-conflict-indirect|mount-conflict-optional) delay=1 ;;
+    tmpfiles-dependency|tmpfiles-queued|bad-mount|bad-disabled|custom-target|mount-conflict|mount-conflict-indirect|\
+    mount-conflict-optional|mount-conflict-ancestor|mount-conflict-dependency) delay=1 ;;
     cleanup|mount|mount-only|wrapper|failed|query-error|stalled) ;;
     *) echo "Unknown fixture: $kind" >&2; exit 2 ;;
   esac
@@ -155,7 +173,7 @@ for kind in "$@"; do
   fi
   case "$kind" in
     failed|tmpfiles-exec-fail|mount-failed|mount-chain|mount-binds|mount-masked|mount-missing|\
-    mount-requisite|mount-device|mount-indirect|mount-late|mount-queued|\
+    mount-requisite|mount-device|mount-indirect|mount-late|custom-target|mount-queued|\
     tmpfiles-dependency|tmpfiles-queued|bad-mount|query-error|stalled)
       expect_failure
       if [[ $kind == failed ]]; then pull_template; fi
@@ -165,6 +183,7 @@ for kind in "$@"; do
   before=$failures
   probe --cold "$image"
   if (( failures > before )); then continue; fi
+  if [[ $kind == gated ]]; then pull_template build-only; fi
   # No application readiness command. Each restore must already be safe.
   pull_template
 done

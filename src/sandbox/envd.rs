@@ -35,7 +35,7 @@ static ENVD_BOOTSTRAP_HTTP_CLIENT: LazyLock<Client> = LazyLock::new(|| {
         .expect("build envd bootstrap HTTP client")
 });
 
-// Fresh boots share one deadline across the steps before the /tmp probe.
+// Fresh boots share one deadline through the final /tmp probe.
 // Restores retain their existing per-operation timeouts.
 pub(crate) async fn readiness_phase<T>(
     deadline: Option<tokio::time::Instant>,
@@ -237,7 +237,7 @@ impl EnvdInstance {
             &["sh", "-c", include_str!("envd/wait_for_tmp_setup.sh")],
             &opts,
         );
-        let output = tokio::time::timeout_at(deadline, probe.boxed())
+        let output = readiness_phase(Some(deadline), "waiting for guest /tmp setup", probe.boxed())
             .await
             .with_context(|| {
                 format!(
@@ -578,6 +578,20 @@ mod tests {
             .to_string()
             .contains("timed out resolving Dockerfile USER"));
         Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn readiness_rejects_a_probe_ready_at_the_deadline() {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+        // Both timers wake together. timeout_at polls the operation first.
+        let error = readiness_phase(
+            Some(deadline),
+            "waiting for guest /tmp setup",
+            tokio::time::sleep_until(deadline),
+        )
+        .await
+        .expect_err("a late success must not mark the guest ready");
+        assert_eq!(error.to_string(), "timed out waiting for guest /tmp setup");
     }
 
     #[tokio::test]

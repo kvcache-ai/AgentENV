@@ -46,6 +46,22 @@ requested_at_boot() {
             systemd.unit=?*) target=${arg#systemd.unit=} ;;
         esac
     done
+    # systemd parses its own argv after the kernel command line. Read it
+    # after the wrapper handoff and preserve argument boundaries (BusyBox ash).
+    unit_arg=no
+    # shellcheck disable=SC3045
+    while IFS= read -r -d '' arg; do
+        if [ "$unit_arg" = yes ]; then
+            target=$arg
+            unit_arg=no
+            continue
+        fi
+        case "$arg" in
+            --) break ;;
+            --unit) unit_arg=yes ;;
+            --unit=?*) target=${arg#--unit=} ;;
+        esac
+    done </proc/1/cmdline
     # list-dependencies includes Requisite=, which only checks state.
     # Walk reverse start dependencies one level per query, deduplicating
     # cycles. Resolve aliases such as default.target to the canonical ID.
@@ -73,15 +89,63 @@ reaches_target() {
     return 1
 }
 
-# A boot target can want a unit but require a conflicting one. systemd
-# drops the optional job before dispatch, leaving the Wants edge intact.
+# A conflict can discard a whole optional branch before dispatch, leaving
+# its Wants edges intact. Only excuse a missed start if every path back to
+# the boot target is cut. Never excuse an observed or mandatory start.
 dropped_by_conflict() {
     case " $boot_jobs " in *" $1 "*) return 1 ;; esac
     if reaches_target RequiredBy,BoundBy "$1"; then return 1; fi
-    conflicts=$(systemctl show --value -p Conflicts -p ConflictedBy -- "$1") || exit 1
+    visited=
+    checked_conflicts=
+    cut=false
+    while [ "$#" -gt 0 ]; do
+        node=$1
+        shift
+        case " $visited " in *" $node "*) continue ;; esac
+        visited="$visited $node"
+        if branch_conflicts "$node"; then
+            cut=true
+            continue
+        fi
+        upstream=$(systemctl show --value -p WantedBy,RequiredBy,BoundBy,UpheldBy -- "$node") || exit 1
+        for requester in $upstream; do
+            if [ "$requester" = "$target" ]; then return 1; fi
+            set -- "$@" "$requester"
+        done
+    done
+    "$cut"
+}
+
+# A conflicting Requires= or BindsTo= job also invalidates its requester.
+# Unlike runtime failure propagation, transaction conflicts need no After=.
+branch_conflicts() {
+    required_seen=" $* "
+    while [ "$#" -gt 0 ]; do
+        links=$(systemctl show -p Requires -p BindsTo -p Conflicts -p ConflictedBy -- "$@") || exit 1
+        set --
+        while IFS= read -r link; do
+            case "$link" in
+                Requires=*|BindsTo=*)
+                    for child in ${link#*=}; do
+                        case "$required_seen" in *" $child "*) continue ;; esac
+                        required_seen="$required_seen$child "
+                        set -- "$@" "$child"
+                    done ;;
+                Conflicts=*|ConflictedBy=*)
+                    if winning_conflict "${link#*=}"; then return 0; fi ;;
+            esac
+        done <<EOF_LINKS
+$links
+EOF_LINKS
+    done
+    return 1
+}
+
+winning_conflict() {
     # A required conflict wins. Between two optional jobs, require
     # evidence that systemd actually selected the conflicting unit.
-    for conflict in $conflicts; do
+    for conflict in $1; do
+        case " $checked_conflicts " in *" $conflict "*) continue ;; esac
         if reaches_target RequiredBy,BoundBy "$conflict"; then return 0; fi
         if reaches_target WantedBy,RequiredBy,BoundBy,UpheldBy "$conflict"; then
             # A winning job may still be queued or have finished already.
@@ -99,6 +163,7 @@ dropped_by_conflict() {
 $details
 EOF_CONFLICT
         fi
+        checked_conflicts="$checked_conflicts $conflict"
     done
     return 1
 }
