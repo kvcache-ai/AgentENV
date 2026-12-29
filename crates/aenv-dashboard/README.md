@@ -37,9 +37,11 @@ See [Teams](../../docs/src/concepts/teams.md) for ownership and limit rules.
 ## Multi-node deployments
 
 The gateway forwards dashboard requests and terminal connections to the
-active node with the lowest ID in the scheduler's list. The dashboard calls
-that node's local API, so the sandbox inventory, shells and node logs are
-scoped to the serving node. To inspect a specific node, open its
+active node with the lowest ID in the scheduler's list. For **Overview** and
+**Nodes**, the browser calls the gateway's admin-only `GET /nodes` endpoint.
+Reverse proxies must also route this endpoint under the same deployment
+prefix. The sandbox inventory, shells and node logs are scoped to the
+serving node. To inspect a specific node, open its
 `/dashboard/` directly. If the gateway switches nodes, refresh the dashboard
 to see the new node's inventory.
 
@@ -209,7 +211,10 @@ copy it.
 
 Select **Cluster → Overview** to inspect nodes, view sandbox counts and
 adjust timeouts for running sandboxes with five minutes or less remaining.
-Sandbox counts and expiry warnings cover the current inventory page.
+Running and paused totals include every team on ready and draining nodes,
+independent of the selected team, page or filter. The card shows coverage when
+some nodes cannot report both counts. Opening a node directly shows that node
+only. Expiry warnings and timeout actions cover the active team's current page.
 The overview flags nodes outside the ready state, incomplete capacity data,
 and utilization or active allocations of at least 90%. Select **Inspect**
 or a capacity row for CPU, memory, paused reservations and disk usage.

@@ -118,6 +118,8 @@ export async function switchTeam(id: string) {
     if (!next.admin || next.teamID !== id) throw Error("Team access denied")
     // Invalidate pending reads before resetting every team-specific view.
     nodeVersion++
+    nodes.set([])
+    nodeError.set("")
     host.aenvCloseShells()
     monitor.reset()
     resetPaging()
@@ -697,13 +699,25 @@ export async function loadResources() {
   }
 }
 async function loadNodes() {
+  if (!session().admin) return
   const ticket = ++nodeVersion
   try {
-    const data = await rpc<Row>({ List: "Nodes" })
+    // The gateway aggregates node snapshots. The dashboard RPC only sees its serving node.
+    const response = await host.fetch("../nodes", {
+      headers: { "X-API-Key": credential },
+      redirect: "error",
+      cache: "no-store",
+      signal: host.AbortSignal.timeout(12000),
+    })
     if (ticket !== nodeVersion) return
-    monitor.observeNodes(data.rows)
-    nodes.set(data.rows)
-    nodeError.set(data.notice)
+    if (response.status === 401 || response.status === 403) return logout()
+    if (!response.ok) throw Error("Node request failed (HTTP " + response.status + ")")
+    const rows: Row[] = await response.json()
+    if (ticket !== nodeVersion) return
+    if (!Array.isArray(rows)) throw Error("Invalid node response")
+    monitor.observeNodes(rows)
+    nodes.set(rows)
+    nodeError.set("")
   } catch (e) {
     if (ticket === nodeVersion) nodeError.set(String(e))
   }

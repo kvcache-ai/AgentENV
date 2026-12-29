@@ -98,7 +98,10 @@ export function observe(guests: Guest[]) {
 }
 export function summarize(nodes: Row[]) {
   const alerts: { id: string; title: string }[] = []
-  let ready = 0
+  let ready = 0,
+    running = 0,
+    paused = 0,
+    reporting = 0
   const usage = [0, 0, 0],
     capacity = [0, 0, 0]
   for (const n of nodes) {
@@ -107,6 +110,11 @@ export function summarize(nodes: Row[]) {
     if (n.status === "ready") ready++
     else alert("Node status · " + n.status)
     if (!["ready", "draining"].includes(n.status)) continue
+    if (Number.isSafeInteger(n.sandboxCount) && Number.isSafeInteger(n.sandboxPausedCount)) {
+      running += n.sandboxCount
+      paused += n.sandboxPausedCount
+      reporting++
+    } else alert("Incomplete sandbox counts")
     function check(label: string, p?: number) {
       if (p != null && p >= 90) alert(label + " · " + Math.round(p) + "%")
     }
@@ -130,7 +138,16 @@ export function summarize(nodes: Row[]) {
       add(2, "Disk " + disk.mountPoint, disk.usedBytes, disk.totalBytes)
     }
   }
-  return { alerts, ready, usage, capacity, values: usage.map((v, i) => percentage(v, capacity[i])) }
+  return {
+    alerts,
+    ready,
+    running,
+    paused,
+    reporting,
+    usage,
+    capacity,
+    values: usage.map((v, i) => percentage(v, capacity[i])),
+  }
 }
 export const cluster = signal(summarize([]))
 export function observeNodes(nodes: Row[]) {

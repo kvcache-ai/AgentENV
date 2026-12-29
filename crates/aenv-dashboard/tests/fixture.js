@@ -33,7 +33,8 @@ const site = async (options = {}) => {
       id: "node-east",
       version: "1.0",
       status: "ready",
-      sandboxCount: 45,
+      sandboxCount: 145,
+      sandboxPausedCount: 18,
       metrics: {
         cpuPercent: 33,
         cpuCount: 16,
@@ -54,6 +55,7 @@ const site = async (options = {}) => {
       version: "1.0",
       status: "draining",
       sandboxCount: 35,
+      sandboxPausedCount: 14,
       metrics: {
         cpuPercent: 81,
         cpuCount: 8,
@@ -94,6 +96,15 @@ const site = async (options = {}) => {
     res.setHeader("Cache-Control", "no-store")
     res.setHeader("X-Frame-Options", "DENY")
     res.setHeader("X-Content-Type-Options", "nosniff")
+    if (url.pathname === new URL("../nodes", "http://localhost" + prefix).pathname) {
+      calls.push({ List: "Nodes", team: req.headers["x-team-id"] })
+      if (req.headers["x-api-key"] !== "fixture" || options.admin === false) {
+        res.writeHead(403)
+        return res.end()
+      }
+      res.setHeader("Content-Type", "application/json")
+      return res.end(JSON.stringify(nodes))
+    }
     if (["session", "rpc"].includes(file) && req.headers["x-api-key"] !== "fixture") {
       res.writeHead(401)
       return res.end()
@@ -121,7 +132,6 @@ const site = async (options = {}) => {
         {
           Templates: templates,
           Snapshots: snapshots,
-          Nodes: nodes,
           Volumes: volumes,
         }[query.List] || []
       let next_token, total_running

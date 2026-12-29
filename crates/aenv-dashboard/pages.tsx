@@ -372,9 +372,9 @@ function Cluster(p: { controls: Controls }) {
                 value={
                   [
                     cluster().ready + " / " + nodes().length,
-                    m.guests().filter((g) => g.state === "running").length +
-                      " / " +
-                      m.guests().filter((g) => g.state === "paused").length,
+                    cluster().reporting && !m.nodeError()
+                      ? cluster().running + " / " + cluster().paused
+                      : "—",
                     pct(percentage(stats().fail, stats().ok + stats().fail)),
                     stats().ms == null ? "—" : stats().ms + " ms",
                   ][i]
@@ -386,7 +386,13 @@ function Cluster(p: { controls: Controls }) {
                 value={
                   [
                     "Reporting nodes",
-                    "Current sandbox page",
+                    m.nodeError()
+                      ? "Counts unavailable"
+                      : !cluster().reporting
+                        ? "No reporting nodes"
+                        : cluster().reporting === nodes().length
+                          ? "All teams · all nodes"
+                          : "All teams · " + cluster().reporting + " of " + nodes().length + " nodes",
                     stats().ok + stats().fail + " attempts",
                     stats().count + " actions · " + stats().failed + " failed",
                   ][i]
@@ -397,8 +403,11 @@ function Cluster(p: { controls: Controls }) {
         </View>
         <Charts cluster />
         <View class="gap-2 p-4" style={box()}>
-          <Label value="Needs attention · nodes and current sandbox page" bold size={16} />
+          <Label value="Needs attention" bold size={16} />
           {!due().length && !cluster().alerts.length && <Note value="No active alerts" />}
+          {!!due().length && (
+            <Label value={"Expiring soon · " + m.session().slug + " · current page"} color="dim" />
+          )}
           {due().map((g) => (
             <View class={row + "gap-3"}>
               <Icon name="clock" tone="amber" />
@@ -407,6 +416,7 @@ function Cluster(p: { controls: Controls }) {
               <Button small title="Set timeout" act={() => p.controls.show("Set timeout", g.sandboxID)} />
             </View>
           ))}
+          {!!cluster().alerts.length && <Label value="Cluster alerts" color="dim" />}
           {cluster().alerts.map((a) => (
             <View class={row + "gap-3"}>
               <Icon name="info" tone="red" />
@@ -568,6 +578,7 @@ function Details(p: { controls: Controls }) {
                 Status: r().status,
                 Version: r().version,
                 "Running sandboxes": r().sandboxCount,
+                "Paused sandboxes": r().sandboxPausedCount,
                 "CPU usage": pct(metrics().cpuPercent),
                 "CPU allocated": text(metrics().allocatedCPU) + " / " + text(metrics().cpuCount),
                 "Memory usage": usage(metrics().memoryUsedBytes, metrics().memoryTotalBytes),

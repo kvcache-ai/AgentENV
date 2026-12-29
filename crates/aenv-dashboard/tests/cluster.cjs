@@ -16,6 +16,7 @@ test("Cluster overview weights capacity, deduplicates disks and reports alerts",
         id: "node-a",
         status: "ready",
         sandboxCount: 3,
+        sandboxPausedCount: 4,
         serviceInstanceID: "a1",
         createSuccesses: 10,
         createFails: 0,
@@ -36,6 +37,7 @@ test("Cluster overview weights capacity, deduplicates disks and reports alerts",
         id: "node-b",
         status: "ready",
         sandboxCount: 2,
+        sandboxPausedCount: 1,
         serviceInstanceID: "b1",
         createSuccesses: 5,
         createFails: 5,
@@ -53,6 +55,7 @@ test("Cluster overview weights capacity, deduplicates disks and reports alerts",
         id: "node-c",
         status: "draining",
         sandboxCount: 1,
+        sandboxPausedCount: 2,
         serviceInstanceID: "c1",
         metrics: {
           cpuPercent: 80,
@@ -65,8 +68,9 @@ test("Cluster overview weights capacity, deduplicates disks and reports alerts",
       },
       {
         id: "node-d",
-        status: "notready",
-        sandboxCount: 0,
+        status: "unhealthy",
+        sandboxCount: 99,
+        sandboxPausedCount: 99,
         serviceInstanceID: "d1",
         metrics: {
           cpuPercent: 100,
@@ -81,6 +85,7 @@ test("Cluster overview weights capacity, deduplicates disks and reports alerts",
         id: "node-e",
         status: "ready",
         sandboxCount: 0,
+        sandboxPausedCount: 0,
         serviceInstanceID: "e1",
         metrics: { cpuPercent: 0, cpuCount: 2, allocatedCPU: 0 },
       },
@@ -93,6 +98,8 @@ test("Cluster overview weights capacity, deduplicates disks and reports alerts",
   // Ready count excludes non-ready nodes; weighted usage includes draining nodes
   // and skips node-d while node-e still contributes its CPU capacity.
   await text("3 / 5")
+  await text("6 / 7")
+  await text("All teams · 4 of 5 nodes")
   await text("58%")
   await text("37%")
   await text("83%")
@@ -105,7 +112,7 @@ test("Cluster overview weights capacity, deduplicates disks and reports alerts",
     "node-b · CPU · 100%",
     "node-b · Memory · 100%",
     "node-c · Node status · draining",
-    "node-d · Node status · notready",
+    "node-d · Node status · unhealthy",
     "node-e · Incomplete capacity data",
   ]) {
     await text(alert)
@@ -126,12 +133,13 @@ test("Cluster overview weights capacity, deduplicates disks and reports alerts",
   // A new service instance resets counters instead of producing a negative or
   // cross-instance delta.
   before = s.calls.length
+  s.nodes[0].sandboxCount = 100000
   s.nodes[0].serviceInstanceID = "a2"
   s.nodes[0].createSuccesses = 20
   s.nodes[0].createFails = 20
   await p.getByRole("button", { name: "Refresh", exact: true }).click()
   await waitCall((q) => q.List === "Nodes", before)
-  await p.waitForTimeout(150)
+  await text("100003 / 7")
   await text("3 attempts")
   await text("33%")
   assert.deepEqual(errors, [])
@@ -163,4 +171,24 @@ test("Partial cluster listings warn and keep the open workspace", async (t) => {
   await waitCall((q) => q.Sandbox === "sb-003", before)
   await text("Sandbox is no longer listed")
   await p.getByRole("button", { name: "Sandboxes", exact: true }).waitFor()
+})
+
+test("Cluster totals span teams and ignore the active inventory filter", async (t) => {
+  const { s, p, click, wait, errors } = await setup(t, { prefix: "/agentenv/dashboard/" })
+  await p.goto(s.base)
+  await wait("100 shown")
+  await click("Teams")
+  await click("Switch to Research")
+  await wait("Team · lab")
+  await click("Filter Paused")
+  await wait("20 shown")
+  await click("Overview")
+  await wait("180 / 32")
+  await wait("All teams · all nodes")
+  assert.equal(s.calls.find((q) => q.List === "Nodes").team, undefined)
+  s.nodes.length = 0
+  await click("Refresh")
+  await wait("No reporting nodes")
+  assert.equal(await p.getByText("180 / 32").count(), 0)
+  assert.deepEqual(errors, [])
 })
