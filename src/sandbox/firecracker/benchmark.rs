@@ -1,6 +1,7 @@
 //! Admission for a dedicated Firecracker benchmark worker.
 use std::fs;
-use std::sync::OnceLock;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use anyhow::{ensure, Context, Result};
@@ -13,6 +14,24 @@ use crate::sandbox::envd::EnvdInstance;
 
 static WORKER: OnceLock<Placement> = OnceLock::new();
 static AVAILABLE: Semaphore = Semaphore::const_new(1);
+
+pub(super) fn pretouch_binary() -> Result<PathBuf> {
+    let path = std::env::current_exe()?.with_file_name("benchmark-pretouch");
+    check_pretouch_file(&path)?;
+    Ok(path)
+}
+
+fn check_pretouch_file(path: &Path) -> Result<()> {
+    let metadata = path
+        .metadata()
+        .with_context(|| format!("inspect {}", path.display()))?;
+    ensure!(
+        metadata.is_file(),
+        "{} is not a regular file",
+        path.display()
+    );
+    Ok(())
+}
 
 fn single(cpu: usize) -> Result<CpuSet> {
     let mut mask = CpuSet::new();
@@ -207,6 +226,33 @@ impl Placement {
         Ok(())
     }
 
+    // The KVM memory helper can inherit the vCPU mask during boot. Only
+    // correct this known thread in the current VMM before the guest is ready.
+    fn place_boot_helpers(self, pid: Pid, vcpu: Pid) -> Result<()> {
+        let helper = single(self.helper)?;
+        visit_threads(pid, |tid| {
+            if tid == vcpu || sched_getaffinity(tid)? == helper {
+                return Ok(());
+            }
+            let task = format!("/proc/{pid}/task/{tid}");
+            ensure!(
+                fs::read_to_string(format!("{task}/comm"))?.trim() == "kvm-nx-lpage-re",
+                "unexpected helper affinity on thread {tid}"
+            );
+            let status = fs::read_to_string(format!("{task}/status"))?;
+            ensure!(
+                status.lines().any(|line| {
+                    line.strip_prefix("Tgid:")
+                        .and_then(|v| v.trim().parse::<i32>().ok())
+                        == Some(pid.as_raw())
+                }),
+                "KVM helper changed owner during boot"
+            );
+            sched_setaffinity(tid, &helper)?;
+            Ok(())
+        })
+    }
+
     async fn verify_memory(self, pid: Pid) -> Result<()> {
         // Reading numa_maps can walk the entire VMM page table.
         let (local, total) = tokio::task::spawn_blocking(move || {
@@ -257,7 +303,7 @@ pub(super) fn configure() -> Result<()> {
 /// Hold until the VMM exits, including detached teardown and error paths.
 pub(super) struct Slot {
     pub placement: Placement,
-    _permit: SemaphorePermit<'static>,
+    permit: Arc<SemaphorePermit<'static>>,
     prepared: OnceCell<()>,
     timed_tid: OnceLock<Pid>,
 }
@@ -266,10 +312,10 @@ impl Slot {
     pub async fn acquire() -> Result<Self> {
         let placement = *WORKER.get().context("benchmark worker not configured")?;
         let slot = Self::reserve(placement)?;
-        let sample = || ticks(&fs::read_to_string("/proc/stat")?, placement.timed);
-        let before = sample()?;
+        let sample = || slot.blocking(|p| ticks(&fs::read_to_string("/proc/stat")?, p.timed));
+        let before = sample().await?;
         tokio::time::sleep(Duration::from_secs(3)).await;
-        check_idle(before, sample()?)?;
+        check_idle(before, sample().await?)?;
         Ok(slot)
     }
 
@@ -288,75 +334,73 @@ impl Slot {
             .context("benchmark worker already occupied")?;
         Ok(Self {
             placement,
-            _permit: permit,
+            permit: Arc::new(permit),
             prepared: OnceCell::new(),
             timed_tid: OnceLock::new(),
         })
     }
 
-    // The KVM memory helper can inherit the vCPU mask during boot. Only
-    // correct this known thread in the current VMM before the guest is ready.
-    fn place_boot_helpers(&self, pid: Pid, vcpu: Pid) -> Result<()> {
-        let helper = single(self.placement.helper)?;
-        visit_threads(pid, |tid| {
-            if tid == vcpu || sched_getaffinity(tid)? == helper {
-                return Ok(());
-            }
-            let task = format!("/proc/{pid}/task/{tid}");
-            ensure!(
-                fs::read_to_string(format!("{task}/comm"))?.trim() == "kvm-nx-lpage-re",
-                "unexpected helper affinity on thread {tid}"
-            );
-            let status = fs::read_to_string(format!("{task}/status"))?;
-            ensure!(
-                status.lines().any(|line| {
-                    line.strip_prefix("Tgid:")
-                        .and_then(|v| v.trim().parse::<i32>().ok())
-                        == Some(pid.as_raw())
-                }),
-                "KVM helper changed owner during boot"
-            );
-            sched_setaffinity(tid, &helper)?;
-            Ok(())
+    // A blocking pass can outlive a cancelled await. Keep the worker reserved
+    // until the pass exits, even on detached teardown.
+    async fn blocking<T: Send + 'static>(
+        &self,
+        work: impl FnOnce(Placement) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        let placement = self.placement;
+        let permit = Arc::clone(&self.permit);
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            work(placement)
         })
+        .await
+        .context("join benchmark placement pass")?
     }
 
     async fn settle_boot(&self, pid: Pid) -> Result<()> {
         let tid = *self.timed_tid.get().context("missing timed thread")?;
         for _ in 0..10 {
             tokio::time::sleep(Duration::from_millis(5)).await;
-            self.place_boot_helpers(pid, tid)?;
+            self.blocking(move |p| p.place_boot_helpers(pid, tid))
+                .await?;
         }
-        self.verify_cpu(pid)
+        self.verify_cpu(pid).await
     }
 
     pub async fn pin(&self, pid: Pid) -> Result<()> {
-        let tid = vcpu_zero(pid)?;
-        self.place_boot_helpers(pid, tid)?;
-        check_helpers(pid, None, self.placement.helper)?;
-        sched_setaffinity(tid, &single(self.placement.timed)?)?;
+        let tid = self
+            .blocking(move |p| {
+                let tid = vcpu_zero(pid)?;
+                p.place_boot_helpers(pid, tid)?;
+                check_helpers(pid, None, p.helper)?;
+                sched_setaffinity(tid, &single(p.timed)?)?;
+                Ok(tid)
+            })
+            .await?;
         self.timed_tid
             .set(tid)
             .map_err(|_| anyhow::anyhow!("benchmark vCPU was already pinned"))?;
         self.settle_boot(pid).await
     }
 
-    fn verify_cpu(&self, pid: Pid) -> Result<()> {
-        let tid = vcpu_zero(pid)?;
-        ensure!(
-            Some(&tid) == self.timed_tid.get()
-                && sched_getaffinity(tid)? == single(self.placement.timed)?,
-            "benchmark vCPU changed or lost affinity"
-        );
-        check_helpers(pid, Some(tid), self.placement.helper)?;
-        if pid != Pid::this() {
-            check_helpers(Pid::this(), None, self.placement.helper)?;
-        }
-        Ok(())
+    async fn verify_cpu(&self, pid: Pid) -> Result<()> {
+        let expected = *self.timed_tid.get().context("missing timed thread")?;
+        self.blocking(move |p| {
+            let tid = vcpu_zero(pid)?;
+            ensure!(
+                tid == expected && sched_getaffinity(tid)? == single(p.timed)?,
+                "benchmark vCPU changed or lost affinity"
+            );
+            check_helpers(pid, Some(tid), p.helper)?;
+            if pid != Pid::this() {
+                check_helpers(Pid::this(), None, p.helper)?;
+            }
+            Ok(())
+        })
+        .await
     }
 
     pub async fn verify(&self, pid: Pid) -> Result<()> {
-        self.verify_cpu(pid)?;
+        self.verify_cpu(pid).await?;
         self.placement.verify_memory(pid).await
     }
 
@@ -364,11 +408,7 @@ impl Slot {
         self.prepared
             .get_or_try_init(|| async {
                 self.settle_boot(pid).await?;
-                let binary = std::env::current_exe()?.with_file_name("benchmark-pretouch");
-                ensure!(
-                    binary.is_file(),
-                    "missing benchmark-pretouch next to server"
-                );
+                let binary = self.blocking(|_| pretouch_binary()).await?;
                 let (ns, rss_kib, faults) =
                     tokio::time::timeout(Duration::from_secs(30), envd.benchmark_pretouch(binary))
                         .await
@@ -384,6 +424,22 @@ impl Slot {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn benchmark_helper_reports_path_and_preserves_io_errors() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("benchmark-pretouch");
+        let error = check_pretouch_file(&path).unwrap_err();
+        assert!(error.to_string().contains(&path.display().to_string()));
+        assert_eq!(
+            error.downcast::<std::io::Error>()?.kind(),
+            std::io::ErrorKind::NotFound
+        );
+        let error = check_pretouch_file(dir.path()).unwrap_err();
+        assert!(error.to_string().contains("not a regular file"));
+        fs::write(&path, [])?;
+        check_pretouch_file(&path)
+    }
 
     #[test]
     fn benchmark_requires_an_explicit_cpu_pair() -> Result<()> {
@@ -491,6 +547,9 @@ mod tests {
         let worker = *WORKER.get().unwrap();
         let pid = Pid::this();
         let slot = Slot::reserve(worker)?;
+        let caller = std::thread::current().id();
+        let runner = slot.blocking(|_| Ok(std::thread::current().id())).await?;
+        assert_ne!(caller, runner);
         assert!(slot.pin(pid).await.is_err());
         let (ready, start) = std::sync::mpsc::channel();
         let (stop, done) = std::sync::mpsc::channel::<()>();
@@ -517,7 +576,7 @@ mod tests {
         let tid = vcpu_zero(pid)?;
         assert_eq!(sched_getaffinity(tid)?, single(first)?);
         sched_setaffinity(helper, &single(first)?)?;
-        assert!(slot.verify_cpu(pid).is_err());
+        assert!(slot.verify_cpu(pid).await.is_err());
         assert_eq!(sched_getaffinity(helper)?, single(first)?);
         sched_setaffinity(helper, &single(other)?)?;
         sched_setaffinity(tid, &single(other)?)?;
@@ -526,7 +585,7 @@ mod tests {
         kvm.join().unwrap();
         drop(stop);
         thread.join().unwrap();
-        assert!(slot.verify_cpu(pid).is_err());
+        assert!(slot.verify_cpu(pid).await.is_err());
         Ok(())
     }
 }
