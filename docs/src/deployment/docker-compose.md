@@ -31,8 +31,12 @@ make deploy-up
 ```
 
 `make deploy-up` builds the runtime, gateway, and scheduler images with Docker Compose
-before starting the stack. The Rust and Go toolchains are installed in the image
-build stages, so they are not required on the host.
+before starting the stack. Docker builds and embeds the dashboard in the runtime
+image. The build stages install the Rust, Go and frontend tools.
+
+Open `http://127.0.0.1:8000/dashboard/` and sign in with an AENV API key.
+For an existing deployment, run `make deploy-up` to rebuild the images.
+The [verification steps](#verify) show how to retrieve the generated key.
 
 When building directly with Compose instead of Make, set
 `AENV_GIT_COMMIT="$(git rev-parse --short HEAD)"` in the build environment
@@ -88,6 +92,9 @@ usually through wildcard DNS for `*.sandbox.example.com`.
 ```bash
 # Health check via gateway
 curl http://127.0.0.1:8000/health
+
+# The dashboard sign-in page is public and returns HTTP 200.
+curl -fsS -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8000/dashboard/
 
 # Authenticated cluster node snapshots via gateway
 export AENV_API_KEY="$(docker compose -f deploy/docker-compose.yml exec -T agentenv-a \

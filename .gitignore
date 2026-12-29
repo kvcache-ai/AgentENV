@@ -55,6 +55,8 @@ Temporary Items
 *.icloud
 
 ### Generated Code ###
+/crates/dashboard-server/src/assets/web.bin
+/crates/dashboard-server/src/assets/web.json
 # OpenAPI generated code
 # firecracker-client/**
 # !firecracker-client/firecracker.yaml

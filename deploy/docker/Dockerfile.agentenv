@@ -4,6 +4,19 @@ ARG AENV_VIRTUALIZATION_MODE=kvm
 # Cargo profile for the Rust binaries. Release publishing uses `dist`
 # (fat LTO, stripped); `release` keeps local and CI builds fast.
 ARG CARGO_PROFILE=release
+# Compose builds the dashboard from source. Releases supply the bundle in the build context.
+ARG AENV_SERVER_SOURCE=server-source
+
+FROM --platform=$BUILDPLATFORM node:22.24.0-bookworm AS dashboard
+WORKDIR /opt
+COPY crates/aenv-dashboard/install-nsh.sh .
+RUN bash install-nsh.sh
+ENV PATH="/opt/nsh/bin:${PATH}"
+WORKDIR /build/crates/aenv-dashboard
+COPY crates/aenv-dashboard/package*.json crates/aenv-dashboard/Makefile ./
+RUN make node_modules/.installed
+COPY crates/aenv-dashboard/ ./
+RUN make bundle
 
 FROM rust:1-bookworm AS chef
 
@@ -45,15 +58,20 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
     --mount=type=cache,target=/usr/local/cargo/git,sharing=locked \
     cargo chef cook --profile "${CARGO_PROFILE}" --recipe-path recipe.json
 
-FROM build-deps AS builder
-ARG CARGO_PROFILE
-
+FROM build-deps AS server-source
 COPY . .
+
+FROM server-source AS server-with-dashboard
+COPY --from=dashboard /build/crates/dashboard-server/src/assets/ crates/dashboard-server/src/assets/
+
+FROM ${AENV_SERVER_SOURCE} AS builder
+ARG CARGO_PROFILE
+ARG AENV_SERVER_FEATURES=""
 # Only the final compilation depends on the source revision, not cargo chef cook.
 ARG AENV_GIT_COMMIT
 RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
     --mount=type=cache,target=/usr/local/cargo/git,sharing=locked \
-    cargo build --profile "${CARGO_PROFILE}" \
+    cargo build --profile "${CARGO_PROFILE}" --features "${AENV_SERVER_FEATURES}" \
         -p agentenv --bin server -p uvm-ublk-daemon --bin uvm-ublk-daemon \
     && cp "/build/target/${CARGO_PROFILE}/server" /out-server \
     && cp "/build/target/${CARGO_PROFILE}/uvm-ublk-daemon" /out-uvm-ublk-daemon

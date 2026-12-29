@@ -21,6 +21,8 @@
 
 AgentENV (AENV) is a platform for running agent environments at scale, powering agentic RL training for **Kimi K3**.
 
+Release binaries and server images include a [browser dashboard](crates/aenv-dashboard/README.md). Open `/dashboard/` on the node or gateway and enter your team API key to manage sandboxes, inspect resource use and open a shell. Administrators can also switch teams and manage team details, API keys and sandbox quotas. For a local build with the dashboard, run `make build-server-dashboard`.
+
 ---
 
 ## 🚀 Why AgentENV
