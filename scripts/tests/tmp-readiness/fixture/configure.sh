@@ -12,11 +12,11 @@ echo '[Service]' >"$drop"
 # Fixtures that query PID 1 after restore need only early boot. Keep
 # unrelated console initialization out of their captured systemd state.
 case "$1" in
-    immediate|mount-skipped|tmpfiles-skipped|tmpfiles-exec-skip|tmpfiles-oneshot|tmpfiles-released)
+    immediate|mount-skipped|tmpfiles-skipped|tmpfiles-exec-skip|tmpfiles-released)
         ln -sfn /usr/lib/systemd/system/sysinit.target default.target ;;
 esac
 case "$1" in
-gated|tmpfiles-stopping)
+gated|tmpfiles-stopping|tmpfiles-oneshot)
     ln -sfn /dev/null tmp.mount
     ln -sfn /usr/lib/systemd/system/sysinit.target default.target
     if test "$1" = tmpfiles-stopping; then
@@ -30,6 +30,15 @@ ExecStart=/usr/bin/true
 ExecStopPost=/usr/bin/touch /run/tmp-test-entered
 ExecStopPost=/bin/sh -ec 'until test -e /run/tmp-test-release; do sleep 0.1; done'
 ExecStopPost=/usr/bin/touch /run/tmp-test-done
+UNIT
+    elif test "$1" = tmpfiles-oneshot; then
+        # The done stamp precedes the last post-start command. Keep that
+        # command blocked until readiness observes the outstanding start job.
+        cat >>"$drop" <<'UNIT'
+RemainAfterExit=no
+ExecStartPost=/usr/bin/touch /run/tmp-test-done
+ExecStartPost=/usr/bin/touch /run/tmp-test-entered
+ExecStartPost=/bin/sh -ec 'until test -e /run/tmp-test-release; do sleep 0.1; done'
 UNIT
     else
         cat >>"$drop" <<'UNIT'
@@ -62,29 +71,34 @@ esac
 exec /usr/bin/systemctl.real "$@"
 SCRIPT
     chmod 755 /usr/bin/systemctl
-    if test "$1" = tmpfiles-stopping; then exit 0; fi
+    if test "$1" != gated; then exit 0; fi
     ;;
-tmpfiles-cycle)
+tmpfiles-cycle|tmpfiles-cycle-long)
     # Only the optional tmpfiles job may be removed to break this cycle.
     ln -sfn /dev/null tmp.mount
     cat >tmp-test-boot.target <<'UNIT'
 [Unit]
 DefaultDependencies=no
-Requires=tmp-test-required.service
 Wants=systemd-tmpfiles-setup.service
-After=tmp-test-required.service
 UNIT
     ln -sfn tmp-test-boot.target default.target
-    cat >tmp-test-required.service <<'UNIT'
+    peers=tmp-test-required.service
+    if test "$1" = tmpfiles-cycle-long; then peers="$peers tmp-test-second.service"; fi
+    previous=systemd-tmpfiles-setup.service
+    for peer in $peers; do
+        printf 'Requires=%s\nAfter=%s\n' "$peer" "$peer" >>tmp-test-boot.target
+        cat >"$peer" <<UNIT
 [Unit]
 DefaultDependencies=no
-After=systemd-tmpfiles-setup.service
+After=$previous
 [Service]
 Type=oneshot
 RemainAfterExit=yes
 ExecStart=/usr/bin/true
 UNIT
-    printf '[Unit]\nAfter=tmp-test-required.service\n[Service]\n' >"$drop"
+        previous=$peer
+    done
+    printf '[Unit]\nAfter=%s\n[Service]\n' "$previous" >"$drop"
     ;;
 query-error)
     mv /usr/bin/systemctl /usr/bin/systemctl.real
@@ -113,7 +127,7 @@ tmpfiles-exec-skip|tmpfiles-exec-fail)
         echo 'ExecCondition=/bin/sh -c "exit 255"' >>"$drop"
     fi
     ;;
-tmpfiles-skipped|tmpfiles-oneshot|tmpfiles-released)
+tmpfiles-skipped|tmpfiles-released)
     ln -sfn /dev/null tmp.mount
     if test "$1" = tmpfiles-skipped; then
         printf '[Unit]\nConditionPathExists=/run/nonexistent-tmp-test\n' >"$drop"
@@ -287,12 +301,21 @@ case " $* " in
         job=$(printf '%s\n' "$state" | awk -v id="Id=$unit" '/^Id=/ {match_id=($0==id)} match_id && /^Job=/ {print}')
         case "$job" in
             Job=[1-9]*) touch /run/tmp-test-queued ;;
-            Job=) test -e /run/tmp-test-queued && touch /run/tmp-test-cancelled ;;
+            Job=)
+                test -e /run/tmp-test-queued || { echo 'missing queued job observation' >&2; exit 1; }
+                # The delay job must expire while the blocker still runs.
+                # Guest uptime excludes image preparation on the host.
+                awk '$1 >= 8 {ok=1} END {exit !ok}' /proc/uptime
+                test "$(systemctl.real show -p Job tmp-test-delay.service)" = Job=
+                test "$(systemctl.real show --value -p ActiveState tmp-test-blocker.service)" = activating
+                touch /run/tmp-test-cancelled ;;
+            *) echo 'missing setup job state' >&2; exit 1 ;;
         esac
         printf '%s\n' "$state"
         exit 0 ;;
     *" -p ConditionResult "*)
-        test -e /run/tmp-test-cancelled || { echo 'missing queued-to-cancelled transition' >&2; exit 1; } ;;
+        test -e /run/tmp-test-cancelled || { echo 'missing queued-to-cancelled transition' >&2; exit 1; }
+        echo 'observed queued job cancellation after 8s' >&2 ;;
 esac
 exec /usr/bin/systemctl.real "$@"
 SCRIPT
@@ -421,7 +444,3 @@ UNIT
 *) exit 2;;
 esac
 echo 'ExecStartPost=/usr/bin/touch /run/tmp-test-done' >>"$drop"
-if test "$1" = tmpfiles-oneshot; then
-    # The stamp alone cannot prove that the start job has finished.
-    echo 'ExecStartPost=/usr/bin/sleep 3' >>"$drop"
-fi

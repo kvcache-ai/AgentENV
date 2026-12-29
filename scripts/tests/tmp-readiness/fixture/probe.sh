@@ -9,7 +9,7 @@ tmp_mounted() {
 setup_done() {
     if test "$kind" = mount-only; then
         tmp_mounted
-    elif test "$kind" = tmpfiles-cycle; then
+    elif test "$kind" = tmpfiles-cycle || test "$kind" = tmpfiles-cycle-long; then
         test ! -e /run/tmp-test-done
     elif test "$kind" = tmpfiles-exec-skip; then
         test "$(systemctl show -p Result --value systemd-tmpfiles-setup.service)" = exec-condition &&
@@ -23,7 +23,7 @@ setup_done() {
     fi
 }
 
-if test "$kind" = gated || test "$kind" = tmpfiles-stopping; then
+if test "$kind" = gated || test "$kind" = tmpfiles-stopping || test "$kind" = tmpfiles-oneshot; then
     test -e /run/tmp-test-polled
     test -e /run/tmp-test-release
     test -e /run/tmp-test-done
@@ -33,17 +33,21 @@ if test "$kind" = tmpfiles-stopping; then
     echo "$state" | grep -qx 'ActiveState=inactive'
     echo "$state" | grep -qx 'Result=success'
 fi
-if test "$kind" = tmpfiles-cycle; then
-    # A working boot must have started the mandatory peer, with tmpfiles
-    # still wanted but never dispatched. Check both ordering edges.
+if test "$kind" = tmpfiles-cycle || test "$kind" = tmpfiles-cycle-long; then
+    # Check the complete ordering cycle and that only tmpfiles was dropped.
     setup=systemd-tmpfiles-setup.service
-    peer=tmp-test-required.service
+    peers=tmp-test-required.service
+    if test "$kind" = tmpfiles-cycle-long; then peers="$peers tmp-test-second.service"; fi
     timeout 10 sh -ec 'until systemctl is-active --quiet tmp-test-boot.target; do sleep 0.1; done'
-    systemctl is-active --quiet "$peer"
-    systemctl show -p Requires --value tmp-test-boot.target | grep -Fwq "$peer"
     systemctl show -p Wants --value tmp-test-boot.target | grep -Fwq "$setup"
-    systemctl show -p After --value "$peer" | grep -Fwq "$setup"
-    systemctl show -p After --value "$setup" | grep -Fwq "$peer"
+    previous=$setup
+    for peer in $peers; do
+        systemctl is-active --quiet "$peer"
+        systemctl show -p Requires --value tmp-test-boot.target | grep -Fwq "$peer"
+        systemctl show -p After --value "$peer" | grep -Fwq "$previous"
+        previous=$peer
+    done
+    systemctl show -p After --value "$setup" | grep -Fwq "$previous"
     state=$(systemctl show -p LoadState -p ActiveState -p Job -p ConditionTimestampMonotonic "$setup")
     echo "$state" | grep -qx 'LoadState=loaded'
     echo "$state" | grep -qx 'ActiveState=inactive'
@@ -57,7 +61,7 @@ if test "$kind" = tmpfiles-released; then
     test "$(systemctl.real show -p Result --value systemd-tmpfiles-setup.service)" = success
 fi
 if test "$kind" = tmpfiles-oneshot; then
-    state=$(timeout 10 systemctl show -p ActiveState -p Job systemd-tmpfiles-setup.service)
+    state=$(timeout 10 systemctl.real show -p ActiveState -p Job systemd-tmpfiles-setup.service)
     echo "$state" | grep -qx 'ActiveState=inactive'
     echo "$state" | grep -qx 'Job='
 fi

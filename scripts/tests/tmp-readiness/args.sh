@@ -8,7 +8,7 @@ sed -e 's|/proc/1/cmdline|./argv|g' -e 's|/proc/cmdline|./kernel|g' \
     -e 's|/etc/agentenv/wait-for-systemd|./marker|g' \
     -e 's|"[$]bb" readlink|mock_busybox readlink|g' \
     -e 's|"[$]bb" sleep|mock_busybox sleep|g' \
-    -e 's|"[$]bb" cat|mock_busybox cat|g' "$probe" >"$work/probe.sh"
+    -e 's|"[$]bb" awk|mock_busybox awk|g' "$probe" >"$work/probe.sh"
 cd "$work"
 
 mock_busybox() {
@@ -23,7 +23,12 @@ mock_busybox() {
 # target must leave that unit alone.
 systemctl() {
     case "$3" in
-        Id) printf 'Id=tmp.mount\nLoadState=error\nActiveState=inactive\nJob=\nId=systemd-tmpfiles-setup.service\nActiveState=active\nJob=\n' ;;
+        Id) printf 'Id=tmp.mount\nLoadState=%s\nActiveState=inactive\nJob=\nId=systemd-tmpfiles-setup.service\nActiveState=active\nJob=\n' "${mount_state:-error}" ;;
+        ConditionResult) return 42 ;;
+        LoadState)
+            echo "Id=$7"
+            echo "$7" >selected
+            if [[ $7 == missing.target ]]; then echo LoadState=not-found; else echo LoadState=loaded; fi ;;
         -p)
             case "$4" in
                 Id) echo "$6" >selected; echo "$6" ;;
@@ -34,8 +39,10 @@ systemctl() {
     esac
 }
 
-# shellcheck disable=SC1091
-run_probe() ( source ./probe.sh )
+# A sourced probe under || inherits Bash's disabled errexit.
+export -f mock_busybox systemctl
+export exe
+run_probe() { bash ./probe.sh; }
 
 exe=/agentenv/bin/busybox
 printf '%s\0' "$exe" sh /agentenv/pivot-init >argv
@@ -68,3 +75,17 @@ for level in 2 3 4 5; do check_target "runlevel$level.target" "$level"; done
 check_target default.target 'emergency systemd.unit=default.target'
 check_target custom.target single --unit=custom.target
 check_target custom.target emergency --unit custom.target -- --unit=ignored.target
+check_target rescue.target 'systemd.unit="rescue.target"'
+check_target default.target "systemd.unit='default.target' param='quiet single emergency'"
+check_target default.target '"systemd.unit=default.target"'
+check_target custom.target 'systemd.unit="rescue.target"' --unit=custom.target
+check_target rescue.target 'systemd.unit=missing.target'
+check_target rescue.target quiet --unit=missing.target
+
+# A failed outcome query must abort the child before it examines dependencies.
+export mount_state=loaded
+printf '%s\0' "$exe" >argv
+echo quiet >kernel
+result=0
+run_probe || result=$?
+test "$result" = 42

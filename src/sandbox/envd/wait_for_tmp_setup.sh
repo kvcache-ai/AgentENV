@@ -41,7 +41,22 @@ checked_jobs=
 requested_at_boot() {
     case " $boot_jobs " in *" $1 "*) return 0 ;; esac
     target=default.target
-    for arg in $("$bb" cat /proc/cmdline); do
+    # systemd unquotes kernel words but keeps literal backslashes. Preserve
+    # spaces inside a value so e.g. param="quiet single" is not a runlevel.
+    # shellcheck disable=SC2016
+    words=$("$bb" awk '{
+        for (i = 1; i <= length($0); i++) {
+            c = substr($0, i, 1)
+            if (quote != "") {
+                if (c == quote) quote = ""
+                else word = word c
+            } else if (c == "\"" || c == "\047") quote = c
+            else if (c ~ /[[:space:]]/) { if (word != "") print word; word = "" }
+            else word = word c
+        }
+        if (word != "") print word
+    }' /proc/cmdline) || exit 1
+    while IFS= read -r arg; do
         case "$arg" in
             --) break ;;
             systemd.unit=?*) target=${arg#systemd.unit=} ;;
@@ -49,7 +64,9 @@ requested_at_boot() {
             rescue|single|s|S|1) target=rescue.target ;;
             2|3|4|5) target=runlevel$arg.target ;;
         esac
-    done
+    done <<EOF_KERNEL
+$words
+EOF_KERNEL
     # systemd parses its own argv after the kernel command line. Read it
     # after the wrapper handoff and preserve argument boundaries (BusyBox ash).
     unit_arg=no
@@ -69,7 +86,22 @@ requested_at_boot() {
     # list-dependencies includes Requisite=, which only checks state.
     # Walk reverse start dependencies one level per query, deduplicating
     # cycles. Resolve aliases such as default.target to the canonical ID.
-    target=$(systemctl show --value -p Id -- "$target") || exit 1
+    info=$(systemctl show -p LoadState -p Id -- "$target") || exit 1
+    load=
+    while IFS= read -r field; do
+        case "$field" in
+            Id=*) target=${field#Id=} ;;
+            LoadState=*) load=${field#LoadState=} ;;
+        esac
+    done <<EOF_TARGET
+$info
+EOF_TARGET
+    # Outside the initrd, systemd falls back to rescue.target if the
+    # requested boot unit cannot be loaded (including default.target).
+    case "$load" in
+        not-found|masked|error|bad-setting)
+            target=$(systemctl show --value -p Id -- rescue.target) || exit 1 ;;
+    esac
     reaches_target WantedBy,RequiredBy,BoundBy,UpheldBy "$1"
 }
 
@@ -168,6 +200,39 @@ EOF_CONFLICT
         checked_conflicts="$checked_conflicts $conflict"
     done
     return 1
+}
+
+# A cycle through otherwise mandatory jobs leaves systemd only the
+# optional setup job to discard. Ordering alone does not pull in a job.
+dropped_by_ordering_cycle() {
+    [ -n "$orders_before" ] && [ -n "$orders_after" ] || return 1
+    mandatory=" $target "
+    set -- "$target"
+    while [ "$#" -gt 0 ]; do
+        children=$(systemctl show --value -p Requires,BindsTo -- "$@") || exit 1
+        set --
+        for child in $children; do
+            case "$mandatory" in *" $child "*) continue ;; esac
+            mandatory="$mandatory$child "
+            set -- "$@" "$child"
+        done
+    done
+
+    # Follow Before= one level per query until an edge leads back to setup.
+    successors=$orders_before
+    visited=" "
+    while :; do
+        set --
+        for peer in $successors; do
+            case "$mandatory" in *" $peer "*) ;; *) continue ;; esac
+            case " $orders_after " in *" $peer "*) return 0 ;; esac
+            case "$visited" in *" $peer "*) continue ;; esac
+            visited="$visited$peer "
+            set -- "$@" "$peer"
+        done
+        [ "$#" -gt 0 ] || return 1
+        successors=$(systemctl show --value -p Before -- "$@") || exit 1
+    done
 }
 
 check_dependencies() {
@@ -313,16 +378,7 @@ EOF_OUTCOME
                         fi ;;
                 esac
                 check_dependencies "$unit"
-                # systemd breaks a direct ordering cycle by dropping the
-                # optional job. Never suppress an actual prerequisite failure.
-                if "$optional"; then
-                    for peer in $orders_before; do
-                        case " $orders_after " in
-                            *" $peer "*)
-                                if reaches_target RequiredBy,BoundBy "$peer"; then continue 2; fi ;;
-                        esac
-                    done
-                fi
+                if "$optional" && dropped_by_ordering_cycle; then continue; fi
                 echo "$unit failed to become active" >&2
                 exit 1
             done
