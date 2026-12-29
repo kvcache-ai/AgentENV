@@ -94,6 +94,42 @@ func TestDashboardProxyUsesStableNodeWithoutAPIKey(t *testing.T) {
 	}
 }
 
+func TestDashboardLogNode(t *testing.T) {
+	node := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		if string(body) != `"ServiceLogs"` || r.Header.Get("X-API-Key") != "fixture" {
+			t.Error("log RPC or authentication not forwarded")
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer node.Close()
+	server := newTestServer(t, stubSchedulerClient{
+		listNodesFunc: func(context.Context, *schedulerv1.ListNodesRequest, ...grpc.CallOption) (*schedulerv1.ListNodesResponse, error) {
+			return &schedulerv1.ListNodesResponse{Nodes: []*schedulerv1.Node{
+				{NodeId: "a", Endpoint: "http://unused.invalid"},
+				{NodeId: "b", Endpoint: node.URL},
+			}}, nil
+		},
+	}, time.Second, 1024)
+	for _, tc := range []struct {
+		path, body string
+		status     int
+	}{
+		{"rpc?log_node=b", `"ServiceLogs"`, http.StatusOK},
+		{"rpc?log_node=absent", `"ServiceLogs"`, http.StatusServiceUnavailable},
+		{"rpc?log_node=b", `{"Pause":"sandbox"}`, http.StatusBadRequest},
+		{"session?log_node=b", `"ServiceLogs"`, http.StatusBadRequest},
+	} {
+		req := httptest.NewRequest(http.MethodPost, "/dashboard/"+tc.path, strings.NewReader(tc.body))
+		req.Header.Set("X-API-Key", "fixture")
+		rec := httptest.NewRecorder()
+		server.Handler().ServeHTTP(rec, req)
+		if rec.Code != tc.status || (tc.status == http.StatusOK && rec.Header().Get(headerNodeID) != "b") {
+			t.Errorf("%s: status %d, node %q", tc.path, rec.Code, rec.Header().Get(headerNodeID))
+		}
+	}
+}
+
 func TestDashboardProxyNoActiveNodes(t *testing.T) {
 	server := newTestServer(t, stubSchedulerClient{
 		listNodesFunc: func(_ context.Context, _ *schedulerv1.ListNodesRequest, _ ...grpc.CallOption) (*schedulerv1.ListNodesResponse, error) {

@@ -16,6 +16,7 @@ export const readings = (m?: Row): Reading => [
 ]
 export const series = new Map<string, History>()
 export const clusterHistory: History = new Map()
+export const nodeHistory = new Map<string, History>()
 export const revision = signal(0)
 export const events = signal<{ at: number; id: string; description: string }[]>([])
 const states = new Map<string, string>()
@@ -156,10 +157,22 @@ export function observeNodes(nodes: Row[]) {
   let ok = 0,
     fail = 0
   const next = new Map<string, Row>()
-  for (const n of nodes) {
-    if (n.createSuccesses == null || n.createFails == null) continue
+  const samples = nodes.map((n) => {
     const old = previous.get(n.id)
+    const readings = summarize([n])
+    const history = nodeHistory.get(n.id) ?? new Map<number, Reading>()
+    if (old && old.serviceInstanceID !== n.serviceInstanceID) history.clear()
+    trim(history, at)
+    history.set(at, [
+      ...readings.values,
+      readings.reporting ? n.sandboxCount : undefined,
+      readings.reporting ? n.sandboxPausedCount : undefined,
+    ])
+    nodeHistory.set(n.id, history)
+    next.set(n.id, n)
     if (
+      n.createSuccesses != null &&
+      n.createFails != null &&
       old &&
       old.serviceInstanceID === n.serviceInstanceID &&
       at >= previousTime &&
@@ -170,8 +183,9 @@ export function observeNodes(nodes: Row[]) {
       ok += n.createSuccesses - old.createSuccesses
       fail += n.createFails - old.createFails
     }
-    next.set(n.id, n)
-  }
+    return { ...n, readings }
+  })
+  for (const id of nodeHistory.keys()) if (!next.has(id)) nodeHistory.delete(id)
   previous = next
   previousTime = at
   while (counts.length && counts[0].at < at - windowSeconds) counts.shift()
@@ -181,11 +195,13 @@ export function observeNodes(nodes: Row[]) {
   cluster.set(data)
   time.set(at)
   revision.set(revision() + 1)
+  return samples
 }
 
 export function reset() {
   series.clear()
   clusterHistory.clear()
+  nodeHistory.clear()
   states.clear()
   previous.clear()
   previousTime = 0

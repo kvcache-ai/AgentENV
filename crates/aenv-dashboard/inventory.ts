@@ -156,9 +156,13 @@ export async function login(key = stored(storageKey) || "", remember = true) {
     busy.set(false)
   }
 }
-export async function rpc<T = Guest>(request: object | string, cancel?: AbortSignal): Promise<Reply<T>> {
+export async function rpc<T = Guest>(
+  request: object | string,
+  cancel?: AbortSignal,
+  targetNode = "",
+): Promise<Reply<T>> {
   const current = session()
-  const res = await host.fetch("./rpc", {
+  const res = await host.fetch(targetNode ? "./rpc?log_node=" + encodeURIComponent(targetNode) : "./rpc", {
     method: "POST",
     redirect: "error",
     headers: {
@@ -174,6 +178,10 @@ export async function rpc<T = Guest>(request: object | string, cancel?: AbortSig
   if (current !== session()) throw Error("Team changed")
   if (res.status === 401 || res.status === 403) logout()
   if (!res.ok) throw Error("Dashboard request failed (HTTP " + res.status + ")")
+  // A direct node has no gateway response header and only lists itself.
+  const source = res.headers.get("X-Agentenv-Node-Id")
+  if (targetNode && (source || nodes().length > 1) && source !== targetNode)
+    throw Error("The gateway did not confirm the requested log source")
   const data = await res.json()
   if (!data.Ok) throw Error(data.Err || "Empty response")
   return data.Ok
@@ -192,7 +200,33 @@ function readLabels() {
     throw Error("Invalid local names")
   return data as Record<string, string>
 }
-export function rename(id: string, value: string | null) {
+export const editing = signal<{ id: string; snapshot: boolean } | null>(null)
+export const editValue = signal(""),
+  editError = signal("")
+export function editGuest(id: string, snapshot: boolean) {
+  const guest = findGuest(id)
+  if (!guest) return
+  editValue.set(snapshot ? "" : display(guest))
+  editError.set("")
+  editing.set({ id, snapshot })
+}
+export function saveGuestEdit(reset = false) {
+  const edit = editing()
+  if (!edit || busy()) return
+  const { id, snapshot } = edit
+  try {
+    const g = findGuest(id)
+    if (!g) throw Error("Sandbox no longer listed")
+    if (snapshot) {
+      if (g.state !== "running") throw Error("Only running sandboxes can be snapshotted")
+      void execute([{ id, request: { Capture: [id, editValue().trim()] } }])
+    } else rename(id, reset ? null : editValue())
+    editing.set(null)
+  } catch (e) {
+    editError.set(String(e))
+  }
+}
+function rename(id: string, value: string | null) {
   const next = readLabels()
   if (value === null) delete next["sandboxID:" + id]
   else {
@@ -239,6 +273,7 @@ function cancelReads() {
   refreshing.set(false)
 }
 function resetPaging(tokens = [""], size = defaultPageSize, state = "All", asc = false) {
+  editing.set(null)
   pageTokens.set(tokens)
   nextToken.set("")
   pageSize.set(size)
@@ -444,6 +479,7 @@ export function selectNone() {
 export function prune() {
   const ids = new Set(visible().map((g) => g.sandboxID))
   selection.set(new Set([...selection()].filter((id) => ids.has(id))))
+  if (page() === "Sandboxes" && editing() && !ids.has(editing()!.id)) editing.set(null)
   if (!ids.has(cursor())) cursor.set("")
   if (!ids.has(anchor)) anchor = ""
 }
@@ -603,6 +639,8 @@ export const nodes = signal<Row[]>([]),
   detail = signal(""),
   resourceError = signal("")
 export const logQuery = signal(""),
+  logNode = signal(""),
+  logService = signal(""),
   level = signal("All"),
   paused = signal(false)
 export const selectedGuest = computed(() => findGuest(guestID()))
@@ -640,6 +678,7 @@ export function openPage(next: string, id = "") {
     return
   }
   cancelReads()
+  editing.set(null)
   workspace.set(next === "Workspace" ? findGuest(id) : undefined)
   message.set("")
   if (feedback()?.kind === "success") feedback.set(null)
@@ -647,6 +686,7 @@ export function openPage(next: string, id = "") {
   resources.set([])
   detail.set("")
   resourceError.set("")
+  logNode.set(next === "AENV logs" ? id : "")
   page.set(next)
   guestID.set(id)
   selectTab(next === "AENV logs" ? "Logs" : "Overview")
@@ -659,10 +699,15 @@ export function selectTab(name: string) {
   output.set([])
   outputError.set("")
   outputLoading.set(false)
+  logService.set("")
   logQuery.set("")
   level.set("All")
   paused.set(false)
   void loadContent()
+}
+export function chooseLogNode(id: string) {
+  logNode.set(id)
+  selectTab("Logs")
 }
 export async function loadContent() {
   const service = page() === "AENV logs"
@@ -674,13 +719,26 @@ export async function loadContent() {
     ticket = ++contentVersion
   outputLoading.set(true)
   try {
-    const reply = await rpc<Row>(service ? "ServiceLogs" : { [kind]: id })
+    if (service) {
+      await loadNodes()
+      if (ticket !== contentVersion || paused()) return
+      if (nodeError()) throw Error(nodeError())
+      if (!logNode()) logNode.set(nodes().find((n) => n.status === "ready")?.id || nodes()[0]?.id || "")
+      if (!nodes().some((n) => n.id === logNode()))
+        throw Error("Log source unavailable. Select a reporting node.")
+    }
+    const reply = service
+      ? await rpc<Row>("ServiceLogs", undefined, logNode())
+      : await rpc<Row>({ [kind]: id })
     if (ticket !== contentVersion || paused()) return
     if (kind === "History") monitor.history(id, reply.rows)
-    else output.set(reply.rows)
+    else output.set(service ? reply.rows.map((r) => ({ ...r, logNode: logNode() })) : reply.rows)
     outputError.set(reply.notice)
   } catch (e) {
-    if (ticket === contentVersion && !paused()) outputError.set(String(e))
+    if (ticket === contentVersion && !paused()) {
+      if (service) output.set([])
+      outputError.set(String(e))
+    }
   } finally {
     if (ticket === contentVersion) outputLoading.set(false)
   }
@@ -715,8 +773,7 @@ async function loadNodes() {
     const rows: Row[] = await response.json()
     if (ticket !== nodeVersion) return
     if (!Array.isArray(rows)) throw Error("Invalid node response")
-    monitor.observeNodes(rows)
-    nodes.set(rows)
+    nodes.set(monitor.observeNodes(rows))
     nodeError.set("")
   } catch (e) {
     if (ticket === nodeVersion) nodeError.set(String(e))

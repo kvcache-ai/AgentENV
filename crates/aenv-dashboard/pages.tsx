@@ -1,6 +1,21 @@
 import { Teams, resetTeams, cancelTeamEdit, teamDialog } from "./teams"
-import { View, Text, Image, List, Scroll, signal, computed } from "nsh"
-import { Field, Search, SandboxMenu, Launch, SandboxActions, Button, Icon, Label, box, c, row } from "./ui"
+import { Menu, MenuItem } from "nsh/base"
+import { View, Text, windowSize, Image, List, Scroll, signal, computed } from "nsh"
+import {
+  Bar,
+  GuestEditor,
+  Field,
+  Search,
+  SandboxMenu,
+  Launch,
+  SandboxActions,
+  Button,
+  Icon,
+  Label,
+  box,
+  c,
+  row,
+} from "./ui"
 import type { Tone } from "./ui"
 import * as m from "./inventory"
 import {
@@ -60,37 +75,38 @@ function Facts(p: { data: Row }) {
     </View>
   )
 }
-function chart(h: History | undefined, index: number, color: string) {
+function chart(h: History | undefined, index: number, color: string, ceiling = 100, second?: string) {
   monitor.revision()
   const end = time(),
     start = end - monitor.windowSeconds
-  let path = "",
-    points = "",
-    last = 0
-  for (const [at, sample] of [...(h ?? [])].sort(([a], [b]) => a - b)) {
-    if (at < start || at > end) continue
-    const v = sample[index]
-    if (v == null) {
+  const samples = [...(h ?? [])].sort(([a], [b]) => a - b)
+  const line = (column: number, stroke: string) => {
+    let path = "",
+      points = "",
       last = 0
-      continue
+    for (const [at, sample] of samples) {
+      if (at < start || at > end) continue
+      const v = sample[column]
+      if (v == null) {
+        last = 0
+        continue
+      }
+      const x = ((at - start) * 296) / monitor.windowSeconds + 2,
+        y = 77 - Math.min(1, Math.max(v, 0) / ceiling) * 74
+      path += (at - last <= 45 ? "L" : "M") + x + " " + y + " "
+      points += '<circle fill="' + stroke + '" cx="' + x + '" cy="' + y + '" r="2.5"/>'
+      last = at
     }
-    const x = ((at - start) * 296) / monitor.windowSeconds + 2,
-      y = 77 - Math.min(100, Math.max(v, 0)) * 0.74
-    path += (at - last <= 45 ? "L" : "M") + x + " " + y + " "
-    points += '<circle fill="' + color + '" cx="' + x + '" cy="' + y + '" r="2.5"/>'
-    last = at
+    return `<path d="${path}" fill="none" stroke="${stroke}" stroke-width="2" vector-effect="non-scaling-stroke"/>${points}`
   }
   return (
     "data:image/svg+xml," +
     encodeURIComponent(
       '<svg xmlns="http://www.w3.org/2000/svg" width="300" height="80" viewBox="0 0 300 80" preserveAspectRatio="none"><path d="M0 3H300 M0 40H300 M0 77H300" stroke="' +
         c("line") +
-        '"/><path d="' +
-        path +
-        '" fill="none" stroke="' +
-        color +
-        '" stroke-width="2"/>' +
-        points +
+        '"/>' +
+        line(index, color) +
+        (second ? line(index + 1, second) : "") +
         "</svg>",
     )
   )
@@ -100,15 +116,22 @@ const charts = [
   ["Memory", "memory", "lilac"],
   ["Disk", "disk", "green"],
 ] as const
-function Charts(p: { cluster?: boolean }) {
+function Charts(p: { cluster?: boolean; node?: Row }) {
+  const summary = () => p.node?.readings ?? cluster()
+  const history = () =>
+    p.node
+      ? monitor.nodeHistory.get(p.node.id)
+      : p.cluster
+        ? monitor.clusterHistory
+        : monitor.series.get(guestID())
   const metric = () => guest()?.metrics
-  const stats = () => (p.cluster ? cluster().values : monitor.readings(metric()))
+  const stats = () => (p.cluster || p.node ? summary().values : monitor.readings(metric()))
   const info = () =>
-    p.cluster
+    p.cluster || p.node
       ? [
-          cluster().capacity[0] + " cores",
-          usage(cluster().usage[1], cluster().capacity[1]),
-          usage(cluster().usage[2], cluster().capacity[2]),
+          summary().capacity[0] + " cores",
+          usage(summary().usage[1], summary().capacity[1]),
+          usage(summary().usage[2], summary().capacity[2]),
         ]
       : [
           text(guest()?.cpuCount) + " vCPUs",
@@ -124,11 +147,11 @@ function Charts(p: { cluster?: boolean }) {
             <Label value={label} bold flex />
             <Label value={pct(stats()[i])} color={tone} bold size={18} />
           </View>
-          <Label color="dim" value={info()[i]} />
+          <Label color="dim" value={stats()[i] == null ? "No data" : info()[i]} />
           <Image
-            style={{ width: "100%", height: 80 }}
+            style={{ width: "100%", height: 80, objectFit: "fill" }}
             fadeDuration={0}
-            src={chart(p.cluster ? monitor.clusterHistory : monitor.series.get(guestID()), i, c(tone))}
+            src={chart(history(), i, c(tone))}
           />
           <View class={row}>
             <Label color="dim" size={12} value="15 min ago" flex />
@@ -136,6 +159,37 @@ function Charts(p: { cluster?: boolean }) {
           </View>
         </View>
       ))}
+    </View>
+  )
+}
+function SandboxTrends(p: { node: Row }) {
+  const history = () => monitor.nodeHistory.get(p.node.id)
+  const ceiling = () => {
+    monitor.revision()
+    return Math.max(
+      1,
+      ...Array.from(history()?.values() ?? [], (point) => Math.max(point[3] ?? 0, point[4] ?? 0)),
+    )
+  }
+  return (
+    <View class="p-4 gap-2" style={box()}>
+      <View class={row + "gap-4"}>
+        <Label value="Sandboxes" bold flex />
+        <Label value={text(p.node.sandboxCount) + " running"} color="blue" bold />
+        <Label value={text(p.node.sandboxPausedCount) + " paused"} color="amber" bold />
+      </View>
+      <Image
+        style={{ width: "100%", height: 80, objectFit: "fill" }}
+        fadeDuration={0}
+        src={chart(history(), 3, c("blue"), ceiling(), c("amber"))}
+      />
+      <View class={row}>
+        <Label value="15 min ago" color="dim" size={12} flex />
+        <Label value={"Scale 0–" + ceiling()} color="dim" size={12} />
+        <View class="flex-1 items-end">
+          <Label value="Now" color="dim" size={12} />
+        </View>
+      </View>
     </View>
   )
 }
@@ -153,7 +207,11 @@ function logLine(r: Row) {
   const severity = String(r.level || "info").toUpperCase()
   const tone: Tone =
     severity === "ERROR" ? "red" : severity === "WARN" ? "amber" : severity === "INFO" ? "green" : "blue"
-  const label = service && service !== "node" && service !== target ? "[" + service + "] " : ""
+  const label = r.logNode
+    ? "[" + r.logNode + " / " + (service || "node") + "] "
+    : service && service !== "node" && service !== target
+      ? "[" + service + "] "
+      : ""
   const source = label + (target ? target + ": " : "")
   const details = Object.entries(fields)
     .map(([k, v]) => " " + k + "=" + text(v))
@@ -169,7 +227,17 @@ function logLine(r: Row) {
   ]
     .join(" ")
     .toLowerCase()
-  return { timestamp, severity, tone, source, message, details, search, at: Date.parse(r.timestamp) }
+  return {
+    service: service || "node",
+    timestamp,
+    severity,
+    tone,
+    source,
+    message,
+    details,
+    search,
+    at: Date.parse(r.timestamp),
+  }
 }
 const logLines = computed(() =>
   output()
@@ -179,8 +247,45 @@ const logLines = computed(() =>
 const logs = computed(() => {
   const query = logQuery().trim().toLowerCase()
   const filter = level().toUpperCase()
-  return logLines().filter((r) => (filter === "ALL" || filter === r.severity) && r.search.includes(query))
+  return logLines().filter(
+    (r) =>
+      (!m.logService() || m.logService() === r.service) &&
+      (filter === "ALL" || filter === r.severity) &&
+      r.search.includes(query),
+  )
 })
+function LogFilter(p: { label: string; value: string; options: string[]; select: (v: string) => void }) {
+  return (
+    <Menu
+      presentation="popover"
+      align="start"
+      popupStyle={{ ...box(), padding: 5, width: 285, maxHeight: 320 }}
+      trigger={
+        <View
+          accessibilityLabel={p.label}
+          class={row + "px-3 gap-2 h-[34px]"}
+          style={{ ...box(), cursor: "pointer", maxWidth: 300 }}
+        >
+          <Label value={p.value || p.label} />
+          <Icon name="fold" />
+        </View>
+      }
+    >
+      {p.options.map((v) => (
+        <MenuItem
+          accessibilityLabel={v || p.label}
+          onSelect={() => p.select(v)}
+          class={row + "gap-2 px-3 h-[34px] rounded-md"}
+          hoverStyle={{ backgroundColor: c("hover") }}
+          focusStyle={{ backgroundColor: c("active") }}
+        >
+          <Label value={v || p.label} flex color={p.value === v ? "accent" : "text"} />
+          {p.value === v && <Icon name="check" tone="accent" />}
+        </MenuItem>
+      ))}
+    </Menu>
+  )
+}
 function Logs() {
   return (
     <View class="flex-1 gap-3">
@@ -260,30 +365,38 @@ function Workspace(p: { controls: Controls }) {
     <View class="flex-1 gap-4">
       <View class={row + "gap-2"}>
         <Button title="Back" icon="back" plain act={() => openPage("Sandboxes")} />
-        <Label value={guest() ? m.display(guest()!) : id()} size={21} bold />
-        <Button
-          title="Rename locally"
-          icon="pencil"
-          plain
-          only
-          act={() => p.controls.show("Rename locally", id())}
-        />
-        <Label color={running() ? "green" : "amber"} value={text(guest()?.state)} />
-        <View class="flex-1" />
-        <SandboxActions
-          id={id()}
-          state={guest()?.state || ""}
-          snapshot={() => p.controls.show("Create snapshot", id())}
-        />
-        <SandboxMenu workspace id={id()} state={guest()?.state || ""} show={p.controls.show} />
-        <Button title="Files" icon="folder" disabled={!running()} act={() => openPage("Files", id())} />
-        <Button
-          primary
-          title="Shell"
-          icon="terminal"
-          disabled={!running()}
-          act={() => openPage("Shell", id())}
-        />
+        {m.editing()?.id === id() ? (
+          <View class="flex-1">
+            <GuestEditor />
+          </View>
+        ) : (
+          <>
+            <Label value={guest() ? m.display(guest()!) : id()} size={21} bold />
+            <Button
+              title="Rename locally"
+              icon="pencil"
+              plain
+              only
+              act={() => p.controls.show("Rename locally", id())}
+            />
+            <Label color={running() ? "green" : "amber"} value={text(guest()?.state)} />
+            <View class="flex-1" />
+            <SandboxActions
+              id={id()}
+              state={guest()?.state || ""}
+              snapshot={() => p.controls.show("Create snapshot", id())}
+            />
+            <SandboxMenu workspace id={id()} state={guest()?.state || ""} show={p.controls.show} />
+            <Button title="Files" icon="folder" disabled={!running()} act={() => openPage("Files", id())} />
+            <Button
+              primary
+              title="Shell"
+              icon="terminal"
+              disabled={!running()}
+              act={() => openPage("Shell", id())}
+            />
+          </>
+        )}
       </View>
       <View class={row + "gap-2"}>
         {["Overview", "Processes", "Network", "Events", "Logs"].map((name) => (
@@ -457,13 +570,13 @@ const needle = signal(""),
   second = signal(""),
   problem = signal("")
 const id = (r: Row) => r.volumeID || r.snapshotID || r.templateID || r.id
-const name = (r: Row) => r.name || m.sourceName(r) || r.version || id(r)
+const name = (r: Row) => (r.readings ? r.id : r.name || m.sourceName(r) || r.version || id(r))
 const status = (r: Row) => r.status || r.buildStatus || r.snapshotType
 function fields(r: Row) {
   const extra: Record<string, any[]> = {
     Templates: [r.cpuCount, r.memoryMB],
     Volumes: [r.mode, r.sizeMB],
-    Nodes: [r.metrics?.cpuPercent, r.sandboxCount],
+    Nodes: [...(r.readings?.values ?? []), r.sandboxCount, r.sandboxPausedCount],
   }
   return [name(r), status(r), ...(extra[page()] ?? [])]
 }
@@ -573,6 +686,12 @@ function Details(p: { controls: Controls }) {
         </View>
         {page() === "Nodes" ? (
           <>
+            <Charts node={r()} />
+            <SandboxTrends node={r()} />
+            <View class={row + "gap-2"}>
+              <Label value="Resource allocation" bold size={16} flex />
+              <Button title="View logs" icon="logs" act={() => openPage("AENV logs", detail())} />
+            </View>
             <Facts
               data={{
                 Status: r().status,
@@ -653,6 +772,15 @@ function Details(p: { controls: Controls }) {
 }
 const createTitle = () =>
   page() === "Templates" ? "Build template" : page() === "Volumes" ? "New volume" : ""
+function Utilization(p: { value?: number }) {
+  const tone = () => ((p.value ?? 0) >= 90 ? "red" : (p.value ?? 0) >= 75 ? "amber" : "green")
+  return (
+    <View class="gap-1 pr-2">
+      <Label value={pct(p.value)} color={p.value == null ? "dim" : "text"} />
+      {p.value != null && <Bar fraction={p.value / 100} tone={tone()} />}
+    </View>
+  )
+}
 function Resources(p: { controls: Controls }) {
   const labels = () =>
     page() === "Templates"
@@ -660,8 +788,11 @@ function Resources(p: { controls: Controls }) {
       : page() === "Snapshots"
         ? ["Snapshot", "Type"]
         : page() === "Nodes"
-          ? ["Node", "Status", "CPU", "Running"]
+          ? ["Node", "Status", "CPU", "Memory", "Disk", "Running", "Paused"]
           : ["Volume", "Status", "Mode", "MiB"]
+  const columnWidth = () =>
+    page() === "Nodes" ? Math.min(100, Math.max(64, Math.floor((windowSize().width - 310) / 6))) : 113
+  const actionWidth = () => (page() === "Nodes" ? 36 : 152)
   const glyph = () =>
     page() === "Nodes"
       ? "node"
@@ -687,21 +818,27 @@ function Resources(p: { controls: Controls }) {
             <View class="flex-1" />
             <Label color="dim" value={rows().length + " shown"} />
           </View>
-          <View class="flex-1 overflow-hidden" style={box()}>
+          <View
+            class="flex-1 overflow-hidden"
+            style={{
+              ...box(),
+              maxHeight: page() === "Nodes" ? 42 + 62 * Math.max(rows().length, 1) : undefined,
+            }}
+          >
             <View class={row + "px-4 h-10"} style={{ backgroundColor: c("head") }}>
               {labels().map((v, i) => (
                 <View
                   role="button"
                   accessibilityLabel={"Sort " + v}
                   class={row + "gap-1"}
-                  style={i ? { width: 113 } : { flex: 1 }}
+                  style={i ? { width: columnWidth() } : { flex: 1 }}
                   onPress={() => order.set({ column: i, desc: order().column === i && !order().desc })}
                 >
                   <Label value={v} color="dim" bold />
                   <Icon name={order().column === i ? (order().desc ? "down" : "up") : "sort"} size={13} />
                 </View>
               ))}
-              <View class="w-[152px]" />
+              <View style={{ width: actionWidth() }} />
             </View>
             <List
               class="flex-1"
@@ -734,24 +871,39 @@ function Resources(p: { controls: Controls }) {
                         accessibilityLabel={"Copy " + id(item())}
                         onPress={() => p.controls.copy(id(item()))}
                       >
-                        <Label value={id(item())} color="dim" />
+                        <Label
+                          value={
+                            page() === "Nodes"
+                              ? [item().version, item().commit].filter(Boolean).join(" · ")
+                              : id(item())
+                          }
+                          color="dim"
+                        />
                       </View>
                     </View>
                   </View>
                   {labels().map(
                     (_, i) =>
                       i > 0 && (
-                        <View class="w-[113px] pr-2">
-                          <Label
-                            color={i === 1 ? "green" : "text"}
-                            value={
-                              i === 2 && page() === "Nodes" ? pct(fields(item())[i]) : text(fields(item())[i])
-                            }
-                          />
+                        <View style={{ width: columnWidth() }} class="pr-3">
+                          {page() === "Nodes" && i >= 2 && i <= 4 ? (
+                            <Utilization value={fields(item())[i]} />
+                          ) : (
+                            <Label
+                              color={
+                                i !== 1
+                                  ? "text"
+                                  : page() === "Nodes" && item().status !== "ready"
+                                    ? "amber"
+                                    : "green"
+                              }
+                              value={text(fields(item())[i])}
+                            />
+                          )}
                         </View>
                       ),
                   )}
-                  <View class={row + "justify-end gap-2 w-[152px]"}>
+                  <View class={row + "justify-end gap-2"} style={{ width: actionWidth() }}>
                     {m.usable(item()) && <Launch id={id(item())} name={name(item())} />}
                     {item().snapshotType === "local" && (
                       <Button
@@ -834,7 +986,22 @@ export function Content(p: Controls) {
           <Cluster controls={p} />
         ) : page() === "AENV logs" ? (
           <>
-            <Label value="AENV logs" bold size={24} />
+            <View class={row + "gap-3"}>
+              <Label value="AENV logs" bold size={24} flex />
+              <Label value="Node / pod" color="dim" />
+              <LogFilter
+                label="Select node"
+                value={m.logNode()}
+                options={nodes().map((n) => n.id)}
+                select={m.chooseLogNode}
+              />
+              <LogFilter
+                label="All services"
+                value={m.logService()}
+                options={["", ...new Set(logLines().map((r) => r.service))]}
+                select={(v) => m.logService.set(v)}
+              />
+            </View>
             {!!m.outputError() && <Note value={m.outputError()} tone="amber" />}
             <Logs />
           </>

@@ -1,7 +1,21 @@
 import { Input, Menu, MenuItem, MenuSeparator } from "nsh/base"
 import { View, Text, Image, computed, signal } from "nsh"
 import { icons } from "./icons"
-import { busy, execute, feedback, guests, launch, light, openPage, openById, working } from "./inventory"
+import {
+  editError,
+  editValue,
+  editing,
+  saveGuestEdit,
+  busy,
+  execute,
+  feedback,
+  guests,
+  launch,
+  light,
+  openPage,
+  openById,
+  working,
+} from "./inventory"
 export const palette = computed(() =>
   light()
     ? {
@@ -324,6 +338,8 @@ export function Field(p: {
   title: string
   state: ReturnType<typeof signal<string>>
   secret?: boolean
+  autoFocus?: boolean
+  submit?: Click
   focus?: (ref: any) => void
 }) {
   return (
@@ -332,6 +348,8 @@ export function Field(p: {
       <Input
         ref={p.focus}
         accessibilityLabel={p.title}
+        autoFocus={p.autoFocus}
+        onSubmit={p.submit}
         masked={p.secret}
         value={p.state()}
         onChange={(e) => p.state.set(e.value)}
@@ -343,6 +361,55 @@ export function Field(p: {
           color: c("text"),
           backgroundColor: c("bg"),
         }}
+      />
+    </View>
+  )
+}
+
+export function Bar(p: { fraction: number; tone: Tone }) {
+  return (
+    <View class="h-1 rounded-full overflow-hidden" style={{ backgroundColor: c("tab") }}>
+      <View
+        class="h-1 rounded-full"
+        style={{ backgroundColor: c(p.tone), width: `${Math.min(100, Math.max(0, p.fraction * 100))}%` }}
+      />
+    </View>
+  )
+}
+
+export function GuestEditor() {
+  const snapshot = () => editing()?.snapshot
+  const label = () => (snapshot() ? "Snapshot name (optional)" : "Display name in this browser")
+  return (
+    <View class={row + "gap-3 px-3 h-[60px]"} style={{ backgroundColor: c("active") }}>
+      <Icon name={snapshot() ? "snap" : "pencil"} tone="accent" />
+      <View class="gap-1">
+        <Label bold value={editing()?.id || ""} />
+        <Label color="dim" size={12} value={snapshot() ? "New snapshot" : "Local name"} />
+      </View>
+      <View class="flex-1 gap-1">
+        <Input
+          autoFocus
+          onSubmit={() => saveGuestEdit()}
+          accessibilityLabel={label()}
+          placeholder={label()}
+          value={editValue()}
+          onChange={(e) => {
+            editValue.set(e.value)
+            editError.set("")
+          }}
+          style={{ ...box(), height: 32, paddingHorizontal: 10, color: c("text"), fontSize: 14 }}
+        />
+        {!!editError() && <Label value={editError()} color="red" size={12} />}
+      </View>
+      {!snapshot() && <Button title="Reset" plain small disabled={busy()} act={() => saveGuestEdit(true)} />}
+      <Button title="Cancel" small act={() => editing.set(null)} />
+      <Button
+        title={snapshot() ? "Create snapshot" : "Save"}
+        small
+        primary
+        disabled={busy()}
+        act={() => saveGuestEdit()}
       />
     </View>
   )

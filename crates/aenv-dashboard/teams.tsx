@@ -13,13 +13,18 @@ const secret = signal(""),
 const editor = signal<{
   title: string
   hint?: string
+  inline?: "details" | "quotas"
   fields?: [string, ReturnType<typeof signal<string>>][]
   submit: string
   save: () => void
 } | null>(null)
 let version = 0
 
-export const teamDialog = () => !!editor() || !!secret()
+export const inlineTeamEdit = () => editor()?.inline
+export const teamDialog = () => (!!editor() && !inlineTeamEdit()) || !!secret()
+function saveTeamEdit() {
+  if (!busy()) editor()?.save()
+}
 export function cancelTeamEdit() {
   if (!busy() && !secret()) {
     editor.set(null)
@@ -79,6 +84,7 @@ function editDetails(t?: Row) {
   ]
   if (!t) fields.unshift(["Permanent slug", slug])
   editor.set({
+    inline: t ? "details" : undefined,
     title: t ? "Edit team details" : "Create team",
     fields,
     submit: t ? "Save details" : "Create",
@@ -100,6 +106,7 @@ function editLimits() {
     ["hours", "Lifetime (hours)", signal(String(values.hours))],
   ] as const
   editor.set({
+    inline: "quotas",
     title: "Edit sandbox quotas",
     hint: "Limits apply to each sandbox. Enter 0 for unlimited.",
     fields: fields.map(([, label, input]) => [label, input]),
@@ -191,7 +198,7 @@ function Switch(p: { team: Row; compact?: boolean }) {
           small={p.compact}
           plain={p.compact}
           label={"Switch to " + p.team.name}
-          disabled={busy() || p.team.isBanned}
+          disabled={busy() || !!editor() || p.team.isBanned}
           hint="Switching closes terminals and clears selections"
           act={() =>
             switchTeam(p.team.id)
@@ -215,7 +222,13 @@ function Directory() {
     <View class="flex-1 gap-4">
       <View class={row + "gap-3"}>
         <Label value="Teams" size={24} bold flex />
-        <Button title="Create team" primary icon="add" disabled={busy()} act={() => editDetails()} />
+        <Button
+          title="Create team"
+          primary
+          icon="add"
+          disabled={busy() || !!editor()}
+          act={() => editDetails()}
+        />
       </View>
       <View class={row + "gap-3"}>
         <Search state={search} placeholder="Search name, email or ID" />
@@ -285,7 +298,7 @@ function Directory() {
                   title="Manage"
                   label={"Manage " + item().name}
                   act={() => run((ticket) => inspect(item().id, ticket))}
-                  disabled={busy()}
+                  disabled={busy() || !!editor()}
                 />
               </View>
               {!narrow() && (
@@ -331,7 +344,7 @@ function Quotas() {
           <Label value="Sandbox quotas" size={16} bold />
           <Label value="Maximum resources per sandbox" color="dim" />
         </View>
-        <Button title="Edit quotas" icon="pencil" act={editLimits} disabled={busy()} />
+        <Button title="Edit quotas" icon="pencil" act={editLimits} disabled={busy() || !!editor()} />
       </View>
       <View class="flex-row gap-4">
         <Quota
@@ -369,7 +382,7 @@ function Keys() {
           <Label value={String(keys().length)} size={12} />
         </View>
         <View class="flex-1" />
-        <Button title="Create key" icon="add" primary disabled={busy()} act={createKey} />
+        <Button title="Create key" icon="add" primary disabled={busy() || !!editor()} act={createKey} />
       </View>
       {keys().length ? (
         <View
@@ -404,7 +417,7 @@ function Keys() {
               plain
               small
               label={"Revoke " + k.name}
-              disabled={busy()}
+              disabled={busy() || !!editor()}
               act={() =>
                 editor.set({
                   title: "Revoke " + k.name + "?",
@@ -421,36 +434,69 @@ function Keys() {
   )
 }
 
+function InlineEditor() {
+  return (
+    <View class="p-4 gap-3" style={box()}>
+      <Label value={editor()?.title || ""} size={16} bold />
+      <View class={narrow() ? "gap-2" : "flex-row gap-3"}>
+        {editor()?.fields?.map(([label, input], i) => (
+          <View style={narrow() ? {} : { flex: 1 }}>
+            <Field title={label} state={input} autoFocus={i === 0} submit={saveTeamEdit} />
+          </View>
+        ))}
+      </View>
+      {!!problem() && <Label value={problem()} color="red" />}
+      <View class={row + "gap-2"}>
+        <Label value={editor()?.hint || ""} flex color="dim" />
+        <Button title="Cancel" disabled={busy()} act={cancelTeamEdit} />
+        <Button title={editor()?.submit || ""} primary disabled={busy()} act={saveTeamEdit} />
+      </View>
+    </View>
+  )
+}
 function Profile() {
   return (
     <Scroll class="flex-1">
       <View class="gap-5 pb-5">
-        <View class={narrow() ? "gap-3" : row + "gap-4"}>
-          <View class={row + "gap-4 flex-1"}>
-            <Avatar name={team().name} large />
-            <View class="gap-1 flex-1">
-              <View class={row + "gap-3"}>
-                <Label value={team().name} size={24} bold />
-                <Role team={team()} />
+        {inlineTeamEdit() === "details" ? (
+          <InlineEditor />
+        ) : (
+          <View class={narrow() ? "gap-3" : row + "gap-4"}>
+            <View class={row + "gap-4 flex-1"}>
+              <Avatar name={team().name} large />
+              <View class="gap-1 flex-1">
+                <View class={row + "gap-3"}>
+                  <View
+                    role="button"
+                    accessibilityLabel="Rename team"
+                    onPress={() => {
+                      if (!busy() && !editor()) editDetails(team())
+                    }}
+                    style={{ cursor: "pointer", flexShrink: 1 }}
+                  >
+                    <Label value={team().name} size={24} bold />
+                  </View>
+                  <Role team={team()} />
+                </View>
+                <Label
+                  value={team().slug + " · #" + team().id + "   /   " + (team().email || "No contact email")}
+                  color="dim"
+                />
               </View>
-              <Label
-                value={team().slug + " · #" + team().id + "   /   " + (team().email || "No contact email")}
-                color="dim"
+            </View>
+            <View class={row + "gap-2"}>
+              <Button
+                title="Edit details"
+                plain
+                icon="pencil"
+                act={() => editDetails(team())}
+                disabled={busy() || !!editor()}
               />
+              <Switch team={team()} />
             </View>
           </View>
-          <View class={row + "gap-2"}>
-            <Button
-              title="Edit details"
-              plain
-              icon="pencil"
-              act={() => editDetails(team())}
-              disabled={busy()}
-            />
-            <Switch team={team()} />
-          </View>
-        </View>
-        <Quotas />
+        )}
+        {inlineTeamEdit() === "quotas" ? <InlineEditor /> : <Quotas />}
         <Keys />
         <View class={row + "gap-3 px-1"}>
           <Icon name="shield" size={21} />
@@ -468,7 +514,7 @@ function Profile() {
             />
           </View>
           {team().id !== "1" && (
-            <Button title="Manage access" disabled={busy() || team().isBanned} act={access} />
+            <Button title="Manage access" disabled={busy() || !!editor() || team().isBanned} act={access} />
           )}
         </View>
       </View>
@@ -482,7 +528,14 @@ export function Teams() {
       {selected() ? (
         <>
           <View class={row + "gap-2"}>
-            <Button title="All teams" icon="back" plain small disabled={busy()} act={resetTeams} />
+            <Button
+              title="All teams"
+              icon="back"
+              plain
+              small
+              disabled={busy() || !!editor()}
+              act={resetTeams}
+            />
             <View class="flex-1" />
             <Label value={"Active workspace · " + session().slug} color="accent" />
           </View>
@@ -491,8 +544,8 @@ export function Teams() {
       ) : (
         <Directory />
       )}
-      {!teamDialog() && !!notice() && <Label value={notice()} color="green" />}
-      {!teamDialog() && !!problem() && <Label value={problem()} color="red" />}
+      {!editor() && !secret() && !!notice() && <Label value={notice()} color="green" />}
+      {!editor() && !secret() && !!problem() && <Label value={problem()} color="red" />}
     </View>
   )
 }
@@ -533,7 +586,7 @@ export function TeamDialog() {
             ))}
             <View class={row + "gap-3 justify-end"}>
               <Button title="Cancel" disabled={busy()} act={cancelTeamEdit} />
-              <Button title={editor()?.submit || ""} primary disabled={busy()} act={() => editor()?.save()} />
+              <Button title={editor()?.submit || ""} primary disabled={busy()} act={saveTeamEdit} />
             </View>
           </>
         )}

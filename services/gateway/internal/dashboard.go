@@ -2,6 +2,7 @@ package gateway
 
 import (
 	"context"
+	"io"
 	"net/http"
 	"sort"
 	"strings"
@@ -19,6 +20,22 @@ func isDashboardRequest(r *http.Request) bool {
 }
 
 func (s *Server) handleDashboard(w http.ResponseWriter, r *http.Request, routingCtx context.Context) {
+	// Only the read-only ServiceLogs RPC may select a different node.
+	// The receiving node still checks the caller's admin permissions.
+	target := r.URL.Query().Get("log_node")
+	if target != "" {
+		const logs = `"ServiceLogs"`
+		if r.Method != http.MethodPost || r.URL.Path != "/dashboard/rpc" {
+			http.Error(w, "invalid log request", http.StatusBadRequest)
+			return
+		}
+		body, err := io.ReadAll(io.LimitReader(r.Body, int64(len(logs)+1)))
+		if err != nil || string(body) != logs {
+			http.Error(w, "invalid log request", http.StatusBadRequest)
+			return
+		}
+		r.Body = io.NopCloser(strings.NewReader(logs))
+	}
 	rpcStart := time.Now()
 	resp, err := s.scheduler.ListNodes(routingCtx, &schedulerv1.ListNodesRequest{})
 	recordGatewaySchedulerRPC("ListNodes", rpcStart, err)
@@ -32,7 +49,7 @@ func (s *Server) handleDashboard(w http.ResponseWriter, r *http.Request, routing
 	})
 	var node *schedulerv1.Node
 	for _, candidate := range nodes {
-		if candidate.GetEndpoint() != "" {
+		if candidate.GetEndpoint() != "" && (target == "" || target == candidate.GetNodeId()) {
 			node = candidate
 			break
 		}
@@ -56,6 +73,6 @@ func (s *Server) handleDashboard(w http.ResponseWriter, r *http.Request, routing
 		r.Context(),
 		upstreamURL,
 		node,
-		proxyRequestOptions{flushImmediately: longLived},
+		proxyRequestOptions{flushImmediately: longLived, confirmLogNode: target != ""},
 	)
 }

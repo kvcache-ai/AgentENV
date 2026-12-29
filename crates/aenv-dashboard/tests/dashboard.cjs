@@ -65,6 +65,7 @@ require("node:test")("Dashboard workflows and PTY input", async (t) => {
     await press("ArrowDown")
     await press("F2")
     await field(1).fill("Training")
+    assert.equal(await p.getByRole("dialog").count(), 0)
     await press("Enter")
     await wait("Training")
     assert.equal(

@@ -21,7 +21,8 @@ admin key starts in the built-in `admin` team. Administrators can use
   terminals and resets selections and charts. You keep your admin rights.
   Reloading returns you to the team that owns the sign-in key.
 - Choose **Create team** to set a permanent slug, name and optional contact.
-  On the profile, choose **Edit details** to update the name and email.
+  Click the team name or **Edit details** to edit the name and email inline.
+  **Enter** saves changes and **Escape** cancels, including for quota edits.
 - Choose **Edit quotas** to change per-sandbox vCPU, RAM and lifetime limits.
   Set a value to zero for unlimited use. Only changed fields are sent.
 - Under **API keys**, choose **Create key** and copy the new key before
@@ -40,11 +41,13 @@ See [Teams](../../docs/src/concepts/teams.md) for ownership and limit rules.
 ## Multi-node deployments
 
 The gateway forwards dashboard requests and terminal connections to the
-active node with the lowest ID in the scheduler's list. For **Overview** and
-**Nodes**, the browser calls the gateway's admin-only `GET /nodes` endpoint.
+active node with the lowest ID in the scheduler's list. For **Overview**,
+**Nodes** and **AENV logs**, the browser calls the gateway's admin-only `GET /nodes` endpoint.
 Reverse proxies must also route this endpoint under the same deployment
-prefix. The sandbox inventory, shells and node logs are scoped to the
-serving node. To inspect a specific node, open its
+prefix. The sandbox inventory and shells are scoped to the serving node.
+Admins can select a different log source without changing the workspace.
+The proxy must preserve the `log_node` query and `X-Agentenv-Node-Id`
+response header for log selection. To inspect a specific node, open its
 `/dashboard/` directly. If the gateway switches nodes, refresh the dashboard
 to see the new node's inventory.
 
@@ -118,7 +121,8 @@ shell connection. The package includes their MIT licenses.
   **Open workspace** from **…**. **Back** or Esc returns to the filtered
   inventory. Click the ID to copy it, or **Shell** for direct terminal access.
 - Use **Pause** or **Snapshot** beside **Shell** on a running sandbox or in its
-  workspace. Snapshot lets you enter an optional name. Paused sandboxes show
+  workspace. **Snapshot** opens an inline field for an optional name.
+  Press **Enter** to create or **Escape** to cancel. Paused sandboxes show
   **Resume**, which starts a five-minute timeout.
 - Select checkboxes to pause, resume, snapshot or delete in bulk. Shift-click
   another checkbox to select a range. The header checkbox selects all matching
@@ -198,8 +202,14 @@ rules. **Files** opens the guest's shell and read-only file browser.
 
 ## AENV service logs
 
-Choose **Cluster → AENV logs** to read recent service logs. The node captures
-its own tracing events in a bounded in-memory buffer (200 entries and 2 MiB),
+Choose **Cluster → AENV logs** to read one node at a time. **Node / pod**
+selects the source, and **All services** filters the returned entries by
+service. The source label shows the reporting node and the service name.
+In the bundled Kubernetes DaemonSet, the pod name is the node ID.
+The dashboard does not collect other pods' stdout automatically.
+
+The node captures its own tracing events in a bounded in-memory buffer
+(200 entries and 2 MiB),
 so the view works in systemd, Docker and Kubernetes without host journal
 access. To include other services, set `AENV_SERVICE_LOG_FILES` to
 comma-separated `name=/path/to/file` entries and mount those files into the
@@ -222,8 +232,14 @@ The overview flags nodes outside the ready state, incomplete capacity data,
 and utilization or active allocations of at least 90%. Select **Inspect**
 or a capacity row for CPU, memory, paused reservations and disk usage.
 
-The dashboard samples nodes while Overview or Nodes is open. Charts weight
-CPU by cores and memory and disk by bytes on ready and draining nodes.
+**Nodes** shows sortable CPU, memory, disk, running and paused columns.
+Select a row for 15-minute utilization and sandbox charts, per-mount usage
+and **View logs**. The browser samples every 15 seconds while Overview,
+Nodes or unpaused AENV logs is open. History starts with the first sample
+and resets when a node restarts. Missing readings leave gaps.
+
+Cluster charts weight CPU by cores and memory and disk by bytes on ready
+and draining nodes.
 Creation failure rates use counter changes between consecutive readings
 from the same node instance. An empty interval has no rate. Action latency
 measures requests made by this dashboard, including transport

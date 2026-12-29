@@ -8,6 +8,8 @@ import {
   Label,
   Icon,
   Button,
+  Bar,
+  GuestEditor,
   fill,
   SandboxMenu,
   Launch,
@@ -18,7 +20,7 @@ import {
   Hint,
 } from "./ui"
 import type { Tone } from "./ui"
-import { TeamDialog, teamDialog } from "./teams"
+import { TeamDialog, teamDialog, inlineTeamEdit, cancelTeamEdit } from "./teams"
 import { Content, resourceShortcut, inDialog, resetPage } from "./pages"
 import { page, guestID, panelHeight } from "./inventory"
 
@@ -165,16 +167,6 @@ const cards = [
   ["Avg. CPU", "cpu", "blue"],
   ["Memory used", "memory", "lilac"],
 ] as const
-function Bar(p: { fraction: number; tone: Tone }) {
-  return (
-    <View class="h-1 rounded-full overflow-hidden" style={{ backgroundColor: c("tab") }}>
-      <View
-        class="h-1 rounded-full"
-        style={{ backgroundColor: c(p.tone), width: `${Math.min(100, Math.max(0, p.fraction * 100))}%` }}
-      />
-    </View>
-  )
-}
 function Summary() {
   return (
     <View class={row + "gap-3"}>
@@ -395,7 +387,6 @@ const pending = signal<Job[]>([]),
   problem = signal(""),
   snapshots = signal<Source[]>([]),
   snapshot = signal(false)
-const active = () => model.findGuest(target())
 let search: any,
   editor: any,
   snapshotTicket = 0,
@@ -406,19 +397,16 @@ function closeModal() {
 }
 function show(title: string, id = ""): void {
   if (title === "Delete") return review([{ id, request: { Delete: ["Sandboxes", id] } }], "Delete")
+  if (title === "Rename locally" || title === "Create snapshot")
+    return model.editGuest(id, title === "Create snapshot")
+  model.editing.set(null)
   snapshotTicket++
   dialogVersion++
   host.aenvFold()
   target.set(id)
   problem.set("")
   modal.set(title)
-  draft.set(
-    title === "Rename locally" && active()
-      ? display(active()!)
-      : title === "New sandbox" && quick()
-        ? model.sourceId(quick())
-        : "",
-  )
+  draft.set(title === "New sandbox" && quick() ? model.sourceId(quick()) : "")
   seconds.set(title === "Set timeout" ? "1800" : "300")
   volume.set("")
   path.set("")
@@ -436,8 +424,7 @@ function show(title: string, id = ""): void {
         if (ticket === snapshotTicket && modal() === "New sandbox") problem.set(String(e))
       })
   }
-  if (["Rename locally", "Create snapshot", "Set timeout"].includes(title))
-    host.setTimeout(() => editor?.focus(), 40)
+  if (title === "Set timeout") host.setTimeout(() => editor?.focus(), 40)
 }
 function customize(id: string, isSnapshot: boolean, mount = "") {
   show("New sandbox")
@@ -449,28 +436,20 @@ function review(items: Job[], action: string) {
   pending.set(items)
   show("Confirm " + action.toLowerCase())
 }
-async function submit(reset = false) {
+async function submit() {
   if (busy()) return
   const id = target(),
     title = modal(),
     version = dialogVersion
   problem.set("")
   try {
-    if (title === "Rename locally") {
-      if (!active()) throw Error("Sandbox no longer listed")
-      model.rename(id, reset ? null : draft())
-    } else if (title === "New sandbox")
+    if (title === "New sandbox")
       await model.launch(draft().trim(), Number(seconds()), volume().trim(), path().trim(), attach())
-    else if (title === "Set timeout" || title === "Create snapshot") {
+    else if (title === "Set timeout") {
       const timeout = Number(seconds())
       if (!Number.isInteger(timeout) || timeout < 1 || timeout > 4294967295)
         throw Error("Enter a positive timeout")
-      void model.execute([
-        {
-          id,
-          request: title === "Set timeout" ? { Timeout: [id, timeout] } : { Capture: [id, draft().trim()] },
-        },
-      ])
+      void model.execute([{ id, request: { Timeout: [id, timeout] } }])
     } else if (title.startsWith("Confirm")) void model.execute(pending())
     if (version === dialogVersion && modal() === title) closeModal()
   } catch (e) {
@@ -555,14 +534,8 @@ function Dialog() {
             "Ctrl / Cmd + B    Toggle sidebar",
             "Esc    Close or clear selection",
           ].map((line) => <Label value={line} />)}
-        {modal() === "Rename locally" && (
-          <Field title="Display name in this browser" state={draft} focus={(ref) => (editor = ref)} />
-        )}
         {modal() === "Set timeout" && (
           <Field title="Seconds from now" state={seconds} focus={(ref) => (editor = ref)} />
-        )}
-        {modal() === "Create snapshot" && (
-          <Field title="Name (optional)" state={draft} focus={(ref) => (editor = ref)} />
         )}
         {modal() === "New sandbox" && (
           <Scroll style={{ height: Math.min(466, windowSize().height - 205) }}>
@@ -591,19 +564,10 @@ function Dialog() {
         {!!problem() && <Label value={problem()} color="red" />}
         {!["Shortcuts", "Copy ID"].includes(modal()) && (
           <View class={row + "justify-end gap-2"}>
-            {modal() === "Rename locally" && <Button title="Reset" plain act={() => submit(true)} />}
             <Button title="Cancel" act={closeModal} />
             <Button
               title={
-                busy()
-                  ? "Working…"
-                  : confirm()
-                    ? "Confirm"
-                    : modal() === "New sandbox"
-                      ? "Launch"
-                      : modal() === "Create snapshot"
-                        ? "Create snapshot"
-                        : "Save"
+                busy() ? "Working…" : confirm() ? "Confirm" : modal() === "New sandbox" ? "Launch" : "Save"
               }
               primary
               disabled={busy()}
@@ -740,7 +704,9 @@ function Inventory() {
             </View>
           }
         >
-          {(item) => <GuestRow guest={item()} />}
+          {(item) => (
+            <>{model.editing()?.id === item().sandboxID ? <GuestEditor /> : <GuestRow guest={item()} />}</>
+          )}
         </List>
       </View>
       <View class={row + "gap-2"}>
@@ -831,6 +797,8 @@ function shortcut(e: any) {
     return
   if (k === "escape") {
     if (modal()) closeModal()
+    else if (model.editing()) model.editing.set(null)
+    else if (inlineTeamEdit()) cancelTeamEdit()
     else if (model.detail()) model.detail.set("")
     else if (page() === "Workspace") openPage("Sandboxes")
     else if (page() !== "Sandboxes") resourceShortcut(k)
@@ -840,7 +808,7 @@ function shortcut(e: any) {
       search?.blur()
     }
   } else if (modal()) {
-    if (k !== "enter" || !["Rename locally", "Set timeout", "Create snapshot"].includes(modal())) return
+    if (k !== "enter" || modal() !== "Set timeout") return
     void submit()
   } else if (e.target.closest("input,textarea,[contenteditable=true]")) return
   else if (e.ctrlKey || e.metaKey) {

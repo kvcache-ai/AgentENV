@@ -192,3 +192,42 @@ test("Cluster totals span teams and ignore the active inventory filter", async (
   assert.equal(await p.getByText("180 / 32").count(), 0)
   assert.deepEqual(errors, [])
 })
+
+test("Nodes show capacity, selected history and logs for the requested node", async (t) => {
+  const { s, p, wait, click, errors } = await setup(t, { prefix: "/cluster/dashboard/" })
+  const shots = __dirname + "/../target/screens/"
+  require("node:fs").mkdirSync(shots, { recursive: true })
+  const capture = (name) => p.screenshot({ path: shots + name + ".png" })
+  await p.goto(s.base)
+  await wait("100 shown")
+  await click("Nodes")
+  for (const label of ["44%", "93%", "50%", "18", "14", "Running", "Paused"]) await wait(label)
+  await click("Sort Memory")
+  await capture("nodes")
+  await click("Inspect node-east")
+  await wait("Scale 0–145")
+  await wait("93.0 GiB / 100.0 GiB")
+  await wait("145 running")
+  // Move the sample clock forward without triggering any extra background polling.
+  await p.clock.setFixedTime(new Date(Date.now() + 20000))
+  s.nodes[0].sandboxCount = 120
+  await click("Refresh")
+  await wait("120 running")
+  await wait("Scale 0–145")
+  await capture("node-detail")
+  s.nodes[0].sandboxCount = 45
+  s.nodes[0].serviceInstanceID = "restarted"
+  await click("Refresh")
+  await wait("Scale 0–45")
+  await click("View logs")
+  await wait("[node-east / node]")
+  await click("Select node")
+  await p.getByRole("menuitem", { name: "node-west" }).click()
+  await wait("[node-west / node]")
+  await capture("node-logs")
+  assert.equal(await p.getByText("[node-east / node]").count(), 0)
+  s.nodes.pop()
+  await click("Refresh")
+  await wait("Error: Log source unavailable. Select a reporting node.")
+  assert.deepEqual(errors, [])
+})

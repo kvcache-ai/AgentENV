@@ -123,6 +123,10 @@ const site = async (options = {}) => {
       let body = ""
       for await (let part of req) body += part
       let query = JSON.parse(body)
+      if (query === "ServiceLogs") {
+        const node = url.searchParams.get("log_node")
+        if (node) res.setHeader("X-Agentenv-Node-Id", node)
+      }
       calls.push(query)
       res.setHeader("Content-Type", "application/json")
       if (failures.delete(JSON.stringify(query))) return res.end(JSON.stringify({ Err: "test failure" }))

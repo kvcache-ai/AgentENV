@@ -442,6 +442,7 @@ func schedulerResponseError(err error) *proxyResponseError {
 }
 
 type proxyRequestOptions struct {
+	confirmLogNode   bool
 	recordAssignment bool
 	hostRoute        *hostRoute
 	flushImmediately bool
@@ -479,11 +480,8 @@ func (s *Server) proxyRequest(
 		},
 		FlushInterval: flushInterval(options.flushImmediately),
 		ModifyResponse: func(resp *http.Response) error {
-			// In debug mode, expose the upstream node id on the response so
-			// operators can tell which backend node served a given request.
-			// This is purely for debugging/observability and is not consumed
-			// by the client.
-			if s.debugMode {
+			// The dashboard verifies the source before labeling admin log entries.
+			if s.debugMode || (options.confirmLogNode && resp.StatusCode == http.StatusOK) {
 				if nodeID := node.GetNodeId(); nodeID != "" {
 					resp.Header.Set(headerNodeID, nodeID)
 				}
