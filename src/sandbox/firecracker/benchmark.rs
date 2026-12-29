@@ -1,4 +1,5 @@
 //! Admission for a dedicated Firecracker benchmark worker.
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
@@ -104,6 +105,48 @@ fn check_idle(before: (u64, u64), after: (u64, u64)) -> Result<()> {
         elapsed > 0 && idle <= elapsed && idle * 100 >= elapsed * 98,
         "benchmark CPU below 98% idle or counters unavailable ({idle}/{elapsed})"
     );
+    Ok(())
+}
+
+// Linux sysfs CPU lists contain comma-separated IDs and inclusive ranges.
+fn cpu_list(list: &str) -> Result<BTreeSet<usize>> {
+    let mut cpus = BTreeSet::new();
+    for group in list.trim().split(',') {
+        let (start, end) = group.split_once('-').unwrap_or((group, group));
+        let start = start.parse::<usize>()?;
+        let end = end.parse::<usize>()?;
+        ensure!(start <= end, "invalid CPU range {group}");
+        cpus.extend(start..=end);
+    }
+    Ok(cpus)
+}
+
+type CoreSample = BTreeMap<usize, (u64, u64)>;
+
+fn core_sample(timed: usize, siblings: &str, online: &str, stat: &str) -> Result<CoreSample> {
+    let siblings = cpu_list(siblings)?;
+    let online = cpu_list(online)?;
+    ensure!(
+        siblings.contains(&timed) && online.contains(&timed),
+        "timed CPU {timed} missing or offline"
+    );
+    siblings
+        .intersection(&online)
+        .map(|&cpu| {
+            let counters = ticks(stat, cpu).with_context(|| format!("sample CPU {cpu}"))?;
+            Ok((cpu, counters))
+        })
+        .collect()
+}
+
+fn check_core_idle(before: &CoreSample, after: &CoreSample) -> Result<()> {
+    ensure!(
+        !before.is_empty() && before.keys().eq(after.keys()),
+        "benchmark core topology changed during sampling"
+    );
+    for (&cpu, &start) in before {
+        check_idle(start, after[&cpu]).with_context(|| format!("benchmark core CPU {cpu}"))?;
+    }
     Ok(())
 }
 
@@ -253,14 +296,24 @@ impl Placement {
         })
     }
 
-    async fn verify_memory(self, pid: Pid) -> Result<()> {
+    fn sample_core(self) -> Result<CoreSample> {
+        let members = core_sample(
+            self.timed,
+            &siblings(self.timed)?,
+            &fs::read_to_string("/sys/devices/system/cpu/online")?,
+            &fs::read_to_string("/proc/stat")?,
+        )?;
+        ensure!(
+            !members.contains_key(&self.helper),
+            "helper shares the timed core"
+        );
+        Ok(members)
+    }
+
+    fn verify_memory(self, pid: Pid) -> Result<()> {
         // Reading numa_maps can walk the entire VMM page table.
-        let (local, total) = tokio::task::spawn_blocking(move || {
-            let maps = fs::read_to_string(format!("/proc/{pid}/numa_maps"))?;
-            local_pages(&maps, self.node)
-        })
-        .await
-        .context("join benchmark NUMA check")??;
+        let maps = fs::read_to_string(format!("/proc/{pid}/numa_maps"))?;
+        let (local, total) = local_pages(&maps, self.node)?;
         info!(%pid, node = self.node, local, total, "benchmark memory placement verified");
         Ok(())
     }
@@ -312,10 +365,10 @@ impl Slot {
     pub async fn acquire() -> Result<Self> {
         let placement = *WORKER.get().context("benchmark worker not configured")?;
         let slot = Self::reserve(placement)?;
-        let sample = || slot.blocking(|p| ticks(&fs::read_to_string("/proc/stat")?, p.timed));
-        let before = sample().await?;
+        let before = slot.blocking(Placement::sample_core).await?;
         tokio::time::sleep(Duration::from_secs(3)).await;
-        check_idle(before, sample().await?)?;
+        let after = slot.blocking(Placement::sample_core).await?;
+        check_core_idle(&before, &after)?;
         Ok(slot)
     }
 
@@ -401,7 +454,7 @@ impl Slot {
 
     pub async fn verify(&self, pid: Pid) -> Result<()> {
         self.verify_cpu(pid).await?;
-        self.placement.verify_memory(pid).await
+        self.blocking(move |p| p.verify_memory(pid)).await
     }
 
     pub async fn prepare(&self, pid: Pid, envd: &EnvdInstance) -> Result<()> {
@@ -490,6 +543,58 @@ mod tests {
         assert!(check_idle(before, before).is_err());
         assert!(check_idle(before, (200, 199)).is_err());
         assert!(ticks("cpu12 1 2 3 4 5 6 7 8", 1).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn benchmark_requires_every_online_sibling_to_be_idle() -> Result<()> {
+        let first = "cpu2 0 0 0 0 0 0 0 0\ncpu6 0 0 0 0 0 0 0 0";
+        let last = "cpu2 0 0 0 100 0 0 0 0\ncpu6 3 0 0 97 0 0 0 0";
+        let sample = |online, stat| core_sample(2, "2,6-7", online, stat);
+        let before = sample("0-6", first)?;
+        let busy = sample("0-6", last)?;
+        let error = check_core_idle(&before, &busy).unwrap_err();
+        assert!(error.to_string().contains("CPU 6"));
+        let boundary = "cpu2 0 0 0 100 0 0 0 0\ncpu6 2 0 0 98 0 0 0 0";
+        let idle = sample("0-6", boundary)?;
+        check_core_idle(&before, &idle)?;
+        check_core_idle(&sample("0-5", first)?, &sample("0-5", last)?)?;
+        assert!(check_core_idle(&before, &sample("0-5", last)?).is_err());
+        assert!(sample("0-7", last).is_err());
+        assert!(sample("0-1,6", first).is_err());
+        assert!(cpu_list("6-2").is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn benchmark_cancelled_wait_keeps_slot_until_blocking_work_exits() -> Result<()> {
+        static TEST_SLOT: Semaphore = Semaphore::const_new(1);
+        let slot = Slot {
+            placement: Placement {
+                node: 0,
+                timed: 0,
+                helper: 1,
+            },
+            permit: Arc::new(TEST_SLOT.try_acquire()?),
+            prepared: OnceCell::new(),
+            timed_tid: OnceLock::new(),
+        };
+        let (started, ready) = tokio::sync::oneshot::channel();
+        let (release, wait) = std::sync::mpsc::channel();
+        let task = tokio::spawn(async move {
+            slot.blocking(move |_| {
+                let _ = started.send(());
+                wait.recv_timeout(Duration::from_secs(5))?;
+                Ok(())
+            })
+            .await
+        });
+        ready.await?;
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        assert!(TEST_SLOT.try_acquire().is_err());
+        release.send(())?;
+        drop(tokio::time::timeout(Duration::from_secs(5), TEST_SLOT.acquire()).await??);
         Ok(())
     }
 

@@ -878,8 +878,10 @@ The higher-numbered CPU runs the server, other vCPUs and VMM helpers. Have
 the host operator provide the CPU pair, then start a dedicated worker, for
 example with `AENV_FIRECRACKER_BENCHMARK_MODE=true taskset -c 4,12 ./server`.
 The launcher must be allowed to adjust the affinity of its own threads.
-A benchmark launch checks that the timed CPU was at least 98% idle over
-three seconds before boot. The check cannot exclude later contention.
+Before boot, the timed CPU and each of its online SMT siblings must be at
+least 98% idle over the same three seconds. Missing counters or a change in
+online core membership between samples fail admission. This check cannot
+exclude later contention.
 
 During boot the worker can move a KVM memory helper back to the helper CPU
 if it inherited vCPU 0's mask. Other unexpected masks fail the launch.
