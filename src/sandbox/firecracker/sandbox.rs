@@ -923,11 +923,9 @@ impl FirecrackerSandbox {
         // A fresh guest can serve envd requests before PID 1 finishes setting up
         // /tmp. Both external readiness and template capture pass through here.
         if matches!(&self.launch, LaunchMode::Fresh(_)) {
-            let remaining = self
-                .runtime_policy
-                .envd_timeout
-                .saturating_sub(started.elapsed());
-            envd_instance.wait_for_tmp_setup(remaining).await?;
+            envd_instance
+                .wait_for_tmp_setup(started, self.runtime_policy.envd_timeout)
+                .await?;
         }
 
         // The snapshot already carries mount state for its existing drives,

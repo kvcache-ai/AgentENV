@@ -21,6 +21,10 @@ setup_done() {
     fi
 }
 
+if test "$kind" = tmpfiles-released; then
+    test -e /run/tmp-test-released
+    test "$(systemctl show -p Result --value systemd-tmpfiles-setup.service)" = success
+fi
 if test "$kind" = tmpfiles-oneshot; then
     state=$(timeout 10 systemctl show -p ActiveState -p Job systemd-tmpfiles-setup.service)
     echo "$state" | grep -qx 'ActiveState=inactive'
@@ -53,6 +57,7 @@ if test "$kind" = mount; then tmp_mounted; fi
 case "$kind" in
     mount-disabled|mount-skipped|bad-disabled|mount-requisite-only)
         case "$kind" in
+            mount-disabled) test "$(systemctl show -p LoadState --value tmp.mount)" = loaded ;;
             mount-requisite-only)
                 systemctl show -p Requisite --value tmp-test-helper.service | grep -Fxq 'tmp.mount' ;;
             mount-skipped) test "$(systemctl show -p ConditionResult --value tmp.mount)" = no ;;

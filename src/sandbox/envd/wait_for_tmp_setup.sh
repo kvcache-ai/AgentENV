@@ -50,6 +50,7 @@ requested_at_boot() {
     # Walk reverse start dependencies one level per query, deduplicating
     # cycles. Resolve aliases such as default.target to the canonical ID.
     target=$(systemctl show --value -p Id -- "$target") || exit 1
+    if [ "$1" = "$target" ]; then return 0; fi
     seen=" $1 "
     while [ "$#" -gt 0 ]; do
         parents=$(systemctl show --value -p WantedBy -p RequiredBy -p BoundBy \
@@ -171,19 +172,28 @@ EOF_STATE
                 # timed out before systemd could evaluate the conditions.
                 outcome=$(systemctl show -p ConditionResult -p ConditionTimestampMonotonic \
                     -p RemainAfterExit -p ExecMainStartTimestampMonotonic -p Result "$unit")
-                case "$outcome" in
-                    *ConditionResult=no*ConditionTimestampMonotonic=[1-9]*|\
-                    *ConditionTimestampMonotonic=[1-9]*ConditionResult=no*) continue ;;
-                esac
-                # ExecCondition= exits 1..254 skip the service without
-                # failing it. Abnormal exits are caught by ActiveState=failed.
-                case "$outcome" in *Result=exec-condition*) continue ;; esac
+                evaluated=false
+                skipped=false
+                started=false
+                transient=false
+                result=
+                while IFS= read -r field; do
+                    case "$field" in
+                        ConditionTimestampMonotonic=[1-9]*) evaluated=true ;;
+                        ConditionResult=no) skipped=true ;;
+                        ExecMainStartTimestampMonotonic=[1-9]*) started=true ;;
+                        RemainAfterExit=no) transient=true ;;
+                        Result=*) result=${field#Result=} ;;
+                    esac
+                done <<EOF_OUTCOME
+$outcome
+EOF_OUTCOME
+                if "$evaluated" && "$skipped"; then continue; fi
+                if [ "$result" = exec-condition ]; then continue; fi
+                # An ordered Requisite may have stopped after a successful
+                # oneshot. Its current state only helps diagnose a missed start.
+                if "$started" && "$transient" && [ "$result" = success ]; then continue; fi
                 check_dependencies "$unit"
-                # A custom oneshot can return to inactive on success.
-                case "$outcome" in
-                    *RemainAfterExit=no*ExecMainStartTimestampMonotonic=[1-9]*|\
-                    *ExecMainStartTimestampMonotonic=[1-9]*RemainAfterExit=no*) continue ;;
-                esac
                 echo "$unit failed to become active" >&2
                 exit 1
             done

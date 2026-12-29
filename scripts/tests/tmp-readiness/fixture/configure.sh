@@ -37,7 +37,7 @@ tmpfiles-exec-skip|tmpfiles-exec-fail)
         echo 'ExecCondition=/bin/sh -c "exit 255"' >>"$drop"
     fi
     ;;
-tmpfiles-skipped|tmpfiles-oneshot)
+tmpfiles-skipped|tmpfiles-oneshot|tmpfiles-released)
     ln -sfn /dev/null tmp.mount
     if test "$1" = tmpfiles-skipped; then
         printf '[Unit]\nConditionPathExists=/run/nonexistent-tmp-test\n' >"$drop"
@@ -46,6 +46,38 @@ tmpfiles-skipped|tmpfiles-oneshot)
     # Avoid snapshotting unrelated console setup while testing the job boundary.
     ln -sfn /usr/lib/systemd/system/sysinit.target default.target
     echo 'RemainAfterExit=no' >>"$drop"
+    if test "$1" = tmpfiles-released; then
+        cat >tmp-test-required.service <<'UNIT'
+[Unit]
+DefaultDependencies=no
+StopWhenUnneeded=yes
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/bin/true
+ExecStop=/usr/bin/touch /run/tmp-test-released
+UNIT
+        cat >>"$drop" <<'UNIT'
+[Unit]
+Wants=tmp-test-required.service
+Requisite=tmp-test-required.service
+After=tmp-test-required.service
+[Service]
+UNIT
+        # Poll after the successful setup no longer needs its prerequisite.
+        mv /usr/bin/systemctl /usr/bin/systemctl.real
+        cat >/usr/bin/systemctl <<'SCRIPT'
+#!/bin/sh
+set -eu
+if [ "${1-}" = show ]; then
+    timeout 20 sh -ec '
+        until test -e /run/tmp-test-released &&
+              test "$(systemctl.real show -p ActiveState --value tmp-test-required.service)" = inactive; do sleep 0.1; done'
+fi
+exec /usr/bin/systemctl.real "$@"
+SCRIPT
+        chmod 755 /usr/bin/systemctl
+    fi
     ;;
 cleanup|wrapper|immediate)
     if test "$1" = immediate; then

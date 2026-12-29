@@ -180,7 +180,11 @@ impl EnvdInstance {
             .await
     }
 
-    pub(crate) async fn wait_for_tmp_setup(&self, timeout: Duration) -> Result<()> {
+    pub(crate) async fn wait_for_tmp_setup(
+        &self,
+        started: std::time::Instant,
+        timeout: Duration,
+    ) -> Result<()> {
         // Keep the probe in one guest process. The outer deadline also covers
         // connecting to envd and starting the process.
         let executor = crate::sandbox::Executor::new(self.clone()).with_root_user();
@@ -190,9 +194,17 @@ impl EnvdInstance {
             &["sh", "-c", include_str!("envd/wait_for_tmp_setup.sh")],
             &opts,
         );
-        let output = tokio::time::timeout(timeout, probe.boxed())
+        let remaining = timeout.saturating_sub(started.elapsed());
+        let output = tokio::time::timeout(remaining, probe.boxed())
             .await
-            .context("timed out waiting for guest /tmp setup (PID 1, tmp.mount, systemd-tmpfiles-setup.service)")?
+            .with_context(|| {
+                format!(
+                    "timed out waiting for guest /tmp setup (configured timeout: {}s, readiness elapsed: {}ms) \
+                     (PID 1, tmp.mount, systemd-tmpfiles-setup.service)",
+                    timeout.as_secs(),
+                    started.elapsed().as_millis()
+                )
+            })?
             .context("checking guest /tmp setup via envd")?;
         ensure!(
             output.exit_code == 0,

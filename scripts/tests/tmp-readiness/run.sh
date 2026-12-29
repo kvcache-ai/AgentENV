@@ -37,7 +37,7 @@ probe() {
 }
 
 expect_failure() {
-  local output status start=$SECONDS
+  local output status
   if output=$(timeout 120 aenv start -d --cold "$image" 2>"$stderr_file"); then
     sandbox=$output
     cat "$stderr_file" >&2
@@ -52,21 +52,22 @@ expect_failure() {
   echo "$output"
   local reason
   case "$kind" in
-    failed|tmpfiles-exec-fail) reason="systemd-tmpfiles-setup.service failed" ;;
+    failed|tmpfiles-exec-fail) reason="systemd-tmpfiles-setup.service failed during boot" ;;
     mount-failed|mount-chain|mount-binds|mount-requisite|mount-indirect|mount-late)
       reason="tmp.mount dependency tmp-test-delay.service failed" ;;
-    mount-queued) reason="tmp.mount failed" ;;
+    mount-queued) reason="tmp.mount failed to become active" ;;
     mount-device) reason="tmp.mount dependency dev-tmpmissing.device failed" ;;
     mount-masked) reason="tmp.mount dependency tmp-test-delay.service failed (LoadState=masked)" ;;
     mount-missing) reason="tmp.mount dependency tmp-test-delay.service failed (LoadState=not-found)" ;;
     tmpfiles-dependency) reason="systemd-tmpfiles-setup.service dependency tmp-test-delay.service failed" ;;
     tmpfiles-queued) reason="systemd-tmpfiles-setup.service failed to become active" ;;
     bad-mount) reason="tmp.mount failed to load" ;;
-    stalled) reason="timed out waiting for guest /tmp" ;;
+    stalled) reason="timed out waiting for guest /tmp setup (configured timeout: 60s, readiness elapsed: " ;;
     query-error) reason="systemctl show failed: Failed to connect to bus: Permission denied" ;;
   esac
-  if [[ $status -ge 124 || ( $kind == stalled && $((SECONDS - start)) -lt 50 ) ]] ||
-     ! grep -Fq "$reason" <<<"$output"; then
+  # Measure readiness alone. Image preparation and VM boot can mask a short timeout.
+  if [[ $status -ge 124 || $output != *"$reason"* ]] ||
+     [[ $kind == stalled && ( ! $output =~ "$reason"([0-9]+)"ms)" || ${BASH_REMATCH[1]} -lt 50000 ) ]]; then
     echo "FAIL: expected a bounded guest setup error for $kind" >&2
     failures=$((failures + 1))
   fi
@@ -77,12 +78,12 @@ if (( $# == 0 )); then
     mount-binds mount-masked mount-missing mount-requisite mount-device mount-disabled \
     mount-indirect mount-late mount-queued mount-skipped tmpfiles-dependency tmpfiles-queued \
     mount-requisite-only tmpfiles-exec-skip tmpfiles-exec-fail \
-    bad-mount bad-disabled tmpfiles-skipped tmpfiles-oneshot query-error stalled
+    bad-mount bad-disabled tmpfiles-skipped tmpfiles-oneshot tmpfiles-released query-error stalled
 fi
 for kind in "$@"; do
   delay=12
   case "$kind" in
-    immediate|tmpfiles-exec-skip|tmpfiles-exec-fail|tmpfiles-skipped|tmpfiles-oneshot) delay=0 ;;
+    immediate|tmpfiles-exec-skip|tmpfiles-exec-fail|tmpfiles-skipped|tmpfiles-oneshot|tmpfiles-released) delay=0 ;;
     mount-failed|mount-chain|mount-binds|mount-masked|mount-missing|\
     mount-requisite|mount-requisite-only|mount-device|mount-disabled|mount-indirect|mount-late|mount-queued|mount-skipped|\
     tmpfiles-dependency|tmpfiles-queued|bad-mount|bad-disabled) delay=1 ;;
