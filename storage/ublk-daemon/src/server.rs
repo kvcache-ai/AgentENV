@@ -184,6 +184,11 @@ impl ImageServiceCache {
 
 // ── Pool state ──────────────────────────────────────────────────────────────
 
+/// Maximum number of concurrent `BLKFLSBUF` page-cache flushes across released
+/// pool devices. Bounds blocking-pool usage and writeback bursts without
+/// stalling unrelated releases behind a handful of slow devices.
+const PAGE_CACHE_FLUSH_CONCURRENCY: usize = 16;
+
 struct PoolState {
     /// Idle warm devices ready for reuse.
     idle: WarmPool<PooledDevice>,
@@ -212,6 +217,9 @@ struct PoolState {
     image_service: ImageService,
     /// Directory holding placeholder sparse files (daemon-owned, not the cache).
     placeholder_dir: PathBuf,
+    /// Bounds concurrent `BLKFLSBUF` flushes for devices being returned to the
+    /// idle pool so release bursts cannot exhaust the shared blocking pool.
+    flush_permits: Arc<Semaphore>,
 }
 
 impl PoolState {
@@ -233,6 +241,7 @@ impl PoolState {
             placeholders: Mutex::new(HashMap::new()),
             image_service,
             placeholder_dir,
+            flush_permits: Arc::new(Semaphore::new(PAGE_CACHE_FLUSH_CONCURRENCY)),
         }
     }
 
@@ -2442,8 +2451,9 @@ async fn idle_released_device(
     dev: UVMUblkDev<OverlaybdTarget>,
     business_image: Arc<ImageFile>,
 ) {
-    // Clear page cache before returning to pool.
-    clear_page_cache(&dev.device_path());
+    // Clear page cache before swapping to the placeholder and returning to
+    // the pool.
+    clear_page_cache_async(&pool.flush_permits, dev.device_path()).await;
 
     let virtual_size = business_image.size_bytes();
     let (placeholder_config, placeholder_image) = match pool.placeholder_for(virtual_size).await {
@@ -2696,6 +2706,38 @@ fn update_device_size(
     new_sectors: u64,
 ) -> impl std::future::Future<Output = Result<()>> + Send + 'static {
     dev.ctrl.update_size(new_sectors)
+}
+
+/// Run the synchronous `BLKFLSBUF` flush off the Tokio worker threads while
+/// retaining the completion barrier before the device is swapped and reused.
+///
+/// The semaphore permit is moved into the blocking task so cancelling the
+/// caller cannot release the slot while `ioctl(BLKFLSBUF)` is still running.
+async fn clear_page_cache_async(permits: &Arc<Semaphore>, device_path: PathBuf) {
+    clear_page_cache_with(permits, device_path, clear_page_cache).await;
+}
+
+async fn clear_page_cache_with<F>(permits: &Arc<Semaphore>, device_path: PathBuf, clear: F)
+where
+    F: FnOnce(&Path) + Send + 'static,
+{
+    let permit = Arc::clone(permits)
+        .acquire_owned()
+        .await
+        .expect("page cache flush semaphore is never closed");
+    let log_path = device_path.clone();
+    if let Err(error) = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        clear(&device_path);
+    })
+    .await
+    {
+        tracing::warn!(
+            ?error,
+            path = %log_path.display(),
+            "page cache clear task failed"
+        );
+    }
 }
 
 /// Best-effort page cache clear for a block device using BLKFLSBUF ioctl.
@@ -3036,5 +3078,89 @@ mod tests {
 
         assert!(!deliver_device_handoff(&mut daemon, &test_handoff(), 7).await);
         client.await.unwrap();
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn clear_page_cache_offloads_off_workers_and_waits_for_completion() {
+        let permits = Arc::new(Semaphore::new(PAGE_CACHE_FLUSH_CONCURRENCY));
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+
+        let flush = tokio::spawn({
+            let permits = Arc::clone(&permits);
+            async move {
+                clear_page_cache_with(&permits, PathBuf::from("/dev/ublkb0"), move |_| {
+                    let _ = entered_tx.send(());
+                    release_rx.recv().unwrap();
+                })
+                .await;
+            }
+        });
+
+        // Receiving `entered_rx` on a single-threaded runtime proves the flush
+        // is blocked off the Tokio worker thread while still in flight.
+        tokio::time::timeout(Duration::from_secs(2), entered_rx)
+            .await
+            .expect("flush should run off the Tokio worker thread")
+            .unwrap();
+        assert!(!flush.is_finished());
+
+        release_tx.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(2), flush)
+            .await
+            .expect("flush should finish after release")
+            .unwrap();
+        assert_eq!(permits.available_permits(), PAGE_CACHE_FLUSH_CONCURRENCY);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn clear_page_cache_bounds_concurrency_across_cancellation() {
+        let permits = Arc::new(Semaphore::new(1));
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+
+        let first = tokio::spawn({
+            let permits = Arc::clone(&permits);
+            async move {
+                clear_page_cache_with(&permits, PathBuf::from("/dev/ublkb0"), move |_| {
+                    let _ = entered_tx.send(());
+                    release_rx.recv().unwrap();
+                })
+                .await;
+            }
+        });
+        tokio::time::timeout(Duration::from_secs(2), entered_rx)
+            .await
+            .expect("first flush should enter blocking closure")
+            .unwrap();
+
+        let (second_tx, mut second_rx) = tokio::sync::oneshot::channel();
+        let second = tokio::spawn({
+            let permits = Arc::clone(&permits);
+            async move {
+                clear_page_cache_with(&permits, PathBuf::from("/dev/ublkb1"), move |_| {
+                    let _ = second_tx.send(());
+                })
+                .await;
+            }
+        });
+
+        // Cancelling `first` must not admit `second` while the blocking task runs.
+        first.abort();
+        assert!(first.await.unwrap_err().is_cancelled());
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), &mut second_rx)
+                .await
+                .is_err(),
+            "cancelling caller must not release permit before blocking task exits"
+        );
+
+        release_tx.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(2), second_rx)
+            .await
+            .expect("second flush should enter after blocking task exits")
+            .unwrap();
+        second.await.unwrap();
+        assert_eq!(permits.available_permits(), 1);
     }
 }
