@@ -5,6 +5,7 @@ pub mod sandboxes;
 pub mod snapshots;
 pub mod teams;
 pub mod templates;
+mod vnc;
 pub mod volumes;
 
 use crate::auth::Credentials;

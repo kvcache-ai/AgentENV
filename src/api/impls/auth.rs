@@ -48,7 +48,7 @@ pub(crate) enum AuthError {
 }
 
 impl AuthError {
-    fn status(self) -> StatusCode {
+    pub(crate) fn status(self) -> StatusCode {
         match self {
             Self::Unauthorized => StatusCode::UNAUTHORIZED,
             Self::Banned => StatusCode::FORBIDDEN,

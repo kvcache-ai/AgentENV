@@ -9,6 +9,7 @@ members = [
     ".",
     "adev",
     "crates/aenv",
+    "crates/dashboard-server",
     "crates/benchmarks",
     "crates/e2e-tests",
     "crates/domain",
@@ -37,6 +38,7 @@ version = "0.3.0-beta"
 path = "src/lib.rs"
 
 [features]
+dashboard = ["aenv-dashboard-server/embed"]
 qpl = ["overlaybd/qpl"]
 
 [dev-dependencies]
@@ -46,6 +48,7 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 
 [dependencies]
+aenv-dashboard-server = { path = "crates/dashboard-server", optional = true }
 agentenv-domain = { path = "crates/domain" }
 agentenv-metadata = { path = "crates/metadata" }
 firecracker_client = { version = "1.15.1", path = "thirdparty/firecracker-client", default-features = false }

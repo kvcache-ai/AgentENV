@@ -1,0 +1,29 @@
+[package]
+name = "aenv-dashboard-server"
+version.workspace = true
+edition = "2021"
+publish = false
+
+[features]
+embed = []
+
+[dependencies]
+anyhow = "1"
+axum = { version = "0.8", features = ["ws"] }
+bytes = "1"
+chrono = "0.4"
+envd = { path = "../../thirdparty/envd" }
+futures = "0.3"
+indicatif = "0.17"
+prost = "0.14"
+reqwest = { version = "0.13", default-features = false, features = ["multipart","rustls","stream"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "process", "rt", "sync", "time"] }
+tokio-util = { version = "0.7", features = ["io"] }
+tracing = "0.1"
+tracing-subscriber = "0.3"
+ureq = { version = "2", features = ["json"] }
+
+[dev-dependencies]
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std"] }

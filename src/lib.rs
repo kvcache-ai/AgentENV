@@ -1,6 +1,8 @@
 pub mod api;
 pub mod api_key;
 pub mod cfg;
+#[cfg(feature = "dashboard")]
+pub mod dashboard;
 mod deps;
 mod digest;
 pub mod identity;
