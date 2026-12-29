@@ -211,8 +211,9 @@ EOF_OUTCOME
                 # An ordered Requisite may have stopped after a successful
                 # oneshot. Its current state only helps diagnose a missed start.
                 if "$started" && "$transient" && [ "$result" = success ]; then continue; fi
-                check_dependencies "$unit"
+                # Dropping an optional job can also discard its device job.
                 if ! "$evaluated" && ! "$started" && dropped_by_conflict "$unit"; then continue; fi
+                check_dependencies "$unit"
                 echo "$unit failed to become active" >&2
                 exit 1
             done

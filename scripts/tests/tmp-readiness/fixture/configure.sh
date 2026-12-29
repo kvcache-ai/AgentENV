@@ -158,6 +158,8 @@ Wants=sysinit.target
 Requires=tmp-test-conflict.service
 UNIT
             if test "$1" = mount-conflict; then
+                # A discarded mount need not bring up its backing device.
+                dependency=dev-tmpmissing.device
                 echo 'Wants=tmp.mount' >>tmp-test-boot.target
             else
                 mkdir -p sysinit.target.wants

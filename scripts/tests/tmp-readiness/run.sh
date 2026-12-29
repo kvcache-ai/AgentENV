@@ -24,7 +24,8 @@ trap 'rm -f "$stderr_file"; cleanup' EXIT
 
 probe() {
   echo "Testing $*"
-  if ! sandbox=$(aenv start -d "$@") || [[ -z "$sandbox" ]]; then
+  # A readiness regression can block before any guest probe gets to run.
+  if ! sandbox=$(timeout -k 5 120 aenv start -d "$@") || [[ -z "$sandbox" ]]; then
     sandbox=
     echo "FAIL: could not start $*" >&2
     failures=$((failures + 1))
@@ -32,8 +33,8 @@ probe() {
   fi
   # The second command reads the marker in a separate guest process.
   # shellcheck disable=SC2016
-  if ! timeout 90 aenv exec "$sandbox" -- sh /opt/tmp-readiness/probe.sh "$sandbox" ||
-     ! timeout 15 aenv exec "$sandbox" -- sh -ec 'test "$(cat "/tmp/test-$1")" = "$1"' sh "$sandbox"; then
+  if ! timeout -k 5 90 aenv exec "$sandbox" -- sh /opt/tmp-readiness/probe.sh "$sandbox" ||
+     ! timeout -k 5 15 aenv exec "$sandbox" -- sh -ec 'test "$(cat "/tmp/test-$1")" = "$1"' sh "$sandbox"; then
     echo "FAIL: $*" >&2
     failures=$((failures + 1))
   fi
@@ -43,7 +44,7 @@ probe() {
 
 expect_failure() {
   local output status
-  if output=$(timeout 120 aenv start -d --cold "$image" 2>"$stderr_file"); then
+  if output=$(timeout -k 5 120 aenv start -d --cold "$image" 2>"$stderr_file"); then
     sandbox=$output
     cat "$stderr_file" >&2
     echo "FAIL: $kind sandbox became ready" >&2
@@ -115,7 +116,7 @@ for kind in "$@"; do
   probe --cold "$image"
   if (( failures > before )); then continue; fi
   # No application readiness command. Each restore must already be safe.
-  if ! aenv pull "$image" --name "$name" --start-cmd ''; then
+  if ! timeout -k 5 120 aenv pull "$image" --name "$name" --start-cmd ''; then
     echo "FAIL: could not prepare template $name for $kind" >&2
     failures=$((failures + 1))
     continue

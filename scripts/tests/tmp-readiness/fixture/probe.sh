@@ -68,7 +68,12 @@ case "$kind" in
                 systemctl show -p Conflicts --value tmp-test-conflict.service | grep -Fwq 'tmp.mount'
                 systemctl show -p Requires --value tmp-test-boot.target | grep -Fwq 'tmp-test-conflict.service'
                 owner=tmp-test-boot.target
-                if test "$kind" = mount-conflict-indirect; then owner=sysinit.target; fi
+                if test "$kind" = mount-conflict-indirect; then
+                    owner=sysinit.target
+                else
+                    systemctl show -p Requires --value tmp.mount | grep -Fwq 'dev-tmpmissing.device'
+                    test "$(systemctl show -p ActiveState --value dev-tmpmissing.device)" = inactive
+                fi
                 systemctl show -p Wants --value "$owner" | grep -Fwq 'tmp.mount'
                 test "$(systemctl show -p LoadState --value tmp.mount)" = loaded
                 test "$(systemctl show -p ConditionTimestampMonotonic --value tmp.mount)" = 0 ;;
