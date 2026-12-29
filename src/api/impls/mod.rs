@@ -21,6 +21,7 @@ use async_trait::async_trait;
 
 use super::proxy::{build_proxy_client, ProxyClient};
 use super::team_keys::TeamKeyResolver;
+use super::team_limits::{RateLimitDecision, TeamQuotaCoordinator};
 use crate::api_key::ApiKey;
 use crate::image::ImageResolver;
 use crate::observability::ObservabilityService;
@@ -34,7 +35,8 @@ use agentenv_http_server::apis;
 use agentenv_http_server::models;
 use uuid::Uuid;
 
-use error::ApiError;
+pub(super) use error::ApiError;
+pub(in crate::api) use sandbox::check_resources;
 pub(super) use sandbox::sandbox_not_found;
 pub(crate) use sandbox::vnc_router;
 
@@ -102,6 +104,7 @@ pub struct ApiImpl {
     sandbox_proxy_domains: Vec<String>,
     api_key: ApiKey,
     team_keys: Arc<TeamKeyResolver>,
+    pub(super) team_limits: Arc<TeamQuotaCoordinator>,
     builds: Arc<buildkit::BuildState>,
 }
 
@@ -118,6 +121,10 @@ impl ApiImpl {
         api_key: ApiKey,
     ) -> Self {
         let team_keys = Arc::new(TeamKeyResolver::new(snapshot_manager.meta().clone()));
+        let team_limits = Arc::new(TeamQuotaCoordinator::new(
+            snapshot_manager.meta().clone(),
+            snapshot_manager.node_id().to_owned(),
+        ));
         Self {
             orchestrator,
             snapshot_manager,
@@ -129,8 +136,22 @@ impl ApiImpl {
             sandbox_proxy_domains,
             api_key,
             team_keys,
+            team_limits,
             builds: Arc::new(buildkit::BuildState::default()),
         }
+    }
+
+    pub(in crate::api) async fn check_control_plane_rate_limit(
+        &self,
+        claims: &Claims,
+        method: &http::Method,
+        path: &str,
+        headers: &axum::http::HeaderMap,
+    ) -> Result<Option<RateLimitDecision>, ApiError> {
+        self.team_limits
+            .check_rate_limit(claims.team.id, method, path, headers, self.api_key.expose())
+            .await
+            .map_err(ApiError::from)
     }
 
     pub(crate) fn orchestrator(&self) -> Arc<Orchestrator> {

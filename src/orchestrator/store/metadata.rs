@@ -51,6 +51,11 @@ pub struct SandboxMetadata {
     pub snapshot_alias: Option<String>,
     pub state: SandboxState,
     pub created_at: SystemTime,
+    /// Start of the current continuous active execution session (set on launch
+    /// and reset whenever a paused sandbox resumes). Used to enforce the team's
+    /// `maxLengthHours` continuous runtime ceiling.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution_started_at: Option<SystemTime>,
     pub timeout: Option<Duration>,
     pub timeout_action: SandboxTimeoutAction,
     pub expires_at: Option<SystemTime>,
@@ -101,6 +106,7 @@ impl Default for SandboxMetadata {
             snapshot_alias: None,
             state: SandboxState::Creating,
             created_at: SystemTime::now(),
+            execution_started_at: None,
             timeout: None,
             timeout_action: SandboxTimeoutAction::Pause,
             expires_at: None,
@@ -129,8 +135,16 @@ impl Default for SandboxMetadata {
 }
 
 impl SandboxMetadata {
+    pub fn effective_execution_started_at(&self) -> SystemTime {
+        self.execution_started_at.unwrap_or(self.created_at)
+    }
+
     pub fn set_timeout(&mut self, timeout: Option<Duration>) {
         self._set_timeout(timeout, SystemTime::now());
+    }
+
+    pub(crate) fn set_timeout_at(&mut self, timeout: Option<Duration>, from: SystemTime) {
+        self._set_timeout(timeout, from);
     }
 
     fn _set_timeout(&mut self, timeout: Option<Duration>, from: SystemTime) {

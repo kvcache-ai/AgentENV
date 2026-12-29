@@ -43,6 +43,7 @@ pub struct NodeSnapshot {
     pub machine_info: MachineInfo,
     pub sandbox_count: u32,
     pub sandbox_ids: Vec<SandboxId>,
+    pub active_team_sandboxes: Vec<(SandboxId, crate::types::TeamId)>,
     pub metrics: NodeMetricsSnapshot,
     pub create_successes: u64,
     pub create_fails: u64,

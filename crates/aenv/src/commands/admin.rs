@@ -1,5 +1,5 @@
 use crate::client::{
-    teams::{AdminTeamListItem, ApiKey, TeamLimitsPatch},
+    teams::{AdminTeamListItem, ApiKey, PatchLimit, TeamLimitsPatch},
     Client,
 };
 use crate::output::{self, Format};
@@ -63,17 +63,73 @@ enum TeamSub {
     Promote { team: String },
     /// Make an admin team an ordinary team again.
     Demote { team: String },
-    /// Show a team's per-sandbox limits, or set the limits that are given and keep the others.
+    /// Show a team's limits, or set/clear the limits that are given and keep the others.
     Limits {
         team: String,
-        #[arg(long = "max-vcpu")]
+        #[arg(long = "max-vcpu", conflicts_with = "clear_max_vcpu")]
         max_vcpu: Option<u64>,
-        #[arg(long = "max-ram-mb")]
+        #[arg(long = "clear-max-vcpu")]
+        clear_max_vcpu: bool,
+        #[arg(long = "max-ram-mb", conflicts_with = "clear_max_ram_mb")]
         max_ram_mb: Option<u64>,
-        #[arg(long = "max-length-hours")]
+        #[arg(long = "clear-max-ram-mb")]
+        clear_max_ram_mb: bool,
+        #[arg(long = "max-length-hours", conflicts_with = "clear_max_length_hours")]
         max_length_hours: Option<u64>,
-        /// Remove every limit
-        #[arg(long, conflicts_with_all = ["max_vcpu", "max_ram_mb", "max_length_hours"])]
+        #[arg(long = "clear-max-length-hours")]
+        clear_max_length_hours: bool,
+        /// Maximum active sandboxes (0 pauses all launches; use --clear-concurrent-sandboxes for unlimited)
+        #[arg(
+            long = "concurrent-sandboxes",
+            conflicts_with = "clear_concurrent_sandboxes"
+        )]
+        concurrent_sandboxes: Option<u64>,
+        #[arg(long = "clear-concurrent-sandboxes")]
+        clear_concurrent_sandboxes: bool,
+        #[arg(
+            long = "concurrent-template-builds",
+            conflicts_with = "clear_concurrent_template_builds"
+        )]
+        concurrent_template_builds: Option<u64>,
+        #[arg(long = "clear-concurrent-template-builds")]
+        clear_concurrent_template_builds: bool,
+        #[arg(long = "disk-mb", conflicts_with = "clear_disk_mb")]
+        disk_mb: Option<u64>,
+        #[arg(long = "clear-disk-mb")]
+        clear_disk_mb: bool,
+        #[arg(long = "api-team-rps-list", conflicts_with = "clear_api_team_rps_list")]
+        api_team_rps_list: Option<u64>,
+        #[arg(long = "clear-api-team-rps-list")]
+        clear_api_team_rps_list: bool,
+        #[arg(
+            long = "api-team-rps-delete",
+            conflicts_with = "clear_api_team_rps_delete"
+        )]
+        api_team_rps_delete: Option<u64>,
+        #[arg(long = "clear-api-team-rps-delete")]
+        clear_api_team_rps_delete: bool,
+        /// Remove every limit (reset all 8 limits to null / unlimited)
+        #[arg(
+            long,
+            conflicts_with_all = [
+                "max_vcpu",
+                "clear_max_vcpu",
+                "max_ram_mb",
+                "clear_max_ram_mb",
+                "max_length_hours",
+                "clear_max_length_hours",
+                "concurrent_sandboxes",
+                "clear_concurrent_sandboxes",
+                "concurrent_template_builds",
+                "clear_concurrent_template_builds",
+                "disk_mb",
+                "clear_disk_mb",
+                "api_team_rps_list",
+                "clear_api_team_rps_list",
+                "api_team_rps_delete",
+                "clear_api_team_rps_delete",
+            ]
+        )]
         clear: bool,
     },
 }
@@ -152,21 +208,49 @@ fn run_team(args: TeamArgs) -> Result<()> {
         TeamSub::Limits {
             team,
             max_vcpu,
+            clear_max_vcpu,
             max_ram_mb,
+            clear_max_ram_mb,
             max_length_hours,
+            clear_max_length_hours,
+            concurrent_sandboxes,
+            clear_concurrent_sandboxes,
+            concurrent_template_builds,
+            clear_concurrent_template_builds,
+            disk_mb,
+            clear_disk_mb,
+            api_team_rps_list,
+            clear_api_team_rps_list,
+            api_team_rps_delete,
+            clear_api_team_rps_delete,
             clear,
         } => {
+            let resolve_patch = |set: Option<u64>, clear_field: bool| match (set, clear_field) {
+                (_, true) => PatchLimit::Clear,
+                (Some(value), false) => PatchLimit::Set(value),
+                (None, false) => PatchLimit::Unchanged,
+            };
             let patch = if clear {
-                TeamLimitsPatch {
-                    max_vcpu: Some(0),
-                    max_ram_mb: Some(0),
-                    max_length_hours: Some(0),
-                }
+                TeamLimitsPatch::clear_all()
             } else {
                 TeamLimitsPatch {
-                    max_vcpu,
-                    max_ram_mb,
-                    max_length_hours,
+                    max_vcpu: resolve_patch(max_vcpu, clear_max_vcpu),
+                    max_ram_mb: resolve_patch(max_ram_mb, clear_max_ram_mb),
+                    max_length_hours: resolve_patch(max_length_hours, clear_max_length_hours),
+                    concurrent_sandboxes: resolve_patch(
+                        concurrent_sandboxes,
+                        clear_concurrent_sandboxes,
+                    ),
+                    concurrent_template_builds: resolve_patch(
+                        concurrent_template_builds,
+                        clear_concurrent_template_builds,
+                    ),
+                    disk_mb: resolve_patch(disk_mb, clear_disk_mb),
+                    api_team_rps_list: resolve_patch(api_team_rps_list, clear_api_team_rps_list),
+                    api_team_rps_delete: resolve_patch(
+                        api_team_rps_delete,
+                        clear_api_team_rps_delete,
+                    ),
                 }
             };
             if patch == TeamLimitsPatch::default() {
@@ -279,6 +363,23 @@ mod tests {
                 "2",
                 "--max-length-hours",
                 "1",
+                "--concurrent-sandboxes",
+                "0",
+                "--concurrent-template-builds",
+                "3",
+                "--disk-mb",
+                "65536",
+                "--api-team-rps-list",
+                "20",
+                "--api-team-rps-delete",
+                "5",
+            ],
+            &[
+                "team",
+                "limits",
+                "2",
+                "--clear-concurrent-sandboxes",
+                "--clear-max-vcpu",
             ],
             &["team", "limits", "2", "--clear"],
             &["api-key", "create", "2", "ci"],

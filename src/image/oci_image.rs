@@ -239,7 +239,7 @@ const MAX_INDEX_RESOLUTION_DEPTH: usize = 4;
 /// Virtual block-device size baked into every converted overlaybd layer. The
 /// VM sees this as the rootfs device capacity; actual storage is only what the
 /// layers contain. 64 GiB comfortably covers common base images.
-pub(super) const LAYER_VIRTUAL_SIZE_GIB: u64 = 64;
+pub(crate) const LAYER_VIRTUAL_SIZE_GIB: u64 = 64;
 const OCI_INDEX_MEDIA_TYPES: &[&str] = &[
     "application/vnd.oci.image.index.v1+json",
     "application/vnd.docker.distribution.manifest.list.v2+json",

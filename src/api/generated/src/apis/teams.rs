@@ -204,6 +204,26 @@ pub enum UnstableAdminTeamsTeamIdPatchResponse {
     Status500_ServerError(models::Error),
 }
 
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
+#[must_use]
+#[allow(clippy::large_enum_variant)]
+pub enum UnstableTeamsTeamIdLimitsGetResponse {
+    /// Successfully returned the team limits
+    Status200_SuccessfullyReturnedTheTeamLimits(models::TeamLimitsResponse),
+    /// Bad request
+    Status400_BadRequest(models::Error),
+    /// Authentication error
+    Status401_AuthenticationError(models::Error),
+    /// Forbidden
+    Status403_Forbidden(models::Error),
+    /// Not found
+    Status404_NotFound(models::Error),
+    /// Too many requests
+    Status429_TooManyRequests(models::Error),
+    /// Server error
+    Status500_ServerError(models::Error),
+}
+
 /// Teams
 #[async_trait]
 #[allow(clippy::ptr_arg)]
@@ -315,7 +335,7 @@ pub trait Teams<E: std::fmt::Debug + Send + Sync + 'static = ()>: super::ErrorHa
         path_params: &models::UnstableAdminTeamsTeamIdGetPathParams,
     ) -> Result<UnstableAdminTeamsTeamIdGetResponse, E>;
 
-    /// Team limits.
+    /// Team limits as admin.
     ///
     /// UnstableAdminTeamsTeamIdLimitsGet - GET /unstable/admin/teams/{teamID}/limits
     async fn unstable_admin_teams_team_id_limits_get(
@@ -355,4 +375,17 @@ pub trait Teams<E: std::fmt::Debug + Send + Sync + 'static = ()>: super::ErrorHa
         path_params: &models::UnstableAdminTeamsTeamIdPatchPathParams,
         body: &models::TeamPatch,
     ) -> Result<UnstableAdminTeamsTeamIdPatchResponse, E>;
+
+    /// Team limits.
+    ///
+    /// UnstableTeamsTeamIdLimitsGet - GET /unstable/teams/{teamID}/limits
+    async fn unstable_teams_team_id_limits_get(
+        &self,
+
+        method: &Method,
+        host: &Host,
+        cookies: &CookieJar,
+        claims: &Self::Claims,
+        path_params: &models::UnstableTeamsTeamIdLimitsGetPathParams,
+    ) -> Result<UnstableTeamsTeamIdLimitsGetResponse, E>;
 }

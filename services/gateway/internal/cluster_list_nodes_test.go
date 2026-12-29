@@ -180,7 +180,7 @@ func TestClusterListStrictKeepsErrorThatCanceledPeers(t *testing.T) {
 		finished := make(chan struct{})
 		go func() {
 			defer close(finished)
-			server.handleClusterList(response, httptest.NewRequest(http.MethodGet, "/sandboxes", nil), ctx)
+			server.handleClusterList(response, httptest.NewRequest(http.MethodGet, "/sandboxes", nil), ctx, defaultTeamID)
 		}()
 		<-detaching
 		synctest.Wait()

@@ -29,19 +29,24 @@ import (
 )
 
 type stubSchedulerClient struct {
-	scheduleFunc           func(context.Context, *schedulerv1.ScheduleRequest, ...grpc.CallOption) (*schedulerv1.ScheduleResponse, error)
-	listNodesFunc          func(context.Context, *schedulerv1.ListNodesRequest, ...grpc.CallOption) (*schedulerv1.ListNodesResponse, error)
-	lookupNodeFunc         func(context.Context, *schedulerv1.LookupNodeRequest, ...grpc.CallOption) (*schedulerv1.LookupNodeResponse, error)
-	recordAssignmentFunc   func(context.Context, *schedulerv1.RecordAssignmentRequest, ...grpc.CallOption) (*schedulerv1.RecordAssignmentResponse, error)
-	heartbeatFunc          func(context.Context, *schedulerv1.HeartbeatRequest, ...grpc.CallOption) (*schedulerv1.HeartbeatResponse, error)
-	reportSandboxEventFunc func(context.Context, *schedulerv1.ReportSandboxEventRequest, ...grpc.CallOption) (*schedulerv1.ReportSandboxEventResponse, error)
-	listObservedFunc       func(context.Context, *schedulerv1.ListObservedNodesRequest, ...grpc.CallOption) (*schedulerv1.ListObservedNodesResponse, error)
-	listP2pPeersFunc       func(context.Context, *schedulerv1.ListP2PPeersRequest, ...grpc.CallOption) (*schedulerv1.ListP2PPeersResponse, error)
-	recordP2pArtifactFunc  func(context.Context, *schedulerv1.RecordP2PArtifactRequest, ...grpc.CallOption) (*schedulerv1.RecordP2PArtifactResponse, error)
-	forgetP2pArtifactFunc  func(context.Context, *schedulerv1.ForgetP2PArtifactRequest, ...grpc.CallOption) (*schedulerv1.ForgetP2PArtifactResponse, error)
-	lookupP2pArtifactFunc  func(context.Context, *schedulerv1.LookupP2PArtifactRequest, ...grpc.CallOption) (*schedulerv1.LookupP2PArtifactResponse, error)
-	getNodeFunc            func(context.Context, *schedulerv1.GetNodeRequest, ...grpc.CallOption) (*schedulerv1.GetNodeResponse, error)
-	unregisterNodeFunc     func(context.Context, *schedulerv1.UnregisterNodeRequest, ...grpc.CallOption) (*schedulerv1.UnregisterNodeResponse, error)
+	admitFanoutFunc             func(context.Context, *schedulerv1.AdmitFanoutRequest, ...grpc.CallOption) (*schedulerv1.AdmitFanoutResponse, error)
+	scheduleFunc                func(context.Context, *schedulerv1.ScheduleRequest, ...grpc.CallOption) (*schedulerv1.ScheduleResponse, error)
+	listNodesFunc               func(context.Context, *schedulerv1.ListNodesRequest, ...grpc.CallOption) (*schedulerv1.ListNodesResponse, error)
+	lookupNodeFunc              func(context.Context, *schedulerv1.LookupNodeRequest, ...grpc.CallOption) (*schedulerv1.LookupNodeResponse, error)
+	recordAssignmentFunc        func(context.Context, *schedulerv1.RecordAssignmentRequest, ...grpc.CallOption) (*schedulerv1.RecordAssignmentResponse, error)
+	heartbeatFunc               func(context.Context, *schedulerv1.HeartbeatRequest, ...grpc.CallOption) (*schedulerv1.HeartbeatResponse, error)
+	reportSandboxEventFunc      func(context.Context, *schedulerv1.ReportSandboxEventRequest, ...grpc.CallOption) (*schedulerv1.ReportSandboxEventResponse, error)
+	listObservedFunc            func(context.Context, *schedulerv1.ListObservedNodesRequest, ...grpc.CallOption) (*schedulerv1.ListObservedNodesResponse, error)
+	listP2pPeersFunc            func(context.Context, *schedulerv1.ListP2PPeersRequest, ...grpc.CallOption) (*schedulerv1.ListP2PPeersResponse, error)
+	recordP2pArtifactFunc       func(context.Context, *schedulerv1.RecordP2PArtifactRequest, ...grpc.CallOption) (*schedulerv1.RecordP2PArtifactResponse, error)
+	forgetP2pArtifactFunc       func(context.Context, *schedulerv1.ForgetP2PArtifactRequest, ...grpc.CallOption) (*schedulerv1.ForgetP2PArtifactResponse, error)
+	lookupP2pArtifactFunc       func(context.Context, *schedulerv1.LookupP2PArtifactRequest, ...grpc.CallOption) (*schedulerv1.LookupP2PArtifactResponse, error)
+	getNodeFunc                 func(context.Context, *schedulerv1.GetNodeRequest, ...grpc.CallOption) (*schedulerv1.GetNodeResponse, error)
+	unregisterNodeFunc          func(context.Context, *schedulerv1.UnregisterNodeRequest, ...grpc.CallOption) (*schedulerv1.UnregisterNodeResponse, error)
+	acquireTeamSandboxQuotaFunc func(context.Context, *schedulerv1.AcquireTeamSandboxQuotaRequest, ...grpc.CallOption) (*schedulerv1.AcquireTeamSandboxQuotaResponse, error)
+	releaseTeamSandboxQuotaFunc func(context.Context, *schedulerv1.ReleaseTeamSandboxQuotaRequest, ...grpc.CallOption) (*schedulerv1.ReleaseTeamSandboxQuotaResponse, error)
+	getTeamSandboxCountsFunc    func(context.Context, *schedulerv1.GetTeamSandboxCountsRequest, ...grpc.CallOption) (*schedulerv1.GetTeamSandboxCountsResponse, error)
+	checkRateLimitFunc          func(context.Context, *schedulerv1.CheckRateLimitRequest, ...grpc.CallOption) (*schedulerv1.CheckRateLimitResponse, error)
 }
 
 type trackingReadCloser struct {
@@ -152,6 +157,44 @@ func (s stubSchedulerClient) UnregisterNode(ctx context.Context, req *schedulerv
 		return nil, fmt.Errorf("unexpected UnregisterNode call")
 	}
 	return s.unregisterNodeFunc(ctx, req, opts...)
+}
+
+func (s stubSchedulerClient) AcquireTeamSandboxQuota(ctx context.Context, req *schedulerv1.AcquireTeamSandboxQuotaRequest, opts ...grpc.CallOption) (*schedulerv1.AcquireTeamSandboxQuotaResponse, error) {
+	if s.acquireTeamSandboxQuotaFunc == nil {
+		return nil, fmt.Errorf("unexpected AcquireTeamSandboxQuota call")
+	}
+	return s.acquireTeamSandboxQuotaFunc(ctx, req, opts...)
+}
+
+func (s stubSchedulerClient) ReleaseTeamSandboxQuota(ctx context.Context, req *schedulerv1.ReleaseTeamSandboxQuotaRequest, opts ...grpc.CallOption) (*schedulerv1.ReleaseTeamSandboxQuotaResponse, error) {
+	if s.releaseTeamSandboxQuotaFunc == nil {
+		return nil, fmt.Errorf("unexpected ReleaseTeamSandboxQuota call")
+	}
+	return s.releaseTeamSandboxQuotaFunc(ctx, req, opts...)
+}
+
+func (s stubSchedulerClient) GetTeamSandboxCounts(ctx context.Context, req *schedulerv1.GetTeamSandboxCountsRequest, opts ...grpc.CallOption) (*schedulerv1.GetTeamSandboxCountsResponse, error) {
+	if s.getTeamSandboxCountsFunc == nil {
+		return nil, fmt.Errorf("unexpected GetTeamSandboxCounts call")
+	}
+	return s.getTeamSandboxCountsFunc(ctx, req, opts...)
+}
+
+func (s stubSchedulerClient) CheckRateLimit(ctx context.Context, req *schedulerv1.CheckRateLimitRequest, opts ...grpc.CallOption) (*schedulerv1.CheckRateLimitResponse, error) {
+	if s.checkRateLimitFunc == nil {
+		return nil, fmt.Errorf("unexpected CheckRateLimit call")
+	}
+	return s.checkRateLimitFunc(ctx, req, opts...)
+}
+
+func (s stubSchedulerClient) AdmitFanout(ctx context.Context, req *schedulerv1.AdmitFanoutRequest, opts ...grpc.CallOption) (*schedulerv1.AdmitFanoutResponse, error) {
+	if s.admitFanoutFunc != nil {
+		return s.admitFanoutFunc(ctx, req, opts...)
+	}
+	// Routing tests use the default team policy (unlimited).
+	return &schedulerv1.AdmitFanoutResponse{
+		Result: &schedulerv1.AdmitFanoutResponse_Decision{Decision: &schedulerv1.CheckRateLimitResponse{Allowed: true}},
+	}, nil
 }
 
 const testAPIKey = "test-api-key"

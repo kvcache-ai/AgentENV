@@ -443,6 +443,16 @@ where
         sandbox_id: SandboxId,
         request: CreateSandboxRequest,
     ) -> Result<SandboxMetadata> {
+        self.create_sandbox_with_id_and_disk_limit(sandbox_id, request, None)
+            .await
+    }
+
+    pub async fn create_sandbox_with_id_and_disk_limit(
+        self: &Arc<Self>,
+        sandbox_id: SandboxId,
+        request: CreateSandboxRequest,
+        max_disk_mib: Option<u64>,
+    ) -> Result<SandboxMetadata> {
         let operation = match &request.source {
             SandboxLaunchSource::Image { .. } => "create_cold",
             SandboxLaunchSource::Snapshot(_) => "create_warm",
@@ -454,7 +464,7 @@ where
             timer
                 .time(
                     "create_sandbox",
-                    this.create_sandbox_inner(sandbox_id, request, false),
+                    this.create_sandbox_inner(sandbox_id, request, false, max_disk_mib),
                 )
                 .await
         })
@@ -468,7 +478,8 @@ where
     ) -> Result<SandboxMetadata> {
         let this = Arc::clone(self);
         self.run_cancellation_safe("create_builder", build_id, async move {
-            this.create_sandbox_inner(build_id, request, true).await
+            this.create_sandbox_inner(build_id, request, true, None)
+                .await
         })
         .await
     }
@@ -483,6 +494,7 @@ where
         sandbox_id: SandboxId,
         request: CreateSandboxRequest,
         template_builder: bool,
+        max_disk_mib: Option<u64>,
     ) -> Result<SandboxMetadata> {
         if let Err(err) = self.ensure_accepting_lifecycle_operations() {
             self.counters.record_create_fail(1);
@@ -572,13 +584,16 @@ where
                     ..Default::default()
                 };
 
-                self.launch_sandbox(LaunchPlan::for_create_from_snapshot(
-                    sandbox_id,
-                    snapshot,
-                    launch_config,
-                    transitional_metadata,
-                    NewTimeout::Set(timeout.unwrap_or(self.default_sandbox_timeout)),
-                ))
+                self.launch_sandbox(
+                    LaunchPlan::for_create_from_snapshot(
+                        sandbox_id,
+                        snapshot,
+                        launch_config,
+                        transitional_metadata,
+                        NewTimeout::Set(timeout.unwrap_or(self.default_sandbox_timeout)),
+                    )
+                    .with_max_disk_mib(max_disk_mib),
+                )
                 .await
             }
             SandboxLaunchSource::Image {
@@ -636,13 +651,16 @@ where
                     ..Default::default()
                 };
 
-                self.launch_sandbox(LaunchPlan::for_create_fresh(
-                    sandbox_id,
-                    build_spec,
-                    launch_config,
-                    transitional_metadata,
-                    NewTimeout::Set(timeout.unwrap_or(self.default_sandbox_timeout)),
-                ))
+                self.launch_sandbox(
+                    LaunchPlan::for_create_fresh(
+                        sandbox_id,
+                        build_spec,
+                        launch_config,
+                        transitional_metadata,
+                        NewTimeout::Set(timeout.unwrap_or(self.default_sandbox_timeout)),
+                    )
+                    .with_max_disk_mib(max_disk_mib),
+                )
                 .await
             }
         };
@@ -653,6 +671,8 @@ where
                 self.publish_sandbox_event(
                     SandboxLifecycleEventType::Create,
                     metadata.id,
+                    metadata.team_id,
+                    metadata.template_builder,
                     metadata.resources,
                 );
                 Ok(metadata)
@@ -877,6 +897,7 @@ where
             metadata.id = sandbox_id;
             metadata.state = SandboxState::Running;
             metadata.created_at = now;
+            metadata.execution_started_at = Some(now);
             metadata.paused_state = None;
             metadata.volume_mounts = child.volume_mounts;
             metadata.update_timeout(new_timeout);
@@ -923,6 +944,8 @@ where
             self.publish_sandbox_event(
                 SandboxLifecycleEventType::Fork,
                 metadata.id,
+                metadata.team_id,
+                metadata.template_builder,
                 metadata.resources,
             );
             successes += 1;
@@ -1081,6 +1104,18 @@ where
         timeout: Option<Duration>,
         allow_shorter: bool,
     ) -> Result<Option<SandboxMetadata>> {
+        self.keep_alive_for_with_max_session(sandbox_id, timeout, allow_shorter, None)
+            .await
+    }
+
+    #[tracing::instrument(skip(self), fields(sandbox_id = %sandbox_id, allow_shorter = allow_shorter))]
+    pub async fn keep_alive_for_with_max_session(
+        &self,
+        sandbox_id: SandboxId,
+        timeout: Option<Duration>,
+        allow_shorter: bool,
+        max_session_duration: Option<Duration>,
+    ) -> Result<Option<SandboxMetadata>> {
         self.ensure_accepting_lifecycle_operations()?;
 
         if timeout.is_none() {
@@ -1118,10 +1153,26 @@ where
         }
 
         let mut timeout_updated = false;
+        let mut max_length_exceeded = false;
         let update_result = self
             .store
             .update_if_state(&sandbox_id, &[SandboxState::Running], |metadata| {
-                let new_expire_time = SystemTime::now().checked_add(valid_timeout);
+                let now = SystemTime::now();
+                let mut effective_timeout = valid_timeout;
+                if let Some(max_session) = max_session_duration {
+                    let elapsed_secs = now
+                        .duration_since(metadata.effective_execution_started_at())
+                        .unwrap_or_default()
+                        .as_secs();
+                    let remaining_secs = max_session.as_secs().saturating_sub(elapsed_secs);
+                    if remaining_secs == 0 {
+                        max_length_exceeded = true;
+                        return;
+                    }
+                    effective_timeout = effective_timeout.min(Duration::from_secs(remaining_secs));
+                }
+
+                let new_expire_time = now.checked_add(effective_timeout);
                 if !allow_shorter {
                     if let Some(current_expire) = metadata.expires_at {
                         if let Some(new_expire) = new_expire_time {
@@ -1137,7 +1188,7 @@ where
                     }
                 }
 
-                metadata.set_timeout(Some(valid_timeout));
+                metadata.set_timeout_at(Some(effective_timeout), now);
                 timeout_updated = true;
             })
             .await
@@ -1151,6 +1202,9 @@ where
                 }
                 other => OrchestratorError::from(other),
             })?;
+        if max_length_exceeded {
+            return Err(OrchestratorError::MaxInstanceLengthExceeded);
+        }
         if timeout_updated {
             info!(?valid_timeout, "sandbox keep-alive timeout updated");
         }
@@ -1612,6 +1666,8 @@ where
             self.publish_sandbox_event(
                 SandboxLifecycleEventType::Delete,
                 metadata.id,
+                metadata.team_id,
+                metadata.template_builder,
                 metadata.resources,
             );
         }
@@ -1874,11 +1930,19 @@ where
             return Err(error);
         }
         let resources = persisted_metadata.resources;
+        let pause_team_id = persisted_metadata.team_id;
+        let pause_template_builder = persisted_metadata.template_builder;
 
         // Release the old devices before HTTP callers can resume the same storage.
         self.stop_detached_sandbox(sandbox_id, handle).await;
         self.store.update(persisted_metadata).await?;
-        self.publish_sandbox_event(SandboxLifecycleEventType::Pause, sandbox_id, resources);
+        self.publish_sandbox_event(
+            SandboxLifecycleEventType::Pause,
+            sandbox_id,
+            pause_team_id,
+            pause_template_builder,
+            resources,
+        );
         info!("sandbox paused");
 
         Ok(())
@@ -2017,6 +2081,8 @@ where
             self.publish_sandbox_event(
                 SandboxLifecycleEventType::Resume,
                 metadata.id,
+                metadata.team_id,
+                metadata.template_builder,
                 metadata.resources,
             );
         }
@@ -2405,6 +2471,20 @@ where
         Ok(metrics)
     }
 
+    /// Returns all active (non-paused, non-killing, non-template-builder)
+    /// sandboxes currently tracked on this node with their owning team IDs.
+    pub async fn active_team_sandboxes(&self) -> Result<Vec<(SandboxId, crate::types::TeamId)>> {
+        let mut active = Vec::new();
+        self.store
+            .list_with_callback(|metadata| {
+                if !metadata.template_builder && metadata.state.counts_as_active_quota() {
+                    active.push((metadata.id, metadata.team_id));
+                }
+            })
+            .await?;
+        Ok(active)
+    }
+
     pub fn subscribe_sandbox_events(&self) -> broadcast::Receiver<SandboxLifecycleEvent> {
         self.sandbox_event_tx.subscribe()
     }
@@ -2413,11 +2493,15 @@ where
         &self,
         event_type: SandboxLifecycleEventType,
         sandbox_id: SandboxId,
+        team_id: crate::types::TeamId,
+        template_builder: bool,
         resources: SandboxResources,
     ) {
         let event = SandboxLifecycleEvent {
             event_type,
             sandbox_id,
+            team_id,
+            template_builder,
             resources,
         };
         let _ = self.sandbox_event_tx.send(event);
@@ -2784,9 +2868,25 @@ where
         let runtime_info = sandbox.runtime_info();
         let runtime_artifacts = runtime_info.runtime_artifacts.clone();
         let runtime_resources = resources_with_runtime_info(plan.resources(), runtime_info);
+        if let Some(max_disk) = plan
+            .max_disk_mib()
+            .filter(|max| u64::from(runtime_resources.disk_size_mib) > *max)
+        {
+            sandbox.stop().await.unwrap_or_else(|error| {
+                storage_util::fatal_exit(&format!("failed launch teardown: {error:#}"))
+            });
+            self.finalize_failed_launch_metadata(&plan, transitional_state, false)
+                .await;
+            return Err(OrchestratorError::ResourceLimitExceeded(format!(
+                "diskSizeMB ({}) exceeds the team limit of {max_disk} MiB",
+                runtime_resources.disk_size_mib
+            )));
+        }
+        let launch_started_at = SystemTime::now();
         let transitional_metadata = plan.transitional_metadata().map(|metadata| {
             let mut metadata = metadata.clone();
             metadata.resources = runtime_resources;
+            metadata.execution_started_at = Some(launch_started_at);
             metadata
         });
 
@@ -2896,6 +2996,9 @@ where
                     metadata.paused_retention_deadline = None;
                     if is_resume {
                         metadata.paused_state = None;
+                        metadata.execution_started_at = Some(SystemTime::now());
+                    } else if metadata.execution_started_at.is_none() {
+                        metadata.execution_started_at = Some(SystemTime::now());
                     }
                     metadata.update_timeout(launch_timeout);
                 },
@@ -3512,6 +3615,34 @@ where
 
     pub(crate) async fn remove_proxy_route_for_test(&self, sandbox_id: &SandboxId) {
         let _ = self.proxy_routes.write().await.remove(sandbox_id);
+    }
+
+    pub(crate) async fn set_execution_started_at_for_test(
+        &self,
+        sandbox_id: &SandboxId,
+        started_at: SystemTime,
+    ) -> Result<()> {
+        let Some(mut metadata) = self.store.get(sandbox_id).await? else {
+            return Err(OrchestratorError::SandboxNotFound(*sandbox_id));
+        };
+        metadata.execution_started_at = Some(started_at);
+        self.store.update(metadata).await?;
+        Ok(())
+    }
+
+    pub(crate) async fn set_sandbox_team_and_resources_for_test(
+        &self,
+        sandbox_id: &SandboxId,
+        team_id: crate::types::TeamId,
+        resources: SandboxResources,
+    ) -> Result<()> {
+        let Some(mut metadata) = self.store.get(sandbox_id).await? else {
+            return Err(OrchestratorError::SandboxNotFound(*sandbox_id));
+        };
+        metadata.team_id = team_id;
+        metadata.resources = resources;
+        self.store.update(metadata).await?;
+        Ok(())
     }
 }
 

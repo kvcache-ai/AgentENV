@@ -73,7 +73,7 @@ func main() {
 	defer stop()
 	leadershipLossStop := makeLeadershipLossStop(sigCtx, &leadershipLost, rootCancel)
 
-	store, closeStore := createBindingStore(logger, cfg)
+	store, rateLimiter, closeStore := createBindingStore(logger, cfg)
 	defer closeStore()
 
 	// Leadership facade (#259): the factory picks the election manager (election
@@ -129,6 +129,7 @@ func main() {
 			scheduler.WithNodeResourceLimit(cfg.Scheduler.NodeResourceLimit),
 			scheduler.WithAffinityLabelKeys(cfg.Scheduler.AffinityLabelKeys),
 			scheduler.WithAffinityStrict(cfg.Scheduler.AffinityStrict),
+			scheduler.WithRateLimiter(rateLimiter),
 		}
 		svcOpts = append(svcOpts, leadership.ServiceOption())
 		svc = scheduler.NewService(
@@ -312,7 +313,7 @@ func newMetricsHandler(ctx context.Context) http.Handler {
 	return mux
 }
 
-func createBindingStore(logger *zap.Logger, cfg config.Config) (scheduler.BindingStore, func()) {
+func createBindingStore(logger *zap.Logger, cfg config.Config) (scheduler.BindingStore, scheduler.RateLimiter, func()) {
 	ttl := cfg.Scheduler.EffectiveBindingTTL()
 	if ttl != cfg.Scheduler.BindingTTL {
 		logger.Info("binding TTL raised to cover the failover budget",
@@ -321,14 +322,14 @@ func createBindingStore(logger *zap.Logger, cfg config.Config) (scheduler.Bindin
 		)
 	}
 	if strings.TrimSpace(cfg.Scheduler.RedisAddr) == "" {
-		return scheduler.NewInMemoryBindingStore(ttl), func() {}
+		return scheduler.NewInMemoryBindingStore(ttl), scheduler.NewInMemoryRateLimiter(), func() {}
 	}
 
 	store, err := scheduler.NewRedisBindingStore(cfg.Scheduler.RedisAddr, ttl)
 	if err != nil {
 		logger.Fatal("create redis binding store failed", zap.Error(err), zap.String("addr", cfg.Scheduler.RedisAddr))
 	}
-	return store, func() {
+	return store, scheduler.NewRedisRateLimiter(store.Client()), func() {
 		if err := store.Close(); err != nil {
 			logger.Warn("close redis binding store failed", zap.Error(err))
 		}

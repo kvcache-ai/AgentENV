@@ -46,8 +46,8 @@ pub use snapshot::{
     QEMU_BACKEND,
 };
 pub use team::{
-    ApiKeyHash, ApiKeyIdentity, ApiKeyRecord, NewApiKey, Scope, TeamBan, TeamId, TeamLimits,
-    TeamLimitsUpdate, TeamRecord, TeamRef, TeamSlug, TeamUpdate, DEFAULT_TEAM_ID,
+    ApiKeyHash, ApiKeyIdentity, ApiKeyRecord, LimitPatch, NewApiKey, Scope, TeamBan, TeamId,
+    TeamLimits, TeamLimitsUpdate, TeamRecord, TeamRef, TeamSlug, TeamUpdate, DEFAULT_TEAM_ID,
     DEFAULT_TEAM_SLUG,
 };
 pub use volume::{

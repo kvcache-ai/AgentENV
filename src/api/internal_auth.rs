@@ -13,6 +13,7 @@ use serde::Serialize;
 use super::ApiImpl;
 
 const AUTH_ROUTE: &str = "/internal/auth";
+const FANOUT_POLICY_ROUTE: &str = "/internal/auth/fanout-policy";
 
 #[derive(Debug, Serialize)]
 struct AuthResponse {
@@ -28,7 +29,42 @@ where
 {
     Router::new()
         .route(AUTH_ROUTE, get(get_auth::<I>))
+        .route(FANOUT_POLICY_ROUTE, get(get_fanout_policy::<I>))
         .with_state(api_impl)
+}
+
+#[derive(Serialize)]
+struct FanoutPolicy {
+    #[serde(rename = "teamID")]
+    team_id: String,
+    #[serde(rename = "apiTeamRpsList")]
+    rate: Option<u64>,
+    #[serde(rename = "validForMs")]
+    valid_for_ms: u64,
+}
+
+async fn get_fanout_policy<I>(
+    State(api_impl): State<I>,
+    headers: HeaderMap,
+) -> Result<Json<FanoutPolicy>, StatusCode>
+where
+    I: AsRef<ApiImpl> + Clone + Send + Sync + 'static,
+{
+    let api = api_impl.as_ref();
+    let claims = api
+        .extract_claims_from_header(&headers, "X-API-Key")
+        .await
+        .ok_or(StatusCode::UNAUTHORIZED)?;
+    let (rate, lifetime) = api
+        .team_limits
+        .fanout_policy(claims.team.id)
+        .await
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    Ok(Json(FanoutPolicy {
+        team_id: claims.team.id.to_string(),
+        rate,
+        valid_for_ms: lifetime.as_millis() as u64,
+    }))
 }
 
 async fn get_auth<I>(

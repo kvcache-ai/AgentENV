@@ -20,6 +20,7 @@ pub fn map_meta_error(error: MetaError) -> RepositoryError {
         MetaError::InvalidRequest { reason } => RepositoryError::InvalidRequest { reason },
         conflict @ (MetaError::SnapshotConflict { .. }
         | MetaError::BuildConflict { .. }
+        | MetaError::BuildConcurrencyLimitReached { .. }
         | MetaError::TeamConflict { .. }) => RepositoryError::InvalidRequest {
             reason: conflict.to_string(),
         },

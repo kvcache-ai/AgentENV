@@ -11,6 +11,12 @@ use crate::{MetaError, MetaResult, MetaServer};
 
 const COLS: &str = "build_id, status, owner_node_id, target_json, result_image_digest, error_message, error_step, finished_at, created_at, updated_at, team_id";
 
+/// Maximum age in milliseconds for a `waiting` build job (allocated via
+/// `POST /v3/templates` before its builder or step build starts) to count
+/// against `concurrent_template_builds`. Matches E2B's abandoned-registration
+/// grace window so unstarted jobs do not permanently consume a team's quota.
+const WAITING_BUILD_FRESHNESS_MS: i64 = 15 * 60 * 1000;
+
 fn decode_build_job(row: DbRow) -> MetaResult<BuildJobRecord> {
     let step = row.get(6)?;
     Ok(BuildJobRecord {
@@ -50,8 +56,48 @@ impl MetaServer {
         let target_json = serde_json::to_string(target)
             .map_err(|e| MetaError::backend("encode build target", e))?;
         let now = now_unix_ms();
-        let inserted = self
-            .database
+        let mut tx = self.database.begin("begin create build job").await?;
+
+        let limit_row = tx
+            .fetch_optional(
+                Sql::new("SELECT concurrent_template_builds FROM teams WHERE team_id = $1")
+                    .bind(owner)
+                    .for_update(),
+            )
+            .await
+            .meta_err("read team concurrent template build limit")?;
+        if let Some(raw_limit) = limit_row
+            .map(|row| row.get::<Option<i64>>(0))
+            .transpose()?
+            .flatten()
+        {
+            let limit = u64::try_from(raw_limit)
+                .map_err(|e| MetaError::backend("decode concurrent template build limit", e))?;
+            let waiting_cutoff = now.saturating_sub(WAITING_BUILD_FRESHNESS_MS);
+            let active_row = tx
+                .fetch_one(
+                    Sql::new(
+                        "SELECT COUNT(*) FROM build_jobs
+                         WHERE team_id = $1
+                           AND (
+                               status = 'building'
+                               OR (status = 'waiting' AND created_at >= $2)
+                           )",
+                    )
+                    .bind(owner)
+                    .bind(waiting_cutoff),
+                )
+                .await
+                .meta_err("count active team build jobs")?;
+            let active = u64::try_from(active_row.get::<i64>(0)?)
+                .map_err(|e| MetaError::backend("decode active build count", e))?;
+            if active >= limit {
+                tx.rollback("rollback rate-limited build job").await?;
+                return Err(MetaError::BuildConcurrencyLimitReached { limit });
+            }
+        }
+
+        let inserted = tx
             .execute(
                 Sql::new(
                     "INSERT INTO build_jobs (build_id, status, target_json, created_at, updated_at, team_id)
@@ -66,10 +112,12 @@ impl MetaServer {
             .await
             .meta_err("insert build job")?;
         if inserted == 0 {
+            tx.rollback("rollback conflicting build job").await?;
             return Err(MetaError::BuildConflict {
                 id: build_id.clone(),
             });
         }
+        tx.commit("commit create build job").await?;
         Ok(BuildJobRecord::waiting(
             build_id.clone(),
             owner,

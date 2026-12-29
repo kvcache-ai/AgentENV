@@ -26,6 +26,8 @@ pub enum MetaError {
     VolumeNotReady { id: String, status: VolumeStatus },
     #[error("build job '{id}' conflicts with the existing entry")]
     BuildConflict { id: SnapshotId },
+    #[error("team has reached the maximum number of concurrent template builds ({limit})")]
+    BuildConcurrencyLimitReached { limit: u64 },
     #[error("team '{slug}' already exists")]
     TeamConflict { slug: String },
     #[error("managed layers must be re-uploaded before publication: {uuids:?}")]

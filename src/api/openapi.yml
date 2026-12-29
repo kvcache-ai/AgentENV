@@ -153,6 +153,12 @@ components:
         application/json:
           schema:
             $ref: "#/components/schemas/Error"
+    "429":
+      description: Too many requests
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
     "500":
       description: Server error
       content:
@@ -2133,7 +2139,7 @@ components:
 
     TeamLimits:
       type: object
-      description: The team's effective resource limits
+      description: The team's effective resource limits. Null means unlimited.
       required:
         - maxLengthHours
         - concurrentSandboxes
@@ -2151,30 +2157,37 @@ components:
         maxLengthHours:
           type: integer
           format: int64
-          description: Maximum timeout per request, in hours
+          nullable: true
+          description: Maximum continuous sandbox execution length, in hours
         concurrentSandboxes:
           type: integer
           format: int64
-          description: Maximum number of sandboxes running at once
+          nullable: true
+          description: Maximum number of sandboxes running at once (0 pauses all launches)
         concurrentTemplateBuilds:
           type: integer
           format: int64
+          nullable: true
           description: Maximum number of template builds running at once
         maxVcpu:
           type: integer
           format: int64
+          nullable: true
           description: Maximum vCPUs per sandbox
         maxRamMb:
           type: integer
           format: int64
+          nullable: true
           description: Maximum memory per sandbox, in MiB
         diskMb:
           type: integer
           format: int64
-          description: Disk size per sandbox, in MiB
+          nullable: true
+          description: Maximum root disk size per sandbox or template, in MiB
         eventsTtlDays:
           type: integer
           format: int64
+          nullable: true
           description: Number of days sandbox events are kept
         defaultFreeDiskSizeMb:
           type: integer
@@ -2183,18 +2196,22 @@ components:
         maxFreeDiskSizeMb:
           type: integer
           format: int64
+          nullable: true
           description: Maximum free disk space a template build may request, in MiB
         apiTeamRpsList:
           type: integer
           format: int64
+          nullable: true
           description: Requests per second the team may make to list endpoints
         apiTeamRpsDelete:
           type: integer
           format: int64
+          nullable: true
           description: Requests per second the team may make to delete endpoints
         maxSecrets:
           type: integer
           format: int64
+          nullable: true
           description: Maximum number of secrets the team may store
 
     TeamLimitsResponse:
@@ -2207,25 +2224,58 @@ components:
 
     TeamLimitsPatch:
       type: object
-      description: Set only the supplied limits. Zero clears a limit.
+      description: Set or clear only the supplied limits. Null clears a limit to unlimited; 0 on concurrentSandboxes pauses all sandbox launches.
       minProperties: 1
       additionalProperties: false
       properties:
-        maxVcpu:
+        maxLengthHours:
+          type: integer
+          format: int64
+          minimum: 1
+          nullable: true
+          description: Maximum continuous sandbox execution length, in hours
+        concurrentSandboxes:
           type: integer
           format: int64
           minimum: 0
+          nullable: true
+          description: Maximum number of sandboxes running at once (0 pauses all launches)
+        concurrentTemplateBuilds:
+          type: integer
+          format: int64
+          minimum: 1
+          nullable: true
+          description: Maximum number of template builds running at once
+        maxVcpu:
+          type: integer
+          format: int64
+          minimum: 1
+          nullable: true
           description: Maximum vCPUs per sandbox
         maxRamMb:
           type: integer
           format: int64
-          minimum: 0
+          minimum: 1
+          nullable: true
           description: Maximum memory per sandbox, in MiB
-        maxLengthHours:
+        diskMb:
           type: integer
           format: int64
-          minimum: 0
-          description: Maximum timeout per request, in hours
+          minimum: 1
+          nullable: true
+          description: Maximum root disk size per sandbox or template, in MiB
+        apiTeamRpsList:
+          type: integer
+          format: int64
+          minimum: 1
+          nullable: true
+          description: Requests per second the team may make to list endpoints
+        apiTeamRpsDelete:
+          type: integer
+          format: int64
+          minimum: 1
+          nullable: true
+          description: Requests per second the team may make to delete endpoints
 
 tags:
   - name: admin
@@ -2280,6 +2330,8 @@ paths:
           $ref: "#/components/responses/401"
         "400":
           $ref: "#/components/responses/400"
+        "429":
+          $ref: "#/components/responses/429"
         "500":
           $ref: "#/components/responses/500"
     post:
@@ -2320,6 +2372,8 @@ paths:
           $ref: "#/components/responses/400"
         "409":
           $ref: "#/components/responses/409"
+        "429":
+          $ref: "#/components/responses/429"
         "500":
           $ref: "#/components/responses/500"
         "503":
@@ -2363,6 +2417,8 @@ paths:
           $ref: "#/components/responses/400"
         "409":
           $ref: "#/components/responses/409"
+        "429":
+          $ref: "#/components/responses/429"
         "500":
           $ref: "#/components/responses/500"
 
@@ -2472,6 +2528,8 @@ paths:
           $ref: "#/components/responses/400"
         "409":
           $ref: "#/components/responses/409"
+        "429":
+          $ref: "#/components/responses/429"
         "500":
           $ref: "#/components/responses/500"
         "503":
@@ -2544,6 +2602,8 @@ paths:
           $ref: "#/components/responses/401"
         "400":
           $ref: "#/components/responses/400"
+        "429":
+          $ref: "#/components/responses/429"
         "500":
           $ref: "#/components/responses/500"
 
@@ -2578,6 +2638,8 @@ paths:
           $ref: '#/components/responses/400'
         '401':
           $ref: '#/components/responses/401'
+        '429':
+          $ref: '#/components/responses/429'
         '500':
           $ref: '#/components/responses/500'
 
@@ -2669,6 +2731,7 @@ paths:
 
     delete:
       summary: Kill sandbox
+      x-api-group: delete
       description: Kill a sandbox
       tags: [sandboxes]
       security:
@@ -2686,6 +2749,8 @@ paths:
           $ref: "#/components/responses/404"
         "401":
           $ref: "#/components/responses/401"
+        "429":
+          $ref: "#/components/responses/429"
         "500":
           $ref: "#/components/responses/500"
 
@@ -2784,6 +2849,8 @@ paths:
                 $ref: "#/components/schemas/Sandbox"
         "409":
           $ref: "#/components/responses/409"
+        "429":
+          $ref: "#/components/responses/429"
         "404":
           $ref: "#/components/responses/404"
         "400":
@@ -2834,6 +2901,8 @@ paths:
           $ref: "#/components/responses/400"
         "409":
           $ref: "#/components/responses/409"
+        "429":
+          $ref: "#/components/responses/429"
         "404":
           $ref: "#/components/responses/404"
         "401":
@@ -2882,6 +2951,8 @@ paths:
           $ref: "#/components/responses/404"
         "409":
           $ref: "#/components/responses/409"
+        "429":
+          $ref: "#/components/responses/429"
         "500":
           $ref: "#/components/responses/500"
 
@@ -2928,6 +2999,8 @@ paths:
           $ref: "#/components/responses/404"
         "409":
           $ref: "#/components/responses/409"
+        "429":
+          $ref: "#/components/responses/429"
         "500":
           $ref: "#/components/responses/500"
 
@@ -2952,6 +3025,8 @@ paths:
       responses:
         "204":
           description: Successfully set the sandbox timeout
+        "400":
+          $ref: "#/components/responses/400"
         "401":
           $ref: "#/components/responses/401"
         "404":
@@ -3126,6 +3201,8 @@ paths:
       responses:
         "204":
           description: Successfully refreshed the sandbox
+        "400":
+          $ref: "#/components/responses/400"
         "401":
           $ref: "#/components/responses/401"
         "404":
@@ -3213,6 +3290,8 @@ paths:
           $ref: "#/components/responses/400"
         "401":
           $ref: "#/components/responses/401"
+        "429":
+          $ref: "#/components/responses/429"
         "500":
           $ref: "#/components/responses/500"
         "503":
@@ -3249,6 +3328,7 @@ paths:
           $ref: "#/components/responses/503"
 
     delete:
+      x-api-group: delete
       description: Delete a single snapshot by its ID or alias. Only sandbox-sourced snapshots can be deleted through this endpoint; template builds must be deleted through the template APIs.
       tags: [snapshots]
       security:
@@ -3267,6 +3347,8 @@ paths:
           $ref: "#/components/responses/401"
         "404":
           $ref: "#/components/responses/404"
+        "429":
+          $ref: "#/components/responses/429"
         "500":
           $ref: "#/components/responses/500"
         "503":
@@ -3328,6 +3410,8 @@ paths:
           $ref: "#/components/responses/400"
         "401":
           $ref: "#/components/responses/401"
+        "429":
+          $ref: "#/components/responses/429"
         "500":
           $ref: "#/components/responses/500"
 
@@ -3370,6 +3454,8 @@ paths:
           $ref: "#/components/responses/401"
         "403":
           $ref: "#/components/responses/403"
+        "429":
+          $ref: "#/components/responses/429"
         "500":
           $ref: "#/components/responses/500"
 
@@ -3404,6 +3490,8 @@ paths:
                   $ref: "#/components/schemas/Template"
         "401":
           $ref: "#/components/responses/401"
+        "429":
+          $ref: "#/components/responses/429"
         "500":
           $ref: "#/components/responses/500"
 
@@ -3437,10 +3525,13 @@ paths:
           $ref: "#/components/responses/401"
         "404":
           $ref: "#/components/responses/404"
+        "429":
+          $ref: "#/components/responses/429"
         "500":
           $ref: "#/components/responses/500"
     delete:
       summary: Delete template
+      x-api-group: delete
       description: Delete a template. For an imageOnly build, delete its build record and logs; the published image and its tags are kept.
       tags: [templates]
       security:
@@ -3459,6 +3550,8 @@ paths:
           $ref: "#/components/responses/401"
         "409":
           $ref: "#/components/responses/409"
+        "429":
+          $ref: "#/components/responses/429"
         "500":
           $ref: "#/components/responses/500"
         "503":
@@ -3768,6 +3861,8 @@ paths:
           $ref: "#/components/responses/400"
         "401":
           $ref: "#/components/responses/401"
+        "429":
+          $ref: "#/components/responses/429"
         "500":
           $ref: "#/components/responses/500"
 
@@ -3832,6 +3927,7 @@ paths:
 
     delete:
       summary: Delete team volume
+      x-api-group: delete
       description: Delete a team volume
       tags: [volumes]
       security:
@@ -3851,6 +3947,8 @@ paths:
           $ref: "#/components/responses/404"
         "409":
           $ref: "#/components/responses/409"
+        "429":
+          $ref: "#/components/responses/429"
         "500":
           $ref: "#/components/responses/500"
 
@@ -4165,11 +4263,41 @@ paths:
         "404": { $ref: "#/components/responses/404" }
         "500": { $ref: "#/components/responses/500" }
 
-  /unstable/admin/teams/{teamID}/limits:
+  /unstable/teams/{teamID}/limits:
     get:
       summary: Team limits
       description: >-
-        Returns the team's effective resource limits. Zero means unlimited or disabled.
+        E2B-compatible. Returns the team's effective resource limits. Null means
+        unlimited. A team API key may read only its own team's limits; admin
+        credentials may read any team's limits.
+      tags: [teams]
+      security:
+        - ApiKeyAuth: []
+        - AuthProviderBearerAuth: []
+          AuthProviderTeamAuth: []
+        - AdminApiKeyAuth: []
+          AdminTeamAuth: []
+      parameters:
+        - $ref: "#/components/parameters/teamID"
+      responses:
+        "200":
+          description: Successfully returned the team limits
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TeamLimitsResponse"
+        "400": { $ref: "#/components/responses/400" }
+        "401": { $ref: "#/components/responses/401" }
+        "403": { $ref: "#/components/responses/403" }
+        "404": { $ref: "#/components/responses/404" }
+        "429": { $ref: "#/components/responses/429" }
+        "500": { $ref: "#/components/responses/500" }
+
+  /unstable/admin/teams/{teamID}/limits:
+    get:
+      summary: Team limits as admin
+      description: >-
+        Returns the team's effective resource limits. Null means unlimited.
       tags: [teams]
       security:
         - AdminApiKeyAuth: []

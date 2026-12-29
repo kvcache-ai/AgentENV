@@ -9,7 +9,7 @@ fn main() {
     emit_git_rerun_inputs();
 
     tonic_prost_build::configure()
-        .build_server(false)
+        .build_server(true)
         .build_client(true)
         .compile_protos(
             &["services/api/proto/scheduler.proto"],

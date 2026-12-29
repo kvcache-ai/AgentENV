@@ -72,6 +72,12 @@ pub enum OrchestratorError {
         state: SandboxState,
     },
 
+    #[error("{0}")]
+    ResourceLimitExceeded(String),
+
+    #[error("Max instance length exceeded")]
+    MaxInstanceLengthExceeded,
+
     #[error("sandbox {sandbox_id} operation {operation:?} failed: {source}")]
     SandboxOperationFailed {
         sandbox_id: SandboxId,

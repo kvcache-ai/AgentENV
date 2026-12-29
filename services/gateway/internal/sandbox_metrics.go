@@ -3,6 +3,7 @@ package gateway
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -50,10 +51,14 @@ type metricsNodeGroup struct {
 	ids  []string
 }
 
-func (s *Server) handleSandboxMetricsList(w http.ResponseWriter, r *http.Request, ctx context.Context) {
+func (s *Server) handleSandboxMetricsList(w http.ResponseWriter, r *http.Request, ctx context.Context, teamID int64) {
 	ids, err := parseSandboxMetricsIDs(r)
 	if err != nil {
 		s.writeJSON(w, http.StatusBadRequest, map[string]any{"code": 400, "message": err.Error()})
+		return
+	}
+	fanoutToken, ok := s.admitFanout(ctx, w, r, teamID)
+	if !ok {
 		return
 	}
 	// Bound scheduler lookups and HTTP fanout independently. Metrics queries
@@ -127,12 +132,17 @@ func (s *Server) handleSandboxMetricsList(w http.ResponseWriter, r *http.Request
 				return
 			}
 			defer func() { <-slots }()
-			result, err := s.fetchNodeSandboxMetrics(ctx, r, group)
+			result, err := s.fetchNodeSandboxMetrics(ctx, r, group, fanoutToken)
 			mu.Lock()
 			defer mu.Unlock()
 			if err != nil {
-				if firstErr == nil {
-					firstErr = err
+				var statusErr *upstreamStatusError
+				// Prefer surfacing a 4xx (such as 429 rate limit) over a non-4xx error.
+				if firstErr == nil || (errors.As(err, &statusErr) && statusErr.statusCode >= 400 && statusErr.statusCode < 500) {
+					var existingStatus *upstreamStatusError
+					if firstErr == nil || !(errors.As(firstErr, &existingStatus) && existingStatus.statusCode >= 400 && existingStatus.statusCode < 500) {
+						firstErr = err
+					}
 				}
 				return
 			}
@@ -146,6 +156,11 @@ func (s *Server) handleSandboxMetricsList(w http.ResponseWriter, r *http.Request
 	}
 	wg.Wait()
 	if firstErr != nil {
+		var statusErr *upstreamStatusError
+		if errors.As(firstErr, &statusErr) && statusErr.statusCode >= 400 && statusErr.statusCode < 500 {
+			writeUpstreamStatusError(w, statusErr)
+			return
+		}
 		// Do not disguise an unavailable node as missing guest samples.
 		s.writeJSON(w, http.StatusInternalServerError, map[string]any{"code": 500, "message": "sandbox metrics unavailable"})
 		return
@@ -153,7 +168,7 @@ func (s *Server) handleSandboxMetricsList(w http.ResponseWriter, r *http.Request
 	s.writeJSON(w, http.StatusOK, merged)
 }
 
-func (s *Server) fetchNodeSandboxMetrics(ctx context.Context, incoming *http.Request, group *metricsNodeGroup) (sandboxMetricsResponse, error) {
+func (s *Server) fetchNodeSandboxMetrics(ctx context.Context, incoming *http.Request, group *metricsNodeGroup, fanoutToken string) (sandboxMetricsResponse, error) {
 	var result sandboxMetricsResponse
 	query := url.Values{"sandbox_ids": {strings.Join(group.ids, ",")}}
 	target, err := joinUpstream(group.node.GetEndpoint(), "/sandboxes/metrics", "", query.Encode())
@@ -165,6 +180,7 @@ func (s *Server) fetchNodeSandboxMetrics(ctx context.Context, incoming *http.Req
 		return result, err
 	}
 	req.Header = incoming.Header.Clone()
+	req.Header.Set(headerFanoutToken, fanoutToken)
 	req.Host = incoming.Host
 	injectForwardedHeaders(req.Header, incoming)
 	resp, err := s.httpClient.Do(req)
@@ -173,7 +189,7 @@ func (s *Server) fetchNodeSandboxMetrics(ctx context.Context, incoming *http.Req
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return result, fmt.Errorf("metrics upstream returned %d", resp.StatusCode)
+		return result, readUpstreamStatusError(resp)
 	}
 	err = json.NewDecoder(io.LimitReader(resp.Body, 1024*1024)).Decode(&result)
 	if err == nil && result.Sandboxes == nil {

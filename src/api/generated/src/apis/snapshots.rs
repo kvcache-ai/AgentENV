@@ -21,6 +21,8 @@ pub enum SnapshotsGetResponse {
     Status400_BadRequest(models::Error),
     /// Authentication error
     Status401_AuthenticationError(models::Error),
+    /// Too many requests
+    Status429_TooManyRequests(models::Error),
     /// Server error
     Status500_ServerError(models::Error),
     /// Service unavailable
@@ -37,6 +39,8 @@ pub enum SnapshotsSnapshotIdDeleteResponse {
     Status401_AuthenticationError(models::Error),
     /// Not found
     Status404_NotFound(models::Error),
+    /// Too many requests
+    Status429_TooManyRequests(models::Error),
     /// Server error
     Status500_ServerError(models::Error),
     /// Service unavailable

@@ -124,6 +124,37 @@ a key. It does not read the metadata catalog: for a team API key, it asks a
 runtime node who the key authenticates as (`GET /internal/auth`) and keeps the
 answer for 10 seconds.
 
+For `GET /sandboxes`, `GET /v2/sandboxes` and `GET /sandboxes/metrics`, the
+gateway calls `AdmitFanout` on the primary scheduler before `ListNodes` or
+`LookupNode`. The scheduler caches the effective team's list policy for up to
+five seconds. On a miss it asks one gateway to read
+`GET /internal/auth/fanout-policy` from an active node using the caller's
+credentials. Other requests wait for the same refresh. The lookup does not
+consume quota. The scheduler limits the cache lifetime to the node's remaining
+freshness and uses the same per-team, per-route bucket as `CheckRateLimit`
+(Redis when configured, otherwise primary scheduler memory).
+
+The gateway returns `429` on denial and `503` when admission is unavailable.
+An admitted request carries a short-lived signed v2 receipt for its effective
+team, method and path. Nodes authenticate the request and enforce ownership
+but skip the second charge. Direct requests and legacy v1 fan-outs keep
+node-side enforcement. Deploy the scheduler first, all runtime nodes second
+and gateways last. No new gateway datastore or credentials are needed.
+
+The scheduler uses the same Go code for both rate-limit stores. It supplies
+the request cost and burst ceiling to an atomic conditional increment, then
+derives the response headers from the original bucket reading. Redis runs
+this operation with its own clock in one script. The integer deadline stays
+readable by older schedulers. For fractional intervals a second expiring key
+holds the rounding credit, valid only for that deadline and rate.
+
+The standalone Rust limiter also serves as the node-local fallback when a
+direct request cannot reach the scheduler. All three paths run the
+[same test cases](../src/api/testdata/gcra.json). Each case starts with an
+empty bucket at `epochUs`. Step times are microsecond offsets from that epoch.
+The Redis cases use a real `redis-server` binary and replace only the clock
+for deterministic boundary checks.
+
 The gateway routes data-plane requests without authenticating them
 because only the owning runtime has the sandbox policy needed to distinguish
 public ingress, private ingress, and secure envd. Private application proxy
@@ -604,3 +635,5 @@ Methods:
 - ReportSandboxEvent
 - GetNode
 - UnregisterNode
+- CheckRateLimit
+- AdmitFanout

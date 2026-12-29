@@ -473,6 +473,17 @@ impl ApiImpl {
                 if job.status != BuildStatus::Waiting {
                     return Err(ApiError::conflict("build has already started"));
                 }
+                if matches!(job.target, BuildTarget::Template { .. }) {
+                    let limits = self.team_limits.get_limits(scope.team()).await?;
+                    let default_oci_disk_mib =
+                        crate::image::oci_image::LAYER_VIRTUAL_SIZE_GIB * 1024;
+                    if let Some(max_disk) = limits.disk_mb.filter(|max| default_oci_disk_mib > *max)
+                    {
+                        return Err(ApiError::bad_request(format!(
+                            "diskSizeMB ({default_oci_disk_mib}) exceeds the team limit of {max_disk} MiB"
+                        )));
+                    }
+                }
                 job
             }
         };
@@ -622,6 +633,7 @@ impl ApiImpl {
                     .await?;
                 }
                 BuildTarget::Template { alias, resources } => {
+                    let limits = self.team_limits.get_limits(job.team_id).await?;
                     let context = resolved.base_context;
                     let (start, ready) =
                         build_startup_commands(&request, &context, resolved.raw_config.as_ref())?;
@@ -629,6 +641,7 @@ impl ApiImpl {
                         .with_logger(logger.clone())
                         .alias(alias.as_ref().context("template name missing")?.to_string())
                         .resources(resources.cpu_count, resources.memory_mib)
+                        .with_max_disk_mib(limits.disk_mb)
                         .with_startup_shell("/bin/sh")
                         .with_resolved_root_image(
                             resolved.overlaybd_config_path,

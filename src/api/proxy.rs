@@ -35,7 +35,7 @@ use tracing::{debug, info, trace, warn};
 
 use crate::{
     api::{
-        impls::{auth, sandbox_not_found},
+        impls::{auth, check_resources, sandbox_not_found, ApiError},
         ApiImpl,
     },
     cfg::ConfigManager,
@@ -94,6 +94,11 @@ enum ProxyRequestError {
     InvalidHostRoute(&'static str),
     SandboxNotFound(SandboxId),
     SandboxUnavailable(SandboxId, SandboxState),
+    AutoResumeRejected {
+        sandbox_id: SandboxId,
+        status: StatusCode,
+        message: String,
+    },
     AutoResumeFailed(SandboxId),
     AutoResumeTimedOut(SandboxId),
     MissingRuntimeRoute(SandboxId),
@@ -198,8 +203,27 @@ where
                 }
                 (result, _) => result?,
             };
+            let rate_decision = match api
+                .check_control_plane_rate_limit(
+                    &claims,
+                    request.method(),
+                    request.uri().path(),
+                    request.headers(),
+                )
+                .await
+            {
+                Ok(Some(decision)) if !decision.allowed => {
+                    return Ok(decision.into_too_many_requests_response());
+                }
+                Ok(decision) => decision,
+                Err(error) => return Ok(error.into_response()),
+            };
             if !admin_route {
-                return Ok(next.run(request).await);
+                let mut response = next.run(request).await;
+                if let Some(decision) = rate_decision {
+                    decision.apply_headers(response.headers_mut());
+                }
+                return Ok(response);
             }
 
             // Only log the route template and typed IDs. Raw paths, query strings
@@ -212,7 +236,10 @@ where
                     .find(|(name, _)| *name == "team_id")
                     .and_then(|(_, value)| value.parse::<i64>().ok())
             });
-            let response = next.run(request).await;
+            let mut response = next.run(request).await;
+            if let Some(decision) = rate_decision {
+                decision.apply_headers(response.headers_mut());
+            }
             info!(
                 %method,
                 route = route.as_ref().map(MatchedPath::as_str),
@@ -925,16 +952,77 @@ async fn try_auto_resume(
     api_impl: &ApiImpl,
     sandbox_id: SandboxId,
 ) -> Result<(), ProxyRequestError> {
+    let metadata = match api_impl.orchestrator().get_sandbox(&sandbox_id).await {
+        Ok(Some(metadata)) if metadata.state != SandboxState::Killing => metadata,
+        Ok(_) => return Err(ProxyRequestError::SandboxNotFound(sandbox_id)),
+        Err(error) => {
+            warn!(%sandbox_id, %error, "failed to load sandbox metadata for auto-resume");
+            return Err(ProxyRequestError::InternalServerError);
+        }
+    };
+    let limits = match api_impl.team_limits.get_limits(metadata.team_id).await {
+        Ok(limits) => limits,
+        Err(error) => {
+            let api_err = ApiError::from(error);
+            return Err(ProxyRequestError::AutoResumeRejected {
+                sandbox_id,
+                status: api_err.http_status(),
+                message: api_err.into_message(),
+            });
+        }
+    };
+    if let Err(api_err) = check_resources(&limits, metadata.resources) {
+        return Err(ProxyRequestError::AutoResumeRejected {
+            sandbox_id,
+            status: api_err.http_status(),
+            message: api_err.into_message(),
+        });
+    }
+    let quota_guard = match api_impl
+        .team_limits
+        .acquire_sandbox_quota(
+            api_impl.orchestrator().as_ref(),
+            metadata.team_id,
+            &limits,
+            &[sandbox_id],
+            false,
+        )
+        .await
+    {
+        Ok(guard) => guard,
+        Err(api_err) => {
+            return Err(ProxyRequestError::AutoResumeRejected {
+                sandbox_id,
+                status: api_err.http_status(),
+                message: api_err.into_message(),
+            });
+        }
+    };
+
+    let min_timeout = auto_resume_min_sandbox_timeout();
+    let resume_timeout = match limits.max_length_hours {
+        Some(hours) => {
+            let max_dur = Duration::from_secs(hours.saturating_mul(3600));
+            let target = metadata
+                .timeout
+                .unwrap_or(min_timeout)
+                .max(min_timeout)
+                .min(max_dur);
+            NewTimeout::Set(target)
+        }
+        None => NewTimeout::EnsureMinimum(min_timeout),
+    };
+
     match timeout(
         PROXY_AUTO_RESUME_TIMEOUT,
-        api_impl.orchestrator().resume_sandbox(
-            sandbox_id,
-            NewTimeout::EnsureMinimum(auto_resume_min_sandbox_timeout()),
-        ),
+        api_impl
+            .orchestrator()
+            .resume_sandbox(sandbox_id, resume_timeout),
     )
     .await
     {
-        Ok(Ok(_)) => {
+        Ok(Ok(resumed)) => {
+            quota_guard.commit(&[resumed.id]).await;
             debug!(sandbox_id = %sandbox_id, "sandbox auto-resume completed");
             Ok(())
         }
@@ -972,7 +1060,19 @@ fn parse_target_port_header(headers: &HeaderMap) -> Result<u16, ProxyRequestErro
 }
 
 fn proxy_error_response(error: &ProxyRequestError) -> Response<Body> {
+    if let ProxyRequestError::AutoResumeRejected {
+        sandbox_id,
+        status,
+        message,
+    } = error
+    {
+        debug!(%sandbox_id, %status, %message, "proxy auto-resume rejected by team limits");
+        let model =
+            agentenv_http_server::models::Error::new(i32::from(status.as_u16()), message.clone());
+        return (*status, axum::Json(model)).into_response();
+    }
     let (status, message) = match error {
+        ProxyRequestError::AutoResumeRejected { .. } => unreachable!("handled above"),
         ProxyRequestError::MissingSandboxId => {
             (StatusCode::BAD_REQUEST, "missing sandbox routing header")
         }
@@ -1028,6 +1128,7 @@ fn proxy_error_response(error: &ProxyRequestError) -> Response<Body> {
         ProxyRequestError::SandboxUnavailable(sandbox_id, state) => {
             debug!(sandbox_id = %sandbox_id, state = ?state, status = %status, message, "proxy request rejected")
         }
+        ProxyRequestError::AutoResumeRejected { .. } => unreachable!("handled above"),
         ProxyRequestError::AutoResumeFailed(sandbox_id) => {
             warn!(sandbox_id = %sandbox_id, status = %status, message, "proxy auto-resume failed")
         }

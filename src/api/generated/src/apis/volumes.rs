@@ -21,6 +21,8 @@ pub enum VolumesGetResponse {
     Status400_BadRequest(models::Error),
     /// Authentication error
     Status401_AuthenticationError(models::Error),
+    /// Too many requests
+    Status429_TooManyRequests(models::Error),
     /// Server error
     Status500_ServerError(models::Error),
 }
@@ -53,6 +55,8 @@ pub enum VolumesVolumeIdDeleteResponse {
     Status404_NotFound(models::Error),
     /// Conflict
     Status409_Conflict(models::Error),
+    /// Too many requests
+    Status429_TooManyRequests(models::Error),
     /// Server error
     Status500_ServerError(models::Error),
 }

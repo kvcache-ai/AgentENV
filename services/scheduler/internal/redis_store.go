@@ -67,6 +67,13 @@ func (s *RedisBindingStore) Close() error {
 	return s.client.Close()
 }
 
+func (s *RedisBindingStore) Client() *redis.Client {
+	if s == nil {
+		return nil
+	}
+	return s.client
+}
+
 func (s *RedisBindingStore) Get(sandboxID string, _ time.Time) (Node, bool, error) {
 	sandboxID = strings.TrimSpace(sandboxID)
 	if sandboxID == "" {

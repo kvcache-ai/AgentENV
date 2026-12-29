@@ -1,0 +1,123 @@
+{
+  "epochUs": 1800000000000001,
+  "cases": [
+    {
+      "name": "burst, rejection and exact refill",
+      "steps": [
+        {"atUs": 0, "rate": 2, "allowed": true, "limit": 2, "remaining": 1, "reset": 1, "retry": 0},
+        {"atUs": 0, "rate": 2, "allowed": true, "limit": 2, "remaining": 0, "reset": 1, "retry": 0},
+        {"atUs": 0, "rate": 2, "allowed": false, "limit": 2, "remaining": 0, "reset": 1, "retry": 1},
+        {"atUs": 499999, "rate": 2, "allowed": false, "limit": 2, "remaining": 0, "reset": 1, "retry": 1},
+        {"atUs": 500000, "rate": 2, "allowed": true, "limit": 2, "remaining": 0, "reset": 1, "retry": 0},
+        {"atUs": 500000, "rate": 2, "allowed": false, "limit": 2, "remaining": 0, "reset": 1, "retry": 1},
+        {"atUs": 999999, "rate": 2, "allowed": false, "limit": 2, "remaining": 0, "reset": 1, "retry": 1},
+        {"atUs": 1000000, "rate": 2, "allowed": true, "limit": 2, "remaining": 0, "reset": 1, "retry": 0},
+        {"atUs": 2000000, "rate": 2, "allowed": true, "limit": 2, "remaining": 1, "reset": 1, "retry": 0}
+      ]
+    },
+    {
+      "name": "fractional interval keeps its remainder",
+      "steps": [
+        {"atUs": 0, "rate": 3, "allowed": true, "limit": 3, "remaining": 2, "reset": 1, "retry": 0},
+        {"atUs": 0, "rate": 3, "allowed": true, "limit": 3, "remaining": 1, "reset": 1, "retry": 0},
+        {"atUs": 0, "rate": 3, "allowed": true, "limit": 3, "remaining": 0, "reset": 1, "retry": 0},
+        {"atUs": 0, "rate": 3, "allowed": false, "limit": 3, "remaining": 0, "reset": 1, "retry": 1},
+        {"atUs": 333333, "rate": 3, "allowed": false, "limit": 3, "remaining": 0, "reset": 1, "retry": 1},
+        {"atUs": 333334, "rate": 3, "allowed": true, "limit": 3, "remaining": 0, "reset": 1, "retry": 0},
+        {"atUs": 666666, "rate": 3, "allowed": false, "limit": 3, "remaining": 0, "reset": 1, "retry": 1},
+        {"atUs": 666667, "rate": 3, "allowed": true, "limit": 3, "remaining": 0, "reset": 1, "retry": 0},
+        {"atUs": 999999, "rate": 3, "allowed": false, "limit": 3, "remaining": 0, "reset": 1, "retry": 1},
+        {"atUs": 1000000, "rate": 3, "allowed": true, "limit": 3, "remaining": 0, "reset": 1, "retry": 0},
+        {"atUs": 2000000, "rate": 3, "allowed": true, "limit": 3, "remaining": 2, "reset": 1, "retry": 0}
+      ]
+    },
+    {
+      "name": "25k RPS advances by 40 microseconds",
+      "steps": [
+        {"atUs": 0, "rate": 1, "allowed": true, "limit": 1, "remaining": 0, "reset": 1, "retry": 0},
+        {"atUs": 39, "rate": 25000, "allowed": false, "limit": 25000, "remaining": 0, "reset": 1, "retry": 1},
+        {"atUs": 40, "rate": 25000, "allowed": true, "limit": 25000, "remaining": 0, "reset": 1, "retry": 0},
+        {"atUs": 41, "rate": 25000, "allowed": false, "limit": 25000, "remaining": 0, "reset": 1, "retry": 1},
+        {"atUs": 79, "rate": 25000, "allowed": false, "limit": 25000, "remaining": 0, "reset": 1, "retry": 1},
+        {"atUs": 80, "rate": 25000, "allowed": true, "limit": 25000, "remaining": 0, "reset": 1, "retry": 0},
+        {"atUs": 80, "rate": 25000, "allowed": false, "limit": 25000, "remaining": 0, "reset": 1, "retry": 1}
+      ]
+    },
+    {
+      "name": "600k RPS refills three tokens in five microseconds",
+      "steps": [
+        {"atUs": 0, "rate": 1, "allowed": true, "limit": 1, "remaining": 0, "reset": 1, "retry": 0},
+        {"atUs": 1, "rate": 600000, "allowed": false, "limit": 600000, "remaining": 0, "reset": 1, "retry": 1},
+        {"atUs": 2, "rate": 600000, "allowed": true, "limit": 600000, "remaining": 0, "reset": 1, "retry": 0},
+        {"atUs": 3, "rate": 600000, "allowed": false, "limit": 600000, "remaining": 0, "reset": 1, "retry": 1},
+        {"atUs": 4, "rate": 600000, "allowed": true, "limit": 600000, "remaining": 0, "reset": 1, "retry": 0},
+        {"atUs": 5, "rate": 600000, "allowed": true, "limit": 600000, "remaining": 0, "reset": 1, "retry": 0},
+        {"atUs": 5, "rate": 600000, "allowed": false, "limit": 600000, "remaining": 0, "reset": 1, "retry": 1},
+        {"atUs": 10, "rate": 600000, "allowed": true, "limit": 600000, "remaining": 2, "reset": 1, "retry": 0}
+      ]
+    },
+    {
+      "name": "sub-microsecond interval still enforces burst",
+      "steps": [
+        {"atUs": 0, "rate": 1, "allowed": true, "limit": 1, "remaining": 0, "reset": 1, "retry": 0},
+        {"atUs": 0, "rate": 1500000, "allowed": false, "limit": 1500000, "remaining": 0, "reset": 1, "retry": 1},
+        {"atUs": 1, "rate": 1500000, "allowed": true, "limit": 1500000, "remaining": 0, "reset": 1, "retry": 0},
+        {"atUs": 1, "rate": 1500000, "allowed": false, "limit": 1500000, "remaining": 0, "reset": 1, "retry": 1},
+        {"atUs": 2, "rate": 1500000, "allowed": true, "limit": 1500000, "remaining": 1, "reset": 1, "retry": 0},
+        {"atUs": 2, "rate": 1500000, "allowed": true, "limit": 1500000, "remaining": 0, "reset": 1, "retry": 0},
+        {"atUs": 2, "rate": 1500000, "allowed": false, "limit": 1500000, "remaining": 0, "reset": 1, "retry": 1},
+        {"atUs": 1000002, "rate": 1500000, "allowed": true, "limit": 1500000, "remaining": 1499999, "reset": 1, "retry": 0},
+        {"atUs": 1000002, "rate": 1500000, "allowed": true, "limit": 1500000, "remaining": 1499998, "reset": 1, "retry": 0}
+      ]
+    },
+    {
+      "name": "policy change preserves deadline and rounds old fraction up",
+      "steps": [
+        {"atUs": 0, "rate": 3, "allowed": true, "limit": 3, "remaining": 2, "reset": 1, "retry": 0},
+        {"atUs": 333333, "rate": 1, "allowed": false, "limit": 1, "remaining": 0, "reset": 1, "retry": 1},
+        {"atUs": 333334, "rate": 1, "allowed": true, "limit": 1, "remaining": 0, "reset": 1, "retry": 0},
+        {"atUs": 333334, "rate": 2, "allowed": false, "limit": 2, "remaining": 0, "reset": 1, "retry": 1},
+        {"atUs": 833334, "rate": 2, "allowed": true, "limit": 2, "remaining": 0, "reset": 1, "retry": 0},
+        {"atUs": 1333334, "rate": 4, "allowed": true, "limit": 4, "remaining": 1, "reset": 1, "retry": 0},
+        {"atUs": 1333334, "rate": 4, "allowed": true, "limit": 4, "remaining": 0, "reset": 1, "retry": 0},
+        {"atUs": 1333334, "rate": 4, "allowed": false, "limit": 4, "remaining": 0, "reset": 1, "retry": 1}
+      ]
+    },
+    {
+      "name": "v1 replays both outcomes with the original policy",
+      "steps": [
+        {"atUs": 0, "rate": 2, "dedup": "a", "allowed": true, "limit": 2, "remaining": 1, "reset": 1, "retry": 0},
+        {"atUs": 0, "rate": 2, "dedup": "a", "allowed": true, "limit": 2, "remaining": 1, "reset": 1, "retry": 0},
+        {"atUs": 0, "rate": 2, "allowed": true, "limit": 2, "remaining": 0, "reset": 1, "retry": 0},
+        {"atUs": 0, "rate": 2, "dedup": "b", "allowed": false, "limit": 2, "remaining": 0, "reset": 1, "retry": 1},
+        {"atUs": 500000, "rate": 3, "dedup": "a", "allowed": true, "limit": 2, "remaining": 1, "reset": 1, "retry": 0},
+        {"atUs": 500000, "rate": 3, "dedup": "b", "allowed": false, "limit": 2, "remaining": 0, "reset": 1, "retry": 1},
+        {"atUs": 500000, "rate": 2, "allowed": true, "limit": 2, "remaining": 0, "reset": 1, "retry": 0},
+        {"atUs": 1000000, "rate": 2, "allowed": true, "limit": 2, "remaining": 0, "reset": 1, "retry": 0}
+      ]
+    },
+    {
+      "name": "maximum effective rate never bypasses the bucket",
+      "steps": [
+        {"atUs": 0, "rate": 1, "allowed": true, "limit": 1, "remaining": 0, "reset": 1, "retry": 0},
+        {"atUs": 0, "rate": 1000000000, "allowed": false, "limit": 1000000000, "remaining": 0, "reset": 1, "retry": 1},
+        {"atUs": 0, "rate": 1000000001, "allowed": false, "limit": 1000000000, "remaining": 0, "reset": 1, "retry": 1},
+        {"atUs": 1, "rate": 1000000001, "allowed": true, "limit": 1000000000, "remaining": 999, "reset": 1, "retry": 0},
+        {"atUs": 1, "rate": 1000000000, "allowed": true, "limit": 1000000000, "remaining": 998, "reset": 1, "retry": 0},
+        {"atUs": 1000001, "rate": 1000000000, "allowed": true, "limit": 1000000000, "remaining": 999999999, "reset": 1, "retry": 0}
+      ]
+    },
+    {
+      "name": "clock rollback rounds header delays up",
+      "steps": [
+        {"atUs": 1200000, "rate": 1, "allowed": true, "limit": 1, "remaining": 0, "reset": 1, "retry": 0},
+        {"atUs": 0, "rate": 1, "allowed": false, "limit": 1, "remaining": 0, "reset": 3, "retry": 3},
+        {"atUs": 0, "rate": 4, "allowed": false, "limit": 4, "remaining": 0, "reset": 3, "retry": 2},
+        {"atUs": 1200000, "rate": 1, "allowed": false, "limit": 1, "remaining": 0, "reset": 1, "retry": 1},
+        {"atUs": 2200000, "rate": 1, "allowed": true, "limit": 1, "remaining": 0, "reset": 1, "retry": 0},
+        {"atUs": 10000000000, "rate": 1, "allowed": true, "limit": 1, "remaining": 0, "reset": 1, "retry": 0},
+        {"atUs": 0, "rate": 1000000000, "allowed": false, "limit": 1000000000, "remaining": 0, "reset": 10001, "retry": 10001}
+      ]
+    }
+  ]
+}

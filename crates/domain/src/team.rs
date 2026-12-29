@@ -204,20 +204,73 @@ pub enum TeamBan {
     Active,
 }
 
-/// Per-sandbox limits enforced on the owning node; `None` means unlimited.
+/// Per-team resource, concurrency, and API rate limits; `None` means unlimited.
+///
+/// For `concurrent_sandboxes`, `Some(0)` freezes all new sandbox launches,
+/// resumes, and forks ("parked project" semantics), whereas `None` is unlimited.
+/// Every other limit requires a positive (`>= 1`) value when set.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TeamLimits {
     pub max_vcpu: Option<u64>,
     pub max_ram_mb: Option<u64>,
     pub max_length_hours: Option<u64>,
+    pub concurrent_sandboxes: Option<u64>,
+    pub concurrent_template_builds: Option<u64>,
+    pub disk_mb: Option<u64>,
+    pub api_team_rps_list: Option<u64>,
+    pub api_team_rps_delete: Option<u64>,
 }
 
-/// A partial update. Omitted limits stay unchanged and zero clears a limit.
+/// Tri-state patch for a nullable team limit.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum LimitPatch {
+    /// Leave the stored limit untouched.
+    #[default]
+    Unchanged,
+    /// Clear the limit back to `NULL` (unlimited).
+    Clear,
+    /// Set the limit to a concrete bound.
+    Set(u64),
+}
+
+impl LimitPatch {
+    pub const fn is_unchanged(self) -> bool {
+        matches!(self, Self::Unchanged)
+    }
+
+    pub const fn from_option(value: Option<Option<u64>>) -> Self {
+        match value {
+            None => Self::Unchanged,
+            Some(None) => Self::Clear,
+            Some(Some(bound)) => Self::Set(bound),
+        }
+    }
+}
+
+/// A partial update to a team's limits.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TeamLimitsUpdate {
-    pub max_vcpu: Option<u64>,
-    pub max_ram_mb: Option<u64>,
-    pub max_length_hours: Option<u64>,
+    pub max_vcpu: LimitPatch,
+    pub max_ram_mb: LimitPatch,
+    pub max_length_hours: LimitPatch,
+    pub concurrent_sandboxes: LimitPatch,
+    pub concurrent_template_builds: LimitPatch,
+    pub disk_mb: LimitPatch,
+    pub api_team_rps_list: LimitPatch,
+    pub api_team_rps_delete: LimitPatch,
+}
+
+impl TeamLimitsUpdate {
+    pub const fn is_empty(&self) -> bool {
+        self.max_vcpu.is_unchanged()
+            && self.max_ram_mb.is_unchanged()
+            && self.max_length_hours.is_unchanged()
+            && self.concurrent_sandboxes.is_unchanged()
+            && self.concurrent_template_builds.is_unchanged()
+            && self.disk_mb.is_unchanged()
+            && self.api_team_rps_list.is_unchanged()
+            && self.api_team_rps_delete.is_unchanged()
+    }
 }
 
 /// Stored digest of a raw API key in E2B's `$sha256$<base64>` form.

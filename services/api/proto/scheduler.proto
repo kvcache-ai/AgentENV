@@ -18,6 +18,12 @@ service Scheduler {
   rpc LookupP2pArtifact(LookupP2pArtifactRequest) returns (LookupP2pArtifactResponse);
   rpc GetNode(GetNodeRequest) returns (GetNodeResponse);
   rpc UnregisterNode(UnregisterNodeRequest) returns (UnregisterNodeResponse);
+  rpc AcquireTeamSandboxQuota(AcquireTeamSandboxQuotaRequest) returns (AcquireTeamSandboxQuotaResponse);
+  rpc ReleaseTeamSandboxQuota(ReleaseTeamSandboxQuotaRequest) returns (ReleaseTeamSandboxQuotaResponse);
+  rpc GetTeamSandboxCounts(GetTeamSandboxCountsRequest) returns (GetTeamSandboxCountsResponse);
+  rpc CheckRateLimit(CheckRateLimitRequest) returns (CheckRateLimitResponse);
+  // Only the primary admits a logical list/metrics request before routing it.
+  rpc AdmitFanout(AdmitFanoutRequest) returns (AdmitFanoutResponse);
 }
 
 message Node {
@@ -165,6 +171,11 @@ message ObservedNode {
   int64 last_seen_unix_ms = 9;
 }
 
+message ActiveTeamSandbox {
+  string sandbox_id = 1;
+  int64 team_id = 2;
+}
+
 message HeartbeatRequest {
   string node_id = 1;
   string cluster_id = 2;
@@ -175,6 +186,13 @@ message HeartbeatRequest {
   NodeSnapshot snapshot = 7;
   repeated string sandbox_ids = 8;
   P2pEndpoint p2p_endpoint = 9;
+  // Active (non-paused, non-killing, non-template-builder) sandboxes owned by
+  // teams on this node, used to reconcile cluster-wide per-team concurrency
+  // quotas and running sandbox counts.
+  repeated ActiveTeamSandbox active_team_sandboxes = 10;
+  // True when the sender populated active_team_sandboxes (including when the
+  // list is legitimately empty). Synthetic admin /nodes pulls leave this false.
+  bool has_active_team_sandboxes = 11;
 }
 
 message HeartbeatResponse {
@@ -198,6 +216,8 @@ message SandboxEvent {
   uint32 requested_cpu = 3;
   uint64 requested_memory_bytes = 4;
   uint64 requested_disk_bytes = 5;
+  int64 team_id = 6;
+  bool template_builder = 7;
 }
 
 message ReportSandboxEventRequest {
@@ -276,3 +296,84 @@ message UnregisterNodeRequest {
 }
 
 message UnregisterNodeResponse {}
+
+enum TeamSandboxQuotaStatus {
+  TEAM_SANDBOX_QUOTA_STATUS_UNSPECIFIED = 0;
+  TEAM_SANDBOX_QUOTA_STATUS_ALLOWED = 1;
+  TEAM_SANDBOX_QUOTA_STATUS_LIMIT_EXCEEDED = 2;
+  TEAM_SANDBOX_QUOTA_STATUS_INVALID_REQUEST = 3;
+}
+
+message AcquireTeamSandboxQuotaRequest {
+  string node_id = 1;
+  int64 team_id = 2;
+  bool has_limit = 3;
+  uint64 limit = 4;
+  repeated string sandbox_ids = 5;
+  bool is_fork = 6;
+  uint64 lease_ttl_ms = 7;
+}
+
+message AcquireTeamSandboxQuotaResponse {
+  TeamSandboxQuotaStatus status = 1;
+  string reservation_id = 2;
+  uint64 active_count = 3;
+  string message = 4;
+}
+
+message ReleaseTeamSandboxQuotaRequest {
+  string node_id = 1;
+  string reservation_id = 2;
+  bool committed = 3;
+  int64 team_id = 4;
+  repeated string sandbox_ids = 5;
+}
+
+message ReleaseTeamSandboxQuotaResponse {}
+
+message GetTeamSandboxCountsRequest {}
+
+message GetTeamSandboxCountsResponse {
+  map<int64, uint64> counts = 1;
+}
+
+message CheckRateLimitRequest {
+  int64 team_id = 1;
+  string method = 2;
+  string route = 3;
+  uint64 rate_per_sec = 4;
+  string dedup_key = 5;
+}
+
+message CheckRateLimitResponse {
+  bool allowed = 1;
+  uint64 limit = 2;
+  uint64 remaining = 3;
+  uint64 reset_after_secs = 4;
+  uint64 retry_after_secs = 5;
+}
+
+message FanoutPolicy {
+  // Echo the refresh ID issued to this gateway on a cache miss.
+  string refresh_id = 1;
+  // Absent in an explicit policy means the node reported unlimited (null).
+  optional uint64 rate_per_sec = 2;
+  uint64 valid_for_ms = 3;
+}
+
+message AdmitFanoutRequest {
+  int64 team_id = 1;
+  string method = 2;
+  string route = 3;
+  // Set only when answering a need_policy response.
+  FanoutPolicy policy = 4;
+}
+
+message AdmitFanoutResponse {
+  oneof result {
+    // No token was consumed. Ask one runtime node for this team's policy.
+    string need_policy = 1;
+    // A successful decision with limit zero means unlimited.
+    CheckRateLimitResponse decision = 2;
+  }
+}

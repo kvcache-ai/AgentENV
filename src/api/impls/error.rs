@@ -15,8 +15,9 @@ use crate::volume::VolumeError;
 /// Unified HTTP-layer API error carrying a typed status class so every handler
 /// returns consistent HTTP status codes and JSON `models::Error` bodies.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) enum ApiError {
+pub(in crate::api) enum ApiError {
     BadRequest(String),
+    Forbidden(String),
     NotFound(String),
     Conflict(String),
     TooManyRequests(String),
@@ -27,8 +28,12 @@ pub(super) enum ApiError {
 }
 
 impl ApiError {
-    pub(super) fn bad_request(message: impl Into<String>) -> Self {
+    pub(in crate::api) fn bad_request(message: impl Into<String>) -> Self {
         Self::BadRequest(message.into())
+    }
+
+    pub(super) fn forbidden(message: impl Into<String>) -> Self {
+        Self::Forbidden(message.into())
     }
 
     pub(super) fn not_found(message: impl Into<String>) -> Self {
@@ -63,6 +68,9 @@ impl ApiError {
             | MetaError::AliasConflict { .. }
             | MetaError::BuildConflict { .. }
             | MetaError::SnapshotConflict { .. } => Self::BadRequest(err.to_string()),
+            MetaError::BuildConcurrencyLimitReached { .. } => {
+                Self::TooManyRequests(err.to_string())
+            }
             _ => Self::from(err),
         }
     }
@@ -70,6 +78,7 @@ impl ApiError {
     pub(super) fn status_code(&self) -> i32 {
         match self {
             Self::BadRequest(_) => 400,
+            Self::Forbidden(_) => 403,
             Self::NotFound(_) => 404,
             Self::Conflict(_) => 409,
             Self::TooManyRequests(_) => 429,
@@ -80,9 +89,10 @@ impl ApiError {
         }
     }
 
-    pub(super) fn http_status(&self) -> StatusCode {
+    pub(in crate::api) fn http_status(&self) -> StatusCode {
         match self {
             Self::BadRequest(_) => StatusCode::BAD_REQUEST,
+            Self::Forbidden(_) => StatusCode::FORBIDDEN,
             Self::NotFound(_) => StatusCode::NOT_FOUND,
             Self::Conflict(_) => StatusCode::CONFLICT,
             Self::TooManyRequests(_) => StatusCode::TOO_MANY_REQUESTS,
@@ -93,9 +103,10 @@ impl ApiError {
         }
     }
 
-    pub(super) fn message(&self) -> &str {
+    pub(in crate::api) fn message(&self) -> &str {
         match self {
             Self::BadRequest(msg)
+            | Self::Forbidden(msg)
             | Self::NotFound(msg)
             | Self::Conflict(msg)
             | Self::TooManyRequests(msg)
@@ -106,9 +117,10 @@ impl ApiError {
         }
     }
 
-    pub(super) fn into_message(self) -> String {
+    pub(in crate::api) fn into_message(self) -> String {
         match self {
             Self::BadRequest(msg)
+            | Self::Forbidden(msg)
             | Self::NotFound(msg)
             | Self::Conflict(msg)
             | Self::TooManyRequests(msg)
@@ -138,7 +150,7 @@ impl ApiError {
         self.into_model_with_code(400)
     }
 
-    pub(super) fn into_response(self) -> Response {
+    pub(in crate::api) fn into_response(self) -> Response {
         let status = self.http_status();
         (status, Json(self.into_model())).into_response()
     }
@@ -211,6 +223,9 @@ impl From<MetaError> for ApiError {
             | MetaError::VolumeNotReady { .. }
             | MetaError::BuildConflict { .. }
             | MetaError::TeamConflict { .. } => Self::Conflict(err.to_string()),
+            MetaError::BuildConcurrencyLimitReached { .. } => {
+                Self::TooManyRequests(err.to_string())
+            }
             MetaError::MissingLayers { .. } | MetaError::Unavailable { .. } => {
                 Self::ServiceUnavailable(err.to_string())
             }
@@ -291,7 +306,9 @@ impl From<OrchestratorError> for ApiError {
             OrchestratorError::SandboxNotFound(id) => {
                 Self::NotFound(format!("sandbox {id} not found"))
             }
-            OrchestratorError::InvalidSandboxState { .. } => Self::BadRequest(err.to_string()),
+            OrchestratorError::InvalidSandboxState { .. }
+            | OrchestratorError::MaxInstanceLengthExceeded => Self::BadRequest(err.to_string()),
+            OrchestratorError::ResourceLimitExceeded(message) => Self::BadRequest(message),
             OrchestratorError::SandboxOperationFailed {
                 sandbox_id,
                 operation,

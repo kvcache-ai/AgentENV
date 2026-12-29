@@ -54,11 +54,13 @@ impl TemplateBuilder {
         snapshot_id: SnapshotId,
         spec: TemplateBuildSpec,
     ) -> TemplateBuildResult<SnapshotRecord> {
+        let max_disk_mib = spec.max_disk_mib;
         let plan = self.plan_fresh(&spec, snapshot_id)?;
         self.execute_and_publish(
             snapshot_manager,
             owner,
             plan,
+            max_disk_mib,
             "build snapshot artifacts from requested base",
         )
         .await
@@ -72,18 +74,20 @@ impl TemplateBuilder {
         snapshot_id: SnapshotId,
         base_snapshot: &SnapshotRecord<Arc<SnapshotHandle>>,
     ) -> TemplateBuildResult<SnapshotRecord> {
+        let max_disk_mib = spec.max_disk_mib;
         let plan = self.plan_from_snapshot(&spec, snapshot_id, base_snapshot)?;
         self.execute_and_publish(
             snapshot_manager,
             owner,
             plan,
+            max_disk_mib,
             "build snapshot artifacts from committed snapshot",
         )
         .await
     }
 
     #[tracing::instrument(
-        skip(self, snapshot_manager, owner, plan, operation),
+        skip(self, snapshot_manager, owner, plan, max_disk_mib, operation),
         fields(build_id = %plan.build_snapshot_id)
     )]
     async fn execute_and_publish(
@@ -91,6 +95,7 @@ impl TemplateBuilder {
         snapshot_manager: &SnapshotManager,
         owner: TeamId,
         plan: BuildPlan,
+        max_disk_mib: Option<u64>,
         operation: &'static str,
     ) -> TemplateBuildResult<SnapshotRecord> {
         let alias = plan.alias.clone();
@@ -123,6 +128,13 @@ impl TemplateBuilder {
             .div_ceil(1 << 20)
             .try_into()
             .unwrap_or(u32::MAX);
+        if let Some(max_disk) = max_disk_mib.filter(|max| u64::from(resources.disk_size_mib) > *max)
+        {
+            return Err(TemplateBuildError::invalid_input(format!(
+                "diskSizeMB ({}) exceeds the team limit of {max_disk} MiB",
+                resources.disk_size_mib
+            )));
+        }
 
         info!("publishing template snapshot");
         let record = snapshot_manager
@@ -209,6 +221,15 @@ impl TemplateBuilder {
             )));
         }
         let resources = base_snapshot.config.resources;
+        if let Some(max_disk) = spec
+            .max_disk_mib
+            .filter(|max| resources.disk_size_mib > 0 && u64::from(resources.disk_size_mib) > *max)
+        {
+            return Err(TemplateBuildError::invalid_input(format!(
+                "diskSizeMB ({}) exceeds the team limit of {max_disk} MiB",
+                resources.disk_size_mib
+            )));
+        }
         if let Some(requested) = spec.resources {
             if requested.cpu_count != resources.cpu_count
                 || requested.memory_mib != resources.memory_mib
