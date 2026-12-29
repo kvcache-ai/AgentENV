@@ -3770,6 +3770,13 @@ impl std::convert::TryFrom<HeaderValue> for header::IntoHeaderValue<MemoryMb> {
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, validator::Validate)]
 #[cfg_attr(feature = "conversion", derive(frunk::LabelledGeneric))]
 pub struct NewColdSandbox {
+    /// VMM that runs the sandbox. Defaults to firecracker.
+    /// Note: inline enums are not fully supported by openapi-generator
+    #[serde(rename = "backend")]
+    #[validate(custom(function = "check_xss_string"))]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub backend: Option<String>,
+
     /// External OCI image reference, published OverlayBD description digest (sha256:...), or image tag (aenv/name[:tag]) to use as the sandbox rootfs. Published images and tags are resolved from the configured shared repository. Cold starts may pull and convert OCI layers on a cache miss and can take tens of seconds.
     #[serde(rename = "image")]
     #[validate(custom(function = "check_xss_string"))]
@@ -3859,7 +3866,7 @@ pub struct NewColdSandbox {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub attached_drives: Option<Vec<models::AttachedDrive>>,
 
-    /// Additional kernel command-line arguments appended to the Firecracker boot args for this cold-start sandbox. Arguments are whitespace-separated and may contain only 0-9, a-z, A-Z, underscore, hyphen, dot, slash, plus, or equals sign, so base64 values are allowed. The server also applies the firecracker.allowed_extra_boot_args_prefixes allowlist; non-matching or invalid arguments are silently ignored.
+    /// Additional kernel command-line arguments appended to the selected backend's boot args for this cold-start sandbox. Arguments are whitespace-separated and may contain only 0-9, a-z, A-Z, underscore, hyphen, dot, slash, plus, or equals sign, so base64 values are allowed. The server also applies the backend's allowed_extra_boot_args_prefixes allowlist; non-matching or invalid arguments are silently ignored.
     #[serde(rename = "extraBootArgs")]
     #[validate(custom(function = "check_xss_string"))]
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -3870,6 +3877,7 @@ impl NewColdSandbox {
     #[allow(clippy::new_without_default, clippy::too_many_arguments)]
     pub fn new(image: String) -> NewColdSandbox {
         NewColdSandbox {
+            backend: None,
             image,
             timeout: Some(15),
             auto_pause: Some(true),
@@ -3897,6 +3905,9 @@ impl NewColdSandbox {
 impl std::fmt::Display for NewColdSandbox {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let params: Vec<Option<String>> = vec![
+            self.backend
+                .as_ref()
+                .map(|backend| ["backend".to_string(), backend.to_string()].join(",")),
             Some("image".to_string()),
             Some(self.image.to_string()),
             self.timeout
@@ -3973,6 +3984,7 @@ impl std::str::FromStr for NewColdSandbox {
         #[derive(Default)]
         #[allow(dead_code)]
         struct IntermediateRep {
+            pub backend: Vec<String>,
             pub image: Vec<String>,
             pub timeout: Vec<u32>,
             pub auto_pause: Vec<bool>,
@@ -4012,6 +4024,10 @@ impl std::str::FromStr for NewColdSandbox {
             if let Some(key) = key_result {
                 #[allow(clippy::match_single_binding)]
                 match key {
+                    #[allow(clippy::redundant_clone)]
+                    "backend" => intermediate_rep.backend.push(
+                        <String as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
+                    ),
                     #[allow(clippy::redundant_clone)]
                     "image" => intermediate_rep.image.push(
                         <String as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
@@ -4106,6 +4122,7 @@ impl std::str::FromStr for NewColdSandbox {
 
         // Use the intermediate representation to return the struct
         std::result::Result::Ok(NewColdSandbox {
+            backend: intermediate_rep.backend.into_iter().next(),
             image: intermediate_rep
                 .image
                 .into_iter()
@@ -6682,6 +6699,12 @@ pub struct Sandbox {
     #[serde(default = "default_optional_nullable")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub domain: Option<Nullable<String>>,
+
+    /// Guest operating system of the sandbox (linux or windows)
+    #[serde(rename = "guestOS")]
+    #[validate(custom(function = "check_xss_string"))]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub guest_os: Option<String>,
 }
 
 impl Sandbox {
@@ -6701,6 +6724,7 @@ impl Sandbox {
             envd_access_token: None,
             traffic_access_token: None,
             domain: None,
+            guest_os: None,
         }
     }
 }
@@ -6745,6 +6769,9 @@ impl std::fmt::Display for Sandbox {
                 ]
                 .join(",")
             }),
+            self.guest_os
+                .as_ref()
+                .map(|guest_os| ["guestOS".to_string(), guest_os.to_string()].join(",")),
         ];
 
         write!(
@@ -6774,6 +6801,7 @@ impl std::str::FromStr for Sandbox {
             pub envd_access_token: Vec<String>,
             pub traffic_access_token: Vec<String>,
             pub domain: Vec<String>,
+            pub guest_os: Vec<String>,
         }
 
         let mut intermediate_rep = IntermediateRep::default();
@@ -6831,6 +6859,10 @@ impl std::str::FromStr for Sandbox {
                                 .to_string(),
                         );
                     }
+                    #[allow(clippy::redundant_clone)]
+                    "guestOS" => intermediate_rep.guest_os.push(
+                        <String as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
+                    ),
                     _ => {
                         return std::result::Result::Err(
                             "Unexpected key while parsing Sandbox".to_string(),
@@ -6873,6 +6905,7 @@ impl std::str::FromStr for Sandbox {
             domain: std::result::Result::Err(
                 "Nullable types not supported in Sandbox".to_string(),
             )?,
+            guest_os: intermediate_rep.guest_os.into_iter().next(),
         })
     }
 }

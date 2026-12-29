@@ -1880,7 +1880,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap().keep();
         let orchestrator = Orchestrator::new(
             crate::orchestrator::InMemoryMetadataStore::new(),
-            crate::sandbox::FirecrackerSandboxFactory::new(),
+            crate::sandbox::SandboxFactory::new(),
             FileBackedSandboxPersister::new_for_test(root.as_path().to_path_buf()),
         )
         .await

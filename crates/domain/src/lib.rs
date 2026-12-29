@@ -36,13 +36,14 @@ pub use image::{
 };
 pub use layer::{ExternalLayer, LayerRef, ManagedLayerRef};
 pub use resource::ResourceKind;
-pub use sandbox::{CustomExtensionParams, SandboxResources, VirtualizationMode};
+pub use sandbox::{CustomExtensionParams, GuestOs, SandboxResources, VirtualizationMode};
 pub use snapshot::{
     layer_path, posix_layer_path, posix_snapshot_dir, rootfs_snapshot_image_tag, snapshot_dir,
     CommandContext, CommittedAttachedDrive, MemoryStartupPackInfo, PersistedDiskImagePublication,
     SnapshotAlias, SnapshotConfig, SnapshotId, SnapshotListCursor, SnapshotListFilter,
     SnapshotManifest, SnapshotPlacement, SnapshotRecord, SnapshotRuntimeVersions, SnapshotSource,
     SnapshotSourceKind, SnapshotVolume, StartupCommand, FIRECRACKER_BACKEND, LAYERS_DIR,
+    QEMU_BACKEND,
 };
 pub use team::{
     ApiKeyHash, ApiKeyIdentity, ApiKeyRecord, NewApiKey, Scope, TeamBan, TeamId, TeamLimits,
