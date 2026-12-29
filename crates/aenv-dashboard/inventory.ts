@@ -39,6 +39,7 @@ type Reply<T> = {
   unreachable?: number
   next_token?: string
   total_running?: number
+  log_sources?: string[]
 }
 export type Action = "Pause" | "Resume" | "Snapshot" | "Delete"
 export type Job = { id: string; request: object }
@@ -200,28 +201,46 @@ function readLabels() {
     throw Error("Invalid local names")
   return data as Record<string, string>
 }
-export const editing = signal<{ id: string; snapshot: boolean } | null>(null)
-export const editValue = signal(""),
-  editError = signal("")
-export function editGuest(id: string, snapshot: boolean) {
+export const editing = signal(""),
+  editValue = signal(""),
+  editError = signal(""),
+  snapshotID = signal(""),
+  snapshotName = signal("")
+export function cancelEdit() {
+  editing.set("")
+  snapshotID.set("")
+  editError.set("")
+}
+export function editGuest(id: string) {
   const guest = findGuest(id)
   if (!guest) return
-  editValue.set(snapshot ? "" : display(guest))
-  editError.set("")
-  editing.set({ id, snapshot })
+  cancelEdit()
+  editValue.set(display(guest))
+  editing.set(id)
+}
+export function startSnapshot(id: string) {
+  cancelEdit()
+  snapshotName.set("")
+  snapshotID.set(id)
+}
+export function saveSnapshot() {
+  const id = snapshotID()
+  if (!id || busy()) return
+  if (findGuest(id)?.state !== "running") {
+    cancelEdit()
+    message.set("Only running sandboxes can be snapshotted")
+    return
+  }
+  cancelEdit()
+  void execute([{ id, request: { Capture: [id, snapshotName().trim()] } }])
 }
 export function saveGuestEdit(reset = false) {
-  const edit = editing()
-  if (!edit || busy()) return
-  const { id, snapshot } = edit
+  const id = editing()
+  if (!id || busy()) return
   try {
-    const g = findGuest(id)
-    if (!g) throw Error("Sandbox no longer listed")
-    if (snapshot) {
-      if (g.state !== "running") throw Error("Only running sandboxes can be snapshotted")
-      void execute([{ id, request: { Capture: [id, editValue().trim()] } }])
-    } else rename(id, reset ? null : editValue())
-    editing.set(null)
+    if (!findGuest(id)) throw Error("Sandbox no longer listed")
+    rename(id, reset ? null : editValue())
+    cancelEdit()
   } catch (e) {
     editError.set(String(e))
   }
@@ -273,7 +292,7 @@ function cancelReads() {
   refreshing.set(false)
 }
 function resetPaging(tokens = [""], size = defaultPageSize, state = "All", asc = false) {
-  editing.set(null)
+  cancelEdit()
   pageTokens.set(tokens)
   nextToken.set("")
   pageSize.set(size)
@@ -479,7 +498,8 @@ export function selectNone() {
 export function prune() {
   const ids = new Set(visible().map((g) => g.sandboxID))
   selection.set(new Set([...selection()].filter((id) => ids.has(id))))
-  if (page() === "Sandboxes" && editing() && !ids.has(editing()!.id)) editing.set(null)
+  const active = editing() || snapshotID()
+  if (page() === "Sandboxes" && active && !ids.has(active)) cancelEdit()
   if (!ids.has(cursor())) cursor.set("")
   if (!ids.has(anchor)) anchor = ""
 }
@@ -639,8 +659,8 @@ export const nodes = signal<Row[]>([]),
   detail = signal(""),
   resourceError = signal("")
 export const logQuery = signal(""),
-  logNode = signal(""),
-  logService = signal(""),
+  logSource = signal(""),
+  logFiles = signal<string[]>([]),
   level = signal("All"),
   paused = signal(false)
 export const selectedGuest = computed(() => findGuest(guestID()))
@@ -678,7 +698,7 @@ export function openPage(next: string, id = "") {
     return
   }
   cancelReads()
-  editing.set(null)
+  cancelEdit()
   workspace.set(next === "Workspace" ? findGuest(id) : undefined)
   message.set("")
   if (feedback()?.kind === "success") feedback.set(null)
@@ -686,7 +706,8 @@ export function openPage(next: string, id = "") {
   resources.set([])
   detail.set("")
   resourceError.set("")
-  logNode.set(next === "AENV logs" ? id : "")
+  logSource.set(next === "AENV logs" ? id : "")
+  logFiles.set([])
   page.set(next)
   guestID.set(id)
   selectTab(next === "AENV logs" ? "Logs" : "Overview")
@@ -699,14 +720,13 @@ export function selectTab(name: string) {
   output.set([])
   outputError.set("")
   outputLoading.set(false)
-  logService.set("")
   logQuery.set("")
   level.set("All")
   paused.set(false)
   void loadContent()
 }
-export function chooseLogNode(id: string) {
-  logNode.set(id)
+export function chooseLogSource(id: string) {
+  logSource.set(id)
   selectTab("Logs")
 }
 export async function loadContent() {
@@ -719,20 +739,30 @@ export async function loadContent() {
     ticket = ++contentVersion
   outputLoading.set(true)
   try {
+    let node = ""
     if (service) {
       await loadNodes()
       if (ticket !== contentVersion || paused()) return
       if (nodeError()) throw Error(nodeError())
-      if (!logNode()) logNode.set(nodes().find((n) => n.status === "ready")?.id || nodes()[0]?.id || "")
-      if (!nodes().some((n) => n.id === logNode()))
+      const ready = nodes().find((n) => n.status === "ready")?.id || nodes()[0]?.id || ""
+      if (!logSource()) logSource.set(ready)
+      // Shared files are mounted on every runtime. Read just one copy.
+      node = logFiles().includes(logSource()) ? ready : logSource()
+      if (!node || !nodes().some((n) => n.id === node))
         throw Error("Log source unavailable. Select a reporting node.")
     }
-    const reply = service
-      ? await rpc<Row>("ServiceLogs", undefined, logNode())
-      : await rpc<Row>({ [kind]: id })
+    const reply = service ? await rpc<Row>("ServiceLogs", undefined, node) : await rpc<Row>({ [kind]: id })
     if (ticket !== contentVersion || paused()) return
     if (kind === "History") monitor.history(id, reply.rows)
-    else output.set(service ? reply.rows.map((r) => ({ ...r, logNode: logNode() })) : reply.rows)
+    else if (service) {
+      const source = (r: Row) => r.fields?.service || "node"
+      const files = reply.log_sources ?? reply.rows.map(source)
+      logFiles.set([...new Set(files.filter((name) => name !== "node"))])
+      const container = (r: Row) => (source(r) === "node" ? node : source(r))
+      output.set(
+        reply.rows.filter((r) => container(r) === logSource()).map((r) => ({ ...r, container: logSource() })),
+      )
+    } else output.set(reply.rows)
     outputError.set(reply.notice)
   } catch (e) {
     if (ticket === contentVersion && !paused()) {

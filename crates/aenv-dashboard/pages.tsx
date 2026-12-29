@@ -4,6 +4,7 @@ import { View, Text, windowSize, Image, List, Scroll, signal, computed } from "n
 import {
   Bar,
   GuestEditor,
+  SnapshotEditor,
   Field,
   Search,
   SandboxMenu,
@@ -207,8 +208,8 @@ function logLine(r: Row) {
   const severity = String(r.level || "info").toUpperCase()
   const tone: Tone =
     severity === "ERROR" ? "red" : severity === "WARN" ? "amber" : severity === "INFO" ? "green" : "blue"
-  const label = r.logNode
-    ? "[" + r.logNode + " / " + (service || "node") + "] "
+  const label = r.container
+    ? "[" + r.container + "] "
     : service && service !== "node" && service !== target
       ? "[" + service + "] "
       : ""
@@ -228,7 +229,6 @@ function logLine(r: Row) {
     .join(" ")
     .toLowerCase()
   return {
-    service: service || "node",
     timestamp,
     severity,
     tone,
@@ -247,12 +247,7 @@ const logLines = computed(() =>
 const logs = computed(() => {
   const query = logQuery().trim().toLowerCase()
   const filter = level().toUpperCase()
-  return logLines().filter(
-    (r) =>
-      (!m.logService() || m.logService() === r.service) &&
-      (filter === "ALL" || filter === r.severity) &&
-      r.search.includes(query),
-  )
+  return logLines().filter((r) => (filter === "ALL" || filter === r.severity) && r.search.includes(query))
 })
 function LogFilter(p: { label: string; value: string; options: string[]; select: (v: string) => void }) {
   return (
@@ -365,7 +360,7 @@ function Workspace(p: { controls: Controls }) {
     <View class="flex-1 gap-4">
       <View class={row + "gap-2"}>
         <Button title="Back" icon="back" plain act={() => openPage("Sandboxes")} />
-        {m.editing()?.id === id() ? (
+        {m.editing() === id() ? (
           <GuestEditor workspace />
         ) : (
           <>
@@ -381,6 +376,7 @@ function Workspace(p: { controls: Controls }) {
         )}
         <Label color={running() ? "green" : "amber"} value={text(guest()?.state)} />
         <View class="flex-1" />
+        {m.snapshotID() === id() && <SnapshotEditor />}
         <SandboxActions
           id={id()}
           state={guest()?.state || ""}
@@ -457,14 +453,8 @@ function Workspace(p: { controls: Controls }) {
     </View>
   )
 }
-function Cluster(p: { controls: Controls }) {
+function Cluster() {
   const stats = computed(() => monitor.activity())
-  const due = computed(() =>
-    m
-      .guests()
-      .filter((g) => g.state === "running" && (m.deadline(g) ?? Infinity) <= time() * 1000 + 300000)
-      .sort((a, b) => m.deadline(a)! - m.deadline(b)!),
-  )
   const inspect = (id: string) => {
     openPage("Nodes")
     detail.set(id)
@@ -515,18 +505,7 @@ function Cluster(p: { controls: Controls }) {
         <Charts cluster />
         <View class="gap-2 p-4" style={box()}>
           <Label value="Needs attention" bold size={16} />
-          {!due().length && !cluster().alerts.length && <Note value="No active alerts" />}
-          {!!due().length && (
-            <Label value={"Expiring soon · " + m.session().slug + " · current page"} color="dim" />
-          )}
-          {due().map((g) => (
-            <View class={row + "gap-3"}>
-              <Icon name="clock" tone="amber" />
-              <Label value={m.display(g) + " · " + g.sandboxID} flex />
-              <Label color="amber" value={m.expiry(g)} />
-              <Button small title="Set timeout" act={() => p.controls.show("Set timeout", g.sandboxID)} />
-            </View>
-          ))}
+          {!cluster().alerts.length && <Note value="No active alerts" />}
           {!!cluster().alerts.length && <Label value="Cluster alerts" color="dim" />}
           {cluster().alerts.map((a) => (
             <View class={row + "gap-3"}>
@@ -982,23 +961,17 @@ export function Content(p: Controls) {
         ) : page() === "Teams" && m.session().admin ? (
           <Teams />
         ) : page() === "Overview" ? (
-          <Cluster controls={p} />
+          <Cluster />
         ) : page() === "AENV logs" ? (
           <>
             <View class={row + "gap-3"}>
               <Label value="AENV logs" bold size={24} flex />
-              <Label value="Node / pod" color="dim" />
+              <Label value="Container" color="dim" />
               <LogFilter
-                label="Select node"
-                value={m.logNode()}
-                options={nodes().map((n) => n.id)}
-                select={m.chooseLogNode}
-              />
-              <LogFilter
-                label="All services"
-                value={m.logService()}
-                options={["", ...new Set(logLines().map((r) => r.service))]}
-                select={(v) => m.logService.set(v)}
+                label="Select container"
+                value={m.logSource()}
+                options={[...new Set([...nodes().map((n) => n.id), ...m.logFiles()])]}
+                select={m.chooseLogSource}
               />
             </View>
             {!!m.outputError() && <Note value={m.outputError()} tone="amber" />}

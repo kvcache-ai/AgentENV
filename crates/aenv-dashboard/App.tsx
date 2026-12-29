@@ -10,6 +10,7 @@ import {
   Button,
   Bar,
   GuestEditor,
+  SnapshotEditor,
   fill,
   SandboxMenu,
   Launch,
@@ -291,7 +292,7 @@ function GuestRow(p: { guest: Guest }) {
       }}
       hoverStyle={{ backgroundColor: c("hover") }}
       onPress={() => {
-        if (model.editing()?.id !== id()) openPage("Workspace", id())
+        if (model.editing() !== id() && model.snapshotID() !== id()) openPage("Workspace", id())
       }}
     >
       <Checkbox title={"Select " + id()} checked={checked()} act={(shift) => model.toggle(id(), shift)} />
@@ -303,7 +304,7 @@ function GuestRow(p: { guest: Guest }) {
           <Icon name="box" tone={paused() ? "amber" : "green"} size={18} />
         </View>
         <View class="flex-1 gap-[3px]">
-          {model.editing()?.id === id() ? (
+          {model.editing() === id() ? (
             <View class="h-6 flex-row">
               <GuestEditor />
             </View>
@@ -354,32 +355,41 @@ function GuestRow(p: { guest: Guest }) {
         fraction={ratio(m().memUsed, m().memTotal)}
         tone="lilac"
       />
-      <View style={{ width: widths()[4] }}>
-        <Label
-          value={model.expiry(p.guest)}
-          color={(model.deadline(p.guest) ?? Infinity) - Date.now() < 300000 ? "amber" : "dim"}
-        />
-      </View>
-      {disk() && (
-        <Metric
-          column={5}
-          value={bytes(m().diskUsed)}
-          fraction={ratio(m().diskUsed, m().diskTotal)}
-          tone="green"
-        />
+      {model.snapshotID() === id() ? (
+        <View
+          class={row + "justify-end"}
+          style={{ width: widths()[4] + (disk() ? widths()[5] : 0) + actionWidth() }}
+        >
+          <SnapshotEditor />
+        </View>
+      ) : (
+        <>
+          {" "}
+          <View style={{ width: widths()[4] }}>
+            <Label value={model.expiry(p.guest)} color="dim" />
+          </View>
+          {disk() && (
+            <Metric
+              column={5}
+              value={bytes(m().diskUsed)}
+              fraction={ratio(m().diskUsed, m().diskTotal)}
+              tone="green"
+            />
+          )}
+          <View class={row + "justify-end gap-[6px]"} style={{ width: actionWidth() }}>
+            {p.guest.state === "running" && (
+              <Button title="Shell" icon="terminal" only={room() < 790} act={() => openPage("Shell", id())} />
+            )}
+            <SandboxActions
+              id={id()}
+              state={p.guest.state}
+              compact
+              snapshot={() => show("Create snapshot", id())}
+            />
+            <SandboxMenu id={id()} state={p.guest.state} show={show} />
+          </View>
+        </>
       )}
-      <View class={row + "justify-end gap-[6px]"} style={{ width: actionWidth() }}>
-        {p.guest.state === "running" && (
-          <Button title="Shell" icon="terminal" only={room() < 790} act={() => openPage("Shell", id())} />
-        )}
-        <SandboxActions
-          id={id()}
-          state={p.guest.state}
-          compact
-          snapshot={() => show("Create snapshot", id())}
-        />
-        <SandboxMenu id={id()} state={p.guest.state} show={show} />
-      </View>
     </View>
   )
 }
@@ -405,9 +415,9 @@ function closeModal() {
 }
 function show(title: string, id = ""): void {
   if (title === "Delete") return review([{ id, request: { Delete: ["Sandboxes", id] } }], "Delete")
-  if (title === "Rename locally" || title === "Create snapshot")
-    return model.editGuest(id, title === "Create snapshot")
-  model.editing.set(null)
+  if (title === "Rename locally") return model.editGuest(id)
+  if (title === "Create snapshot") return model.startSnapshot(id)
+  model.cancelEdit()
   snapshotTicket++
   dialogVersion++
   host.aenvFold()
@@ -810,7 +820,7 @@ function shortcut(e: any) {
     return
   if (k === "escape") {
     if (modal()) closeModal()
-    else if (model.editing()) model.editing.set(null)
+    else if (model.editing() || model.snapshotID()) model.cancelEdit()
     else if (inlineTeamEdit()) cancelTeamEdit()
     else if (model.detail()) model.detail.set("")
     else if (page() === "Workspace") openPage("Sandboxes")

@@ -4,7 +4,10 @@ import { icons } from "./icons"
 import {
   editError,
   editValue,
-  editing,
+  cancelEdit,
+  snapshotID,
+  snapshotName,
+  saveSnapshot,
   saveGuestEdit,
   busy,
   execute,
@@ -194,7 +197,7 @@ export function SandboxActions(p: { id: string; state: string; compact?: boolean
   const toggle = () => (paused() ? "Resume" : "Pause")
   return (
     <>
-      {p.state === "running" && (
+      {p.state === "running" && snapshotID() !== p.id && (
         <Button
           title={current() === "Capture" ? "Saving…" : "Snapshot"}
           label={p.compact ? "Snapshot " + p.id : undefined}
@@ -412,19 +415,18 @@ export function InlineInput(p: {
 }
 
 export function GuestEditor(p: { workspace?: boolean }) {
-  const snapshot = () => editing()?.snapshot
   return (
     <View class={row + "flex-1 gap-1"} style={{ maxWidth: p.workspace ? 360 : undefined }}>
       <InlineInput
         autoFocus
-        title={snapshot() ? "Snapshot name (optional)" : "Display name in this browser"}
+        title="Display name in this browser"
         state={editValue}
         size={p.workspace ? 20 : 14}
         changed={() => editError.set("")}
         submit={() => saveGuestEdit()}
       />
       <Button
-        title={snapshot() ? "Create snapshot" : "Save"}
+        title="Save"
         only
         small
         plain
@@ -433,18 +435,42 @@ export function GuestEditor(p: { workspace?: boolean }) {
         disabled={busy()}
         act={() => saveGuestEdit()}
       />
-      <Button title="Cancel" only small plain icon="close" act={() => editing.set(null)} />
-      {!snapshot() && (
-        <Button
-          title="Reset"
-          only
-          small
-          plain
-          icon="refresh"
-          disabled={busy()}
-          act={() => saveGuestEdit(true)}
-        />
-      )}
+      <Button title="Cancel" only small plain icon="close" act={cancelEdit} />
+      <Button
+        title="Reset"
+        only
+        small
+        plain
+        icon="refresh"
+        disabled={busy()}
+        act={() => saveGuestEdit(true)}
+      />
+    </View>
+  )
+}
+
+export function SnapshotEditor() {
+  return (
+    <View class={row + "gap-1"} style={{ width: 260 }}>
+      <Icon name="snap" tone="blue" />
+      <InlineInput
+        autoFocus
+        title="Snapshot name (optional)"
+        state={snapshotName}
+        size={14}
+        submit={saveSnapshot}
+      />
+      <Button
+        title="Create snapshot"
+        only
+        small
+        plain
+        icon="check"
+        tone="green"
+        disabled={busy()}
+        act={saveSnapshot}
+      />
+      <Button title="Cancel snapshot" only small plain icon="close" act={cancelEdit} />
     </View>
   )
 }

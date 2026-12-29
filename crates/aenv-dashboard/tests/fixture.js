@@ -221,6 +221,7 @@ const site = async (options = {}) => {
         JSON.stringify({
           Ok: {
             endpoint: "fixture",
+            log_sources: query === "ServiceLogs" ? options.logSources : undefined,
             notice: query.Files?.preview ? "sample text" : "",
             rows,
             created_id,

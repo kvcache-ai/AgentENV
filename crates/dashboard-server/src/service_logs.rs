@@ -230,6 +230,7 @@ fn read_sources() -> Result<Reply> {
         notice = format!("No recent AENV logs · {notice}");
     }
     Ok(Reply {
+        log_sources: labels,
         rows,
         notice,
         ..Default::default()
@@ -622,6 +623,7 @@ mod tests {
         std::env::remove_var(FILES_ENV);
         assert_eq!(reply.rows.len(), 2);
         assert!(reply.notice.contains("gateway log unavailable"));
+        assert!(reply.log_sources.iter().any(|name| name == "gateway"));
 
         std::env::set_var(FILES_ENV, "gateway");
         assert!(read_sources().is_err());

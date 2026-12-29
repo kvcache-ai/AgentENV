@@ -146,6 +146,7 @@ test("Charts keep every point and break on gaps; numeric columns sort decimals",
 
 test("Log lines preserve microseconds, target and searchable fields", async (t) => {
   const { s, p, click, wait, errors } = await setup(t, {
+    logSources: ["gateway", "scheduler"],
     logs: [
       {
         timestamp: "2026-12-23T00:44:44.131833+00:00",
@@ -165,16 +166,20 @@ test("Log lines preserve microseconds, target and searchable fields", async (t) 
   await p.goto(s.base)
   await click("AENV logs")
   const line =
-    "2026-12-23T00:44:44.131833Z  INFO [node-east / node] agentenv::image::cache::service: " +
+    "2026-12-23T00:44:44.131833Z  INFO [node-east] agentenv::image::cache::service: " +
     "image cache maintenance pass complete reclaimed=0 freed_bytes=0 retained=44"
   await p.getByLabel(line, { exact: true }).waitFor()
-  await wait("[node-east / gateway]")
-  await click("All services")
+  assert.equal(await p.getByText("retrying", { exact: true }).count(), 0)
+  await click("Select container")
+  await p.getByRole("menuitem", { name: "scheduler", exact: true }).click()
+  await wait("No matching log entries")
+  await click("Select container")
   await p.getByRole("menuitem", { name: "gateway", exact: true }).click()
+  await wait("[gateway]")
   await wait("1 entry · Newest first")
   assert.equal(await p.getByLabel(line, { exact: true }).count(), 0)
-  await click("All services")
-  await p.getByRole("menuitem", { name: "All services", exact: true }).click()
+  await click("Select container")
+  await p.getByRole("menuitem", { name: "node-east", exact: true }).click()
   const search = p.getByRole("textbox").first()
   await search.fill("target=agentenv")
   await wait("1 entry · Newest first")
@@ -183,6 +188,8 @@ test("Log lines preserve microseconds, target and searchable fields", async (t) 
   await click("Warn")
   await wait("No matching log entries")
   await search.fill("")
+  await click("Select container")
+  await p.getByRole("menuitem", { name: "gateway", exact: true }).click()
   await p.getByText("retrying", { exact: true }).filter({ visible: true }).waitFor()
   assert.deepEqual(errors, [])
 })

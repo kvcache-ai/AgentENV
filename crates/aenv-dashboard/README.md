@@ -127,7 +127,7 @@ shell connection. The package includes their MIT licenses.
   **Open workspace** from **…**. **Back** or Esc returns to the filtered
   inventory. Click the ID to copy it, or **Shell** for direct terminal access.
 - Use **Pause** or **Snapshot** beside **Shell** on a running sandbox or in its
-  workspace. **Snapshot** opens an inline field for an optional name.
+  workspace. **Snapshot** opens a separate optional name field in the action area.
   Press **Enter** to create or **Escape** to cancel. Paused sandboxes show
   **Resume**, which starts a five-minute timeout.
 - Select checkboxes to pause, resume, snapshot or delete in bulk. Shift-click
@@ -208,16 +208,15 @@ rules. **Files** opens the guest's shell and read-only file browser.
 
 ## AENV service logs
 
-Choose **Cluster → AENV logs** to read one node at a time. **Node / pod**
-selects the source, and **All services** filters the returned entries by
-service. The source label shows the reporting node and the service name.
+Choose **Cluster → AENV logs** and select a **Container**. The list includes
+each reporting node and each configured log file source once. Each line
+shows the selected container name. **View logs** opens the selected node.
 In the bundled Kubernetes DaemonSet, the pod name is the node ID.
 The dashboard does not collect other pods' stdout automatically.
 
 The bundled Docker Compose deployment mirrors gateway and scheduler events
 to separate rotating JSON files. Both nodes mount the same files read-only.
-Selecting another node changes the node stream. The two control plane
-streams are shared across nodes. The 200-entry window shares space across
+The two control plane streams are shared across nodes. The 200-entry window shares space across
 services so a burst of node events keeps quieter services visible.
 
 The node captures its own tracing events in a bounded in-memory buffer
@@ -234,12 +233,11 @@ copy it.
 
 ## Cluster overview
 
-Select **Cluster → Overview** to inspect nodes, view sandbox counts and
-adjust timeouts for running sandboxes with five minutes or less remaining.
+Select **Cluster → Overview** to inspect nodes and view sandbox counts.
 Running and paused totals include every team on ready and draining nodes,
 independent of the selected team, page or filter. The card shows coverage when
 some nodes cannot report both counts. Opening a node directly shows that node
-only. Expiry warnings and timeout actions cover the active team's current page.
+only. Use **Set timeout** on a running sandbox to change its deadline.
 The overview flags nodes outside the ready state, incomplete capacity data,
 and utilization or active allocations of at least 90%. Select **Inspect**
 or a capacity row for CPU, memory, paused reservations and disk usage.

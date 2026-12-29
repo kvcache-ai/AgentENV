@@ -93,6 +93,8 @@ pub enum Request {
 
 #[derive(Serialize, Deserialize, Default, Debug)]
 pub struct Reply {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub log_sources: Vec<String>,
     pub rows: Vec<Value>,
     pub notice: String,
     pub endpoint: String,
