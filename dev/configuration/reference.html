@@ -36,7 +36,7 @@
             const path_to_root = "../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../searchindex-4ee0a316.js";
+            window.path_to_searchindex_js = "../searchindex-02630f77.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../toc-cef4960d.js"></script>
@@ -232,6 +232,43 @@ local path overrides, not the default dependency catalog.</p>
 <tr><td><code>work_dir</code></td><td>string</td><td><code>"$AENV_HOME/firecracker-work"</code></td><td>Parent directory for per-sandbox Firecracker work directories. These dirs contain runtime sockets, symlinks, local logs, and writable OverlayBD upper layer data such as <code>overlaybd/upper.data</code> and <code>overlaybd/upper.index</code></td></tr>
 <tr><td><code>serial_dir</code></td><td>string</td><td><code>"$AENV_HOME/logs/serial"</code></td><td>Directory for persistent Firecracker logs when enabled (per-sandbox subdirectories). Setting this path alone does not enable logging</td></tr>
 <tr><td><code>log_level</code></td><td>string</td><td>unset (disabled)</td><td>Optional Firecracker log level (<code>Error</code>, <code>Warning</code>, <code>Info</code>, <code>Debug</code>, <code>Trace</code>, case-insensitive). A non-empty value enables <code>firecracker.log</code> and stdout/stderr capture in each sandbox’s log directory. Empty/unset discards stdout/stderr and creates no log files or per-sandbox log directories. Explicit Rust stdout/stderr destinations still enable the requested stream</td></tr>
+</tbody>
+</table>
+</div>
+<h2 id="qemu"><a class="header" href="#qemu"><code>[qemu]</code></a></h2>
+<p>Optional QEMU (q35 + KVM) backend for Linux x86_64 KVM hosts, selected per
+cold start with <code>backend: "qemu"</code>. The runtime and q35 kernel are downloaded
+from <code>config/deps_manifest.toml</code> when a QEMU sandbox first starts, not at server
+startup. Pausing, snapshotting and forking a QEMU sandbox need the AgentENV
+QEMU patch that the manifest’s runtime carries; with an unpatched
+<code>binary_path</code>, the operation fails and the sandbox keeps running. Like
+Firecracker’s, a paused or snapshotted QEMU guest keeps its RAM in a memory
+image under the sandbox’s storage directory, and snapshots record the guest
+machine (<code>boot_args</code> and <code>guest_os</code>) for warm starts and forks. QEMU snapshots
+and forks do not support attached volumes or extra drives.</p>
+<p>Windows guests boot with the runtime’s <code>share/qemu</code> UEFI firmware. The first
+start of a Windows disk that lacks windows-envd also downloads windows-envd
+and the offline NTFS/registry tools that install it (<code>[windows_envd]</code> in the
+manifest) to <code>$AENV_HOME/deps/windows-envd/&lt;version&gt;</code>. The prepared
+disk config and metadata are cached under <code>&lt;image.cache.root_dir&gt;/qemu</code>, and
+the baked layer is stored in the shared commit store. Installing
+windows-envd briefly uses <code>CAP_SYS_ADMIN</code> to add a partition node for the
+disk’s ublk device.</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Key</th><th>Type</th><th>Default</th><th>Description</th></tr>
+</thead>
+<tbody>
+<tr><td><code>binary_path</code></td><td>string</td><td><code>$AENV_HOME/deps/qemu/&lt;manifest-version&gt;/bin/qemu-system-x86_64</code></td><td>Optional <code>qemu-system-x86_64</code> override. Its runtime must keep <code>share/qemu</code> (firmware) beside <code>bin</code></td></tr>
+<tr><td><code>kernel_image_path</code></td><td>string</td><td><code>$AENV_HOME/deps/kernel/&lt;manifest-version&gt;/vmlinux.bin</code></td><td>Optional guest kernel override. q35 needs <code>CONFIG_PCI</code>, <code>CONFIG_VIRTIO_PCI</code>, <code>CONFIG_VIRTIO_BLK</code> and <code>CONFIG_VIRTIO_NET</code> built in; the Firecracker kernel lacks them</td></tr>
+<tr><td><code>boot_args</code></td><td>string</td><td><code>"console=ttyS0 reboot=k panic=1 mitigations=off page_reporting.page_reporting_order=6"</code></td><td>Complete kernel command line for Linux guests. <code>root</code>, <code>init</code>, and per-boot network/extra arguments are appended by AgentENV</td></tr>
+<tr><td><code>allowed_extra_boot_args_prefixes</code></td><td>array of strings</td><td><code>[]</code></td><td>Allowed prefixes for <code>extraBootArgs</code> on cold-start sandboxes. If empty, no request-provided extra boot args are appended</td></tr>
+<tr><td><code>socket_timeout_secs</code></td><td>integer</td><td><code>10</code></td><td>Max seconds to wait for the QEMU QMP socket</td></tr>
+<tr><td><code>socket_poll_ms</code></td><td>integer</td><td><code>10</code></td><td>Poll interval (ms) for checking QMP socket availability</td></tr>
+<tr><td><code>work_dir</code></td><td>string</td><td><code>"$AENV_HOME/qemu-work"</code></td><td>Parent directory for per-sandbox QEMU work directories. These dirs contain the QMP socket, symlinks, local logs, and writable OverlayBD upper layer data</td></tr>
+<tr><td><code>serial_dir</code></td><td>string</td><td><code>"$AENV_HOME/logs/serial"</code></td><td>Directory for persistent QEMU logs when enabled (per-sandbox subdirectories). Setting this path alone does not enable logging</td></tr>
+<tr><td><code>log_level</code></td><td>string</td><td>unset (disabled)</td><td>Optional QEMU log level (<code>Error</code>, <code>Warning</code>, <code>Info</code>, <code>Debug</code>, <code>Trace</code>). A non-empty value keeps QEMU’s console and error logs under <code>serial_dir</code> after the sandbox stops. Empty/unset discards the guest console and keeps only QEMU’s error output in the ephemeral work directory</td></tr>
 </tbody>
 </table>
 </div>

@@ -36,7 +36,7 @@
             const path_to_root = "../../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../../searchindex-4ee0a316.js";
+            window.path_to_searchindex_js = "../../searchindex-02630f77.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../../toc-cef4960d.js"></script>
@@ -187,6 +187,7 @@
 or snapshot ID or alias, or an OCI image reference with <code>--cold</code>.</p>
 <pre><code class="language-bash">aenv start my-ubuntu
 aenv start --cold ubuntu:24.04              # start directly from an OCI image
+aenv start --cold --backend qemu ubuntu:24.04   # boot it on QEMU instead
 </code></pre>
 <p>Sandboxes started by <code>aenv</code> always require token-authenticated envd access. The
 CLI obtains and manages the access token automatically.</p>
@@ -197,6 +198,7 @@ CLI obtains and manages the access token automatically.</p>
 </thead>
 <tbody>
 <tr><td><code>--cold</code></td><td>Start directly from an external OCI image instead of a template or snapshot</td></tr>
+<tr><td><code>--backend &lt;firecracker|qemu&gt;</code></td><td>VMM for a cold start; only valid with <code>--cold</code>. Defaults to <code>firecracker</code>. <code>qemu</code> needs a Linux x86_64 KVM server; QEMU sandboxes support pause/resume, snapshots and forks, but snapshots and forks cannot include attached drives or volumes.</td></tr>
 <tr><td><code>--timeout &lt;secs&gt;</code></td><td>Sandbox TTL in seconds (default: 300)</td></tr>
 <tr><td><code>--cpu &lt;count&gt;</code></td><td>CPU cores; only valid with <code>--cold</code>. Defaults to <code>[machine].vcpu_count</code> on the server. Alias: <code>--cpu-count</code>.</td></tr>
 <tr><td><code>--memory &lt;MiB&gt;</code></td><td>Memory in MiB; only valid with <code>--cold</code>. Defaults to <code>[machine].mem_size_mib</code> on the server. Aliases: <code>--memory-mb</code>, <code>--mem</code>.</td></tr>
@@ -236,6 +238,17 @@ CLI obtains and manages the access token automatically.</p>
 <pre><code class="language-bash">aenv connect &lt;sandbox-id&gt;
 </code></pre>
 <p>Resumes the sandbox if paused before attaching.</p>
+<p>In a Windows sandbox, the shell is <code>cmd.exe</code>.</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Flag</th><th>Description</th></tr>
+</thead>
+<tbody>
+<tr><td><code>--vnc</code></td><td>Open the graphical console of a QEMU Windows sandbox instead of a shell. <code>aenv</code> serves it on a local port with a random VNC password, opens the system VNC viewer (<code>open</code> on macOS, <code>xdg-open</code> elsewhere), and keeps the sandbox alive until you press Ctrl-C.</td></tr>
+</tbody>
+</table>
+</div>
 <h2 id="aenv-exec-sandbox-id-command-args"><a class="header" href="#aenv-exec-sandbox-id-command-args"><code>aenv exec &lt;sandbox-id&gt; &lt;command&gt; [args...]</code></a></h2>
 <p>Run a one-shot command in a sandbox and stream its output.</p>
 <p>Use a leading <code>--</code> when flags for the remote command could be interpreted as

@@ -37,7 +37,7 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-4ee0a316.js";
+            window.path_to_searchindex_js = "searchindex-02630f77.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-cef4960d.js"></script>
@@ -440,6 +440,7 @@ make install-aenv
 or snapshot ID or alias, or an OCI image reference with <code>--cold</code>.</p>
 <pre><code class="language-bash">aenv start my-ubuntu
 aenv start --cold ubuntu:24.04              # start directly from an OCI image
+aenv start --cold --backend qemu ubuntu:24.04   # boot it on QEMU instead
 </code></pre>
 <p>Sandboxes started by <code>aenv</code> always require token-authenticated envd access. The
 CLI obtains and manages the access token automatically.</p>
@@ -450,6 +451,7 @@ CLI obtains and manages the access token automatically.</p>
 </thead>
 <tbody>
 <tr><td><code>--cold</code></td><td>Start directly from an external OCI image instead of a template or snapshot</td></tr>
+<tr><td><code>--backend &lt;firecracker|qemu&gt;</code></td><td>VMM for a cold start; only valid with <code>--cold</code>. Defaults to <code>firecracker</code>. <code>qemu</code> needs a Linux x86_64 KVM server; QEMU sandboxes support pause/resume, snapshots and forks, but snapshots and forks cannot include attached drives or volumes.</td></tr>
 <tr><td><code>--timeout &lt;secs&gt;</code></td><td>Sandbox TTL in seconds (default: 300)</td></tr>
 <tr><td><code>--cpu &lt;count&gt;</code></td><td>CPU cores; only valid with <code>--cold</code>. Defaults to <code>[machine].vcpu_count</code> on the server. Alias: <code>--cpu-count</code>.</td></tr>
 <tr><td><code>--memory &lt;MiB&gt;</code></td><td>Memory in MiB; only valid with <code>--cold</code>. Defaults to <code>[machine].mem_size_mib</code> on the server. Aliases: <code>--memory-mb</code>, <code>--mem</code>.</td></tr>
@@ -489,6 +491,17 @@ CLI obtains and manages the access token automatically.</p>
 <pre><code class="language-bash">aenv connect &lt;sandbox-id&gt;
 </code></pre>
 <p>Resumes the sandbox if paused before attaching.</p>
+<p>In a Windows sandbox, the shell is <code>cmd.exe</code>.</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Flag</th><th>Description</th></tr>
+</thead>
+<tbody>
+<tr><td><code>--vnc</code></td><td>Open the graphical console of a QEMU Windows sandbox instead of a shell. <code>aenv</code> serves it on a local port with a random VNC password, opens the system VNC viewer (<code>open</code> on macOS, <code>xdg-open</code> elsewhere), and keeps the sandbox alive until you press Ctrl-C.</td></tr>
+</tbody>
+</table>
+</div>
 <h2 id="aenv-exec-sandbox-id-command-args"><a class="header" href="#aenv-exec-sandbox-id-command-args"><code>aenv exec &lt;sandbox-id&gt; &lt;command&gt; [args...]</code></a></h2>
 <p>Run a one-shot command in a sandbox and stream its output.</p>
 <p>Use a leading <code>--</code> when flags for the remote command could be interpreted as
@@ -2758,6 +2771,63 @@ default. Shrinking below the source image size requires
 applies only when creating a fresh writable root filesystem, not to read-only
 images, images with an existing upper layer, or snapshot resume. Sandbox
 responses report the effective size as <code>diskSizeMB</code>.</p>
+<h2 id="boot-a-disk-image-on-qemu"><a class="header" href="#boot-a-disk-image-on-qemu">Boot a disk image on QEMU</a></h2>
+<p>With <code>--backend qemu</code>, a cold start can also boot a whole-disk image, such as
+a Windows system disk:</p>
+<pre><code class="language-bash">aenv start --cold --backend qemu registry.example.com/vms/windows:2022 --disk-size-mb 65536
+aenv connect --vnc &lt;sandbox-id&gt;   # open the graphical console
+</code></pre>
+<p>The image can be published as:</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Shape</th><th>Recognized by</th><th>Loading</th></tr>
+</thead>
+<tbody>
+<tr><td>containerDisk</td><td>One tar layer holding only <code>disk/&lt;name&gt;.qcow2</code>, <code>.img</code> or <code>.raw</code></td><td>Downloaded in full and cached once per node</td></tr>
+<tr><td>OCI artifact (e.g. <code>oras push</code>)</td><td>One blob that is a qcow2 or raw disk, with a non-image config</td><td>Downloaded in full and cached once per node</td></tr>
+<tr><td>OverlayBD-native image</td><td>OverlayBD layers</td><td>On demand</td></tr>
+</tbody>
+</table>
+</div>
+<p>qcow2 disks must not use a backing file, an external data file or encryption.
+qcow2 disks are read directly as read-only OverlayBD lowers; raw disks are
+packaged as an OverlayBD layer once per node.</p>
+<p>QEMU reads the start of each disk once per node to find its guest OS:</p>
+<ul>
+<li><strong>Linux</strong>: the disk is a single ext4 filesystem. It boots like an OCI root
+filesystem with the q35 kernel. Partitioned Linux disks are not supported.</li>
+<li><strong>Windows</strong>: the disk has a GPT or MBR partition table with an NTFS
+partition. It boots through UEFI and gets its network address over DHCP.
+The NTFS partition containing the Windows <code>SYSTEM</code> registry hive is used
+as the system volume.</li>
+</ul>
+<p>If a Windows disk does not contain AgentENV’s windows-envd, AgentENV installs
+it offline before the first boot. It is installed as the <code>AgentENV-envd</code>
+service on port 49983, with an inbound firewall rule for that port. The
+result is stored as a new layer and cached on the node, so later starts reuse
+it. AgentENV skips the installation when the disk already has the same
+windows-envd version, and only replaces the binary when it has an older one.
+If the disk already runs another envd from
+<code>C:\Program Files\window-envd</code>, AgentENV uses the disk as is and logs a
+warning. That envd may not read sandbox metadata, so secure sandboxes may not
+work with it. The offline installation fails if Windows was hibernated or shut
+down with Fast Startup. Disable Fast Startup, shut Windows down fully, and
+publish the disk again.</p>
+<p>Windows sandboxes:</p>
+<ul>
+<li>do not accept <code>attachedDrives</code> or <code>extraBootArgs</code>;</li>
+<li>use <code>C:\</code> as the default working directory;</li>
+<li>grow <code>C:</code> to fill the disk when <code>--disk-size-mb</code> enlarges it. A partition
+after <code>C:</code>, such as a recovery partition, prevents the growth.</li>
+</ul>
+<p><code>aenv connect</code> starts <code>cmd.exe</code> in Windows sandboxes.</p>
+<p>The graphical console is also available to other clients as a WebSocket at
+<code>GET /sandboxes/{sandboxID}/vnc</code>. It uses the same API key authentication as
+the REST API and carries the raw RFB stream in binary messages. The server
+asks for no VNC password; <code>aenv connect --vnc</code> adds a random one on its local
+tunnel. A custom extension may handle Windows sandboxes, but its start hook
+must not return boot arguments.</p>
 <h2 id="attach-image-drives"><a class="header" href="#attach-image-drives">Attach image drives</a></h2>
 <p>Warm and cold starts can attach image filesystems as drives at guest paths:</p>
 <pre><code class="language-bash">aenv start my-template \
@@ -4978,6 +5048,43 @@ local path overrides, not the default dependency catalog.</p>
 </tbody>
 </table>
 </div>
+<h2 id="qemu"><a class="header" href="#qemu"><code>[qemu]</code></a></h2>
+<p>Optional QEMU (q35 + KVM) backend for Linux x86_64 KVM hosts, selected per
+cold start with <code>backend: "qemu"</code>. The runtime and q35 kernel are downloaded
+from <code>config/deps_manifest.toml</code> when a QEMU sandbox first starts, not at server
+startup. Pausing, snapshotting and forking a QEMU sandbox need the AgentENV
+QEMU patch that the manifest’s runtime carries; with an unpatched
+<code>binary_path</code>, the operation fails and the sandbox keeps running. Like
+Firecracker’s, a paused or snapshotted QEMU guest keeps its RAM in a memory
+image under the sandbox’s storage directory, and snapshots record the guest
+machine (<code>boot_args</code> and <code>guest_os</code>) for warm starts and forks. QEMU snapshots
+and forks do not support attached volumes or extra drives.</p>
+<p>Windows guests boot with the runtime’s <code>share/qemu</code> UEFI firmware. The first
+start of a Windows disk that lacks windows-envd also downloads windows-envd
+and the offline NTFS/registry tools that install it (<code>[windows_envd]</code> in the
+manifest) to <code>$AENV_HOME/deps/windows-envd/&lt;version&gt;</code>. The prepared
+disk config and metadata are cached under <code>&lt;image.cache.root_dir&gt;/qemu</code>, and
+the baked layer is stored in the shared commit store. Installing
+windows-envd briefly uses <code>CAP_SYS_ADMIN</code> to add a partition node for the
+disk’s ublk device.</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Key</th><th>Type</th><th>Default</th><th>Description</th></tr>
+</thead>
+<tbody>
+<tr><td><code>binary_path</code></td><td>string</td><td><code>$AENV_HOME/deps/qemu/&lt;manifest-version&gt;/bin/qemu-system-x86_64</code></td><td>Optional <code>qemu-system-x86_64</code> override. Its runtime must keep <code>share/qemu</code> (firmware) beside <code>bin</code></td></tr>
+<tr><td><code>kernel_image_path</code></td><td>string</td><td><code>$AENV_HOME/deps/kernel/&lt;manifest-version&gt;/vmlinux.bin</code></td><td>Optional guest kernel override. q35 needs <code>CONFIG_PCI</code>, <code>CONFIG_VIRTIO_PCI</code>, <code>CONFIG_VIRTIO_BLK</code> and <code>CONFIG_VIRTIO_NET</code> built in; the Firecracker kernel lacks them</td></tr>
+<tr><td><code>boot_args</code></td><td>string</td><td><code>"console=ttyS0 reboot=k panic=1 mitigations=off page_reporting.page_reporting_order=6"</code></td><td>Complete kernel command line for Linux guests. <code>root</code>, <code>init</code>, and per-boot network/extra arguments are appended by AgentENV</td></tr>
+<tr><td><code>allowed_extra_boot_args_prefixes</code></td><td>array of strings</td><td><code>[]</code></td><td>Allowed prefixes for <code>extraBootArgs</code> on cold-start sandboxes. If empty, no request-provided extra boot args are appended</td></tr>
+<tr><td><code>socket_timeout_secs</code></td><td>integer</td><td><code>10</code></td><td>Max seconds to wait for the QEMU QMP socket</td></tr>
+<tr><td><code>socket_poll_ms</code></td><td>integer</td><td><code>10</code></td><td>Poll interval (ms) for checking QMP socket availability</td></tr>
+<tr><td><code>work_dir</code></td><td>string</td><td><code>"$AENV_HOME/qemu-work"</code></td><td>Parent directory for per-sandbox QEMU work directories. These dirs contain the QMP socket, symlinks, local logs, and writable OverlayBD upper layer data</td></tr>
+<tr><td><code>serial_dir</code></td><td>string</td><td><code>"$AENV_HOME/logs/serial"</code></td><td>Directory for persistent QEMU logs when enabled (per-sandbox subdirectories). Setting this path alone does not enable logging</td></tr>
+<tr><td><code>log_level</code></td><td>string</td><td>unset (disabled)</td><td>Optional QEMU log level (<code>Error</code>, <code>Warning</code>, <code>Info</code>, <code>Debug</code>, <code>Trace</code>). A non-empty value keeps QEMU’s console and error logs under <code>serial_dir</code> after the sandbox stops. Empty/unset discards the guest console and keeps only QEMU’s error output in the ephemeral work directory</td></tr>
+</tbody>
+</table>
+</div>
 <h2 id="kernel"><a class="header" href="#kernel"><code>[kernel]</code></a></h2>
 <p>Linux kernel image for microVMs.</p>
 <div class="table-wrapper">
@@ -5941,6 +6048,8 @@ Builder resources do not change the resulting template’s CPU or memory.</p>
 <tr><td><code>AENV_FIRECRACKER_FREE_PAGE_REPORTING</code></td><td><code>true</code></td><td>Set <code>firecracker.free_page_reporting</code> for new cold boots on this worker.</td></tr>
 <tr><td><code>AENV_FIRECRACKER_WORK_DIR</code></td><td><code>$AENV_HOME/firecracker-work</code></td><td>Override the parent directory for per-sandbox Firecracker work directories.</td></tr>
 <tr><td><code>AENV_FIRECRACKER_SERIAL_DIR</code></td><td><code>$AENV_HOME/logs/serial</code></td><td>Override the directory for persistent Firecracker serial output. Files are grouped under <code>{serial_dir}/{sandbox_id}/</code>.</td></tr>
+<tr><td><code>AENV_QEMU_WORK_DIR</code></td><td><code>$AENV_HOME/qemu-work</code></td><td>Override the parent directory for per-sandbox QEMU work directories.</td></tr>
+<tr><td><code>AENV_QEMU_SERIAL_DIR</code></td><td><code>$AENV_HOME/logs/serial</code></td><td>Override the directory for persistent QEMU logs. Files are grouped under <code>{serial_dir}/{sandbox_id}/</code>.</td></tr>
 <tr><td><code>AENV_PERSISTED_SANDBOX_STORE_PATH</code></td><td><code>$AENV_HOME/sandboxes</code></td><td>Override the directory where paused sandbox state is persisted across server restarts.</td></tr>
 </tbody>
 </table>

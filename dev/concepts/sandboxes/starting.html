@@ -36,7 +36,7 @@
             const path_to_root = "../../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../../searchindex-4ee0a316.js";
+            window.path_to_searchindex_js = "../../searchindex-02630f77.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../../toc-cef4960d.js"></script>
@@ -264,6 +264,63 @@ default. Shrinking below the source image size requires
 applies only when creating a fresh writable root filesystem, not to read-only
 images, images with an existing upper layer, or snapshot resume. Sandbox
 responses report the effective size as <code>diskSizeMB</code>.</p>
+<h2 id="boot-a-disk-image-on-qemu"><a class="header" href="#boot-a-disk-image-on-qemu">Boot a disk image on QEMU</a></h2>
+<p>With <code>--backend qemu</code>, a cold start can also boot a whole-disk image, such as
+a Windows system disk:</p>
+<pre><code class="language-bash">aenv start --cold --backend qemu registry.example.com/vms/windows:2022 --disk-size-mb 65536
+aenv connect --vnc &lt;sandbox-id&gt;   # open the graphical console
+</code></pre>
+<p>The image can be published as:</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Shape</th><th>Recognized by</th><th>Loading</th></tr>
+</thead>
+<tbody>
+<tr><td>containerDisk</td><td>One tar layer holding only <code>disk/&lt;name&gt;.qcow2</code>, <code>.img</code> or <code>.raw</code></td><td>Downloaded in full and cached once per node</td></tr>
+<tr><td>OCI artifact (e.g. <code>oras push</code>)</td><td>One blob that is a qcow2 or raw disk, with a non-image config</td><td>Downloaded in full and cached once per node</td></tr>
+<tr><td>OverlayBD-native image</td><td>OverlayBD layers</td><td>On demand</td></tr>
+</tbody>
+</table>
+</div>
+<p>qcow2 disks must not use a backing file, an external data file or encryption.
+qcow2 disks are read directly as read-only OverlayBD lowers; raw disks are
+packaged as an OverlayBD layer once per node.</p>
+<p>QEMU reads the start of each disk once per node to find its guest OS:</p>
+<ul>
+<li><strong>Linux</strong>: the disk is a single ext4 filesystem. It boots like an OCI root
+filesystem with the q35 kernel. Partitioned Linux disks are not supported.</li>
+<li><strong>Windows</strong>: the disk has a GPT or MBR partition table with an NTFS
+partition. It boots through UEFI and gets its network address over DHCP.
+The NTFS partition containing the Windows <code>SYSTEM</code> registry hive is used
+as the system volume.</li>
+</ul>
+<p>If a Windows disk does not contain AgentENV’s windows-envd, AgentENV installs
+it offline before the first boot. It is installed as the <code>AgentENV-envd</code>
+service on port 49983, with an inbound firewall rule for that port. The
+result is stored as a new layer and cached on the node, so later starts reuse
+it. AgentENV skips the installation when the disk already has the same
+windows-envd version, and only replaces the binary when it has an older one.
+If the disk already runs another envd from
+<code>C:\Program Files\window-envd</code>, AgentENV uses the disk as is and logs a
+warning. That envd may not read sandbox metadata, so secure sandboxes may not
+work with it. The offline installation fails if Windows was hibernated or shut
+down with Fast Startup. Disable Fast Startup, shut Windows down fully, and
+publish the disk again.</p>
+<p>Windows sandboxes:</p>
+<ul>
+<li>do not accept <code>attachedDrives</code> or <code>extraBootArgs</code>;</li>
+<li>use <code>C:\</code> as the default working directory;</li>
+<li>grow <code>C:</code> to fill the disk when <code>--disk-size-mb</code> enlarges it. A partition
+after <code>C:</code>, such as a recovery partition, prevents the growth.</li>
+</ul>
+<p><code>aenv connect</code> starts <code>cmd.exe</code> in Windows sandboxes.</p>
+<p>The graphical console is also available to other clients as a WebSocket at
+<code>GET /sandboxes/{sandboxID}/vnc</code>. It uses the same API key authentication as
+the REST API and carries the raw RFB stream in binary messages. The server
+asks for no VNC password; <code>aenv connect --vnc</code> adds a random one on its local
+tunnel. A custom extension may handle Windows sandboxes, but its start hook
+must not return boot arguments.</p>
 <h2 id="attach-image-drives"><a class="header" href="#attach-image-drives">Attach image drives</a></h2>
 <p>Warm and cold starts can attach image filesystems as drives at guest paths:</p>
 <pre><code class="language-bash">aenv start my-template \
