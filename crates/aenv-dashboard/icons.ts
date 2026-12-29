@@ -1,4 +1,7 @@
 export const icons: Record<string, string> = {
+  key: "M14 13a6 6 0 1 0-3-3L2 19v3h4v-3h3v-2z M17 7h.1",
+  switch: "M3 7h17l-4-4M21 17H4l4 4",
+  shield: "M12 2l9 4v6q-1 7-9 10-8-3-9-10V6zM8 12l3 3 5-6",
   teams: "M14 8a4 4 0 1 1-8 0 4 4 0 0 1 8 0 M2 21v-2a5 5 0 0 1 5-5h6a5 5 0 0 1 5 5v2 M17 5a4 4 0 0 1 0 7 M19 15q3 1 3 5",
   sun: "M16 12A4 4 0 1 1 8 12A4 4 0 1 1 16 12 M12 2V4 M12 20V22 M2 12H4 M20 12H22 M5 5L6.5 6.5 M17.5 17.5L19 19 M19 5L17.5 6.5 M6.5 17.5L5 19",
   moon: "M20 14A9 9 0 1 1 10 3A8 8 0 0 0 20 14Z",

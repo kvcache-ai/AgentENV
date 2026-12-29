@@ -1,4 +1,4 @@
-import { Teams, resetTeams } from "./teams"
+import { Teams, resetTeams, cancelTeamEdit, teamDialog } from "./teams"
 import { View, Text, Image, List, Scroll, signal, computed } from "nsh"
 import { Field, Search, SandboxMenu, Launch, SandboxActions, Button, Icon, Label, box, c, row } from "./ui"
 import type { Tone } from "./ui"
@@ -780,7 +780,11 @@ function Resources(p: { controls: Controls }) {
   )
 }
 export function resourceShortcut(k: string) {
-  if (page() === "Teams") return false
+  if (page() === "Teams") {
+    if (k !== "escape" || !teamDialog()) return false
+    cancelTeamEdit()
+    return true
+  }
   if (dialog()) {
     if (k === "escape") closeDialog()
     return true
@@ -811,7 +815,7 @@ export function resetPage() {
   order.set({ column: -1, desc: false })
   closeDialog()
 }
-export const inDialog = () => !!dialog()
+export const inDialog = () => !!dialog() || (page() === "Teams" && teamDialog())
 export function Content(p: Controls) {
   const status = () =>
     m.resourceError() ||

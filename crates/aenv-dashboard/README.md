@@ -16,16 +16,19 @@ snapshots and volumes. The sidebar shows the active team. The deployment
 admin key starts in the built-in `admin` team. Administrators can use
 **Cluster → Teams** to search by team ID, name or contact email.
 
-- Choose **Switch** to work with a team's resources. Switching closes open
-  terminals and resets selections and charts. Reloading returns you to the
-  team that owns the sign-in key.
+- Choose **Manage** to open a team's profile. The active workspace stays
+  visible while you inspect another team. **Switch workspace** closes open
+  terminals and resets selections and charts. You keep your admin rights.
+  Reloading returns you to the team that owns the sign-in key.
 - Choose **Create team** to set a permanent slug, name and optional contact.
-  Use **Manage** to change the contact details or grant or remove administrator
-  access for all keys of a team.
-- Under **Sandbox quotas**, set the per-sandbox vCPU, RAM and lifetime limits.
-  Set a value to zero to clear that limit. Only changed fields are sent.
-- Under **API keys**, create a named key and copy it before choosing **Done**.
-  The list shows masked values. Choose **Revoke** and confirm to retire a key.
+  On the profile, choose **Edit details** to update the name and email.
+- Choose **Edit quotas** to change per-sandbox vCPU, RAM and lifetime limits.
+  Set a value to zero for unlimited use. Only changed fields are sent.
+- Under **API keys**, choose **Create key** and copy the new key before
+  choosing **Done**. The table shows masked values. Choose **Revoke** and
+  confirm to retire a key.
+- Under **Cluster access**, choose **Manage access** to grant or remove
+  administrator rights for every key belonging to that team.
 
 The node checks the caller's permissions for each dashboard request and each
 new terminal connection. Only administrators see the cluster pages, including

@@ -18,6 +18,7 @@ import {
   Hint,
 } from "./ui"
 import type { Tone } from "./ui"
+import { TeamDialog, teamDialog } from "./teams"
 import { Content, resourceShortcut, inDialog, resetPage } from "./pages"
 import { page, guestID, panelHeight } from "./inventory"
 
@@ -903,6 +904,7 @@ function App() {
       )}
       {model.feedback() && !modal() && !inDialog() && <Feedback />}
       {!!modal() && <Dialog />}
+      {loggedIn() && page() === "Teams" && teamDialog() && <TeamDialog />}
     </View>
   )
 }

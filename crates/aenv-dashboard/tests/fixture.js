@@ -80,9 +80,13 @@ const site = async (options = {}) => {
   ]
   const teams = [
     { id: "1", name: "Operations", slug: "admin", email: "", isAdmin: true },
-    { id: "2", name: "Research", slug: "lab", email: "", isAdmin: false },
+    { id: "2", name: "Research", slug: "lab", email: "research@example.org", isAdmin: false },
   ]
-  const keys = []
+  const keys = (options.keys || []).map((name, i) => ({
+    name,
+    id: String(i + 1),
+    mask: { maskedValuePrefix: "aenv_", maskedValueSuffix: ["9b3a", "f82c", "e13f"][i] },
+  }))
   const limits = { maxVcpu: 4, maxRamMb: 4096, maxLengthHours: 2 }
   const root = path.join(__dirname, "../dist/AENV"),
     assets = new Map(),

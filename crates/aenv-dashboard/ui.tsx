@@ -296,7 +296,7 @@ export function SandboxMenu(p: {
 export function Search(p: {
   state: ReturnType<typeof signal<string>>
   placeholder: string
-  focus: (ref: any) => void
+  focus?: (ref: any) => void
   changed?: () => void
   fill?: boolean
 }) {
