@@ -52,7 +52,7 @@ expect_failure() {
   echo "$output"
   local reason
   case "$kind" in
-    failed) reason="systemd-tmpfiles-setup.service failed" ;;
+    failed|tmpfiles-exec-fail) reason="systemd-tmpfiles-setup.service failed" ;;
     mount-failed|mount-chain|mount-binds|mount-requisite|mount-indirect|mount-late)
       reason="tmp.mount dependency tmp-test-delay.service failed" ;;
     mount-queued) reason="tmp.mount failed" ;;
@@ -76,14 +76,15 @@ if (( $# == 0 )); then
   set -- cleanup mount mount-only wrapper immediate failed mount-failed mount-chain \
     mount-binds mount-masked mount-missing mount-requisite mount-device mount-disabled \
     mount-indirect mount-late mount-queued mount-skipped tmpfiles-dependency tmpfiles-queued \
+    mount-requisite-only tmpfiles-exec-skip tmpfiles-exec-fail \
     bad-mount bad-disabled tmpfiles-skipped tmpfiles-oneshot query-error stalled
 fi
 for kind in "$@"; do
   delay=12
   case "$kind" in
-    immediate|tmpfiles-skipped|tmpfiles-oneshot) delay=0 ;;
+    immediate|tmpfiles-exec-skip|tmpfiles-exec-fail|tmpfiles-skipped|tmpfiles-oneshot) delay=0 ;;
     mount-failed|mount-chain|mount-binds|mount-masked|mount-missing|\
-    mount-requisite|mount-device|mount-disabled|mount-indirect|mount-late|mount-queued|mount-skipped|\
+    mount-requisite|mount-requisite-only|mount-device|mount-disabled|mount-indirect|mount-late|mount-queued|mount-skipped|\
     tmpfiles-dependency|tmpfiles-queued|bad-mount|bad-disabled) delay=1 ;;
     cleanup|mount|mount-only|wrapper|failed|query-error|stalled) ;;
     *) echo "Unknown fixture: $kind" >&2; exit 2 ;;
@@ -93,7 +94,7 @@ for kind in "$@"; do
   aenv build --image --name "$name:v1" --build-arg "CASE=$kind" \
     --build-arg "DELAY=$delay" --progress plain "$fixture"
   case "$kind" in
-    failed|mount-failed|mount-chain|mount-binds|mount-masked|mount-missing|\
+    failed|tmpfiles-exec-fail|mount-failed|mount-chain|mount-binds|mount-masked|mount-missing|\
     mount-requisite|mount-device|mount-indirect|mount-late|mount-queued|\
     tmpfiles-dependency|tmpfiles-queued|bad-mount|query-error|stalled)
       expect_failure; continue ;;

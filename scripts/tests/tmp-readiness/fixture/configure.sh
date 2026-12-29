@@ -29,12 +29,22 @@ stalled)
     echo "TimeoutStartSec=infinity" >>"$drop"
     echo "ExecStartPre=/usr/bin/sleep infinity" >>"$drop"
     ;;
+tmpfiles-exec-skip|tmpfiles-exec-fail)
+    ln -sfn /dev/null tmp.mount
+    if test "$1" = tmpfiles-exec-skip; then
+        echo 'ExecCondition=/usr/bin/false' >>"$drop"
+    else
+        echo 'ExecCondition=/bin/sh -c "exit 255"' >>"$drop"
+    fi
+    ;;
 tmpfiles-skipped|tmpfiles-oneshot)
     ln -sfn /dev/null tmp.mount
     if test "$1" = tmpfiles-skipped; then
         printf '[Unit]\nConditionPathExists=/run/nonexistent-tmp-test\n' >"$drop"
         exit 0
     fi
+    # Avoid snapshotting unrelated console setup while testing the job boundary.
+    ln -sfn /usr/lib/systemd/system/sysinit.target default.target
     echo 'RemainAfterExit=no' >>"$drop"
     ;;
 cleanup|wrapper|immediate)
@@ -69,7 +79,7 @@ SCRIPT
     echo "ExecStartPre=/usr/bin/sleep $2" >>"$drop"
     ;;
 mount|mount-only|mount-failed|mount-chain|mount-binds|mount-masked|mount-missing|\
-mount-requisite|mount-device|mount-disabled|mount-indirect|mount-late|mount-queued|mount-skipped|\
+mount-requisite|mount-requisite-only|mount-device|mount-disabled|mount-indirect|mount-late|mount-queued|mount-skipped|\
 bad-mount|bad-disabled|tmpfiles-dependency|tmpfiles-queued)
     echo 'd /tmp 1777 root root -' >/etc/tmpfiles.d/tmp.conf
     cat >tmp-test-delay.service <<UNIT
@@ -109,26 +119,30 @@ After=tmp-test-blocker.service
 JobTimeoutSec=2s
 UNIT
             ;;
-        mount-indirect|mount-late)
-            cat >tmp-test-helper.service <<'UNIT'
+        mount-indirect|mount-late|mount-requisite-only)
+            # Keep basic.target (which Wants=tmp.mount) out of the graph.
+            # Exercise a helper pulled in via sysinit or via the boot target.
+            target=tmp-test-boot.target
+            printf '[Unit]\nDefaultDependencies=no\nWants=sysinit.target\n' >"$target"
+            ln -sfn "$target" default.target
+            if test "$1" = mount-indirect; then target=sysinit.target; fi
+            pull=Requires
+            if test "$1" = mount-requisite-only; then pull=Requisite; fi
+            cat >tmp-test-helper.service <<UNIT
 [Unit]
 DefaultDependencies=no
-Requires=tmp.mount
+$pull=tmp.mount
 After=tmp.mount
 [Service]
 Type=oneshot
 ExecStart=/usr/bin/true
 UNIT
-            target=sysinit.target
-            if test "$1" = mount-late; then
-                target=multi-user.target
-                ln -sfn "/usr/lib/systemd/system/$target" default.target
-            fi
             mkdir -p "$target.wants"
             ln -s ../tmp-test-helper.service "$target.wants/"
-            # Make the first poll miss the cancelled job, independent of boot speed.
-            mv /usr/bin/systemctl /usr/bin/systemctl.real
-            cat >/usr/bin/systemctl <<'SCRIPT'
+            if test "$1" != mount-requisite-only; then
+                # Make the first poll miss the cancelled job, independent of boot speed.
+                mv /usr/bin/systemctl /usr/bin/systemctl.real
+                cat >/usr/bin/systemctl <<'SCRIPT'
 #!/bin/sh
 set -eu
 if [ "${1-}" = show ]; then
@@ -138,7 +152,8 @@ if [ "${1-}" = show ]; then
 fi
 exec /usr/bin/systemctl.real "$@"
 SCRIPT
-            chmod 755 /usr/bin/systemctl ;;
+                chmod 755 /usr/bin/systemctl
+            fi ;;
         mount-device)
             dependency=dev-tmpmissing.device
             mkdir -p "$dependency.d"
@@ -181,7 +196,10 @@ UNIT
         ln -sfn /dev/null systemd-tmpfiles-setup.service
         exit 0
     fi
-    if test "$1" = mount-disabled || test "$1" = bad-disabled; then
+    if test "$1" = mount-requisite-only; then
+        # Keep the dedicated boot target and do not enable the mount.
+        :
+    elif test "$1" = mount-disabled || test "$1" = bad-disabled; then
         # Ubuntu basic.target itself Wants=tmp.mount. Boot only through
         # sysinit so the disabled mount is outside the boot transaction.
         ln -sfn /usr/lib/systemd/system/sysinit.target default.target
@@ -197,3 +215,7 @@ UNIT
 *) exit 2;;
 esac
 echo 'ExecStartPost=/usr/bin/touch /run/tmp-test-done' >>"$drop"
+if test "$1" = tmpfiles-oneshot; then
+    # The stamp alone cannot prove that the start job has finished.
+    echo 'ExecStartPost=/usr/bin/sleep 3' >>"$drop"
+fi

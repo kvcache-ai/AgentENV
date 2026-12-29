@@ -36,10 +36,9 @@ set -f
 # A cancelled job may already be gone on the first poll. In that case
 # check whether the boot target actually pulls in the unit.
 boot_jobs=
+checked_jobs=
 requested_at_boot() {
     case " $boot_jobs " in *" $1 "*) return 0 ;; esac
-    # Let systemd walk the pull-in graph, including indirect and cyclic
-    # dependencies. Only inspect it for units with no observed job.
     target=default.target
     for arg in $("$bb" cat /proc/cmdline); do
         case "$arg" in
@@ -47,10 +46,21 @@ requested_at_boot() {
             systemd.unit=?*) target=${arg#systemd.unit=} ;;
         esac
     done
-    targets=$(systemctl list-dependencies --all --plain --no-pager --no-legend \
-        -- "$target") || exit 1
-    for member in $targets; do
-        if [ "$member" = "$1" ]; then return 0; fi
+    # list-dependencies includes Requisite=, which only checks state.
+    # Walk reverse start dependencies one level per query, deduplicating
+    # cycles. Resolve aliases such as default.target to the canonical ID.
+    target=$(systemctl show --value -p Id -- "$target") || exit 1
+    seen=" $1 "
+    while [ "$#" -gt 0 ]; do
+        parents=$(systemctl show --value -p WantedBy -p RequiredBy -p BoundBy \
+            -p UpheldBy -- "$@") || exit 1
+        set --
+        for parent in $parents; do
+            if [ "$parent" = "$target" ]; then return 0; fi
+            case "$seen" in *" $parent "*) continue ;; esac
+            seen="$seen$parent "
+            set -- "$@" "$parent"
+        done
     done
     return 1
 }
@@ -127,10 +137,14 @@ while :; do
                 Job=*) jobs=$((jobs + 1))
                     if [ "$line" != Job= ]; then
                         pending=true
-                        case " $boot_jobs " in
-                            *" $unit "*) ;;
-                            *) boot_jobs="$boot_jobs $unit" ;;
-                        esac
+                        # Requisite= queues verify-active, not a start.
+                        # If the job vanishes, fall back to the boot graph.
+                        job=${line#Job=}
+                        case " $checked_jobs " in *" $job "*) continue ;; esac
+                        checked_jobs="$checked_jobs $job"
+                        if kind=$(systemctl show --value -p JobType -- "$job" 2>/dev/null); then
+                            case "$kind" in start|restart) boot_jobs="$boot_jobs $unit" ;; esac
+                        fi
                     fi ;;
                 ActiveState=failed)
                     echo "$unit failed during boot" >&2
@@ -156,11 +170,14 @@ EOF_STATE
                 # ConditionResult defaults to no even when a prerequisite
                 # timed out before systemd could evaluate the conditions.
                 outcome=$(systemctl show -p ConditionResult -p ConditionTimestampMonotonic \
-                    -p RemainAfterExit -p ExecMainStartTimestampMonotonic "$unit")
+                    -p RemainAfterExit -p ExecMainStartTimestampMonotonic -p Result "$unit")
                 case "$outcome" in
                     *ConditionResult=no*ConditionTimestampMonotonic=[1-9]*|\
                     *ConditionTimestampMonotonic=[1-9]*ConditionResult=no*) continue ;;
                 esac
+                # ExecCondition= exits 1..254 skip the service without
+                # failing it. Abnormal exits are caught by ActiveState=failed.
+                case "$outcome" in *Result=exec-condition*) continue ;; esac
                 check_dependencies "$unit"
                 # A custom oneshot can return to inactive on success.
                 case "$outcome" in
