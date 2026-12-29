@@ -6,6 +6,9 @@ mod envd_supervisor;
 #[path = "integration/fc.rs"]
 mod fc;
 
+#[path = "integration/lingcore.rs"]
+mod lingcore;
+
 #[path = "integration/process.rs"]
 mod process;
 
