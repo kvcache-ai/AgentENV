@@ -1,0 +1,70 @@
+#!/usr/bin/env bash
+# Exercise the guest probe with synthetic proc files. No VM or privileges needed.
+set -eu
+probe=$(dirname "$0")/../../../src/sandbox/envd/wait_for_tmp_setup.sh
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+sed -e 's|/proc/1/cmdline|./argv|g' -e 's|/proc/cmdline|./kernel|g' \
+    -e 's|/etc/agentenv/wait-for-systemd|./marker|g' \
+    -e 's|"[$]bb" readlink|mock_busybox readlink|g' \
+    -e 's|"[$]bb" sleep|mock_busybox sleep|g' \
+    -e 's|"[$]bb" cat|mock_busybox cat|g' "$probe" >"$work/probe.sh"
+cd "$work"
+
+mock_busybox() {
+    case "$1" in
+        readlink) echo "$exe" ;;
+        sleep) mv next argv || exit 2 ;;
+        *) "$@" ;;
+    esac
+}
+
+# Only the default target wants the broken mount. Selecting any other
+# target must leave that unit alone.
+systemctl() {
+    case "$3" in
+        Id) printf 'Id=tmp.mount\nLoadState=error\nActiveState=inactive\nJob=\nId=systemd-tmpfiles-setup.service\nActiveState=active\nJob=\n' ;;
+        -p)
+            case "$4" in
+                Id) echo "$6" >selected; echo "$6" ;;
+                WantedBy,*) if [[ $6 == tmp.mount ]]; then echo default.target; fi ;;
+                *) exit 2 ;;
+            esac ;;
+        *) exit 2 ;;
+    esac
+}
+
+# shellcheck disable=SC1091
+run_probe() ( source ./probe.sh )
+
+exe=/agentenv/bin/busybox
+printf '%s\0' "$exe" sh /agentenv/pivot-init >argv
+printf '%s\0' "$exe" sh -c 'test -f /agentenv/pivot-init && sleep 3600' >next
+run_probe
+test ! -e next
+printf '%s\0' /bin/sh -c true /agentenv/pivot-init >argv
+run_probe
+
+exe=/usr/lib/systemd/systemd
+check_target() {
+    local expected=$1 result=0
+    echo "$2" >kernel
+    shift 2
+    printf '%s\0' "$exe" "$@" >argv
+    : >selected
+    run_probe 2>error || result=$?
+    test "$(cat selected)" = "$expected"
+    if [[ $expected == default.target ]]; then
+        test "$result" = 1
+        grep -Fxq 'tmp.mount failed to load: error' error
+    else
+        test "$result" = 0
+    fi
+}
+check_target default.target 'quiet rd.rescue -- single'
+for alias in rescue single s S 1; do check_target rescue.target "systemd.unit=default.target $alias"; done
+for alias in emergency -b; do check_target emergency.target "single $alias"; done
+for level in 2 3 4 5; do check_target "runlevel$level.target" "$level"; done
+check_target default.target 'emergency systemd.unit=default.target'
+check_target custom.target single --unit=custom.target
+check_target custom.target emergency --unit custom.target -- --unit=ignored.target

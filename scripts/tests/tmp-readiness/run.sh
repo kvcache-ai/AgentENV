@@ -76,7 +76,8 @@ probe() {
 }
 
 expect_failure() {
-  local output status
+  local output status started finished
+  if [[ $kind == *-queued ]]; then read -r started _ </proc/uptime; fi
   if output=$(timeout -k 5 120 aenv start -d --cold "$image" 2>"$stderr_file"); then
     sandbox=$output
     cat "$stderr_file" >&2
@@ -86,6 +87,14 @@ expect_failure() {
     return
   else
     status=$?
+  fi
+  if [[ $kind == *-queued ]]; then
+    # The fixture also verifies the job transition inside the guest.
+    read -r finished _ </proc/uptime
+    if ! awk -v start="$started" -v end="$finished" 'BEGIN { exit !(end >= start + 8) }'; then
+      echo "FAIL: $kind returned before its 8s job timeout" >&2
+      failures=$((failures + 1))
+    fi
   fi
   output+=$'\n'"$(cat "$stderr_file")"
   echo "$output"
@@ -138,6 +147,8 @@ pull_template() {
     echo "FAIL: could not prepare template $template for $kind" >&2
     failures=$((failures + 1))
   elif [[ $mode == restore ]]; then
+    # Fresh boots poll before capture. Restores inherit that completed
+    # state and must support the first write without re-running boot checks.
     probe "$template"
     probe "$template"
   fi
@@ -150,12 +161,13 @@ if (( $# == 0 )); then
     mount-indirect mount-late custom-target mount-queued mount-skipped tmpfiles-dependency tmpfiles-queued \
     mount-conflict-ancestor mount-conflict-dependency \
     mount-requisite-only mount-conflict mount-conflict-indirect mount-conflict-optional tmpfiles-exec-skip tmpfiles-exec-fail \
-    bad-mount bad-disabled tmpfiles-skipped tmpfiles-oneshot tmpfiles-released query-error stalled
+    bad-mount bad-disabled tmpfiles-skipped tmpfiles-oneshot tmpfiles-released tmpfiles-stopping tmpfiles-cycle query-error stalled
 fi
 for kind in "$@"; do
   delay=12
   case "$kind" in
-    gated|immediate|tmpfiles-exec-skip|tmpfiles-exec-fail|tmpfiles-skipped|tmpfiles-oneshot|tmpfiles-released) delay=0 ;;
+    gated|immediate|tmpfiles-exec-skip|tmpfiles-exec-fail|tmpfiles-skipped|tmpfiles-oneshot|tmpfiles-released|\
+    tmpfiles-stopping|tmpfiles-cycle) delay=0 ;;
     mount-failed|mount-chain|mount-binds|mount-masked|mount-missing|\
     mount-requisite|mount-requisite-only|mount-device|mount-disabled|mount-indirect|mount-late|mount-queued|mount-skipped|\
     tmpfiles-dependency|tmpfiles-queued|bad-mount|bad-disabled|custom-target|mount-conflict|mount-conflict-indirect|\

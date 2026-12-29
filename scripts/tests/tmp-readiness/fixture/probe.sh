@@ -9,6 +9,8 @@ tmp_mounted() {
 setup_done() {
     if test "$kind" = mount-only; then
         tmp_mounted
+    elif test "$kind" = tmpfiles-cycle; then
+        test ! -e /run/tmp-test-done
     elif test "$kind" = tmpfiles-exec-skip; then
         test "$(systemctl show -p Result --value systemd-tmpfiles-setup.service)" = exec-condition &&
             test ! -e /run/tmp-test-done
@@ -21,10 +23,32 @@ setup_done() {
     fi
 }
 
-if test "$kind" = gated; then
+if test "$kind" = gated || test "$kind" = tmpfiles-stopping; then
     test -e /run/tmp-test-polled
     test -e /run/tmp-test-release
     test -e /run/tmp-test-done
+fi
+if test "$kind" = tmpfiles-stopping; then
+    state=$(timeout 10 systemctl.real show -p ActiveState -p Result systemd-tmpfiles-setup.service)
+    echo "$state" | grep -qx 'ActiveState=inactive'
+    echo "$state" | grep -qx 'Result=success'
+fi
+if test "$kind" = tmpfiles-cycle; then
+    # A working boot must have started the mandatory peer, with tmpfiles
+    # still wanted but never dispatched. Check both ordering edges.
+    setup=systemd-tmpfiles-setup.service
+    peer=tmp-test-required.service
+    timeout 10 sh -ec 'until systemctl is-active --quiet tmp-test-boot.target; do sleep 0.1; done'
+    systemctl is-active --quiet "$peer"
+    systemctl show -p Requires --value tmp-test-boot.target | grep -Fwq "$peer"
+    systemctl show -p Wants --value tmp-test-boot.target | grep -Fwq "$setup"
+    systemctl show -p After --value "$peer" | grep -Fwq "$setup"
+    systemctl show -p After --value "$setup" | grep -Fwq "$peer"
+    state=$(systemctl show -p LoadState -p ActiveState -p Job -p ConditionTimestampMonotonic "$setup")
+    echo "$state" | grep -qx 'LoadState=loaded'
+    echo "$state" | grep -qx 'ActiveState=inactive'
+    echo "$state" | grep -qx 'Job='
+    echo "$state" | grep -qx 'ConditionTimestampMonotonic=0'
 fi
 if test "$kind" = tmpfiles-released; then
     test -e /run/tmp-test-released

@@ -1,13 +1,14 @@
-# envd can start before pivot-init execs the image init. Identify the script
-# rather than BusyBox itself, which can also be the final /bin/sh.
+# envd can start before pivot-init execs the image init. Match the shebang
+# invocation, not a literal mention of the script in the final init's argv.
 set -eu
 bb=/agentenv/bin/busybox
-while :; do
-    cmdline=$("$bb" tr '\000' ' ' </proc/1/cmdline)
-    case " $cmdline " in
-        *" /agentenv/pivot-init "*) "$bb" sleep 0.05 ;;
-        *) break ;;
-    esac
+# shellcheck disable=SC3045
+while {
+    IFS= read -r -d '' interpreter && [ "$interpreter" = "$bb" ] &&
+    IFS= read -r -d '' applet && [ "$applet" = sh ] &&
+    IFS= read -r -d '' script && [ "$script" = /agentenv/pivot-init ]
+} </proc/1/cmdline; do
+    "$bb" sleep 0.05
 done
 # Only the image knows whether a wrapper will eventually exec systemd.
 # The host readiness deadline also bounds this handoff.
@@ -44,6 +45,9 @@ requested_at_boot() {
         case "$arg" in
             --) break ;;
             systemd.unit=?*) target=${arg#systemd.unit=} ;;
+            emergency|-b) target=emergency.target ;;
+            rescue|single|s|S|1) target=rescue.target ;;
+            2|3|4|5) target=runlevel$arg.target ;;
         esac
     done
     # systemd parses its own argv after the kernel command line. Read it
@@ -93,8 +97,6 @@ reaches_target() {
 # its Wants edges intact. Only excuse a missed start if every path back to
 # the boot target is cut. Never excuse an observed or mandatory start.
 dropped_by_conflict() {
-    case " $boot_jobs " in *" $1 "*) return 1 ;; esac
-    if reaches_target RequiredBy,BoundBy "$1"; then return 1; fi
     visited=
     checked_conflicts=
     cut=false
@@ -254,7 +256,8 @@ while :; do
                     exit 1 ;;
                 ActiveState=*) states=$((states + 1))
                     if [ "$line" = ActiveState=inactive ]; then inactive="$inactive $unit"; fi
-                    if [ "$line" = ActiveState=activating ]; then pending=true; fi ;;
+                    # ExecStopPost can still modify /tmp without a stop job.
+                    case "$line" in ActiveState=activating|ActiveState=deactivating) pending=true ;; esac ;;
             esac
         done <<EOF_STATE
 $state
@@ -273,7 +276,9 @@ EOF_STATE
                 # ConditionResult defaults to no even when a prerequisite
                 # timed out before systemd could evaluate the conditions.
                 outcome=$(systemctl show -p ConditionResult -p ConditionTimestampMonotonic \
-                    -p RemainAfterExit -p ExecMainStartTimestampMonotonic -p Result "$unit")
+                    -p RemainAfterExit -p ExecMainStartTimestampMonotonic -p Result -p Before -p After "$unit")
+                orders_before=
+                orders_after=
                 evaluated=false
                 skipped=false
                 started=false
@@ -281,6 +286,8 @@ EOF_STATE
                 result=
                 while IFS= read -r field; do
                     case "$field" in
+                        Before=*) orders_before=${field#Before=} ;;
+                        After=*) orders_after=${field#After=} ;;
                         ConditionTimestampMonotonic=[1-9]*) evaluated=true ;;
                         ConditionResult=no) skipped=true ;;
                         ExecMainStartTimestampMonotonic=[1-9]*) started=true ;;
@@ -295,9 +302,27 @@ EOF_OUTCOME
                 # An ordered Requisite may have stopped after a successful
                 # oneshot. Its current state only helps diagnose a missed start.
                 if "$started" && "$transient" && [ "$result" = success ]; then continue; fi
-                # Dropping an optional job can also discard its device job.
-                if ! "$evaluated" && ! "$started" && dropped_by_conflict "$unit"; then continue; fi
+                optional=false
+                case " $boot_jobs " in
+                    *" $unit "*) ;;
+                    *)
+                        if ! "$evaluated" && ! "$started" && ! reaches_target RequiredBy,BoundBy "$unit"; then
+                            optional=true
+                            # Dropping a job can also discard its device job.
+                            if dropped_by_conflict "$unit"; then continue; fi
+                        fi ;;
+                esac
                 check_dependencies "$unit"
+                # systemd breaks a direct ordering cycle by dropping the
+                # optional job. Never suppress an actual prerequisite failure.
+                if "$optional"; then
+                    for peer in $orders_before; do
+                        case " $orders_after " in
+                            *" $peer "*)
+                                if reaches_target RequiredBy,BoundBy "$peer"; then continue 2; fi ;;
+                        esac
+                    done
+                fi
                 echo "$unit failed to become active" >&2
                 exit 1
             done

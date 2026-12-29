@@ -16,13 +16,27 @@ case "$1" in
         ln -sfn /usr/lib/systemd/system/sysinit.target default.target ;;
 esac
 case "$1" in
-gated)
+gated|tmpfiles-stopping)
     ln -sfn /dev/null tmp.mount
     ln -sfn /usr/lib/systemd/system/sysinit.target default.target
-    cat >>"$drop" <<'UNIT'
+    if test "$1" = tmpfiles-stopping; then
+        # A simple service can finish its start job and exit on its own.
+        # Its ExecStopPost still owns /tmp even though there is no stop job.
+        cat >>"$drop" <<'UNIT'
+Type=simple
+RemainAfterExit=no
+ExecStart=
+ExecStart=/usr/bin/true
+ExecStopPost=/usr/bin/touch /run/tmp-test-entered
+ExecStopPost=/bin/sh -ec 'until test -e /run/tmp-test-release; do sleep 0.1; done'
+ExecStopPost=/usr/bin/touch /run/tmp-test-done
+UNIT
+    else
+        cat >>"$drop" <<'UNIT'
 ExecStartPre=/usr/bin/touch /run/tmp-test-entered
 ExecStartPre=/bin/sh -ec 'until test -e /run/tmp-test-release; do sleep 0.1; done'
 UNIT
+    fi
     # Only a second readiness poll can release setup. A delayed client
     # command cannot make a skipped or single-shot readiness check pass.
     mv /usr/bin/systemctl /usr/bin/systemctl.real
@@ -35,13 +49,42 @@ case " $* " in
         if test -e /run/tmp-test-polled; then
             touch /run/tmp-test-release
         else
-            systemctl.real show -p Job systemd-tmpfiles-setup.service | grep -Eq '^Job=[1-9][0-9]*$'
+            state=$(systemctl.real show -p ActiveState -p Job systemd-tmpfiles-setup.service)
+            if test "$(cat /etc/tmp-readiness-case)" = tmpfiles-stopping; then
+                echo "$state" | grep -qx 'ActiveState=deactivating'
+                echo "$state" | grep -qx 'Job='
+            else
+                echo "$state" | grep -Eq '^Job=[1-9][0-9]*$'
+            fi
             touch /run/tmp-test-polled
         fi ;;
 esac
 exec /usr/bin/systemctl.real "$@"
 SCRIPT
     chmod 755 /usr/bin/systemctl
+    if test "$1" = tmpfiles-stopping; then exit 0; fi
+    ;;
+tmpfiles-cycle)
+    # Only the optional tmpfiles job may be removed to break this cycle.
+    ln -sfn /dev/null tmp.mount
+    cat >tmp-test-boot.target <<'UNIT'
+[Unit]
+DefaultDependencies=no
+Requires=tmp-test-required.service
+Wants=systemd-tmpfiles-setup.service
+After=tmp-test-required.service
+UNIT
+    ln -sfn tmp-test-boot.target default.target
+    cat >tmp-test-required.service <<'UNIT'
+[Unit]
+DefaultDependencies=no
+After=systemd-tmpfiles-setup.service
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/bin/true
+UNIT
+    printf '[Unit]\nAfter=tmp-test-required.service\n[Service]\n' >"$drop"
     ;;
 query-error)
     mv /usr/bin/systemctl /usr/bin/systemctl.real
@@ -222,14 +265,38 @@ UNIT
 DefaultDependencies=no
 [Service]
 Type=oneshot
-ExecStart=/usr/bin/sleep 12
+ExecStart=/usr/bin/sleep 30
 UNIT
             cat >>tmp-test-delay.service <<'UNIT'
 [Unit]
 Requires=tmp-test-blocker.service
 After=tmp-test-blocker.service
-JobTimeoutSec=2s
+JobTimeoutSec=8s
 UNIT
+            # Require the readiness polls themselves to see a queued job
+            # and then its cancellation. Allow time for the first envd poll.
+            mv /usr/bin/systemctl /usr/bin/systemctl.real
+            cat >/usr/bin/systemctl <<'SCRIPT'
+#!/bin/sh
+set -eu
+case " $* " in
+    *" -p Job "*" systemd-tmpfiles-setup.service "*)
+        unit=tmp.mount
+        if test "$(cat /etc/tmp-readiness-case)" = tmpfiles-queued; then unit=systemd-tmpfiles-setup.service; fi
+        state=$(systemctl.real "$@")
+        job=$(printf '%s\n' "$state" | awk -v id="Id=$unit" '/^Id=/ {match_id=($0==id)} match_id && /^Job=/ {print}')
+        case "$job" in
+            Job=[1-9]*) touch /run/tmp-test-queued ;;
+            Job=) test -e /run/tmp-test-queued && touch /run/tmp-test-cancelled ;;
+        esac
+        printf '%s\n' "$state"
+        exit 0 ;;
+    *" -p ConditionResult "*)
+        test -e /run/tmp-test-cancelled || { echo 'missing queued-to-cancelled transition' >&2; exit 1; } ;;
+esac
+exec /usr/bin/systemctl.real "$@"
+SCRIPT
+            chmod 755 /usr/bin/systemctl
             ;;
         mount-indirect|mount-late|mount-requisite-only|custom-target)
             # Keep basic.target (which Wants=tmp.mount) out of the graph.
