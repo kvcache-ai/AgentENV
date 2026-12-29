@@ -360,7 +360,7 @@ Settings for the `lingcore` process backend (`sandbox.backend = "lingcore"`).
 
 | Key | Type | Default | Description |
 |-----|------|---------|-------------|
-| `binary_path` | string | `$AENV_DEPS_PATH/lingcore/lingcore` | Path to the `lingcore` VMM executable (built with the `cli` feature). Overridden by `AENV_LINGCORE_BINARY`. |
+| `binary_path` | string | `$AENV_DEPS_PATH/lingcore/<version>/bin/lingcore` | Path to the `lingcore` VMM executable (built with the `cli` feature). Overridden by `AENV_LINGCORE_BINARY`. When unset, the version pinned in `config/deps_manifest.toml` is installed with `cargo install` on first use. |
 | `work_dir` | string | `$AENV_HOME/lingcore-work` | Parent directory for per-sandbox `lingcore` work directories. Overridden by `AENV_LINGCORE_WORK_DIR`. |
 | `serial_dir` | string | `$AENV_HOME/logs/serial` | Directory for persistent guest serial output, grouped by sandbox ID. Overridden by `AENV_LINGCORE_SERIAL_DIR`. |
 | `log_level` | string | unset | When non-empty, captures guest serial output and `lingcore` diagnostics under the log directory. |

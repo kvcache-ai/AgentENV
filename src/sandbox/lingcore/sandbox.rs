@@ -1283,6 +1283,7 @@ impl LingcoreSandbox {
     }
 
     pub(crate) async fn start_nowait(&mut self) -> Result<()> {
+        crate::deps::ensure_lingcore(ConfigManager::global_config()).await?;
         self.prepare_tools_drive().await?;
         self.launch.validate()?;
         match &self.launch {

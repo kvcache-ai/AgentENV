@@ -252,7 +252,9 @@ poll_ms = 3
 # access_token_hash_seed = "replace-with-a-secret"
 
 [lingcore]
-# Use an existing lingcore executable. Defaults to $AENV_DEPS_PATH/lingcore/lingcore.
+# Use an existing lingcore executable. When unset, AgentENV installs the version
+# pinned in config/deps_manifest.toml with `cargo install` into
+# $AENV_DEPS_PATH/lingcore/<version>/bin/lingcore on first use.
 # AENV_LINGCORE_BINARY overrides this value.
 # binary_path = "/opt/agentenv/bin/lingcore"
 # Per-sandbox work directory and persistent serial output directory.
