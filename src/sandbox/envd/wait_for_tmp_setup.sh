@@ -70,8 +70,11 @@ EOF_KERNEL
     # systemd parses its own argv after the kernel command line. Read it
     # after the wrapper handoff and preserve argument boundaries (BusyBox ash).
     unit_arg=no
+    # argv[0] is chosen by the caller and is never an option.
+    first=true
     # shellcheck disable=SC3045
     while IFS= read -r -d '' arg; do
+        if "$first"; then first=false; continue; fi
         if [ "$unit_arg" = yes ]; then
             target=$arg
             unit_arg=no
@@ -175,41 +178,56 @@ EOF_LINKS
     return 1
 }
 
+# An optional peer must have survived the transaction. Its job may
+# still be queued or have finished already.
+has_start_evidence() {
+    details=$(systemctl show -p ActiveState -p Job -p InactiveExitTimestampMonotonic \
+        -- "$1") || exit 1
+    while IFS= read -r field; do
+        case "$field" in
+            ActiveState=active|ActiveState=activating|ActiveState=reloading) return 0 ;;
+            InactiveExitTimestampMonotonic=[1-9]*) return 0 ;;
+            Job=[1-9]*)
+                kind=$(systemctl show --value -p JobType -- "${field#Job=}" 2>/dev/null) || continue
+                case "$kind" in start|restart) return 0 ;; esac ;;
+        esac
+    done <<EOF_EVIDENCE
+$details
+EOF_EVIDENCE
+    return 1
+}
+
 winning_conflict() {
     # A required conflict wins. Between two optional jobs, require
     # evidence that systemd actually selected the conflicting unit.
     for conflict in $1; do
         case " $checked_conflicts " in *" $conflict "*) continue ;; esac
         if reaches_target RequiredBy,BoundBy "$conflict"; then return 0; fi
-        if reaches_target WantedBy,RequiredBy,BoundBy,UpheldBy "$conflict"; then
-            # A winning job may still be queued or have finished already.
-            details=$(systemctl show -p ActiveState -p Job -p InactiveExitTimestampMonotonic \
-                -- "$conflict") || exit 1
-            while IFS= read -r field; do
-                case "$field" in
-                    ActiveState=active|ActiveState=activating|ActiveState=reloading) return 0 ;;
-                    InactiveExitTimestampMonotonic=[1-9]*) return 0 ;;
-                    Job=[1-9]*)
-                        kind=$(systemctl show --value -p JobType -- "${field#Job=}" 2>/dev/null) || continue
-                        case "$kind" in start|restart) return 0 ;; esac ;;
-                esac
-            done <<EOF_CONFLICT
-$details
-EOF_CONFLICT
-        fi
+        if reaches_target WantedBy,RequiredBy,BoundBy,UpheldBy "$conflict" &&
+            has_start_evidence "$conflict"; then return 0; fi
         checked_conflicts="$checked_conflicts $conflict"
     done
     return 1
 }
 
-# A cycle through otherwise mandatory jobs leaves systemd only the
-# optional setup job to discard. Ordering alone does not pull in a job.
+# systemctl quotes list entries containing escaped unit names and doubles
+# their backslashes. Keep the literal \xNN in names passed back to systemctl.
+unit_names() {
+    case "$1" in
+        *'"'*) printf '%s\n' "$1" | "$bb" sed 's/"//g; s/\\\\/\\/g' ;;
+        *) printf '%s\n' "$1" ;;
+    esac
+}
+
+# An ordering cycle can force systemd to drop setup if all other jobs
+# are mandatory or demonstrably survived. Ordering alone pulls in no jobs.
 dropped_by_ordering_cycle() {
     [ -n "$orders_before" ] && [ -n "$orders_after" ] || return 1
     mandatory=" $target "
     set -- "$target"
     while [ "$#" -gt 0 ]; do
         children=$(systemctl show --value -p Requires,BindsTo -- "$@") || exit 1
+        children=$(unit_names "$children") || exit 1
         set --
         for child in $children; do
             case "$mandatory" in *" $child "*) continue ;; esac
@@ -218,20 +236,28 @@ dropped_by_ordering_cycle() {
         done
     done
 
-    # Follow Before= one level per query until an edge leads back to setup.
-    successors=$orders_before
-    visited=" "
+    # Walk backwards through prerequisites, not every service ordered
+    # after tmpfiles. Query each predecessor at most once.
+    orders_before=$(unit_names "$orders_before") || exit 1
+    predecessors=$orders_after
+    visited=" $unit "
     while :; do
+        predecessors=$(unit_names "$predecessors") || exit 1
         set --
-        for peer in $successors; do
-            case "$mandatory" in *" $peer "*) ;; *) continue ;; esac
-            case " $orders_after " in *" $peer "*) return 0 ;; esac
+        for peer in $predecessors; do
             case "$visited" in *" $peer "*) continue ;; esac
             visited="$visited$peer "
+            case "$mandatory" in
+                *" $peer "*) ;;
+                *)
+                    has_start_evidence "$peer" || continue
+                    reaches_target WantedBy,RequiredBy,BoundBy,UpheldBy "$peer" || continue ;;
+            esac
+            case " $orders_before " in *" $peer "*) return 0 ;; esac
             set -- "$@" "$peer"
         done
         [ "$#" -gt 0 ] || return 1
-        successors=$(systemctl show --value -p Before -- "$@") || exit 1
+        predecessors=$(systemctl show --value -p After -- "$@") || exit 1
     done
 }
 
@@ -367,18 +393,15 @@ EOF_OUTCOME
                 # An ordered Requisite may have stopped after a successful
                 # oneshot. Its current state only helps diagnose a missed start.
                 if "$started" && "$transient" && [ "$result" = success ]; then continue; fi
-                optional=false
                 case " $boot_jobs " in
                     *" $unit "*) ;;
                     *)
                         if ! "$evaluated" && ! "$started" && ! reaches_target RequiredBy,BoundBy "$unit"; then
-                            optional=true
                             # Dropping a job can also discard its device job.
-                            if dropped_by_conflict "$unit"; then continue; fi
+                            if dropped_by_conflict "$unit" || dropped_by_ordering_cycle; then continue; fi
                         fi ;;
                 esac
                 check_dependencies "$unit"
-                if "$optional" && dropped_by_ordering_cycle; then continue; fi
                 echo "$unit failed to become active" >&2
                 exit 1
             done

@@ -57,6 +57,8 @@ stderr_file=$(mktemp)
 trap 'rm -f "$stderr_file"; cleanup' EXIT
 
 probe() {
+  local mode=$1
+  shift
   echo "Testing $*"
   # A readiness regression can block before any guest probe gets to run.
   if ! sandbox=$(timeout -k 5 120 aenv start -d "$@") || [[ -z "$sandbox" ]]; then
@@ -67,7 +69,7 @@ probe() {
   fi
   # The second command reads the marker in a separate guest process.
   # shellcheck disable=SC2016
-  if ! timeout -k 5 90 aenv exec "$sandbox" -- sh /opt/tmp-readiness/probe.sh "$sandbox" ||
+  if ! timeout -k 5 90 aenv exec "$sandbox" -- sh /opt/tmp-readiness/probe.sh "$sandbox" "$mode" ||
      ! timeout -k 5 15 aenv exec "$sandbox" -- sh -ec 'test "$(cat "/tmp/test-$1")" = "$1"' sh "$sandbox"; then
     echo "FAIL: $*" >&2
     failures=$((failures + 1))
@@ -105,7 +107,7 @@ expect_failure() {
     query-error) reason="systemctl show failed: Failed to connect to bus: Permission denied" ;;
   esac
   # Allow 10s of slack around the 60s readiness budget, excluding VM preparation.
-  if [[ $status -ge 124 || $output != *"$reason"* ]] ||
+  if [[ $status -ge 124 || $output != *"$reason"* || $output == *"Invalid unit name"* ]] ||
      [[ $kind == *-queued && $output != *"observed queued job cancellation after 8s"* ]] ||
      [[ $kind == stalled && ( ! $output =~ "$reason"([0-9]+)"ms)" ||
         ${BASH_REMATCH[1]} -lt 50000 || ${BASH_REMATCH[1]} -gt 70000 ) ]]; then
@@ -119,7 +121,7 @@ pull_template() {
   local -a args=(--start-cmd '')
   # Register before pull so even a failed build or timeout is cleaned up.
   template=$name
-  if [[ $mode == build-only ]]; then
+  if [[ $mode == armed ]]; then
     # Check the gate once before snapshotting. Only the completion marker
     # may be polled, so a later restore cannot satisfy this assertion.
     template=$name-build
@@ -138,11 +140,11 @@ pull_template() {
   elif (( status != 0 )); then
     echo "FAIL: could not prepare template $template for $kind" >&2
     failures=$((failures + 1))
-  elif [[ $mode == restore ]]; then
+  else
     # Fresh boots poll before capture. Restores inherit that completed
     # state and must support the first write without re-running boot checks.
-    probe "$template"
-    probe "$template"
+    probe "$mode" "$template"
+    probe "$mode" "$template"
   fi
   cleanup
 }
@@ -153,13 +155,14 @@ if (( $# == 0 )); then
     mount-indirect mount-late custom-target mount-queued mount-skipped tmpfiles-dependency tmpfiles-queued \
     mount-conflict-ancestor mount-conflict-dependency \
     mount-requisite-only mount-conflict mount-conflict-indirect mount-conflict-optional tmpfiles-exec-skip tmpfiles-exec-fail \
-    bad-mount bad-disabled tmpfiles-skipped tmpfiles-oneshot tmpfiles-released tmpfiles-stopping tmpfiles-cycle tmpfiles-cycle-long query-error stalled
+    bad-mount bad-disabled tmpfiles-skipped tmpfiles-oneshot tmpfiles-released tmpfiles-stopping \
+    tmpfiles-cycle tmpfiles-cycle-long tmpfiles-cycle-device tmpfiles-cycle-optional query-error stalled
 fi
 for kind in "$@"; do
   delay=12
   case "$kind" in
     gated|immediate|tmpfiles-exec-skip|tmpfiles-exec-fail|tmpfiles-skipped|tmpfiles-oneshot|tmpfiles-released|\
-    tmpfiles-stopping|tmpfiles-cycle|tmpfiles-cycle-long) delay=0 ;;
+    tmpfiles-stopping|tmpfiles-cycle|tmpfiles-cycle-long|tmpfiles-cycle-device|tmpfiles-cycle-optional) delay=0 ;;
     mount-failed|mount-chain|mount-binds|mount-masked|mount-missing|\
     mount-requisite|mount-requisite-only|mount-device|mount-disabled|mount-indirect|mount-late|mount-queued|mount-skipped|\
     tmpfiles-dependency|tmpfiles-queued|bad-mount|bad-disabled|custom-target|mount-conflict|mount-conflict-indirect|\
@@ -185,9 +188,9 @@ for kind in "$@"; do
   esac
 
   before=$failures
-  probe --cold "$image"
+  probe cold --cold "$image"
   if (( failures > before )); then continue; fi
-  if [[ $kind == gated ]]; then pull_template build-only; fi
+  if [[ $kind == gated ]]; then pull_template armed; fi
   # No application readiness command. Each restore must already be safe.
   pull_template
 done

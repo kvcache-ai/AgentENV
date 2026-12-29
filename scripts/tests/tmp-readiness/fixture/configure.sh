@@ -54,9 +54,25 @@ UNIT
 set -eu
 case " $* " in
     *" -p Job "*" systemd-tmpfiles-setup.service "*)
+        # The gated template's start command arms this check before capture.
+        if test -e /run/tmp-test-verified; then touch /run/tmp-test-repolled; fi
         timeout 20 sh -ec 'until test -e /run/tmp-test-entered; do sleep 0.1; done'
         if test -e /run/tmp-test-polled; then
             touch /run/tmp-test-release
+            if test "$(cat /etc/tmp-readiness-case)" = tmpfiles-oneshot; then
+                # Inspect the exact multi-unit sample returned to readiness.
+                # The masked mount also reports an empty Job and inactive state.
+                state=$(systemctl.real "$@")
+                if printf '%s\n' "$state" | awk '
+                    /^Id=/ {setup=($0=="Id=systemd-tmpfiles-setup.service")}
+                    setup && /^Job=$/ {idle=1}
+                    setup && /^ActiveState=inactive$/ {inactive=1}
+                    END {exit !(idle && inactive)}'; then
+                    printf '%s\n' "$state" >/run/tmp-test-idle-polled
+                fi
+                printf '%s\n' "$state"
+                exit 0
+            fi
         else
             state=$(systemctl.real show -p ActiveState -p Job systemd-tmpfiles-setup.service)
             if test "$(cat /etc/tmp-readiness-case)" = tmpfiles-stopping; then
@@ -73,8 +89,8 @@ SCRIPT
     chmod 755 /usr/bin/systemctl
     if test "$1" != gated; then exit 0; fi
     ;;
-tmpfiles-cycle|tmpfiles-cycle-long)
-    # Only the optional tmpfiles job may be removed to break this cycle.
+tmpfiles-cycle|tmpfiles-cycle-long|tmpfiles-cycle-device|tmpfiles-cycle-optional)
+    # Only tmpfiles can be dropped unless the peer is also optional.
     ln -sfn /dev/null tmp.mount
     cat >tmp-test-boot.target <<'UNIT'
 [Unit]
@@ -84,9 +100,11 @@ UNIT
     ln -sfn tmp-test-boot.target default.target
     peers=tmp-test-required.service
     if test "$1" = tmpfiles-cycle-long; then peers="$peers tmp-test-second.service"; fi
+    relation=Requires
+    if test "$1" = tmpfiles-cycle-optional; then relation=Wants; fi
     previous=systemd-tmpfiles-setup.service
     for peer in $peers; do
-        printf 'Requires=%s\nAfter=%s\n' "$peer" "$peer" >>tmp-test-boot.target
+        printf '%s=%s\nAfter=%s\n' "$relation" "$peer" "$peer" >>tmp-test-boot.target
         cat >"$peer" <<UNIT
 [Unit]
 DefaultDependencies=no
@@ -98,7 +116,12 @@ ExecStart=/usr/bin/true
 UNIT
         previous=$peer
     done
-    printf '[Unit]\nAfter=%s\n[Service]\n' "$previous" >"$drop"
+    printf '[Unit]\nAfter=%s\n' "$previous" >"$drop"
+    if test "$1" = tmpfiles-cycle-device; then
+        # Removing the optional job also drops its sole device request.
+        printf 'Requires=dev-tmpmissing.device\nAfter=dev-tmpmissing.device\n' >>"$drop"
+    fi
+    echo '[Service]' >>"$drop"
     ;;
 query-error)
     mv /usr/bin/systemctl /usr/bin/systemctl.real
@@ -180,6 +203,9 @@ ExecStart=/bin/sh -ec 'touch /run/tmp-test-unrelated-started; until test -e /run
 UNIT
         mkdir -p sysinit.target.wants
         ln -s ../tmp-test-unrelated.service sysinit.target.wants/
+        cat >>"$drop" <<'UNIT'
+ExecStartPost=/bin/sh -ec 'cat /proc/uptime >/run/tmp-test-completed-at'
+UNIT
     fi
     if test "$1" = wrapper; then
         mkdir -p /etc/agentenv

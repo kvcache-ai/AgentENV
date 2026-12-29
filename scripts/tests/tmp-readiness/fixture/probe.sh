@@ -1,6 +1,10 @@
 #!/bin/sh
 set -eu
 kind=$(cat /etc/tmp-readiness-case)
+if test "$kind" = gated && test "$2" = armed; then
+    test -e /run/tmp-test-verified
+    test ! -e /run/tmp-test-repolled
+fi
 
 tmp_mounted() {
     awk '$5=="/tmp" && / - tmpfs / {seen=1} END {exit !seen}' /proc/self/mountinfo
@@ -9,7 +13,7 @@ tmp_mounted() {
 setup_done() {
     if test "$kind" = mount-only; then
         tmp_mounted
-    elif test "$kind" = tmpfiles-cycle || test "$kind" = tmpfiles-cycle-long; then
+    elif test "${discarded-}" = systemd-tmpfiles-setup.service; then
         test ! -e /run/tmp-test-done
     elif test "$kind" = tmpfiles-exec-skip; then
         test "$(systemctl show -p Result --value systemd-tmpfiles-setup.service)" = exec-condition &&
@@ -33,27 +37,44 @@ if test "$kind" = tmpfiles-stopping; then
     echo "$state" | grep -qx 'ActiveState=inactive'
     echo "$state" | grep -qx 'Result=success'
 fi
-if test "$kind" = tmpfiles-cycle || test "$kind" = tmpfiles-cycle-long; then
-    # Check the complete ordering cycle and that only tmpfiles was dropped.
+case "$kind" in
+tmpfiles-cycle*)
+    # Check the complete ordering cycle and which job was actually dropped.
     setup=systemd-tmpfiles-setup.service
     peers=tmp-test-required.service
     if test "$kind" = tmpfiles-cycle-long; then peers="$peers tmp-test-second.service"; fi
     timeout 10 sh -ec 'until systemctl is-active --quiet tmp-test-boot.target; do sleep 0.1; done'
     systemctl show -p Wants --value tmp-test-boot.target | grep -Fwq "$setup"
+    relation=Requires
+    discarded=$setup
+    if test "$kind" = tmpfiles-cycle-optional; then
+        relation=Wants
+        if test -e /run/tmp-test-done; then
+            systemctl is-active --quiet "$setup"
+            test "$(systemctl show -p Job "$setup")" = Job=
+            discarded=$peers
+        fi
+    elif test "$kind" = tmpfiles-cycle-device; then
+        systemctl show -p Requires --value "$setup" | grep -Fwq dev-tmpmissing.device
+        systemctl show -p After --value "$setup" | grep -Fwq dev-tmpmissing.device
+        test "$(systemctl show -p ActiveState --value dev-tmpmissing.device)" = inactive
+        test "$(systemctl show -p Job dev-tmpmissing.device)" = Job=
+    fi
     previous=$setup
     for peer in $peers; do
-        systemctl is-active --quiet "$peer"
-        systemctl show -p Requires --value tmp-test-boot.target | grep -Fwq "$peer"
+        if test "$peer" != "$discarded"; then systemctl is-active --quiet "$peer"; fi
+        systemctl show -p "$relation" --value tmp-test-boot.target | grep -Fwq "$peer"
         systemctl show -p After --value "$peer" | grep -Fwq "$previous"
         previous=$peer
     done
     systemctl show -p After --value "$setup" | grep -Fwq "$previous"
-    state=$(systemctl show -p LoadState -p ActiveState -p Job -p ConditionTimestampMonotonic "$setup")
+    state=$(systemctl show -p LoadState -p ActiveState -p Job -p ConditionTimestampMonotonic "$discarded")
     echo "$state" | grep -qx 'LoadState=loaded'
     echo "$state" | grep -qx 'ActiveState=inactive'
     echo "$state" | grep -qx 'Job='
     echo "$state" | grep -qx 'ConditionTimestampMonotonic=0'
-fi
+    echo "ordering cycle discarded $discarded" ;;
+esac
 if test "$kind" = tmpfiles-released; then
     test -e /run/tmp-test-released
     # The fixture's wrapper waits for release and would hide early readiness.
@@ -61,14 +82,29 @@ if test "$kind" = tmpfiles-released; then
     test "$(systemctl.real show -p Result --value systemd-tmpfiles-setup.service)" = success
 fi
 if test "$kind" = tmpfiles-oneshot; then
-    state=$(timeout 10 systemctl.real show -p ActiveState -p Job systemd-tmpfiles-setup.service)
-    echo "$state" | grep -qx 'ActiveState=inactive'
-    echo "$state" | grep -qx 'Job='
+    # Check what readiness observed before capture. A fresh bus query
+    # after restore could only tell us the later state.
+    awk '
+        /^Id=/ {setup=($0=="Id=systemd-tmpfiles-setup.service")}
+        setup && /^ActiveState=inactive$/ {inactive=1}
+        setup && /^Job=$/ {idle=1}
+        END {exit !(inactive && idle)}
+    ' /run/tmp-test-idle-polled
 fi
 phase=pending
 if setup_done; then phase="done"; fi
 marker=/tmp/test-"$1"
 printf '%s\n' "$1" >"$marker"
+if test "$kind" = immediate && test "$2" = cold; then
+    # Allow time for the CLI and exec RPC, but not most of the 60s budget.
+    # Both timestamps are guest uptime, excluding host image preparation.
+    read -r written _ </proc/uptime
+    read -r completed _ </run/tmp-test-completed-at
+    awk -v start="$completed" -v end="$written" 'BEGIN {
+        printf "tmpfiles to first cold write: %.2fs\n", end - start
+        exit !(end >= start && end <= start + 15)
+    }'
+fi
 test "$(cat "$marker")" = "$1"
 echo "first write succeeded: phase=$phase"
 test "$(cat /proc/1/comm)" = systemd

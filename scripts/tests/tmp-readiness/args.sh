@@ -57,7 +57,7 @@ check_target() {
     local expected=$1 result=0
     echo "$2" >kernel
     shift 2
-    printf '%s\0' "$exe" "$@" >argv
+    printf '%s\0' "${argv0-$exe}" "$@" >argv
     : >selected
     run_probe 2>error || result=$?
     test "$(cat selected)" = "$expected"
@@ -74,6 +74,8 @@ for alias in emergency -b; do check_target emergency.target "single $alias"; don
 for level in 2 3 4 5; do check_target "runlevel$level.target" "$level"; done
 check_target default.target 'emergency systemd.unit=default.target'
 check_target custom.target single --unit=custom.target
+argv0=-- check_target custom.target quiet --unit=custom.target
+argv0=--unit=ignored.target check_target default.target quiet
 check_target custom.target emergency --unit custom.target -- --unit=ignored.target
 check_target rescue.target 'systemd.unit="rescue.target"'
 check_target default.target "systemd.unit='default.target' param='quiet single emergency'"
