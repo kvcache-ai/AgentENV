@@ -10,12 +10,23 @@ use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 use tower::ServiceExt;
 
-pub fn mount(
-    api: Router,
-    mut local: SocketAddr,
-    node: Arc<ApiImpl>,
-    domains: Vec<String>,
-) -> Router {
+// Only the operator can select the API that receives dashboard credentials.
+// HTTP requests and terminal frames must use the same cluster endpoint.
+fn dashboard_upstream(mut local: SocketAddr, gateway: Option<&str>) -> anyhow::Result<String> {
+    if let Some(raw) = gateway {
+        let url = url::Url::parse(raw)?;
+        anyhow::ensure!(
+            matches!(url.scheme(), "http" | "https")
+                && url.host().is_some()
+                && url.username().is_empty()
+                && url.password().is_none()
+                && url.path() == "/"
+                && url.query().is_none()
+                && url.fragment().is_none(),
+            "AENV_DASHBOARD_GATEWAY_URL must be an HTTP(S) origin"
+        );
+        return Ok(url.origin().ascii_serialization());
+    }
     if local.ip().is_unspecified() {
         local.set_ip(if local.is_ipv4() {
             Ipv4Addr::LOCALHOST.into()
@@ -23,21 +34,32 @@ pub fn mount(
             Ipv6Addr::LOCALHOST.into()
         });
     }
-    let dashboard = aenv_dashboard_server::node(format!("http://{local}"), move |headers| {
-        let node = node.clone();
-        async move {
-            let claims = node
-                .authenticate(&headers)
-                .await
-                .map_err(|err| err.status())?;
-            Ok(aenv_dashboard_server::Session {
-                team_id: claims.team.id.to_string(),
-                slug: claims.team.slug.to_string(),
-                admin: claims.admin,
-            })
-        }
-    });
-    merge_routes(api, dashboard, domains)
+    Ok(format!("http://{local}"))
+}
+
+pub fn mount(
+    api: Router,
+    local: SocketAddr,
+    gateway: Option<&str>,
+    node: Arc<ApiImpl>,
+    domains: Vec<String>,
+) -> anyhow::Result<Router> {
+    let dashboard =
+        aenv_dashboard_server::node(dashboard_upstream(local, gateway)?, move |headers| {
+            let node = node.clone();
+            async move {
+                let claims = node
+                    .authenticate(&headers)
+                    .await
+                    .map_err(|err| err.status())?;
+                Ok(aenv_dashboard_server::Session {
+                    team_id: claims.team.id.to_string(),
+                    slug: claims.team.slug.to_string(),
+                    admin: claims.admin,
+                })
+            }
+        });
+    Ok(merge_routes(api, dashboard, domains))
 }
 
 fn merge_routes(api: Router, dashboard: Router, domains: Vec<String>) -> Router {
@@ -86,6 +108,28 @@ fn routes_to_guest(req: &Request, domains: &[String]) -> bool {
 mod tests {
     use super::*;
     use axum::{body::Body, http::StatusCode};
+
+    #[test]
+    fn dashboard_uses_a_trusted_gateway_or_the_local_listener() {
+        let addr = "0.0.0.0:8000".parse().unwrap();
+        assert_eq!(
+            dashboard_upstream(addr, None).unwrap(),
+            "http://127.0.0.1:8000"
+        );
+        assert_eq!(
+            dashboard_upstream(addr, Some("http://gateway:8080/")).unwrap(),
+            "http://gateway:8080"
+        );
+        for bad in [
+            "",
+            "ftp://gateway",
+            "https://user@gateway",
+            "http://gateway/dashboard/",
+            "https://gateway?foo",
+        ] {
+            assert!(dashboard_upstream(addr, Some(bad)).is_err());
+        }
+    }
 
     #[tokio::test]
     async fn dashboard_preserves_node_and_guest_routes() {
@@ -138,7 +182,13 @@ mod tests {
         let api = Arc::new(api);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let addr = listener.local_addr()?;
-        let app = mount(crate::api::server::new(api.clone()), addr, api, vec![]);
+        let app = mount(
+            crate::api::server::new(api.clone()),
+            addr,
+            None,
+            api,
+            vec![],
+        )?;
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         let origin = format!("http://{addr}");
         let client = reqwest::Client::new();

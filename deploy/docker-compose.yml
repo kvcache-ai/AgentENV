@@ -24,6 +24,7 @@ x-agentenv-base: &agentenv-base
     AENV_UBLK_DAEMON_BINARY_PATH: /usr/local/bin/uvm-ublk-daemon
     AENV_OBSERVABILITY_SCHEDULER_REPORT_ENABLED: "true"
     AENV_OBSERVABILITY_SCHEDULER_ENDPOINT: http://scheduler:9090
+    AENV_DASHBOARD_GATEWAY_URL: http://gateway:8080
     AENV_SNAPSHOT_LOCAL_ROOT: /var/lib/agentenv/node-state/snapshots
     AENV_FIRECRACKER_WORK_DIR: /var/lib/agentenv/node-state/firecracker-work
     AENV_PERSISTED_SANDBOX_STORE_PATH: /var/lib/agentenv/node-state/sandboxes

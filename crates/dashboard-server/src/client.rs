@@ -1,5 +1,5 @@
-// Share the typed node requests with aenv. The dashboard always gets the
-// upstream from the node listener and credentials from the browser.
+// Share typed API requests with aenv. The server selects the local listener
+// or cluster gateway. The browser supplies only the credentials and team.
 #[allow(dead_code)]
 #[path = "../../aenv/src/client/files.rs"]
 pub mod files;
@@ -38,6 +38,7 @@ impl Client {
     pub fn new(url: &str, api_key: &str) -> Result<Self> {
         let base = url.trim_end_matches('/').to_string();
         let agent = ureq::AgentBuilder::new()
+            .redirects(0)
             .timeout_connect(Duration::from_secs(5))
             .timeout(Duration::from_secs(120))
             .build();

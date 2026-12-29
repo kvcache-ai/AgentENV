@@ -381,7 +381,7 @@ test("Cursor navigation, page-scoped selection, refresh and exact lookup", async
   await wait("100 shown")
   assert.equal(reads().length, 1)
   assert.equal(reads()[0].limit, 100)
-  await wait("80 running · team on this node")
+  await wait("80 running · active team")
   await click("50 rows per page")
   await wait("50 shown")
   await click("Select all")

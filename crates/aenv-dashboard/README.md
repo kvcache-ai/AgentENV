@@ -40,18 +40,22 @@ See [Teams](../../docs/src/concepts/teams.md) for ownership and limit rules.
 
 ## Multi-node deployments
 
-The gateway forwards dashboard requests and terminal connections to the
-active node with the lowest ID in the scheduler's list. For **Overview**,
-**Nodes** and **AENV logs**, the browser calls the gateway's admin-only `GET /nodes` endpoint.
-Reverse proxies must also route this endpoint under the same deployment
-prefix. Dashboard launches, sandbox inventory and shells all use the serving node.
-For round-robin placement, create sandboxes through the gateway's
-`POST /sandboxes` API.
+In Docker Compose and Kubernetes, the gateway forwards the dashboard to
+an active node. Each node uses `AENV_DASHBOARD_GATEWAY_URL` to send dashboard
+API calls and terminal streams back through the gateway. The scheduler places
+new sandboxes on eligible nodes and routes terminal and file access to the
+owner. Inventory and exact ID lookup cover the active team across the cluster.
+Each page requests at most the page size from each node.
+
+For a custom cluster, set `AENV_DASHBOARD_GATEWAY_URL` on every runtime node
+to the trusted HTTP(S) origin of the gateway, such as `http://gateway:8080`.
+This endpoint receives team credentials. Leave it unset for a standalone node.
+Open the dashboard through the gateway and forward `/nodes` under the same
+deployment prefix for the administrator's cluster overview.
+
 Admins can select a different log source without changing the workspace.
 The proxy must preserve the `log_node` query and `X-Agentenv-Node-Id`
-response header for log selection. To inspect a specific node, open its
-`/dashboard/` directly. If the gateway switches nodes, refresh the dashboard
-to see the new node's inventory.
+response header for log selection.
 
 The browser saves the selected theme for the current origin. The terminal
 keeps its dark background and ANSI colors in both themes.
@@ -105,12 +109,12 @@ shell connection. The package includes their MIT licenses.
   and use **Previous** and **Next**. State filters and newest/oldest ordering
   apply across pages. Changing these settings returns to the first page.
 - Type a name or ID to filter the current page. Choose **Open ID** to look up
-  an exact sandbox ID anywhere in the active team's inventory on this node.
+  an exact sandbox ID anywhere in the active team's inventory.
   **Back** returns to the same page. The workspace refreshes by ID, so a
   sandbox stays open when new launches move it to another page.
 - The four summary cards and column sorting cover the current page. CPU and
   memory include running sandboxes with samples. The separate running count
-  beside the title covers the active team on this node when available.
+  beside the title covers the active team across the configured deployment when available.
   A partial result warning means some nodes could not be reached.
 - The inventory refreshes every 30 seconds. Metrics refresh every 10 seconds
   for running sandboxes on that page. Background tabs suspend polling.

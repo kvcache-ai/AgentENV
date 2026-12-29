@@ -760,7 +760,7 @@ async function loadNodes() {
   if (!session().admin) return
   const ticket = ++nodeVersion
   try {
-    // The gateway aggregates node snapshots. The dashboard RPC only sees its serving node.
+    // Use the browser's deployment prefix for the admin node overview.
     const response = await host.fetch("../nodes", {
       headers: { "X-API-Key": credential },
       redirect: "error",

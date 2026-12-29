@@ -656,7 +656,7 @@ function Inventory() {
       <View class={row + "gap-2"}>
         <Label value="Sandboxes" bold size={24} />
         {model.totalRunning() != null && room() > 870 && (
-          <Label value={model.totalRunning() + " running · team on this node"} color="dim" />
+          <Label value={model.totalRunning() + " running · active team"} color="dim" />
         )}
         <View class="flex-1" />
         <Button icon="refresh" title={refreshing() ? "Refreshing…" : "Refresh"} act={() => model.refresh()} />

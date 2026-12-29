@@ -1272,6 +1272,7 @@ func TestHandleProxyAggregatesV2SandboxesWithGlobalPagination(t *testing.T) {
 		return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			requests <- r.URL.Query()
 			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set("X-Total-Running", "1")
 			_ = json.NewEncoder(w).Encode(items)
 		}))
 	}
@@ -1378,11 +1379,12 @@ func TestHandleProxyAggregatesV2SandboxesWithGlobalPagination(t *testing.T) {
 		if query.Get("template") != "tmpl" {
 			t.Fatalf("template query = %q, want %q", query.Get("template"), "tmpl")
 		}
-		if query.Get("limit") != "" {
-			t.Fatalf("limit query = %q, want empty", query.Get("limit"))
+		wantCursor := ""
+		if i >= 2 {
+			wantCursor = nextToken
 		}
-		if query.Get("nextToken") != "" {
-			t.Fatalf("nextToken query = %q, want empty", query.Get("nextToken"))
+		if query.Get("limit") != "2" || query.Get("nextToken") != wantCursor {
+			t.Fatalf("unexpected node pagination: %v", query)
 		}
 	}
 }
@@ -1390,6 +1392,7 @@ func TestHandleProxyAggregatesV2SandboxesWithGlobalPagination(t *testing.T) {
 func TestHandleProxyAggregatesV2SandboxesAscendingPagination(t *testing.T) {
 	newNode := func(items []listedSandbox) *httptest.Server {
 		return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("X-Total-Running", "1")
 			if got := r.URL.Query().Get("order"); got != "asc" {
 				t.Errorf("order query = %q, want asc", got)
 			}
