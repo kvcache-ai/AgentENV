@@ -23,7 +23,9 @@ setup_done() {
 
 if test "$kind" = tmpfiles-released; then
     test -e /run/tmp-test-released
-    test "$(systemctl show -p Result --value systemd-tmpfiles-setup.service)" = success
+    # The fixture's wrapper waits for release and would hide early readiness.
+    test "$(systemctl.real show -p ActiveState --value tmp-test-required.service)" = inactive
+    test "$(systemctl.real show -p Result --value systemd-tmpfiles-setup.service)" = success
 fi
 if test "$kind" = tmpfiles-oneshot; then
     state=$(timeout 10 systemctl show -p ActiveState -p Job systemd-tmpfiles-setup.service)

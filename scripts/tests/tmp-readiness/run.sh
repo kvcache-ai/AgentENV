@@ -65,9 +65,10 @@ expect_failure() {
     stalled) reason="timed out waiting for guest /tmp setup (configured timeout: 60s, readiness elapsed: " ;;
     query-error) reason="systemctl show failed: Failed to connect to bus: Permission denied" ;;
   esac
-  # Measure readiness alone. Image preparation and VM boot can mask a short timeout.
+  # Allow 10s of slack around the 60s readiness budget, excluding VM preparation.
   if [[ $status -ge 124 || $output != *"$reason"* ]] ||
-     [[ $kind == stalled && ( ! $output =~ "$reason"([0-9]+)"ms)" || ${BASH_REMATCH[1]} -lt 50000 ) ]]; then
+     [[ $kind == stalled && ( ! $output =~ "$reason"([0-9]+)"ms)" ||
+        ${BASH_REMATCH[1]} -lt 50000 || ${BASH_REMATCH[1]} -gt 70000 ) ]]; then
     echo "FAIL: expected a bounded guest setup error for $kind" >&2
     failures=$((failures + 1))
   fi
