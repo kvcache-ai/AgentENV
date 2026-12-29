@@ -79,9 +79,28 @@ dropped_by_conflict() {
     case " $boot_jobs " in *" $1 "*) return 1 ;; esac
     if reaches_target RequiredBy,BoundBy "$1"; then return 1; fi
     conflicts=$(systemctl show --value -p Conflicts -p ConflictedBy -- "$1") || exit 1
-    # Only a mandatory conflict counts, even through intermediate targets.
-    # shellcheck disable=SC2086
-    reaches_target RequiredBy,BoundBy $conflicts
+    # A required conflict wins. Between two optional jobs, require
+    # evidence that systemd actually selected the conflicting unit.
+    for conflict in $conflicts; do
+        if reaches_target RequiredBy,BoundBy "$conflict"; then return 0; fi
+        if reaches_target WantedBy,RequiredBy,BoundBy,UpheldBy "$conflict"; then
+            # A winning job may still be queued or have finished already.
+            details=$(systemctl show -p ActiveState -p Job -p InactiveExitTimestampMonotonic \
+                -- "$conflict") || exit 1
+            while IFS= read -r field; do
+                case "$field" in
+                    ActiveState=active|ActiveState=activating|ActiveState=reloading) return 0 ;;
+                    InactiveExitTimestampMonotonic=[1-9]*) return 0 ;;
+                    Job=[1-9]*)
+                        kind=$(systemctl show --value -p JobType -- "${field#Job=}" 2>/dev/null) || continue
+                        case "$kind" in start|restart) return 0 ;; esac ;;
+                esac
+            done <<EOF_CONFLICT
+$details
+EOF_CONFLICT
+        fi
+    done
+    return 1
 }
 
 check_dependencies() {

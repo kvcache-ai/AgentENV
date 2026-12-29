@@ -16,6 +16,33 @@ case "$1" in
         ln -sfn /usr/lib/systemd/system/sysinit.target default.target ;;
 esac
 case "$1" in
+gated)
+    ln -sfn /dev/null tmp.mount
+    ln -sfn /usr/lib/systemd/system/sysinit.target default.target
+    cat >>"$drop" <<'UNIT'
+ExecStartPre=/usr/bin/touch /run/tmp-test-entered
+ExecStartPre=/bin/sh -ec 'until test -e /run/tmp-test-release; do sleep 0.1; done'
+UNIT
+    # Only a second readiness poll can release setup. A delayed client
+    # command cannot make a skipped or single-shot readiness check pass.
+    mv /usr/bin/systemctl /usr/bin/systemctl.real
+    cat >/usr/bin/systemctl <<'SCRIPT'
+#!/bin/sh
+set -eu
+case " $* " in
+    *" -p Job "*" systemd-tmpfiles-setup.service "*)
+        timeout 20 sh -ec 'until test -e /run/tmp-test-entered; do sleep 0.1; done'
+        if test -e /run/tmp-test-polled; then
+            touch /run/tmp-test-release
+        else
+            systemctl.real show -p Job systemd-tmpfiles-setup.service | grep -Eq '^Job=[1-9][0-9]*$'
+            touch /run/tmp-test-polled
+        fi ;;
+esac
+exec /usr/bin/systemctl.real "$@"
+SCRIPT
+    chmod 755 /usr/bin/systemctl
+    ;;
 query-error)
     mv /usr/bin/systemctl /usr/bin/systemctl.real
     cat >/usr/bin/systemctl <<'SCRIPT'
@@ -92,8 +119,7 @@ DefaultDependencies=no
 [Service]
 Type=oneshot
 TimeoutStartSec=infinity
-ExecStart=/bin/sh -ec 'until test -e /run/tmp-test-release; do sleep 0.1; done'
-ExecStartPost=/usr/bin/touch /run/tmp-test-unrelated-done
+ExecStart=/bin/sh -ec 'touch /run/tmp-test-unrelated-started; until test -e /run/tmp-test-release; do sleep 0.1; done; touch /run/tmp-test-unrelated-done'
 UNIT
         mkdir -p sysinit.target.wants
         ln -s ../tmp-test-unrelated.service sysinit.target.wants/
@@ -116,7 +142,7 @@ SCRIPT
     ;;
 mount|mount-only|mount-failed|mount-chain|mount-binds|mount-masked|mount-missing|\
 mount-requisite|mount-requisite-only|mount-device|mount-disabled|mount-indirect|mount-late|mount-queued|mount-skipped|\
-bad-mount|bad-disabled|tmpfiles-dependency|tmpfiles-queued|mount-conflict|mount-conflict-indirect)
+bad-mount|bad-disabled|tmpfiles-dependency|tmpfiles-queued|mount-conflict|mount-conflict-indirect|mount-conflict-optional)
     echo 'd /tmp 1777 root root -' >/etc/tmpfiles.d/tmp.conf
     cat >tmp-test-delay.service <<UNIT
 [Unit]
@@ -149,19 +175,23 @@ After=tmp.mount
 ExecStartPost=/bin/sh -ec 'systemctl show -p ConditionTimestampMonotonic -p ConditionResult -p ActiveState tmp.mount > /run/tmp-test-condition'
 UNIT
             ;;
-        mount-conflict|mount-conflict-indirect)
-            # The required service wins over the optional mount at transaction setup.
+        mount-conflict|mount-conflict-indirect|mount-conflict-optional)
+            # The service conflicts with the optional mount at transaction setup.
             cat >tmp-test-boot.target <<'UNIT'
 [Unit]
 DefaultDependencies=no
 Wants=sysinit.target
-Requires=tmp-test-conflict.service
 UNIT
+            if test "$1" = mount-conflict-optional; then
+                echo 'Wants=tmp-test-conflict.service tmp.mount' >>tmp-test-boot.target
+            else
+                echo 'Requires=tmp-test-conflict.service' >>tmp-test-boot.target
+            fi
             if test "$1" = mount-conflict; then
                 # A discarded mount need not bring up its backing device.
                 dependency=dev-tmpmissing.device
                 echo 'Wants=tmp.mount' >>tmp-test-boot.target
-            else
+            elif test "$1" = mount-conflict-indirect; then
                 mkdir -p sysinit.target.wants
                 ln -sfn ../tmp.mount sysinit.target.wants/tmp.mount
             fi
@@ -281,7 +311,7 @@ UNIT
         ln -sfn /dev/null systemd-tmpfiles-setup.service
         exit 0
     fi
-    if test "$1" = mount-requisite-only || test "$1" = mount-conflict || test "$1" = mount-conflict-indirect; then
+    if test "$1" = mount-requisite-only || test "$1" = mount-conflict || test "$1" = mount-conflict-indirect || test "$1" = mount-conflict-optional; then
         # Keep the dedicated boot target as the only source of mount jobs.
         :
     elif test "$1" = mount-disabled || test "$1" = bad-disabled; then

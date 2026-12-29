@@ -1,13 +1,35 @@
 #!/usr/bin/env bash
-# Opt-in on an isolated Linux node with a configured aenv CLI, BuildKit and
+# Opt-in on an isolated Linux node with a configured aenv CLI, BuildKit, jq and
 # the default 60s readiness budget. Published fixture images remain on the node.
 # Run all cases or select a subset: ./run.sh cleanup mount
 set -euo pipefail
 fixture=$(cd "$(dirname "$0")/fixture" && pwd)
-prefix="tmp-test-$(date +%s)-$$"
+command -v jq >/dev/null || { echo "jq is required for template cleanup" >&2; exit 1; }
+prefix="tmp-test-$(od -An -N12 -tx1 /dev/urandom | tr -d '[:space:]')"
 sandbox=
 template=
 failures=0
+
+delete_template() {
+  # Alias lookup only sees committed snapshots. The list also includes failed
+  # builds. Match this run's random name and delete by ID, never by prefix.
+  local id error deadline
+  id=$(timeout -k 5 30 aenv template list --output json | jq -r --arg name "$template" '
+    map(select(any(.names[]; split("/")[-1] == $name))) |
+    if length > 1 then error("ambiguous test template") else .[0].templateID // empty end
+  ') || return 1
+  [[ -n "$id" ]] || return 0
+  deadline=$((SECONDS + 60))
+  while :; do
+    if error=$(timeout -k 5 30 aenv template delete "$id" 2>&1); then return 0; fi
+    # A CLI timeout can leave the server finishing the build.
+    if [[ $error == *"HTTP 404:"* ]]; then return 0; fi
+    if [[ $error != *"HTTP 409:"* || $SECONDS -ge $deadline ]]; then break; fi
+    sleep 2
+  done
+  echo "Failed to delete $template ($id): $error" >&2
+  return 1
+}
 
 cleanup() {
   if [[ -n "$sandbox" ]]; then
@@ -15,7 +37,10 @@ cleanup() {
     sandbox=
   fi
   if [[ -n "$template" ]]; then
-    aenv template delete "$template" >/dev/null
+    if ! delete_template; then
+      echo "FAIL: cleanup for $template" >&2
+      failures=$((failures + 1))
+    fi
     template=
   fi
 }
@@ -62,7 +87,7 @@ expect_failure() {
     mount-failed|mount-chain|mount-binds|mount-requisite|mount-indirect|mount-late)
       reason="tmp.mount dependency tmp-test-delay.service failed" ;;
     mount-queued) reason="tmp.mount failed to become active" ;;
-    mount-device) reason="tmp.mount dependency dev-tmpmissing.device failed" ;;
+    mount-device) reason="tmp.mount dependency dev-tmpmissing.device failed (inactive device)" ;;
     mount-masked) reason="tmp.mount dependency tmp-test-delay.service failed (LoadState=masked)" ;;
     mount-missing) reason="tmp.mount dependency tmp-test-delay.service failed (LoadState=not-found)" ;;
     tmpfiles-dependency) reason="systemd-tmpfiles-setup.service dependency tmp-test-delay.service failed" ;;
@@ -80,20 +105,43 @@ expect_failure() {
   fi
 }
 
+pull_template() {
+  local status=0 output
+  # Register before pull so even a failed build or timeout is cleaned up.
+  template=$name
+  output=$(timeout -k 5 120 aenv pull "$image" --name "$template" --start-cmd '' 2>&1) || status=$?
+  echo "$output"
+  if [[ $kind == failed ]]; then
+    # The CLI streams the specific cause before the final build error.
+    if [[ $status == 0 || $status -ge 124 || $output != *"Build failed:"* ||
+          $output != *"guest /tmp setup failed: systemd-tmpfiles-setup.service failed during boot"* ]]; then
+      echo "FAIL: expected tmpfiles failure during template build" >&2
+      failures=$((failures + 1))
+    fi
+  elif (( status != 0 )); then
+    echo "FAIL: could not prepare template $name for $kind" >&2
+    failures=$((failures + 1))
+  else
+    probe "$template"
+    probe "$template"
+  fi
+  cleanup
+}
+
 if (( $# == 0 )); then
-  set -- cleanup mount mount-only wrapper immediate failed mount-failed mount-chain \
+  set -- gated cleanup mount mount-only wrapper immediate failed mount-failed mount-chain \
     mount-binds mount-masked mount-missing mount-requisite mount-device mount-disabled \
     mount-indirect mount-late mount-queued mount-skipped tmpfiles-dependency tmpfiles-queued \
-    mount-requisite-only mount-conflict mount-conflict-indirect tmpfiles-exec-skip tmpfiles-exec-fail \
+    mount-requisite-only mount-conflict mount-conflict-indirect mount-conflict-optional tmpfiles-exec-skip tmpfiles-exec-fail \
     bad-mount bad-disabled tmpfiles-skipped tmpfiles-oneshot tmpfiles-released query-error stalled
 fi
 for kind in "$@"; do
   delay=12
   case "$kind" in
-    immediate|tmpfiles-exec-skip|tmpfiles-exec-fail|tmpfiles-skipped|tmpfiles-oneshot|tmpfiles-released) delay=0 ;;
+    gated|immediate|tmpfiles-exec-skip|tmpfiles-exec-fail|tmpfiles-skipped|tmpfiles-oneshot|tmpfiles-released) delay=0 ;;
     mount-failed|mount-chain|mount-binds|mount-masked|mount-missing|\
     mount-requisite|mount-requisite-only|mount-device|mount-disabled|mount-indirect|mount-late|mount-queued|mount-skipped|\
-    tmpfiles-dependency|tmpfiles-queued|bad-mount|bad-disabled|mount-conflict|mount-conflict-indirect) delay=1 ;;
+    tmpfiles-dependency|tmpfiles-queued|bad-mount|bad-disabled|mount-conflict|mount-conflict-indirect|mount-conflict-optional) delay=1 ;;
     cleanup|mount|mount-only|wrapper|failed|query-error|stalled) ;;
     *) echo "Unknown fixture: $kind" >&2; exit 2 ;;
   esac
@@ -109,22 +157,16 @@ for kind in "$@"; do
     failed|tmpfiles-exec-fail|mount-failed|mount-chain|mount-binds|mount-masked|mount-missing|\
     mount-requisite|mount-device|mount-indirect|mount-late|mount-queued|\
     tmpfiles-dependency|tmpfiles-queued|bad-mount|query-error|stalled)
-      expect_failure; continue ;;
+      expect_failure
+      if [[ $kind == failed ]]; then pull_template; fi
+      continue ;;
   esac
 
   before=$failures
   probe --cold "$image"
   if (( failures > before )); then continue; fi
   # No application readiness command. Each restore must already be safe.
-  if ! timeout -k 5 120 aenv pull "$image" --name "$name" --start-cmd ''; then
-    echo "FAIL: could not prepare template $name for $kind" >&2
-    failures=$((failures + 1))
-    continue
-  fi
-  template=$name
-  probe "$template"
-  probe "$template"
-  cleanup
+  pull_template
 done
 echo "Failed checks: $failures"
 (( failures == 0 ))

@@ -21,6 +21,11 @@ setup_done() {
     fi
 }
 
+if test "$kind" = gated; then
+    test -e /run/tmp-test-polled
+    test -e /run/tmp-test-release
+    test -e /run/tmp-test-done
+fi
 if test "$kind" = tmpfiles-released; then
     test -e /run/tmp-test-released
     # The fixture's wrapper waits for release and would hide early readiness.
@@ -40,10 +45,8 @@ test "$(cat "$marker")" = "$1"
 echo "first write succeeded: phase=$phase"
 test "$(cat /proc/1/comm)" = systemd
 if test "$kind" = immediate; then
-    # Check the unrelated job is actually in progress, even on a restore.
-    # The start job may still be queued when the sandbox becomes ready.
-    # shellcheck disable=SC2016
-    timeout 15 sh -ec 'until test "$(systemctl show -p ActiveState --value tmp-test-unrelated.service)" = activating; do sleep 0.1; done'
+    # Observe the blocked oneshot directly, without a D-Bus round trip.
+    timeout 15 sh -ec 'until test -e /run/tmp-test-unrelated-started; do sleep 0.1; done'
     test ! -e /run/tmp-test-unrelated-done
     touch /run/tmp-test-release
     timeout 15 sh -ec 'until test -e /run/tmp-test-unrelated-done; do sleep 0.1; done'
@@ -57,20 +60,22 @@ until setup_done; do
 done
 if test "$kind" = mount; then tmp_mounted; fi
 case "$kind" in
-    mount-disabled|mount-skipped|bad-disabled|mount-requisite-only|mount-conflict|mount-conflict-indirect)
+    mount-disabled|mount-skipped|bad-disabled|mount-requisite-only|mount-conflict|mount-conflict-indirect|mount-conflict-optional)
         case "$kind" in
             mount-disabled) test "$(systemctl show -p LoadState --value tmp.mount)" = loaded ;;
             mount-requisite-only)
                 test -e /run/tmp-test-helper-requested
                 systemctl show -p Requisite --value tmp-test-helper.service | grep -Fxq 'tmp.mount' ;;
-            mount-conflict|mount-conflict-indirect)
+            mount-conflict|mount-conflict-indirect|mount-conflict-optional)
                 systemctl is-active --quiet tmp-test-conflict.service
                 systemctl show -p Conflicts --value tmp-test-conflict.service | grep -Fwq 'tmp.mount'
-                systemctl show -p Requires --value tmp-test-boot.target | grep -Fwq 'tmp-test-conflict.service'
+                relation=Requires
+                if test "$kind" = mount-conflict-optional; then relation=Wants; fi
+                systemctl show -p "$relation" --value tmp-test-boot.target | grep -Fwq 'tmp-test-conflict.service'
                 owner=tmp-test-boot.target
                 if test "$kind" = mount-conflict-indirect; then
                     owner=sysinit.target
-                else
+                elif test "$kind" = mount-conflict; then
                     systemctl show -p Requires --value tmp.mount | grep -Fwq 'dev-tmpmissing.device'
                     test "$(systemctl show -p ActiveState --value dev-tmpmissing.device)" = inactive
                 fi
