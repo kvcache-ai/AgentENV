@@ -1,6 +1,6 @@
 import { Input, Menu, MenuItem, MenuSeparator } from "nsh/base"
 import { View, Text, Image, computed, signal } from "nsh"
-import { icons } from "./icons"
+import { icons, brandIcon } from "./icons"
 import {
   editError,
   editValue,
@@ -101,14 +101,18 @@ export function Icon(p: { name: string; tone?: Tone; size?: number; white?: bool
     '<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24"><path fill="none" stroke="' +
     (p.white ? "#ffffff" : c(p.tone || "dim")) +
     '" stroke-width="' +
-    (p.name === "more" ? 4 : p.name === "brand" ? 2.4 : 1.75) +
+    (p.name === "more" ? 4 : 1.75) +
     '" stroke-linecap="round" stroke-linejoin="round" d="' +
     icons[p.name] +
     '"/></svg>'
   return (
     <Image
       fadeDuration={0}
-      src={"data:image/svg+xml," + encodeURIComponent(src())}
+      src={
+        p.name === "brand"
+          ? brandIcon(c(p.tone || "accent"))
+          : "data:image/svg+xml," + encodeURIComponent(src())
+      }
       style={{ width: p.size || 16, height: p.size || 16 }}
     />
   )

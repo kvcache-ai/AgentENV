@@ -1,3 +1,4 @@
+import { brandIcon } from "./icons"
 import { mount, View, List, Scroll, windowSize, signal, computed } from "nsh"
 import * as model from "./inventory"
 import type { Guest, Action, Job, Source } from "./inventory"
@@ -24,6 +25,11 @@ import type { Tone } from "./ui"
 import { TeamDialog, teamDialog, inlineTeamEdit, cancelTeamEdit } from "./teams"
 import { Content, resourceShortcut, inDialog, resetPage } from "./pages"
 import { page, guestID, panelHeight } from "./inventory"
+
+const favicon = model.host.document.createElement("link")
+favicon.rel = "icon"
+favicon.href = brandIcon()
+model.host.document.head.appendChild(favicon)
 
 const {
   host,

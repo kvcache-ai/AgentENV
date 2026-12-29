@@ -1,3 +1,12 @@
+export function brandIcon(color?: string) {
+  const fill = color || "currentColor"
+  const style = color
+    ? ""
+    : "<style>svg{color:#5145bd}@media(prefers-color-scheme:dark){svg{color:#aeafff}}</style>"
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="${fill}">${style}<path d="M1 21 9.6 3.9Q10.3 2.5 12 2.5H14.1L5.25 21Z M15.28 5.05 23 21H18.12L12.88 10.12Z"/><path d="M8.25 20.9 11.84 13.55 15.41 20.9Z" fill-opacity=".74"/></svg>`
+  return "data:image/svg+xml," + encodeURIComponent(svg)
+}
+
 export const icons: Record<string, string> = {
   key: "M14 13a6 6 0 1 0-3-3L2 19v3h4v-3h3v-2z M17 7h.1",
   switch: "M3 7h17l-4-4M21 17H4l4 4",
@@ -8,7 +17,6 @@ export const icons: Record<string, string> = {
   logs: "M3 3H21V21H3Z M7 8H17 M7 12H17 M7 16H14",
   pulse: "M2 12H7L10 4 14 20 17 12H22",
   back: "M20 12H4 M11 5L4 12 11 19",
-  brand: "M12 2L22 7 12 12 2 7Z M2 12L12 17 22 12 M2 17L12 22 22 17",
   box: "M12 2L21 7V17L12 22 3 17V7Z M3 7L12 12 21 7 M12 12V22 M7.5 4.5L16.5 9.5",
   templates: "M3 3H10V10H3Z M14 3H21V10H14Z M3 14H10V21H3Z M14 14H21V21H14Z",
   snap: "M3 11a9 9 0 1 1 2 7 M3 4V11H10 M12 7V12L16 14",
