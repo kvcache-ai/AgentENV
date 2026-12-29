@@ -13,6 +13,8 @@ url = "https://github.com/kvcache-ai/qemu/releases/download/v{version}/qemu-{ver
 [windows_envd]
 version = "v1"
 url = "https://github.com/kvcache-ai/e2b-runtime/releases/download/windows-envd-{version}/windows-envd-{version}.tgz"
+[lingcore]
+version = "0.3.0"
 
 [kernel.kvm]
 version = "vmlinux-6.18"

@@ -10,7 +10,8 @@ use super::logs::BuildLogger;
 use crate::cfg::ConfigManager;
 use crate::sandbox::{
     probe_guest_versions, probe_vmm_version, FirecrackerSandboxFactory, FreshSandboxBuildSpec,
-    SandboxBackend, SandboxBackendFactory, SandboxLaunchConfig,
+    LingcoreSandboxFactory, SandboxBackend, SandboxBackendFactory, SandboxBackendKind,
+    SandboxLaunchConfig,
 };
 use crate::snapshot::{
     CommandContext, SnapshotAlias, SnapshotHandle, SnapshotId, SnapshotPlacement, SnapshotRecord,
@@ -113,6 +114,7 @@ fn build_from_rootfs(
         sandbox_id,
         image_configs,
         tools_drive_version,
+        template_vmm_for(build_spec.backend, global),
         move |runtime_dir| factory.build(build_spec, launch_config, runtime_dir),
     )
 }
@@ -134,6 +136,21 @@ fn build_from_snapshot(
         .runtime_versions
         .tools_drive_version
         .clone();
+    let backend = SandboxBackendKind::of_snapshot(&base_snapshot);
+    let vmm = template_vmm_for(backend, ConfigManager::global_config());
+    if backend == SandboxBackendKind::Lingcore {
+        let factory = LingcoreSandboxFactory::new();
+        return run_in_sandbox(
+            plan,
+            sandbox_id,
+            image_configs,
+            tools_drive_version,
+            vmm,
+            move |runtime_dir| {
+                factory.build_from_snapshot(&base_snapshot, launch_config, runtime_dir)
+            },
+        );
+    }
     let cpu_config = Arc::new(RwLock::new(plan.cpu_config_json.clone()));
     let factory = FirecrackerSandboxFactory::with_cpu_config(cpu_config);
     run_in_sandbox(
@@ -141,8 +158,29 @@ fn build_from_snapshot(
         sandbox_id,
         image_configs,
         tools_drive_version,
+        vmm,
         move |runtime_dir| factory.build_from_snapshot(&base_snapshot, launch_config, runtime_dir),
     )
+}
+
+/// VMM paths a template build probes and stages under. Each backend supplies
+/// its own so a build never reports another VMM's version or work directory.
+struct TemplateVmm {
+    binary: PathBuf,
+    work_dir: Option<PathBuf>,
+}
+
+fn template_vmm_for(backend: SandboxBackendKind, global: &crate::cfg::AppConfig) -> TemplateVmm {
+    match backend {
+        SandboxBackendKind::Lingcore => TemplateVmm {
+            binary: global.resolved_lingcore_binary_path(),
+            work_dir: global.lingcore.work_dir.clone(),
+        },
+        _ => TemplateVmm {
+            binary: global.resolved_firecracker_binary_path(),
+            work_dir: global.firecracker.work_dir.clone(),
+        },
+    }
 }
 
 fn run_in_sandbox<F>(
@@ -150,21 +188,18 @@ fn run_in_sandbox<F>(
     sandbox_id: SandboxId,
     image_configs: ImageConfigs,
     tools_drive_version: String,
+    vmm: TemplateVmm,
     create_sandbox: F,
 ) -> Result<BuildOutput>
 where
     F: FnOnce(&Path) -> Result<Box<dyn SandboxBackend>> + Send + 'static,
 {
     let global = ConfigManager::global_config();
-    let vmm_version = probe_vmm_version(global.resolved_firecracker_binary_path());
+    let vmm_version = probe_vmm_version(vmm.binary);
     let resources = plan.resources;
     let worker_span = tracing::debug_span!("template_build_sandbox", sandbox_id = %sandbox_id);
     let _worker_guard = worker_span.enter();
-    let work_root = global
-        .firecracker
-        .work_dir
-        .clone()
-        .unwrap_or_else(|| global.home_path.clone());
+    let work_root = vmm.work_dir.unwrap_or_else(|| global.home_path.clone());
     run_on_worker_runtime(async move {
         std::fs::create_dir_all(&work_root).context("create template build work root")?;
         let runtime_dir =
@@ -245,6 +280,25 @@ where
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn template_vmm_follows_selected_backend() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut config = crate::cfg::AppConfig {
+            deps_path: temp.path().join("deps"),
+            ..Default::default()
+        };
+        config.firecracker.work_dir = Some(temp.path().join("fc-work"));
+        config.lingcore.work_dir = Some(temp.path().join("lc-work"));
+
+        let lc = super::template_vmm_for(crate::sandbox::SandboxBackendKind::Lingcore, &config);
+        assert_eq!(lc.binary, config.resolved_lingcore_binary_path());
+        assert_eq!(lc.work_dir, config.lingcore.work_dir);
+
+        let fc = super::template_vmm_for(crate::sandbox::SandboxBackendKind::Firecracker, &config);
+        assert_eq!(fc.binary, config.resolved_firecracker_binary_path());
+        assert_eq!(fc.work_dir, config.firecracker.work_dir);
+    }
+
     use super::*;
     use std::time::Duration;
 

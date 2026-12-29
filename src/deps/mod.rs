@@ -82,6 +82,32 @@ fn bundled_manifest() -> &'static SetupDependencyManifest {
     &MANIFEST
 }
 
+/// Deletes a staging directory on the blocking pool even when the owning future
+/// is cancelled, so a Tokio worker never frees a large build or RAM tree inline.
+pub(crate) struct StagingDir(Option<tempfile::TempDir>);
+
+impl StagingDir {
+    pub(crate) fn new(dir: tempfile::TempDir) -> Self {
+        Self(Some(dir))
+    }
+
+    pub(crate) fn path(&self) -> &Path {
+        self.0.as_ref().expect("staging directory present").path()
+    }
+}
+
+impl Drop for StagingDir {
+    fn drop(&mut self) {
+        let Some(dir) = self.0.take() else { return };
+        match tokio::runtime::Handle::try_current() {
+            Ok(handle) => {
+                handle.spawn_blocking(move || drop(dir));
+            }
+            Err(_) => drop(dir),
+        }
+    }
+}
+
 fn resolve_url(template: &str, vars: &[(&str, &str)]) -> String {
     let mut result = template.to_string();
     for (key, value) in vars {
