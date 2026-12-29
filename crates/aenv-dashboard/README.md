@@ -189,8 +189,10 @@ shell connection. The package includes their MIT licenses.
 
 The overview charts show CPU, memory and disk utilization over 15 minutes.
 AENV supplies retained node-local samples when available. The dashboard
-also collects current readings every 15 seconds. Missing readings and gaps
-longer than 45 seconds break the line. A dash means data is unavailable.
+also collects current readings every 15 seconds. Curves pass through each
+reading and preserve peaks. A single isolated reading appears as a dot.
+Missing readings and gaps longer than 45 seconds break the line. A dash
+means data is unavailable.
 
 Open a running sandbox and choose **Logs** to inspect the latest 200 entries
 from AENV, newest first. Timestamps are in UTC. Filter by level or search

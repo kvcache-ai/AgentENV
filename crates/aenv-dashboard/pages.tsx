@@ -82,23 +82,48 @@ function chart(h: History | undefined, index: number, color: string, ceiling = 1
     start = end - monitor.windowSeconds
   const samples = [...(h ?? [])].sort(([a], [b]) => a - b)
   const line = (column: number, stroke: string) => {
-    let path = "",
-      points = "",
-      last = 0
+    const xy = (x: number, y: number) => Math.round(x * 100) / 100 + " " + Math.round(y * 100) / 100
+    let path = ""
+    const points: { at: number; x: number; y: number }[] = []
+    function flush() {
+      if (!points.length) return
+      const first = points[0]
+      path += `M${xy(first.x, first.y)}`
+      // A zero-length stroke with round caps keeps an isolated reading visible.
+      if (points.length === 1) path += "h0"
+      let tangent = 0
+      for (let i = 1; i < points.length; i++) {
+        const a = points[i - 1],
+          b = points[i],
+          next = points[i + 1]
+        const dx = (b.x - a.x) / 3
+        const slope = (b.y - a.y) / (b.x - a.x)
+        const after = next ? (next.y - b.y) / (next.x - b.x) : slope
+        // Use a shared tangent at each sample. Flatten peaks and bound both
+        // control points to the measured range even with uneven timestamps.
+        const nextTangent = slope * after > 0 ? (2 * slope * after) / (slope + after) : 0
+        if (i === 1) tangent = slope
+        path += `C${xy(a.x + dx, a.y + dx * tangent)} ${xy(b.x - dx, b.y - dx * nextTangent)} ${xy(b.x, b.y)}`
+        tangent = nextTangent
+      }
+      points.length = 0
+    }
     for (const [at, sample] of samples) {
       if (at < start || at > end) continue
       const v = sample[column]
-      if (v == null) {
-        last = 0
+      if (v == null || !Number.isFinite(v)) {
+        flush()
         continue
       }
-      const x = ((at - start) * 296) / monitor.windowSeconds + 2,
-        y = 77 - Math.min(1, Math.max(v, 0) / ceiling) * 74
-      path += (at - last <= 45 ? "L" : "M") + x + " " + y + " "
-      points += '<circle fill="' + stroke + '" cx="' + x + '" cy="' + y + '" r="2.5"/>'
-      last = at
+      if (points.length && at - points[points.length - 1].at > 45) flush()
+      points.push({
+        at,
+        x: ((at - start) * 296) / monitor.windowSeconds + 2,
+        y: 77 - Math.min(1, Math.max(v, 0) / ceiling) * 74,
+      })
     }
-    return `<path d="${path}" fill="none" stroke="${stroke}" stroke-width="2" vector-effect="non-scaling-stroke"/>${points}`
+    flush()
+    return `<path d="${path}" fill="none" stroke="${stroke}" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" vector-effect="non-scaling-stroke"/>`
   }
   return (
     "data:image/svg+xml," +

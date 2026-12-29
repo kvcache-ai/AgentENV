@@ -94,7 +94,7 @@ test("Resuming reloads live tabs and paused sandboxes disable shell and files", 
   assert.deepEqual(errors, [])
 })
 
-test("Charts keep every point and break on gaps; numeric columns sort decimals", async (t) => {
+test("Charts preserve peaks and gaps without per-sample dots; numeric columns sort decimals", async (t) => {
   const history = () => {
     const now = Math.floor(Date.now() / 1000)
     const point = (offset) => ({
@@ -106,7 +106,11 @@ test("Charts keep every point and break on gaps; numeric columns sort decimals",
       diskTotal: 900,
     })
     return [
-      ...Array.from({ length: 5 }, (_, i) => point(-300 + i * 15)),
+      ...[-300, -285, -280, -260, -240].map((offset, i) => ({
+        ...point(offset),
+        cpuUsedPct: [0, 50, 100, 50, 0][i],
+      })),
+      point(-180),
       ...Array.from({ length: 5 }, (_, i) => point(-100 + i * 15)),
     ]
   }
@@ -127,12 +131,27 @@ test("Charts keep every point and break on gaps; numeric columns sort decimals",
       .filter((svg) => svg.includes('width="300" height="80"')),
   )
   assert.equal(charts.length, 3)
-  for (const svg of charts) {
-    const circles = (svg.match(/<circle/g) || []).length
-    assert(circles >= 10 && circles <= 12, svg)
+  const curves = charts.map((svg) => {
+    assert(!svg.includes("<circle"), svg)
     const path = svg.match(/<path d="([^"]+)" fill="none"/)[1]
-    assert((path.match(/M/g) || []).length >= 2, path)
-  }
+    const runs = path.split("M").slice(1)
+    assert(runs.length >= 3, path)
+    assert(runs[1].endsWith("h0"), path)
+    assert.equal(runs[0].split("C").length, 5)
+    assert(!/NaN|Infinity/.test(path))
+    return runs[0]
+  })
+  // The CPU peak must reach 100% without overshooting on either side.
+  const segments = curves[0]
+    .split("C")
+    .slice(1)
+    .map((s) => s.split(" ").map(Number))
+  assert.deepEqual(
+    segments.map((coords) => coords[5]),
+    [40, 3, 40, 77],
+  )
+  assert.equal(segments[1][3], 3)
+  assert.equal(segments[2][1], 3)
   await click("Back")
   await click("Volumes")
   await wait("decimal-low")
