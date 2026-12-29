@@ -166,16 +166,22 @@ has value `0`.
 
 ## Multi-Node Deployments
 
-Runtime nodes authenticate requests and enforce ownership themselves. The
-gateway additionally rejects unknown or banned team keys before scheduling: it
-asks a runtime node who the key authenticates as (`GET /internal/auth`) and
-keeps the answer for 10 seconds. It needs no access to the metadata catalog and
-no configuration for team keys. The gateway checks the admin key itself; while
-no node is active, it answers team keys with `503 Service Unavailable`.
+Runtime nodes authenticate requests and enforce ownership. The gateway checks
+the deployment admin key locally. For team keys, it asks a runtime node for
+the caller's identity (`GET /internal/auth`) and caches the answer for 10 seconds.
+It needs no access to the metadata catalog or configuration for team keys.
 
-The gateway serves `GET /nodes` without forwarding it to a node, so there a
-revoked key or a change to a team's admin status can take 10 seconds longer to
-take effect.
+When no active node is available, the scheduler can select a draining node
+with a fresh heartbeat for this identity check. An admin team can therefore
+restore a node to `ready` even after draining every node. If the gateway
+cannot obtain a required identity check, it returns `503 Service Unavailable`.
+
+The gateway serves `GET /nodes` directly, so key revocation or a change in
+admin rights can take up to 10 seconds longer to take effect on this route
+than on the runtime. For `POST /nodes/{nodeID}`, the gateway uses the same
+cache and passes the caller's credential and optional `X-Team-ID` through
+the scheduler. The target runtime checks the caller's admin rights again
+using its own key cache and records the caller in the admin request log.
 
 The standalone metadata service authenticates its clients with the admin key, so
 it must receive `AENV_API_KEY` like the nodes and gateway.

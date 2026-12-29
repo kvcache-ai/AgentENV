@@ -1495,7 +1495,7 @@ components:
       type: string
       description: |
         Status of the node.
-        - draining: the node is bound to be shut down. It will not accept new sandboxes and will stop once all existing sandboxes are done.
+        - draining: the node is excluded from new sandbox placement and continues serving existing sandboxes.
       enum:
         - ready
         - draining
@@ -1506,6 +1506,20 @@ components:
         - NodeStatusDraining
         - NodeStatusConnecting
         - NodeStatusUnhealthy
+    NodeTargetStatus:
+      type: string
+      enum: [ready, draining]
+    NodeStatusChange:
+      type: object
+      required:
+        - status
+      properties:
+        clusterID:
+          type: string
+          format: uuid
+          description: Identifier of the cluster
+        status:
+          $ref: "#/components/schemas/NodeTargetStatus"
 
     DiskMetrics:
       required:
@@ -1655,6 +1669,10 @@ components:
           $ref: "#/components/schemas/P2pEndpoint"
         status:
           $ref: "#/components/schemas/NodeStatus"
+        statusChangedAt:
+          type: string
+          format: date-time
+          description: Time when the displayed status took effect. Older schedulers or runtimes may omit this field during upgrades.
         sandboxCount:
           type: integer
           format: uint32
@@ -1755,6 +1773,10 @@ components:
           $ref: "#/components/schemas/MachineInfo"
         status:
           $ref: "#/components/schemas/NodeStatus"
+        statusChangedAt:
+          type: string
+          format: date-time
+          description: Time when the local status took effect. Older runtimes may omit this field during upgrades.
         sandboxCount:
           type: integer
           format: uint32
@@ -2408,6 +2430,8 @@ paths:
           $ref: "#/components/responses/409"
         "500":
           $ref: "#/components/responses/500"
+        "503":
+          $ref: "#/components/responses/503"
 
   /templates/{templateID}/builds/{buildID}/builder:
     description: Build a template from a Dockerfile
@@ -2883,6 +2907,8 @@ paths:
           $ref: "#/components/responses/401"
         "500":
           $ref: "#/components/responses/500"
+        "503":
+          $ref: "#/components/responses/503"
 
   /sandboxes/{sandboxID}/connect:
     post:
@@ -3779,6 +3805,40 @@ paths:
           $ref: "#/components/responses/404"
         "500":
           $ref: "#/components/responses/500"
+    post:
+      summary: Change node status
+      description: |
+        Set node admission to ready or draining with a deployment admin key
+        or an admin team's API key. The gateway returns 409 if another update
+        is in progress or the node instance or endpoint changes during the update.
+      tags: [admin]
+      security:
+        - AdminApiKeyAuth: []
+      parameters:
+        - $ref: "#/components/parameters/nodeID"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/NodeStatusChange"
+      responses:
+        "204":
+          description: The node status was changed successfully
+        "400":
+          $ref: "#/components/responses/400"
+        "409":
+          $ref: "#/components/responses/409"
+        "401":
+          $ref: "#/components/responses/401"
+        "403":
+          $ref: "#/components/responses/403"
+        "404":
+          $ref: "#/components/responses/404"
+        "500":
+          $ref: "#/components/responses/500"
+        "503":
+          $ref: "#/components/responses/503"
 
   /nodes/{nodeID}/sandboxes:
     get:

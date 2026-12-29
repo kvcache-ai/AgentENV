@@ -103,17 +103,20 @@ impl ObservabilityReporter {
         let mut heartbeat_shutdown_rx = shutdown_rx.clone();
         let mut event_shutdown_rx = shutdown_rx;
         let mut sandbox_event_rx = event_service.subscribe_sandbox_events();
+        let mut draining_rx = service.subscribe_draining();
 
         let heartbeat_join = tokio::spawn(async move {
             let started_at = Instant::now();
             let mut backoff = config.interval;
             let mut wait = Duration::from_millis(100);
             let mut pending_cpu_config_json = service.take_cpu_config_json();
+            let mut status_sync_token = String::new();
 
             loop {
                 if wait > Duration::ZERO {
                     tokio::select! {
                         _ = sleep(wait) => {}
+                        _ = draining_rx.changed() => {}
                         changed = heartbeat_shutdown_rx.changed() => {
                             if changed.is_err() || *heartbeat_shutdown_rx.borrow() {
                                 info!("observability heartbeat reporter stopping");
@@ -129,12 +132,22 @@ impl ObservabilityReporter {
                     &scheduler_channel,
                     &mut pending_cpu_config_json,
                     p2p_endpoint.as_ref(),
+                    &status_sync_token,
                 )
                 .await
                 {
-                    Ok(()) => {
+                    Ok(next_token) => {
                         ever_heartbeat_succeeded.store(true, Ordering::Relaxed);
-                        (config.interval, config.interval)
+                        // A status write finished since the last sample. Send a
+                        // fresh snapshot promptly, including after a lost HTTP reply.
+                        let next_wait = if next_token != status_sync_token && !next_token.is_empty()
+                        {
+                            Duration::ZERO
+                        } else {
+                            config.interval
+                        };
+                        status_sync_token = next_token;
+                        (next_wait, config.interval)
                     }
                     Err(err) => config.heartbeat_retry_delays(
                         &err,
@@ -253,7 +266,8 @@ impl ObservabilityReporter {
         scheduler_channel: &Channel,
         cpu_config_json: &mut Option<String>,
         p2p_endpoint: Option<&P2pEndpoint>,
-    ) -> Result<()> {
+        status_sync_token: &str,
+    ) -> Result<String> {
         let mut snapshot = service
             .node_snapshot()
             .await
@@ -261,7 +275,7 @@ impl ObservabilityReporter {
         snapshot.machine_info.cpu_config_json = cpu_config_json.clone();
         let node_id = snapshot.node_id.clone();
         let now_ms = chrono::Utc::now().timestamp_millis();
-        let req = Self::build_heartbeat_request(snapshot, now_ms, p2p_endpoint);
+        let req = Self::build_heartbeat_request(snapshot, now_ms, p2p_endpoint, status_sync_token);
 
         let mut request = Request::new(req);
         request.set_timeout(GRPC_CALL_TIMEOUT);
@@ -292,7 +306,7 @@ impl ObservabilityReporter {
             "observability heartbeat sent"
         );
 
-        Ok(())
+        Ok(response.status_sync_token)
     }
 
     async fn recv_sandbox_event_batch(
@@ -362,8 +376,10 @@ impl ObservabilityReporter {
         snapshot: super::NodeSnapshot,
         now_ms: i64,
         p2p_endpoint: Option<&P2pEndpoint>,
+        status_sync_token: &str,
     ) -> scheduler::HeartbeatRequest {
         scheduler::HeartbeatRequest {
+            status_sync_token: status_sync_token.to_owned(),
             node_id: snapshot.node_id,
             cluster_id: snapshot.cluster_id.to_string(),
             service_instance_id: snapshot.service_instance_id,
@@ -377,7 +393,13 @@ impl ObservabilityReporter {
                 cpu_config_json: snapshot.machine_info.cpu_config_json.unwrap_or_default(),
             }),
             snapshot: Some(scheduler::NodeSnapshot {
-                status: scheduler::NodeStatus::Ready.into(),
+                status: if snapshot.draining {
+                    scheduler::NodeStatus::Lingering
+                } else {
+                    scheduler::NodeStatus::Ready
+                }
+                .into(),
+                status_changed_at_unix_ms: snapshot.status_changed_at.timestamp_millis(),
                 allocated_cpu: snapshot.metrics.allocated_cpu,
                 allocated_memory_bytes: snapshot.metrics.allocated_memory_bytes,
                 cpu_percent: snapshot.metrics.cpu_percent,
@@ -542,6 +564,53 @@ mod tests {
         ClusterConfig {
             scheduler_endpoint: endpoint.map(|s| s.to_string()),
         }
+    }
+
+    #[tokio::test]
+    async fn drain_transitions_wake_reporter_and_update_heartbeat() -> Result<()> {
+        use crate::identity::NodeIdentity;
+        use crate::orchestrator::{
+            FileBackedSandboxPersister, InMemoryMetadataStore, Orchestrator,
+        };
+        use crate::sandbox::SandboxFactory;
+
+        let tmp = tempfile::tempdir()?;
+        let orchestrator = Orchestrator::new(
+            InMemoryMetadataStore::new(),
+            SandboxFactory::new(),
+            FileBackedSandboxPersister::new_for_test(tmp.path().to_path_buf()),
+        )
+        .await?;
+        let service = ObservabilityService::new(
+            NodeIdentity::from_config(&Default::default()),
+            orchestrator,
+            None,
+            Default::default(),
+            None,
+        )
+        .await;
+        let mut changes = service.subscribe_draining();
+        for (draining, expected) in [
+            (true, scheduler::NodeStatus::Lingering),
+            (false, scheduler::NodeStatus::Ready),
+        ] {
+            service.set_draining(draining);
+            assert!(changes.has_changed()?);
+            let admission = *changes.borrow_and_update();
+            assert_eq!(admission.draining, draining);
+            service.set_draining(draining);
+            assert!(!changes.has_changed()?);
+            let snapshot = service.node_snapshot().await?;
+            let request = ObservabilityReporter::build_heartbeat_request(snapshot, 1, None, "sync");
+            assert_eq!(request.status_sync_token, "sync");
+            let reported = request.snapshot.unwrap();
+            assert_eq!(reported.status(), expected);
+            assert_eq!(
+                reported.status_changed_at_unix_ms,
+                admission.changed_at.timestamp_millis()
+            );
+        }
+        Ok(())
     }
 
     fn make_report_config(

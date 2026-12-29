@@ -48,6 +48,10 @@ type statusRecorder struct {
 	routeSource routeSource
 }
 
+func (r *statusRecorder) Unwrap() http.ResponseWriter {
+	return r.ResponseWriter
+}
+
 func (r *statusRecorder) WriteHeader(status int) {
 	if r.status != 0 {
 		return

@@ -1126,6 +1126,13 @@ impl ApiImpl {
         Ok(Some(timeout.unwrap_or(default_sandbox_timeout()).min(max)))
     }
 
+    fn sandbox_admission_error(&self) -> Option<models::Error> {
+        self.observability
+            .as_ref()
+            .is_some_and(|node| node.is_draining())
+            .then(|| ApiError::ServiceUnavailable("node is draining".into()).into_model())
+    }
+
     /// Creates a sandbox from a template or snapshot. `attached_drives` are
     /// added at launch and are only accepted by the v2 endpoint.
     async fn create_sandbox_from_snapshot(
@@ -1134,6 +1141,9 @@ impl ApiImpl {
         body: &models::NewSandbox,
         attached_drives: Option<&[models::AttachedDrive]>,
     ) -> Result<SandboxesPostResponse, ()> {
+        if let Some(error) = self.sandbox_admission_error() {
+            return Ok(SandboxesPostResponse::Status503_ServiceUnavailable(error));
+        }
         let timer = SandboxStageTimer::new("create_warm");
         let snapshot = match timer
             .time(
@@ -1400,6 +1410,11 @@ impl Sandboxes<()> for ApiImpl {
         claims: &Self::Claims,
         body: &models::NewColdSandbox,
     ) -> Result<SandboxesColdPostResponse, ()> {
+        if let Some(error) = self.sandbox_admission_error() {
+            return Ok(SandboxesColdPostResponse::Status503_ServiceUnavailable(
+                error,
+            ));
+        }
         let team_id = claims.team.id;
         let backend = match cold_start_backend(body, ConfigManager::global_config()) {
             Ok(backend) => backend,
@@ -2120,6 +2135,9 @@ impl Sandboxes<()> for ApiImpl {
         path_params: &models::SandboxesSandboxIdForkPostPathParams,
         body: &Option<models::SandboxForkRequest>,
     ) -> Result<SandboxesSandboxIdForkPostResponse, ()> {
+        if let Some(error) = self.sandbox_admission_error() {
+            return Ok(SandboxesSandboxIdForkPostResponse::Status503_ServiceUnavailable(error));
+        }
         let path_id = &path_params.sandbox_id;
         let Ok(sandbox_id) = SandboxId::parse_str(path_id) else {
             return Ok(SandboxesSandboxIdForkPostResponse::Status404_NotFound(
