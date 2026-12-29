@@ -138,23 +138,42 @@ reaches_target() {
     return 1
 }
 
-# A conflict can discard a whole optional branch before dispatch, leaving
+# Conflicts and ordering cycles can discard an optional branch, leaving
 # its Wants edges intact. Only excuse a missed start if every path back to
 # the boot target is cut. Never excuse an observed or mandatory start.
-dropped_by_conflict() {
-    visited=
+dropped_at_boot() {
+    requesters_seen=
+    mandatory=
     checked_conflicts=
     cut=false
     while [ "$#" -gt 0 ]; do
         node=$1
         shift
-        case " $visited " in *" $node "*) continue ;; esac
-        visited="$visited $node"
-        if branch_conflicts "$node"; then
+        case " $requesters_seen " in *" $node "*) continue ;; esac
+        requesters_seen="$requesters_seen $node"
+        # Read the requester's ordering and activity in the same round trip
+        # as its parents. The original unit was checked by the caller.
+        info=$(show_dependencies -p WantedBy,RequiredBy,BoundBy,UpheldBy \
+            -p Before,After,ActiveState,Job,InactiveExitTimestampMonotonic -- "$node") || exit 1
+        upstream=
+        orders_before=
+        orders_after=
+        dispatched=false
+        while IFS= read -r field; do
+            case "$field" in
+                WantedBy=*|RequiredBy=*|BoundBy=*|UpheldBy=*) upstream="$upstream ${field#*=}" ;;
+                Before=*) orders_before=${field#Before=} ;;
+                After=*) orders_after=${field#After=} ;;
+                ActiveState=inactive) ;;
+                ActiveState=*|Job=[1-9]*|InactiveExitTimestampMonotonic=[1-9]*) dispatched=true ;;
+            esac
+        done <<EOF_REQUESTER
+$info
+EOF_REQUESTER
+        if ! "$dispatched" && { branch_conflicts "$node" || dropped_by_ordering_cycle; }; then
             cut=true
             continue
         fi
-        upstream=$(show_dependencies --value -p WantedBy,RequiredBy,BoundBy,UpheldBy -- "$node") || exit 1
         for requester in $upstream; do
             if [ "$requester" = "$target" ]; then return 1; fi
             set -- "$@" "$requester"
@@ -191,19 +210,29 @@ EOF_LINKS
 # An optional peer must have survived the transaction. Its job may
 # still be queued or have finished already.
 has_start_evidence() {
-    details=$(systemctl show -p ActiveState -p Job -p InactiveExitTimestampMonotonic \
-        -- "$1") || exit 1
-    while IFS= read -r field; do
-        case "$field" in
-            ActiveState=active|ActiveState=activating|ActiveState=reloading) return 0 ;;
-            InactiveExitTimestampMonotonic=[1-9]*) return 0 ;;
-            Job=[1-9]*)
-                kind=$(systemctl show --value -p JobType -- "${field#Job=}" 2>/dev/null) || continue
-                case "$kind" in start|restart) return 0 ;; esac ;;
-        esac
-    done <<EOF_EVIDENCE
+    # A short-lived job can vanish between show calls. Refresh once before
+    # treating an inactive peer as discarded, even if the job query failed.
+    for attempt in first retry; do
+        details=$(systemctl show -p ActiveState -p Job -p InactiveExitTimestampMonotonic \
+            -- "$1") || exit 1
+        peer_job=
+        while IFS= read -r field; do
+            case "$field" in
+                ActiveState=active|ActiveState=activating|ActiveState=reloading) return 0 ;;
+                InactiveExitTimestampMonotonic=[1-9]*) return 0 ;;
+                Job=[1-9]*) peer_job=${field#Job=} ;;
+            esac
+        done <<EOF_EVIDENCE
 $details
 EOF_EVIDENCE
+        [ -n "$peer_job" ] || return 1
+        kind=$(systemctl show --value -p JobType -- "$peer_job" 2>/dev/null) || kind=
+        case "$kind" in
+            start|restart) return 0 ;;
+            '') [ "$attempt" = first ] || return 1 ;;
+            *) return 1 ;;
+        esac
+    done
     return 1
 }
 
@@ -220,12 +249,15 @@ winning_conflict() {
     return 1
 }
 
-# An ordering cycle can force systemd to drop setup if all other jobs
+# An ordering cycle can force systemd to drop this node if all other jobs
 # are mandatory or demonstrably survived. Ordering alone pulls in no jobs.
 dropped_by_ordering_cycle() {
     [ -n "$orders_before" ] && [ -n "$orders_after" ] || return 1
-    mandatory=" $target "
-    set -- "$target"
+    # The mandatory set is shared by all requesters in this walk.
+    if [ -z "$mandatory" ]; then
+        mandatory=" $target "
+        set -- "$target"
+    fi
     while [ "$#" -gt 0 ]; do
         children=$(show_dependencies --value -p Requires,BindsTo -- "$@") || exit 1
         set --
@@ -236,10 +268,11 @@ dropped_by_ordering_cycle() {
         done
     done
 
+    case "$mandatory" in *" $node "*) return 1 ;; esac
     # Walk backwards through prerequisites, not every service ordered
     # after tmpfiles. Query each predecessor at most once.
     predecessors=$orders_after
-    visited=" $unit "
+    visited=" $node "
     while :; do
         set --
         for peer in $predecessors; do
@@ -261,11 +294,16 @@ dropped_by_ordering_cycle() {
 
 check_dependencies() {
     root=$1
+    # The setup failure is already known. Limit best-effort diagnosis,
+    # including Requisite checks, to 16 additional systemctl calls.
+    remaining=16
     seen=
     while [ "$#" -gt 0 ]; do
         dep=$1
         shift
         case " $seen " in *" $dep "*) continue ;; esac
+        [ "$remaining" -gt 0 ] || return 0
+        remaining=$((remaining - 1))
         seen="$seen $dep"
         details=$(show_dependencies -p ActiveState -p LoadState -p Requires -p BindsTo \
             -p Requisite -p After -- "$dep")
@@ -301,6 +339,8 @@ EOF_DEP
         for required in $requisite; do
             case " $after " in
                 *" $required "*)
+                    [ "$remaining" -gt 0 ] || return 0
+                    remaining=$((remaining - 1))
                     if ! systemctl is-active --quiet -- "$required"; then
                         echo "$root dependency $required failed (unmet Requisite)" >&2
                         exit 1
@@ -308,6 +348,7 @@ EOF_DEP
             esac
         done
         for required in $requires; do
+            [ "$#" -lt "$remaining" ] || break
             case " $after " in *" $required "*) set -- "$@" "$required" ;; esac
         done
     done
@@ -364,10 +405,8 @@ EOF_STATE
                 requested_at_boot "$unit" || continue
                 # ConditionResult defaults to no even when a prerequisite
                 # timed out before systemd could evaluate the conditions.
-                outcome=$(show_dependencies -p ConditionResult -p ConditionTimestampMonotonic \
-                    -p RemainAfterExit -p ExecMainStartTimestampMonotonic -p Result -p Before -p After "$unit")
-                orders_before=
-                orders_after=
+                outcome=$(systemctl show -p ConditionResult -p ConditionTimestampMonotonic \
+                    -p RemainAfterExit -p ExecMainStartTimestampMonotonic -p Result "$unit")
                 evaluated=false
                 skipped=false
                 started=false
@@ -375,8 +414,6 @@ EOF_STATE
                 result=
                 while IFS= read -r field; do
                     case "$field" in
-                        Before=*) orders_before=${field#Before=} ;;
-                        After=*) orders_after=${field#After=} ;;
                         ConditionTimestampMonotonic=[1-9]*) evaluated=true ;;
                         ConditionResult=no) skipped=true ;;
                         ExecMainStartTimestampMonotonic=[1-9]*) started=true ;;
@@ -396,11 +433,11 @@ EOF_OUTCOME
                     *)
                         if ! "$evaluated" && ! "$started" && ! reaches_target RequiredBy,BoundBy "$unit"; then
                             # Dropping a job can also discard its device job.
-                            if dropped_by_conflict "$unit" || dropped_by_ordering_cycle; then continue; fi
+                            if dropped_at_boot "$unit"; then continue; fi
                         fi ;;
                 esac
-                check_dependencies "$unit"
                 echo "$unit failed to become active" >&2
+                check_dependencies "$unit"
                 exit 1
             done
             exit 0

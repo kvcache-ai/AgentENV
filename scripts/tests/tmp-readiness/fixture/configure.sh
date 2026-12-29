@@ -98,20 +98,37 @@ SCRIPT
     chmod 755 /usr/bin/systemctl
     if test "$1" != gated; then exit 0; fi
     ;;
-tmpfiles-cycle|tmpfiles-cycle-long|tmpfiles-cycle-device|tmpfiles-cycle-optional)
-    # Only tmpfiles can be dropped unless the peer is also optional.
-    ln -sfn /dev/null tmp.mount
-    cat >tmp-test-boot.target <<'UNIT'
+tmpfiles-cycle|tmpfiles-cycle-long|tmpfiles-cycle-device|tmpfiles-cycle-optional|mount-cycle-ancestor)
+    # Only the wanted branch can be dropped unless the peer is also optional.
+    branch=systemd-tmpfiles-setup.service
+    if test "$1" = mount-cycle-ancestor; then
+        # No basic.target or local-fs.target path can independently pull in /tmp.
+        ln -sfn /dev/null systemd-tmpfiles-setup.service
+        branch=tmp-test-parent.target
+        cat >tmp-test-mount.unit <<'UNIT'
 [Unit]
 DefaultDependencies=no
-Wants=systemd-tmpfiles-setup.service
+[Mount]
+What=tmpfs
+Where=/tmp
+Type=tmpfs
+Options=mode=1777,nosuid,nodev
+UNIT
+        mv -fT tmp-test-mount.unit tmp.mount
+    else
+        ln -sfn /dev/null tmp.mount
+    fi
+    cat >tmp-test-boot.target <<UNIT
+[Unit]
+DefaultDependencies=no
+Wants=$branch
 UNIT
     ln -sfn tmp-test-boot.target default.target
     peers=tmp-test-required.service
     if test "$1" = tmpfiles-cycle-long; then peers="$peers tmp-test-second.service"; fi
     relation=Requires
     if test "$1" = tmpfiles-cycle-optional; then relation=Wants; fi
-    previous=systemd-tmpfiles-setup.service
+    previous=$branch
     for peer in $peers; do
         printf '%s=%s\nAfter=%s\n' "$relation" "$peer" "$peer" >>tmp-test-boot.target
         cat >"$peer" <<UNIT
@@ -125,6 +142,10 @@ ExecStart=/usr/bin/true
 UNIT
         previous=$peer
     done
+    if test "$1" = mount-cycle-ancestor; then
+        printf '[Unit]\nDefaultDependencies=no\nWants=tmp.mount\nAfter=%s\n' "$previous" >"$branch"
+        exit 0
+    fi
     printf '[Unit]\nAfter=%s\n' "$previous" >"$drop"
     if test "$1" = tmpfiles-cycle-device; then
         # Removing the optional job also drops its sole device request.

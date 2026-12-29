@@ -25,16 +25,42 @@ mock_busybox() {
 systemctl() {
     case "$3" in
         Id) printf 'Id=tmp.mount\nLoadState=%s\nActiveState=inactive\nJob=\nId=systemd-tmpfiles-setup.service\nActiveState=active\nJob=\n' "${mount_state:-error}" ;;
-        ConditionResult) return 42 ;;
+        ConditionResult)
+            if [[ -z ${scenario:-} ]]; then return 42; fi
+            echo ConditionTimestampMonotonic=0 ;;
+        WantedBy,*) printf 'WantedBy=default.target\nActiveState=inactive\n' ;;
+        Requires)
+            if [[ $scenario == peer-* ]]; then echo Conflicts=peer.service; fi ;;
+        ActiveState)
+            if [[ ${!#} == peer.service ]]; then
+                if [[ ! -e queried ]]; then
+                    touch queried
+                    printf 'ActiveState=inactive\nJob=42\n'
+                elif [[ $scenario == peer-finished ]]; then
+                    printf 'ActiveState=inactive\nInactiveExitTimestampMonotonic=123\n'
+                else
+                    echo "ActiveState=${scenario#peer-}"
+                fi
+            else
+                echo "$3" >>queries
+                echo ActiveState=inactive
+                if [[ ${!#} == tmp.mount && $scenario == wide ]]; then
+                    printf 'Requires=%s\nAfter=%s\n' "$children" "$children"
+                fi
+            fi ;;
         LoadState)
             echo "Id=$7"
             echo "$7" >selected
             if [[ $7 == missing.target ]]; then echo LoadState=not-found; else echo LoadState=loaded; fi ;;
         -p)
             case "$4" in
+                JobType) return 1 ;;
+                RequiredBy,*) if [[ $scenario == wide ]]; then echo default.target; fi ;;
                 Id) echo "$6" >selected; echo "$6" ;;
                 WantedBy,*)
-                    if [[ $6 == tmp.mount ]]; then
+                    if [[ $6 == peer.service || -n ${scenario:-} ]]; then
+                        echo default.target
+                    elif [[ $6 == tmp.mount ]]; then
                         printf '%s\n' '"prepare\\x2dtmp.service"'
                     elif [[ $6 == 'prepare\x2dtmp.service' ]]; then
                         echo default.target
@@ -100,3 +126,23 @@ echo quiet >kernel
 result=0
 run_probe || result=$?
 test "$result" = 42
+
+# The job object can disappear between the unit and JobType queries.
+scenario=peer-active run_probe
+test -e queried
+rm queried
+scenario=peer-finished run_probe
+rm queried
+result=0
+scenario=peer-inactive run_probe 2>error || result=$?
+test "$result" = 1
+grep -Fxq 'tmp.mount failed to become active' error
+
+# Once failure is known, a wide tree must not spawn a process per child.
+children=$(printf 'child%s.service ' {1..80})
+: >queries
+result=0
+scenario=wide children="$children" run_probe 2>error || result=$?
+test "$result" = 1
+test "$(head -n1 error)" = 'tmp.mount failed to become active'
+test "$(wc -l <queries)" -eq 16

@@ -10,9 +10,19 @@ tmp_mounted() {
     awk '$5=="/tmp" && / - tmpfs / {seen=1} END {exit !seen}' /proc/self/mountinfo
 }
 
+check_discarded() {
+    state=$(systemctl show -p LoadState -p ActiveState -p Job -p ConditionTimestampMonotonic "$1")
+    echo "$state" | grep -qx 'LoadState=loaded'
+    echo "$state" | grep -qx 'ActiveState=inactive'
+    echo "$state" | grep -qx 'Job='
+    echo "$state" | grep -qx 'ConditionTimestampMonotonic=0'
+}
+
 setup_done() {
     if test "$kind" = mount-only; then
         tmp_mounted
+    elif test "$kind" = mount-cycle-ancestor; then
+        awk '$5=="/tmp" {exit 1}' /proc/self/mountinfo
     elif test "${discarded-}" = systemd-tmpfiles-setup.service; then
         test ! -e /run/tmp-test-done
     elif test "$kind" = tmpfiles-exec-skip; then
@@ -64,9 +74,10 @@ if test "$kind" = immediate && test "$2" = cold; then
 fi
 test "$(cat "$marker")" = "$1"
 case "$kind" in
-tmpfiles-cycle*)
+tmpfiles-cycle*|mount-cycle-ancestor)
     # Check the complete ordering cycle and which job was actually dropped.
     setup=systemd-tmpfiles-setup.service
+    if test "$kind" = mount-cycle-ancestor; then setup=tmp-test-parent.target; fi
     peers=tmp-test-required.service
     if test "$kind" = tmpfiles-cycle-long; then peers="$peers tmp-test-second.service"; fi
     timeout 10 sh -ec 'until systemctl is-active --quiet tmp-test-boot.target; do sleep 0.1; done'
@@ -94,13 +105,14 @@ tmpfiles-cycle*)
         previous=$peer
     done
     systemctl show -p After --value "$setup" | grep -Fwq "$previous"
-    state=$(systemctl show -p LoadState -p ActiveState -p Job -p ConditionTimestampMonotonic "$discarded")
-    echo "$state" | grep -qx 'LoadState=loaded'
-    echo "$state" | grep -qx 'ActiveState=inactive'
-    echo "$state" | grep -qx 'Job='
-    echo "$state" | grep -qx 'ConditionTimestampMonotonic=0'
+    check_discarded "$discarded"
     # Only a discarded setup job can justify a missing initial stamp.
-    if test "$discarded" = "$setup"; then
+    if test "$kind" = mount-cycle-ancestor; then
+        systemctl show -p Wants --value "$setup" | grep -Fwq tmp.mount
+        check_discarded tmp.mount
+        test "$phase" = "done"
+        echo "discarded parent pruned tmp.mount"
+    elif test "$discarded" = "$setup"; then
         test "$phase" = pending
         phase=skipped
     else

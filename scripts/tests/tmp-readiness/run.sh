@@ -165,7 +165,7 @@ if (( $# == 0 )); then
   set -- gated cleanup mount mount-only wrapper immediate failed mount-failed mount-chain \
     mount-binds mount-masked mount-missing mount-requisite mount-device mount-disabled \
     mount-indirect mount-late custom-target mount-queued mount-skipped tmpfiles-dependency tmpfiles-queued \
-    mount-conflict-ancestor mount-conflict-dependency \
+    mount-conflict-ancestor mount-conflict-dependency mount-cycle-ancestor \
     mount-requisite-only mount-conflict mount-conflict-indirect mount-conflict-optional tmpfiles-exec-skip tmpfiles-exec-fail \
     bad-mount bad-disabled tmpfiles-skipped tmpfiles-oneshot tmpfiles-released tmpfiles-stopping \
     tmpfiles-cycle tmpfiles-cycle-long tmpfiles-cycle-device tmpfiles-cycle-optional query-error stalled
@@ -174,7 +174,7 @@ for kind in "$@"; do
   delay=12
   case "$kind" in
     gated|immediate|tmpfiles-exec-skip|tmpfiles-exec-fail|tmpfiles-skipped|tmpfiles-oneshot|tmpfiles-released|\
-    tmpfiles-stopping|tmpfiles-cycle|tmpfiles-cycle-long|tmpfiles-cycle-device|tmpfiles-cycle-optional) delay=0 ;;
+    tmpfiles-stopping|tmpfiles-cycle|tmpfiles-cycle-long|tmpfiles-cycle-device|tmpfiles-cycle-optional|mount-cycle-ancestor) delay=0 ;;
     mount-failed|mount-chain|mount-binds|mount-masked|mount-missing|\
     mount-requisite|mount-requisite-only|mount-device|mount-disabled|mount-indirect|mount-late|mount-queued|mount-skipped|\
     tmpfiles-dependency|tmpfiles-queued|bad-mount|bad-disabled|custom-target|mount-conflict|mount-conflict-indirect|\
