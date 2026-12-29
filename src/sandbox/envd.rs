@@ -175,8 +175,18 @@ impl EnvdInstance {
         }
     }
 
-    #[tracing::instrument(skip(self, env_vars))]
     pub(crate) async fn init(
+        &self,
+        env_vars: Option<HashMap<String, String>>,
+        default_workdir: Option<String>,
+        default_user: Option<String>,
+    ) -> Result<()> {
+        self.init_with_deadline(env_vars, default_workdir, default_user, None)
+            .await
+    }
+
+    #[tracing::instrument(skip(self, env_vars))]
+    pub(crate) async fn init_with_deadline(
         &self,
         env_vars: Option<HashMap<String, String>>,
         default_workdir: Option<String>,
@@ -485,7 +495,7 @@ mod tests {
             .generate(crate::types::SandboxId::new());
         let envd = EnvdInstance::new(format!("http://{address}"), Some(token.clone()));
 
-        envd.init(None, None, None, None).await?;
+        envd.init(None, None, None).await?;
 
         let (headers, body) = receiver.recv().await.expect("captured init request");
         assert_eq!(headers["x-access-token"], token.expose());
@@ -517,7 +527,6 @@ mod tests {
             Some(HashMap::from([("HOME".to_owned(), "/app".to_owned())])),
             Some("/work".to_owned()),
             Some("0".to_owned()),
-            None,
         )
         .await?;
         let (headers, bootstrap) = receiver.recv().await.unwrap();
@@ -539,7 +548,7 @@ mod tests {
         let deadline = tokio::time::Instant::now() + Duration::from_millis(50);
         let error = tokio::time::timeout(
             Duration::from_secs(1),
-            envd.init(None, None, None, Some(deadline)),
+            envd.init_with_deadline(None, None, None, Some(deadline)),
         )
         .await?
         .expect_err("init POST must not outlive the readiness deadline");
@@ -560,7 +569,7 @@ mod tests {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
         let result = tokio::time::timeout(
             Duration::from_secs(3),
-            envd.init(None, None, Some("0".to_owned()), Some(deadline)),
+            envd.init_with_deadline(None, None, Some("0".to_owned()), Some(deadline)),
         )
         .await;
         server.abort();

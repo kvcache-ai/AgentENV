@@ -40,7 +40,7 @@ use crate::sandbox::backend::{
     PausedSandboxState, SandboxBackend, SandboxCaptureError, SandboxCaptureResult, SandboxExecutor,
     SandboxForkResult, SandboxForkSpec, SandboxForkSpecs, SandboxRuntimeInfo,
 };
-use crate::sandbox::envd::{readiness_phase, EnvdInstance};
+use crate::sandbox::envd::EnvdInstance;
 use crate::sandbox::extra_drive::{prepare_extra_drives, DriveMount, ExtraDrivePrepareMode};
 use crate::sandbox::guest_volumes;
 use crate::sandbox::memory_snapshot::{
@@ -904,25 +904,25 @@ impl FirecrackerSandbox {
         } else {
             None
         };
-        readiness_phase(
+        crate::sandbox::envd::readiness_phase(
             deadline,
             "notifying ublk of sandbox readiness",
             self.notify_ublk_ready(),
         )
         .await?;
-        envd_instance
-            .init(
-                self.launch.common().sandbox.env_vars.clone(),
-                self.launch.common().sandbox.default_workdir.clone(),
-                self.launch.common().sandbox.default_user.clone(),
-                deadline,
-            )
-            .await?;
-
+        let config = &self.launch.common().sandbox;
+        let vars = config.env_vars.clone();
+        let workdir = config.default_workdir.clone();
+        let user = config.default_user.clone();
         // A fresh guest can serve envd requests before PID 1 finishes setting up
         // /tmp. Both external readiness and template capture pass through here.
         if let Some(deadline) = deadline {
+            envd_instance
+                .init_with_deadline(vars, workdir, user, Some(deadline))
+                .await?;
             envd_instance.wait_for_tmp_setup(started, deadline).await?;
+        } else {
+            envd_instance.init(vars, workdir, user).await?;
         }
 
         // The snapshot already carries mount state for its existing drives,
