@@ -1,8 +1,8 @@
 #!/bin/sh
 set -eu
 kind=$(cat /etc/tmp-readiness-case)
-if test "$kind" = gated && test "$2" = armed; then
-    test -e /run/tmp-test-verified
+if test "$kind" = gated; then
+    if test "$2" = armed; then test -e /run/tmp-test-verified; fi
     test ! -e /run/tmp-test-repolled
 fi
 
@@ -32,11 +32,37 @@ if test "$kind" = gated || test "$kind" = tmpfiles-stopping || test "$kind" = tm
     test -e /run/tmp-test-release
     test -e /run/tmp-test-done
 fi
-if test "$kind" = tmpfiles-stopping; then
-    state=$(timeout 10 systemctl.real show -p ActiveState -p Result systemd-tmpfiles-setup.service)
-    echo "$state" | grep -qx 'ActiveState=inactive'
-    echo "$state" | grep -qx 'Result=success'
+if test "$kind" = tmpfiles-released; then
+    test -e /run/tmp-test-released
+    # The fixture's wrapper waits for release and would hide early readiness.
+    test "$(systemctl.real show -p ActiveState --value tmp-test-required.service)" = inactive
+    test "$(systemctl.real show -p Result --value systemd-tmpfiles-setup.service)" = success
 fi
+if test "$kind" = tmpfiles-oneshot || test "$kind" = tmpfiles-stopping; then
+    # Check what readiness observed before capture. A fresh bus query
+    # after restore could only tell us the later state.
+    for field in Id=systemd-tmpfiles-setup.service ActiveState=inactive Job= Result=success; do
+        grep -Fxq "$field" /run/tmp-test-idle-polled
+    done
+fi
+# Sample before waiting on the boot target or querying the eventual winner.
+mounted_at_write=no
+if test "$kind" = mount-conflict-optional && tmp_mounted; then mounted_at_write=yes; fi
+phase=pending
+if setup_done; then phase="done"; fi
+marker=/tmp/test-"$1"
+printf '%s\n' "$1" >"$marker"
+if test "$kind" = immediate && test "$2" = cold; then
+    # Allow time for the CLI and exec RPC, but not most of the 60s budget.
+    # Both timestamps are guest uptime, excluding host image preparation.
+    read -r written _ </proc/uptime
+    read -r completed _ </run/tmp-test-completed-at
+    awk -v start="$completed" -v end="$written" 'BEGIN {
+        printf "tmpfiles to first cold write: %.2fs\n", end - start
+        exit !(end >= start && end <= start + 15)
+    }'
+fi
+test "$(cat "$marker")" = "$1"
 case "$kind" in
 tmpfiles-cycle*)
     # Check the complete ordering cycle and which job was actually dropped.
@@ -73,39 +99,15 @@ tmpfiles-cycle*)
     echo "$state" | grep -qx 'ActiveState=inactive'
     echo "$state" | grep -qx 'Job='
     echo "$state" | grep -qx 'ConditionTimestampMonotonic=0'
+    # Only a discarded setup job can justify a missing initial stamp.
+    if test "$discarded" = "$setup"; then
+        test "$phase" = pending
+        phase=skipped
+    else
+        test "$phase" = "done"
+    fi
     echo "ordering cycle discarded $discarded" ;;
 esac
-if test "$kind" = tmpfiles-released; then
-    test -e /run/tmp-test-released
-    # The fixture's wrapper waits for release and would hide early readiness.
-    test "$(systemctl.real show -p ActiveState --value tmp-test-required.service)" = inactive
-    test "$(systemctl.real show -p Result --value systemd-tmpfiles-setup.service)" = success
-fi
-if test "$kind" = tmpfiles-oneshot; then
-    # Check what readiness observed before capture. A fresh bus query
-    # after restore could only tell us the later state.
-    awk '
-        /^Id=/ {setup=($0=="Id=systemd-tmpfiles-setup.service")}
-        setup && /^ActiveState=inactive$/ {inactive=1}
-        setup && /^Job=$/ {idle=1}
-        END {exit !(inactive && idle)}
-    ' /run/tmp-test-idle-polled
-fi
-phase=pending
-if setup_done; then phase="done"; fi
-marker=/tmp/test-"$1"
-printf '%s\n' "$1" >"$marker"
-if test "$kind" = immediate && test "$2" = cold; then
-    # Allow time for the CLI and exec RPC, but not most of the 60s budget.
-    # Both timestamps are guest uptime, excluding host image preparation.
-    read -r written _ </proc/uptime
-    read -r completed _ </run/tmp-test-completed-at
-    awk -v start="$completed" -v end="$written" 'BEGIN {
-        printf "tmpfiles to first cold write: %.2fs\n", end - start
-        exit !(end >= start && end <= start + 15)
-    }'
-fi
-test "$(cat "$marker")" = "$1"
 echo "first write succeeded: phase=$phase"
 test "$(cat /proc/1/comm)" = systemd
 if test "$kind" = immediate; then
@@ -156,6 +158,7 @@ case "$kind" in
                 # Two Wants allow either winner. The selected job must have
                 # completed and the discarded unit must never have started.
                 if test "$kind" = mount-conflict-optional && tmp_mounted; then
+                    test "$mounted_at_write" = yes
                     expect_unmounted=false
                     winner=tmp.mount
                     discarded=tmp-test-conflict.service
@@ -180,4 +183,4 @@ case "$kind" in
         if "$expect_unmounted"; then awk '$5=="/tmp" {exit 1}' /proc/self/mountinfo; fi ;;
 esac
 test "$(cat "$marker")" = "$1"
-test "$phase" = "done"
+test "$phase" = "done" || test "$phase" = skipped

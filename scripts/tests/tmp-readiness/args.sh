@@ -8,6 +8,7 @@ sed -e 's|/proc/1/cmdline|./argv|g' -e 's|/proc/cmdline|./kernel|g' \
     -e 's|/etc/agentenv/wait-for-systemd|./marker|g' \
     -e 's|"[$]bb" readlink|mock_busybox readlink|g' \
     -e 's|"[$]bb" sleep|mock_busybox sleep|g' \
+    -e 's|"[$]bb" sed|mock_busybox sed|g' \
     -e 's|"[$]bb" awk|mock_busybox awk|g' "$probe" >"$work/probe.sh"
 cd "$work"
 
@@ -32,7 +33,14 @@ systemctl() {
         -p)
             case "$4" in
                 Id) echo "$6" >selected; echo "$6" ;;
-                WantedBy,*) if [[ $6 == tmp.mount ]]; then echo default.target; fi ;;
+                WantedBy,*)
+                    if [[ $6 == tmp.mount ]]; then
+                        printf '%s\n' '"prepare\\x2dtmp.service"'
+                    elif [[ $6 == 'prepare\x2dtmp.service' ]]; then
+                        echo default.target
+                    elif [[ $6 != default.target ]]; then
+                        exit 2
+                    fi ;;
                 *) exit 2 ;;
             esac ;;
         *) exit 2 ;;
@@ -69,6 +77,7 @@ check_target() {
     fi
 }
 check_target default.target 'quiet rd.rescue -- single'
+exe='/usr/lib/systemd/systemd (deleted)' check_target default.target quiet
 for alias in rescue single s S 1; do check_target rescue.target "systemd.unit=default.target $alias"; done
 for alias in emergency -b; do check_target emergency.target "single $alias"; done
 for level in 2 3 4 5; do check_target "runlevel$level.target" "$level"; done

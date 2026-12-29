@@ -18,7 +18,7 @@ while :; do
         exit 1
     }
     case "$init" in
-        */systemd) break ;;
+        */systemd|*/systemd' (deleted)') break ;;
     esac
     [ -f /etc/agentenv/wait-for-systemd ] || exit 0
     "$bb" sleep 0.05
@@ -108,6 +108,16 @@ EOF_TARGET
     reaches_target WantedBy,RequiredBy,BoundBy,UpheldBy "$1"
 }
 
+# systemctl quotes list entries containing escaped unit names and doubles
+# their backslashes. Keep the literal \xNN in names passed back to systemctl.
+show_dependencies() {
+    properties=$(systemctl show "$@") || return "$?"
+    case "$properties" in
+        *'"'*) printf '%s\n' "$properties" | "$bb" sed 's/"//g; s/\\\\/\\/g' ;;
+        *) printf '%s\n' "$properties" ;;
+    esac
+}
+
 reaches_target() {
     edges=$1
     shift
@@ -116,7 +126,7 @@ reaches_target() {
     done
     seen=" $* "
     while [ "$#" -gt 0 ]; do
-        parents=$(systemctl show --value -p "$edges" -- "$@") || exit 1
+        parents=$(show_dependencies --value -p "$edges" -- "$@") || exit 1
         set --
         for parent in $parents; do
             if [ "$parent" = "$target" ]; then return 0; fi
@@ -144,7 +154,7 @@ dropped_by_conflict() {
             cut=true
             continue
         fi
-        upstream=$(systemctl show --value -p WantedBy,RequiredBy,BoundBy,UpheldBy -- "$node") || exit 1
+        upstream=$(show_dependencies --value -p WantedBy,RequiredBy,BoundBy,UpheldBy -- "$node") || exit 1
         for requester in $upstream; do
             if [ "$requester" = "$target" ]; then return 1; fi
             set -- "$@" "$requester"
@@ -158,7 +168,7 @@ dropped_by_conflict() {
 branch_conflicts() {
     required_seen=" $* "
     while [ "$#" -gt 0 ]; do
-        links=$(systemctl show -p Requires -p BindsTo -p Conflicts -p ConflictedBy -- "$@") || exit 1
+        links=$(show_dependencies -p Requires -p BindsTo -p Conflicts -p ConflictedBy -- "$@") || exit 1
         set --
         while IFS= read -r link; do
             case "$link" in
@@ -210,15 +220,6 @@ winning_conflict() {
     return 1
 }
 
-# systemctl quotes list entries containing escaped unit names and doubles
-# their backslashes. Keep the literal \xNN in names passed back to systemctl.
-unit_names() {
-    case "$1" in
-        *'"'*) printf '%s\n' "$1" | "$bb" sed 's/"//g; s/\\\\/\\/g' ;;
-        *) printf '%s\n' "$1" ;;
-    esac
-}
-
 # An ordering cycle can force systemd to drop setup if all other jobs
 # are mandatory or demonstrably survived. Ordering alone pulls in no jobs.
 dropped_by_ordering_cycle() {
@@ -226,8 +227,7 @@ dropped_by_ordering_cycle() {
     mandatory=" $target "
     set -- "$target"
     while [ "$#" -gt 0 ]; do
-        children=$(systemctl show --value -p Requires,BindsTo -- "$@") || exit 1
-        children=$(unit_names "$children") || exit 1
+        children=$(show_dependencies --value -p Requires,BindsTo -- "$@") || exit 1
         set --
         for child in $children; do
             case "$mandatory" in *" $child "*) continue ;; esac
@@ -238,11 +238,9 @@ dropped_by_ordering_cycle() {
 
     # Walk backwards through prerequisites, not every service ordered
     # after tmpfiles. Query each predecessor at most once.
-    orders_before=$(unit_names "$orders_before") || exit 1
     predecessors=$orders_after
     visited=" $unit "
     while :; do
-        predecessors=$(unit_names "$predecessors") || exit 1
         set --
         for peer in $predecessors; do
             case "$visited" in *" $peer "*) continue ;; esac
@@ -257,7 +255,7 @@ dropped_by_ordering_cycle() {
             set -- "$@" "$peer"
         done
         [ "$#" -gt 0 ] || return 1
-        predecessors=$(systemctl show --value -p After -- "$@") || exit 1
+        predecessors=$(show_dependencies --value -p After -- "$@") || exit 1
     done
 }
 
@@ -269,7 +267,7 @@ check_dependencies() {
         shift
         case " $seen " in *" $dep "*) continue ;; esac
         seen="$seen $dep"
-        details=$(systemctl show -p ActiveState -p LoadState -p Requires -p BindsTo \
+        details=$(show_dependencies -p ActiveState -p LoadState -p Requires -p BindsTo \
             -p Requisite -p After -- "$dep")
         requires=
         requisite=
@@ -366,7 +364,7 @@ EOF_STATE
                 requested_at_boot "$unit" || continue
                 # ConditionResult defaults to no even when a prerequisite
                 # timed out before systemd could evaluate the conditions.
-                outcome=$(systemctl show -p ConditionResult -p ConditionTimestampMonotonic \
+                outcome=$(show_dependencies -p ConditionResult -p ConditionTimestampMonotonic \
                     -p RemainAfterExit -p ExecMainStartTimestampMonotonic -p Result -p Before -p After "$unit")
                 orders_before=
                 orders_after=

@@ -55,24 +55,33 @@ set -eu
 case " $* " in
     *" -p Job "*" systemd-tmpfiles-setup.service "*)
         # The gated template's start command arms this check before capture.
-        if test -e /run/tmp-test-verified; then touch /run/tmp-test-repolled; fi
+        if test -e /run/tmp-test-verified || test -e /run/tmp-test-last-poll; then
+            touch /run/tmp-test-repolled
+        fi
         timeout 20 sh -ec 'until test -e /run/tmp-test-entered; do sleep 0.1; done'
         if test -e /run/tmp-test-polled; then
             touch /run/tmp-test-release
-            if test "$(cat /etc/tmp-readiness-case)" = tmpfiles-oneshot; then
-                # Inspect the exact multi-unit sample returned to readiness.
-                # The masked mount also reports an empty Job and inactive state.
-                state=$(systemctl.real "$@")
-                if printf '%s\n' "$state" | awk '
-                    /^Id=/ {setup=($0=="Id=systemd-tmpfiles-setup.service")}
-                    setup && /^Job=$/ {idle=1}
-                    setup && /^ActiveState=inactive$/ {inactive=1}
-                    END {exit !(idle && inactive)}'; then
-                    printf '%s\n' "$state" >/run/tmp-test-idle-polled
+            kind=$(cat /etc/tmp-readiness-case)
+            # Inspect the exact sample returned to readiness, excluding
+            # the masked mount, which is also inactive with an empty Job.
+            state=$(systemctl.real "$@" -p Result)
+            # Result may precede Id. Select the whole service record first.
+            sample=$(printf '%s\n' "$state" | awk -v RS='' '
+                /(^|\n)Id=systemd-tmpfiles-setup[.]service(\n|$)/ {print}')
+            if printf '%s\n' "$sample" | grep -qx 'Job='; then
+                if test "$kind" = gated; then
+                    if test -e /run/tmp-test-done && printf '%s\n' "$sample" | grep -qx 'ActiveState=active'; then
+                        # Both restores must see the same terminal poll.
+                        date +%s%N >/run/tmp-test-last-poll
+                    fi
+                elif test ! -e /run/tmp-test-idle-polled &&
+                     printf '%s\n' "$sample" | grep -qx 'ActiveState=inactive' &&
+                     printf '%s\n' "$sample" | grep -qx 'Result=success'; then
+                    printf '%s\n' "$sample" >/run/tmp-test-idle-polled
                 fi
-                printf '%s\n' "$state"
-                exit 0
             fi
+            printf '%s\n' "$state"
+            exit 0
         else
             state=$(systemctl.real show -p ActiveState -p Job systemd-tmpfiles-setup.service)
             if test "$(cat /etc/tmp-readiness-case)" = tmpfiles-stopping; then

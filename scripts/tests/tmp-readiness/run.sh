@@ -57,7 +57,7 @@ stderr_file=$(mktemp)
 trap 'rm -f "$stderr_file"; cleanup' EXIT
 
 probe() {
-  local mode=$1
+  local mode=$1 last_poll
   shift
   echo "Testing $*"
   # A readiness regression can block before any guest probe gets to run.
@@ -70,9 +70,21 @@ probe() {
   # The second command reads the marker in a separate guest process.
   # shellcheck disable=SC2016
   if ! timeout -k 5 90 aenv exec "$sandbox" -- sh /opt/tmp-readiness/probe.sh "$sandbox" "$mode" ||
-     ! timeout -k 5 15 aenv exec "$sandbox" -- sh -ec 'test "$(cat "/tmp/test-$1")" = "$1"' sh "$sandbox"; then
+     ! last_poll=$(timeout -k 5 15 aenv exec "$sandbox" -- sh -ec '
+         test "$(cat "/tmp/test-$1")" = "$1"
+         if test "$2" = gated; then cat /run/tmp-test-last-poll; fi
+       ' sh "$sandbox" "$kind"); then
     echo "FAIL: $*" >&2
     failures=$((failures + 1))
+  elif [[ $kind == gated ]]; then
+    # Compare guest samples across independent restores. Recreating the
+    # stamps after resume would produce different terminal poll times.
+    if [[ ! $last_poll =~ ^[1-9][0-9]{18}$ ||
+          ( $mode != cold && -n ${previous_poll:-} && $last_poll != "$previous_poll" ) ]]; then
+      echo "FAIL: unexpected readiness poll for $* ($last_poll)" >&2
+      failures=$((failures + 1))
+    fi
+    if [[ $mode != cold ]]; then previous_poll=$last_poll; fi
   fi
   delete_sandbox
 }
@@ -117,7 +129,7 @@ expect_failure() {
 }
 
 pull_template() {
-  local status=0 output mode=${1:-restore}
+  local status=0 output mode=${1:-restore} previous_poll=""
   local -a args=(--start-cmd '')
   # Register before pull so even a failed build or timeout is cleaned up.
   template=$name
