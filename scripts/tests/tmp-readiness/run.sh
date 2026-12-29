@@ -24,11 +24,16 @@ trap 'rm -f "$stderr_file"; cleanup' EXIT
 
 probe() {
   echo "Testing $*"
-  sandbox=$(aenv start -d "$@")
+  if ! sandbox=$(aenv start -d "$@") || [[ -z "$sandbox" ]]; then
+    sandbox=
+    echo "FAIL: could not start $*" >&2
+    failures=$((failures + 1))
+    return
+  fi
   # The second command reads the marker in a separate guest process.
   # shellcheck disable=SC2016
-  if ! aenv exec "$sandbox" -- sh /opt/tmp-readiness/probe.sh "$sandbox" ||
-     ! aenv exec "$sandbox" -- sh -ec 'test "$(cat "/tmp/test-$1")" = "$1"' sh "$sandbox"; then
+  if ! timeout 90 aenv exec "$sandbox" -- sh /opt/tmp-readiness/probe.sh "$sandbox" ||
+     ! timeout 15 aenv exec "$sandbox" -- sh -ec 'test "$(cat "/tmp/test-$1")" = "$1"' sh "$sandbox"; then
     echo "FAIL: $*" >&2
     failures=$((failures + 1))
   fi
@@ -78,7 +83,7 @@ if (( $# == 0 )); then
   set -- cleanup mount mount-only wrapper immediate failed mount-failed mount-chain \
     mount-binds mount-masked mount-missing mount-requisite mount-device mount-disabled \
     mount-indirect mount-late mount-queued mount-skipped tmpfiles-dependency tmpfiles-queued \
-    mount-requisite-only tmpfiles-exec-skip tmpfiles-exec-fail \
+    mount-requisite-only mount-conflict mount-conflict-indirect tmpfiles-exec-skip tmpfiles-exec-fail \
     bad-mount bad-disabled tmpfiles-skipped tmpfiles-oneshot tmpfiles-released query-error stalled
 fi
 for kind in "$@"; do
@@ -87,14 +92,18 @@ for kind in "$@"; do
     immediate|tmpfiles-exec-skip|tmpfiles-exec-fail|tmpfiles-skipped|tmpfiles-oneshot|tmpfiles-released) delay=0 ;;
     mount-failed|mount-chain|mount-binds|mount-masked|mount-missing|\
     mount-requisite|mount-requisite-only|mount-device|mount-disabled|mount-indirect|mount-late|mount-queued|mount-skipped|\
-    tmpfiles-dependency|tmpfiles-queued|bad-mount|bad-disabled) delay=1 ;;
+    tmpfiles-dependency|tmpfiles-queued|bad-mount|bad-disabled|mount-conflict|mount-conflict-indirect) delay=1 ;;
     cleanup|mount|mount-only|wrapper|failed|query-error|stalled) ;;
     *) echo "Unknown fixture: $kind" >&2; exit 2 ;;
   esac
   name="$prefix-$kind"
   image="aenv/$name:v1"
-  aenv build --image --name "$name:v1" --build-arg "CASE=$kind" \
-    --build-arg "DELAY=$delay" --progress plain "$fixture"
+  if ! aenv build --image --name "$name:v1" --build-arg "CASE=$kind" \
+    --build-arg "DELAY=$delay" --progress plain "$fixture"; then
+    echo "FAIL: could not build $kind" >&2
+    failures=$((failures + 1))
+    continue
+  fi
   case "$kind" in
     failed|tmpfiles-exec-fail|mount-failed|mount-chain|mount-binds|mount-masked|mount-missing|\
     mount-requisite|mount-device|mount-indirect|mount-late|mount-queued|\
@@ -102,9 +111,15 @@ for kind in "$@"; do
       expect_failure; continue ;;
   esac
 
+  before=$failures
   probe --cold "$image"
+  if (( failures > before )); then continue; fi
   # No application readiness command. Each restore must already be safe.
-  aenv pull "$image" --name "$name" --start-cmd ''
+  if ! aenv pull "$image" --name "$name" --start-cmd ''; then
+    echo "FAIL: could not prepare template $name for $kind" >&2
+    failures=$((failures + 1))
+    continue
+  fi
   template=$name
   probe "$template"
   probe "$template"

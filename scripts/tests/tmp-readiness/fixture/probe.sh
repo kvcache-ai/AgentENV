@@ -57,15 +57,30 @@ until setup_done; do
 done
 if test "$kind" = mount; then tmp_mounted; fi
 case "$kind" in
-    mount-disabled|mount-skipped|bad-disabled|mount-requisite-only)
+    mount-disabled|mount-skipped|bad-disabled|mount-requisite-only|mount-conflict|mount-conflict-indirect)
         case "$kind" in
             mount-disabled) test "$(systemctl show -p LoadState --value tmp.mount)" = loaded ;;
             mount-requisite-only)
+                test -e /run/tmp-test-helper-requested
                 systemctl show -p Requisite --value tmp-test-helper.service | grep -Fxq 'tmp.mount' ;;
-            mount-skipped) test "$(systemctl show -p ConditionResult --value tmp.mount)" = no ;;
+            mount-conflict|mount-conflict-indirect)
+                systemctl is-active --quiet tmp-test-conflict.service
+                systemctl show -p Conflicts --value tmp-test-conflict.service | grep -Fwq 'tmp.mount'
+                systemctl show -p Requires --value tmp-test-boot.target | grep -Fwq 'tmp-test-conflict.service'
+                owner=tmp-test-boot.target
+                if test "$kind" = mount-conflict-indirect; then owner=sysinit.target; fi
+                systemctl show -p Wants --value "$owner" | grep -Fwq 'tmp.mount'
+                test "$(systemctl show -p LoadState --value tmp.mount)" = loaded
+                test "$(systemctl show -p ConditionTimestampMonotonic --value tmp.mount)" = 0 ;;
+            mount-skipped)
+                grep -Eq '^ConditionTimestampMonotonic=[1-9][0-9]*$' /run/tmp-test-condition
+                grep -Fxq 'ConditionResult=no' /run/tmp-test-condition
+                grep -Fxq 'ActiveState=inactive' /run/tmp-test-condition ;;
             bad-disabled) test "$(systemctl show -p LoadState --value tmp.mount)" = bad-setting ;;
         esac
-        test "$(systemctl show -p ActiveState --value tmp.mount)" = inactive
+        if test "$kind" != mount-skipped; then
+            test "$(systemctl show -p ActiveState --value tmp.mount)" = inactive
+        fi
         awk '$5=="/tmp" {exit 1}' /proc/self/mountinfo ;;
 esac
 test "$(cat "$marker")" = "$1"

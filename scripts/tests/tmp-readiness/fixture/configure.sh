@@ -9,6 +9,12 @@ mkdir -p systemd-tmpfiles-setup.service.d /etc/tmpfiles.d
 printf '%s\n' "$1" >/etc/tmp-readiness-case
 drop=systemd-tmpfiles-setup.service.d/tmp-test.conf
 echo '[Service]' >"$drop"
+# Fixtures that query PID 1 after restore need only early boot. Keep
+# unrelated console initialization out of their captured systemd state.
+case "$1" in
+    immediate|mount-skipped|tmpfiles-skipped|tmpfiles-exec-skip|tmpfiles-oneshot|tmpfiles-released)
+        ln -sfn /usr/lib/systemd/system/sysinit.target default.target ;;
+esac
 case "$1" in
 query-error)
     mv /usr/bin/systemctl /usr/bin/systemctl.real
@@ -43,8 +49,6 @@ tmpfiles-skipped|tmpfiles-oneshot|tmpfiles-released)
         printf '[Unit]\nConditionPathExists=/run/nonexistent-tmp-test\n' >"$drop"
         exit 0
     fi
-    # Avoid snapshotting unrelated console setup while testing the job boundary.
-    ln -sfn /usr/lib/systemd/system/sysinit.target default.target
     echo 'RemainAfterExit=no' >>"$drop"
     if test "$1" = tmpfiles-released; then
         cat >tmp-test-required.service <<'UNIT'
@@ -112,7 +116,7 @@ SCRIPT
     ;;
 mount|mount-only|mount-failed|mount-chain|mount-binds|mount-masked|mount-missing|\
 mount-requisite|mount-requisite-only|mount-device|mount-disabled|mount-indirect|mount-late|mount-queued|mount-skipped|\
-bad-mount|bad-disabled|tmpfiles-dependency|tmpfiles-queued)
+bad-mount|bad-disabled|tmpfiles-dependency|tmpfiles-queued|mount-conflict|mount-conflict-indirect)
     echo 'd /tmp 1777 root root -' >/etc/tmpfiles.d/tmp.conf
     cat >tmp-test-delay.service <<UNIT
 [Unit]
@@ -134,7 +138,42 @@ UNIT
         mount-masked|mount-disabled) ln -sfn /dev/null "$dependency" ;;
         mount-missing) rm "$dependency" ;;
         mount-requisite) relation=Requisite ;;
-        mount-skipped) condition=ConditionPathExists=/run/nonexistent-tmp-test ;;
+        mount-skipped)
+            condition=ConditionPathExists=/run/nonexistent-tmp-test
+            # Record the actual boot-time condition evaluation in the snapshot.
+            # A restored PID 1 can be busy with unrelated console I/O.
+            cat >>"$drop" <<'UNIT'
+[Unit]
+After=tmp.mount
+[Service]
+ExecStartPost=/bin/sh -ec 'systemctl show -p ConditionTimestampMonotonic -p ConditionResult -p ActiveState tmp.mount > /run/tmp-test-condition'
+UNIT
+            ;;
+        mount-conflict|mount-conflict-indirect)
+            # The required service wins over the optional mount at transaction setup.
+            cat >tmp-test-boot.target <<'UNIT'
+[Unit]
+DefaultDependencies=no
+Wants=sysinit.target
+Requires=tmp-test-conflict.service
+UNIT
+            if test "$1" = mount-conflict; then
+                echo 'Wants=tmp.mount' >>tmp-test-boot.target
+            else
+                mkdir -p sysinit.target.wants
+                ln -sfn ../tmp.mount sysinit.target.wants/tmp.mount
+            fi
+            ln -sfn tmp-test-boot.target default.target
+            cat >tmp-test-conflict.service <<'UNIT'
+[Unit]
+DefaultDependencies=no
+Conflicts=tmp.mount
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/bin/true
+UNIT
+            printf '[Unit]\nAfter=tmp-test-conflict.service\n[Service]\n' >>"$drop" ;;
         mount-queued|tmpfiles-queued)
             # The start job expires before the service can run. It stays inactive.
             cat >tmp-test-blocker.service <<'UNIT'
@@ -171,7 +210,19 @@ ExecStart=/usr/bin/true
 UNIT
             mkdir -p "$target.wants"
             ln -s ../tmp-test-helper.service "$target.wants/"
-            if test "$1" != mount-requisite-only; then
+            if test "$1" = mount-requisite-only; then
+                # Only the helper pulls in this witness. It runs even if the
+                # helper's own start is cancelled by the unmet Requisite.
+                cat >tmp-test-witness.service <<'UNIT'
+[Unit]
+DefaultDependencies=no
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/touch /run/tmp-test-helper-requested
+UNIT
+                printf '[Unit]\nWants=tmp-test-witness.service\n' >>tmp-test-helper.service
+                printf '[Unit]\nAfter=tmp-test-witness.service\n[Service]\n' >>"$drop"
+            else
                 # Make the first poll miss the cancelled job, independent of boot speed.
                 mv /usr/bin/systemctl /usr/bin/systemctl.real
                 cat >/usr/bin/systemctl <<'SCRIPT'
@@ -228,8 +279,8 @@ UNIT
         ln -sfn /dev/null systemd-tmpfiles-setup.service
         exit 0
     fi
-    if test "$1" = mount-requisite-only; then
-        # Keep the dedicated boot target and do not enable the mount.
+    if test "$1" = mount-requisite-only || test "$1" = mount-conflict || test "$1" = mount-conflict-indirect; then
+        # Keep the dedicated boot target as the only source of mount jobs.
         :
     elif test "$1" = mount-disabled || test "$1" = bad-disabled; then
         # Ubuntu basic.target itself Wants=tmp.mount. Boot only through

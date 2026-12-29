@@ -50,11 +50,18 @@ requested_at_boot() {
     # Walk reverse start dependencies one level per query, deduplicating
     # cycles. Resolve aliases such as default.target to the canonical ID.
     target=$(systemctl show --value -p Id -- "$target") || exit 1
-    if [ "$1" = "$target" ]; then return 0; fi
-    seen=" $1 "
+    reaches_target WantedBy,RequiredBy,BoundBy,UpheldBy "$1"
+}
+
+reaches_target() {
+    edges=$1
+    shift
+    for candidate in "$@"; do
+        if [ "$candidate" = "$target" ]; then return 0; fi
+    done
+    seen=" $* "
     while [ "$#" -gt 0 ]; do
-        parents=$(systemctl show --value -p WantedBy -p RequiredBy -p BoundBy \
-            -p UpheldBy -- "$@") || exit 1
+        parents=$(systemctl show --value -p "$edges" -- "$@") || exit 1
         set --
         for parent in $parents; do
             if [ "$parent" = "$target" ]; then return 0; fi
@@ -64,6 +71,17 @@ requested_at_boot() {
         done
     done
     return 1
+}
+
+# A boot target can want a unit but require a conflicting one. systemd
+# drops the optional job before dispatch, leaving the Wants edge intact.
+dropped_by_conflict() {
+    case " $boot_jobs " in *" $1 "*) return 1 ;; esac
+    if reaches_target RequiredBy,BoundBy "$1"; then return 1; fi
+    conflicts=$(systemctl show --value -p Conflicts -p ConflictedBy -- "$1") || exit 1
+    # Only a mandatory conflict counts, even through intermediate targets.
+    # shellcheck disable=SC2086
+    reaches_target RequiredBy,BoundBy $conflicts
 }
 
 check_dependencies() {
@@ -194,6 +212,7 @@ EOF_OUTCOME
                 # oneshot. Its current state only helps diagnose a missed start.
                 if "$started" && "$transient" && [ "$result" = success ]; then continue; fi
                 check_dependencies "$unit"
+                if ! "$evaluated" && ! "$started" && dropped_by_conflict "$unit"; then continue; fi
                 echo "$unit failed to become active" >&2
                 exit 1
             done
