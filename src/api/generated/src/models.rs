@@ -94,6 +94,12 @@ pub struct NodesNodeIdGetQueryParams {
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, validator::Validate)]
 #[cfg_attr(feature = "conversion", derive(frunk::LabelledGeneric))]
+pub struct NodesNodeIdPostPathParams {
+    pub node_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, validator::Validate)]
+#[cfg_attr(feature = "conversion", derive(frunk::LabelledGeneric))]
 pub struct NodesNodeIdSandboxesGetPathParams {
     pub node_id: String,
 }
@@ -5162,6 +5168,11 @@ pub struct Node {
     #[validate(nested)]
     pub status: models::NodeStatus,
 
+    /// Time when the displayed status took effect. Older schedulers or runtimes may omit this field during upgrades.
+    #[serde(rename = "statusChangedAt")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub status_changed_at: Option<chrono::DateTime<chrono::Utc>>,
+
     /// Number of sandboxes running on the node
     #[serde(rename = "sandboxCount")]
     pub sandbox_count: u32,
@@ -5213,6 +5224,7 @@ impl Node {
             machine_info,
             p2p_endpoint: None,
             status,
+            status_changed_at: None,
             sandbox_count,
             metrics,
             create_successes,
@@ -5244,6 +5256,8 @@ impl std::fmt::Display for Node {
             // Skipping p2pEndpoint in query parameter serialization
 
             // Skipping status in query parameter serialization
+
+            // Skipping statusChangedAt in query parameter serialization
             Some("sandboxCount".to_string()),
             Some(self.sandbox_count.to_string()),
             // Skipping metrics in query parameter serialization
@@ -5284,6 +5298,7 @@ impl std::str::FromStr for Node {
             pub machine_info: Vec<models::MachineInfo>,
             pub p2p_endpoint: Vec<models::P2pEndpoint>,
             pub status: Vec<models::NodeStatus>,
+            pub status_changed_at: Vec<chrono::DateTime<chrono::Utc>>,
             pub sandbox_count: Vec<u32>,
             pub metrics: Vec<models::NodeMetrics>,
             pub create_successes: Vec<u64>,
@@ -5344,6 +5359,11 @@ impl std::str::FromStr for Node {
                     #[allow(clippy::redundant_clone)]
                     "status" => intermediate_rep.status.push(
                         <models::NodeStatus as std::str::FromStr>::from_str(val)
+                            .map_err(|x| x.to_string())?,
+                    ),
+                    #[allow(clippy::redundant_clone)]
+                    "statusChangedAt" => intermediate_rep.status_changed_at.push(
+                        <chrono::DateTime<chrono::Utc> as std::str::FromStr>::from_str(val)
                             .map_err(|x| x.to_string())?,
                     ),
                     #[allow(clippy::redundant_clone)]
@@ -5421,6 +5441,7 @@ impl std::str::FromStr for Node {
                 .into_iter()
                 .next()
                 .ok_or_else(|| "status missing in Node".to_string())?,
+            status_changed_at: intermediate_rep.status_changed_at.into_iter().next(),
             sandbox_count: intermediate_rep
                 .sandbox_count
                 .into_iter()
@@ -5531,6 +5552,11 @@ pub struct NodeDetail {
     #[validate(nested)]
     pub status: models::NodeStatus,
 
+    /// Time when the local status took effect. Older runtimes may omit this field during upgrades.
+    #[serde(rename = "statusChangedAt")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub status_changed_at: Option<chrono::DateTime<chrono::Utc>>,
+
     /// Number of sandboxes running on the node
     #[serde(rename = "sandboxCount")]
     pub sandbox_count: u32,
@@ -5576,6 +5602,7 @@ impl NodeDetail {
             service_instance_id,
             machine_info,
             status,
+            status_changed_at: None,
             sandbox_count,
             metrics,
             create_successes,
@@ -5604,6 +5631,8 @@ impl std::fmt::Display for NodeDetail {
             // Skipping machineInfo in query parameter serialization
 
             // Skipping status in query parameter serialization
+
+            // Skipping statusChangedAt in query parameter serialization
             Some("sandboxCount".to_string()),
             Some(self.sandbox_count.to_string()),
             // Skipping metrics in query parameter serialization
@@ -5641,6 +5670,7 @@ impl std::str::FromStr for NodeDetail {
             pub service_instance_id: Vec<String>,
             pub machine_info: Vec<models::MachineInfo>,
             pub status: Vec<models::NodeStatus>,
+            pub status_changed_at: Vec<chrono::DateTime<chrono::Utc>>,
             pub sandbox_count: Vec<u32>,
             pub metrics: Vec<models::NodeMetrics>,
             pub create_successes: Vec<u64>,
@@ -5695,6 +5725,11 @@ impl std::str::FromStr for NodeDetail {
                     #[allow(clippy::redundant_clone)]
                     "status" => intermediate_rep.status.push(
                         <models::NodeStatus as std::str::FromStr>::from_str(val)
+                            .map_err(|x| x.to_string())?,
+                    ),
+                    #[allow(clippy::redundant_clone)]
+                    "statusChangedAt" => intermediate_rep.status_changed_at.push(
+                        <chrono::DateTime<chrono::Utc> as std::str::FromStr>::from_str(val)
                             .map_err(|x| x.to_string())?,
                     ),
                     #[allow(clippy::redundant_clone)]
@@ -5767,6 +5802,7 @@ impl std::str::FromStr for NodeDetail {
                 .into_iter()
                 .next()
                 .ok_or_else(|| "status missing in NodeDetail".to_string())?,
+            status_changed_at: intermediate_rep.status_changed_at.into_iter().next(),
             sandbox_count: intermediate_rep
                 .sandbox_count
                 .into_iter()
@@ -6515,7 +6551,7 @@ impl std::convert::TryFrom<HeaderValue> for header::IntoHeaderValue<NodeSandboxe
     }
 }
 
-/// Status of the node. - draining: the node is bound to be shut down. It will not accept new sandboxes and will stop once all existing sandboxes are done.
+/// Status of the node. - draining: the node is excluded from new sandbox placement and continues serving existing sandboxes.
 /// Enumeration of values.
 /// Since this enum's variants do not hold data, we can easily define them as `#[repr(C)]`
 /// which helps with FFI.
@@ -6562,6 +6598,202 @@ impl std::str::FromStr for NodeStatus {
             "draining" => std::result::Result::Ok(NodeStatus::NodeStatusDraining),
             "connecting" => std::result::Result::Ok(NodeStatus::NodeStatusConnecting),
             "unhealthy" => std::result::Result::Ok(NodeStatus::NodeStatusUnhealthy),
+            _ => std::result::Result::Err(format!(r#"Value not valid: {s}"#)),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, validator::Validate)]
+#[cfg_attr(feature = "conversion", derive(frunk::LabelledGeneric))]
+pub struct NodeStatusChange {
+    /// Identifier of the cluster
+    #[serde(rename = "clusterID")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cluster_id: Option<uuid::Uuid>,
+
+    #[serde(rename = "status")]
+    #[validate(nested)]
+    pub status: models::NodeTargetStatus,
+}
+
+impl NodeStatusChange {
+    #[allow(clippy::new_without_default, clippy::too_many_arguments)]
+    pub fn new(status: models::NodeTargetStatus) -> NodeStatusChange {
+        NodeStatusChange {
+            cluster_id: None,
+            status,
+        }
+    }
+}
+
+/// Converts the NodeStatusChange value to the Query Parameters representation (style=form, explode=false)
+/// specified in https://swagger.io/docs/specification/serialization/
+/// Should be implemented in a serde serializer
+impl std::fmt::Display for NodeStatusChange {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let params: Vec<Option<String>> = vec![
+            // Skipping clusterID in query parameter serialization
+
+            // Skipping status in query parameter serialization
+
+        ];
+
+        write!(
+            f,
+            "{}",
+            params.into_iter().flatten().collect::<Vec<_>>().join(",")
+        )
+    }
+}
+
+/// Converts Query Parameters representation (style=form, explode=false) to a NodeStatusChange value
+/// as specified in https://swagger.io/docs/specification/serialization/
+/// Should be implemented in a serde deserializer
+impl std::str::FromStr for NodeStatusChange {
+    type Err = String;
+
+    fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
+        /// An intermediate representation of the struct to use for parsing.
+        #[derive(Default)]
+        #[allow(dead_code)]
+        struct IntermediateRep {
+            pub cluster_id: Vec<uuid::Uuid>,
+            pub status: Vec<models::NodeTargetStatus>,
+        }
+
+        let mut intermediate_rep = IntermediateRep::default();
+
+        // Parse into intermediate representation
+        let mut string_iter = s.split(',');
+        let mut key_result = string_iter.next();
+
+        while key_result.is_some() {
+            let val = match string_iter.next() {
+                Some(x) => x,
+                None => {
+                    return std::result::Result::Err(
+                        "Missing value while parsing NodeStatusChange".to_string(),
+                    );
+                }
+            };
+
+            if let Some(key) = key_result {
+                #[allow(clippy::match_single_binding)]
+                match key {
+                    #[allow(clippy::redundant_clone)]
+                    "clusterID" => intermediate_rep.cluster_id.push(
+                        <uuid::Uuid as std::str::FromStr>::from_str(val)
+                            .map_err(|x| x.to_string())?,
+                    ),
+                    #[allow(clippy::redundant_clone)]
+                    "status" => intermediate_rep.status.push(
+                        <models::NodeTargetStatus as std::str::FromStr>::from_str(val)
+                            .map_err(|x| x.to_string())?,
+                    ),
+                    _ => {
+                        return std::result::Result::Err(
+                            "Unexpected key while parsing NodeStatusChange".to_string(),
+                        );
+                    }
+                }
+            }
+
+            // Get the next key
+            key_result = string_iter.next();
+        }
+
+        // Use the intermediate representation to return the struct
+        std::result::Result::Ok(NodeStatusChange {
+            cluster_id: intermediate_rep.cluster_id.into_iter().next(),
+            status: intermediate_rep
+                .status
+                .into_iter()
+                .next()
+                .ok_or_else(|| "status missing in NodeStatusChange".to_string())?,
+        })
+    }
+}
+
+// Methods for converting between header::IntoHeaderValue<NodeStatusChange> and HeaderValue
+
+#[cfg(feature = "server")]
+impl std::convert::TryFrom<header::IntoHeaderValue<NodeStatusChange>> for HeaderValue {
+    type Error = String;
+
+    fn try_from(
+        hdr_value: header::IntoHeaderValue<NodeStatusChange>,
+    ) -> std::result::Result<Self, Self::Error> {
+        let hdr_value = hdr_value.to_string();
+        match HeaderValue::from_str(&hdr_value) {
+            std::result::Result::Ok(value) => std::result::Result::Ok(value),
+            std::result::Result::Err(e) => std::result::Result::Err(format!(
+                r#"Invalid header value for NodeStatusChange - value: {hdr_value} is invalid {e}"#
+            )),
+        }
+    }
+}
+
+#[cfg(feature = "server")]
+impl std::convert::TryFrom<HeaderValue> for header::IntoHeaderValue<NodeStatusChange> {
+    type Error = String;
+
+    fn try_from(hdr_value: HeaderValue) -> std::result::Result<Self, Self::Error> {
+        match hdr_value.to_str() {
+            std::result::Result::Ok(value) => {
+                match <NodeStatusChange as std::str::FromStr>::from_str(value) {
+                    std::result::Result::Ok(value) => {
+                        std::result::Result::Ok(header::IntoHeaderValue(value))
+                    }
+                    std::result::Result::Err(err) => std::result::Result::Err(format!(
+                        r#"Unable to convert header value '{value}' into NodeStatusChange - {err}"#
+                    )),
+                }
+            }
+            std::result::Result::Err(e) => std::result::Result::Err(format!(
+                r#"Unable to convert header: {hdr_value:?} to string: {e}"#
+            )),
+        }
+    }
+}
+
+/// Enumeration of values.
+/// Since this enum's variants do not hold data, we can easily define them as `#[repr(C)]`
+/// which helps with FFI.
+#[allow(non_camel_case_types, clippy::large_enum_variant)]
+#[repr(C)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
+#[cfg_attr(feature = "conversion", derive(frunk_enum_derive::LabelledGenericEnum))]
+pub enum NodeTargetStatus {
+    #[serde(rename = "ready")]
+    Ready,
+    #[serde(rename = "draining")]
+    Draining,
+}
+
+impl validator::Validate for NodeTargetStatus {
+    fn validate(&self) -> std::result::Result<(), validator::ValidationErrors> {
+        std::result::Result::Ok(())
+    }
+}
+
+impl std::fmt::Display for NodeTargetStatus {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match *self {
+            NodeTargetStatus::Ready => write!(f, "ready"),
+            NodeTargetStatus::Draining => write!(f, "draining"),
+        }
+    }
+}
+
+impl std::str::FromStr for NodeTargetStatus {
+    type Err = String;
+
+    fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
+        match s {
+            "ready" => std::result::Result::Ok(NodeTargetStatus::Ready),
+            "draining" => std::result::Result::Ok(NodeTargetStatus::Draining),
             _ => std::result::Result::Err(format!(r#"Value not valid: {s}"#)),
         }
     }

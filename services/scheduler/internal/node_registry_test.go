@@ -9,6 +9,51 @@ import (
 	schedulerv1 "agentenv/services/api/proto"
 )
 
+func TestRandomHealthyNodeFiltersBeforeSampling(t *testing.T) {
+	now := time.Unix(1000, 0)
+	registry := NewAtomicNodeRegistry(nil, time.Minute)
+	registry.Set([]Node{{ID: "a"}, {ID: "b"}, {ID: "d"}}, []Node{{ID: "c"}})
+	eligible := func(nodeID string, observed bool) bool {
+		return observed && nodeID != "d"
+	}
+	report := func(id string, status schedulerv1.NodeStatus, at time.Time) {
+		t.Helper()
+		req := heartbeatFor(id, "instance")
+		req.Snapshot = &schedulerv1.NodeSnapshot{Status: status}
+		if _, _, err := registry.Heartbeat(req, at); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// b has no report and the filter excludes d even though it reported.
+	// Only c has an eligible fresh report, but discovery marks it as draining.
+	report("a", statusDraining, now.Add(-2*time.Minute))
+	report("c", statusReady, now)
+	report("d", statusReady, now)
+	if node, ok := registry.RandomHealthyNode(now, false, eligible); ok {
+		t.Fatalf("selected %q without an eligible active node", node.ID)
+	}
+	if node, ok := registry.RandomHealthyNode(now, true, eligible); !ok || node.ID != "c" {
+		t.Fatalf("expected draining fallback c, got %q, ok=%v", node.ID, ok)
+	}
+	if node, ok := registry.RandomHealthyNode(now, true, func(string, bool) bool { return false }); ok {
+		t.Fatalf("selected %q despite rejecting all nodes", node.ID)
+	}
+
+	// The active node must win over drains both before and after it in ID order.
+	report("a", statusDraining, now)
+	report("b", statusReady, now)
+	allocs := testing.AllocsPerRun(100, func() {
+		node, ok := registry.RandomHealthyNode(now, true, eligible)
+		if !ok || node.ID != "b" {
+			t.Fatalf("expected active node b, got %q, ok=%v", node.ID, ok)
+		}
+	})
+	if allocs != 0 {
+		t.Fatalf("expected allocation-free node selection, got %v allocations", allocs)
+	}
+}
+
 func TestListObservedFiltersByCluster(t *testing.T) {
 	registry := NewAtomicNodeRegistry([]Node{{ID: "node-a", Endpoint: "http://node-a"}, {ID: "node-b", Endpoint: "http://node-b"}}, 30*time.Second)
 	now := time.Unix(100, 0)
@@ -48,23 +93,85 @@ func TestNodeRegistryHeartbeatRejectsUnknownNode(t *testing.T) {
 	}
 }
 
-func TestObservedNodeBecomesUnhealthyAfterTTL(t *testing.T) {
+func TestObservedStatusChangedAt(t *testing.T) {
 	registry := NewAtomicNodeRegistry([]Node{{ID: "node-a", Endpoint: "http://node-a"}}, time.Second)
 	start := time.Unix(100, 0)
-
-	registry.Heartbeat(&schedulerv1.HeartbeatRequest{
+	req := &schedulerv1.HeartbeatRequest{
 		NodeId:            "node-a",
 		ClusterId:         "cluster-a",
 		ServiceInstanceId: "svc-a",
-		Snapshot:          &schedulerv1.NodeSnapshot{Status: schedulerv1.NodeStatus_NODE_STATUS_READY},
-	}, start)
-
-	node, ok := registry.GetObserved("node-a", "cluster-a", start.Add(2*time.Second))
-	if !ok {
-		t.Fatal("expected observed node")
+		Snapshot:          &schedulerv1.NodeSnapshot{Status: statusReady},
 	}
-	if got := node.GetSnapshot().GetStatus(); got != schedulerv1.NodeStatus_NODE_STATUS_UNHEALTHY {
-		t.Fatalf("expected status %v, got %v", schedulerv1.NodeStatus_NODE_STATUS_UNHEALTHY, got)
+	report := func(offset int) {
+		t.Helper()
+		if _, _, err := registry.Heartbeat(req, start.Add(time.Duration(offset)*time.Millisecond)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	check := func(offset int, want schedulerv1.NodeStatus, since int) {
+		t.Helper()
+		node, ok := registry.GetObserved("node-a", "cluster-a", start.Add(time.Duration(offset)*time.Millisecond))
+		snap := node.GetSnapshot()
+		if !ok || snap.GetStatus() != want || snap.GetStatusChangedAtUnixMs() != start.UnixMilli()+int64(since) {
+			t.Fatalf("at +%dms got %v, want %v since +%dms", offset, snap, want, since)
+		}
+	}
+	// An older runtime omits the timestamp. Use its first observation.
+	report(0)
+	report(100)
+	check(100, statusReady, 0)
+	req.Snapshot.Status = statusDraining
+	req.Snapshot.StatusChangedAtUnixMs = start.UnixMilli() + 150
+	report(200)
+	check(200, statusDraining, 150)
+	check(1200, statusDraining, 150)
+	check(1201, schedulerv1.NodeStatus_NODE_STATUS_UNHEALTHY, 1200)
+	check(2000, schedulerv1.NodeStatus_NODE_STATUS_UNHEALTHY, 1200)
+	report(2100)
+	report(2200)
+	check(2200, statusDraining, 2100)
+	// A gap also counts when there was no intervening read.
+	report(3500)
+	check(3500, statusDraining, 3500)
+	req.ServiceInstanceId = "svc-b"
+	req.Snapshot.StatusChangedAtUnixMs = start.UnixMilli() + 3550
+	report(3600)
+	check(3600, statusDraining, 3550)
+	// Expiring a report that was already unhealthy is not a transition.
+	req.Snapshot.Status = schedulerv1.NodeStatus_NODE_STATUS_UNHEALTHY
+	req.Snapshot.StatusChangedAtUnixMs = start.UnixMilli() + 3650
+	report(3700)
+	check(4800, schedulerv1.NodeStatus_NODE_STATUS_UNHEALTHY, 3650)
+}
+
+func TestDiscoveryStatusChangedAt(t *testing.T) {
+	nodes := []Node{{ID: "node-a"}}
+	registry := NewAtomicNodeRegistry(nodes, time.Minute)
+	req := &schedulerv1.HeartbeatRequest{
+		NodeId:   "node-a",
+		Snapshot: &schedulerv1.NodeSnapshot{Status: statusReady, StatusChangedAtUnixMs: 1234},
+	}
+	registry.Heartbeat(req, time.Now())
+	before := time.Now().UnixMilli()
+	registry.Set(nil, nodes)
+	drainedAt := registry.ListObserved("", time.Now())[0].GetSnapshot().GetStatusChangedAtUnixMs()
+	if drainedAt < before || drainedAt > time.Now().UnixMilli() {
+		t.Fatalf("unexpected discovery drain timestamp %d", drainedAt)
+	}
+	registry.Set(nil, nodes)
+	for _, state := range []schedulerv1.NodeStatus{statusDraining, statusReady} {
+		req.Snapshot.Status = state
+		registry.Heartbeat(req, time.Now())
+		snap := registry.ListObserved("", time.Now())[0].GetSnapshot()
+		if snap.GetStatus() != statusDraining || snap.GetStatusChangedAtUnixMs() != drainedAt {
+			t.Fatalf("discovery drain was overwritten by %v: %v", state, snap)
+		}
+	}
+	before = time.Now().UnixMilli()
+	registry.Set(nodes, nil)
+	snap := registry.ListObserved("", time.Now())[0].GetSnapshot()
+	if snap.GetStatus() != statusReady || snap.GetStatusChangedAtUnixMs() < before || snap.GetStatusChangedAtUnixMs() > time.Now().UnixMilli() {
+		t.Fatalf("unexpected status after discovery recovery: %v", snap)
 	}
 }
 

@@ -412,6 +412,55 @@ func TestHeartbeatRebuildsSandboxBindings(t *testing.T) {
 	}
 }
 
+func TestHeartbeatDrainAndDiscoveryDrainAreIndependent(t *testing.T) {
+	ctx := context.Background()
+	nodes := []Node{{ID: "node-a", Endpoint: "http://node-a"}}
+	registry := NewAtomicNodeRegistry(nodes, defaultObservedReportTTL)
+	service := NewService(zap.NewNop(), registry, NewStrategy("round_robin"), NewInMemoryBindingStore(defaultObservedReportTTL))
+	report := func(state schedulerv1.NodeStatus) {
+		t.Helper()
+		_, err := service.Heartbeat(ctx, &schedulerv1.HeartbeatRequest{
+			NodeId: "node-a", ServiceInstanceId: "svc-a", SandboxIds: []string{"existing"},
+			Snapshot: &schedulerv1.NodeSnapshot{Status: state},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	check := func(want schedulerv1.NodeStatus) {
+		t.Helper()
+		node, err := service.GetNode(ctx, &schedulerv1.GetNodeRequest{NodeId: "node-a"})
+		if err != nil || node.GetNode().GetSnapshot().GetStatus() != want {
+			t.Fatalf("GetNode = %v, %v, want %v", node, err, want)
+		}
+		existing, err := service.LookupNode(ctx, &schedulerv1.LookupNodeRequest{SandboxId: "existing"})
+		if err != nil || existing.GetNode().GetNodeId() != "node-a" {
+			t.Fatalf("existing sandbox lost its binding: %v, %v", existing, err)
+		}
+		for _, agnostic := range []bool{false, true} {
+			resp, err := service.Schedule(ctx, &schedulerv1.ScheduleRequest{SandboxAgnostic: agnostic})
+			if want == schedulerv1.NodeStatus_NODE_STATUS_LINGERING {
+				if status.Code(err) != codes.Unavailable {
+					t.Fatalf("scheduled while draining (agnostic=%t): %v, %v", agnostic, resp, err)
+				}
+			} else if err != nil || resp.GetNode().GetNodeId() != "node-a" {
+				t.Fatalf("schedule after drain (agnostic=%t): %v, %v", agnostic, resp, err)
+			}
+		}
+	}
+
+	report(schedulerv1.NodeStatus_NODE_STATUS_LINGERING)
+	registry.Set(nodes, nil)
+	check(schedulerv1.NodeStatus_NODE_STATUS_LINGERING)
+	report(schedulerv1.NodeStatus_NODE_STATUS_READY)
+	check(schedulerv1.NodeStatus_NODE_STATUS_READY)
+	registry.Set(nil, nodes)
+	report(schedulerv1.NodeStatus_NODE_STATUS_READY)
+	check(schedulerv1.NodeStatus_NODE_STATUS_LINGERING)
+	registry.Set(nodes, nil)
+	check(schedulerv1.NodeStatus_NODE_STATUS_READY)
+}
+
 func TestHeartbeatRemovesBindingsMissingFromRoster(t *testing.T) {
 	service := NewService(
 		zap.NewNop(),

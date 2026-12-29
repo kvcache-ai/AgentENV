@@ -4,6 +4,7 @@ import (
 	"errors"
 	"iter"
 	"maps"
+	"math/rand"
 	"sort"
 	"strings"
 	"sync"
@@ -14,9 +15,14 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
+// A nodeFilter runs under the registry read lock and must not call back into
+// the registry. observed indicates whether the node has reported a snapshot.
+type nodeFilter func(nodeID string, observed bool) bool
+
 type NodeRegistry interface {
 	Snapshot(allowLingering bool) []Node
 	SchedulingCandidates(requiredLabels map[string]string) []Node
+	RandomHealthyNode(now time.Time, allowDraining bool, eligible nodeFilter) (Node, bool)
 	Contains(node Node) bool
 	Resolve(nodeID string) (Node, bool)
 	// Ingest applies a heartbeat or pulled report only when it was captured
@@ -34,6 +40,9 @@ type NodeRegistry interface {
 	ListP2pPeers(clusterID string, backend string, excludeNodeID string, now time.Time) []*schedulerv1.P2PPeer
 	FilterP2pPeers(clusterID string, backend string, nodeIDs iter.Seq[string], limit int, excludeNodeID string, now time.Time) []*schedulerv1.P2PPeer
 	GetObserved(nodeID string, clusterID string, now time.Time) (*schedulerv1.ObservedNode, bool)
+	beginStatusChange(nodeID, clusterID string, target schedulerv1.NodeStatus, now time.Time) (*nodeStatusChange, error)
+	finishStatusChange(change *nodeStatusChange, refused bool, applyErr error, now time.Time) error
+	statusSync(nodeID string) nodeStatusSync
 	// SchedulingSnapshot returns a copy of the resource counters from the latest
 	// heartbeat-reported NodeSnapshot for a node.
 	// Returns nil if the node has never sent a heartbeat.
@@ -51,6 +60,13 @@ type observedNodeRecord struct {
 	node        *schedulerv1.ObservedNode
 	p2pEndpoint *schedulerv1.P2PEndpoint
 	reportTTL   time.Duration
+	change      *nodeStatusChange
+	syncToken   string
+	// A write with an unknown outcome blocks placement until confirmed.
+	provisionalDrain bool
+	// Start of the effective status, including discovery overrides. Expiry
+	// is derived from the heartbeat deadline without mutating on reads.
+	statusChangedAtMs int64
 	// lastReportAt is the full-precision time this record was ingested.
 	// LastSeenUnixMs on the proto stays millisecond-truncated for wire
 	// compatibility, so pull-vs-heartbeat freshness is arbitrated here
@@ -107,11 +123,59 @@ func (r *AtomicNodeRegistry) SchedulingCandidates(requiredLabels map[string]stri
 	return r.snapshot(false, requiredLabels)
 }
 
+// RandomHealthyNode samples uniformly from eligible active nodes. If none are
+// available, allowDraining permits a fallback to eligible draining nodes with
+// fresh reports. A nil filter accepts all nodes.
+func (r *AtomicNodeRegistry) RandomHealthyNode(now time.Time, allowDraining bool, eligible nodeFilter) (Node, bool) {
+	nowMs := now.UnixMilli()
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+
+	var selected Node
+	count := 0
+	for _, node := range r.sortedNodes {
+		record := r.observed[node.ID]
+		snapshot := record.node.GetSnapshot()
+		if eligible != nil && !eligible(node.ID, snapshot != nil) {
+			continue
+		}
+		// Preserve discovery-only admission for nodes that have never reported.
+		// An expired report must not displace a healthy draining fallback.
+		if snapshot != nil {
+			if state, _ := r.effectiveObservedStatusLocked(record, nowMs); state == schedulerv1.NodeStatus_NODE_STATUS_UNHEALTHY {
+				continue
+			}
+		}
+		if r.isDrainingLocked(node.ID, snapshot) {
+			if !allowDraining || snapshot == nil {
+				continue
+			}
+		} else if allowDraining {
+			// The first active node replaces any draining sample.
+			allowDraining = false
+			count = 0
+		}
+
+		// Reservoir sampling keeps one candidate without building a slice.
+		count++
+		if count == 1 || rand.Intn(count) == 0 {
+			selected = node
+		}
+	}
+	return selected, count > 0
+}
+
+func (r *AtomicNodeRegistry) isDrainingLocked(nodeID string, snapshot *schedulerv1.NodeSnapshot) bool {
+	return r.lingeringIDs[nodeID] || snapshot.GetStatus() == schedulerv1.NodeStatus_NODE_STATUS_LINGERING
+}
+
 func (r *AtomicNodeRegistry) snapshot(allowLingering bool, requiredLabels map[string]string) []Node {
 	r.mu.RLock()
 	result := make([]Node, 0, len(r.sortedNodes))
 	for _, node := range r.sortedNodes {
-		if r.lingeringIDs[node.ID] && !allowLingering {
+		// Discovery and local admission are independent. A ready heartbeat
+		// must not undo a Kubernetes drain, or vice versa.
+		if !allowLingering && r.isDrainingLocked(node.ID, r.observed[node.ID].node.GetSnapshot()) {
 			continue
 		}
 		if len(requiredLabels) != 0 && !matchesLabels(r.labelsByID[node.ID], requiredLabels) {
@@ -188,10 +252,16 @@ func (r *AtomicNodeRegistry) SetWithLabels(active, lingering []Node, nodeLabels 
 	r.nodesByID = byID
 	r.labelsByID = labelsByID
 	r.sortedNodes = sorted
+	previousLingering := r.lingeringIDs
 	r.lingeringIDs = lIDs
+	nowMs := time.Now().UnixMilli()
 	affectedClusters := make(map[string]struct{})
 	for nodeID, record := range r.observed {
 		if _, ok := byID[nodeID]; ok {
+			if previousLingering[nodeID] != lIDs[nodeID] && record.node.GetSnapshot().GetStatus() != schedulerv1.NodeStatus_NODE_STATUS_LINGERING {
+				record.statusChangedAtMs = nowMs
+				r.observed[nodeID] = record
+			}
 			continue
 		}
 		if clusterID := record.node.GetClusterId(); clusterID != "" {
@@ -264,11 +334,40 @@ func (r *AtomicNodeRegistry) heartbeatLocked(req *schedulerv1.HeartbeatRequest, 
 		reportTTL:    r.observedTTL,
 		lastReportAt: now,
 	}
-	if record.node.Snapshot.GetReportedAtUnixMs() == 0 {
-		record.node.Snapshot.ReportedAtUnixMs = nowMs
+	snapshot := record.node.Snapshot
+	if snapshot.GetReportedAtUnixMs() == 0 {
+		snapshot.ReportedAtUnixMs = nowMs
 	}
-	if record.node.Snapshot.GetStatus() == schedulerv1.NodeStatus_NODE_STATUS_UNSPECIFIED {
-		record.node.Snapshot.Status = schedulerv1.NodeStatus_NODE_STATUS_CONNECTING
+	if snapshot.GetStatus() == schedulerv1.NodeStatus_NODE_STATUS_UNSPECIFIED {
+		snapshot.Status = schedulerv1.NodeStatus_NODE_STATUS_CONNECTING
+	}
+	record.statusChangedAtMs = snapshot.GetStatusChangedAtUnixMs()
+	if record.statusChangedAtMs <= 0 {
+		// Older runtimes do not report a transition time.
+		record.statusChangedAtMs = nowMs
+	}
+	if existed && prev.node.GetServiceInstanceId() == req.GetServiceInstanceId() {
+		record.change, record.syncToken = prev.change, prev.syncToken
+		// Keep accepting metrics and rosters. Only a sample taken after
+		// the node received the latest write's token can replace its status.
+		if record.change != nil || (record.syncToken != "" && record.syncToken != req.GetStatusSyncToken()) {
+			record.provisionalDrain = prev.provisionalDrain
+			snapshot.Status = prev.node.GetSnapshot().GetStatus()
+			snapshot.StatusChangedAtUnixMs = prev.node.GetSnapshot().GetStatusChangedAtUnixMs()
+		}
+		oldStatus, since := r.effectiveObservedStatusLocked(prev, nowMs)
+		newStatus, _ := r.effectiveObservedStatusLocked(record, nowMs)
+		switch {
+		case oldStatus == newStatus:
+			record.statusChangedAtMs = since
+		case oldStatus == schedulerv1.NodeStatus_NODE_STATUS_UNHEALTHY || prev.provisionalDrain:
+			// Recovery and release of a provisional drain take effect when
+			// confirmed here, even if the runtime has been ready for days.
+			record.statusChangedAtMs = nowMs
+		}
+	} else if r.lingeringIDs[node.ID] && snapshot.GetStatus() != schedulerv1.NodeStatus_NODE_STATUS_LINGERING {
+		// Discovery already forces draining on this instance's first report.
+		record.statusChangedAtMs = nowMs
 	}
 
 	clusterID := req.GetClusterId()
@@ -448,7 +547,7 @@ func (r *AtomicNodeRegistry) eligibleP2pPeerLocked(record observedNodeRecord, tr
 	if nodeID == trimmedExcludeNodeID {
 		return nil
 	}
-	if r.effectiveObservedStatusLocked(record, nowMs) != schedulerv1.NodeStatus_NODE_STATUS_READY {
+	if state, _ := r.effectiveObservedStatusLocked(record, nowMs); state != schedulerv1.NodeStatus_NODE_STATUS_READY {
 		return nil
 	}
 	endpoint := record.p2pEndpoint
@@ -526,33 +625,32 @@ func (r *AtomicNodeRegistry) UnregisterObserved(nodeID string, serviceInstanceID
 	return nil
 }
 
-// effectiveObservedStatusLocked derives the status from the stored record and
+// effectiveObservedStatusLocked derives the status and its start time from the record and
 // current discovery state without cloning the ObservedNode. See NodeStatus in
 // scheduler.proto for the derivation table. r.mu must be held by the caller.
-func (r *AtomicNodeRegistry) effectiveObservedStatusLocked(record observedNodeRecord, nowMs int64) schedulerv1.NodeStatus {
+func (r *AtomicNodeRegistry) effectiveObservedStatusLocked(record observedNodeRecord, nowMs int64) (schedulerv1.NodeStatus, int64) {
 	nodeID := record.node.GetNodeId()
 	_, inDiscovery := r.nodesByID[nodeID]
-	isLingering := r.lingeringIDs[nodeID]
+	status := record.node.GetSnapshot().GetStatus()
+	switch {
+	case !inDiscovery:
+		status = schedulerv1.NodeStatus_NODE_STATUS_CONNECTING
+	case r.lingeringIDs[nodeID]:
+		status = schedulerv1.NodeStatus_NODE_STATUS_LINGERING
+	case status == schedulerv1.NodeStatus_NODE_STATUS_UNSPECIFIED:
+		status = schedulerv1.NodeStatus_NODE_STATUS_CONNECTING
+	}
 
 	ttl := record.reportTTL
 	if ttl <= 0 {
 		ttl = defaultObservedReportTTL
 	}
 
-	if lastSeen := record.node.GetLastSeenUnixMs(); lastSeen > 0 && nowMs-lastSeen > ttl.Milliseconds() {
-		return schedulerv1.NodeStatus_NODE_STATUS_UNHEALTHY
+	lastSeen := record.node.GetLastSeenUnixMs()
+	if lastSeen > 0 && nowMs-lastSeen > ttl.Milliseconds() && status != schedulerv1.NodeStatus_NODE_STATUS_UNHEALTHY {
+		return schedulerv1.NodeStatus_NODE_STATUS_UNHEALTHY, lastSeen + ttl.Milliseconds()
 	}
-	if !inDiscovery {
-		return schedulerv1.NodeStatus_NODE_STATUS_CONNECTING
-	}
-	if isLingering {
-		return schedulerv1.NodeStatus_NODE_STATUS_LINGERING
-	}
-	status := record.node.GetSnapshot().GetStatus()
-	if status == schedulerv1.NodeStatus_NODE_STATUS_UNSPECIFIED {
-		return schedulerv1.NodeStatus_NODE_STATUS_CONNECTING
-	}
-	return status
+	return status, record.statusChangedAtMs
 }
 
 // deriveObservedNodeViewLocked builds the external ObservedNode view for a
@@ -571,7 +669,7 @@ func (r *AtomicNodeRegistry) deriveObservedNodeViewLocked(record observedNodeRec
 	if inDiscovery && strings.TrimSpace(knownNode.Endpoint) != "" {
 		out.Endpoint = knownNode.Endpoint
 	}
-	out.Snapshot.Status = r.effectiveObservedStatusLocked(record, nowMs)
+	out.Snapshot.Status, out.Snapshot.StatusChangedAtUnixMs = r.effectiveObservedStatusLocked(record, nowMs)
 
 	return out
 }

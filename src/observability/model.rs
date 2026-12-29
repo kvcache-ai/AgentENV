@@ -35,6 +35,9 @@ pub struct NodeMetricsSnapshot {
 /// orchestrator runtime accounting, and host resource snapshots.
 #[derive(Clone, Debug)]
 pub struct NodeSnapshot {
+    /// Local admission state. Discovery may independently prevent placement.
+    pub draining: bool,
+    pub status_changed_at: chrono::DateTime<chrono::Utc>,
     pub version: String,
     pub commit: String,
     pub node_id: String,

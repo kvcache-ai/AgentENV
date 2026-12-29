@@ -191,6 +191,7 @@ func invokeGate(t *testing.T, isLeader bool, method string) (bool, error) {
 func TestGateStandbyRejectsEverything(t *testing.T) {
 	for _, method := range []string{
 		"/scheduler.v1.Scheduler/Schedule",
+		"/scheduler.v1.Scheduler/GetAuthNode",
 		"/scheduler.v1.Scheduler/LookupNode",
 		"/scheduler.v1.Scheduler/GetNode",
 		"/scheduler.v1.Scheduler/RecordAssignment",
@@ -226,6 +227,7 @@ func TestGateHealthChecksBypass(t *testing.T) {
 func TestGateLeaderServesEverything(t *testing.T) {
 	for _, method := range []string{
 		"/scheduler.v1.Scheduler/Schedule",
+		"/scheduler.v1.Scheduler/GetAuthNode",
 		"/scheduler.v1.Scheduler/LookupNode",
 		"/scheduler.v1.Scheduler/Heartbeat",
 	} {

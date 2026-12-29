@@ -2,13 +2,19 @@ package gateway
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"net"
 	"net/http"
 	"strings"
 	"time"
 
 	schedulerv1 "agentenv/services/api/proto"
 
+	"github.com/google/uuid"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/metadata"
 )
 
 // A cluster-wide node list can exceed the default 4 MiB gRPC receive limit.
@@ -64,6 +70,7 @@ type nodeListItem struct {
 	ClusterID            string              `json:"clusterID"`
 	MachineInfo          nodeListMachineInfo `json:"machineInfo"`
 	Status               string              `json:"status"`
+	StatusChangedAt      time.Time           `json:"statusChangedAt,omitzero"`
 	SandboxCount         uint32              `json:"sandboxCount"`
 	Metrics              nodeListMetrics     `json:"metrics"`
 	CreateSuccesses      uint64              `json:"createSuccesses"`
@@ -86,10 +93,14 @@ func nodeIDFromPath(path string) (string, bool) {
 }
 
 func isNodeDetailRequest(r *http.Request) (string, bool) {
-	if r.Method != http.MethodGet {
+	if r.Method != http.MethodGet && r.Method != http.MethodPost {
 		return "", false
 	}
-	return nodeIDFromPath(r.URL.Path)
+	id, ok := nodeIDFromPath(r.URL.Path)
+	if !ok || (r.Method == http.MethodPost && r.URL.Path != "/nodes/"+id) {
+		return "", false
+	}
+	return id, true
 }
 
 func (s *Server) handleNodeList(w http.ResponseWriter, r *http.Request, routingCtx context.Context) {
@@ -106,6 +117,11 @@ func (s *Server) handleNodeList(w http.ResponseWriter, r *http.Request, routingC
 	out := make([]nodeListItem, 0, len(resp.GetNodes()))
 	for _, observed := range resp.GetNodes() {
 		snapshot := observed.GetSnapshot()
+		// Older schedulers omit this field during a rolling upgrade.
+		var statusChangedAt time.Time
+		if ms := snapshot.GetStatusChangedAtUnixMs(); ms > 0 {
+			statusChangedAt = time.UnixMilli(ms).UTC()
+		}
 		disks := make([]nodeListDiskMetrics, 0, len(snapshot.GetDisks()))
 		for _, disk := range snapshot.GetDisks() {
 			disks = append(disks, nodeListDiskMetrics{
@@ -129,8 +145,9 @@ func (s *Server) handleNodeList(w http.ResponseWriter, r *http.Request, routingC
 				CPUModelName:    observed.GetMachineInfo().GetCpuModelName(),
 				CPUArchitecture: observed.GetMachineInfo().GetCpuArchitecture(),
 			},
-			Status:       nodeStatusToString(snapshot.GetStatus()),
-			SandboxCount: snapshot.GetSandboxCount(),
+			Status:          nodeStatusToString(snapshot.GetStatus()),
+			StatusChangedAt: statusChangedAt,
+			SandboxCount:    snapshot.GetSandboxCount(),
 			Metrics: nodeListMetrics{
 				AllocatedCPU:               snapshot.GetAllocatedCpu(),
 				AllocatedMemoryBytes:       snapshot.GetAllocatedMemoryBytes(),
@@ -159,6 +176,10 @@ func (s *Server) handleNodeDetail(
 	nodeID string,
 	longLived bool,
 ) {
+	if r.Method == http.MethodPost {
+		s.handleNodeStatusChange(w, r, routingCtx, nodeID)
+		return
+	}
 	rpcStart := time.Now()
 	resolveResp, err := s.scheduler.GetNode(routingCtx, &schedulerv1.GetNodeRequest{
 		NodeId:    nodeID,
@@ -198,4 +219,69 @@ func (s *Server) handleNodeDetail(
 		&schedulerv1.Node{NodeId: resolved.GetNodeId(), Endpoint: resolved.GetEndpoint()},
 		proxyRequestOptions{flushImmediately: longLived},
 	)
+}
+
+func (s *Server) handleNodeStatusChange(w http.ResponseWriter, r *http.Request, ctx context.Context, nodeID string) {
+	var body struct {
+		Status    string     `json:"status"`
+		ClusterID *uuid.UUID `json:"clusterID"`
+	}
+	// Canceling the routing context alone cannot interrupt a stalled body read.
+	if deadline, ok := ctx.Deadline(); ok {
+		// Leave the deadline in place while net/http drains an incomplete
+		// body after the handler returns. It resets deadlines between requests.
+		err := http.NewResponseController(w).SetReadDeadline(deadline)
+		if err != nil && !errors.Is(err, http.ErrNotSupported) {
+			s.writeJSONError(w, http.StatusInternalServerError, "failed to set request deadline")
+			return
+		}
+	}
+	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 64<<10))
+	var timeout net.Error
+	if errors.As(err, &timeout) && timeout.Timeout() {
+		s.writeJSONError(w, http.StatusRequestTimeout, "node status request body timed out")
+		return
+	}
+	if err != nil || json.Unmarshal(raw, &body) != nil {
+		s.writeJSONError(w, http.StatusBadRequest, "invalid node status request")
+		return
+	}
+	req := &schedulerv1.SetNodeStatusRequest{NodeId: nodeID}
+	if body.ClusterID != nil {
+		req.ClusterId = body.ClusterID.String()
+	}
+	switch body.Status {
+	case "ready":
+		req.Status = schedulerv1.NodeStatus_NODE_STATUS_READY
+	case "draining":
+		req.Status = schedulerv1.NodeStatus_NODE_STATUS_LINGERING
+	default:
+		s.writeJSONError(w, http.StatusBadRequest, "status must be ready or draining")
+		return
+	}
+	teamIDs := r.Header.Values(headerTeamID)
+	if len(teamIDs) > 1 {
+		s.writeJSONError(w, http.StatusUnauthorized, http.StatusText(http.StatusUnauthorized))
+		return
+	}
+	// Forward only the credential selected by controlPlaneStatus. An admin
+	// token takes precedence when the request also carries an API key.
+	credential := headerAPIKey
+	if r.Header.Get(headerAdminToken) != "" {
+		credential = headerAdminToken
+	}
+	kv := []string{credential, r.Header.Get(credential)}
+	if len(teamIDs) == 1 {
+		kv = append(kv, headerTeamID, teamIDs[0])
+	}
+	ctx = metadata.AppendToOutgoingContext(ctx, kv...)
+	start := time.Now()
+	_, err = s.scheduler.SetNodeStatus(ctx, req)
+	recordGatewaySchedulerRPC("SetNodeStatus", start, err)
+	if err != nil {
+		response := schedulerResponseError(err)
+		s.writeJSONError(w, response.statusCode, response.message)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
 }
