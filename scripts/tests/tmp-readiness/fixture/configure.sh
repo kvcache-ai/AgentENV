@@ -64,8 +64,7 @@ case " $* " in
             kind=$(cat /etc/tmp-readiness-case)
             # Inspect the exact sample returned to readiness, excluding
             # the masked mount, which is also inactive with an empty Job.
-            state=$(systemctl.real "$@" -p Result)
-            # Result may precede Id. Select the whole service record first.
+            state=$(systemctl.real "$@")
             sample=$(printf '%s\n' "$state" | awk -v RS='' '
                 /(^|\n)Id=systemd-tmpfiles-setup[.]service(\n|$)/ {print}')
             if printf '%s\n' "$sample" | grep -qx 'Job='; then
@@ -76,8 +75,9 @@ case " $* " in
                     fi
                 elif test ! -e /run/tmp-test-idle-polled &&
                      printf '%s\n' "$sample" | grep -qx 'ActiveState=inactive' &&
-                     printf '%s\n' "$sample" | grep -qx 'Result=success'; then
-                    printf '%s\n' "$sample" >/run/tmp-test-idle-polled
+                     test "$(systemctl.real show -p Result -- systemd-tmpfiles-setup.service)" = Result=success; then
+                    # Keep diagnostic properties out of the caller's response.
+                    printf '%s\n' "$sample" Result=success >/run/tmp-test-idle-polled
                 fi
             fi
             printf '%s\n' "$state"
@@ -98,7 +98,7 @@ SCRIPT
     chmod 755 /usr/bin/systemctl
     if test "$1" != gated; then exit 0; fi
     ;;
-tmpfiles-cycle|tmpfiles-cycle-long|tmpfiles-cycle-device|tmpfiles-cycle-optional|mount-cycle-ancestor)
+tmpfiles-cycle|tmpfiles-cycle-child|tmpfiles-cycle-long|tmpfiles-cycle-device|tmpfiles-cycle-optional|mount-cycle-ancestor)
     # Only the wanted branch can be dropped unless the peer is also optional.
     branch=systemd-tmpfiles-setup.service
     if test "$1" = mount-cycle-ancestor; then
@@ -129,6 +129,7 @@ UNIT
     relation=Requires
     if test "$1" = tmpfiles-cycle-optional; then relation=Wants; fi
     previous=$branch
+    if test "$1" = tmpfiles-cycle-child; then previous=tmp-test-child.service; fi
     for peer in $peers; do
         printf '%s=%s\nAfter=%s\n' "$relation" "$peer" "$peer" >>tmp-test-boot.target
         cat >"$peer" <<UNIT
@@ -146,7 +147,21 @@ UNIT
         printf '[Unit]\nDefaultDependencies=no\nWants=tmp.mount\nAfter=%s\n' "$previous" >"$branch"
         exit 0
     fi
-    printf '[Unit]\nAfter=%s\n' "$previous" >"$drop"
+    if test "$1" = tmpfiles-cycle-child; then
+        # The setup job depends on a cycle member without being in the cycle.
+        cat >tmp-test-child.service <<UNIT
+[Unit]
+DefaultDependencies=no
+After=$previous
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/bin/true
+UNIT
+        printf '[Unit]\nRequires=tmp-test-child.service\n' >"$drop"
+    else
+        printf '[Unit]\nAfter=%s\n' "$previous" >"$drop"
+    fi
     if test "$1" = tmpfiles-cycle-device; then
         # Removing the optional job also drops its sole device request.
         printf 'Requires=dev-tmpmissing.device\nAfter=dev-tmpmissing.device\n' >>"$drop"
@@ -358,13 +373,15 @@ case " $* " in
         case "$job" in
             Job=[1-9]*) touch /run/tmp-test-queued ;;
             Job=)
-                test -e /run/tmp-test-queued || { echo 'missing queued job observation' >&2; exit 1; }
-                # The delay job must expire while the blocker still runs.
-                # Guest uptime excludes image preparation on the host.
-                awk '$1 >= 8 {ok=1} END {exit !ok}' /proc/uptime
-                test "$(systemctl.real show -p Job tmp-test-delay.service)" = Job=
-                test "$(systemctl.real show --value -p ActiveState tmp-test-blocker.service)" = activating
-                touch /run/tmp-test-cancelled ;;
+                if test ! -e /run/tmp-test-cancelled; then
+                    test -e /run/tmp-test-queued || { echo 'missing queued job observation' >&2; exit 1; }
+                    # The delay job must expire while the blocker still runs.
+                    # Guest uptime excludes image preparation on the host.
+                    awk '$1 >= 8 {ok=1} END {exit !ok}' /proc/uptime
+                    test "$(systemctl.real show -p Job tmp-test-delay.service)" = Job=
+                    test "$(systemctl.real show --value -p ActiveState tmp-test-blocker.service)" = activating
+                    touch /run/tmp-test-cancelled
+                fi ;;
             *) echo 'missing setup job state' >&2; exit 1 ;;
         esac
         printf '%s\n' "$state"

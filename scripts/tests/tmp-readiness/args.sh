@@ -28,9 +28,24 @@ systemctl() {
         ConditionResult)
             if [[ -z ${scenario:-} ]]; then return 42; fi
             echo ConditionTimestampMonotonic=0 ;;
-        WantedBy,*) printf 'WantedBy=default.target\nActiveState=inactive\n' ;;
         Requires)
-            if [[ $scenario == peer-* ]]; then echo Conflicts=peer.service; fi ;;
+            case "${!#}" in
+                tmp.mount)
+                    printf 'Id=tmp.mount\nActiveState=inactive\nWantedBy=default.target\n'
+                    if [[ $scenario == peer-* ]]; then echo Conflicts=peer.service; fi
+                    if [[ $scenario == child-* ]]; then echo 'Requires=other.service parent.service'; fi ;;
+                parent.service)
+                    printf 'Id=other.service\nActiveState=active\n\nId=parent.service\nActiveState=inactive\nBindsTo=child.service\n' ;;
+                child.service)
+                    printf 'Id=child.service\nRequires=parent.service\nBefore=helper.service\nAfter=helper.service\n'
+                    case "$scenario" in
+                        child-active) echo ActiveState=active ;;
+                        child-pending) printf 'ActiveState=inactive\nJob=42\n' ;;
+                        child-finished) printf 'ActiveState=inactive\nInactiveExitTimestampMonotonic=123\n' ;;
+                        *) echo ActiveState=inactive ;;
+                    esac ;;
+                *) exit 2 ;;
+            esac ;;
         ActiveState)
             if [[ ${!#} == peer.service ]]; then
                 if [[ ! -e queried ]]; then
@@ -55,6 +70,11 @@ systemctl() {
         -p)
             case "$4" in
                 JobType) return 1 ;;
+                Requires,BindsTo)
+                    if [[ $6 == default.target ]]; then
+                        echo helper.service
+                        if [[ $scenario == child-mandatory ]]; then echo child.service; fi
+                    fi ;;
                 RequiredBy,*) if [[ $scenario == wide ]]; then echo default.target; fi ;;
                 Id) echo "$6" >selected; echo "$6" ;;
                 WantedBy,*)
@@ -137,6 +157,15 @@ result=0
 scenario=peer-inactive run_probe 2>error || result=$?
 test "$result" = 1
 grep -Fxq 'tmp.mount failed to become active' error
+
+# A cycle can discard a required descendant and transitively its requester.
+scenario=child-cycle run_probe
+for state in active pending finished mandatory; do
+    result=0
+    scenario=child-"$state" run_probe 2>error || result=$?
+    test "$result" = 1
+    grep -Fxq 'tmp.mount failed to become active' error
+done
 
 # Once failure is known, a wide tree must not spawn a process per child.
 children=$(printf 'child%s.service ' {1..80})

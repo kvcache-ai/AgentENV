@@ -151,26 +151,8 @@ dropped_at_boot() {
         shift
         case " $requesters_seen " in *" $node "*) continue ;; esac
         requesters_seen="$requesters_seen $node"
-        # Read the requester's ordering and activity in the same round trip
-        # as its parents. The original unit was checked by the caller.
-        info=$(show_dependencies -p WantedBy,RequiredBy,BoundBy,UpheldBy \
-            -p Before,After,ActiveState,Job,InactiveExitTimestampMonotonic -- "$node") || exit 1
         upstream=
-        orders_before=
-        orders_after=
-        dispatched=false
-        while IFS= read -r field; do
-            case "$field" in
-                WantedBy=*|RequiredBy=*|BoundBy=*|UpheldBy=*) upstream="$upstream ${field#*=}" ;;
-                Before=*) orders_before=${field#Before=} ;;
-                After=*) orders_after=${field#After=} ;;
-                ActiveState=inactive) ;;
-                ActiveState=*|Job=[1-9]*|InactiveExitTimestampMonotonic=[1-9]*) dispatched=true ;;
-            esac
-        done <<EOF_REQUESTER
-$info
-EOF_REQUESTER
-        if ! "$dispatched" && { branch_conflicts "$node" || dropped_by_ordering_cycle; }; then
+        if branch_conflicts "$node"; then
             cut=true
             continue
         fi
@@ -182,26 +164,45 @@ EOF_REQUESTER
     "$cut"
 }
 
-# A conflicting Requires= or BindsTo= job also invalidates its requester.
-# Unlike runtime failure propagation, transaction conflicts need no After=.
+# Losing a Requires= or BindsTo= job to a conflict or ordering cycle also
+# invalidates its requester. Batch each level, keeping evidence per unit.
 branch_conflicts() {
     required_seen=" $* "
     while [ "$#" -gt 0 ]; do
-        links=$(show_dependencies -p Requires -p BindsTo -p Conflicts -p ConflictedBy -- "$@") || exit 1
+        links=$(show_dependencies -p Requires -p BindsTo -p Conflicts -p ConflictedBy \
+            -p WantedBy,RequiredBy,BoundBy,UpheldBy -p Id,Before,After,ActiveState,Job,InactiveExitTimestampMonotonic \
+            -- "$@") || exit 1
         set --
+        # systemctl separates units with a blank line. Add one for the last.
+        branch_unit='' parents='' required_units='' conflicts='' orders_before='' orders_after=''
+        dispatched=false
         while IFS= read -r link; do
             case "$link" in
-                Requires=*|BindsTo=*)
-                    for child in ${link#*=}; do
-                        case "$required_seen" in *" $child "*) continue ;; esac
-                        required_seen="$required_seen$child "
-                        set -- "$@" "$child"
-                    done ;;
-                Conflicts=*|ConflictedBy=*)
-                    if winning_conflict "${link#*=}"; then return 0; fi ;;
+                Id=*) branch_unit=${link#Id=} ;;
+                WantedBy=*|RequiredBy=*|BoundBy=*|UpheldBy=*) parents="$parents ${link#*=}" ;;
+                Requires=*|BindsTo=*) required_units="$required_units ${link#*=}" ;;
+                Conflicts=*|ConflictedBy=*) conflicts="$conflicts ${link#*=}" ;;
+                Before=*) orders_before=${link#Before=} ;;
+                After=*) orders_after=${link#After=} ;;
+                ActiveState=inactive) ;;
+                ActiveState=*|Job=[1-9]*|InactiveExitTimestampMonotonic=[1-9]*) dispatched=true ;;
+                '')
+                    if [ "$branch_unit" = "$node" ]; then upstream=$parents; fi
+                    case " $boot_jobs " in *" $branch_unit "*) dispatched=true ;; esac
+                    if ! "$dispatched"; then
+                        if winning_conflict "$conflicts" || dropped_by_ordering_cycle; then return 0; fi
+                        for child in $required_units; do
+                            case "$required_seen" in *" $child "*) continue ;; esac
+                            required_seen="$required_seen$child "
+                            set -- "$@" "$child"
+                        done
+                    fi
+                    branch_unit='' parents='' required_units='' conflicts='' orders_before='' orders_after=''
+                    dispatched=false ;;
             esac
         done <<EOF_LINKS
 $links
+
 EOF_LINKS
     done
     return 1
@@ -268,11 +269,11 @@ dropped_by_ordering_cycle() {
         done
     done
 
-    case "$mandatory" in *" $node "*) return 1 ;; esac
+    case "$mandatory" in *" $branch_unit "*) return 1 ;; esac
     # Walk backwards through prerequisites, not every service ordered
     # after tmpfiles. Query each predecessor at most once.
     predecessors=$orders_after
-    visited=" $node "
+    visited=" $branch_unit "
     while :; do
         set --
         for peer in $predecessors; do

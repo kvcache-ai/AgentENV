@@ -97,14 +97,20 @@ tmpfiles-cycle*|mount-cycle-ancestor)
         test "$(systemctl show -p ActiveState --value dev-tmpmissing.device)" = inactive
         test "$(systemctl show -p Job dev-tmpmissing.device)" = Job=
     fi
-    previous=$setup
+    cycle_start=$setup
+    if test "$kind" = tmpfiles-cycle-child; then
+        cycle_start=tmp-test-child.service
+        systemctl show -p Requires --value "$setup" | grep -Fwq "$cycle_start"
+        check_discarded "$cycle_start"
+    fi
+    previous=$cycle_start
     for peer in $peers; do
         if test "$peer" != "$discarded"; then systemctl is-active --quiet "$peer"; fi
         systemctl show -p "$relation" --value tmp-test-boot.target | grep -Fwq "$peer"
         systemctl show -p After --value "$peer" | grep -Fwq "$previous"
         previous=$peer
     done
-    systemctl show -p After --value "$setup" | grep -Fwq "$previous"
+    systemctl show -p After --value "$cycle_start" | grep -Fwq "$previous"
     check_discarded "$discarded"
     # Only a discarded setup job can justify a missing initial stamp.
     if test "$kind" = mount-cycle-ancestor; then
