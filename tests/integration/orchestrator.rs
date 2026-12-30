@@ -49,14 +49,25 @@ fn host_file_persister(root: PathBuf) -> FileBackedSandboxPersister {
     FileBackedSandboxPersister::new(root, ConfigManager::global_config().virtualization_mode)
 }
 
-// Only this opt-in test needs two installed Firecracker versions. It reuses
-// the real pause/restart/resume lifecycle rather than constructing VM state.
 #[cfg(target_arch = "x86_64")]
 #[tokio::test]
-#[ignore = "requires isolated KVM host, AENV_TEST_V9_CONFIG and current v1000 runtime"]
+#[ignore = "requires isolated KVM host, AENV_TEST_V9_CONFIG and current v1001 runtime"]
 async fn orchestrator_v9_snapshot_upgrade() -> Result<()> {
+    check_snapshot_upgrade("AENV_TEST_V9_CONFIG", "v9.0.0").await
+}
+
+#[cfg(target_arch = "x86_64")]
+#[tokio::test]
+#[ignore = "requires isolated KVM host, AENV_TEST_V1000_CONFIG and current v1001 runtime"]
+async fn orchestrator_v1000_snapshot_upgrade() -> Result<()> {
+    check_snapshot_upgrade("AENV_TEST_V1000_CONFIG", "v1000.0.0").await
+}
+
+// Reuse the pause/restart/resume lifecycle with two installed Firecracker versions.
+#[cfg(target_arch = "x86_64")]
+async fn check_snapshot_upgrade(config_var: &str, source_version: &str) -> Result<()> {
     let _guard = ORCHESTRATOR_TEST_LOCK.lock().await;
-    let old_config = std::fs::canonicalize(std::env::var("AENV_TEST_V9_CONFIG")?)?;
+    let old_config = std::fs::canonicalize(std::env::var(config_var)?)?;
     let current = ConfigManager::new()?;
     let current_config = std::fs::canonicalize(current.config_path().expect("config path"))?;
     let old = ConfigManager::new_from_path(&old_config)?;
@@ -99,7 +110,7 @@ async fn orchestrator_v9_snapshot_upgrade() -> Result<()> {
                 &db.get(&key)?
                     .ok_or_else(|| anyhow::anyhow!("missing paused record"))?,
             )?;
-            assert_snapshot_format(&current_binary, &record["state"], "v9.0.0").await?;
+            assert_snapshot_format(&current_binary, &record["state"], source_version).await?;
             let missing = root.path().join("removed-old-runtime/firecracker");
             assert!(!missing.exists());
             let binary = record
@@ -405,7 +416,7 @@ async fn orchestrator_lifecycle() -> Result<()> {
                 state["common"]["firecracker_binary"],
                 serde_json::to_value(&binary)?
             );
-            assert_snapshot_format(&binary, &state, "v1000.0.0").await?;
+            assert_snapshot_format(&binary, &state, "v1001.0.0").await?;
         }
         restarted.delete_sandbox(sandbox_id).await?;
         let deleted = restarted.get_sandbox(&sandbox_id).await?;

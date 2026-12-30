@@ -5,7 +5,7 @@ info:
     The API is accessible through HTTP calls on specific URLs
     carrying JSON modeled data.
     The transport medium is a Unix Domain Socket.
-  version: 1.15.1
+  version: 1.19.0-patch-v1
   termsOfService: ""
   contact:
     email: "firecracker-maintainers@amazon.com"
@@ -181,7 +181,7 @@ paths:
           schema:
             $ref: "#/definitions/BalloonStartCmd"
       responses:
-        200:
+        204:
           description: Free page hinting run started.
         400:
           description: The balloon free hinting was not enabled when the device was configured.
@@ -215,7 +215,7 @@ paths:
       summary: Stops a free page hinting run only if enabled pre-boot.
       operationId: stopBalloonHinting
       responses:
-        200:
+        204:
           description: Free page hinting run stopped.
         400:
           description: The balloon free hinting was not enabled when the device was configured.
@@ -278,6 +278,52 @@ paths:
             $ref: "#/definitions/Error"
 
 
+  /enclave:
+    get:
+      summary: Gets the Nitro Enclave VM configuration.
+      description:
+        Returns the VM's enclave-specific configuration options.
+      operationId: getEnclaveConfiguration
+      responses:
+        200:
+          description: Nitro Enclave configuration
+          schema:
+            $ref: "#/definitions/EnclaveConfig"
+        400:
+          description:
+            No enclave was configured, or this is not a Nitro Enclave VM
+          schema:
+            $ref: "#/definitions/Error"
+        default:
+          description: Internal server error
+          schema:
+            $ref: "#/definitions/Error"
+    put:
+      summary: Configures the Nitro Enclave options. Pre-boot only.
+      description:
+        Configures Firecracker to launch a Nitro Enclave backed guest.
+        Omitted properties use their documented defaults. This operation fails after
+        the guest has started or when the configuration is invalid.
+      operationId: putEnclaveConfiguration
+      parameters:
+        - name: body
+          in: body
+          description: Nitro Enclave configuration
+          required: true
+          schema:
+            $ref: "#/definitions/EnclaveConfig"
+      responses:
+        204:
+          description: Nitro Enclave configuration created/updated
+        400:
+          description: Nitro Enclave configuration cannot be updated due to bad input
+          schema:
+            $ref: "#/definitions/Error"
+        default:
+          description: Internal server error
+          schema:
+            $ref: "#/definitions/Error"
+
   /drives/{drive_id}:
     put:
       summary: Creates or updates a drive. Pre-boot only.
@@ -338,6 +384,107 @@ paths:
           description: Internal server error.
           schema:
             $ref: "#/definitions/Error"
+    delete:
+      summary: "Hot-unplugs a drive. Post-boot only."
+      description:
+        Removes the drive with the ID specified by the drive_id path parameter.
+        The device must have been placed behind a PCIe root port. When the
+        optional force flag is not set, the detach is graceful; the guest is
+        notified and Firecracker waits for a guest acknowledgement before
+        actually removing the device. When force is set, then the device is
+        removed immediately. In either case the DELETE request is non-blocking.
+      operationId: deleteGuestDriveByID
+      parameters:
+        - name: drive_id
+          in: path
+          description: The id of the guest drive
+          required: true
+          type: string
+        - name: body
+          in: body
+          description: Hot-unplug properties
+          required: false
+          schema:
+            $ref: "#/definitions/UnplugParams"
+      responses:
+        204:
+          description: Device removal started
+        400:
+          description: Device cannot be removed due to bad input
+          schema:
+            $ref: "#/definitions/Error"
+        default:
+          description: Internal server error.
+          schema:
+            $ref: "#/definitions/Error"
+
+  /device-passthrough/{id}:
+    put:
+      summary: Creates or updates a passthrough device.
+      description:
+        Before boot, creates new passthrough device with ID specified by id
+        parameter. If a device with the specified ID already exists, it updates
+        device state based on new input. After boot, hot-plugs a new
+        passthrough device behind a free PCIe root port. Updates of existing
+        devices are not supported after boot.
+      operationId: putGuestDevicePassthroughByID
+      parameters:
+        - name: id
+          in: path
+          description: The id of the passthrough device
+          required: true
+          type: string
+        - name: body
+          in: body
+          description: passthrough device properties
+          required: true
+          schema:
+            $ref: "#/definitions/DevicePassthrough"
+      responses:
+        204:
+          description: passthrough device is created/updated
+        400:
+          description: passthrough device cannot be created/updated due to bad input
+          schema:
+            $ref: "#/definitions/Error"
+        default:
+          description: Internal server error.
+          schema:
+            $ref: "#/definitions/Error"
+    delete:
+      summary: Hot-unplugs a passthrough device. Post-boot only.
+      description:
+        Removes the passthrough device with the ID specified by the id path
+        parameter. The device must have been placed behind a PCIe root port.
+        When the optional force flag is not set, the detach is graceful; the
+        guest is notified and Firecracker waits for a guest acknowledgement
+        before actually removing the device. When force is set, then the device
+        is removed immediately. In either case the DELETE request is
+        non-blocking.
+      operationId: deleteGuestDevicePassthroughByID
+      parameters:
+        - name: id
+          in: path
+          description: The id of the passthrough device
+          required: true
+          type: string
+        - name: body
+          in: body
+          description: Hot-unplug properties
+          required: false
+          schema:
+            $ref: "#/definitions/UnplugParams"
+      responses:
+        204:
+          description: Device removal started
+        400:
+          description: Device cannot be removed due to bad input
+          schema:
+            $ref: "#/definitions/Error"
+        default:
+          description: Internal server error.
+          schema:
+            $ref: "#/definitions/Error"
 
   /pmem/{id}:
     put:
@@ -364,6 +511,68 @@ paths:
           description: Pmem device is created/updated
         400:
           description: Pmem device cannot be created/updated due to bad input
+          schema:
+            $ref: "#/definitions/Error"
+        default:
+          description: Internal server error.
+          schema:
+            $ref: "#/definitions/Error"
+    patch:
+      summary: Updates the rate limiter of a pmem device. Post-boot only.
+      description:
+        Updates the rate limiter applied to the pmem device with the ID specified
+        by the id path parameter.
+      operationId: patchGuestPmemByID
+      parameters:
+        - name: id
+          in: path
+          description: The id of the guest pmem device
+          required: true
+          type: string
+        - name: body
+          in: body
+          description: Pmem rate limiter properties
+          required: true
+          schema:
+            $ref: "#/definitions/PartialPmem"
+      responses:
+        204:
+          description: Pmem device updated
+        400:
+          description: Pmem device cannot be updated due to bad input
+          schema:
+            $ref: "#/definitions/Error"
+        default:
+          description: Internal server error.
+          schema:
+            $ref: "#/definitions/Error"
+    delete:
+      summary: "Hot-unplugs a pmem device. Post-boot only."
+      description:
+        Removes the pmem device with the ID specified by the id path parameter.
+        The device must have been placed behind a PCIe root port. When the
+        optional force flag is not set, the detach is graceful; the guest is
+        notified and Firecracker waits for a guest acknowledgement before
+        actually removing the device. When force is set, then the device is
+        removed immediately. In either case the DELETE request is non-blocking.
+      operationId: deleteGuestPmemByID
+      parameters:
+        - name: id
+          in: path
+          description: The id of the guest pmem device
+          required: true
+          type: string
+        - name: body
+          in: body
+          description: Hot-unplug properties
+          required: false
+          schema:
+            $ref: "#/definitions/UnplugParams"
+      responses:
+        204:
+          description: Device removal started
+        400:
+          description: Device cannot be removed due to bad input
           schema:
             $ref: "#/definitions/Error"
         default:
@@ -417,9 +626,14 @@ paths:
       description:
         Updates the Virtual Machine Configuration with the specified input.
         Firecracker starts with default values for vCPU count (=1) and memory size (=128 MiB).
-        The vCPU count is restricted to the [1, 32] range.
-        With SMT enabled, the vCPU count is required to be either 1 or an even number in the range.
-        otherwise there are no restrictions regarding the vCPU count.
+        A KVM microVM supports at most 64 vCPUs. A Nitro Enclave VM's maximum
+        depends on the underlying hardware, up to an arbitrary hard cap of 1024.
+        The vCPU count is validated against the limit for the VM being started
+        when the VM is started rather than at configuration time, so a count
+        above it is rejected then. A vCPU count of zero, or an odd count with
+        SMT enabled, is still rejected at configuration time.
+        With SMT enabled, the vCPU count is required to be either 1 or an even
+        number; otherwise there are no restrictions regarding the vCPU count.
         If 2M hugetlbfs pages are specified, then `mem_size_mib` must be a multiple of 2.
         If any of the parameters has an incorrect value, the whole update fails.
         All parameters that are optional and are not specified are set to their default values
@@ -534,6 +748,8 @@ paths:
     get:
       summary: Get the MMDS data store.
       operationId: getMmds
+      description:
+        Disabled if `disable_host_get` is set in the MMDS configuration.
       responses:
         200:
           description: The MMDS data store JSON.
@@ -542,6 +758,10 @@ paths:
             additionalProperties: true
         404:
           description: The MMDS data store content can not be found.
+          schema:
+            $ref: "#/definitions/Error"
+        405:
+          description: The endpoint is disabled.
           schema:
             $ref: "#/definitions/Error"
         default:
@@ -732,6 +952,39 @@ paths:
           description: Internal server error
           schema:
             $ref: "#/definitions/Error"
+    delete:
+      summary: "Hot-unplugs a network interface. Post-boot only."
+      description:
+        Removes the network interface with the ID specified by the iface_id path parameter.
+        The device must have been placed behind a PCIe root port. When the
+        optional force flag is not set, the detach is graceful; the guest is
+        notified and Firecracker waits for a guest acknowledgement before
+        actually removing the device. When force is set, then the device is
+        removed immediately. In either case the DELETE request is non-blocking.
+      operationId: deleteGuestNetworkInterfaceByID
+      parameters:
+        - name: iface_id
+          in: path
+          description: The id of the guest network interface
+          required: true
+          type: string
+        - name: body
+          in: body
+          description: Hot-unplug properties
+          required: false
+          schema:
+            $ref: "#/definitions/UnplugParams"
+      responses:
+        204:
+          description: Device removal started
+        400:
+          description: Device cannot be removed due to bad input
+          schema:
+            $ref: "#/definitions/Error"
+        default:
+          description: Internal server error.
+          schema:
+            $ref: "#/definitions/Error"
 
   /snapshot/create:
     put:
@@ -805,7 +1058,9 @@ paths:
     patch:
       summary: Updates the microVM state.
       description:
-        Sets the desired state (Paused or Resumed) for the microVM.
+        Sets the desired state (Paused or Resumed) for the microVM. While Paused, the
+        vCPUs are paused and the VMM thread only serves API requests, so no device
+        emulation runs.
       operationId: patchVm
       parameters:
         - name: body
@@ -819,6 +1074,34 @@ paths:
           description: Vm state updated
         400:
           description: Vm state cannot be updated due to bad input
+          schema:
+            $ref: "#/definitions/Error"
+        default:
+          description: Internal server error
+          schema:
+            $ref: "#/definitions/Error"
+
+  /vm/pre-fault-memory:
+    put:
+      summary: Pre-fault selected guest memory.
+      description:
+        Pre-faults the requested guest-physical ranges while the microVM is
+        paused. Ranges must be non-empty, non-zero, 4096-byte aligned, and
+        fully covered by plugged guest RAM. The request does not sort, merge,
+        or deduplicate ranges. This operation is available on x86_64 hosts
+        whose KVM exposes KVM_CAP_PRE_FAULT_MEMORY.
+      operationId: putPreFaultMemory
+      parameters:
+        - name: body
+          in: body
+          required: true
+          schema:
+            $ref: "#/definitions/PreFaultMemoryRequest"
+      responses:
+        204:
+          description: Pre-fault completed successfully.
+        400:
+          description: Invalid request, unsupported host capability, or VM state.
           schema:
             $ref: "#/definitions/Error"
         default:
@@ -853,6 +1136,41 @@ paths:
           schema:
             $ref: "#/definitions/Error"
 
+  /vm/dirty-memory-ranges/clear:
+    put:
+      summary: Clears committed dirty memory records.
+      description: >-
+        Send an empty JSON object to a started, paused VM. With dirty
+        tracking disabled, returns 204 as a no-op without reading KVM logs or
+        scanning mincore; GET retains its residency-based behavior and no new
+        dirty baseline is established. With dirty tracking enabled, clears the
+        shared dirty baseline after snapshot commit;
+        guest bytes and pause state are unchanged. Activated virtio queue pages
+        remain dirty. Invalid requests are rejected before clearing. KVM failure
+        may partially clear logs without rollback: recover from the last committed
+        snapshot in a replacement instance. See snapshot-support.md for writer
+        coordination, commit ordering and the shared native/external baseline.
+      operationId: clearDirtyMemory
+      parameters:
+        - name: body
+          in: body
+          required: true
+          schema:
+            type: object
+            additionalProperties: false
+            maxProperties: 0
+      responses:
+        204:
+          description: Records cleared, or no-op when dirty tracking is disabled; VM remains paused. No response body.
+        400:
+          description: Invalid request, unmet precondition or dirty log read failure
+          schema:
+            $ref: "#/definitions/Error"
+        default:
+          description: Internal server error
+          schema:
+            $ref: "#/definitions/Error"
+
   /vm/dirty-memory-ranges:
     get:
       summary: Returns dirty guest memory ranges.
@@ -869,34 +1187,6 @@ paths:
           description: Dirty guest memory ranges
           schema:
             $ref: "#/definitions/DirtyMemoryRanges"
-        400:
-          description: VM is not in a valid state for this operation
-          schema:
-            $ref: "#/definitions/Error"
-        default:
-          description: Internal server error
-          schema:
-            $ref: "#/definitions/Error"
-
-  /vm/dirty-memory-ranges/clear:
-    put:
-      summary: Clears tracked dirty guest memory records.
-      description:
-        Explicitly clears Firecracker's tracked dirty guest memory records for
-        a paused, post-boot VM after an external consumer has durably committed
-        the previous baseline. Requires an empty JSON object body `{}`.
-      operationId: clearDirtyMemoryRanges
-      parameters:
-        - name: body
-          in: body
-          description: Empty JSON object required by Firecracker.
-          required: true
-          schema:
-            type: object
-            additionalProperties: false
-      responses:
-        204:
-          description: Dirty guest memory records cleared
         400:
           description: VM is not in a valid state for this operation
           schema:
@@ -1261,6 +1551,18 @@ definitions:
         type: string
         description: 32-bit bitmap string defining which bits to modify. Format is "0b" followed by 32 characters where '0' = clear bit, '1' = set bit, 'x' = don't modify. Example "0b00000000000000000000000001100000"
 
+  DmbSizeMib:
+    type: integer
+    minimum: 2
+    maximum: 256
+    multipleOf: 2
+    description:
+      Device Memory Buffer size in MiB for confidential enclaves; defaults to 16
+      at attachment. Explicit sizes are rejected by vhost-user block and by KVM
+      or direct-mode transports at attachment (InstanceStart or hotplug PUT).
+      GET /vm/config reports supplied values before start and resolved sizes
+      after attachment, including the default. KVM and direct mode omit it.
+
   Drive:
     type: object
     required:
@@ -1290,6 +1592,24 @@ definitions:
         description:
           Is block read only.
           This field is required for virtio-block config and should be omitted for vhost-user-block configuration.
+      discard:
+        type: boolean
+        description:
+          Enables virtio-blk discard support. When enabled, the guest can issue
+          discard/TRIM requests for this drive. Only supported for writable
+          virtio-block devices using the Sync IO engine.
+          This field is optional for virtio-block config and should be omitted for vhost-user-block configuration.
+        default: false
+      num_queues:
+        type: integer
+        format: int32
+        minimum: 1
+        description:
+          Number of virtio queues exposed by the block device, each processed on a
+          dedicated worker thread. Cannot exceed the configured vCPU count.
+          If omitted, the device exposes a single queue processed on the VMM thread.
+          Setting it to 1 still processes the queue on a dedicated worker thread.
+          This field is supported only for virtio-block configuration.
       path_on_host:
         type: string
         description:
@@ -1305,6 +1625,23 @@ definitions:
           This field is optional for virtio-block config and should be omitted for vhost-user-block configuration.
         enum: ["Sync", "Async"]
         default: "Sync"
+      image_format:
+        type: string
+        description:
+          Format of the file at path_on_host. "Vmdk" images must be opened
+          read-only and use the Sync IO engine.
+          This field is optional for virtio-block config and should be omitted for vhost-user-block configuration.
+        enum: ["Raw", "Vmdk"]
+        default: "Raw"
+      blk_size:
+        type: integer
+        description:
+          Logical block size advertised to the guest via VIRTIO_BLK_F_BLK_SIZE.
+          This field is optional for virtio-block config and should be omitted
+          for vhost-user-block configuration.
+        default: 512
+      topology:
+        $ref: "#/definitions/BlockTopology"
       direct:
         type: boolean
         description:
@@ -1320,6 +1657,31 @@ definitions:
         description:
           Path to the socket of vhost-user-block backend.
           This field is required for vhost-user-block config should be omitted for virtio-block configuration.
+
+      dmb_size_mib:
+        $ref: "#/definitions/DmbSizeMib"
+
+  BlockTopology:
+    type: object
+    description:
+      Block device topology exposed to the guest via VIRTIO_BLK_F_TOPOLOGY.
+      When value is present, it is used instead of Firecracker defaults. All
+      I/O size fields are expressed in units of logical blocks. This field is
+      optional for virtio-block config and should be omitted for
+      vhost-user-block configuration.
+    properties:
+      physical_block_exp:
+        type: integer
+        description: log2 of the number of logical blocks per physical block.
+      alignment_offset:
+        type: integer
+        description: Offset of the first aligned logical block.
+      min_io_size:
+        type: integer
+        description: Suggested minimum I/O size, in units of logical blocks.
+      opt_io_size:
+        type: integer
+        description: Suggested optimal (maximum) I/O size, in units of logical blocks.
 
   Pmem:
     type: object
@@ -1344,6 +1706,109 @@ definitions:
         type: boolean
         description:
           Flag to map backing file in read-only mode.
+      rate_limiter:
+        $ref: "#/definitions/RateLimiter"
+
+  EnclaveConfig:
+    type: object
+    description:
+      Describes the set of enclave-specific configuration options. Boot arguments, vCPU
+      count, and memory size come from the boot source and machine configuration APIs.
+    properties:
+      cpu_ids:
+        type: array
+        minItems: 1
+        maxItems: 1024
+        description:
+          Specific CPU IDs from the Nitro Enclaves CPU pool. When omitted, the kernel
+          selects CPUs from the dynamic pool. When present, the number of IDs must equal
+          the machine vCPU count.
+        items:
+          type: integer
+          minimum: 0
+      debug_mode:
+        type: boolean
+        default: false
+        description:
+          Whether to enable enclave debug mode, which exposes guest serial output through
+          the configured serial output sink.
+      direct_mode:
+        type: boolean
+        default: false
+        description:
+          Whether to run in direct, non-confidential mode. The default is confidential
+          mode, which uses per-device data memory buffers (DMBs) sized by each device's
+          `dmb_size_mib`.
+      cpu_overcommit:
+        type: boolean
+        default: false
+        description:
+          Whether to use host-scheduled floating vCPUs from the parent's overcommit pool
+          instead of dedicated pinned cores from the Nitro Enclaves CPU pool.
+      cpu_accounting:
+        type: boolean
+        default: false
+        description:
+          Whether to attribute each enclave vCPU's guest time to a parent-side thread.
+          Spawns an additional host thread per vCPU, mirroring the vCPU's CPU time,
+          therefore making it host-visible.
+      hotplug_mode:
+        type: boolean
+        default: false
+        description: Whether PCIe devices can be attached after the enclave starts.
+      numa_nodes:
+        type: array
+        minItems: 1
+        maxItems: 1024
+        description:
+          Per-parent-NUMA-node placement of vCPUs and memory. When omitted, all vCPUs and
+          memory are placed on parent NUMA node 0. The vCPU and memory totals must equal
+          the machine configuration, and parent NUMA node IDs must be unique.
+        items:
+          $ref: "#/definitions/EnclaveNumaNode"
+
+  EnclaveNumaNode:
+    type: object
+    required:
+      - parent_numa
+      - vcpu_count
+      - mem_size_mib
+    description: Placement of a slice of enclave vCPUs and memory on a parent NUMA node.
+    properties:
+      parent_numa:
+        type: integer
+        minimum: 0
+        maximum: 4096
+        description: Parent NUMA node ID.
+      vcpu_count:
+        type: integer
+        minimum: 1
+        maximum: 1024
+        description:
+          Number of enclave vCPUs to place on this parent NUMA node. The total across all
+          nodes must equal the machine vCPU count.
+      mem_size_mib:
+        type: integer
+        minimum: 1
+        description:
+          Enclave memory in MiB to place on this parent NUMA node. Every entry except
+          the last, after sorting by parent_numa, must be a multiple of 128 MiB.
+
+  DevicePassthrough:
+    type: object
+    required:
+      - id
+      - sbdf
+    properties:
+      id:
+        type: string
+        description:
+          Identifier for this passthrough device.
+      sbdf:
+        type: string
+        description:
+          Host PCI device identifier. Accepted formats - full SBDF ("0000:01:02.3") or
+          short BDF ("01:02.3").
 
   Error:
     type: object
@@ -1357,11 +1822,12 @@ definitions:
     type: object
     description:
       Describes a guest memory region mapping, providing the host virtual address,
-      region size, offset within a contiguous snapshot layout, and page size. Used
-      by external processes to read guest memory directly from the Firecracker
-      process address space via process_vm_readv().
+      guest physical address, region size, offset within a contiguous snapshot
+      layout, and page size. Used by external processes to read guest memory
+      directly from the Firecracker process address space via process_vm_readv().
     required:
       - base_host_virt_addr
+      - guest_phys_addr
       - size
       - offset
       - page_size
@@ -1370,6 +1836,13 @@ definitions:
         type: integer
         format: int64
         description: Base host virtual address of the guest memory region.
+      guest_phys_addr:
+        type: integer
+        format: int64
+        description:
+          Guest physical address at which this region begins. Unlike offset,
+          this preserves holes in the guest physical address space and is used
+          to translate a host virtual address in the region back to GPAs.
       size:
         type: integer
         format: int64
@@ -1390,6 +1863,38 @@ definitions:
       page_size_kib:
         type: integer
         description: Deprecated. Same value as page_size. Will be removed in 2.0.
+
+  PreFaultMemoryRange:
+    type: object
+    description: Guest-physical memory range to pre-fault.
+    additionalProperties: false
+    required:
+      - gpa
+      - size
+    properties:
+      gpa:
+        type: integer
+        format: int64
+        minimum: 0
+        description: 4096-byte-aligned guest physical address.
+      size:
+        type: integer
+        format: int64
+        minimum: 4096
+        description: Non-zero size in bytes, aligned to 4096 bytes.
+
+  PreFaultMemoryRequest:
+    type: object
+    description: Ranges to pre-fault on a paused microVM.
+    additionalProperties: false
+    required:
+      - ranges
+    properties:
+      ranges:
+        type: array
+        minItems: 1
+        items:
+          $ref: "#/definitions/PreFaultMemoryRange"
 
   DirtyMemoryRange:
     type: object
@@ -1452,6 +1957,8 @@ definitions:
         $ref: "#/definitions/BootSource"
       cpu-config:
         $ref: "#/definitions/CpuConfig"
+      enclave:
+        $ref: "#/definitions/EnclaveConfig"
       logger:
         $ref: "#/definitions/Logger"
       machine-config:
@@ -1476,6 +1983,11 @@ definitions:
         $ref: "#/definitions/Vsock"
       entropy:
         $ref: "#/definitions/EntropyDevice"
+      device-passthrough:
+        type: array
+        description: Configurations for all device passthrough devices.
+        items:
+          $ref: "#/definitions/DevicePassthrough"
 
   InstanceActionInfo:
     type: object
@@ -1573,23 +2085,58 @@ definitions:
         description:
           Enable dirty page tracking. If this is enabled, then incremental guest memory
           snapshots can be created. These belong to diff snapshots, which contain, besides
-          the microVM state, only the memory dirtied since a previous snapshot. Full snapshots
-          each contain a full copy of the guest memory.
+          the microVM state, pages dirtied since the current baseline, including pages
+          marked dirty by emulated devices. Saving a native memory snapshot or clearing
+          dirty records advances the baseline; saving only VM state does not. Full
+          snapshots each contain a full copy of the guest memory.
         default: false
       vcpu_count:
         type: integer
         minimum: 1
-        maximum: 32
         description: Number of vCPUs (either 1 or an even number)
       huge_pages:
         type: string
         enum:
           - None
+          - Transparent
           - 2M
-        description: Which huge pages configuration (if any) should be used to back guest memory.
+        default: None
+        description: >-
+          Which huge pages configuration should be used to back guest memory.
+          "None" uses regular 4K pages. "Transparent" enables THP via
+          madvise(MADV_HUGEPAGE). "2M" uses explicit hugetlbfs 2MB pages.
+      pcie_hotplug_ports:
+        type: integer
+        minimum: 0
+        maximum: 31
+        default: 0
+        description: >-
+          Number of PCIe root ports to create. Each port accepts a single
+          hot-plugged device, so this is the maximum number of devices that
+          can be hot-plugged into the VM. Requires PCI to be enabled with the
+          --enable-pci command line flag.
+      mem_backend:
+        $ref: "#/definitions/MemoryBackend"
+        x-nullable: true
+        description: >-
+          Memory backend to share guest memory with at boot. Only
+          `SharedMemfd` is accepted here. When set, guest memory is backed by a
+          single memfd, which is sent to the process listening on
+          `backend_path` during `InstanceStart`, once the microVM is built and
+          before any vCPU runs. Failing to connect fails the boot. A `PUT`
+          without the field, or a `PATCH` with the field set to `null`,
+          removes a previously set backend. On a microVM restored from a
+          snapshot, a `GET` reports the backend given to `PUT /snapshot/load`,
+          which can be of any type.
 
   MemoryBackend:
     type: object
+    description: >-
+      How guest memory is populated on restore (`File`, `Uffd`) and/or shared
+      with an external process (`SharedMemfd`). `File` and `Uffd` are only
+      valid in `PUT /snapshot/load`; `SharedMemfd` is valid there and in
+      `PUT` and `PATCH /machine-config`. `GET /machine-config` reports the
+      backend set at boot or used by the restore.
     required:
       - backend_type
       - backend_path
@@ -1599,6 +2146,7 @@ definitions:
         enum:
           - File
           - Uffd
+          - SharedMemfd
       backend_path:
         type: string
         description: Based on 'backend_type' it is either
@@ -1606,6 +2154,9 @@ definitions:
           2) Path to the UDS where a process is listening for a UFFD initialization
           control payload and open file descriptor that it can use to serve this
           process's guest memory page faults
+          3) Path to the UDS where a process is listening for the same control
+          payload and either, at boot, only the memfd backing guest memory or,
+          on snapshot restore, the UFFD followed by the memfd
 
   Metrics:
     type: object
@@ -1617,6 +2168,19 @@ definitions:
       metrics_path:
         type: string
         description: Path to the named pipe or file where the JSON-formatted metrics are flushed.
+      emit_id:
+        type: boolean
+        description:
+          Whether to emit the microVM instance id (the value passed to the
+          jailer "--id") as a top-level "id" field on each metrics line.
+        default: false
+      properties:
+        type: object
+        description:
+          Operator-defined key-value pairs emitted under a top-level
+          "properties" field on each metrics line.
+        additionalProperties:
+          type: string
 
   MmdsConfig:
     type: object
@@ -1655,6 +2219,12 @@ definitions:
           MMDS operates compatibly with EC2 IMDS (i.e. responds "text/plain"
           content regardless of Accept header in requests).
         default: false
+      disable_host_get:
+        type: boolean
+        description:
+          Disables GET /mmds, so that the MMDS data store cannot be read from
+          the host.
+        default: false
 
   MmdsContentsObject:
     type: object
@@ -1677,10 +2247,20 @@ definitions:
         description: Host level path for the guest network interface
       iface_id:
         type: string
+      mtu:
+        type: integer
+        description:
+          MTU to advertise to the guest via VIRTIO_NET_F_MTU. When set, a compatible
+          guest driver will configure the interface with this MTU. When absent,
+          VIRTIO_NET_F_MTU is not advertised and the guest uses its default MTU.
+        minimum: 68
+        maximum: 65535
       rx_rate_limiter:
         $ref: "#/definitions/RateLimiter"
       tx_rate_limiter:
         $ref: "#/definitions/RateLimiter"
+      dmb_size_mib:
+        $ref: "#/definitions/DmbSizeMib"
 
   PartialDrive:
     type: object
@@ -1710,6 +2290,19 @@ definitions:
       rx_rate_limiter:
         $ref: "#/definitions/RateLimiter"
       tx_rate_limiter:
+        $ref: "#/definitions/RateLimiter"
+
+  PartialPmem:
+    type: object
+    description:
+      Defines a partial pmem device structure, used to update the rate limiter
+      for that device, after microvm start.
+    required:
+      - id
+    properties:
+      id:
+        type: string
+      rate_limiter:
         $ref: "#/definitions/RateLimiter"
 
   RateLimiter:
@@ -1745,6 +2338,18 @@ definitions:
         description:
           Type of snapshot to create. It is optional and by default, a full
           snapshot is created.
+      sync_snapshot_files:
+        type: boolean
+        default: true
+        description:
+          Whether the snapshot state and guest memory files are synced to
+          disk (fsync) before the request returns. Optional, defaults to true,
+          guaranteeing durability across host crashes. Setting it to false
+          returns without waiting for the writeback, making snapshot creation
+          faster at the cost of durability across a host crash; the data stays
+          in the host page cache, so same-host reads still see the full
+          contents. Block device backing files are always fsync'd regardless of
+          this setting.
 
   NetworkOverride:
     type: object
@@ -1763,6 +2368,55 @@ definitions:
         type: string
         description:
           The new host device of the interface
+  VsockOverride:
+    type: object
+    description:
+      Allows for changing the backing Unix Domain Socket of a vsock device
+      during snapshot restore.
+    required:
+      - uds_path
+    properties:
+      uds_path:
+        type: string
+        description:
+          The new path for the backing Unix Domain Socket.
+  DriveOverride:
+    type: object
+    description:
+      Allows for changing the backing file of a block device during snapshot
+      restore.
+    required:
+      - drive_id
+      - path_on_host
+    properties:
+      drive_id:
+        type: string
+        description:
+          The ID of the drive to modify
+      path_on_host:
+        type: string
+        description:
+          The new path of the drive's backing file. The file must have the same
+          contents as the drive's backing file when the snapshot was created.
+  PmemOverride:
+    type: object
+    description:
+      Allows for changing the backing file of a pmem device during snapshot
+      restore.
+    required:
+      - id
+      - path_on_host
+    properties:
+      id:
+        type: string
+        description:
+          The ID of the pmem device to modify
+      path_on_host:
+        type: string
+        description:
+          The new path of the pmem device's backing file. The file must have the
+          same contents as the device's backing file when the snapshot was
+          created.
 
   SnapshotLoadParams:
     type: object
@@ -1804,6 +2458,25 @@ definitions:
         description: Network host device names to override
         items:
           $ref: "#/definitions/NetworkOverride"
+      vsock_override:
+        $ref: "#/definitions/VsockOverride"
+        description:
+          Overrides the vsock device's UDS path on snapshot restore. This is useful
+          for restoring a snapshot with a different socket path than the one used
+          when the snapshot was created. For example, when the original socket path
+          is no longer available or when deploying to a different environment.
+      drive_overrides:
+        type: array
+        description:
+          Block device backing files to override. vhost-user block devices do
+          not support snapshots, so they cannot be overridden.
+        items:
+          $ref: "#/definitions/DriveOverride"
+      pmem_overrides:
+        type: array
+        description: Pmem device backing files to override
+        items:
+          $ref: "#/definitions/PmemOverride"
       clock_realtime:
         type: boolean
         description:
@@ -1812,6 +2485,20 @@ definitions:
           elapsed since the snapshot was taken. When false (default), kvmclock resumes
           from where it was at snapshot time. This option may be extended to other clock
           sources and CPU architectures in the future."
+      huge_pages:
+        type: string
+        enum:
+          - Snapshot
+          - None
+          - Transparent
+          - 2M
+        description:
+          Selects the huge pages configuration for the restored microVM.
+          Snapshot reuses the value serialized in the snapshot and is the
+          default when this field is omitted; None uses the host's default
+          memory-mapping behavior. Explicit hugetlbfs (`2M`) pages require the
+          `Uffd` or `SharedMemfd` memory backend. With either of them, the
+          effectiveness of transparent huge pages may be limited.
 
 
   TokenBucket:
@@ -1874,6 +2561,14 @@ definitions:
       serial_out_path:
         type: string
         description: Path to a file or named pipe on the host to which serial output should be written.
+      rate_limiter:
+        $ref: "#/definitions/TokenBucket"
+        description:
+          Optional token bucket for rate limiting serial console output
+          bandwidth. When present, guest writes to the serial port that
+          exceed the configured rate are silently dropped and counted in
+          the `uart.rate_limiter_dropped_bytes` metric. When absent
+          (the default), serial output is not rate-limited.
 
   MemoryHotplugConfig:
     type: object
@@ -1882,17 +2577,20 @@ definitions:
     properties:
       total_size_mib:
         type: integer
+        maximum: 4294967295
         description: Total size of the hotpluggable memory in MiB.
       slot_size_mib:
         type: integer
         default: 128
         minimum: 128
+        maximum: 4294967295
         description: Slot size for the hotpluggable memory in MiB. This will determine the granularity of
           hot-plug memory from the host. Refer to the device documentation on how to tune this value.
       block_size_mib:
         type: integer
         default: 2
         minimum: 2
+        maximum: 4294967295
         description: (Logical) Block size for the hotpluggable memory in MiB. This will determine the logical
           granularity of hot-plug memory for the guest. Refer to the device documentation on how to tune this value.
 
@@ -1903,6 +2601,8 @@ definitions:
     properties:
       requested_size_mib:
         type: integer
+        minimum: 0
+        maximum: 4294967295
         description: New target region size.
 
   MemoryHotplugStatus:
@@ -1937,6 +2637,19 @@ definitions:
         description: Firecracker build version.
         type: string
 
+  UnplugParams:
+    type: object
+    description:
+      Optional body of a device hot-unplug request.
+    properties:
+      force:
+        type: boolean
+        default: false
+        description:
+          If true, remove the device immediately. This can be used in case a
+          buggy or misbehaving guest doesn't acknowledge a device removal
+          but it might result in a guest crash.
+
   Vsock:
     type: object
     description:
@@ -1965,3 +2678,5 @@ definitions:
         description:
           This parameter has been deprecated and it will be removed in future
           Firecracker release.
+      dmb_size_mib:
+        $ref: "#/definitions/DmbSizeMib"
