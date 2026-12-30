@@ -1242,10 +1242,13 @@ impl QemuSandbox {
 
     fn init_envd_instance(&mut self, interaction_ip: std::net::Ipv4Addr) {
         let common = self.launch.common();
-        self.envd_instance = Some(EnvdInstance::new(
-            format!("http://{interaction_ip}:{}", common.control_plane_port),
-            common.envd_access_token.clone(),
-        ));
+        self.envd_instance = Some(
+            EnvdInstance::new(
+                format!("http://{interaction_ip}:{}", common.control_plane_port),
+                common.envd_access_token.clone(),
+            )
+            .with_guest_os(self.launch.guest_os()),
+        );
     }
 
     fn runtime_image_config_paths(&self) -> Vec<PathBuf> {
