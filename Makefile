@@ -127,8 +127,12 @@ coverage:
 
 test: test-agent test-envd test-ublk
 
+# Run only the shutdown tests of the server binary. Its recovery tests load
+# configuration that environment variables override, so their cleanup can remove
+# directories outside the test's temporary directory.
 test-unit:
 	$(CAPABILITY_TEST_ENV) $(CARGO) test -p agentenv -p envd -p linux-cap -p agentenv-domain -p agentenv-metadata --lib
+	$(CARGO) test -p agentenv --bin server shutdown::
 	$(CARGO) test -p agentenv-metadata --tests
 	$(CARGO) test -p agentenv --test metadata_cli
 	$(CAPABILITY_TEST_ENV) $(CARGO) test -p aenv --bin aenv
