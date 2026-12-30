@@ -37,7 +37,7 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-02630f77.js";
+            window.path_to_searchindex_js = "searchindex-8721096b.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-cef4960d.js"></script>
@@ -528,11 +528,21 @@ aenv upload --user app &lt;sandbox-id&gt; ./config.json config.json
 </tbody>
 </table>
 </div>
+<p>For a Windows guest, use a drive-absolute remote path with either slash
+style. Quote backslashes in a POSIX shell. For example, the following
+commands upload a file to <code>C:\work\config.json</code> and download it to the
+existing local <code>backup</code> directory.</p>
+<pre><code class="language-bash">aenv upload &lt;sandbox-id&gt; ./config.json 'C:\work\'
+aenv download &lt;sandbox-id&gt; 'C:\work\config.json' ./backup/
+</code></pre>
+<p>Both commands treat backslashes as separators only in paths starting with a
+drive letter, a colon and a slash or backslash. Use an absolute POSIX path
+for a Linux file whose name looks like a Windows path.</p>
 <p>For directory uploads, the remote path must be absolute and <code>--user</code> is not
-supported. If the remote destination ends in <code>/</code> or already exists as a
-directory, the local directory name is appended. Otherwise the destination is
-used as the new directory root. Hidden files and empty directories are copied;
-symbolic links and special files are rejected.</p>
+supported. If the remote destination ends in a separator or already exists
+as a directory, the local directory name is appended. Otherwise the
+destination is used as the new directory root. Hidden files and empty
+directories are copied. Symbolic links and special files are rejected.</p>
 <p>Upload copies file contents and directory structure only. It does <strong>not</strong>
 preserve host ownership or group, permissions (including executable bits),
 timestamps, ACLs, extended attributes, or hard-link relationships. Destination
@@ -7366,15 +7376,18 @@ Firecracker OpenAPI spec.</p>
 </li>
 <li>
 <p>Run <code>make firecracker-client</code> from the repository root and review generated
-changes under <code>thirdparty/firecracker-client/</code>.</p>
+changes under <code>thirdparty/firecracker-client/</code>. Match the workspace dependency
+in <code>Cargo.toml</code> to the generated crate version and refresh <code>Cargo.lock</code>.
+The generator converts <code>1.19.0-patch-v1</code> to <code>1.19.0-patch-1</code> for Cargo.</p>
 </li>
 <li>
 <p>Build the patched Firecracker release binary on a Linux host. Package it as a
-gzip tar archive named <code>firecracker-{version}-{arch}.tgz</code> containing a
-<code>firecracker</code> executable.</p>
+gzip tar archive named <code>firecracker-{version}-{arch}.tgz</code> for each of
+<code>x86_64</code> and <code>aarch64</code>. Include the matching <code>firecracker</code> and
+<code>cpu-template-helper</code> executables at the archive root.</p>
 </li>
 <li>
-<p>Update the <code>[firecracker]</code> entry in <code>config/deps_manifest.toml</code> with the new
+<p>Update the <code>[firecracker.kvm]</code> entry in <code>config/deps_manifest.toml</code> with the new
 version and a download URL template that supports <code>{version}</code> and <code>{arch}</code>.</p>
 </li>
 <li>
@@ -7382,7 +7395,7 @@ version and a download URL template that supports <code>{version}</code> and <co
 <pre><code class="language-bash">curl -L "&lt;url&gt;" -o /tmp/firecracker.tgz
 tar -tzf /tmp/firecracker.tgz
 </code></pre>
-<p>The archive listing should include <code>firecracker</code>.</p>
+<p>Verify both executables are present.</p>
 </li>
 <li>
 <p>Run setup against a clean or temporary Firecracker dependency directory so it
@@ -7436,33 +7449,39 @@ its inner-init code packaged into L2. This focused running-L2 case replaces the
 standalone Python runner and its syntax/OCI-fixture CI job. The former
 unused/initialized-state and two-child fork matrix is not part of this suite;
 it is not reported as covered by its results.</p>
-<h2 id="43-legacy-v9-snapshot-recovery"><a class="header" href="#43-legacy-v9-snapshot-recovery">4.3) Legacy v9 Snapshot Recovery</a></h2>
-<p><code>orchestrator_v9_snapshot_upgrade</code> in <code>tests/integration/orchestrator.rs</code> runs the
-current AgentENV test binary with old and current Firecracker processes. It
-saves v9 state, invalidates the recorded executable path, restores with the
-configured runtime, checks envd, and saves again as v1000.</p>
+<h2 id="43-legacy-mmio-snapshot-recovery"><a class="header" href="#43-legacy-mmio-snapshot-recovery">4.3) Legacy MMIO Snapshot Recovery</a></h2>
+<p>The bundled <a href="https://github.com/kvcache-ai/firecracker/releases/tag/v1.19.0-patch-v1">KVM runtime</a>
+converts the fork’s v9 and v1000 MMIO VM state in memory and writes v1001 on
+the next save. Legacy PCI and upstream v13 snapshots are unsupported. Upgrade
+all nodes that can receive v1001 snapshots before publishing them. Older
+runtimes cannot read v1001. Keep the original VM state, memory and disks
+together for rollback. Follow the <a href="#persistence-artifact-inventory">node upgrade guidance</a>
+for local snapshots and paused sandboxes.</p>
+<p>The two opt-in x86_64 tests in <code>tests/integration/orchestrator.rs</code> use the
+current AgentENV test binary with old and current Firecracker processes. Each
+test verifies the old snapshot version, invalidates the recorded executable
+path, restores with the configured runtime, checks envd and saves again as v1001.</p>
 <ol>
 <li>
-<p>Prepare <code>v9-node.toml</code> and <code>current-node.toml</code> with their respective runtimes
-and matching helpers. Use absolute paths and the same state, storage,
-network, guest kernel, and boot arguments in both configurations.</p>
+<p>Prepare <code>v9-node.toml</code>, <code>v1000-node.toml</code> and <code>current-node.toml</code> with their
+respective runtimes and matching helpers. Use absolute paths and the same
+isolated state, storage, network, guest kernel and boot arguments.</p>
 </li>
 <li>
 <p>Complete the integration host setup above and build the daemon with
 <code>make build-ublk PROFILE=debug</code>.</p>
 </li>
 <li>
-<p>Run the test explicitly; it is ignored by default because it needs both
-runtime versions:</p>
+<p>Run both upgrade tests on the isolated host.</p>
 <pre><code class="language-bash">AENV_HOME_PATH=/absolute/path/isolated-test/home \
 AENV_RUNTIME_PATH=/absolute/path/isolated-test/run \
 AENV_DEPS_PATH=/absolute/path/test-deps \
 AENV_UBLK_DAEMON_BINARY_PATH="$PWD/target/debug/uvm-ublk-daemon" \
 AENV_CONFIG_PATH=/absolute/path/current-node.toml \
 AENV_TEST_V9_CONFIG=/absolute/path/v9-node.toml \
+AENV_TEST_V1000_CONFIG=/absolute/path/v1000-node.toml \
 scripts/run-with-capabilities.sh cargo test -p agentenv \
-  --test orchestrator_integration orchestrator::orchestrator_v9_snapshot_upgrade \
-  -- --exact --ignored --nocapture
+  --test orchestrator_integration snapshot_upgrade -- --ignored --nocapture
 </code></pre>
 </li>
 </ol>

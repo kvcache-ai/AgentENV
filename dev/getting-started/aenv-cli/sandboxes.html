@@ -36,7 +36,7 @@
             const path_to_root = "../../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../../searchindex-02630f77.js";
+            window.path_to_searchindex_js = "../../searchindex-8721096b.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../../toc-cef4960d.js"></script>
@@ -275,11 +275,21 @@ aenv upload --user app &lt;sandbox-id&gt; ./config.json config.json
 </tbody>
 </table>
 </div>
+<p>For a Windows guest, use a drive-absolute remote path with either slash
+style. Quote backslashes in a POSIX shell. For example, the following
+commands upload a file to <code>C:\work\config.json</code> and download it to the
+existing local <code>backup</code> directory.</p>
+<pre><code class="language-bash">aenv upload &lt;sandbox-id&gt; ./config.json 'C:\work\'
+aenv download &lt;sandbox-id&gt; 'C:\work\config.json' ./backup/
+</code></pre>
+<p>Both commands treat backslashes as separators only in paths starting with a
+drive letter, a colon and a slash or backslash. Use an absolute POSIX path
+for a Linux file whose name looks like a Windows path.</p>
 <p>For directory uploads, the remote path must be absolute and <code>--user</code> is not
-supported. If the remote destination ends in <code>/</code> or already exists as a
-directory, the local directory name is appended. Otherwise the destination is
-used as the new directory root. Hidden files and empty directories are copied;
-symbolic links and special files are rejected.</p>
+supported. If the remote destination ends in a separator or already exists
+as a directory, the local directory name is appended. Otherwise the
+destination is used as the new directory root. Hidden files and empty
+directories are copied. Symbolic links and special files are rejected.</p>
 <p>Upload copies file contents and directory structure only. It does <strong>not</strong>
 preserve host ownership or group, permissions (including executable bits),
 timestamps, ACLs, extended attributes, or hard-link relationships. Destination
