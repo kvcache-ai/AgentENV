@@ -3,6 +3,10 @@
 ## Prerequisites
 
 - **Linux kernel 6.8+**
+- For the default ublk storage path, a host kernel with
+  `CONFIG_BLK_DEV_UBLK=y` or `m`. Host setup needs to make
+  `/dev/ublk-control` accessible to the runtime user.
+  See [ublk troubleshooting](../troubleshooting/common-issues.md#ublk_drv-cannot-be-loaded).
 - `/dev/kvm` access for Firecracker microVM execution
 
 > If your server does not support standard KVM, use the dedicated
