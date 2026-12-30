@@ -760,6 +760,45 @@ pub struct MemorySnapshotConfig {
     pub clear_dirty_pages_max_overlap_ratio: f64,
     #[config(nested)]
     pub background_download: MemorySnapshotBackgroundDownloadConfig,
+    #[config(nested)]
+    pub startup_precow: MemoryStartupPrecowConfig,
+}
+
+/// Node-local hot write-page learning and pre-COW settings for snapshot resume.
+#[derive(Debug, Config, Clone)]
+pub struct MemoryStartupPrecowConfig {
+    /// Enable learning guest write pages from Firecracker dirty ranges and pre-COWing
+    /// frequent write pages before resuming vCPUs. Requires `track_dirty_pages=true`.
+    #[config(env = "AGENTENV_MEMORY_STARTUP_PRECOW_ENABLED", default = false)]
+    pub enabled: bool,
+    /// Number of early profile resumes used to build a snapshot's pre-COW range set.
+    #[config(default = 2usize)]
+    pub profile_windows: usize,
+    /// Minimum number of profile windows in which a page must be dirtied to include it.
+    #[config(default = 2usize)]
+    pub min_window_hits: usize,
+    /// Maximum pre-COW pages per snapshot (output budget).
+    #[config(default = 1024usize)]
+    pub max_pages: usize,
+    /// Maximum contiguous pre-COW ranges per snapshot (must not exceed `max_pages`).
+    #[config(default = 256usize)]
+    pub max_ranges: usize,
+    /// Per-window dirty-page budget for learning; oversized windows are skipped
+    /// while still consuming an attempt from `max_attempts`.
+    #[config(default = 8192usize)]
+    pub max_window_pages: usize,
+    /// Maximum sampling attempts per snapshot before learning is disabled for it.
+    #[config(default = 8usize)]
+    pub max_attempts: usize,
+    /// Timeout in milliseconds for inline dirty-range sampling.
+    #[config(default = 200u64)]
+    pub learn_timeout_ms: u64,
+    /// Timeout in milliseconds for one pre-fault HTTP request on the host side.
+    #[config(default = 100u64)]
+    pub apply_timeout_ms: u64,
+    /// Maximum concurrent pre-fault requests per node; excess resumes skip pre-COW.
+    #[config(default = 4usize)]
+    pub max_concurrent_applies: usize,
 }
 
 /// Resources for managed Dockerfile build workers.
@@ -1348,6 +1387,7 @@ impl AppConfig {
             bail!("invalid ublk.overlaybd config: resize_timeout_secs must be > 0");
         }
         self.validate_memory_snapshot_options()?;
+        self.validate_memory_startup_precow()?;
         if self.ublk.overlaybd.remote_io_workers == 0 {
             bail!("invalid ublk.overlaybd config: remote_io_workers must be > 0");
         }
@@ -1494,6 +1534,42 @@ impl AppConfig {
             bail!(
                 "memory_snapshot.track_dirty_pages=true is disabled in PVM mode because this combination has not been tested"
             );
+        }
+        Ok(())
+    }
+
+    fn validate_memory_startup_precow(&self) -> Result<()> {
+        let cfg = &self.memory_snapshot.startup_precow;
+        if cfg.profile_windows == 0 || cfg.profile_windows > 32 {
+            bail!("memory_snapshot.startup_precow.profile_windows must be between 1 and 32");
+        }
+        if cfg.min_window_hits == 0 || cfg.min_window_hits > cfg.profile_windows {
+            bail!(
+                "memory_snapshot.startup_precow.min_window_hits must be between 1 and profile_windows"
+            );
+        }
+        if cfg.max_pages < 64 || cfg.max_pages > 65_536 {
+            bail!("memory_snapshot.startup_precow.max_pages must be between 64 and 65536");
+        }
+        if cfg.max_ranges == 0 || cfg.max_ranges > cfg.max_pages {
+            bail!("memory_snapshot.startup_precow.max_ranges must be between 1 and max_pages");
+        }
+        if !(64..=1_048_576).contains(&cfg.max_window_pages) {
+            bail!("memory_snapshot.startup_precow.max_window_pages must be between 64 and 1048576");
+        }
+        if cfg.max_attempts < cfg.profile_windows || cfg.max_attempts > 128 {
+            bail!(
+                "memory_snapshot.startup_precow.max_attempts must be between profile_windows and 128"
+            );
+        }
+        if cfg.learn_timeout_ms == 0 || cfg.learn_timeout_ms > 10_000 {
+            bail!("memory_snapshot.startup_precow.learn_timeout_ms must be between 1 and 10000");
+        }
+        if cfg.apply_timeout_ms == 0 || cfg.apply_timeout_ms > 10_000 {
+            bail!("memory_snapshot.startup_precow.apply_timeout_ms must be between 1 and 10000");
+        }
+        if cfg.max_concurrent_applies == 0 || cfg.max_concurrent_applies > 64 {
+            bail!("memory_snapshot.startup_precow.max_concurrent_applies must be between 1 and 64");
         }
         Ok(())
     }
@@ -2354,6 +2430,46 @@ mod tests {
         config.template_build.cache_size_mb = 65536;
         config.template_build.builder_image = " ".into();
         assert!(config.validate_template_builder().is_err());
+    }
+
+    #[test]
+    fn validate_bounds_memory_startup_precow() {
+        let defaults = AppConfig::default();
+        assert!(!defaults.memory_snapshot.startup_precow.enabled);
+        defaults
+            .validate()
+            .expect("startup precow defaults are valid");
+
+        let mut config = AppConfig::default();
+        config.memory_snapshot.startup_precow.enabled = true;
+        config.validate().expect("enabled startup precow is valid");
+
+        config.memory_snapshot.startup_precow.profile_windows = 0;
+        assert!(config.validate().is_err());
+
+        let mut config = AppConfig::default();
+        config.memory_snapshot.startup_precow.min_window_hits = 5;
+        assert!(config.validate().is_err());
+
+        let mut config = AppConfig::default();
+        config.memory_snapshot.startup_precow.max_ranges = 0;
+        assert!(config.validate().is_err());
+
+        let mut config = AppConfig::default();
+        config.memory_snapshot.startup_precow.max_ranges = 2048;
+        assert!(config.validate().is_err());
+
+        let mut config = AppConfig::default();
+        config.memory_snapshot.startup_precow.max_attempts = 1;
+        assert!(config.validate().is_err());
+
+        let mut config = AppConfig::default();
+        config.memory_snapshot.startup_precow.max_concurrent_applies = 0;
+        assert!(config.validate().is_err());
+
+        let mut config = AppConfig::default();
+        config.memory_snapshot.startup_precow.apply_timeout_ms = 0;
+        assert!(config.validate().is_err());
     }
 
     #[test]

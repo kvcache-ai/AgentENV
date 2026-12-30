@@ -570,6 +570,10 @@ impl FirecrackerInstance {
         dirty_memory_ranges_from_api(ranges)
     }
 
+    pub(super) fn socket_client(&self) -> UnixSocketClient {
+        self.client.clone()
+    }
+
     /// Clears Firecracker's committed dirty memory records while paused.
     ///
     /// Call only after the caller has durably retained a complete memory baseline.

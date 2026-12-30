@@ -1,5 +1,6 @@
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use anyhow::{bail, Context, Result};
@@ -222,6 +223,7 @@ pub struct FirecrackerSandbox {
     memory_layer_reclaim_task: Option<tokio::task::JoinHandle<()>>,
     current_rootfs_virtual_size: Option<u64>,
     teardown_task: Option<tokio::task::JoinHandle<()>>,
+    precow_sample_attempted: AtomicBool,
 }
 
 // ── SandboxBackend impl ──────────────────────────────────────────────────────
@@ -919,7 +921,30 @@ impl FirecrackerSandbox {
             .await?;
         }
 
+        self.maybe_learn_precow_profile().await;
         Ok(())
+    }
+
+    /// Sample dirty pages once per resumed VM instance after envd init and initial
+    /// mounts so both `start()` and `start_nowait()` + `wait_for_ready()` learn.
+    async fn maybe_learn_precow_profile(&self) {
+        if !super::precow::enabled() {
+            return;
+        }
+        let (LaunchMode::Snapshot(config) | LaunchMode::Paused(config)) = &self.launch else {
+            return;
+        };
+        if config.pack_recording || !config.common.track_dirty_pages {
+            return;
+        }
+        if self.precow_sample_attempted.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let key = super::precow::cache_key(
+            &config.vm_state_path,
+            &config.mem_overlaybd_config.image_config_path,
+        );
+        super::precow::learn_sample_now(self.fc_instance.socket_client(), key).await;
     }
 
     async fn set_volume_freeze(
@@ -1736,6 +1761,7 @@ impl FirecrackerSandbox {
             pending_memory_layer_reclaims: Vec::new(),
             memory_layer_reclaim_task: None,
             teardown_task: None,
+            precow_sample_attempted: AtomicBool::new(false),
         })
     }
 
@@ -1995,6 +2021,79 @@ impl FirecrackerSandbox {
             .patch_drive_rate_limiter(USER_ROOTFS_DRIVE_ID, reconciled)
             .await
             .context("reconcile disk rate limiter on snapshot resume")?;
+
+        if super::precow::enabled() && config.common.track_dirty_pages && !config.pack_recording {
+            let precow_cfg = &ConfigManager::global_config()
+                .memory_snapshot
+                .startup_precow;
+            let key = super::precow::cache_key(
+                &config.vm_state_path,
+                &config.mem_overlaybd_config.image_config_path,
+            );
+            if let Some(ranges) = super::precow::ranges_for_resume(&key) {
+                if let Some(slot) =
+                    super::precow::try_acquire_precow_slot(precow_cfg.max_concurrent_applies)
+                {
+                    let total_bytes: u64 = ranges.iter().map(|(_, len)| *len).sum();
+                    let range_count = ranges.len();
+                    let started = tokio::time::Instant::now();
+                    let mut fut = Box::pin(super::precow::pre_fault_memory(
+                        self.fc_instance.socket_client(),
+                        ranges,
+                    ));
+                    match tokio::time::timeout(
+                        std::time::Duration::from_millis(precow_cfg.apply_timeout_ms),
+                        &mut fut,
+                    )
+                    .await
+                    {
+                        Ok(res) => {
+                            drop(slot);
+                            match res {
+                                Ok(()) => {
+                                    super::precow::note_pre_fault_success(&key);
+                                    debug!(
+                                        sandbox_id = %self.id,
+                                        ranges = range_count,
+                                        bytes = total_bytes,
+                                        elapsed_ms = started.elapsed().as_secs_f64() * 1000.0,
+                                        "applied startup pre-COW ranges"
+                                    );
+                                }
+                                Err(error) => {
+                                    super::precow::note_pre_fault_error(&key, &error);
+                                    warn!(
+                                        sandbox_id = %self.id,
+                                        error = %format_args!("{error:#}"),
+                                        "startup memory pre-COW skipped; continuing normal resume"
+                                    );
+                                }
+                            }
+                        }
+                        Err(_) => {
+                            let error = anyhow::anyhow!(
+                                "pre-COW request timed out after {} ms",
+                                precow_cfg.apply_timeout_ms
+                            );
+                            super::precow::note_pre_fault_error(&key, &error);
+                            warn!(
+                                sandbox_id = %self.id,
+                                error = %format_args!("{error:#}"),
+                                "startup memory pre-COW timed out; continuing normal resume"
+                            );
+                            // Host timeout drops our wait, not Firecracker's madvise:
+                            // keep the concurrency slot until the HTTP call returns.
+                            tokio::spawn(async move {
+                                let _ = fut.await;
+                                drop(slot);
+                            });
+                        }
+                    }
+                } else {
+                    trace!("startup pre-COW skipped: node concurrency budget full");
+                }
+            }
+        }
 
         self.fc_instance.resume().await?;
 

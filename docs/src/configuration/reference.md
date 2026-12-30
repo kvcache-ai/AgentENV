@@ -792,6 +792,30 @@ the default path on every startup.
 | `clear_dirty_pages` | bool | `false` | Opt-in: commit memory snapshot baselines into the runtime chain and call Firecracker `PUT /vm/dirty-memory-ranges/clear` before resuming so subsequent snapshots export only new dirty pages. Automatically degrades if the host Firecracker binary does not expose the endpoint. Set `AGENTENV_MEMORY_SNAPSHOT_CLEAR_DIRTY_PAGES=true` to enable. |
 | `clear_dirty_pages_max_overlap_ratio` | float | `0.75` | Overlap threshold in `(0.0, 1.0]` between the current dirty pages and the previous cleared capture; meeting or exceeding it skips one CLEAR before resuming on the next dirty capture. Override with `AGENTENV_MEMORY_SNAPSHOT_CLEAR_DIRTY_PAGES_MAX_OVERLAP_RATIO`. |
 
+## `[memory_snapshot.startup_precow]`
+
+Opt-in learning and pre-COW of guest startup hot-write pages before snapshot resume.
+After envd becomes ready on the first `profile_windows` sampled resumes, AgentENV
+reads Firecracker dirty-memory ranges and selects pages written in at least
+`min_window_hits` windows. Before later resumes, it calls Firecracker
+`PUT /vm/pre-fault-memory` (while the VM is paused) so the host COW and KVM Stage-2
+mapping work happen outside the guest's post-resume fault path. Disabled by default.
+Requires `track_dirty_pages = true`. Sampling, request timeouts, and per-snapshot
+failure budgets bound overhead; failures fall back to normal resume.
+
+| Key | Type | Default | Description |
+|-----|------|---------|-------------|
+| `enabled` | bool | `false` | Enable startup hot-write page learning and pre-COW. Set `AGENTENV_MEMORY_STARTUP_PRECOW_ENABLED=true` to enable. |
+| `profile_windows` | integer | `2` | Number of early profile resumes per snapshot (`1..=32`). |
+| `min_window_hits` | integer | `2` | Minimum number of sampled windows a page must be dirtied in to be included (`1..=profile_windows`). |
+| `max_pages` | integer | `1024` | Maximum pre-COW pages per snapshot (`64..=65536`). |
+| `max_ranges` | integer | `256` | Maximum contiguous pre-COW ranges per snapshot (`1..=max_pages`). |
+| `max_window_pages` | integer | `8192` | Per-window dirty-page budget for learning (`64..=1048576`); oversized windows are skipped and consume one attempt. |
+| `max_attempts` | integer | `8` | Maximum sampling attempts per snapshot before learning stops (`profile_windows..=128`). |
+| `learn_timeout_ms` | integer | `200` | Timeout in milliseconds for inline dirty-range sampling (`1..=10000`). |
+| `apply_timeout_ms` | integer | `100` | Host-side timeout in milliseconds for one pre-fault HTTP request (`1..=10000`); does not interrupt an in-flight Firecracker call. |
+| `max_concurrent_applies` | integer | `4` | Maximum concurrent pre-fault requests per node (`1..=64`); excess resumes skip pre-COW. |
+
 ## `[memory_snapshot.background_download]`
 
 Background download settings dedicated to remote memory-snapshot OverlayBD layers.
