@@ -28,7 +28,10 @@ mock_busybox() {
 # Only the default target wants the broken mount. Selecting any other
 # target must leave that unit alone.
 systemctl() {
-    if [[ ${scenario:-} == cycle-* ]]; then echo "$*" >>calls; fi
+    case "${scenario:-}" in
+        cycle-*) echo "$*" >>calls ;;
+        wide) echo "${FUNCNAME[*]}: $*" >>calls ;;
+    esac
     if [[ ${scenario:-} == verify ]]; then
         local poll other=
         poll=$(cat polls)
@@ -56,10 +59,20 @@ systemctl() {
         esac
     fi
     case "$3" in
-        Id) printf 'Id=tmp.mount\nLoadState=%s\nActiveState=inactive\nJob=\nId=systemd-tmpfiles-setup.service\nActiveState=active\nJob=\n' "${mount_state:-error}" ;;
+        Id)
+            local mount_active=inactive
+            if [[ ${scenario:-} == transition-* ]]; then
+                if [[ -s samples ]]; then mount_active=active; fi
+                echo poll >>samples
+            fi
+            printf 'Id=tmp.mount\nLoadState=%s\nActiveState=%s\nJob=\nId=systemd-tmpfiles-setup.service\nActiveState=active\nJob=\n' "${mount_state:-error}" "$mount_active" ;;
         ConditionResult)
             if [[ -z ${scenario:-} ]]; then return 42; fi
-            echo ConditionTimestampMonotonic=0 ;;
+            case "$scenario" in
+                transition-active) printf 'ActiveState=active\nJob=\n' ;;
+                transition-job) printf 'ActiveState=inactive\nJob=44\n' ;;
+                *) echo ConditionTimestampMonotonic=0 ;;
+            esac ;;
         Requires)
             case "${!#}" in
                 tmp.mount)
@@ -128,7 +141,8 @@ systemctl() {
                     child-query-error|child-query-gone) return 1 ;;
                     child-query-empty) return 0 ;;
                     child-query-retry)
-                        if [[ ! -e retried ]]; then touch retried; return 1; fi
+                        if [[ ! -e first_lookup ]]; then touch first_lookup; return 1; fi
+                        touch retried
                         printf 'JobType=verify-active\nId=42\n'
                         return ;;
                 esac
@@ -238,6 +252,13 @@ result=0
 run_probe || result=$?
 test "$result" = 42
 
+# A follow-up job can start or finish during the boot dependency walk.
+for state in active job; do
+    : >samples
+    scenario=transition-"$state" run_probe
+    test "$(wc -l <samples)" -eq 2
+done
+
 # Retry failed and empty JobType lookups. A verify-active job may outlive
 # a real restart, which still blocks readiness even on a cached poll.
 echo 0 >polls
@@ -283,13 +304,16 @@ done
 
 # Once failure is known, a wide tree must not spawn a process per child.
 children=$(printf 'child%s.service ' {1..80})
+: >calls
 : >queries
 result=0
 scenario=wide children="$children" run_probe 2>error || result=$?
 test "$result" = 1
 test "$(head -n1 error)" = 'tmp.mount failed to become active'
 grep -Eq '^child[0-9]+[.]service$' queries
-test "$(wc -l <queries)" -le 16
+# Count every diagnostic call, including helpers, but exclude readiness polling.
+diagnostics=$(grep -c ' check_dependencies ' calls)
+test "$diagnostics" -le 16
 
 # A wide ordering frontier shares a single target walk and status query.
 peers=$(printf 'wide%s.service ' {1..80})

@@ -482,7 +482,8 @@ EOF_STATE
                 # ConditionResult defaults to no even when a prerequisite
                 # timed out before systemd could evaluate the conditions.
                 outcome=$(systemctl show -p ConditionResult -p ConditionTimestampMonotonic \
-                    -p RemainAfterExit -p ExecMainStartTimestampMonotonic -p Result "$unit")
+                    -p RemainAfterExit -p ExecMainStartTimestampMonotonic -p Result -p ActiveState,Job "$unit")
+                repoll=false
                 evaluated=false
                 skipped=false
                 started=false
@@ -490,6 +491,14 @@ EOF_STATE
                 result=
                 while IFS= read -r field; do
                     case "$field" in
+                        # The dependency walk can outlive a follow-up start.
+                        ActiveState=inactive) ;;
+                        ActiveState=*) repoll=true ;;
+                        Job=[1-9]*)
+                            case " $checked_jobs " in
+                                *" ${field#Job=}:verify-active "*) ;;
+                                *) repoll=true ;;
+                            esac ;;
                         ConditionTimestampMonotonic=[1-9]*) evaluated=true ;;
                         ConditionResult=no) skipped=true ;;
                         ExecMainStartTimestampMonotonic=[1-9]*) started=true ;;
@@ -499,6 +508,7 @@ EOF_STATE
                 done <<EOF_OUTCOME
 $outcome
 EOF_OUTCOME
+                if "$repoll"; then continue 2; fi
                 if "$evaluated" && "$skipped"; then continue; fi
                 if [ "$result" = exec-condition ]; then continue; fi
                 # An ordered Requisite may have stopped after a successful
