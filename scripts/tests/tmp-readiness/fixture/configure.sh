@@ -58,7 +58,11 @@ case " $* " in
         if test -e /run/tmp-test-verified || test -e /run/tmp-test-last-poll; then
             touch /run/tmp-test-repolled
         fi
-        timeout 20 sh -ec 'until test -e /run/tmp-test-entered; do sleep 0.1; done'
+        # Keep the watchdog within the host's 60s readiness deadline.
+        timeout 50 sh -ec 'until test -e /run/tmp-test-entered; do sleep 0.1; done' || {
+            echo 'tmpfiles did not enter the test gate' >&2
+            exit 1
+        }
         if test -e /run/tmp-test-polled; then
             touch /run/tmp-test-release
             kind=$(cat /etc/tmp-readiness-case)
@@ -381,8 +385,24 @@ UNIT
 #!/bin/sh
 set -eu
 case " $* " in
+    " show --value -p JobType -- "*)
+        if test -s /run/tmp-test-queued && test "$6" = "$(cat /run/tmp-test-queued)"; then
+            kind=$(systemctl.real "$@")
+            test "$kind" = start
+            touch /run/tmp-test-start-observed
+            echo "$kind"
+            exit 0
+        fi ;;
     # Dependency queries can also request Job for a single peer.
     *" -p Job "*" tmp.mount systemd-tmpfiles-setup.service ")
+        # Cancel only after readiness has received the selected job's type.
+        if test -s /run/tmp-test-queued && test ! -e /run/tmp-test-cancel-requested; then
+            test -e /run/tmp-test-start-observed || { echo 'missing start job lookup' >&2; exit 1; }
+            delay=$(systemctl.real show --value -p Job tmp-test-delay.service)
+            test "$delay" -gt 0
+            systemctl.real cancel "$delay"
+            touch /run/tmp-test-cancel-requested
+        fi
         unit=tmp.mount
         if test "$(cat /etc/tmp-readiness-case)" = tmpfiles-queued; then unit=systemd-tmpfiles-setup.service; fi
         state=$(systemctl.real "$@")
@@ -390,14 +410,11 @@ case " $* " in
         case "$job" in
             Job=[1-9]*)
                 if test ! -e /run/tmp-test-queued; then
-                    delay=$(systemctl.real show --value -p Job tmp-test-delay.service)
-                    test "$delay" -gt 0
-                    touch /run/tmp-test-queued
-                    systemctl.real cancel "$delay"
+                    echo "${job#Job=}" >/run/tmp-test-queued
                 fi ;;
             Job=)
                 if test ! -e /run/tmp-test-cancelled; then
-                    test -e /run/tmp-test-queued || { echo 'missing queued job observation' >&2; exit 1; }
+                    test -e /run/tmp-test-cancel-requested || { echo 'missing cancellation request' >&2; exit 1; }
                     test "$(systemctl.real show -p Job tmp-test-delay.service)" = Job=
                     touch /run/tmp-test-cancelled
                 fi ;;

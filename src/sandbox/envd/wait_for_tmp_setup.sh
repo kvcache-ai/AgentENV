@@ -289,21 +289,32 @@ EOF_TYPES
 winning_conflict() {
     # A required conflict wins. Between two optional jobs, require
     # evidence that systemd actually selected the conflicting unit.
+    candidates=
     for conflict in $1; do
         case " $checked_conflicts " in *" $conflict "*) continue ;; esac
-        if reaches_target RequiredBy,BoundBy "$conflict"; then return 0; fi
-        if reaches_target WantedBy,RequiredBy,BoundBy,UpheldBy "$conflict"; then
-            find_started_peers "$conflict"
-            if [ -n "$started_peers" ]; then return 0; fi
-        fi
         checked_conflicts="$checked_conflicts $conflict"
+        boot_closure mandatory
+        case "$mandatory" in *" $conflict "*) return 0 ;; esac
+        candidates="$candidates $conflict"
     done
-    return 1
+    [ -n "$candidates" ] || return 1
+    boot_closure reachable
+    set --
+    for conflict in $candidates; do
+        case "$reachable" in *" $conflict "*) set -- "$@" "$conflict" ;; esac
+    done
+    [ "$#" -gt 0 ] || return 1
+    find_started_peers "$@"
+    [ -n "$started_peers" ]
 }
 
 # Each forward closure is shared by all branches of this boot graph.
 boot_closure() {
-    edges=$1
+    scope=$1
+    case "$scope" in
+        mandatory) [ -z "$mandatory" ] || return 0; edges=Requires,BindsTo ;;
+        reachable) [ -z "$reachable" ] || return 0; edges=Wants,Requires,BindsTo,Upholds ;;
+    esac
     closure=" $target "
     set -- "$target"
     while [ "$#" -gt 0 ]; do
@@ -315,16 +326,17 @@ boot_closure() {
             set -- "$@" "$child"
         done
     done
+    case "$scope" in
+        mandatory) mandatory=$closure ;;
+        reachable) reachable=$closure ;;
+    esac
 }
 
 # An ordering cycle can force systemd to drop this node if all other jobs
 # are mandatory or demonstrably survived. Ordering alone pulls in no jobs.
 dropped_by_ordering_cycle() {
     [ -n "$orders_before" ] && [ -n "$orders_after" ] || return 1
-    if [ -z "$mandatory" ]; then
-        boot_closure Requires,BindsTo
-        mandatory=$closure
-    fi
+    boot_closure mandatory
     case "$mandatory" in *" $branch_unit "*) return 1 ;; esac
     # Walk backwards through prerequisites, not every service ordered
     # after tmpfiles. Query each predecessor at most once.
@@ -339,10 +351,7 @@ dropped_by_ordering_cycle() {
             case "$mandatory" in
                 *" $peer "*) ;;
                 *)
-                    if [ -z "$reachable" ]; then
-                        boot_closure Wants,Requires,BindsTo,Upholds
-                        reachable=$closure
-                    fi
+                    boot_closure reachable
                     case "$reachable" in *" $peer "*) optional="$optional $peer" ;; esac
                     continue ;;
             esac
@@ -427,14 +436,42 @@ EOF_DEP
 # A waiting verify-active job can become a start under the same ID.
 # Cache only observed starts, which must block readiness until they clear.
 start_jobs=
+untyped_jobs=
+known_jobs=
 observe_job() {
     case " $start_jobs " in *" $1 "*) kind=start; return ;; esac
     kind=$(systemctl show --value -p JobType -- "$1" 2>/dev/null) || kind=
+    # Remember the exact ID. A later successful lookup can still identify
+    # it as a verification, but must not clear a different vanished job.
+    if [ -z "$kind" ]; then
+        case " $untyped_jobs " in
+            *" $unit:$1 "*) ;;
+            *) untyped_jobs="$untyped_jobs $unit:$1" ;;
+        esac
+    else
+        case " $known_jobs " in *" $1 "*) ;; *) known_jobs="$known_jobs $1" ;; esac
+    fi
     case "$kind" in
         start|restart)
             start_jobs="$start_jobs $1"
             boot_jobs="$boot_jobs $unit" ;;
     esac
+}
+
+# Verification alone need not activate a unit. If no type was ever
+# observed, check for a boot Requisite before requiring a start outcome.
+missed_job() {
+    for entry in $untyped_jobs; do
+        [ "${entry%:*}" = "$1" ] || continue
+        case " $known_jobs " in *" ${entry##*:} "*) continue ;; esac
+        verifiers=$(show_dependencies --value -p RequisiteOf -- "$1") || exit 1
+        # shellcheck disable=SC2086
+        if [ -n "$verifiers" ] && reaches_target WantedBy,RequiredBy,BoundBy,UpheldBy $verifiers; then
+            return 1
+        fi
+        return 0
+    done
+    return 1
 }
 
 validated_state=
@@ -496,7 +533,10 @@ EOF_STATE
             for unit in $inactive; do
                 case " $loaded " in *" $unit "*) ;; *) continue ;; esac
                 walked=true
-                requested_at_boot "$unit" || continue
+                if ! requested_at_boot "$unit"; then
+                    missed_job "$unit" || continue
+                    boot_jobs="$boot_jobs $unit"
+                fi
                 # ConditionResult defaults to no even when a prerequisite
                 # timed out before systemd could evaluate the conditions.
                 outcome=$(systemctl show -p ConditionResult -p ConditionTimestampMonotonic \
