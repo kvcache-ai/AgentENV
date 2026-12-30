@@ -3797,7 +3797,7 @@ mod tests {
 
 impl From<crate::sandbox::SandboxMetric> for models::SandboxMetric {
     fn from(sample: crate::sandbox::SandboxMetric) -> Self {
-        Self::new(
+        let mut model = Self::new(
             sample.timestamp,
             sample.timestamp.timestamp(),
             sample.cpu_count,
@@ -3807,7 +3807,11 @@ impl From<crate::sandbox::SandboxMetric> for models::SandboxMetric {
             sample.mem_cache,
             sample.disk_used,
             sample.disk_total,
-        )
+        );
+        let clamp = |bytes: u64| i64::try_from(bytes).unwrap_or(i64::MAX);
+        model.net_rx_bytes = sample.network.map(|n| clamp(n.rx_bytes));
+        model.net_tx_bytes = sample.network.map(|n| clamp(n.tx_bytes));
+        model
     }
 }
 
