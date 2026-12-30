@@ -106,7 +106,7 @@ SCRIPT
     chmod 755 /usr/bin/systemctl
     if test "$1" != gated; then exit 0; fi
     ;;
-tmpfiles-cycle|tmpfiles-cycle-child|tmpfiles-cycle-long|tmpfiles-cycle-device|tmpfiles-cycle-optional|mount-cycle-ancestor)
+tmpfiles-cycle|tmpfiles-cycle-pair|tmpfiles-cycle-child|tmpfiles-cycle-long|tmpfiles-cycle-device|tmpfiles-cycle-optional|mount-cycle-ancestor)
     # Only the wanted branch can be dropped unless the peer is also optional.
     branch=systemd-tmpfiles-setup.service
     if test "$1" = mount-cycle-ancestor; then
@@ -139,7 +139,9 @@ UNIT
     previous=$branch
     if test "$1" = tmpfiles-cycle-child; then previous=tmp-test-child.service; fi
     for peer in $peers; do
-        printf '%s=%s\nAfter=%s\n' "$relation" "$peer" "$peer" >>tmp-test-boot.target
+        if test "$1" != tmpfiles-cycle-pair; then
+            printf '%s=%s\nAfter=%s\n' "$relation" "$peer" "$peer" >>tmp-test-boot.target
+        fi
         cat >"$peer" <<UNIT
 [Unit]
 DefaultDependencies=no
@@ -169,6 +171,10 @@ UNIT
         printf '[Unit]\nRequires=tmp-test-child.service\n' >"$drop"
     else
         printf '[Unit]\nAfter=%s\n' "$previous" >"$drop"
+    fi
+    if test "$1" = tmpfiles-cycle-pair; then
+        # Only the optional setup service pulls in its ordering peer.
+        printf 'Requires=%s\n' "$previous" >>"$drop"
     fi
     if test "$1" = tmpfiles-cycle-device; then
         # Removing the optional job also drops its sole device request.

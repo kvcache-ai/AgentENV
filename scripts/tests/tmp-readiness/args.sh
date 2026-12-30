@@ -20,6 +20,9 @@ mock_busybox() {
             if [[ -e marker ]]; then
                 [[ ! -e handed_off ]] || exit 2
                 touch handed_off
+            elif [[ ${scenario:-} == reload ]]; then
+                [[ ! -e reloaded ]] || exit 2
+                touch reloaded
             elif [[ ${scenario:-} == verify ]]; then
                 [[ $(cat polls) -lt 5 ]] || exit 2
             elif [[ ${scenario:-} == recover-* || ${scenario:-} == upgrade-* || ${scenario:-} == vanished-* ]]; then
@@ -146,7 +149,10 @@ systemctl() {
     case "$3" in
         Id)
             local mount_active=inactive mount_job='' setup_active=active
-            if [[ ${scenario:-} == transition-* ]]; then
+            if [[ ${scenario:-} == reload ]]; then
+                mount_active=active
+                if [[ -e reloaded ]]; then touch active_again; else setup_active=reloading; fi
+            elif [[ ${scenario:-} == transition-* ]]; then
                 if [[ -s samples ]]; then mount_active=active; fi
                 echo poll >>samples
             elif [[ ( ${scenario:-} == stale-active || ${scenario:-} == stale-absent ) && ! -e queued ]]; then
@@ -183,7 +189,22 @@ systemctl() {
                     if [[ $scenario == shared-open && ${!#} == second.target ]]; then return 0; fi
                     if [[ $scenario == shared-optional ]]; then echo Conflicts=wide80.service
                     else echo ConflictedBy=helper.service; fi ;;
+                loop.service)
+                    printf 'Id=loop.service\nBefore=tmp.mount\n'
+                    if [[ $scenario != branch-linear ]]; then echo After=tmp.mount; fi
+                    case "$scenario" in
+                        branch-missing) printf 'LoadState=not-found\nActiveState=inactive\n' ;;
+                        branch-failed) printf 'LoadState=loaded\nActiveState=failed\n' ;;
+                        *) printf 'LoadState=loaded\nActiveState=inactive\n' ;;
+                    esac ;;
                 tmp.mount)
+                    if [[ $scenario == branch-* ]]; then
+                        printf 'Id=tmp.mount\nWantedBy=default.target\nLoadState=loaded\nActiveState=inactive\nAfter=loop.service\n'
+                        if [[ $scenario != branch-linear ]]; then echo Before=loop.service; fi
+                        if [[ $scenario != branch-wants ]]; then echo Requires=loop.service; fi
+                        if [[ $scenario == branch-started ]]; then echo InactiveExitTimestampMonotonic=123; fi
+                        return
+                    fi
                     if [[ $scenario == shared-* ]]; then
                         printf 'Id=tmp.mount\nActiveState=inactive\nWantedBy=first.target second.target\n'
                         return
@@ -288,7 +309,9 @@ systemctl() {
                     if [[ $6 == default.target ]]; then
                         echo shared.target
                     elif [[ $6 == shared.target ]]; then
-                        if [[ $scenario == shared-optional ]]; then
+                        if [[ $scenario == branch-* ]]; then
+                            echo tmp.mount loop.service
+                        elif [[ $scenario == shared-optional ]]; then
                             echo wide80.service
                         elif [[ $scenario == vanished-* ]]; then
                             echo helper.service
@@ -402,6 +425,10 @@ result=0
 run_probe || result=$?
 test "$result" = 42
 
+# A self-initiated reload has no Job, but can still modify /tmp.
+scenario=reload run_probe
+test -e active_again
+
 # A follow-up job can start or finish during the boot dependency walk.
 for state in active job; do
     : >samples
@@ -484,6 +511,15 @@ result=0
 scenario=peer-unevaluated run_probe 2>error || result=$?
 test "$result" = 1
 grep -Fxq 'tmp.mount failed to become active' error
+
+# A wanted unit and the job it requires can both disappear in one cycle.
+scenario=branch-cycle run_probe
+for state in linear wants started failed missing; do
+    result=0
+    scenario=branch-"$state" run_probe 2>error || result=$?
+    test "$result" = 1
+    grep -Fxq 'tmp.mount failed to become active' error
+done
 
 # A cycle can discard a required descendant and transitively its requester.
 scenario=child-cycle run_probe

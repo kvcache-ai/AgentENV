@@ -115,8 +115,15 @@ tmpfiles-cycle*|mount-cycle-ancestor)
     fi
     previous=$cycle_start
     for peer in $peers; do
-        if test "$peer" != "$discarded"; then systemctl is-active --quiet "$peer"; fi
-        systemctl show -p "$relation" --value tmp-test-boot.target | grep -Fwq "$peer"
+        if test "$kind" = tmpfiles-cycle-pair; then
+            systemctl show -p Requires --value "$setup" | grep -Fwq "$peer"
+            direct=$(systemctl show -p Wants -p Requires --value tmp-test-boot.target)
+            if echo "$direct" | grep -Fwq "$peer"; then exit 1; fi
+            check_discarded "$peer"
+        else
+            if test "$peer" != "$discarded"; then systemctl is-active --quiet "$peer"; fi
+            systemctl show -p "$relation" --value tmp-test-boot.target | grep -Fwq "$peer"
+        fi
         systemctl show -p After --value "$peer" | grep -Fwq "$previous"
         previous=$peer
     done

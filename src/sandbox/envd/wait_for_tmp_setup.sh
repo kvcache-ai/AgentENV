@@ -167,9 +167,11 @@ dropped_at_boot() {
 # invalidates its requester. Batch each level, keeping evidence per unit.
 branch_conflicts() {
     required_seen=" $* "
+    idle_required=
     while [ "$#" -gt 0 ]; do
         links=$(show_dependencies -p Requires -p BindsTo -p Conflicts -p ConflictedBy \
-            -p WantedBy,RequiredBy,BoundBy,UpheldBy -p Id,Before,After,ActiveState,Job,InactiveExitTimestampMonotonic \
+            -p WantedBy,RequiredBy,BoundBy,UpheldBy -p Id,Before,After,ActiveState,Job,LoadState \
+            -p InactiveExitTimestampMonotonic,ConditionTimestampMonotonic \
             -- "$@") || exit 1
         set --
         # Verification and stop jobs do not prove the unit was started.
@@ -184,7 +186,7 @@ branch_conflicts() {
         esac
         # systemctl separates units with a blank line. Add one for the last.
         branch_unit='' parents='' required_units='' conflicts='' orders_before='' orders_after=''
-        dispatched=false
+        dispatched=false branch_loaded=false
         while IFS= read -r link; do
             case "$link" in
                 Id=*) branch_unit=${link#Id=} ;;
@@ -193,13 +195,18 @@ branch_conflicts() {
                 Conflicts=*|ConflictedBy=*) conflicts="$conflicts ${link#*=}" ;;
                 Before=*) orders_before=${link#Before=} ;;
                 After=*) orders_after=${link#After=} ;;
+                LoadState=loaded) branch_loaded=true ;;
                 ActiveState=inactive) ;;
-                ActiveState=*|InactiveExitTimestampMonotonic=[1-9]*) dispatched=true ;;
+                ActiveState=*|InactiveExitTimestampMonotonic=[1-9]*|ConditionTimestampMonotonic=[1-9]*) dispatched=true ;;
                 '')
                     if [ "$branch_unit" = "$node" ]; then upstream=$parents; fi
                     case " $branch_protected " in *" $branch_unit "*) dispatched=true ;; esac
                     if ! "$dispatched"; then
                         if winning_conflict "$conflicts" || dropped_by_ordering_cycle; then return 0; fi
+                        # If a cycle removes this entire branch, its last
+                        # member can still trace the cycle through earlier
+                        # unstarted members of the same Requires/BindsTo walk.
+                        if "$branch_loaded"; then idle_required="$idle_required $branch_unit"; fi
                         for child in $required_units; do
                             case "$required_seen" in *" $child "*) continue ;; esac
                             required_seen="$required_seen$child "
@@ -207,7 +214,7 @@ branch_conflicts() {
                         done
                     fi
                     branch_unit='' parents='' required_units='' conflicts='' orders_before='' orders_after=''
-                    dispatched=false ;;
+                    dispatched=false branch_loaded=false ;;
             esac
         done <<EOF_LINKS
 $links
@@ -338,12 +345,14 @@ boot_closure() {
     esac
 }
 
-# An ordering cycle can force systemd to drop this node if all other jobs
-# are mandatory or demonstrably survived. Ordering alone pulls in no jobs.
+# Cycle peers must be required by this branch, mandatory at boot, or
+# demonstrably started. Ordering alone pulls in no jobs.
 dropped_by_ordering_cycle() {
     [ -n "$orders_before" ] && [ -n "$orders_after" ] || return 1
     boot_closure mandatory
     case "$mandatory" in *" $branch_unit "*) return 1 ;; esac
+    required_peers=$mandatory
+    if "$branch_loaded"; then required_peers="$required_peers$idle_required "; fi
     # Walk backwards through prerequisites, not every service ordered
     # after tmpfiles. Query each predecessor at most once.
     predecessors=$orders_after
@@ -354,7 +363,7 @@ dropped_by_ordering_cycle() {
         for peer in $predecessors; do
             case "$visited" in *" $peer "*) continue ;; esac
             visited="$visited$peer "
-            case "$mandatory" in
+            case "$required_peers" in
                 *" $peer "*) ;;
                 *)
                     boot_closure reachable
@@ -515,8 +524,10 @@ while :; do
                         ActiveState=failed) failed="$failed $unit" ;;
                         ActiveState=inactive) inactive="$inactive $unit" ;;
                     esac
-                    # ExecStopPost can still modify /tmp without a stop job.
-                    case "$line" in ActiveState=activating|ActiveState=deactivating) pending=true ;; esac ;;
+                    # ExecStopPost and self-initiated reloads can modify /tmp without a job.
+                    case "$line" in
+                        ActiveState=activating|ActiveState=deactivating|ActiveState=reloading) pending=true ;;
+                    esac ;;
             esac
         done <<EOF_STATE
 $state
