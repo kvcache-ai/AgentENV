@@ -9,6 +9,7 @@ Go implementation of a distributed Gateway and pluggable Scheduler for AgentENV.
 - Gateway aggregates `GET /nodes` across all observed nodes in the scheduler.
 - Gateway resolves `GET /nodes/{id}` via scheduler and proxies to the target node.
 - Gateway routes sandbox requests by existing sandbox-to-node binding.
+- Gateway can serve both planes together (`gateway.mode = "all"`, default) or run as dedicated `control_plane` and `data_plane` deployments.
 - Scheduler exposes gRPC API and supports pluggable strategy providers.
 - Built-in strategies in v1: round_robin and random.
 - Scheduler supports both static node configuration and Kubernetes EndpointSlice discovery.
@@ -118,11 +119,14 @@ make run-gateway
 
 The default local config uses `127.0.0.1:9090` for the scheduler.
 
-The gateway and runtime nodes require the same API key for control-plane APIs.
-The gateway reads `AENV_API_KEY` or `/run/secrets/api-key`; it does not generate
-a key. It does not read the metadata catalog: for a team API key, it asks a
-runtime node who the key authenticates as (`GET /internal/auth`) and keeps the
-answer for 10 seconds.
+The gateway and runtime nodes require the same API key for control-plane APIs
+(`gateway.mode` set to `all` or `control_plane`). In those modes, the gateway
+reads `AENV_API_KEY` or `/run/secrets/api-key`; it does not generate a key. A
+dedicated data-plane gateway (`gateway.mode = "data_plane"` or
+`GATEWAY_MODE=data_plane`) serves no control-plane routes and does not load or
+require `AENV_API_KEY`. The gateway does not read the metadata catalog: for a
+team API key, it asks a runtime node who the key authenticates as
+(`GET /internal/auth`) and keeps the answer for 10 seconds.
 
 The gateway routes data-plane requests without authenticating them
 because only the owning runtime has the sandbox policy needed to distinguish
@@ -315,7 +319,12 @@ When all nodes are filtered out, sandbox placement and build allocation requests
 
 ## Gateway configuration
 
-- `gateway.scheduler_addr` points to the primary scheduler. The gateway uses it for scheduling, assignment writes, node listing, node detail resolution, and P2P scheduler APIs.
+- `gateway.mode` selects which plane(s) a gateway process serves:
+  - `all` (default): serves both control-plane APIs and sandbox data-plane traffic on one listener.
+  - `control_plane`: serves only control-plane APIs (plus local `GET /health`) and rejects sandbox data-plane requests (sandbox proxy hosts, `/proxy`, and header-routed unmatched paths) with HTTP 404.
+  - `data_plane`: serves only sandbox data-plane traffic (host-routed, `/proxy`, and header-routed HTTP, WebSocket, streaming, and HTTP `CONNECT`, plus local `GET /health`) and returns HTTP 404 for all unrouted or control-plane requests. `data_plane` mode does not require `AENV_API_KEY` (or `/run/secrets/api-key`), and when `gateway.query_only_scheduler_addr` is configured it does not dial or require `gateway.scheduler_addr`.
+- `GATEWAY_MODE=<all|control_plane|data_plane>` overrides `gateway.mode` from the environment.
+- `gateway.scheduler_addr` points to the primary scheduler. The gateway uses it for scheduling, assignment writes, node listing, node detail resolution, and P2P scheduler APIs. Required in `all` and `control_plane` modes, and in `data_plane` mode when `gateway.query_only_scheduler_addr` is empty.
 - `gateway.query_only_scheduler_addr` optionally points to a query-only scheduler. When set, sandbox `LookupNode` routing uses this client; when unset, gateway falls back to `gateway.scheduler_addr`.
 - `gateway.request_timeout` must be a duration string such as `"30s"` in JSON config files. The effective timeout must be greater than zero after environment overrides.
 - `gateway.request_timeout` bounds scheduler route resolution and regular control-plane requests. Data-plane requests routed by sandbox headers or host-based sandbox domains, streaming requests, and WebSocket connections reuse the client context after routing and are not cut off by this timeout.

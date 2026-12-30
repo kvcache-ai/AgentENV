@@ -19,6 +19,12 @@ import (
 
 const defaultSchedulerArtifactStoreCapacity = 1_000_000
 
+const (
+	GatewayModeAll          = "all"
+	GatewayModeControlPlane = "control_plane"
+	GatewayModeDataPlane    = "data_plane"
+)
+
 // DefaultGatewayScheduleHintMaxBodyBytes bounds request buffering for scheduling hints.
 const DefaultGatewayScheduleHintMaxBodyBytes = 64 * 1024
 
@@ -313,6 +319,7 @@ func (t GatewayTLSConfig) MarshalJSON() ([]byte, error) {
 }
 
 type GatewayConfig struct {
+	Mode                        string           `json:"mode"`
 	HTTPSListenAddr             string           `json:"https_listen_addr"`
 	TLS                         GatewayTLSConfig `json:"tls"`
 	HTTPListenAddr              string           `json:"http_listen_addr"`
@@ -334,6 +341,7 @@ type GatewayConfig struct {
 
 func (g *GatewayConfig) UnmarshalJSON(data []byte) error {
 	type wire struct {
+		Mode                        *string           `json:"mode"`
 		HTTPSListenAddr             *string           `json:"https_listen_addr"`
 		TLS                         *GatewayTLSConfig `json:"tls"`
 		HTTPListenAddr              *string           `json:"http_listen_addr"`
@@ -356,6 +364,9 @@ func (g *GatewayConfig) UnmarshalJSON(data []byte) error {
 		return err
 	}
 
+	if parsed.Mode != nil {
+		g.Mode = strings.TrimSpace(*parsed.Mode)
+	}
 	if parsed.HTTPSListenAddr != nil {
 		g.HTTPSListenAddr = *parsed.HTTPSListenAddr
 	}
@@ -503,6 +514,7 @@ func defaultConfig(service string) Config {
 			},
 		},
 		Gateway: GatewayConfig{
+			Mode:                     GatewayModeAll,
 			HTTPSListenAddr:          ":8080",
 			TLS:                      GatewayTLSConfig{Mode: "off"},
 			HTTPListenAddr:           ":8080",
@@ -531,6 +543,7 @@ func overrideWithEnv(cfg *Config) error {
 	set("SCHEDULER_METRICS_LISTEN_ADDR", &cfg.Scheduler.MetricsListenAddr)
 	set("SCHEDULER_STRATEGY", &cfg.Scheduler.Strategy)
 	set("SCHEDULER_REDIS_ADDR", &cfg.Scheduler.RedisAddr)
+	set("GATEWAY_MODE", &cfg.Gateway.Mode)
 	set("GATEWAY_HTTPS_LISTEN_ADDR", &cfg.Gateway.HTTPSListenAddr)
 	// The node admin API key is a credential: pass it via env/Secret (same
 	// agentenv-auth secret the nodes use), never via config files.
@@ -624,6 +637,9 @@ func splitCommaSeparated(raw string) []string {
 }
 
 func (c *Config) applyDefaults() {
+	if strings.TrimSpace(c.Gateway.Mode) == "" {
+		c.Gateway.Mode = GatewayModeAll
+	}
 	if c.Gateway.TLS.Mode == "" {
 		c.Gateway.TLS.Mode = "off"
 	}
@@ -779,6 +795,11 @@ func (c Config) validate(schedulerQueryOnly bool) error {
 		}
 	}
 	if c.Service == "gateway" {
+		switch c.Gateway.Mode {
+		case GatewayModeAll, GatewayModeControlPlane, GatewayModeDataPlane:
+		default:
+			return errors.New("gateway.mode must be one of all, control_plane, data_plane")
+		}
 		if err := c.Gateway.validateTLS(); err != nil {
 			return err
 		}
@@ -788,7 +809,11 @@ func (c Config) validate(schedulerQueryOnly bool) error {
 		if c.Gateway.MetricsListenAddr == "" {
 			return errors.New("gateway.metrics_listen_addr is required")
 		}
-		if c.Gateway.SchedulerAddr == "" {
+		if c.Gateway.Mode == GatewayModeDataPlane {
+			if strings.TrimSpace(c.Gateway.SchedulerAddr) == "" && strings.TrimSpace(c.Gateway.QueryOnlySchedulerAddr) == "" {
+				return errors.New("gateway.scheduler_addr or gateway.query_only_scheduler_addr is required")
+			}
+		} else if strings.TrimSpace(c.Gateway.SchedulerAddr) == "" {
 			return errors.New("gateway.scheduler_addr is required")
 		}
 		if c.Gateway.RequestTimeout <= 0 {

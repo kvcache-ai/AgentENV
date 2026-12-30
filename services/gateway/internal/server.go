@@ -6,6 +6,7 @@ import (
 	"crypto/subtle"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"math"
 	"net"
@@ -49,6 +50,9 @@ const (
 )
 
 type ServerOptions struct {
+	// Mode selects which plane(s) this gateway serves: config.GatewayModeAll
+	// (default), config.GatewayModeControlPlane, or config.GatewayModeDataPlane.
+	Mode                        string
 	APIKey                      string
 	RequestTimeout              time.Duration
 	MaxResponseSize             int64
@@ -63,6 +67,7 @@ type ServerOptions struct {
 }
 
 type Server struct {
+	mode               string
 	logger             *zap.Logger
 	scheduler          schedulerv1.SchedulerClient
 	queryOnlyScheduler schedulerv1.SchedulerClient
@@ -81,10 +86,22 @@ type Server struct {
 	clusterListNodeTimeout      time.Duration
 	scheduleHintMaxBodyBytes    int64
 	scheduleHintRejectOversized bool
+
+	controlPlaneMux       *http.ServeMux
+	unmatchedControlPlane http.HandlerFunc
 }
 
 func NewServer(logger *zap.Logger, schedulerClient schedulerv1.SchedulerClient, options ServerOptions) (*Server, error) {
-	if options.APIKey == "" {
+	mode := strings.TrimSpace(options.Mode)
+	if mode == "" {
+		mode = config.GatewayModeAll
+	}
+	switch mode {
+	case config.GatewayModeAll, config.GatewayModeControlPlane, config.GatewayModeDataPlane:
+	default:
+		return nil, fmt.Errorf("unsupported gateway mode %q", options.Mode)
+	}
+	if mode != config.GatewayModeDataPlane && options.APIKey == "" {
 		return nil, errors.New("API key is required")
 	}
 	if options.ScheduleHintMaxBodyBytes == 0 {
@@ -102,9 +119,17 @@ func NewServer(logger *zap.Logger, schedulerClient schedulerv1.SchedulerClient, 
 	if queryOnlyScheduler == nil {
 		queryOnlyScheduler = schedulerClient
 	}
+	if mode == config.GatewayModeDataPlane {
+		if queryOnlyScheduler == nil {
+			return nil, errors.New("scheduler client is required")
+		}
+	} else if schedulerClient == nil {
+		return nil, errors.New("scheduler client is required")
+	}
 
 	proxyTransport := newProxyTransport()
-	return &Server{
+	server := &Server{
+		mode:                mode,
 		teamKeys:            newTeamKeyCache(),
 		logger:              logger,
 		scheduler:           schedulerClient,
@@ -120,7 +145,15 @@ func NewServer(logger *zap.Logger, schedulerClient schedulerv1.SchedulerClient, 
 		clusterListNodeTimeout:      options.ClusterListNodeTimeout,
 		scheduleHintMaxBodyBytes:    options.ScheduleHintMaxBodyBytes,
 		scheduleHintRejectOversized: options.ScheduleHintRejectOversized,
-	}, nil
+	}
+	if mode != config.GatewayModeDataPlane {
+		server.controlPlaneMux = server.buildControlPlaneMux()
+		server.unmatchedControlPlane = server.wrapControlPlaneRoute(
+			routeSourceSchedule,
+			server.scheduledControlPlaneRoute(false, false),
+		)
+	}
+	return server, nil
 }
 
 // newProxyTransport builds the transport shared by all reverse proxies
@@ -145,10 +178,11 @@ func (s *Server) SandboxProxyDomains() []string {
 	return s.sandboxProxyDomains
 }
 
+func (s *Server) Mode() string {
+	return s.mode
+}
+
 func (s *Server) Handler() http.Handler {
-	// We avoid http.ServeMux because it normalizes request paths (e.g.
-	// decoding %2F → / and issuing 301 redirects), which breaks proxy
-	// forwarding of percent-encoded path segments such as /files/%2F.
 	return s.instrumentGatewayHTTP(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if s.isLocalGatewayEndpointRequest(r) {
 			if r.URL.Path == "/health" {
@@ -162,7 +196,14 @@ func (s *Server) Handler() http.Handler {
 			}
 			return
 		}
-		s.handleProxy(w, r)
+		switch s.mode {
+		case config.GatewayModeDataPlane:
+			s.serveDataPlaneOnly(w, r)
+		case config.GatewayModeControlPlane:
+			s.serveControlPlaneOnly(w, r)
+		default:
+			s.serveCombined(w, r)
+		}
 	}))
 }
 
@@ -187,50 +228,107 @@ func (s *Server) writeJSON(w http.ResponseWriter, status int, value any) {
 	}
 }
 
-func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request) {
-	longLived := isWebSocketRequest(r) || isStreamingRequest(r)
-	routingCtx, cancelRouting := context.WithTimeout(r.Context(), s.requestTimeout)
-	defer cancelRouting()
-
+// serveCombined dispatches both planes on one listener (mode == "all"):
+// sandbox proxy hosts own their entire path space, matched control-plane APIs
+// take precedence over routing headers on the base API host, and unmatched
+// requests with /proxy or routing headers go to the data plane before falling
+// back to the scheduled control-plane catch-all.
+func (s *Server) serveCombined(w http.ResponseWriter, r *http.Request) {
 	hostRoute, hostRouteErr := s.hostRouteForRequest(r)
 	if hostRouteErr != nil {
-		setGatewayRouteSource(w, routeSourceHost)
-		s.logger.Debug("host routing rejected",
-			zap.String("host", r.Host),
-			zap.Error(hostRouteErr),
-			zap.Int("status", http.StatusBadRequest),
-		)
-		http.Error(w, hostRouteErr.Error(), http.StatusBadRequest)
+		s.rejectHostRoute(w, r, hostRouteErr)
 		return
 	}
+	if hostRoute != nil {
+		s.handleDataPlaneProxy(w, r, hostRoute)
+		return
+	}
+	if muxReq, ok := s.matchExplicitControlPlaneRoute(r); ok {
+		s.controlPlaneMux.ServeHTTP(w, muxReq)
+		return
+	}
+	if isExplicitProxyPath(r.URL.Path) || hasProxyRoutingHeaders(r.Header) {
+		s.handleDataPlaneProxy(w, r, nil)
+		return
+	}
+	s.unmatchedControlPlane(w, r)
+}
 
-	operation, snapshotRef := snapshotRequestOperation(r)
-	route, pathRouted := matchPathRoute(r.Method, r.URL.Path)
-	nodeID, nodeDetail := isNodeDetailRequest(r)
-	var listHandler func(http.ResponseWriter, *http.Request, context.Context)
+// serveControlPlaneOnly serves control-plane APIs and rejects all sandbox
+// data-plane traffic (host-based, /proxy, or header-routed unmatched paths).
+func (s *Server) serveControlPlaneOnly(w http.ResponseWriter, r *http.Request) {
+	hostRoute, hostRouteErr := s.hostRouteForRequest(r)
+	if hostRouteErr != nil {
+		s.rejectHostRoute(w, r, hostRouteErr)
+		return
+	}
+	if hostRoute != nil {
+		setGatewayRouteSource(w, routeSourceHost)
+		http.NotFound(w, r)
+		return
+	}
+	if muxReq, ok := s.matchExplicitControlPlaneRoute(r); ok {
+		s.controlPlaneMux.ServeHTTP(w, muxReq)
+		return
+	}
+	if isExplicitProxyPath(r.URL.Path) || hasProxyRoutingHeaders(r.Header) {
+		setGatewayRouteSource(w, routeSourceHeader)
+		http.NotFound(w, r)
+		return
+	}
+	if r.Method == http.MethodConnect {
+		setGatewayRouteSource(w, routeSourceGateway)
+		http.NotFound(w, r)
+		return
+	}
+	s.unmatchedControlPlane(w, r)
+}
+
+// serveDataPlaneOnly serves sandbox data-plane traffic without exposing any
+// control-plane route or requiring a deployment API key.
+func (s *Server) serveDataPlaneOnly(w http.ResponseWriter, r *http.Request) {
+	hostRoute, hostRouteErr := s.hostRouteForRequest(r)
+	if hostRouteErr != nil {
+		s.rejectHostRoute(w, r, hostRouteErr)
+		return
+	}
+	if hostRoute != nil {
+		s.handleDataPlaneProxy(w, r, hostRoute)
+		return
+	}
+	if isExplicitProxyPath(r.URL.Path) || hasProxyRoutingHeaders(r.Header) {
+		s.handleDataPlaneProxy(w, r, nil)
+		return
+	}
+	setGatewayRouteSource(w, routeSourceGateway)
+	http.NotFound(w, r)
+}
+
+func (s *Server) rejectHostRoute(w http.ResponseWriter, r *http.Request, err error) {
+	setGatewayRouteSource(w, routeSourceHost)
+	s.logger.Debug("host routing rejected",
+		zap.String("host", r.Host),
+		zap.Error(err),
+		zap.Int("status", http.StatusBadRequest),
+	)
+	http.Error(w, err.Error(), http.StatusBadRequest)
+}
+
+func isLongLivedRequest(r *http.Request) bool {
+	return isWebSocketRequest(r) || isStreamingRequest(r)
+}
+
+// handleDataPlaneProxy forwards sandbox data-plane traffic (host-routed or
+// header-routed) to the owning runtime node via LookupNode. Data-plane
+// authorization is enforced by the owning runtime node.
+func (s *Server) handleDataPlaneProxy(w http.ResponseWriter, r *http.Request, hostRoute *hostRoute) {
+	var routeSource routeSource
 	var sandboxID string
-	routeSource := routeSourceSchedule
-
-	// A sandbox host owns its entire path. On the API host, only unmatched
-	// paths can fall back to routing headers.
-	switch {
-	case hostRoute != nil:
+	if hostRoute != nil {
 		s.logHostRoutingHeaderConflicts(r, hostRoute)
-		routeSource, sandboxID = routeSourceHost, hostRoute.sandboxID
-	case isSandboxMetricsListRequest(r):
-		listHandler = s.handleSandboxMetricsList
-	case isClusterListRequest(r):
-		listHandler = s.handleClusterList
-	case isNodeListRequest(r):
-		listHandler = s.handleNodeList
-	case nodeDetail:
-		routeSource = routeSourcePath
-	case pathRouted && !route.allocatesBuild():
-		routeSource, sandboxID = routeSourcePath, route.id
-	case route.allocatesBuild(), operation != snapshotOperationNone,
-		isCatalogRequest(r), isSandboxCreateRequest(r), r.URL.Path == snapshotPlacementPath:
-		// Keep control-plane requests on the scheduler even with routing headers.
-	case isExplicitProxyPath(r.URL.Path) || hasProxyRoutingHeaders(r.Header):
+		routeSource = routeSourceHost
+		sandboxID = hostRoute.sandboxID
+	} else {
 		routeSource = routeSourceHeader
 		id, err := headerRouteSandboxID(r.Header)
 		if err != nil {
@@ -241,113 +339,19 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request) {
 		sandboxID = id
 	}
 
-	if !isDataPlaneRouteSource(routeSource) {
-		if status := s.controlPlaneStatus(r); status != 0 {
-			if isTeamKeyCreation(r) {
-				s.writeJSONError(w, status, http.StatusText(status))
-				return
-			}
-			w.WriteHeader(status)
-			return
-		}
-		// A control-plane request must never trigger the node's header fallback.
-		if hasProxyRoutingHeaders(r.Header) {
-			r = r.Clone(r.Context())
-			r.Header.Del(headerSandboxID)
-			r.Header.Del(headerE2BSandboxID)
-			r.Header.Del(headerTargetPort)
-			r.Header.Del(headerE2BTargetPort)
-		}
-	}
-
-	if listHandler != nil {
-		setGatewayRouteSource(w, routeSourceGateway)
-		listHandler(w, r, routingCtx)
-		return
-	}
 	setGatewayRouteSource(w, routeSource)
-	if nodeDetail && routeSource == routeSourcePath {
-		s.handleNodeDetail(w, r, routingCtx, nodeID, longLived)
+
+	routingCtx, cancelRouting := context.WithTimeout(r.Context(), s.requestTimeout)
+	defer cancelRouting()
+
+	rpcStart := time.Now()
+	resp, err := s.queryOnlyScheduler.LookupNode(routingCtx, &schedulerv1.LookupNodeRequest{SandboxId: sandboxID})
+	recordGatewaySchedulerRPC("LookupNode", rpcStart, err)
+	if err != nil {
+		s.writeSchedulerError(w, err)
 		return
 	}
-
-	hasSandbox := sandboxID != ""
-	buildReadRequest := routeSource == routeSourcePath && route.owner == ownerBuildRead
-	var node *schedulerv1.Node
-	ownerBound := false
-	buildReadFallback := false
-
-	if hasSandbox {
-		rpcStart := time.Now()
-		resp, err := s.queryOnlyScheduler.LookupNode(routingCtx, &schedulerv1.LookupNodeRequest{SandboxId: sandboxID})
-		recordGatewaySchedulerRPC("LookupNode", rpcStart, err)
-		if buildReadRequest && status.Code(err) == codes.NotFound {
-			// Completed and v2 template builds use the shared metadata catalog.
-			hasSandbox = false
-			buildReadFallback = true
-			routeSource = routeSourceSchedule
-			setGatewayRouteSource(w, routeSource)
-		} else if err != nil {
-			s.writeSchedulerError(w, err)
-			return
-		} else {
-			node = resp.GetNode()
-		}
-	}
-	if !hasSandbox {
-		if operation != snapshotOperationNone {
-			routedNode, routedOwnerBound, routingErr := s.routeSnapshotRequest(
-				routingCtx, r, operation, snapshotRef,
-			)
-			if routingErr != nil {
-				s.logger.Warn("snapshot routing failed",
-					zap.String("method", r.Method),
-					zap.String("path", r.URL.Path),
-					zap.String("snapshot_ref", snapshotRef),
-					zap.Error(routingErr),
-				)
-				if routingErr.statusCode == http.StatusUnauthorized {
-					w.WriteHeader(http.StatusUnauthorized)
-					return
-				}
-				s.writeJSONError(w, routingErr.statusCode, routingErr.message)
-				return
-			}
-			node = routedNode
-			ownerBound = routedOwnerBound
-		} else {
-			// Shared-catalog APIs and completed build reads have no sandbox
-			// placement signal; keep them off the resource-filtered path.
-			scheduleReq := &schedulerv1.ScheduleRequest{}
-			if buildReadFallback || isCatalogRequest(r) {
-				scheduleReq.SandboxAgnostic = true
-			} else {
-				hint, err := buildScheduleHint(r, s.scheduleHintMaxBodyBytes, s.scheduleHintRejectOversized)
-				if err != nil {
-					if errors.Is(err, errScheduleHintBodyTooLarge) {
-						http.Error(w, err.Error(), http.StatusRequestEntityTooLarge)
-						return
-					}
-					s.logger.Warn("Fatal error when building schedule hint",
-						zap.String("method", r.Method),
-						zap.String("path", r.URL.Path),
-						zap.Error(err),
-					)
-					http.Error(w, "failed to read request body", http.StatusBadRequest)
-					return
-				}
-				scheduleReq.Hint = hint
-			}
-			rpcStart := time.Now()
-			resp, err := s.scheduler.Schedule(routingCtx, scheduleReq)
-			recordGatewaySchedulerRPC("Schedule", rpcStart, err)
-			if err != nil {
-				s.writeSchedulerError(w, err)
-				return
-			}
-			node = resp.GetNode()
-		}
-	}
+	node := resp.GetNode()
 
 	s.logger.Debug("gateway routed request",
 		zap.String("method", r.Method),
@@ -358,7 +362,7 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request) {
 		zap.String("upstream_endpoint", node.GetEndpoint()),
 	)
 
-	if r.Method == http.MethodConnect && isDataPlaneRouteSource(routeSource) {
+	if r.Method == http.MethodConnect {
 		s.relayDataPlaneConnect(w, r, routingCtx, node, hostRoute)
 		return
 	}
@@ -366,23 +370,15 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request) {
 	decodedPath, escapedPath := upstreamTargetPaths(routeSource, r.URL.Path, requestEscapedPath(r))
 	upstreamURL, err := joinUpstream(node.GetEndpoint(), decodedPath, escapedPath, r.URL.RawQuery)
 	if err != nil {
-		if ownerBound {
-			s.writeJSONError(w, http.StatusServiceUnavailable, "snapshot owner unavailable")
-		} else {
-			http.Error(w, "invalid upstream endpoint", http.StatusBadGateway)
-		}
+		http.Error(w, "invalid upstream endpoint", http.StatusBadGateway)
 		return
 	}
 
 	// Data-plane requests may legitimately wait for a guest service longer than
-	// the route-resolution deadline. Keep the client context after the node has
-	// been selected; control-plane and scheduled requests retain the bounded
-	// gateway request timeout.
-	upstreamCtx, cancelUpstream := requestContextForProxy(
-		r,
-		routingCtx,
-		longLived || isDataPlaneRouteSource(routeSource),
-	)
+	// the route-resolution deadline; retain the client context once LookupNode
+	// has resolved the owning node.
+	longLived := isLongLivedRequest(r)
+	upstreamCtx, cancelUpstream := requestContextForProxy(r, routingCtx, true)
 	defer cancelUpstream()
 
 	s.proxyRequest(
@@ -392,10 +388,8 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request) {
 		upstreamURL,
 		node,
 		proxyRequestOptions{
-			recordAssignment: shouldRecordAssignment(r, routeSource, hasSandbox),
 			hostRoute:        hostRoute,
 			flushImmediately: longLived,
-			ownerBound:       ownerBound,
 		},
 	)
 }

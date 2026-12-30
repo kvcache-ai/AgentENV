@@ -1084,3 +1084,86 @@ func TestDNSConfigValidation(t *testing.T) {
 		})
 	}
 }
+
+func TestLoadGatewayModeAndEnvironmentOverride(t *testing.T) {
+	cfg, err := Load("", "gateway")
+	if err != nil {
+		t.Fatalf("load default gateway config failed: %v", err)
+	}
+	if cfg.Gateway.Mode != GatewayModeAll {
+		t.Fatalf("default gateway mode = %q, want %q", cfg.Gateway.Mode, GatewayModeAll)
+	}
+
+	for _, tc := range []struct {
+		name    string
+		json    string
+		env     string
+		want    string
+		wantErr bool
+	}{
+		{name: "json all", json: `{"gateway":{"mode":"all"}}`, want: GatewayModeAll},
+		{name: "json control_plane", json: `{"gateway":{"mode":"control_plane"}}`, want: GatewayModeControlPlane},
+		{name: "json data_plane", json: `{"gateway":{"mode":"data_plane"}}`, want: GatewayModeDataPlane},
+		{name: "json blank defaults to all", json: `{"gateway":{"mode":"  "}}`, want: GatewayModeAll},
+		{name: "env overrides json", json: `{"gateway":{"mode":"control_plane"}}`, env: "data_plane", want: GatewayModeDataPlane},
+		{name: "invalid json mode", json: `{"gateway":{"mode":"hybrid"}}`, wantErr: true},
+		{name: "invalid env mode", json: `{"gateway":{"mode":"all"}}`, env: "invalid", wantErr: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "gateway.json")
+			if err := os.WriteFile(path, []byte(tc.json), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if tc.env != "" {
+				t.Setenv("GATEWAY_MODE", tc.env)
+			}
+			loaded, loadErr := Load(path, "gateway")
+			if tc.wantErr {
+				if loadErr == nil || !strings.Contains(loadErr.Error(), "gateway.mode") {
+					t.Fatalf("Load() error = %v, want gateway.mode validation error", loadErr)
+				}
+				return
+			}
+			if loadErr != nil {
+				t.Fatalf("Load() error = %v", loadErr)
+			}
+			if loaded.Gateway.Mode != tc.want {
+				t.Fatalf("Gateway.Mode = %q, want %q", loaded.Gateway.Mode, tc.want)
+			}
+		})
+	}
+}
+
+func TestLoadGatewayModeSchedulerAddressValidation(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		mode      string
+		primary   string
+		queryOnly string
+		wantErr   bool
+	}{
+		{name: "all with primary only", mode: GatewayModeAll, primary: "127.0.0.1:9090", wantErr: false},
+		{name: "all without primary fails even with query-only", mode: GatewayModeAll, primary: "", queryOnly: "127.0.0.1:9091", wantErr: true},
+		{name: "control_plane without primary fails even with query-only", mode: GatewayModeControlPlane, primary: "", queryOnly: "127.0.0.1:9091", wantErr: true},
+		{name: "data_plane with query-only and no primary succeeds", mode: GatewayModeDataPlane, primary: "", queryOnly: "127.0.0.1:9091", wantErr: false},
+		{name: "data_plane with primary only succeeds", mode: GatewayModeDataPlane, primary: "127.0.0.1:9090", queryOnly: "", wantErr: false},
+		{name: "data_plane with neither scheduler fails", mode: GatewayModeDataPlane, primary: "", queryOnly: "", wantErr: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "gateway.json")
+			raw := fmt.Sprintf(
+				`{"gateway":{"mode":%q,"scheduler_addr":%q,"query_only_scheduler_addr":%q}}`,
+				tc.mode,
+				tc.primary,
+				tc.queryOnly,
+			)
+			if err := os.WriteFile(path, []byte(raw), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			_, err := Load(path, "gateway")
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("Load() error = %v, wantErr = %v", err, tc.wantErr)
+			}
+		})
+	}
+}

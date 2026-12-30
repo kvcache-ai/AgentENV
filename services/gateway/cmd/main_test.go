@@ -640,3 +640,137 @@ func TestHTTPServerKeepsSlowUploadsAndQuietStreamsOpen(t *testing.T) {
 		t.Fatalf("got %q, want %q", body, want)
 	}
 }
+
+func TestGatewayRequiresAPIKeyByMode(t *testing.T) {
+	t.Parallel()
+
+	if !gatewayRequiresAPIKey(config.GatewayModeAll) {
+		t.Fatal("GatewayModeAll must require API key")
+	}
+	if !gatewayRequiresAPIKey(config.GatewayModeControlPlane) {
+		t.Fatal("GatewayModeControlPlane must require API key")
+	}
+	if gatewayRequiresAPIKey(config.GatewayModeDataPlane) {
+		t.Fatal("GatewayModeDataPlane must not require API key")
+	}
+}
+
+type queryOnlyGRPCScheduler struct {
+	schedulerv1.UnimplementedSchedulerServer
+	endpoint string
+}
+
+func (s queryOnlyGRPCScheduler) LookupNode(_ context.Context, req *schedulerv1.LookupNodeRequest) (*schedulerv1.LookupNodeResponse, error) {
+	return &schedulerv1.LookupNodeResponse{
+		Node: &schedulerv1.Node{
+			NodeId:   "node-" + req.GetSandboxId(),
+			Endpoint: s.endpoint,
+		},
+	}, nil
+}
+
+func TestDataPlaneGatewayRunsWithoutAPIKeyAndPrimaryScheduler(t *testing.T) {
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprintf(w, "%s:%s:%s",
+			r.URL.Path,
+			r.Header.Get("x-agentenv-sandbox-id"),
+			r.Header.Get("x-agentenv-target-port"),
+		)
+	}))
+	defer backend.Close()
+
+	grpcListener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	grpcServer := grpc.NewServer()
+	schedulerv1.RegisterSchedulerServer(grpcServer, queryOnlyGRPCScheduler{endpoint: backend.URL})
+	go grpcServer.Serve(grpcListener)
+	t.Cleanup(grpcServer.Stop)
+
+	cfg := config.GatewayConfig{
+		Mode:                   config.GatewayModeDataPlane,
+		SchedulerAddr:          "127.0.0.1:1",
+		QueryOnlySchedulerAddr: grpcListener.Addr().String(),
+		RequestTimeout:         2 * time.Second,
+		ReadHeaderTimeout:      time.Second,
+		IdleTimeout:            5 * time.Second,
+		SandboxProxyDomains:    []string{"sandbox.example.com"},
+	}
+	if got := effectivePrimarySchedulerAddr(cfg); got != "" {
+		t.Fatalf("effectivePrimarySchedulerAddr() = %q, want empty", got)
+	}
+
+	schedulerClient, queryOnlyClient, closeConns, err := connectSchedulers(cfg)
+	if err != nil {
+		t.Fatalf("connectSchedulers() error = %v", err)
+	}
+	defer closeConns()
+	if schedulerClient != nil {
+		t.Fatal("expected nil primary schedulerClient in data_plane mode when QueryOnlySchedulerAddr is set")
+	}
+	if queryOnlyClient == nil {
+		t.Fatal("expected non-nil queryOnlyClient")
+	}
+
+	gw, err := gateway.NewServer(zap.NewNop(), schedulerClient, gateway.ServerOptions{
+		Mode:                     cfg.Mode,
+		RequestTimeout:           cfg.RequestTimeout,
+		SandboxProxyDomains:      cfg.SandboxProxyDomains,
+		QueryOnlySchedulerClient: queryOnlyClient,
+	})
+	if err != nil {
+		t.Fatalf("NewServer() error = %v", err)
+	}
+	addr := serveTestHTTP(t, cfg, gw.Handler(), nil)
+	client := &http.Client{Timeout: 5 * time.Second}
+
+	// Host-routed sandbox traffic succeeds without any deployment API key.
+	hostReq, _ := http.NewRequest(http.MethodGet, "http://"+addr+"/hello", nil)
+	hostReq.Host = "8080-sandbox.sandbox.example.com"
+	resp, err := client.Do(hostReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || string(body) != "/hello:sandbox:8080" {
+		t.Fatalf("host-routed response = %d %q", resp.StatusCode, string(body))
+	}
+
+	// Header-routed sandbox traffic rewrites to /proxy/... on the node.
+	headerReq, _ := http.NewRequest(http.MethodGet, "http://"+addr+"/hello", nil)
+	headerReq.Header.Set("x-agentenv-sandbox-id", "sandbox")
+	headerReq.Header.Set("x-agentenv-target-port", "9000")
+	resp, err = client.Do(headerReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, _ = io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || string(body) != "/proxy/hello:sandbox:9000" {
+		t.Fatalf("header-routed response = %d %q", resp.StatusCode, string(body))
+	}
+
+	// Control-plane endpoints are absent even when an X-API-Key header is sent.
+	cpReq, _ := http.NewRequest(http.MethodGet, "http://"+addr+"/sandboxes", nil)
+	cpReq.Header.Set("X-API-Key", testAPIKey)
+	resp, err = client.Do(cpReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("control-plane GET /sandboxes status = %d, want 404", resp.StatusCode)
+	}
+
+	// Local health check stays available for load balancers.
+	healthResp, err := client.Get("http://" + addr + "/health")
+	if err != nil {
+		t.Fatal(err)
+	}
+	healthResp.Body.Close()
+	if healthResp.StatusCode != http.StatusNoContent {
+		t.Fatalf("GET /health status = %d, want 204", healthResp.StatusCode)
+	}
+}
