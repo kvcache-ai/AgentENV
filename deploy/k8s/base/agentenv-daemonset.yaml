@@ -81,6 +81,8 @@ spec:
                   fieldPath: metadata.name
             - name: AENV_OBSERVABILITY_SCHEDULER_REPORT_ENABLED
               value: "true"
+            - name: AENV_DASHBOARD_GATEWAY_URL
+              value: http://agentenv-gateway:8080
             - name: AENV_OBSERVABILITY_SCHEDULER_ENDPOINT
               value: http://agentenv-scheduler:9090
             - name: AENV_SANDBOX_PROXY_DOMAINS

@@ -1,0 +1,43 @@
+name: Build dashboard
+
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  bundle:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: "22.24.0"
+          cache: npm
+          cache-dependency-path: crates/aenv-dashboard/package-lock.json
+
+      - name: Install Native Shell and the matching web runtime
+        working-directory: ${{ runner.temp }}
+        run: |
+          bash "$GITHUB_WORKSPACE/crates/aenv-dashboard/install-nsh.sh"
+          echo "$RUNNER_TEMP/nsh/bin" >> "$GITHUB_PATH"
+
+      - name: Build dashboard
+        run: make -C crates/aenv-dashboard bundle
+
+      - name: Test browser workflows and packaged assets
+        working-directory: crates/aenv-dashboard
+        run: |
+          node_modules/.bin/playwright install --with-deps --only-shell chromium
+          node --test tests/*.cjs
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: dashboard-web
+          path: |
+            crates/dashboard-server/src/assets/web.bin
+            crates/dashboard-server/src/assets/web.json
+          if-no-files-found: error
+          compression-level: 0

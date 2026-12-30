@@ -49,6 +49,8 @@ These variables are consumed by the repository's Docker Compose and Kubernetes h
 | `AENV_QEMU_WORK_DIR` | `$AENV_HOME/qemu-work` | Override the parent directory for per-sandbox QEMU work directories. |
 | `AENV_QEMU_SERIAL_DIR` | `$AENV_HOME/logs/serial` | Override the directory for persistent QEMU logs. Files are grouped under `{serial_dir}/{sandbox_id}/`. |
 | `AENV_PERSISTED_SANDBOX_STORE_PATH` | `$AENV_HOME/sandboxes` | Override the directory where paused sandbox state is persisted across server restarts. |
+| `AENV_DASHBOARD_GATEWAY_URL` | unset | Trusted gateway HTTP(S) origin for dashboard API requests and guest streams. Defaults to the local listener. Compose and the Kubernetes DaemonSet set this to their internal gateway service. |
+| `AENV_SERVICE_LOG_FILES` | unset | Comma-separated `name=/path/to/file` log files shown in the dashboard's administrator-only **AENV logs** view alongside the node's in-process log buffer. Paths must be readable inside the node container or pod. |
 
 ## E2B SDK / CLI
 
@@ -90,6 +92,7 @@ These variables apply to both the gateway and scheduler processes.
 
 | Variable | Default | Description |
 |----------|---------|-------------|
+| `AENV_SERVICE_LOG_FILE` | unset | Optional JSON log mirror for the gateway or scheduler. Use a separate file per process. Rotates at 2 MiB with one backup. |
 | `LOG_LEVEL` | `info` | Log level: `debug`, `info`, `warn`, or `error` |
 | `LOG_FORMAT` | `auto` | Log output format: `auto`, `console`, or `json` |
 

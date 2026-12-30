@@ -71,7 +71,7 @@ fn has_id(list: &Value, field: &str, id: &str) -> bool {
 }
 
 /// Creates a team with one API key in the catalog and returns the raw key.
-pub(super) async fn team_key(api: &ApiImpl, slug: &str) -> Result<String> {
+pub(crate) async fn team_key(api: &ApiImpl, slug: &str) -> Result<String> {
     let team = api
         .meta()
         .create_team(TeamSlug::parse(slug)?, slug.into())

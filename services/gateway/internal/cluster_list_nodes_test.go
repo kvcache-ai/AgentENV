@@ -35,6 +35,7 @@ func newListNode(t *testing.T, items ...listedSandbox) *httptest.Server {
 	t.Helper()
 	node := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("X-Total-Running", strconv.Itoa(runningSandboxCount(items)))
 		_ = json.NewEncoder(w).Encode(items)
 	}))
 	t.Cleanup(node.Close)
@@ -279,6 +280,50 @@ func TestClusterListPartialFailsWhenNoNodeAnswers(t *testing.T) {
 	}
 	if got := resp.Header.Get(headerUnreachableNodeCount); got != "" {
 		t.Fatalf("%s = %q on a failed list, want none", headerUnreachableNodeCount, got)
+	}
+}
+
+func TestClusterListBoundedNodePages(t *testing.T) {
+	first := mustListedSandbox(sandboxOnNodeA, "2026-01-01T00:00:02Z", "running", "envd-a")
+	second := mustListedSandbox(sandboxOnNodeB, "2026-01-01T00:00:01Z", "running", "envd-a")
+	token := encodeClusterListToken(first, true)
+	node := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("limit") != "1" || r.Header.Get(headerTeamID) != "17" {
+			t.Errorf("expected one row for the selected team")
+		}
+		w.Header().Set("X-Total-Running", "2")
+		switch r.URL.Query().Get("nextToken") {
+		case "":
+			w.Header().Set("X-Next-Token", token)
+			_ = json.NewEncoder(w).Encode([]listedSandbox{first})
+		case token:
+			_ = json.NewEncoder(w).Encode([]listedSandbox{second})
+		default:
+			t.Error("unexpected node cursor")
+		}
+	}))
+	defer node.Close()
+	gateway := newClusterListGateway(t, &schedulerv1.Node{NodeId: "a", Endpoint: node.URL})
+	cursor := ""
+	for _, want := range []listedSandbox{first, second} {
+		req, err := http.NewRequest("GET", gateway.URL+"/v2/sandboxes?limit=1&nextToken="+cursor, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set(headerTeamID, "17")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := decodeListedSandboxResponse(t, resp.Body)
+		resp.Body.Close()
+		if len(got) != 1 || got[0].sandboxID != want.sandboxID || resp.Header.Get("X-Total-Running") != "2" {
+			t.Fatalf("wrong page for %s: %v, %v", want.sandboxID, got, resp.Header)
+		}
+		cursor = resp.Header.Get("X-Next-Token")
+	}
+	if cursor != "" {
+		t.Fatal("unexpected extra page")
 	}
 }
 

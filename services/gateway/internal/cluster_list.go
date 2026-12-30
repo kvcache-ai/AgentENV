@@ -74,9 +74,15 @@ func (s listedSandbox) MarshalJSON() ([]byte, error) {
 	return s.payload, nil
 }
 
+type clusterPage struct {
+	items   []listedSandbox
+	more    bool
+	running int
+}
+
 type clusterListResult struct {
 	nodeID string
-	items  []listedSandbox
+	page   clusterPage
 	err    error
 }
 
@@ -118,7 +124,7 @@ func (s *Server) handleClusterList(w http.ResponseWriter, r *http.Request, routi
 		return
 	}
 
-	items, unreachable, err := s.fetchClusterList(routingCtx, r, resp.GetNodes(), descending, allowPartial)
+	merged, unreachable, err := s.fetchClusterList(routingCtx, r, resp.GetNodes(), descending, allowPartial)
 	if err != nil {
 		if statusErr, ok := clusterListRequestError(err); ok {
 			http.Error(w, statusErr.message, statusErr.statusCode)
@@ -147,7 +153,7 @@ func (s *Server) handleClusterList(w http.ResponseWriter, r *http.Request, routi
 	w.Header().Set("Content-Type", "application/json")
 	if r.URL.Path != "/v2/sandboxes" {
 		setUnreachableNodeHeaders(w.Header(), unreachableIDs)
-		s.writeJSON(w, http.StatusOK, items)
+		s.writeJSON(w, http.StatusOK, merged.items)
 		return
 	}
 
@@ -157,16 +163,20 @@ func (s *Server) handleClusterList(w http.ResponseWriter, r *http.Request, routi
 		return
 	}
 
-	page, nextToken, err := paginateListedSandboxes(items, r.URL.Query().Get("nextToken"), limit, descending)
+	page, nextToken, err := paginateListedSandboxes(merged.items, r.URL.Query().Get("nextToken"), limit, descending)
 	if err != nil {
 		http.Error(w, fmt.Sprintf("invalid next token: %v", err), http.StatusBadRequest)
 		return
 	}
+	// A single node can fill the entire global page and still have more.
+	if nextToken == "" && merged.more && len(page) > 0 {
+		nextToken = encodeClusterListToken(page[len(page)-1], descending)
+	}
 	if nextToken != "" {
 		w.Header().Set("x-next-token", nextToken)
 	}
-	if clusterListIncludesRunning(r) {
-		w.Header().Set("x-total-running", strconv.Itoa(runningSandboxCount(items)))
+	if clusterListIncludesRunning(r) && merged.running >= 0 {
+		w.Header().Set("x-total-running", strconv.Itoa(merged.running))
 	}
 	setUnreachableNodeHeaders(w.Header(), unreachableIDs)
 	s.writeJSON(w, http.StatusOK, page)
@@ -181,9 +191,9 @@ func (s *Server) handleClusterList(w http.ResponseWriter, r *http.Request, routi
 // not decode. Two kinds of failure end the list with an error in both modes:
 // a node that answers 4xx, because the request itself is then wrong, and a
 // list that no node answered, because nothing is left to return.
-func (s *Server) fetchClusterList(ctx context.Context, incoming *http.Request, nodes []*schedulerv1.Node, descending, allowPartial bool) (items []listedSandbox, unreachable []clusterListResult, err error) {
+func (s *Server) fetchClusterList(ctx context.Context, incoming *http.Request, nodes []*schedulerv1.Node, descending, allowPartial bool) (page clusterPage, unreachable []clusterListResult, err error) {
 	if len(nodes) == 0 {
-		return nil, nil, fmt.Errorf("no scheduler nodes available")
+		return clusterPage{}, nil, fmt.Errorf("no scheduler nodes available")
 	}
 
 	callerCtx := ctx
@@ -198,7 +208,7 @@ func (s *Server) fetchClusterList(ctx context.Context, incoming *http.Request, n
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			items, err := s.fetchNodeClusterList(ctx, incoming, node)
+			result, err := s.fetchNodeClusterList(ctx, incoming, node)
 			if err != nil {
 				// Send the failure before canceled peers can report their errors.
 				results <- clusterListResult{
@@ -210,7 +220,7 @@ func (s *Server) fetchClusterList(ctx context.Context, incoming *http.Request, n
 				}
 				return
 			}
-			results <- clusterListResult{items: items}
+			results <- clusterListResult{page: result}
 		}()
 	}
 
@@ -219,40 +229,50 @@ func (s *Server) fetchClusterList(ctx context.Context, incoming *http.Request, n
 		close(results)
 	}()
 
-	merged := make([]listedSandbox, 0)
+	merged := clusterPage{items: make([]listedSandbox, 0)}
 	var failed []clusterListResult
 	for result := range results {
 		if result.err != nil {
 			failed = append(failed, result)
 			continue
 		}
-		merged = append(merged, result.items...)
+		merged.items = append(merged.items, result.page.items...)
+		merged.more = merged.more || result.page.more
+		if result.page.running < 0 {
+			merged.running = -1
+		} else if merged.running >= 0 {
+			merged.running += result.page.running
+		}
 	}
 	if len(failed) > 0 {
 		// A caller that has left reads no answer, and the calls it canceled
 		// say nothing about their nodes.
 		callerLeft := errors.Is(callerCtx.Err(), context.Canceled)
 		if !allowPartial || callerLeft {
-			return nil, nil, failed[0].err
+			return clusterPage{}, nil, failed[0].err
 		}
 		for _, result := range failed {
 			if _, requestError := clusterListRequestError(result.err); requestError {
-				return nil, nil, result.err
+				return clusterPage{}, nil, result.err
 			}
 		}
 		if len(failed) == len(nodes) {
-			return nil, nil, failed[0].err
+			return clusterPage{}, nil, failed[0].err
 		}
 		sort.Slice(failed, func(i, j int) bool { return failed[i].nodeID < failed[j].nodeID })
 	}
 
-	sortListedSandboxes(merged, descending)
-	return dedupListedSandboxes(merged), failed, nil
+	sortListedSandboxes(merged.items, descending)
+	merged.items = dedupListedSandboxes(merged.items)
+	if !merged.more && (incoming.URL.Query().Get("nextToken") == "" || !boundedClusterPage(incoming)) {
+		merged.running = runningSandboxCount(merged.items)
+	}
+	return merged, failed, nil
 }
 
 // fetchNodeClusterList reads the sandbox list of one node. The call, the read
 // of the body included, ends after clusterListNodeTimeout.
-func (s *Server) fetchNodeClusterList(ctx context.Context, incoming *http.Request, node *schedulerv1.Node) ([]listedSandbox, error) {
+func (s *Server) fetchNodeClusterList(ctx context.Context, incoming *http.Request, node *schedulerv1.Node) (clusterPage, error) {
 	if s.clusterListNodeTimeout > 0 {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, s.clusterListNodeTimeout)
@@ -266,12 +286,12 @@ func (s *Server) fetchNodeClusterList(ctx context.Context, incoming *http.Reques
 		clusterListRawQuery(incoming),
 	)
 	if err != nil {
-		return nil, fmt.Errorf("build upstream url: %w", err)
+		return clusterPage{}, fmt.Errorf("build upstream url: %w", err)
 	}
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, target, nil)
 	if err != nil {
-		return nil, fmt.Errorf("build upstream request: %w", err)
+		return clusterPage{}, fmt.Errorf("build upstream request: %w", err)
 	}
 	req.Header = incoming.Header.Clone()
 	req.Host = incoming.Host
@@ -279,12 +299,12 @@ func (s *Server) fetchNodeClusterList(ctx context.Context, incoming *http.Reques
 
 	resp, err := s.httpClient.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("perform upstream request: %w", err)
+		return clusterPage{}, fmt.Errorf("perform upstream request: %w", err)
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, &clusterListStatusError{
+		return clusterPage{}, &clusterListStatusError{
 			statusCode: resp.StatusCode,
 			message:    http.StatusText(resp.StatusCode),
 		}
@@ -292,9 +312,20 @@ func (s *Server) fetchNodeClusterList(ctx context.Context, incoming *http.Reques
 
 	items := make([]listedSandbox, 0)
 	if err := json.NewDecoder(resp.Body).Decode(&items); err != nil {
-		return nil, fmt.Errorf("decode upstream response: %w", err)
+		return clusterPage{}, fmt.Errorf("decode upstream response: %w", err)
 	}
-	return items, nil
+	page := clusterPage{items: items, more: resp.Header.Get("x-next-token") != ""}
+	// The node total covers the entire filter, including earlier pages. Never
+	// present a page count as the team total when a node omits this header.
+	raw := resp.Header.Get("x-total-running")
+	if raw == "" && !page.more && incoming.URL.Query().Get("nextToken") == "" {
+		page.running = runningSandboxCount(items)
+	} else if count, err := strconv.Atoi(raw); err == nil && count >= 0 {
+		page.running = count
+	} else {
+		page.running = -1
+	}
+	return page, nil
 }
 
 // clusterListRequestError returns the 4xx answer of a node that err holds, if
@@ -344,12 +375,22 @@ func setUnreachableNodeHeaders(h http.Header, nodeIDs []string) {
 	h.Set(headerUnreachableNodes, strings.Join(escaped, ","))
 }
 
+func boundedClusterPage(r *http.Request) bool {
+	limit, err := strconv.Atoi(r.URL.Query().Get("limit"))
+	return r.URL.Path == "/v2/sandboxes" && err == nil && limit > 0 && limit <= 100
+}
+
 func clusterListRawQuery(r *http.Request) string {
 	if r.URL.Path != "/v2/sandboxes" {
 		return r.URL.RawQuery
 	}
 
+	// Node and cluster cursors share the same (startedAt, sandboxID) order.
+	// Each node's first N matches contain every possible global top-N row.
 	query := r.URL.Query()
+	if boundedClusterPage(r) {
+		return query.Encode()
+	}
 	query.Del("nextToken")
 	query.Del("limit")
 	return query.Encode()
