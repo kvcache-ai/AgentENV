@@ -163,6 +163,12 @@ pub struct SandboxesSandboxIdForkPostPathParams {
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, validator::Validate)]
 #[cfg_attr(feature = "conversion", derive(frunk::LabelledGeneric))]
+pub struct SandboxesSandboxIdGetHeaderParams {
+    pub x_agent_env_extended_states: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, validator::Validate)]
+#[cfg_attr(feature = "conversion", derive(frunk::LabelledGeneric))]
 pub struct SandboxesSandboxIdGetPathParams {
     pub sandbox_id: String,
 }
@@ -232,6 +238,12 @@ pub struct SandboxesSandboxIdTimeoutPostPathParams {
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, validator::Validate)]
 #[cfg_attr(feature = "conversion", derive(frunk::LabelledGeneric))]
+pub struct V2SandboxesGetHeaderParams {
+    pub x_agent_env_extended_states: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, validator::Validate)]
+#[cfg_attr(feature = "conversion", derive(frunk::LabelledGeneric))]
 pub struct V2SandboxesGetQueryParams {
     /// Metadata query used to filter the sandboxes (e.g. \"user=abc&app=prod\"). Each key and values must be URL encoded.
     #[serde(rename = "metadata")]
@@ -240,7 +252,7 @@ pub struct V2SandboxesGetQueryParams {
     /// Filter sandboxes by one or more states
     #[serde(rename = "state")]
     #[serde(default)]
-    pub state: Vec<models::SandboxState>,
+    pub state: Vec<models::SandboxStateFilter>,
     /// Sort direction by sandbox start time. Defaults to desc (newest first).
     #[serde(rename = "order")]
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -10305,7 +10317,7 @@ impl std::convert::TryFrom<HeaderValue> for header::IntoHeaderValue<SandboxSnaps
     }
 }
 
-/// State of the sandbox
+/// Sandbox state. Only clients requesting extended states receive unhealthy or failed.
 /// Enumeration of values.
 /// Since this enum's variants do not hold data, we can easily define them as `#[repr(C)]`
 /// which helps with FFI.
@@ -10320,6 +10332,10 @@ pub enum SandboxState {
     Running,
     #[serde(rename = "paused")]
     Paused,
+    #[serde(rename = "unhealthy")]
+    Unhealthy,
+    #[serde(rename = "failed")]
+    Failed,
 }
 
 impl validator::Validate for SandboxState {
@@ -10333,6 +10349,8 @@ impl std::fmt::Display for SandboxState {
         match *self {
             SandboxState::Running => write!(f, "running"),
             SandboxState::Paused => write!(f, "paused"),
+            SandboxState::Unhealthy => write!(f, "unhealthy"),
+            SandboxState::Failed => write!(f, "failed"),
         }
     }
 }
@@ -10344,6 +10362,52 @@ impl std::str::FromStr for SandboxState {
         match s {
             "running" => std::result::Result::Ok(SandboxState::Running),
             "paused" => std::result::Result::Ok(SandboxState::Paused),
+            "unhealthy" => std::result::Result::Ok(SandboxState::Unhealthy),
+            "failed" => std::result::Result::Ok(SandboxState::Failed),
+            _ => std::result::Result::Err(format!(r#"Value not valid: {s}"#)),
+        }
+    }
+}
+
+/// States accepted by the sandbox list filter.
+/// Enumeration of values.
+/// Since this enum's variants do not hold data, we can easily define them as `#[repr(C)]`
+/// which helps with FFI.
+#[allow(non_camel_case_types, clippy::large_enum_variant)]
+#[repr(C)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
+#[cfg_attr(feature = "conversion", derive(frunk_enum_derive::LabelledGenericEnum))]
+pub enum SandboxStateFilter {
+    #[serde(rename = "running")]
+    Running,
+    #[serde(rename = "paused")]
+    Paused,
+}
+
+impl validator::Validate for SandboxStateFilter {
+    fn validate(&self) -> std::result::Result<(), validator::ValidationErrors> {
+        std::result::Result::Ok(())
+    }
+}
+
+impl std::fmt::Display for SandboxStateFilter {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match *self {
+            SandboxStateFilter::Running => write!(f, "running"),
+            SandboxStateFilter::Paused => write!(f, "paused"),
+        }
+    }
+}
+
+impl std::str::FromStr for SandboxStateFilter {
+    type Err = String;
+
+    fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
+        match s {
+            "running" => std::result::Result::Ok(SandboxStateFilter::Running),
+            "paused" => std::result::Result::Ok(SandboxStateFilter::Paused),
             _ => std::result::Result::Err(format!(r#"Value not valid: {s}"#)),
         }
     }

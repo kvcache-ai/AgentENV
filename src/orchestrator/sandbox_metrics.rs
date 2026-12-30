@@ -8,7 +8,7 @@ use tokio::time::MissedTickBehavior;
 use tracing::{debug, warn};
 
 use crate::cfg::ConfigManager;
-use crate::sandbox::{SandboxBackendFactory, SandboxMetric};
+use crate::sandbox::{SandboxBackendFactory, SandboxBackendKind, SandboxMetric};
 use crate::types::SandboxId;
 
 use super::super::persistence::SandboxPersister;
@@ -264,20 +264,38 @@ where
         Ok(result)
     }
 
-    /// Snapshot active guest samples for a scrape without polling any guest or
-    /// changing the API history. Missing/stale samples retain availability = 0.
+    /// Collect fault counts and optional guest samples in one metadata scan.
+    /// A disabled guest exporter still reports VMM health.
     pub(crate) async fn sandbox_metrics_snapshot(
         &self,
         max_age: Duration,
+        include_guests: bool,
     ) -> Result<Vec<(SandboxId, Option<SandboxMetric>)>> {
         let mut running = Vec::new();
+        let mut counts = HashMap::new();
         self.store
             .list_with_callback(|meta| {
-                if meta.state == SandboxState::Running {
-                    running.push(meta.id);
-                }
+                let state = match meta.state {
+                    SandboxState::Running if include_guests => return running.push(meta.id),
+                    SandboxState::Unhealthy => "unhealthy",
+                    SandboxState::Failing | SandboxState::Failed => "failed",
+                    _ => return,
+                };
+                *counts.entry((meta.backend.as_str(), state)).or_insert(0u32) += 1;
             })
             .await?;
+        // Reset empty series when the last VM on a backend recovers.
+        for kind in [SandboxBackendKind::Firecracker, SandboxBackendKind::Qemu] {
+            let backend = kind.as_str();
+            for state in ["unhealthy", "failed"] {
+                let count = counts.get(&(backend, state)).copied().unwrap_or_default();
+                metrics::gauge!("agentenv_vmm_sandboxes", "backend" => backend, "state" => state)
+                    .set(count);
+            }
+        }
+        if running.is_empty() {
+            return Ok(Vec::new());
+        }
         let generations: Vec<_> = {
             let routes = self.proxy_routes.read().await;
             running

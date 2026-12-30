@@ -318,6 +318,10 @@ impl SandboxBackend for FirecrackerSandbox {
         Some(Arc::new(envd))
     }
 
+    fn runtime_probe(&self) -> Option<crate::sandbox::RuntimeProbe> {
+        self.fc_instance.runtime_probe()
+    }
+
     async fn start(&mut self) -> Result<()> {
         FirecrackerSandbox::start(self).await
     }

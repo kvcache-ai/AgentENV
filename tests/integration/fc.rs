@@ -441,6 +441,25 @@ async fn memory_snapshot_format_matches_config_and_resumes() -> Result<()> {
 }
 
 #[tokio::test]
+async fn firecracker_control_probe_detects_stop_resume_and_exit() -> Result<()> {
+    use nix::sys::signal::{kill, Signal};
+    common::setup().await;
+    let mut sandbox =
+        FirecrackerSandbox::new(common::default_sandbox_config()?, SandboxId::new(), None)?;
+    sandbox.start().await?;
+    let probe = sandbox.runtime_probe().context("no Firecracker probe")?;
+    probe.check().await?;
+    kill(probe.pid, Signal::SIGSTOP)?;
+    let stopped = probe.check().await;
+    kill(probe.pid, Signal::SIGCONT)?;
+    assert!(stopped.is_err());
+    probe.check().await?;
+    kill(probe.pid, Signal::SIGKILL)?;
+    assert!(probe.check().await.is_err());
+    sandbox.stop().await
+}
+
+#[tokio::test]
 async fn backend_pause_state_round_trips_through_encoded_artifacts() -> Result<()> {
     common::setup().await;
     let sandbox_config = common::default_sandbox_config()?;

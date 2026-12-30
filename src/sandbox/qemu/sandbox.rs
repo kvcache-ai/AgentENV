@@ -1337,6 +1337,10 @@ impl SandboxBackend for QemuSandbox {
         Some(Arc::new(envd))
     }
 
+    fn runtime_probe(&self) -> Option<crate::sandbox::RuntimeProbe> {
+        self.instance.runtime_probe()
+    }
+
     async fn start(&mut self) -> Result<()> {
         QemuSandbox::start_nowait(self).await?;
         QemuSandbox::wait_for_ready(self).await

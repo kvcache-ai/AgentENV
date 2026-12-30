@@ -41,9 +41,9 @@ pub use crate::types::{
 pub use ::envd::process::Signal;
 pub use access::{EnvdAccessToken, SandboxAccessTokenGenerator};
 pub use backend::{
-    PausedSandboxState, SandboxBackend, SandboxBackendFactory, SandboxCaptureError,
-    SandboxCaptureResult, SandboxExecutor, SandboxForkResult, SandboxForkSpec, SandboxForkSpecs,
-    SandboxRuntimeInfo,
+    PausedSandboxState, ProbeOutcome, RuntimeProbe, SandboxBackend, SandboxBackendFactory,
+    SandboxCaptureError, SandboxCaptureResult, SandboxExecutor, SandboxForkResult, SandboxForkSpec,
+    SandboxForkSpecs, SandboxRuntimeInfo,
 };
 pub use config::SandboxCommonConfig;
 pub use envd::EnvdApi;
@@ -80,6 +80,13 @@ pub enum SandboxBackendKind {
 }
 
 impl SandboxBackendKind {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Firecracker => FIRECRACKER_BACKEND,
+            Self::Qemu => QEMU_BACKEND,
+        }
+    }
+
     /// The backend that restores `snapshot`: the VMM which captured it.
     pub fn of_snapshot(
         snapshot: &crate::snapshot::SnapshotRecord<std::sync::Arc<crate::snapshot::SnapshotHandle>>,

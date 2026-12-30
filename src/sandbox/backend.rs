@@ -9,7 +9,7 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use async_trait::async_trait;
 use futures::future::BoxFuture;
 use serde_json::Value;
@@ -106,6 +106,38 @@ pub struct SandboxRuntimeInfo {
     pub runtime_artifacts: RuntimeArtifactSet,
 }
 
+/// A skipped check supplies no evidence for either isolation or recovery.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProbeOutcome {
+    Healthy,
+    Skipped,
+}
+
+/// An owned control probe so network I/O never holds the sandbox mutex.
+pub struct RuntimeProbe {
+    pub pid: nix::unistd::Pid,
+    request: Box<dyn Fn() -> BoxFuture<'static, Result<ProbeOutcome>> + Send + Sync>,
+}
+
+impl RuntimeProbe {
+    pub fn new<F, Fut>(pid: nix::unistd::Pid, request: F) -> Self
+    where
+        F: Fn() -> Fut + Send + Sync + 'static,
+        Fut: std::future::Future<Output = Result<ProbeOutcome>> + Send + 'static,
+    {
+        Self {
+            pid,
+            request: Box::new(move || Box::pin(request())),
+        }
+    }
+
+    pub async fn check(&self) -> Result<ProbeOutcome> {
+        tokio::time::timeout(std::time::Duration::from_secs(1), (self.request)())
+            .await
+            .context("VMM control probe timed out")?
+    }
+}
+
 /// Lifecycle interface for a single sandbox instance.
 ///
 /// Implementors must be `Send + 'static` so that they can be stored inside
@@ -116,6 +148,10 @@ pub trait SandboxBackend: Send + 'static {
     /// it under the runtime lock and call it after releasing the lock, so
     /// guest I/O never blocks lifecycle operations.
     fn envd(&self) -> Option<Arc<dyn EnvdApi>>;
+
+    fn runtime_probe(&self) -> Option<RuntimeProbe> {
+        None
+    }
 
     /// Start the sandbox and block until readiness.
     async fn start(&mut self) -> Result<()>;

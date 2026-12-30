@@ -37,20 +37,24 @@ where
             let api = api_impl.clone();
             let config = config.clone();
             async move {
-                if !config.metrics_prometheus_enabled || config.metrics_interval_secs == 0 {
+                let include_guests =
+                    config.metrics_prometheus_enabled && config.metrics_interval_secs != 0;
+                let max_age = Duration::from_secs(config.metrics_prometheus_max_age_secs);
+                let snapshot = api
+                    .as_ref()
+                    .orchestrator()
+                    .sandbox_metrics_snapshot(max_age, include_guests)
+                    .await;
+                if !include_guests {
+                    if let Err(error) = snapshot {
+                        tracing::warn!(%error, "cannot collect sandbox health gauges");
+                    }
                     return agentenv_observability::metrics_handler().await;
                 }
                 let Some(mut body) = agentenv_observability::render_metrics() else {
                     return agentenv_observability::metrics_handler().await;
                 };
-                match api
-                    .as_ref()
-                    .orchestrator()
-                    .sandbox_metrics_snapshot(Duration::from_secs(
-                        config.metrics_prometheus_max_age_secs,
-                    ))
-                    .await
-                {
+                match snapshot {
                     Ok(samples) => {
                         body.push_str(&encode_samples(&samples));
                         (

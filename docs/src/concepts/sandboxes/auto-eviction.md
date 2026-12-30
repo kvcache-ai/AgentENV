@@ -15,6 +15,19 @@ action:
   resumed later.
 - **Delete** (`autoPause: false`): permanently remove the sandbox.
 
+If the sandbox is already isolated at the deadline, automatic pause waits until
+the VM recovers. An isolated sandbox continues to reserve resources
+while it waits. You can still delete it. A configured delete action proceeds
+at the deadline even during isolation.
+
+By default, isolation alone never triggers deletion. To cap how long an
+unresponsive VM can hold resources, set `orchestrator.unhealthy_timeout_secs` on the node. For example,
+`3600` deletes the sandbox after one uninterrupted hour in `unhealthy`,
+even if its normal timeout action is pause or it has no TTL. Recovery clears
+the isolation deadline. If a delete TTL expires sooner, it takes precedence.
+Set the limit to `0` to disable it. Deletion discards the VM, and writable
+volumes that cannot be safely captured become unavailable.
+
 A sandbox configured for deletion keeps its deadline when it is paused,
 including during a graceful runtime shutdown. AgentENV deletes it after that
 deadline, even if it remains paused after restart. A sandbox configured for

@@ -37,6 +37,8 @@ use super::types::{
 };
 use super::{OrchestratorError, Result, SandboxForkOutcome, SandboxOperation};
 
+#[path = "liveness.rs"]
+mod liveness;
 #[path = "sandbox_metrics.rs"]
 mod sandbox_metrics;
 use crate::logging::LogLevel;
@@ -742,7 +744,7 @@ where
         }
         .ok_or(OrchestratorError::SandboxNotFound(source_sandbox_id))?;
 
-        let source_metadata = self
+        let mut source_metadata = self
             .store
             .update_if_state(&source_sandbox_id, &[SandboxState::Running], |metadata| {
                 metadata.state = SandboxState::Forking
@@ -759,6 +761,9 @@ where
                 err => OrchestratorError::from(err),
             })?
             .previous;
+
+        // Clear only the local copy so children never clone the parent's event history.
+        source_metadata.runtime_events.clear();
 
         // The backend describes the children only after capturing the source.
         let mut prepared_child_specs = None;
@@ -915,11 +920,15 @@ where
                 )));
                 continue;
             }
+            let handle = Arc::new(Mutex::new(backend));
             self.sandboxes
                 .write()
                 .await
-                .insert(metadata.id, Arc::new(Mutex::new(backend)));
-            self.upsert_proxy_route(metadata.id, proxy_target).await;
+                .insert(metadata.id, handle.clone());
+            self.upsert_proxy_route_if_current_handle(metadata.id, &handle, proxy_target.clone())
+                .await;
+            self.start_liveness(metadata.id, &handle, proxy_target)
+                .await;
             self.publish_sandbox_event(
                 SandboxLifecycleEventType::Fork,
                 metadata.id,
@@ -1288,6 +1297,29 @@ where
         info!("deleting sandbox");
         let deletion = self.deletion_progress(sandbox_id).await;
         let mut progress = deletion.lock().await;
+        // Faulted states remain externally visible throughout cleanup. The
+        // deletion lock also serializes recovery and process-exit handling.
+        if let Some(m) = self.store.get(&sandbox_id).await? {
+            match m.state {
+                SandboxState::Failed => {
+                    self.remove_deleted_sandbox(sandbox_id, SandboxState::Failed)
+                        .await?;
+                    *progress = DeleteProgress::Done;
+                    return Ok(());
+                }
+                SandboxState::Unhealthy | SandboxState::Failing => {
+                    self.delete_sandbox_impl(sandbox_id, m.state, &mut progress, true)
+                        .await?;
+                    if m.state == SandboxState::Failing {
+                        self.remove_deleted_sandbox(sandbox_id, SandboxState::Failed)
+                            .await?;
+                        *progress = DeleteProgress::Done;
+                    }
+                    return Ok(());
+                }
+                _ => {}
+            }
+        }
         match *progress {
             DeleteProgress::Done => return Ok(()),
             DeleteProgress::Capture => {}
@@ -1394,7 +1426,11 @@ where
             })
             .await
         {
-            Ok(update) if update.current.state == claimed_state => Ok(true),
+            Ok(update)
+                if update.current.state == claimed_state && update.previous.is_expired(cutoff) =>
+            {
+                Ok(true)
+            }
             Ok(update) => {
                 debug!(
                     expires_at = ?update.current.expires_at,
@@ -1443,7 +1479,11 @@ where
             let mut volumes_frozen = false;
             let capture_result: std::result::Result<(), SandboxCaptureError> = async {
                 if let Some(handle) = handle.as_ref() {
-                    if previous_state == SandboxState::Running && !volume_ids.is_empty() {
+                    if matches!(
+                        previous_state,
+                        SandboxState::Running | SandboxState::Unhealthy
+                    ) && !volume_ids.is_empty()
+                    {
                         handle.lock().await.freeze_and_snapshot_volumes().await?;
                         volumes_frozen = true;
                     }
@@ -1531,9 +1571,14 @@ where
                     }
                     manager.release_for(&owner, &volume_ids).await?;
                 }
-                self.remove_deleted_sandbox(sandbox_id, previous_state)
-                    .await?;
-                *progress = DeleteProgress::Done;
+                if previous_state == SandboxState::Failing {
+                    self.retain_failed(sandbox_id).await?;
+                    *progress = DeleteProgress::Capture;
+                } else {
+                    self.remove_deleted_sandbox(sandbox_id, previous_state)
+                        .await?;
+                    *progress = DeleteProgress::Done;
+                }
             }
             Ok(())
         }
@@ -1595,8 +1640,10 @@ where
     ) -> std::result::Result<Option<SandboxMetadata>, StoreError> {
         let removed = self.store.remove(sandbox_id).await?;
         if let (Some(pinner), Some(meta)) = (&self.snapshot_pinner, &removed) {
-            if let Ok(id) = SnapshotId::parse(&meta.snapshot_id) {
-                pinner.unpin(&id);
+            if meta.state != SandboxState::Failed {
+                if let Ok(id) = SnapshotId::parse(&meta.snapshot_id) {
+                    pinner.unpin(&id);
+                }
             }
         }
         Ok(removed)
@@ -1615,7 +1662,7 @@ where
                 metadata.resources,
             );
         }
-        if previous_state != SandboxState::Paused {
+        if !matches!(previous_state, SandboxState::Paused | SandboxState::Failed) {
             if let Err(err) = self
                 .persister
                 .delete_record_and_artifacts(&sandbox_id)
@@ -2560,13 +2607,19 @@ where
         for metadata in expired {
             let claimed_state = match (metadata.state, metadata.timeout_action) {
                 (SandboxState::Running, SandboxTimeoutAction::Pause) => SandboxState::Pausing,
+                (SandboxState::Unhealthy | SandboxState::Failing | SandboxState::Failed, _) => {
+                    metadata.state
+                }
                 (SandboxState::Running, SandboxTimeoutAction::Delete)
                 | (SandboxState::Paused, _) => SandboxState::Killing,
                 _ => continue,
             };
-            // Use the same operation lock as explicit deletion before claiming Killing.
+            // Faulted records can stay expired throughout cleanup. Retry busy
+            // sandboxes on the next scan so they cannot block other evictions.
             let deletion = self.deletion_progress(metadata.id).await;
-            let mut progress = deletion.lock_owned().await;
+            let Ok(mut progress) = deletion.try_lock_owned() else {
+                continue;
+            };
             let result = match self
                 .claim_expired_sandbox(metadata.id, eviction_cutoff, metadata.state, claimed_state)
                 .await
@@ -2576,17 +2629,27 @@ where
                     let sandbox_id = metadata.id;
                     let action = metadata.timeout_action;
                     let previous_state = metadata.state;
+                    if previous_state == SandboxState::Unhealthy
+                        && metadata
+                            .fault_deadline
+                            .is_some_and(|deadline| deadline <= eviction_cutoff)
+                    {
+                        warn!(%sandbox_id, backend = metadata.backend.as_str(), "deleting sandbox after VMM isolation timeout");
+                    }
                     let eviction = self.run_cancellation_safe("auto_evict", sandbox_id, async move {
                         let result = match claimed_state {
                             SandboxState::Pausing => {
                                 this.pause_sandbox_impl(sandbox_id, false).await
+                            }
+                            SandboxState::Failed => {
+                                this.remove_deleted_sandbox(sandbox_id, SandboxState::Failed).await
                             }
                             _ => {
                                 this.delete_sandbox_impl(
                                     sandbox_id,
                                     previous_state,
                                     &mut progress,
-                                    false,
+                                    previous_state.is_faulted(),
                                 )
                                 .await
                             }
@@ -2912,10 +2975,12 @@ where
         };
 
         if !self
-            .upsert_proxy_route_if_current_handle(sandbox_id, &handle, proxy_target)
+            .upsert_proxy_route_if_current_handle(sandbox_id, &handle, proxy_target.clone())
             .await
         {
             debug!("skipping runtime proxy route publication because sandbox handle is stale");
+        } else {
+            self.start_liveness(sandbox_id, &handle, proxy_target).await;
         }
 
         info!("sandbox launch completed");
@@ -3217,7 +3282,7 @@ where
             let sandboxes = match self
                 .store
                 .list_filtered(SandboxListFilter {
-                    excluded_states: Some(vec![SandboxState::Paused]),
+                    excluded_states: Some(vec![SandboxState::Paused, SandboxState::Failed]),
                     ..SandboxListFilter::matches_all()
                 })
                 .await
@@ -3242,10 +3307,12 @@ where
             for metadata in sandboxes {
                 let sandbox_id = metadata.id;
                 let metadata = match metadata.state {
-                    SandboxState::Paused => {
-                        unreachable!("paused sandboxes should have been filtered out")
+                    SandboxState::Paused | SandboxState::Failed => {
+                        unreachable!("paused and failed sandboxes should have been filtered out")
                     }
-                    SandboxState::Running => metadata,
+                    SandboxState::Unhealthy | SandboxState::Failing | SandboxState::Running => {
+                        metadata
+                    }
                     SandboxState::Creating
                     | SandboxState::Snapshotting
                     | SandboxState::Forking
@@ -3270,8 +3337,8 @@ where
                 };
                 // If an operation finishes during the last shutdown pass, this
                 // is the final chance to save the sandbox.
-                if metadata.state == SandboxState::Running {
-                    let result = if metadata.template_builder {
+                if metadata.state == SandboxState::Running || metadata.state.is_faulted() {
+                    let result = if metadata.template_builder || metadata.state.is_faulted() {
                         self.delete_sandbox_inner(sandbox_id, force).await
                     } else {
                         self.pause_sandbox_inner(sandbox_id, force).await
@@ -3346,7 +3413,7 @@ where
                 .get(&id)
                 .await?
                 .ok_or(OrchestratorError::SandboxNotFound(id))?;
-            if metadata.state != SandboxState::Running {
+            if metadata.state != SandboxState::Running && !metadata.state.is_faulted() {
                 return Err(OrchestratorError::InvalidSandboxState {
                     sandbox_id: id,
                     state: metadata.state,
@@ -3362,12 +3429,32 @@ where
             }
             let (start, end) = log_query_window(cursor, backward);
             let start = start.max(metadata.created_at.into());
-            let envd = self.running_envd(id).await?;
-            envd.logs(start, end, limit, backward, level, search)
-                .await
-                .map_err(|err| {
-                    OrchestratorError::InternalError(format!("query sandbox logs: {err:#}"))
-                })
+            let events = metadata.runtime_events;
+            let mut search = search;
+            let guest = if metadata.state == SandboxState::Running {
+                let envd = self.running_envd(id).await?;
+                let guest_search = if events.is_empty() {
+                    search.take()
+                } else {
+                    search.clone()
+                };
+                envd.logs(start, end, limit, backward, level, guest_search)
+                    .await
+                    .map_err(|err| {
+                        OrchestratorError::InternalError(format!("query sandbox logs: {err:#}"))
+                    })?
+            } else {
+                Vec::new()
+            };
+            if events.is_empty() {
+                return Ok(guest);
+            }
+            let mut page =
+                crate::sandbox::logs::LogPage::new(start, end, limit, backward, level, search);
+            for entry in guest.into_iter().chain(events) {
+                page.push(entry);
+            }
+            Ok(page.finish())
         };
 
         tokio::time::timeout(SANDBOX_LOG_QUERY_TIMEOUT, operation)

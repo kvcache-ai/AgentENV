@@ -367,3 +367,38 @@ func splitCommaList(value string) []string {
 	}
 	return parts
 }
+
+func TestClusterListExtendedStates(t *testing.T) {
+	const header = "X-AgentENV-Extended-States"
+	node := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		items := []listedSandbox{mustListedSandbox(sandboxOnNodeA, "2026-01-01T00:00:01Z", "running", "envd-a")}
+		if r.Header.Get(header) == "true" {
+			items = append(items, mustListedSandbox(sandboxOnNodeB, "2026-01-01T00:00:02Z", "failed", "envd-b"))
+		}
+		_ = json.NewEncoder(w).Encode(items)
+	}))
+	defer node.Close()
+	gw := newClusterListGateway(t, &schedulerv1.Node{NodeId: "a", Endpoint: node.URL})
+	for _, extended := range []bool{false, true} {
+		req, err := http.NewRequest(http.MethodGet, gw.URL+"/v2/sandboxes", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if extended {
+			req.Header.Set(header, "true")
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var items []listedSandbox
+		err = json.NewDecoder(resp.Body).Decode(&items)
+		resp.Body.Close()
+		if err != nil || resp.StatusCode != http.StatusOK || resp.Header.Get("X-Total-Running") != "1" || resp.Header.Get("Vary") != header {
+			t.Fatalf("extended=%v response %v, %v", extended, resp, err)
+		}
+		if extended && (len(items) != 2 || items[0].state != "failed") || !extended && len(items) != 1 {
+			t.Fatalf("extended=%v got %v", extended, items)
+		}
+	}
+}

@@ -90,6 +90,8 @@ impl From<OrchestratorError> for models::Error {
 impl From<SandboxState> for models::SandboxState {
     fn from(state: SandboxState) -> Self {
         match state {
+            SandboxState::Unhealthy => Self::Unhealthy,
+            SandboxState::Failing | SandboxState::Failed => Self::Failed,
             SandboxState::Pausing
             | SandboxState::Paused
             | SandboxState::Snapshotting
@@ -107,20 +109,26 @@ impl From<SandboxState> for models::SandboxState {
 /// The list filter must agree with the sandbox answers: a sandbox whose answer
 /// says `running` must be returned by `?state=running`, including while it is
 /// being created, resumed, or killed.
-fn states_for_api_state(state: models::SandboxState) -> Vec<SandboxState> {
+fn states_for_api_state(state: models::SandboxStateFilter, extended: bool) -> Vec<SandboxState> {
     match state {
-        models::SandboxState::Running => vec![
+        models::SandboxStateFilter::Running => vec![
             SandboxState::Creating,
             SandboxState::Resuming,
             SandboxState::Running,
             SandboxState::Killing,
         ],
-        models::SandboxState::Paused => vec![
-            SandboxState::Pausing,
-            SandboxState::Paused,
-            SandboxState::Snapshotting,
-            SandboxState::Forking,
-        ],
+        models::SandboxStateFilter::Paused => {
+            let mut states = vec![
+                SandboxState::Pausing,
+                SandboxState::Paused,
+                SandboxState::Snapshotting,
+                SandboxState::Forking,
+            ];
+            if !extended {
+                states.push(SandboxState::Unhealthy);
+            }
+            states
+        }
     }
 }
 
@@ -133,6 +141,14 @@ fn running_sandbox_count(list: &[SandboxMetadata]) -> i32 {
         .count()
         .try_into()
         .unwrap_or(i32::MAX)
+}
+
+fn resume_error_message(state: SandboxState) -> String {
+    if state == SandboxState::Unhealthy {
+        "sandbox is unhealthy because its virtual machine is unresponsive. Retry after it recovers or delete the sandbox.".into()
+    } else {
+        format!("sandbox cannot be resumed from {state} state")
+    }
 }
 
 fn started_at(created_at: SystemTime) -> chrono::DateTime<chrono::Utc> {
@@ -2048,6 +2064,11 @@ impl Sandboxes<()> for ApiImpl {
                     ),
                 );
             }
+            SandboxState::Unhealthy | SandboxState::Failing | SandboxState::Failed => {
+                return Ok(SandboxesSandboxIdConnectPostResponse::Status409_Conflict(
+                    ApiError::conflict(resume_error_message(metadata.state)).into_model(),
+                ));
+            }
             SandboxState::Killing => {
                 return Ok(SandboxesSandboxIdConnectPostResponse::Status404_NotFound(
                     sandbox_not_found(sandbox_id),
@@ -2074,8 +2095,7 @@ impl Sandboxes<()> for ApiImpl {
             }
             Err(OrchestratorError::InvalidSandboxState { state, .. }) => {
                 return Ok(SandboxesSandboxIdConnectPostResponse::Status400_BadRequest(
-                    ApiError::bad_request(format!("sandbox cannot be resumed from {state} state"))
-                        .into_model(),
+                    ApiError::bad_request(resume_error_message(state)).into_model(),
                 ));
             }
             Err(err @ OrchestratorError::SandboxOperationConflict { .. }) => {
@@ -2351,32 +2371,52 @@ impl Sandboxes<()> for ApiImpl {
         _host: &Host,
         _cookies: &CookieJar,
         _claims: &Self::Claims,
+        header_params: &models::SandboxesSandboxIdGetHeaderParams,
         path_params: &models::SandboxesSandboxIdGetPathParams,
     ) -> Result<SandboxesSandboxIdGetResponse, ()> {
+        use SandboxesSandboxIdGetResponse::*;
         let path_id = &path_params.sandbox_id;
-        let Ok(sandbox_id) = SandboxId::parse_str(path_id) else {
-            return Ok(SandboxesSandboxIdGetResponse::Status404_NotFound(
-                sandbox_not_found(path_id),
-            ));
+        let not_found = || Status404_NotFound {
+            body: sandbox_not_found(path_id),
+            x_agent_env_sandbox_state: None,
         };
-        let metadata = match self.orchestrator.get_sandbox(&sandbox_id).await {
-            Ok(Some(metadata)) => metadata,
-            Ok(None) => {
-                return Ok(SandboxesSandboxIdGetResponse::Status404_NotFound(
-                    sandbox_not_found(sandbox_id),
-                ));
-            }
+        let Ok(id) = SandboxId::parse_str(path_id) else {
+            return Ok(not_found());
+        };
+        let metadata = match self.orchestrator.get_sandbox(&id).await {
+            Ok(Some(m)) => m,
+            Ok(None) => return Ok(not_found()),
             Err(err) => {
-                return Ok(SandboxesSandboxIdGetResponse::Status500_ServerError(
+                return Ok(Status500_ServerError(
                     ApiError::from(err).into_server_error_model(),
-                ));
+                ))
             }
         };
-        Ok(
-            SandboxesSandboxIdGetResponse::Status200_SuccessfullyReturnedTheSandbox(
-                self.sandbox_detail_model(metadata),
-            ),
-        )
+        let state = metadata.state;
+        if !state.is_faulted() {
+            return Ok(Status200_SuccessfullyReturnedTheSandbox {
+                body: self.sandbox_detail_model(metadata),
+                x_agent_env_sandbox_state: None,
+            });
+        }
+        let x_agent_env_sandbox_state = Some(state.to_string());
+        let extended = header_params.x_agent_env_extended_states == Some(true);
+        if !extended && matches!(state, SandboxState::Failing | SandboxState::Failed) {
+            return Ok(Status404_NotFound {
+                body: sandbox_not_found(id),
+                x_agent_env_sandbox_state,
+            });
+        }
+
+        // Faulted instances do not advertise guest credentials or a proxy domain.
+        let mut body = models::SandboxDetail::from(metadata);
+        if !extended {
+            body.state = models::SandboxState::Paused;
+        }
+        Ok(Status200_SuccessfullyReturnedTheSandbox {
+            body,
+            x_agent_env_sandbox_state,
+        })
     }
 
     async fn sandboxes_sandbox_id_network_put(
@@ -2829,8 +2869,7 @@ impl Sandboxes<()> for ApiImpl {
             }
             Err(OrchestratorError::InvalidSandboxState { state, .. }) => {
                 return Ok(SandboxesSandboxIdResumePostResponse::Status409_Conflict(
-                    ApiError::conflict(format!("sandbox cannot be resumed from {state} state"))
-                        .into_model(),
+                    ApiError::conflict(resume_error_message(state)).into_model(),
                 ));
             }
             Err(err @ OrchestratorError::SandboxOperationConflict { .. }) => {
@@ -2950,15 +2989,20 @@ impl Sandboxes<()> for ApiImpl {
         _host: &Host,
         _cookies: &CookieJar,
         claims: &Self::Claims,
+        header_params: &models::V2SandboxesGetHeaderParams,
         query_params: &models::V2SandboxesGetQueryParams,
     ) -> Result<V2SandboxesGetResponse, ()> {
-        let states = if query_params.state.len() == 1 {
-            Some(states_for_api_state(query_params.state[0]))
-        } else {
-            // Only two states are supported. If multiple states are provided,
-            // treat it as no state filter (i.e. return all sandboxes regardless of state)
-            None
-        };
+        use V2SandboxesGetResponse::*;
+
+        let extended = header_params.x_agent_env_extended_states == Some(true);
+        let states = (!query_params.state.is_empty()).then(|| {
+            query_params
+                .state
+                .iter()
+                .copied()
+                .flat_map(|state| states_for_api_state(state, extended))
+                .collect::<Vec<_>>()
+        });
         let include_running = states
             .as_ref()
             .is_none_or(|states| states.contains(&SandboxState::Running));
@@ -2966,7 +3010,7 @@ impl Sandboxes<()> for ApiImpl {
 
         let filter = SandboxListFilter {
             states,
-            excluded_states: None,
+            excluded_states: (!extended).then(|| vec![SandboxState::Failing, SandboxState::Failed]),
             user_metadata: parse_metadata_filter(&query_params.metadata),
             started_after: query_params.started_after.map(SystemTime::from),
             template: query_params.template.clone(),
@@ -2977,13 +3021,13 @@ impl Sandboxes<()> for ApiImpl {
             Some(token) => match PaginationCursor::parse(token) {
                 Ok(cursor) if cursor.is_descending() == descending => cursor,
                 Ok(_) => {
-                    return Ok(V2SandboxesGetResponse::Status400_BadRequest(
+                    return Ok(Status400_BadRequest(
                         ApiError::bad_request("next token was issued for a different sort order")
                             .into_model(),
                     ));
                 }
                 Err(err) => {
-                    return Ok(V2SandboxesGetResponse::Status400_BadRequest(
+                    return Ok(Status400_BadRequest(
                         ApiError::bad_request(format!("invalid next token: {err}")).into_model(),
                     ));
                 }
@@ -2997,9 +3041,8 @@ impl Sandboxes<()> for ApiImpl {
         let list = match self.orchestrator.list_sandboxes_filtered(filter).await {
             Ok(list) => list,
             Err(err) => {
-                return Ok(V2SandboxesGetResponse::Status500_ServerError(
-                    ApiError::from(err).into_server_error_model(),
-                ));
+                return Ok(ApiError::from(err)
+                    .client_or_server_response(Status400_BadRequest, Status500_ServerError));
             }
         };
 
@@ -3024,16 +3067,21 @@ impl Sandboxes<()> for ApiImpl {
         let out = page
             .items
             .into_iter()
-            .map(models::ListedSandbox::from)
-            .collect::<Vec<_>>();
+            .map(|metadata| {
+                let mut item = models::ListedSandbox::from(metadata);
+                // Legacy clients can still find and delete an isolated sandbox.
+                if !extended && item.state == models::SandboxState::Unhealthy {
+                    item.state = models::SandboxState::Paused;
+                }
+                item
+            })
+            .collect();
 
-        Ok(
-            V2SandboxesGetResponse::Status200_SuccessfullyReturnedAllRunningSandboxes {
-                body: out,
-                x_next_token: page.next_token,
-                x_total_running,
-            },
-        )
+        Ok(Status200_SuccessfullyReturnedAllRunningSandboxes {
+            body: out,
+            x_next_token: page.next_token,
+            x_total_running,
+        })
     }
 }
 
@@ -3066,8 +3114,8 @@ mod tests {
             SandboxState::Killing,
         ];
 
-        let running = states_for_api_state(models::SandboxState::Running);
-        let paused = states_for_api_state(models::SandboxState::Paused);
+        let running = states_for_api_state(models::SandboxStateFilter::Running, false);
+        let paused = states_for_api_state(models::SandboxStateFilter::Paused, true);
 
         // A sandbox must be returned by the filter of the state its answer
         // reports, including while it is in a transitional state.
@@ -3076,6 +3124,7 @@ mod tests {
             let filter = match reported {
                 models::SandboxState::Running => &running,
                 models::SandboxState::Paused => &paused,
+                other => panic!("unexpected fault state {other:?}"),
             };
             assert!(
                 filter.contains(&state),
@@ -3102,6 +3151,7 @@ mod tests {
             sandbox(SandboxState::Killing),
             sandbox(SandboxState::Pausing),
             sandbox(SandboxState::Paused),
+            sandbox(SandboxState::Unhealthy),
             sandbox(SandboxState::Snapshotting),
             sandbox(SandboxState::Forking),
         ];
@@ -3110,7 +3160,7 @@ mod tests {
 
         // For a running filter the header counts the same sandboxes the
         // filter returns, so it matches the page length.
-        let running_filter = states_for_api_state(models::SandboxState::Running);
+        let running_filter = states_for_api_state(models::SandboxStateFilter::Running, false);
         let filtered = list
             .iter()
             .filter(|sandbox| running_filter.contains(&sandbox.state))

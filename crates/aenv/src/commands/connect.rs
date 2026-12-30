@@ -425,6 +425,12 @@ fn exit_code(end: SessionEnd, sandbox_id: &str) -> i32 {
             ));
             EXIT_SANDBOX_PAUSED
         }
+        SessionEnd::Failed => {
+            print_notice(&format!(
+                "Sandbox {sandbox_id} failed. Check the sandbox logs for the exit reason."
+            ));
+            EXIT_SANDBOX_PAUSED
+        }
         SessionEnd::Deleted => {
             print_notice(&format!("Sandbox {sandbox_id} no longer exists."));
             EXIT_SANDBOX_PAUSED
@@ -449,6 +455,7 @@ enum SessionEnd {
     Exited(i32),
     Paused,
     Deleted,
+    Failed,
     Lost,
 }
 
@@ -1045,6 +1052,7 @@ async fn watchdog_loop(
             });
             match tokio::time::timeout(RECONNECT_PAUSE_JOIN_TIMEOUT, pause_probe).await {
                 Ok(Ok(Ok(Some(state)))) if state == "paused" => return SessionEnd::Paused,
+                Ok(Ok(Ok(Some(state)))) if state == "failed" => return SessionEnd::Failed,
                 Ok(Ok(Ok(None))) => return SessionEnd::Deleted,
                 _ => {}
             }

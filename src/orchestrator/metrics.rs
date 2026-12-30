@@ -58,6 +58,8 @@ impl OrchestratorCounters {
 /// This is the single source of truth for how a sandbox state maps to runtime
 /// resource metrics:
 ///
+/// - Unhealthy and failing VMs keep their capacity reservation until teardown.
+///   Failed records have no resource contribution.
 /// - `running_sandbox_count` counts every state in which the VM is alive and
 ///   logically owned by the orchestrator from a serving / capacity
 ///   perspective: `Running`, plus the short-lived transitional states
@@ -66,7 +68,7 @@ impl OrchestratorCounters {
 ///   incremental-counter behavior, where `running_sandbox_count` was not
 ///   decremented on entry to those transitional states.
 /// - `starting_sandbox_count` counts only `Creating` and `Resuming`.
-/// - Allocated CPU / memory are counted in every state except `Paused`, since
+/// - Allocated CPU / memory are counted in every state except `Paused` and `Failed`, since
 ///   a paused sandbox has released its VM-side resources.
 /// - `paused_sandbox_count` and the `paused_allocated_*` fields are populated
 ///   only for the `Paused` state, and are tracked separately from the active
@@ -85,10 +87,15 @@ pub(crate) struct SandboxContribution {
 
 impl SandboxContribution {
     pub(crate) fn new(state: SandboxState, resources: SandboxResources) -> Self {
+        if state == SandboxState::Failed {
+            return Self::default();
+        }
         let is_paused = matches!(state, SandboxState::Paused);
         let counts_as_running = matches!(
             state,
             SandboxState::Running
+                | SandboxState::Unhealthy
+                | SandboxState::Failing
                 | SandboxState::Pausing
                 | SandboxState::Snapshotting
                 | SandboxState::Forking

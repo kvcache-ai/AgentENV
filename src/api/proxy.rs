@@ -194,12 +194,12 @@ where
                 // Match the handler's JSON 404 so SDKs can decode the error.
                 (Err(StatusCode::NOT_FOUND), Some(id)) => {
                     let error = axum::Json(sandbox_not_found(id));
-                    return Ok((StatusCode::NOT_FOUND, error).into_response());
+                    return Ok(no_store((StatusCode::NOT_FOUND, error).into_response()));
                 }
                 (result, _) => result?,
             };
             if !admin_route {
-                return Ok(next.run(request).await);
+                return Ok(no_store(next.run(request).await));
             }
 
             // Only log the route template and typed IDs. Raw paths, query strings
@@ -244,6 +244,14 @@ where
             Ok(with_route_source(proxy_error_response(&error), source))
         }
     }
+}
+
+fn no_store(mut response: Response<Body>) -> Response<Body> {
+    response
+        .headers_mut()
+        .entry(header::CACHE_CONTROL)
+        .or_insert(HeaderValue::from_static("no-store"));
+    response
 }
 
 async fn route_team_key_creation(
@@ -989,6 +997,10 @@ fn proxy_error_response(error: &ProxyRequestError) -> Response<Body> {
         ),
         ProxyRequestError::InvalidHostRoute(message) => (StatusCode::BAD_REQUEST, *message),
         ProxyRequestError::SandboxNotFound(_) => (StatusCode::NOT_FOUND, "sandbox not found"),
+        ProxyRequestError::SandboxUnavailable(_, SandboxState::Unhealthy) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "sandbox is temporarily unresponsive",
+        ),
         ProxyRequestError::SandboxUnavailable(_, _) => (
             StatusCode::GONE,
             "sandbox is not proxyable in its current state",
@@ -2206,6 +2218,136 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn sandbox_liveness_headers_keep_e2b_states_compatible() {
+        const EXTENDED_STATES: &str = "x-agentenv-extended-states";
+        let api = build_api().await;
+        let app = server::new(api.clone());
+        let id = SandboxId::new();
+        let live = SandboxId::new();
+        api.orchestrator()
+            .set_metadata_state_for_test(live, SandboxState::Running)
+            .await
+            .unwrap();
+        let path = format!("/sandboxes/{id}");
+        async fn get(
+            app: &axum::Router,
+            path: &str,
+            extended: bool,
+        ) -> (StatusCode, HeaderMap, Value) {
+            let mut request = Request::get(path)
+                .header(header::HOST, "localhost")
+                .header(API_KEY_HEADER, TEST_API_KEY);
+            if extended {
+                request = request.header(EXTENDED_STATES, "true");
+            }
+            let response = app
+                .clone()
+                .oneshot(request.body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            let (parts, body) = response.into_parts();
+            assert_eq!(parts.headers[header::CACHE_CONTROL], "no-store");
+            let bytes = body.collect().await.unwrap().to_bytes();
+            (
+                parts.status,
+                parts.headers,
+                serde_json::from_slice(&bytes).unwrap(),
+            )
+        }
+        for state in [
+            SandboxState::Unhealthy,
+            SandboxState::Failing,
+            SandboxState::Failed,
+        ] {
+            api.orchestrator()
+                .set_metadata_state_for_test(id, state)
+                .await
+                .unwrap();
+            let isolated = state == SandboxState::Unhealthy;
+            let (code, headers, body) = get(&app, &path, false).await;
+            assert_eq!(headers[SANDBOX_STATE_HEADER], state.to_string());
+            if isolated {
+                assert_eq!(code, StatusCode::OK);
+                assert_eq!(body["sandboxID"], id.to_string());
+                assert_eq!(body["state"], "paused");
+                assert!(body["envdAccessToken"].is_null());
+                assert!(body["domain"].is_null());
+            } else {
+                assert_eq!(code, StatusCode::NOT_FOUND);
+                assert_eq!(body["code"], 404);
+            }
+            let (code, headers, detail) = get(&app, &path, true).await;
+            assert_eq!(code, StatusCode::OK);
+            assert_eq!(headers[SANDBOX_STATE_HEADER], state.to_string());
+            assert_eq!(detail["state"], state.to_string());
+            assert!(detail["envdAccessToken"].is_null());
+            for (url, extended) in [
+                ("/sandboxes", false),
+                ("/v2/sandboxes?state=running", false),
+                ("/v2/sandboxes?state=running", true),
+            ] {
+                let (status, _, items) = get(&app, url, extended).await;
+                assert_eq!(status, StatusCode::OK);
+                assert_eq!(items.as_array().unwrap().len(), 1);
+                assert_eq!(items[0]["sandboxID"], live.to_string());
+            }
+            let (_, headers, list) = get(&app, "/v2/sandboxes", true).await;
+            assert_eq!(headers["x-total-running"], "1");
+            assert_eq!(list.as_array().unwrap().len(), 2);
+            assert!(list
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|item| item["state"] == state.to_string()));
+            let (_, headers, list) = get(&app, "/v2/sandboxes", false).await;
+            assert_eq!(headers["x-total-running"], "1");
+            let items = list.as_array().unwrap();
+            assert_eq!(items.len(), 1 + usize::from(isolated));
+            let fault = items
+                .iter()
+                .find(|item| item["sandboxID"] == id.to_string());
+            assert_eq!(
+                fault.and_then(|item| item["state"].as_str()),
+                isolated.then_some("paused")
+            );
+
+            let (_, _, paused) = get(&app, "/v2/sandboxes?state=paused", false).await;
+            assert_eq!(paused.as_array().unwrap().len(), usize::from(isolated));
+            if isolated {
+                assert_eq!(paused[0]["sandboxID"], id.to_string());
+                assert_eq!(paused[0]["state"], "paused");
+            }
+            let (_, _, paused) = get(&app, "/v2/sandboxes?state=paused", true).await;
+            assert!(paused.as_array().unwrap().is_empty());
+            let (_, headers, list) = get(&app, "/v2/sandboxes?limit=1", true).await;
+            assert_eq!(list.as_array().unwrap().len(), 1);
+            assert!(headers.contains_key("x-next-token"));
+            assert_eq!(headers["x-total-running"], "1");
+            let (_, headers, list) = get(&app, "/v2/sandboxes?limit=1", false).await;
+            assert_eq!(headers.contains_key("x-next-token"), isolated);
+            assert_eq!(list.as_array().unwrap().len(), 1);
+        }
+        for (path, extended) in [
+            ("/v2/sandboxes?state=failed", "true"),
+            ("/v2/sandboxes?state=unhealthy", "false"),
+            ("/v2/sandboxes", "invalid"),
+            (path.as_str(), "invalid"),
+        ] {
+            let request = Request::get(path)
+                .header(header::HOST, "localhost")
+                .header(API_KEY_HEADER, TEST_API_KEY)
+                .header(EXTENDED_STATES, extended)
+                .body(Body::empty())
+                .unwrap();
+            let response = app.clone().oneshot(request).await.unwrap();
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        }
+        let (code, headers, _) = get(&app, &format!("/sandboxes/{}", SandboxId::new()), true).await;
+        assert_eq!(code, StatusCode::NOT_FOUND);
+        assert!(!headers.contains_key(SANDBOX_STATE_HEADER));
+    }
+
+    #[tokio::test]
     async fn sandbox_logs_http_contract_validates_auth_and_query() {
         let api = build_api().await;
         let app = server::new(api.clone());
@@ -2342,9 +2484,19 @@ mod tests {
                 SandboxState::Running,
             )
             .await;
-        for (enabled, interval, expected) in
-            [(false, 15, false), (true, 15, true), (true, 0, false)]
-        {
+        // Other tests scrape their own stores concurrently and reset the global gauges.
+        let health = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let _guard = metrics::set_default_local_recorder(&health);
+        let fault_id = SandboxId::new();
+        for (enabled, interval, expected, state) in [
+            (false, 15, false, SandboxState::Unhealthy),
+            (true, 15, true, SandboxState::Failing),
+            (true, 0, false, SandboxState::Failed),
+        ] {
+            api.orchestrator()
+                .set_metadata_state_for_test(fault_id, state)
+                .await
+                .unwrap();
             let mut config = AppConfig::default().orchestrator;
             config.metrics_prometheus_enabled = enabled;
             config.metrics_interval_secs = interval;
@@ -2371,6 +2523,15 @@ mod tests {
             )
             .unwrap();
             assert!(body.contains("agentenv_metrics_route_test 42"));
+            let gauges = health.handle().render();
+            for label in ["unhealthy", "failed"] {
+                let count = u8::from(state.to_string() == label);
+                let series = format!(
+                    "agentenv_vmm_sandboxes{{backend=\"firecracker\",state=\"{label}\"}} {count}"
+                );
+                assert!(gauges.contains(&series), "{gauges}");
+            }
+            assert!(!body.contains(&fault_id.to_string()));
             assert_eq!(body.contains(&id.to_string()), expected);
             if expected {
                 assert!(body.contains(&format!(

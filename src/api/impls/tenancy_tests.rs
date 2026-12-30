@@ -111,6 +111,30 @@ async fn other_teams_sandboxes_return_the_same_json_as_missing_sandboxes() -> Re
         .await?;
     let hidden = client.send(&key, Method::GET, &path, None).await?;
     assert_eq!(hidden, missing);
+    api.orchestrator()
+        .set_metadata_state_for_test(id, crate::orchestrator::SandboxState::Failed)
+        .await?;
+    // Ownership is checked before the handler parses the extended state header.
+    for (uri, extended) in [
+        (&path, "true"),
+        (&path, "invalid"),
+        (&format!("/v2/sandboxes/{id}/logs"), "true"),
+    ] {
+        let response = client
+            .app
+            .clone()
+            .oneshot(
+                Request::get(uri)
+                    .header("host", "localhost")
+                    .header("x-api-key", &key)
+                    .header("x-agentenv-extended-states", extended)
+                    .body(Body::empty())?,
+            )
+            .await?;
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        assert_eq!(response.headers()["cache-control"], "no-store");
+        assert!(!response.headers().contains_key("x-agentenv-sandbox-state"));
+    }
     Ok(())
 }
 

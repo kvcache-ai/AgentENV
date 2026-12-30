@@ -231,15 +231,15 @@ func TestLoadRejectsNumericGatewayRequestTimeout(t *testing.T) {
 }
 
 func TestLoadAppliesGatewayRequestTimeoutEnvDuration(t *testing.T) {
-	t.Setenv("GATEWAY_REQUEST_TIMEOUT", "1m30s")
+	t.Setenv("GATEWAY_REQUEST_TIMEOUT", "1m15s")
 	t.Setenv("GATEWAY_SANDBOX_PROXY_DOMAINS", " sandbox-proxy.example.invalid,sandbox-proxy-alt.example.invalid ,,")
 
 	cfg, err := Load("", "gateway")
 	if err != nil {
 		t.Fatalf("load config failed: %v", err)
 	}
-	if cfg.Gateway.RequestTimeout != 90*time.Second {
-		t.Fatalf("expected request timeout 90s, got %s", cfg.Gateway.RequestTimeout)
+	if cfg.Gateway.RequestTimeout != 75*time.Second {
+		t.Fatalf("expected request timeout 75s, got %s", cfg.Gateway.RequestTimeout)
 	}
 	if got := cfg.Gateway.SandboxProxyDomains; len(got) != 2 || got[0] != "sandbox-proxy.example.invalid" || got[1] != "sandbox-proxy-alt.example.invalid" {
 		t.Fatalf("unexpected proxy domains from env: %#v", got)

@@ -26,9 +26,9 @@ use crate::sandbox::mock::{
     MockAction, MockBackendFactory, MockBehavior, MockOperation, MockSandboxBackend, MockSnapshot,
 };
 use crate::sandbox::{
-    BaseSandboxNetworkPolicy, PausedSandboxState, RuntimeArtifactSet, SandboxLaunchConfig,
-    SandboxLogEntry, SandboxMetric, SandboxNetworkEgressPolicy, SandboxNetworkPolicy,
-    SandboxRuntimeInfo,
+    BaseSandboxNetworkPolicy, PausedSandboxState, ProbeOutcome, RuntimeArtifactSet,
+    SandboxLaunchConfig, SandboxLogEntry, SandboxMetric, SandboxNetworkEgressPolicy,
+    SandboxNetworkPolicy, SandboxRuntimeInfo,
 };
 use crate::snapshot::{SnapshotHandle, SnapshotRecord};
 use crate::types::{ImageConfigs, SandboxId, SandboxResources};
@@ -5961,6 +5961,17 @@ async fn fork_sandbox_creates_running_children_from_one_source() -> Result<()> {
     request.secure = true;
     let source = orchestrator.create_sandbox(request).await?;
     assert!(source.secure);
+    orchestrator
+        .store
+        .update_if_state(&source.id, &[SandboxState::Running], |m| {
+            m.record_runtime_event(SandboxLogEntry {
+                timestamp: chrono::Utc::now(),
+                level: crate::logging::LogLevel::Info,
+                message: "VMM recovered".into(),
+                fields: Default::default(),
+            });
+        })
+        .await?;
     let source_token = orchestrator
         .get_envd_access_token(&source)
         .expect("secure source has a token");
@@ -5983,6 +5994,7 @@ async fn fork_sandbox_creates_running_children_from_one_source() -> Result<()> {
         assert_eq!(child.state, SandboxState::Running);
         assert_eq!(child.snapshot_id, source.snapshot_id);
         assert_eq!(child.user_metadata, source.user_metadata);
+        assert!(child.runtime_events.is_empty());
         assert_eq!(child.timeout, source.timeout);
         assert!(child.secure);
         let child_token = orchestrator
@@ -5999,6 +6011,7 @@ async fn fork_sandbox_creates_running_children_from_one_source() -> Result<()> {
         .expect("source sandbox should remain after batch fork");
     assert_eq!(source_after.state, SandboxState::Running);
     assert_eq!(source_after.timeout, source.timeout);
+    assert_eq!(source_after.runtime_events.len(), 1);
     assert_proxy_ready(&orchestrator, &source.id).await?;
     assert_metrics_values(
         &orchestrator,
@@ -6560,18 +6573,23 @@ async fn sandbox_metrics_export_filters_lifecycle_and_runtime_generation_without
     add_metrics_runtime(&orchestrator, id, behavior).await;
     let max_age = Duration::from_secs(60);
     assert!(orchestrator
-        .sandbox_metrics_snapshot(max_age)
+        .sandbox_metrics_snapshot(max_age, true)
         .await
         .unwrap()[0]
         .1
         .is_none());
     orchestrator.collect_sandbox_metrics(None).await;
     let snapshot = orchestrator
-        .sandbox_metrics_snapshot(max_age)
+        .sandbox_metrics_snapshot(max_age, true)
         .await
         .unwrap();
     assert_eq!(snapshot[0].0, id);
     assert_eq!(snapshot[0].1.as_ref().unwrap().cpu_used_pct, 25.0);
+    assert!(orchestrator
+        .sandbox_metrics_snapshot(max_age, false)
+        .await
+        .unwrap()
+        .is_empty());
     let metadata = orchestrator.store.get(&id).await.unwrap().unwrap();
     let expires_at = metadata.expires_at;
     assert_eq!(calls.load(Ordering::Relaxed), 1, "scrapes only read cache");
@@ -6580,7 +6598,7 @@ async fn sandbox_metrics_export_filters_lifecycle_and_runtime_generation_without
     paused.state = SandboxState::Paused;
     orchestrator.store.update(paused.clone()).await.unwrap();
     assert!(orchestrator
-        .sandbox_metrics_snapshot(max_age)
+        .sandbox_metrics_snapshot(max_age, true)
         .await
         .unwrap()
         .is_empty());
@@ -6603,14 +6621,14 @@ async fn sandbox_metrics_export_filters_lifecycle_and_runtime_generation_without
         .await
         .upsert(id, ProxyTarget::new(Ipv4Addr::LOCALHOST), 2);
     assert!(orchestrator
-        .sandbox_metrics_snapshot(max_age)
+        .sandbox_metrics_snapshot(max_age, true)
         .await
         .unwrap()[0]
         .1
         .is_none());
     orchestrator.collect_sandbox_metrics(None).await;
     assert!(orchestrator
-        .sandbox_metrics_snapshot(max_age)
+        .sandbox_metrics_snapshot(max_age, true)
         .await
         .unwrap()[0]
         .1
@@ -6620,7 +6638,7 @@ async fn sandbox_metrics_export_filters_lifecycle_and_runtime_generation_without
     let child = SandboxId::new();
     add_metrics_runtime(&orchestrator, child, Arc::new(MockBehavior::new())).await;
     let snapshot = orchestrator
-        .sandbox_metrics_snapshot(max_age)
+        .sandbox_metrics_snapshot(max_age, true)
         .await
         .unwrap();
     assert!(snapshot
@@ -6628,7 +6646,7 @@ async fn sandbox_metrics_export_filters_lifecycle_and_runtime_generation_without
         .any(|(id, sample)| *id == child && sample.is_none()));
     orchestrator.store.remove(&id).await.unwrap();
     assert!(!orchestrator
-        .sandbox_metrics_snapshot(max_age)
+        .sandbox_metrics_snapshot(max_age, true)
         .await
         .unwrap()
         .iter()
@@ -6648,7 +6666,7 @@ async fn sandbox_metrics_export_expires_samples_without_discarding_api_history()
         sandbox_metric_sample(100),
     );
     assert!(orchestrator
-        .sandbox_metrics_snapshot(Duration::from_secs(60))
+        .sandbox_metrics_snapshot(Duration::from_secs(60), true)
         .await
         .unwrap()[0]
         .1
@@ -6675,14 +6693,14 @@ async fn sandbox_metrics_export_expires_samples_without_discarding_api_history()
         sandbox_metric_sample(101),
     );
     assert!(orchestrator
-        .sandbox_metrics_snapshot(Duration::ZERO)
+        .sandbox_metrics_snapshot(Duration::ZERO, true)
         .await
         .unwrap()[0]
         .1
         .is_none());
     orchestrator.proxy_routes.write().await.remove(&id);
     assert!(orchestrator
-        .sandbox_metrics_snapshot(Duration::from_secs(60))
+        .sandbox_metrics_snapshot(Duration::from_secs(60), true)
         .await
         .unwrap()[0]
         .1
@@ -6809,7 +6827,30 @@ async fn sandbox_logs_query_live_guest_and_reject_paused_sandbox() -> Result<()>
         orchestrator
             .sandbox_logs(metadata.id, None, 1000, false, None, None)
             .await?,
-        vec![entry]
+        vec![entry.clone()]
+    );
+    let recovery = SandboxLogEntry {
+        timestamp: chrono::Utc::now(),
+        message: "VMM recovered".into(),
+        ..entry.clone()
+    };
+    orchestrator
+        .store
+        .update_if_state(&metadata.id, &[SandboxState::Running], |m| {
+            m.record_runtime_event(recovery.clone());
+        })
+        .await?;
+    assert_eq!(
+        orchestrator
+            .sandbox_logs(metadata.id, None, 10, false, None, None)
+            .await?,
+        vec![entry, recovery.clone()]
+    );
+    assert_eq!(
+        orchestrator
+            .sandbox_logs(metadata.id, None, 1, true, None, Some("recovered".into()))
+            .await?,
+        vec![recovery]
     );
     let error = orchestrator
         .sandbox_logs(metadata.id, None, 1001, false, None, None)
@@ -7226,5 +7267,301 @@ async fn qemu_sandbox_pauses_and_supports_snapshot_and_fork() -> Result<()> {
         SandboxState::Paused
     );
     assert!(persister.calls()[persisted..].contains(&RecordingCall::PersistPaused));
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn liveness_preserves_exit_during_pause_rollback() -> Result<()> {
+    let node = make_orchestrator_without_background(InMemoryMetadataStore::new());
+    let id = SandboxId::new();
+    let behavior = Arc::new(MockBehavior::new());
+    let mut child = tokio::process::Command::new("sleep")
+        .arg("60")
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let pid = nix::unistd::Pid::from_raw(child.id().unwrap() as i32);
+    behavior.push_action(
+        MockOperation::Pause,
+        MockAction::FailAfter {
+            delay: Duration::from_secs(65),
+            message: "pause failed after process exit".into(),
+        },
+    );
+    behavior.set_on_operation(
+        MockOperation::Pause,
+        Arc::new(move || {
+            nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGKILL).unwrap();
+        }),
+    );
+    add_metrics_runtime(&node, id, behavior.clone()).await;
+    let handle = node.sandboxes.read().await[&id].clone();
+    node.watch_vmm(
+        id,
+        &handle,
+        ProxyTarget::new(Ipv4Addr::LOCALHOST),
+        crate::sandbox::RuntimeProbe::new(pid, || async { Ok(ProbeOutcome::Healthy) }),
+    );
+    // Even a slow pause keeps its own result. The watcher must observe the
+    // exit once the operation has restored the original runtime handle.
+    let error = node.pause_sandbox(id).await.unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("pause failed after process exit"),
+        "{error}"
+    );
+    tokio::time::resume();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let meta = node.get_sandbox(&id).await.unwrap().unwrap();
+            if meta.state == SandboxState::Failed {
+                assert_eq!(meta.runtime_events.back().unwrap().fields["signal"], "9");
+                break;
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(behavior.stop_calls(), 1);
+    assert!(!child.wait().await.unwrap().success());
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn liveness_isolation_recovery_and_automatic_pause() -> Result<()> {
+    let node = make_orchestrator_without_background(InMemoryMetadataStore::new());
+    let id = SandboxId::new();
+    add_metrics_runtime(&node, id, Arc::new(MockBehavior::new())).await;
+    let handle = node.sandboxes.read().await[&id].clone();
+    let outcome = Arc::new(StdMutex::new(None));
+    let response = outcome.clone();
+    let mut process = tokio::process::Command::new("sleep")
+        .arg("60")
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let probe = crate::sandbox::RuntimeProbe::new(
+        nix::unistd::Pid::from_raw(process.id().unwrap() as i32),
+        move || {
+            let result = *response.lock().unwrap();
+            async move { result.ok_or_else(|| anyhow::anyhow!("unresponsive")) }
+        },
+    );
+    node.watch_vmm(id, &handle, ProxyTarget::new(Ipv4Addr::LOCALHOST), probe);
+    async fn tick() {
+        let config = &ConfigManager::global_config().orchestrator;
+        tokio::task::yield_now().await;
+        tokio::time::advance(Duration::from_secs(config.liveness_interval_secs.max(1))).await;
+        tokio::task::yield_now().await;
+    }
+    for _ in 0..2 {
+        tick().await;
+    }
+    // A skip neither isolates the VM nor clears the two prior failures.
+    *outcome.lock().unwrap() = Some(ProbeOutcome::Skipped);
+    tick().await;
+    assert_eq!(
+        node.get_sandbox(&id).await?.unwrap().state,
+        SandboxState::Running
+    );
+    *outcome.lock().unwrap() = None;
+    tick().await;
+    assert_eq!(
+        node.proxy_lookup_for(&id).await?,
+        ProxyLookupResult::Unavailable(SandboxState::Unhealthy)
+    );
+    let deadline = node.get_sandbox(&id).await?.unwrap().fault_deadline;
+    let config = &ConfigManager::global_config().orchestrator;
+    assert_eq!(deadline.is_some(), config.unhealthy_timeout_secs != 0);
+    assert!(node.keep_alive_for(id, None, false).await.is_err());
+    assert!(node.pause_sandbox(id).await.is_err());
+    let logs = node.sandbox_logs(id, None, 10, true, None, None).await?;
+    assert_eq!(logs.len(), 1);
+    assert_eq!(logs[0].fields["source"], "firecracker");
+    assert_eq!(logs[0].fields["backend"], "firecracker");
+    node.store
+        .update_if_state(&id, &[SandboxState::Unhealthy], |m| {
+            m.expires_at = Some(SystemTime::UNIX_EPOCH)
+        })
+        .await?;
+    assert!(node.evict_expired_sandboxes().await?.is_empty());
+    *outcome.lock().unwrap() = Some(ProbeOutcome::Healthy);
+    tick().await;
+    // A skip also preserves the first success without triggering recovery.
+    *outcome.lock().unwrap() = Some(ProbeOutcome::Skipped);
+    tick().await;
+    assert_eq!(
+        node.get_sandbox(&id).await?.unwrap().state,
+        SandboxState::Unhealthy
+    );
+    *outcome.lock().unwrap() = Some(ProbeOutcome::Healthy);
+    tick().await;
+    assert!(matches!(
+        node.proxy_lookup_for(&id).await?,
+        ProxyLookupResult::Ready(_)
+    ));
+    let recovered = node.get_sandbox(&id).await?.unwrap();
+    assert!(recovered.fault_deadline.is_none());
+    assert_eq!(recovered.runtime_events.len(), 2);
+    assert_eq!(node.evict_expired_sandboxes().await?, vec![id]);
+    assert_eq!(
+        node.get_sandbox(&id).await?.unwrap().state,
+        SandboxState::Paused
+    );
+    process.kill().await.unwrap();
+    Ok(())
+}
+
+#[tokio::test]
+async fn liveness_exit_retries_cleanup_and_expires_without_reaping_twice() -> Result<()> {
+    let node = make_orchestrator_without_background(InMemoryMetadataStore::new());
+    let id = SandboxId::new();
+    let behavior = Arc::new(MockBehavior::new());
+    behavior.push_action(
+        MockOperation::Stop,
+        MockAction::Fail {
+            message: "transient cleanup failure".into(),
+        },
+    );
+    add_metrics_runtime(&node, id, behavior.clone()).await;
+    node.store
+        .update_if_state(&id, &[SandboxState::Running], |m| {
+            m.backend = SandboxBackendKind::Qemu;
+        })
+        .await?;
+    let handle = node.sandboxes.read().await[&id].clone();
+    let mut child = tokio::process::Command::new("sleep")
+        .arg("60")
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let probe = crate::sandbox::RuntimeProbe::new(
+        nix::unistd::Pid::from_raw(child.id().unwrap() as i32),
+        || async { Ok(ProbeOutcome::Healthy) },
+    );
+    node.watch_vmm(id, &handle, ProxyTarget::new(Ipv4Addr::LOCALHOST), probe);
+    child.start_kill().unwrap();
+    tokio::time::timeout(Duration::from_secs(4), async {
+        while behavior.stop_calls() == 0 {
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(!child.wait().await.unwrap().success());
+    assert_eq!(
+        node.get_sandbox(&id).await?.unwrap().state,
+        SandboxState::Failing
+    );
+    assert_eq!(
+        node.proxy_lookup_for(&id).await?,
+        ProxyLookupResult::Unavailable(SandboxState::Failing)
+    );
+    // A busy cleanup must not stall expiry of other failed records.
+    let busy = node.deletion_progress(id).await.lock_owned().await;
+    let expired = SandboxId::new();
+    node.store
+        .add(SandboxMetadata {
+            id: expired,
+            state: SandboxState::Failed,
+            fault_deadline: Some(SystemTime::now()),
+            ..Default::default()
+        })
+        .await?;
+    let evicted = tokio::time::timeout(Duration::from_secs(1), node.evict_expired_sandboxes())
+        .await
+        .expect("eviction blocked on a busy cleanup")?;
+    assert_eq!(evicted, vec![expired]);
+    drop(busy);
+
+    node.evict_expired_sandboxes().await?;
+    let m = node.get_sandbox(&id).await?.unwrap();
+    assert_eq!(m.state, SandboxState::Failed);
+    assert!(m.expires_at.unwrap() <= SystemTime::now());
+    assert!(
+        m.eviction_deadline()
+            .unwrap()
+            .duration_since(SystemTime::now())
+            .unwrap()
+            .as_secs()
+            >= 3598
+    );
+    assert_eq!(node.list_sandbox_ids().await?, vec![id]);
+    assert_eq!(node.metrics_snapshot().await?.running_sandbox_count, 0);
+    assert!(node.sandboxes.read().await.is_empty());
+    let logs = node
+        .sandbox_logs(
+            id,
+            None,
+            10,
+            true,
+            Some(LogLevel::Error),
+            Some("exited".into()),
+        )
+        .await?;
+    assert_eq!(logs[0].fields["signal"], "9");
+    assert_eq!(logs[0].fields["source"], "qemu");
+    assert_eq!(logs[0].fields["backend"], "qemu");
+    assert!(node
+        .sandbox_logs(id, None, 10, true, None, Some("no match".into()))
+        .await?
+        .is_empty());
+    assert!(node.evict_expired_sandboxes().await?.is_empty());
+    node.store
+        .update_if_state(&id, &[SandboxState::Failed], |m| {
+            m.fault_deadline = None;
+        })
+        .await?;
+    assert_eq!(node.evict_expired_sandboxes().await?, vec![id]);
+    assert!(node.get_sandbox(&id).await?.is_none());
+    assert_eq!(behavior.stop_calls(), 2);
+    Ok(())
+}
+
+#[tokio::test]
+async fn liveness_unhealthy_allows_manual_and_expiry_deletion() -> Result<()> {
+    let node = make_orchestrator_without_background(InMemoryMetadataStore::new());
+    for automatic in [true, false] {
+        let id = SandboxId::new();
+        let behavior = Arc::new(MockBehavior::new());
+        add_metrics_runtime(&node, id, behavior.clone()).await;
+        node.store
+            .update_if_state(&id, &[SandboxState::Running], |m| {
+                m.state = SandboxState::Unhealthy;
+                m.expires_at = Some(SystemTime::UNIX_EPOCH);
+                if automatic {
+                    m.timeout_action = SandboxTimeoutAction::Delete;
+                }
+            })
+            .await?;
+        if automatic {
+            assert_eq!(node.evict_expired_sandboxes().await?, vec![id]);
+        } else {
+            assert!(node.evict_expired_sandboxes().await?.is_empty());
+            node.delete_sandbox(id).await?;
+        }
+        assert!(node.get_sandbox(&id).await?.is_none());
+        assert_eq!(behavior.stop_calls(), 1);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn unhealthy_timeout_deletes_even_without_a_sandbox_ttl() -> Result<()> {
+    let node = make_orchestrator_without_background(InMemoryMetadataStore::new());
+    let id = SandboxId::new();
+    let behavior = Arc::new(MockBehavior::new());
+    add_metrics_runtime(&node, id, behavior.clone()).await;
+    node.store
+        .update_if_state(&id, &[SandboxState::Running], |m| {
+            m.state = SandboxState::Unhealthy;
+            m.fault_deadline = Some(SystemTime::UNIX_EPOCH);
+        })
+        .await?;
+    assert_eq!(node.evict_expired_sandboxes().await?, vec![id]);
+    assert!(node.get_sandbox(&id).await?.is_none());
+    assert_eq!(behavior.stop_calls(), 1);
     Ok(())
 }
