@@ -177,11 +177,13 @@ branch_conflicts() {
         set --
         # Verification and stop jobs do not prove the unit was started.
         # Resolve pending jobs together before walking this level.
-        branch_started=$boot_jobs
+        branch_protected=$boot_jobs
         case "$links" in
             *Job=[1-9]*)
                 find_started_peers --records "$links"
-                branch_started="$branch_started $started_peers" ;;
+                # An unresolved job prevents declaring this unit discarded,
+                # but cannot prove that it won a conflict.
+                branch_protected="$branch_protected $started_peers $unresolved_peers" ;;
         esac
         # systemctl separates units with a blank line. Add one for the last.
         branch_unit='' parents='' required_units='' conflicts='' orders_before='' orders_after=''
@@ -198,7 +200,7 @@ branch_conflicts() {
                 ActiveState=*|InactiveExitTimestampMonotonic=[1-9]*) dispatched=true ;;
                 '')
                     if [ "$branch_unit" = "$node" ]; then upstream=$parents; fi
-                    case " $branch_started " in *" $branch_unit "*) dispatched=true ;; esac
+                    case " $branch_protected " in *" $branch_unit "*) dispatched=true ;; esac
                     if ! "$dispatched"; then
                         if winning_conflict "$conflicts" || dropped_by_ordering_cycle; then return 0; fi
                         for child in $required_units; do
@@ -281,6 +283,8 @@ EOF_TYPES
         done
         [ "$attempt" = first ] && [ "$#" -gt 0 ] || break
     done
+    # Only peers still awaiting a job type after the refresh remain.
+    unresolved_peers="$*"
 }
 
 winning_conflict() {

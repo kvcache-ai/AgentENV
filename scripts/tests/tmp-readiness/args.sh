@@ -75,7 +75,7 @@ systemctl() {
                     printf 'Id=child.service\nRequires=parent.service\nBefore=helper.service\nAfter=helper.service\n'
                     case "$scenario" in
                         child-active) echo ActiveState=active ;;
-                        child-start|child-restart|child-verify-active|child-stop) printf 'ActiveState=inactive\nJob=42\n' ;;
+                        child-start|child-restart|child-verify-active|child-stop|child-query-*) printf 'ActiveState=inactive\nJob=42\n' ;;
                         child-finished) printf 'ActiveState=inactive\nInactiveExitTimestampMonotonic=123\n' ;;
                         *) echo ActiveState=inactive ;;
                     esac ;;
@@ -93,6 +93,9 @@ systemctl() {
                     esac
                     echo
                 done
+            elif [[ ${!#} == child.service && $scenario == child-query-* ]]; then
+                printf 'Id=child.service\nActiveState=inactive\n'
+                if [[ $scenario == child-query-gone ]]; then echo Job=; else echo Job=42; fi
             elif [[ ${!#} == peer.service ]]; then
                 echo Id=peer.service
                 if [[ $scenario == peer-skipped || $scenario == peer-unevaluated ]]; then
@@ -104,7 +107,7 @@ systemctl() {
                     else
                         echo ConditionTimestampMonotonic=0
                     fi
-                elif [[ ! -e queried ]]; then
+                elif [[ $scenario == peer-unresolved || ! -e queried ]]; then
                     touch queried
                     printf 'ActiveState=inactive\nJob=42\n'
                 elif [[ $scenario == peer-finished ]]; then
@@ -121,6 +124,14 @@ systemctl() {
             fi ;;
         JobType)
             if [[ $scenario == child-* && ${!#} == 42 ]]; then
+                case "$scenario" in
+                    child-query-error|child-query-gone) return 1 ;;
+                    child-query-empty) return 0 ;;
+                    child-query-retry)
+                        if [[ ! -e retried ]]; then touch retried; return 1; fi
+                        printf 'JobType=verify-active\nId=42\n'
+                        return ;;
+                esac
                 printf 'JobType=%s\nId=42\n' "${scenario#child-}"
                 return
             fi
@@ -240,10 +251,13 @@ test -e queried
 rm queried
 scenario=peer-finished run_probe
 rm queried
-result=0
-scenario=peer-inactive run_probe 2>error || result=$?
-test "$result" = 1
-grep -Fxq 'tmp.mount failed to become active' error
+# An unresolved job alone cannot establish a winning conflict.
+for state in inactive unresolved; do
+    result=0
+    scenario=peer-"$state" run_probe 2>error || result=$?
+    test "$result" = 1
+    grep -Fxq 'tmp.mount failed to become active' error
+done
 
 # A late first poll may see only a completed condition check.
 scenario=peer-skipped run_probe
@@ -256,7 +270,11 @@ grep -Fxq 'tmp.mount failed to become active' error
 scenario=child-cycle run_probe
 scenario=child-verify-active run_probe
 scenario=child-stop run_probe
-for state in active start restart finished mandatory; do
+# A missing job type is inconclusive until the job disappears or resolves.
+scenario=child-query-gone run_probe
+scenario=child-query-retry run_probe
+test -e retried
+for state in active start restart finished mandatory query-error query-empty; do
     result=0
     scenario=child-"$state" run_probe 2>error || result=$?
     test "$result" = 1
