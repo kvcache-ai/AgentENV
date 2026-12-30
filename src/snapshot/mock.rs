@@ -9,6 +9,16 @@ use super::{
 };
 use crate::repository::{Repository, SnapshotFile};
 
+/// Join the recorder for a capture that the test will never publish. Normally
+/// publication consumes this task. Dropping the handle alone leaves its VM
+/// running when the test's Tokio runtime shuts down.
+pub async fn wait_for_startup_recording(snapshot: impl AsRef<super::SnapshotHandle>) -> Result<()> {
+    if let Some(recording) = snapshot.as_ref().take_startup_recording() {
+        recording.trace.await?;
+    }
+    Ok(())
+}
+
 pub fn snapshot_config_for_test(source: super::SnapshotSource) -> super::SnapshotConfig {
     crate::snapshot::SnapshotConfig {
         source,

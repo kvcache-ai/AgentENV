@@ -6,6 +6,7 @@ use agentenv::orchestrator::{
     Orchestrator, ProxyLookupResult, SandboxLaunchSource, SandboxState, SandboxTimeoutAction,
 };
 use agentenv::sandbox::{FirecrackerSandboxFactory, SandboxNetworkPolicy};
+use agentenv::snapshot::mock::wait_for_startup_recording;
 use agentenv::snapshot::{SnapshotAlias, SnapshotPlacement, SnapshotSource, StartupCommand};
 
 use anyhow::Result;
@@ -300,15 +301,17 @@ async fn orchestrator_lifecycle() -> Result<()> {
 
             if !upgrade {
                 for _ in 0..3 {
-                    drop(
+                    wait_for_startup_recording(
                         orchestrator
                             .capture_snapshot(
                                 sandbox_id,
                                 agentenv::snapshot::SnapshotId::generate(),
                                 SnapshotPlacement::Distributed,
                             )
-                            .await?,
-                    );
+                            .await?
+                            .captured_snapshot,
+                    )
+                    .await?;
                     orchestrator.pause_sandbox(sandbox_id).await?;
                     orchestrator
                         .resume_sandbox(sandbox_id, NewTimeout::UseExisting)

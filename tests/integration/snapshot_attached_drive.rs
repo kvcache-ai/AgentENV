@@ -1,3 +1,4 @@
+use agentenv::snapshot::mock::wait_for_startup_recording;
 use agentenv::snapshot::SnapshotPlacement;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -469,14 +470,15 @@ async fn capture_export_failure_keeps_restacked_runtime_usable() -> Result<()> {
     assert_eq!(overlaybd_lower_count(&rootfs_config)?, lower_count + 1);
     fs::remove_file(drive_output)?;
     assert_eq!(sandbox.run_command("true", &[]).await?.exit_code, 0);
-    drop(
+    wait_for_startup_recording(
         SandboxBackend::snapshot(
             &mut sandbox,
             agentenv::snapshot::SnapshotId::generate(),
             SnapshotPlacement::Distributed,
         )
         .await?,
-    );
+    )
+    .await?;
     sandbox.stop().await?;
     Ok(())
 }
@@ -513,14 +515,15 @@ async fn parallel_drive_capture_failure_keeps_empty_drive_unchanged() -> Result<
     assert_eq!(good_lowers, initial_lowers);
     assert!(!error.is_terminal(), "{error:#}");
     fs::remove_file(broken_output)?;
-    drop(
+    wait_for_startup_recording(
         SandboxBackend::snapshot(
             &mut sandbox,
             agentenv::snapshot::SnapshotId::generate(),
             SnapshotPlacement::Distributed,
         )
         .await?,
-    );
+    )
+    .await?;
     sandbox.stop().await?;
     Ok(())
 }
@@ -555,14 +558,15 @@ async fn forked_drive_snapshots_survive_parent_and_child_backend_drop() -> Resul
         )
         .await?;
     assert_eq!(output.exit_code, 0);
-    drop(
+    wait_for_startup_recording(
         SandboxBackend::snapshot(
             &mut parent,
             agentenv::snapshot::SnapshotId::generate(),
             SnapshotPlacement::Distributed,
         )
         .await?,
-    );
+    )
+    .await?;
     let child_storage = tempdir()?;
     let child_storage_root = child_storage.path().to_path_buf();
     let mut children = SandboxBackend::fork(
@@ -590,32 +594,35 @@ async fn forked_drive_snapshots_survive_parent_and_child_backend_drop() -> Resul
         )
         .await?;
     assert_eq!(output.exit_code, 0);
-    drop(
+    wait_for_startup_recording(
         SandboxBackend::snapshot(
             &mut parent,
             agentenv::snapshot::SnapshotId::generate(),
             SnapshotPlacement::Distributed,
         )
         .await?,
-    );
-    drop(
+    )
+    .await?;
+    wait_for_startup_recording(
         child
             .snapshot(
                 agentenv::snapshot::SnapshotId::generate(),
                 SnapshotPlacement::Distributed,
             )
             .await?,
-    );
+    )
+    .await?;
     parent.stop().await?;
     drop(parent);
-    drop(
+    wait_for_startup_recording(
         child
             .snapshot(
                 agentenv::snapshot::SnapshotId::generate(),
                 SnapshotPlacement::Distributed,
             )
             .await?,
-    );
+    )
+    .await?;
 
     let paused = child.pause().await?;
     child.stop().await?;
