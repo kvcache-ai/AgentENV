@@ -10,6 +10,7 @@ import (
 
 	schedulerv1 "agentenv/services/api/proto"
 	"agentenv/services/shared/config"
+	"agentenv/services/shared/schedulererrors"
 
 	"go.uber.org/zap"
 	"google.golang.org/grpc/codes"
@@ -140,7 +141,7 @@ func (s *Service) Schedule(_ context.Context, req *schedulerv1.ScheduleRequest) 
 			strategy = s.affinity.strategyForLabels(strategy, preferredLabels)
 		} else {
 			if s.affinityStrict {
-				return nil, status.Error(codes.Unavailable, "no eligible nodes match label affinity")
+				return nil, schedulererrors.NoNodes("no eligible nodes match label affinity")
 			}
 			// Try all nodes with the same eligibility checks when the preferred group is unavailable.
 			rich, eligible = s.eligibleSchedulingNodes(nil)
@@ -156,7 +157,7 @@ func (s *Service) Schedule(_ context.Context, req *schedulerv1.ScheduleRequest) 
 			zap.Error(selectErr),
 		)
 		if errors.Is(selectErr, ErrNoNodes) {
-			err = status.Error(codes.Unavailable, "no nodes available")
+			err = schedulererrors.NoNodes("no nodes available")
 			return nil, err
 		}
 		err = status.Error(codes.Internal, selectErr.Error())
@@ -234,7 +235,7 @@ func (s *Service) scheduleSandboxAgnostic() (*schedulerv1.ScheduleResponse, erro
 		nodes = ready
 	}
 	if len(nodes) == 0 {
-		return nil, status.Error(codes.Unavailable, "no nodes available")
+		return nil, schedulererrors.NoNodes("no nodes available")
 	}
 	node := nodes[rand.Intn(len(nodes))]
 	s.logger.Debug("scheduler selected random active node for sandbox-agnostic request",
