@@ -143,9 +143,7 @@ reaches_target() {
 # the boot target is cut. Never excuse an observed or mandatory start.
 dropped_at_boot() {
     requesters_seen=
-    mandatory=
-    reachable=
-    checked_conflicts=
+    reset_conflicts
     cut=false
     while [ "$#" -gt 0 ]; do
         node=$1
@@ -286,18 +284,25 @@ EOF_TYPES
     unresolved_peers="$*"
 }
 
+reset_conflicts() {
+    mandatory=
+    reachable=
+    checked_conflicts=
+    winning_peers=
+}
+
 winning_conflict() {
     # A required conflict wins. Between two optional jobs, require
     # evidence that systemd actually selected the conflicting unit.
     candidates=
     for conflict in $1; do
-        case " $checked_conflicts " in *" $conflict "*) continue ;; esac
-        checked_conflicts="$checked_conflicts $conflict"
         boot_closure mandatory
-        case "$mandatory" in *" $conflict "*) return 0 ;; esac
+        case "$mandatory $winning_peers " in *" $conflict "*) return 0 ;; esac
+        case " $checked_conflicts " in *" $conflict "*) continue ;; esac
         candidates="$candidates $conflict"
     done
     [ -n "$candidates" ] || return 1
+    checked_conflicts="$checked_conflicts $candidates"
     boot_closure reachable
     set --
     for conflict in $candidates; do
@@ -305,6 +310,7 @@ winning_conflict() {
     done
     [ "$#" -gt 0 ] || return 1
     find_started_peers "$@"
+    winning_peers="$winning_peers $started_peers"
     [ -n "$started_peers" ]
 }
 
@@ -469,6 +475,10 @@ missed_job() {
         if [ -n "$verifiers" ] && reaches_target WantedBy,RequiredBy,BoundBy,UpheldBy $verifiers; then
             return 1
         fi
+        # A boot conflict can enqueue a stop for an otherwise unused unit.
+        opponents=$(show_dependencies --value -p Conflicts,ConflictedBy -- "$1") || exit 1
+        reset_conflicts
+        if winning_conflict "$opponents"; then return 1; fi
         return 0
     done
     return 1
@@ -521,9 +531,7 @@ EOF_STATE
         if [ "$pending" = false ] && [ "$state" = "$validated_state" ] && [ -n "$state" ]; then exit 0; fi
         validated_state=
         if [ "$states" -eq 2 ] && [ "$jobs" -eq 2 ] && [ "$pending" = false ]; then
-            walked=false
             for error in $broken; do
-                walked=true
                 unit=${error%%:*}
                 if requested_at_boot "$unit"; then
                     echo "$unit failed to load: ${error#*:}" >&2
@@ -532,7 +540,6 @@ EOF_STATE
             done
             for unit in $inactive; do
                 case " $loaded " in *" $unit "*) ;; *) continue ;; esac
-                walked=true
                 if ! requested_at_boot "$unit"; then
                     missed_job "$unit" || continue
                     boot_jobs="$boot_jobs $unit"
@@ -582,13 +589,10 @@ EOF_OUTCOME
                 check_dependencies "$unit"
                 exit 1
             done
-            # Either unit may have changed while we walked the boot graph,
-            # even if neither was requested by the boot target.
-            if "$walked"; then
-                validated_state=$state
-                continue
-            fi
-            exit 0
+            # systemctl reads the units separately. A job can appear
+            # between reads even without a dependency walk.
+            validated_state=$state
+            continue
         fi
     else
         validated_state=

@@ -74,8 +74,12 @@ case " $* " in
             if printf '%s\n' "$sample" | grep -qx 'Job='; then
                 if test "$kind" = gated; then
                     if test -e /run/tmp-test-done && printf '%s\n' "$sample" | grep -qx 'ActiveState=active'; then
-                        # Both restores must see the same terminal poll.
-                        date +%s%N >/run/tmp-test-last-poll
+                        # Readiness confirms the terminal state with a second
+                        # sample. Both restores must see that same final poll.
+                        if test -e /run/tmp-test-terminal && test "$(cat /run/tmp-test-terminal)" = "$state"; then
+                            date +%s%N >/run/tmp-test-last-poll
+                        fi
+                        printf '%s\n' "$state" >/run/tmp-test-terminal
                     fi
                 elif test ! -e /run/tmp-test-idle-polled &&
                      printf '%s\n' "$sample" | grep -qx 'ActiveState=inactive' &&

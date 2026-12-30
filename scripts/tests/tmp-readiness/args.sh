@@ -14,9 +14,13 @@ cd "$work"
 
 mock_busybox() {
     case "$1" in
-        readlink) echo "$exe" ;;
+        readlink)
+            if [[ -e handed_off ]]; then echo /usr/lib/systemd/systemd; else echo "$exe"; fi ;;
         sleep)
-            if [[ ${scenario:-} == verify ]]; then
+            if [[ -e marker ]]; then
+                [[ ! -e handed_off ]] || exit 2
+                touch handed_off
+            elif [[ ${scenario:-} == verify ]]; then
                 [[ $(cat polls) -lt 5 ]] || exit 2
             elif [[ ${scenario:-} == recover-* || ${scenario:-} == upgrade-* || ${scenario:-} == vanished-* ]]; then
                 [[ ! -e waited ]] || exit 2
@@ -44,6 +48,8 @@ systemctl() {
                 printf 'Id=tmp.mount\nLoadState=loaded\n'
                 if [[ ! -e waited ]]; then
                     printf 'ActiveState=inactive\nJob=45\n'
+                elif [[ $scenario == vanished-next ]]; then
+                    printf 'ActiveState=inactive\nJob=46\n'
                 elif [[ $scenario == vanished-active ]]; then
                     printf 'ActiveState=active\nJob=\n'
                 else
@@ -58,8 +64,18 @@ systemctl() {
                 return 0 ;;
             -p)
                 case "$4" in
-                    JobType) return 1 ;;
+                    JobType)
+                        [[ $scenario == vanished-next && $6 == 46 ]] || return 1
+                        touch verified_next
+                        echo verify-active
+                        return ;;
                     WantedBy,*) return 0 ;;
+                    Conflicts,ConflictedBy)
+                        case "$scenario" in
+                            vanished-stop) echo helper.service ;;
+                            vanished-unrelated) echo unrelated.service ;;
+                        esac
+                        return ;;
                     RequisiteOf) if [[ $scenario == vanished-verify ]]; then echo default.target; fi; return 0 ;;
                 esac ;;
         esac
@@ -133,11 +149,19 @@ systemctl() {
             if [[ ${scenario:-} == transition-* ]]; then
                 if [[ -s samples ]]; then mount_active=active; fi
                 echo poll >>samples
+            elif [[ ( ${scenario:-} == stale-active || ${scenario:-} == stale-absent ) && ! -e queued ]]; then
+                # Queue a mount after systemctl sampled the first unit.
+                if [[ $scenario == stale-active ]]; then
+                    mount_active=active
+                else
+                    local mount_state=not-found
+                fi
+                touch queued
             elif [[ ${scenario:-} == stale-* && -e queued ]]; then
                 touch observed
                 if [[ -e waited ]]; then
                     mount_active=active
-                elif [[ $scenario == stale-mount ]]; then
+                elif [[ $scenario != stale-setup ]]; then
                     mount_job=44
                 else
                     setup_active=activating
@@ -154,7 +178,16 @@ systemctl() {
             esac ;;
         Requires)
             case "${!#}" in
+                first.target|second.target)
+                    printf 'Id=%s\nActiveState=inactive\nWantedBy=default.target\n' "${!#}"
+                    if [[ $scenario == shared-open && ${!#} == second.target ]]; then return 0; fi
+                    if [[ $scenario == shared-optional ]]; then echo Conflicts=wide80.service
+                    else echo ConflictedBy=helper.service; fi ;;
                 tmp.mount)
+                    if [[ $scenario == shared-* ]]; then
+                        printf 'Id=tmp.mount\nActiveState=inactive\nWantedBy=first.target second.target\n'
+                        return
+                    fi
                     printf 'Id=tmp.mount\nActiveState=inactive\nWantedBy=default.target\n'
                     if [[ $scenario == peer-* ]]; then echo Conflicts=peer.service; fi
                     if [[ $scenario == conflict-* ]]; then
@@ -247,14 +280,19 @@ systemctl() {
         -p)
             case "$4" in
                 JobType)
-                    [[ ${scenario:-} == stale-mount && $6 == 44 ]] || return 1
+                    [[ ( ${scenario:-} == stale-* || ${scenario:-} == transition-job ) && $6 == 44 ]] || return 1
+                    if [[ $scenario == transition-job ]]; then touch transition_lookup; fi
                     echo start ;;
                 After) ;;
                 Wants,Requires,BindsTo,Upholds)
                     if [[ $6 == default.target ]]; then
                         echo shared.target
                     elif [[ $6 == shared.target ]]; then
-                        if [[ $scenario == peer-* ]]; then
+                        if [[ $scenario == shared-optional ]]; then
+                            echo wide80.service
+                        elif [[ $scenario == vanished-* ]]; then
+                            echo helper.service
+                        elif [[ $scenario == peer-* ]]; then
                             echo peer.service
                         elif [[ $scenario == cycle-unrelated || $scenario == conflict-unrelated ]]; then
                             echo "${peers%wide80.service }"
@@ -307,6 +345,18 @@ run_probe
 test ! -e next
 printf '%s\0' /bin/sh -c true /agentenv/pivot-init >argv
 run_probe
+test ! -e selected
+
+# Only a marked wrapper must wait for the handoff and check the boot graph.
+touch marker
+echo quiet >kernel
+result=0
+run_probe 2>error || result=$?
+test -e handed_off
+test "$(cat selected)" = default.target
+test "$result" = 1
+grep -Fxq 'tmp.mount failed to load: error' error
+rm marker handed_off
 
 exe=/usr/lib/systemd/systemd
 check_target() {
@@ -356,12 +406,13 @@ test "$result" = 42
 for state in active job; do
     : >samples
     scenario=transition-"$state" run_probe
-    test "$(wc -l <samples)" -eq 2
+    if [[ $state == job ]]; then test -e transition_lookup; fi
+    test "$(wc -l <samples)" -eq 3 # Initial sample and two active reads.
 done
 
-# The mount is outside the boot graph, but either unit can change while
-# checking its parents. Keep the change pending until the probe waits.
-for state in mount setup; do
+# Either unit can change during the graph walk or between the two unit
+# reads even when no walk is needed. Keep the change pending until sleep.
+for state in active absent mount setup; do
     scenario=stale-"$state" run_probe
     test -e waited
     rm queued observed waited
@@ -398,12 +449,14 @@ for state in stop verify-active other; do
 done
 
 # A job outside the boot graph can vanish before its type is available.
-for state in cancelled active skipped verify; do
+for state in cancelled active skipped verify next; do
     result=0
     scenario=vanished-"$state" run_probe 2>error || result=$?
     test -e waited
     rm waited
-    if [[ $state == cancelled ]]; then
+    # Resolving verification 46 must not erase unresolved start candidate 45.
+    if [[ $state == next ]]; then test -e verified_next; fi
+    if [[ $state == cancelled || $state == next ]]; then
         test "$result" = 1
         grep -Fxq 'tmp.mount failed to become active' error
     else
@@ -485,3 +538,19 @@ for state in active mandatory cycle idle unrelated; do
     esac
     test "$(wc -l <calls)" -le 16
 done
+
+# Both paths must be cut even when the same conflict wins twice.
+scenario=shared-mandatory run_probe
+scenario=shared-optional run_probe
+result=0
+scenario=shared-open run_probe 2>error || result=$?
+test "$result" = 1
+grep -Fxq 'tmp.mount failed to become active' error
+
+# Only a selected conflict can explain a vanished stop.
+scenario=vanished-stop run_probe
+rm waited
+result=0
+scenario=vanished-unrelated run_probe 2>error || result=$?
+test "$result" = 1
+grep -Fxq 'tmp.mount failed to become active' error
