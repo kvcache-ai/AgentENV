@@ -425,9 +425,12 @@ EOF_DEP
     done
 }
 
+validated_state=
 while :; do
     if state=$(LC_ALL=C systemctl show -p Id -p Job -p ActiveState -p LoadState \
         tmp.mount systemd-tmpfiles-setup.service 2>&1); then
+        if [ -n "$validated_state" ] && [ "$state" = "$validated_state" ]; then exit 0; fi
+        validated_state=
         pending=false
         broken=
         loaded=
@@ -469,7 +472,9 @@ while :; do
 $state
 EOF_STATE
         if [ "$states" -eq 2 ] && [ "$jobs" -eq 2 ] && [ "$pending" = false ]; then
+            walked=false
             for error in $broken; do
+                walked=true
                 unit=${error%%:*}
                 if requested_at_boot "$unit"; then
                     echo "$unit failed to load: ${error#*:}" >&2
@@ -478,6 +483,7 @@ EOF_STATE
             done
             for unit in $inactive; do
                 case " $loaded " in *" $unit "*) ;; *) continue ;; esac
+                walked=true
                 requested_at_boot "$unit" || continue
                 # ConditionResult defaults to no even when a prerequisite
                 # timed out before systemd could evaluate the conditions.
@@ -526,9 +532,16 @@ EOF_OUTCOME
                 check_dependencies "$unit"
                 exit 1
             done
+            # Either unit may have changed while we walked the boot graph,
+            # even if neither was requested by the boot target.
+            if "$walked"; then
+                validated_state=$state
+                continue
+            fi
             exit 0
         fi
     else
+        validated_state=
         # PID 1 may have exec'd systemd before its bus socket is listening.
         case "$state" in
             *"Failed to connect to "*bus*": No such file or directory"*|\

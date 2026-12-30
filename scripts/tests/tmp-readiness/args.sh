@@ -18,6 +18,9 @@ mock_busybox() {
         sleep)
             if [[ ${scenario:-} == verify ]]; then
                 [[ $(cat polls) -lt 5 ]] || exit 2
+            elif [[ ${scenario:-} == stale-* ]]; then
+                [[ -e observed && ! -e waited ]] || exit 2
+                touch waited
             else
                 mv next argv || exit 2
             fi ;;
@@ -60,12 +63,22 @@ systemctl() {
     fi
     case "$3" in
         Id)
-            local mount_active=inactive
+            local mount_active=inactive mount_job='' setup_active=active
             if [[ ${scenario:-} == transition-* ]]; then
                 if [[ -s samples ]]; then mount_active=active; fi
                 echo poll >>samples
+            elif [[ ${scenario:-} == stale-* && -e queued ]]; then
+                touch observed
+                if [[ -e waited ]]; then
+                    mount_active=active
+                elif [[ $scenario == stale-mount ]]; then
+                    mount_job=44
+                else
+                    setup_active=activating
+                fi
             fi
-            printf 'Id=tmp.mount\nLoadState=%s\nActiveState=%s\nJob=\nId=systemd-tmpfiles-setup.service\nActiveState=active\nJob=\n' "${mount_state:-error}" "$mount_active" ;;
+            printf 'Id=tmp.mount\nLoadState=%s\nActiveState=%s\nJob=%s\n' "${mount_state:-error}" "$mount_active" "$mount_job"
+            printf 'Id=systemd-tmpfiles-setup.service\nActiveState=%s\nJob=\n' "$setup_active" ;;
         ConditionResult)
             if [[ -z ${scenario:-} ]]; then return 42; fi
             case "$scenario" in
@@ -160,7 +173,9 @@ systemctl() {
             esac ;;
         -p)
             case "$4" in
-                JobType) return 1 ;;
+                JobType)
+                    [[ ${scenario:-} == stale-mount && $6 == 44 ]] || return 1
+                    echo start ;;
                 After) ;;
                 Wants,Requires,BindsTo,Upholds)
                     if [[ $6 == default.target ]]; then
@@ -180,7 +195,9 @@ systemctl() {
                 RequiredBy,*) if [[ $scenario == wide ]]; then echo default.target; fi ;;
                 Id) echo "$6" >selected; echo "$6" ;;
                 WantedBy,*)
-                    if [[ $6 == peer.service || -n ${scenario:-} ]]; then
+                    if [[ ${scenario:-} == stale-* && $6 == tmp.mount ]]; then
+                        touch queued
+                    elif [[ $6 == peer.service || -n ${scenario:-} ]]; then
                         echo default.target
                     elif [[ $6 == tmp.mount ]]; then
                         printf '%s\n' '"prepare\\x2dtmp.service"'
@@ -259,11 +276,19 @@ for state in active job; do
     test "$(wc -l <samples)" -eq 2
 done
 
+# The mount is outside the boot graph, but either unit can change while
+# checking its parents. Keep the change pending until the probe waits.
+for state in mount setup; do
+    scenario=stale-"$state" run_probe
+    test -e waited
+    rm queued observed waited
+done
+
 # Retry failed and empty JobType lookups. A verify-active job may outlive
 # a real restart, which still blocks readiness even on a cached poll.
 echo 0 >polls
 scenario=verify run_probe
-test "$(cat polls)" = 5
+test "$(cat polls)" = 6 # Five polls and a final snapshot after the walk.
 test "$(cat lookups)" = "$(printf '%s\n' 42 42 42 43)"
 
 # The job object can disappear between the unit and JobType queries.
