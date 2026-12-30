@@ -28,6 +28,7 @@ mock_busybox() {
 # Only the default target wants the broken mount. Selecting any other
 # target must leave that unit alone.
 systemctl() {
+    if [[ ${scenario:-} == cycle-* ]]; then echo "$*" >>calls; fi
     if [[ ${scenario:-} == verify ]]; then
         local poll other=
         poll=$(cat polls)
@@ -64,6 +65,9 @@ systemctl() {
                 tmp.mount)
                     printf 'Id=tmp.mount\nActiveState=inactive\nWantedBy=default.target\n'
                     if [[ $scenario == peer-* ]]; then echo Conflicts=peer.service; fi
+                    if [[ $scenario == cycle-* ]]; then
+                        printf 'Before=wide80.service\nAfter=%s\n' "$peers"
+                    fi
                     if [[ $scenario == child-* ]]; then echo 'Requires=other.service parent.service'; fi ;;
                 parent.service)
                     printf 'Id=other.service\nActiveState=active\n\nId=parent.service\nActiveState=inactive\nBindsTo=child.service\n' ;;
@@ -78,7 +82,19 @@ systemctl() {
                 *) exit 2 ;;
             esac ;;
         ActiveState)
-            if [[ ${!#} == peer.service ]]; then
+            if [[ ${!#} == wide*.service ]]; then
+                for name in "$@"; do
+                    [[ $name == wide*.service ]] || continue
+                    printf 'Id=%s\n' "$name"
+                    case "$name:$scenario" in
+                        wide80.service:cycle-idle) echo ActiveState=inactive ;;
+                        wide80.service:cycle-job) printf 'ActiveState=inactive\nJob=41\n' ;;
+                        *) echo ActiveState=active ;;
+                    esac
+                    echo
+                done
+            elif [[ ${!#} == peer.service ]]; then
+                echo Id=peer.service
                 if [[ $scenario == peer-skipped || $scenario == peer-unevaluated ]]; then
                     [[ "$*" == *ConditionTimestampMonotonic* && "$*" == *ConditionResult* ]] || return 2
                     echo ActiveState=inactive
@@ -103,6 +119,9 @@ systemctl() {
                     printf 'Requires=%s\nAfter=%s\n' "$children" "$children"
                 fi
             fi ;;
+        JobType)
+            [[ ${!#} == 41 ]] || return 1
+            printf 'JobType=start\nId=41\n' ;;
         LoadState)
             echo "Id=$7"
             echo "$7" >selected
@@ -110,6 +129,17 @@ systemctl() {
         -p)
             case "$4" in
                 JobType) return 1 ;;
+                After) ;;
+                Wants,Requires,BindsTo,Upholds)
+                    if [[ $6 == default.target ]]; then
+                        echo shared.target
+                    elif [[ $6 == shared.target ]]; then
+                        if [[ $scenario == cycle-unrelated ]]; then
+                            echo "${peers%wide80.service }"
+                        else
+                            echo "$peers"
+                        fi
+                    fi ;;
                 Requires,BindsTo)
                     if [[ $6 == default.target ]]; then
                         echo helper.service
@@ -230,3 +260,17 @@ test "$result" = 1
 test "$(head -n1 error)" = 'tmp.mount failed to become active'
 grep -Eq '^child[0-9]+[.]service$' queries
 test "$(wc -l <queries)" -le 16
+
+# A wide ordering frontier shares a single target walk and status query.
+peers=$(printf 'wide%s.service ' {1..80})
+for state in active job idle unrelated; do
+    : >calls
+    result=0
+    scenario=cycle-"$state" peers="$peers" run_probe 2>error || result=$?
+    case "$state" in
+        active|job) test "$result" = 0 ;;
+        *) test "$result" = 1; grep -Fxq 'tmp.mount failed to become active' error ;;
+    esac
+    grep -q 'wide1.service' calls
+    test "$(wc -l <calls)" -le 16
+done

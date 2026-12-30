@@ -359,22 +359,23 @@ ExecStart=/usr/bin/true
 UNIT
             printf '[Unit]\nAfter=tmp-test-conflict.service\n[Service]\n' >>"$drop" ;;
         mount-queued|tmpfiles-queued)
-            # The start job expires before the service can run. It stays inactive.
+            # Keep the delay job queued until readiness observes its dependent.
+            # The watchdog outlasts the host's 60s readiness budget.
             cat >tmp-test-blocker.service <<'UNIT'
 [Unit]
 DefaultDependencies=no
 [Service]
 Type=oneshot
-ExecStart=/usr/bin/sleep 30
+TimeoutStartSec=90s
+ExecStart=/usr/bin/sleep infinity
 UNIT
             cat >>tmp-test-delay.service <<'UNIT'
 [Unit]
 Requires=tmp-test-blocker.service
 After=tmp-test-blocker.service
-JobTimeoutSec=8s
 UNIT
             # Require the readiness polls themselves to see a queued job
-            # and then its cancellation. Allow time for the first envd poll.
+            # and then its cancellation.
             mv /usr/bin/systemctl /usr/bin/systemctl.real
             cat >/usr/bin/systemctl <<'SCRIPT'
 #!/bin/sh
@@ -386,15 +387,17 @@ case " $* " in
         state=$(systemctl.real "$@")
         job=$(printf '%s\n' "$state" | awk -v id="Id=$unit" '/^Id=/ {match_id=($0==id)} match_id && /^Job=/ {print}')
         case "$job" in
-            Job=[1-9]*) touch /run/tmp-test-queued ;;
+            Job=[1-9]*)
+                if test ! -e /run/tmp-test-queued; then
+                    delay=$(systemctl.real show --value -p Job tmp-test-delay.service)
+                    test "$delay" -gt 0
+                    touch /run/tmp-test-queued
+                    systemctl.real cancel "$delay"
+                fi ;;
             Job=)
                 if test ! -e /run/tmp-test-cancelled; then
                     test -e /run/tmp-test-queued || { echo 'missing queued job observation' >&2; exit 1; }
-                    # The delay job must expire while the blocker still runs.
-                    # Guest uptime excludes image preparation on the host.
-                    awk '$1 >= 8 {ok=1} END {exit !ok}' /proc/uptime
                     test "$(systemctl.real show -p Job tmp-test-delay.service)" = Job=
-                    test "$(systemctl.real show --value -p ActiveState tmp-test-blocker.service)" = activating
                     touch /run/tmp-test-cancelled
                 fi ;;
             *) echo 'missing setup job state' >&2; exit 1 ;;
@@ -403,7 +406,7 @@ case " $* " in
         exit 0 ;;
     *" -p ConditionResult "*)
         test -e /run/tmp-test-cancelled || { echo 'missing queued-to-cancelled transition' >&2; exit 1; }
-        echo 'observed queued job cancellation after 8s' >&2 ;;
+        echo 'observed queued job cancellation' >&2 ;;
 esac
 exec /usr/bin/systemctl.real "$@"
 SCRIPT

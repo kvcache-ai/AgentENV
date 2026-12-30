@@ -90,7 +90,7 @@ probe() {
 }
 
 expect_failure() {
-  local output status
+  local output status started=$SECONDS elapsed
   if output=$(timeout -k 5 120 aenv start -d --cold "$image" 2>"$stderr_file"); then
     sandbox=$output
     cat "$stderr_file" >&2
@@ -101,6 +101,7 @@ expect_failure() {
   else
     status=$?
   fi
+  elapsed=$((SECONDS - started))
   output+=$'\n'"$(cat "$stderr_file")"
   echo "$output"
   local reason
@@ -119,10 +120,10 @@ expect_failure() {
     stalled) reason="timed out waiting for guest /tmp setup (configured timeout: 60s, readiness elapsed: " ;;
     query-error) reason="systemctl show failed: Failed to connect to bus: Permission denied" ;;
   esac
-  # Allow 10s of slack around the 60s readiness budget, excluding VM preparation.
+  # CLI time includes VM preparation, so only bound it from below.
   if [[ $status -ge 124 || $output != *"$reason"* || $output == *"Invalid unit name"* ]] ||
-     [[ $kind == *-queued && $output != *"observed queued job cancellation after 8s"* ]] ||
-     [[ $kind == stalled && ( ! $output =~ "$reason"([0-9]+)"ms)" ||
+     [[ $kind == *-queued && $output != *"observed queued job cancellation"* ]] ||
+     [[ $kind == stalled && ( $elapsed -lt 50 || ! $output =~ "$reason"([0-9]+)"ms)" ||
         ${BASH_REMATCH[1]} -lt 50000 || ${BASH_REMATCH[1]} -gt 70000 ) ]]; then
     echo "FAIL: expected a bounded guest setup error for $kind" >&2
     failures=$((failures + 1))

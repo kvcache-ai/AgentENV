@@ -144,6 +144,7 @@ reaches_target() {
 dropped_at_boot() {
     requesters_seen=
     mandatory=
+    reachable=
     checked_conflicts=
     cut=false
     while [ "$#" -gt 0 ]; do
@@ -208,39 +209,65 @@ EOF_LINKS
     return 1
 }
 
-# An optional peer must have survived the transaction. Its job may
-# still be queued or have finished already.
-has_start_evidence() {
-    # A short-lived job can vanish between show calls. Refresh once before
-    # treating an inactive peer as discarded, even if the job query failed.
+# Batch evidence for a whole ordering frontier. A short-lived job may
+# vanish between calls, so refresh only peers with a missing job once.
+find_started_peers() {
+    started_peers=
     for attempt in first retry; do
         details=$(systemctl show -p ActiveState -p Job -p InactiveExitTimestampMonotonic \
-            -p ConditionTimestampMonotonic -p ConditionResult -- "$1") || exit 1
-        peer_evaluated=false
-        peer_skipped=false
-        peer_job=
+            -p ConditionTimestampMonotonic -p ConditionResult -p Id -- "$@") || exit 1
+        set --
+        pending_peers=
+        peer_id='' peer_job='' peer_started=false peer_evaluated=false peer_skipped=false
         while IFS= read -r field; do
             case "$field" in
-                ActiveState=active|ActiveState=activating|ActiveState=reloading) return 0 ;;
-                InactiveExitTimestampMonotonic=[1-9]*) return 0 ;;
+                Id=*) peer_id=${field#Id=} ;;
+                ActiveState=active|ActiveState=activating|ActiveState=reloading|InactiveExitTimestampMonotonic=[1-9]*)
+                    peer_started=true ;;
                 ConditionTimestampMonotonic=[1-9]*) peer_evaluated=true ;;
                 ConditionResult=no) peer_skipped=true ;;
                 Job=[1-9]*) peer_job=${field#Job=} ;;
+                '')
+                    # A skipped start may never leave inactive.
+                    if "$peer_started" || { "$peer_evaluated" && "$peer_skipped"; }; then
+                        started_peers="$started_peers $peer_id"
+                    elif [ -n "$peer_job" ]; then
+                        pending_peers="$pending_peers $peer_job:$peer_id"
+                        set -- "$@" "$peer_job"
+                    fi
+                    peer_id='' peer_job='' peer_started=false peer_evaluated=false peer_skipped=false ;;
             esac
         done <<EOF_EVIDENCE
 $details
+
 EOF_EVIDENCE
-        # A skipped start can finish without ever leaving inactive.
-        if "$peer_evaluated" && "$peer_skipped"; then return 0; fi
-        [ -n "$peer_job" ] || return 1
-        kind=$(systemctl show --value -p JobType -- "$peer_job" 2>/dev/null) || kind=
-        case "$kind" in
-            start|restart) return 0 ;;
-            '') [ "$attempt" = first ] || return 1 ;;
-            *) return 1 ;;
-        esac
+        [ "$#" -gt 0 ] || break
+        # Match by job ID, since some records may have disappeared.
+        details=$(systemctl show -p JobType -p Id -- "$@" 2>/dev/null) || :
+        types='' peer_job='' peer_kind=''
+        while IFS= read -r field; do
+            case "$field" in
+                Id=*) peer_job=${field#Id=} ;;
+                JobType=*) peer_kind=${field#JobType=} ;;
+                '')
+                    if [ -n "$peer_kind" ]; then types="$types $peer_job:$peer_kind "; fi
+                    peer_job='' peer_kind='' ;;
+            esac
+        done <<EOF_TYPES
+$details
+
+EOF_TYPES
+        set --
+        for entry in $pending_peers; do
+            peer_job=${entry%%:*}
+            case "$types" in
+                *" $peer_job:start "*|*" $peer_job:restart "*) started_peers="$started_peers ${entry#*:}" ;;
+                *" $peer_job:"*) ;;
+                *) set -- "$@" "${entry#*:}" ;;
+            esac
+        done
+        [ "$attempt" = first ] && [ "$#" -gt 0 ] || break
     done
-    return 1
 }
 
 winning_conflict() {
@@ -249,32 +276,39 @@ winning_conflict() {
     for conflict in $1; do
         case " $checked_conflicts " in *" $conflict "*) continue ;; esac
         if reaches_target RequiredBy,BoundBy "$conflict"; then return 0; fi
-        if reaches_target WantedBy,RequiredBy,BoundBy,UpheldBy "$conflict" &&
-            has_start_evidence "$conflict"; then return 0; fi
+        if reaches_target WantedBy,RequiredBy,BoundBy,UpheldBy "$conflict"; then
+            find_started_peers "$conflict"
+            if [ -n "$started_peers" ]; then return 0; fi
+        fi
         checked_conflicts="$checked_conflicts $conflict"
     done
     return 1
+}
+
+# Each forward closure is shared by all branches of this boot graph.
+boot_closure() {
+    edges=$1
+    closure=" $target "
+    set -- "$target"
+    while [ "$#" -gt 0 ]; do
+        children=$(show_dependencies --value -p "$edges" -- "$@") || exit 1
+        set --
+        for child in $children; do
+            case "$closure" in *" $child "*) continue ;; esac
+            closure="$closure$child "
+            set -- "$@" "$child"
+        done
+    done
 }
 
 # An ordering cycle can force systemd to drop this node if all other jobs
 # are mandatory or demonstrably survived. Ordering alone pulls in no jobs.
 dropped_by_ordering_cycle() {
     [ -n "$orders_before" ] && [ -n "$orders_after" ] || return 1
-    # The mandatory set is shared by all requesters in this walk.
     if [ -z "$mandatory" ]; then
-        mandatory=" $target "
-        set -- "$target"
+        boot_closure Requires,BindsTo
+        mandatory=$closure
     fi
-    while [ "$#" -gt 0 ]; do
-        children=$(show_dependencies --value -p Requires,BindsTo -- "$@") || exit 1
-        set --
-        for child in $children; do
-            case "$mandatory" in *" $child "*) continue ;; esac
-            mandatory="$mandatory$child "
-            set -- "$@" "$child"
-        done
-    done
-
     case "$mandatory" in *" $branch_unit "*) return 1 ;; esac
     # Walk backwards through prerequisites, not every service ordered
     # after tmpfiles. Query each predecessor at most once.
@@ -282,18 +316,31 @@ dropped_by_ordering_cycle() {
     visited=" $branch_unit "
     while :; do
         set --
+        optional=
         for peer in $predecessors; do
             case "$visited" in *" $peer "*) continue ;; esac
             visited="$visited$peer "
             case "$mandatory" in
                 *" $peer "*) ;;
                 *)
-                    has_start_evidence "$peer" || continue
-                    reaches_target WantedBy,RequiredBy,BoundBy,UpheldBy "$peer" || continue ;;
+                    if [ -z "$reachable" ]; then
+                        boot_closure Wants,Requires,BindsTo,Upholds
+                        reachable=$closure
+                    fi
+                    case "$reachable" in *" $peer "*) optional="$optional $peer" ;; esac
+                    continue ;;
             esac
             case " $orders_before " in *" $peer "*) return 0 ;; esac
             set -- "$@" "$peer"
         done
+        if [ -n "$optional" ]; then
+            # shellcheck disable=SC2086
+            find_started_peers $optional
+            for peer in $started_peers; do
+                case " $orders_before " in *" $peer "*) return 0 ;; esac
+                set -- "$@" "$peer"
+            done
+        fi
         [ "$#" -gt 0 ] || return 1
         predecessors=$(show_dependencies --value -p After -- "$@") || exit 1
     done
