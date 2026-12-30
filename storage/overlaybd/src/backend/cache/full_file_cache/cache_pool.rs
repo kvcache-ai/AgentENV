@@ -202,6 +202,9 @@ pub(crate) struct BackendState {
     mmap_capacity_bytes: AtomicU64,
     pub(crate) is_full: AtomicBool,
     pub(crate) pressure_lock: Mutex<()>,
+    /// Serializes eviction passes so concurrent callers recompute targets from
+    /// post-eviction usage and foreground ENOSPC retries wait for the active pass.
+    pub(crate) eviction_lock: tokio::sync::Mutex<()>,
     pub(crate) evict_global: AtomicU64,
     pub(crate) evict_user: AtomicU64,
 }
@@ -216,6 +219,7 @@ impl BackendState {
             mmap_capacity_bytes: AtomicU64::new(mmap_capacity_bytes),
             is_full: AtomicBool::new(false),
             pressure_lock: Mutex::new(()),
+            eviction_lock: tokio::sync::Mutex::new(()),
             evict_global: AtomicU64::new(0),
             evict_user: AtomicU64::new(0),
         }
@@ -961,6 +965,10 @@ impl FileCacheBackend {
     }
 
     async fn eviction_inner_for(state: &Arc<BackendState>, options: &FileCacheBackendOptions) {
+        // Hold across pressure capture, both eviction tiers, and final pressure
+        // publication so overlapping callers never evict against the same stale
+        // target, and foreground ENOSPC retries wait until space is freed.
+        let _eviction_guard = state.eviction_lock.lock().await;
         let disk = Self::capture_disk_pressure(options);
         let (disk_target, mmap_target, current_bytes, mmap_bytes) = {
             let _pressure_guard = state.pressure_lock.lock();
