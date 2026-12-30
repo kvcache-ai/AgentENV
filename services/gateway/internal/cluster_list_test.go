@@ -52,15 +52,15 @@ func TestParseClusterListNextTokenRejectsOrderMismatch(t *testing.T) {
 	}}
 
 	ascToken := encodeClusterListToken(items[0], false)
-	if _, _, err := parseClusterListNextToken(ascToken, true); err == nil {
+	if _, err := parseClusterListNextToken(ascToken, true); err == nil {
 		t.Fatal("expected ascending cursor to be rejected for descending request")
 	}
-	if _, _, err := parseClusterListNextToken(ascToken, false); err != nil {
+	if _, err := parseClusterListNextToken(ascToken, false); err != nil {
 		t.Fatalf("matching ascending cursor rejected: %v", err)
 	}
 
 	descToken := encodeClusterListToken(items[0], true)
-	if _, _, err := parseClusterListNextToken(descToken, false); err == nil {
+	if _, err := parseClusterListNextToken(descToken, false); err == nil {
 		t.Fatal("expected descending cursor to be rejected for ascending request")
 	}
 }
@@ -105,21 +105,21 @@ func TestClusterListMatchesSharedPaginationVectors(t *testing.T) {
 		t.Run("token/"+tc.Name, func(t *testing.T) {
 			if tc.Cursor == nil {
 				for _, descending := range []bool{true, false} {
-					if _, _, err := parseClusterListNextToken(tc.Token, descending); err == nil {
+					if _, err := parseClusterListNextToken(tc.Token, descending); err == nil {
 						t.Fatalf("token accepted with descending=%v, want rejection", descending)
 					}
 				}
 				return
 			}
 			descending := tc.Cursor.Order == "desc"
-			gotTime, gotID, err := parseClusterListNextToken(tc.Token, descending)
+			cursor, err := parseClusterListNextToken(tc.Token, descending)
 			if err != nil {
 				t.Fatalf("parse token: %v", err)
 			}
-			if !gotTime.Equal(tc.Cursor.Time) || gotID != tc.Cursor.ID {
-				t.Fatalf("parsed (%s, %s), want (%s, %s)", gotTime, gotID, tc.Cursor.Time, tc.Cursor.ID)
+			if cursor == nil || !cursor.startedAt.Equal(tc.Cursor.Time) || cursor.sandboxID != tc.Cursor.ID {
+				t.Fatalf("parsed %v, want (%s, %s)", cursor, tc.Cursor.Time, tc.Cursor.ID)
 			}
-			if _, _, err := parseClusterListNextToken(tc.Token, !descending); err == nil {
+			if _, err := parseClusterListNextToken(tc.Token, !descending); err == nil {
 				t.Fatal("token accepted for the opposite order")
 			}
 			if tc.Canonical {
@@ -143,10 +143,11 @@ func TestClusterListMatchesSharedPaginationVectors(t *testing.T) {
 			if tc.After != nil {
 				after = *tc.After
 			}
-			page, next, err := paginateListedSandboxes(items, after, tc.Limit, descending)
+			cursor, err := parseClusterListNextToken(after, descending)
 			if err != nil {
-				t.Fatalf("paginate: %v", err)
+				t.Fatalf("parse token: %v", err)
 			}
+			page, next := paginateListedSandboxes(items, cursor, tc.Limit, descending)
 			got := make([]string, 0, len(page))
 			for _, item := range page {
 				got = append(got, item.sandboxID)
