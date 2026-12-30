@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use overlaybd::layer::read_sealed_layer_uuids;
+use tokio::io::AsyncReadExt;
 use tracing::{debug, info, warn};
 use uuid::Uuid;
 
@@ -20,6 +21,31 @@ pub(crate) struct SnapshotP2pArtifact {
     pub(crate) source: PathBuf,
     publish_mode: P2pPublishMode,
     metadata: serde_json::Value,
+}
+
+async fn layer_uuid(layer: &LayerSource, path: &Path) -> Result<Uuid> {
+    let mut magic = [0; 4];
+    tokio::fs::File::open(path)
+        .await?
+        .read_exact(&mut magic)
+        .await?;
+    if &magic != b"QFI\xfb" {
+        return Ok(read_sealed_layer_uuids(path).await?.0);
+    }
+
+    Ok(match layer {
+        LayerSource::File(file) => file.uuid,
+        LayerSource::Referenced {
+            reference: LayerRef::Managed(reference),
+            ..
+        } => reference
+            .uuid
+            .as_deref()
+            .map(Uuid::parse_str)
+            .transpose()?
+            .unwrap_or_default(),
+        LayerSource::Referenced { .. } => Uuid::nil(),
+    })
 }
 
 impl SnapshotP2pArtifact {
@@ -107,8 +133,8 @@ impl SnapshotP2pArtifact {
             if committed_uuids.is_empty() {
                 continue;
             }
-            let uuid = match read_sealed_layer_uuids(path).await {
-                Ok((uuid, _)) if !uuid.is_nil() => uuid,
+            let uuid = match layer_uuid(layer, path).await {
+                Ok(uuid) if !uuid.is_nil() => uuid,
                 Ok(_) => {
                     info!(
                         path = %path.display(),
@@ -219,6 +245,25 @@ mod tests {
         };
         args.uuid = Some(uuid);
         layer.commit_with_args(args).await.expect("seal layer");
+    }
+
+    #[tokio::test]
+    async fn qcow2_publishes_using_the_layer_uuid_without_an_lsmt_trailer() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("disk.qcow2");
+        std::fs::write(&path, b"QFI\xfb\0\0\0\x03").unwrap();
+        let uuid = Uuid::new_v4();
+        let layers = LayerChain::from(vec![LayerSource::File(overlaybd::layer::LayerFile::dense(
+            path, uuid, None,
+        ))]);
+        let artifacts = SnapshotP2pArtifact::local_overlaybd_layers(
+            &layers,
+            &HashSet::new(),
+            &HashSet::from([uuid.to_string()]),
+        )
+        .await;
+        assert_eq!(artifacts.len(), 1);
+        assert_eq!(artifacts[0].key, layer_key_from_uuid(&uuid));
     }
 
     #[tokio::test]
