@@ -375,16 +375,16 @@ func (s *Service) ingestNodeReport(req *schedulerv1.HeartbeatRequest, fetchedAt 
 	// The registry applies the report only when it is not older than the
 	// node's latest report — check and update are one locked step, so a
 	// heartbeat landing mid-ingest always wins (#341 review, guozy18).
-	// A heartbeat's response reaches the node, so it may deliver the
-	// one-shot CPU intersection; a pull's response is discarded, so it must
-	// not (#341 review, yingdi-shan).
-	node, cpuConfigJSON, applied, err := s.nodes.Ingest(req, capturedAt, now, fetchedAt.IsZero())
+	// Pulls discard the response, and a heartbeat can still fail during
+	// reconciliation. Leave the one-shot CPU intersection pending for now.
+	node, _, applied, err := s.nodes.Ingest(req, capturedAt, now, false)
 	if err != nil {
 		return nil, ingestNodeError(s.logger, req.GetNodeId(), err)
 	}
 	if !applied {
 		return &schedulerv1.HeartbeatResponse{}, nil
 	}
+	var cpuConfigJSON string
 	if fetchedAt.IsZero() {
 		if err := s.store.ReconcileNode(node, req.GetSandboxIds(), now); err != nil {
 			s.logger.Warn("scheduler heartbeat binding reconcile failed",
@@ -393,6 +393,7 @@ func (s *Service) ingestNodeReport(req *schedulerv1.HeartbeatRequest, fetchedAt 
 			)
 			return nil, status.Error(codes.Unavailable, "binding store unavailable")
 		}
+		cpuConfigJSON = s.nodes.TakeCpuIntersection(req.GetNodeId(), req.GetServiceInstanceId())
 	}
 	return &schedulerv1.HeartbeatResponse{CpuConfigJson: cpuConfigJSON}, nil
 }

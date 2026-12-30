@@ -536,6 +536,84 @@ func leftAndRightCpuConfigs() (string, string) {
 	return leaf(0b0011), leaf(0b0110)
 }
 
+func TestCpuIntersectionAfterNodeRestart(t *testing.T) {
+	left, right := leftAndRightCpuConfigs()
+	want := intersectionOfAll(t, left, right)
+	for _, tc := range []struct {
+		name      string
+		pullFirst bool
+	}{
+		{"heartbeat first", false},
+		{"pull first", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			registry := NewAtomicNodeRegistry([]Node{{ID: "node-a"}, {ID: "node-b"}}, defaultObservedReportTTL)
+			checkHeartbeat := func(nodeID, instanceID, cfg, expected string) {
+				t.Helper()
+				if got := heartbeatWithConfig(t, registry, nodeID, "cluster-1", instanceID, cfg); got != expected {
+					t.Fatalf("%s (%s): got %q, want %q", nodeID, instanceID, got, expected)
+				}
+			}
+			heartbeatWithConfig(t, registry, "node-a", "cluster-1", "svc-a", left)
+			checkHeartbeat("node-b", "svc-b", right, want)
+			checkHeartbeat("node-a", "svc-a", left, want)
+
+			if tc.pullFirst {
+				// The restarted node's admin snapshot has no cluster template yet.
+				pulled := &schedulerv1.HeartbeatRequest{
+					NodeId:            "node-a",
+					ClusterId:         "cluster-1",
+					ServiceInstanceId: "svc-new",
+					MachineInfo:       &schedulerv1.MachineInfo{},
+				}
+				now := time.Unix(100, 0)
+				if _, got, applied, err := registry.Ingest(pulled, now, now, false); err != nil || !applied || got != "" {
+					t.Fatalf("pull: applied=%v intersection=%q err=%v", applied, got, err)
+				}
+				// The old instance's reconciliation finishes after the pull.
+				if got := registry.TakeCpuIntersection("node-a", "svc-a"); got != "" {
+					t.Fatalf("old instance claimed the new instance's intersection: %q", got)
+				}
+			}
+
+			checkHeartbeat("node-a", "svc-new", left, want)
+			checkHeartbeat("node-a", "svc-new", left, "")
+			checkHeartbeat("node-b", "svc-b", right, "")
+		})
+	}
+}
+
+func TestUnregisterObservedClearsIntersectionSent(t *testing.T) {
+	registry := NewAtomicNodeRegistry([]Node{{ID: "node-a"}, {ID: "node-b"}}, defaultObservedReportTTL)
+	cfg, _ := leftAndRightCpuConfigs()
+	req := heartbeatFor("node-a", "svc-a")
+	req.ClusterId = "cluster-1"
+	req.MachineInfo = &schedulerv1.MachineInfo{CpuConfigJson: cfg}
+	now := time.Unix(100, 0)
+	if _, got, applied, err := registry.Ingest(req, now, now, true); err != nil || !applied || got == "" {
+		t.Fatalf("initial ingest: applied=%v intersection=%q err=%v", applied, got, err)
+	}
+	if !registry.intersectionSent["node-a"] {
+		t.Fatal("initial ingest did not record delivery")
+	}
+	if err := registry.UnregisterObserved("node-a", "svc-a"); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := registry.intersectionSent["node-a"]; ok {
+		t.Error("unregister left a delivery entry for node-a")
+	}
+	// A late reconciliation must not recreate the entry, even after a peer
+	// makes a new intersection available.
+	heartbeatWithConfig(t, registry, "node-b", "cluster-1", "svc-b", cfg)
+	if got := registry.TakeCpuIntersection("node-a", "svc-a"); got != "" {
+		t.Errorf("unregistered node claimed an intersection: %q", got)
+	}
+	registry.Set([]Node{{ID: "node-b"}}, nil)
+	if _, ok := registry.intersectionSent["node-a"]; ok {
+		t.Error("delivery entry for node-a survived discovery removal")
+	}
+}
+
 func TestCpuIntersectionCountsEachNodeOfASharedConfig(t *testing.T) {
 	left, right := leftAndRightCpuConfigs()
 	registry := NewAtomicNodeRegistry([]Node{
