@@ -61,6 +61,9 @@ spec:
             - "0.0.0.0:9230"
             - "--config"
             - "/workspace/config/agentenv.toml"
+          envFrom:
+            - configMapRef:
+                name: agentenv-snapshot-gc
           env:
             - name: AENV_API_KEY
               valueFrom:
@@ -90,10 +93,14 @@ spec:
               mountPath: /workspace/config/agentenv.toml
               subPath: agentenv.toml
               readOnly: true
-            # For posix_fs deployments, also mount the shared snapshot store here:
-            # - name: shared-snapshot-store
-            #   mountPath: /mnt/aenv-snapshots
+            # Remove this volume/mount when using an OSS repository.
+            - name: snapshot-store
+              mountPath: /workspace/env/snapshot-store
       volumes:
         - name: agentenv-config
           configMap:
             name: agentenv-k8s-config
+        - name: snapshot-store
+          hostPath:
+            path: /var/lib/aenv/env/snapshot-store
+            type: Directory
