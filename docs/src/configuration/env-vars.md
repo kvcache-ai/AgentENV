@@ -35,7 +35,7 @@ These variables are consumed by the repository's Docker Compose and Kubernetes h
 | `AENV_VIRTUALIZATION_MODE` | `kvm` | Select the node virtualization mode. Leave unset for normal installations; set to `pvm` only when following the [PVM Deployment](../deployment/pvm.md) guide. |
 | `AENV_SNAPSHOT_LOCAL_ROOT` | `$AENV_HOME/snapshots` | Override the snapshot manager's node-local artifact/cache root |
 | `AENV_SNAPSHOT_MAX_LOCAL_ARTIFACT_BYTES` | unset | Node-wide retained snapshot artifact admission limit, excluding cache |
-| `AENV_SNAPSHOT_GC_ENABLED` | `false` | Enable periodic background snapshot/layer garbage collection on processes hosting an embedded metadata server |
+| `AENV_SNAPSHOT_GC_ENABLED` | `true` | Enable periodic background snapshot/layer garbage collection on processes hosting an embedded metadata server (PostgreSQL elects one scheduler per database) |
 | `AENV_SNAPSHOT_GC_INTERVAL_SECS` | `300` | Seconds between background snapshot GC sweeps |
 | `AENV_SNAPSHOT_GC_BATCH_LIMIT` | `64` | Maximum retired snapshots / released heads processed per background GC sweep |
 | `AENV_SNAPSHOT_STORE` | `$AENV_HOME/snapshot-store` | Override the posix_fs snapshot repository root directory |

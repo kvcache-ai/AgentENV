@@ -600,17 +600,18 @@ physical-range planner and executor. Prefetch is not a correctness dependency.
 
 ## `[snapshot.gc]`
 
-Optional background garbage collection for retired snapshots and unreferenced
-shared layers. When enabled, the loop runs only on processes hosting an
-embedded metadata server (single-node `server`, direct-PostgreSQL `server`, or
-standalone `server metadata serve`); nodes connected via an `http(s)://`
-`database.url` leave collection to `server metadata serve`. Multi-node
-PostgreSQL deployments coordinate via a PostgreSQL advisory lock.
+Background garbage collection for retired snapshots and unreferenced shared
+layers, enabled by default. Runs only on processes hosting an embedded metadata
+server (single-node `server`, direct-PostgreSQL `server`, or standalone
+`server metadata serve`); nodes using an `http(s)://` `database.url` leave
+collection to `server metadata serve`. PostgreSQL deployments elect one
+periodic scheduler per database via a session advisory lock and serialize
+individual sweeps with a separate lock.
 
 | Key | Type | Default | Description |
 |-----|------|---------|-------------|
-| `enabled` | boolean | `false` | Enable periodic background garbage collection. |
-| `interval_secs` | integer | `300` | Seconds between background GC sweeps (must be `> 0` when enabled). |
+| `enabled` | boolean | `true` | Enable periodic background garbage collection (manual `server snapshot gc` remains available when `false`). |
+| `interval_secs` | integer | `300` | Seconds between background GC sweeps, plus up to 10% jitter capped at 30 s (must be `> 0` when enabled). |
 | `batch_limit` | integer | `64` | Maximum retired snapshots / released heads processed per sweep (must be `> 0` when enabled). |
 
 Environment variable overrides:
