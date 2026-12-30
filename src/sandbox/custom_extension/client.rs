@@ -15,8 +15,8 @@
 //!   patch,
 //! - `POST {url}/sandbox-hook/pre-capture` — before pause, live snapshot, or
 //!   fork freezes the source VM (opt-in via
-//!   `[custom_extension].pre_capture_check`; 2xx allows, 4xx declines, and
-//!   other failures leave approval unobtained),
+//!   `[custom_extension].pre_capture_check`; a direct 2xx allows, 4xx
+//!   declines, and redirects or other failures leave approval unobtained),
 //! - `POST {url}/sandbox-hook/stop` — when a sandbox stops, before its
 //!   network slot is released (best-effort: failures are only logged).
 //!
@@ -172,6 +172,7 @@ static GLOBAL_CLIENT: OnceLock<Option<Arc<CustomExtensionClient>>> = OnceLock::n
 
 pub(crate) struct CustomExtensionClient {
     configuration: Configuration,
+    pre_capture_client: reqwest::Client,
     pre_capture_check: bool,
 }
 
@@ -190,11 +191,17 @@ impl CustomExtensionClient {
         if url.is_empty() {
             return None;
         }
-        let client = match reqwest::Client::builder()
-            .timeout(Duration::from_millis(config.timeout_ms))
-            .build()
-        {
-            Ok(client) => client,
+        let clients = (|| -> Result<_, reqwest::Error> {
+            let timeout = Duration::from_millis(config.timeout_ms);
+            let client = reqwest::Client::builder().timeout(timeout).build()?;
+            let pre_capture_client = reqwest::Client::builder()
+                .timeout(timeout)
+                .redirect(reqwest::redirect::Policy::none())
+                .build()?;
+            Ok((client, pre_capture_client))
+        })();
+        let (client, pre_capture_client) = match clients {
+            Ok(clients) => clients,
             Err(err) => {
                 tracing::warn!(
                     error = %err,
@@ -210,6 +217,7 @@ impl CustomExtensionClient {
                 client,
                 ..Configuration::default()
             },
+            pre_capture_client,
             pre_capture_check: config.pre_capture_check,
         })
     }
@@ -314,6 +322,10 @@ impl CustomExtensionClient {
     }
 
     /// Invoke the pre-capture hook before a capture freezes the source VM.
+    ///
+    /// Uses a dedicated client that never follows redirects and requires a
+    /// direct 2xx response, so an auth redirect or login page cannot approve
+    /// capture.
     async fn hook_pre_capture(
         &self,
         sandbox_id: SandboxId,
@@ -327,10 +339,25 @@ impl CustomExtensionClient {
             sandbox_instance_id: sandbox_instance_id.to_string(),
             operation: operation.as_str().to_string(),
         };
-        default_api::sandbox_pre_capture(&self.configuration, request)
-            .await
-            .map_err(|err| hook_error("pre-capture", err))?;
-        Ok(())
+        let url = format!("{}/sandbox-hook/pre-capture", self.configuration.base_path);
+        let mut builder = self.pre_capture_client.post(url).json(&request);
+        if let Some(ref user_agent) = self.configuration.user_agent {
+            builder = builder.header(reqwest::header::USER_AGENT, user_agent.clone());
+        }
+        let response = builder.send().await.map_err(|err| {
+            anyhow::Error::new(err).context("custom extension pre-capture hook failed")
+        })?;
+        let status = response.status();
+        if status.is_success() {
+            return Ok(());
+        }
+        let content = response.text().await.unwrap_or_default();
+        Err(HookStatusError {
+            operation: "pre-capture",
+            status,
+            content,
+        }
+        .into())
     }
 
     /// Invoke the stop hook: a sandbox has stopped.
@@ -474,9 +501,9 @@ impl CustomExtensionHookGuard {
     /// Ask the extension to allow the current capture attempt.
     ///
     /// No-op when `[custom_extension].pre_capture_check` is disabled. A 4xx
-    /// response is a denial; a 5xx response, timeout, or transport failure
-    /// means approval could not be obtained. Any failure aborts the attempt
-    /// before the source VM is frozen.
+    /// response is a denial; redirects, a 5xx response, timeout, or transport
+    /// failure means approval could not be obtained. Any failure aborts the
+    /// attempt before the source VM is frozen.
     pub(crate) async fn pre_capture(&self, operation: PreCaptureOperation) -> Result<()> {
         if !self.client.pre_capture_check {
             return Ok(());
@@ -677,15 +704,18 @@ pub(crate) mod tests {
     }
 
     pub(crate) fn test_client(base: &str) -> CustomExtensionClient {
+        let timeout = Duration::from_secs(2);
         CustomExtensionClient {
             configuration: Configuration {
                 base_path: base.to_string(),
-                client: reqwest::Client::builder()
-                    .timeout(Duration::from_secs(2))
-                    .build()
-                    .unwrap(),
+                client: reqwest::Client::builder().timeout(timeout).build().unwrap(),
                 ..Configuration::default()
             },
+            pre_capture_client: reqwest::Client::builder()
+                .timeout(timeout)
+                .redirect(reqwest::redirect::Policy::none())
+                .build()
+                .unwrap(),
             pre_capture_check: false,
         }
     }
@@ -738,12 +768,18 @@ pub(crate) mod tests {
         tx.send((request_line, body_str)).unwrap();
         let status_text = match status {
             200 => "OK",
+            302 => "Found",
             500 => "Internal Server Error",
             _ => "Unknown",
         };
+        let location = if status == 302 {
+            "Location: /login\r\n"
+        } else {
+            ""
+        };
         let response = format!(
             "HTTP/1.1 {status} {status_text}\r\n\
-             Content-Type: application/json\r\n\
+             {location}Content-Type: application/json\r\n\
              Content-Length: {}\r\n\
              Connection: close\r\n\r\n{}",
             body.len(),
@@ -1331,6 +1367,65 @@ pub(crate) mod tests {
             rx.try_recv().is_err(),
             "missing instance id must fail without calling the extension"
         );
+    }
+
+    #[tokio::test]
+    async fn pre_capture_302_redirect_is_failure_and_not_followed() {
+        let (base, rx) =
+            spawn_sequence_server(vec![(302, String::new()), (200, "{}".to_string())]).await;
+        let mut guard = CustomExtensionHookGuard::new(
+            Arc::new(test_pre_capture_client(&base)),
+            SandboxId::new(),
+            crate::types::DEFAULT_TEAM_ID,
+        );
+        guard.sandbox_instance_id = Some(SandboxInstanceId::new());
+
+        let err = guard
+            .pre_capture(PreCaptureOperation::Fork)
+            .await
+            .expect_err("redirects must not approve capture");
+        assert!(matches!(
+            err.downcast_ref::<PreCaptureCheckError>(),
+            Some(PreCaptureCheckError::Failed { .. })
+        ));
+        let hook_err = err
+            .chain()
+            .find_map(|cause| cause.downcast_ref::<HookStatusError>())
+            .expect("redirect must preserve HookStatusError in the chain");
+        assert_eq!(hook_err.status, reqwest::StatusCode::FOUND);
+        assert!(!hook_err.is_client_error());
+        let (request_line, _) = rx.recv().unwrap();
+        assert_eq!(request_line, "POST /sandbox-hook/pre-capture HTTP/1.1");
+        assert!(
+            rx.try_recv().is_err(),
+            "the redirect target must never be requested"
+        );
+    }
+
+    #[tokio::test]
+    async fn pre_capture_direct_302_without_location_is_failure() {
+        let (base, _rx) = spawn_one_shot_server(302, String::new()).await;
+        let mut guard = CustomExtensionHookGuard::new(
+            Arc::new(test_pre_capture_client(&base)),
+            SandboxId::new(),
+            crate::types::DEFAULT_TEAM_ID,
+        );
+        guard.sandbox_instance_id = Some(SandboxInstanceId::new());
+
+        let err = guard
+            .pre_capture(PreCaptureOperation::Pause)
+            .await
+            .expect_err("a direct 302 must not approve capture");
+        assert!(matches!(
+            err.downcast_ref::<PreCaptureCheckError>(),
+            Some(PreCaptureCheckError::Failed { .. })
+        ));
+        let hook_err = err
+            .chain()
+            .find_map(|cause| cause.downcast_ref::<HookStatusError>())
+            .expect("302 must preserve HookStatusError in the chain");
+        assert_eq!(hook_err.status, reqwest::StatusCode::FOUND);
+        assert!(!hook_err.is_client_error());
     }
 
     #[tokio::test]
