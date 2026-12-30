@@ -13,7 +13,7 @@ failures=0
 delete_template() {
   # Alias lookup only sees committed snapshots. The list also includes failed
   # builds. Match this run's random name and delete by ID, never by prefix.
-  local id error deadline
+  local id error deadline status
   id=$(timeout -k 5 30 aenv template list --output json | jq -r --arg name "$template" '
     map(select(any(.names[]; split("/")[-1] == $name))) |
     if length > 1 then error("ambiguous test template") else .[0].templateID // empty end
@@ -21,13 +21,18 @@ delete_template() {
   [[ -n "$id" ]] || return 0
   deadline=$((SECONDS + 60))
   while :; do
-    if error=$(timeout -k 5 30 aenv template delete "$id" 2>&1); then return 0; fi
+    if error=$(timeout -k 5 30 aenv template delete "$id" 2>&1); then
+      return 0
+    else
+      status=$?
+    fi
+    if (( status >= 124 )); then break; fi
     # A CLI timeout can leave the server finishing the build.
     if [[ $error == *"HTTP 404:"* ]]; then return 0; fi
     if [[ $error != *"HTTP 409:"* || $SECONDS -ge $deadline ]]; then break; fi
     sleep 2
   done
-  echo "Failed to delete $template ($id): $error" >&2
+  echo "Failed to delete $template ($id, status $status): $error" >&2
   return 1
 }
 
@@ -56,13 +61,24 @@ cleanup() {
 stderr_file=$(mktemp)
 trap 'rm -f "$stderr_file"; cleanup' EXIT
 
+# Detached start may print its ID before timing out. Never delete by a
+# substring of a diagnostic, even if it contains a UUID.
+remember_sandbox() {
+  sandbox=
+  if [[ $1 =~ ^[[:xdigit:]]{8}(-[[:xdigit:]]{4}){3}-[[:xdigit:]]{12}$ ]]; then
+    sandbox=$1
+  fi
+}
+
 probe() {
-  local mode=$1 last_poll
+  local mode=$1 last_poll output status=0
   shift
   echo "Testing $*"
   # A readiness regression can block before any guest probe gets to run.
-  if ! sandbox=$(timeout -k 5 120 aenv start -d "$@") || [[ -z "$sandbox" ]]; then
-    sandbox=
+  output=$(timeout -k 5 120 aenv start -d "$@") || status=$?
+  remember_sandbox "$output"
+  if [[ $status != 0 || -z "$sandbox" ]]; then
+    if [[ -n "$sandbox" ]]; then delete_sandbox; fi
     echo "FAIL: could not start $*" >&2
     failures=$((failures + 1))
     return
@@ -90,18 +106,17 @@ probe() {
 }
 
 expect_failure() {
-  local output status started=$SECONDS elapsed
-  if output=$(timeout -k 5 120 aenv start -d --cold "$image" 2>"$stderr_file"); then
-    sandbox=$output
+  local output status=0 started=$SECONDS elapsed
+  output=$(timeout -k 5 120 aenv start -d --cold "$image" 2>"$stderr_file") || status=$?
+  elapsed=$((SECONDS - started))
+  remember_sandbox "$output"
+  if [[ $status == 0 || -n "$sandbox" ]]; then
     cat "$stderr_file" >&2
     echo "FAIL: $kind sandbox became ready" >&2
     failures=$((failures + 1))
     cleanup
     return
-  else
-    status=$?
   fi
-  elapsed=$((SECONDS - started))
   output+=$'\n'"$(cat "$stderr_file")"
   echo "$output"
   local reason

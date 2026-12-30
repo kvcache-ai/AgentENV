@@ -381,7 +381,8 @@ UNIT
 #!/bin/sh
 set -eu
 case " $* " in
-    *" -p Job "*" systemd-tmpfiles-setup.service "*)
+    # Dependency queries can also request Job for a single peer.
+    *" -p Job "*" tmp.mount systemd-tmpfiles-setup.service ")
         unit=tmp.mount
         if test "$(cat /etc/tmp-readiness-case)" = tmpfiles-queued; then unit=systemd-tmpfiles-setup.service; fi
         state=$(systemctl.real "$@")
@@ -404,7 +405,7 @@ case " $* " in
         esac
         printf '%s\n' "$state"
         exit 0 ;;
-    *" -p ConditionResult "*)
+    *" -p ConditionResult -p ConditionTimestampMonotonic "*)
         test -e /run/tmp-test-cancelled || { echo 'missing queued-to-cancelled transition' >&2; exit 1; }
         echo 'observed queued job cancellation' >&2 ;;
 esac

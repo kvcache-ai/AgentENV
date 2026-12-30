@@ -37,7 +37,6 @@ set -f
 # A cancelled job may already be gone on the first poll. In that case
 # check whether the boot target actually pulls in the unit.
 boot_jobs=
-checked_jobs=
 requested_at_boot() {
     case " $boot_jobs " in *" $1 "*) return 0 ;; esac
     target=default.target
@@ -425,13 +424,26 @@ EOF_DEP
     done
 }
 
+# A waiting verify-active job can become a start under the same ID.
+# Cache only observed starts, which must block readiness until they clear.
+start_jobs=
+observe_job() {
+    case " $start_jobs " in *" $1 "*) kind=start; return ;; esac
+    kind=$(systemctl show --value -p JobType -- "$1" 2>/dev/null) || kind=
+    case "$kind" in
+        start|restart)
+            start_jobs="$start_jobs $1"
+            boot_jobs="$boot_jobs $unit" ;;
+    esac
+}
+
 validated_state=
 while :; do
     if state=$(LC_ALL=C systemctl show -p Id -p Job -p ActiveState -p LoadState \
         tmp.mount systemd-tmpfiles-setup.service 2>&1); then
-        if [ -n "$validated_state" ] && [ "$state" = "$validated_state" ]; then exit 0; fi
-        validated_state=
         pending=false
+        failed=
+        recovering=
         broken=
         loaded=
         inactive=
@@ -445,32 +457,32 @@ while :; do
                     broken="$broken $unit:${line#LoadState=}" ;;
                 Job=*) jobs=$((jobs + 1))
                     if [ "$line" != Job= ]; then
-                        # Requisite= only verifies state. Retry missing job
-                        # objects on the next poll without caching a guess.
-                        job=${line#Job=}
-                        case " $checked_jobs " in
-                            *" $job:verify-active "*) continue ;;
-                            *" $job:"*) pending=true; continue ;;
-                        esac
-                        kind=$(systemctl show --value -p JobType -- "$job" 2>/dev/null) || kind=
+                        observe_job "${line#Job=}"
                         case "$kind" in
-                            '') pending=true; continue ;;
-                            start|restart) boot_jobs="$boot_jobs $unit" ;;
+                            start|restart|'') recovering="$recovering $unit" ;;
                         esac
-                        checked_jobs="$checked_jobs $job:$kind"
                         if [ "$kind" != verify-active ]; then pending=true; fi
                     fi ;;
-                ActiveState=failed)
-                    echo "$unit failed during boot" >&2
-                    exit 1 ;;
                 ActiveState=*) states=$((states + 1))
-                    if [ "$line" = ActiveState=inactive ]; then inactive="$inactive $unit"; fi
+                    case "$line" in
+                        ActiveState=failed) failed="$failed $unit" ;;
+                        ActiveState=inactive) inactive="$inactive $unit" ;;
+                    esac
                     # ExecStopPost can still modify /tmp without a stop job.
                     case "$line" in ActiveState=activating|ActiveState=deactivating) pending=true ;; esac ;;
             esac
         done <<EOF_STATE
 $state
 EOF_STATE
+        # ActiveState may precede Job. Only the failed unit's own queued
+        # start (or a lookup still in flight) can defer this failure.
+        for unit in $failed; do
+            case " $recovering " in *" $unit "*) continue ;; esac
+            echo "$unit failed during boot" >&2
+            exit 1
+        done
+        if [ "$pending" = false ] && [ "$state" = "$validated_state" ] && [ -n "$state" ]; then exit 0; fi
+        validated_state=
         if [ "$states" -eq 2 ] && [ "$jobs" -eq 2 ] && [ "$pending" = false ]; then
             walked=false
             for error in $broken; do
@@ -501,10 +513,8 @@ EOF_STATE
                         ActiveState=inactive) ;;
                         ActiveState=*) repoll=true ;;
                         Job=[1-9]*)
-                            case " $checked_jobs " in
-                                *" ${field#Job=}:verify-active "*) ;;
-                                *) repoll=true ;;
-                            esac ;;
+                            observe_job "${field#Job=}"
+                            if [ "$kind" != verify-active ]; then repoll=true; fi ;;
                         ConditionTimestampMonotonic=[1-9]*) evaluated=true ;;
                         ConditionResult=no) skipped=true ;;
                         ExecMainStartTimestampMonotonic=[1-9]*) started=true ;;

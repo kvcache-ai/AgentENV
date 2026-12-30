@@ -79,7 +79,11 @@ mount-requisite-pending)
     test "$job" -gt 0
     test "$(systemctl show --value -p JobType -- "$job")" = verify-active
     test "$(systemctl show --value -p ActiveState tmp-test-delay.service)" = activating
-    touch /run/tmp-test-release ;;
+    touch /run/tmp-test-release
+    # An unmounted /tmp alone cannot tell us the verification has finished.
+    # shellcheck disable=SC2016
+    timeout 10 sh -ec 'until test "$(systemctl show -p Job tmp.mount)" = Job=; do sleep 0.1; done'
+    setup_done ;;
 tmpfiles-cycle*|mount-cycle-ancestor)
     # Check the complete ordering cycle and which job was actually dropped.
     setup=systemd-tmpfiles-setup.service

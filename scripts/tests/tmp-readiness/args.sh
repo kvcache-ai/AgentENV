@@ -18,6 +18,9 @@ mock_busybox() {
         sleep)
             if [[ ${scenario:-} == verify ]]; then
                 [[ $(cat polls) -lt 5 ]] || exit 2
+            elif [[ ${scenario:-} == recover-* || ${scenario:-} == upgrade-* ]]; then
+                [[ ! -e waited ]] || exit 2
+                touch waited
             elif [[ ${scenario:-} == stale-* ]]; then
                 [[ -e observed && ! -e waited ]] || exit 2
                 touch waited
@@ -35,6 +38,42 @@ systemctl() {
         cycle-*) echo "$*" >>calls ;;
         wide) echo "${FUNCNAME[*]}: $*" >>calls ;;
     esac
+    if [[ ${scenario:-} == recover-* || ${scenario:-} == upgrade-* ]]; then
+        case "$3" in
+            Id)
+                echo Id=tmp.mount
+                echo LoadState=loaded
+                if [[ -e waited || -e upgraded && $scenario == upgrade-outcome ]]; then
+                    printf 'ActiveState=active\nJob=\n'
+                elif [[ $scenario == upgrade-* ]]; then
+                    printf 'ActiveState=inactive\nJob=42\n'
+                elif [[ $scenario == recover-other ]]; then
+                    printf 'ActiveState=failed\nJob=\n'
+                elif [[ $scenario == recover-restart ]]; then
+                    printf 'Job=42\nActiveState=failed\n'
+                else
+                    printf 'ActiveState=failed\nJob=42\n'
+                fi
+                printf 'Id=systemd-tmpfiles-setup.service\nActiveState=active\n'
+                if [[ $scenario == recover-other ]]; then echo Job=43; else echo Job=; fi
+                return ;;
+            ConditionResult) printf 'ActiveState=inactive\nJob=42\n'; return ;;
+            -p)
+                case "$4" in
+                    JobType)
+                        case "$scenario" in
+                            upgrade-*)
+                                if [[ ! -e verified ]]; then touch verified; echo verify-active
+                                else touch upgraded; echo start; fi ;;
+                            recover-unknown) return 1 ;;
+                            recover-other) echo start ;;
+                            *) echo "${scenario#recover-}" ;;
+                        esac
+                        return ;;
+                    WantedBy,*) if [[ $scenario == upgrade-validated ]]; then return 0; fi ;;
+                esac ;;
+        esac
+    fi
     if [[ ${scenario:-} == verify ]]; then
         local poll other=
         poll=$(cat polls)
@@ -285,11 +324,33 @@ for state in mount setup; do
 done
 
 # Retry failed and empty JobType lookups. A verify-active job may outlive
-# a real restart, which still blocks readiness even on a cached poll.
+# a real restart, which still blocks readiness until it clears.
 echo 0 >polls
 scenario=verify run_probe
 test "$(cat polls)" = 6 # Five polls and a final snapshot after the walk.
-test "$(cat lookups)" = "$(printf '%s\n' 42 42 42 43)"
+test "$(cat lookups)" = "$(printf '%s\n' 42 42 42 43 42 42 42)"
+
+# Job 42 changes type during either the outcome or final state query.
+for state in validated outcome; do
+    scenario=upgrade-"$state" run_probe
+    test -e upgraded
+    rm verified upgraded
+    if [[ $state == validated ]]; then test -e waited; rm waited; fi
+done
+
+# A failed unit can recover behind its own pending start, in either field order.
+for state in start restart unknown; do
+    scenario=recover-"$state" run_probe
+    test -e waited
+    rm waited
+done
+for state in stop verify-active other; do
+    result=0
+    scenario=recover-"$state" run_probe 2>error || result=$?
+    test "$result" = 1
+    grep -Fxq 'tmp.mount failed during boot' error
+    test ! -e waited
+done
 
 # The job object can disappear between the unit and JobType queries.
 scenario=peer-active run_probe
