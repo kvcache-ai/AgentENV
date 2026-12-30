@@ -33,7 +33,7 @@ tokio = { version = "1", features = ["fs", "io-std", "io-util", "macros", "net",
 tokio-tungstenite = { version = "0.28", features = ["rustls-tls-native-roots"] }
 tokio-util = { version = "0.7", features = ["io"] }
 toml = "0.9"
-ureq = { version = "2", features = ["json", "tls"] }
+ureq = { version = "2", features = ["json", "tls", "native-certs"] }
 walkdir = "2"
 shell-util = { path = "../../crates/shell-util" }
 uuid = { version = "1", features = ["v4"] }
