@@ -333,21 +333,17 @@ ublk_daemon_job_pool_size = 1024
 # through a pre-faulted bounce buffer.
 direct_decompress = true
 
-# Optional for OSS and POSIX backends: record the guest's startup memory pages once per snapshot
-# at publish time (a short local re-resume on the capture node, ~10s budget),
-# store a tiny v4 page manifest, and prefetch the listed positions
-# concurrently on cold resume. Pages not yet prefetched fall back to the
-# normal on-demand path immediately. `consume_enabled` only gates resume-side
-# consumption so A/B runs can compare the same snapshot with/without it;
-# `consume_timeout_secs` bounds a manifest's queueing plus local or remote reads.
-# [snapshot.memory_startup_pack]
-# enabled = false
+# For OSS and POSIX snapshots, briefly resume a temporary VM on the capture
+# node to record the memory pages it reads during startup.
+[snapshot.memory_startup_pack]
+enabled = true
 # record_min_window_ms = 200
 # record_quiet_ms = 300
 # record_max_window_ms = 2000
 # record_budget_secs = 10
 # max_pack_bytes = 1073741824
-# consume_enabled = false
+# Prefetch recorded pages on resume. Missing pages are read on demand.
+consume_enabled = true
 # consume_timeout_secs = 30
 
 [snapshot.gc]
@@ -476,10 +472,10 @@ fill_concurrency = 4
 # snapshot copies dirty memory into a new layer. At most 16 run at once.
 capture_concurrency = 4
 
-# Opt-in: clear Firecracker KVM dirty-page tracking after committing memory
-# snapshot baselines so subsequent snapshots export only incremental deltas.
-# Enable with AGENTENV_MEMORY_SNAPSHOT_CLEAR_DIRTY_PAGES=true.
-# clear_dirty_pages = false
+# Clear Firecracker KVM dirty bits after committing a memory baseline so
+# subsequent snapshots can export only pages changed since the last clear.
+# Disable with AGENTENV_MEMORY_SNAPSHOT_CLEAR_DIRTY_PAGES=false.
+clear_dirty_pages = true
 
 # Skip one incremental CLEAR when at least this fraction of dirty pages in
 # (0.0, 1.0] overlaps with the previous cleared capture.

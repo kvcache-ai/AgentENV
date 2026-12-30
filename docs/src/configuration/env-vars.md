@@ -44,6 +44,7 @@ These variables are consumed by the repository's Docker Compose and Kubernetes h
 | `AENV_UBLK_DAEMON_METRICS_LISTEN_ADDR` | `0.0.0.0:9103` | Override ublk daemon Prometheus metrics listen address; empty string disables it |
 | `AENV_FORCE_SYSCTL_TUNING` | unset | Set to `1` to force sysctl tuning in a privileged container with writable host sysctls. Normally skipped automatically inside containers. |
 | `AENV_FIRECRACKER_FREE_PAGE_REPORTING` | `true` | Set `firecracker.free_page_reporting` for new cold boots on this worker. |
+| `AGENTENV_MEMORY_SNAPSHOT_CLEAR_DIRTY_PAGES` | `true` | Override `memory_snapshot.clear_dirty_pages`. Set to `false` to disable incremental clearing while keeping Firecracker dirty-page tracking available. |
 | `AENV_FIRECRACKER_WORK_DIR` | `$AENV_HOME/firecracker-work` | Override the parent directory for per-sandbox Firecracker work directories. |
 | `AENV_FIRECRACKER_SERIAL_DIR` | `$AENV_HOME/logs/serial` | Override the directory for persistent Firecracker serial output. Files are grouped under `{serial_dir}/{sandbox_id}/`. |
 | `AENV_QEMU_WORK_DIR` | `$AENV_HOME/qemu-work` | Override the parent directory for per-sandbox QEMU work directories. |

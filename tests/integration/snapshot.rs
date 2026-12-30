@@ -1,4 +1,4 @@
-use agentenv::snapshot::mock::snapshot_config_for_test;
+use agentenv::snapshot::mock::{snapshot_config_for_test, wait_for_startup_recording};
 use agentenv::snapshot::SnapshotPlacement;
 use std::collections::HashMap;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -473,7 +473,7 @@ async fn persistent_snapshot_lifecycle_preserves_original_pause_resume_state() -
     )
     .await?;
     resumed_original.stop().await?;
-    Ok(())
+    wait_for_startup_recording(paused_original).await
 }
 
 #[tokio::test]
@@ -869,6 +869,7 @@ async fn randomized_snapshot_lifecycle_operations_preserve_artifact_ownership() 
                         )
                         .await?;
                     sandbox.stop().await?;
+                    wait_for_startup_recording(&paused).await?;
                     if scenario.captures > 0 {
                         scenario.ever_paused_after_capture = true;
                         coverage.captured_sandbox_paused = true;

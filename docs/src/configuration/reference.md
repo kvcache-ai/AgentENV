@@ -563,22 +563,22 @@ for host setup and enablement.
 
 ## `[snapshot.memory_startup_pack]`
 
-Optional startup-memory trace recording and best-effort prefetch for both
-`oss` and `posix_fs` repositories. It is disabled by default. Publishing never
-waits for recording: a completed trace is encoded as a SHA-256-verified
-manifest and attached to the already committed snapshot. Snapshots without a
-descriptor, with a missing/corrupt manifest, or with a failed prefetch always
-resume through the ordinary on-demand path.
+For both `oss` and `posix_fs` repositories, the capture node briefly resumes a
+temporary VM in the background to record startup memory reads. Recording and
+prefetching are enabled by default. Publishing does not wait for recording.
+The recorder attaches a SHA-256-verified manifest to the committed snapshot.
+If the manifest is missing or corrupt, or prefetch fails, resume reads pages
+on demand.
 
 | Key | Type | Default | Description |
 |-----|------|---------|-------------|
-| `enabled` | boolean | `false` | Record a first-touch trace after capture and persist a manifest when recording succeeds. |
+| `enabled` | boolean | `true` | Record a first-touch trace after capture and persist a manifest when recording succeeds. |
 | `record_min_window_ms` | integer | `200` | Minimum recorder observation window after its first read. |
 | `record_quiet_ms` | integer | `300` | Stop recording after this quiet interval. |
 | `record_max_window_ms` | integer | `2000` | Hard recorder observation-window cap. |
 | `record_budget_secs` | integer | `10` | Best-effort recording budget; it never blocks the snapshot publish. |
 | `max_pack_bytes` | integer | `1073741824` | Maximum recorded page-data budget and POSIX logical prefetch budget. |
-| `consume_enabled` | boolean | `false` | Enable resume-time prefetch; leave disabled for rollout and A/B comparisons. |
+| `consume_enabled` | boolean | `true` | Prefetch pages on resume when a manifest is available. Set to `false` to disable prefetch independently of recording. |
 | `consume_timeout_secs` | integer | `30` | Deadline for queueing and dispatching further prefetch reads; an in-kernel read may outlive it. |
 
 For POSIX, the resolver hands the normal sandbox start path a `LocalPath`
@@ -789,7 +789,7 @@ the default path on every startup.
 | `overlaybd_global_config_path` | string | `"$AENV_HOME/overlaybd/mem-overlaybd-global.json"` | Path to the overlaybd global config used for the memory-snapshot ublk backend. Regenerated at startup (manual edits are overwritten); change only to relocate the generated file. |
 | `track_dirty_pages` | bool | `true` | Enable Firecracker KVM dirty-page tracking for memory snapshots. PVM automatically disables it because this combination has not been tested. Memory snapshot packaging always uses the direct OverlayBD path. Set `AGENTENV_MEMORY_SNAPSHOT_TRACK_DIRTY_PAGES=false` to disable it. |
 | `capture_concurrency` | integer | `4` | Chunk reads of guest memory in flight while the capture of a Distributed snapshot copies dirty memory into a new layer. Each read runs on a blocking thread, and at most 16 run at once. Pauses, Local snapshots and a capture that seals the upper of a resumed pause write a sparse upper and do not use it. |
-| `clear_dirty_pages` | bool | `false` | Opt-in: commit memory snapshot baselines into the runtime chain and call Firecracker `PUT /vm/dirty-memory-ranges/clear` before resuming so subsequent snapshots export only new dirty pages. Automatically degrades if the host Firecracker binary does not expose the endpoint. Set `AGENTENV_MEMORY_SNAPSHOT_CLEAR_DIRTY_PAGES=true` to enable. |
+| `clear_dirty_pages` | bool | `true` | With dirty-page tracking enabled, clear Firecracker's dirty bits after committing a memory baseline so later snapshots can export only pages changed since the last clear. If Firecracker lacks `PUT /vm/dirty-memory-ranges/clear`, tracking continues without clearing. Set `AGENTENV_MEMORY_SNAPSHOT_CLEAR_DIRTY_PAGES=false` to disable clearing. |
 | `clear_dirty_pages_max_overlap_ratio` | float | `0.75` | Overlap threshold in `(0.0, 1.0]` between the current dirty pages and the previous cleared capture; meeting or exceeding it skips one CLEAR before resuming on the next dirty capture. Override with `AGENTENV_MEMORY_SNAPSHOT_CLEAR_DIRTY_PAGES_MAX_OVERLAP_RATIO`. |
 
 ## `[memory_snapshot.background_download]`
