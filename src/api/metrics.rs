@@ -27,7 +27,7 @@ where
     )
 }
 
-pub(super) fn router_with_config<I>(api_impl: I, config: OrchestratorConfig) -> Router
+fn router_with_config<I>(api_impl: I, config: OrchestratorConfig) -> Router
 where
     I: AsRef<ApiImpl> + Clone + Send + Sync + 'static,
 {
@@ -132,6 +132,85 @@ fn encode_samples(samples: &[(SandboxId, Option<SandboxMetric>)]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{
+        api::test_support::build_api,
+        cfg::AppConfig,
+        orchestrator::{ProxyTarget, SandboxState},
+    };
+    use axum::{body::Body, http::header};
+    use std::net::Ipv4Addr;
+    use tower::ServiceExt;
+
+    #[tokio::test]
+    async fn prometheus_guest_export_is_opt_in_and_preserves_existing_metrics() {
+        agentenv_observability::init_prometheus_recorder().unwrap();
+        metrics::gauge!("agentenv_metrics_route_test").set(42.0);
+        let api = build_api().await;
+        let id = SandboxId::new();
+        api.orchestrator()
+            .set_proxy_target_for_test(
+                id,
+                ProxyTarget::new(Ipv4Addr::LOCALHOST),
+                SandboxState::Running,
+            )
+            .await;
+        // Other tests scrape their own stores concurrently and reset the global gauges.
+        let health = PrometheusBuilder::new().build_recorder();
+        let _guard = metrics::set_default_local_recorder(&health);
+        let fault_id = SandboxId::new();
+        for (enabled, interval, expected, state) in [
+            (false, 15, false, SandboxState::Unhealthy),
+            (true, 15, true, SandboxState::Failing),
+            (true, 0, false, SandboxState::Failed),
+        ] {
+            api.orchestrator()
+                .set_metadata_state_for_test(fault_id, state)
+                .await
+                .unwrap();
+            let mut config = AppConfig::default().orchestrator;
+            config.metrics_prometheus_enabled = enabled;
+            config.metrics_interval_secs = interval;
+            let app = router_with_config(api.clone(), config);
+            let response = app
+                .oneshot(
+                    http::Request::builder()
+                        .uri("/metrics")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(
+                response.headers()[header::CONTENT_TYPE],
+                "text/plain; version=0.0.4; charset=utf-8"
+            );
+            let body = String::from_utf8(
+                axum::body::to_bytes(response.into_body(), 1024 * 1024)
+                    .await
+                    .unwrap()
+                    .to_vec(),
+            )
+            .unwrap();
+            assert!(body.contains("agentenv_metrics_route_test 42"));
+            let gauges = health.handle().render();
+            for label in ["unhealthy", "failed"] {
+                let count = u8::from(state.to_string() == label);
+                let series = format!(
+                    "agentenv_vmm_sandboxes{{backend=\"firecracker\",state=\"{label}\"}} {count}"
+                );
+                assert!(gauges.contains(&series), "{gauges}");
+            }
+            assert!(!body.contains(&fault_id.to_string()));
+            assert_eq!(body.contains(&id.to_string()), expected);
+            if expected {
+                assert!(body.contains(&format!(
+                    "agentenv_sandbox_guest_sample_available{{sandbox_id=\"{id}\"}} 0"
+                )));
+                assert!(!body.contains("agentenv_sandbox_guest_memory_used_bytes{"));
+            }
+        }
+    }
 
     #[test]
     fn guest_gauges_preserve_values_and_retire_series_between_scrapes() {

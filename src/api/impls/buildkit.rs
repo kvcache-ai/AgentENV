@@ -1327,7 +1327,111 @@ fi
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{
+        api::{
+            impls::auth::{API_KEY_HEADER, TRAFFIC_ACCESS_TOKEN_HEADER},
+            server,
+            test_support::{build_api, get_status, TEST_API_KEY},
+        },
+        orchestrator::ProxyTarget,
+    };
+    use axum::body::Body;
     use serde_json::json;
+    use std::net::Ipv4Addr;
+    use tower::ServiceExt;
+
+    #[tokio::test]
+    async fn buildkit_control_endpoints_require_api_auth_and_validate_input() {
+        let api = build_api().await;
+        let app = server::new(api);
+        let tunnel = "/templates/invalid/builds/invalid/builder".to_string();
+        assert_eq!(
+            get_status(&app, &tunnel, &[]).await,
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            get_status(&app, &tunnel, &[(TRAFFIC_ACCESS_TOKEN_HEADER, "invalid")]).await,
+            StatusCode::UNAUTHORIZED
+        );
+        let body = json!({});
+        for (key, expected) in [
+            (None, StatusCode::UNAUTHORIZED),
+            (Some("incorrect"), StatusCode::UNAUTHORIZED),
+            (Some(TEST_API_KEY), StatusCode::NOT_FOUND),
+        ] {
+            let mut request = http::Request::builder()
+                .method("PUT")
+                .uri(&tunnel)
+                .header("host", "localhost")
+                .header("content-type", "application/json");
+            if let Some(key) = key {
+                request = request.header(API_KEY_HEADER, key);
+            }
+            let response = app
+                .clone()
+                .oneshot(request.body(Body::from(body.to_string())).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(response.status(), expected);
+        }
+        let body = json!({"timeout": 0});
+        let response = app
+            .oneshot(
+                http::Request::builder()
+                    .method("PUT")
+                    .uri(tunnel)
+                    .header("host", "localhost")
+                    .header("content-type", "application/json")
+                    .header(API_KEY_HEADER, TEST_API_KEY)
+                    .body(Body::from(body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn buildkit_workers_are_hidden_with_encoded_control_path_ids() {
+        let api = build_api().await;
+        let id = SandboxId::new();
+        api.orchestrator()
+            .set_proxy_target_for_test(
+                id,
+                ProxyTarget::new(Ipv4Addr::LOCALHOST),
+                crate::orchestrator::SandboxState::Running,
+            )
+            .await;
+        api.orchestrator()
+            .set_template_builder_for_test(&id)
+            .await
+            .unwrap();
+        let app = server::new(api.clone());
+        let encoded = id
+            .to_string()
+            .bytes()
+            .map(|byte| format!("%{byte:02X}"))
+            .collect::<String>();
+        for path_id in [id.to_string(), encoded] {
+            for method in ["GET", "DELETE"] {
+                let response = app
+                    .clone()
+                    .oneshot(
+                        http::Request::builder()
+                            .method(method)
+                            .uri(format!("/sandboxes/{path_id}"))
+                            .header("host", "localhost")
+                            .header(API_KEY_HEADER, TEST_API_KEY)
+                            .body(Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(response.status(), StatusCode::NOT_FOUND);
+                assert!(api.orchestrator().get_sandbox(&id).await.unwrap().is_some());
+            }
+        }
+    }
 
     #[test]
     fn dockerfile_healthcheck_and_startup_precedence() -> Result<()> {

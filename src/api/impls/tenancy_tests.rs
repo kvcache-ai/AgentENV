@@ -109,6 +109,8 @@ async fn other_teams_sandboxes_return_the_same_json_as_missing_sandboxes() -> Re
     api.orchestrator()
         .set_metadata_state_for_test(id, crate::orchestrator::SandboxState::Running)
         .await?;
+    let owner = client.send(TEST_API_KEY, Method::GET, &path, None).await?;
+    assert_eq!(owner.0, StatusCode::OK);
     let hidden = client.send(&key, Method::GET, &path, None).await?;
     assert_eq!(hidden, missing);
     api.orchestrator()

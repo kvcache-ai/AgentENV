@@ -291,8 +291,48 @@ impl Volumes<()> for ApiImpl {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::api::impls::template::tests::{test_api, test_api_without_template};
+    use crate::api::{
+        impls::template::tests::{test_api, test_api_without_template},
+        server,
+        test_support::{build_api, control_plane_request},
+    };
     use crate::volume::VolumeLimits;
+    use http::StatusCode;
+    use serde_json::json;
+
+    #[tokio::test]
+    async fn volume_child_lifecycle_routes_are_omitted() {
+        let app = server::new(build_api().await);
+        for operation in ["fork", "snapshot", "restore"] {
+            let path = format!("/volumes/vol_missing/{operation}");
+            let response = control_plane_request(
+                &app,
+                Method::POST,
+                &path,
+                serde_json::to_vec(&json!({"name": "child"})).unwrap(),
+            )
+            .await;
+            assert_eq!(response.status(), StatusCode::NOT_FOUND, "{operation}");
+            // A registered handler could also return 404 for a missing volume.
+            let body = axum::body::to_bytes(response.into_body(), 1024)
+                .await
+                .unwrap();
+            let error: models::Error = serde_json::from_slice(&body).unwrap();
+            assert_eq!(error.message, format!("route not found: POST {path}"));
+        }
+    }
+
+    #[test]
+    fn volume_mounts_use_name_and_path_entries() {
+        let request: agentenv_http_server::models::NewSandbox = serde_json::from_value(json!({
+            "templateID": "template",
+            "volumeMounts": [{"name": "vol_123", "path": "/mnt/data"}]
+        }))
+        .expect("volumeMounts array should deserialize");
+        let mount = &request.volume_mounts.unwrap()[0];
+        assert_eq!(mount.name, "vol_123");
+        assert_eq!(mount.path, "/mnt/data");
+    }
 
     #[tokio::test]
     async fn volume_create_with_from_volume_and_image_returns_400() -> anyhow::Result<()> {
@@ -379,7 +419,7 @@ mod tests {
             mock::write_mock_built_artifacts, SnapshotAlias, SnapshotConfig, SnapshotId,
         };
         use axum::body::Body;
-        use http::{Request, StatusCode};
+        use http::Request;
         use std::sync::{Arc, Mutex as StdMutex};
         use std::time::Duration;
         use tokio::io::AsyncWriteExt;
