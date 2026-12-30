@@ -792,6 +792,20 @@ the default path on every startup.
 | `clear_dirty_pages` | bool | `false` | Opt-in: commit memory snapshot baselines into the runtime chain and call Firecracker `PUT /vm/dirty-memory-ranges/clear` before resuming so subsequent snapshots export only new dirty pages. Automatically degrades if the host Firecracker binary does not expose the endpoint. Set `AGENTENV_MEMORY_SNAPSHOT_CLEAR_DIRTY_PAGES=true` to enable. |
 | `clear_dirty_pages_max_overlap_ratio` | float | `0.75` | Overlap threshold in `(0.0, 1.0]` between the current dirty pages and the previous cleared capture; meeting or exceeding it skips one CLEAR before resuming on the next dirty capture. Override with `AGENTENV_MEMORY_SNAPSHOT_CLEAR_DIRTY_PAGES_MAX_OVERLAP_RATIO`. |
 
+## `[memory_snapshot.shared_idle_device]`
+
+Idle retention of shared read-only memory ublk devices between resumes. When the
+last sandbox handle is released (after the VMM process exits), the device stays
+open in a bounded idle LRU instead of being closed immediately, avoiding the
+`blkdev_put_whole` page-cache flush on the next restore of the same snapshot.
+Normal Linux page-cache reclaim and memory pressure still apply.
+
+| Key | Type | Default | Description |
+|-----|------|---------|-------------|
+| `enabled` | bool | `true` | Enable idle retention of shared read-only memory ublk devices. |
+| `capacity` | integer | `16` | Maximum idle shared memory devices retained per node (`0` disables retention; range `0..=1024`). |
+| `ttl_secs` | integer | `300` | Seconds an idle retained device stays cached before release (`1..=86400`). Idle devices are also released on snapshot/template deletion and server shutdown. |
+
 ## `[memory_snapshot.background_download]`
 
 Background download settings dedicated to remote memory-snapshot OverlayBD layers.

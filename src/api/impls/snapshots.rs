@@ -246,10 +246,12 @@ impl Snapshots<()> for ApiImpl {
             Err(err) => return Ok(server_error(&err)),
         };
 
-        match self
-            .snapshot_manager
-            .delete_id(claims.scope(), entry.id)
-            .await
+        match delete_snapshot_and_evict_idle(
+            self.snapshot_manager.clone(),
+            claims.scope(),
+            entry.id.clone(),
+        )
+        .await
         {
             Ok(()) => {
                 Ok(SnapshotsSnapshotIdDeleteResponse::Status204_TheSnapshotWasDeletedSuccessfully)
@@ -348,6 +350,22 @@ impl Snapshots<()> for ApiImpl {
             }
         }
     }
+}
+
+pub(super) async fn delete_snapshot_and_evict_idle(
+    snapshot_manager: std::sync::Arc<crate::snapshot::SnapshotManager>,
+    scope: agentenv_domain::Scope,
+    id: crate::snapshot::SnapshotId,
+) -> anyhow::Result<()> {
+    tokio::spawn(async move {
+        snapshot_manager.delete_id(scope, id.clone()).await?;
+        if let Some(manager) = crate::sandbox::UblkDeviceManager::try_global() {
+            manager.evict_idle_shared_mem_for_snapshot(&id.to_string());
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|err| anyhow::anyhow!("snapshot deletion task failed: {err}"))?
 }
 
 #[cfg(test)]
