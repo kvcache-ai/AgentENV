@@ -459,10 +459,9 @@ impl FirecrackerInstance {
         let path = format!("/network-interfaces/{}", iface_id);
         let iface = NetworkInterface {
             guest_mac,
-            host_dev_name: host_dev_name.clone(),
-            iface_id: iface_id.to_string(),
             rx_rate_limiter,
             tx_rate_limiter,
+            ..NetworkInterface::new(host_dev_name, iface_id.to_string())
         };
         self.client
             .request_no_content(Method::PUT, &path, Some(&iface))
