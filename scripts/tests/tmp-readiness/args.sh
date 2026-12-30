@@ -75,7 +75,7 @@ systemctl() {
                     printf 'Id=child.service\nRequires=parent.service\nBefore=helper.service\nAfter=helper.service\n'
                     case "$scenario" in
                         child-active) echo ActiveState=active ;;
-                        child-pending) printf 'ActiveState=inactive\nJob=42\n' ;;
+                        child-start|child-restart|child-verify-active|child-stop) printf 'ActiveState=inactive\nJob=42\n' ;;
                         child-finished) printf 'ActiveState=inactive\nInactiveExitTimestampMonotonic=123\n' ;;
                         *) echo ActiveState=inactive ;;
                     esac ;;
@@ -120,12 +120,19 @@ systemctl() {
                 fi
             fi ;;
         JobType)
+            if [[ $scenario == child-* && ${!#} == 42 ]]; then
+                printf 'JobType=%s\nId=42\n' "${scenario#child-}"
+                return
+            fi
             [[ ${!#} == 41 ]] || return 1
             printf 'JobType=start\nId=41\n' ;;
         LoadState)
             echo "Id=$7"
             echo "$7" >selected
-            if [[ $7 == missing.target ]]; then echo LoadState=not-found; else echo LoadState=loaded; fi ;;
+            case "$7" in
+                missing.target|runlevel*.target) echo LoadState=not-found ;;
+                *) echo LoadState=loaded ;;
+            esac ;;
         -p)
             case "$4" in
                 JobType) return 1 ;;
@@ -196,7 +203,10 @@ check_target default.target 'quiet rd.rescue -- single'
 exe='/usr/lib/systemd/systemd (deleted)' check_target default.target quiet
 for alias in rescue single s S 1; do check_target rescue.target "systemd.unit=default.target $alias"; done
 for alias in emergency -b; do check_target emergency.target "single $alias"; done
-for level in 2 3 4 5; do check_target "runlevel$level.target" "$level"; done
+# Minimal guests need not install the runlevelN.target compatibility links.
+for level in 2 3 4; do check_target multi-user.target "$level"; done
+check_target graphical.target 5
+check_target rescue.target 'systemd.unit=runlevel3.target'
 check_target default.target 'emergency systemd.unit=default.target'
 check_target custom.target single --unit=custom.target
 argv0=-- check_target custom.target quiet --unit=custom.target
@@ -244,7 +254,9 @@ grep -Fxq 'tmp.mount failed to become active' error
 
 # A cycle can discard a required descendant and transitively its requester.
 scenario=child-cycle run_probe
-for state in active pending finished mandatory; do
+scenario=child-verify-active run_probe
+scenario=child-stop run_probe
+for state in active start restart finished mandatory; do
     result=0
     scenario=child-"$state" run_probe 2>error || result=$?
     test "$result" = 1

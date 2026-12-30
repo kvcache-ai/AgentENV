@@ -192,8 +192,7 @@ case "$kind" in
                 fi
                 test "$(systemctl show -p ActiveState --value "$winner")" = active
                 test "$(systemctl show -p Job "$winner")" = Job=
-                test "$(systemctl show -p ActiveState --value "$discarded")" = inactive
-                test "$(systemctl show -p ConditionTimestampMonotonic --value "$discarded")" = 0 ;;
+                check_discarded "$discarded" ;;
             mount-skipped)
                 grep -Eq '^ConditionTimestampMonotonic=[1-9][0-9]*$' /run/tmp-test-condition
                 grep -Fxq 'ConditionResult=no' /run/tmp-test-condition

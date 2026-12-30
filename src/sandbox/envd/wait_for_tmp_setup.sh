@@ -62,7 +62,8 @@ requested_at_boot() {
             systemd.unit=?*) target=${arg#systemd.unit=} ;;
             emergency|-b) target=emergency.target ;;
             rescue|single|s|S|1) target=rescue.target ;;
-            2|3|4|5) target=runlevel$arg.target ;;
+            2|3|4) target=multi-user.target ;;
+            5) target=graphical.target ;;
         esac
     done <<EOF_KERNEL
 $words
@@ -174,6 +175,14 @@ branch_conflicts() {
             -p WantedBy,RequiredBy,BoundBy,UpheldBy -p Id,Before,After,ActiveState,Job,InactiveExitTimestampMonotonic \
             -- "$@") || exit 1
         set --
+        # Verification and stop jobs do not prove the unit was started.
+        # Resolve pending jobs together before walking this level.
+        branch_started=$boot_jobs
+        case "$links" in
+            *Job=[1-9]*)
+                find_started_peers --records "$links"
+                branch_started="$branch_started $started_peers" ;;
+        esac
         # systemctl separates units with a blank line. Add one for the last.
         branch_unit='' parents='' required_units='' conflicts='' orders_before='' orders_after=''
         dispatched=false
@@ -186,10 +195,10 @@ branch_conflicts() {
                 Before=*) orders_before=${link#Before=} ;;
                 After=*) orders_after=${link#After=} ;;
                 ActiveState=inactive) ;;
-                ActiveState=*|Job=[1-9]*|InactiveExitTimestampMonotonic=[1-9]*) dispatched=true ;;
+                ActiveState=*|InactiveExitTimestampMonotonic=[1-9]*) dispatched=true ;;
                 '')
                     if [ "$branch_unit" = "$node" ]; then upstream=$parents; fi
-                    case " $boot_jobs " in *" $branch_unit "*) dispatched=true ;; esac
+                    case " $branch_started " in *" $branch_unit "*) dispatched=true ;; esac
                     if ! "$dispatched"; then
                         if winning_conflict "$conflicts" || dropped_by_ordering_cycle; then return 0; fi
                         for child in $required_units; do
@@ -214,8 +223,12 @@ EOF_LINKS
 find_started_peers() {
     started_peers=
     for attempt in first retry; do
-        details=$(systemctl show -p ActiveState -p Job -p InactiveExitTimestampMonotonic \
-            -p ConditionTimestampMonotonic -p ConditionResult -p Id -- "$@") || exit 1
+        if [ "$1" = --records ]; then
+            details=$2
+        else
+            details=$(systemctl show -p ActiveState -p Job -p InactiveExitTimestampMonotonic \
+                -p ConditionTimestampMonotonic -p ConditionResult -p Id -- "$@") || exit 1
+        fi
         set --
         pending_peers=
         peer_id='' peer_job='' peer_started=false peer_evaluated=false peer_skipped=false
