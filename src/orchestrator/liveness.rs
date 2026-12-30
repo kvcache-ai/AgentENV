@@ -190,16 +190,18 @@ where
                     }
                     break;
                 }
-                let metadata = match this.store.get(&id).await {
-                    Ok(Some(m)) => m,
+                let (state, backend) = match this
+                    .store
+                    .get_with(&id, |m| (m.state, m.backend.as_str()))
+                    .await
+                {
+                    Ok(Some(fields)) => fields,
                     Ok(None) => break,
                     Err(error) => {
                         warn!(sandbox_id = %id, %error, "cannot check sandbox state for liveness");
                         continue;
                     }
                 };
-                let backend = metadata.backend.as_str();
-                let state = metadata.state;
                 if !matches!(state, SandboxState::Running | SandboxState::Unhealthy) {
                     health.consecutive = 0;
                     continue;

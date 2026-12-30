@@ -311,8 +311,16 @@ impl MetadataStore for ScriptedStore {
         result
     }
 
-    async fn get(&self, sandbox_id: &SandboxId) -> StdResult<Option<SandboxMetadata>, StoreError> {
-        self.inner.get(sandbox_id).await
+    async fn get_with<T, F>(
+        &self,
+        sandbox_id: &SandboxId,
+        read: F,
+    ) -> StdResult<Option<T>, StoreError>
+    where
+        T: Send,
+        F: FnOnce(&SandboxMetadata) -> T + Send,
+    {
+        self.inner.get_with(sandbox_id, read).await
     }
 
     async fn remove(
@@ -322,15 +330,11 @@ impl MetadataStore for ScriptedStore {
         self.inner.remove(sandbox_id).await
     }
 
-    async fn list(&self) -> StdResult<Vec<SandboxMetadata>, StoreError> {
-        self.inner.list().await
-    }
-
-    async fn list_with_callback<F>(&self, callback: F) -> StdResult<(), StoreError>
+    async fn list_with<F>(&self, callback: F) -> StdResult<(), StoreError>
     where
         F: FnMut(&SandboxMetadata) + Send,
     {
-        self.inner.list_with_callback(callback).await
+        self.inner.list_with(callback).await
     }
 
     async fn list_filtered(
@@ -467,8 +471,16 @@ impl MetadataStore for RaceBeforeUpdateStore {
             .await
     }
 
-    async fn get(&self, sandbox_id: &SandboxId) -> StdResult<Option<SandboxMetadata>, StoreError> {
-        self.inner.get(sandbox_id).await
+    async fn get_with<T, F>(
+        &self,
+        sandbox_id: &SandboxId,
+        read: F,
+    ) -> StdResult<Option<T>, StoreError>
+    where
+        T: Send,
+        F: FnOnce(&SandboxMetadata) -> T + Send,
+    {
+        self.inner.get_with(sandbox_id, read).await
     }
 
     async fn remove(
@@ -482,15 +494,11 @@ impl MetadataStore for RaceBeforeUpdateStore {
         self.inner.list_ids().await
     }
 
-    async fn list(&self) -> StdResult<Vec<SandboxMetadata>, StoreError> {
-        self.inner.list().await
-    }
-
-    async fn list_with_callback<F>(&self, callback: F) -> StdResult<(), StoreError>
+    async fn list_with<F>(&self, callback: F) -> StdResult<(), StoreError>
     where
         F: FnMut(&SandboxMetadata) + Send,
     {
-        self.inner.list_with_callback(callback).await
+        self.inner.list_with(callback).await
     }
 
     async fn list_filtered(
@@ -574,8 +582,16 @@ impl MetadataStore for ConflictOnUpdateStore {
         })
     }
 
-    async fn get(&self, _sandbox_id: &SandboxId) -> StdResult<Option<SandboxMetadata>, StoreError> {
-        Ok(self.metadata.lock().await.clone())
+    async fn get_with<T, F>(
+        &self,
+        _sandbox_id: &SandboxId,
+        read: F,
+    ) -> StdResult<Option<T>, StoreError>
+    where
+        T: Send,
+        F: FnOnce(&SandboxMetadata) -> T + Send,
+    {
+        Ok(self.metadata.lock().await.as_ref().map(read))
     }
 
     async fn remove(
@@ -596,11 +612,7 @@ impl MetadataStore for ConflictOnUpdateStore {
             .collect())
     }
 
-    async fn list(&self) -> StdResult<Vec<SandboxMetadata>, StoreError> {
-        Ok(self.metadata.lock().await.clone().into_iter().collect())
-    }
-
-    async fn list_with_callback<F>(&self, mut callback: F) -> StdResult<(), StoreError>
+    async fn list_with<F>(&self, mut callback: F) -> StdResult<(), StoreError>
     where
         F: FnMut(&SandboxMetadata) + Send,
     {
@@ -668,7 +680,15 @@ impl MetadataStore for ScriptedWaitStore {
         })
     }
 
-    async fn get(&self, _sandbox_id: &SandboxId) -> StdResult<Option<SandboxMetadata>, StoreError> {
+    async fn get_with<T, F>(
+        &self,
+        _sandbox_id: &SandboxId,
+        _read: F,
+    ) -> StdResult<Option<T>, StoreError>
+    where
+        T: Send,
+        F: FnOnce(&SandboxMetadata) -> T + Send,
+    {
         Ok(None)
     }
 
@@ -683,11 +703,7 @@ impl MetadataStore for ScriptedWaitStore {
         Ok(vec![])
     }
 
-    async fn list(&self) -> StdResult<Vec<SandboxMetadata>, StoreError> {
-        Ok(vec![])
-    }
-
-    async fn list_with_callback<F>(&self, _callback: F) -> StdResult<(), StoreError>
+    async fn list_with<F>(&self, _callback: F) -> StdResult<(), StoreError>
     where
         F: FnMut(&SandboxMetadata) + Send,
     {
@@ -6768,6 +6784,36 @@ async fn sandbox_metrics_collects_without_holding_runtime_lock_and_discards_old_
 }
 
 #[tokio::test]
+async fn sandbox_metrics_target_and_visibility_limit_sampling_and_results() -> Result<()> {
+    let node = make_orchestrator_without_background(InMemoryMetadataStore::new());
+    let first = SandboxId::new();
+    let second = SandboxId::new();
+    let calls = Arc::new(AtomicUsize::new(0));
+    for id in [first, second] {
+        let behavior = Arc::new(MockBehavior::new());
+        let calls = calls.clone();
+        behavior.set_envd(fake_envd_metrics(move || {
+            calls.fetch_add(1, Ordering::Relaxed);
+            Box::pin(async { Ok(sandbox_metric_sample(100)) })
+        }));
+        add_metrics_runtime(&node, id, behavior).await;
+    }
+
+    node.collect_sandbox_metrics(Some(first)).await;
+    node.collect_sandbox_metrics(Some(first)).await;
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
+    assert!(node.latest_sandbox_metrics(&[second]).await?.is_empty());
+
+    node.collect_sandbox_metrics(Some(second)).await;
+    let samples = node
+        .latest_sandbox_metrics_matching(&[first, second], |m| m.id == second)
+        .await?;
+    assert_eq!(samples.len(), 1);
+    assert!(samples.contains_key(&second));
+    Ok(())
+}
+
+#[tokio::test]
 async fn sandbox_metrics_failure_is_not_zero_and_paused_guests_are_not_polled() {
     let orchestrator = make_orchestrator_without_background(InMemoryMetadataStore::new());
     let id = SandboxId::new();
@@ -6793,6 +6839,7 @@ async fn sandbox_metrics_failure_is_not_zero_and_paused_guests_are_not_polled() 
     metadata.state = SandboxState::Paused;
     let expiration = metadata.expires_at;
     orchestrator.store.update(metadata).await.unwrap();
+    orchestrator.collect_sandbox_metrics(Some(id)).await;
     orchestrator.collect_sandbox_metrics(None).await;
     assert_eq!(calls.load(Ordering::Relaxed), 1);
     let metadata = orchestrator.store.get(&id).await.unwrap().unwrap();

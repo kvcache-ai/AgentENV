@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -12,7 +12,7 @@ use crate::sandbox::{SandboxBackendFactory, SandboxBackendKind, SandboxMetric};
 use crate::types::SandboxId;
 
 use super::super::persistence::SandboxPersister;
-use super::super::store::MetadataStore;
+use super::super::store::{MetadataStore, SandboxMetadata};
 use super::super::types::{SandboxLifecycleEventType, SandboxState};
 use super::super::{OrchestratorError, Result};
 use super::Orchestrator;
@@ -147,22 +147,29 @@ where
             Instant::now(),
             Duration::from_secs(config.metrics_retention_secs),
         );
-        let metadata = match self.store.list().await {
-            Ok(metadata) => metadata,
-            Err(error) => {
-                warn!(%error, "cannot enumerate sandboxes for metrics");
-                return;
+        let mut ids = Vec::new();
+        if let Some(id) = target {
+            match self.store.get_with(&id, |m| m.state).await {
+                Ok(Some(SandboxState::Running)) => ids.push(id),
+                Ok(_) => return,
+                Err(error) => {
+                    warn!(%error, %id, "cannot check sandbox state for metrics");
+                    return;
+                }
             }
-        };
-        let running_ids: Vec<_> = metadata
-            .into_iter()
-            .filter(|metadata| metadata.state == SandboxState::Running)
-            .map(|metadata| metadata.id)
-            .collect();
-        let concurrency = metrics_concurrency(running_ids.len());
-        let ids = running_ids
-            .into_iter()
-            .filter(|id| target.is_none_or(|target_id| target_id == *id));
+        } else if let Err(error) = self
+            .store
+            .list_with(|m| {
+                if m.state == SandboxState::Running {
+                    ids.push(m.id);
+                }
+            })
+            .await
+        {
+            warn!(%error, "cannot enumerate sandboxes for metrics");
+            return;
+        }
+        let concurrency = metrics_concurrency(ids.len());
         stream::iter(ids)
             .for_each_concurrent(concurrency, |id| async move {
                 let generation = match self.proxy_routes.read().await.route(&id) {
@@ -187,7 +194,8 @@ where
                 let Some(envd) = envd else { return };
                 match tokio::time::timeout(METRICS_REQUEST_TIMEOUT, envd.metrics()).await {
                     Ok(Ok(metric)) => {
-                        if !matches!(self.store.get(&id).await, Ok(Some(metadata)) if metadata.state == SandboxState::Running) {
+                        let state = self.store.get_with(&id, |m| m.state).await;
+                        if !matches!(state, Ok(Some(SandboxState::Running))) {
                             return;
                         }
                         let generation_is_current = self
@@ -218,7 +226,7 @@ where
         start: Option<i64>,
         end: Option<i64>,
     ) -> Result<Vec<SandboxMetric>> {
-        if self.store.get(&id).await?.is_none() {
+        if self.store.get_with(&id, |_| ()).await?.is_none() {
             return Err(OrchestratorError::SandboxNotFound(id));
         }
         let config = &ConfigManager::global_config().orchestrator;
@@ -234,20 +242,31 @@ where
         &self,
         ids: &[SandboxId],
     ) -> Result<HashMap<SandboxId, SandboxMetric>> {
+        self.latest_sandbox_metrics_matching(ids, |_| true).await
+    }
+
+    pub(crate) async fn latest_sandbox_metrics_matching(
+        &self,
+        ids: &[SandboxId],
+        include: impl Fn(&SandboxMetadata) -> bool + Sync,
+    ) -> Result<HashMap<SandboxId, SandboxMetric>> {
         let config = &ConfigManager::global_config().orchestrator;
-        let running_ids: HashSet<_> = self
-            .store
-            .list()
-            .await?
-            .into_iter()
-            .filter(|metadata| metadata.state == SandboxState::Running)
-            .map(|metadata| metadata.id)
-            .collect();
+        let mut running = Vec::with_capacity(ids.len());
+        for id in ids {
+            if self
+                .store
+                .get_with(id, |m| m.state == SandboxState::Running && include(m))
+                .await?
+                == Some(true)
+            {
+                running.push(*id);
+            }
+        }
         let generations: Vec<_> = {
             let routes = self.proxy_routes.read().await;
-            ids.iter()
-                .filter(|id| running_ids.contains(id))
-                .filter_map(|id| routes.route(id).map(|route| (*id, route.version())))
+            running
+                .into_iter()
+                .filter_map(|id| routes.route(&id).map(|route| (id, route.version())))
                 .collect()
         };
         let mut cache = self.sandbox_metrics.lock().await;
@@ -274,7 +293,7 @@ where
         let mut running = Vec::new();
         let mut counts = HashMap::new();
         self.store
-            .list_with_callback(|meta| {
+            .list_with(|meta| {
                 let state = match meta.state {
                     SandboxState::Running if include_guests => return running.push(meta.id),
                     SandboxState::Unhealthy => "unhealthy",

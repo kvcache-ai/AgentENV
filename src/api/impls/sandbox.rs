@@ -1707,7 +1707,7 @@ impl Sandboxes<()> for ApiImpl {
         query: &models::SandboxesMetricsGetQueryParams,
     ) -> Result<SandboxesMetricsGetResponse, ()> {
         use SandboxesMetricsGetResponse::*;
-        let mut ids = match parse_metrics_ids(&query.sandbox_ids) {
+        let ids = match parse_metrics_ids(&query.sandbox_ids) {
             Ok(ids) => ids,
             Err(message) => {
                 return Ok(Status400_BadRequest(
@@ -1715,25 +1715,14 @@ impl Sandboxes<()> for ApiImpl {
                 ));
             }
         };
-        // Report only the caller's own sandboxes among the requested IDs.
-        let mut owned = Vec::with_capacity(ids.len());
-        for id in ids.drain(..) {
-            match self.orchestrator.get_sandbox(&id).await {
-                Ok(Some(metadata))
-                    if metadata.team_id == claims.team.id && !metadata.template_builder =>
-                {
-                    owned.push(id);
-                }
-                Ok(_) => {}
-                Err(error) => {
-                    return Ok(Status500_ServerError(
-                        ApiError::from(error).into_server_error_model(),
-                    ));
-                }
-            }
-        }
-        let ids = owned;
-        match self.orchestrator.latest_sandbox_metrics(&ids).await {
+        // Check ownership and running state in the same metadata read.
+        match self
+            .orchestrator
+            .latest_sandbox_metrics_matching(&ids, |m| {
+                m.team_id == claims.team.id && !m.template_builder
+            })
+            .await
+        {
             Ok(samples) => Ok(
                 Status200_SuccessfullyReturnedAllRunningSandboxesWithMetrics(
                     models::SandboxesWithMetrics {
@@ -2488,10 +2477,16 @@ impl Sandboxes<()> for ApiImpl {
             );
         };
 
-        match self.orchestrator.get_sandbox(&sandbox_id).await {
-            Ok(Some(metadata)) => Ok(
+        let params = self
+            .orchestrator
+            .get_sandbox_with(&sandbox_id, |m| {
+                params_map_to_model(m.custom_extension_params.as_ref())
+            })
+            .await;
+        match params {
+            Ok(Some(params)) => Ok(
                 SandboxesSandboxIdCustomExtensionParamsGetResponse::Status200_TheCurrentCustomExtensionParams(
-                    params_map_to_model(metadata.custom_extension_params.as_ref()),
+                    params,
                 ),
             ),
             Ok(None) => Ok(

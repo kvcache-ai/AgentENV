@@ -191,15 +191,15 @@ pub(in crate::api) async fn authorize_control_plane(
     }
 
     if let Some(id) = sandbox_id {
-        let metadata = api
-            .orchestrator()
-            .get_sandbox(&id)
-            .await
-            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
         // Another team's sandbox is indistinguishable from a missing one,
         // so sandbox IDs cannot be enumerated across teams.
         let team = claims.team.id;
-        if metadata.is_some_and(|found| found.template_builder || found.team_id != team) {
+        let hidden = api
+            .orchestrator()
+            .get_sandbox_with(&id, |m| m.template_builder || m.team_id != team)
+            .await
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        if hidden == Some(true) {
             return Err(StatusCode::NOT_FOUND);
         }
     }
@@ -216,16 +216,23 @@ pub(in crate::api) async fn authorize_sandbox(
         sandbox_id,
         target_port,
     } = destination;
-    let metadata = api
+    let (envd, secure, allow_public_traffic) = api
         .orchestrator()
-        .get_sandbox(&sandbox_id)
+        .get_sandbox_with(&sandbox_id, |m| {
+            (!m.template_builder).then(|| {
+                (
+                    target_port == effective_envd_port(m),
+                    m.secure,
+                    m.network_policy.allow_public_traffic,
+                )
+            })
+        })
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
-        .filter(|metadata| !metadata.template_builder)
+        .flatten()
         .ok_or(StatusCode::NOT_FOUND)?;
 
-    let envd = target_port == effective_envd_port(&metadata);
-    if envd && metadata.secure {
+    if envd && secure {
         let token = single_header(headers, ENVD_ACCESS_TOKEN_HEADER)
             .and_then(|value| value.to_str().ok())
             .ok_or(StatusCode::UNAUTHORIZED)?;
@@ -237,7 +244,7 @@ pub(in crate::api) async fn authorize_sandbox(
         }
     } else {
         if !envd
-            && !metadata.network_policy.allow_public_traffic
+            && !allow_public_traffic
             && !api.has_valid_traffic_access_token(headers, sandbox_id)
         {
             return Err(StatusCode::UNAUTHORIZED);
