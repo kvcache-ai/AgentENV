@@ -106,13 +106,14 @@ expect_failure() {
   local reason
   case "$kind" in
     failed|tmpfiles-exec-fail) reason="systemd-tmpfiles-setup.service failed during boot" ;;
-    mount-failed|mount-chain|mount-binds|mount-requisite|mount-indirect|mount-late|custom-target)
-      reason="tmp.mount dependency tmp-test-delay.service failed" ;;
+    mount-failed|mount-chain|mount-binds|mount-indirect|mount-late|custom-target)
+      reason="tmp.mount dependency tmp-test-delay.service failed (ActiveState=failed)" ;;
+    mount-requisite) reason="tmp.mount dependency tmp-test-delay.service failed (unmet Requisite)" ;;
     mount-queued) reason="tmp.mount failed to become active" ;;
     mount-device) reason="tmp.mount dependency dev-tmpmissing.device failed (inactive device)" ;;
     mount-masked) reason="tmp.mount dependency tmp-test-delay.service failed (LoadState=masked)" ;;
     mount-missing) reason="tmp.mount dependency tmp-test-delay.service failed (LoadState=not-found)" ;;
-    tmpfiles-dependency) reason="systemd-tmpfiles-setup.service dependency tmp-test-delay.service failed" ;;
+    tmpfiles-dependency) reason="systemd-tmpfiles-setup.service dependency tmp-test-delay.service failed (ActiveState=failed)" ;;
     tmpfiles-queued) reason="systemd-tmpfiles-setup.service failed to become active" ;;
     bad-mount) reason="tmp.mount failed to load" ;;
     stalled) reason="timed out waiting for guest /tmp setup (configured timeout: 60s, readiness elapsed: " ;;
@@ -166,14 +167,14 @@ if (( $# == 0 )); then
     mount-binds mount-masked mount-missing mount-requisite mount-device mount-disabled \
     mount-indirect mount-late custom-target mount-queued mount-skipped tmpfiles-dependency tmpfiles-queued \
     mount-conflict-ancestor mount-conflict-dependency mount-cycle-ancestor \
-    mount-requisite-only mount-conflict mount-conflict-indirect mount-conflict-optional tmpfiles-exec-skip tmpfiles-exec-fail \
+    mount-requisite-only mount-requisite-pending mount-conflict mount-conflict-indirect mount-conflict-optional tmpfiles-exec-skip tmpfiles-exec-fail \
     bad-mount bad-disabled tmpfiles-skipped tmpfiles-oneshot tmpfiles-released tmpfiles-stopping \
     tmpfiles-cycle tmpfiles-cycle-child tmpfiles-cycle-long tmpfiles-cycle-device tmpfiles-cycle-optional query-error stalled
 fi
 for kind in "$@"; do
   delay=12
   case "$kind" in
-    gated|immediate|tmpfiles-exec-skip|tmpfiles-exec-fail|tmpfiles-skipped|tmpfiles-oneshot|tmpfiles-released|\
+    gated|immediate|mount-requisite-pending|tmpfiles-exec-skip|tmpfiles-exec-fail|tmpfiles-skipped|tmpfiles-oneshot|tmpfiles-released|\
     tmpfiles-stopping|tmpfiles-cycle|tmpfiles-cycle-child|tmpfiles-cycle-long|tmpfiles-cycle-device|tmpfiles-cycle-optional|mount-cycle-ancestor) delay=0 ;;
     mount-failed|mount-chain|mount-binds|mount-masked|mount-missing|\
     mount-requisite|mount-requisite-only|mount-device|mount-disabled|mount-indirect|mount-late|mount-queued|mount-skipped|\

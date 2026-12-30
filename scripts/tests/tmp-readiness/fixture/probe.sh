@@ -21,7 +21,7 @@ check_discarded() {
 setup_done() {
     if test "$kind" = mount-only; then
         tmp_mounted
-    elif test "$kind" = mount-cycle-ancestor; then
+    elif test "$kind" = mount-cycle-ancestor || test "$kind" = mount-requisite-pending; then
         awk '$5=="/tmp" {exit 1}' /proc/self/mountinfo
     elif test "${discarded-}" = systemd-tmpfiles-setup.service; then
         test ! -e /run/tmp-test-done
@@ -74,6 +74,12 @@ if test "$kind" = immediate && test "$2" = cold; then
 fi
 test "$(cat "$marker")" = "$1"
 case "$kind" in
+mount-requisite-pending)
+    job=$(systemctl show -p Job --value tmp.mount)
+    test "$job" -gt 0
+    test "$(systemctl show --value -p JobType -- "$job")" = verify-active
+    test "$(systemctl show --value -p ActiveState tmp-test-delay.service)" = activating
+    touch /run/tmp-test-release ;;
 tmpfiles-cycle*|mount-cycle-ancestor)
     # Check the complete ordering cycle and which job was actually dropped.
     setup=systemd-tmpfiles-setup.service

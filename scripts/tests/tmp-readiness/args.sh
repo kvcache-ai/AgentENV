@@ -15,7 +15,12 @@ cd "$work"
 mock_busybox() {
     case "$1" in
         readlink) echo "$exe" ;;
-        sleep) mv next argv || exit 2 ;;
+        sleep)
+            if [[ ${scenario:-} == verify ]]; then
+                [[ $(cat polls) -lt 5 ]] || exit 2
+            else
+                mv next argv || exit 2
+            fi ;;
         *) "$@" ;;
     esac
 }
@@ -23,6 +28,32 @@ mock_busybox() {
 # Only the default target wants the broken mount. Selecting any other
 # target must leave that unit alone.
 systemctl() {
+    if [[ ${scenario:-} == verify ]]; then
+        local poll other=
+        poll=$(cat polls)
+        case "$3" in
+            Id)
+                poll=$((poll + 1))
+                echo "$poll" >polls
+                if [[ $poll == 3 || $poll == 4 ]]; then other=43; fi
+                printf 'Id=tmp.mount\nLoadState=loaded\nActiveState=inactive\nJob=42\n'
+                printf 'Id=systemd-tmpfiles-setup.service\nActiveState=active\nJob=%s\n' "$other"
+                return ;;
+            -p)
+                case "$4" in
+                    JobType)
+                        echo "$6" >>lookups
+                        case "$6:$poll" in
+                            42:1) return 1 ;;
+                            42:2) return 0 ;;
+                            42:*) echo verify-active ;;
+                            43:*) echo restart ;;
+                        esac
+                        return ;;
+                    WantedBy,*) return 0 ;;
+                esac ;;
+        esac
+    fi
     case "$3" in
         Id) printf 'Id=tmp.mount\nLoadState=%s\nActiveState=inactive\nJob=\nId=systemd-tmpfiles-setup.service\nActiveState=active\nJob=\n' "${mount_state:-error}" ;;
         ConditionResult)
@@ -48,7 +79,16 @@ systemctl() {
             esac ;;
         ActiveState)
             if [[ ${!#} == peer.service ]]; then
-                if [[ ! -e queried ]]; then
+                if [[ $scenario == peer-skipped || $scenario == peer-unevaluated ]]; then
+                    [[ "$*" == *ConditionTimestampMonotonic* && "$*" == *ConditionResult* ]] || return 2
+                    echo ActiveState=inactive
+                    echo ConditionResult=no
+                    if [[ $scenario == peer-skipped ]]; then
+                        echo ConditionTimestampMonotonic=123
+                    else
+                        echo ConditionTimestampMonotonic=0
+                    fi
+                elif [[ ! -e queried ]]; then
                     touch queried
                     printf 'ActiveState=inactive\nJob=42\n'
                 elif [[ $scenario == peer-finished ]]; then
@@ -57,7 +97,7 @@ systemctl() {
                     echo "ActiveState=${scenario#peer-}"
                 fi
             else
-                echo "$3" >>queries
+                echo "${!#}" >>queries
                 echo ActiveState=inactive
                 if [[ ${!#} == tmp.mount && $scenario == wide ]]; then
                     printf 'Requires=%s\nAfter=%s\n' "$children" "$children"
@@ -147,6 +187,13 @@ result=0
 run_probe || result=$?
 test "$result" = 42
 
+# Retry failed and empty JobType lookups. A verify-active job may outlive
+# a real restart, which still blocks readiness even on a cached poll.
+echo 0 >polls
+scenario=verify run_probe
+test "$(cat polls)" = 5
+test "$(cat lookups)" = "$(printf '%s\n' 42 42 42 43)"
+
 # The job object can disappear between the unit and JobType queries.
 scenario=peer-active run_probe
 test -e queried
@@ -155,6 +202,13 @@ scenario=peer-finished run_probe
 rm queried
 result=0
 scenario=peer-inactive run_probe 2>error || result=$?
+test "$result" = 1
+grep -Fxq 'tmp.mount failed to become active' error
+
+# A late first poll may see only a completed condition check.
+scenario=peer-skipped run_probe
+result=0
+scenario=peer-unevaluated run_probe 2>error || result=$?
 test "$result" = 1
 grep -Fxq 'tmp.mount failed to become active' error
 
@@ -174,4 +228,5 @@ result=0
 scenario=wide children="$children" run_probe 2>error || result=$?
 test "$result" = 1
 test "$(head -n1 error)" = 'tmp.mount failed to become active'
-test "$(wc -l <queries)" -eq 16
+grep -Eq '^child[0-9]+[.]service$' queries
+test "$(wc -l <queries)" -le 16

@@ -215,17 +215,23 @@ has_start_evidence() {
     # treating an inactive peer as discarded, even if the job query failed.
     for attempt in first retry; do
         details=$(systemctl show -p ActiveState -p Job -p InactiveExitTimestampMonotonic \
-            -- "$1") || exit 1
+            -p ConditionTimestampMonotonic -p ConditionResult -- "$1") || exit 1
+        peer_evaluated=false
+        peer_skipped=false
         peer_job=
         while IFS= read -r field; do
             case "$field" in
                 ActiveState=active|ActiveState=activating|ActiveState=reloading) return 0 ;;
                 InactiveExitTimestampMonotonic=[1-9]*) return 0 ;;
+                ConditionTimestampMonotonic=[1-9]*) peer_evaluated=true ;;
+                ConditionResult=no) peer_skipped=true ;;
                 Job=[1-9]*) peer_job=${field#Job=} ;;
             esac
         done <<EOF_EVIDENCE
 $details
 EOF_EVIDENCE
+        # A skipped start can finish without ever leaving inactive.
+        if "$peer_evaluated" && "$peer_skipped"; then return 0; fi
         [ -n "$peer_job" ] || return 1
         kind=$(systemctl show --value -p JobType -- "$peer_job" 2>/dev/null) || kind=
         case "$kind" in
@@ -372,15 +378,20 @@ while :; do
                     broken="$broken $unit:${line#LoadState=}" ;;
                 Job=*) jobs=$((jobs + 1))
                     if [ "$line" != Job= ]; then
-                        pending=true
-                        # Requisite= queues verify-active, not a start.
-                        # If the job vanishes, fall back to the boot graph.
+                        # Requisite= only verifies state. Retry missing job
+                        # objects on the next poll without caching a guess.
                         job=${line#Job=}
-                        case " $checked_jobs " in *" $job "*) continue ;; esac
-                        checked_jobs="$checked_jobs $job"
-                        if kind=$(systemctl show --value -p JobType -- "$job" 2>/dev/null); then
-                            case "$kind" in start|restart) boot_jobs="$boot_jobs $unit" ;; esac
-                        fi
+                        case " $checked_jobs " in
+                            *" $job:verify-active "*) continue ;;
+                            *" $job:"*) pending=true; continue ;;
+                        esac
+                        kind=$(systemctl show --value -p JobType -- "$job" 2>/dev/null) || kind=
+                        case "$kind" in
+                            '') pending=true; continue ;;
+                            start|restart) boot_jobs="$boot_jobs $unit" ;;
+                        esac
+                        checked_jobs="$checked_jobs $job:$kind"
+                        if [ "$kind" != verify-active ]; then pending=true; fi
                     fi ;;
                 ActiveState=failed)
                     echo "$unit failed during boot" >&2

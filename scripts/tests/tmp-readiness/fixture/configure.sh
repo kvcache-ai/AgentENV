@@ -269,7 +269,7 @@ SCRIPT
     echo "ExecStartPre=/usr/bin/sleep $2" >>"$drop"
     ;;
 mount|mount-only|mount-failed|mount-chain|mount-binds|mount-masked|mount-missing|\
-mount-requisite|mount-requisite-only|mount-device|mount-disabled|mount-indirect|mount-late|mount-queued|mount-skipped|\
+mount-requisite|mount-requisite-only|mount-requisite-pending|mount-device|mount-disabled|mount-indirect|mount-late|mount-queued|mount-skipped|\
 bad-mount|bad-disabled|tmpfiles-dependency|tmpfiles-queued|custom-target|\
 mount-conflict|mount-conflict-indirect|mount-conflict-optional|mount-conflict-ancestor|mount-conflict-dependency)
     echo 'd /tmp 1777 root root -' >/etc/tmpfiles.d/tmp.conf
@@ -293,6 +293,21 @@ UNIT
         mount-masked|mount-disabled) ln -sfn /dev/null "$dependency" ;;
         mount-missing) rm "$dependency" ;;
         mount-requisite) relation=Requisite ;;
+        mount-requisite-pending)
+            # Queue only a verification behind an unrelated start. The guest
+            # probe releases the blocker after its first successful write.
+            cat >tmp-test-boot.target <<'UNIT'
+[Unit]
+DefaultDependencies=no
+Wants=tmp-test-delay.service
+Requisite=tmp.mount
+After=tmp.mount
+UNIT
+            ln -sfn tmp-test-boot.target default.target
+            cat >>tmp-test-delay.service <<'UNIT'
+ExecStart=/bin/sh -ec 'until test -e /run/tmp-test-release; do sleep 0.1; done'
+UNIT
+            ;;
         mount-skipped)
             condition=ConditionPathExists=/run/nonexistent-tmp-test
             # Record the actual boot-time condition evaluation in the snapshot.
@@ -493,7 +508,7 @@ Type=tmpfs
 Options=mode=1777,nosuid,nodev
 UNIT
     mv -fT tmp-test-mount.unit tmp.mount
-    if test "$1" = mount-indirect || test "$1" = mount-late || test "$1" = custom-target; then
+    if test "$1" = mount-indirect || test "$1" = mount-late || test "$1" = custom-target || test "$1" = mount-requisite-pending; then
         ln -sfn /dev/null systemd-tmpfiles-setup.service
         exit 0
     fi
