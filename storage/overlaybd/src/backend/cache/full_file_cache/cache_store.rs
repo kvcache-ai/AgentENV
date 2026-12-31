@@ -1102,6 +1102,9 @@ impl FileCacheBackend {
         }
 
         entry.record_refill();
+        // Release the entry barrier before waiting on eviction_lock so Tier-2
+        // open-entry eviction cannot deadlock waiting for this read guard.
+        drop(_barrier);
 
         // Trigger eviction check asynchronously.
         self.eviction_inner().await;

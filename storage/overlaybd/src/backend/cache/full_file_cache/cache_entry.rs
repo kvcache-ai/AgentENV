@@ -639,16 +639,10 @@ impl CacheEntry {
         self.evict_all_blocks_with(|_| {}).await
     }
 
-    /// Acquire the refill/eviction write barrier, clear the in-memory bitmap,
-    /// and return `(barrier, bytes_cleared, source_size)` for blocking disk
-    /// reclamation.
-    pub(crate) async fn begin_evict_all_blocks(
-        self: &Arc<Self>,
+    fn clear_blocks_with_barrier(
+        &self,
+        barrier: tokio::sync::OwnedRwLockWriteGuard<()>,
     ) -> (tokio::sync::OwnedRwLockWriteGuard<()>, u64, u64) {
-        // Hold the write side across bitmap clearing, metadata removal, and
-        // hole punching so no refill can publish into the entry afterward.
-        let barrier = self.refill_eviction_barrier.clone().write_owned().await;
-
         // Clear the in-memory bitmap before any destructive filesystem
         // operation: from here on every read misses and falls back to the
         // source, so a failure partway can never leave a bitmap that claims
@@ -662,6 +656,33 @@ impl CacheEntry {
         };
         self.dirty.store(true, Ordering::Relaxed);
         (barrier, bytes_before, source_size)
+    }
+
+    /// Acquire the refill/eviction write barrier, clear the in-memory bitmap,
+    /// and return `(barrier, bytes_cleared, source_size)` for blocking disk
+    /// reclamation.
+    pub(crate) async fn begin_evict_all_blocks(
+        self: &Arc<Self>,
+    ) -> (tokio::sync::OwnedRwLockWriteGuard<()>, u64, u64) {
+        // Hold the write side across bitmap clearing, metadata removal, and
+        // hole punching so no refill can publish into the entry afterward.
+        let barrier = self.refill_eviction_barrier.clone().write_owned().await;
+        self.clear_blocks_with_barrier(barrier)
+    }
+
+    /// Non-blocking variant of [`begin_evict_all_blocks`](Self::begin_evict_all_blocks)
+    /// for automatic eviction: returns `None` immediately when a reader (such as
+    /// a caller holding zero-copy `Bytes`) or refill holds the barrier, avoiding
+    /// deadlock while `eviction_lock` is held.
+    pub(crate) fn try_begin_evict_all_blocks(
+        self: &Arc<Self>,
+    ) -> Option<(tokio::sync::OwnedRwLockWriteGuard<()>, u64, u64)> {
+        let barrier = self
+            .refill_eviction_barrier
+            .clone()
+            .try_write_owned()
+            .ok()?;
+        Some(self.clear_blocks_with_barrier(barrier))
     }
 
     /// Synchronous disk reclamation phase paired with `begin_evict_all_blocks`.
@@ -711,11 +732,15 @@ impl CacheEntry {
     /// cancellation during disk reclamation cannot permanently leak bytes that
     /// are already cleared from the bitmap, and refresh disk pressure after
     /// reclamation completes.
-    pub(crate) async fn evict_all_blocks_with<F>(self: &Arc<Self>, on_cleared: F) -> Result<u64>
+    async fn evict_all_blocks_with_prepared<F>(
+        self: &Arc<Self>,
+        prepared: (tokio::sync::OwnedRwLockWriteGuard<()>, u64, u64),
+        on_cleared: F,
+    ) -> Result<u64>
     where
         F: FnOnce(u64),
     {
-        let (barrier, bytes_before, source_size) = self.begin_evict_all_blocks().await;
+        let (barrier, bytes_before, source_size) = prepared;
         if bytes_before > 0 {
             on_cleared(bytes_before);
         }
@@ -729,6 +754,33 @@ impl CacheEntry {
         .await??;
 
         Ok(bytes_before)
+    }
+
+    pub(crate) async fn evict_all_blocks_with<F>(self: &Arc<Self>, on_cleared: F) -> Result<u64>
+    where
+        F: FnOnce(u64),
+    {
+        let prepared = self.begin_evict_all_blocks().await;
+        self.evict_all_blocks_with_prepared(prepared, on_cleared)
+            .await
+    }
+
+    /// Non-blocking variant of [`evict_all_blocks_with`](Self::evict_all_blocks_with)
+    /// for automatic eviction. Returns `Ok(None)` if the refill/eviction barrier
+    /// is currently held.
+    pub(crate) async fn try_evict_all_blocks_with<F>(
+        self: &Arc<Self>,
+        on_cleared: F,
+    ) -> Result<Option<u64>>
+    where
+        F: FnOnce(u64),
+    {
+        let Some(prepared) = self.try_begin_evict_all_blocks() else {
+            return Ok(None);
+        };
+        self.evict_all_blocks_with_prepared(prepared, on_cleared)
+            .await
+            .map(Some)
     }
 
     // -----------------------------------------------------------------------

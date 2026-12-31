@@ -2866,9 +2866,22 @@ async fn test_runtime_capacity_shrink_background_gc_preserves_open_entries() {
     backend.set_capacity_bytes(0);
     backend.eviction_inner().await;
     assert_eq!(backend.stats().bytes_used, 4096);
+    let open_entry = backend
+        .get_cache_entry(&super::cache_key_digest("keep-open"))
+        .expect("open entry");
     drop(open);
-    backend.eviction_inner().await;
-    assert_eq!(backend.stats().bytes_used, 0);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            drop(open_entry.refill_eviction_barrier.write().await);
+            backend.eviction_inner().await;
+            if backend.stats().bytes_used == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("keep-open should be reclaimed once its read permits are released");
 }
 
 #[tokio::test]
@@ -4644,4 +4657,306 @@ async fn test_failed_file_evict_all_releases_current_bytes() {
     assert!(file.evict_all().await.is_err());
     assert_eq!(entry.total_cached_bytes(), 0);
     assert_eq!(backend.stats().bytes_used, 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_concurrent_eviction_passes_reclaim_only_excess() {
+    const PAGE: u64 = 4096;
+    let tmp = tempdir().expect("create tempdir");
+    let mut opt = test_options(tmp.path());
+    opt.block_size = PAGE;
+    opt.capacity_bytes = 150 * PAGE;
+    let backend = FileCacheBackend::with_options(opt.clone())
+        .await
+        .expect("backend");
+    for i in 0..120 {
+        let key = format!("warm-{i}");
+        let file = backend
+            .open_cache_only(&key, PAGE)
+            .await
+            .expect("open warm entry");
+        file.refill_from_slice(0, &[1; PAGE as usize])
+            .await
+            .expect("fill warm entry");
+        backend
+            .get_cache_entry(&super::cache_key_digest(&key))
+            .expect("warm cache entry")
+            .checkpoint()
+            .await
+            .expect("checkpoint warm entry");
+    }
+    assert_eq!(backend.stats().bytes_used, 120 * PAGE);
+    drop(backend);
+
+    // Reopen at 100 blocks (90-block watermark), leaving 30 blocks over target.
+    opt.capacity_bytes = 100 * PAGE;
+    let backend = FileCacheBackend::with_options(opt)
+        .await
+        .expect("reopen backend");
+    let start = Arc::new(tokio::sync::Barrier::new(8));
+    let mut tasks = Vec::new();
+    for _ in 0..8 {
+        let b = backend.clone();
+        let barrier = start.clone();
+        tasks.push(tokio::spawn(async move {
+            barrier.wait().await;
+            b.eviction_inner().await;
+        }));
+    }
+    for task in tasks {
+        task.await.expect("eviction task");
+    }
+
+    let stat = backend.stat_path(None).expect("stat_path");
+    assert_eq!(stat.evict_global, 30 * PAGE);
+    assert_eq!(backend.stats().bytes_used, 90 * PAGE);
+    assert!(!backend.state.is_full.load(Ordering::Relaxed));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_foreground_enospc_retry_waits_for_active_eviction_and_caches() {
+    const PAGE: u64 = 4096;
+    let tmp = tempdir().expect("create tempdir");
+    let mut opt = test_options(tmp.path());
+    opt.block_size = PAGE;
+    opt.capacity_bytes = 20 * PAGE;
+    let backend = FileCacheBackend::with_options(opt.clone())
+        .await
+        .expect("backend");
+    for i in 0..15 {
+        let key = format!("old-{i}");
+        let file = backend
+            .open_cache_only(&key, PAGE)
+            .await
+            .expect("open old entry");
+        file.refill_from_slice(0, &[1; PAGE as usize])
+            .await
+            .expect("fill old entry");
+        backend
+            .get_cache_entry(&super::cache_key_digest(&key))
+            .expect("old cache entry")
+            .checkpoint()
+            .await
+            .expect("checkpoint old entry");
+    }
+    drop(backend);
+
+    // Reopen at 10 blocks (9-block watermark, 6-block excess, is_full=true).
+    opt.capacity_bytes = 10 * PAGE;
+    let backend = FileCacheBackend::with_options(opt)
+        .await
+        .expect("reopen backend");
+    assert!(backend.state.is_full.load(Ordering::Relaxed));
+
+    let guard = backend.state.eviction_lock.lock().await;
+    let b = backend.clone();
+    let mut reader = tokio::spawn(async move {
+        let source = Arc::new(MockSource::new(vec![0x55; PAGE as usize], Duration::ZERO));
+        let file = b
+            .open_file("incoming", source)
+            .await
+            .expect("open incoming");
+        let data = file.read_at(0, PAGE as usize).await.expect("read incoming");
+        assert_eq!(data[0], 0x55);
+        // Keep the open handle alive until post-read assertions check the entry.
+        file
+    });
+
+    // While another eviction pass holds eviction_lock, the ENOSPC retry must
+    // wait instead of returning early while the cache is still full.
+    assert!(tokio::time::timeout(Duration::from_millis(50), &mut reader)
+        .await
+        .is_err());
+
+    drop(guard);
+    let file = reader.await.expect("reader task");
+    let incoming = backend
+        .get_cache_entry(&super::cache_key_digest("incoming"))
+        .expect("incoming entry cached");
+    assert_eq!(incoming.total_cached_bytes(), PAGE);
+    let stat = backend.stat_path(None).expect("stat_path");
+    assert_eq!(stat.evict_global, 7 * PAGE);
+    assert_eq!(backend.stats().bytes_used, 9 * PAGE);
+    assert!(!backend.state.is_full.load(Ordering::Relaxed));
+    drop(file);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_refill_from_slice_releases_barrier_before_eviction() {
+    const PAGE: u64 = 4096;
+    let tmp = tempdir().expect("create tempdir");
+    let mut opt = test_options(tmp.path());
+    opt.block_size = PAGE;
+    let backend = FileCacheBackend::with_options(opt).await.expect("backend");
+    let file = backend
+        .open_cache_only("write-key", PAGE)
+        .await
+        .expect("open write-key");
+    let entry = backend
+        .get_cache_entry(&super::cache_key_digest("write-key"))
+        .expect("write-key entry");
+
+    let guard = backend.state.eviction_lock.lock().await;
+    let refill = tokio::spawn(async move {
+        let written = file
+            .refill_from_slice(0, &[0x33; PAGE as usize])
+            .await
+            .expect("refill_from_slice");
+        assert_eq!(written, PAGE as usize);
+    });
+
+    for _ in 0..200 {
+        if entry.total_cached_bytes() == PAGE {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(entry.total_cached_bytes(), PAGE);
+
+    // Must acquire the write barrier while eviction_lock is still held.
+    let write_barrier = tokio::time::timeout(
+        Duration::from_secs(2),
+        entry.refill_eviction_barrier.write(),
+    )
+    .await
+    .expect("refill_from_slice held barrier while awaiting eviction_lock");
+    drop(write_barrier);
+    drop(guard);
+    refill.await.expect("refill task");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_auto_eviction_skips_open_entry_holding_bytes_without_deadlock() {
+    const PAGE: u64 = 4096;
+    let tmp = tempdir().expect("create tempdir");
+    let mut opt = test_options(tmp.path());
+    opt.block_size = PAGE;
+    opt.capacity_bytes = PAGE;
+    opt.open_evict_idle = Duration::from_secs(60);
+
+    let backend = FileCacheBackend::with_options(opt).await.expect("backend");
+    let source_a = Arc::new(MockSource::new(vec![0x11; PAGE as usize], Duration::ZERO));
+    let file_a = backend
+        .open_file("file-a", source_a)
+        .await
+        .expect("open file-a");
+    file_a
+        .refill_from_slice(0, &[0x11; PAGE as usize])
+        .await
+        .expect("fill file-a");
+    let entry_a = backend
+        .get_cache_entry(&super::cache_key_digest("file-a"))
+        .expect("entry-a");
+    let bytes_a = file_a.read_at(0, PAGE as usize).await.expect("read file-a");
+    assert_eq!(bytes_a[0], 0x11);
+    assert!(
+        entry_a.refill_eviction_barrier.try_write().is_err(),
+        "expected held Bytes from file-a to retain the read permit"
+    );
+    // Age open entry A past open_evict_idle so Tier-2 eviction targets it.
+    entry_a.last_access_nanos.store(1, Ordering::Relaxed);
+
+    // Reading file B triggers eviction_inner() while bytes_a holds A's read permit.
+    let source_b = Arc::new(MockSource::new(vec![0x22; PAGE as usize], Duration::ZERO));
+    let file_b = backend
+        .open_file("file-b", source_b)
+        .await
+        .expect("open file-b");
+    let bytes_b = tokio::time::timeout(Duration::from_secs(2), file_b.read_at(0, PAGE as usize))
+        .await
+        .expect("auto eviction deadlocked on busy open entry A")
+        .expect("read file-b");
+    assert_eq!(bytes_b[0], 0x22);
+    assert_eq!(entry_a.total_cached_bytes(), PAGE);
+    assert_eq!(bytes_a[0], 0x11);
+
+    // Once bytes_a is dropped (and any in-flight checkpoint worker releases its
+    // read permit), Tier-2 eviction reclaims A normally.
+    drop(bytes_a);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            drop(entry_a.refill_eviction_barrier.write().await);
+            backend.eviction_inner().await;
+            if entry_a.total_cached_bytes() == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("open entry-a should be reclaimed once its read permits are released");
+    drop(file_b);
+    drop(file_a);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_auto_eviction_skips_closed_entry_holding_bytes_without_deadlock() {
+    const PAGE: u64 = 4096;
+    let tmp = tempdir().expect("create tempdir");
+    let mut opt = test_options(tmp.path());
+    opt.block_size = PAGE;
+    opt.capacity_bytes = PAGE;
+    opt.open_evict_idle = Duration::ZERO;
+
+    let backend = FileCacheBackend::with_options(opt).await.expect("backend");
+    let source_a = Arc::new(MockSource::new(vec![0x33; PAGE as usize], Duration::ZERO));
+    let file_a = backend
+        .open_file("closed-a", source_a)
+        .await
+        .expect("open closed-a");
+    file_a
+        .refill_from_slice(0, &[0x33; PAGE as usize])
+        .await
+        .expect("fill closed-a");
+    let entry_a = backend
+        .get_cache_entry(&super::cache_key_digest("closed-a"))
+        .expect("entry-a");
+    let bytes_a = file_a
+        .read_at(0, PAGE as usize)
+        .await
+        .expect("read closed-a");
+    assert_eq!(bytes_a[0], 0x33);
+    assert!(
+        entry_a.refill_eviction_barrier.try_write().is_err(),
+        "expected held Bytes from closed-a to retain the read permit"
+    );
+    // Close file A while still holding its zero-copy Bytes so Tier-1 targets it.
+    drop(file_a);
+    entry_a.last_access_nanos.store(1, Ordering::Relaxed);
+
+    let source_b = Arc::new(MockSource::new(vec![0x44; PAGE as usize], Duration::ZERO));
+    let file_b = backend
+        .open_file("file-b", source_b)
+        .await
+        .expect("open file-b");
+    let bytes_b = tokio::time::timeout(Duration::from_secs(2), file_b.read_at(0, PAGE as usize))
+        .await
+        .expect("auto eviction deadlocked on busy closed entry A")
+        .expect("read file-b");
+    assert_eq!(bytes_b[0], 0x44);
+    assert!(backend
+        .get_cache_entry(&super::cache_key_digest("closed-a"))
+        .is_some());
+    assert_eq!(entry_a.total_cached_bytes(), PAGE);
+    assert_eq!(bytes_a[0], 0x33);
+
+    // Once bytes_a is dropped (and any in-flight checkpoint worker releases its
+    // read permit), Tier-1 eviction reclaims closed-a normally.
+    drop(bytes_a);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            drop(entry_a.refill_eviction_barrier.write().await);
+            backend.eviction_inner().await;
+            if backend
+                .get_cache_entry(&super::cache_key_digest("closed-a"))
+                .is_none()
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("closed-a should be reclaimed once its read permits are released");
+    drop(file_b);
 }

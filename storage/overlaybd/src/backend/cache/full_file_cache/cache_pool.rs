@@ -202,6 +202,9 @@ pub(crate) struct BackendState {
     mmap_capacity_bytes: AtomicU64,
     pub(crate) is_full: AtomicBool,
     pub(crate) pressure_lock: Mutex<()>,
+    /// Serializes eviction passes so concurrent callers recompute targets from
+    /// post-eviction usage and foreground ENOSPC retries wait for the active pass.
+    pub(crate) eviction_lock: tokio::sync::Mutex<()>,
     pub(crate) evict_global: AtomicU64,
     pub(crate) evict_user: AtomicU64,
 }
@@ -216,6 +219,7 @@ impl BackendState {
             mmap_capacity_bytes: AtomicU64::new(mmap_capacity_bytes),
             is_full: AtomicBool::new(false),
             pressure_lock: Mutex::new(()),
+            eviction_lock: tokio::sync::Mutex::new(()),
             evict_global: AtomicU64::new(0),
             evict_user: AtomicU64::new(0),
         }
@@ -816,13 +820,19 @@ impl FileCacheBackend {
         if entry.open_count.load(Ordering::SeqCst) == 0 || !entry.block_states.lock().is_empty() {
             return 0;
         }
+        // Automatic eviction must not wait for active read permits while
+        // holding eviction_lock (a caller holding Bytes from file A may refill
+        // file B and wait for eviction_lock).
         let res = entry
-            .evict_all_blocks_with(|cleared| Self::subtract_current_bytes_only_for(state, cleared))
+            .try_evict_all_blocks_with(|cleared| {
+                Self::subtract_current_bytes_only_for(state, cleared)
+            })
             .await;
-        Self::refresh_pressure_for(state, options);
         let released = match res {
-            Ok(bytes) => bytes,
+            Ok(Some(bytes)) => bytes,
+            Ok(None) => return 0,
             Err(err) => {
+                Self::refresh_pressure_for(state, options);
                 tracing::error!(
                     cache_id,
                     reason = ?counter,
@@ -832,6 +842,7 @@ impl FileCacheBackend {
                 return 0;
             }
         };
+        Self::refresh_pressure_for(state, options);
         if released > 0 {
             match counter {
                 EvictionCounter::Global => {
@@ -850,6 +861,7 @@ impl FileCacheBackend {
         options: &FileCacheBackendOptions,
         cache_id: &str,
         counter: Option<EvictionCounter>,
+        non_blocking: bool,
     ) -> EvictedBytes {
         let (entry, guard) = {
             let mut slot_ref = match state.cache_entries.get_mut(cache_id) {
@@ -871,7 +883,18 @@ impl FileCacheBackend {
             (entry, guard)
         };
 
-        let (barrier, released, source_size) = entry.begin_evict_all_blocks().await;
+        let (barrier, released, source_size) = if non_blocking {
+            // Automatic eviction skips entries whose barrier is held (e.g. a
+            // closed entry with retained zero-copy Bytes) so eviction_lock
+            // cannot deadlock against another file's refill. Dropping `guard`
+            // restores `CacheSlot::Active`.
+            match entry.try_begin_evict_all_blocks() {
+                Some(prepared) => prepared,
+                None => return EvictedBytes::default(),
+            }
+        } else {
+            entry.begin_evict_all_blocks().await
+        };
         if released > 0 {
             Self::subtract_current_bytes_only_for(state, released);
         }
@@ -961,6 +984,10 @@ impl FileCacheBackend {
     }
 
     async fn eviction_inner_for(state: &Arc<BackendState>, options: &FileCacheBackendOptions) {
+        // Hold across pressure capture, both eviction tiers, and final pressure
+        // publication so overlapping callers never evict against the same stale
+        // target, and foreground ENOSPC retries wait until space is freed.
+        let _eviction_guard = state.eviction_lock.lock().await;
         let disk = Self::capture_disk_pressure(options);
         let (disk_target, mmap_target, current_bytes, mmap_bytes) = {
             let _pressure_guard = state.pressure_lock.lock();
@@ -989,9 +1016,14 @@ impl FileCacheBackend {
                 if disk_remaining == 0 && mmap_remaining == 0 {
                     break;
                 }
-                let evicted =
-                    Self::evict_entry(state, options, &cache_id, Some(EvictionCounter::Global))
-                        .await;
+                let evicted = Self::evict_entry(
+                    state,
+                    options,
+                    &cache_id,
+                    Some(EvictionCounter::Global),
+                    true,
+                )
+                .await;
                 // Every removed entry has a non-empty mapping.
                 if evicted.mmap > 0 {
                     evicted_entries += 1;
@@ -1269,6 +1301,7 @@ impl FileCacheBackend {
                 &self.options,
                 &cache_id,
                 Some(EvictionCounter::User),
+                false,
             )
             .await;
             evicted = evicted.saturating_add(bytes.disk);
@@ -1284,6 +1317,7 @@ impl FileCacheBackend {
             &self.options,
             &cache_id,
             Some(EvictionCounter::User),
+            false,
         )
         .await;
         Ok(())
@@ -1311,6 +1345,7 @@ impl FileCacheBackend {
                 &self.options,
                 &cache_id,
                 Some(EvictionCounter::Global),
+                false,
             )
             .await;
         }
@@ -1762,7 +1797,7 @@ impl FileCacheBackend {
     }
 
     async fn force_recycle(&self, cache_id: &str) -> u64 {
-        Self::evict_entry(&self.state, &self.options, cache_id, None)
+        Self::evict_entry(&self.state, &self.options, cache_id, None, false)
             .await
             .disk
     }
