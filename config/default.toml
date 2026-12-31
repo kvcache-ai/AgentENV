@@ -482,6 +482,17 @@ clear_dirty_pages = true
 # (0.0, 1.0] overlaps with the previous cleared capture.
 # clear_dirty_pages_max_overlap_ratio = 0.75
 
+[memory_snapshot.shared_idle_device]
+# Keep recently released shared read-only memory ublk devices open between
+# resumes so closing the last block-device handle does not flush its page cache
+# (blkdev_put_whole -> kill_bdev). Normal page-cache reclaim still applies.
+# Kernel memory pressure can still reclaim cached pages at any time.
+enabled = true
+# Maximum idle shared memory devices retained per node (0-1024). 0 disables it.
+capacity = 16
+# Seconds an idle retained device stays cached before release (1-86400).
+ttl_secs = 300
+
 [memory_snapshot.background_download]
 # Download missing blocks from remote memory layers; never start before envd
 # becomes ready.

@@ -2,6 +2,7 @@ use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
+use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Context, Result};
 use dashmap::DashMap;
@@ -72,6 +73,33 @@ fn daemon_spawn_config_from_app_config(config: &crate::cfg::AppConfig) -> Result
     })
 }
 
+/// Idle retention settings for shared read-only memory ublk devices.
+#[derive(Clone, Copy, Debug)]
+struct SharedMemIdleSettings {
+    enabled: bool,
+    capacity: usize,
+    ttl: Duration,
+}
+
+impl SharedMemIdleSettings {
+    fn disabled() -> Self {
+        Self {
+            enabled: false,
+            capacity: 0,
+            ttl: Duration::ZERO,
+        }
+    }
+
+    fn from_app_config(config: &crate::cfg::AppConfig) -> Self {
+        let idle = &config.memory_snapshot.shared_idle_device;
+        Self {
+            enabled: idle.enabled,
+            capacity: idle.capacity,
+            ttl: Duration::from_secs(idle.ttl_secs),
+        }
+    }
+}
+
 /// Global ublk device manager.
 ///
 /// Wraps the daemon client for device lifecycle management. Device IDs are
@@ -95,18 +123,33 @@ pub struct UblkDeviceManager {
     /// has completed so the daemon does not reuse stale opened image state.
     shared_readonly_releases: DashMap<(PathBuf, bool), Arc<Notify>>,
     recent_tools_device: std::sync::Mutex<Option<SharedReadOnlyDevice>>,
+    shared_mem_idle_cfg: SharedMemIdleSettings,
+    shared_mem_idle_sweeper_started: AtomicBool,
+    idle_shared_mem_devices: std::sync::Mutex<IdleLruMap<(PathBuf, bool), SharedReadOnlyDevice>>,
 }
 
 static GLOBAL_MANAGER: OnceCell<UblkDeviceManager> = OnceCell::const_new();
 
 impl UblkDeviceManager {
+    #[cfg(test)]
     fn new(client: Option<Arc<UblkDaemonClient>>, pool_enabled: bool) -> Self {
+        Self::new_with_idle(client, pool_enabled, SharedMemIdleSettings::disabled())
+    }
+
+    fn new_with_idle(
+        client: Option<Arc<UblkDaemonClient>>,
+        pool_enabled: bool,
+        shared_mem_idle_cfg: SharedMemIdleSettings,
+    ) -> Self {
         Self {
             client,
             pool_enabled,
             shared_readonly_devices: DashMap::new(),
             shared_readonly_releases: DashMap::new(),
             recent_tools_device: std::sync::Mutex::new(None),
+            shared_mem_idle_cfg,
+            shared_mem_idle_sweeper_started: AtomicBool::new(false),
+            idle_shared_mem_devices: std::sync::Mutex::new(IdleLruMap::new()),
         }
     }
 
@@ -118,7 +161,14 @@ impl UblkDeviceManager {
     ///
     /// Safe to call multiple times — only the first call takes effect.
     pub async fn init_global(config: Option<UblkDaemonConfig>) -> Result<()> {
-        GLOBAL_MANAGER
+        Self::init_global_with_idle(config, SharedMemIdleSettings::disabled()).await
+    }
+
+    async fn init_global_with_idle(
+        config: Option<UblkDaemonConfig>,
+        shared_mem_idle: SharedMemIdleSettings,
+    ) -> Result<()> {
+        let manager = GLOBAL_MANAGER
             .get_or_try_init(|| async {
                 let (client, pool_enabled) = match config {
                     Some(cfg) => {
@@ -128,9 +178,10 @@ impl UblkDeviceManager {
                     }
                     None => (None, false),
                 };
-                Ok::<_, anyhow::Error>(Self::new(client, pool_enabled))
+                Ok::<_, anyhow::Error>(Self::new_with_idle(client, pool_enabled, shared_mem_idle))
             })
             .await?;
+        manager.start_shared_mem_idle_sweeper();
         Ok(())
     }
 
@@ -138,8 +189,11 @@ impl UblkDeviceManager {
     ///
     /// Returns an error if the daemon binary cannot be found.
     pub async fn init_global_from_config(config: &crate::cfg::AppConfig) -> Result<()> {
-        Self::init_global(Some(daemon_spawn_config_from_app_config(config)?)).await?;
-        Ok(())
+        Self::init_global_with_idle(
+            Some(daemon_spawn_config_from_app_config(config)?),
+            SharedMemIdleSettings::from_app_config(config),
+        )
+        .await
     }
 
     /// Convenience: resolve daemon config and pass a P2P publish endpoint to the daemon.
@@ -149,8 +203,16 @@ impl UblkDeviceManager {
     ) -> Result<()> {
         let mut daemon_config = daemon_spawn_config_from_app_config(config)?;
         daemon_config.p2p_publish_url = p2p_publish_url.map(|s| s.to_string());
-        Self::init_global(Some(daemon_config)).await?;
-        Ok(())
+        Self::init_global_with_idle(
+            Some(daemon_config),
+            SharedMemIdleSettings::from_app_config(config),
+        )
+        .await
+    }
+
+    /// Get the global manager if it has been initialized.
+    pub fn try_global() -> Option<&'static Self> {
+        GLOBAL_MANAGER.get()
     }
 
     /// Get the global manager instance.
@@ -515,8 +577,20 @@ impl UblkDeviceManager {
     pub async fn shutdown_daemon(&self) -> Result<()> {
         let recent = self.recent_tools_device.lock().unwrap().take();
         if let Some(device) = recent {
-            if let Err(error) = device.release().await {
+            if let Err(error) = device.release_now().await {
                 warn!(error = %error, "failed to release cached tools device during shutdown");
+            }
+        }
+        let idle_devices: Vec<SharedReadOnlyDevice> = {
+            let mut cache = self.idle_shared_mem_devices.lock().unwrap();
+            let drained = cache.drain();
+            drop(cache);
+            metrics::gauge!("agentenv_ublk_shared_mem_idle_entries").set(0.0);
+            drained
+        };
+        for device in idle_devices {
+            if let Err(error) = device.release_now().await {
+                warn!(error = %error, "failed to release idle shared memory device during shutdown");
             }
         }
         if let Some(client) = &self.client {
@@ -534,15 +608,16 @@ impl UblkDeviceManager {
     /// boot from the same snapshot template, they share a single ublk
     /// device (and thus the same Linux page cache).
     ///
-    /// The device is deleted automatically when the last [`SharedReadOnlyDevice`]
-    /// handle is dropped.
+    /// Released devices are kept in the bounded idle cache (when enabled) so
+    /// their page cache survives between resumes; otherwise the device is
+    /// deleted when the last [`SharedReadOnlyDevice`] handle is dropped.
     pub(crate) async fn get_or_create_shared_mem(
         &self,
         spec: &UblkCreateSpec,
         virtual_size: u64,
         source_snapshot: Option<Arc<SnapshotHandle>>,
     ) -> Result<SharedReadOnlyDevice> {
-        self.get_or_create_shared_readonly(spec, Some(virtual_size), source_snapshot)
+        self.get_or_create_shared_readonly(spec, Some(virtual_size), source_snapshot, true)
             .await
     }
 
@@ -552,7 +627,9 @@ impl UblkDeviceManager {
     ) -> Result<SharedReadOnlyDevice> {
         // Tools capacity comes from the published block image. The retained
         // device is created once per release and reused across launches.
-        let device = self.get_or_create_shared_readonly(spec, None, None).await?;
+        let device = self
+            .get_or_create_shared_readonly(spec, None, None, false)
+            .await?;
         // Retain one idle tools image; active sandboxes retain any other versions.
         self.recent_tools_device
             .lock()
@@ -561,11 +638,79 @@ impl UblkDeviceManager {
         Ok(device)
     }
 
+    fn start_shared_mem_idle_sweeper(&'static self) {
+        let cfg = self.shared_mem_idle_cfg;
+        if !cfg.enabled || cfg.capacity == 0 {
+            return;
+        }
+        if self
+            .shared_mem_idle_sweeper_started
+            .swap(true, Ordering::AcqRel)
+        {
+            return;
+        }
+        let interval_secs = (cfg.ttl.as_secs() / 2).clamp(10, 60);
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(Duration::from_secs(interval_secs));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                interval.tick().await;
+                self.sweep_idle_shared_mem();
+            }
+        });
+    }
+
+    fn sweep_idle_shared_mem(&self) {
+        let cfg = self.shared_mem_idle_cfg;
+        let (count, len) = {
+            let mut cache = self.idle_shared_mem_devices.lock().unwrap();
+            let evicted = cache.evict_expired(Instant::now(), cfg.ttl);
+            let count = evicted.len();
+            // Drop under the idle lock so release barriers are registered before
+            // concurrent lookups can observe an empty idle cache and Weak map.
+            drop(evicted);
+            (count, cache.len())
+        };
+        metrics::gauge!("agentenv_ublk_shared_mem_idle_entries").set(len as f64);
+        if count > 0 {
+            metrics::counter!("agentenv_ublk_shared_mem_idle_events_total", "event" => "evict_ttl")
+                .increment(count as u64);
+            debug!(count, "released expired idle shared memory ublk devices");
+        }
+    }
+
+    /// Release idle retained shared memory devices belonging to a deleted
+    /// snapshot (matching its snapshot handle ID or artifact path component).
+    pub fn evict_idle_shared_mem_for_snapshot(&self, snapshot_id: &str) {
+        let target = std::ffi::OsStr::new(snapshot_id);
+        let (count, len) = {
+            let mut cache = self.idle_shared_mem_devices.lock().unwrap();
+            let removed = cache.remove_matching(|key, device| {
+                key.0.components().any(|c| c.as_os_str() == target)
+                    || device.inner.source_snapshot_id.lock().unwrap().as_deref()
+                        == Some(snapshot_id)
+            });
+            let count = removed.len();
+            drop(removed);
+            (count, cache.len())
+        };
+        metrics::gauge!("agentenv_ublk_shared_mem_idle_entries").set(len as f64);
+        if count > 0 {
+            metrics::counter!("agentenv_ublk_shared_mem_idle_events_total", "event" => "evict_delete")
+                .increment(count as u64);
+            info!(
+                snapshot_id,
+                count, "evicted idle shared memory ublk devices for deleted snapshot"
+            );
+        }
+    }
+
     async fn get_or_create_shared_readonly(
         &self,
         spec: &UblkCreateSpec,
         virtual_size: Option<u64>,
         source_snapshot: Option<Arc<SnapshotHandle>>,
+        idle_cacheable: bool,
     ) -> Result<SharedReadOnlyDevice> {
         let UblkCreateSpec {
             image_config,
@@ -578,7 +723,6 @@ impl UblkDeviceManager {
             std::fs::canonicalize(image_config).unwrap_or_else(|_| image_config.clone()),
             *read_only_upper,
         );
-
         loop {
             // If the previous last handle is still releasing the daemon-side
             // shared device, wait before acquiring the same key again.
@@ -600,20 +744,89 @@ impl UblkDeviceManager {
                 continue;
             }
 
-            // Fast path: try to upgrade an existing Weak reference.
-            if let Some(weak) = self.shared_readonly_devices.get(&key) {
-                if let Some(strong) = weak
-                    .upgrade()
-                    .filter(|inner| !inner.released.load(Ordering::Acquire))
-                {
-                    debug!(
-                        key = %key.0.display(),
-                        read_only_upper = key.1,
-                        dev_id = strong.device.dev_id,
-                        "reusing shared read-only ublk device"
-                    );
-                    return Ok(SharedReadOnlyDevice { inner: strong });
+            // Hold the idle cache lock across idle checkout and active Weak
+            // lookup so parked devices are never simultaneously upgraded from
+            // the active map. Lock order is always idle cache -> pool DashMap.
+            let current_fp = if idle_cacheable {
+                image_file_fingerprint(&key.0)
+            } else {
+                None
+            };
+            let (acquired, expired_count, mismatch_count, idle_len) = {
+                let mut cache = self.idle_shared_mem_devices.lock().unwrap();
+                let mut expired = Vec::new();
+                let mut fp_mismatch: Option<SharedReadOnlyDevice> = None;
+                let mut acquired: Option<(SharedReadOnlyDevice, bool)> = None;
+                if idle_cacheable {
+                    if let Some(parked) = cache.take(
+                        &key,
+                        Instant::now(),
+                        self.shared_mem_idle_cfg.ttl,
+                        &mut expired,
+                    ) {
+                        if !parked.inner.released.load(Ordering::Acquire)
+                            && current_fp.is_some()
+                            && parked.inner.image_fingerprint == current_fp
+                        {
+                            let snapshot_id = source_snapshot
+                                .as_ref()
+                                .map(|handle| handle.id().to_string());
+                            *parked.inner.source_snapshot.lock().unwrap() = source_snapshot.clone();
+                            *parked.inner.source_snapshot_id.lock().unwrap() = snapshot_id;
+                            self.shared_readonly_devices
+                                .insert(key.clone(), Arc::downgrade(&parked.inner));
+                            acquired = Some((parked, true));
+                        } else {
+                            fp_mismatch = Some(parked);
+                        }
+                    }
                 }
+                if acquired.is_none() && expired.is_empty() && fp_mismatch.is_none() {
+                    if let Some(weak) = self.shared_readonly_devices.get(&key) {
+                        if let Some(strong) = weak
+                            .upgrade()
+                            .filter(|inner| !inner.released.load(Ordering::Acquire))
+                        {
+                            acquired = Some((SharedReadOnlyDevice { inner: strong }, false));
+                        }
+                    }
+                }
+                // Drop rejected handles while still holding the idle lock so each
+                // inner's Drop registers its release barrier before a competing
+                // lookup can observe an empty idle cache and empty Weak map.
+                let expired_count = expired.len();
+                let mismatch_count = usize::from(fp_mismatch.is_some());
+                drop(fp_mismatch);
+                drop(expired);
+                (acquired, expired_count, mismatch_count, cache.len())
+            };
+
+            metrics::gauge!("agentenv_ublk_shared_mem_idle_entries").set(idle_len as f64);
+            if let Some((device, from_idle)) = acquired {
+                if from_idle {
+                    metrics::counter!("agentenv_ublk_shared_mem_idle_events_total", "event" => "reuse")
+                        .increment(1);
+                }
+                debug!(
+                    key = %key.0.display(),
+                    read_only_upper = key.1,
+                    dev_id = device.inner.device.dev_id,
+                    from_idle,
+                    "reusing shared read-only ublk device"
+                );
+                return Ok(device);
+            }
+            if expired_count > 0 || mismatch_count > 0 {
+                metrics::counter!("agentenv_ublk_shared_mem_idle_events_total", "event" => "evict_fingerprint")
+                    .increment(mismatch_count as u64);
+                metrics::counter!("agentenv_ublk_shared_mem_idle_events_total", "event" => "evict_ttl")
+                    .increment(expired_count as u64);
+                info!(
+                    key = %key.0.display(),
+                    expired_count, mismatch_count,
+                    "idle shared memory ublk device expired or image config fingerprint changed, recreating device"
+                );
+                continue;
             }
             if self.shared_readonly_releases.contains_key(&key) {
                 continue;
@@ -673,41 +886,53 @@ impl UblkDeviceManager {
             "created or acquired shared read-only ublk device"
         );
 
+        let source_snapshot_id = source_snapshot
+            .as_ref()
+            .map(|source| source.id().to_string());
         let inner = Arc::new(SharedReadOnlyDeviceInner {
             device,
             image_config_key: key.clone(),
             opened_image_config_path,
             source_snapshot: std::sync::Mutex::new(source_snapshot),
+            source_snapshot_id: std::sync::Mutex::new(source_snapshot_id),
             released: AtomicBool::new(false),
             pending_release_notify: std::sync::Mutex::new(None),
+            idle_cacheable,
+            image_fingerprint: image_file_fingerprint(&key.0),
             cache_fd: std::sync::Mutex::new(Some(cache_fd)),
         });
 
         // Use the entry API to avoid overwriting a live Weak inserted by a
-        // concurrent caller that won the race.
-        let mut entry = self
-            .shared_readonly_devices
-            .entry(key)
-            .or_insert_with(|| Arc::downgrade(&inner));
-        if let Some(winner) = entry
-            .upgrade()
-            .filter(|inner| !inner.released.load(Ordering::Acquire))
+        // concurrent caller that won the race. Take the idle lock so this
+        // Weak upgrade/insert cannot interleave with idle checkout or parking.
         {
-            if !Arc::ptr_eq(&winner, &inner) {
-                // Another caller inserted a live device while we were acquiring
-                // ours. Reuse theirs; `inner` will be dropped, triggering
-                // automatic cleanup of our redundant device.
-                debug!(
-                    dev_id = inner.device.dev_id,
-                    winner_dev_id = winner.device.dev_id,
-                    "concurrent caller won the race, reusing their shared memory device"
-                );
-                return Ok(SharedReadOnlyDevice { inner: winner });
+            let _idle_guard = self.idle_shared_mem_devices.lock().unwrap();
+            let mut entry = self
+                .shared_readonly_devices
+                .entry(key)
+                .or_insert_with(|| Arc::downgrade(&inner));
+            if let Some(winner) = entry
+                .upgrade()
+                .filter(|inner| !inner.released.load(Ordering::Acquire))
+            {
+                if !Arc::ptr_eq(&winner, &inner) {
+                    drop(entry);
+                    // Another caller inserted a live device while we were acquiring
+                    // ours. Reuse theirs; `inner` will be dropped, triggering
+                    // automatic cleanup of our redundant device.
+                    debug!(
+                        dev_id = inner.device.dev_id,
+                        winner_dev_id = winner.device.dev_id,
+                        "concurrent caller won the race, reusing their shared memory device"
+                    );
+                    return Ok(SharedReadOnlyDevice { inner: winner });
+                }
+            } else {
+                // The existing entry was stale (Weak::upgrade failed). Replace it
+                // with our freshly-created device.
+                *entry = Arc::downgrade(&inner);
             }
-        } else {
-            // The existing entry was stale (Weak::upgrade failed). Replace it
-            // with our freshly-created device.
-            *entry = Arc::downgrade(&inner);
+            drop(entry);
         }
 
         Ok(SharedReadOnlyDevice { inner })
@@ -726,8 +951,15 @@ struct SharedReadOnlyDeviceInner {
     image_config_key: (PathBuf, bool),
     opened_image_config_path: PathBuf,
     source_snapshot: std::sync::Mutex<Option<Arc<SnapshotHandle>>>,
+    /// Snapshot ID of the last checkout, for idle eviction without pinning a handle.
+    source_snapshot_id: std::sync::Mutex<Option<String>>,
     released: AtomicBool,
     pending_release_notify: std::sync::Mutex<Option<Arc<Notify>>>,
+    /// Whether `release()` parks this device in the idle memory cache instead
+    /// of tearing it down. Tools images use `recent_tools_device` instead.
+    idle_cacheable: bool,
+    /// `(size, mtime_nanos)` of the materialized `image.json` at device creation.
+    image_fingerprint: Option<(u64, u128)>,
     // Linux clears a block device's page cache when its last opener closes
     // (blkdev_put_whole -> kill_bdev). Keep an opener between sandbox launches;
     // the daemon's /dev/ublkcN handle does not keep /dev/ublkbN open. This does
@@ -864,6 +1096,75 @@ impl SharedReadOnlyDevice {
     }
 
     async fn release_in(self, manager: &'static UblkDeviceManager) -> Result<()> {
+        let idle_cfg = manager.shared_mem_idle_cfg;
+        if self.inner.idle_cacheable && idle_cfg.enabled && idle_cfg.capacity > 0 {
+            let attempt = (|this: Self| {
+                let key = this.inner.image_config_key.clone();
+                let (cap_count, pending_notify, parked_pin, idle_len) = {
+                    let mut cache = manager.idle_shared_mem_devices.lock().unwrap();
+                    // Hold the pool map write guard while checking sole ownership so
+                    // no concurrent Weak upgrade can add another live handle mid-check.
+                    // Once parked, the entry is removed from the active map so only
+                    // idle checkout can hand this inner out again.
+                    let map_entry = manager.shared_readonly_devices.get_mut(&key);
+                    if Arc::strong_count(&this.inner) != 1 {
+                        return Err(this);
+                    }
+                    drop(map_entry);
+                    manager.shared_readonly_devices.remove_if(&key, |_, weak| {
+                        std::sync::Weak::as_ptr(weak) == Arc::as_ptr(&this.inner)
+                    });
+                    this.inner.released.store(false, Ordering::Release);
+                    let pending_notify = this.inner.pending_release_notify.lock().unwrap().take();
+                    let parked_pin = this.inner.source_snapshot.lock().unwrap().take();
+                    let (evicted, cap_count) = cache.park(
+                        key.clone(),
+                        this,
+                        Instant::now(),
+                        idle_cfg.capacity,
+                        idle_cfg.ttl,
+                    );
+                    // Capacity/TTL evictions of other keys also drop under the
+                    // idle lock so their release barriers precede lock release.
+                    drop(evicted);
+                    let idle_len = cache.len();
+                    (cap_count, pending_notify, parked_pin, idle_len)
+                };
+                Ok((cap_count, pending_notify, parked_pin, idle_len, key))
+            })(self);
+
+            match attempt {
+                Ok((cap_count, pending_notify, parked_pin, idle_len, key)) => {
+                    metrics::gauge!("agentenv_ublk_shared_mem_idle_entries").set(idle_len as f64);
+                    drop(parked_pin);
+                    metrics::counter!("agentenv_ublk_shared_mem_idle_events_total", "event" => "park")
+                        .increment(1);
+                    if cap_count > 0 {
+                        metrics::counter!("agentenv_ublk_shared_mem_idle_events_total", "event" => "evict_capacity")
+                            .increment(cap_count as u64);
+                    }
+                    if let Some(notify) = pending_notify {
+                        manager
+                            .shared_readonly_releases
+                            .remove_if(&key, |_, existing| Arc::ptr_eq(existing, &notify));
+                        notify.notify_waiters();
+                    }
+                    return Ok(());
+                }
+                Err(this) => return this.release_now_in(manager).await,
+            }
+        }
+
+        self.release_now_in(manager).await
+    }
+
+    /// Release the underlying device immediately without parking it in the
+    /// idle cache. Drops only the caller's reference when other handles remain.
+    pub(crate) async fn release_now(self) -> Result<()> {
+        self.release_now_in(UblkDeviceManager::global()).await
+    }
+
+    async fn release_now_in(self, manager: &'static UblkDeviceManager) -> Result<()> {
         let pending_notify = self.inner.pending_release_notify.lock().unwrap().take();
         if let Some(notify) = pending_notify {
             let key = self.inner.image_config_key.clone();
@@ -894,6 +1195,124 @@ impl SharedReadOnlyDevice {
         release_shared_readonly_device(manager, key, device, notify, source).await
     }
 }
+
+fn image_file_fingerprint(path: &Path) -> Option<(u64, u128)> {
+    let meta = std::fs::metadata(path).ok()?;
+    let mtime = meta
+        .modified()
+        .ok()?
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?
+        .as_nanos();
+    Some((meta.len(), mtime))
+}
+
+struct IdleLruEntry<K, V> {
+    key: K,
+    value: V,
+    last_used: Instant,
+}
+
+/// Bounded least-recently-used map with per-entry TTL. Dropped values are
+/// returned to the caller so device teardown runs outside the manager mutex.
+struct IdleLruMap<K, V> {
+    entries: Vec<IdleLruEntry<K, V>>,
+}
+
+impl<K: PartialEq, V> IdleLruMap<K, V> {
+    fn new() -> Self {
+        Self {
+            entries: Vec::new(),
+        }
+    }
+
+    fn park(
+        &mut self,
+        key: K,
+        value: V,
+        now: Instant,
+        capacity: usize,
+        ttl: Duration,
+    ) -> (Vec<V>, usize) {
+        let mut evicted = Vec::new();
+        if capacity == 0 {
+            evicted.push(value);
+            return (evicted, 0);
+        }
+        if let Some(pos) = self.entries.iter().position(|entry| entry.key == key) {
+            evicted.push(self.entries.remove(pos).value);
+        }
+        self.entries.push(IdleLruEntry {
+            key,
+            value,
+            last_used: now,
+        });
+        self.evict_expired_into(now, ttl, &mut evicted);
+        let mut cap_count = 0;
+        while self.entries.len() > capacity {
+            let oldest = self
+                .entries
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, entry)| entry.last_used)
+                .map(|(idx, _)| idx)
+                .unwrap_or(0);
+            evicted.push(self.entries.remove(oldest).value);
+            cap_count += 1;
+        }
+        (evicted, cap_count)
+    }
+
+    fn take(&mut self, key: &K, now: Instant, ttl: Duration, expired: &mut Vec<V>) -> Option<V> {
+        let pos = self.entries.iter().position(|entry| &entry.key == key)?;
+        let entry = self.entries.remove(pos);
+        if now.saturating_duration_since(entry.last_used) >= ttl {
+            expired.push(entry.value);
+            None
+        } else {
+            Some(entry.value)
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    fn evict_expired(&mut self, now: Instant, ttl: Duration) -> Vec<V> {
+        let mut evicted = Vec::new();
+        self.evict_expired_into(now, ttl, &mut evicted);
+        evicted
+    }
+
+    fn evict_expired_into(&mut self, now: Instant, ttl: Duration, evicted: &mut Vec<V>) {
+        let mut idx = 0;
+        while idx < self.entries.len() {
+            if now.saturating_duration_since(self.entries[idx].last_used) >= ttl {
+                evicted.push(self.entries.remove(idx).value);
+            } else {
+                idx += 1;
+            }
+        }
+    }
+
+    fn remove_matching(&mut self, mut pred: impl FnMut(&K, &V) -> bool) -> Vec<V> {
+        let mut removed = Vec::new();
+        let mut idx = 0;
+        while idx < self.entries.len() {
+            if pred(&self.entries[idx].key, &self.entries[idx].value) {
+                removed.push(self.entries.remove(idx).value);
+            } else {
+                idx += 1;
+            }
+        }
+        removed
+    }
+
+    fn drain(&mut self) -> Vec<V> {
+        self.entries.drain(..).map(|entry| entry.value).collect()
+    }
+}
+
 /// A handle to a single `/dev/ublkb<N>` device.
 ///
 /// This is a pure data struct. All lifecycle operations (create, delete,
@@ -1180,5 +1599,303 @@ mod tests {
         assert_eq!(second.inner.device.dev_id, 78);
         second.inner.released.store(true, Ordering::Release);
         server.await.unwrap();
+    }
+
+    #[test]
+    fn idle_lru_evicts_oldest_beyond_capacity_and_releases_value() {
+        let ttl = Duration::from_secs(300);
+        let t0 = Instant::now();
+        let mut cache: IdleLruMap<u32, Arc<u32>> = IdleLruMap::new();
+        let mut refs = Vec::new();
+        for idx in 0..4u32 {
+            let value = Arc::new(idx);
+            refs.push(Arc::downgrade(&value));
+            let (evicted, _) =
+                cache.park(idx, value, t0 + Duration::from_secs(u64::from(idx)), 3, ttl);
+            assert!(evicted.is_empty() || idx == 3);
+            drop(evicted);
+        }
+        assert!(refs[0].upgrade().is_none(), "oldest entry must be evicted");
+        for weak in &refs[1..] {
+            assert!(weak.upgrade().is_some(), "newer entries stay cached");
+        }
+    }
+
+    #[test]
+    fn idle_lru_repark_refreshes_order_and_take_and_ttl_work() {
+        let ttl = Duration::from_secs(60);
+        let t0 = Instant::now();
+        let mut cache: IdleLruMap<u32, u32> = IdleLruMap::new();
+        cache.park(1, 1, t0, 2, ttl);
+        cache.park(2, 2, t0 + Duration::from_secs(10), 2, ttl);
+        cache.park(1, 11, t0 + Duration::from_secs(20), 2, ttl);
+
+        let mut expired_take = Vec::new();
+        assert_eq!(
+            cache.take(&2, t0 + Duration::from_secs(20), ttl, &mut expired_take),
+            Some(2)
+        );
+        assert_eq!(
+            cache.take(&2, t0 + Duration::from_secs(20), ttl, &mut expired_take),
+            None
+        );
+        assert!(expired_take.is_empty());
+        cache.park(4, 44, t0, 3, ttl);
+        assert_eq!(
+            cache.take(&4, t0 + Duration::from_secs(60), ttl, &mut expired_take),
+            None
+        );
+        assert_eq!(
+            expired_take,
+            vec![44],
+            "expired entry must not be reused past TTL"
+        );
+
+        cache.park(3, 3, t0 + Duration::from_secs(30), 2, ttl);
+        let expired = cache.evict_expired(t0 + Duration::from_secs(81), ttl);
+        assert_eq!(expired, vec![11]);
+        assert_eq!(cache.len(), 1);
+    }
+
+    #[test]
+    fn image_file_fingerprint_tracks_size_and_mtime_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("image.json");
+        std::fs::write(&file, b"1234").unwrap();
+        let fp1 = image_file_fingerprint(&file);
+        assert_eq!(fp1.map(|v| v.0), Some(4));
+        std::fs::write(&file, b"12345678").unwrap();
+        assert_ne!(fp1, image_file_fingerprint(&file));
+        std::fs::remove_file(&file).unwrap();
+        assert_eq!(image_file_fingerprint(&file), None);
+    }
+
+    #[tokio::test]
+    async fn idle_park_resolves_fence_barrier_and_reuses_without_daemon_release() {
+        use uvm_ublk_daemon::protocol::{
+            recv_message, send_message, DaemonRequest, DaemonResponse,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let snap_dir = dir.path().join("snap-123");
+        std::fs::create_dir(&snap_dir).unwrap();
+        let config = snap_dir.join("mem_image.json");
+        std::fs::write(&config, "{}").unwrap();
+        let device_path = dir.path().join("mock-mem-device");
+        std::fs::write(&device_path, []).unwrap();
+        let socket = dir.path().join("daemon.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+
+        let manager: &'static UblkDeviceManager =
+            Box::leak(Box::new(UblkDeviceManager::new_with_idle(
+                Some(UblkDaemonClient::new_for_test(socket)),
+                true,
+                SharedMemIdleSettings {
+                    enabled: true,
+                    capacity: 2,
+                    ttl: Duration::from_secs(300),
+                },
+            )));
+        let snap1 = std::sync::Arc::new(crate::snapshot::SnapshotHandle::new(
+            crate::snapshot::SnapshotId::generate(),
+            crate::snapshot::SnapshotRuntimeManifest::for_test(0, &[]),
+            (),
+        ));
+        let snap1_weak = std::sync::Arc::downgrade(&snap1);
+        let snap1_id = snap1.id().to_string();
+        let snap2 = std::sync::Arc::new(crate::snapshot::SnapshotHandle::new(
+            crate::snapshot::SnapshotId::generate(),
+            crate::snapshot::SnapshotRuntimeManifest::for_test(0, &[]),
+            (),
+        ));
+        let snap2_weak = std::sync::Arc::downgrade(&snap2);
+        let snap2_id = snap2.id().to_string();
+
+        let config_for_reacquire = config.clone();
+        let spec = UblkCreateSpec {
+            image_config: config,
+            global_config: dir.path().join("global.json"),
+            read_only_upper: true,
+        };
+
+        let first_pin = snap1.clone();
+        let acquire1 = tokio::spawn(async move {
+            manager
+                .get_or_create_shared_mem(&spec, 4096, Some(first_pin))
+                .await
+        });
+        let (mut stream, _) = listener.accept().await.unwrap();
+        assert!(matches!(
+            recv_message::<DaemonRequest>(&mut stream).await.unwrap(),
+            Some(DaemonRequest::AcquireOverlaybd { .. })
+        ));
+        send_message(
+            &mut stream,
+            &DaemonResponse::DeviceAcquired {
+                dev_id: 77,
+                device_path: device_path.clone(),
+                image_config_path: config_for_reacquire.clone(),
+            },
+        )
+        .await
+        .unwrap();
+        let first = acquire1.await.unwrap().unwrap();
+        assert_eq!(first.inner.device.dev_id, 77);
+
+        first.fence_if_sole_owner_in(manager);
+        assert!(manager
+            .shared_readonly_releases
+            .contains_key(&first.inner.image_config_key));
+
+        let config_for_second = config_for_reacquire.clone();
+        let second_pin = snap2.clone();
+        let reacquire = tokio::spawn(async move {
+            let spec = UblkCreateSpec {
+                image_config: config_for_second,
+                global_config: dir.path().join("global.json"),
+                read_only_upper: true,
+            };
+            manager
+                .get_or_create_shared_mem(&spec, 4096, Some(second_pin))
+                .await
+        });
+        tokio::task::yield_now().await;
+        assert!(!reacquire.is_finished());
+
+        let first_key = first.inner.image_config_key.clone();
+        first.release_in(manager).await.unwrap();
+        assert!(
+            !manager.shared_readonly_devices.contains_key(&first_key),
+            "parked device must not remain in active Weak map"
+        );
+        assert_eq!(std::sync::Arc::strong_count(&snap1), 1);
+        drop(snap1);
+        assert!(
+            snap1_weak.upgrade().is_none(),
+            "parked device must not pin SnapshotHandle"
+        );
+
+        let second = reacquire.await.unwrap().unwrap();
+        assert_eq!(second.inner.device.dev_id, 77);
+        assert!(!second.inner.released.load(Ordering::Acquire));
+        assert!(second
+            .inner
+            .source_snapshot
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|s| std::sync::Arc::ptr_eq(s, &snap2)));
+        assert!(manager
+            .idle_shared_mem_devices
+            .lock()
+            .unwrap()
+            .entries
+            .is_empty());
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), listener.accept())
+                .await
+                .is_err()
+        );
+
+        second.fence_if_sole_owner_in(manager);
+        second.release_in(manager).await.unwrap();
+        assert_eq!(std::sync::Arc::strong_count(&snap2), 1);
+        drop(snap2);
+        assert!(
+            snap2_weak.upgrade().is_none(),
+            "re-parked device must release pin again"
+        );
+        {
+            let cache = manager.idle_shared_mem_devices.lock().unwrap();
+            assert_eq!(cache.entries.len(), 1);
+            assert!(!cache.entries[0]
+                .value
+                .inner
+                .released
+                .load(Ordering::Acquire));
+            // Eviction below drops the last Arc without touching global().
+            cache.entries[0]
+                .value
+                .inner
+                .released
+                .store(true, Ordering::Release);
+        }
+        assert_eq!(
+            manager.idle_shared_mem_devices.lock().unwrap().entries[0]
+                .value
+                .inner
+                .source_snapshot_id
+                .lock()
+                .unwrap()
+                .as_deref(),
+            Some(snap2_id.as_str())
+        );
+        manager.evict_idle_shared_mem_for_snapshot(&snap1_id);
+        assert_eq!(manager.idle_shared_mem_devices.lock().unwrap().len(), 1);
+        manager.evict_idle_shared_mem_for_snapshot(&snap2_id);
+        assert_eq!(manager.idle_shared_mem_devices.lock().unwrap().len(), 0);
+    }
+
+    #[tokio::test]
+    async fn active_shared_memory_reuse_ignores_image_config_mtime_change() {
+        use uvm_ublk_daemon::protocol::{
+            recv_message, send_message, DaemonRequest, DaemonResponse,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("image.json");
+        std::fs::write(&config, "{}").unwrap();
+        let device_path = dir.path().join("mock-device");
+        std::fs::write(&device_path, []).unwrap();
+        let socket = dir.path().join("daemon.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+
+        let acquire_task = tokio::spawn({
+            let config = config.clone();
+            let device_path = device_path.clone();
+            async move {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                assert!(matches!(
+                    recv_message::<DaemonRequest>(&mut stream).await.unwrap(),
+                    Some(DaemonRequest::AcquireOverlaybd { .. })
+                ));
+                send_message(
+                    &mut stream,
+                    &DaemonResponse::DeviceAcquired {
+                        dev_id: 51,
+                        device_path,
+                        image_config_path: config,
+                    },
+                )
+                .await
+                .unwrap();
+                listener
+            }
+        });
+        let manager = UblkDeviceManager::new(Some(UblkDaemonClient::new_for_test(socket)), true);
+        let spec = UblkCreateSpec {
+            image_config: config.clone(),
+            global_config: dir.path().join("global.json"),
+            read_only_upper: true,
+        };
+        let first = manager
+            .get_or_create_shared_mem(&spec, 4096, None)
+            .await
+            .unwrap();
+        let listener = acquire_task.await.unwrap();
+
+        std::fs::write(&config, "{ \"changed\": true, \"padding\": 1 }").unwrap();
+        let second = manager
+            .get_or_create_shared_mem(&spec, 4096, None)
+            .await
+            .unwrap();
+        assert!(std::sync::Arc::ptr_eq(&first.inner, &second.inner));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), listener.accept())
+                .await
+                .is_err()
+        );
+        first.inner.released.store(true, Ordering::Release);
+        second.inner.released.store(true, Ordering::Release);
     }
 }

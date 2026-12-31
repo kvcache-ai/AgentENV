@@ -759,6 +759,24 @@ pub struct MemorySnapshotConfig {
     pub clear_dirty_pages_max_overlap_ratio: f64,
     #[config(nested)]
     pub background_download: MemorySnapshotBackgroundDownloadConfig,
+    #[config(nested)]
+    pub shared_idle_device: MemorySharedIdleDeviceConfig,
+}
+
+/// Idle retention of shared read-only memory ublk devices between resumes.
+#[derive(Debug, Config, Clone)]
+pub struct MemorySharedIdleDeviceConfig {
+    /// Keep recently released shared read-only memory ublk devices open so the
+    /// block device page cache is not flushed when the last sandbox stops.
+    #[config(default = true)]
+    pub enabled: bool,
+    /// Maximum number of idle shared memory devices retained per node (0-1024).
+    /// Set to 0 to disable retention.
+    #[config(default = 16usize)]
+    pub capacity: usize,
+    /// Seconds an idle retained device stays cached before being released (1-86400).
+    #[config(default = 300u64)]
+    pub ttl_secs: u64,
 }
 
 /// Resources for managed Dockerfile build workers.
@@ -1347,6 +1365,7 @@ impl AppConfig {
             bail!("invalid ublk.overlaybd config: resize_timeout_secs must be > 0");
         }
         self.validate_memory_snapshot_options()?;
+        self.validate_memory_shared_idle_device()?;
         if self.ublk.overlaybd.remote_io_workers == 0 {
             bail!("invalid ublk.overlaybd config: remote_io_workers must be > 0");
         }
@@ -1493,6 +1512,17 @@ impl AppConfig {
             bail!(
                 "memory_snapshot.track_dirty_pages=true is disabled in PVM mode because this combination has not been tested"
             );
+        }
+        Ok(())
+    }
+
+    fn validate_memory_shared_idle_device(&self) -> Result<()> {
+        let cfg = &self.memory_snapshot.shared_idle_device;
+        if cfg.capacity > 1024 {
+            bail!("memory_snapshot.shared_idle_device.capacity must be at most 1024");
+        }
+        if cfg.ttl_secs == 0 || cfg.ttl_secs > 86_400 {
+            bail!("memory_snapshot.shared_idle_device.ttl_secs must be between 1 and 86400");
         }
         Ok(())
     }
@@ -2386,6 +2416,33 @@ mod tests {
         config.template_build.cache_size_mb = 65536;
         config.template_build.builder_image = " ".into();
         assert!(config.validate_template_builder().is_err());
+    }
+
+    #[test]
+    fn validate_bounds_memory_shared_idle_device() {
+        let defaults = AppConfig::default();
+        assert!(defaults.memory_snapshot.shared_idle_device.enabled);
+        assert_eq!(defaults.memory_snapshot.shared_idle_device.capacity, 16);
+        assert_eq!(defaults.memory_snapshot.shared_idle_device.ttl_secs, 300);
+        defaults
+            .validate()
+            .expect("shared idle device defaults are valid");
+
+        let mut config = AppConfig::default();
+        config.memory_snapshot.shared_idle_device.capacity = 0;
+        config
+            .validate()
+            .expect("zero capacity disables retention and is valid");
+
+        config.memory_snapshot.shared_idle_device.capacity = 1025;
+        assert!(config.validate().is_err());
+
+        config.memory_snapshot.shared_idle_device.capacity = 16;
+        config.memory_snapshot.shared_idle_device.ttl_secs = 0;
+        assert!(config.validate().is_err());
+
+        config.memory_snapshot.shared_idle_device.ttl_secs = 86_401;
+        assert!(config.validate().is_err());
     }
 
     #[test]

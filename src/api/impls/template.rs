@@ -360,10 +360,13 @@ impl ApiImpl {
             // Delete/validate the build job before retiring the snapshot so an
             // active remote building job returns 409 Conflict without side effects.
             self.meta().delete_build_job(deleted_id.clone()).await?;
-            self.snapshot_manager
-                .delete_id(scope, deleted_id.clone())
-                .await
-                .map_err(|err| ApiError::from_reusable_snapshot_manager(&err))?;
+            super::snapshots::delete_snapshot_and_evict_idle(
+                self.snapshot_manager.clone(),
+                scope,
+                deleted_id.clone(),
+            )
+            .await
+            .map_err(|err| ApiError::from_reusable_snapshot_manager(&err))?;
             self.cleanup_build_logs(&deleted_id).await;
             return Ok(true);
         }
@@ -411,10 +414,13 @@ impl ApiImpl {
         else {
             return Ok(false);
         };
-        self.snapshot_manager
-            .delete_id(entry.team.scope(), entry.id)
-            .await
-            .map_err(|err| ApiError::from_reusable_snapshot_manager(&err))?;
+        super::snapshots::delete_snapshot_and_evict_idle(
+            self.snapshot_manager.clone(),
+            entry.team.scope(),
+            entry.id.clone(),
+        )
+        .await
+        .map_err(|err| ApiError::from_reusable_snapshot_manager(&err))?;
         Ok(true)
     }
 
