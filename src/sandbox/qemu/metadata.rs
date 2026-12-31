@@ -5,7 +5,7 @@
 //! document with the same IMDSv2-style token flow that `/init` and envd use.
 //!
 //! [`GuestMetadata`]: crate::sandbox::GuestMetadata
-use anyhow::{Context, Result};
+use anyhow::{anyhow, Context, Result};
 use axum::{
     body::Body,
     extract::{Request, State},
@@ -38,6 +38,8 @@ const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(5);
 /// Backoff bounds after consecutive accept failures.
 const ACCEPT_BACKOFF_INITIAL: Duration = Duration::from_millis(10);
 const ACCEPT_BACKOFF_MAX: Duration = Duration::from_secs(1);
+const NEIGHBOR_REFRESH_ATTEMPTS: usize = 3;
+const NEIGHBOR_REFRESH_TIMEOUT: Duration = Duration::from_secs(2);
 
 #[derive(Clone)]
 struct Metadata {
@@ -242,7 +244,7 @@ pub(super) async fn refresh_guest_neighbor(
     envd_port: u16,
 ) -> Result<()> {
     let ns = std::fs::File::open(netns)?;
-    let socket = tokio::task::spawn_blocking(move || {
+    let sockets = tokio::task::spawn_blocking(move || {
         crate::privileges::run_with_scoped_capabilities(
             &[
                 crate::privileges::CAP_SYS_ADMIN,
@@ -260,22 +262,47 @@ pub(super) async fn refresh_guest_neighbor(
                     status.success(),
                     "flush the guest's neighbor entry: {status}"
                 );
-                let socket = TcpSocket::new_v4()?;
-                socket.bind(SocketAddr::from((METADATA_IP, 0)))?;
-                Ok(socket)
+                let mut sockets = Vec::with_capacity(NEIGHBOR_REFRESH_ATTEMPTS);
+                for _ in 0..NEIGHBOR_REFRESH_ATTEMPTS {
+                    let socket = TcpSocket::new_v4()?;
+                    socket.bind(SocketAddr::from((METADATA_IP, 0)))?;
+                    sockets.push(socket);
+                }
+                Ok(sockets)
             },
         )
     })
     .await
     .context("join guest neighbor refresh")??;
-    tokio::time::timeout(
-        Duration::from_secs(2),
-        socket.connect(SocketAddr::from((guest, envd_port))),
-    )
-    .await
-    .context("timed out refreshing the guest's metadata neighbor")?
-    .context("connect to guest envd from the metadata address")?;
-    Ok(())
+
+    let mut last_error = None;
+    for (attempt, socket) in sockets.into_iter().enumerate() {
+        let address = SocketAddr::from((guest, envd_port));
+        match tokio::time::timeout(NEIGHBOR_REFRESH_TIMEOUT, socket.connect(address)).await {
+            Ok(Ok(_stream)) => return Ok(()),
+            Ok(Err(error)) => {
+                tracing::debug!(
+                    attempt,
+                    %error,
+                    "connect to guest envd from the metadata address failed"
+                );
+                last_error = Some(
+                    anyhow::Error::new(error)
+                        .context("connect to guest envd from the metadata address"),
+                );
+            }
+            Err(_) => {
+                tracing::debug!(
+                    attempt,
+                    "timed out connecting to guest envd from the metadata address"
+                );
+                last_error = Some(anyhow!(
+                    "timed out refreshing the guest's metadata neighbor"
+                ));
+            }
+        }
+    }
+    Err(last_error.expect("neighbor refresh makes at least one attempt"))
 }
 
 async fn handler(State(state): State<Metadata>, request: Request) -> Response {

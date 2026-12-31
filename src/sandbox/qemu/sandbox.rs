@@ -359,6 +359,7 @@ impl QemuSandbox {
             &config.kernel_image,
             &args::linux_boot_args(config.boot_args.as_deref(), &boot_args),
             &disks,
+            &config.common.disk_rate_limit,
         );
         if let Some((device, size)) = &memory {
             args::add_memory_image(&mut args, device, *size);
@@ -411,6 +412,7 @@ impl QemuSandbox {
                 read_only: false,
                 block_device: true,
             },
+            &config.common.disk_rate_limit,
         );
         if let Some((device, size)) = &memory {
             args::add_memory_image(&mut args, device, *size);
@@ -1242,10 +1244,13 @@ impl QemuSandbox {
 
     fn init_envd_instance(&mut self, interaction_ip: std::net::Ipv4Addr) {
         let common = self.launch.common();
-        self.envd_instance = Some(EnvdInstance::new(
-            format!("http://{interaction_ip}:{}", common.control_plane_port),
-            common.envd_access_token.clone(),
-        ));
+        self.envd_instance = Some(
+            EnvdInstance::new(
+                format!("http://{interaction_ip}:{}", common.control_plane_port),
+                common.envd_access_token.clone(),
+            )
+            .with_guest_os(self.launch.guest_os()),
+        );
     }
 
     fn runtime_image_config_paths(&self) -> Vec<PathBuf> {
@@ -1456,6 +1461,30 @@ impl SandboxBackend for QemuSandbox {
 
     async fn stop(&mut self) -> Result<()> {
         QemuSandbox::stop(self).await
+    }
+
+    async fn stop_detached(&mut self) -> (Result<()>, Option<tokio::task::JoinHandle<()>>) {
+        if !self.instance.is_paused() {
+            return (self.stop().await, None);
+        }
+
+        // QMP stop drained guest I/O. Detach disks before resume can reopen
+        // them, then reap QEMU and release mapped memory and networking off-path.
+        self.resources.cancel_startup_prefetch();
+        if let Err(error) = self.instance.start_kill_paused() {
+            return (Err(error), None);
+        }
+        if let Some(envd) = self.envd_instance.take() {
+            envd.invalidate();
+        }
+        if let Err(error) = self
+            .resources
+            .release_before_process_reap(STOP_TIMEOUT)
+            .await
+        {
+            return (Err(error), None);
+        }
+        (Ok(()), self.spawn_teardown())
     }
 
     async fn freeze_and_snapshot_volumes(&mut self) -> SandboxCaptureResult<()> {

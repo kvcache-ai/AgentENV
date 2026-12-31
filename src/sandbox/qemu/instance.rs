@@ -8,6 +8,7 @@ use std::io::{Read, Seek, SeekFrom};
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use anyhow::{bail, ensure, Context, Result};
@@ -41,6 +42,7 @@ pub(super) struct QemuInstance {
     /// output is without a log level, so a noisy guest cannot fill the disk.
     capture_console: bool,
     process: Option<Child>,
+    paused: AtomicBool,
 }
 
 impl QemuInstance {
@@ -51,6 +53,7 @@ impl QemuInstance {
             log_dir: log_dir.to_owned(),
             capture_console,
             process: None,
+            paused: AtomicBool::new(false),
         }
     }
 
@@ -202,11 +205,13 @@ impl QemuInstance {
     /// Stop the guest's vCPUs. QEMU drains and flushes block I/O first.
     pub(super) async fn pause(&self) -> Result<()> {
         self.qmp("stop").await.context("stop QEMU guest")?;
+        self.paused.store(true, Ordering::Release);
         Ok(())
     }
 
     /// Run the guest; a no-op when it already runs.
     pub(super) async fn resume(&self) -> Result<()> {
+        self.paused.store(false, Ordering::Release);
         self.qmp("cont").await.context("continue QEMU guest")?;
         Ok(())
     }
@@ -273,8 +278,22 @@ impl QemuInstance {
         Ok(Pid::from_raw(i32::try_from(pid)?))
     }
 
+    pub(super) fn is_paused(&self) -> bool {
+        self.paused.load(Ordering::Acquire)
+    }
+
+    pub(super) fn start_kill_paused(&mut self) -> Result<()> {
+        self.paused.store(false, Ordering::Release);
+        if let Some(child) = self.process.as_mut() {
+            child.start_kill().context("kill paused QEMU")?;
+            let _ = fs::remove_file(&self.socket_path);
+        }
+        Ok(())
+    }
+
     /// Ask QEMU to quit, killing it after `timeout`. Idempotent.
     pub(super) async fn stop(&mut self, timeout: Duration) -> Result<()> {
+        self.paused.store(false, Ordering::Release);
         let Some(process) = self.process.as_mut() else {
             return Ok(());
         };
@@ -660,7 +679,9 @@ mod tests {
         let path = dir.path().join("vm_state.mig");
         instance.load_state(&path).await.unwrap();
         instance.pause().await.unwrap();
+        assert!(instance.is_paused());
         instance.resume().await.unwrap();
+        assert!(!instance.is_paused());
         let commands: Vec<_> = requests
             .lock()
             .unwrap()

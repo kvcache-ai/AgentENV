@@ -4,7 +4,9 @@
 
 use std::path::{Path, PathBuf};
 
-use serde_json::json;
+use serde_json::{json, Value};
+
+use crate::cfg::DiskRateLimitConfig;
 
 pub(super) const QMP_SOCKET_FILE_NAME: &str = "qemu.socket";
 /// Unauthenticated VNC server of a Windows guest's console; the API gates
@@ -71,6 +73,7 @@ pub(super) fn linux_args(
     kernel_image: &Path,
     boot_args: &str,
     disks: &[Disk],
+    disk_rate_limit: &DiskRateLimitConfig,
 ) -> Vec<String> {
     let mut args = machine_args(vcpu_count, mem_size_mib);
     args.extend([
@@ -85,14 +88,23 @@ pub(super) fn linux_args(
     ]);
     for (index, disk) in disks.iter().enumerate() {
         let aio = if index == 0 { "threads" } else { "io_uring" };
-        add_disk(&mut args, disk, index, aio);
+        // As in Firecracker, only /dev/vdb is the writable user image.
+        let rate_limiter = (index == 1)
+            .then(|| build_disk_rate_limiter(disk_rate_limit))
+            .flatten();
+        add_disk(&mut args, disk, index, aio, rate_limiter);
     }
     args
 }
 
 /// UEFI boot of a Windows guest from its system disk, with a VGA console on
 /// a VNC socket and a USB tablet so the VNC pointer tracks the guest's.
-pub(super) fn windows_args(vcpu_count: u32, mem_size_mib: u32, disk: &Disk) -> Vec<String> {
+pub(super) fn windows_args(
+    vcpu_count: u32,
+    mem_size_mib: u32,
+    disk: &Disk,
+    disk_rate_limit: &DiskRateLimitConfig,
+) -> Vec<String> {
     let mut args = machine_args(vcpu_count, mem_size_mib);
     // Windows restarts itself, e.g. to finish setup or updates.
     args.retain(|arg| arg != "-no-reboot");
@@ -117,7 +129,13 @@ pub(super) fn windows_args(vcpu_count: u32, mem_size_mib: u32, disk: &Disk) -> V
         ]
         .map(str::to_owned),
     );
-    add_disk(&mut args, disk, 0, "io_uring");
+    add_disk(
+        &mut args,
+        disk,
+        0,
+        "io_uring",
+        build_disk_rate_limiter(disk_rate_limit),
+    );
     if let Some(device) = args.last_mut() {
         device.push_str(",bootindex=1");
     }
@@ -151,23 +169,51 @@ pub(super) fn add_memory_image(args: &mut Vec<String>, memory_image: &Path, size
     ]);
 }
 
+fn build_disk_rate_limiter(cfg: &DiskRateLimitConfig) -> Option<Value> {
+    if !cfg.enabled || (cfg.bandwidth_bytes_per_sec == 0 && cfg.iops == 0) {
+        return None;
+    }
+    Some(json!({
+        "qom-type": "throttle-group",
+        "id": "rootfs-limit",
+        "limits": {
+            "bps-total": cfg.bandwidth_bytes_per_sec,
+            "iops-total": cfg.iops,
+        },
+    }))
+}
+
 /// JSON `-blockdev` options avoid QEMU's comma-delimited path escaping.
-fn add_disk(args: &mut Vec<String>, disk: &Disk, index: usize, aio: &str) {
+fn add_disk(
+    args: &mut Vec<String>,
+    disk: &Disk,
+    index: usize,
+    aio: &str,
+    rate_limiter: Option<Value>,
+) {
     let node_name = format!("disk{index}");
     let driver = if disk.block_device {
         "host_device"
     } else {
         "file"
     };
+    let mut block = json!({
+        "driver": "raw",
+        "read-only": disk.read_only,
+        "file": {"driver": driver, "filename": disk.path, "aio": aio},
+    });
+    if let Some(rate_limiter) = rate_limiter {
+        args.extend(["-object".to_owned(), rate_limiter.to_string()]);
+        block = json!({
+            "driver": "throttle",
+            "throttle-group": rate_limiter["id"],
+            "file": block,
+        });
+    }
+    block["node-name"] = json!(node_name);
     args.extend([
         "-blockdev".to_owned(),
-        json!({
-            "driver": "raw",
-            "node-name": node_name,
-            "read-only": disk.read_only,
-            "file": {"driver": driver, "filename": disk.path, "aio": aio},
-        })
-        .to_string(),
+        block.to_string(),
         "-device".to_owned(),
         format!("virtio-blk-pci,drive={node_name}"),
     ]);
@@ -215,6 +261,7 @@ mod tests {
                 disk("user-rootfs", false, true),
                 disk("extra-data", true, true),
             ],
+            &DiskRateLimitConfig::default(),
         );
         assert_eq!(option(&args, "-machine"), "q35");
         assert_eq!(option(&args, "-smp"), "3");
@@ -253,7 +300,12 @@ mod tests {
 
     #[test]
     fn windows_args_boot_the_disk_through_uefi_with_a_vnc_console() {
-        let args = windows_args(2, 4096, &disk("user-rootfs", false, true));
+        let args = windows_args(
+            2,
+            4096,
+            &disk("user-rootfs", false, true),
+            &DiskRateLimitConfig::default(),
+        );
         assert_eq!(option(&args, "-machine"), "q35");
         assert_eq!(option(&args, "-smp"), "2");
         assert_eq!(option(&args, "-m"), "4096");
@@ -288,8 +340,20 @@ mod tests {
     #[test]
     fn memory_image_backs_guest_ram_privately_and_starts_stopped() {
         for mut args in [
-            linux_args(2, 1024, Path::new("/kernel"), "", &[]),
-            windows_args(2, 1024, &disk("user-rootfs", false, true)),
+            linux_args(
+                2,
+                1024,
+                Path::new("/kernel"),
+                "",
+                &[],
+                &DiskRateLimitConfig::default(),
+            ),
+            windows_args(
+                2,
+                1024,
+                &disk("user-rootfs", false, true),
+                &DiskRateLimitConfig::default(),
+            ),
         ] {
             add_memory_image(&mut args, Path::new("/dev/ublkb7"), 1 << 30);
             assert_eq!(option(&args, "-machine"), "q35,memory-backend=mem");
@@ -312,9 +376,74 @@ mod tests {
     }
 
     #[test]
+    fn disk_rate_limiter_skips_disabled_and_unlimited_limits() {
+        let mut cfg = DiskRateLimitConfig {
+            iops: 3000,
+            ..Default::default()
+        };
+        assert!(build_disk_rate_limiter(&cfg).is_none());
+        cfg.enabled = true;
+        assert_eq!(
+            build_disk_rate_limiter(&cfg).unwrap()["limits"],
+            json!({"bps-total": 0, "iops-total": 3000})
+        );
+        cfg.iops = 0;
+        assert!(build_disk_rate_limiter(&cfg).is_none());
+        cfg.bandwidth_bytes_per_sec = 1024;
+        assert_eq!(
+            build_disk_rate_limiter(&cfg).unwrap()["limits"],
+            json!({"bps-total": 1024, "iops-total": 0})
+        );
+    }
+
+    #[test]
+    fn disk_rate_limiter_only_wraps_the_user_image_on_boot_and_restore() {
+        let cfg = DiskRateLimitConfig {
+            enabled: true,
+            bandwidth_bytes_per_sec: 104_857_600,
+            iops: 3000,
+            ..Default::default()
+        };
+        let user = disk("user-rootfs", false, true);
+        let windows = windows_args(2, 1024, &user, &cfg);
+        assert_eq!(
+            windows.last().unwrap(),
+            "virtio-blk-pci,drive=disk0,bootindex=1"
+        );
+        let linux = linux_args(
+            2,
+            1024,
+            Path::new("/kernel"),
+            "",
+            &[disk("tools", true, false), user, disk("extra", false, true)],
+            &cfg,
+        );
+        for (mut args, rootfs) in [(windows, "disk0"), (linux, "disk1")] {
+            add_memory_image(&mut args, Path::new("/dev/ublkb7"), 1 << 30);
+            let group: Value = serde_json::from_str(option(&args, "-object")).unwrap();
+            assert_eq!(group["qom-type"], "throttle-group");
+            assert_eq!(
+                group["limits"],
+                json!({"bps-total":104_857_600, "iops-total":3000})
+            );
+            for pair in args.windows(2).filter(|pair| pair[0] == "-blockdev") {
+                let block: Value = serde_json::from_str(&pair[1]).unwrap();
+                if block["node-name"] == rootfs {
+                    assert_eq!(block["driver"], "throttle");
+                    assert_eq!(block["throttle-group"], group["id"]);
+                    assert_eq!(block["file"]["driver"], "raw");
+                    assert_eq!(block["file"]["file"]["filename"], "user-rootfs");
+                } else {
+                    assert_eq!(block["driver"], "raw");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn disk_paths_are_json_encoded() {
         let mut args = vec![];
-        add_disk(&mut args, &disk("a,b\"c", true, false), 0, "threads");
+        add_disk(&mut args, &disk("a,b\"c", true, false), 0, "threads", None);
         let block: serde_json::Value = serde_json::from_str(&args[1]).unwrap();
         assert_eq!(block["file"]["filename"], "a,b\"c");
     }

@@ -12,6 +12,7 @@ use tracing::{debug, trace};
 use crate::logging::LogLevel;
 use crate::sandbox::logs::{LogDecoder, LogPage, MAX_LOG_BYTES};
 use crate::sandbox::{EnvdAccessToken, SandboxLogEntry, SandboxMetric};
+use crate::types::GuestOs;
 use envd::filesystem::{FileType, FilesystemClient, ListDirRequest, StatRequest};
 use envd::http_client::apis::{
     configuration::{ApiKey, Configuration},
@@ -41,6 +42,7 @@ pub(crate) struct EnvdInstance {
     grpc_address: String,
     access_token: Option<EnvdAccessToken>,
     live: Arc<AtomicBool>,
+    guest_os: GuestOs,
 }
 
 impl EnvdInstance {
@@ -64,7 +66,13 @@ impl EnvdInstance {
             grpc_address,
             access_token,
             live: Arc::new(AtomicBool::new(true)),
+            guest_os: GuestOs::Linux,
         }
+    }
+
+    pub(crate) fn with_guest_os(mut self, guest_os: GuestOs) -> Self {
+        self.guest_os = guest_os;
+        self
     }
 
     fn ensure_live(&self) -> Result<()> {
@@ -245,15 +253,24 @@ impl EnvdApi for EnvdInstance {
         search: Option<String>,
     ) -> Result<Vec<SandboxLogEntry>> {
         self.ensure_live()?;
+        let windows = self.guest_os == GuestOs::Windows;
         let mut client = self.filesystem_client().boxed().await?;
+        let log_directory = if windows {
+            WINDOWS_LOG_DIRECTORY
+        } else {
+            LOG_DIRECTORY
+        };
+
         let mut request = tonic::Request::new(ListDirRequest {
-            path: LOG_DIRECTORY.into(),
+            path: log_directory.into(),
             depth: 1,
         });
-        request.metadata_mut().insert(
-            "authorization",
-            tonic::metadata::MetadataValue::from_static("Basic cm9vdDo="),
-        );
+        if !windows {
+            request.metadata_mut().insert(
+                "authorization",
+                tonic::metadata::MetadataValue::from_static("Basic cm9vdDo="),
+            );
+        }
         let entries = match client.list_dir(request).boxed().await {
             Ok(response) => response.into_inner().entries,
             Err(e) if e.code() == tonic::Code::NotFound => Vec::new(),
@@ -261,51 +278,65 @@ impl EnvdApi for EnvdInstance {
         };
         let mut names: Vec<_> = entries
             .into_iter()
-            .filter(|e| e.r#type == FileType::File as i32 && is_log_filename(&e.name))
+            // Windows envd's ListDir leaves `type` unspecified; the log
+            // filename filter below already excludes directories.
+            .filter(|e| {
+                (e.r#type == FileType::File as i32
+                    || (windows && e.r#type == FileType::Unspecified as i32))
+                    && is_log_filename(&e.name)
+            })
             .map(|e| e.name)
             .collect();
         names.sort();
         names.dedup();
         ensure!(names.len() <= 32, "too many guest log files");
 
-        let mut stat_request = tonic::Request::new(StatRequest {
-            path: ENVD_STDERR_PATH.into(),
-        });
-        stat_request.metadata_mut().insert(
-            "authorization",
-            tonic::metadata::MetadataValue::from_static("Basic cm9vdDo="),
-        );
-        let stderr_timestamp = match client.stat(stat_request).boxed().await {
-            Ok(response) => response
-                .into_inner()
-                .entry
-                .and_then(|entry| entry.modified_time)
-                .and_then(|timestamp| {
-                    u32::try_from(timestamp.nanos).ok().and_then(|nanos| {
-                        chrono::DateTime::from_timestamp(timestamp.seconds, nanos)
-                    })
-                }),
-            Err(error) if error.code() == tonic::Code::NotFound => None,
-            Err(error) => return Err(error).context("stat guest envd stderr log"),
-        };
-
-        let mut sources: Vec<_> = names
+        let mut sources: Vec<(String, Option<chrono::DateTime<chrono::Utc>>)> = names
             .into_iter()
-            .map(|name| (format!("{LOG_DIRECTORY}/{name}"), None))
+            .map(|name| (format!("{log_directory}/{name}"), None))
             .collect();
-        if let Some(timestamp) = stderr_timestamp {
-            sources.push((ENVD_STDERR_PATH.into(), Some(timestamp)));
+        if !windows {
+            let mut stat_request = tonic::Request::new(StatRequest {
+                path: ENVD_STDERR_PATH.into(),
+            });
+            stat_request.metadata_mut().insert(
+                "authorization",
+                tonic::metadata::MetadataValue::from_static("Basic cm9vdDo="),
+            );
+            let stderr_timestamp = match client.stat(stat_request).boxed().await {
+                Ok(response) => response
+                    .into_inner()
+                    .entry
+                    .and_then(|entry| entry.modified_time)
+                    .and_then(|timestamp| {
+                        u32::try_from(timestamp.nanos).ok().and_then(|nanos| {
+                            chrono::DateTime::from_timestamp(timestamp.seconds, nanos)
+                        })
+                    }),
+                Err(error) if error.code() == tonic::Code::NotFound => None,
+                Err(error) => return Err(error).context("stat guest envd stderr log"),
+            };
+            if let Some(timestamp) = stderr_timestamp {
+                sources.push((ENVD_STDERR_PATH.into(), Some(timestamp)));
+            }
         }
 
         let mut page = LogPage::new(start, end, limit, backward, level, search);
         let mut total = 0;
         for (path, fallback_timestamp) in sources {
             self.ensure_live()?;
+            let mut query = vec![("path", path)];
+            if !windows {
+                // Linux envd runs as root and resolves the request user.
+                // Windows has no `root` account: omit the parameter so envd
+                // uses its service account.
+                query.push(("username", "root".to_owned()));
+            }
             let mut request = self
                 .config
                 .client
                 .get(format!("{}/files", self.config.base_path))
-                .query(&[("path", path), ("username", "root".into())]);
+                .query(&query);
             if let Some(token) = self.access_token.as_ref() {
                 request = request.header("X-Access-Token", token.expose());
             }
@@ -344,6 +375,9 @@ impl EnvdApi for EnvdInstance {
 
 const LOG_DIRECTORY: &str = "/var/log/agentenv/envd";
 const ENVD_STDERR_PATH: &str = "/var/log/agentenv/envd.stderr.log";
+/// Windows envd writes rotating logs here itself; names match Linux svlogd
+/// files (`current`, `@<hex>.s`), so the same filter applies.
+const WINDOWS_LOG_DIRECTORY: &str = r"C:\ProgramData\AgentENV\logs";
 
 fn is_log_filename(name: &str) -> bool {
     name == "current"
@@ -631,6 +665,88 @@ mod tests {
             .boxed()
             .await
             .is_err());
+        server.abort();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn windows_logs_use_windows_directory_without_root_user() -> Result<()> {
+        use crate::sandbox::SandboxAccessTokenGenerator;
+        use axum::{
+            body::Body,
+            extract::Query,
+            http::{HeaderMap, StatusCode},
+            response::Response,
+            routing::{get, post},
+            Router,
+        };
+        use envd::filesystem::{EntryInfo, ListDirResponse};
+        use prost::Message;
+        use std::collections::HashMap;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let address = listener.local_addr()?;
+        let token = SandboxAccessTokenGenerator::new("windows-logs-test-seed")?
+            .generate(crate::types::SandboxId::new());
+        let app = Router::new()
+            .route("/filesystem.Filesystem/ListDir", post({
+                let token = token.clone();
+                move |headers: HeaderMap| {
+                    let token = token.clone();
+                    async move {
+                        assert_eq!(headers["x-access-token"], token.expose());
+                        assert!(!headers.contains_key("authorization"));
+                        // Windows envd leaves `type` unspecified.
+                        let bytes = ListDirResponse {
+                            entries: vec![EntryInfo {
+                                name: "current".into(),
+                                r#type: FileType::Unspecified as i32,
+                                ..Default::default()
+                            }],
+                        }
+                        .encode_to_vec();
+                        let mut frame = vec![0];
+                        frame.extend_from_slice(&(bytes.len() as u32).to_be_bytes());
+                        frame.extend_from_slice(&bytes);
+                        let mut trailers = HeaderMap::new();
+                        trailers.insert("grpc-status", "0".parse().unwrap());
+                        let frames = futures::stream::iter([
+                            Ok::<_, std::convert::Infallible>(hyper::body::Frame::data(
+                                bytes::Bytes::from(frame),
+                            )),
+                            Ok(hyper::body::Frame::trailers(trailers)),
+                        ]);
+                        Response::builder()
+                            .header("content-type", "application/grpc")
+                            .body(Body::new(http_body_util::StreamBody::new(frames)))
+                            .unwrap()
+                    }
+                }
+            }))
+            .route("/files", get({
+                let token = token.clone();
+                move |headers: HeaderMap, Query(query): Query<HashMap<String, String>>| {
+                    let token = token.clone();
+                    async move {
+                        assert_eq!(headers["x-access-token"], token.expose());
+                        assert!(!query.contains_key("username"));
+                        assert_eq!(query["path"], r"C:\ProgramData\AgentENV\logs/current");
+                        let now = chrono::Utc::now().to_rfc3339();
+                        (
+                            StatusCode::OK,
+                            format!("{{\"timestamp\":\"{now}\",\"level\":\"info\",\"message\":\"windows\",\"logger\":\"envd\"}}\n"),
+                        )
+                    }
+                }
+            }));
+        let server = tokio::spawn(async move { axum::serve(listener, app).await });
+        let mut envd = EnvdInstance::new(format!("http://{address}"), Some(token))
+            .with_guest_os(GuestOs::Windows);
+        envd.config.client = envd::reqwest::Client::builder().no_proxy().build()?;
+        let (start, _) = crate::sandbox::logs::log_query_window(None, true);
+        let end = chrono::DateTime::<chrono::Utc>::MAX_UTC;
+        let page = envd.logs(start, end, 10, true, None, None).boxed().await?;
+        assert_eq!(page.len(), 1);
+        assert_eq!(page[0].message, "windows");
         server.abort();
         Ok(())
     }

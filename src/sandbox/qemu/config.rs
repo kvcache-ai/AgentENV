@@ -149,10 +149,7 @@ impl QemuSandboxConfig {
             !self.common.extra_drives.iter().any(ExtraDrive::is_volume),
             "QEMU sandboxes do not support persistent volumes yet"
         );
-        ensure!(
-            !self.common.disk_rate_limit.enabled,
-            "QEMU sandboxes do not support disk rate limits yet; disable machine.disk_rate_limit"
-        );
+        self.common.disk_rate_limit.validate_qemu()?;
         let rootfs = self
             .common
             .rootfs_image_config
@@ -381,9 +378,13 @@ mod tests {
     #[test]
     fn resume_config_keeps_the_captured_guest_on_this_node() -> Result<()> {
         let dir = tempfile::tempdir()?;
-        let snapshot = QemuSnapshotConfig::for_test(dir.path())?;
+        let mut snapshot = QemuSnapshotConfig::for_test(dir.path())?;
+        snapshot.common.disk_rate_limit.enabled = true;
+        snapshot.common.disk_rate_limit.iops = 3000;
         let app_config = AppConfig::default();
         let config = QemuSandboxConfig::from_snapshot_config(&app_config, &snapshot)?;
+        assert!(config.common.disk_rate_limit.enabled);
+        assert_eq!(config.common.disk_rate_limit.iops, 3000);
         assert_eq!(config.guest_os, GuestOs::Windows);
         assert_eq!(config.boot_args.as_deref(), Some("console=ttyS0"));
         assert_eq!((config.vcpu_count, config.mem_size_mib), (3, 1024));

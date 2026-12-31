@@ -828,23 +828,21 @@ fn cold_start_backend(
             "the qemu backend requires a Linux x86_64 node in KVM mode",
         ));
     }
-    let unsupported = if body
+    if body
         .volume_mounts
         .as_ref()
         .is_some_and(|mounts| !mounts.is_empty())
     {
-        Some("volumeMounts")
-    } else if config.machine.disk_rate_limit.enabled {
-        Some("this node's disk rate limit")
-    } else {
-        None
-    };
-    match unsupported {
-        Some(feature) => Err(ApiError::bad_request(format!(
-            "the qemu backend does not support {feature}"
-        ))),
-        None => Ok(backend),
+        return Err(ApiError::bad_request(
+            "the qemu backend does not support volumeMounts",
+        ));
     }
+    config
+        .machine
+        .disk_rate_limit
+        .validate_qemu()
+        .map_err(|err| ApiError::bad_request(err.to_string()))?;
+    Ok(backend)
 }
 
 /// Detect the guest OS of a QEMU disk, bake envd into a Windows disk that
@@ -3559,7 +3557,19 @@ mod tests {
         rejects(&body, &pvm, "KVM");
         let mut rate_limited = crate::cfg::AppConfig::default();
         rate_limited.machine.disk_rate_limit.enabled = true;
-        rejects(&body, &rate_limited, "disk rate limit");
+        rate_limited.machine.disk_rate_limit.bandwidth_bytes_per_sec = 104_857_600;
+        rate_limited.machine.disk_rate_limit.iops = 3000;
+        assert_eq!(
+            cold_start_backend(&body, &rate_limited).unwrap(),
+            SandboxBackendKind::Qemu
+        );
+        rate_limited.machine.disk_rate_limit.iops_burst = 500;
+        rejects(&body, &rate_limited, "iops_burst");
+        rate_limited.machine.disk_rate_limit.iops_burst = 0;
+        rate_limited.machine.disk_rate_limit.bandwidth_burst_bytes = 1024;
+        rejects(&body, &rate_limited, "bandwidth_burst_bytes");
+        rate_limited.machine.disk_rate_limit.enabled = false;
+        assert!(cold_start_backend(&body, &rate_limited).is_ok());
 
         body.auto_pause = Some(true);
         body.auto_resume = Some(models::SandboxAutoResumeConfig { enabled: true });
