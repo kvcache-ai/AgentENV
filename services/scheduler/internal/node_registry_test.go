@@ -522,7 +522,7 @@ func heartbeatWithConfigAndRequest(t *testing.T, registry *AtomicNodeRegistry, n
 		MachineInfo:       &schedulerv1.MachineInfo{CpuConfigJson: cpuJSON},
 	}
 	now := time.Unix(100, 0)
-	_, cpuConfigJSON, requestCPUConfig, applied, err := registry.Ingest(req, now, now, true, true)
+	_, cpuConfigJSON, requestCPUConfig, applied, err := registry.Ingest(req, now, now, true, true, nil)
 	if err != nil || !applied {
 		t.Fatalf("heartbeat ingest: applied=%v err=%v", applied, err)
 	}
@@ -843,7 +843,7 @@ func TestPullIngestDoesNotConsumeCpuIntersection(t *testing.T) {
 		MachineInfo:       &schedulerv1.MachineInfo{CpuConfigJson: cfg},
 	}
 	now := time.Unix(200, 0)
-	if _, _, _, applied, err := registry.Ingest(pulled, now.Add(-time.Second), now, false, false); err != nil || !applied {
+	if _, _, _, applied, err := registry.Ingest(pulled, now.Add(-time.Second), now, false, false, nil); err != nil || !applied {
 		t.Fatalf("pull ingest: applied=%v err=%v", applied, err)
 	}
 
@@ -1023,6 +1023,6 @@ func TestDeferredIntersectionDeliveryStillRequestsHostCpuConfig(t *testing.T) {
 }
 
 func ingestValues(registry *AtomicNodeRegistry, req *schedulerv1.HeartbeatRequest, fetchedAt, now time.Time, deliverIntersection, isHeartbeat bool) (string, bool, bool, error) {
-	_, cpuConfigJSON, requestCPUConfig, applied, err := registry.Ingest(req, fetchedAt, now, deliverIntersection, isHeartbeat)
+	_, cpuConfigJSON, requestCPUConfig, applied, err := registry.Ingest(req, fetchedAt, now, deliverIntersection, isHeartbeat, nil)
 	return cpuConfigJSON, requestCPUConfig, applied, err
 }

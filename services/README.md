@@ -289,7 +289,7 @@ Affinity is disabled when `affinity_label_keys` is omitted or empty.
 
 Nodes that have not yet sent a heartbeat (no snapshot available) are always kept in the candidate list, since there are no metrics to evaluate.
 
-All fields are optional. Omitting a field (or setting the whole block to `null`) disables that particular check.
+The following checks are independent and optional. Set the whole block to `null` to disable resource filtering.
 
 | Field | Type | Description |
 |---|---|---|
@@ -314,6 +314,24 @@ Example:
 ```
 
 When all nodes are filtered out, sandbox placement and build allocation requests fail with `Unavailable`; shared-catalog requests stay available on any active node.
+
+#### Disk pressure
+
+To pause new placements when a data filesystem fills, add all three fields to `scheduler.node_resource_limit`. Omit the group to disable disk checks.
+
+```json
+{
+  "disk_mount_points": ["/workspace", "/mnt/cache"],
+  "max_disk_used_percent": 80,
+  "resume_disk_used_percent": 70
+}
+```
+
+Use distinct absolute mount points exactly as reported by the runtime in `GET /nodes` (`metrics.disks[].mountPoint`). For example, if `/workspace/env` lives on the `/workspace` mount, use `/workspace`. The list applies to every node. Verify the reported names before enabling the policy: an unmatched path never triggers pressure.
+
+With `0 <= resume < max <= 100`, each matching mount enters pressure at or above `max` and clears at or below `resume`. A node stays excluded until every affected mount has cleared. Other mounts do not need to reach `resume`. Missing, invalid or stale samples preserve the previous decision. A node with no pressure history remains eligible subject to the other checks. Heartbeats use `reported_at_unix_ms`, and recovery pulls use the start of the HTTP request. Keep node clocks synchronized within `scheduler.report_ttl`.
+
+The scheduler logs `scheduler disk pressure changed` with `node_id` and `pressured_mounts`. An empty list means disk pressure cleared. History is local to the observed node record. After a restart, leader change or node removal, the first fresh report starts from the high watermark. Pressure also applies during affinity fallback. Existing sandbox routing, cleanup and shared catalog access are unchanged.
 
 ## Gateway configuration
 

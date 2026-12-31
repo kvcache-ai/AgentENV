@@ -20,6 +20,7 @@ type RichNode struct {
 // the report fields that placement does not read, such as disk metrics.
 type SchedulingSnapshot struct {
 	AllocatedCpu               uint32
+	DiskPressure               bool
 	AllocatedMemoryBytes       uint64
 	CpuPercent                 uint32
 	CpuCount                   uint32

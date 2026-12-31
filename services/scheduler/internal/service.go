@@ -360,6 +360,12 @@ func (s *Service) ingestNodeReport(req *schedulerv1.HeartbeatRequest, fetchedAt 
 		// Heartbeat: the request is the capture, so it is always fresh.
 		capturedAt = now
 	}
+	var report *diskReport
+	limit := s.resourceLimit
+	if limit != nil && len(limit.DiskMountPoints) > 0 &&
+		limit.MaxDiskUsedPercent != nil && limit.ResumeDiskUsedPercent != nil {
+		report = &diskReport{limit: limit, fetchedAt: fetchedAt}
+	}
 	// The registry applies the report only when it is not older than the
 	// node's latest report — check and update are one locked step, so a
 	// heartbeat landing mid-ingest always wins (#341 review, guozy18).
@@ -368,12 +374,17 @@ func (s *Service) ingestNodeReport(req *schedulerv1.HeartbeatRequest, fetchedAt 
 	// not (#341 review, yingdi-shan). Only a real heartbeat may ask the
 	// node for its host CPU configuration.
 	isHeartbeat := fetchedAt.IsZero()
-	node, cpuConfigJSON, requestCPUConfig, applied, err := s.nodes.Ingest(req, capturedAt, now, isHeartbeat, isHeartbeat)
+	node, cpuConfigJSON, requestCPUConfig, applied, err := s.nodes.Ingest(req, capturedAt, now, isHeartbeat, isHeartbeat, report)
 	if err != nil {
 		return nil, ingestNodeError(s.logger, req.GetNodeId(), err)
 	}
 	if !applied {
 		return &schedulerv1.HeartbeatResponse{}, nil
+	}
+	if report != nil && report.changed {
+		s.logger.Info("scheduler disk pressure changed",
+			zap.String("node_id", node.ID),
+			zap.Strings("pressured_mounts", report.pressuredMounts))
 	}
 	if fetchedAt.IsZero() {
 		if err := s.store.ReconcileNode(node, req.GetSandboxIds(), now); err != nil {
