@@ -23,6 +23,8 @@ mock_busybox() {
             elif [[ ${scenario:-} == reload ]]; then
                 [[ ! -e reloaded ]] || exit 2
                 touch reloaded
+            elif [[ ${scenario:-} == maintenance ]]; then
+                [[ $(wc -l <samples) -le 2 ]] || exit 2
             elif [[ ${scenario:-} == lookup-* ]]; then
                 [[ $(wc -l <attempts) -lt 4 ]] || exit 2
             elif [[ ${scenario:-} == verify ]]; then
@@ -176,7 +178,14 @@ systemctl() {
     case "$3" in
         Id)
             local mount_active=inactive mount_job='' setup_active=active
-            if [[ ${scenario:-} == reload ]]; then
+            if [[ ${scenario:-} == maintenance ]]; then
+                echo poll >>samples
+                setup_active=maintenance
+                if [[ $(wc -l <samples) -gt 2 ]]; then setup_active=inactive; fi
+                printf 'Id=tmp.mount\nLoadState=loaded\nActiveState=active\nJob=\n'
+                printf 'Id=systemd-tmpfiles-setup.service\nLoadState=loaded\nActiveState=%s\nJob=\n' "$setup_active"
+                return
+            elif [[ ${scenario:-} == reload ]]; then
                 mount_active=active
                 if [[ -e reloaded ]]; then touch active_again; else setup_active=reloading; fi
             elif [[ ${scenario:-} == transition-* ]]; then
@@ -362,7 +371,9 @@ systemctl() {
                 RequiredBy,*) if [[ $scenario == wide ]]; then echo default.target; fi ;;
                 Id) echo "$6" >selected; echo "$6" ;;
                 WantedBy,*)
-                    if [[ ${scenario:-} == stale-* && $6 == tmp.mount ]]; then
+                    if [[ ${scenario:-} == maintenance ]]; then
+                        return 0
+                    elif [[ ${scenario:-} == stale-* && $6 == tmp.mount ]]; then
                         touch queued
                     elif [[ $6 == peer.service || -n ${scenario:-} ]]; then
                         echo default.target
@@ -429,7 +440,7 @@ check_target() {
 }
 check_target default.target 'quiet rd.rescue -- single'
 exe='/usr/lib/systemd/systemd (deleted)' check_target default.target quiet
-for alias in rescue single s S 1; do check_target rescue.target "systemd.unit=default.target $alias"; done
+for alias in rescue single -s s S 1; do check_target rescue.target "systemd.unit=default.target $alias"; done
 for alias in emergency -b; do check_target emergency.target "single $alias"; done
 # Minimal guests need not install the runlevelN.target compatibility links.
 for level in 2 3 4; do check_target multi-user.target "$level"; done
@@ -458,6 +469,11 @@ test "$result" = 42
 # A self-initiated reload has no Job, but can still modify /tmp.
 scenario=reload run_probe
 test -e active_again
+
+# Two identical jobless samples during systemctl clean are not terminal.
+: >samples
+scenario=maintenance run_probe
+test "$(wc -l <samples)" -eq 4
 
 # A follow-up job can start or finish during the boot dependency walk.
 for state in active job; do

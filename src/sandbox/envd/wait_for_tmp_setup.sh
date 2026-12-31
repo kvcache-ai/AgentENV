@@ -60,7 +60,9 @@ requested_at_boot() {
             --) break ;;
             systemd.unit=?*) target=${arg#systemd.unit=} ;;
             emergency|-b) target=emergency.target ;;
-            rescue|single|s|S|1) target=rescue.target ;;
+            rescue|single|-s|s|S|1) target=rescue.target ;;
+            # systemd's runlevel_to_target maps numbers directly, even
+            # when the image overrides the runlevelN.target symlinks.
             2|3|4) target=multi-user.target ;;
             5) target=graphical.target ;;
         esac
@@ -545,9 +547,9 @@ while :; do
                         ActiveState=failed) failed="$failed $unit" ;;
                         ActiveState=inactive) inactive="$inactive $unit" ;;
                     esac
-                    # ExecStopPost and self-initiated reloads can modify /tmp without a job.
+                    # Stop hooks, reloads and systemctl clean can run without a job.
                     case "$line" in
-                        ActiveState=activating|ActiveState=deactivating|ActiveState=reloading) pending=true ;;
+                        ActiveState=activating|ActiveState=deactivating|ActiveState=reloading|ActiveState=maintenance) pending=true ;;
                     esac ;;
             esac
         done <<EOF_STATE
