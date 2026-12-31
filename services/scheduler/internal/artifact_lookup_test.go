@@ -86,3 +86,71 @@ func TestP2pArtifactLookupAppliesLimitAfterFiltering(t *testing.T) {
 		})
 	}
 }
+
+func TestP2pArtifactLookupDropsPeersRemovedByDiscovery(t *testing.T) {
+	ctx := context.Background()
+	registry := NewAtomicNodeRegistry([]Node{{ID: "node-a", Endpoint: "http://node-a"}}, defaultObservedReportTTL)
+	svc := NewService(nil, registry, NewStrategy("round_robin"),
+		NewInMemoryBindingStore(defaultBindingTTL),
+		WithArtifactStore(NewInMemoryArtifactStore(8)))
+	heartbeat := func() {
+		t.Helper()
+		_, err := svc.Heartbeat(ctx, &schedulerv1.HeartbeatRequest{
+			NodeId:            "node-a",
+			ClusterId:         "cluster-1",
+			ServiceInstanceId: "svc-node-a",
+			Snapshot:          &schedulerv1.NodeSnapshot{Status: schedulerv1.NodeStatus_NODE_STATUS_READY},
+			P2PEndpoint:       &schedulerv1.P2PEndpoint{Backend: "backend", Address: "addr-node-a"},
+		})
+		if err != nil {
+			t.Fatalf("heartbeat: %v", err)
+		}
+	}
+	record := func() {
+		t.Helper()
+		_, err := svc.RecordP2PArtifact(ctx, &schedulerv1.RecordP2PArtifactRequest{
+			ClusterId: "cluster-1", Backend: "backend", Key: "artifact-key", NodeId: "node-a",
+		})
+		if err != nil {
+			t.Fatalf("record provider: %v", err)
+		}
+	}
+	lookup := func() int {
+		t.Helper()
+		resp, err := svc.LookupP2PArtifact(ctx, &schedulerv1.LookupP2PArtifactRequest{
+			ClusterId: "cluster-1", Backend: "backend", Key: "artifact-key",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return len(resp.GetPeers())
+	}
+
+	heartbeat()
+	record()
+	if got := lookup(); got != 1 {
+		t.Fatalf("initial lookup: got %d peers, want 1", got)
+	}
+
+	// Discovery removes the node (pod deleted or rescheduled elsewhere). Its
+	// observation is dropped, but the artifact index must forget it too, just
+	// like the explicit UnregisterNode path.
+	registry.Set(nil, nil)
+	if got := lookup(); got != 0 {
+		t.Fatalf("lookup after discovery removal: got %d peers, want 0", got)
+	}
+
+	// The same node ID comes back as a fresh service instance that has not
+	// reported the artifact. A stale index entry would send peers to a node
+	// that no longer has the content.
+	registry.Set([]Node{{ID: "node-a", Endpoint: "http://node-a"}}, nil)
+	heartbeat()
+	if got := lookup(); got != 0 {
+		t.Fatalf("lookup after re-registration without artifact: got %d peers, want 0", got)
+	}
+
+	record()
+	if got := lookup(); got != 1 {
+		t.Fatalf("lookup after fresh artifact record: got %d peers, want 1", got)
+	}
+}
