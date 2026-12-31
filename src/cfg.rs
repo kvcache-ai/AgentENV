@@ -395,7 +395,7 @@ pub struct MachineConfig {
 
 #[derive(Debug, Config, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct DiskRateLimitConfig {
-    /// Enable per-sandbox disk I/O rate limiting via Firecracker's virtio-blk rate limiter.
+    /// Enable per-sandbox disk I/O rate limiting on the user rootfs drive.
     #[config(default = false)]
     pub enabled: bool,
     /// Sustained disk bandwidth limit in bytes per second (0 = unlimited).
@@ -415,6 +415,30 @@ pub struct DiskRateLimitConfig {
     /// not replenished, so it only absorbs the initial spike, not steady state.
     #[config(default = 0u64)]
     pub iops_burst: u64,
+}
+
+impl DiskRateLimitConfig {
+    /// Check QEMU-specific constraints only when launching a QEMU guest.
+    pub(crate) fn validate_qemu(&self) -> Result<()> {
+        if !self.enabled {
+            return Ok(());
+        }
+        // QEMU's peak rates replenish, unlike Firecracker's one_time_burst.
+        if self.bandwidth_burst_bytes != 0 || self.iops_burst != 0 {
+            bail!("QEMU does not support one-time disk bursts; set machine.disk_rate_limit.bandwidth_burst_bytes and iops_burst to 0");
+        }
+        // THROTTLE_VALUE_MAX in QEMU's include/qemu/throttle.h.
+        const THROTTLE_VALUE_MAX: u64 = 1_000_000_000_000_000;
+        for (name, value) in [
+            ("bandwidth_bytes_per_sec", self.bandwidth_bytes_per_sec),
+            ("iops", self.iops),
+        ] {
+            if value > THROTTLE_VALUE_MAX {
+                bail!("machine.disk_rate_limit.{name} ({value}) exceeds the QEMU maximum {THROTTLE_VALUE_MAX}");
+            }
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Config, Clone)]

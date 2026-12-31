@@ -359,6 +359,7 @@ impl QemuSandbox {
             &config.kernel_image,
             &args::linux_boot_args(config.boot_args.as_deref(), &boot_args),
             &disks,
+            &config.common.disk_rate_limit,
         );
         if let Some((device, size)) = &memory {
             args::add_memory_image(&mut args, device, *size);
@@ -411,6 +412,7 @@ impl QemuSandbox {
                 read_only: false,
                 block_device: true,
             },
+            &config.common.disk_rate_limit,
         );
         if let Some((device, size)) = &memory {
             args::add_memory_image(&mut args, device, *size);

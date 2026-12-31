@@ -233,9 +233,9 @@ vcpu_count = 2
 # burst requires its matching sustained limit to be nonzero.
 # enabled = true
 # bandwidth_bytes_per_sec = 104857600  # 100 MB/s sustained
-# bandwidth_burst_bytes = 10485760     # 10 MB startup burst; not replenished
+# bandwidth_burst_bytes = 10485760     # 10 MB startup burst; not replenished; Firecracker only
 # iops = 3000                          # 3000 sustained IOPS
-# iops_burst = 500                     # 500 startup IOPS; not replenished
+# iops_burst = 500                     # 500 startup IOPS; not replenished; Firecracker only
 
 [envd]
 # Expected envd version baked into the tools drive.

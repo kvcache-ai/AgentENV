@@ -322,7 +322,12 @@ Default VM resources for sandboxes.
 
 ## `[machine.disk_rate_limit]`
 
-Per-sandbox disk I/O limits, applied through Firecracker's virtio-blk rate limiter.
+Firecracker and QEMU apply per-sandbox limits to the user system disk. Reads and
+writes share each limit. Tools and extra drives are excluded.
+
+QEMU supports sustained limits for both Windows and Linux guests, up to
+1,000,000,000,000,000 for each rate. When enabled, both burst values must be
+zero for QEMU guests. Only Firecracker supports one-time bursts.
 
 | Key | Type | Default | Description |
 |-----|------|---------|-------------|
